@@ -17,35 +17,51 @@ permissions:
 jobs:
   build-cli:
     name: Build CLI (${{ matrix.target }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
             asset: design2cnc-linux-x86_64.tar.gz
             bin: design2cnc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: design2cnc-macos-arm64.tar.gz
-            bin: design2cnc
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            ext: tar.gz
+            cross_windows: false
+          - target: x86_64-pc-windows-gnu
             asset: design2cnc-windows-x86_64.zip
             bin: design2cnc.exe
-    runs-on: ${{ matrix.os }}
+            ext: zip
+            cross_windows: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install MinGW cross-compiler for Windows target
+        if: matrix.cross_windows
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 zip
 
       - name: Build release CLI binary
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
         run: cargo build --release --target ${{ matrix.target }} -p design2cnc --bin design2cnc --features cli
 
+      - name: Verify cross-compiled Windows binary
+        if: matrix.cross_windows
+        run: |
+          file "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          x86_64-w64-mingw32-objdump -p "target/${{ matrix.target }}/release/${{ matrix.bin }}" | grep "DLL Name:"
+
       - name: Package Unix archive
-        if: runner.os != 'Windows'
+        if: matrix.ext == 'tar.gz'
         run: |
           mkdir -p dist/stage
           cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
@@ -53,13 +69,12 @@ jobs:
           tar -C dist/stage -czf dist/${{ matrix.asset }} .
 
       - name: Package Windows archive
-        if: runner.os == 'Windows'
-        shell: pwsh
+        if: matrix.ext == 'zip'
         run: |
-          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
-          Copy-Item LICENSE, README.md dist/stage/
-          Compress-Archive -Path dist/stage/* -DestinationPath dist/${{ matrix.asset }} -Force
+          mkdir -p dist/stage
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
+          cp LICENSE README.md dist/stage/
+          (cd dist/stage && zip -r "../${{ matrix.asset }}" .)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -75,6 +90,8 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm32
 
       - name: Build size-optimized WebAssembly provider
         env:

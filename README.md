@@ -12,7 +12,7 @@ Design2CNC takes a raw 3D **STEP** file, material, machine profile, and tool cri
 
 All from a **100% pure-Rust codebase** with zero OpenCASCADE, zero GEOS, zero Python, and zero database dependencies — shipping as:
 - **Browser WebAssembly module (`design2cnc.wasm`)** — zero-install client-side execution inside [ClearNC Studio](https://primeformlabs.github.io/clearnc/studio.html)
-- **Standalone CLI (`design2cnc`)** — pre-built binaries for Windows, macOS, and Linux
+- **Standalone CLI (`design2cnc`)** — pre-built binaries for Linux and Windows (macOS builds from source via Cargo)
 - **Embedded Rust library (`design2cnc`)** — zero-overhead in-process integration
 
 ---
