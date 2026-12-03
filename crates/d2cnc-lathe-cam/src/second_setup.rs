@@ -1,0 +1,2777 @@
+//! Second setup: turn the part around (capability second_setup_v1, step-classifier#136).
+//!
+//! Ported 1:1 from `lathe_cam/second_setup.py`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use d2cnc_classifier::models::{OpaqueShape, StepGeometry};
+use sc_occ::BRepAlgoAPI::BRepAlgoAPI_Fuse;
+use sc_occ::BRepCheck::BRepCheck_Analyzer;
+use sc_occ::ShapeUpgrade::ShapeUpgrade_UnifySameDomain;
+use sc_occ::TopoDS::TopoDS_Shape;
+use sc_py::{
+    py_ceil, py_format, py_round, py_sorted_by_key, JsonMap, PyFloat, PyFormatValue, ScError,
+    ScResult, Value,
+};
+
+use crate::cam_resources::ToolContract;
+use crate::corner_deviations::_tool_body;
+use crate::cutting_data::{
+    cutting_power_kw, load_cutting_data, lookup_cutting_data, material_key, specific_cutting_force,
+};
+use crate::hex_stock::inherited_profile_ids;
+use crate::material_regions::{canonical_section, revolve_section, SectionModel};
+use crate::production_threads::{_start_run_in, tool_tip_reach_mm};
+use crate::section_boolean::{boolean, from_section, polygon, signed_area, Edge};
+use crate::section_target::{
+    _fallback, _result, attach_section_target, base_section, geometry_3d, SectionTarget,
+};
+use crate::tailstock::{_boolean, _reload, _revolved};
+use crate::thread_spec::parse_thread_spec;
+use crate::turning_strategies::cutting_polygon;
+
+pub const CAPABILITY: &str = "second_setup_v1";
+pub const SETUP_ID: &str = "second_setup";
+pub const SOFT_JAW_KINDS: [&str; 2] = ["soft_s", "soft_l"];
+pub const TIME_KEYS: [&str; 2] = ["reclamp_s", "work_zero_s"];
+pub const BLANK_KEYS: [&str; 3] = ["height_mm", "length_mm", "material"];
+// Engineering values of the grip check (not machine limits). VDI 3106 gives friction 0.1 for smooth
+// bored soft jaws on a turned surface and a clamping safety factor of 1.5 or more; the plan uses 2.0
+// because the clamp force is static (the jaws lose force with speed).
+pub const SOFT_JAW_FRICTION: f64 = 0.1;
+pub const GRIP_SAFETY: f64 = 2.0;
+// The feed (axial) force of a turning or boring cut with an entering angle near 90 degrees, as a
+// share of the cutting force (Sandvik Coromant: Ff about 0.5 Fc, a conservative value).
+pub const FEED_FORCE_RATIO: f64 = 0.5;
+// The pocket of a stepped jaw uses at most half the jaw height; the other half carries the step.
+pub const POCKET_HEIGHT_SHARE: f64 = 0.5;
+// The filled zone overlaps the part wall by this much, so that the fuse has no coincident faces.
+pub const OVERLAP_MM: f64 = 0.01;
+pub const TOL: f64 = 1e-6;
+// The radial clearance between a thread in front of the setup-2 grip and the bore of the jaw step (step-classifier#222).
+pub const THREAD_CLEARANCE_MM: f64 = 0.5;
+// A sphere in bored soft jaws (the ball stud, step-classifier#289): the jaws touch the band from the equator to
+// this latitude on the chuck side; the dome in front of it seats in the jaw pocket and takes the axial force.
+// An engineering value, not a machine limit.
+pub const SPHERE_BAND_DEG: f64 = 30.0;
+// The axial clearance between the jaw face and a part surface outside the grip radius behind the grip (the rim
+// of a gear blank over its hub recess, step-classifier#211). An engineering value, not a machine limit.
+pub const JAW_FACE_CLEARANCE_MM: f64 = 0.5;
+// The back-end outside zone (step-classifier#211): the zone kind, the sample spacing along the section and the
+// distance of a sample point from the part surface.
+pub const OUTSIDE: &str = "outside";
+// The grip surface of setup 2 on the flats of a hex bar: soft jaws bored to the across-corners diameter.
+pub const HEX_BAR: &str = "hex_bar_corners";
+pub const SAMPLE_MM: f64 = 0.5;
+pub const AIR_OFFSET_MM: f64 = 1e-3;
+// The bore under a Morse socket (step-classifier#284): the setup-2 bar runs this far past the reamer tip face into
+// the socket (more than an insert nose radius), and the setup-1 drill is this much under the bore radius, so that the
+// planned face there is wider than a nose radius. Engineering values.
+pub const SOCKET_BAR_OVERRUN_MM: f64 = 1.0;
+pub const SOCKET_PLANNING_FACE_MM: f64 = 1.0;
+
+/// Hook wired by `uploaded_turning` (`_quantity`).
+pub type UploadedTurningQuantityFn = fn(&JsonMap<String, Value>, &str) -> Option<Value>;
+
+static UPLOADED_TURNING_QUANTITY: OnceLock<UploadedTurningQuantityFn> = OnceLock::new();
+
+pub fn register_uploaded_turning_quantity(func: UploadedTurningQuantityFn) {
+    let _ = UPLOADED_TURNING_QUANTITY.set(func);
+}
+
+fn call_uploaded_turning_quantity(tool: &JsonMap<String, Value>, name: &str) -> Option<Value> {
+    if let Some(f) = UPLOADED_TURNING_QUANTITY.get() {
+        return f(tool, name);
+    }
+    const VALID: [&str; 3] = ["assumed", "measured", "verified"];
+    let mut field = tool
+        .get("fields")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(name))
+        .and_then(Value::as_object);
+    let ok = |m: Option<&JsonMap<String, Value>>| -> bool {
+        let Some(obj) = m else {
+            return false;
+        };
+        let s1 = obj.get("state").and_then(Value::as_str);
+        let s2 = obj.get("evidence_status").and_then(Value::as_str);
+        s1.is_some_and(|s| VALID.contains(&s)) || s2.is_some_and(|s| VALID.contains(&s))
+    };
+    if !ok(field) {
+        field = tool
+            .get("limits")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(name))
+            .and_then(Value::as_object);
+    }
+    if !ok(field) {
+        return None;
+    }
+    field.and_then(|m| m.get("value")).cloned()
+}
+
+fn opt_f64(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    if v.is_boolean() {
+        return None;
+    }
+    v.as_f64()
+        .or_else(|| v.as_i64().map(|i| i as f64))
+        .or_else(|| v.as_u64().map(|u| u as f64))
+}
+
+fn val_f64(v: Option<&Value>, key: &str) -> ScResult<f64> {
+    opt_f64(v).ok_or_else(|| ScError::KeyError(key.to_string()))
+}
+
+fn opt_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+}
+
+fn parse_points_zr(v: Option<&Value>) -> Vec<(f64, f64)> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let arr = p.as_array()?;
+            Some((opt_f64(arr.first())?, opt_f64(arr.get(1))?))
+        })
+        .collect()
+}
+
+fn points_to_val(points: &[(f64, f64)]) -> Value {
+    Value::Array(
+        points
+            .iter()
+            .map(|&(z, r)| serde_json::json!([z, r]))
+            .collect(),
+    )
+}
+
+fn pair_f64(v: Option<&Value>) -> Option<(f64, f64)> {
+    let arr = v?.as_array()?;
+    Some((opt_f64(arr.first())?, opt_f64(arr.get(1))?))
+}
+
+fn sort_pair(a: f64, b: f64) -> (f64, f64) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn ordered_unique_strings<I: IntoIterator<Item = String>>(iter: I) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in iter {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn val_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn fmt_3f(v: f64) -> String {
+    py_format(".3f", PyFormatValue::Float(v)).unwrap_or_else(|_| format!("{v:.3}"))
+}
+
+// py: lathe_cam/second_setup.py::_outline @ 4716a58a4d15
+pub fn _outline(bore: &JsonMap<String, Value>) -> Vec<(f64, f64)> {
+    let mut points = parse_points_zr(bore.get("points_zr"));
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    if points[0].0 >= points[points.len() - 1].0 {
+        points
+    } else {
+        points.reverse();
+        points
+    }
+}
+
+// py: lathe_cam/second_setup.py::back_zone @ 20d198813edc
+pub fn back_zone(
+    bore: &JsonMap<String, Value>,
+    grooves: &[JsonMap<String, Value>],
+) -> Option<JsonMap<String, Value>> {
+    let openings: Vec<i64> = bore
+        .get("openings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .collect();
+    let outline = _outline(bore);
+    if outline.is_empty() {
+        return None;
+    }
+    let fid = bore.get("feature_id").cloned().unwrap_or(Value::Null);
+    if openings == [-1] {
+        if outline.windows(2).any(|w| w[1].1 < w[0].1 - TOL) {
+            return None;
+        }
+        let mut out = JsonMap::new();
+        out.insert("kind".to_string(), Value::String("blind_back".to_string()));
+        out.insert("outline".to_string(), points_to_val(&outline));
+        out.insert("index".to_string(), serde_json::json!(0));
+        out.insert("throat_mm".to_string(), serde_json::json!(0.0));
+        out.insert(
+            "z_mm".to_string(),
+            serde_json::json!([outline[outline.len() - 1].0, outline[0].0]),
+        );
+        out.insert("feature_id".to_string(), fid);
+        return Some(out);
+    }
+    let mut sorted_openings = openings;
+    sorted_openings.sort_unstable();
+    if sorted_openings != [-1, 1] {
+        return None;
+    }
+    let throat = outline.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let index = outline
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.1 <= throat + TOL)
+        .map(|(i, _)| i)
+        .max()?;
+    if index == outline.len() - 1 {
+        return None;
+    }
+    let zone = &outline[index..];
+    if zone.windows(2).any(|w| w[1].1 < w[0].1 - TOL) && !_grooved_recesses(zone, grooves) {
+        return None;
+    }
+    if outline[outline.len() - 1].0 >= outline[index].0 - TOL {
+        return None;
+    }
+    let mut out = JsonMap::new();
+    out.insert("kind".to_string(), Value::String("through".to_string()));
+    out.insert("outline".to_string(), points_to_val(&outline));
+    out.insert("index".to_string(), serde_json::json!(index));
+    out.insert("throat_mm".to_string(), serde_json::json!(throat));
+    out.insert(
+        "z_mm".to_string(),
+        serde_json::json!([outline[outline.len() - 1].0, outline[index].0]),
+    );
+    out.insert("feature_id".to_string(), fid);
+    Some(out)
+}
+
+// py: lathe_cam/second_setup.py::_grooved_recesses @ 7a3054080aaa
+pub fn _grooved_recesses(zone: &[(f64, f64)], grooves: &[JsonMap<String, Value>]) -> bool {
+    let spans: Vec<(f64, f64)> = grooves
+        .iter()
+        .filter(|g| {
+            opt_str(g.get("kind")) == Some("groove") && opt_str(g.get("side")) == Some("id")
+        })
+        .filter_map(|g| {
+            let z0 = opt_f64(g.get("z0_mm"))?;
+            let z1 = opt_f64(g.get("z1_mm"))?;
+            Some(sort_pair(z0, z1))
+        })
+        .collect();
+    let mut access = f64::INFINITY;
+    for &(z, r) in zone.iter().rev() {
+        if r > access + TOL && !spans.iter().any(|&(lo, hi)| lo - TOL <= z && z <= hi + TOL) {
+            return false;
+        }
+        access = access.min(r);
+    }
+    true
+}
+
+// py: lathe_cam/second_setup.py::back_zones @ 62c680bf7e5f
+pub fn back_zones(features: &[JsonMap<String, Value>]) -> Vec<JsonMap<String, Value>> {
+    let grooves: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            opt_str(f.get("kind")) == Some("groove") && opt_str(f.get("side")) == Some("id")
+        })
+        .cloned()
+        .collect();
+    let mut zones = Vec::new();
+    for bore in features {
+        if matches!(opt_str(bore.get("kind")), Some("bore" | "centre_hole")) {
+            if let Some(zone) = back_zone(bore, &grooves) {
+                zones.push(zone);
+            }
+        }
+    }
+    zones
+}
+
+// --- back-end outside zone (step-classifier#211) ---------------------------------------------
+
+// py: lathe_cam/second_setup.py::_profile_pieces @ 71aa1c53640a
+pub fn _profile_pieces(
+    features: &[JsonMap<String, Value>],
+) -> Vec<(String, (f64, f64), (f64, f64))> {
+    let mut out = Vec::new();
+    for f in features {
+        if opt_str(f.get("capability")) == Some("turning_profile") {
+            let fid = opt_str(f.get("feature_id")).unwrap_or("").to_string();
+            let pts = parse_points_zr(f.get("points_zr"));
+            for (a, b) in _segments(&pts) {
+                out.push((fid.clone(), a, b));
+            }
+        }
+    }
+    out
+}
+
+// py: lathe_cam/second_setup.py::_blocked @ 1974b10f208a
+pub fn _blocked(
+    z: f64,
+    r: f64,
+    direction: &str,
+    pieces: &[(String, (f64, f64), (f64, f64))],
+) -> bool {
+    for (_, a, b) in pieces {
+        if direction == "+z" || direction == "-z" {
+            let (lo, hi) = sort_pair(a.1, b.1);
+            if !(lo < r && r < hi) {
+                continue;
+            }
+            let at = a.0 + (r - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            if if direction == "+z" { at > z } else { at < z } {
+                return true;
+            }
+        } else {
+            let (lo, hi) = sort_pair(a.0, b.0);
+            if !(lo < z && z < hi) {
+                continue;
+            }
+            let at = a.1 + (z - a.0) * (b.1 - a.1) / (b.0 - a.0);
+            if if direction == "+r" { at > r } else { at < r } {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// py: lathe_cam/second_setup.py::_in_material @ 93b90c56d951
+pub fn _in_material(z: f64, r: f64, pieces: &[(String, (f64, f64), (f64, f64))]) -> bool {
+    let mut count = 0_usize;
+    for (_, a, b) in pieces {
+        let (lo, hi) = sort_pair(a.0, b.0);
+        if lo < z && z < hi && a.1 + (z - a.0) * (b.1 - a.1) / (b.0 - a.0) > r {
+            count += 1;
+        }
+    }
+    count % 2 == 1
+}
+
+// py: lathe_cam/second_setup.py::_air_samples @ 4529591bea42
+pub fn _air_samples(
+    pieces: &[(String, (f64, f64), (f64, f64))],
+) -> Vec<(String, f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    for (fid, a, b) in pieces {
+        let dz = b.0 - a.0;
+        let dr = b.1 - a.1;
+        let length = sc_py::py_hypot(dz, dr);
+        if length < 1e-4 {
+            continue;
+        }
+        let count = py_ceil(length / SAMPLE_MM).unwrap_or(3).max(3) as usize;
+        for i in 0..count {
+            let t = (i as f64 + 0.5) / count as f64;
+            let z = a.0 + t * dz;
+            let r = a.1 + t * dr;
+            for sign in [1.0_f64, -1.0_f64] {
+                let qz = z - sign * dr / length * AIR_OFFSET_MM;
+                let qr = r + sign * dz / length * AIR_OFFSET_MM;
+                if qr > 0.0 && !_in_material(qz, qr, pieces) {
+                    out.push((fid.clone(), z, r, qz, qr));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+// py: lathe_cam/second_setup.py::_clipped_radii @ 1fe48cf56645
+pub fn _clipped_radii(pieces: &[(String, (f64, f64), (f64, f64))], lo: f64, hi: f64) -> Vec<f64> {
+    let mut radii = Vec::new();
+    for (_, a, b) in pieces {
+        let (z0, z1) = sort_pair(a.0, b.0);
+        if z1 < lo - TOL || z0 > hi + TOL {
+            continue;
+        }
+        for z in [z0.max(lo), z1.min(hi)] {
+            if (b.0 - a.0).abs() < TOL {
+                radii.push(a.1);
+            } else {
+                radii.push(a.1 + (z - a.0) * (b.1 - a.1) / (b.0 - a.0));
+            }
+        }
+        if (b.0 - a.0).abs() < TOL {
+            radii.push(b.1);
+        }
+    }
+    radii
+}
+
+// py: lathe_cam/second_setup.py::outside_zone @ cfd4defe4be4
+pub fn outside_zone(features: &[JsonMap<String, Value>]) -> Option<JsonMap<String, Value>> {
+    let pieces = _profile_pieces(features);
+    if pieces.is_empty() {
+        return None;
+    }
+    let mut zs = Vec::with_capacity(pieces.len() * 2);
+    for (_, a, b) in &pieces {
+        zs.push(a.0);
+        zs.push(b.0);
+    }
+    let back = zs.iter().copied().fold(f64::INFINITY, f64::min);
+    let front = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let blind: Vec<(String, f64, f64, f64, f64)> = _air_samples(&pieces)
+        .into_iter()
+        .filter(|(_, _, _, qz, qr)| {
+            _blocked(*qz, *qr, "-r", &pieces)
+                && _blocked(*qz, *qr, "+z", &pieces)
+                && _blocked(*qz, *qr, "+r", &pieces)
+        })
+        .collect();
+    if blind.is_empty() {
+        return None;
+    }
+    if blind.iter().any(|(_, _, _, qz, qr)| {
+        _blocked(*qz, *qr, "-z", &pieces) && _blocked(*qz, *qr, "+r", &pieces)
+    }) {
+        return None;
+    }
+    let reach = blind
+        .iter()
+        .map(|(_, z, _, _, _)| *z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_front = zs
+        .iter()
+        .copied()
+        .filter(|&z| z >= reach - TOL)
+        .fold(f64::INFINITY, f64::min);
+    if !z_front.is_finite() || z_front >= front - TOL {
+        return None;
+    }
+    let mut bores = Vec::new();
+    for f in features {
+        if matches!(opt_str(f.get("kind")), Some("bore" | "centre_hole")) {
+            let fid = opt_str(f.get("feature_id")).unwrap_or("").to_string();
+            let pts = parse_points_zr(f.get("points_zr"));
+            for (a, b) in _segments(&pts) {
+                bores.push((fid.clone(), a, b));
+            }
+        }
+    }
+    let inner = _clipped_radii(&bores, back, z_front)
+        .into_iter()
+        .fold(None, |acc: Option<f64>, r| {
+            Some(acc.map_or(r, |m| m.max(r)))
+        })
+        .unwrap_or(0.0);
+    let ids = ordered_unique_strings(blind.into_iter().map(|(fid, _, _, _, _)| fid));
+    let id_set: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let surfaces: Vec<Value> = features
+        .iter()
+        .filter(|f| opt_str(f.get("feature_id")).is_some_and(|id| id_set.contains(id)))
+        .map(|f| points_to_val(&parse_points_zr(f.get("points_zr"))))
+        .collect();
+    let fill_radius = _clipped_radii(&pieces, back, z_front)
+        .into_iter()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut out = JsonMap::new();
+    out.insert("kind".to_string(), Value::String(OUTSIDE.to_string()));
+    out.insert("z_mm".to_string(), serde_json::json!([back, z_front]));
+    out.insert("fill_radius_mm".to_string(), serde_json::json!(fill_radius));
+    out.insert("inner_radius_mm".to_string(), serde_json::json!(inner));
+    out.insert("feature_id".to_string(), Value::String(ids[0].clone()));
+    out.insert(
+        "feature_ids".to_string(),
+        Value::Array(ids.into_iter().map(Value::String).collect()),
+    );
+    out.insert("surfaces_zr".to_string(), Value::Array(surfaces));
+    Some(out)
+}
+
+// py: lathe_cam/second_setup.py::outside_zones @ 15bb74d1c9ef
+pub fn outside_zones(
+    features: &[JsonMap<String, Value>],
+    qualified: &[JsonMap<String, Value>],
+    request: Option<&JsonMap<String, Value>>,
+) -> Vec<JsonMap<String, Value>> {
+    let mut zone = outside_zone(features);
+    if zone.is_none() {
+        zone = collar_thread_zone(features, qualified);
+        if zone.is_some() && !second_setup_possible(request, features) {
+            zone = None;
+        }
+    }
+    match zone {
+        None => Vec::new(),
+        Some(z) => vec![z],
+    }
+}
+
+// py: lathe_cam/second_setup.py::second_setup_possible @ c33712b76765
+pub fn second_setup_possible(
+    request: Option<&JsonMap<String, Value>>,
+    features: &[JsonMap<String, Value>],
+) -> bool {
+    let Some(req) = request else {
+        return false;
+    };
+    let limits = match settings(req) {
+        Ok(l) => l,
+        Err(_) => return false,
+    };
+    let threads: Vec<JsonMap<String, Value>> = req
+        .get("threads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_object().cloned())
+        .collect();
+    let grip = match holding(&limits, features, &threads, None, None, None) {
+        Ok((g, _, _, _)) => g,
+        Err(_) => return false,
+    };
+    grip.is_some() && missing_times(&limits).is_empty()
+}
+
+// py: lathe_cam/second_setup.py::collar_thread_zone @ d4f44fb5b306
+pub fn collar_thread_zone(
+    features: &[JsonMap<String, Value>],
+    qualified: &[JsonMap<String, Value>],
+) -> Option<JsonMap<String, Value>> {
+    let pieces = _profile_pieces(features);
+    if pieces.is_empty() || qualified.is_empty() {
+        return None;
+    }
+    let mut back = f64::INFINITY;
+    let mut front = f64::NEG_INFINITY;
+    for (_, a, b) in &pieces {
+        back = back.min(a.0).min(b.0);
+        front = front.max(a.0).max(b.0);
+    }
+    for q in qualified {
+        if opt_str(q.get("side")) != Some("od") || opt_str(q.get("hand")) == Some("left") {
+            continue;
+        }
+        let designation = match q
+            .get("spec")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("designation"))
+            .and_then(Value::as_str)
+        {
+            Some(d) => d,
+            None => continue,
+        };
+        let spec = match parse_thread_spec(designation, Some("od"), None) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if spec.form == "worm" {
+            continue;
+        }
+        let (z_to, z_from) = match (opt_f64(q.get("z_to_mm")), opt_f64(q.get("z_from_mm"))) {
+            (Some(a), Some(b)) => (a, b),
+            _ => continue,
+        };
+        let (lo, hi) = sort_pair(z_to, z_from);
+        if lo > back + TOL {
+            continue;
+        }
+        if hi > front - TOL {
+            continue;
+        }
+        let minor = spec.external_minor_mm / 2.0;
+        let major_r = spec.major_mm / 2.0;
+        let shoulder = features.iter().any(|f| {
+            if opt_str(f.get("side")) != Some("radial_wall") {
+                return false;
+            }
+            let pts = parse_points_zr(f.get("points_zr"));
+            if pts.len() < 2 {
+                return false;
+            }
+            if !pts.iter().all(|p| (p.0 - hi).abs() < SAMPLE_MM) {
+                return false;
+            }
+            let max_r = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let min_r = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            max_r > major_r + TOL && min_r < major_r + TOL && max_r > minor
+        });
+        if !shoulder {
+            continue;
+        }
+        let need = 3.0 * spec.pitch_mm + tool_tip_reach_mm(&spec);
+        if _start_run_in(features, "od", hi, &spec) >= need - 1e-7 {
+            continue;
+        }
+        let radii = _clipped_radii(&pieces, back, hi - SAMPLE_MM);
+        if radii.is_empty() {
+            continue;
+        }
+        let mut bores = Vec::new();
+        for f in features {
+            if matches!(opt_str(f.get("kind")), Some("bore" | "centre_hole")) {
+                let fid = opt_str(f.get("feature_id")).unwrap_or("").to_string();
+                let pts = parse_points_zr(f.get("points_zr"));
+                for (a, b) in _segments(&pts) {
+                    bores.push((fid.clone(), a, b));
+                }
+            }
+        }
+        let inner = _clipped_radii(&bores, back, hi)
+            .into_iter()
+            .fold(None, |acc: Option<f64>, r| {
+                Some(acc.map_or(r, |m| m.max(r)))
+            })
+            .unwrap_or(0.0);
+        let ids = ordered_unique_strings(pieces.iter().filter_map(|(fid, a, b)| {
+            if a.0.min(b.0) < hi - TOL && a.0.max(b.0) > lo + TOL {
+                Some(fid.clone())
+            } else {
+                None
+            }
+        }));
+        if ids.is_empty() {
+            continue;
+        }
+        let fill_radius = radii.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        let mut out = JsonMap::new();
+        out.insert("kind".to_string(), Value::String(OUTSIDE.to_string()));
+        out.insert("z_mm".to_string(), serde_json::json!([back, hi]));
+        out.insert("fill_radius_mm".to_string(), serde_json::json!(fill_radius));
+        out.insert("inner_radius_mm".to_string(), serde_json::json!(inner));
+        out.insert("feature_id".to_string(), Value::String(ids[0].clone()));
+        out.insert(
+            "feature_ids".to_string(),
+            Value::Array(ids.into_iter().map(Value::String).collect()),
+        );
+        out.insert("surfaces_zr".to_string(), Value::Array(Vec::new()));
+        out.insert(
+            "thread_feature_id".to_string(),
+            q.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        return Some(out);
+    }
+    None
+}
+
+// py: lathe_cam/second_setup.py::outside_planned_ids @ c3d0ab755ce4
+pub fn outside_planned_ids(
+    features: &[JsonMap<String, Value>],
+    zone: &JsonMap<String, Value>,
+    length: f64,
+) -> ScResult<BTreeSet<String>> {
+    let (_, z_hi) = pair_f64(zone.get("z_mm")).ok_or_else(|| ScError::KeyError("z_mm".into()))?;
+    let edge = -z_hi - length;
+    let blind: Vec<Vec<(f64, f64)>> = zone
+        .get("surfaces_zr")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|s| flip_points(&parse_points_zr(Some(s)), length))
+        .collect();
+    let bores: Vec<Vec<(f64, f64)>> = features
+        .iter()
+        .filter(|f| matches!(opt_str(f.get("kind")), Some("bore" | "centre_hole")))
+        .map(|f| parse_points_zr(f.get("points_zr")))
+        .filter(|pts| !pts.is_empty())
+        .collect();
+    let radius = val_f64(zone.get("fill_radius_mm"), "fill_radius_mm")?;
+    let has_thread_id = val_truthy(zone.get("thread_feature_id"));
+    let mut ids = BTreeSet::new();
+    for feature in features {
+        let points = parse_points_zr(feature.get("points_zr"));
+        if matches!(opt_str(feature.get("kind")), Some("bore" | "centre_hole")) {
+            continue;
+        }
+        let fid = opt_str(feature.get("feature_id"))
+            .ok_or_else(|| ScError::KeyError("feature_id".into()))?
+            .to_string();
+        if points.is_empty() {
+            if let (Some(z0), Some(z1)) =
+                (opt_f64(feature.get("z0_mm")), opt_f64(feature.get("z1_mm")))
+            {
+                if z0.min(z1) >= edge - TOL {
+                    ids.insert(fid);
+                }
+            }
+            continue;
+        }
+        let max_z = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let mut inside = max_z > edge + TOL || blind.iter().any(|s| shares_surface(&points, s));
+        if has_thread_id
+            && opt_str(feature.get("side")) == Some("radial_wall")
+            && points.iter().all(|p| (p.0 - edge).abs() < TOL)
+        {
+            inside = true;
+        }
+        if !inside || bores.iter().any(|b| shares_surface(&points, b)) {
+            continue;
+        }
+        if opt_str(feature.get("kind")) == Some("cylinder")
+            && points.iter().all(|p| (p.1 - radius).abs() < TOL)
+            && !has_thread_id
+        {
+            continue;
+        }
+        ids.insert(fid);
+    }
+    Ok(ids)
+}
+
+// py: lathe_cam/second_setup.py::setup1_fill @ 3cabe518796a
+pub fn setup1_fill(zone: &JsonMap<String, Value>, inner_mm: f64) -> ScResult<Vec<(f64, f64)>> {
+    let kind = opt_str(zone.get("kind")).ok_or_else(|| ScError::KeyError("kind".into()))?;
+    if kind == OUTSIDE {
+        let (back, front) =
+            pair_f64(zone.get("z_mm")).ok_or_else(|| ScError::KeyError("z_mm".into()))?;
+        let outer = val_f64(zone.get("fill_radius_mm"), "fill_radius_mm")?;
+        let inner_r = val_f64(zone.get("inner_radius_mm"), "inner_radius_mm")?;
+        let inner = if inner_r > 0.0 {
+            inner_r + OVERLAP_MM
+        } else {
+            0.0
+        };
+        return Ok(vec![
+            (front, inner),
+            (front, outer),
+            (back, outer),
+            (back, inner),
+        ]);
+    }
+    let outline = parse_points_zr(zone.get("outline"));
+    let index = zone
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ScError::KeyError("index".into()))? as usize;
+    if kind == "blind_back" {
+        let bottom = outline[0].0 + OVERLAP_MM;
+        let mut points = vec![(bottom, inner_mm), (bottom, outline[0].1 + OVERLAP_MM)];
+        points.extend(outline[1..].iter().map(|&(z, r)| (z, r + OVERLAP_MM)));
+        points.push((outline[outline.len() - 1].0, inner_mm));
+        return Ok(points);
+    }
+    let throat = val_f64(zone.get("throat_mm"), "throat_mm")?;
+    let mut points = vec![(outline[index].0, throat)];
+    if outline[index].1 > throat + TOL {
+        points.push((outline[index].0, outline[index].1 + OVERLAP_MM));
+    }
+    points.extend(
+        outline[index + 1..]
+            .iter()
+            .map(|&(z, r)| (z, if r > throat + TOL { r + OVERLAP_MM } else { r })),
+    );
+    points.push((outline[outline.len() - 1].0, throat));
+    Ok(points)
+}
+
+// py: lathe_cam/second_setup.py::setup2_planning_fill @ 27689885a62d
+pub fn setup2_planning_fill(zone: &JsonMap<String, Value>) -> ScResult<Option<Vec<(f64, f64)>>> {
+    if opt_str(zone.get("kind")) != Some("through") {
+        return Ok(None);
+    }
+    if opt_str(zone.get("reason")) == Some("socket_under_bore") {
+        return Ok(Some(_socket_planning_fill(zone)?));
+    }
+    let outline = parse_points_zr(zone.get("outline"));
+    let index = zone
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ScError::KeyError("index".into()))? as usize;
+    let throat = val_f64(zone.get("throat_mm"), "throat_mm")?;
+    let front = &outline[..=index];
+    if front.iter().all(|&(_, r)| r <= throat + TOL) {
+        return Ok(None);
+    }
+    let mut points = vec![(front[0].0, throat)];
+    points.extend(
+        front[..front.len() - 1]
+            .iter()
+            .map(|&(z, r)| (z, if r > throat + TOL { r + OVERLAP_MM } else { r })),
+    );
+    points.push((front[front.len() - 1].0, throat));
+    Ok(Some(points))
+}
+
+// py: lathe_cam/second_setup.py::_socket_planning_fill @ 9b0c58668f0f
+pub fn _socket_planning_fill(zone: &JsonMap<String, Value>) -> ScResult<Vec<(f64, f64)>> {
+    let outline = parse_points_zr(zone.get("outline"));
+    let index = zone
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ScError::KeyError("index".into()))? as usize;
+    let (z0, radius) = outline[index];
+    let front = &outline[..index];
+    let stop = z0 + SOCKET_BAR_OVERRUN_MM;
+    let inner = val_f64(zone.get("throat_mm"), "throat_mm")?;
+    let mut points = vec![(z0, radius)];
+    points.extend(front.iter().rev().map(|&(z, r)| (z, r + OVERLAP_MM)));
+    points.push((front[0].0, inner));
+    points.push((stop, inner));
+    points.push((stop, radius));
+    Ok(points)
+}
+
+// py: lathe_cam/second_setup.py::flip_points @ 5d2bf070da25
+pub fn flip_points(points: &[(f64, f64)], length: f64) -> Vec<(f64, f64)> {
+    points.iter().map(|&(z, r)| (-z - length, r)).collect()
+}
+
+// py: lathe_cam/second_setup.py::_fuse @ 0c7509d5ba38
+pub fn _fuse(shape: &TopoDS_Shape, section: &[(f64, f64)]) -> ScResult<TopoDS_Shape> {
+    let rev = _revolved(section)?;
+    let op = BRepAlgoAPI_Fuse::new(shape, &rev)
+        .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+    if !op.IsDone() {
+        return Err(ScError::ValueError(
+            "The second setup target fuse failed.".to_string(),
+        ));
+    }
+    let fused = op
+        .Shape()
+        .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+    #[cfg(feature = "probe")]
+    probe_keep_fuse(shape, &rev, &fused, section);
+    let mut unified = ShapeUpgrade_UnifySameDomain::new(&fused, true, true, false)
+        .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+    unified
+        .Build()
+        .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+    let result = unified
+        .Shape()
+        .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+    if !BRepCheck_Analyzer::new(&result)
+        .map_err(|e| ScError::custom("OccError", e.to_string()))?
+        .IsValid()
+    {
+        return Err(ScError::ValueError(
+            "The second setup target is not valid.".to_string(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Parity probe only (cargo feature `probe`): write the inputs of the second setup fuse to
+/// `$SC_PROBE_FUSE_DIR` (`rs-<pid>-<n>-{shape,rev,fused}.brep` and `-section.json`).
+#[cfg(feature = "probe")]
+fn probe_keep_fuse(
+    shape: &TopoDS_Shape,
+    rev: &TopoDS_Shape,
+    fused: &TopoDS_Shape,
+    section: &[(f64, f64)],
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let Some(dir) = std::env::var_os("SC_PROBE_FUSE_DIR") else {
+        return;
+    };
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let base = std::path::Path::new(&dir).join(format!("rs-{}-{n}", std::process::id()));
+    for (tag, s) in [("shape", shape), ("rev", rev), ("fused", fused)] {
+        let path = format!("{}-{tag}.brep", base.display());
+        if let Err(e) = sc_occ::BRepTools::breptools::Write(s, &path) {
+            eprintln!("probe: fuse brep write failed: {e}");
+        }
+    }
+    let text = serde_json::to_string(&section.iter().map(|(z, r)| [*z, *r]).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let _ = std::fs::write(format!("{}-section.json", base.display()), text);
+}
+
+// py: lathe_cam/second_setup.py::filled_geometry @ 58c26ebad637
+pub fn filled_geometry(
+    geometry: &StepGeometry,
+    sections: &[Vec<(f64, f64)>],
+) -> ScResult<StepGeometry> {
+    let mut shape = geometry
+        .shape_ref()
+        .ok_or_else(|| ScError::ValueError("geometry.shape is None".to_string()))?
+        .clone();
+    for section in sections {
+        shape = _fuse(&shape, section)?;
+    }
+    _reload(&shape)
+}
+
+// py: lathe_cam/second_setup.py::_revolved_target @ 7b58234cfb6a
+pub fn _revolved_target(model: &mut SectionModel) -> ScResult<StepGeometry> {
+    let section = canonical_section(model)?;
+    let revolved = revolve_section(&section, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))?;
+    _reload(&revolved)
+}
+
+// py: lathe_cam/second_setup.py::filled_target @ af90980164ef
+pub fn filled_target(
+    geometry: &StepGeometry,
+    sections: &[Vec<(f64, f64)>],
+    kind: &str,
+    loops_to_add: &[Vec<Edge>],
+) -> ScResult<StepGeometry> {
+    let res = (|| -> ScResult<StepGeometry> {
+        let mut loops = base_section(geometry)?;
+        let mut to_fuse: Vec<Vec<Vec<Edge>>> = sections
+            .iter()
+            .map(|section| polygon(section, &[]))
+            .collect();
+        for lp in loops_to_add {
+            to_fuse.push(vec![lp.clone()]);
+        }
+        for section in to_fuse {
+            loops = _result(boolean("fuse", &loops, &section)?, true);
+        }
+        let holder: Arc<OnceLock<SectionModel>> = Arc::new(OnceLock::new());
+        let holder_clone = Arc::clone(&holder);
+        let materialize = Arc::new(move || -> ScResult<StepGeometry> {
+            #[cfg(not(feature = "full-3d-sim"))]
+            {
+                let _ = &holder_clone;
+                return Err(ScError::RuntimeError(
+                    "3D section materialization is disabled in minimal WebAssembly builds.".to_string(),
+                ));
+            }
+            #[cfg(feature = "full-3d-sim")]
+            {
+            let mut model = holder_clone
+                .get()
+                .ok_or_else(|| ScError::RuntimeError("section model not initialized".to_string()))?
+                .clone();
+            _revolved_target(&mut model)
+            }
+        });
+        let mut prov = JsonMap::new();
+        prov.insert(
+            "sections".to_string(),
+            Value::Array(sections.iter().map(|s| points_to_val(s)).collect()),
+        );
+        let target = SectionTarget::new(&loops, kind, materialize, Some(prov))?;
+        let model = target.section_model((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))?;
+        let _ = holder.set(model);
+        Ok(attach_section_target(Arc::new(target)))
+    })();
+    match res {
+        Ok(geom) => Ok(geom),
+        Err(ScError::Custom {
+            kind: err_kind,
+            message: exc,
+        }) if err_kind == "Unsupported" => {
+            if !loops_to_add.is_empty() {
+                return Err(ScError::ValueError(format!(
+                    "The second setup target needs a verified section: {exc}"
+                )));
+            }
+            let prefix: String = exc.chars().take(60).collect();
+            _fallback(kind, &format!("Unsupported:{prefix}"));
+            #[cfg(not(feature = "full-3d-sim"))]
+            {
+                return Err(ScError::ValueError(format!(
+                    "3D filled_geometry fallback disabled in minimal WebAssembly build: {exc}"
+                )));
+            }
+            #[cfg(feature = "full-3d-sim")]
+            {
+                let g3d = geometry_3d(geometry)?;
+                filled_geometry(&g3d, sections)
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+// py: lathe_cam/second_setup.py::cut_target @ 32e54092692e
+pub fn cut_target(
+    geometry: &StepGeometry,
+    sections: &[Vec<(f64, f64)>],
+    kind: &str,
+) -> ScResult<StepGeometry> {
+    let base_geom = geometry.clone();
+    let sections_owned: Vec<Vec<(f64, f64)>> = sections.to_vec();
+    let materialize = Arc::new(move || -> ScResult<StepGeometry> {
+        #[cfg(not(feature = "full-3d-sim"))]
+        {
+            let _ = (&base_geom, &sections_owned);
+            return Err(ScError::RuntimeError(
+                "3D cut_target materialization is disabled in minimal WebAssembly builds.".to_string(),
+            ));
+        }
+        #[cfg(feature = "full-3d-sim")]
+        {
+        let g3d = geometry_3d(&base_geom)?;
+        let mut shape = g3d
+            .shape_ref()
+            .ok_or_else(|| ScError::ValueError("geometry.shape is None".to_string()))?
+            .clone();
+        for section in &sections_owned {
+            shape = _boolean("cut", &shape, &_revolved(section)?)?;
+        }
+        _reload(&shape)
+        }
+    });
+    let res = (|| -> ScResult<StepGeometry> {
+        let mut loops = base_section(geometry)?;
+        for section in sections {
+            loops = _result(boolean("cut", &loops, &polygon(section, &[]))?, true);
+        }
+        let mut prov = JsonMap::new();
+        prov.insert(
+            "cut_sections".to_string(),
+            Value::Array(sections.iter().map(|s| points_to_val(s)).collect()),
+        );
+        let target = SectionTarget::new(&loops, kind, materialize, Some(prov))?;
+        Ok(attach_section_target(Arc::new(target)))
+    })();
+    match res {
+        Ok(geom) => Ok(geom),
+        Err(ScError::Custom {
+            kind: err_kind,
+            message: exc,
+        }) if err_kind == "Unsupported" => Err(ScError::ValueError(format!(
+            "The second setup target needs a verified section: {exc}"
+        ))),
+        Err(other) => Err(other),
+    }
+}
+
+// py: lathe_cam/second_setup.py::zone_fills @ bbf446a13b95
+pub fn zone_fills(zones: &[JsonMap<String, Value>]) -> ScResult<Vec<Vec<(f64, f64)>>> {
+    let throat = zones
+        .iter()
+        .filter(|z| opt_str(z.get("kind")) == Some("through"))
+        .filter_map(|z| opt_f64(z.get("throat_mm")))
+        .fold(None, |acc: Option<f64>, t| {
+            Some(acc.map_or(t, |m| m.max(t)))
+        })
+        .unwrap_or(0.0);
+    let mut out = Vec::with_capacity(zones.len());
+    for zone in zones {
+        let inner = if opt_str(zone.get("kind")) == Some("blind_back") {
+            throat
+        } else {
+            0.0
+        };
+        out.push(setup1_fill(zone, inner)?);
+    }
+    Ok(out)
+}
+
+// py: lathe_cam/second_setup.py::setup1_target @ 7e8baa4c3f3f
+pub fn setup1_target(
+    geometry: &StepGeometry,
+    zones: &[JsonMap<String, Value>],
+) -> ScResult<StepGeometry> {
+    let fills = zone_fills(zones)?;
+    filled_target(geometry, &fills, "second_setup_setup1", &[])
+}
+
+// py: lathe_cam/second_setup.py::part_length @ 33934968ab82
+pub fn part_length(features: &[JsonMap<String, Value>]) -> ScResult<f64> {
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut found = false;
+    for f in features {
+        for (z, _) in parse_points_zr(f.get("points_zr")) {
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+            found = true;
+        }
+    }
+    if !found {
+        return Err(ScError::ValueError("max() arg is an empty sequence".into()));
+    }
+    Ok(max_z - min_z)
+}
+
+// --- holding ---------------------------------------------------------------------------------
+
+// py: lathe_cam/second_setup.py::fragment @ 90a8fdd96cc6
+pub fn fragment(request: &JsonMap<String, Value>) -> ScResult<(JsonMap<String, Value>, String)> {
+    let machine = request.get("machine");
+    let (raw_val, path) = if val_truthy(machine) {
+        (
+            machine
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("chuck")),
+            "machine.chuck".to_string(),
+        )
+    } else {
+        (
+            request
+                .get("options")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("chuck")),
+            "options.chuck".to_string(),
+        )
+    };
+    let raw = match raw_val {
+        None | Some(Value::Null) => JsonMap::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            return Err(ScError::ValueError(format!("{path} must be an object.")));
+        }
+    };
+    Ok((raw, path))
+}
+
+// py: lathe_cam/second_setup.py::_positive @ 11e9ae381ca1
+pub fn _positive(value: Option<&Value>) -> bool {
+    let Some(v) = value else {
+        return false;
+    };
+    if v.is_boolean() {
+        return false;
+    }
+    let Some(num) = opt_f64(Some(v)) else {
+        return false;
+    };
+    num.is_finite() && num > 0.0
+}
+
+// py: lathe_cam/second_setup.py::settings @ 3b277aadfa92
+pub fn settings(request: &JsonMap<String, Value>) -> ScResult<JsonMap<String, Value>> {
+    let (raw, path) = fragment(request)?;
+    let mut out = JsonMap::new();
+    out.insert("path".to_string(), Value::String(path.clone()));
+    for key in [
+        "clamp_force_kn",
+        "min_grip_length_mm",
+        "reclamp_s",
+        "work_zero_s",
+    ] {
+        let value = raw.get(key);
+        let is_time = TIME_KEYS.contains(&key);
+        match value {
+            None | Some(Value::Null) => {
+                out.insert(key.to_string(), Value::Null);
+            }
+            Some(v) => {
+                let is_zero_allowed =
+                    is_time && !v.is_boolean() && opt_f64(Some(v)).is_some_and(|n| n == 0.0);
+                if !(_positive(Some(v)) || is_zero_allowed) {
+                    return Err(ScError::ValueError(format!(
+                        "{path}.{key} must be a positive finite number."
+                    )));
+                }
+                let f = opt_f64(Some(v)).unwrap_or(0.0);
+                out.insert(key.to_string(), serde_json::json!(f));
+            }
+        }
+    }
+    match raw.get("jaw_count") {
+        None | Some(Value::Null) => {
+            out.insert("jaw_count".to_string(), Value::Null);
+        }
+        Some(v) => {
+            let count = if v.is_boolean() { None } else { v.as_i64() };
+            match count {
+                Some(c) if c >= 2 => {
+                    out.insert("jaw_count".to_string(), serde_json::json!(c));
+                }
+                _ => {
+                    return Err(ScError::ValueError(format!(
+                        "{path}.jaw_count must be an integer of 2 or more."
+                    )));
+                }
+            }
+        }
+    }
+    let blank_map = match raw.get("soft_jaw_blank") {
+        None | Some(Value::Null) => JsonMap::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            return Err(ScError::ValueError(format!(
+                "{path}.soft_jaw_blank must be an object."
+            )));
+        }
+    };
+    for key in ["height_mm", "length_mm"] {
+        if let Some(v) = blank_map.get(key) {
+            if !v.is_null() && !_positive(Some(v)) {
+                return Err(ScError::ValueError(format!(
+                    "{path}.soft_jaw_blank.{key} must be a positive finite number."
+                )));
+            }
+        }
+    }
+    if let Some(mat) = blank_map.get("material") {
+        if !mat.is_null() {
+            let ok = match mat {
+                Value::String(s) => !s.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => false,
+            };
+            if !ok {
+                return Err(ScError::ValueError(format!(
+                    "{path}.soft_jaw_blank.material must be a material grade or object."
+                )));
+            }
+        }
+    }
+    let mut blank_out = JsonMap::new();
+    for key in BLANK_KEYS {
+        blank_out.insert(
+            key.to_string(),
+            blank_map.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    out.insert("soft_jaw_blank".to_string(), Value::Object(blank_out));
+
+    match raw.get("jaw_sets") {
+        None | Some(Value::Null) => {
+            out.insert("jaw_sets".to_string(), Value::Null);
+        }
+        Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => {
+            out.insert("jaw_sets".to_string(), Value::Array(arr.clone()));
+        }
+        Some(_) => {
+            return Err(ScError::ValueError(format!(
+                "{path}.jaw_sets must be a list of names."
+            )));
+        }
+    }
+
+    let mut ranges = Vec::new();
+    if let Some(Value::Array(items)) = raw.get("grip_ranges") {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(kind) = opt_str(obj.get("kind")) else {
+                continue;
+            };
+            if !SOFT_JAW_KINDS.contains(&kind) {
+                continue;
+            }
+            let low_v = obj.get("min_diameter_mm");
+            let high_v = obj.get("max_diameter_mm");
+            if !(_positive(low_v) && _positive(high_v)) {
+                return Err(ScError::ValueError(format!(
+                    "{path}.grip_ranges must have finite positive ordered diameters."
+                )));
+            }
+            let low = opt_f64(low_v).unwrap_or(0.0);
+            let high = opt_f64(high_v).unwrap_or(0.0);
+            if low > high {
+                return Err(ScError::ValueError(format!(
+                    "{path}.grip_ranges must have finite positive ordered diameters."
+                )));
+            }
+            let mut r = JsonMap::new();
+            r.insert("kind".to_string(), Value::String(kind.to_string()));
+            r.insert("min_diameter_mm".to_string(), serde_json::json!(low));
+            r.insert("max_diameter_mm".to_string(), serde_json::json!(high));
+            ranges.push(Value::Object(r));
+        }
+    }
+    out.insert("soft_ranges".to_string(), Value::Array(ranges));
+    Ok(out)
+}
+
+// py: lathe_cam/second_setup.py::hex_held_features @ 86b568f89ccf
+pub fn hex_held_features(
+    features: &[JsonMap<String, Value>],
+    hex_geometry: &JsonMap<String, Value>,
+) -> ScResult<(Vec<JsonMap<String, Value>>, BTreeSet<String>)> {
+    let ids = inherited_profile_ids(features, Some(hex_geometry));
+    let radius = val_f64(hex_geometry.get("radius_mm"), "radius_mm")?;
+    let mut out = Vec::with_capacity(features.len());
+    for f in features {
+        let fid = opt_str(f.get("feature_id")).unwrap_or("");
+        if ids.contains(fid) {
+            let mut copy = f.clone();
+            let pts: Vec<(f64, f64)> = parse_points_zr(f.get("points_zr"))
+                .into_iter()
+                .map(|(z, _)| (z, radius))
+                .collect();
+            copy.insert("points_zr".to_string(), points_to_val(&pts));
+            out.push(copy);
+        } else {
+            out.push(f.clone());
+        }
+    }
+    Ok((out, ids))
+}
+
+fn od_thread_spans(threads: &[JsonMap<String, Value>]) -> Vec<(f64, f64)> {
+    threads
+        .iter()
+        .filter(|t| opt_str(t.get("side")) == Some("od"))
+        .filter_map(|t| {
+            let a = opt_f64(t.get("z_from_mm"))?;
+            let b = opt_f64(t.get("z_to_mm"))?;
+            Some(sort_pair(a, b))
+        })
+        .collect()
+}
+
+// py: lathe_cam/second_setup.py::grip_surface @ 0b79b9353363
+pub fn grip_surface(
+    features: &[JsonMap<String, Value>],
+    threads: &[JsonMap<String, Value>],
+) -> Option<JsonMap<String, Value>> {
+    let front = features
+        .iter()
+        .flat_map(|f| parse_points_zr(f.get("points_zr")))
+        .map(|p| p.0)
+        .fold(None, |acc: Option<f64>, z| {
+            Some(acc.map_or(z, |m| m.max(z)))
+        })?;
+    let outside: Vec<&JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            opt_str(f.get("side")) == Some("od") && !parse_points_zr(f.get("points_zr")).is_empty()
+        })
+        .collect();
+    let spans = od_thread_spans(threads);
+    let sorted_outside = py_sorted_by_key(
+        outside,
+        |f| {
+            let max_z = parse_points_zr(f.get("points_zr"))
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            PyFloat(-max_z)
+        },
+        false,
+    );
+    let mut clear: Option<f64> = None;
+    let mut first: Option<JsonMap<String, Value>> = None;
+    for feature in sorted_outside {
+        let points = parse_points_zr(feature.get("points_zr"));
+        if opt_str(feature.get("kind")) == Some("cylinder") {
+            let z0 = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let z1 = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            let diameter = 2.0 * points[0].1;
+            let mut out = JsonMap::new();
+            out.insert("diameter_mm".to_string(), serde_json::json!(diameter));
+            out.insert(
+                "available_length_mm".to_string(),
+                serde_json::json!(z1 - z0),
+            );
+            out.insert("z_mm".to_string(), serde_json::json!([z0, z1]));
+            out.insert("front_gap_mm".to_string(), serde_json::json!(front - z1));
+            out.insert(
+                "feature_id".to_string(),
+                feature.get("feature_id").cloned().unwrap_or(Value::Null),
+            );
+            if spans.iter().any(|&(lo, hi)| lo < z1 - TOL && hi > z0 + TOL) {
+                clear = Some(clear.unwrap_or(0.0).max(diameter));
+                if first.is_none() {
+                    first = Some(out);
+                }
+                continue;
+            }
+            if let Some(c) = clear {
+                if diameter < c - TOL {
+                    continue;
+                }
+                out.insert("seat_z_mm".to_string(), serde_json::json!(z1));
+                out.insert("clear_diameter_mm".to_string(), serde_json::json!(c));
+            }
+            return Some(_jaw_stop(&out, features));
+        }
+        if !matches!(opt_str(feature.get("kind")), Some("chamfer" | "arc")) && clear.is_none() {
+            return None;
+        }
+    }
+    first
+}
+
+// py: lathe_cam/second_setup.py::grip_surfaces @ d614daf23d55
+pub fn grip_surfaces(
+    features: &[JsonMap<String, Value>],
+    threads: &[JsonMap<String, Value>],
+) -> Vec<JsonMap<String, Value>> {
+    let first = grip_surface(features, threads);
+    let mut out = Vec::new();
+    let first_fid = first
+        .as_ref()
+        .and_then(|s| opt_str(s.get("feature_id")))
+        .map(String::from);
+    if let Some(f) = first {
+        out.push(f);
+    }
+    let Some(front) = features
+        .iter()
+        .flat_map(|f| parse_points_zr(f.get("points_zr")))
+        .map(|p| p.0)
+        .fold(None, |acc: Option<f64>, z| {
+            Some(acc.map_or(z, |m| m.max(z)))
+        })
+    else {
+        return out;
+    };
+    let spans = od_thread_spans(threads);
+    let outside: Vec<(f64, f64)> = features
+        .iter()
+        .filter(|f| matches!(opt_str(f.get("side")), Some("od" | "radial_wall")))
+        .flat_map(|f| parse_points_zr(f.get("points_zr")))
+        .collect();
+    let ahead_radius = |z: f64| -> f64 {
+        outside
+            .iter()
+            .filter(|&&(pz, _)| pz > z + TOL)
+            .map(|&(_, pr)| pr)
+            .fold(None, |acc: Option<f64>, r| {
+                Some(acc.map_or(r, |m| m.max(r)))
+            })
+            .unwrap_or(0.0)
+    };
+    let cylinders: Vec<&JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            opt_str(f.get("side")) == Some("od")
+                && opt_str(f.get("kind")) == Some("cylinder")
+                && !parse_points_zr(f.get("points_zr")).is_empty()
+                && first_fid
+                    .as_deref()
+                    .is_none_or(|fid| opt_str(f.get("feature_id")) != Some(fid))
+        })
+        .collect();
+    let sorted_cylinders = py_sorted_by_key(
+        cylinders,
+        |f| {
+            let max_z = parse_points_zr(f.get("points_zr"))
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            PyFloat(-max_z)
+        },
+        false,
+    );
+    for feature in sorted_cylinders {
+        let points = parse_points_zr(feature.get("points_zr"));
+        let z0 = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let z1 = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let radius = points[0].1;
+        if spans.iter().any(|&(lo, hi)| lo < z1 - TOL && hi > z0 + TOL)
+            || ahead_radius(z1) > radius + TOL
+        {
+            continue;
+        }
+        let mut surface = JsonMap::new();
+        surface.insert("diameter_mm".to_string(), serde_json::json!(2.0 * radius));
+        surface.insert(
+            "available_length_mm".to_string(),
+            serde_json::json!(z1 - z0),
+        );
+        surface.insert("z_mm".to_string(), serde_json::json!([z0, z1]));
+        surface.insert("front_gap_mm".to_string(), serde_json::json!(front - z1));
+        surface.insert(
+            "feature_id".to_string(),
+            feature.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        surface.insert("in_jaw_bore".to_string(), Value::Bool(true));
+        if let Some(seat) = end_face(features, z1) {
+            if seat.1 >= radius - 1e-6 {
+                surface.insert("seat_z_mm".to_string(), serde_json::json!(z1));
+                surface.insert(
+                    "clear_diameter_mm".to_string(),
+                    serde_json::json!(2.0 * ahead_radius(z1)),
+                );
+            }
+        }
+        out.push(_jaw_stop(&surface, features));
+    }
+    for feature in features {
+        let centre = pair_f64(feature.get("center_zr_mm"));
+        if opt_str(feature.get("side")) != Some("od")
+            || opt_str(feature.get("profile_kind")) != Some("arc")
+            || opt_str(feature.get("curvature")) != Some("convex")
+            || centre.is_none()
+            || centre.is_some_and(|c| c.1.abs() > 1e-6)
+            || !_positive(feature.get("radius_mm"))
+        {
+            continue;
+        }
+        let radius = opt_f64(feature.get("radius_mm")).unwrap_or(0.0);
+        let zc = centre.unwrap().0;
+        let band = radius * SPHERE_BAND_DEG.to_radians().sin();
+        let zs: Vec<f64> = parse_points_zr(feature.get("points_zr"))
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        if zs.is_empty() {
+            continue;
+        }
+        let min_z = zs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_z = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if min_z > zc + 1e-6 || max_z < zc + band - 1e-6 || ahead_radius(zc) > radius + TOL {
+            continue;
+        }
+        let mut s = JsonMap::new();
+        s.insert("diameter_mm".to_string(), serde_json::json!(2.0 * radius));
+        s.insert("available_length_mm".to_string(), serde_json::json!(band));
+        s.insert("z_mm".to_string(), serde_json::json!([zc, zc + band]));
+        s.insert(
+            "front_gap_mm".to_string(),
+            serde_json::json!(front - zc - band),
+        );
+        s.insert(
+            "feature_id".to_string(),
+            feature.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        s.insert("in_jaw_bore".to_string(), Value::Bool(true));
+        s.insert(
+            "surface".to_string(),
+            Value::String("finished_sphere".to_string()),
+        );
+        s.insert("pocket_depth_mm".to_string(), serde_json::json!(front - zc));
+        s.insert(
+            "contact_diameter_mm".to_string(),
+            serde_json::json!(2.0 * radius * SPHERE_BAND_DEG.to_radians().cos()),
+        );
+        out.push(s);
+    }
+    out
+}
+
+// py: lathe_cam/second_setup.py::_mandrel_bores @ 296ac66f6698
+pub fn _mandrel_bores(features: &[JsonMap<String, Value>]) -> Vec<(String, f64)> {
+    let Some(front) = features
+        .iter()
+        .flat_map(|f| parse_points_zr(f.get("points_zr")))
+        .map(|p| p.0)
+        .fold(None, |acc: Option<f64>, z| {
+            Some(acc.map_or(z, |m| m.max(z)))
+        })
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for f in features {
+        if opt_str(f.get("kind")) != Some("bore") {
+            continue;
+        }
+        let has_front_opening = f
+            .get("openings")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_i64() == Some(1)));
+        if !has_front_opening || !_positive(f.get("diameter_min_mm")) {
+            continue;
+        }
+        let pts = parse_points_zr(f.get("points_zr"));
+        let max_z = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        if (max_z - front).abs() < 1e-4 {
+            let fid = opt_str(f.get("feature_id")).unwrap_or("").to_string();
+            let dia = opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0);
+            out.push((fid, dia));
+        }
+    }
+    out
+}
+
+// py: lathe_cam/second_setup.py::_jaw_stop @ 7bed1fe25c74
+pub fn _jaw_stop(
+    surface: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+) -> JsonMap<String, Value> {
+    let Some((z0, z1)) = pair_f64(surface.get("z_mm")) else {
+        return surface.clone();
+    };
+    let radius = opt_f64(surface.get("diameter_mm")).unwrap_or(0.0) / 2.0;
+    let mut stop: Option<f64> = None;
+    for (_, a, b) in _profile_pieces(features) {
+        if a.1.min(b.1) > radius + TOL && a.0.min(b.0) < z1 - TOL && a.0.max(b.0) > z0 + TOL {
+            let z = a.0.max(b.0).min(z1);
+            stop = Some(stop.map_or(z, |s| s.max(z)));
+        }
+        for ((za, ra), (zb, rb)) in [(a, b), (b, a)] {
+            if ra > radius + TOL && z0 + TOL < za && za < z1 - TOL {
+                stop = Some(stop.map_or(za, |s| s.max(za)));
+            }
+            if (ra - radius - TOL) * (rb - radius - TOL) < 0.0 {
+                let z = za + (radius + TOL - ra) * (zb - za) / (rb - ra);
+                if z0 + TOL < z && z < z1 - TOL {
+                    stop = Some(stop.map_or(z, |s| s.max(z)));
+                }
+            }
+        }
+    }
+    let Some(stop_z) = stop else {
+        return surface.clone();
+    };
+    let mut out = surface.clone();
+    out.insert(
+        "available_length_mm".to_string(),
+        serde_json::json!((z1 - stop_z - JAW_FACE_CLEARANCE_MM).max(0.0)),
+    );
+    out.insert("jaw_stop_z_mm".to_string(), serde_json::json!(stop_z));
+    out
+}
+
+// py: lathe_cam/second_setup.py::end_face @ bf6489de15b9
+pub fn end_face(features: &[JsonMap<String, Value>], front: f64) -> Option<(f64, f64)> {
+    let mut min_r = f64::INFINITY;
+    let mut max_r = f64::NEG_INFINITY;
+    let mut found = false;
+    for f in features {
+        if opt_str(f.get("side")) != Some("radial_wall") {
+            continue;
+        }
+        let pts = parse_points_zr(f.get("points_zr"));
+        if pts.is_empty() || !pts.iter().all(|p| (p.0 - front).abs() <= 1e-6) {
+            continue;
+        }
+        for (_, r) in pts {
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            found = true;
+        }
+    }
+    if !found {
+        None
+    } else {
+        Some((min_r, max_r))
+    }
+}
+
+// py: lathe_cam/second_setup.py::force_data_sent @ db3819dc2e61
+pub fn force_data_sent(limits: &JsonMap<String, Value>) -> bool {
+    let has_clamp = limits.get("clamp_force_kn").is_some_and(|v| !v.is_null());
+    let has_count = limits.get("jaw_count").is_some_and(|v| !v.is_null());
+    let has_blank = limits
+        .get("soft_jaw_blank")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.values().any(|v| !v.is_null()));
+    has_clamp || has_count || has_blank
+}
+
+// py: lathe_cam/second_setup.py::holding @ 8b3067a503f0
+pub fn holding(
+    limits: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    threads: &[JsonMap<String, Value>],
+    limit_mm: Option<f64>,
+    max_rpm: Option<f64>,
+    finished_from_z_mm: Option<f64>,
+) -> ScResult<(
+    Option<JsonMap<String, Value>>,
+    Vec<String>,
+    Option<String>,
+    JsonMap<String, Value>,
+)> {
+    let mut surfaces = grip_surfaces(features, threads);
+    if let Some(z_min) = finished_from_z_mm {
+        surfaces = surfaces
+            .iter()
+            .filter_map(|s| finished_part(s, z_min))
+            .collect();
+    }
+    let mut tried: Vec<Value> = Vec::new();
+    let mut failed: Option<(String, JsonMap<String, Value>)> = None;
+    for surface in &surfaces {
+        let (grip, missing, reason, values) =
+            _holding_on(limits, features, threads, surface, limit_mm, max_rpm)?;
+        if grip.is_some() || !missing.is_empty() {
+            return Ok((grip, missing, reason, values));
+        }
+        let reason_str = reason.unwrap_or_default();
+        let dia = opt_f64(surface.get("diameter_mm")).unwrap_or(0.0);
+        let mut entry = JsonMap::new();
+        entry.insert(
+            "feature_id".to_string(),
+            surface.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "surface".to_string(),
+            Value::String(
+                opt_str(surface.get("surface"))
+                    .unwrap_or("finished_od")
+                    .to_string(),
+            ),
+        );
+        entry.insert(
+            "diameter_mm".to_string(),
+            serde_json::json!(py_round(dia, 6)),
+        );
+        entry.insert("reason".to_string(), Value::String(reason_str.clone()));
+        tried.push(Value::Object(entry));
+        if failed.is_none() {
+            failed = Some((reason_str, values));
+        }
+    }
+    let (reason, mut values) =
+        failed.unwrap_or_else(|| ("second_setup_no_grip_surface".to_string(), JsonMap::new()));
+    for (fid, diameter) in _mandrel_bores(features) {
+        let mut entry = JsonMap::new();
+        entry.insert("feature_id".to_string(), Value::String(fid));
+        entry.insert(
+            "surface".to_string(),
+            Value::String("finished_bore".to_string()),
+        );
+        entry.insert(
+            "diameter_mm".to_string(),
+            serde_json::json!(py_round(diameter, 6)),
+        );
+        entry.insert(
+            "reason".to_string(),
+            Value::String("second_setup_no_mandrel_data".to_string()),
+        );
+        tried.push(Value::Object(entry));
+    }
+    values.insert("holding_surfaces".to_string(), Value::Array(tried));
+    Ok((None, Vec::new(), Some(reason), values))
+}
+
+// py: lathe_cam/second_setup.py::finished_part @ 391eb78f8428
+pub fn finished_part(
+    surface: &JsonMap<String, Value>,
+    z_min: f64,
+) -> Option<JsonMap<String, Value>> {
+    let (z0, z1) = pair_f64(surface.get("z_mm"))?;
+    if opt_str(surface.get("surface")) == Some("finished_sphere") {
+        return if z0 >= z_min - TOL {
+            Some(surface.clone())
+        } else {
+            None
+        };
+    }
+    if z1 <= z_min + TOL {
+        return None;
+    }
+    if z0 >= z_min - TOL {
+        return Some(surface.clone());
+    }
+    let avail = opt_f64(surface.get("available_length_mm")).unwrap_or(0.0);
+    let mut out = surface.clone();
+    out.insert("z_mm".to_string(), serde_json::json!([z_min, z1]));
+    out.insert(
+        "available_length_mm".to_string(),
+        serde_json::json!(avail.min(z1 - z_min)),
+    );
+    Some(out)
+}
+
+// py: lathe_cam/second_setup.py::_holding_on @ 018086b67252
+pub fn _holding_on(
+    limits: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    threads: &[JsonMap<String, Value>],
+    surface: &JsonMap<String, Value>,
+    limit_mm: Option<f64>,
+    max_rpm: Option<f64>,
+) -> ScResult<(
+    Option<JsonMap<String, Value>>,
+    Vec<String>,
+    Option<String>,
+    JsonMap<String, Value>,
+)> {
+    let path = opt_str(limits.get("path")).ok_or_else(|| ScError::KeyError("path".into()))?;
+    let diameter = val_f64(surface.get("diameter_mm"), "diameter_mm")?;
+    let avail_len = val_f64(surface.get("available_length_mm"), "available_length_mm")?;
+    let mut values = JsonMap::new();
+    values.insert("grip_diameter_mm".to_string(), serde_json::json!(diameter));
+    values.insert(
+        "grip_length_available_mm".to_string(),
+        serde_json::json!(avail_len),
+    );
+    let mut missing = Vec::new();
+    if let Some(Value::Array(jaw_sets)) = limits.get("jaw_sets") {
+        if !jaw_sets.iter().any(|v| v.as_str() == Some("soft")) {
+            return Ok((
+                None,
+                Vec::new(),
+                Some("second_setup_no_soft_jaws".to_string()),
+                values,
+            ));
+        }
+    }
+    let soft_ranges: Vec<&JsonMap<String, Value>> = limits
+        .get("soft_ranges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .collect();
+    if soft_ranges.is_empty() {
+        missing.push(format!("{path}.grip_ranges (soft_s or soft_l)"));
+    }
+    if !force_data_sent(limits) {
+        return Ok(_min_grip_holding(limits, surface, threads, missing, values));
+    }
+    for key in ["clamp_force_kn", "jaw_count"] {
+        if limits.get(key).is_none_or(Value::is_null) {
+            missing.push(format!("{path}.{key}"));
+        }
+    }
+    if let Some(blank) = limits.get("soft_jaw_blank").and_then(Value::as_object) {
+        for key in BLANK_KEYS {
+            if blank.get(key).is_none_or(Value::is_null) {
+                missing.push(format!("{path}.soft_jaw_blank.{key}"));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Ok((
+            None,
+            missing,
+            Some("second_setup_holding_missing".to_string()),
+            values,
+        ));
+    }
+    let kind = soft_ranges.iter().find_map(|r| {
+        let lo = opt_f64(r.get("min_diameter_mm"))?;
+        let hi = opt_f64(r.get("max_diameter_mm"))?;
+        if lo - TOL <= diameter && diameter <= hi + TOL {
+            opt_str(r.get("kind")).map(String::from)
+        } else {
+            None
+        }
+    });
+    let Some(kind) = kind else {
+        let min_d = soft_ranges
+            .iter()
+            .filter_map(|r| opt_f64(r.get("min_diameter_mm")))
+            .fold(f64::INFINITY, f64::min);
+        let max_d = soft_ranges
+            .iter()
+            .filter_map(|r| opt_f64(r.get("max_diameter_mm")))
+            .fold(f64::NEG_INFINITY, f64::max);
+        values.insert("min_grip_diameter_mm".to_string(), serde_json::json!(min_d));
+        values.insert("max_grip_diameter_mm".to_string(), serde_json::json!(max_d));
+        return Ok((
+            None,
+            Vec::new(),
+            Some("second_setup_grip_diameter_out_of_range".to_string()),
+            values,
+        ));
+    };
+    let (surf_z0, surf_z1) =
+        pair_f64(surface.get("z_mm")).ok_or_else(|| ScError::KeyError("z_mm".into()))?;
+    let front_gap = val_f64(surface.get("front_gap_mm"), "front_gap_mm")?;
+    let seat_z = opt_f64(surface.get("seat_z_mm")).unwrap_or(surf_z1 + front_gap);
+    let jaws = soft_jaws(
+        surface,
+        end_face(features, seat_z),
+        limits,
+        limit_mm,
+        max_rpm,
+    )?;
+    let Some(jaws) = jaws else {
+        return Ok((
+            None,
+            Vec::new(),
+            Some("second_setup_no_grip_surface".to_string()),
+            values,
+        ));
+    };
+    let length = val_f64(jaws.get("grip_length_mm"), "grip_length_mm")?;
+    let grip_z = if opt_str(surface.get("surface")) == Some("finished_sphere") {
+        (surf_z0, surf_z1)
+    } else {
+        (surf_z1 - length, surf_z1)
+    };
+    for thread in threads {
+        let (Some(a), Some(b)) = (
+            opt_f64(thread.get("z_from_mm")),
+            opt_f64(thread.get("z_to_mm")),
+        ) else {
+            continue;
+        };
+        let (lo, hi) = sort_pair(a, b);
+        if opt_str(thread.get("side")) == Some("od") && lo < grip_z.1 - TOL && hi > grip_z.0 + TOL {
+            return Ok((
+                None,
+                Vec::new(),
+                Some("second_setup_grip_on_thread".to_string()),
+                values,
+            ));
+        }
+    }
+    let clamp_force_kn = val_f64(limits.get("clamp_force_kn"), "clamp_force_kn")?;
+    let force = clamp_force_kn * 1000.0;
+    let contact = opt_f64(surface.get("contact_diameter_mm")).unwrap_or(diameter);
+    let jaws_form = opt_str(jaws.get("form")).unwrap_or("");
+    let axial_cap = if matches!(jaws_form, "stepped" | "spherical_seat") {
+        Value::Null
+    } else {
+        serde_json::json!(py_round(SOFT_JAW_FRICTION * force, 6))
+    };
+    let mut capacity = JsonMap::new();
+    capacity.insert(
+        "clamp_force_kn".to_string(),
+        serde_json::json!(clamp_force_kn),
+    );
+    capacity.insert(
+        "jaw_count".to_string(),
+        limits.get("jaw_count").cloned().unwrap_or(Value::Null),
+    );
+    capacity.insert("friction".to_string(), serde_json::json!(SOFT_JAW_FRICTION));
+    capacity.insert("safety_factor".to_string(), serde_json::json!(GRIP_SAFETY));
+    capacity.insert(
+        "torque_capacity_nm".to_string(),
+        serde_json::json!(py_round(
+            SOFT_JAW_FRICTION * force * contact / 2.0 / 1000.0,
+            6
+        )),
+    );
+    capacity.insert("axial_capacity_n".to_string(), axial_cap);
+
+    let mut grip = JsonMap::new();
+    grip.insert("diameter_mm".to_string(), serde_json::json!(diameter));
+    grip.insert("length_mm".to_string(), serde_json::json!(length));
+    grip.insert("jaw_set".to_string(), Value::String("soft".to_string()));
+    grip.insert("jaw_kind".to_string(), Value::String(kind));
+    grip.insert(
+        "available_length_mm".to_string(),
+        serde_json::json!(avail_len),
+    );
+    grip.insert(
+        "surface".to_string(),
+        Value::String(
+            opt_str(surface.get("surface"))
+                .unwrap_or("finished_od")
+                .to_string(),
+        ),
+    );
+    grip.insert(
+        "feature_id".to_string(),
+        surface.get("feature_id").cloned().unwrap_or(Value::Null),
+    );
+    grip.insert("z_mm".to_string(), serde_json::json!([grip_z.0, grip_z.1]));
+    grip.insert("soft_jaws".to_string(), Value::Object(jaws));
+    grip.insert("capacity".to_string(), Value::Object(capacity));
+    let in_jaw_bore = val_truthy(surface.get("in_jaw_bore"));
+    if surface.contains_key("clear_diameter_mm") || in_jaw_bore {
+        grip.insert(
+            "front_gap_mm".to_string(),
+            serde_json::json!(py_round(front_gap, 6)),
+        );
+    }
+    if in_jaw_bore {
+        grip.insert("part_in_jaw_bore".to_string(), Value::Bool(true));
+    }
+    if surface.contains_key("contact_diameter_mm") {
+        grip.insert(
+            "contact_diameter_mm".to_string(),
+            serde_json::json!(py_round(contact, 6)),
+        );
+    }
+    Ok((Some(grip), Vec::new(), None, values))
+}
+
+// py: lathe_cam/second_setup.py::_min_grip_holding @ b554eb0729ec
+pub fn _min_grip_holding(
+    limits: &JsonMap<String, Value>,
+    surface: &JsonMap<String, Value>,
+    threads: &[JsonMap<String, Value>],
+    mut missing: Vec<String>,
+    mut values: JsonMap<String, Value>,
+) -> (
+    Option<JsonMap<String, Value>>,
+    Vec<String>,
+    Option<String>,
+    JsonMap<String, Value>,
+) {
+    let path = opt_str(limits.get("path")).unwrap_or("");
+    if val_truthy(surface.get("in_jaw_bore")) {
+        return (
+            None,
+            Vec::new(),
+            Some("second_setup_no_grip_surface".to_string()),
+            values,
+        );
+    }
+    if limits.get("min_grip_length_mm").is_none_or(Value::is_null) {
+        missing.push(format!("{path}.min_grip_length_mm"));
+    }
+    if !missing.is_empty() {
+        return (
+            None,
+            missing,
+            Some("second_setup_holding_missing".to_string()),
+            values,
+        );
+    }
+    let diameter = opt_f64(surface.get("diameter_mm")).unwrap_or(0.0);
+    let soft_ranges: Vec<&JsonMap<String, Value>> = limits
+        .get("soft_ranges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .collect();
+    let kind = soft_ranges.iter().find_map(|r| {
+        let lo = opt_f64(r.get("min_diameter_mm"))?;
+        let hi = opt_f64(r.get("max_diameter_mm"))?;
+        if lo - TOL <= diameter && diameter <= hi + TOL {
+            opt_str(r.get("kind")).map(String::from)
+        } else {
+            None
+        }
+    });
+    let Some(kind) = kind else {
+        let min_d = soft_ranges
+            .iter()
+            .filter_map(|r| opt_f64(r.get("min_diameter_mm")))
+            .fold(f64::INFINITY, f64::min);
+        let max_d = soft_ranges
+            .iter()
+            .filter_map(|r| opt_f64(r.get("max_diameter_mm")))
+            .fold(f64::NEG_INFINITY, f64::max);
+        values.insert("min_grip_diameter_mm".to_string(), serde_json::json!(min_d));
+        values.insert("max_grip_diameter_mm".to_string(), serde_json::json!(max_d));
+        return (
+            None,
+            Vec::new(),
+            Some("second_setup_grip_diameter_out_of_range".to_string()),
+            values,
+        );
+    };
+    let length = opt_f64(limits.get("min_grip_length_mm")).unwrap_or(0.0);
+    values.insert("min_grip_length_mm".to_string(), serde_json::json!(length));
+    let avail = opt_f64(surface.get("available_length_mm")).unwrap_or(0.0);
+    if avail + TOL < length {
+        return (
+            None,
+            Vec::new(),
+            Some("second_setup_grip_too_short".to_string()),
+            values,
+        );
+    }
+    let (_, surf_z1) = pair_f64(surface.get("z_mm")).unwrap_or((0.0, 0.0));
+    let grip_z = (surf_z1 - length, surf_z1);
+    for thread in threads {
+        let (Some(a), Some(b)) = (
+            opt_f64(thread.get("z_from_mm")),
+            opt_f64(thread.get("z_to_mm")),
+        ) else {
+            continue;
+        };
+        let (lo, hi) = sort_pair(a, b);
+        if opt_str(thread.get("side")) == Some("od") && lo < grip_z.1 - TOL && hi > grip_z.0 + TOL {
+            return (
+                None,
+                Vec::new(),
+                Some("second_setup_grip_on_thread".to_string()),
+                values,
+            );
+        }
+    }
+    let mut grip = JsonMap::new();
+    grip.insert("diameter_mm".to_string(), serde_json::json!(diameter));
+    grip.insert("length_mm".to_string(), serde_json::json!(length));
+    grip.insert("jaw_set".to_string(), Value::String("soft".to_string()));
+    grip.insert("jaw_kind".to_string(), Value::String(kind));
+    grip.insert("available_length_mm".to_string(), serde_json::json!(avail));
+    grip.insert(
+        "surface".to_string(),
+        Value::String("finished_od".to_string()),
+    );
+    grip.insert(
+        "feature_id".to_string(),
+        surface.get("feature_id").cloned().unwrap_or(Value::Null),
+    );
+    grip.insert("z_mm".to_string(), serde_json::json!([grip_z.0, grip_z.1]));
+    grip.insert("clamp_force_checked".to_string(), Value::Bool(false));
+    if surface.contains_key("clear_diameter_mm") {
+        let fg = opt_f64(surface.get("front_gap_mm")).unwrap_or(0.0);
+        grip.insert(
+            "front_gap_mm".to_string(),
+            serde_json::json!(py_round(fg, 6)),
+        );
+    }
+    (Some(grip), Vec::new(), None, values)
+}
+
+// py: lathe_cam/second_setup.py::soft_jaws @ bdacc35e8704
+pub fn soft_jaws(
+    surface: &JsonMap<String, Value>,
+    face: Option<(f64, f64)>,
+    limits: &JsonMap<String, Value>,
+    limit_mm: Option<f64>,
+    max_rpm: Option<f64>,
+) -> ScResult<Option<JsonMap<String, Value>>> {
+    let blank = limits
+        .get("soft_jaw_blank")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ScError::KeyError("soft_jaw_blank".into()))?;
+    let blank_height = val_f64(blank.get("height_mm"), "height_mm")?;
+    let blank_length = val_f64(blank.get("length_mm"), "length_mm")?;
+    let blank_material = blank.get("material").cloned().unwrap_or(Value::Null);
+    let radius = val_f64(surface.get("diameter_mm"), "diameter_mm")? / 2.0;
+    let avail = val_f64(surface.get("available_length_mm"), "available_length_mm")?;
+    let mut length = avail
+        .min(POCKET_HEIGHT_SHARE * blank_height)
+        .min(limit_mm.unwrap_or(f64::INFINITY));
+    if val_truthy(surface.get("in_jaw_bore")) {
+        let front_gap = val_f64(surface.get("front_gap_mm"), "front_gap_mm")?;
+        length = length.min(blank_height - front_gap);
+    }
+    if length <= TOL {
+        return Ok(None);
+    }
+    if opt_str(surface.get("surface")) == Some("finished_sphere") {
+        let pocket_depth = val_f64(surface.get("pocket_depth_mm"), "pocket_depth_mm")?;
+        if pocket_depth > POCKET_HEIGHT_SHARE * blank_height + TOL || length < avail - TOL {
+            return Ok(None);
+        }
+        let contact_dia = val_f64(surface.get("contact_diameter_mm"), "contact_diameter_mm")?;
+        let mut jaws = JsonMap::new();
+        jaws.insert(
+            "form".to_string(),
+            Value::String("spherical_seat".to_string()),
+        );
+        jaws.insert(
+            "bore_diameter_mm".to_string(),
+            serde_json::json!(py_round(2.0 * radius, 6)),
+        );
+        jaws.insert(
+            "grip_length_mm".to_string(),
+            serde_json::json!(py_round(length, 6)),
+        );
+        jaws.insert(
+            "pocket_depth_mm".to_string(),
+            serde_json::json!(py_round(pocket_depth, 6)),
+        );
+        jaws.insert(
+            "contact_diameter_mm".to_string(),
+            serde_json::json!(py_round(contact_dia, 6)),
+        );
+        jaws.insert("step".to_string(), Value::Null);
+        jaws.insert("material".to_string(), blank_material);
+        let mut boring_in = jaws.clone();
+        boring_in.insert(
+            "grip_length_mm".to_string(),
+            serde_json::json!(pocket_depth),
+        );
+        for (k, v) in jaw_boring(&boring_in, max_rpm)? {
+            jaws.insert(k, v);
+        }
+        return Ok(Some(jaws));
+    }
+    let mut step: Option<JsonMap<String, Value>> = None;
+    if let Some((f0, f1)) = face {
+        if f1 > f0 + TOL {
+            let mut width = (radius - f0).min(blank_length).min(radius / 2.0);
+            if let Some(clear_dia) = opt_f64(surface.get("clear_diameter_mm")) {
+                width = width.min(radius - clear_dia / 2.0 - THREAD_CLEARANCE_MM);
+            }
+            if width > TOL {
+                let mut s = JsonMap::new();
+                s.insert(
+                    "diameter_mm".to_string(),
+                    serde_json::json!(py_round(2.0 * (radius - width), 6)),
+                );
+                s.insert(
+                    "width_mm".to_string(),
+                    serde_json::json!(py_round(width, 6)),
+                );
+                step = Some(s);
+            }
+        }
+    }
+    let mut jaws = JsonMap::new();
+    jaws.insert(
+        "form".to_string(),
+        Value::String(if step.is_some() { "stepped" } else { "plain" }.to_string()),
+    );
+    jaws.insert(
+        "bore_diameter_mm".to_string(),
+        serde_json::json!(py_round(2.0 * radius, 6)),
+    );
+    jaws.insert(
+        "grip_length_mm".to_string(),
+        serde_json::json!(py_round(length, 6)),
+    );
+    jaws.insert(
+        "step".to_string(),
+        step.map(Value::Object).unwrap_or(Value::Null),
+    );
+    jaws.insert("material".to_string(), blank_material);
+    for (k, v) in jaw_boring(&jaws, max_rpm)? {
+        jaws.insert(k, v);
+    }
+    Ok(Some(jaws))
+}
+
+fn pair_avg(v: Option<&Value>, key: &str) -> ScResult<f64> {
+    let arr = v
+        .and_then(Value::as_array)
+        .ok_or_else(|| ScError::KeyError(key.to_string()))?;
+    let sum: f64 = arr.iter().filter_map(|x| opt_f64(Some(x))).sum();
+    Ok(sum / 2.0)
+}
+
+// py: lathe_cam/second_setup.py::jaw_boring @ a3339bb4444c
+pub fn jaw_boring(
+    jaws: &JsonMap<String, Value>,
+    max_rpm: Option<f64>,
+) -> ScResult<JsonMap<String, Value>> {
+    let material = jaws
+        .get("material")
+        .ok_or_else(|| ScError::KeyError("material".into()))?;
+    let rough = lookup_cutting_data(material, "id_rough", "carbide")?;
+    let finish = lookup_cutting_data(material, "id_finish", "carbide")?;
+    let diameter = val_f64(jaws.get("bore_diameter_mm"), "bore_diameter_mm")?;
+    let depth = val_f64(jaws.get("grip_length_mm"), "grip_length_mm")?;
+    let rough_max_ap = val_f64(rough.get("max_ap_mm"), "max_ap_mm")?;
+    let step_width = jaws
+        .get("step")
+        .and_then(Value::as_object)
+        .and_then(|s| opt_f64(s.get("width_mm")));
+    let width = step_width.filter(|&w| w != 0.0).unwrap_or(rough_max_ap);
+    let rpm = |row: &JsonMap<String, Value>| -> ScResult<f64> {
+        let vc_mid = pair_avg(row.get("vc_m_min"), "vc_m_min")?;
+        let speed = 1000.0 * vc_mid / (PI * diameter);
+        Ok(match max_rpm {
+            Some(m) if m != 0.0 => speed.min(m),
+            _ => speed,
+        })
+    };
+    let passes = py_ceil(width / rough_max_ap - TOL)?;
+    let rough_feed = pair_avg(rough.get("feed_mm_rev"), "feed_mm_rev")?;
+    let finish_feed = pair_avg(finish.get("feed_mm_rev"), "feed_mm_rev")?;
+    let minutes = (passes as f64) * depth / (rough_feed * rpm(&rough)?)
+        + (depth + step_width.unwrap_or(0.0)) / (finish_feed * rpm(&finish)?);
+    let mut out = JsonMap::new();
+    out.insert("boring_passes".to_string(), serde_json::json!(passes));
+    out.insert(
+        "boring_s".to_string(),
+        serde_json::json!(py_round(60.0 * minutes, 3)),
+    );
+    Ok(out)
+}
+
+// py: lathe_cam/second_setup.py::_cut_forces @ 94a04f858165
+pub fn _cut_forces(
+    task: &JsonMap<String, Value>,
+    tool: Option<&JsonMap<String, Value>>,
+    features: &[JsonMap<String, Value>],
+    material: &Value,
+) -> ScResult<Option<(f64, f64, String)>> {
+    let cutting = task.get("cutting").and_then(Value::as_object);
+    let feed_v = cutting.and_then(|c| c.get("feed"));
+    if !_positive(feed_v) {
+        return Ok(None);
+    }
+    let feed = opt_f64(feed_v).unwrap_or(0.0);
+    let kc = specific_cutting_force(material, feed)?;
+    let strategy =
+        opt_str(task.get("strategy")).ok_or_else(|| ScError::KeyError("strategy".into()))?;
+    if matches!(strategy, "drilling" | "pilot_drilling") {
+        let dia_v = tool.and_then(|t| call_uploaded_turning_quantity(t, "drill_dia_mm"));
+        if !_positive(dia_v.as_ref()) {
+            return Ok(None);
+        }
+        let diameter = opt_f64(dia_v.as_ref()).unwrap_or(0.0);
+        let angle_v = tool.and_then(|t| call_uploaded_turning_quantity(t, "point_angle_deg"));
+        let angle = opt_f64(angle_v.as_ref())
+            .filter(|&a| a != 0.0)
+            .unwrap_or(118.0);
+        return Ok(Some((
+            diameter * diameter * feed * kc / 8000.0,
+            0.5 * kc * diameter / 2.0 * feed * (angle / 2.0).to_radians().sin(),
+            "drilling".to_string(),
+        )));
+    }
+    let depth_v = cutting.and_then(|c| c.get("radial_step_mm"));
+    if matches!(strategy, "tapping" | "g76" | "parting" | "form_knurl") || !_positive(depth_v) {
+        return Ok(None);
+    }
+    let depth = opt_f64(depth_v).unwrap_or(0.0);
+    let mut ids = BTreeSet::new();
+    if let Some(fid) = opt_str(task.get("feature_id")) {
+        ids.insert(fid.to_string());
+    }
+    if let Some(Value::Array(covered)) = task.get("covered_feature_ids") {
+        for c in covered {
+            if let Some(s) = c.as_str() {
+                ids.insert(s.to_string());
+            }
+        }
+    }
+    let mut max_r: Option<f64> = None;
+    for f in features {
+        if opt_str(f.get("feature_id")).is_some_and(|fid| ids.contains(fid)) {
+            for (_, r) in parse_points_zr(f.get("points_zr")) {
+                max_r = Some(max_r.map_or(r, |m| m.max(r)));
+            }
+        }
+    }
+    let Some(r_max) = max_r else {
+        return Ok(None);
+    };
+    let force = kc * depth * feed;
+    Ok(Some((
+        force * r_max / 1000.0,
+        FEED_FORCE_RATIO * force,
+        "turning".to_string(),
+    )))
+}
+
+// py: lathe_cam/second_setup.py::grip_check @ 880029f6c2ff
+pub fn grip_check(
+    tasks: &mut [JsonMap<String, Value>],
+    features: &[JsonMap<String, Value>],
+    grip: &JsonMap<String, Value>,
+    material: &Value,
+    tools: &HashMap<String, JsonMap<String, Value>>,
+) -> ScResult<(JsonMap<String, Value>, Vec<JsonMap<String, Value>>)> {
+    let capacity = grip
+        .get("capacity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ScError::KeyError("capacity".into()))?;
+    let torque_limit =
+        val_f64(capacity.get("torque_capacity_nm"), "torque_capacity_nm")? / GRIP_SAFETY;
+    let axial_limit = opt_f64(capacity.get("axial_capacity_n")).map(|a| a / GRIP_SAFETY);
+    let cd = load_cutting_data()?;
+    let floor_depth = val_f64(cd.get("finish_allowance_mm"), "finish_allowance_mm")?;
+    let mut rows: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut refused: Vec<JsonMap<String, Value>> = Vec::new();
+    let ratio = |value: f64, limit: Option<f64>| -> f64 {
+        match limit {
+            None => f64::INFINITY,
+            Some(_) if value <= 0.0 => f64::INFINITY,
+            Some(lim) => lim / value,
+        }
+    };
+    for (index, task) in tasks.iter_mut().enumerate() {
+        let tool = opt_str(task.get("tool_id")).and_then(|id| tools.get(id));
+        let Some((mut torque, mut axial, mut model)) = _cut_forces(task, tool, features, material)?
+        else {
+            continue;
+        };
+        let before_feed = task
+            .get("cutting")
+            .and_then(Value::as_object)
+            .and_then(|c| opt_f64(c.get("feed")))
+            .ok_or_else(|| ScError::KeyError("feed".into()))?;
+        let before_depth = task
+            .get("cutting")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("radial_step_mm"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut before = JsonMap::new();
+        before.insert("feed_mm_rev".to_string(), serde_json::json!(before_feed));
+        before.insert("depth_mm".to_string(), before_depth.clone());
+
+        let mut need = ratio(torque, Some(torque_limit)).min(ratio(axial, axial_limit));
+        if need < 1.0 {
+            let group = _group(material)?;
+            let mc = cd
+                .get("materials")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(&group))
+                .and_then(Value::as_object)
+                .and_then(|g| g.get("specific_cutting_force"))
+                .and_then(Value::as_object)
+                .and_then(|s| opt_f64(s.get("mc")))
+                .ok_or_else(|| ScError::KeyError("mc".into()))?;
+            let (low, cur_feed) = {
+                let cutting = task
+                    .get("cutting")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| ScError::KeyError("cutting".into()))?;
+                let cf = val_f64(cutting.get("feed"), "feed")?;
+                let low_v = cutting
+                    .get("cutting_data")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("feed_mm_rev"))
+                    .and_then(Value::as_array)
+                    .and_then(|a| opt_f64(a.first()))
+                    .unwrap_or(cf);
+                (low_v, cf)
+            };
+            let new_feed = low.max(cur_feed * need.powf(1.0 / (1.0 - mc)));
+            if let Some(cutting) = task.get_mut("cutting").and_then(Value::as_object_mut) {
+                cutting.insert("feed".to_string(), serde_json::json!(new_feed));
+            }
+            if let Some((t2, a2, m2)) = _cut_forces(task, tool, features, material)? {
+                torque = t2;
+                axial = a2;
+                model = m2;
+            }
+            need = ratio(torque, Some(torque_limit)).min(ratio(axial, axial_limit));
+            let cur_depth = task
+                .get("cutting")
+                .and_then(Value::as_object)
+                .and_then(|c| opt_f64(c.get("radial_step_mm")));
+            if need < 1.0 && model == "turning" && cur_depth.is_some_and(|d| d > floor_depth) {
+                let new_depth = floor_depth.max(cur_depth.unwrap() * need);
+                if let Some(cutting) = task.get_mut("cutting").and_then(Value::as_object_mut) {
+                    cutting.insert("radial_step_mm".to_string(), serde_json::json!(new_depth));
+                }
+                if let Some((t2, a2, m2)) = _cut_forces(task, tool, features, material)? {
+                    torque = t2;
+                    axial = a2;
+                    model = m2;
+                }
+                need = ratio(torque, Some(torque_limit)).min(ratio(axial, axial_limit));
+            }
+            let (vc_opt, ap_opt, final_feed) = {
+                let cutting = task
+                    .get("cutting")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| ScError::KeyError("cutting".into()))?;
+                (
+                    opt_f64(cutting.get("vc_m_min")).filter(|&v| v != 0.0),
+                    opt_f64(cutting.get("radial_step_mm")).filter(|&v| v != 0.0),
+                    val_f64(cutting.get("feed"), "feed")?,
+                )
+            };
+            if let (Some(vc), Some(ap)) = (vc_opt, ap_opt) {
+                let pkw = cutting_power_kw(material, vc, ap, final_feed)?;
+                if let Some(cutting) = task.get_mut("cutting").and_then(Value::as_object_mut) {
+                    cutting.insert("cutting_power_kw".to_string(), serde_json::json!(pkw));
+                }
+            }
+            let depth_suffix = if model != "turning" {
+                String::new()
+            } else {
+                let d = task
+                    .get("cutting")
+                    .and_then(Value::as_object)
+                    .and_then(|c| opt_f64(c.get("radial_step_mm")))
+                    .unwrap_or(0.0);
+                format!(", depth {} mm", fmt_3f(d))
+            };
+            let note = format!(
+                "The soft-jaw grip limits this cut: feed {} mm/rev{}.",
+                fmt_3f(final_feed),
+                depth_suffix
+            );
+            let notes_entry = task
+                .entry("notes".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = notes_entry.as_array_mut() {
+                arr.push(Value::String(note));
+            }
+        }
+        let final_feed = task
+            .get("cutting")
+            .and_then(Value::as_object)
+            .and_then(|c| opt_f64(c.get("feed")))
+            .unwrap_or(before_feed);
+        let final_depth_val = task
+            .get("cutting")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("radial_step_mm"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let depth_changed = opt_f64(Some(&final_depth_val)) != opt_f64(Some(&before_depth));
+        let reduced = final_feed != before_feed || depth_changed;
+        let mut row = JsonMap::new();
+        row.insert("task_index".to_string(), serde_json::json!(index));
+        row.insert("model".to_string(), Value::String(model));
+        row.insert(
+            "torque_nm".to_string(),
+            serde_json::json!(py_round(torque, 6)),
+        );
+        row.insert("axial_n".to_string(), serde_json::json!(py_round(axial, 6)));
+        row.insert("reduced".to_string(), Value::Bool(reduced));
+        row.insert("before".to_string(), Value::Object(before));
+        row.insert("feed_mm_rev".to_string(), serde_json::json!(final_feed));
+        row.insert("depth_mm".to_string(), final_depth_val);
+        if need < 1.0 - 1e-9 {
+            refused.push(row.clone());
+        }
+        rows.push(row);
+    }
+    let max_torque = rows
+        .iter()
+        .filter_map(|r| opt_f64(r.get("torque_nm")))
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |m| m.max(v)))
+        })
+        .unwrap_or(0.0);
+    let max_axial = rows
+        .iter()
+        .filter_map(|r| opt_f64(r.get("axial_n")))
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |m| m.max(v)))
+        })
+        .unwrap_or(0.0);
+    let reduced_cuts = rows
+        .iter()
+        .filter(|r| r.get("reduced").and_then(Value::as_bool).unwrap_or(false))
+        .count();
+    let mut report = capacity.clone();
+    report.insert(
+        "torque_limit_nm".to_string(),
+        serde_json::json!(py_round(torque_limit, 6)),
+    );
+    report.insert(
+        "axial_limit_n".to_string(),
+        match axial_limit {
+            None => Value::Null,
+            Some(a) => serde_json::json!(py_round(a, 6)),
+        },
+    );
+    report.insert(
+        "max_torque_nm".to_string(),
+        serde_json::json!(py_round(max_torque, 6)),
+    );
+    report.insert(
+        "max_axial_n".to_string(),
+        serde_json::json!(py_round(max_axial, 6)),
+    );
+    report.insert("reduced_cuts".to_string(), serde_json::json!(reduced_cuts));
+    report.insert(
+        "cuts".to_string(),
+        Value::Array(rows.into_iter().map(Value::Object).collect()),
+    );
+    report.insert(
+        "basis".to_string(),
+        Value::String(
+            "S x Mc <= mu x F x r_grip; plain bore: S x Ff <= mu x F; Mc and Ff from kc1, mc"
+                .to_string(),
+        ),
+    );
+    Ok((report, refused))
+}
+
+// py: lathe_cam/second_setup.py::_group @ ae7254246963
+pub fn _group(material: &Value) -> ScResult<String> {
+    Ok(material_key(material)?.0)
+}
+
+// py: lathe_cam/second_setup.py::missing_times @ b09777ba0772
+pub fn missing_times(limits: &JsonMap<String, Value>) -> Vec<String> {
+    let path = opt_str(limits.get("path")).unwrap_or("");
+    TIME_KEYS
+        .iter()
+        .filter(|&&key| limits.get(key).is_none_or(Value::is_null))
+        .map(|key| format!("{path}.{key}"))
+        .collect()
+}
+
+// --- coverage --------------------------------------------------------------------------------
+
+// py: lathe_cam/second_setup.py::_segments @ e56901a3b7ea
+pub fn _segments(points: &[(f64, f64)]) -> Vec<((f64, f64), (f64, f64))> {
+    points.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+// py: lathe_cam/second_setup.py::_overlap @ 7fa3a5f87add
+pub fn _overlap(a: ((f64, f64), (f64, f64)), b: ((f64, f64), (f64, f64))) -> bool {
+    let ((az0, ar0), (az1, ar1)) = a;
+    let dz = az1 - az0;
+    let dr = ar1 - ar0;
+    let length = sc_py::py_hypot(dz, dr);
+    if length < TOL {
+        return false;
+    }
+    for (z, r) in [b.0, b.1] {
+        if ((z - az0) * dr - (r - ar0) * dz).abs() / length > 1e-5 {
+            return false;
+        }
+    }
+    let ta = (0.0_f64, 1.0_f64);
+    let raw_tb = sort_pair(
+        (b.0 .0 - az0) * dz + (b.0 .1 - ar0) * dr,
+        (b.1 .0 - az0) * dz + (b.1 .1 - ar0) * dr,
+    );
+    let tb = (raw_tb.0 / length / length, raw_tb.1 / length / length);
+    ta.1.min(tb.1) - ta.0.max(tb.0) > 1e-6
+}
+
+// py: lathe_cam/second_setup.py::shares_surface @ a12227c805b7
+pub fn shares_surface(points: &[(f64, f64)], other: &[(f64, f64)]) -> bool {
+    let segs_a = _segments(points);
+    let segs_b = _segments(other);
+    segs_a
+        .iter()
+        .any(|&a| segs_b.iter().any(|&b| _overlap(a, b)))
+}
+
+// py: lathe_cam/second_setup.py::flip_regions @ fc989f74a255
+pub fn flip_regions(regions: &JsonMap<String, Value>, length: f64) -> JsonMap<String, Value> {
+    let mut loops_out = Vec::new();
+    if let Some(Value::Array(loops)) = regions.get("loops") {
+        for lp in loops {
+            let Some(lp_obj) = lp.as_object() else {
+                continue;
+            };
+            let mut edges_out = Vec::new();
+            if let Some(Value::Array(edges)) = lp_obj.get("edges") {
+                for edge in edges {
+                    let Some(edge_obj) = edge.as_object() else {
+                        continue;
+                    };
+                    let mut flipped = edge_obj.clone();
+                    let pts = parse_points_zr(edge_obj.get("points_zr"));
+                    flipped.insert(
+                        "points_zr".to_string(),
+                        points_to_val(&flip_points(&pts, length)),
+                    );
+                    if let Some(c) = pair_f64(edge_obj.get("center_zr_mm")) {
+                        let fc = flip_points(&[c], length)[0];
+                        flipped.insert("center_zr_mm".to_string(), serde_json::json!([fc.0, fc.1]));
+                    }
+                    if let Some(sw) = opt_f64(edge_obj.get("sweep_rad")) {
+                        flipped.insert("sweep_rad".to_string(), serde_json::json!(-sw));
+                    }
+                    edges_out.push(Value::Object(flipped));
+                }
+            }
+            let mut lp_copy = lp_obj.clone();
+            lp_copy.insert("edges".to_string(), Value::Array(edges_out));
+            loops_out.push(Value::Object(lp_copy));
+        }
+    }
+    let mut out = JsonMap::new();
+    out.insert("loops".to_string(), Value::Array(loops_out));
+    out
+}
+
+// py: lathe_cam/second_setup.py::with_residuals @ c3844c7ec9f9
+pub fn with_residuals(
+    regions: &JsonMap<String, Value>,
+    residuals: &[Vec<Edge>],
+) -> ScResult<JsonMap<String, Value>> {
+    let loops_data: Vec<JsonMap<String, Value>> = regions
+        .get("loops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ScError::KeyError("loops".into()))?
+        .iter()
+        .filter_map(|v| v.as_object().cloned())
+        .collect();
+    let mut loops = from_section(&loops_data)?;
+    for lp in residuals {
+        loops = _result(boolean("fuse", &loops, std::slice::from_ref(lp))?, true);
+    }
+    let loops_out: Vec<Value> = loops
+        .into_iter()
+        .map(|lp| {
+            let edges: Vec<Value> = lp
+                .into_iter()
+                .map(|e| {
+                    let mut m = JsonMap::new();
+                    m.insert("kind".to_string(), Value::String(e.kind));
+                    m.insert(
+                        "points_zr".to_string(),
+                        serde_json::json!([[e.a.0, e.a.1], [e.b.0, e.b.1]]),
+                    );
+                    m.insert(
+                        "center_zr_mm".to_string(),
+                        match e.c {
+                            None => Value::Null,
+                            Some((cz, cr)) => serde_json::json!([cz, cr]),
+                        },
+                    );
+                    m.insert(
+                        "radius_mm".to_string(),
+                        e.radius
+                            .map(|r| serde_json::json!(r))
+                            .unwrap_or(Value::Null),
+                    );
+                    m.insert(
+                        "sweep_rad".to_string(),
+                        e.sweep.map(|s| serde_json::json!(s)).unwrap_or(Value::Null),
+                    );
+                    m.insert(
+                        "face_ids".to_string(),
+                        Value::Array(
+                            e.face_ids
+                                .into_iter()
+                                .map(|id| serde_json::json!(id))
+                                .collect(),
+                        ),
+                    );
+                    Value::Object(m)
+                })
+                .collect();
+            let mut lp_map = JsonMap::new();
+            lp_map.insert("edges".to_string(), Value::Array(edges));
+            Value::Object(lp_map)
+        })
+        .collect();
+    let mut out = JsonMap::new();
+    out.insert("loops".to_string(), Value::Array(loops_out));
+    Ok(out)
+}
+
+// py: lathe_cam/second_setup.py::corner_residuals @ fbefac4b52b0
+pub fn corner_residuals(
+    specs: &[JsonMap<String, Value>],
+    tools: &HashMap<String, ToolContract>,
+) -> ScResult<Vec<Vec<Edge>>> {
+    let mut loops = Vec::new();
+    for spec in specs {
+        let tool_id =
+            opt_str(spec.get("tool_id")).ok_or_else(|| ScError::KeyError("tool_id".into()))?;
+        let tool = tools
+            .get(tool_id)
+            .ok_or_else(|| ScError::KeyError(tool_id.to_string()))?;
+        let body = _tool_body(spec, &cutting_polygon(tool)?);
+        let region = parse_points_zr(spec.get("region_polygon_zr"));
+        loops.extend(boolean(
+            "cut",
+            &polygon(&region, &[]),
+            &polygon(&body, &[]),
+        )?);
+    }
+    Ok(loops)
+}
+
+// py: lathe_cam/second_setup.py::held_residuals @ d48a9af5503a
+pub fn held_residuals(loops: &[Vec<Edge>], stock: &TopoDS_Shape) -> Vec<Vec<Edge>> {
+    let mut geom = StepGeometry::new(PathBuf::new(), String::new());
+    geom.source_sha256 = Some("setup_1_stock".to_string());
+    geom.body_count = 1;
+    geom.shape = Some(OpaqueShape(Arc::new(stock.clone())));
+    let section = match base_section(&geom) {
+        Ok(s) => s,
+        Err(_) => return loops.to_vec(),
+    };
+    let mut held = Vec::new();
+    for lp in loops {
+        let common = match boolean("common", &section, std::slice::from_ref(lp)) {
+            Ok(res) => Some(_result(res, true)),
+            Err(ScError::Custom { kind, .. }) if kind == "Unsupported" => None,
+            Err(_) => Some(Vec::new()),
+        };
+        let keep = match common {
+            None => true,
+            Some(ref cs) => cs.iter().map(|c| signed_area(c).abs()).sum::<f64>() > 1e-9,
+        };
+        if keep {
+            held.push(lp.clone());
+        }
+    }
+    held
+}
+
+// py: lathe_cam/second_setup.py::flip_edge_loops @ d2bf9f7bcb60
+pub fn flip_edge_loops(loops: &[Vec<Edge>], length: f64) -> Vec<Vec<Edge>> {
+    let point = |p: (f64, f64)| -> (f64, f64) { (-p.0 - length, p.1) };
+    loops
+        .iter()
+        .map(|lp| {
+            lp.iter()
+                .map(|e| Edge {
+                    kind: e.kind.clone(),
+                    a: point(e.a),
+                    b: point(e.b),
+                    c: e.c.map(point),
+                    radius: e.radius,
+                    sweep: e.sweep.map(|s| -s),
+                    face_ids: e.face_ids.clone(),
+                    axis: e.axis,
+                })
+                .collect()
+        })
+        .collect()
+}

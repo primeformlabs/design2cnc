@@ -1,0 +1,185 @@
+//! Standard ISO/metric lathe and 3-axis VMC cutting tool catalogue.
+//!
+//! Pure geometry and tooling definitions with zero vendor-specific pricing.
+//! Downstream shop systems can attach live supplier pricing or custom catalog overlays via
+//! [`register_row_overlay`].
+
+#![forbid(unsafe_code)]
+#![allow(unused, non_snake_case, non_camel_case_types, dead_code, clippy::all)]
+
+pub mod d2o;
+pub mod data;
+pub mod families;
+pub mod planner;
+
+use sc_py::{py_json_dumps_canonical, py_sha256_hex, BTreeSet, JsonMap, Value};
+use std::sync::OnceLock;
+
+pub const SCHEMA_VERSION: &str = "tool-catalogue/v1";
+pub const CATALOGUE_DATE: &str = "2026.10.25";
+
+/// Optional row-overlay hook (e.g. for shop-specific supplier pricing) registered before first [`catalogue`] call.
+pub type RowOverlayFn = fn(Vec<Value>) -> Vec<Value>;
+
+static ROW_OVERLAY: OnceLock<RowOverlayFn> = OnceLock::new();
+
+/// Register an optional row overlay applied to standard catalogue rows before caching.
+/// Must be called before the first [`catalogue`] call; subsequent calls are ignored.
+pub fn register_row_overlay(overlay: RowOverlayFn) -> bool {
+    ROW_OVERLAY.set(overlay).is_ok()
+}
+
+/// Build (and cache) the full tool catalogue.
+pub fn catalogue() -> &'static Value {
+    static CACHE: OnceLock<Value> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let raw_rows = data::all_rows().expect("catalogue data::all_rows failed");
+        let mut rows = match ROW_OVERLAY.get() {
+            Some(overlay) => overlay(raw_rows),
+            None => raw_rows
+                .into_iter()
+                .map(|mut r| {
+                    if let Some(obj) = r.as_object_mut() {
+                        obj.remove("price_inr");
+                        obj.remove("price_basis");
+                    }
+                    r
+                })
+                .collect(),
+        };
+        for row in &mut rows {
+            let family = row
+                .get("family")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let cat = d2o::category(&family);
+            let sp = d2o::specs(row);
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("category".to_string(), Value::String(cat.to_string()));
+                obj.insert("specs".to_string(), Value::Object(sp));
+                if !obj.contains_key("dimension_basis") {
+                    obj.insert(
+                        "dimension_basis".to_string(),
+                        Value::String("standard-derived".to_string()),
+                    );
+                }
+                let is_maker =
+                    obj.get("dimension_basis").and_then(Value::as_str) == Some("maker catalogue");
+                obj.insert("maker_data".to_string(), Value::Bool(is_maker));
+            }
+        }
+        let rows_val = Value::Array(rows);
+        let rows_json = py_json_dumps_canonical(&rows_val);
+        let Value::Array(mut rows) = rows_val else {
+            unreachable!()
+        };
+        let digest = &py_sha256_hex(rows_json.as_bytes())[..8];
+        let version = format!("{CATALOGUE_DATE}.{digest}");
+        for row in &mut rows {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("version".to_string(), Value::String(version.clone()));
+            }
+        }
+        let mut fam_list: Vec<Value> = Vec::new();
+        for (name, spec) in families::families() {
+            let mut m = JsonMap::new();
+            m.insert("family".to_string(), Value::String(name.clone()));
+            m.insert(
+                "item_kind".to_string(),
+                spec.get("item_kind").cloned().unwrap_or(Value::Null),
+            );
+            m.insert(
+                "machines".to_string(),
+                spec.get("machines")
+                    .cloned()
+                    .unwrap_or(Value::Array(vec![])),
+            );
+            m.insert(
+                "standard".to_string(),
+                spec.get("standard").cloned().unwrap_or(Value::Null),
+            );
+            m.insert(
+                "params".to_string(),
+                spec.get("params")
+                    .cloned()
+                    .unwrap_or(Value::Object(JsonMap::new())),
+            );
+            m.insert(
+                "category".to_string(),
+                Value::String(d2o::category(name).to_string()),
+            );
+            fam_list.push(Value::Object(m));
+        }
+        let mut out = JsonMap::new();
+        out.insert(
+            "schema_version".to_string(),
+            Value::String(SCHEMA_VERSION.to_string()),
+        );
+        out.insert("version".to_string(), Value::String(version));
+        out.insert("families".to_string(), Value::Array(fam_list));
+        out.insert("rows".to_string(), Value::Array(rows));
+        Value::Object(out)
+    })
+}
+
+/// Filter the cached tool catalogue by machine type and/or family names.
+pub fn select(machines: Option<&str>, families_filter: Option<&[String]>) -> Value {
+    let full = catalogue();
+    let all_rows = full
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_fam_filter = families_filter.map_or(false, |f| !f.is_empty());
+    let rows: Vec<Value> = all_rows
+        .iter()
+        .filter(|r| {
+            let machine_ok = match machines {
+                None => true,
+                Some(m) => r
+                    .get("machines")
+                    .and_then(Value::as_array)
+                    .map_or(false, |arr| arr.iter().any(|x| x.as_str() == Some(m))),
+            };
+            let fam_ok = if !has_fam_filter {
+                true
+            } else {
+                let rf = r.get("family").and_then(Value::as_str).unwrap_or("");
+                families_filter.unwrap().iter().any(|f| f == rf)
+            };
+            machine_ok && fam_ok
+        })
+        .cloned()
+        .collect();
+    let used_fams: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|r| r.get("family").and_then(Value::as_str).map(String::from))
+        .collect();
+    let fams: Vec<Value> = full
+        .get("families")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|f| {
+                    f.get("family")
+                        .and_then(Value::as_str)
+                        .map_or(false, |name| used_fams.contains(name))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = JsonMap::new();
+    out.insert(
+        "schema_version".to_string(),
+        full.get("schema_version").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "version".to_string(),
+        full.get("version").cloned().unwrap_or(Value::Null),
+    );
+    out.insert("families".to_string(), Value::Array(fams));
+    out.insert("rows".to_string(), Value::Array(rows));
+    Value::Object(out)
+}

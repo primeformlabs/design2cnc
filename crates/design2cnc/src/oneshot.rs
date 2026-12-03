@@ -1,0 +1,728 @@
+//! One-Shot `STEP bytes + Material + Machine + Tooling -> ClearNC -> Verified NC` API.
+//!
+//! Consumed by both the standalone native `step-to-nc` CLI binary and the `wasm32-unknown-unknown`
+//! `cdylib` (`step_to_nc_eval`).
+
+#[cfg(feature = "clearnc-compile")]
+use std::collections::HashMap;
+
+#[cfg(feature = "clearnc-compile")]
+use clearnc::{CompiledGcode, LathePostOptions};
+use d2cnc_classifier::models::ProcessFamily;
+#[cfg(feature = "clearnc-compile")]
+use d2cnc_clearnc::clearnc_geom_verify::{
+    verify_milling_parity_and_geometry, ClearncGeomVerifyReport, GeomVerifyTolerances,
+    MillingGeomVerifyInput,
+};
+use d2cnc_clearnc::clearnc_lathe::render_lathe_clearnc;
+use d2cnc_clearnc::clearnc_milling::render_milling_clearnc;
+#[cfg(feature = "clearnc-compile")]
+use d2cnc_clearnc::clearnc_pipeline::{ordered_compiled_setup_nc, simulate_clearnc_source};
+#[cfg(feature = "clearnc-compile")]
+use d2cnc_clearnc::clearnc_verify::{ClearncGcodeVerifySummary, ClearncReplaySummary};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::cad_mesh::{build_cad_mesh, CadMeshPayload};
+use crate::presets::{build_lathe_request, build_milling_setup, PresetOverrides};
+#[cfg(feature = "clearnc-compile")]
+use crate::session::{compile_and_verify, CompileAndVerifyOptions};
+use crate::session::{
+    translate_lathe_to_clearnc, translate_milling_to_clearnc, MillingPlanConfig, StepSession,
+};
+use crate::{Result, StepToNcError};
+
+/// Process selection override for [`StepToNcRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessOverride {
+    Auto,
+    Lathe,
+    #[serde(
+        rename = "mill_3axis",
+        alias = "mill3axis",
+        alias = "milling",
+        alias = "cnc_milling"
+    )]
+    Mill3axis,
+}
+
+impl Default for ProcessOverride {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Request payload for one-shot [`step_to_nc`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StepToNcRequest {
+    #[serde(default)]
+    pub part_name: Option<String>,
+    #[serde(default)]
+    pub material_family: Option<String>,
+    #[serde(default)]
+    pub material_grade: Option<String>,
+    #[serde(default)]
+    pub process_override: Option<ProcessOverride>,
+    #[serde(default)]
+    pub machine_profile: Option<Value>,
+    #[serde(default)]
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub stock_override: Option<Value>,
+    #[serde(default)]
+    pub stock_allowance_mm: Option<f64>,
+    #[serde(default)]
+    pub workholding: Option<Value>,
+    /// Optional lathe execution purpose (e.g. `"quote"` for fast meridian verification or omitted for full 3D).
+    #[serde(default)]
+    pub lathe_purpose: Option<String>,
+    #[serde(default)]
+    pub provider_options: Option<Value>,
+    #[serde(default)]
+    pub program_number: Option<u32>,
+    #[serde(default)]
+    pub optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub include_simulation: bool,
+    #[serde(default)]
+    pub include_geom_verify: bool,
+    #[serde(default)]
+    pub split_lathe_setups: bool,
+    /// When `true`, parse + classify + tessellate the raw STEP solid into `cad_mesh` (`frame: "raw_step"`)
+    /// and return immediately without running milling/lathe CAM planning.
+    #[serde(default)]
+    pub preview_only: bool,
+    /// When `true`, include `cad_mesh` transformed into the Op 1 machining datum frame (`frame: "op1_datum"`)
+    /// alongside the generated ClearNC program.
+    #[serde(default)]
+    pub include_cad_mesh: bool,
+    /// Optional linear chord deflection hint (mm) for `cad_mesh` tessellation.
+    #[serde(default)]
+    pub mesh_deflection_mm: Option<f64>,
+}
+
+/// Compact summary of the SolidCore STEP classification result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClassificationSummary {
+    pub status: String,
+    pub family: Option<String>,
+    pub confidence: Option<f64>,
+}
+
+/// Complete response from one-shot [`step_to_nc`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepToNcResult {
+    pub ok: bool,
+    pub process_family: String,
+    pub part_name: String,
+    pub material: String,
+    pub controller: String,
+    pub classification_summary: ClassificationSummary,
+    pub clearnc_source: String,
+    #[cfg(feature = "clearnc-compile")]
+    pub compiled_gcode: Option<CompiledGcode>,
+    #[cfg(not(feature = "clearnc-compile"))]
+    pub compiled_gcode: Option<Value>,
+    pub setups_nc: Vec<(String, String)>,
+    pub source_map: Option<Value>,
+    pub validation: Value,
+    #[cfg(feature = "clearnc-compile")]
+    pub gcode_verification: Option<ClearncGcodeVerifySummary>,
+    #[cfg(not(feature = "clearnc-compile"))]
+    pub gcode_verification: Option<Value>,
+    #[cfg(feature = "clearnc-compile")]
+    pub replay_summary: Option<ClearncReplaySummary>,
+    #[cfg(not(feature = "clearnc-compile"))]
+    pub replay_summary: Option<Value>,
+    #[cfg(feature = "clearnc-compile")]
+    pub geom_verify: Option<ClearncGeomVerifyReport>,
+    #[cfg(not(feature = "clearnc-compile"))]
+    pub geom_verify: Option<Value>,
+    pub simulation: Option<Value>,
+    pub estimated_cycle_seconds: Option<f64>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_mesh: Option<CadMeshPayload>,
+}
+
+fn infer_process_family(
+    override_opt: Option<ProcessOverride>,
+    classified: Option<ProcessFamily>,
+) -> &'static str {
+    match override_opt.unwrap_or(ProcessOverride::Auto) {
+        ProcessOverride::Lathe => "lathe",
+        ProcessOverride::Mill3axis => "mill_3axis",
+        ProcessOverride::Auto => match classified {
+            Some(ProcessFamily::TURNING) | Some(ProcessFamily::TURN_MILL) => "lathe",
+            _ => "mill_3axis",
+        },
+    }
+}
+
+/// Execute the full pure-Rust `STEP bytes -> Classify -> Plan -> ClearNC -> Verified NC` pipeline.
+pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcResult> {
+    if step_bytes.is_empty() {
+        return Err(StepToNcError::InvalidRequest(
+            "step_bytes must not be empty".to_string(),
+        ));
+    }
+
+    let part_name = req
+        .part_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("part")
+        .to_string();
+
+    let session = StepSession::from_step_bytes(step_bytes, None, Some(&part_name))?;
+    let classification = session.classify()?;
+    let classification_summary = ClassificationSummary {
+        status: classification.status.as_str().to_string(),
+        family: classification.family.map(|f| f.as_str().to_string()),
+        confidence: classification.confidence,
+    };
+
+    let effective_lathe_purpose = req
+        .lathe_purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.provider_options
+                .as_ref()
+                .and_then(|o| o.get("lathe_purpose"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or({
+            #[cfg(target_arch = "wasm32")]
+            {
+                Some("quote")
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                None
+            }
+        });
+
+    let target_process = infer_process_family(req.process_override, classification.family);
+
+    if req.preview_only {
+        let cad_mesh = build_cad_mesh(
+            session.mfg_model(),
+            req.mesh_deflection_mm,
+            None,
+            "raw_step",
+            "raw_step_mm",
+        )?;
+        let default_material = match target_process {
+            "lathe" => "EN8",
+            _ => "AL6061-T6",
+        };
+        let default_controller = match target_process {
+            "lathe" => "syntec_22ta",
+            _ => "mitsubishi_m80",
+        };
+        let material = req
+            .material_grade
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_material)
+            .to_string();
+        let controller = req
+            .controller
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_controller)
+            .to_string();
+        return Ok(StepToNcResult {
+            ok: true,
+            process_family: target_process.to_string(),
+            part_name,
+            material,
+            controller,
+            classification_summary,
+            clearnc_source: String::new(),
+            compiled_gcode: None,
+            setups_nc: Vec::new(),
+            source_map: None,
+            validation: Value::Null,
+            gcode_verification: None,
+            replay_summary: None,
+            geom_verify: None,
+            simulation: None,
+            estimated_cycle_seconds: None,
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            cad_mesh: Some(cad_mesh),
+        });
+    }
+
+    let overrides = PresetOverrides {
+        material_family: req.material_family.as_deref(),
+        material_grade: req.material_grade.as_deref(),
+        controller: req.controller.as_deref(),
+        machine_profile: req.machine_profile.as_ref(),
+        tools: req.tools.as_deref(),
+        stock_override: req.stock_override.as_ref(),
+        lathe_purpose: effective_lathe_purpose,
+    };
+
+    match target_process {
+        "lathe" => run_lathe_oneshot(
+            &session,
+            &part_name,
+            classification_summary,
+            &overrides,
+            req,
+        ),
+        _ => run_milling_oneshot(
+            &session,
+            &part_name,
+            classification_summary,
+            &overrides,
+            req,
+        ),
+    }
+}
+
+fn run_lathe_oneshot(
+    session: &StepSession,
+    part_name: &str,
+    classification_summary: ClassificationSummary,
+    overrides: &PresetOverrides<'_>,
+    req: &StepToNcRequest,
+) -> Result<StepToNcResult> {
+    let lathe_req_map = build_lathe_request(overrides);
+    let lathe_req_val = Value::Object(lathe_req_map.clone());
+    let result_val = session.plan_lathe(&lathe_req_map)?;
+
+    let verdict = result_val
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let only_milling_handoff = result_val
+        .get("blockers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            !arr.is_empty()
+                && arr.iter().all(|b| {
+                    b.get("code").and_then(Value::as_str) == Some("milling_handoff_pending")
+                })
+        });
+    if verdict != "verified" && !only_milling_handoff {
+        let blocker = result_val
+            .get("blockers")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .map(|b| {
+                let c = b.get("code").and_then(Value::as_str).unwrap_or("blocked");
+                let m = b.get("message").and_then(Value::as_str).unwrap_or("");
+                if m.is_empty() {
+                    c.to_string()
+                } else {
+                    format!("{c}: {m}")
+                }
+            })
+            .unwrap_or_else(|| format!("lathe verdict={verdict}"));
+        return Err(StepToNcError::LathePlan(blocker));
+    }
+
+    let plan = translate_lathe_to_clearnc(&result_val, &lathe_req_val, part_name)?;
+    let clearnc_source = render_lathe_clearnc(&plan);
+    let controller = req
+        .controller
+        .clone()
+        .unwrap_or_else(|| plan.controller.clone());
+
+    let mut warnings = Vec::new();
+    if only_milling_handoff {
+        warnings.push("Secondary milling handoff features exist beyond turning stage".to_string());
+    }
+
+    let cad_mesh = if req.include_cad_mesh {
+        let (frame, conv) = if plan.op1_transform.is_some() {
+            ("op1_datum", "lathe_op1_spindle_z")
+        } else {
+            ("raw_step", "raw_step_mm")
+        };
+        Some(build_cad_mesh(
+            session.mfg_model(),
+            req.mesh_deflection_mm,
+            plan.op1_transform,
+            frame,
+            conv,
+        )?)
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "clearnc-compile"))]
+    {
+        return Ok(StepToNcResult {
+            ok: true,
+            process_family: "lathe".to_string(),
+            part_name: part_name.to_string(),
+            material: plan.material.clone(),
+            controller,
+            classification_summary,
+            clearnc_source,
+            compiled_gcode: None,
+            setups_nc: Vec::new(),
+            source_map: None,
+            validation: Value::Null,
+            gcode_verification: None,
+            replay_summary: None,
+            geom_verify: None,
+            simulation: None,
+            estimated_cycle_seconds: None,
+            warnings,
+            errors: Vec::new(),
+            cad_mesh,
+        });
+    }
+
+    #[cfg(feature = "clearnc-compile")]
+    {
+    let tooling_hash: HashMap<String, usize> = plan
+        .tooling_map
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+
+    let mut lathe_post = LathePostOptions::default();
+    if req.split_lathe_setups {
+        lathe_post.split_setups = true;
+    }
+
+    let outcome = compile_and_verify(
+        &clearnc_source,
+        &CompileAndVerifyOptions {
+            controller: Some(controller.clone()),
+            tooling_map: Some(tooling_hash),
+            tool_offsets: Some(plan.tool_offsets.clone()),
+            program_number: req.program_number,
+            optimize_tool_changes: Some(req.optimize_tool_changes.unwrap_or(false)),
+            resolution: Some(
+                req.resolution
+                    .clone()
+                    .unwrap_or_else(|| "standard".to_string()),
+            ),
+            lathe_post,
+        },
+    );
+
+    let simulation = if req.include_simulation {
+        Some(simulate_clearnc_source(
+            &clearnc_source,
+            Some(req.optimize_tool_changes.unwrap_or(false)),
+            req.resolution.as_deref(),
+        ))
+    } else {
+        outcome.simulation.clone()
+    };
+
+    let setups_nc = outcome
+        .gcode
+        .as_ref()
+        .map(ordered_compiled_setup_nc)
+        .unwrap_or_default();
+
+    let mut errors = Vec::new();
+    if !outcome.ok {
+        if let Some(diags) = outcome.validation.get("diagnostics").and_then(Value::as_array) {
+            for d in diags {
+                if d.get("severity")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                {
+                    let code = d.get("code").and_then(Value::as_str).unwrap_or("ERR");
+                    let msg = d.get("message").and_then(Value::as_str).unwrap_or("");
+                    errors.push(format!("{code}: {msg}"));
+                }
+            }
+        }
+        if let Some(rep) = outcome.replay.as_ref() {
+            if !rep.ok {
+                errors.extend(rep.problems.clone());
+            }
+        }
+    }
+
+    Ok(StepToNcResult {
+        ok: outcome.ok,
+        process_family: "lathe".to_string(),
+        part_name: part_name.to_string(),
+        material: plan.material.clone(),
+        controller,
+        classification_summary,
+        clearnc_source,
+        compiled_gcode: outcome.gcode,
+        setups_nc,
+        source_map: outcome.source_map,
+        validation: outcome.validation,
+        gcode_verification: outcome.gcode_verification,
+        replay_summary: outcome.replay,
+        geom_verify: None,
+        simulation,
+        estimated_cycle_seconds: outcome.estimated_cycle_seconds,
+        warnings,
+        errors,
+        cad_mesh,
+    })
+    }
+}
+
+fn run_milling_oneshot(
+    session: &StepSession,
+    part_name: &str,
+    classification_summary: ClassificationSummary,
+    overrides: &PresetOverrides<'_>,
+    req: &StepToNcRequest,
+) -> Result<StepToNcResult> {
+    let setup = build_milling_setup(overrides);
+    let tool_dias = setup.tool_diameters.clone();
+    let cfg = MillingPlanConfig::new(setup);
+    let planned = session.plan_milling(&cfg)?;
+    let bridge = session.clearnc_mfg_bridge();
+    let plan = translate_milling_to_clearnc(
+        &planned.program,
+        part_name,
+        &planned.state,
+        &planned.posted,
+        Some(&bridge),
+    )?;
+    let clearnc_source = render_milling_clearnc(&plan);
+    let controller = req
+        .controller
+        .clone()
+        .unwrap_or_else(|| plan.controller.clone());
+
+    let cad_mesh = if req.include_cad_mesh {
+        let (frame, conv) = if plan.op1_transform.is_some() {
+            ("op1_datum", "mill_op1_workpiece")
+        } else {
+            ("raw_step", "raw_step_mm")
+        };
+        Some(build_cad_mesh(
+            session.mfg_model(),
+            req.mesh_deflection_mm,
+            plan.op1_transform,
+            frame,
+            conv,
+        )?)
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "clearnc-compile"))]
+    {
+        let _ = tool_dias;
+        return Ok(StepToNcResult {
+            ok: true,
+            process_family: "mill_3axis".to_string(),
+            part_name: part_name.to_string(),
+            material: plan.material.clone(),
+            controller,
+            classification_summary,
+            clearnc_source,
+            compiled_gcode: None,
+            setups_nc: Vec::new(),
+            source_map: None,
+            validation: Value::Null,
+            gcode_verification: None,
+            replay_summary: None,
+            geom_verify: None,
+            simulation: None,
+            estimated_cycle_seconds: None,
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            cad_mesh,
+        });
+    }
+
+    #[cfg(feature = "clearnc-compile")]
+    {
+    let tooling_hash: HashMap<String, usize> = plan
+        .tooling_map
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+
+    let outcome = compile_and_verify(
+        &clearnc_source,
+        &CompileAndVerifyOptions {
+            controller: Some(controller.clone()),
+            tooling_map: Some(tooling_hash),
+            tool_offsets: Some(plan.tool_offsets.clone()),
+            program_number: req.program_number,
+            optimize_tool_changes: Some(req.optimize_tool_changes.unwrap_or(false)),
+            resolution: Some(
+                req.resolution
+                    .clone()
+                    .unwrap_or_else(|| "standard".to_string()),
+            ),
+            lathe_post: LathePostOptions::default(),
+        },
+    );
+
+    let setups_nc = outcome
+        .gcode
+        .as_ref()
+        .map(ordered_compiled_setup_nc)
+        .unwrap_or_default();
+
+    let geom_verify = if req.include_geom_verify && !setups_nc.is_empty() {
+        let legacy_setups_nc: Vec<(String, String)> = planned
+            .posted
+            .get("setups")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let nc = s
+                            .get("nc")
+                            .or_else(|| s.get("text"))
+                            .and_then(Value::as_str)?;
+                        let name = s
+                            .get("name")
+                            .or_else(|| s.get("title"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("Setup {}", i + 1));
+                        Some((name, nc.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !legacy_setups_nc.is_empty() {
+            Some(verify_milling_parity_and_geometry(
+                &MillingGeomVerifyInput {
+                    legacy_setups_nc,
+                    clearnc_setups_nc: setups_nc.clone(),
+                    tool_diameters_mm: tool_dias,
+                    stock_size_mm: Some(plan.stock_size_mm),
+                    target_part_bounds: None,
+                    clearnc_simulation: outcome.simulation.clone(),
+                    clearnc_estimated_seconds: outcome.estimated_cycle_seconds,
+                    legacy_estimated_seconds: None,
+                },
+                &GeomVerifyTolerances::default(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let simulation = if req.include_simulation {
+        Some(simulate_clearnc_source(
+            &clearnc_source,
+            Some(req.optimize_tool_changes.unwrap_or(false)),
+            req.resolution.as_deref(),
+        ))
+    } else {
+        outcome.simulation.clone()
+    };
+
+    let mut errors = Vec::new();
+    if !outcome.ok {
+        if let Some(diags) = outcome.validation.get("diagnostics").and_then(Value::as_array) {
+            for d in diags {
+                if d.get("severity")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                {
+                    let code = d.get("code").and_then(Value::as_str).unwrap_or("ERR");
+                    let msg = d.get("message").and_then(Value::as_str).unwrap_or("");
+                    errors.push(format!("{code}: {msg}"));
+                }
+            }
+        }
+        if let Some(rep) = outcome.replay.as_ref() {
+            if !rep.ok {
+                errors.extend(rep.problems.clone());
+            }
+        }
+    }
+
+    Ok(StepToNcResult {
+        ok: outcome.ok && geom_verify.as_ref().is_none_or(|g| g.overall_ok),
+        process_family: "mill_3axis".to_string(),
+        part_name: part_name.to_string(),
+        material: plan.material.clone(),
+        controller,
+        classification_summary,
+        clearnc_source,
+        compiled_gcode: outcome.gcode,
+        setups_nc,
+        source_map: outcome.source_map,
+        validation: outcome.validation,
+        gcode_verification: outcome.gcode_verification,
+        replay_summary: outcome.replay,
+        geom_verify,
+        simulation,
+        estimated_cycle_seconds: outcome.estimated_cycle_seconds,
+        warnings: Vec::new(),
+        errors,
+        cad_mesh,
+    })
+    }
+}
+
+/// Evaluate raw STEP bytes + UTF-8 JSON [`StepToNcRequest`] into UTF-8 JSON [`StepToNcResult`].
+pub fn eval_step_to_nc_bytes(step_bytes: &[u8], req_json: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    let req: StepToNcRequest = if req_json.is_empty() {
+        StepToNcRequest::default()
+    } else {
+        serde_json::from_slice(req_json)
+            .map_err(|e| format!("Invalid StepToNcRequest JSON: {e}"))?
+    };
+    let result = step_to_nc(step_bytes, &req).map_err(|e| e.to_string())?;
+    serde_json::to_vec(&result).map_err(|e| format!("StepToNcResult serialization failed: {e}"))
+}
+
+/// Strip any internal crate/engine identifiers or filesystem paths from public error messages.
+pub fn sanitize_public_error(msg: &str) -> String {
+    let mut out = msg.to_string();
+    for (needle, replacement) in [
+        ("design2order", "provider"),
+        ("Design2Order", "provider"),
+        ("DESIGN2ORDER", "provider"),
+        ("solidcore", "geometry kernel"),
+        ("SolidCore", "geometry kernel"),
+        ("SOLIDCORE", "geometry kernel"),
+        ("d2o_", ""),
+        ("d2o-", ""),
+        ("D2O_", ""),
+        ("D2O", "CAM"),
+        ("d2o", "cam"),
+        ("sc_occ", "brep"),
+        ("sc-occ", "brep"),
+    ] {
+        if out.contains(needle) {
+            out = out.replace(needle, replacement);
+        }
+    }
+    out
+}
+
+/// Convenience error envelope JSON matching `clearnc.wasm`.
+pub fn error_envelope_json(msg: &str) -> Vec<u8> {
+    let clean = sanitize_public_error(msg);
+    serde_json::to_vec(&json!({ "ok": false, "error": clean }))
+        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"serialization_failed\"}".to_vec())
+}

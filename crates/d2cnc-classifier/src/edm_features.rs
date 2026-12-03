@@ -1,0 +1,3420 @@
+//! EDM features: the work of a part that milling and turning cannot do (step-classifier#91, d2o#802).
+
+use std::collections::{BTreeSet, VecDeque};
+use std::f64::consts::PI;
+use std::sync::{Arc, Mutex};
+
+use sc_occ::BRepAdaptor::BRepAdaptor_Curve;
+use sc_occ::TopAbs::{TopAbs_EDGE, TopAbs_FACE};
+use sc_occ::TopExp::topexp;
+use sc_occ::TopTools::TopTools_IndexedDataMapOfShapeListOfShape;
+use sc_occ::TopoDS::topods;
+use sc_py::{
+    py_format, py_max_by_key, py_min_by_key, py_mod_f64, py_round, py_round0, py_sorted_by_key,
+    py_sum_f64, IndexMap, JsonMap, PyFloat, ScError, ScResult, Value,
+};
+
+use crate::mesh2d::{part_mesh, PartMesh};
+use crate::models::{EdgeFeature, FaceFeature, StepGeometry};
+use crate::rest_material::{detect_rest_levels, rest_places, REST_VERSION};
+use crate::spin_test::_angular_repeat_count;
+
+pub const CAPABILITY: &str = "edm_features_v1";
+pub const EDM_FEATURES_VERSION: &str = "edm_features/v2";
+pub const BLOCK_VERSION: i64 = 1;
+
+// Geometric tolerances of the B-rep (not machine or tool values).
+const _ANGLE_TOLERANCE: f64 = 1e-4;
+const _CONCAVE_MIN_DEG: f64 = 180.5;
+const _FLAT_CORNER_DEG: f64 = 170.0;
+const _SPAN_TOLERANCE: f64 = 1e-2;
+const _MATCH_MM: f64 = 0.01;
+
+pub const WIRE_EDM: &str = "wire_edm";
+pub const SINKER_EDM: &str = "sinker_edm";
+
+pub const END_MILL: &str = "end_mill";
+pub const DRILL: &str = "drill_bit";
+pub const EXTERNAL_GEAR_TOOLS: &[&str] = &["hob", "gear_form_cutter", "gear_shaper_cutter"];
+pub const INTERNAL_GEAR_TOOLS: &[&str] = &[
+    "spline_broach",
+    "gear_shaper_cutter",
+    "internal_gear_broach",
+];
+pub const KEYWAY_TOOLS: &[&str] = &["keyway_broach", "slotting_tool"];
+const _MIN_FACE_WIDTH_MODULES: f64 = 0.25;
+pub const GAP_KINDS: &[&str] = &["narrow_slot", "deep_rib_slot", "keyway"];
+
+#[derive(Debug, Clone)]
+pub struct CornerRecord {
+    pub kind: String,
+    pub axis: (f64, f64, f64),
+    pub radius: f64,
+    pub length: f64,
+    pub point: (f64, f64, f64),
+    pub empty_point: (f64, f64, f64),
+    pub empty_angle_deg: f64,
+    pub face_ids: Vec<i64>,
+    pub edge_ids: Vec<i64>,
+    pub normals: Option<[(f64, f64, f64); 2]>,
+    pub floor_option: Option<JsonMap<String, Value>>,
+    pub open_along_axis: bool,
+}
+
+pub type CylKey = ([i64; 3], [i64; 3], i64);
+pub type AxisKey = ([i64; 3], [i64; 3]);
+
+// ---------------------------------------------------------------------------
+// Vector helpers
+
+// py: classifier/edm_features.py::_dot @ adb6cae8d702
+pub fn _dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    py_sum_f64([a.0 * b.0, a.1 * b.1, a.2 * b.2], 0.0)
+}
+
+// py: classifier/edm_features.py::_sub @ 2a8b0a6a2c7c
+pub fn _sub(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+// py: classifier/edm_features.py::_add @ 366a17dcea6f
+pub fn _add(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+// py: classifier/edm_features.py::_scale @ 5a0381acb138
+pub fn _scale(a: (f64, f64, f64), k: f64) -> (f64, f64, f64) {
+    (a.0 * k, a.1 * k, a.2 * k)
+}
+
+// py: classifier/edm_features.py::_cross @ 937628759970
+pub fn _cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+// py: classifier/edm_features.py::_norm @ 4ef135a2a816
+pub fn _norm(a: (f64, f64, f64)) -> f64 {
+    _dot(a, a).sqrt()
+}
+
+// py: classifier/edm_features.py::_unit @ d2c706d12f06
+pub fn _unit(a: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+    let length = _norm(a);
+    if length > 1e-12 {
+        Some((a.0 / length, a.1 / length, a.2 / length))
+    } else {
+        None
+    }
+}
+
+// py: classifier/edm_features.py::_canonical @ 0acb4a1b69fb
+pub fn _canonical(direction: (f64, f64, f64)) -> (f64, f64, f64) {
+    for value in [direction.0, direction.1, direction.2] {
+        if value.abs() > 1e-9 {
+            let sign = if value < 0.0 { -1.0 } else { 1.0 };
+            return (
+                py_round(sign * direction.0, 9) + 0.0,
+                py_round(sign * direction.1, 9) + 0.0,
+                py_round(sign * direction.2, 9) + 0.0,
+            );
+        }
+    }
+    direction
+}
+
+// py: classifier/edm_features.py::_parallel @ 4771ddd295a2
+pub fn _parallel(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    _norm(_cross(a, b)) <= _ANGLE_TOLERANCE
+}
+
+// py: classifier/edm_features.py::_basis @ 7198052d8a72
+pub fn _basis(direction: (f64, f64, f64)) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let reference = py_min_by_key([(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], |&v| {
+        PyFloat(_dot(v, direction).abs())
+    })
+    .unwrap();
+    let u = _unit(_cross(direction, reference)).unwrap_or((1.0, 0.0, 0.0));
+    let v = _cross(direction, u);
+    (u, v)
+}
+
+// py: classifier/edm_features.py::_r @ b57ea2c7b9e7
+pub fn _r(value: Option<f64>, digits: i32) -> Option<f64> {
+    value.map(|v| py_round(v, digits))
+}
+
+fn r_json(value: Option<f64>, digits: i32) -> Value {
+    match _r(value, digits) {
+        Some(v) => serde_json::json!(v),
+        None => Value::Null,
+    }
+}
+
+fn dir_key_bits(d: (f64, f64, f64)) -> [u64; 3] {
+    let norm = |x: f64| {
+        if x == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            x.to_bits()
+        }
+    };
+    [norm(d.0), norm(d.1), norm(d.2)]
+}
+
+// ---------------------------------------------------------------------------
+// Sections, rays and the material test: 2D arithmetic on one boundary mesh (classifier.mesh2d)
+
+pub struct _Shape<'a> {
+    pub geometry: &'a StepGeometry,
+    _edges: Mutex<Option<TopTools_IndexedDataMapOfShapeListOfShape>>,
+    _meshes: Mutex<IndexMap<bool, Arc<PartMesh>>>,
+    _sections: Mutex<IndexMap<([i64; 3], i64), Vec<(i64, Vec<(f64, f64, f64)>)>>>,
+    /// The first error of `mesh`. Python raises it out of `detect_edm_geometry` (no try in the callers);
+    /// the Option callers here drop it, so `detect_edm_geometry` returns it at the end.
+    mesh_error: Mutex<Option<ScError>>,
+}
+
+impl<'a> _Shape<'a> {
+    // py: classifier/edm_features.py::_Shape.__init__ @ e47d9a549c8f
+    pub fn __init__(geometry: &'a StepGeometry) -> Self {
+        Self {
+            geometry,
+            _edges: Mutex::new(None),
+            _meshes: Mutex::new(IndexMap::new()),
+            _sections: Mutex::new(IndexMap::new()),
+            mesh_error: Mutex::new(None),
+        }
+    }
+
+    // py: classifier/edm_features.py::_Shape.mesh @ e94498e61992
+    pub fn mesh(&self, fine: bool) -> ScResult<Arc<PartMesh>> {
+        let mut guard = self._meshes.lock().unwrap();
+        if let Some(m) = guard.get(&fine) {
+            return Ok(Arc::clone(m));
+        }
+        let Some(m) = part_mesh(self.geometry, fine) else {
+            let exc = ScError::RuntimeError("The part has no boundary mesh.".to_string());
+            let mut first = self.mesh_error.lock().unwrap();
+            if first.is_none() {
+                *first = Some(exc.clone());
+            }
+            return Err(exc);
+        };
+        guard.insert(fine, Arc::clone(&m));
+        Ok(m)
+    }
+
+    // py: classifier/edm_features.py::_Shape.edge_points @ ca9c9acf6744
+    pub fn edge_points(&self, edge_index: i64, count: usize) -> Vec<(f64, f64, f64)> {
+        let mut guard = self._edges.lock().unwrap();
+        if guard.is_none() {
+            if let Some(shape) = self.geometry.shape_ref() {
+                let mut map = TopTools_IndexedDataMapOfShapeListOfShape::new();
+                if topexp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, &mut map).is_ok()
+                {
+                    *guard = Some(map);
+                }
+            }
+        }
+        let Some(ref edges) = *guard else {
+            return Vec::new();
+        };
+        let Ok(edge_shape) = edges.FindKey((edge_index + 1) as i32) else {
+            return Vec::new();
+        };
+        let Ok(occ_edge) = topods::Edge(&edge_shape) else {
+            return Vec::new();
+        };
+        let Ok(curve) = BRepAdaptor_Curve::new(&occ_edge) else {
+            return Vec::new();
+        };
+        let first = curve.FirstParameter();
+        let last = curve.LastParameter();
+        let denom = (count.saturating_sub(1)).max(1) as f64;
+        let mut points = Vec::with_capacity(count);
+        for step in 0..count {
+            let u = first + (last - first) * (step as f64) / denom;
+            if let Ok(value) = curve.Value(u) {
+                points.push((value.X(), value.Y(), value.Z()));
+            }
+        }
+        points
+    }
+
+    // py: classifier/edm_features.py::_Shape.in_material @ b32f02ec9357
+    pub fn in_material(&self, point: (f64, f64, f64)) -> Option<bool> {
+        let m = self.mesh(false).ok()?;
+        Some(m.inside([point.0, point.1, point.2]))
+    }
+
+    // py: classifier/edm_features.py::_Shape.ray_hit @ d4a275468924
+    pub fn ray_hit(&self, origin: (f64, f64, f64), direction: (f64, f64, f64)) -> Option<f64> {
+        let m = self.mesh(false).ok()?;
+        m.ray_hit(
+            [origin.0, origin.1, origin.2],
+            [direction.0, direction.1, direction.2],
+        )
+    }
+
+    // py: classifier/edm_features.py::_Shape.section @ 21f2d558cf5b
+    pub fn section(
+        &self,
+        point: (f64, f64, f64),
+        direction: (f64, f64, f64),
+        face_ids: &BTreeSet<i64>,
+    ) -> Vec<(i64, Vec<(f64, f64, f64)>)> {
+        let step = (_tolerance(self.geometry) * 10.0).max(1e-6);
+        let key = (
+            [
+                py_round0(py_round(direction.0, 6) * 1e6).unwrap_or(0),
+                py_round0(py_round(direction.1, 6) * 1e6).unwrap_or(0),
+                py_round0(py_round(direction.2, 6) * 1e6).unwrap_or(0),
+            ],
+            py_round0(_dot(point, direction) / step).unwrap_or(0),
+        );
+        let mut guard = self._sections.lock().unwrap();
+        if !guard.contains_key(&key) {
+            let sec = self._section(point, direction);
+            guard.insert(key, sec);
+        }
+        guard[&key]
+            .iter()
+            .filter(|(fid, _)| face_ids.contains(fid))
+            .cloned()
+            .collect()
+    }
+
+    // py: classifier/edm_features.py::_Shape._section @ 2247d007edbe
+    pub fn _section(
+        &self,
+        point: (f64, f64, f64),
+        direction: (f64, f64, f64),
+    ) -> Vec<(i64, Vec<(f64, f64, f64)>)> {
+        match self.mesh(true) {
+            Ok(m) => m.section_polylines(
+                [point.0, point.1, point.2],
+                [direction.0, direction.1, direction.2],
+            ),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    // py: classifier/edm_features.py::_Shape.outward_normal @ 290c48b2c0a9
+    pub fn outward_normal(
+        &self,
+        face_index: i64,
+        point: (f64, f64, f64),
+    ) -> Option<(f64, f64, f64)> {
+        let face = &self.geometry.face_features[face_index as usize];
+        if face.surface_type == "plane" {
+            if let Some(n) = face.oriented_normal {
+                return Some(n);
+            }
+        }
+        if face.surface_type == "cylinder" {
+            if let (Some(ao), Some(ad), Some(concave)) =
+                (face.axis_origin, face.axis_direction, face.concave)
+            {
+                if let Some(axis) = _unit(ad) {
+                    let offset = _sub(point, ao);
+                    if let Some(radial) = _unit(_sub(offset, _scale(axis, _dot(offset, axis)))) {
+                        return Some(if concave {
+                            _scale(radial, -1.0)
+                        } else {
+                            radial
+                        });
+                    }
+                }
+            }
+        }
+        self.mesh(false)
+            .ok()?
+            .face_normal(face_index, [point.0, point.1, point.2])
+    }
+}
+
+// py: classifier/edm_features.py::_diagonal @ df0015d3db94
+pub fn _diagonal(geometry: &StepGeometry) -> f64 {
+    let (Some(bmin), Some(bmax)) = (geometry.bounds_min, geometry.bounds_max) else {
+        return 1.0;
+    };
+    _norm(_sub(bmax, bmin))
+}
+
+// py: classifier/edm_features.py::_tolerance @ 81aaa01a6a66
+pub fn _tolerance(geometry: &StepGeometry) -> f64 {
+    (_diagonal(geometry) * 1e-6).max(1e-8)
+}
+
+// py: classifier/edm_features.py::_probe_step @ af2a9fe9f32a
+pub fn _probe_step(geometry: &StepGeometry) -> f64 {
+    (_diagonal(geometry) * 1e-4).max(1e-4)
+}
+
+// ---------------------------------------------------------------------------
+// Corners
+
+// py: classifier/edm_features.py::_face_points @ 13648e23cf81
+pub fn _face_points(geometry: &StepGeometry, face_ids: &[i64]) -> Vec<(f64, f64, f64)> {
+    let mut out = Vec::new();
+    for &face_id in face_ids {
+        if let Some(edge_ids) = geometry.face_edges.get(&face_id) {
+            for &edge in edge_ids {
+                for &vertex in &geometry.edge_features[edge as usize].vertex_ids {
+                    if let Some(&pt) = geometry.vertex_points.get(&vertex) {
+                        out.push(pt);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// py: classifier/edm_features.py::_extent @ fa23b86044d3
+pub fn _extent(points: &[(f64, f64, f64)], direction: (f64, f64, f64)) -> Option<(f64, f64)> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &pt in points {
+        let v = _dot(pt, direction);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    Some((lo, hi))
+}
+
+// py: classifier/edm_features.py::_line_direction @ c5c5e9f3c271
+pub fn _line_direction(geometry: &StepGeometry, edge: &EdgeFeature) -> Option<(f64, f64, f64)> {
+    if edge.curve_type != "line" || edge.vertex_ids.len() != 2 {
+        return None;
+    }
+    let first = geometry.vertex_points.get(&edge.vertex_ids[0]).copied()?;
+    let second = geometry.vertex_points.get(&edge.vertex_ids[1]).copied()?;
+    _unit(_sub(second, first))
+}
+
+// py: classifier/edm_features.py::_full_hole_keys @ 526f0665d9ac
+pub fn _full_hole_keys(geometry: &StepGeometry, tolerance: f64) -> BTreeSet<CylKey> {
+    let mut spans: IndexMap<CylKey, f64> = IndexMap::new();
+    for face in &geometry.face_features {
+        if face.surface_type == "cylinder"
+            && face.concave == Some(true)
+            && face.axis_direction.is_some()
+            && face.axis_origin.is_some()
+            && face.radius.is_some_and(|r| r != 0.0)
+        {
+            *spans.entry(_cylinder_key(face, tolerance)).or_insert(0.0) +=
+                face.angular_span.unwrap_or(0.0);
+        }
+    }
+    spans
+        .into_iter()
+        .filter(|&(_, span)| span >= 2.0 * PI - _SPAN_TOLERANCE)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+// py: classifier/edm_features.py::_cylinder_key @ 05005c836528
+pub fn _cylinder_key(face: &FaceFeature, tolerance: f64) -> CylKey {
+    let direction = _canonical(face.axis_direction.unwrap_or((0.0, 0.0, 1.0)));
+    let origin = face.axis_origin.unwrap_or((0.0, 0.0, 0.0));
+    let along = _dot(origin, direction);
+    let foot = _sub(origin, _scale(direction, along));
+    let step = (tolerance * 100.0).max(1e-6);
+    (
+        [
+            py_round0(py_round(direction.0, 6) * 1e6).unwrap_or(0),
+            py_round0(py_round(direction.1, 6) * 1e6).unwrap_or(0),
+            py_round0(py_round(direction.2, 6) * 1e6).unwrap_or(0),
+        ],
+        [
+            py_round0(foot.0 / step).unwrap_or(0),
+            py_round0(foot.1 / step).unwrap_or(0),
+            py_round0(foot.2 / step).unwrap_or(0),
+        ],
+        py_round0(face.radius.unwrap_or(0.0) / step).unwrap_or(0),
+    )
+}
+
+// py: classifier/edm_features.py::_corners @ fab726d51446
+pub fn _corners(geometry: &StepGeometry, shape: &_Shape) -> Vec<CornerRecord> {
+    let tolerance = _tolerance(geometry);
+    let probe = _probe_step(geometry);
+    let mut corners: Vec<CornerRecord> = Vec::new();
+    for edge in &geometry.edge_features {
+        let Some(dihedral_deg) = edge.dihedral_deg else {
+            continue;
+        };
+        if edge.convexity.as_deref() != Some("concave")
+            || dihedral_deg < _CONCAVE_MIN_DEG
+            || 360.0 - dihedral_deg >= _FLAT_CORNER_DEG
+            || edge.face_ids.len() != 2
+        {
+            continue;
+        }
+        let Some(direction) = _line_direction(geometry, edge) else {
+            continue;
+        };
+        let Some(n0) = shape.outward_normal(edge.face_ids[0], edge.center) else {
+            continue;
+        };
+        let Some(n1) = shape.outward_normal(edge.face_ids[1], edge.center) else {
+            continue;
+        };
+        let Some(bisector) = _unit(_add(n0, n1)) else {
+            continue;
+        };
+        corners.push(CornerRecord {
+            kind: "edge".to_string(),
+            axis: _canonical(direction),
+            radius: 0.0,
+            length: edge.length,
+            point: edge.center,
+            empty_point: _add(edge.center, _scale(bisector, probe)),
+            empty_angle_deg: 360.0 - dihedral_deg,
+            face_ids: edge.face_ids.clone(),
+            edge_ids: vec![edge.index],
+            normals: Some([n0, n1]),
+            floor_option: None,
+            open_along_axis: false,
+        });
+    }
+    let full_holes = _full_hole_keys(geometry, tolerance);
+    for face in &geometry.face_features {
+        let Some(ad) = face.axis_direction else {
+            continue;
+        };
+        let Some(ao) = face.axis_origin else {
+            continue;
+        };
+        let Some(radius) = face.radius.filter(|&r| r != 0.0) else {
+            continue;
+        };
+        if face.surface_type != "cylinder"
+            || face.concave != Some(true)
+            || face.angular_span.unwrap_or(0.0) > PI + _SPAN_TOLERANCE
+            || full_holes.contains(&_cylinder_key(face, tolerance))
+        {
+            continue;
+        }
+        let direction = _canonical(ad);
+        let points = _face_points(geometry, &[face.index]);
+        let Some(span) = _extent(&points, direction) else {
+            continue;
+        };
+        let along = _dot(_sub(face.center, ao), direction);
+        let axis_point = _add(ao, _scale(direction, along));
+        let empty_point = _add(axis_point, _scale(_sub(face.center, axis_point), 0.5));
+        let edge_ids: Vec<i64> = geometry
+            .face_edges
+            .get(&face.index)
+            .map(|ids| {
+                ids.iter()
+                    .copied()
+                    .filter(|&e| {
+                        _line_direction(geometry, &geometry.edge_features[e as usize])
+                            .is_some_and(|line| _parallel(line, direction))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        corners.push(CornerRecord {
+            kind: "fillet".to_string(),
+            axis: direction,
+            radius,
+            length: span.1 - span.0,
+            point: face.center,
+            empty_point,
+            empty_angle_deg: (180.0 - face.angular_span.unwrap_or(0.0).to_degrees()).max(0.0),
+            face_ids: vec![face.index],
+            edge_ids,
+            normals: None,
+            floor_option: None,
+            open_along_axis: false,
+        });
+    }
+    corners
+}
+
+// py: classifier/edm_features.py::_floor_option @ ae6d1ec7c075
+pub fn _floor_option(
+    geometry: &StepGeometry,
+    shape: &_Shape,
+    corner: &CornerRecord,
+) -> Option<JsonMap<String, Value>> {
+    if corner.kind != "edge" {
+        return None;
+    }
+    let normals = corner.normals?;
+    if corner
+        .face_ids
+        .iter()
+        .any(|&fid| geometry.face_features[fid as usize].surface_type != "plane")
+    {
+        return None;
+    }
+    let [first, second] = normals;
+    if _dot(first, second).abs() > _ANGLE_TOLERANCE * 10.0 {
+        return None;
+    }
+    let mut options: Vec<(f64, i64, Option<f64>)> = Vec::new();
+    for (floor_index, wall_index) in [(0usize, 1usize), (1usize, 0usize)] {
+        let floor_normal = normals[floor_index];
+        if shape.ray_hit(corner.empty_point, floor_normal).is_some() {
+            continue;
+        }
+        let wall_normal = normals[wall_index];
+        let wall_points = _face_points(geometry, &[corner.face_ids[wall_index]]);
+        let base = _dot(corner.point, floor_normal);
+        let depth = wall_points
+            .iter()
+            .map(|&pt| _dot(pt, floor_normal) - base)
+            .reduce(f64::max)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let width = shape.ray_hit(corner.empty_point, wall_normal);
+        options.push((depth, corner.face_ids[floor_index], width));
+    }
+    let (depth, floor_face_id, width) = py_min_by_key(options, |&(depth, _, _)| PyFloat(depth))?;
+    let mut out = JsonMap::new();
+    out.insert("floor_face_id".to_string(), Value::from(floor_face_id));
+    out.insert("depth_mm".to_string(), serde_json::json!(depth));
+    out.insert(
+        "width_mm".to_string(),
+        match width {
+            Some(w) => serde_json::json!(w),
+            None => Value::Null,
+        },
+    );
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Profiles
+
+// py: classifier/edm_features.py::_band_member @ 36b0ce4b3daa
+pub fn _band_member(
+    geometry: &StepGeometry,
+    face: &FaceFeature,
+    direction: (f64, f64, f64),
+) -> bool {
+    if face.surface_type == "plane" {
+        return face
+            .normal
+            .is_some_and(|n| _dot(n, direction).abs() <= _ANGLE_TOLERANCE);
+    }
+    if face.surface_type == "cylinder" {
+        return face
+            .axis_direction
+            .is_some_and(|ad| _parallel(ad, direction));
+    }
+    if matches!(
+        face.surface_type.as_str(),
+        "other" | "bspline" | "extrusion"
+    ) {
+        let count = geometry
+            .face_edges
+            .get(&face.index)
+            .map(|ids| {
+                ids.iter()
+                    .filter(|&&e| {
+                        _line_direction(geometry, &geometry.edge_features[e as usize])
+                            .is_some_and(|line| _parallel(line, direction))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        return count >= 2;
+    }
+    false
+}
+
+// py: classifier/edm_features.py::_band_edges @ a2f2aa339b10
+pub fn _band_edges<'a>(
+    geometry: &'a StepGeometry,
+    direction: (f64, f64, f64),
+    members: &BTreeSet<i64>,
+) -> Vec<&'a EdgeFeature> {
+    let mut out = Vec::new();
+    for edge in &geometry.edge_features {
+        if edge.face_ids.len() != 2 || !edge.face_ids.iter().all(|f| members.contains(f)) {
+            continue;
+        }
+        if let Some(line) = _line_direction(geometry, edge) {
+            if _parallel(line, direction) {
+                out.push(edge);
+            }
+        }
+    }
+    out
+}
+
+// py: classifier/edm_features.py::_components @ 001fa2ff684e
+pub fn _components(
+    nodes: &BTreeSet<i64>,
+    links: &IndexMap<i64, BTreeSet<i64>>,
+) -> Vec<BTreeSet<i64>> {
+    let mut remaining = nodes.clone();
+    let mut result: Vec<BTreeSet<i64>> = Vec::new();
+    while let Some(&start) = remaining.iter().next() {
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        let mut component: BTreeSet<i64> = BTreeSet::new();
+        while let Some(current) = queue.pop_front() {
+            if !component.insert(current) {
+                continue;
+            }
+            if let Some(nbrs) = links.get(&current) {
+                for &n in nbrs {
+                    if nodes.contains(&n) && !component.contains(&n) {
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+        for &n in &component {
+            remaining.remove(&n);
+        }
+        result.push(component);
+    }
+    result
+}
+
+// py: classifier/edm_features.py::_chain @ 15b74a7002b1
+pub fn _chain(polylines: &[Vec<(f64, f64, f64)>], tolerance: f64) -> Vec<Vec<(f64, f64, f64)>> {
+    let mut pieces: Vec<Vec<(f64, f64, f64)>> = polylines
+        .iter()
+        .filter(|line| line.len() >= 2)
+        .cloned()
+        .collect();
+    let mut chains: Vec<Vec<(f64, f64, f64)>> = Vec::new();
+    while !pieces.is_empty() {
+        let mut chain = pieces.remove(0);
+        let mut grown = true;
+        while grown {
+            grown = false;
+            for index in 0..pieces.len() {
+                let first_c = chain[0];
+                let last_c = *chain.last().unwrap();
+                let first_p = pieces[index][0];
+                let last_p = *pieces[index].last().unwrap();
+                if _norm(_sub(last_c, first_p)) <= tolerance {
+                    let piece = pieces.remove(index);
+                    chain.extend_from_slice(&piece[1..]);
+                    grown = true;
+                    break;
+                } else if _norm(_sub(last_c, last_p)) <= tolerance {
+                    let piece = pieces.remove(index);
+                    for &pt in piece[..piece.len() - 1].iter().rev() {
+                        chain.push(pt);
+                    }
+                    grown = true;
+                    break;
+                } else if _norm(_sub(first_c, last_p)) <= tolerance {
+                    let mut piece = pieces.remove(index);
+                    piece.pop();
+                    piece.extend(chain);
+                    chain = piece;
+                    grown = true;
+                    break;
+                } else if _norm(_sub(first_c, first_p)) <= tolerance {
+                    let piece = pieces.remove(index);
+                    let mut prefix: Vec<(f64, f64, f64)> =
+                        piece[1..].iter().rev().copied().collect();
+                    prefix.extend(chain);
+                    chain = prefix;
+                    grown = true;
+                    break;
+                }
+            }
+        }
+        chains.push(chain);
+    }
+    chains
+}
+
+// py: classifier/edm_features.py::_closed @ 1df2fe7c475d
+pub fn _closed(chain: &[(f64, f64, f64)], tolerance: f64) -> bool {
+    chain.len() >= 4 && _norm(_sub(chain[0], *chain.last().unwrap())) <= tolerance
+}
+
+// py: classifier/edm_features.py::_to_2d @ 72be1d1c0117
+pub fn _to_2d(
+    points: &[(f64, f64, f64)],
+    origin: (f64, f64, f64),
+    u: (f64, f64, f64),
+    v: (f64, f64, f64),
+) -> Vec<(f64, f64)> {
+    points
+        .iter()
+        .map(|&pt| {
+            let rel = _sub(pt, origin);
+            (_dot(rel, u), _dot(rel, v))
+        })
+        .collect()
+}
+
+// py: classifier/edm_features.py::_inside @ bb014863c788
+pub fn _inside(point: (f64, f64), polygon: &[(f64, f64)]) -> bool {
+    let (x, y) = point;
+    let mut inside = false;
+    let n = polygon.len();
+    for i in 0..n {
+        let (x1, y1) = polygon[i];
+        let (x2, y2) = polygon[(i + 1) % n];
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+// py: classifier/edm_features.py::_area @ 9979307a588f
+pub fn _area(polygon: &[(f64, f64)]) -> f64 {
+    let n = polygon.len();
+    if n < 3 {
+        return 0.0;
+    }
+    py_sum_f64(
+        (0..n).map(|i| {
+            let (x1, y1) = polygon[i];
+            let (x2, y2) = polygon[(i + 1) % n];
+            x1 * y2 - x2 * y1
+        }),
+        0.0,
+    )
+    .abs()
+        / 2.0
+}
+
+// py: classifier/edm_features.py::_inscribed_circle @ 9682c47f4c8e
+pub fn _inscribed_circle(polygon: &[(f64, f64)]) -> Option<((f64, f64), f64)> {
+    let n = polygon.len();
+    if n < 3 {
+        return None;
+    }
+    let mut first = Vec::with_capacity(n);
+    let mut second = Vec::with_capacity(n);
+    let mut edge = Vec::with_capacity(n);
+    let mut length = Vec::with_capacity(n);
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for i in 0..n {
+        let p0 = polygon[i];
+        let p1 = polygon[(i + 1) % n];
+        first.push(p0);
+        second.push(p1);
+        let e = (p1.0 - p0.0, p1.1 - p0.1);
+        edge.push(e);
+        length.push((e.0 * e.0 + e.1 * e.1).max(1e-300));
+        low[0] = low[0].min(p0.0);
+        low[1] = low[1].min(p0.1);
+        high[0] = high[0].max(p0.0);
+        high[1] = high[1].max(p0.1);
+    }
+    let mut cell = (high[0] - low[0]).max(high[1] - low[1]) / 24.0;
+    if cell <= 0.0 {
+        return None;
+    }
+    let measure_one = |px: f64, py: f64| -> f64 {
+        let mut crossings: usize = 0;
+        let mut min_dist = f64::INFINITY;
+        for i in 0..n {
+            let f = first[i];
+            let s = second[i];
+            let e = edge[i];
+            if (f.1 > py) != (s.1 > py) {
+                let denom = if e.1 == 0.0 { 1e-300 } else { e.1 };
+                if px < e.0 * (py - f.1) / denom + f.0 {
+                    crossings += 1;
+                }
+            }
+            let t = (((px - f.0) * e.0 + (py - f.1) * e.1) / length[i]).clamp(0.0, 1.0);
+            let d = sc_np::np_hypot_scalar(px - f.0 - t * e.0, py - f.1 - t * e.1);
+            if d < min_dist {
+                min_dist = d;
+            }
+        }
+        if crossings % 2 == 1 {
+            min_dist
+        } else {
+            -1.0
+        }
+    };
+
+    let cx = ((high[0] - low[0]) / cell) as usize + 1;
+    let cy = ((high[1] - low[1]) / cell) as usize + 1;
+    let mut candidates: Vec<(f64, f64)> = Vec::with_capacity(cx * cy);
+    for ix in 0..cx {
+        for iy in 0..cy {
+            candidates.push((
+                low[0] + (ix as f64 + 0.5) * cell,
+                low[1] + (iy as f64 + 0.5) * cell,
+            ));
+        }
+    }
+    let mut best: Option<(f64, f64)> = None;
+    let mut best_distance: f64 = -1.0;
+    for _ in 0..8 {
+        let mut best_idx = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for (idx, &(px, py)) in candidates.iter().enumerate() {
+            let d = measure_one(px, py);
+            if d > best_val {
+                best_val = d;
+                best_idx = idx;
+            }
+        }
+        if best_val > best_distance {
+            best = Some(candidates[best_idx]);
+            best_distance = best_val;
+        }
+        let b = best?;
+        cell /= 3.0;
+        let mut next = Vec::with_capacity(49);
+        for ox in -3..=3 {
+            for oy in -3..=3 {
+                next.push((b.0 + (ox as f64) * cell, b.1 + (oy as f64) * cell));
+            }
+        }
+        candidates = next;
+    }
+    Some((best?, best_distance))
+}
+
+// py: classifier/edm_features.py::_facing_width @ c0444c4e0506
+pub fn _facing_width(
+    geometry: &StepGeometry,
+    face_ids: &BTreeSet<i64>,
+    direction: (f64, f64, f64),
+    tolerance: f64,
+    radial: Option<(f64, f64, f64)>,
+) -> Option<(f64, i64, i64, Option<(f64, f64, f64)>)> {
+    let planes: Vec<&FaceFeature> = face_ids
+        .iter()
+        .map(|&fid| &geometry.face_features[fid as usize])
+        .filter(|f| {
+            f.surface_type == "plane"
+                && f.oriented_normal.is_some_and(|n| {
+                    radial.is_none_or(|r| _dot(n, r).abs() < 1.0 - _ANGLE_TOLERANCE)
+                })
+        })
+        .collect();
+    let mut best: Option<(f64, i64, i64, Option<(f64, f64, f64)>)> = None;
+    for (index, &first) in planes.iter().enumerate() {
+        let fn0 = first.oriented_normal.unwrap();
+        for &second in &planes[index + 1..] {
+            let fn1 = second.oriented_normal.unwrap();
+            if _dot(fn0, fn1) > -1.0 + _ANGLE_TOLERANCE {
+                continue;
+            }
+            let gap = _dot(_sub(second.center, first.center), fn0);
+            if gap <= tolerance {
+                continue;
+            }
+            let across = _unit(_cross(fn0, direction));
+            let first_points = _face_points(geometry, &[first.index]);
+            let second_points = _face_points(geometry, &[second.index]);
+            let mut overlaps = true;
+            for axis_opt in [Some(direction), across] {
+                let Some(ax) = axis_opt else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = (_extent(&first_points, ax), _extent(&second_points, ax))
+                else {
+                    overlaps = false;
+                    continue;
+                };
+                if a.1.min(b.1) - a.0.max(b.0) <= tolerance {
+                    overlaps = false;
+                }
+            }
+            if overlaps && best.as_ref().is_none_or(|cur| gap < cur.0) {
+                best = Some((gap, first.index, second.index, across));
+            }
+        }
+    }
+    best
+}
+
+// py: classifier/edm_features.py::_profile_record @ 2f94887e4a80
+pub fn _profile_record(
+    geometry: &StepGeometry,
+    shape: &_Shape,
+    number: usize,
+    direction: (f64, f64, f64),
+    faces: &BTreeSet<i64>,
+    corners: &mut [CornerRecord],
+    closed_loop: bool,
+    polygon_data: &JsonMap<String, Value>,
+    tolerance: f64,
+) -> JsonMap<String, Value> {
+    let stations: Vec<f64> = corners.iter().map(|c| _dot(c.point, direction)).collect();
+    let low = stations
+        .iter()
+        .zip(corners.iter())
+        .map(|(&s, c)| s - c.length / 2.0)
+        .fold(f64::INFINITY, f64::min);
+    let high = stations
+        .iter()
+        .zip(corners.iter())
+        .map(|(&s, c)| s + c.length / 2.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut probe_point = corners[0].empty_point;
+    let middle = (low + high) / 2.0;
+    probe_point = _add(
+        probe_point,
+        _scale(direction, middle - _dot(probe_point, direction)),
+    );
+    let open_plus = shape.ray_hit(probe_point, direction).is_none();
+    let open_minus = shape
+        .ray_hit(probe_point, _scale(direction, -1.0))
+        .is_none();
+    let axis = if open_minus && !open_plus {
+        _scale(direction, -1.0)
+    } else {
+        direction
+    };
+    let mut approaches: Vec<JsonMap<String, Value>> = Vec::new();
+    if open_plus || open_minus {
+        let mut ap = JsonMap::new();
+        ap.insert(
+            "direction".to_string(),
+            serde_json::json!([
+                py_round(axis.0, 6),
+                py_round(axis.1, 6),
+                py_round(axis.2, 6)
+            ]),
+        );
+        ap.insert(
+            "depth_mm".to_string(),
+            serde_json::json!(py_round(high - low, 6)),
+        );
+        approaches.push(ap);
+    }
+    let bore_faces: Vec<&FaceFeature> = faces
+        .iter()
+        .map(|&fid| &geometry.face_features[fid as usize])
+        .filter(|f| _is_bore(f))
+        .collect();
+    let touching: BTreeSet<i64> = geometry
+        .face_adjacency
+        .iter()
+        .filter(|&&(a, b)| faces.contains(&a) != faces.contains(&b))
+        .map(|&(a, b)| if faces.contains(&a) { b } else { a })
+        .collect();
+    let bore_walls: Vec<&FaceFeature> = if !bore_faces.is_empty() {
+        bore_faces.clone()
+    } else {
+        touching
+            .iter()
+            .map(|&fid| &geometry.face_features[fid as usize])
+            .filter(|f| {
+                _is_bore(f)
+                    && f.axis_direction.is_some_and(|ad| {
+                        (_dot(ad, direction).abs() - 1.0).abs() < _ANGLE_TOLERANCE
+                    })
+            })
+            .collect()
+    };
+    let radial = _bore_radial(geometry, faces, &bore_walls);
+    let width = _facing_width(geometry, faces, direction, tolerance, radial);
+    if let Some((w_gap, f1_id, f2_id, Some(across))) = width {
+        let first = &geometry.face_features[f1_id as usize];
+        let second = &geometry.face_features[f2_id as usize];
+        let mut middle_point = _add(
+            first.center,
+            _scale(first.oriented_normal.unwrap(), w_gap / 2.0),
+        );
+        middle_point = _add(
+            middle_point,
+            _scale(
+                direction,
+                (low + high) / 2.0 - _dot(middle_point, direction),
+            ),
+        );
+        let wall_points = _face_points(geometry, &[first.index, second.index]);
+        if let Some(span) = _extent(&wall_points, across) {
+            for sign in [1.0, -1.0] {
+                let way = _scale(across, sign);
+                if shape.ray_hit(middle_point, way).is_none() {
+                    let mut ap = JsonMap::new();
+                    ap.insert(
+                        "direction".to_string(),
+                        serde_json::json!([
+                            py_round(way.0, 6),
+                            py_round(way.1, 6),
+                            py_round(way.2, 6)
+                        ]),
+                    );
+                    ap.insert(
+                        "depth_mm".to_string(),
+                        serde_json::json!(py_round(span.1 - span.0, 6)),
+                    );
+                    approaches.push(ap);
+                }
+            }
+        }
+    }
+    for corner in corners.iter_mut() {
+        corner.floor_option = _floor_option(geometry, shape, corner);
+        corner.open_along_axis = open_plus || open_minus;
+    }
+    let edge_ids: Vec<i64> = corners
+        .iter()
+        .flat_map(|c| c.edge_ids.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let corner_json: Vec<Value> = corners
+        .iter()
+        .map(|corner| {
+            let floor_opt_val = match &corner.floor_option {
+                Some(fo) => {
+                    let mut m = JsonMap::new();
+                    for (k, v) in fo {
+                        if let Some(f) = v.as_f64() {
+                            if v.is_f64() {
+                                m.insert(k.clone(), serde_json::json!(py_round(f, 6)));
+                            } else {
+                                m.insert(k.clone(), v.clone());
+                            }
+                        } else {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Value::Object(m)
+                }
+                None => Value::Null,
+            };
+            let mut m = JsonMap::new();
+            m.insert("type".to_string(), Value::String(corner.kind.clone()));
+            m.insert("radius_mm".to_string(), r_json(Some(corner.radius), 6));
+            m.insert("length_mm".to_string(), r_json(Some(corner.length), 6));
+            m.insert(
+                "empty_angle_deg".to_string(),
+                r_json(Some(corner.empty_angle_deg), 3),
+            );
+            m.insert("face_ids".to_string(), serde_json::json!(corner.face_ids));
+            m.insert("edge_ids".to_string(), serde_json::json!(corner.edge_ids));
+            m.insert("floor_option".to_string(), floor_opt_val);
+            Value::Object(m)
+        })
+        .collect();
+    let min_corner_r = corners
+        .iter()
+        .map(|c| c.radius)
+        .fold(f64::INFINITY, f64::min);
+    let floor_corners_only = corners.iter().all(|c| c.floor_option.is_some());
+    let sorted_faces: Vec<i64> = faces.iter().copied().collect();
+
+    let mut record = JsonMap::new();
+    record.insert(
+        "profile_id".to_string(),
+        Value::String(format!("profile:{number}")),
+    );
+    record.insert(
+        "axis".to_string(),
+        serde_json::json!([
+            py_round(axis.0, 6),
+            py_round(axis.1, 6),
+            py_round(axis.2, 6)
+        ]),
+    );
+    record.insert("through".to_string(), Value::Bool(open_plus && open_minus));
+    record.insert(
+        "open_along_axis".to_string(),
+        Value::Bool(open_plus || open_minus),
+    );
+    record.insert("closed".to_string(), Value::Bool(closed_loop));
+    record.insert("depth_mm".to_string(), r_json(Some(high - low), 6));
+    record.insert("width_mm".to_string(), r_json(width.map(|w| w.0), 6));
+    record.insert("approaches".to_string(), serde_json::json!(approaches));
+    record.insert("face_ids".to_string(), serde_json::json!(sorted_faces));
+    record.insert("edge_ids".to_string(), serde_json::json!(edge_ids));
+    record.insert("corners".to_string(), Value::Array(corner_json));
+    record.insert(
+        "min_corner_radius_mm".to_string(),
+        r_json(Some(min_corner_r), 6),
+    );
+    record.insert(
+        "floor_corners_only".to_string(),
+        Value::Bool(floor_corners_only),
+    );
+    for (k, v) in polygon_data {
+        record.insert(k.clone(), v.clone());
+    }
+    let bores: Vec<f64> = bore_faces.iter().filter_map(|f| f.radius).collect();
+    record.insert("bore".to_string(), Value::Bool(!bore_walls.is_empty()));
+    if !bores.is_empty() && closed_loop {
+        if let Some(area) = record.get("area_mm2").and_then(|v| v.as_f64()) {
+            let max_r = bores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            record.insert(
+                "area_mm2".to_string(),
+                r_json(Some((area - PI * max_r * max_r).max(0.0)), 6),
+            );
+        }
+    }
+    record
+}
+
+// py: classifier/edm_features.py::_bore_radial @ 9f5b3074809c
+pub fn _bore_radial(
+    geometry: &StepGeometry,
+    faces: &BTreeSet<i64>,
+    bore_faces: &[&FaceFeature],
+) -> Option<(f64, f64, f64)> {
+    let bore = py_max_by_key(bore_faces.iter().copied(), |face| {
+        PyFloat(face.radius.unwrap_or(0.0))
+    })?;
+    let ad = bore.axis_direction?;
+    let ao = bore.axis_origin?;
+    let centres: Vec<(f64, f64, f64)> = faces
+        .iter()
+        .filter(|&&fid| fid != bore.index)
+        .map(|&fid| geometry.face_features[fid as usize].center)
+        .collect();
+    if centres.is_empty() {
+        return None;
+    }
+    let n = centres.len() as f64;
+    let middle = (
+        py_sum_f64(centres.iter().map(|c| c.0), 0.0) / n,
+        py_sum_f64(centres.iter().map(|c| c.1), 0.0) / n,
+        py_sum_f64(centres.iter().map(|c| c.2), 0.0) / n,
+    );
+    let offset = _sub(middle, ao);
+    _unit(_sub(offset, _scale(ad, _dot(offset, ad))))
+}
+
+// py: classifier/edm_features.py::_is_bore @ 0ca4987a507f
+pub fn _is_bore(face: &FaceFeature) -> bool {
+    face.surface_type == "cylinder"
+        && face.concave == Some(true)
+        && face.angular_span.unwrap_or(0.0) > PI + _SPAN_TOLERANCE
+}
+
+// py: classifier/edm_features.py::_profiles @ 8a141ecd0af0
+pub fn _profiles(
+    geometry: &StepGeometry,
+    shape: &_Shape,
+    corners: &[CornerRecord],
+) -> Vec<JsonMap<String, Value>> {
+    let tolerance = _tolerance(geometry);
+    let join = (tolerance * 100.0).max(1e-4);
+    let mut by_axis: IndexMap<[u64; 3], ((f64, f64, f64), Vec<CornerRecord>)> = IndexMap::new();
+    for corner in corners {
+        let key = dir_key_bits(corner.axis);
+        by_axis
+            .entry(key)
+            .or_insert_with(|| (corner.axis, Vec::new()))
+            .1
+            .push(corner.clone());
+    }
+    let mut profiles: Vec<JsonMap<String, Value>> = Vec::new();
+    for (_, (direction, axis_corners)) in by_axis {
+        let members: BTreeSet<i64> = geometry
+            .face_features
+            .iter()
+            .filter(|face| _band_member(geometry, face, direction))
+            .map(|face| face.index)
+            .collect();
+        let mut links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
+        let mut soft_links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
+        for edge in _band_edges(geometry, direction, &members) {
+            let (first, second) = (edge.face_ids[0], edge.face_ids[1]);
+            links.entry(first).or_default().insert(second);
+            links.entry(second).or_default().insert(first);
+            let is_soft = edge.convexity.as_deref() == Some("concave")
+                || (edge.convexity.as_deref() != Some("convex")
+                    && !edge
+                        .face_ids
+                        .iter()
+                        .any(|&fid| geometry.face_features[fid as usize].concave == Some(false)));
+            if is_soft {
+                soft_links.entry(first).or_default().insert(second);
+                soft_links.entry(second).or_default().insert(first);
+            }
+        }
+        let corner_faces: BTreeSet<i64> = axis_corners
+            .iter()
+            .flat_map(|c| c.face_ids.iter().copied())
+            .collect();
+        let reachable_nodes: BTreeSet<i64> = members
+            .intersection(&_reach(&corner_faces, &links))
+            .copied()
+            .collect();
+        for component in _components(&reachable_nodes, &links) {
+            let mut component_corners: Vec<CornerRecord> = axis_corners
+                .iter()
+                .filter(|c| c.face_ids.iter().any(|f| component.contains(f)))
+                .cloned()
+                .collect();
+            if component_corners.is_empty() {
+                continue;
+            }
+            let mut level_point = component_corners[0].point;
+            let comp_vec: Vec<i64> = component.iter().copied().collect();
+            let Some((low, high)) = _extent(&_face_points(geometry, &comp_vec), direction) else {
+                continue;
+            };
+            let mut corner_low = f64::NEG_INFINITY;
+            let mut corner_high = f64::INFINITY;
+            for corner in &component_corners {
+                if let Some((cl, ch)) =
+                    _extent(&_face_points(geometry, &corner.face_ids), direction)
+                {
+                    corner_low = corner_low.max(cl);
+                    corner_high = corner_high.min(ch);
+                }
+            }
+            let level = if corner_high > corner_low {
+                (corner_low + corner_high) / 2.0
+            } else {
+                (low + high) / 2.0
+            };
+            level_point = _add(
+                level_point,
+                _scale(direction, level - _dot(level_point, direction)),
+            );
+            let (u, v) = _basis(direction);
+            let pieces = shape.section(level_point, direction, &component);
+            let piece_lines: Vec<Vec<(f64, f64, f64)>> =
+                pieces.iter().map(|(_, line)| line.clone()).collect();
+            let loops: Vec<Vec<(f64, f64, f64)>> = _chain(&piece_lines, join)
+                .into_iter()
+                .filter(|ch| _closed(ch, join))
+                .collect();
+            let mut probe = component_corners[0].empty_point;
+            probe = _add(probe, _scale(direction, level - _dot(probe, direction)));
+            let probe_2d = _to_2d(&[probe], level_point, u, v)[0];
+            let internal = loops
+                .iter()
+                .find(|lp| _inside(probe_2d, &_to_2d(lp, level_point, u, v)));
+            if let Some(internal) = internal {
+                let polygon = _to_2d(internal, level_point, u, v);
+                let inscribed = _inscribed_circle(&polygon);
+                let bore_faces: BTreeSet<i64> = component
+                    .iter()
+                    .copied()
+                    .filter(|&fid| _is_bore(&geometry.face_features[fid as usize]))
+                    .collect();
+                let cut = if !bore_faces.is_empty() {
+                    let mut segs = Vec::new();
+                    for (fid, line) in &pieces {
+                        if !bore_faces.contains(fid) {
+                            for w in line.windows(2) {
+                                segs.push(_norm(_sub(w[0], w[1])));
+                            }
+                        }
+                    }
+                    py_sum_f64(segs, 0.0)
+                } else {
+                    py_sum_f64(internal.windows(2).map(|w| _norm(_sub(w[0], w[1]))), 0.0)
+                };
+                let mut data = JsonMap::new();
+                data.insert("cut_length_mm".to_string(), r_json(Some(cut), 6));
+                data.insert("area_mm2".to_string(), r_json(Some(_area(&polygon)), 6));
+                data.insert("contours".to_string(), Value::from(1));
+                if let Some(((x, y), radius)) = inscribed {
+                    let centre = _add(level_point, _add(_scale(u, x), _scale(v, y)));
+                    let mut ic = JsonMap::new();
+                    ic.insert(
+                        "point".to_string(),
+                        serde_json::json!([
+                            py_round(centre.0, 6),
+                            py_round(centre.1, 6),
+                            py_round(centre.2, 6)
+                        ]),
+                    );
+                    ic.insert("radius_mm".to_string(), r_json(Some(radius), 6));
+                    data.insert("inscribed_circle".to_string(), Value::Object(ic));
+                }
+                let rec = _profile_record(
+                    geometry,
+                    shape,
+                    profiles.len() + 1,
+                    direction,
+                    &component,
+                    &mut component_corners,
+                    true,
+                    &data,
+                    tolerance,
+                );
+                profiles.push(rec);
+                continue;
+            }
+            let comp_corner_faces: BTreeSet<i64> =
+                corner_faces.intersection(&component).copied().collect();
+            let soft_nodes: BTreeSet<i64> = component
+                .intersection(&_reach(&comp_corner_faces, &soft_links))
+                .copied()
+                .collect();
+            for run in _components(&soft_nodes, &soft_links) {
+                let mut run_corners: Vec<CornerRecord> = component_corners
+                    .iter()
+                    .filter(|c| c.face_ids.iter().all(|f| run.contains(f)))
+                    .cloned()
+                    .collect();
+                if run_corners.is_empty() {
+                    continue;
+                }
+                let lines: Vec<Vec<(f64, f64, f64)>> = shape
+                    .section(level_point, direction, &run)
+                    .into_iter()
+                    .map(|(_, line)| line)
+                    .collect();
+                let chains = _chain(&lines, join);
+                let length = py_sum_f64(
+                    chains
+                        .iter()
+                        .flat_map(|ch| ch.windows(2).map(|w| _norm(_sub(w[0], w[1])))),
+                    0.0,
+                );
+                let area = py_sum_f64(
+                    chains
+                        .iter()
+                        .filter(|ch| ch.len() >= 3)
+                        .map(|ch| _area(&_to_2d(ch, level_point, u, v))),
+                    0.0,
+                );
+                let mut data = JsonMap::new();
+                data.insert("cut_length_mm".to_string(), r_json(Some(length), 6));
+                data.insert("area_mm2".to_string(), r_json(Some(area), 6));
+                data.insert("contours".to_string(), Value::from(1));
+                let rec = _profile_record(
+                    geometry,
+                    shape,
+                    profiles.len() + 1,
+                    direction,
+                    &run,
+                    &mut run_corners,
+                    false,
+                    &data,
+                    tolerance,
+                );
+                profiles.push(rec);
+            }
+        }
+    }
+    profiles
+}
+
+// py: classifier/edm_features.py::_reach @ 87082abcdde9
+pub fn _reach(start: &BTreeSet<i64>, links: &IndexMap<i64, BTreeSet<i64>>) -> BTreeSet<i64> {
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    let mut queue: VecDeque<i64> = start.iter().copied().collect();
+    while let Some(current) = queue.pop_front() {
+        if !seen.insert(current) {
+            continue;
+        }
+        if let Some(nbrs) = links.get(&current) {
+            for &n in nbrs {
+                if !seen.contains(&n) {
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+    seen
+}
+
+// ---------------------------------------------------------------------------
+// Teeth
+
+// py: classifier/edm_features.py::_radial @ 828309c7d961
+pub fn _radial(point: (f64, f64, f64), origin: (f64, f64, f64), direction: (f64, f64, f64)) -> f64 {
+    let offset = _sub(point, origin);
+    _norm(_sub(offset, _scale(direction, _dot(offset, direction))))
+}
+
+// py: classifier/edm_features.py::_tooth_region @ 40261086d41b
+pub fn _tooth_region(
+    geometry: &StepGeometry,
+    pattern: &JsonMap<String, Value>,
+    direction: (f64, f64, f64),
+) -> BTreeSet<i64> {
+    let mut region: BTreeSet<i64> = pattern
+        .get("face_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default();
+    let initial: Vec<i64> = region.iter().copied().collect();
+    for face_id in initial {
+        if let Some(edge_ids) = geometry.face_edges.get(&face_id) {
+            for &edge_id in edge_ids {
+                for &other in &geometry.edge_features[edge_id as usize].face_ids {
+                    let face = &geometry.face_features[other as usize];
+                    if face.surface_type == "plane"
+                        && face
+                            .normal
+                            .is_some_and(|n| _dot(n, direction).abs() > 1.0 - _ANGLE_TOLERANCE)
+                    {
+                        continue;
+                    }
+                    if face.surface_type == "cylinder"
+                        && face.angular_span.unwrap_or(0.0) >= 2.0 * PI - _SPAN_TOLERANCE
+                    {
+                        continue;
+                    }
+                    region.insert(other);
+                }
+            }
+        }
+    }
+    region
+}
+
+fn json_t3(val: Option<&Value>) -> Option<(f64, f64, f64)> {
+    let arr = val?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    Some((arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?))
+}
+
+// py: classifier/edm_features.py::tooth_side @ 8de74a4f12ca
+pub fn tooth_side(
+    geometry: &StepGeometry,
+    pattern: &JsonMap<String, Value>,
+) -> Option<&'static str> {
+    let origin = json_t3(pattern.get("axis_origin"))?;
+    let direction = json_t3(pattern.get("axis_direction"))?;
+    let has_faces = pattern
+        .get("face_ids")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if !has_faces {
+        return None;
+    }
+    let region = _tooth_region(geometry, pattern, direction);
+    let mut concave_r: Vec<f64> = Vec::new();
+    let mut convex_r: Vec<f64> = Vec::new();
+    let region_edges: BTreeSet<i64> = region
+        .iter()
+        .filter_map(|fid| geometry.face_edges.get(fid))
+        .flat_map(|edges| edges.iter().copied())
+        .collect();
+    for edge_id in region_edges {
+        let edge = &geometry.edge_features[edge_id as usize];
+        if let Some(line) = _line_direction(geometry, edge) {
+            if _parallel(line, direction) {
+                match edge.convexity.as_deref() {
+                    Some("concave") => concave_r.push(_radial(edge.center, origin, direction)),
+                    Some("convex") => convex_r.push(_radial(edge.center, origin, direction)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !concave_r.is_empty() && !convex_r.is_empty() {
+        let concave = py_sum_f64(concave_r.iter().copied(), 0.0) / (concave_r.len() as f64);
+        let convex = py_sum_f64(convex_r.iter().copied(), 0.0) / (convex_r.len() as f64);
+        return Some(if concave < convex {
+            "external"
+        } else {
+            "internal"
+        });
+    }
+    let sides: BTreeSet<bool> = region
+        .iter()
+        .filter_map(|&fid| {
+            let f = &geometry.face_features[fid as usize];
+            if f.surface_type == "cylinder"
+                && f.axis_direction.is_some_and(|ad| _parallel(ad, direction))
+            {
+                f.concave
+            } else {
+                None
+            }
+        })
+        .collect();
+    if sides.len() == 1 {
+        let is_concave = *sides.iter().next().unwrap();
+        return Some(if is_concave { "internal" } else { "external" });
+    }
+    None
+}
+
+// py: classifier/edm_features.py::_teeth_at_outside @ 4236164c4237
+pub fn _teeth_at_outside(
+    geometry: &StepGeometry,
+    origin: (f64, f64, f64),
+    direction: (f64, f64, f64),
+    points: &[(f64, f64, f64)],
+) -> bool {
+    let tips = points
+        .iter()
+        .map(|&pt| _radial(pt, origin, direction))
+        .reduce(f64::max);
+    let largest = geometry
+        .vertex_points
+        .values()
+        .map(|&pt| _radial(pt, origin, direction))
+        .reduce(f64::max);
+    match (tips, largest) {
+        (Some(t), Some(l)) => t >= l - _tolerance(geometry) * 10.0,
+        _ => false,
+    }
+}
+
+// py: classifier/edm_features.py::_circle_fit @ bb4d7dfabdf7
+pub fn _circle_fit(points: &[(f64, f64)]) -> Option<((f64, f64), f64)> {
+    let n = points.len();
+    if n < 3 {
+        return None;
+    }
+    let nf = n as f64;
+    let mx = py_sum_f64(points.iter().map(|p| p.0), 0.0) / nf;
+    let my = py_sum_f64(points.iter().map(|p| p.1), 0.0) / nf;
+    let suu = py_sum_f64(points.iter().map(|p| (p.0 - mx).powi(2)), 0.0);
+    let svv = py_sum_f64(points.iter().map(|p| (p.1 - my).powi(2)), 0.0);
+    let suv = py_sum_f64(points.iter().map(|p| (p.0 - mx) * (p.1 - my)), 0.0);
+    let suuu = py_sum_f64(points.iter().map(|p| (p.0 - mx).powi(3)), 0.0);
+    let svvv = py_sum_f64(points.iter().map(|p| (p.1 - my).powi(3)), 0.0);
+    let suvv = py_sum_f64(points.iter().map(|p| (p.0 - mx) * (p.1 - my).powi(2)), 0.0);
+    let svuu = py_sum_f64(points.iter().map(|p| (p.1 - my) * (p.0 - mx).powi(2)), 0.0);
+    let determinant = suu * svv - suv * suv;
+    if determinant.abs() <= 1e-18 {
+        return None;
+    }
+    let a = (0.5 * (suuu + suvv) * svv - 0.5 * (svvv + svuu) * suv) / determinant;
+    let b = (0.5 * (svvv + svuu) * suu - 0.5 * (suuu + suvv) * suv) / determinant;
+    let centre = (a + mx, b + my);
+    let radius = py_sum_f64(
+        points
+            .iter()
+            .map(|p| sc_py::py_hypot(p.0 - centre.0, p.1 - centre.1)),
+        0.0,
+    ) / nf;
+    Some((centre, radius))
+}
+
+// py: classifier/edm_features.py::_axis_key @ 2786587dd580
+pub fn _axis_key(origin: (f64, f64, f64), direction: (f64, f64, f64)) -> AxisKey {
+    let dir = _canonical(_unit(direction).unwrap_or(direction));
+    let foot = _sub(origin, _scale(dir, _dot(origin, dir)));
+    (
+        [
+            py_round0(py_round(dir.0, 6) * 1e6).unwrap_or(0),
+            py_round0(py_round(dir.1, 6) * 1e6).unwrap_or(0),
+            py_round0(py_round(dir.2, 6) * 1e6).unwrap_or(0),
+        ],
+        [
+            py_round0(py_round(foot.0, 3) * 1e3).unwrap_or(0),
+            py_round0(py_round(foot.1, 3) * 1e3).unwrap_or(0),
+            py_round0(py_round(foot.2, 3) * 1e3).unwrap_or(0),
+        ],
+    )
+}
+
+// py: classifier/edm_features.py::_ring_patterns @ 829dfc819aed
+pub fn _ring_patterns(
+    geometry: &StepGeometry,
+    known_axes: &mut BTreeSet<AxisKey>,
+) -> Vec<JsonMap<String, Value>> {
+    let diagonal = _diagonal(geometry);
+    let tolerance = _tolerance(geometry);
+    let area_tol = (diagonal * diagonal * 1e-6).max(1e-12);
+    let mut groups: IndexMap<(String, i64, i64), Vec<&FaceFeature>> = IndexMap::new();
+    for face in &geometry.face_features {
+        if matches!(
+            face.surface_type.as_str(),
+            "other" | "bspline" | "extrusion"
+        ) || (face.surface_type == "cylinder"
+            && face.angular_span.unwrap_or(0.0) < PI - _SPAN_TOLERANCE)
+        {
+            let a_key = py_round0(face.area / area_tol).unwrap_or(0);
+            let r_key = py_round0(py_round(face.radius.unwrap_or(0.0), 4) * 1e4).unwrap_or(0);
+            groups
+                .entry((face.surface_type.clone(), a_key, r_key))
+                .or_default()
+                .push(face);
+        }
+    }
+    let mut patterns: Vec<JsonMap<String, Value>> = Vec::new();
+    let two_pi = 2.0 * PI;
+    for (_, members) in groups {
+        if members.len() < 6 {
+            continue;
+        }
+        let mut directions: Vec<(f64, f64, f64)> = Vec::new();
+        for &face in &members {
+            if let Some(edge_ids) = geometry.face_edges.get(&face.index) {
+                for &edge in edge_ids {
+                    if let Some(line) =
+                        _line_direction(geometry, &geometry.edge_features[edge as usize])
+                    {
+                        directions.push(line);
+                    }
+                }
+            }
+        }
+        if directions.is_empty() {
+            continue;
+        }
+        let direction = _canonical(directions[0]);
+        if directions
+            .iter()
+            .filter(|&&line| _parallel(line, direction))
+            .count()
+            < members.len()
+        {
+            continue;
+        }
+        let (u, v) = _basis(direction);
+        let flat: Vec<(f64, f64)> = members
+            .iter()
+            .map(|f| (_dot(f.center, u), _dot(f.center, v)))
+            .collect();
+        let Some(((cx, cy), radius)) = _circle_fit(&flat) else {
+            continue;
+        };
+        if radius <= tolerance * 100.0
+            || flat
+                .iter()
+                .any(|&(x, y)| (sc_py::py_hypot(x - cx, y - cy) - radius).abs() > radius * 1e-3)
+        {
+            continue;
+        }
+        let angles: Vec<f64> = flat
+            .iter()
+            .map(|&(x, y)| py_mod_f64((y - cy).atan2(x - cx), two_pi).unwrap_or(0.0))
+            .collect();
+        let Some(count) = _angular_repeat_count(&angles) else {
+            continue;
+        };
+        let level = py_sum_f64(members.iter().map(|f| _dot(f.center, direction)), 0.0)
+            / (members.len() as f64);
+        let origin = _add(_add(_scale(u, cx), _scale(v, cy)), _scale(direction, level));
+        let key = _axis_key(origin, direction);
+        if known_axes.contains(&key) {
+            continue;
+        }
+        let mut member_ids: Vec<i64> = members.iter().map(|f| f.index).collect();
+        member_ids.sort();
+        let span = _extent(&_face_points(geometry, &member_ids), direction);
+        let mut m = JsonMap::new();
+        m.insert(
+            "id".to_string(),
+            Value::String(format!("gear_teeth:{}", member_ids[0])),
+        );
+        m.insert("kind".to_string(), Value::String("gear_teeth".to_string()));
+        m.insert("N".to_string(), Value::from(count));
+        m.insert("face_ids".to_string(), serde_json::json!(member_ids));
+        m.insert("axis_origin".to_string(), serde_json::json!(origin));
+        m.insert("axis_direction".to_string(), serde_json::json!(direction));
+        m.insert("pitch_diameter_estimate_mm".to_string(), Value::Null);
+        m.insert(
+            "face_width_mm".to_string(),
+            r_json(span.map(|(lo, hi)| hi - lo), 6),
+        );
+        patterns.push(m);
+        known_axes.insert(key);
+    }
+    patterns
+}
+
+// py: classifier/edm_features.py::_side_by_material @ 2a268ecf3513
+pub fn _side_by_material(
+    shape: &_Shape,
+    origin: (f64, f64, f64),
+    direction: (f64, f64, f64),
+    points: &[(f64, f64, f64)],
+    span: Option<(f64, f64)>,
+) -> Option<&'static str> {
+    let span = span?;
+    if points.is_empty() {
+        return None;
+    }
+    let mut radii: Vec<(f64, (f64, f64, f64))> = points
+        .iter()
+        .map(|&pt| (_radial(pt, origin, direction), pt))
+        .collect();
+    radii = py_sorted_by_key(radii, |item| PyFloat(item.0), false);
+    let inner = radii[0].0;
+    let outer = radii.last().unwrap().0;
+    if outer - inner <= 1e-9 {
+        return None;
+    }
+    let axis_point = _add(
+        origin,
+        _scale(direction, _dot(_sub(radii[0].1, origin), direction)),
+    );
+    let radial = _unit(_sub(radii[0].1, axis_point))?;
+    let middle = (span.0 + span.1) / 2.0;
+    let centre = _add(origin, _scale(direction, middle - _dot(origin, direction)));
+    let probe = _add(centre, _scale(radial, inner - (outer - inner) * 0.1));
+    let inside = shape.in_material(probe)?;
+    Some(if inside { "external" } else { "internal" })
+}
+
+// py: classifier/edm_features.py::_teeth @ 18d659d5c6d3
+pub fn _teeth(
+    geometry: &StepGeometry,
+    shape: &_Shape,
+    spin_test: Option<&JsonMap<String, Value>>,
+) -> Vec<JsonMap<String, Value>> {
+    let mut teeth: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut patterns: Vec<JsonMap<String, Value>> = spin_test
+        .and_then(|st| st.get("manufacturing_features"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_object().cloned())
+                .filter(|p| {
+                    p.get("kind").and_then(|v| v.as_str()) == Some("gear_teeth")
+                        && json_t3(p.get("axis_origin")).is_some()
+                        && json_t3(p.get("axis_direction")).is_some()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut known: BTreeSet<AxisKey> = patterns
+        .iter()
+        .filter_map(|p| {
+            Some(_axis_key(
+                json_t3(p.get("axis_origin"))?,
+                json_t3(p.get("axis_direction"))?,
+            ))
+        })
+        .collect();
+    patterns.extend(_ring_patterns(geometry, &mut known));
+
+    for pattern in patterns {
+        if pattern.get("kind").and_then(|v| v.as_str()) != Some("gear_teeth") {
+            continue;
+        }
+        let Some(raw_fids) = pattern
+            .get("face_ids")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let Some(origin) = json_t3(pattern.get("axis_origin")) else {
+            continue;
+        };
+        let Some(raw_dir) = json_t3(pattern.get("axis_direction")) else {
+            continue;
+        };
+        let Some(direction) = _unit(raw_dir) else {
+            continue;
+        };
+        let mut face_ids: Vec<i64> = raw_fids.iter().filter_map(|v| v.as_i64()).collect();
+        face_ids.sort();
+        let span = _extent(&_face_points(geometry, &face_ids), direction);
+        let region = _tooth_region(geometry, &pattern, direction);
+        let region_vec: Vec<i64> = region.iter().copied().collect();
+        let mut sampled: Vec<(f64, f64, f64)> = Vec::new();
+        for &fid in &region_vec {
+            if let Some(edge_ids) = geometry.face_edges.get(&fid) {
+                for &edge in edge_ids {
+                    sampled.extend(shape.edge_points(edge, 9));
+                }
+            }
+        }
+        if sampled.is_empty() {
+            sampled = _face_points(geometry, &region_vec);
+        }
+        let points: Vec<(f64, f64, f64)> = sampled
+            .into_iter()
+            .filter(|&pt| {
+                span.is_none_or(|(lo, hi)| {
+                    let z = _dot(pt, direction);
+                    z >= lo - 1e-6 && z <= hi + 1e-6
+                })
+            })
+            .collect();
+        let side: Option<String> = pattern
+            .get("side")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                if _teeth_at_outside(geometry, origin, direction, &points) {
+                    Some("external".to_string())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                _side_by_material(shape, origin, direction, &points, span).map(str::to_string)
+            })
+            .or_else(|| tooth_side(geometry, &pattern).map(str::to_string));
+
+        let radii: Vec<f64> = points
+            .iter()
+            .map(|&pt| _radial(pt, origin, direction))
+            .collect();
+        let count = pattern.get("N").and_then(|v| v.as_i64()).unwrap_or(0);
+        let diameter: Option<f64> = pattern
+            .get("pitch_diameter_estimate_mm")
+            .and_then(|v| v.as_f64())
+            .filter(|&d| d != 0.0)
+            .or_else(|| {
+                if radii.is_empty() {
+                    None
+                } else {
+                    let rmin = radii.iter().copied().fold(f64::INFINITY, f64::min);
+                    let rmax = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    _r(Some(rmin + rmax), 6)
+                }
+            });
+        let mut through: Option<bool> = None;
+        if !radii.is_empty() && span.is_some() && count > 0 {
+            let (s0, s1) = span.unwrap();
+            let middle = (s0 + s1) / 2.0;
+            let centre = _add(origin, _scale(direction, middle - _dot(origin, direction)));
+            let (u, v) = _basis(direction);
+            let rmin = radii.iter().copied().fold(f64::INFINITY, f64::min);
+            let rmax = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let ring = (rmin + rmax) / 2.0;
+            let mut is_through = false;
+            for k in 0..(4 * count) {
+                let angle = (k as f64) * PI / (2.0 * count as f64);
+                let probe = _add(
+                    centre,
+                    _add(_scale(u, ring * angle.cos()), _scale(v, ring * angle.sin())),
+                );
+                if shape.ray_hit(probe, direction).is_none()
+                    && shape.ray_hit(probe, _scale(direction, -1.0)).is_none()
+                {
+                    is_through = true;
+                    break;
+                }
+            }
+            through = Some(is_through);
+        }
+        let (root, tip) = if radii.is_empty() {
+            (None, None)
+        } else {
+            let rmin = radii.iter().copied().fold(f64::INFINITY, f64::min);
+            let rmax = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if side.as_deref() == Some("internal") {
+                (Some(rmax), Some(rmin))
+            } else {
+                (Some(rmin), Some(rmax))
+            }
+        };
+        let face_width = pattern.get("face_width_mm").and_then(|v| v.as_f64());
+        if let (Some(fw), Some(diam)) = (face_width, diameter) {
+            if fw != 0.0
+                && diam != 0.0
+                && count > 0
+                && fw < _MIN_FACE_WIDTH_MODULES * diam / (count as f64)
+            {
+                continue;
+            }
+        }
+        let region_edges: Vec<i64> = region
+            .iter()
+            .filter_map(|fid| geometry.face_edges.get(fid))
+            .flat_map(|edges| edges.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut item = JsonMap::new();
+        item.insert(
+            "pattern_id".to_string(),
+            pattern.get("id").cloned().unwrap_or(Value::Null),
+        );
+        item.insert(
+            "side".to_string(),
+            match side {
+                Some(s) => Value::String(s),
+                None => Value::Null,
+            },
+        );
+        item.insert("count".to_string(), Value::from(count));
+        item.insert(
+            "pitch_diameter_estimate_mm".to_string(),
+            match diameter {
+                Some(d) => serde_json::json!(d),
+                None => Value::Null,
+            },
+        );
+        item.insert(
+            "module_estimate_mm".to_string(),
+            if let Some(d) = diameter.filter(|&d| d != 0.0 && count > 0) {
+                r_json(Some(d / (count as f64)), 6)
+            } else {
+                Value::Null
+            },
+        );
+        item.insert(
+            "face_width_mm".to_string(),
+            pattern.get("face_width_mm").cloned().unwrap_or(Value::Null),
+        );
+        item.insert("root_radius_mm".to_string(), r_json(root, 6));
+        item.insert("tip_radius_mm".to_string(), r_json(tip, 6));
+        item.insert(
+            "axis".to_string(),
+            serde_json::json!([
+                py_round(direction.0, 6),
+                py_round(direction.1, 6),
+                py_round(direction.2, 6)
+            ]),
+        );
+        item.insert(
+            "axis_origin".to_string(),
+            serde_json::json!([
+                py_round(origin.0, 6),
+                py_round(origin.1, 6),
+                py_round(origin.2, 6)
+            ]),
+        );
+        item.insert(
+            "through".to_string(),
+            match through {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
+            },
+        );
+        item.insert("face_ids".to_string(), serde_json::json!(region_vec));
+        item.insert("edge_ids".to_string(), serde_json::json!(region_edges));
+        teeth.push(item);
+    }
+    teeth
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: geometry
+
+// py: classifier/edm_features.py::detect_edm_geometry @ 5b08232b663e
+pub fn detect_edm_geometry(
+    geometry: &StepGeometry,
+    spin_test: Option<&JsonMap<String, Value>>,
+) -> ScResult<JsonMap<String, Value>> {
+    let shape = _Shape::__init__(geometry);
+    let teeth = _teeth(geometry, &shape, spin_test);
+    let tooth_faces: BTreeSet<i64> = teeth
+        .iter()
+        .filter_map(|item| item.get("face_ids").and_then(|v| v.as_array()))
+        .flat_map(|arr| arr.iter().filter_map(|v| v.as_i64()))
+        .collect();
+    let corners: Vec<CornerRecord> = _corners(geometry, &shape)
+        .into_iter()
+        .filter(|corner| !corner.face_ids.iter().any(|f| tooth_faces.contains(f)))
+        .collect();
+    let mut profiles = if corners.is_empty() {
+        Vec::new()
+    } else {
+        _profiles(geometry, &shape, &corners)
+    };
+    // py: `shape.mesh()` raises RuntimeError in _teeth, _corners or _profiles (no try there).
+    if let Some(exc) = shape.mesh_error.lock().unwrap().take() {
+        return Err(exc);
+    }
+    let tol = _tolerance(geometry);
+    let full_holes = _full_hole_keys(geometry, tol);
+    let hole_faces: BTreeSet<i64> = geometry
+        .face_features
+        .iter()
+        .filter(|face| {
+            face.surface_type == "cylinder"
+                && face.concave == Some(true)
+                && face.axis_direction.is_some()
+                && face.axis_origin.is_some()
+                && face.radius.is_some_and(|r| r != 0.0)
+                && full_holes.contains(&_cylinder_key(face, tol))
+        })
+        .map(|face| face.index)
+        .collect();
+    let rest = detect_rest_levels(geometry, &corners, &hole_faces);
+    for profile in &mut profiles {
+        let p_faces: BTreeSet<i64> = profile
+            .get("face_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        let is_teeth = !tooth_faces.is_disjoint(&p_faces);
+        let is_bore = profile
+            .get("bore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let has_width = profile.get("width_mm").is_some_and(|v| !v.is_null());
+        profile.insert("teeth".to_string(), Value::Bool(is_teeth));
+        profile.insert(
+            "keyway".to_string(),
+            Value::Bool(is_bore && has_width && !is_teeth),
+        );
+    }
+    let mut out = JsonMap::new();
+    out.insert(
+        "version".to_string(),
+        Value::String(EDM_FEATURES_VERSION.to_string()),
+    );
+    out.insert("profiles".to_string(), serde_json::json!(profiles));
+    out.insert("teeth".to_string(), serde_json::json!(teeth));
+    out.insert("rest".to_string(), Value::Object(rest));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: the verdict against the owned cutters
+
+// py: classifier/edm_features.py::_number @ 4111f7b42aba
+pub fn _number(value: Option<&Value>) -> Option<f64> {
+    let v = value?;
+    if v.is_boolean() {
+        return None;
+    }
+    let number = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if number.is_finite() && number > 0.0 {
+        Some(number)
+    } else {
+        None
+    }
+}
+
+// py: classifier/edm_features.py::parse_owned_cutters @ 385a99900aa3
+pub fn parse_owned_cutters(raw: Option<&Value>) -> ScResult<Option<Vec<JsonMap<String, Value>>>> {
+    let Some(raw_val) = raw else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(None);
+    }
+    let parsed_storage: Value;
+    let list_val: &Value = if let Some(s) = raw_val.as_str() {
+        parsed_storage = serde_json::from_str(s).map_err(|_| {
+            ScError::ValueError("owned_milling_cutters must be a JSON list".to_string())
+        })?;
+        &parsed_storage
+    } else {
+        raw_val
+    };
+    let Some(items) = list_val.as_array() else {
+        return Err(ScError::ValueError(
+            "owned_milling_cutters must be a JSON list".to_string(),
+        ));
+    };
+    let mut cutters = Vec::new();
+    for item_val in items {
+        let Some(item) = item_val.as_object() else {
+            continue;
+        };
+        let mut category = item
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if category == "indexable_end_mill" {
+            category = END_MILL.to_string();
+        }
+        let diameter_mm = _number(item.get("diameter_mm"));
+        if (category == END_MILL || category == DRILL) && diameter_mm.is_none() {
+            continue;
+        }
+        let mut cutter = JsonMap::new();
+        cutter.insert(
+            "id".to_string(),
+            item.get("id").cloned().unwrap_or(Value::Null),
+        );
+        cutter.insert("category".to_string(), Value::String(category));
+        cutter.insert(
+            "name".to_string(),
+            item.get("name").cloned().unwrap_or(Value::Null),
+        );
+        cutter.insert(
+            "diameter_mm".to_string(),
+            match diameter_mm {
+                Some(v) => serde_json::json!(v),
+                None => Value::Null,
+            },
+        );
+        cutter.insert(
+            "reach_mm".to_string(),
+            match _number(item.get("reach_mm")) {
+                Some(v) => serde_json::json!(v),
+                None => Value::Null,
+            },
+        );
+        cutter.insert(
+            "width_mm".to_string(),
+            match _number(item.get("width_mm")) {
+                Some(v) => serde_json::json!(v),
+                None => Value::Null,
+            },
+        );
+        cutter.insert(
+            "module_mm".to_string(),
+            match _number(item.get("module_mm")) {
+                Some(v) => serde_json::json!(v),
+                None => Value::Null,
+            },
+        );
+        cutter.insert(
+            "max_hardness_hrc".to_string(),
+            match _number(item.get("max_hardness_hrc")) {
+                Some(v) => serde_json::json!(v),
+                None => Value::Null,
+            },
+        );
+        cutters.push(cutter);
+    }
+    Ok(Some(cutters))
+}
+
+// py: classifier/edm_features.py::_tool @ fbf401007277
+pub fn _tool(cutter: Option<&JsonMap<String, Value>>) -> Value {
+    let Some(c) = cutter else {
+        return Value::Null;
+    };
+    let mut out = JsonMap::new();
+    out.insert(
+        "id".to_string(),
+        c.get("id").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "kind".to_string(),
+        c.get("category").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "diameter_mm".to_string(),
+        c.get("diameter_mm").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "reach_mm".to_string(),
+        c.get("reach_mm").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(w) = c
+        .get("width_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v != 0.0)
+    {
+        out.insert("width_mm".to_string(), serde_json::json!(w));
+    }
+    if let Some(m) = c
+        .get("module_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v != 0.0)
+    {
+        out.insert("module_mm".to_string(), serde_json::json!(m));
+    }
+    Value::Object(out)
+}
+
+// py: classifier/edm_features.py::_usable @ 09862c79f1e2
+pub fn _usable(
+    cutters: &[JsonMap<String, Value>],
+    hardness_hrc: Option<f64>,
+) -> Vec<JsonMap<String, Value>> {
+    cutters
+        .iter()
+        .filter(|cutter| {
+            let Some(h) = hardness_hrc else {
+                return true;
+            };
+            let Some(max_h) = cutter.get("max_hardness_hrc").and_then(|v| v.as_f64()) else {
+                return true;
+            };
+            max_h >= h
+        })
+        .cloned()
+        .collect()
+}
+
+// py: classifier/edm_features.py::_reaches @ 7f93f52528c8
+pub fn _reaches(cutter: &JsonMap<String, Value>, depth: Option<f64>) -> bool {
+    let Some(depth) = depth else {
+        return true;
+    };
+    let Some(reach) = cutter.get("reach_mm").and_then(|v| v.as_f64()) else {
+        return true;
+    };
+    reach >= depth - 1e-6
+}
+
+fn cutter_diam(c: &JsonMap<String, Value>) -> f64 {
+    c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(0.0)
+}
+
+// py: classifier/edm_features.py::_profile_verdict @ 6b98f855e667
+pub fn _profile_verdict(
+    profile: &JsonMap<String, Value>,
+    mills: &[JsonMap<String, Value>],
+) -> Option<JsonMap<String, Value>> {
+    let width = profile.get("width_mm").and_then(|v| v.as_f64());
+    let fitting: Vec<&JsonMap<String, Value>> = mills
+        .iter()
+        .filter(|mill| width.is_none_or(|w| cutter_diam(mill) <= w + 1e-6))
+        .collect();
+    if let Some(w) = width {
+        if fitting.is_empty() {
+            let smallest = py_min_by_key(mills.iter(), |m| PyFloat(cutter_diam(m)));
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String("slot_width_below_tool".to_string()),
+            );
+            out.insert("value".to_string(), serde_json::json!(w));
+            out.insert(
+                "limit".to_string(),
+                smallest
+                    .and_then(|s| s.get("diameter_mm").cloned())
+                    .unwrap_or(Value::Null),
+            );
+            out.insert("tool".to_string(), _tool(smallest));
+            return Some(out);
+        }
+    }
+    let approaches = profile
+        .get("approaches")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let closed = profile
+        .get("closed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let slot_like = closed || width.is_some();
+    if slot_like && approaches.is_empty() && !_floor_reached(profile) {
+        let mut out = JsonMap::new();
+        out.insert(
+            "rule".to_string(),
+            Value::String("no_tool_access".to_string()),
+        );
+        out.insert("value".to_string(), Value::Null);
+        out.insert("limit".to_string(), Value::Null);
+        out.insert("tool".to_string(), Value::Null);
+        return Some(out);
+    }
+    let depth = if slot_like {
+        approaches
+            .iter()
+            .filter_map(|a| a.get("depth_mm").and_then(|v| v.as_f64()))
+            .reduce(f64::min)
+    } else {
+        None
+    };
+    if let Some(d) = depth {
+        if !fitting.iter().any(|mill| _reaches(mill, Some(d))) {
+            let longest = py_max_by_key(fitting.iter().copied(), |m| {
+                PyFloat(m.get("reach_mm").and_then(|v| v.as_f64()).unwrap_or(0.0))
+            });
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String("depth_beyond_reach".to_string()),
+            );
+            out.insert("value".to_string(), serde_json::json!(d));
+            out.insert(
+                "limit".to_string(),
+                longest
+                    .and_then(|l| l.get("reach_mm").cloned())
+                    .unwrap_or(Value::Null),
+            );
+            out.insert("tool".to_string(), _tool(longest));
+            return Some(out);
+        }
+    }
+    let open_along_axis = profile
+        .get("open_along_axis")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let corners_arr = profile
+        .get("corners")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut failing: Vec<JsonMap<String, Value>> = Vec::new();
+    for corner_val in corners_arr {
+        let Some(corner) = corner_val.as_object() else {
+            continue;
+        };
+        if let Some(option) = corner.get("floor_option").and_then(|v| v.as_object()) {
+            let opt_depth = option.get("depth_mm").and_then(|v| v.as_f64());
+            let opt_width = option.get("width_mm").and_then(|v| v.as_f64());
+            if mills.iter().any(|mill| {
+                _reaches(mill, opt_depth)
+                    && opt_width.is_none_or(|ow| cutter_diam(mill) <= ow + 1e-6)
+            }) {
+                continue;
+            }
+        }
+        let reach = corner.get("length_mm").and_then(|v| v.as_f64());
+        let c_rad = corner
+            .get("radius_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if open_along_axis
+            && fitting
+                .iter()
+                .any(|mill| cutter_diam(mill) / 2.0 <= c_rad + 1e-6 && _reaches(mill, reach))
+        {
+            continue;
+        }
+        failing.push(corner.clone());
+    }
+    if failing.is_empty() {
+        return None;
+    }
+    let corner = py_min_by_key(failing, |item| {
+        PyFloat(
+            item.get("radius_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+        )
+    })
+    .unwrap();
+    let candidates: Vec<&JsonMap<String, Value>> = if open_along_axis {
+        let c_len = corner.get("length_mm").and_then(|v| v.as_f64());
+        fitting
+            .iter()
+            .copied()
+            .filter(|mill| _reaches(mill, c_len))
+            .collect()
+    } else if !slot_like {
+        fitting
+    } else {
+        Vec::new()
+    };
+    let smallest = py_min_by_key(candidates, |m| PyFloat(cutter_diam(m)));
+    let mut out = JsonMap::new();
+    out.insert(
+        "rule".to_string(),
+        Value::String("corner_radius_below_tool".to_string()),
+    );
+    out.insert(
+        "value".to_string(),
+        corner.get("radius_mm").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "limit".to_string(),
+        r_json(smallest.map(|s| cutter_diam(s) / 2.0), 6),
+    );
+    out.insert("tool".to_string(), _tool(smallest));
+    out.insert("corner".to_string(), Value::Object(corner));
+    Some(out)
+}
+
+// py: classifier/edm_features.py::_floor_reached @ 48dd6a16002c
+pub fn _floor_reached(profile: &JsonMap<String, Value>) -> bool {
+    let Some(corners) = profile
+        .get("corners")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    else {
+        return false;
+    };
+    corners.iter().all(|c| {
+        c.as_object()
+            .and_then(|m| m.get("floor_option"))
+            .is_some_and(|v| !v.is_null())
+    })
+}
+
+// py: classifier/edm_features.py::_certain_verdict @ f944a977c955
+pub fn _certain_verdict(profile: &JsonMap<String, Value>) -> Option<JsonMap<String, Value>> {
+    let closed = profile
+        .get("closed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let slot_like = closed || profile.get("width_mm").is_some_and(|v| !v.is_null());
+    let has_approaches = profile
+        .get("approaches")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if slot_like && !has_approaches && !_floor_reached(profile) {
+        let mut out = JsonMap::new();
+        out.insert(
+            "rule".to_string(),
+            Value::String("no_tool_access".to_string()),
+        );
+        out.insert("value".to_string(), Value::Null);
+        out.insert("limit".to_string(), Value::Null);
+        out.insert("tool".to_string(), Value::Null);
+        return Some(out);
+    }
+    if let Some(corners) = profile.get("corners").and_then(|v| v.as_array()) {
+        for corner_val in corners {
+            let Some(corner) = corner_val.as_object() else {
+                continue;
+            };
+            let r = corner
+                .get("radius_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            let no_floor = corner.get("floor_option").is_none_or(|v| v.is_null());
+            if r <= 1e-9 && no_floor {
+                let mut out = JsonMap::new();
+                out.insert(
+                    "rule".to_string(),
+                    Value::String("corner_radius_below_tool".to_string()),
+                );
+                out.insert("value".to_string(), serde_json::json!(0.0));
+                out.insert("limit".to_string(), Value::Null);
+                out.insert("tool".to_string(), Value::Null);
+                out.insert("corner".to_string(), Value::Object(corner.clone()));
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+// py: classifier/edm_features.py::_corner_leftover @ b9ce794062fa
+pub fn _corner_leftover(corner: &JsonMap<String, Value>, tool_radius: Option<f64>) -> (f64, f64) {
+    let deg = corner
+        .get("empty_angle_deg")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v != 0.0)
+        .unwrap_or(90.0);
+    let angle = deg.to_radians();
+    let Some(tool_radius) = tool_radius else {
+        return (0.0, 0.0);
+    };
+    if angle <= 0.0 || angle >= PI {
+        return (0.0, 0.0);
+    }
+    let cot = 1.0 / (angle / 2.0).tan();
+    let area = |radius: f64| -> f64 { radius * radius * (cot - (PI - angle) / 2.0) };
+    let radius = corner
+        .get("radius_mm")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if tool_radius <= radius {
+        return (0.0, 0.0);
+    }
+    (
+        (area(tool_radius) - area(radius)).max(0.0),
+        2.0 * (tool_radius - radius) * cot,
+    )
+}
+
+// py: classifier/edm_features.py::_kind @ c6da3978ab7c
+pub fn _kind(profile: &JsonMap<String, Value>, rule: &str) -> &'static str {
+    if profile
+        .get("keyway")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return "keyway";
+    }
+    let closed = profile
+        .get("closed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let through = profile
+        .get("through")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if matches!(
+        rule,
+        "slot_width_below_tool" | "depth_beyond_reach" | "no_tool_access"
+    ) {
+        return if closed && !through {
+            "deep_rib_slot"
+        } else {
+            "narrow_slot"
+        };
+    }
+    if closed && through {
+        return "non_round_through_hole";
+    }
+    "sharp_internal_corner"
+}
+
+// py: classifier/edm_features.py::_start_hole @ f18d5ec9b216
+pub fn _start_hole(
+    _profile_like: &JsonMap<String, Value>,
+    drills: Option<&[JsonMap<String, Value>]>,
+    family: Option<&str>,
+    spin_axis: Option<((f64, f64, f64), (f64, f64, f64))>,
+    point: Option<(f64, f64, f64)>,
+    max_diameter: Option<f64>,
+    length: Option<f64>,
+    axis: (f64, f64, f64),
+) -> JsonMap<String, Value> {
+    let mut made_by = "cnc_milling";
+    if matches!(family, Some("turning" | "turn_mill")) {
+        if let (Some((origin, direction)), Some(pt)) = (spin_axis, point) {
+            let offset = _sub(pt, origin);
+            let radial = _norm(_sub(offset, _scale(direction, _dot(offset, direction))));
+            if radial <= max_diameter.unwrap_or(0.0).max(1e-6) * 1e-3 + 1e-6
+                && _parallel(direction, axis)
+            {
+                made_by = "cnc_turning";
+            }
+        }
+    }
+    let mut diameter_val = Value::Null;
+    let mut tool_val = Value::Null;
+    if let (Some(drills), Some(max_d)) = (drills, max_diameter.filter(|&d| d != 0.0)) {
+        let fitting: Vec<&JsonMap<String, Value>> = drills
+            .iter()
+            .filter(|drill| cutter_diam(drill) < max_d - 1e-6 && _reaches(drill, length))
+            .collect();
+        if let Some(drill) = py_max_by_key(fitting, |item| PyFloat(cutter_diam(item))) {
+            diameter_val = drill.get("diameter_mm").cloned().unwrap_or(Value::Null);
+            tool_val = _tool(Some(drill));
+        }
+    }
+    let mut hole = JsonMap::new();
+    hole.insert("needed".to_string(), Value::Bool(true));
+    hole.insert("diameter_mm".to_string(), diameter_val);
+    hole.insert("max_diameter_mm".to_string(), r_json(max_diameter, 6));
+    hole.insert(
+        "point".to_string(),
+        match point {
+            Some((x, y, z)) => serde_json::json!([x, y, z]),
+            None => Value::Null,
+        },
+    );
+    hole.insert(
+        "axis".to_string(),
+        serde_json::json!([axis.0, axis.1, axis.2]),
+    );
+    hole.insert(
+        "length_mm".to_string(),
+        match length {
+            Some(l) => serde_json::json!(l),
+            None => Value::Null,
+        },
+    );
+    hole.insert("made_by".to_string(), Value::String(made_by.to_string()));
+    hole.insert("tool".to_string(), tool_val);
+    hole
+}
+
+// py: classifier/edm_features.py::edm_features_block @ c38582129a1a
+pub fn edm_features_block(
+    classification: &JsonMap<String, Value>,
+    cutters: Option<&[JsonMap<String, Value>]>,
+    hardness_hrc: Option<f64>,
+) -> Option<JsonMap<String, Value>> {
+    let geometry = classification
+        .get("edm_geometry")
+        .and_then(|v| v.as_object())?;
+    if geometry.get("version").and_then(|v| v.as_str()) != Some(EDM_FEATURES_VERSION) {
+        return None;
+    }
+    let family = classification.get("family").and_then(|v| v.as_str());
+    let usable = cutters.map(|cs| _usable(cs, hardness_hrc));
+    let mills: Vec<JsonMap<String, Value>> = usable
+        .as_ref()
+        .map(|u| {
+            u.iter()
+                .filter(|c| c.get("category").and_then(|v| v.as_str()) == Some(END_MILL))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let drills: Option<Vec<JsonMap<String, Value>>> = usable.as_ref().map(|u| {
+        u.iter()
+            .filter(|c| c.get("category").and_then(|v| v.as_str()) == Some(DRILL))
+            .cloned()
+            .collect()
+    });
+    let spin_axis = _spin_axis(classification);
+    let mut features: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut measures: Vec<JsonMap<String, Value>> = Vec::new();
+    let profiles_arr = geometry
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let teeth_arr = geometry
+        .get("teeth")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for profile_val in &profiles_arr {
+        let Some(profile) = profile_val.as_object() else {
+            continue;
+        };
+        if profile
+            .get("teeth")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let is_keyway = profile
+            .get("keyway")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut verdict = if is_keyway {
+            _keyway_verdict(profile, usable.as_deref())
+        } else if usable.is_some() {
+            _profile_verdict(profile, &mills)
+        } else {
+            _certain_verdict(profile)
+        };
+        if is_keyway
+            && usable.is_none()
+            && verdict
+                .as_ref()
+                .and_then(|v| v.get("rule"))
+                .and_then(|v| v.as_str())
+                != Some("blind_keyway")
+        {
+            verdict = None;
+        }
+        let mut meas = JsonMap::new();
+        for key in [
+            "profile_id",
+            "axis",
+            "through",
+            "closed",
+            "depth_mm",
+            "width_mm",
+            "min_corner_radius_mm",
+            "cut_length_mm",
+            "face_ids",
+        ] {
+            meas.insert(
+                key.to_string(),
+                profile.get(key).cloned().unwrap_or(Value::Null),
+            );
+        }
+        measures.push(meas);
+        if let Some(ref v) = verdict {
+            features.push(_profile_feature(
+                profile,
+                v,
+                &mills,
+                drills.as_deref(),
+                family,
+                spin_axis,
+            ));
+        }
+    }
+    for item_val in &teeth_arr {
+        let Some(item) = item_val.as_object() else {
+            continue;
+        };
+        let verdict = _teeth_verdict(item, usable.as_deref(), classification);
+        let mut meas = JsonMap::new();
+        meas.insert(
+            "teeth_id".to_string(),
+            item.get("pattern_id").cloned().unwrap_or(Value::Null),
+        );
+        for key in [
+            "side",
+            "count",
+            "module_estimate_mm",
+            "through",
+            "face_width_mm",
+        ] {
+            meas.insert(
+                key.to_string(),
+                item.get(key).cloned().unwrap_or(Value::Null),
+            );
+        }
+        measures.push(meas);
+        if let Some(ref v) = verdict {
+            features.push(_teeth_feature(item, v));
+        }
+    }
+    features = _merge_overlaps(features);
+    if usable.is_some() {
+        let gap_feats = _gap_features(
+            geometry.get("rest").and_then(|v| v.as_object()),
+            &profiles_arr,
+            &teeth_arr,
+            &mills,
+            &features,
+        );
+        features.extend(gap_feats);
+    }
+    for (idx, feature) in features.iter_mut().enumerate() {
+        feature.insert(
+            "feature_id".to_string(),
+            Value::String(format!("edm-{}", idx + 1)),
+        );
+        feature.shift_remove("_floor_corners_only");
+    }
+    let mut out = JsonMap::new();
+    out.insert("version".to_string(), Value::from(BLOCK_VERSION));
+    out.insert("cutters_checked".to_string(), Value::Bool(usable.is_some()));
+    out.insert(
+        "hardness_hrc".to_string(),
+        match hardness_hrc {
+            Some(h) => serde_json::json!(h),
+            None => Value::Null,
+        },
+    );
+    out.insert("features".to_string(), serde_json::json!(features));
+    out.insert("measures".to_string(), serde_json::json!(measures));
+    Some(out)
+}
+
+// py: classifier/edm_features.py::_gap_features @ 2987ecf1fb7f
+pub fn _gap_features(
+    rest: Option<&JsonMap<String, Value>>,
+    profiles: &[Value],
+    teeth: &[Value],
+    mills: &[JsonMap<String, Value>],
+    features: &[JsonMap<String, Value>],
+) -> Vec<JsonMap<String, Value>> {
+    let Some(rest) = rest else {
+        return Vec::new();
+    };
+    if rest.get("version").and_then(|v| v.as_str()) != Some(REST_VERSION) {
+        return Vec::new();
+    }
+    let mut known: BTreeSet<i64> = BTreeSet::new();
+    for feature in features {
+        if let Some(kind) = feature.get("kind").and_then(|v| v.as_str()) {
+            if GAP_KINDS.contains(&kind) {
+                if let Some(fids) = feature.get("face_ids").and_then(|v| v.as_array()) {
+                    for f in fids {
+                        if let Some(id) = f.as_i64() {
+                            known.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for item in teeth {
+        if let Some(fids) = item.get("face_ids").and_then(|v| v.as_array()) {
+            for f in fids {
+                if let Some(id) = f.as_i64() {
+                    known.insert(id);
+                }
+            }
+        }
+    }
+    for profile in profiles {
+        if profile
+            .get("keyway")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            if let Some(fids) = profile.get("face_ids").and_then(|v| v.as_array()) {
+                for f in fids {
+                    if let Some(id) = f.as_i64() {
+                        known.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<JsonMap<String, Value>> = Vec::new();
+    let sorted_mills = py_sorted_by_key(mills.to_vec(), |item| PyFloat(cutter_diam(item)), false);
+    let levels = rest
+        .get("levels")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for level_val in &levels {
+        let Some(level) = level_val.as_object() else {
+            continue;
+        };
+        let heights: Vec<f64> = level
+            .get("wall_heights")
+            .and_then(|v| v.as_object())
+            .map(|m| m.values().filter_map(|v| v.as_f64()).collect())
+            .unwrap_or_default();
+        let min_h = heights.iter().copied().reduce(f64::min);
+        let max_h = heights.iter().copied().reduce(f64::max);
+        let mut places: Vec<(usize, usize, JsonMap<String, Value>)> = Vec::new();
+        for (mill_idx, mill) in sorted_mills.iter().enumerate() {
+            if let Some(mh) = min_h {
+                if !_reaches(mill, Some(mh)) {
+                    continue;
+                }
+            }
+            let smaller: BTreeSet<i64> = places
+                .iter()
+                .filter_map(|(_, _, p)| p.get("wall_face_ids").and_then(|v| v.as_array()))
+                .flat_map(|arr| arr.iter().filter_map(|v| v.as_i64()))
+                .collect();
+            for (idx, place) in rest_places(level, cutter_diam(mill) / 2.0)
+                .into_iter()
+                .enumerate()
+            {
+                let number = idx + 1;
+                let p_depth = place.get("depth_mm").and_then(|v| v.as_f64());
+                let first_idx = sorted_mills.iter().position(|item| _reaches(item, p_depth));
+                let p_faces: BTreeSet<i64> = place
+                    .get("wall_face_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                    .unwrap_or_default();
+                if first_idx == Some(mill_idx) && smaller.is_disjoint(&p_faces) {
+                    places.push((number, mill_idx, place));
+                }
+            }
+            if max_h.is_none_or(|mh| _reaches(mill, Some(mh))) {
+                break;
+            }
+        }
+        for (number, mill_idx, place) in places {
+            let mill = &sorted_mills[mill_idx];
+            let p_faces: BTreeSet<i64> = place
+                .get("wall_face_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                .unwrap_or_default();
+            if !known.is_disjoint(&p_faces) {
+                continue;
+            }
+            let area = place
+                .get("area_mm2")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let height = place
+                .get("depth_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let cut_len = place
+                .get("cut_length_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let axis_arr: Vec<f64> = level
+                .get("axis")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                .unwrap_or_default();
+            let axis_rounded: Vec<f64> = axis_arr.iter().map(|&x| py_round(x, 6)).collect();
+            let axis_str: String = axis_arr
+                .iter()
+                .map(|&x| py_format("g", x).unwrap_or_else(|_| format!("{x}")))
+                .collect::<Vec<_>>()
+                .join("/");
+            let lvl_mm = level
+                .get("level_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let lvl_str = py_format("g", lvl_mm).unwrap_or_else(|_| format!("{lvl_mm}"));
+            let diam_str = py_format("g", cutter_diam(mill))
+                .unwrap_or_else(|_| format!("{}", cutter_diam(mill)));
+
+            let mut start_hole = JsonMap::new();
+            start_hole.insert("needed".to_string(), Value::Bool(false));
+            let mut binding = JsonMap::new();
+            binding.insert(
+                "rule".to_string(),
+                Value::String("gap_width_below_tool".to_string()),
+            );
+            binding.insert(
+                "value".to_string(),
+                place.get("width_mm").cloned().unwrap_or(Value::Null),
+            );
+            binding.insert(
+                "limit".to_string(),
+                mill.get("diameter_mm").cloned().unwrap_or(Value::Null),
+            );
+            binding.insert("tool".to_string(), _tool(Some(mill)));
+
+            let mut feat = JsonMap::new();
+            feat.insert("feature_id".to_string(), Value::Null);
+            feat.insert("kind".to_string(), Value::String("narrow_gap".to_string()));
+            feat.insert("method".to_string(), Value::String(SINKER_EDM.to_string()));
+            feat.insert("through".to_string(), Value::Bool(false));
+            feat.insert("axis".to_string(), serde_json::json!(axis_rounded));
+            feat.insert("depth_mm".to_string(), r_json(Some(height), 6));
+            feat.insert("cut_length_mm".to_string(), serde_json::json!(0.0));
+            feat.insert("contours".to_string(), Value::from(1));
+            feat.insert(
+                "burn_volume_mm3".to_string(),
+                r_json(Some(area * height), 3),
+            );
+            feat.insert(
+                "burn_area_mm2".to_string(),
+                r_json(Some(cut_len * height + area), 3),
+            );
+            feat.insert("min_corner_radius_mm".to_string(), Value::Null);
+            feat.insert(
+                "width_mm".to_string(),
+                place.get("width_mm").cloned().unwrap_or(Value::Null),
+            );
+            feat.insert("area_mm2".to_string(), serde_json::json!(area));
+            feat.insert("start_hole".to_string(), Value::Object(start_hole));
+            feat.insert("binding_limit".to_string(), Value::Object(binding));
+            feat.insert("milling_option".to_string(), Value::Null);
+            feat.insert(
+                "face_ids".to_string(),
+                place
+                    .get("wall_face_ids")
+                    .cloned()
+                    .unwrap_or(Value::Array(Vec::new())),
+            );
+            feat.insert("edge_ids".to_string(), Value::Array(Vec::new()));
+            feat.insert(
+                "source".to_string(),
+                Value::String(format!("rest:{axis_str}:{lvl_str}:d{diam_str}:{number}")),
+            );
+            out.push(feat);
+        }
+    }
+    out
+}
+
+// py: classifier/edm_features.py::_spin_axis @ 97320539f262
+pub fn _spin_axis(
+    classification: &JsonMap<String, Value>,
+) -> Option<((f64, f64, f64), (f64, f64, f64))> {
+    let spin = classification
+        .get("spin_test")
+        .and_then(|v| v.as_object())?;
+    let axis = spin.get("best_axis").and_then(|v| v.as_object())?;
+    let origin = json_t3(axis.get("origin"))?;
+    let direction = json_t3(axis.get("direction"))?;
+    Some((origin, direction))
+}
+
+// py: classifier/edm_features.py::_keyway_verdict @ 82c97ee32067
+pub fn _keyway_verdict(
+    profile: &JsonMap<String, Value>,
+    usable: Option<&[JsonMap<String, Value>]>,
+) -> Option<JsonMap<String, Value>> {
+    if !profile
+        .get("through")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let mut out = JsonMap::new();
+        out.insert(
+            "rule".to_string(),
+            Value::String("blind_keyway".to_string()),
+        );
+        out.insert(
+            "value".to_string(),
+            profile.get("depth_mm").cloned().unwrap_or(Value::Null),
+        );
+        out.insert("limit".to_string(), Value::Null);
+        out.insert("tool".to_string(), Value::Null);
+        return Some(out);
+    }
+    let usable = usable?;
+    let width = profile.get("width_mm").and_then(|v| v.as_f64());
+    let depth = profile.get("depth_mm").and_then(|v| v.as_f64());
+    for tool in usable {
+        let cat = tool.get("category").and_then(|v| v.as_str()).unwrap_or("");
+        let tw = tool.get("width_mm").and_then(|v| v.as_f64());
+        if let (Some(w), Some(tw_val)) = (width, tw) {
+            if KEYWAY_TOOLS.contains(&cat)
+                && (tw_val - w).abs() <= _MATCH_MM
+                && _reaches(tool, depth)
+            {
+                return None;
+            }
+        }
+    }
+    let mut out = JsonMap::new();
+    out.insert(
+        "rule".to_string(),
+        Value::String("no_keyway_tool".to_string()),
+    );
+    out.insert(
+        "value".to_string(),
+        profile.get("width_mm").cloned().unwrap_or(Value::Null),
+    );
+    out.insert("limit".to_string(), Value::Null);
+    out.insert("tool".to_string(), Value::Null);
+    Some(out)
+}
+
+// py: classifier/edm_features.py::_teeth_verdict @ 7549f697b248
+pub fn _teeth_verdict(
+    item: &JsonMap<String, Value>,
+    usable: Option<&[JsonMap<String, Value>]>,
+    _classification: &JsonMap<String, Value>,
+) -> Option<JsonMap<String, Value>> {
+    let usable = usable?;
+    let tools = if item.get("side").and_then(|v| v.as_str()) == Some("internal") {
+        INTERNAL_GEAR_TOOLS
+    } else {
+        EXTERNAL_GEAR_TOOLS
+    };
+    let module = item
+        .get("module_estimate_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|&m| m != 0.0);
+    for tool in usable {
+        let cat = tool.get("category").and_then(|v| v.as_str()).unwrap_or("");
+        let tm = tool
+            .get("module_mm")
+            .and_then(|v| v.as_f64())
+            .filter(|&m| m != 0.0);
+        if let (Some(m), Some(tm_val)) = (module, tm) {
+            if tools.contains(&cat) && (tm_val - m).abs() <= _MATCH_MM * m.max(1.0) {
+                return None;
+            }
+        }
+    }
+    let mut out = JsonMap::new();
+    out.insert(
+        "rule".to_string(),
+        Value::String("no_gear_tool".to_string()),
+    );
+    out.insert(
+        "value".to_string(),
+        item.get("module_estimate_mm")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert("limit".to_string(), Value::Null);
+    out.insert("tool".to_string(), Value::Null);
+    Some(out)
+}
+
+// py: classifier/edm_features.py::_profile_feature @ f77e45b752bf
+pub fn _profile_feature(
+    profile: &JsonMap<String, Value>,
+    verdict: &JsonMap<String, Value>,
+    _mills: &[JsonMap<String, Value>],
+    drills: Option<&[JsonMap<String, Value>]>,
+    family: Option<&str>,
+    spin_axis: Option<((f64, f64, f64), (f64, f64, f64))>,
+) -> JsonMap<String, Value> {
+    let rule = verdict.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = _kind(profile, rule);
+    let through = profile
+        .get("through")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let method = if through { WIRE_EDM } else { SINKER_EDM };
+    let depth = profile.get("depth_mm").and_then(|v| v.as_f64());
+    let mut burn_volume: Option<f64> = Some(0.0);
+    let mut burn_area: Option<f64> = Some(0.0);
+    if method == SINKER_EDM {
+        if rule == "corner_radius_below_tool" {
+            let tool_radius = verdict.get("limit").and_then(|v| v.as_f64());
+            if let Some(corners) = profile.get("corners").and_then(|v| v.as_array()) {
+                let mut bv = 0.0;
+                let mut ba = 0.0;
+                for c_val in corners {
+                    let Some(corner) = c_val.as_object() else {
+                        continue;
+                    };
+                    if corner.get("floor_option").is_some_and(|v| !v.is_null())
+                        || tool_radius.is_none()
+                    {
+                        continue;
+                    }
+                    let (area, strip) = _corner_leftover(corner, tool_radius);
+                    let clen = corner
+                        .get("length_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    bv += area * clen;
+                    ba += strip * clen + area;
+                }
+                if tool_radius.is_none() {
+                    burn_volume = None;
+                    burn_area = None;
+                } else {
+                    burn_volume = Some(bv);
+                    burn_area = Some(ba);
+                }
+            }
+        } else {
+            let area = profile
+                .get("area_mm2")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let d = depth.unwrap_or(0.0);
+            let cut_len = profile
+                .get("cut_length_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            burn_volume = Some(area * d);
+            burn_area = Some(cut_len * d + area);
+        }
+    }
+
+    let mut start_hole = JsonMap::new();
+    start_hole.insert("needed".to_string(), Value::Bool(false));
+    let is_bore = profile
+        .get("bore")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_closed = profile
+        .get("closed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if method == WIRE_EDM && is_bore {
+        start_hole.insert("opening".to_string(), Value::String("bore".to_string()));
+    } else if method == WIRE_EDM && is_closed {
+        let circle = profile.get("inscribed_circle").and_then(|v| v.as_object());
+        let c_pt = circle.and_then(|c| json_t3(c.get("point")));
+        let c_max_d = circle
+            .and_then(|c| c.get("radius_mm"))
+            .and_then(|v| v.as_f64())
+            .filter(|&r| r != 0.0)
+            .map(|r| 2.0 * r);
+        let p_axis = json_t3(profile.get("axis")).unwrap_or((0.0, 0.0, 1.0));
+        start_hole = _start_hole(
+            profile, drills, family, spin_axis, c_pt, c_max_d, depth, p_axis,
+        );
+    }
+
+    let mut limit = JsonMap::new();
+    for key in ["rule", "value", "limit", "tool"] {
+        limit.insert(
+            key.to_string(),
+            verdict.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    let option = if rule == "corner_radius_below_tool"
+        && verdict.get("limit").is_some_and(|v| !v.is_null())
+    {
+        let mut opt = JsonMap::new();
+        opt.insert(
+            "corner_radius_mm".to_string(),
+            verdict.get("limit").cloned().unwrap_or(Value::Null),
+        );
+        opt.insert(
+            "tool".to_string(),
+            verdict.get("tool").cloned().unwrap_or(Value::Null),
+        );
+        Value::Object(opt)
+    } else {
+        Value::Null
+    };
+
+    let mut out = JsonMap::new();
+    out.insert("feature_id".to_string(), Value::Null);
+    out.insert("kind".to_string(), Value::String(kind.to_string()));
+    out.insert("method".to_string(), Value::String(method.to_string()));
+    out.insert("through".to_string(), Value::Bool(through));
+    out.insert(
+        "axis".to_string(),
+        profile.get("axis").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "depth_mm".to_string(),
+        profile.get("depth_mm").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "cut_length_mm".to_string(),
+        if method == WIRE_EDM {
+            profile.get("cut_length_mm").cloned().unwrap_or(Value::Null)
+        } else {
+            serde_json::json!(0.0)
+        },
+    );
+    out.insert(
+        "contours".to_string(),
+        profile
+            .get("contours")
+            .cloned()
+            .unwrap_or_else(|| Value::from(1)),
+    );
+    out.insert("burn_volume_mm3".to_string(), r_json(burn_volume, 3));
+    out.insert("burn_area_mm2".to_string(), r_json(burn_area, 3));
+    out.insert(
+        "min_corner_radius_mm".to_string(),
+        profile
+            .get("min_corner_radius_mm")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "width_mm".to_string(),
+        profile.get("width_mm").cloned().unwrap_or(Value::Null),
+    );
+    out.insert("start_hole".to_string(), Value::Object(start_hole));
+    out.insert("binding_limit".to_string(), Value::Object(limit));
+    out.insert("milling_option".to_string(), option);
+    out.insert(
+        "face_ids".to_string(),
+        profile
+            .get("face_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "edge_ids".to_string(),
+        profile
+            .get("edge_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "source".to_string(),
+        profile.get("profile_id").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "_floor_corners_only".to_string(),
+        profile
+            .get("floor_corners_only")
+            .cloned()
+            .unwrap_or(Value::Bool(false)),
+    );
+    out
+}
+
+// py: classifier/edm_features.py::_teeth_feature @ 631433e37c45
+pub fn _teeth_feature(
+    item: &JsonMap<String, Value>,
+    verdict: &JsonMap<String, Value>,
+) -> JsonMap<String, Value> {
+    let kind = if item.get("side").and_then(|v| v.as_str()) == Some("internal") {
+        "internal_teeth"
+    } else {
+        "external_teeth"
+    };
+    let through = item
+        .get("through")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let method = if through { WIRE_EDM } else { SINKER_EDM };
+    let tip = item.get("tip_radius_mm").and_then(|v| v.as_f64());
+    let root = item.get("root_radius_mm").and_then(|v| v.as_f64());
+    let depth = item.get("face_width_mm").and_then(|v| v.as_f64());
+    let count = item.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut start_hole = JsonMap::new();
+    start_hole.insert("needed".to_string(), Value::Bool(false));
+    if kind == "internal_teeth" {
+        start_hole.insert("opening".to_string(), Value::String("bore".to_string()));
+    }
+    let tooth_depth = match (root, tip) {
+        (Some(r), Some(t)) => Some((r - t).abs()),
+        _ => None,
+    };
+    let mut burn_volume = 0.0_f64;
+    let mut burn_area = 0.0_f64;
+    if method == SINKER_EDM {
+        if let (Some(td), Some(d), Some(r), Some(t)) =
+            (tooth_depth, depth.filter(|&d| d != 0.0), root, tip)
+        {
+            let ring = PI * (r * r - t * t).abs();
+            burn_volume = ring * d / 2.0;
+            burn_area = ring / 2.0 + 2.0 * (count as f64) * td * d;
+        }
+    }
+    let cut_length = if method == WIRE_EDM && count > 0 {
+        if let (Some(td), Some(r), Some(t)) = (tooth_depth, root, tip) {
+            _r(
+                Some((count as f64) * (2.0 * td + PI * (r + t) / (count as f64))),
+                6,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut teeth_obj = JsonMap::new();
+    teeth_obj.insert("count".to_string(), Value::from(count));
+    teeth_obj.insert(
+        "module_estimate_mm".to_string(),
+        item.get("module_estimate_mm")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    teeth_obj.insert(
+        "pitch_diameter_estimate_mm".to_string(),
+        item.get("pitch_diameter_estimate_mm")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    teeth_obj.insert(
+        "root_radius_mm".to_string(),
+        item.get("root_radius_mm").cloned().unwrap_or(Value::Null),
+    );
+    teeth_obj.insert(
+        "tip_radius_mm".to_string(),
+        item.get("tip_radius_mm").cloned().unwrap_or(Value::Null),
+    );
+
+    let mut out = JsonMap::new();
+    out.insert("feature_id".to_string(), Value::Null);
+    out.insert("kind".to_string(), Value::String(kind.to_string()));
+    out.insert("method".to_string(), Value::String(method.to_string()));
+    out.insert("through".to_string(), Value::Bool(through));
+    out.insert(
+        "axis".to_string(),
+        item.get("axis").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "depth_mm".to_string(),
+        item.get("face_width_mm").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "cut_length_mm".to_string(),
+        match cut_length {
+            Some(c) => serde_json::json!(c),
+            None => Value::Null,
+        },
+    );
+    out.insert("contours".to_string(), Value::from(1));
+    out.insert("burn_volume_mm3".to_string(), r_json(Some(burn_volume), 3));
+    out.insert("burn_area_mm2".to_string(), r_json(Some(burn_area), 3));
+    out.insert("min_corner_radius_mm".to_string(), Value::Null);
+    out.insert("width_mm".to_string(), Value::Null);
+    out.insert("teeth".to_string(), Value::Object(teeth_obj));
+    out.insert("start_hole".to_string(), Value::Object(start_hole));
+    out.insert("binding_limit".to_string(), Value::Object(verdict.clone()));
+    out.insert("milling_option".to_string(), Value::Null);
+    out.insert(
+        "face_ids".to_string(),
+        item.get("face_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "edge_ids".to_string(),
+        item.get("edge_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "source".to_string(),
+        item.get("pattern_id").cloned().unwrap_or(Value::Null),
+    );
+    out
+}
+
+// py: classifier/edm_features.py::_merge_overlaps @ 1f940d13ac21
+pub fn _merge_overlaps(features: Vec<JsonMap<String, Value>>) -> Vec<JsonMap<String, Value>> {
+    let sorted = py_sorted_by_key(
+        features,
+        |item| {
+            let floor_only = item
+                .get("_floor_corners_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let not_wire = item.get("method").and_then(|v| v.as_str()) != Some(WIRE_EDM);
+            let depth = item.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            (floor_only, not_wire, PyFloat(-depth))
+        },
+        false,
+    );
+    let mut kept: Vec<JsonMap<String, Value>> = Vec::new();
+    let get_set = |m: &JsonMap<String, Value>, key: &str| -> BTreeSet<i64> {
+        m.get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default()
+    };
+    for feature in sorted {
+        let feat_faces = get_set(&feature, "face_ids");
+        let existing_idx = kept
+            .iter()
+            .position(|item| !get_set(item, "face_ids").is_disjoint(&feat_faces));
+        let Some(idx) = existing_idx else {
+            kept.push(feature);
+            continue;
+        };
+        let mut merged_faces = get_set(&kept[idx], "face_ids");
+        merged_faces.extend(feat_faces);
+        let mut merged_edges = get_set(&kept[idx], "edge_ids");
+        merged_edges.extend(get_set(&feature, "edge_ids"));
+        let face_vec: Vec<i64> = merged_faces.into_iter().collect();
+        let edge_vec: Vec<i64> = merged_edges.into_iter().collect();
+        kept[idx].insert("face_ids".to_string(), serde_json::json!(face_vec));
+        kept[idx].insert("edge_ids".to_string(), serde_json::json!(edge_vec));
+    }
+    kept
+}

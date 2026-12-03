@@ -1,0 +1,3471 @@
+//! Part 02 of `lathe_cam/axial_holes.py` (16 functions).
+
+use std::collections::BTreeSet;
+
+use sc_py::{py_round, py_sorted_by_key, IndexMap, JsonMap, PyFloat, ScError, ScResult, Value};
+
+use super::part_01::{
+    _access_radius, _bar_floor, _bar_reaches, _drill_reaches, _mounting_limit, _point_size_change,
+    _run_features, _select_blind_size_tool, _select_centre_tool, _select_through_size_tools,
+    _size_drill_entry_blocker, _spot_tools, _through_size_drill, _unreachable_step,
+    axial_profile_blockers, flat_bottom_covers_walls, flat_bottom_features, internal_walls,
+    overhang_ratio, select_centre_flat_tool, select_flat_bottom_tool, spot_depth_mm,
+    spot_usable_mm, step_flat_tools,
+};
+use super::part_03::{
+    _flat_walls, _through_size_operations, flat_bottom_operations, flat_covered_ids,
+    pilot_fits_envelope,
+};
+use super::{
+    candidates_hook, cutting_polygon_hook, dist2, feature_id_str, fmt_g, groove_owned_hook,
+    openings_vec, opt_f64, parse_poly_pairs, points_zr, q_f64, q_val, req_f64, source_edges_vec,
+    unique_ids, val_is_truthy, HoleOperationsError, HolePlanningError, BORING_ALLOWANCE_MM,
+    BREAK_THROUGH_MM, HOLE_ENTRY_CLEARANCE_MM, SPOT_ENTRY_CLEARANCE_MM, TAPER_REAM_MAX_FEED,
+    TAPER_REAM_STOCK_MM, TAPER_STEP_MM, TOLERANCE_GRADES,
+};
+use crate::cam_resources::{finite, MotionStream, ToolContract};
+use crate::cutting_data::load_cutting_data;
+use crate::iso_tooling::{decode_holder, nominal_tool_geometry};
+use crate::material_regions::SectionModel;
+use crate::procurable_tools::tool_rows;
+use crate::second_setup::SOCKET_PLANNING_FACE_MM;
+use crate::tailstock::EXTRA_PREFIX;
+use crate::taper_features::taper_socket;
+use crate::tool_availability::{job_cost, purchase_cost, tier_rank};
+use crate::tooling::known;
+use crate::turning_features::recognize_bores;
+use crate::turning_strategies::{_stream, cutting_polygon};
+
+pub type HoleSelectionResult = (
+    IndexMap<String, JsonMap<String, Value>>,
+    Vec<JsonMap<String, Value>>,
+    Option<JsonMap<String, Value>>,
+);
+
+// py: lathe_cam/axial_holes.py::_behind_entry_features @ e41803a65883
+pub fn _behind_entry_features(
+    features: &[JsonMap<String, Value>],
+    bores: &[JsonMap<String, Value>],
+) -> Vec<(JsonMap<String, Value>, f64, f64, f64)> {
+    let owned = groove_owned_hook(features);
+    let mut out = Vec::new();
+    for f in features {
+        let points = points_zr(f);
+        let side = f.get("side").and_then(Value::as_str);
+        let kind = f.get("kind").and_then(Value::as_str);
+        if !matches!(side, Some("id" | "radial_wall"))
+            || matches!(kind, Some("bore" | "centre_hole" | "groove"))
+            || owned.contains(&feature_id_str(f))
+            || points.len() < 2
+        {
+            continue;
+        }
+        let mut best = points[0];
+        for &p in &points[1..] {
+            if (p.1, p.0) > (best.1, best.0) {
+                best = p;
+            }
+        }
+        let (z, r) = best;
+        let access = _access_radius(bores, z);
+        let back = _access_radius_back(bores, z);
+        if let Some(acc) = access {
+            if r > acc + 1e-6 && back.is_none_or(|b| r <= b + 1e-6) {
+                out.push((f.clone(), z, r, acc));
+            }
+        }
+    }
+    out
+}
+
+// py: lathe_cam/axial_holes.py::_access_radius_back @ c1517fe116f8
+pub fn _access_radius_back(bores: &[JsonMap<String, Value>], depth_z: f64) -> Option<f64> {
+    let mirrored: Vec<JsonMap<String, Value>> = bores
+        .iter()
+        .map(|b| {
+            let mut copy = b.clone();
+            let pts: Vec<Value> = points_zr(b)
+                .into_iter()
+                .map(|(z, r)| Value::Array(vec![Value::from(-z), Value::from(r)]))
+                .collect();
+            copy.insert("points_zr".to_string(), Value::Array(pts));
+            copy
+        })
+        .collect();
+    _access_radius(&mirrored, -depth_z)
+}
+
+// py: lathe_cam/axial_holes.py::_second_setup_blocker @ 8635bcaa8ef8
+pub fn _second_setup_blocker(
+    feature_ids: &[String],
+    values: Option<JsonMap<String, Value>>,
+) -> JsonMap<String, Value> {
+    let mut seen = BTreeSet::new();
+    let mut unique: Vec<Value> = Vec::new();
+    for id in feature_ids {
+        if seen.insert(id.clone()) {
+            unique.push(Value::String(id.clone()));
+        }
+    }
+    let mut out = JsonMap::new();
+    out.insert(
+        "code".to_string(),
+        Value::String("second_setup_required".to_string()),
+    );
+    out.insert(
+        "values".to_string(),
+        Value::Object(values.unwrap_or_default()),
+    );
+    out.insert(
+        "message".to_string(),
+        Value::String(
+            "The feature opens at the back end and needs a second setup after parting.".to_string(),
+        ),
+    );
+    out.insert("feature_ids".to_string(), Value::Array(unique));
+    out
+}
+
+// py: lathe_cam/axial_holes.py::select_hole_tools @ 560184d20e98
+#[allow(clippy::too_many_arguments)]
+pub fn select_hole_tools(
+    features: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    pilot: f64,
+    tolerance_grade: &str,
+    hole_preferences: Option<&JsonMap<String, Value>>,
+    general_tolerance: Option<&str>,
+    stock_front_z: Option<f64>,
+) -> ScResult<HoleSelectionResult> {
+    let mut recess: BTreeSet<String> = BTreeSet::new();
+    for f in features {
+        if f.get("kind").and_then(Value::as_str) == Some("face_groove") {
+            for e in source_edges_vec(f) {
+                recess.insert(e);
+            }
+        }
+    }
+    let bores: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.get("kind").and_then(Value::as_str),
+                Some("bore" | "centre_hole")
+            ) && !(f.get("topology").and_then(Value::as_str) == Some("blind")
+                && source_edges_vec(f).iter().any(|e| recess.contains(e)))
+        })
+        .cloned()
+        .collect();
+    if bores.is_empty() {
+        return Ok((IndexMap::new(), axial_profile_blockers(features), None));
+    }
+    let native = bores.iter().any(|f| {
+        f.contains_key("segments") || f.get("kind").and_then(Value::as_str) == Some("centre_hole")
+    });
+    let groups: Vec<(JsonMap<String, Value>, Vec<JsonMap<String, Value>>)> = if native {
+        bores
+            .iter()
+            .map(|b| (b.clone(), _run_features(features, b)))
+            .collect()
+    } else {
+        vec![(bores[0].clone(), features.to_vec())]
+    };
+    let mut selected: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    let mut issues: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut plans: Vec<JsonMap<String, Value>> = Vec::new();
+    let single = groups.len() == 1;
+
+    for (bore, group) in &groups {
+        let ids_str: Vec<String> = unique_ids(group)
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if openings_vec(bore) == [-1] {
+            issues.push(_second_setup_blocker(&ids_str, None));
+            continue;
+        }
+        let (tools, blockers, hole) =
+            if bore.get("kind").and_then(Value::as_str) == Some("centre_hole") {
+                _select_centre_tool(group, bore, config, machine, material)?
+            } else {
+                let prec_set: BTreeSet<String> = hole_preferences
+                    .and_then(|hp| hp.get("precision_bores"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let precise = ids_str.iter().any(|id| prec_set.contains(id));
+                let grade = if precise && tolerance_grade == "standard" {
+                    "precision"
+                } else {
+                    tolerance_grade
+                };
+                let owned_reamers: Option<BTreeSet<String>> = if precise {
+                    Some(
+                        hole_preferences
+                            .and_then(|hp| hp.get("owned_tool_ids"))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
+                let size_limits = hole_preferences
+                    .and_then(|hp| hp.get("size_limits"))
+                    .and_then(Value::as_object);
+                _select_run_tools(
+                    group,
+                    config,
+                    machine,
+                    material,
+                    pilot,
+                    grade,
+                    owned_reamers.as_ref(),
+                    size_limits,
+                    general_tolerance,
+                    stock_front_z,
+                )?
+            };
+        issues.extend(blockers);
+        if let Some(h) = hole {
+            let mut plan_entry = JsonMap::new();
+            plan_entry.insert(
+                "features".to_string(),
+                Value::Array(group.iter().cloned().map(Value::Object).collect()),
+            );
+            let mut tools_obj = JsonMap::new();
+            for (k, v) in &tools {
+                tools_obj.insert(k.clone(), Value::Object(v.clone()));
+            }
+            plan_entry.insert("tools".to_string(), Value::Object(tools_obj));
+            plan_entry.insert("hole".to_string(), Value::Object(h));
+            plans.push(plan_entry);
+        }
+        let prefix = if single {
+            String::new()
+        } else {
+            format!("{}/", feature_id_str(bore))
+        };
+        for (k, t) in tools {
+            selected.insert(format!("{prefix}{k}"), t);
+        }
+    }
+    if single {
+        let h = plans
+            .first()
+            .and_then(|p| p.get("hole"))
+            .and_then(Value::as_object)
+            .cloned();
+        return Ok((selected, issues, h));
+    }
+    let out_hole = if plans.is_empty() {
+        None
+    } else {
+        let mut m = JsonMap::new();
+        m.insert(
+            "runs".to_string(),
+            Value::Array(plans.into_iter().map(Value::Object).collect()),
+        );
+        Some(m)
+    };
+    Ok((selected, issues, out_hole))
+}
+
+// py: lathe_cam/axial_holes.py::_select_run_tools @ 035a3cf91c27
+#[allow(clippy::too_many_arguments)]
+pub fn _select_run_tools(
+    features: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    mut pilot: f64,
+    tolerance_grade: &str,
+    owned_reamers: Option<&BTreeSet<String>>,
+    size_limits: Option<&JsonMap<String, Value>>,
+    general_tolerance: Option<&str>,
+    stock_front_z: Option<f64>,
+) -> ScResult<HoleSelectionResult> {
+    let issues = axial_profile_blockers(features);
+    if !issues.is_empty() {
+        return Ok((IndexMap::new(), issues, None));
+    }
+    let bores: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("bore"))
+        .cloned()
+        .collect();
+    if bores.is_empty() {
+        return Ok((IndexMap::new(), Vec::new(), None));
+    }
+    if !TOLERANCE_GRADES.contains(&tolerance_grade) {
+        let mut b = JsonMap::new();
+        b.insert(
+            "code".to_string(),
+            Value::String("invalid_request".to_string()),
+        );
+        b.insert(
+            "message".to_string(),
+            Value::String(
+                "The tolerance_grade must be standard, precision, or high_precision.".to_string(),
+            ),
+        );
+        b.insert(
+            "feature_ids".to_string(),
+            Value::Array(
+                bores
+                    .iter()
+                    .map(|f| Value::String(feature_id_str(f)))
+                    .collect(),
+            ),
+        );
+        return Ok((IndexMap::new(), vec![b], None));
+    }
+    if let Some(owned) = owned_reamers {
+        if let Some((sel, blk, Some(mut hole))) = _select_through_size_tools(
+            features,
+            &bores,
+            config,
+            machine,
+            material,
+            tolerance_grade,
+            pilot,
+        )? {
+            if blk.is_empty()
+                && sel
+                    .get("ream")
+                    .and_then(|r| r.get("assembly_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|aid| owned.contains(aid))
+            {
+                let diameter = req_f64(&bores[0], "diameter_min_mm")?;
+                let allow = opt_f64(hole.get("reaming_allowance_mm")).unwrap_or(0.0);
+                hole.insert(
+                    "notes".to_string(),
+                    Value::Array(vec![Value::String(format!(
+                        "D2O owns the {} mm H7 reamer. The pilot drill leaves {} mm diametral allowance; the reamer sizes the H7 bore.",
+                        fmt_g(diameter),
+                        fmt_g(allow),
+                    ))]),
+                );
+                return Ok((sel, Vec::new(), Some(hole)));
+            }
+        }
+    }
+
+    let size_fallback = |p_val: f64| -> ScResult<Option<HoleSelectionResult>> {
+        if let Some(res) = _select_through_size_tools(
+            features,
+            &bores,
+            config,
+            machine,
+            material,
+            tolerance_grade,
+            p_val,
+        )? {
+            return Ok(Some(res));
+        }
+        _select_blind_size_tool(
+            features,
+            &bores,
+            config,
+            machine,
+            material,
+            tolerance_grade,
+            p_val,
+        )
+    };
+
+    let cylinders: Vec<&JsonMap<String, Value>> = bores
+        .iter()
+        .filter(|f| {
+            let dmax = opt_f64(f.get("diameter_max_mm")).unwrap_or(0.0);
+            let dmin = opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0);
+            (dmax - dmin).abs() < 1e-7
+        })
+        .collect();
+    if cylinders.is_empty() {
+        let mut b = JsonMap::new();
+        b.insert(
+            "code".to_string(),
+            Value::String("tool_missing_for_feature".to_string()),
+        );
+        b.insert(
+            "message".to_string(),
+            Value::String("The bore needs a cylindrical drill entry.".to_string()),
+        );
+        b.insert(
+            "feature_ids".to_string(),
+            Value::Array(
+                bores
+                    .iter()
+                    .map(|f| Value::String(feature_id_str(f)))
+                    .collect(),
+            ),
+        );
+        return Ok((IndexMap::new(), vec![b], None));
+    }
+
+    let diameter = cylinders
+        .iter()
+        .filter_map(|f| opt_f64(f.get("diameter_min_mm")))
+        .fold(f64::INFINITY, f64::min);
+    let lo = bores
+        .iter()
+        .filter_map(|f| opt_f64(f.get("z0_mm")))
+        .fold(f64::INFINITY, f64::min);
+    let hi = bores
+        .iter()
+        .filter_map(|f| opt_f64(f.get("z1_mm")))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let ids = unique_ids(&bores);
+
+    let flat_bottom = bores
+        .iter()
+        .any(|f| f.get("topology").and_then(Value::as_str) == Some("blind"))
+        && !bores
+            .iter()
+            .any(|f| opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0) < 1e-7);
+    let mut flat_tool: Option<JsonMap<String, Value>> = None;
+    let mut centre_flat_pending = false;
+    let mut flat_issues: Vec<JsonMap<String, Value>> = Vec::new();
+    if flat_bottom {
+        let (ft, f_iss) =
+            select_flat_bottom_tool(features, config, machine, material, None, None, false)?;
+        flat_tool = ft;
+        flat_issues = f_iss;
+        if !flat_issues.is_empty()
+            && flat_issues[0].get("code").and_then(Value::as_str)
+                == Some("flat_bottom_tool_diameter_unavailable")
+            && pilot <= 0.0
+        {
+            centre_flat_pending = true;
+        } else if !flat_issues.is_empty() {
+            return Ok((IndexMap::new(), flat_issues, None));
+        }
+        if flat_bottom_features(features).is_empty() {
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("hole_profile_incomplete".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String("The blind bore has no complete flat-bottom wall.".to_string()),
+            );
+            b.insert("feature_ids".to_string(), Value::Array(ids));
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+    }
+
+    if bores.iter().any(|f| !openings_vec(f).contains(&1)) {
+        let mut b = JsonMap::new();
+        b.insert(
+            "code".to_string(),
+            Value::String("tool_missing_for_feature".to_string()),
+        );
+        b.insert(
+            "message".to_string(),
+            Value::String("The bore needs a tool approach from the facing end.".to_string()),
+        );
+        b.insert("feature_ids".to_string(), Value::Array(ids));
+        return Ok((IndexMap::new(), vec![b], None));
+    }
+
+    let through = bores
+        .iter()
+        .all(|f| f.get("topology").and_then(Value::as_str) == Some("through"));
+    let behind = if through {
+        _behind_entry_features(features, &bores)
+    } else {
+        Vec::new()
+    };
+    if !behind.is_empty() {
+        let mut best = &behind[0];
+        for item in &behind[1..] {
+            if item.2 - item.3 > best.2 - best.3 {
+                best = item;
+            }
+        }
+        let mut vals = JsonMap::new();
+        vals.insert("diameter_mm".to_string(), Value::from(2.0 * best.2));
+        vals.insert(
+            "entry_bore_diameter_mm".to_string(),
+            Value::from(2.0 * best.3),
+        );
+        vals.insert("z_mm".to_string(), Value::from(best.1));
+        let behind_ids: Vec<String> = behind.iter().map(|b| feature_id_str(&b.0)).collect();
+        return Ok((
+            IndexMap::new(),
+            vec![_second_setup_blocker(&behind_ids, Some(vals))],
+            None,
+        ));
+    }
+
+    let min_cyl_z0 = cylinders
+        .iter()
+        .filter_map(|f| opt_f64(f.get("z0_mm")))
+        .fold(f64::INFINITY, f64::min);
+    let drilling_end = |point: f64| -> f64 {
+        if through {
+            lo - BREAK_THROUGH_MM
+        } else {
+            (lo + point).max(min_cyl_z0)
+        }
+    };
+
+    let mut selected: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    if let Some(ref ft) = flat_tool {
+        selected.insert("flat_bottom_finish".to_string(), ft.clone());
+    }
+    let mut angle: Option<f64> = None;
+    let mut full_end: Option<f64> = None;
+    let rows_list = tool_rows(machine)?;
+    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    for r in rows_list {
+        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
+            rows.insert(aid.to_string(), r);
+        }
+    }
+    let bars = candidates_hook(config, machine, "bore", material)?;
+
+    let has_extra = features
+        .iter()
+        .any(|f| feature_id_str(f).starts_with(EXTRA_PREFIX));
+    let zone_walls: Vec<f64> = features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.get("side").and_then(Value::as_str),
+                Some("id" | "radial_wall")
+            ) && f.get("kind").and_then(Value::as_str) != Some("bore")
+                && !feature_id_str(f).starts_with(EXTRA_PREFIX)
+        })
+        .flat_map(|f| points_zr(f).into_iter().map(|p| p.0))
+        .collect();
+    let work_lo = if !zone_walls.is_empty() && has_extra {
+        zone_walls.into_iter().fold(f64::INFINITY, f64::min)
+    } else {
+        lo
+    };
+    let work_diameter = if work_lo != lo {
+        features
+            .iter()
+            .filter(|f| {
+                f.get("side").and_then(Value::as_str) == Some("id")
+                    && f.get("kind").and_then(Value::as_str) != Some("bore")
+                    && !feature_id_str(f).starts_with(EXTRA_PREFIX)
+            })
+            .flat_map(|f| points_zr(f).into_iter().map(|p| 2.0 * p.1))
+            .reduce(f64::min)
+            .unwrap_or(diameter)
+    } else {
+        diameter
+    };
+
+    let bars_for = |radius: f64, floor: Option<f64>| -> Vec<JsonMap<String, Value>> {
+        let mut out = Vec::new();
+        for t in &bars {
+            let aid = t.get("assembly_id").and_then(Value::as_str).unwrap_or("");
+            let Some(row) = rows.get(aid) else {
+                continue;
+            };
+            let (Some(min_b), Some(_reach), Some(shank)) = (
+                q_f64(t, "min_bore_mm"),
+                q_f64(t, "reach_mm"),
+                q_f64(t, "shank_diameter_mm"),
+            ) else {
+                continue;
+            };
+            if min_b > 2.0 * radius + 1e-8 || shank >= 2.0 * radius {
+                continue;
+            }
+            let target_floor = floor.unwrap_or(work_lo);
+            if !_bar_reaches(t, row, hi + 2.0 - target_floor) {
+                continue;
+            }
+            let nom = nominal_tool_geometry(row);
+            let Some(poly) = parse_poly_pairs(nom.get("cutting_polygon_zr_mm")) else {
+                continue;
+            };
+            if poly.is_empty() {
+                continue;
+            }
+            let max_r = poly.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let centre = radius - max_r - 0.1;
+            let max_abs = poly
+                .iter()
+                .map(|p| (centre + p.1).abs())
+                .fold(0.0_f64, f64::max);
+            if max_abs < radius {
+                out.push(t.clone());
+            }
+        }
+        out
+    };
+
+    let mut centre_flat_used = false;
+    if centre_flat_pending {
+        let cf =
+            select_centre_flat_tool(features, config, machine, material, |r| bars_for(r, None))?;
+        let Some(cf_tool) = cf else {
+            return Ok((IndexMap::new(), flat_issues, None));
+        };
+        let d = q_f64(&cf_tool, "drill_dia_mm").unwrap_or(0.0);
+        selected.insert("drill".to_string(), cf_tool);
+        pilot = d / 2.0;
+        angle = Some(180.0);
+        full_end = Some(lo);
+        centre_flat_used = true;
+    }
+
+    if pilot <= 0.0 {
+        let mut drills: Vec<JsonMap<String, Value>> = Vec::new();
+        for role in ["drill", "pilot_drill"] {
+            for t in candidates_hook(config, machine, role, material)? {
+                let app = t
+                    .get("procurement")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("application"))
+                    .and_then(Value::as_str);
+                if app != Some("through_bore_sizing") {
+                    drills.push(t);
+                }
+            }
+        }
+        drills.extend(candidates_hook(config, machine, "pilot_drill", material)?);
+        let mut fit: Vec<JsonMap<String, Value>> = Vec::new();
+        let mut unqualified: Vec<(JsonMap<String, Value>, bool, bool)> = Vec::new();
+        for tool in drills {
+            let aid = tool
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(row) = rows.get(aid) else {
+                continue;
+            };
+            let d = q_f64(&tool, "drill_dia_mm");
+            let a = q_f64(&tool, "point_angle_deg");
+            let through_only = val_is_truthy(row.get("through_only"));
+            let flat_through = through_only && through && a == Some(180.0);
+            if through_only && !through {
+                continue;
+            }
+            let (Some(d), Some(a)) = (d, a) else {
+                continue;
+            };
+            if d <= 0.0
+                || !((0.0 < a && a < 180.0) || flat_through)
+                || d > diameter - 2.0 * BORING_ALLOWANCE_MM + 1e-8
+            {
+                continue;
+            }
+            let missing_shank = row.get("actual_shank_mm").is_none_or(Value::is_null)
+                && q_val(&tool, "actual_shank_mm").is_none()
+                && q_val(&tool, "shank_diameter_mm").is_none();
+            let missing_depth = row.contains_key("max_depth_mm") && row["max_depth_mm"].is_null();
+            if missing_shank || missing_depth {
+                unqualified.push((tool.clone(), missing_shank, missing_depth));
+            }
+            if _mounting_limit(&tool, row, machine).is_some() {
+                continue;
+            }
+            let point = d / 2.0 / (a / 2.0).to_radians().tan();
+            let end = drilling_end(point);
+            let entry = match stock_front_z.filter(|z| z.is_finite()) {
+                Some(sfz) => (hi + 2.0).max(sfz),
+                None => hi + 2.0,
+            };
+            if _drill_reaches(
+                &tool,
+                row,
+                entry - end + point,
+                &["reach_mm", "max_depth_mm", "flute_length_mm"],
+            ) && pilot_fits_envelope(&bores, d / 2.0, end, a)
+            {
+                fit.push(tool);
+            }
+        }
+        let stocked_u: Vec<JsonMap<String, Value>> = fit
+            .iter()
+            .filter(|t| {
+                t.get("assembly_id").and_then(Value::as_str) == Some("drill_udrill_20")
+                    && diameter >= 22.0
+                    && hi - lo <= 40.0
+            })
+            .cloned()
+            .collect();
+        if fit.is_empty() {
+            let fallback = size_fallback(pilot)?;
+            if let Some(fb) = &fallback {
+                if fb.1.is_empty() {
+                    return Ok(fallback.unwrap());
+                }
+            }
+            if !unqualified.is_empty() {
+                let mut best = &unqualified[0];
+                let key_fn = |item: &(JsonMap<String, Value>, bool, bool)| {
+                    (
+                        tier_rank(Some(&item.0)),
+                        PyFloat(-q_f64(&item.0, "drill_dia_mm").unwrap_or(0.0)),
+                    )
+                };
+                for item in &unqualified[1..] {
+                    if key_fn(item) < key_fn(best) {
+                        best = item;
+                    }
+                }
+                let (ref tool, shank, depth) = *best;
+                let d = q_f64(tool, "drill_dia_mm").unwrap_or(0.0);
+                let pa = q_f64(tool, "point_angle_deg").unwrap_or(118.0);
+                let point = d / 2.0 / (pa / 2.0).to_radians().tan();
+                let mut vals = JsonMap::new();
+                vals.insert("bore_diameter_mm".to_string(), Value::from(diameter));
+                vals.insert("hole_depth_mm".to_string(), Value::from(hi - lo));
+                vals.insert("drill_diameter_mm".to_string(), Value::from(d));
+                vals.insert(
+                    "required_reach_mm".to_string(),
+                    Value::from(hi + 2.0 - drilling_end(point) + point),
+                );
+                vals.insert(
+                    "shank_unverified".to_string(),
+                    Value::from(i64::from(shank)),
+                );
+                vals.insert(
+                    "depth_unverified".to_string(),
+                    Value::from(i64::from(depth)),
+                );
+                let aid = tool
+                    .get("assembly_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = format!(
+                    "The {} mm bore can use pilot drilling and boring, but pilot {aid} ({} mm) lacks {}{}{} evidence. Qualify the pilot tool before planning motion.",
+                    fmt_g(diameter),
+                    fmt_g(d),
+                    if shank { "shank diameter" } else { "" },
+                    if shank && depth { " and " } else { "" },
+                    if depth { "catalogue usable depth" } else { "" },
+                );
+                let mut b = JsonMap::new();
+                b.insert(
+                    "code".to_string(),
+                    Value::String("tool_missing_for_feature".to_string()),
+                );
+                b.insert(
+                    "detail".to_string(),
+                    Value::String("pilot_drill_data_unavailable".to_string()),
+                );
+                b.insert("tool_role".to_string(), Value::String("drill".to_string()));
+                b.insert("feature_ids".to_string(), Value::Array(ids));
+                b.insert("values".to_string(), Value::Object(vals));
+                b.insert("message".to_string(), Value::String(msg));
+                return Ok((IndexMap::new(), vec![b], None));
+            }
+            if let Some(fb) = fallback {
+                return Ok(fb);
+            }
+            let mut vals = JsonMap::new();
+            vals.insert("bore_diameter_mm".to_string(), Value::from(diameter));
+            vals.insert(
+                "max_drill_diameter_mm".to_string(),
+                Value::from(diameter - 1.0),
+            );
+            vals.insert("hole_depth_mm".to_string(), Value::from(hi - lo));
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("tool_missing_for_feature".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(format!(
+                    "Needs a turret drill at most {} mm in diameter with at least {} mm usable depth. No drill meets the diameter, depth, shank, socket, and sleeve limits.",
+                    fmt_g(diameter - 1.0),
+                    fmt_g(hi - lo),
+                )),
+            );
+            b.insert("feature_ids".to_string(), Value::Array(ids));
+            b.insert(
+                "detail".to_string(),
+                Value::String("drill_unavailable".to_string()),
+            );
+            b.insert("tool_role".to_string(), Value::String("drill".to_string()));
+            b.insert("values".to_string(), Value::Object(vals));
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+
+        let plan_tier = |t: &JsonMap<String, Value>| -> Option<i64> {
+            let d = q_f64(t, "drill_dia_mm")?;
+            let bar_list = bars_for(d / 2.0, None);
+            let min_bar = bar_list.iter().map(|b| tier_rank(Some(b))).min()?;
+            Some(tier_rank(Some(t)).max(min_bar))
+        };
+        let with_bar: Vec<JsonMap<String, Value>> = fit
+            .iter()
+            .filter(|t| plan_tier(t).is_some())
+            .cloned()
+            .collect();
+        let flat_covers = flat_tool.as_ref().is_some_and(|ft| {
+            q_f64(ft, "drill_dia_mm").is_some_and(|d| flat_bottom_covers_walls(features, d))
+        });
+        if !with_bar.is_empty() && !flat_covers {
+            fit = with_bar;
+        }
+        let mat_val = material.clone();
+        let drill = if let Some(su) = stocked_u.first() {
+            su.clone()
+        } else {
+            let sorted_fit = py_sorted_by_key(
+                fit,
+                |t| {
+                    let pt = plan_tier(t)
+                        .filter(|&v| v != 0)
+                        .unwrap_or_else(|| tier_rank(Some(t)));
+                    let aid = t.get("assembly_id").and_then(Value::as_str).unwrap_or("");
+                    let row = rows.get(aid);
+                    let d = q_f64(t, "drill_dia_mm").unwrap_or(0.0);
+                    let jc = job_cost(
+                        Some(t),
+                        row,
+                        Some(machine),
+                        &mat_val,
+                        "drill",
+                        hi + 2.0 - lo,
+                        d,
+                    );
+                    (
+                        pt,
+                        tier_rank(Some(t)),
+                        PyFloat(-d),
+                        q_f64(t, "point_angle_deg") != Some(140.0),
+                        PyFloat(q_f64(t, "max_depth_mm").unwrap_or(0.0)),
+                        (PyFloat(jc.0), PyFloat(jc.1)),
+                    )
+                },
+                false,
+            );
+            sorted_fit[0].clone()
+        };
+        selected.insert("drill".to_string(), drill.clone());
+        let d_sel = q_f64(&drill, "drill_dia_mm").unwrap_or(0.0);
+        let a_sel = q_f64(&drill, "point_angle_deg").unwrap_or(118.0);
+        pilot = d_sel / 2.0;
+        angle = Some(a_sel);
+        let point = pilot / (a_sel / 2.0).to_radians().tan();
+        full_end = Some(drilling_end(point));
+        if drill.get("assembly_id").and_then(Value::as_str) != Some("drill_udrill_20") {
+            let spots = _spot_tools(config, machine, material, pilot)?;
+            if spots.is_empty() {
+                let mut b = JsonMap::new();
+                b.insert(
+                    "code".to_string(),
+                    Value::String("tool_missing_for_feature".to_string()),
+                );
+                b.insert(
+                    "message".to_string(),
+                    Value::String(
+                        "Needs a turret-mounted 90 degree spot drill with sufficient cone reach, a 10 mm shank, and a 12 to 10 mm sleeve."
+                            .to_string(),
+                    ),
+                );
+                b.insert("feature_ids".to_string(), Value::Array(ids));
+                return Ok((IndexMap::new(), vec![b], None));
+            }
+            selected.insert("center_drill".to_string(), spots[0].clone());
+        }
+    }
+
+    if let Some(ref ft) = flat_tool {
+        if q_f64(ft, "drill_dia_mm").is_some_and(|d| flat_bottom_covers_walls(features, d)) {
+            let mut h = JsonMap::new();
+            h.insert("pilot_radius_mm".to_string(), Value::from(pilot));
+            h.insert("entry_z_mm".to_string(), Value::from(hi + 2.0));
+            h.insert(
+                "full_end_z_mm".to_string(),
+                full_end.map(Value::from).unwrap_or(Value::Null),
+            );
+            h.insert(
+                "point_angle_deg".to_string(),
+                angle.map(Value::from).unwrap_or(Value::Null),
+            );
+            h.insert("through".to_string(), Value::Bool(through));
+            h.insert("depth_mm".to_string(), Value::from(hi - lo));
+            h.insert(
+                "bore_feature_id".to_string(),
+                Value::String(feature_id_str(cylinders[0])),
+            );
+            return Ok((selected, Vec::new(), Some(h)));
+        }
+    }
+
+    let mut fit_bars = bars_for(pilot, None);
+    let mut flat_steps: Vec<(
+        JsonMap<String, Value>,
+        f64,
+        f64,
+        JsonMap<String, Value>,
+        Option<(JsonMap<String, Value>, f64)>,
+    )> = Vec::new();
+    let mut sized: Option<JsonMap<String, Value>> = None;
+    let mut need_bar = true;
+
+    if fit_bars.is_empty() && flat_tool.is_none() && through {
+        sized = _through_size_drill(
+            features,
+            &bores,
+            config,
+            machine,
+            material,
+            lo,
+            hi,
+            tolerance_grade,
+            size_limits,
+            general_tolerance,
+            false,
+        )?;
+    }
+    if fit_bars.is_empty() && (flat_tool.is_some() || sized.is_some()) {
+        let bottom = if let Some(ref ft) = flat_tool {
+            q_f64(ft, "drill_dia_mm").unwrap_or(0.0) / 2.0
+        } else {
+            sized
+                .as_ref()
+                .and_then(|s| opt_f64(s.get("section_radius_mm")))
+                .unwrap_or(0.0)
+        };
+        let (fs, _step_issues) = step_flat_tools(features, config, machine, material, bottom)?;
+        flat_steps = fs;
+        let floor = if !flat_steps.is_empty() {
+            _bar_floor(features, &flat_steps, bottom, &[])
+        } else {
+            None
+        };
+        need_bar = flat_steps.is_empty() || floor.is_some();
+        let has_fit = if !flat_steps.is_empty() {
+            if need_bar {
+                fit_bars = bars_for(flat_steps.last().unwrap().2, floor);
+                !fit_bars.is_empty()
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !has_fit {
+            flat_steps.clear();
+            sized = None;
+        }
+        for (i, step) in flat_steps.iter().enumerate() {
+            selected.insert(format!("flat_step_{i}"), step.0.clone());
+            if let Some((ref pre_tool, _)) = step.4 {
+                selected.insert(format!("flat_predrill_{i}"), pre_tool.clone());
+            }
+        }
+        if let Some(ref sz) = sized {
+            if !flat_steps.is_empty() {
+                if let Some(st) = sz.get("tool").and_then(Value::as_object) {
+                    selected.insert("drill".to_string(), st.clone());
+                }
+                pilot = opt_f64(sz.get("radius_mm")).unwrap_or(pilot);
+                angle = opt_f64(sz.get("angle"));
+                full_end = Some(lo - BREAK_THROUGH_MM);
+                let spots = _spot_tools(config, machine, material, pilot)?;
+                if spots.is_empty() {
+                    let mut b = JsonMap::new();
+                    b.insert(
+                        "code".to_string(),
+                        Value::String("tool_missing_for_feature".to_string()),
+                    );
+                    b.insert(
+                        "message".to_string(),
+                        Value::String(
+                            "The drilled bore needs a turret-mounted spot drill.".to_string(),
+                        ),
+                    );
+                    b.insert("feature_ids".to_string(), Value::Array(ids));
+                    return Ok((IndexMap::new(), vec![b], None));
+                }
+                selected.insert("center_drill".to_string(), spots[0].clone());
+            }
+        }
+        if !need_bar && has_fit {
+            let mut h = JsonMap::new();
+            h.insert("pilot_radius_mm".to_string(), Value::from(pilot));
+            h.insert("entry_z_mm".to_string(), Value::from(hi + 2.0));
+            h.insert(
+                "full_end_z_mm".to_string(),
+                full_end.map(Value::from).unwrap_or(Value::Null),
+            );
+            h.insert(
+                "point_angle_deg".to_string(),
+                angle.map(Value::from).unwrap_or(Value::Null),
+            );
+            h.insert("through".to_string(), Value::Bool(through));
+            h.insert("depth_mm".to_string(), Value::from(hi - lo));
+            h.insert(
+                "bore_feature_id".to_string(),
+                Value::String(feature_id_str(cylinders[0])),
+            );
+            h.insert("notes".to_string(), Value::Array(Vec::new()));
+            let out_h = _with_flat_steps(h, features, &flat_steps, sized.as_ref());
+            return Ok((selected, Vec::new(), Some(out_h)));
+        }
+    }
+
+    if fit_bars.is_empty() && flat_tool.is_none() {
+        if let Some(socket) = _taper_socket_plan(
+            features,
+            &bores,
+            config,
+            machine,
+            material,
+            pilot,
+            hi,
+            &ids,
+            if through { Some(lo) } else { None },
+            tolerance_grade,
+            size_limits,
+            general_tolerance,
+        )? {
+            return Ok(socket);
+        }
+    }
+
+    if fit_bars.is_empty() {
+        if let Some(fb) = size_fallback(pilot)? {
+            return Ok(fb);
+        }
+        let drilled = if work_lo == lo {
+            _size_drill_entry_blocker(
+                features,
+                &bores,
+                config,
+                machine,
+                material,
+                &ids,
+                &bars,
+                hi,
+                lo,
+                through,
+                diameter,
+                stock_front_z,
+            )?
+        } else {
+            None
+        };
+        if let Some(d_blk) = drilled {
+            return Ok((IndexMap::new(), vec![d_blk], None));
+        }
+        let mut values = JsonMap::new();
+        values.insert("bore_diameter_mm".to_string(), Value::from(work_diameter));
+        values.insert("pilot_diameter_mm".to_string(), Value::from(2.0 * pilot));
+        values.insert("required_reach_mm".to_string(), Value::from(hi - work_lo));
+        let sizes: Vec<f64> = bars
+            .iter()
+            .filter_map(|t| q_f64(t, "min_bore_mm"))
+            .collect();
+        if let Some(min_s) = sizes.iter().copied().reduce(f64::min) {
+            values.insert("smallest_bar_bore_mm".to_string(), Value::from(min_s));
+        }
+        if let Some(step) = _unreachable_step(features, &bores, &bars, &rows, hi) {
+            for (k, v) in &step {
+                values.insert(k.clone(), v.clone());
+            }
+            values.shift_remove("pilot_diameter_mm");
+            let mut reach_parts: Vec<String> = Vec::new();
+            if let Some(lbr) = opt_f64(step.get("longest_bar_reach_mm")) {
+                reach_parts.push(format!(
+                    "the longest boring bar for that bore reaches {} mm",
+                    fmt_g(lbr)
+                ));
+            } else {
+                reach_parts.push("no boring bar enters that bore".to_string());
+            }
+            if let Some(fdr) = opt_f64(step.get("flat_drill_reach_mm")) {
+                let sd = opt_f64(step.get("step_diameter_mm")).unwrap_or(0.0);
+                reach_parts.push(format!(
+                    "the {} mm flat-bottom drill reaches {} mm",
+                    fmt_g(sd),
+                    fmt_g(fdr)
+                ));
+            }
+            let joined = reach_parts.join("; ");
+            let mut chars = joined.chars();
+            let cap = match chars.next() {
+                None => String::new(),
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            };
+            let msg = format!(
+                "The bore step at {} mm depth ({} to {} mm) needs a tool that enters the {} mm bore and reaches {} mm. {cap}.",
+                fmt_g(opt_f64(step.get("step_depth_mm")).unwrap_or(0.0)),
+                fmt_g(opt_f64(step.get("step_inner_diameter_mm")).unwrap_or(0.0)),
+                fmt_g(opt_f64(step.get("step_diameter_mm")).unwrap_or(0.0)),
+                fmt_g(opt_f64(step.get("entry_bore_diameter_mm")).unwrap_or(0.0)),
+                fmt_g(opt_f64(step.get("required_reach_mm")).unwrap_or(0.0)),
+            );
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("no_compatible_bore_tool".to_string()),
+            );
+            b.insert("tool_role".to_string(), Value::String("boring".to_string()));
+            b.insert("feature_ids".to_string(), Value::Array(ids));
+            b.insert("values".to_string(), Value::Object(values));
+            b.insert("message".to_string(), Value::String(msg));
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+        let mut b = JsonMap::new();
+        b.insert(
+            "code".to_string(),
+            Value::String("no_compatible_bore_tool".to_string()),
+        );
+        b.insert(
+            "message".to_string(),
+            Value::String(format!(
+                "The {} mm bore needs a boring bar that enters the {} mm pilot hole and reaches {} mm. A steel bar must have an overhang of 4D or less.",
+                fmt_g(work_diameter),
+                fmt_g(2.0 * pilot),
+                fmt_g(hi - work_lo),
+            )),
+        );
+        b.insert("feature_ids".to_string(), Value::Array(ids));
+        b.insert("tool_role".to_string(), Value::String("boring".to_string()));
+        b.insert("values".to_string(), Value::Object(values));
+        return Ok((IndexMap::new(), vec![b], None));
+    }
+
+    let stocked: Vec<JsonMap<String, Value>> = fit_bars
+        .iter()
+        .filter(|t| !val_is_truthy(t.get("procurement")))
+        .cloned()
+        .collect();
+    let pool = if !stocked.is_empty() {
+        stocked.clone()
+    } else {
+        fit_bars
+    };
+    let stiffness = |t: &JsonMap<String, Value>| -> i64 {
+        let shank = q_f64(t, "shank_diameter_mm").unwrap_or(1.0);
+        let ratio = (hi - work_lo) / shank;
+        if !val_is_truthy(t.get("procurement")) {
+            0
+        } else if ratio <= 4.0 {
+            0
+        } else if ratio <= 6.0 {
+            1
+        } else {
+            2
+        }
+    };
+    let sorted_bars = py_sorted_by_key(
+        pool,
+        |t| {
+            let aid = t
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let shank_mat = rows
+                .get(&aid)
+                .and_then(|r| r.get("shank_material"))
+                .and_then(Value::as_str);
+            (
+                tier_rank(Some(t)),
+                aid.starts_with("bore_cat_"),
+                stiffness(t),
+                PyFloat(purchase_cost(Some(t))),
+                shank_mat != Some("carbide"),
+                PyFloat(-q_f64(t, "shank_diameter_mm").unwrap_or(0.0)),
+                PyFloat(q_f64(t, "nose_radius_mm").unwrap_or(0.0)),
+                aid,
+            )
+        },
+        false,
+    );
+    let chosen_bar = sorted_bars[0].clone();
+    let chosen_aid = chosen_bar
+        .get("assembly_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let chosen_row = rows.get(chosen_aid).cloned().unwrap_or_default();
+    let shank_mat = chosen_row
+        .get("shank_material")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("steel");
+    let bar_note = if !stocked.is_empty() {
+        "The stocked boring bar fits the pilot bore and reaches the complete bore.".to_string()
+    } else {
+        let kind_label = if shank_mat.contains("damped") || shank_mat.contains("antivibration") {
+            "damped"
+        } else {
+            shank_mat
+        };
+        format!(
+            "The procurable {kind_label} boring bar fits the pilot bore and reaches the complete bore within the {}D limit.",
+            fmt_g(overhang_ratio(&chosen_row))
+        )
+    };
+    selected.insert("bore".to_string(), chosen_bar);
+
+    let mut dummy_hole = JsonMap::new();
+    dummy_hole.insert("notes".to_string(), Value::Array(Vec::new()));
+    let dummy_hole = _with_flat_steps(dummy_hole, features, &flat_steps, sized.as_ref());
+    let fcov = flat_covered_ids(features, &selected, &dummy_hole);
+    let mut step_ids = internal_walls(features);
+    for id in groove_owned_hook(features) {
+        step_ids.remove(&id);
+    }
+    for f in flat_bottom_features(features) {
+        step_ids.remove(&feature_id_str(&f));
+    }
+    for step in &flat_steps {
+        step_ids.remove(&feature_id_str(&step.3));
+    }
+    for id in fcov {
+        step_ids.remove(&id);
+    }
+    let mut walls: Vec<&JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| step_ids.contains(&feature_id_str(f)))
+        .collect();
+    let mut bar_faced: Vec<JsonMap<String, Value>> = Vec::new();
+    if !walls.is_empty() {
+        for &f in &walls {
+            let pts = points_zr(f);
+            if pts.is_empty() {
+                continue;
+            }
+            let z = pts[0].0;
+            let outer = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            if f.get("side").and_then(Value::as_str) == Some("radial_wall")
+                && pts.iter().all(|p| (p.0 - z).abs() < 1e-7)
+                && _access_radius(&bores, z).unwrap_or(0.0) >= outer - 1e-7
+            {
+                let mut w = JsonMap::new();
+                w.insert(
+                    "wall_feature_id".to_string(),
+                    Value::String(feature_id_str(f)),
+                );
+                w.insert("z_mm".to_string(), Value::from(z));
+                w.insert("radius_mm".to_string(), Value::from(outer));
+                bar_faced.push(w);
+            }
+        }
+        let bf_ids: BTreeSet<String> = bar_faced
+            .iter()
+            .filter_map(|w| {
+                w.get("wall_feature_id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .collect();
+        walls.retain(|f| !bf_ids.contains(&feature_id_str(f)));
+    }
+    if centre_flat_used {
+        for f in flat_bottom_features(features) {
+            let pts = points_zr(&f);
+            if !pts.is_empty() {
+                let mut w = JsonMap::new();
+                w.insert(
+                    "wall_feature_id".to_string(),
+                    Value::String(feature_id_str(&f)),
+                );
+                w.insert("z_mm".to_string(), Value::from(pts[0].0));
+                w.insert(
+                    "radius_mm".to_string(),
+                    Value::from(pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max)),
+                );
+                bar_faced.push(w);
+            }
+        }
+    }
+
+    if !walls.is_empty() {
+        let mut entries: IndexMap<String, Option<f64>> = IndexMap::new();
+        for &f in &walls {
+            let z = points_zr(f)[0].0;
+            entries.insert(feature_id_str(f), _access_radius(&bores, z));
+        }
+        if entries.values().any(Option::is_none) {
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("hole_profile_incomplete".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(
+                    "The bore step has no section boundary to the facing end. The engine cannot establish internal groove bar access."
+                        .to_string(),
+                ),
+            );
+            b.insert(
+                "feature_ids".to_string(),
+                Value::Array(entries.keys().cloned().map(Value::String).collect()),
+            );
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+        let wall_fits = |t: &JsonMap<String, Value>, f: &JsonMap<String, Value>| -> bool {
+            let (Some(shank), Some(reach), Some(max_gd), Some(min_b), Some(_gw)) = (
+                q_f64(t, "shank_diameter_mm"),
+                q_f64(t, "reach_mm"),
+                q_f64(t, "max_groove_depth_mm"),
+                q_f64(t, "min_bore_mm"),
+                q_f64(t, "groove_width_mm"),
+            ) else {
+                return false;
+            };
+            let holder_code = format!("S{:02}K-SCLCR-06", shank as i64);
+            let offset = t
+                .get("procurement")
+                .and_then(Value::as_object)
+                .and_then(|p| opt_f64(p.get("f_mm")))
+                .filter(|&v| v != 0.0)
+                .unwrap_or_else(|| {
+                    opt_f64(decode_holder(Some(&holder_code)).get("f_mm")).unwrap_or(0.0)
+                });
+            let pts = points_zr(f);
+            let z0 = pts[0].0;
+            let min_r = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let max_r = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let ent = entries[&feature_id_str(f)].unwrap();
+            reach >= hi - z0
+                && min_b <= 2.0 * ent
+                && max_gd >= max_r - min_r
+                && min_r - offset - shank / 2.0 >= -ent + 0.1
+                && max_r - offset + shank / 2.0 <= ent - 0.1
+        };
+        let grooves = candidates_hook(config, machine, "groove_internal", material)?;
+        let steps: Vec<JsonMap<String, Value>> = grooves
+            .iter()
+            .filter(|t| walls.iter().all(|f| wall_fits(t, f)))
+            .cloned()
+            .collect();
+        if steps.is_empty() {
+            let failed_walls: Vec<&JsonMap<String, Value>> = {
+                let sub: Vec<&JsonMap<String, Value>> = walls
+                    .iter()
+                    .copied()
+                    .filter(|f| !grooves.iter().any(|t| wall_fits(t, f)))
+                    .collect();
+                if sub.is_empty() {
+                    walls.clone()
+                } else {
+                    sub
+                }
+            };
+            let mut min_wall = failed_walls[0];
+            let mut min_ent = entries[&feature_id_str(min_wall)].unwrap();
+            for &w in &failed_walls[1..] {
+                let ent = entries[&feature_id_str(w)].unwrap();
+                if ent < min_ent {
+                    min_wall = w;
+                    min_ent = ent;
+                }
+            }
+            let pts = points_zr(min_wall);
+            let min_r = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let max_r = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let mut vals = JsonMap::new();
+            vals.insert(
+                "entry_bore_diameter_mm".to_string(),
+                Value::from(2.0 * min_ent),
+            );
+            vals.insert("step_diameter_mm".to_string(), Value::from(2.0 * max_r));
+            vals.insert(
+                "step_inner_diameter_mm".to_string(),
+                Value::from(2.0 * min_r),
+            );
+            vals.insert("step_z_mm".to_string(), Value::from(pts[0].0));
+            let g_sizes: Vec<f64> = grooves
+                .iter()
+                .filter_map(|t| q_f64(t, "min_bore_mm"))
+                .collect();
+            if let Some(ms) = g_sizes.iter().copied().reduce(f64::min) {
+                vals.insert("smallest_groove_bar_bore_mm".to_string(), Value::from(ms));
+            }
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("tool_missing_for_feature".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(format!(
+                    "Needs an internal groove bar to face the {} mm bore step behind the {} mm entry bore.",
+                    fmt_g(2.0 * max_r),
+                    fmt_g(2.0 * min_ent),
+                )),
+            );
+            b.insert(
+                "feature_ids".to_string(),
+                Value::Array(
+                    failed_walls
+                        .iter()
+                        .map(|f| Value::String(feature_id_str(f)))
+                        .collect(),
+                ),
+            );
+            b.insert(
+                "detail".to_string(),
+                Value::String("bore_step_tool_unavailable".to_string()),
+            );
+            b.insert(
+                "tool_role".to_string(),
+                Value::String("groove_internal".to_string()),
+            );
+            b.insert("values".to_string(), Value::Object(vals));
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+        let sorted_steps = py_sorted_by_key(
+            steps,
+            |t| {
+                (
+                    tier_rank(Some(t)),
+                    PyFloat(purchase_cost(Some(t))),
+                    val_is_truthy(t.get("procurement")),
+                    PyFloat(q_f64(t, "shank_diameter_mm").unwrap_or(0.0)),
+                    PyFloat(q_f64(t, "groove_width_mm").unwrap_or(0.0)),
+                )
+            },
+            false,
+        );
+        selected.insert("bore_step".to_string(), sorted_steps[0].clone());
+    }
+
+    let mut point_finish_end: Option<f64> = None;
+    let mut point_size_changes: Vec<JsonMap<String, Value>> = Vec::new();
+    if !through && !flat_bottom {
+        let cones: Vec<&JsonMap<String, Value>> = bores
+            .iter()
+            .filter(|f| opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0) < 1e-7)
+            .collect();
+        if cones.len() != 1 {
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("tool_missing_for_feature".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(
+                    "The blind bore needs one accessible drill-point cone. Multiple axis cones need separate qualified bottom-finishing tools."
+                        .to_string(),
+                ),
+            );
+            b.insert("feature_ids".to_string(), Value::Array(ids));
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+        let cone = cones[0];
+        let cone_z0 = req_f64(cone, "z0_mm")?;
+        let cone_z1 = req_f64(cone, "z1_mm")?;
+        let cone_dmax = req_f64(cone, "diameter_max_mm")?;
+        let dz = (cone_z1 - cone_z0).abs();
+        let source_angle = (2.0 * (cone_dmax / 2.0 / dz).atan()).to_degrees();
+        let access = _access_radius(&bores, cone_z1);
+        let narrow = access.is_none_or(|acc| 2.0 * acc < cone_dmax - 1e-7);
+        let narrow_blocker = if narrow {
+            let size_s = match access {
+                None => "unknown".to_string(),
+                Some(acc) => format!("{} mm", fmt_g(2.0 * acc)),
+            };
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("tool_missing_for_feature".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(format!(
+                    "The blind bottom needs a {} mm drill, but the access bore is {size_s}. It needs a qualified bottom-finishing tool that fits this access bore.",
+                    fmt_g(cone_dmax),
+                )),
+            );
+            b.insert("feature_ids".to_string(), Value::Array(ids.clone()));
+            if access.is_none() {
+                return Ok((IndexMap::new(), vec![b], None));
+            }
+            Some(b)
+        } else {
+            None
+        };
+
+        let pointed: Vec<JsonMap<String, Value>> =
+            candidates_hook(config, machine, "drill", material)?
+                .into_iter()
+                .filter(|t| {
+                    let aid = t.get("assembly_id").and_then(Value::as_str).unwrap_or("");
+                    let Some(row) = rows.get(aid) else {
+                        return false;
+                    };
+                    val_is_truthy(t.get("procurement"))
+                        && q_f64(t, "drill_dia_mm").is_some_and(|d| d >= cone_dmax - 1e-6)
+                        && q_f64(t, "point_angle_deg")
+                            .is_some_and(|a| (a - source_angle).abs() < 1e-5)
+                        && q_f64(t, "max_depth_mm").is_some()
+                        && _mounting_limit(t, row, machine).is_none()
+                        && _drill_reaches(
+                            t,
+                            row,
+                            hi - lo + 2.0,
+                            &["reach_mm", "max_depth_mm", "flute_length_mm"],
+                        )
+                })
+                .collect();
+
+        let point_end = |t: &JsonMap<String, Value>| -> f64 {
+            let d = q_f64(t, "drill_dia_mm").unwrap_or(0.0);
+            cone_z1 + (d - cone_dmax) / 2.0 / (source_angle / 2.0).to_radians().tan()
+        };
+        let mat_val = material.clone();
+        let final_rank = |t: &JsonMap<String, Value>| {
+            let aid = t
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let d = q_f64(t, "drill_dia_mm").unwrap_or(0.0);
+            let jc = job_cost(
+                Some(t),
+                rows.get(&aid),
+                Some(machine),
+                &mat_val,
+                "drill",
+                hi + 2.0 - lo,
+                d,
+            );
+            (
+                tier_rank(Some(t)),
+                PyFloat((d - cone_dmax).abs()),
+                (PyFloat(jc.0), PyFloat(jc.1)),
+                aid,
+            )
+        };
+        let mut final_list: Vec<JsonMap<String, Value>> = if narrow {
+            Vec::new()
+        } else {
+            py_sorted_by_key(
+                pointed
+                    .iter()
+                    .filter(|t| {
+                        let d = q_f64(t, "drill_dia_mm").unwrap_or(0.0);
+                        pilot_fits_envelope(&bores, d / 2.0, point_end(t), source_angle)
+                    })
+                    .cloned(),
+                final_rank,
+                false,
+            )
+        };
+        if final_list.is_empty() {
+            let sized_pt = _point_size_change(
+                features,
+                &bores,
+                &pointed,
+                &point_end,
+                source_angle,
+                cone,
+                &final_rank,
+                tolerance_grade,
+                size_limits,
+                general_tolerance,
+            );
+            if sized_pt.is_none() {
+                if let Some(nb) = narrow_blocker {
+                    return Ok((IndexMap::new(), vec![nb], None));
+                }
+                let acc_v = access.unwrap_or(0.0);
+                let mut vals = JsonMap::new();
+                vals.insert("cone_diameter_mm".to_string(), Value::from(cone_dmax));
+                vals.insert(
+                    "point_angle_deg".to_string(),
+                    Value::from(py_round(source_angle, 6)),
+                );
+                vals.insert("access_diameter_mm".to_string(), Value::from(2.0 * acc_v));
+                let mut b = JsonMap::new();
+                b.insert(
+                    "code".to_string(),
+                    Value::String("tool_missing_for_feature".to_string()),
+                );
+                b.insert(
+                    "detail".to_string(),
+                    Value::String("point_drill_unavailable".to_string()),
+                );
+                b.insert("tool_role".to_string(), Value::String("drill".to_string()));
+                b.insert("values".to_string(), Value::Object(vals));
+                b.insert(
+                    "message".to_string(),
+                    Value::String(format!(
+                        "The blind bottom needs a {} to {} mm drill with a {} degree point. No standard drill has this size, and no drill size change is inside the bore tolerance.",
+                        fmt_g(cone_dmax),
+                        fmt_g(2.0 * acc_v),
+                        fmt_g(source_angle),
+                    )),
+                );
+                b.insert("feature_ids".to_string(), Value::Array(ids));
+                return Ok((IndexMap::new(), vec![b], None));
+            }
+            let (pt_tool, pt_changes) = sized_pt.unwrap();
+            final_list = vec![pt_tool];
+            point_size_changes = pt_changes;
+        }
+        point_finish_end = Some(point_end(&final_list[0]));
+        selected.insert("point_finish".to_string(), final_list[0].clone());
+    }
+
+    let mut notes: Vec<Value> = vec![Value::String(bar_note)];
+    let mut hole = JsonMap::new();
+    hole.insert("pilot_radius_mm".to_string(), Value::from(pilot));
+    hole.insert("entry_z_mm".to_string(), Value::from(hi + 2.0));
+    hole.insert(
+        "full_end_z_mm".to_string(),
+        full_end.map(Value::from).unwrap_or(Value::Null),
+    );
+    hole.insert(
+        "point_angle_deg".to_string(),
+        angle.map(Value::from).unwrap_or(Value::Null),
+    );
+    hole.insert("through".to_string(), Value::Bool(through));
+    hole.insert("depth_mm".to_string(), Value::from(hi - lo));
+    hole.insert(
+        "bore_feature_id".to_string(),
+        Value::String(feature_id_str(cylinders[0])),
+    );
+    if let Some(pfe) = point_finish_end {
+        hole.insert("point_finish_end_z_mm".to_string(), Value::from(pfe));
+    }
+    if !point_size_changes.is_empty() {
+        hole.insert(
+            "size_changes".to_string(),
+            Value::Array(point_size_changes.into_iter().map(Value::Object).collect()),
+        );
+        notes.push(Value::String(
+            "No standard drill fits between the blind-bottom cone and the bore above it: the standard drill of the cone point makes the bore at its own size, inside the bore tolerance."
+                .to_string(),
+        ));
+    }
+    if !bar_faced.is_empty() {
+        hole.insert(
+            "bar_faced_walls".to_string(),
+            Value::Array(bar_faced.into_iter().map(Value::Object).collect()),
+        );
+    }
+    if centre_flat_used {
+        hole.insert("centre_flat".to_string(), Value::Bool(true));
+        let floor_dia = 2.0 * _access_radius(&bores, lo).unwrap_or(0.0);
+        notes.push(Value::String(format!(
+            "No flat-bottom tool has the {} mm floor diameter: the {} mm flat drill makes the centre of the floor, the boring bar faces the rest.",
+            fmt_g(floor_dia),
+            fmt_g(2.0 * pilot),
+        )));
+    }
+    hole.insert("notes".to_string(), Value::Array(notes));
+    let hole = _with_flat_steps(hole, features, &flat_steps, sized.as_ref());
+    Ok((selected, Vec::new(), Some(hole)))
+}
+
+// py: lathe_cam/axial_holes.py::taper_reamer_polygon @ 3246fba6e7b3
+pub fn taper_reamer_polygon(row: &JsonMap<String, Value>) -> ScResult<Vec<(f64, f64)>> {
+    let small = req_f64(row, "small_diameter_mm")?;
+    let large = req_f64(row, "large_diameter_mm")?;
+    let flute = req_f64(row, "flute_length_mm")?;
+    Ok(vec![
+        (0.0, 0.0),
+        (0.0, small / 2.0),
+        (flute, large / 2.0),
+        (flute, 0.0),
+    ])
+}
+
+// py: lathe_cam/axial_holes.py::reamer_tip_z @ 66cf572cb708
+pub fn reamer_tip_z(
+    row: &JsonMap<String, Value>,
+    face_z: f64,
+    face_diameter: f64,
+) -> ScResult<f64> {
+    let small = req_f64(row, "small_diameter_mm")?;
+    let large = req_f64(row, "large_diameter_mm")?;
+    let flute = req_f64(row, "flute_length_mm")?;
+    let k = (large - small) / flute;
+    Ok(face_z - (face_diameter - small) / k)
+}
+
+// py: lathe_cam/axial_holes.py::_taper_socket_plan @ 23649a392e03
+#[allow(clippy::too_many_arguments)]
+pub fn _taper_socket_plan(
+    features: &[JsonMap<String, Value>],
+    bores: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    mut pilot: f64,
+    hi: f64,
+    _ids: &[Value],
+    lo: Option<f64>,
+    tolerance_grade: &str,
+    size_limits: Option<&JsonMap<String, Value>>,
+    general_tolerance: Option<&str>,
+) -> ScResult<Option<HoleSelectionResult>> {
+    let work: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.get("side").and_then(Value::as_str),
+                Some("id" | "radial_wall")
+            ) && !matches!(
+                f.get("kind").and_then(Value::as_str),
+                Some("bore" | "groove")
+            ) && !feature_id_str(f).starts_with(EXTRA_PREFIX)
+        })
+        .cloned()
+        .collect();
+    let mut tapers: Vec<(JsonMap<String, Value>, JsonMap<String, Value>)> = work
+        .iter()
+        .filter_map(|f| {
+            let spec = taper_socket(f)?;
+            if spec.get("kind").and_then(Value::as_str) == Some("morse_taper") {
+                Some((f.clone(), spec))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let taper_feats: Vec<JsonMap<String, Value>> = tapers.iter().map(|(f, _)| f.clone()).collect();
+    if let Some(joined) = _joined_cones(&taper_feats) {
+        if let Some(spec) = taper_socket(&joined) {
+            tapers = vec![(joined, spec)];
+        } else {
+            return Ok(None);
+        }
+    }
+    if tapers.len() != 1 || (pilot <= 0.0 && lo.is_none()) {
+        return Ok(None);
+    }
+    let (taper, spec) = tapers.into_iter().next().unwrap();
+    let members: BTreeSet<String> = taper
+        .get("joined_feature_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            let mut s = BTreeSet::new();
+            s.insert(feature_id_str(&taper));
+            s
+        });
+    let t_pts = points_zr(&taper);
+    if t_pts.len() < 2 {
+        return Ok(None);
+    }
+    let ((z_large, r_large), (z_small, r_small)) = if t_pts[0].1 > t_pts[1].1 {
+        (t_pts[0], t_pts[1])
+    } else {
+        (t_pts[1], t_pts[0])
+    };
+    let rows_list = tool_rows(machine)?;
+    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    for r in rows_list {
+        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
+            rows.insert(aid.to_string(), r);
+        }
+    }
+    let mut sized: Option<JsonMap<String, Value>> = None;
+    let mut hole_radius = pilot;
+    if let Some(lo_z) = lo {
+        let under: Vec<&JsonMap<String, Value>> = work
+            .iter()
+            .filter(|f| {
+                if f.get("side").and_then(Value::as_str) != Some("id")
+                    || f.get("kind").and_then(Value::as_str) != Some("cylinder")
+                {
+                    return false;
+                }
+                let pts = points_zr(f);
+                if pts.is_empty() {
+                    return false;
+                }
+                let min_z = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let max_z = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                (min_z - lo_z).abs() < 1e-6
+                    && (max_z - z_small).abs() < 1e-6
+                    && pts
+                        .iter()
+                        .all(|p| (p.1 - pts[0].1).abs() < 1e-7 && p.1 <= r_small + 1e-7)
+            })
+            .collect();
+        if under.len() == 1 {
+            let u_r = points_zr(under[0])[0].1;
+            if !(pilot > 0.0 && (u_r - pilot).abs() < 1e-6) {
+                sized = _through_size_drill(
+                    features,
+                    bores,
+                    config,
+                    machine,
+                    material,
+                    lo_z,
+                    hi,
+                    tolerance_grade,
+                    size_limits,
+                    general_tolerance,
+                    true,
+                )?;
+                let Some(ref sz) = sized else {
+                    return Ok(None);
+                };
+                hole_radius = u_r;
+                pilot = opt_f64(sz.get("radius_mm")).unwrap_or(pilot);
+            }
+        }
+    }
+    if pilot <= 0.0 {
+        return Ok(None);
+    }
+
+    let made = |f: &JsonMap<String, Value>| -> bool {
+        let pts = points_zr(f);
+        if pts.is_empty() {
+            return false;
+        }
+        let side = f.get("side").and_then(Value::as_str);
+        (side == Some("radial_wall")
+            && pts.iter().all(|p| (p.0 - z_small).abs() < 1e-6)
+            && pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) >= hole_radius - 1e-6)
+            || (side == Some("id") && pts.iter().all(|p| (p.1 - hole_radius).abs() < 1e-6))
+    };
+    if (z_large - hi).abs() > 1e-6
+        || work
+            .iter()
+            .any(|f| !members.contains(&feature_id_str(f)) && !made(f))
+    {
+        return Ok(None);
+    }
+
+    let mut reamers: Vec<JsonMap<String, Value>> = Vec::new();
+    for tool in candidates_hook(config, machine, "ream", material)? {
+        let aid = tool
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(row) = rows.get(aid) else {
+            continue;
+        };
+        if row.get("tool_kind").and_then(Value::as_str) != Some("morse_taper_reamer")
+            || row.get("morse_number") != spec.get("morse_number")
+            || _mounting_limit(&tool, row, machine).is_some()
+        {
+            continue;
+        }
+        let tip = reamer_tip_z(row, hi, 2.0 * r_large)?;
+        let small_dia = opt_f64(row.get("small_diameter_mm")).unwrap_or(0.0);
+        if (tip - z_small).abs() > 1e-3 || small_dia / 2.0 < pilot - 1e-7 {
+            continue;
+        }
+        if !_drill_reaches(
+            &tool,
+            row,
+            hi + 2.0 - tip,
+            &["reach_mm", "max_depth_mm", "flute_length_mm"],
+        ) {
+            continue;
+        }
+        reamers.push(tool);
+    }
+    if reamers.is_empty() {
+        return Ok(None);
+    }
+    let sorted_reamers = py_sorted_by_key(
+        reamers,
+        |t| {
+            (
+                tier_rank(Some(t)),
+                PyFloat(purchase_cost(Some(t))),
+                t.get("assembly_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        },
+        false,
+    );
+    let reamer = sorted_reamers[0].clone();
+    let reamer_row = &rows[reamer
+        .get("assembly_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")];
+    let tip = reamer_tip_z(reamer_row, hi, 2.0 * r_large)?.max(z_small);
+    let slope = (r_large - r_small) / (z_large - z_small);
+    let target = |z: f64| -> f64 {
+        if z >= z_small {
+            r_small + (z - z_small) * slope
+        } else {
+            pilot
+        }
+    };
+
+    let mut selected: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    selected.insert("taper_ream".to_string(), reamer);
+    let mut steps: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut drills: Vec<JsonMap<String, Value>> = Vec::new();
+    for role in ["drill", "pilot_drill"] {
+        for t in candidates_hook(config, machine, role, material)? {
+            let aid = t.get("assembly_id").and_then(Value::as_str).unwrap_or("");
+            if rows
+                .get(aid)
+                .is_some_and(|r| !val_is_truthy(r.get("tool_kind")))
+            {
+                drills.push(t);
+            }
+        }
+    }
+    let mat_val = material.clone();
+    let mut size = ((2.0 * pilot / TAPER_STEP_MM + 1e-9).floor() + 1.0) * TAPER_STEP_MM;
+    while size <= 2.0 * r_large - TAPER_REAM_STOCK_MM + 1e-9 {
+        let end = z_large - (2.0 * r_large - size - TAPER_REAM_STOCK_MM) / (2.0 * slope);
+        let mut fit: Vec<JsonMap<String, Value>> = Vec::new();
+        for tool in &drills {
+            let (Some(d), Some(angle)) =
+                (q_f64(tool, "drill_dia_mm"), q_f64(tool, "point_angle_deg"))
+            else {
+                continue;
+            };
+            let aid = tool
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(row) = rows.get(aid) else {
+                continue;
+            };
+            if (d - size).abs() > 1e-7
+                || !(0.0 < angle && angle < 180.0)
+                || _mounting_limit(tool, row, machine).is_some()
+            {
+                continue;
+            }
+            let cone = (angle / 2.0).to_radians().tan();
+            let point = d / 2.0 / cone;
+            let under = (0..=20).all(|i| {
+                let z = end - point + (i as f64) * point / 20.0;
+                let r_drill = ((z - (end - point)) * cone).clamp(0.0, d / 2.0);
+                r_drill <= (target(z) - TAPER_REAM_STOCK_MM / 2.0).max(pilot) + 1e-7
+            });
+            if under
+                && _drill_reaches(
+                    tool,
+                    row,
+                    hi + 2.0 - end + point,
+                    &["reach_mm", "max_depth_mm", "flute_length_mm"],
+                )
+            {
+                fit.push(tool.clone());
+            }
+        }
+        if !fit.is_empty() {
+            let best = py_sorted_by_key(
+                fit,
+                |t| {
+                    let aid = t
+                        .get("assembly_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let jc = job_cost(
+                        Some(t),
+                        rows.get(&aid),
+                        Some(machine),
+                        &mat_val,
+                        "drill",
+                        hi + 2.0 - end,
+                        size,
+                    );
+                    (tier_rank(Some(t)), (PyFloat(jc.0), PyFloat(jc.1)), aid)
+                },
+                false,
+            );
+            let tool = best[0].clone();
+            let key = format!("taper_drill_{}", steps.len());
+            let pa = q_f64(&tool, "point_angle_deg").unwrap_or(118.0);
+            selected.insert(key.clone(), tool);
+            let mut st = JsonMap::new();
+            st.insert("key".to_string(), Value::String(key));
+            st.insert("end_z_mm".to_string(), Value::from(end));
+            st.insert("point_angle_deg".to_string(), Value::from(pa));
+            st.insert("diameter_mm".to_string(), Value::from(size));
+            steps.push(st);
+        }
+        size = py_round(size + TAPER_STEP_MM, 6);
+    }
+
+    let mut covered: Vec<Value> = members.iter().cloned().map(Value::String).collect();
+    for f in &work {
+        let fid = feature_id_str(f);
+        if !members.contains(&fid) && f.get("side").and_then(Value::as_str) == Some("radial_wall") {
+            covered.push(Value::String(fid));
+        }
+    }
+    let desig = spec
+        .get("designation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut ts_obj = JsonMap::new();
+    ts_obj.insert(
+        "feature_id".to_string(),
+        Value::String(feature_id_str(&taper)),
+    );
+    ts_obj.insert("covered_feature_ids".to_string(), Value::Array(covered));
+    ts_obj.insert("tip_end_z_mm".to_string(), Value::from(tip));
+    ts_obj.insert(
+        "designation".to_string(),
+        spec.get("designation").cloned().unwrap_or(Value::Null),
+    );
+    ts_obj.insert(
+        "large_diameter_mm".to_string(),
+        Value::from(py_round(2.0 * r_large, 6)),
+    );
+
+    let mut hole = JsonMap::new();
+    hole.insert("pilot_radius_mm".to_string(), Value::from(pilot));
+    hole.insert("entry_z_mm".to_string(), Value::from(hi + 2.0));
+    hole.insert(
+        "bore_feature_id".to_string(),
+        Value::String(feature_id_str(&bores[0])),
+    );
+    hole.insert("through".to_string(), Value::Bool(true));
+    hole.insert("depth_mm".to_string(), Value::from(hi - z_small));
+    hole.insert(
+        "taper_drills".to_string(),
+        Value::Array(steps.into_iter().map(Value::Object).collect()),
+    );
+    hole.insert("taper_socket".to_string(), Value::Object(ts_obj));
+    hole.insert(
+        "notes".to_string(),
+        Value::Array(vec![Value::String(format!(
+            "Step drills under the {desig} taper line leave {} mm on the diameter; the DIN 1895 taper reamer finishes the socket at reaming speed and feed.",
+            fmt_g(TAPER_REAM_STOCK_MM),
+        ))]),
+    );
+
+    if let Some(sz) = sized {
+        let spots = _spot_tools(config, machine, material, pilot)?;
+        if spots.is_empty() {
+            return Ok(None);
+        }
+        let mut ordered_sel: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+        ordered_sel.insert("center_drill".to_string(), spots[0].clone());
+        if let Some(st) = sz.get("tool").and_then(Value::as_object) {
+            ordered_sel.insert("drill".to_string(), st.clone());
+        }
+        for (k, v) in selected {
+            ordered_sel.insert(k, v);
+        }
+        selected = ordered_sel;
+        let lo_z = lo.unwrap();
+        hole.insert("depth_mm".to_string(), Value::from(hi - lo_z));
+        hole.insert(
+            "full_end_z_mm".to_string(),
+            Value::from(lo_z - BREAK_THROUGH_MM),
+        );
+        hole.insert(
+            "point_angle_deg".to_string(),
+            sz.get("angle").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(chg) = sz.get("change").filter(|v| !v.is_null()) {
+            hole.insert("size_changes".to_string(), Value::Array(vec![chg.clone()]));
+        }
+    }
+    Ok(Some((selected, Vec::new(), Some(hole))))
+}
+
+// py: lathe_cam/axial_holes.py::socket_back_zone @ acc65b4cc6cb
+pub fn socket_back_zone(
+    features: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    tolerance_grade: &str,
+    general_tolerance: Option<&str>,
+) -> ScResult<Option<JsonMap<String, Value>>> {
+    let bores: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            let mut ops = openings_vec(f);
+            ops.sort();
+            f.get("kind").and_then(Value::as_str) == Some("bore")
+                && f.get("topology").and_then(Value::as_str) == Some("through")
+                && ops == [-1, 1]
+        })
+        .cloned()
+        .collect();
+    let walls: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            f.get("side").and_then(Value::as_str) == Some("id")
+                && !matches!(
+                    f.get("kind").and_then(Value::as_str),
+                    Some("bore" | "groove")
+                )
+        })
+        .cloned()
+        .collect();
+    let cones: Vec<JsonMap<String, Value>> = walls
+        .iter()
+        .filter(|f| {
+            taper_socket(f)
+                .and_then(|s| s.get("kind").and_then(Value::as_str).map(String::from))
+                .as_deref()
+                == Some("morse_taper")
+        })
+        .cloned()
+        .collect();
+    let taper = if cones.len() > 1 {
+        _joined_cones(&cones)
+    } else if cones.len() == 1 {
+        Some(cones[0].clone())
+    } else {
+        None
+    };
+    let Some(taper) = taper else {
+        return Ok(None);
+    };
+    if bores.len() != 1 || taper_socket(&taper).is_none() {
+        return Ok(None);
+    }
+    let points: Vec<(f64, f64)> = features.iter().flat_map(points_zr).collect();
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let front = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let back = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let mut t_pts = points_zr(&taper);
+    if t_pts.len() < 2 {
+        return Ok(None);
+    }
+    t_pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let (z_small, r_small) = t_pts[0];
+    let (z_large, _r_large) = t_pts[1];
+    if (z_large - front).abs() > 1e-6 {
+        return Ok(None);
+    }
+    let under: Vec<&JsonMap<String, Value>> = walls
+        .iter()
+        .filter(|f| {
+            if f.get("kind").and_then(Value::as_str) != Some("cylinder") {
+                return false;
+            }
+            let pts = points_zr(f);
+            if pts.len() != 2 {
+                return false;
+            }
+            (pts[0].1 - pts[1].1).abs() < 1e-7
+                && pts[0].1 <= r_small + 1e-7
+                && (pts[0].0.min(pts[1].0) - back).abs() < 1e-6
+                && (pts[0].0.max(pts[1].0) - z_small).abs() < 1e-6
+        })
+        .collect();
+    if under.len() != 1 {
+        return Ok(None);
+    }
+    let radius = points_zr(under[0])[0].1;
+    if _through_size_drill(
+        features,
+        &bores,
+        config,
+        machine,
+        material,
+        back,
+        front,
+        tolerance_grade,
+        None,
+        general_tolerance,
+        true,
+    )?
+    .is_some()
+    {
+        return Ok(None);
+    }
+    let rows_list = tool_rows(machine)?;
+    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    for r in rows_list {
+        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
+            rows.insert(aid.to_string(), r);
+        }
+    }
+    let end = back - BREAK_THROUGH_MM;
+    let mut sizes: Vec<f64> = Vec::new();
+    for role in ["drill", "pilot_drill"] {
+        for tool in candidates_hook(config, machine, role, material)? {
+            let (Some(d), Some(angle)) = (
+                q_f64(&tool, "drill_dia_mm"),
+                q_f64(&tool, "point_angle_deg"),
+            ) else {
+                continue;
+            };
+            let aid = tool
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(row) = rows.get(aid) else {
+                continue;
+            };
+            if 0.0 < angle
+                && angle < 180.0
+                && !val_is_truthy(row.get("tool_kind"))
+                && d <= 2.0 * (radius - SOCKET_PLANNING_FACE_MM) + 1e-7
+                && _mounting_limit(&tool, row, machine).is_none()
+                && _drill_reaches(
+                    &tool,
+                    row,
+                    front + 2.0 - end + d / 2.0 / (angle / 2.0).to_radians().tan(),
+                    &["reach_mm", "max_depth_mm", "flute_length_mm"],
+                )
+            {
+                sizes.push(d);
+            }
+        }
+    }
+    let Some(max_size) = sizes.into_iter().reduce(f64::max) else {
+        return Ok(None);
+    };
+    let mut outline_set: BTreeSet<(PyFloat, PyFloat)> = BTreeSet::new();
+    for (z, r) in points_zr(&bores[0]) {
+        outline_set.insert((PyFloat(py_round(z, 9)), PyFloat(py_round(r, 9))));
+    }
+    let outline: Vec<(f64, f64)> = py_sorted_by_key(
+        outline_set.into_iter().map(|(z, r)| (z.0, r.0)),
+        |p| (PyFloat(-p.0), PyFloat(-p.1)),
+        false,
+    );
+    let Some(index) = outline
+        .iter()
+        .position(|&(z, r)| (z - z_small).abs() < 1e-6 && (r - radius).abs() < 1e-6)
+    else {
+        return Ok(None);
+    };
+    if index == outline.len() - 1 {
+        return Ok(None);
+    }
+    let mut out = JsonMap::new();
+    out.insert("kind".to_string(), Value::String("through".to_string()));
+    out.insert(
+        "outline".to_string(),
+        Value::Array(
+            outline
+                .iter()
+                .map(|&(z, r)| Value::Array(vec![Value::from(z), Value::from(r)]))
+                .collect(),
+        ),
+    );
+    out.insert("index".to_string(), Value::from(index as i64));
+    out.insert("throat_mm".to_string(), Value::from(max_size / 2.0));
+    out.insert(
+        "z_mm".to_string(),
+        Value::Array(vec![
+            Value::from(outline.last().unwrap().0),
+            Value::from(outline[index].0),
+        ]),
+    );
+    out.insert(
+        "feature_id".to_string(),
+        Value::String(feature_id_str(&bores[0])),
+    );
+    out.insert(
+        "reason".to_string(),
+        Value::String("socket_under_bore".to_string()),
+    );
+    Ok(Some(out))
+}
+
+// py: lathe_cam/axial_holes.py::_joined_cones @ 682cbb5f3b6d
+pub fn _joined_cones(cones: &[JsonMap<String, Value>]) -> Option<JsonMap<String, Value>> {
+    if cones.len() < 2 {
+        return None;
+    }
+    let ordered: Vec<&JsonMap<String, Value>> = py_sorted_by_key(
+        cones.iter(),
+        |f| {
+            PyFloat(
+                points_zr(f)
+                    .into_iter()
+                    .map(|p| p.0)
+                    .fold(f64::INFINITY, f64::min),
+            )
+        },
+        false,
+    );
+    let ends: Vec<Vec<(f64, f64)>> = ordered
+        .iter()
+        .map(|f| py_sorted_by_key(points_zr(f), |p| (PyFloat(p.0), PyFloat(p.1)), false))
+        .collect();
+    let (z0, r0) = *ends.first()?.first()?;
+    let (z1, r1) = *ends.last()?.last()?;
+    let slope = (r1 - r0) / (z1 - z0);
+    for w in ends.windows(2) {
+        let b = *w[0].last()?;
+        let c = *w[1].first()?;
+        if (b.0 - c.0).abs() > 1e-6 || (b.1 - c.1).abs() > 1e-6 {
+            return None;
+        }
+    }
+    for pts in &ends {
+        for &(z, r) in pts {
+            if (r - (r0 + (z - z0) * slope)).abs() > 1e-5 {
+                return None;
+            }
+        }
+    }
+    let mut out = ordered[0].clone();
+    out.insert(
+        "points_zr".to_string(),
+        Value::Array(vec![
+            Value::Array(vec![Value::from(z0), Value::from(r0)]),
+            Value::Array(vec![Value::from(z1), Value::from(r1)]),
+        ]),
+    );
+    out.insert(
+        "joined_feature_ids".to_string(),
+        Value::Array(
+            ordered
+                .iter()
+                .map(|f| Value::String(feature_id_str(f)))
+                .collect(),
+        ),
+    );
+    Some(out)
+}
+
+// py: lathe_cam/axial_holes.py::taper_socket_operations @ a50ab2a6b980
+pub fn taper_socket_operations(
+    _features: &[JsonMap<String, Value>],
+    selection: &IndexMap<String, JsonMap<String, Value>>,
+    hole: &JsonMap<String, Value>,
+    initial_z: f64,
+    cutting: &JsonMap<String, Value>,
+) -> ScResult<Vec<JsonMap<String, Value>>> {
+    let mut ops: Vec<JsonMap<String, Value>> = Vec::new();
+    let empty_arr = Vec::new();
+    let taper_drills = hole
+        .get("taper_drills")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_arr);
+    for step_val in taper_drills {
+        let step = step_val
+            .as_object()
+            .ok_or_else(|| ScError::TypeError("taper drill step must be object".into()))?;
+        let key = step
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ScError::KeyError("key".to_string()))?;
+        let tool = selection
+            .get(key)
+            .ok_or_else(|| ScError::KeyError(key.to_string()))?;
+        let mut c = cutting.clone();
+        c.insert(
+            "peck_mm".to_string(),
+            q_val(tool, "max_depth_mm").unwrap_or(Value::Null),
+        );
+        let dia = opt_f64(step.get("diameter_mm")).unwrap_or(0.0);
+        let mut op = JsonMap::new();
+        op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+        op.insert(
+            "feature_id".to_string(),
+            hole.get("bore_feature_id").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "strategy".to_string(),
+            Value::String("pilot_drilling".to_string()),
+        );
+        op.insert(
+            "operation_kind".to_string(),
+            Value::String("drill".to_string()),
+        );
+        op.insert(
+            "tool_id".to_string(),
+            tool.get("assembly_id").cloned().unwrap_or(Value::Null),
+        );
+        op.insert("tool_code".to_string(), Value::from(103));
+        op.insert(
+            "initial_position_zr".to_string(),
+            Value::Array(vec![Value::from(initial_z), Value::from(0.0)]),
+        );
+        op.insert(
+            "entry_z_mm".to_string(),
+            hole.get("entry_z_mm").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "full_diameter_end_z_mm".to_string(),
+            step.get("end_z_mm").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "point_angle_deg".to_string(),
+            step.get("point_angle_deg").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "notes".to_string(),
+            Value::Array(vec![Value::String(format!(
+                "Step drill {} mm under the taper line.",
+                fmt_g(dia)
+            ))]),
+        );
+        op.insert("cutting".to_string(), Value::Object(c));
+        ops.push(op);
+    }
+
+    let socket = hole
+        .get("taper_socket")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ScError::KeyError("taper_socket".to_string()))?;
+    let reamer = selection
+        .get("taper_ream")
+        .ok_or_else(|| ScError::KeyError("taper_ream".to_string()))?;
+    let mut rc = cutting.clone();
+    let feed = req_f64(cutting, "feed")?;
+    rc.insert(
+        "feed".to_string(),
+        Value::from(feed.min(TAPER_REAM_MAX_FEED)),
+    );
+    let mut op = JsonMap::new();
+    op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+    op.insert(
+        "feature_id".to_string(),
+        socket.get("feature_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "strategy".to_string(),
+        Value::String("pilot_drilling".to_string()),
+    );
+    op.insert(
+        "operation_kind".to_string(),
+        Value::String("ream".to_string()),
+    );
+    op.insert("taper_ream".to_string(), Value::Bool(true));
+    op.insert(
+        "tool_id".to_string(),
+        reamer.get("assembly_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert("tool_code".to_string(), Value::from(104));
+    op.insert(
+        "covered_feature_ids".to_string(),
+        socket
+            .get("covered_feature_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    op.insert(
+        "initial_position_zr".to_string(),
+        Value::Array(vec![Value::from(initial_z), Value::from(0.0)]),
+    );
+    op.insert(
+        "entry_z_mm".to_string(),
+        hole.get("entry_z_mm").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "tip_end_z_mm".to_string(),
+        socket.get("tip_end_z_mm").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "notes".to_string(),
+        hole.get("notes")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    op.insert("cutting".to_string(), Value::Object(rc));
+    ops.push(op);
+    Ok(ops)
+}
+
+// py: lathe_cam/axial_holes.py::plan_taper_reaming @ 4b2538577d60
+#[allow(clippy::too_many_arguments)]
+pub fn plan_taper_reaming(
+    model: &SectionModel,
+    feature: &JsonMap<String, Value>,
+    task: &JsonMap<String, Value>,
+    tool: &ToolContract,
+    operation: &str,
+    setup_id: &str,
+    frame_id: &str,
+    feed: f64,
+    rpm: f64,
+    initial: (f64, f64),
+) -> ScResult<MotionStream> {
+    let entry_opt = opt_f64(task.get("entry_z_mm"));
+    let tip_opt = opt_f64(task.get("tip_end_z_mm"));
+    let polygon = cutting_polygon(tool)?;
+    let (Some(entry), Some(tip)) = (entry_opt, tip_opt) else {
+        return Err(ScError::ValueError(
+            "taper reaming requires a reamer cone and a tip below the entry".to_string(),
+        ));
+    };
+    if tip >= entry || polygon.len() != 4 {
+        return Err(ScError::ValueError(
+            "taper reaming requires a reamer cone and a tip below the entry".to_string(),
+        ));
+    }
+    let native = tool.source.restore()?;
+    let row = native
+        .as_object()
+        .and_then(|m| m.get("iso_assembly").and_then(Value::as_object).or(Some(m)))
+        .cloned()
+        .unwrap_or_default();
+    if row.get("tool_kind").and_then(Value::as_str) != Some("morse_taper_reamer")
+        || polygon != taper_reamer_polygon(&row)?
+    {
+        return Err(ScError::ValueError(
+            "taper reaming requires an unchanged DIN 1895 reamer".to_string(),
+        ));
+    }
+    let feat_edges: BTreeSet<String> = source_edges_vec(feature).into_iter().collect();
+    let feat_id = feature_id_str(feature);
+    let mut edges: Vec<Vec<(f64, f64)>> = recognize_bores(model)
+        .into_iter()
+        .filter(|b| {
+            source_edges_vec(b).iter().any(|e| feat_edges.contains(e))
+                || feature_id_str(b) == feat_id
+        })
+        .map(|b| points_zr(&b))
+        .collect();
+    edges.push(points_zr(feature));
+
+    let small_d = req_f64(&row, "small_diameter_mm")?;
+    let large_d = req_f64(&row, "large_diameter_mm")?;
+    let flute_len = req_f64(&row, "flute_length_mm")?;
+    let top = entry.min(tip + flute_len);
+    for i in 0..=40 {
+        let z = tip + (top - tip) * (i as f64) / 40.0;
+        let cutter = small_d / 2.0 + (z - tip) * (large_d - small_d) / 2.0 / flute_len;
+        let mut source: Vec<f64> = Vec::new();
+        for edge in &edges {
+            for pair in edge.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a.0.min(b.0) - 1e-8 <= z && z <= a.0.max(b.0) + 1e-8 && (a.0 - b.0).abs() > 1e-10
+                {
+                    source.push(a.1 + (b.1 - a.1) * (z - a.0) / (b.0 - a.0));
+                }
+            }
+        }
+        if let Some(max_src) = source.into_iter().reduce(f64::max) {
+            if cutter > max_src + 1e-3 {
+                return Err(ScError::ValueError(
+                    "taper reamer exceeds the source socket".to_string(),
+                ));
+            }
+        }
+    }
+    for name in ["reach_mm", "max_depth_mm"] {
+        let limit = tool.limits.get(name);
+        if !known(limit)
+            || !finite(&limit.unwrap().value)
+            || limit.unwrap().value.as_f64().unwrap() < entry - tip - 1e-7
+        {
+            return Err(ScError::ValueError(
+                "taper reamer usable length is insufficient".to_string(),
+            ));
+        }
+    }
+    _stream(
+        &[
+            ("rapid".to_string(), (entry, 0.0), None),
+            ("linear".to_string(), (tip, 0.0), None),
+            ("linear".to_string(), (entry, 0.0), None),
+            ("rapid".to_string(), initial, None),
+        ],
+        operation,
+        tool,
+        setup_id,
+        frame_id,
+        feed,
+        rpm,
+        initial,
+    )
+}
+
+// py: lathe_cam/axial_holes.py::_with_flat_steps @ c91b0bf6b56a
+pub fn _with_flat_steps(
+    mut hole: JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    flat_steps: &[(
+        JsonMap<String, Value>,
+        f64,
+        f64,
+        JsonMap<String, Value>,
+        Option<(JsonMap<String, Value>, f64)>,
+    )],
+    sized: Option<&JsonMap<String, Value>>,
+) -> JsonMap<String, Value> {
+    if !flat_steps.is_empty() {
+        let steps_arr: Vec<Value> = flat_steps
+            .iter()
+            .enumerate()
+            .map(|(i, (_tool, z, outer, wall, pre))| {
+                let mut m = JsonMap::new();
+                m.insert("key".to_string(), Value::String(format!("flat_step_{i}")));
+                m.insert("z_mm".to_string(), Value::from(*z));
+                m.insert("radius_mm".to_string(), Value::from(*outer));
+                m.insert(
+                    "wall_feature_id".to_string(),
+                    Value::String(feature_id_str(wall)),
+                );
+                if let Some((_, pre_end)) = pre {
+                    m.insert(
+                        "predrill_key".to_string(),
+                        Value::String(format!("flat_predrill_{i}")),
+                    );
+                    m.insert("predrill_end_z_mm".to_string(), Value::from(*pre_end));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        hole.insert("flat_steps".to_string(), Value::Array(steps_arr));
+        if let Some(notes) = hole.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.push(Value::String(
+                "Flat-bottom drills finish the bore steps; the boring bar finishes the bore above them."
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(sz) = sized {
+        if !flat_steps.is_empty() {
+            let sr = opt_f64(sz.get("section_radius_mm")).unwrap_or(0.0);
+            let covered = _flat_walls(features, sr, f64::NEG_INFINITY);
+            hole.insert(
+                "drill_covered_ids".to_string(),
+                Value::Array(covered.into_iter().map(Value::String).collect()),
+            );
+            hole.insert(
+                "size_strategy_section".to_string(),
+                Value::String("drill_to_size".to_string()),
+            );
+            if let Some(chg) = sz.get("change").filter(|v| val_is_truthy(Some(v))) {
+                hole.insert("size_changes".to_string(), Value::Array(vec![chg.clone()]));
+            }
+        }
+    }
+    hole
+}
+
+// py: lathe_cam/axial_holes.py::_drill_operations @ 8f06ca96438a
+pub fn _drill_operations(
+    selection: &IndexMap<String, JsonMap<String, Value>>,
+    hole: &JsonMap<String, Value>,
+    initial_z: f64,
+    cutting: &JsonMap<String, Value>,
+) -> ScResult<Vec<JsonMap<String, Value>>> {
+    let mut operations: Vec<JsonMap<String, Value>> = Vec::new();
+    let drill = selection
+        .get("drill")
+        .ok_or_else(|| ScError::KeyError("drill".to_string()))?;
+    let entry_z = req_f64(hole, "entry_z_mm")?;
+    let pilot_r = req_f64(hole, "pilot_radius_mm")?;
+
+    if let Some(spot) = selection.get("center_drill") {
+        let spot_d = q_f64(spot, "drill_dia_mm").unwrap_or(0.0);
+        let empty = JsonMap::new();
+        let proc = spot
+            .get("procurement")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let spot_depth = spot_depth_mm(pilot_r, spot_d, spot_usable_mm(spot, proc));
+        let face = entry_z - HOLE_ENTRY_CLEARANCE_MM;
+        let mut c = cutting.clone();
+        c.insert("peck_mm".to_string(), Value::from(10.0));
+        let mut op = JsonMap::new();
+        op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+        op.insert(
+            "feature_id".to_string(),
+            hole.get("bore_feature_id").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "strategy".to_string(),
+            Value::String("pilot_drilling".to_string()),
+        );
+        op.insert(
+            "operation_kind".to_string(),
+            Value::String("center_drill".to_string()),
+        );
+        op.insert(
+            "tool_id".to_string(),
+            spot.get("assembly_id").cloned().unwrap_or(Value::Null),
+        );
+        op.insert("tool_code".to_string(), Value::from(106));
+        op.insert(
+            "initial_position_zr".to_string(),
+            Value::Array(vec![Value::from(initial_z), Value::from(0.0)]),
+        );
+        op.insert(
+            "entry_z_mm".to_string(),
+            Value::from(face + SPOT_ENTRY_CLEARANCE_MM),
+        );
+        op.insert(
+            "full_diameter_end_z_mm".to_string(),
+            Value::from(face - spot_depth + spot_d / 2.0),
+        );
+        op.insert("depth_mm".to_string(), Value::from(py_round(spot_depth, 6)));
+        op.insert("drill_direction".to_string(), Value::from(-1));
+        op.insert("point_angle_deg".to_string(), Value::from(90.0));
+        op.insert("cutting".to_string(), Value::Object(c));
+        operations.push(op);
+    }
+
+    let diameter = 2.0 * pilot_r;
+    let mut dc = cutting.clone();
+    dc.insert(
+        "peck_mm".to_string(),
+        q_val(drill, "max_depth_mm").unwrap_or(Value::Null),
+    );
+    let mut notes = hole
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if req_f64(hole, "depth_mm")? > 3.0 * diameter {
+        notes.push(Value::String(
+            "Deep drilling uses decreasing pecks and full entry retracts. Through-tool coolant is not available; external coolant is required."
+                .to_string(),
+        ));
+    }
+    if val_is_truthy(hole.get("centre_flat")) {
+        dc.insert("bottom_feed_factor".to_string(), Value::from(0.5));
+        dc.insert("bottom_feed_distance_mm".to_string(), Value::from(1.0));
+    }
+    let mut op = JsonMap::new();
+    op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+    op.insert(
+        "feature_id".to_string(),
+        hole.get("bore_feature_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "strategy".to_string(),
+        Value::String("pilot_drilling".to_string()),
+    );
+    op.insert(
+        "operation_kind".to_string(),
+        Value::String("drill".to_string()),
+    );
+    op.insert(
+        "tool_id".to_string(),
+        drill.get("assembly_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert("tool_code".to_string(), Value::from(103));
+    op.insert(
+        "initial_position_zr".to_string(),
+        Value::Array(vec![Value::from(initial_z), Value::from(0.0)]),
+    );
+    op.insert("entry_z_mm".to_string(), Value::from(entry_z));
+    op.insert(
+        "full_diameter_end_z_mm".to_string(),
+        hole.get("full_end_z_mm").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "point_angle_deg".to_string(),
+        hole.get("point_angle_deg").cloned().unwrap_or(Value::Null),
+    );
+    if val_is_truthy(hole.get("centre_flat")) {
+        op.insert("flat_bottom_finish".to_string(), Value::Bool(true));
+    }
+    op.insert("cutting".to_string(), Value::Object(dc));
+    op.insert("notes".to_string(), Value::Array(notes));
+    if let Some(pz) = hole
+        .get("point_zone_zr")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        op.insert("point_zone_zr".to_string(), Value::Array(pz.clone()));
+    }
+    operations.push(op);
+    Ok(operations)
+}
+
+// py: lathe_cam/axial_holes.py::hole_operations @ 221ffcc3c3b7
+pub fn hole_operations(
+    features: &[JsonMap<String, Value>],
+    selection: &IndexMap<String, JsonMap<String, Value>>,
+    hole: Option<&JsonMap<String, Value>>,
+    stock: &JsonMap<String, Value>,
+    cutting: &JsonMap<String, Value>,
+) -> Result<Vec<JsonMap<String, Value>>, HoleOperationsError> {
+    let Some(hole) = hole else {
+        return Ok(Vec::new());
+    };
+    if let Some(runs) = hole.get("runs").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for run_val in runs {
+            let run = run_val
+                .as_object()
+                .ok_or_else(|| ScError::TypeError("run must be object".into()))?;
+            let r_feats: Vec<JsonMap<String, Value>> = run
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
+                .unwrap_or_default();
+            let mut r_tools: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+            if let Some(tmap) = run.get("tools").and_then(Value::as_object) {
+                for (k, v) in tmap {
+                    if let Some(obj) = v.as_object() {
+                        r_tools.insert(k.clone(), obj.clone());
+                    }
+                }
+            }
+            let r_hole = run.get("hole").and_then(Value::as_object);
+            out.extend(hole_operations(&r_feats, &r_tools, r_hole, stock, cutting)?);
+        }
+        return Ok(out);
+    }
+
+    let stock_z_max = req_f64(stock, "z_max_mm")?;
+    let mut hole_owned = hole.clone();
+    if let Some(ez) = opt_f64(hole_owned.get("entry_z_mm")) {
+        if stock_z_max > ez {
+            hole_owned.insert("entry_z_mm".to_string(), Value::from(stock_z_max));
+        }
+    }
+    let hole = &hole_owned;
+
+    if val_is_truthy(hole.get("taper_socket")) {
+        let mut ops = if selection.contains_key("drill") {
+            _drill_operations(selection, hole, stock_z_max + 12.0, cutting)?
+        } else {
+            Vec::new()
+        };
+        ops.extend(taper_socket_operations(
+            features,
+            selection,
+            hole,
+            stock_z_max + 12.0,
+            cutting,
+        )?);
+        return Ok(ops);
+    }
+    if val_is_truthy(hole.get("centre_hole")) {
+        let cd = selection
+            .get("center_drill")
+            .ok_or_else(|| ScError::KeyError("center_drill".to_string()))?;
+        let mut op = JsonMap::new();
+        op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+        op.insert(
+            "feature_id".to_string(),
+            hole.get("bore_feature_id").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "covered_feature_ids".to_string(),
+            Value::Array(
+                features
+                    .iter()
+                    .map(|f| Value::String(feature_id_str(f)))
+                    .collect(),
+            ),
+        );
+        op.insert(
+            "strategy".to_string(),
+            Value::String("pilot_drilling".to_string()),
+        );
+        op.insert(
+            "operation_kind".to_string(),
+            Value::String("center_drill".to_string()),
+        );
+        op.insert("centre_hole".to_string(), Value::Bool(true));
+        op.insert(
+            "tool_id".to_string(),
+            cd.get("assembly_id").cloned().unwrap_or(Value::Null),
+        );
+        op.insert("tool_code".to_string(), Value::from(106));
+        op.insert(
+            "initial_position_zr".to_string(),
+            Value::Array(vec![Value::from(stock_z_max + 12.0), Value::from(0.0)]),
+        );
+        op.insert(
+            "entry_z_mm".to_string(),
+            hole.get("entry_z_mm").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "tip_end_z_mm".to_string(),
+            hole.get("tip_end_z_mm").cloned().unwrap_or(Value::Null),
+        );
+        op.insert("cutting".to_string(), Value::Object(cutting.clone()));
+        return Ok(vec![op]);
+    }
+
+    let bores_init: Vec<&JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("bore"))
+        .collect();
+    let features_buf: Vec<JsonMap<String, Value>>;
+    let features: &[JsonMap<String, Value>] =
+        if bores_init.len() == 1 && val_is_truthy(bores_init[0].get("segments")) {
+            features_buf = _run_features(features, bores_init[0]);
+            &features_buf
+        } else {
+            features
+        };
+    let issues = axial_profile_blockers(features);
+    if !issues.is_empty() {
+        return Err(HolePlanningError::__init__(issues).into());
+    }
+    let cylinders: Vec<&JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            f.get("kind").and_then(Value::as_str) == Some("bore")
+                && (opt_f64(f.get("diameter_max_mm")).unwrap_or(0.0)
+                    - opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0))
+                .abs()
+                    < 1e-7
+        })
+        .collect();
+    if cylinders.is_empty()
+        || (!selection.contains_key("bore")
+            && !selection.contains_key("flat_bottom_finish")
+            && !val_is_truthy(hole.get("size_strategy"))
+            && !val_is_truthy(hole.get("flat_steps")))
+    {
+        let mut b = JsonMap::new();
+        b.insert(
+            "code".to_string(),
+            Value::String("hole_profile_incomplete".to_string()),
+        );
+        b.insert(
+            "message".to_string(),
+            Value::String(
+                "The hole plan needs a cylindrical pilot feature and a selected boring bar."
+                    .to_string(),
+            ),
+        );
+        b.insert(
+            "feature_ids".to_string(),
+            Value::Array(
+                features
+                    .iter()
+                    .filter(|f| f.get("side").and_then(Value::as_str) == Some("id"))
+                    .map(|f| Value::String(feature_id_str(f)))
+                    .collect(),
+            ),
+        );
+        return Err(HolePlanningError::__init__(vec![b]).into());
+    }
+
+    let mut operations: Vec<JsonMap<String, Value>> = Vec::new();
+    let initial_z = stock_z_max + 12.0;
+    if selection.contains_key("drill") {
+        operations.extend(_drill_operations(selection, hole, initial_z, cutting)?);
+    }
+    if val_is_truthy(hole.get("size_strategy")) {
+        operations.extend(_through_size_operations(
+            features, selection, hole, initial_z, cutting,
+        )?);
+        return Ok(operations);
+    }
+    operations.extend(flat_bottom_operations(
+        features, selection, hole, initial_z, cutting,
+    )?);
+    let Some(bar) = selection.get("bore") else {
+        return Ok(operations);
+    };
+
+    let mut row = if let Some(proc) = bar
+        .get("procurement")
+        .filter(|v| val_is_truthy(Some(v)))
+        .and_then(Value::as_object)
+    {
+        proc.clone()
+    } else {
+        let mut m = bar.clone();
+        m.insert(
+            "orientation".to_string(),
+            q_val(bar, "hand").unwrap_or(Value::Null),
+        );
+        m
+    };
+    let _ = &mut row;
+    let nom = nominal_tool_geometry(&row);
+    let mut cutting_eff = cutting.clone();
+    let polygon = if let Some(p) = parse_poly_pairs(nom.get("cutting_polygon_zr_mm")) {
+        p
+    } else {
+        let p = cutting_polygon_hook(bar, "bore")?;
+        let r_max = p.iter().map(|pt| pt.1).fold(f64::NEG_INFINITY, f64::max);
+        let r_min = p.iter().map(|pt| pt.1).fold(f64::INFINITY, f64::min);
+        let r_step = req_f64(&cutting_eff, "radial_step_mm")?;
+        cutting_eff.insert(
+            "radial_step_mm".to_string(),
+            Value::from(r_step.min(0.95 * (r_max - r_min))),
+        );
+        p
+    };
+
+    let mut pilot = req_f64(hole, "pilot_radius_mm")?;
+    if let Some(fsteps) = hole
+        .get("flat_steps")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        if let Some(last_r) = fsteps
+            .last()
+            .and_then(Value::as_object)
+            .and_then(|s| opt_f64(s.get("radius_mm")))
+        {
+            pilot = last_r;
+        }
+    }
+    let flat_done = flat_covered_ids(features, selection, hole);
+    let poly_max_r = polygon
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let poly_min_z = polygon.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let clearance = pilot - poly_max_r - 0.1;
+
+    let mut owned: BTreeSet<String> = BTreeSet::new();
+    for f in features {
+        if f.get("kind").and_then(Value::as_str) == Some("groove")
+            && f.get("side").and_then(Value::as_str) == Some("id")
+        {
+            for e in source_edges_vec(f) {
+                owned.insert(e);
+            }
+        }
+    }
+    let mut walls = internal_walls(features);
+    for id in groove_owned_hook(features) {
+        walls.remove(&id);
+    }
+    let mut profiles: Vec<&JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            let fid = feature_id_str(f);
+            fid.starts_with("profile:")
+                && (f.get("side").and_then(Value::as_str) == Some("id") || walls.contains(&fid))
+                && (!source_edges_vec(f).iter().any(|e| owned.contains(e))
+                    || f.get("kind").and_then(Value::as_str) == Some("cylinder"))
+        })
+        .collect();
+    if profiles.is_empty() {
+        profiles = features
+            .iter()
+            .filter(|f| f.get("kind").and_then(Value::as_str) == Some("bore"))
+            .collect();
+    }
+    let profiles = py_sorted_by_key(
+        profiles,
+        |f| {
+            PyFloat(
+                -points_zr(f)
+                    .into_iter()
+                    .map(|p| p.0)
+                    .fold(f64::NEG_INFINITY, f64::max),
+            )
+        },
+        false,
+    );
+
+    let mut skip_ids: BTreeSet<String> = flat_bottom_features(features)
+        .into_iter()
+        .map(|f| feature_id_str(&f))
+        .collect();
+    skip_ids.extend(flat_done);
+    if let Some(bfw) = hole.get("bar_faced_walls").and_then(Value::as_array) {
+        for w in bfw {
+            if let Some(wid) = w
+                .as_object()
+                .and_then(|m| m.get("wall_feature_id"))
+                .and_then(Value::as_str)
+            {
+                skip_ids.insert(wid.to_string());
+            }
+        }
+    }
+
+    let cdata = load_cutting_data()?;
+    let finish_allow_cfg = req_f64(&cdata, "finish_allowance_mm")?;
+
+    for feature in profiles {
+        let fid = feature_id_str(feature);
+        if skip_ids.contains(&fid) {
+            continue;
+        }
+        let f_pts = points_zr(feature);
+        let f_min_r = f_pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        if f_min_r < 1e-7
+            && feature.get("side").and_then(Value::as_str) == Some("id")
+            && selection.contains_key("point_finish")
+        {
+            continue;
+        }
+        if feature.get("side").and_then(Value::as_str) == Some("radial_wall") {
+            let Some(step) = selection.get("bore_step") else {
+                let mut b = JsonMap::new();
+                b.insert(
+                    "code".to_string(),
+                    Value::String("tool_missing_for_feature".to_string()),
+                );
+                b.insert(
+                    "message".to_string(),
+                    Value::String(
+                        "The bore step needs a selected internal groove bar before motion planning."
+                            .to_string(),
+                    ),
+                );
+                b.insert(
+                    "feature_ids".to_string(),
+                    Value::Array(vec![Value::String(fid)]),
+                );
+                return Err(HolePlanningError::__init__(vec![b]).into());
+            };
+            let max_r = f_pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let mut op = JsonMap::new();
+            op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+            op.insert("feature_id".to_string(), Value::String(fid));
+            op.insert("strategy".to_string(), Value::String("profile".to_string()));
+            op.insert(
+                "operation_kind".to_string(),
+                Value::String("id_finish".to_string()),
+            );
+            op.insert(
+                "tool_id".to_string(),
+                step.get("assembly_id").cloned().unwrap_or(Value::Null),
+            );
+            op.insert("tool_code".to_string(), Value::from(108));
+            op.insert("entry_diameter_mm".to_string(), Value::from(2.0 * max_r));
+            op.insert(
+                "initial_position_zr".to_string(),
+                Value::Array(vec![Value::from(initial_z), Value::from(pilot - 0.1)]),
+            );
+            op.insert("clearance_radius_mm".to_string(), Value::from(pilot - 0.1));
+            op.insert("start_axial_mm".to_string(), Value::from(f_pts[0].0 + 0.5));
+            op.insert("cutting".to_string(), Value::Object(cutting_eff.clone()));
+            operations.push(op);
+            continue;
+        }
+
+        let mut target = f_min_r;
+        let mut clearing_radius: Option<f64> = None;
+        let f_edges: BTreeSet<String> = source_edges_vec(feature).into_iter().collect();
+        if f_edges.iter().any(|e| owned.contains(e)) {
+            let min_entry = features
+                .iter()
+                .filter(|f| {
+                    f.get("kind").and_then(Value::as_str) == Some("groove")
+                        && f.get("side").and_then(Value::as_str) == Some("id")
+                        && source_edges_vec(f).iter().any(|e| f_edges.contains(e))
+                })
+                .filter_map(|f| opt_f64(f.get("entry_diameter_mm")))
+                .map(|d| d / 2.0)
+                .fold(f64::INFINITY, f64::min);
+            target = min_entry;
+            clearing_radius = Some(target);
+        }
+        let leave = finish_allow_cfg.min((target - pilot).max(0.0) / 2.0);
+        let f_min_z = f_pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let touches_wall = features.iter().any(|f| {
+            walls.contains(&feature_id_str(f))
+                && points_zr(f)
+                    .first()
+                    .is_some_and(|p| (f_min_z - p.0).abs() < 1e-7)
+        });
+        let axial_end_cl = if selection.contains_key("point_finish")
+            || selection.contains_key("flat_bottom_finish")
+            || touches_wall
+        {
+            (-poly_min_z).max(0.0) + 0.1
+        } else {
+            0.0
+        };
+        let is_cyl = feature.get("kind").and_then(Value::as_str) == Some("cylinder")
+            || (feature.get("kind").and_then(Value::as_str) == Some("bore")
+                && (opt_f64(feature.get("diameter_max_mm")).unwrap_or(0.0)
+                    - opt_f64(feature.get("diameter_min_mm")).unwrap_or(0.0))
+                .abs()
+                    < 1e-7);
+
+        for (start, allowance, kind) in [
+            (pilot, leave, "id_rough"),
+            (pilot.max(target - leave), 0.0, "id_finish"),
+        ] {
+            if kind == "id_rough" && leave == 0.0 {
+                continue;
+            }
+            let mut chain: Vec<String> = Vec::new();
+            if !is_cyl {
+                if let Some(fsteps) = hole.get("flat_steps").and_then(Value::as_array) {
+                    for s_val in fsteps {
+                        if let Some(s) = s_val.as_object() {
+                            let sz = opt_f64(s.get("z_mm")).unwrap_or(f64::NAN);
+                            let sr = opt_f64(s.get("radius_mm")).unwrap_or(f64::NAN);
+                            if (sz - f_pts[0].0).abs() <= 1e-7 && (sr - f_pts[0].1).abs() <= 1e-7 {
+                                if let Some(wid) = s.get("wall_feature_id").and_then(Value::as_str)
+                                {
+                                    chain.push(wid.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut floor_start: Option<f64> = None;
+            if let Some(bfw) = hole.get("bar_faced_walls").and_then(Value::as_array) {
+                for w_val in bfw {
+                    let Some(w) = w_val.as_object() else {
+                        continue;
+                    };
+                    let wz = opt_f64(w.get("z_mm")).unwrap_or(f64::NAN);
+                    let wr = opt_f64(w.get("radius_mm")).unwrap_or(f64::NAN);
+                    if (wz - f_pts[0].0).abs() > 1e-7 || (wr - f_pts[0].1).abs() > 1e-7 {
+                        continue;
+                    }
+                    let wid = w
+                        .get("wall_feature_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let inner = features
+                        .iter()
+                        .find(|f| feature_id_str(f) == wid)
+                        .map(|f| {
+                            points_zr(f)
+                                .into_iter()
+                                .map(|p| p.1)
+                                .fold(f64::INFINITY, f64::min)
+                        })
+                        .unwrap_or(0.0);
+                    if kind == "id_finish" || inner <= pilot + 1e-7 {
+                        chain.push(wid.to_string());
+                        if (inner - pilot).abs() > 1e-7 {
+                            floor_start = Some((pilot - 0.1).max(0.0));
+                        }
+                    }
+                }
+            }
+            let mut c = cutting_eff.clone();
+            c.insert("finish_allowance_mm".to_string(), Value::from(allowance));
+            let mut op = JsonMap::new();
+            op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+            op.insert("feature_id".to_string(), Value::String(fid.clone()));
+            op.insert(
+                "strategy".to_string(),
+                Value::String(
+                    if is_cyl && chain.is_empty() {
+                        "boring"
+                    } else {
+                        "profile"
+                    }
+                    .to_string(),
+                ),
+            );
+            op.insert(
+                "operation_kind".to_string(),
+                Value::String(kind.to_string()),
+            );
+            op.insert(
+                "tool_id".to_string(),
+                bar.get("assembly_id").cloned().unwrap_or(Value::Null),
+            );
+            op.insert("tool_code".to_string(), Value::from(104));
+            op.insert("reverse_traversal".to_string(), Value::Bool(true));
+            op.insert(
+                "bore_radius_mm".to_string(),
+                clearing_radius.map(Value::from).unwrap_or(Value::Null),
+            );
+            op.insert(
+                "axial_end_clearance_mm".to_string(),
+                Value::from(axial_end_cl),
+            );
+            op.insert("entry_diameter_mm".to_string(), Value::from(2.0 * pilot));
+            op.insert("start_radius_mm".to_string(), Value::from(start));
+            op.insert(
+                "initial_position_zr".to_string(),
+                Value::Array(vec![Value::from(initial_z), Value::from(clearance)]),
+            );
+            op.insert("clearance_radius_mm".to_string(), Value::from(clearance));
+            op.insert("cutting".to_string(), Value::Object(c));
+            op.insert(
+                "notes".to_string(),
+                hole.get("notes")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+            );
+            if !chain.is_empty() {
+                let chain_vals: Vec<Value> = chain.into_iter().map(Value::String).collect();
+                op.insert(
+                    "id_chain_feature_ids".to_string(),
+                    Value::Array(chain_vals.clone()),
+                );
+                if let Some(fs) = floor_start {
+                    op.insert("id_chain_start_radius_mm".to_string(), Value::from(fs));
+                }
+                op.insert("covered_feature_ids".to_string(), Value::Array(chain_vals));
+            }
+            operations.push(op);
+        }
+    }
+
+    if let Some(final_tool) = selection.get("point_finish") {
+        let cones: Vec<&JsonMap<String, Value>> = features
+            .iter()
+            .filter(|f| {
+                f.get("kind").and_then(Value::as_str) == Some("bore")
+                    && opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0) < 1e-7
+            })
+            .collect();
+        if cones.len() != 1 {
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("hole_profile_incomplete".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(
+                    "The point-finishing drill has no unique blind-bottom cone in the hole profile."
+                        .to_string(),
+                ),
+            );
+            b.insert(
+                "feature_ids".to_string(),
+                Value::Array(
+                    cones
+                        .iter()
+                        .map(|f| Value::String(feature_id_str(f)))
+                        .collect(),
+                ),
+            );
+            return Err(HolePlanningError::__init__(vec![b]).into());
+        }
+        let cone = cones[0];
+        let cone_edges: BTreeSet<String> = source_edges_vec(cone).into_iter().collect();
+        let covered: Vec<Value> = features
+            .iter()
+            .filter(|f| source_edges_vec(f).iter().any(|e| cone_edges.contains(e)))
+            .map(|f| Value::String(feature_id_str(f)))
+            .collect();
+        let mut pc = cutting_eff.clone();
+        pc.insert(
+            "peck_mm".to_string(),
+            q_val(final_tool, "max_depth_mm").unwrap_or(Value::Null),
+        );
+        let mut op = JsonMap::new();
+        op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+        op.insert(
+            "feature_id".to_string(),
+            Value::String(feature_id_str(cone)),
+        );
+        op.insert(
+            "strategy".to_string(),
+            Value::String("pilot_drilling".to_string()),
+        );
+        op.insert(
+            "operation_kind".to_string(),
+            Value::String("id_finish".to_string()),
+        );
+        op.insert("covered_feature_ids".to_string(), Value::Array(covered));
+        op.insert(
+            "tool_id".to_string(),
+            final_tool
+                .get("assembly_id")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        op.insert("tool_code".to_string(), Value::from(107));
+        op.insert(
+            "initial_position_zr".to_string(),
+            Value::Array(vec![Value::from(initial_z), Value::from(0.0)]),
+        );
+        op.insert(
+            "entry_z_mm".to_string(),
+            hole.get("entry_z_mm").cloned().unwrap_or(Value::Null),
+        );
+        op.insert(
+            "full_diameter_end_z_mm".to_string(),
+            hole.get("point_finish_end_z_mm")
+                .cloned()
+                .unwrap_or_else(|| cone.get("z1_mm").cloned().unwrap_or(Value::Null)),
+        );
+        op.insert(
+            "point_angle_deg".to_string(),
+            q_val(final_tool, "point_angle_deg").unwrap_or(Value::Null),
+        );
+        op.insert("cutting".to_string(), Value::Object(pc));
+        operations.push(op);
+    }
+    Ok(operations)
+}
+
+// py: lathe_cam/axial_holes.py::step_corners @ ed147e3277ff
+pub fn step_corners(
+    features: &[JsonMap<String, Value>],
+    hole: &JsonMap<String, Value>,
+) -> Vec<(JsonMap<String, Value>, JsonMap<String, Value>, (f64, f64))> {
+    let mut out = Vec::new();
+    let runs: Vec<(Vec<JsonMap<String, Value>>, JsonMap<String, Value>)> =
+        if let Some(arr) = hole.get("runs").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .map(|r| {
+                    let feats = r
+                        .get("features")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
+                        .unwrap_or_default();
+                    let h = r
+                        .get("hole")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    (feats, h)
+                })
+                .collect()
+        } else {
+            vec![(features.to_vec(), hole.clone())]
+        };
+    for (run_feats, run_hole) in runs {
+        let mut steps: Vec<(JsonMap<String, Value>, bool)> = Vec::new();
+        if let Some(arr) = run_hole.get("flat_steps").and_then(Value::as_array) {
+            for s in arr {
+                if let Some(m) = s.as_object() {
+                    steps.push((m.clone(), false));
+                }
+            }
+        }
+        if let Some(arr) = run_hole.get("bar_faced_walls").and_then(Value::as_array) {
+            for s in arr {
+                if let Some(m) = s.as_object() {
+                    steps.push((m.clone(), true));
+                }
+            }
+        }
+        for (step, faced) in steps {
+            let wid = step
+                .get("wall_feature_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(wall) = run_feats.iter().find(|f| feature_id_str(f) == wid) else {
+                continue;
+            };
+            let (Some(sz), Some(sr)) = (opt_f64(step.get("z_mm")), opt_f64(step.get("radius_mm")))
+            else {
+                continue;
+            };
+            let point = (sz, sr);
+            for f in &run_feats {
+                let pts = points_zr(f);
+                if f.get("side").and_then(Value::as_str) == Some("id")
+                    && f.get("kind").and_then(Value::as_str) != Some("groove")
+                    && pts.len() >= 2
+                    && dist2(pts[0], point) <= 1e-7
+                    && (faced || (pts[1].1 - pts[0].1).abs() > 1e-7)
+                {
+                    out.push((wall.clone(), f.clone(), pts[0]));
+                }
+            }
+        }
+    }
+    out
+}

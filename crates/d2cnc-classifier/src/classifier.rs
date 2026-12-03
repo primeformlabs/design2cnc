@@ -1,0 +1,2270 @@
+//! Top-level STEP geometry classifier orchestrator and decision chain.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+
+use sc_py::{py_json_dumps, py_round, py_sha256_hex, JsonMap, MonotonicTimer, Value};
+
+use crate::bar_turning::stock_bar_evidence;
+use crate::closure_seams::CLOSURE_SEAMS_VERSION;
+use crate::coaxial_body::coaxial_body_evidence;
+use crate::contour_sources::CONTOUR_SOURCES_VERSION;
+use crate::cross_hole_routing::cross_hole_routing_evidence;
+use crate::debug_log::DebugLog;
+use crate::edm::{flat_blank_size, EDM_VERSION};
+use crate::edm_features::{detect_edm_geometry, EDM_FEATURES_VERSION};
+use crate::feature_register::{build_feature_register, FEATURE_REGISTER_VERSION};
+use crate::geometry_loader::{
+    load_geometry_from_solidcore_brep, load_step_geometry, occ_backend_info, GeometryLoadError,
+};
+use crate::manufacturing::{build_manufacturing_plan, detect_manufacturing_features};
+use crate::milling_fallback::{prismatic_faces, run_milling_check};
+use crate::models::{
+    ClassificationResult, ClassificationStatus, ProcessFamily, StepGeometry, TestResult,
+};
+use crate::pmi::{empty_pmi, read_pmi, PMI_ALGORITHM, PMI_VERSION};
+use crate::process_routes::ALGORITHM as PROCESS_ROUTES_ALGORITHM;
+use crate::profile_geometry::{face_interval, interval, parallel, points};
+use crate::rest_material::REST_VERSION;
+use crate::rolled_shell::{
+    rolled_manufacturing_plan, rolled_sheet_analysis, rolled_shell_evidence, rolled_unfold_result,
+};
+use crate::section::{section_manufacturing_plan, section_profile_evidence};
+use crate::shaft_routing::shaft_routing_evidence;
+use crate::sheet_metal::{analyze_sheet_metal, SHEET_METAL_ANALYSIS_VERSION};
+use crate::sheet_tolerances::BEND_SKIN_TOLERANCE_MM;
+use crate::solid_check::single_solid_blocker;
+use crate::spin_test::{
+    run_spin_test, MAX_AXIS_CANDIDATES, MIN_COAXIAL_CURVE_FRACTION, ROTATION_ANGLES_DEGREES,
+    SPIN_METHOD, SPIN_TIME_BUDGET_SECONDS,
+};
+use crate::thin_plate::{measured_thin_plate, FLAT_BLANK_RULE};
+use crate::threaded_turning::threaded_turning_evidence;
+use crate::through_profile::{through_profile, THROUGH_PROFILE_ALGORITHM, THROUGH_PROFILE_VERSION};
+use crate::tolerance_questions::{
+    build_tolerances, consumer_family, detect_general_tolerance, empty_tolerances,
+    TOLERANCES_ALGORITHM, TOLERANCES_VERSION,
+};
+use crate::unfold_test::run_unfold_test;
+
+pub const ENGINE_VERSION: &str = "0.8.24";
+
+// One part per STEP file: D2O splits assemblies and sends each part on its own.
+pub const MULTIPLE_PARTS_CODE: &str = "multiple_parts_not_supported";
+pub const MULTIPLE_PARTS_MESSAGE: &str = "Send one part per STEP file.";
+// One solid plus loose faces or shells is the solid alone (step-classifier#294). D2O sends the
+// original file (with its PMI) when GET /api/v1/classify/capabilities lists this feature.
+pub const ONE_SOLID_LOOSE_FACES_CAPABILITY: &str = "one_solid_loose_faces_v1";
+
+pub fn algorithm_config() -> JsonMap<String, Value> {
+    let mut pmi_cfg = JsonMap::new();
+    pmi_cfg.insert("version".to_string(), Value::from(PMI_VERSION));
+    pmi_cfg.insert(
+        "algorithm".to_string(),
+        Value::String(PMI_ALGORITHM.to_string()),
+    );
+
+    let mut tol_cfg = JsonMap::new();
+    tol_cfg.insert("version".to_string(), Value::from(TOLERANCES_VERSION));
+    tol_cfg.insert(
+        "algorithm".to_string(),
+        Value::String(TOLERANCES_ALGORITHM.to_string()),
+    );
+
+    let mut tp_cfg = JsonMap::new();
+    tp_cfg.insert("version".to_string(), Value::from(THROUGH_PROFILE_VERSION));
+    tp_cfg.insert(
+        "algorithm".to_string(),
+        Value::String(THROUGH_PROFILE_ALGORITHM.to_string()),
+    );
+
+    let mut cfg = JsonMap::new();
+    cfg.insert("implementation_revision".to_string(), Value::from(45));
+    cfg.insert(
+        "shaft_routing".to_string(),
+        Value::String("two_journals_complete_face_partition/v2".to_string()),
+    );
+    cfg.insert(
+        "cross_hole_routing".to_string(),
+        Value::String("revolved_faces_and_off_axis_holes/v1".to_string()),
+    );
+    cfg.insert(
+        "bend_solid_check".to_string(),
+        Value::String("plate_prism_2d/v1".to_string()),
+    );
+    cfg.insert(
+        "lathe_meridian_section".to_string(),
+        Value::String("analytic_face_profile_with_face_ids/v1".to_string()),
+    );
+    cfg.insert(
+        "geometry_checks".to_string(),
+        Value::String("boundary_mesh_2d_sections_and_rays/v1".to_string()),
+    );
+    cfg.insert(
+        "spin_method".to_string(),
+        Value::String(SPIN_METHOD.to_string()),
+    );
+    cfg.insert(
+        "section_profile".to_string(),
+        Value::String("trimmed_boundary_and_open_bore_section/v2".to_string()),
+    );
+    cfg.insert(
+        "rolled_shell".to_string(),
+        Value::String("coaxial_cylinder_cone_neutral_surface/v1".to_string()),
+    );
+    cfg.insert(
+        "thin_plate".to_string(),
+        Value::String("complete_boundary_planar_skins_and_cut_walls/v4".to_string()),
+    );
+    cfg.insert(
+        "flat_blank".to_string(),
+        Value::String(FLAT_BLANK_RULE.to_string()),
+    );
+    cfg.insert(
+        "flat_cut_fallback".to_string(),
+        Value::String("decision_chain_without_flat_route/v3_flat_blank_milling".to_string()),
+    );
+    cfg.insert("edm".to_string(), Value::String(EDM_VERSION.to_string()));
+    cfg.insert(
+        "bend_skin_tolerance_mm".to_string(),
+        Value::from(*BEND_SKIN_TOLERANCE_MM),
+    );
+    cfg.insert(
+        "manufacturing_analysis".to_string(),
+        Value::String("topology_routing_evidence_v6_turning_perimeter_scope".to_string()),
+    );
+    cfg.insert(
+        "bar_stock_routing".to_string(),
+        Value::String("regular_polygon_coaxial_bore_or_thread/v4".to_string()),
+    );
+    cfg.insert(
+        "spin_prefilter".to_string(),
+        Value::String("coaxial_exterior_or_periodic_pattern/v6".to_string()),
+    );
+    cfg.insert(
+        "periodic_pattern_routing".to_string(),
+        Value::String("gear_turn_mill_knurl_turning/v1".to_string()),
+    );
+    cfg.insert(
+        "spin_timeout_routing".to_string(),
+        Value::String("accepted_coaxial_body_or_ambiguous/v1".to_string()),
+    );
+    cfg.insert(
+        "spin_budget_seconds".to_string(),
+        Value::from(SPIN_TIME_BUDGET_SECONDS),
+    );
+    cfg.insert(
+        "spin_max_axis_candidates".to_string(),
+        Value::from(MAX_AXIS_CANDIDATES as i64),
+    );
+    cfg.insert(
+        "spin_min_coaxial_curve_fraction".to_string(),
+        Value::from(MIN_COAXIAL_CURVE_FRACTION),
+    );
+    cfg.insert(
+        "sheet_metal_analysis".to_string(),
+        Value::String(SHEET_METAL_ANALYSIS_VERSION.to_string()),
+    );
+    cfg.insert(
+        "closure_seams".to_string(),
+        Value::String(CLOSURE_SEAMS_VERSION.to_string()),
+    );
+    cfg.insert(
+        "sheet_metal_unfold".to_string(),
+        Value::String("panel_graph_k_factor_unfold/v41".to_string()),
+    );
+    cfg.insert(
+        "flat_pattern_contour_sources".to_string(),
+        Value::String(CONTOUR_SOURCES_VERSION.to_string()),
+    );
+    cfg.insert(
+        "spin_angles".to_string(),
+        Value::Array(
+            ROTATION_ANGLES_DEGREES
+                .iter()
+                .map(|&v| Value::from(v))
+                .collect(),
+        ),
+    );
+    cfg.insert("turning_threshold".to_string(), Value::from(0.97));
+    cfg.insert("turn_mill_threshold".to_string(), Value::from(0.90));
+    cfg.insert("sheet_coverage_threshold".to_string(), Value::from(0.70));
+    cfg.insert("sheet_refold_threshold".to_string(), Value::from(0.97));
+    cfg.insert("milling_threshold".to_string(), Value::from(0.62));
+    cfg.insert(
+        "machined_plate".to_string(),
+        Value::String("plate_skins_and_machined_edge_walls/v1".to_string()),
+    );
+    cfg.insert("metadata_hints".to_string(), Value::Bool(false));
+    cfg.insert(
+        "feature_register".to_string(),
+        Value::String(FEATURE_REGISTER_VERSION.to_string()),
+    );
+    cfg.insert("pmi".to_string(), Value::Object(pmi_cfg));
+    cfg.insert("tolerances".to_string(), Value::Object(tol_cfg));
+    cfg.insert(
+        "edm_features".to_string(),
+        Value::String(EDM_FEATURES_VERSION.to_string()),
+    );
+    cfg.insert(
+        "rest_material".to_string(),
+        Value::String(REST_VERSION.to_string()),
+    );
+    cfg.insert("through_profile".to_string(), Value::Object(tp_cfg));
+    cfg.insert(
+        "process_routes".to_string(),
+        Value::String(PROCESS_ROUTES_ALGORITHM.to_string()),
+    );
+    cfg
+}
+
+pub static ALGORITHM_CONFIG: LazyLock<JsonMap<String, Value>> = LazyLock::new(algorithm_config);
+
+pub static ALGORITHM_FINGERPRINT: LazyLock<String> = LazyLock::new(|| {
+    let dumped = py_json_dumps(&Value::Object(ALGORITHM_CONFIG.clone()), true, None, true);
+    py_sha256_hex(dumped.as_bytes())[..16].to_string()
+});
+
+static _OCC_AVAILABLE_CACHE: Mutex<Option<(bool, Option<String>)>> = Mutex::new(None);
+
+fn is_register_status(status: ClassificationStatus) -> bool {
+    matches!(
+        status,
+        ClassificationStatus::CLASSIFIED | ClassificationStatus::AMBIGUOUS
+    )
+}
+
+fn is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn vec3_from_val(v: Option<&Value>) -> Option<(f64, f64, f64)> {
+    let a = v?.as_array()?;
+    if a.len() != 3 {
+        return None;
+    }
+    Some((a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))
+}
+
+fn format_g(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+// py: classifier/classifier.py::classifier_available @ 9f78f4e72810
+pub fn classifier_available() -> (bool, Option<String>) {
+    if let Ok(guard) = _OCC_AVAILABLE_CACHE.lock() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+    let isolate_raw =
+        std::env::var("STEP_CLASSIFIER_ISOLATE_OCC").unwrap_or_else(|_| "1".to_string());
+    let isolate = !matches!(
+        isolate_raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    );
+    let result = if isolate {
+        _probe_occ_subprocess()
+    } else {
+        match occ_backend_info() {
+            Ok(_) => (true, None),
+            Err(exc) => (false, Some(format!("{exc:?}"))),
+        }
+    };
+    if let Ok(mut guard) = _OCC_AVAILABLE_CACHE.lock() {
+        *guard = Some(result.clone());
+    }
+    result
+}
+
+// py: classifier/classifier.py::_probe_occ_subprocess @ 80a4a187fa61
+pub fn _probe_occ_subprocess() -> (bool, Option<String>) {
+    // The child is `step-classifier worker occ-probe` (Python: `python -m storage.occ_probe`).
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(exc) => return (false, Some(format!("OpenCASCADE probe failed: {exc}"))),
+    };
+    let completed = match Command::new(exe).arg("worker").arg("occ-probe").output() {
+        Ok(completed) => completed,
+        Err(exc) => return (false, Some(format!("OpenCASCADE probe failed: {exc}"))),
+    };
+    if completed.status.success() {
+        return (true, None);
+    }
+    let stderr = String::from_utf8_lossy(&completed.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&completed.stdout).to_string();
+    let raw = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        "OCC probe failed".to_string()
+    };
+    let detail: String = raw.trim().chars().take(300).collect();
+    (false, Some(detail))
+}
+
+// py: classifier/classifier.py::classify_step_file @ 73aa2638ebeb
+pub fn classify_step_file(path: &Path) -> ClassificationResult {
+    let started = MonotonicTimer::now();
+    let mut debug = DebugLog::new();
+    let mut data: Option<Vec<u8>> = None;
+    let mut result = match load_step_geometry(path, Some(&mut debug)) {
+        Ok(geometry) => {
+            let mut res = classify_geometry(&geometry, Some(&mut debug), None, None, None, true);
+            data = _source_bytes(path);
+            let mut debug_entries: Vec<JsonMap<String, Value>> = res
+                .debug_log
+                .iter()
+                .filter_map(|v| v.as_object().cloned())
+                .collect();
+            let pmi = _read_step_pmi(path, &mut debug_entries, data.as_deref());
+            res.debug_log = debug_entries.into_iter().map(Value::Object).collect();
+            res.pmi = Some(Value::Object(pmi));
+            res
+        }
+        Err(GeometryLoadError::BackendUnavailable(msg)) => _failure(
+            ClassificationStatus::ERROR,
+            "backend_unavailable",
+            &msg,
+            &mut debug,
+        ),
+        Err(GeometryLoadError::ReadError(msg)) => _failure(
+            ClassificationStatus::ERROR,
+            "step_read_error",
+            &msg,
+            &mut debug,
+        ),
+    };
+    let tols = _result_tolerances(&result, data.as_deref());
+    result.tolerances = Some(Value::Object(tols));
+    result.runtime_seconds = Some(py_round(started.elapsed().as_secs_f64(), 6));
+    result
+}
+
+/// Zero-copy entry point: classify a part directly from a shared `Arc<solidcore_record::brep::Brep>`
+/// (e.g. from `d2cnc_cad::OcctDocument::solidcore_node_brep_arc`) with zero STEP write or re-parse.
+pub fn classify_solidcore_brep(
+    brep: std::sync::Arc<solidcore_record::brep::Brep>,
+    label: &str,
+    source_sha256: Option<String>,
+) -> ClassificationResult {
+    classify_solidcore_brep_with_step_bytes(brep, label, source_sha256, None)
+}
+
+/// Zero-copy entry point with optional raw STEP text bytes for AP242 PMI / general-tolerance
+/// text extraction (still zero STEP geometry re-parsing — uses `brep` directly).
+pub fn classify_solidcore_brep_with_step_bytes(
+    brep: std::sync::Arc<solidcore_record::brep::Brep>,
+    label: &str,
+    source_sha256: Option<String>,
+    step_bytes: Option<&[u8]>,
+) -> ClassificationResult {
+    let started = MonotonicTimer::now();
+    let mut debug = DebugLog::new();
+    let sha = source_sha256.or_else(|| step_bytes.map(py_sha256_hex));
+    let mut result = match load_geometry_from_solidcore_brep(brep, label, sha, Some(&mut debug)) {
+        Ok(geometry) => {
+            let mut res = classify_geometry(&geometry, Some(&mut debug), None, None, None, true);
+            let pmi = match step_bytes {
+                Some(bytes) => {
+                    let mut debug_entries: Vec<JsonMap<String, Value>> = res
+                        .debug_log
+                        .iter()
+                        .filter_map(|v| v.as_object().cloned())
+                        .collect();
+                    let pmi = _read_step_pmi(Path::new(label), &mut debug_entries, Some(bytes));
+                    res.debug_log = debug_entries.into_iter().map(Value::Object).collect();
+                    pmi
+                }
+                None => empty_pmi("", "none"),
+            };
+            res.pmi = Some(Value::Object(pmi));
+            res
+        }
+        Err(GeometryLoadError::BackendUnavailable(msg)) => _failure(
+            ClassificationStatus::ERROR,
+            "backend_unavailable",
+            &msg,
+            &mut debug,
+        ),
+        Err(GeometryLoadError::ReadError(msg)) => _failure(
+            ClassificationStatus::ERROR,
+            "step_read_error",
+            &msg,
+            &mut debug,
+        ),
+    };
+    let tols = _result_tolerances(&result, step_bytes);
+    result.tolerances = Some(Value::Object(tols));
+    result.runtime_seconds = Some(py_round(started.elapsed().as_secs_f64(), 6));
+    result
+}
+
+/// Zero-copy entry point: run the sheet-metal unfold test directly on a shared
+/// `Arc<solidcore_record::brep::Brep>` with zero STEP write or re-parse.
+pub fn unfold_solidcore_brep(
+    brep: std::sync::Arc<solidcore_record::brep::Brep>,
+    label: &str,
+    source_sha256: Option<String>,
+) -> Result<TestResult, GeometryLoadError> {
+    let geometry = load_geometry_from_solidcore_brep(brep, label, source_sha256, None)?;
+    Ok(run_unfold_test(&geometry, None))
+}
+
+/// Zero-copy entry point backed by a shared Layer 2 [`d2cnc_mfg_model::MfgPartModel`].
+///
+/// Passes `Arc::clone(model.brep())` zero-copy into [`classify_solidcore_brep_with_step_bytes`]
+/// (preserving 100% OCCT / Python parity on every existing classification field) and attaches
+/// an additive, non-breaking `"mfg_model"` [`d2cnc_mfg_model::MfgModelSummary`] payload.
+pub fn classify_with_mfg_model(
+    model: std::sync::Arc<d2cnc_mfg_model::MfgPartModel>,
+    label: &str,
+    source_sha256: Option<String>,
+    step_bytes: Option<&[u8]>,
+) -> ClassificationResult {
+    let mut result = classify_solidcore_brep_with_step_bytes(
+        std::sync::Arc::clone(model.brep()),
+        label,
+        source_sha256,
+        step_bytes,
+    );
+    let summary = d2cnc_mfg_model::MfgModelSummary::from_model(&model, true);
+    if let Ok(val) = serde_json::to_value(&summary) {
+        result.mfg_model = Some(val);
+    }
+    let patterns = model.feature_pattern_groups();
+    if let Ok(val) = serde_json::to_value(&patterns) {
+        result.feature_patterns = Some(val);
+    }
+    result
+}
+
+/// Zero-copy sheet-metal unfold entry point backed by a shared Layer 2
+/// [`d2cnc_mfg_model::MfgPartModel`].
+pub fn unfold_with_mfg_model(
+    model: std::sync::Arc<d2cnc_mfg_model::MfgPartModel>,
+    label: &str,
+    source_sha256: Option<String>,
+) -> Result<TestResult, GeometryLoadError> {
+    unfold_solidcore_brep(std::sync::Arc::clone(model.brep()), label, source_sha256)
+}
+
+// py: classifier/classifier.py::stopped_classification @ 28cafc900a96
+pub fn stopped_classification(message: &str, runtime_seconds: f64) -> ClassificationResult {
+    let mut debug = DebugLog::new();
+    let mut result = _failure(
+        ClassificationStatus::ERROR,
+        "geometry_exception",
+        message,
+        &mut debug,
+    );
+    let tols = _result_tolerances(&result, None);
+    result.tolerances = Some(Value::Object(tols));
+    result.runtime_seconds = Some(py_round(runtime_seconds, 6));
+    result
+}
+
+// py: classifier/classifier.py::timed_out_classification @ 524802cf6459
+pub fn timed_out_classification(
+    budget_seconds: f64,
+    last_step: Option<&str>,
+    runtime_seconds: f64,
+) -> ClassificationResult {
+    let after = match last_step.filter(|s| !s.is_empty()) {
+        Some(step) => format!("the step {step}"),
+        None => "no step (the STEP load did not finish)".to_string(),
+    };
+    let message = format!(
+        "Classification exceeded its time budget of {} seconds after {after}.",
+        format_g(budget_seconds)
+    );
+    let mut debug = DebugLog::new();
+    let mut extra = JsonMap::new();
+    extra.insert("budget_seconds".to_string(), Value::from(budget_seconds));
+    extra.insert(
+        "last_finished_step".to_string(),
+        last_step
+            .map(|s| Value::String(s.to_string()))
+            .unwrap_or(Value::Null),
+    );
+    debug.add(
+        "classifier",
+        "Classification time budget exceeded",
+        Some(extra),
+    );
+    let mut result = _failure(
+        ClassificationStatus::TIMEOUT,
+        "classification_timeout",
+        &message,
+        &mut debug,
+    );
+    let tols = _result_tolerances(&result, None);
+    result.tolerances = Some(Value::Object(tols));
+    result.runtime_seconds = Some(py_round(runtime_seconds, 6));
+    result
+}
+
+// py: classifier/classifier.py::_source_bytes @ a5eb8ff4a635
+pub fn _source_bytes(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+// py: classifier/classifier.py::_result_tolerances @ 7b8f1c74fdcd
+pub fn _result_tolerances(
+    result: &ClassificationResult,
+    data: Option<&[u8]>,
+) -> JsonMap<String, Value> {
+    let pmi_map = result.pmi.as_ref().and_then(Value::as_object);
+    let pmi_source = pmi_map
+        .and_then(|p| p.get("source"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let family = consumer_family(result.family.map(|f| f.as_str()), Some(&result.candidates));
+    let register = result.feature_register.as_ref().and_then(Value::as_object);
+    let general = detect_general_tolerance(data);
+    let fcf = result
+        .flat_cut_fallback
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("family"))
+        .and_then(Value::as_str);
+    let _ = pmi_source;
+    build_tolerances(
+        register,
+        pmi_map,
+        family.as_deref(),
+        Some(result.status.as_str()),
+        general.as_ref(),
+        fcf,
+    )
+}
+
+// py: classifier/classifier.py::_read_step_pmi @ 852eb8190265
+pub fn _read_step_pmi(
+    path: &Path,
+    debug_log: &mut Vec<JsonMap<String, Value>>,
+    data: Option<&[u8]>,
+) -> JsonMap<String, Value> {
+    #[cfg(not(feature = "full-processes"))]
+    {
+        let _ = (path, debug_log, data);
+        return empty_pmi("", "none");
+    }
+    #[cfg(feature = "full-processes")]
+    {
+    let started = MonotonicTimer::now();
+    let pmi = read_pmi(path, data, true);
+    let source = pmi.get("source").and_then(Value::as_str).unwrap_or("none");
+    let has_unresolved = pmi
+        .get("unresolved")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if source != "none" || has_unresolved {
+        // Files without PMI keep their debug log unchanged.
+        let mut entry = JsonMap::new();
+        entry.insert("step".to_string(), Value::String("pmi".to_string()));
+        entry.insert(
+            "message".to_string(),
+            Value::String("Read STEP PMI".to_string()),
+        );
+        entry.insert("source".to_string(), Value::String(source.to_string()));
+        entry.insert(
+            "schema".to_string(),
+            pmi.get("schema").cloned().unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "seconds".to_string(),
+            Value::from(py_round(started.elapsed().as_secs_f64(), 6)),
+        );
+        debug_log.push(entry);
+    }
+    let _ = empty_pmi;
+    pmi
+    }
+}
+
+pub type SpinRunner<'a> = &'a dyn Fn(&StepGeometry, Option<&mut DebugLog>) -> TestResult;
+pub type UnfoldRunner<'a> = &'a dyn Fn(&StepGeometry, Option<&mut DebugLog>) -> TestResult;
+pub type MillingRunner<'a> = &'a dyn Fn(&StepGeometry, Option<&mut DebugLog>) -> TestResult;
+
+// py: classifier/classifier.py::classify_geometry @ ed4f3243d87b
+pub fn classify_geometry(
+    geometry: &StepGeometry,
+    debug: Option<&mut DebugLog>,
+    spin_runner: Option<SpinRunner<'_>>,
+    unfold_runner: Option<UnfoldRunner<'_>>,
+    milling_runner: Option<MillingRunner<'_>>,
+    flat_route: bool,
+) -> ClassificationResult {
+    let mut owned_debug = DebugLog::new();
+    let debug = match debug {
+        Some(d) => d,
+        None => &mut owned_debug,
+    };
+
+    let build_fn = |family: Option<ProcessFamily>,
+                    confidence: Option<f64>,
+                    status: ClassificationStatus,
+                    candidates: Vec<Value>,
+                    spin_test: Option<JsonMap<String, Value>>,
+                    unfold_test: Option<JsonMap<String, Value>>,
+                    milling_evidence: Option<JsonMap<String, Value>>,
+                    dbg: &mut DebugLog,
+                    geom: Option<&StepGeometry>,
+                    section: Option<&JsonMap<String, Value>>,
+                    error_code: Option<&str>,
+                    error_message: Option<&str>|
+     -> ClassificationResult {
+        if flat_route {
+            _result(
+                family,
+                confidence,
+                status,
+                candidates,
+                spin_test,
+                unfold_test,
+                milling_evidence,
+                dbg,
+                geom,
+                section,
+                error_code,
+                error_message,
+            )
+        } else {
+            _family_only(
+                family,
+                confidence,
+                status,
+                candidates,
+                error_code,
+                error_message,
+            )
+        }
+    };
+
+    // One solid plus loose faces is the solid alone (the loader leaves the loose faces out,
+    // step-classifier#294). More than one solid is more than one part.
+    if geometry.body_count > 1 {
+        let mut extra = JsonMap::new();
+        extra.insert("body_count".to_string(), Value::from(geometry.body_count));
+        extra.insert(
+            "loose_face_count".to_string(),
+            Value::from(geometry.loose_face_count),
+        );
+        debug.add("classifier", MULTIPLE_PARTS_MESSAGE, Some(extra.clone()));
+        return build_fn(
+            None,
+            None,
+            ClassificationStatus::UNSUPPORTED,
+            Vec::new(),
+            None,
+            Some(extra),
+            None,
+            debug,
+            Some(geometry),
+            None,
+            Some(MULTIPLE_PARTS_CODE),
+            Some(MULTIPLE_PARTS_MESSAGE),
+        );
+    }
+    if geometry.body_count != 1 {
+        let blocker = single_solid_blocker(geometry).unwrap_or_default();
+        let msg = blocker
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Unsupported body count.")
+            .to_string();
+        let mut extra = JsonMap::new();
+        extra.insert("body_count".to_string(), Value::from(geometry.body_count));
+        debug.add("classifier", &msg, Some(extra.clone()));
+        return build_fn(
+            None,
+            None,
+            ClassificationStatus::UNSUPPORTED,
+            Vec::new(),
+            None,
+            Some(extra),
+            None,
+            debug,
+            Some(geometry),
+            None,
+            Some("unsupported_body_count"),
+            Some(&msg),
+        );
+    }
+
+    if geometry.ignored_loose_face_count != 0 {
+        let mut extra = JsonMap::new();
+        extra.insert(
+            "ignored_loose_face_count".to_string(),
+            Value::from(geometry.ignored_loose_face_count),
+        );
+        debug.add(
+            "classifier",
+            "Classified the one solid; loose faces next to it are not a part",
+            Some(extra),
+        );
+    }
+
+    let mut candidates: Vec<Value> = Vec::new();
+    if let Some(section) = section_profile_evidence(geometry) {
+        let conf = section
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let method = section.get("method").and_then(Value::as_str).unwrap_or("");
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::SECTION,
+            conf,
+            method,
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("evidence".to_string(), Value::Object(section.clone()));
+        debug.add(
+            "classifier",
+            "Constant section profile passed as Section",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::SECTION),
+            Some(conf),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            None,
+            None,
+            None,
+            debug,
+            Some(geometry),
+            Some(&section),
+            None,
+            None,
+        );
+    }
+
+    let run_unfold = |g: &StepGeometry, d: Option<&mut DebugLog>| -> TestResult {
+        match unfold_runner {
+            Some(f) => f(g, d),
+            None => {
+                #[cfg(feature = "full-processes")]
+                {
+                    run_unfold_test(g, d)
+                }
+                #[cfg(not(feature = "full-processes"))]
+                {
+                    let _ = (g, d);
+                    TestResult {
+                        passed: false,
+                        confidence: 0.0,
+                        details: JsonMap::new(),
+                    }
+                }
+            }
+        }
+    };
+    let run_spin = |g: &StepGeometry, d: Option<&mut DebugLog>| -> TestResult {
+        match spin_runner {
+            Some(f) => f(g, d),
+            None => run_spin_test(g, d),
+        }
+    };
+    let run_milling = |g: &StepGeometry, d: Option<&mut DebugLog>| -> TestResult {
+        match milling_runner {
+            Some(f) => f(g, d),
+            None => run_milling_check(g, d, true),
+        }
+    };
+
+    #[cfg(feature = "full-processes")]
+    if let Some(rolled) = rolled_shell_evidence(geometry, false) {
+        let unfold = run_unfold(geometry, Some(debug));
+        if unfold.passed && is_truthy(unfold.details.get("rolled_shell")) {
+            candidates.push(Value::Object(_candidate(
+                ProcessFamily::SHEET_METAL,
+                unfold.confidence,
+                "rolled_shell_verified",
+            )));
+            let mut extra = JsonMap::new();
+            extra.insert("evidence".to_string(), Value::Object(rolled));
+            debug.add(
+                "classifier",
+                "Developable rolled shell passed as Sheet Metal",
+                Some(extra),
+            );
+            return build_fn(
+                Some(ProcessFamily::SHEET_METAL),
+                Some(unfold.confidence),
+                ClassificationStatus::CLASSIFIED,
+                candidates,
+                None,
+                Some(unfold.details),
+                None,
+                debug,
+                Some(geometry),
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
+    let threaded = threaded_turning_evidence(geometry);
+    let bar = stock_bar_evidence(geometry, Some(threaded.as_ref()));
+    let threaded_recognized = threaded
+        .as_ref()
+        .and_then(|t| t.get("recognized"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let threads_vec: Vec<JsonMap<String, Value>> = threaded
+        .as_ref()
+        .and_then(|t| t.get("threads"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
+        .unwrap_or_default();
+
+    if bar.is_some() || threaded_recognized {
+        let evidence = bar.as_ref().or(threaded.as_ref()).unwrap();
+        let mut spin_details = JsonMap::new();
+        spin_details.insert("best_match".to_string(), Value::Null);
+        spin_details.insert("best_axis".to_string(), Value::Null);
+        spin_details.insert("candidates".to_string(), Value::Array(vec![]));
+        spin_details.insert(
+            "measurement_status".to_string(),
+            Value::String("not_evaluated".to_string()),
+        );
+        spin_details.insert(
+            "skipped".to_string(),
+            Value::String("analytic_family_evidence".to_string()),
+        );
+        spin_details.insert("method".to_string(), Value::String(SPIN_METHOD.to_string()));
+        spin_details.insert(
+            "non_axisymmetric_features".to_string(),
+            Value::Array(vec![]),
+        );
+        if let Some(ref b) = bar {
+            spin_details.insert("bar_turning_evidence".to_string(), Value::Object(b.clone()));
+            spin_details.insert(
+                "stock_form_hint".to_string(),
+                b.get("stock_form_hint").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if let Some(ref t) = threaded {
+            spin_details.insert(
+                "threaded_turning_evidence".to_string(),
+                Value::Object(t.clone()),
+            );
+        }
+        let mut body = coaxial_body_evidence(geometry, &threads_vec);
+        if let Some(ref b) = bar {
+            let stock_faces: BTreeSet<i64> = b
+                .get("flat_face_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            let filtered: Vec<Value> = body
+                .get("secondary_features")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|row| {
+                            let fids: BTreeSet<i64> = row
+                                .get("face_ids")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                                .unwrap_or_default();
+                            !fids.is_subset(&stock_faces)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            body.insert("secondary_features".to_string(), Value::Array(filtered));
+        }
+        spin_details.insert("coaxial_body_evidence".to_string(), Value::Object(body));
+        let conf = evidence
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let method = evidence.get("method").and_then(Value::as_str).unwrap_or("");
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::TURNING,
+            conf,
+            method,
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("evidence".to_string(), Value::Object(evidence.clone()));
+        debug.add(
+            "classifier",
+            "Analytic stock/body evidence supports Turning routing; CAM decides machinability",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::TURNING),
+            Some(conf),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    let mut spin = run_spin(geometry, Some(debug));
+    spin.details.insert(
+        "coaxial_body_evidence".to_string(),
+        Value::Object(coaxial_body_evidence(geometry, &threads_vec)),
+    );
+    if let Some(ref t) = threaded {
+        spin.details.insert(
+            "threaded_turning_evidence".to_string(),
+            Value::Object(t.clone()),
+        );
+        let end_caps: BTreeSet<i64> = t
+            .get("thread_termination_face_ids")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        let filtered: Vec<Value> = spin
+            .details
+            .get("non_axisymmetric_features")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|row| {
+                        row.get("face")
+                            .and_then(Value::as_i64)
+                            .map(|f| !end_caps.contains(&f))
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        spin.details.insert(
+            "non_axisymmetric_features".to_string(),
+            Value::Array(filtered),
+        );
+    }
+    let spin_details = &mut spin.details;
+    let spin_match = spin_details
+        .get("best_match")
+        .and_then(Value::as_f64)
+        .unwrap_or(spin.confidence);
+    let extra_turn_mill_features: Vec<JsonMap<String, Value>> = spin_details
+        .get("non_axisymmetric_features")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
+        .unwrap_or_default();
+    let patterns: Vec<JsonMap<String, Value>> = spin_details
+        .get("manufacturing_features")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
+        .unwrap_or_default();
+    let gear = patterns
+        .iter()
+        .any(|f| f.get("kind").and_then(Value::as_str) == Some("gear_teeth"));
+    let knurl = patterns
+        .iter()
+        .any(|f| f.get("kind").and_then(Value::as_str) == Some("knurl"));
+
+    if is_truthy(spin_details.get("spin_timeout"))
+        || spin_details.get("reason").and_then(Value::as_str) == Some("spin_timeout")
+    {
+        spin_details.insert(
+            "reason".to_string(),
+            Value::String("spin_timeout".to_string()),
+        );
+        let body = spin_details
+            .get("coaxial_body_evidence")
+            .and_then(Value::as_object);
+        let auto_proof = body
+            .and_then(|b| b.get("automatic_family_proof"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let whole_cov = body
+            .and_then(|b| b.get("whole_part_coverage_verified"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if auto_proof && whole_cov {
+            let has_sec = is_truthy(body.and_then(|b| b.get("secondary_features")));
+            let family = if gear || (!knurl && has_sec) {
+                ProcessFamily::TURN_MILL
+            } else {
+                ProcessFamily::TURNING
+            };
+            let confidence = body
+                .and_then(|b| b.get("confidence"))
+                .and_then(Value::as_f64);
+            if let Some(c) = confidence {
+                candidates.push(Value::Object(_candidate(
+                    family,
+                    c,
+                    "accepted_coaxial_body_after_spin_timeout",
+                )));
+            }
+            let mut extra = JsonMap::new();
+            extra.insert(
+                "family".to_string(),
+                Value::String(family.as_str().to_string()),
+            );
+            debug.add(
+                "classifier",
+                "Accepted coaxial-body proof selects the process after a spin timeout",
+                Some(extra),
+            );
+            return build_fn(
+                Some(family),
+                confidence,
+                ClassificationStatus::CLASSIFIED,
+                candidates,
+                Some(spin_details.clone()),
+                None,
+                None,
+                debug,
+                Some(geometry),
+                None,
+                None,
+                None,
+            );
+        }
+        let mut extra = JsonMap::new();
+        extra.insert(
+            "reason".to_string(),
+            Value::String("spin_timeout".to_string()),
+        );
+        debug.add(
+            "classifier",
+            "Spin timeout has no accepted coaxial-body proof",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::AMBIGUOUS),
+            None,
+            ClassificationStatus::AMBIGUOUS,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            Some("spin_timeout"),
+            Some("The spin test exceeded its time budget."),
+        );
+    }
+
+    if let Some(shaft) = shaft_routing_evidence(geometry, &threads_vec) {
+        spin_details.insert(
+            "shaft_routing_evidence".to_string(),
+            Value::Object(shaft.clone()),
+        );
+        let conf = shaft
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let method = shaft.get("method").and_then(Value::as_str).unwrap_or("");
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::TURN_MILL,
+            conf,
+            method,
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("evidence".to_string(), Value::Object(shaft));
+        debug.add(
+            "classifier",
+            "Journal and secondary face partition supports Turn + Mill",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::TURN_MILL),
+            Some(conf),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    let flat_revolution = spin_match >= 0.97 && _flat_revolution_candidate(geometry, spin_details);
+    // Side cuts must still prove through-thickness cutting before overriding turn-mill.
+    // A thin toothed plate (sprocket) is a laser-cut blank: check sheet before gears.
+    if flat_route
+        && (flat_revolution
+            || (spin_match >= 0.90
+                && _through_sheet_profile_cuts(geometry, &extra_turn_mill_features)))
+    {
+        let unfold = run_unfold(geometry, Some(debug));
+        let unfold_details = &unfold.details;
+        if _is_thin_stock(geometry, unfold_details)
+            && (extra_turn_mill_features.is_empty()
+                || _through_sheet_profile_cuts(geometry, &extra_turn_mill_features))
+        {
+            candidates.push(Value::Object(_candidate(
+                ProcessFamily::SHEET_METAL,
+                unfold.confidence,
+                "flat_cut_only_blank",
+            )));
+            let mut extra = JsonMap::new();
+            extra.insert("confidence".to_string(), Value::from(unfold.confidence));
+            extra.insert("match".to_string(), Value::from(spin_match));
+            debug.add(
+                "classifier",
+                "Thin blank with through-thickness profile cuts passed as Sheet Metal",
+                Some(extra),
+            );
+            let res = build_fn(
+                Some(ProcessFamily::SHEET_METAL),
+                Some(unfold.confidence),
+                ClassificationStatus::CLASSIFIED,
+                candidates,
+                Some(spin_details.clone()),
+                Some(unfold_details.clone()),
+                None,
+                debug,
+                Some(geometry),
+                None,
+                None,
+                None,
+            );
+            return _with_flat_cut_fallback(res, geometry, &spin, &unfold, milling_runner, debug);
+        }
+    }
+
+    if gear || knurl {
+        let family = if gear {
+            ProcessFamily::TURN_MILL
+        } else {
+            ProcessFamily::TURNING
+        };
+        let evidence = if gear {
+            "gear_teeth_require_secondary_cutting"
+        } else {
+            "knurl_pattern_on_coaxial_body"
+        };
+        let confidence = if spin_details
+            .get("best_match")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+        {
+            Some(spin_match)
+        } else {
+            None
+        };
+        if let Some(c) = confidence {
+            candidates.push(Value::Object(_candidate(family, c, evidence)));
+        }
+        let mut extra = JsonMap::new();
+        extra.insert(
+            "family".to_string(),
+            Value::String(family.as_str().to_string()),
+        );
+        extra.insert(
+            "features".to_string(),
+            Value::Array(patterns.into_iter().map(Value::Object).collect()),
+        );
+        debug.add(
+            "classifier",
+            "Periodic features select their manufacturing process",
+            Some(extra),
+        );
+        return build_fn(
+            Some(family),
+            confidence,
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    if spin_match >= 0.97 && !extra_turn_mill_features.is_empty() {
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::TURN_MILL,
+            spin_match,
+            "rotational_base_with_non_axisymmetric_cuts",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("match".to_string(), Value::from(spin_match));
+        extra.insert(
+            "features".to_string(),
+            Value::Array(
+                extra_turn_mill_features
+                    .into_iter()
+                    .map(Value::Object)
+                    .collect(),
+            ),
+        );
+        debug.add(
+            "classifier",
+            "Rotational base contains non-axisymmetric cut features",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::TURN_MILL),
+            Some(spin_match),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+    if spin_match >= 0.97 {
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::TURNING,
+            spin_match,
+            "rotational_volume_overlap",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("match".to_string(), Value::from(spin_match));
+        debug.add(
+            "classifier",
+            "Rotational overlap passed as Turning",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::TURNING),
+            Some(spin_match),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+    if spin_match >= 0.90 {
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::TURN_MILL,
+            spin_match,
+            "partial_rotational_volume_overlap",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("match".to_string(), Value::from(spin_match));
+        debug.add(
+            "classifier",
+            "Rotational overlap passed as Turn + Mill",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::TURN_MILL),
+            Some(spin_match),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    let unfold = run_unfold(geometry, Some(debug));
+    let unfold_details = &unfold.details;
+    if unfold.passed {
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::SHEET_METAL,
+            unfold.confidence,
+            "connected_developable_shell",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("confidence".to_string(), Value::from(unfold.confidence));
+        debug.add(
+            "classifier",
+            "Developable shell passed as Sheet Metal",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::SHEET_METAL),
+            Some(unfold.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(unfold_details.clone()),
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    if flat_route && _is_thin_stock(geometry, unfold_details) {
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::SHEET_METAL,
+            unfold.confidence,
+            "flat_cut_only_blank",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("confidence".to_string(), Value::from(unfold.confidence));
+        debug.add(
+            "classifier",
+            "Flat cut-only blank passed as Sheet Metal",
+            Some(extra),
+        );
+        let res = build_fn(
+            Some(ProcessFamily::SHEET_METAL),
+            Some(unfold.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(unfold_details.clone()),
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+        return _with_flat_cut_fallback(res, geometry, &spin, &unfold, milling_runner, debug);
+    }
+
+    if let Some(cross) = cross_hole_routing_evidence(geometry, &threads_vec) {
+        // A turned body with cross holes is Turn + Mill, also when the holes lower the overlap (#205).
+        spin_details.insert(
+            "cross_hole_routing_evidence".to_string(),
+            Value::Object(cross.clone()),
+        );
+        let conf = cross
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let method = cross.get("method").and_then(Value::as_str).unwrap_or("");
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::TURN_MILL,
+            conf,
+            method,
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("evidence".to_string(), Value::Object(cross));
+        debug.add(
+            "classifier",
+            "Revolved faces and off-axis holes support Turn + Mill",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::TURN_MILL),
+            Some(conf),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(unfold_details.clone()),
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    let mut milling = run_milling(geometry, Some(debug));
+    if milling.passed {
+        let evidence = milling
+            .details
+            .get("evidence")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("positive_internal_cut_evidence")
+            .to_string();
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::MILLING,
+            milling.confidence,
+            &evidence,
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("confidence".to_string(), Value::from(milling.confidence));
+        extra.insert("evidence".to_string(), Value::String(evidence));
+        debug.add(
+            "classifier",
+            "Positive cut evidence passed as Milling",
+            Some(extra),
+        );
+        let res = build_fn(
+            Some(ProcessFamily::MILLING),
+            Some(milling.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(unfold_details.clone()),
+            Some(milling.details),
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+        return _with_through_profile(res, geometry, unfold_details, flat_route, debug);
+    }
+
+    if !flat_route && _is_thin_stock(geometry, unfold_details) {
+        // A proven flat blank that no other check routes is milled to size from stock (d2o#853,
+        // Rajesh 2026-10-22): a plain plate too thick for every laser needs no review.
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::MILLING,
+            unfold.confidence,
+            "flat_blank_profile",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("confidence".to_string(), Value::from(unfold.confidence));
+        debug.add(
+            "classifier",
+            "Flat blank without the flat route is machined to size",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::MILLING),
+            Some(unfold.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(unfold_details.clone()),
+            Some(milling.details),
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    if let Some(strip) = rolled_shell_evidence(geometry, true) {
+        // A short arc of a thin wall (d2o EXV-2 tabs: 1 mm, R48.5, 12 x 19 mm): the sheet thickness is the wall.
+        let strip_unfold = rolled_unfold_result(&strip);
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::SHEET_METAL,
+            strip_unfold.confidence,
+            "rolled_shell_verified",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("evidence".to_string(), Value::Object(strip));
+        debug.add(
+            "classifier",
+            "Short arc of a rolled wall passed as Sheet Metal",
+            Some(extra),
+        );
+        return build_fn(
+            Some(ProcessFamily::SHEET_METAL),
+            Some(strip_unfold.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(strip_unfold.details),
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    if let Some(prismatic) = prismatic_faces(geometry, Some(unfold_details)) {
+        if let Some(body) = prismatic.get("turned_body").and_then(Value::as_object) {
+            // The round faces are one turned body; the planes are its ends, shoulders and flats (d2o EXV-2 vent pins).
+            let has_flats = body
+                .get("flat_face_ids")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let family = if has_flats {
+                ProcessFamily::TURN_MILL
+            } else {
+                ProcessFamily::TURNING
+            };
+            spin_details.insert(
+                "aligned_turned_body".to_string(),
+                Value::Object(prismatic.clone()),
+            );
+            candidates.push(Value::Object(_candidate(
+                family,
+                0.9,
+                "coaxial_turned_body_with_flats",
+            )));
+            let mut extra = JsonMap::new();
+            extra.insert(
+                "family".to_string(),
+                Value::String(family.as_str().to_string()),
+            );
+            extra.insert("evidence".to_string(), Value::Object(prismatic));
+            debug.add(
+                "classifier",
+                "Every face is along the axes of one frame and the round faces are one turned body",
+                Some(extra),
+            );
+            return build_fn(
+                Some(family),
+                Some(0.9),
+                ClassificationStatus::CLASSIFIED,
+                candidates,
+                Some(spin_details.clone()),
+                Some(unfold_details.clone()),
+                Some(milling.details),
+                debug,
+                Some(geometry),
+                None,
+                None,
+                None,
+            );
+        }
+        // Every face is reached along the axes of one frame (step-classifier#308, d2o PT-002427; d2o EXV-2).
+        milling.details.insert(
+            "prismatic_faces".to_string(),
+            Value::Object(prismatic.clone()),
+        );
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::MILLING,
+            0.9,
+            "prismatic_faces_2_5d",
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert("evidence".to_string(), Value::Object(prismatic));
+        debug.add(
+            "classifier",
+            "Every face is reached along a file axis: Milling",
+            Some(extra),
+        );
+        let res = build_fn(
+            Some(ProcessFamily::MILLING),
+            Some(0.9),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            Some(unfold_details.clone()),
+            Some(milling.details),
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+        return _with_through_profile(res, geometry, unfold_details, flat_route, debug);
+    }
+
+    _append_evidence_candidates(&mut candidates, &spin, &unfold, &milling);
+    debug.add(
+        "classifier",
+        "No family had sufficient geometric proof; result is Ambiguous",
+        None,
+    );
+    build_fn(
+        Some(ProcessFamily::AMBIGUOUS),
+        None,
+        ClassificationStatus::AMBIGUOUS,
+        candidates,
+        Some(spin.details),
+        Some(unfold.details),
+        Some(milling.details),
+        debug,
+        Some(geometry),
+        None,
+        None,
+        None,
+    )
+}
+
+// py: classifier/classifier.py::_with_through_profile @ 9b8be244c266
+pub fn _with_through_profile(
+    mut result: ClassificationResult,
+    geometry: &StepGeometry,
+    unfold_details: &JsonMap<String, Value>,
+    flat_route: bool,
+    debug: &mut DebugLog,
+) -> ClassificationResult {
+    if !flat_route {
+        return result;
+    }
+    let started = MonotonicTimer::now();
+    let block = through_profile(geometry, Some(unfold_details));
+    let res_count = block
+        .as_ref()
+        .and_then(|b| b.get("residual_features"))
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut extra = JsonMap::new();
+    extra.insert(
+        "residual_feature_count".to_string(),
+        Value::from(res_count as i64),
+    );
+    extra.insert(
+        "seconds".to_string(),
+        Value::from(py_round(started.elapsed().as_secs_f64(), 6)),
+    );
+    debug.add(
+        "through_profile",
+        if block.is_some() {
+            "Laser through profile of the plate"
+        } else {
+            "No laser through profile"
+        },
+        Some(extra),
+    );
+    if let Some(b) = block {
+        result.through_profile = Some(Value::Object(b));
+        result.debug_log = debug.to_list().into_iter().map(Value::Object).collect();
+    }
+    result
+}
+
+// py: classifier/classifier.py::_with_flat_cut_fallback @ ed626d3596dc
+pub fn _with_flat_cut_fallback(
+    mut result: ClassificationResult,
+    geometry: &StepGeometry,
+    spin: &TestResult,
+    unfold: &TestResult,
+    milling_runner: Option<MillingRunner<'_>>,
+    debug: &mut DebugLog,
+) -> ClassificationResult {
+    let spin_clone = spin.clone();
+    let unfold_clone = unfold.clone();
+    let spin_fn = |_g: &StepGeometry, _d: Option<&mut DebugLog>| spin_clone.clone();
+    let unfold_fn = |_g: &StepGeometry, _d: Option<&mut DebugLog>| unfold_clone.clone();
+    let default_fallback_milling =
+        |g: &StepGeometry, d: Option<&mut DebugLog>| run_milling_check(g, d, false);
+    let fallback_milling: MillingRunner<'_> = match milling_runner {
+        Some(f) => f,
+        None => &default_fallback_milling,
+    };
+    let mut dummy_debug = DebugLog::new();
+    let other = classify_geometry(
+        geometry,
+        Some(&mut dummy_debug),
+        Some(&spin_fn),
+        Some(&unfold_fn),
+        Some(fallback_milling),
+        false,
+    );
+    let last = other.candidates.last().and_then(Value::as_object);
+    let other_family = other.family.map(|f| f.as_str().to_string());
+    let evidence = last.and_then(|l| {
+        if l.get("family").and_then(Value::as_str) == other_family.as_deref() {
+            l.get("evidence").cloned()
+        } else {
+            None
+        }
+    });
+    let mut fb = JsonMap::new();
+    fb.insert(
+        "family".to_string(),
+        other_family.map(Value::String).unwrap_or(Value::Null),
+    );
+    fb.insert(
+        "status".to_string(),
+        Value::String(other.status.as_str().to_string()),
+    );
+    fb.insert(
+        "confidence".to_string(),
+        other.confidence.map(Value::from).unwrap_or(Value::Null),
+    );
+    fb.insert("evidence".to_string(), evidence.unwrap_or(Value::Null));
+    // The blank size for the wire EDM check against D2O's machines (step-classifier#89).
+    if let Some(blank) = flat_blank_size(geometry, Some(&unfold.details)) {
+        fb.insert("blank".to_string(), Value::Object(blank));
+    }
+    debug.add(
+        "classifier",
+        "Flat cut-only fallback family",
+        Some(fb.clone()),
+    );
+    result.flat_cut_fallback = Some(Value::Object(fb));
+    result
+}
+
+// py: classifier/classifier.py::_edm_geometry @ d80e205f5145
+pub fn _edm_geometry(
+    geometry: Option<&StepGeometry>,
+    family: Option<ProcessFamily>,
+    status: ClassificationStatus,
+    section: Option<&JsonMap<String, Value>>,
+    rolled: Option<&JsonMap<String, Value>>,
+    sheet_metal_analysis: Option<&JsonMap<String, Value>>,
+    spin_test: Option<&JsonMap<String, Value>>,
+    debug: &mut DebugLog,
+) -> Option<JsonMap<String, Value>> {
+    let geometry = geometry?;
+    let family = family?;
+    if !is_register_status(status) || section.is_some() || rolled.is_some() {
+        return None;
+    }
+    if family == ProcessFamily::SHEET_METAL
+        && sheet_metal_analysis
+            .and_then(|s| s.get("operation_mode"))
+            .and_then(Value::as_str)
+            != Some("cut_only")
+    {
+        return None;
+    }
+    #[cfg(not(feature = "full-processes"))]
+    {
+        let _ = (geometry, spin_test, debug);
+        return None;
+    }
+    #[cfg(feature = "full-processes")]
+    {
+    let started = MonotonicTimer::now();
+    let result = match detect_edm_geometry(geometry, spin_test) {
+        Ok(result) => result,
+        Err(exc) => {
+            // py: `except Exception as exc`: str(exc) or the class name.
+            let message = if exc.message().is_empty() {
+                exc.class_name().to_string()
+            } else {
+                exc.message().to_string()
+            };
+            let mut extra = JsonMap::new();
+            extra.insert("error".to_string(), Value::String(message.clone()));
+            debug.add("edm_features", "EDM measures unavailable", Some(extra));
+            let mut out = JsonMap::new();
+            out.insert(
+                "version".to_string(),
+                Value::String(EDM_FEATURES_VERSION.to_string()),
+            );
+            out.insert("profiles".to_string(), Value::Array(Vec::new()));
+            out.insert("teeth".to_string(), Value::Array(Vec::new()));
+            out.insert("error".to_string(), Value::String(message));
+            return Some(out);
+        }
+    };
+    let profile_count = result
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let teeth_count = result
+        .get("teeth")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut extra = JsonMap::new();
+    extra.insert(
+        "profile_count".to_string(),
+        Value::from(profile_count as i64),
+    );
+    extra.insert("teeth_count".to_string(), Value::from(teeth_count as i64));
+    extra.insert(
+        "seconds".to_string(),
+        Value::from(py_round(started.elapsed().as_secs_f64(), 6)),
+    );
+    debug.add("edm_features", "Measured the EDM profiles", Some(extra));
+    Some(result)
+    }
+}
+
+// py: classifier/classifier.py::_family_only @ 54cebc179191
+pub fn _family_only(
+    family: Option<ProcessFamily>,
+    confidence: Option<f64>,
+    status: ClassificationStatus,
+    candidates: Vec<Value>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) -> ClassificationResult {
+    let mut res = ClassificationResult {
+        family,
+        confidence: confidence.map(|c| py_round(c, 6)),
+        candidates,
+        spin_test: None,
+        unfold_test: None,
+        milling_evidence: None,
+        debug_log: Vec::new(),
+        engine_version: ENGINE_VERSION.to_string(),
+        manufacturing_plan: None,
+        sheet_metal_analysis: None,
+        status,
+        backend_name: "unknown".to_string(),
+        backend_version: "unknown".to_string(),
+        algorithm_fingerprint: String::new(),
+        runtime_seconds: None,
+        error_code: error_code.map(str::to_string),
+        error_message: error_message.map(str::to_string),
+        feature_register: None,
+        pmi: None,
+        tolerances: None,
+        flat_cut_fallback: None,
+        edm_geometry: None,
+        through_profile: None,
+        mfg_model: None,
+        feature_patterns: None,
+    };
+    res.__post_init__();
+    res
+}
+
+// py: classifier/classifier.py::_bounds_dimensions @ 5cd33f382fa0
+pub fn _bounds_dimensions(geometry: &StepGeometry) -> Option<[f64; 3]> {
+    let (Some(lo), Some(hi)) = (geometry.bounds_min, geometry.bounds_max) else {
+        return None;
+    };
+    let dimensions = [
+        (hi.0 - lo.0).max(0.0),
+        (hi.1 - lo.1).max(0.0),
+        (hi.2 - lo.2).max(0.0),
+    ];
+    if dimensions.iter().any(|&v| v <= 0.0 || !v.is_finite()) {
+        return None;
+    }
+    Some(dimensions)
+}
+
+// py: classifier/classifier.py::_is_thin_stock @ b72b92bdd2ba
+pub fn _is_thin_stock(geometry: &StepGeometry, unfold_details: &JsonMap<String, Value>) -> bool {
+    measured_thin_plate(geometry, unfold_details)
+}
+
+// py: classifier/classifier.py::_flat_revolution_candidate @ e0c03a421b3d
+pub fn _flat_revolution_candidate(
+    geometry: &StepGeometry,
+    spin_details: &JsonMap<String, Value>,
+) -> bool {
+    if let Some(axis) = spin_details
+        .get("best_axis")
+        .and_then(Value::as_object)
+        .and_then(|ba| vec3_from_val(ba.get("direction")))
+    {
+        let mut spans: Vec<(f64, f64)> = geometry
+            .face_features
+            .iter()
+            .filter_map(|f| face_interval(geometry, f, axis))
+            .collect();
+        let pts = points(geometry);
+        if let Some(span) = interval(&pts, axis) {
+            spans.push(span);
+        }
+        let width = _radial_width(geometry, axis);
+        if !spans.is_empty() {
+            if let Some(w) = width.filter(|&v| v != 0.0) {
+                let lo = spans.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+                let hi = spans.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+                let length = hi - lo;
+                return length > 0.0 && length < w;
+            }
+        }
+    }
+    if let Some(mut dims) = _bounds_dimensions(geometry) {
+        dims.sort_by(|a, b| a.total_cmp(b));
+        return dims[0] < dims[1];
+    }
+    false
+}
+
+// py: classifier/classifier.py::_radial_width @ 3e1c0952e3b1
+pub fn _radial_width(geometry: &StepGeometry, axis: (f64, f64, f64)) -> Option<f64> {
+    let mut widths: Vec<f64> = geometry
+        .face_features
+        .iter()
+        .filter_map(|face| {
+            if face.surface_type == "cylinder"
+                && face.radius.unwrap_or(0.0) != 0.0
+                && face.axis_direction.is_some()
+                && parallel(face.axis_direction, Some(axis))
+            {
+                Some(2.0 * face.radius.unwrap())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if let Some(dimensions) = _bounds_dimensions(geometry) {
+        let components = [axis.0, axis.1, axis.2];
+        for (index, &component) in components.iter().enumerate() {
+            if (component.abs() - 1.0).abs() <= 1e-6 {
+                for (other, &value) in dimensions.iter().enumerate() {
+                    if other != index {
+                        widths.push(value);
+                    }
+                }
+            }
+        }
+    }
+    widths.into_iter().reduce(f64::max)
+}
+
+// py: classifier/classifier.py::_sheet_normal @ 3cdbc267d26a
+pub fn _sheet_normal(geometry: &StepGeometry) -> Option<(f64, f64, f64)> {
+    let dimensions = _bounds_dimensions(geometry)?;
+    let smallest = dimensions[0].min(dimensions[1]).min(dimensions[2]);
+    let tolerance = smallest.max(1.0) * 1e-6;
+    let thin_axes: Vec<usize> = dimensions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &value)| {
+            if (value - smallest).abs() <= tolerance {
+                Some(index)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if thin_axes.len() != 1 {
+        return None;
+    }
+    let mut normal = [0.0, 0.0, 0.0];
+    normal[thin_axes[0]] = 1.0;
+    Some((normal[0], normal[1], normal[2]))
+}
+
+// py: classifier/classifier.py::_through_sheet_profile_cuts @ 1caee101c9fb
+pub fn _through_sheet_profile_cuts(
+    geometry: &StepGeometry,
+    features: &[JsonMap<String, Value>],
+) -> bool {
+    if features.is_empty() {
+        return false;
+    }
+    let Some(normal) = _sheet_normal(geometry) else {
+        return false;
+    };
+    let Some(dimensions) = _bounds_dimensions(geometry) else {
+        return false;
+    };
+    let sheet_thickness = dimensions[0].min(dimensions[1]).min(dimensions[2]);
+    for feature in features {
+        if feature.get("kind").and_then(Value::as_str) != Some("non_coaxial_internal_cylinder") {
+            return false;
+        }
+        let Some(direction) = vec3_from_val(feature.get("axis_direction")) else {
+            return false;
+        };
+        let Some(diameter) = feature
+            .get("diameter_mm")
+            .and_then(Value::as_f64)
+            .filter(|&d| d != 0.0)
+        else {
+            return false;
+        };
+        let Some(area) = feature.get("area").and_then(Value::as_f64) else {
+            return false;
+        };
+        let alignment =
+            (normal.0 * direction.0 + normal.1 * direction.1 + normal.2 * direction.2).abs();
+        let wall_height = area / (std::f64::consts::PI * diameter);
+        if alignment < 1.0 - 1e-5 {
+            return false;
+        }
+        if sheet_thickness <= 0.0 || (wall_height - sheet_thickness).abs() / sheet_thickness > 0.15
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// py: classifier/classifier.py::_append_evidence_candidates @ 70fe4074431d
+pub fn _append_evidence_candidates(
+    candidates: &mut Vec<Value>,
+    spin: &TestResult,
+    unfold: &TestResult,
+    milling: &TestResult,
+) {
+    let mut evidence = [
+        (
+            ProcessFamily::TURNING,
+            spin.confidence,
+            "rotational_overlap_below_threshold",
+        ),
+        (
+            ProcessFamily::SHEET_METAL,
+            unfold.confidence,
+            "shell_evidence_below_threshold",
+        ),
+        (
+            ProcessFamily::MILLING,
+            milling.confidence,
+            "cut_evidence_below_threshold",
+        ),
+    ];
+    evidence.sort_by(|a, b| {
+        (-a.1)
+            .total_cmp(&(-b.1))
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+    });
+    for (family, score, name) in evidence {
+        if score >= 0.20 {
+            candidates.push(Value::Object(_candidate(family, score, name)));
+        }
+    }
+}
+
+// py: classifier/classifier.py::_candidate @ b0968fa9aeca
+pub fn _candidate(
+    family: ProcessFamily,
+    confidence: f64,
+    evidence: &str,
+) -> JsonMap<String, Value> {
+    let mut out = JsonMap::new();
+    out.insert(
+        "family".to_string(),
+        Value::String(family.as_str().to_string()),
+    );
+    out.insert(
+        "confidence".to_string(),
+        Value::from(py_round(confidence, 6)),
+    );
+    out.insert("evidence".to_string(), Value::String(evidence.to_string()));
+    out
+}
+
+// py: classifier/classifier.py::_failure @ b4d227e1e5b7
+pub fn _failure(
+    status: ClassificationStatus,
+    code: &str,
+    message: &str,
+    debug: &mut DebugLog,
+) -> ClassificationResult {
+    let mut extra = JsonMap::new();
+    extra.insert(
+        "status".to_string(),
+        Value::String(status.as_str().to_string()),
+    );
+    extra.insert("error_code".to_string(), Value::String(code.to_string()));
+    extra.insert("error".to_string(), Value::String(message.to_string()));
+    debug.add("classifier", "Classification failed", Some(extra));
+    let (backend_name, backend_version) = occ_backend_info()
+        .unwrap_or_else(|_| ("unavailable".to_string(), "unavailable".to_string()));
+    let mut res = ClassificationResult {
+        family: None,
+        confidence: None,
+        candidates: Vec::new(),
+        spin_test: None,
+        unfold_test: None,
+        milling_evidence: None,
+        manufacturing_plan: None,
+        sheet_metal_analysis: None,
+        debug_log: debug.to_list().into_iter().map(Value::Object).collect(),
+        engine_version: ENGINE_VERSION.to_string(),
+        status,
+        backend_name,
+        backend_version,
+        algorithm_fingerprint: ALGORITHM_FINGERPRINT.clone(),
+        runtime_seconds: None,
+        error_code: Some(code.to_string()),
+        error_message: Some(message.to_string()),
+        feature_register: None,
+        pmi: None,
+        tolerances: None,
+        flat_cut_fallback: None,
+        edm_geometry: None,
+        through_profile: None,
+        mfg_model: None,
+        feature_patterns: None,
+    };
+    res.__post_init__();
+    res
+}
+
+// py: classifier/classifier.py::_result @ 81d2fc9a09f3
+pub fn _result(
+    family: Option<ProcessFamily>,
+    confidence: Option<f64>,
+    status: ClassificationStatus,
+    candidates: Vec<Value>,
+    spin_test: Option<JsonMap<String, Value>>,
+    unfold_test: Option<JsonMap<String, Value>>,
+    milling_evidence: Option<JsonMap<String, Value>>,
+    debug: &mut DebugLog,
+    geometry: Option<&StepGeometry>,
+    section: Option<&JsonMap<String, Value>>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) -> ClassificationResult {
+    let rolled = if family == Some(ProcessFamily::SHEET_METAL) {
+        unfold_test
+            .as_ref()
+            .and_then(|u| u.get("rolled_shell"))
+            .and_then(Value::as_object)
+            .cloned()
+    } else {
+        None
+    };
+    let mut sheet_metal_analysis: Option<JsonMap<String, Value>> = {
+        #[cfg(feature = "full-processes")]
+        {
+            if let Some(ref r) = rolled {
+                Some(rolled_sheet_analysis(r))
+            } else if let (Some(geom), Some(ProcessFamily::SHEET_METAL)) = (geometry, family) {
+                Some(analyze_sheet_metal(
+                    geom,
+                    unfold_test.as_ref(),
+                    None,
+                    "mild_steel",
+                    None,
+                ))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "full-processes"))]
+        {
+            None
+        }
+    };
+    if let (Some(_), Some(geom), Some(ref mut sma)) =
+        (rolled.as_ref(), geometry, sheet_metal_analysis.as_mut())
+    {
+        sma.insert(
+            "source_step_hash".to_string(),
+            geom.source_sha256
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+    }
+
+    let mut features: Option<JsonMap<String, Value>> = None;
+    if let (Some(geom), Some(fam)) = (geometry, family) {
+        if is_register_status(status) {
+            let exclude_convex = matches!(fam, ProcessFamily::TURNING | ProcessFamily::TURN_MILL);
+            features = Some(detect_manufacturing_features(geom, exclude_convex));
+        }
+    }
+
+    let manufacturing_plan: Option<JsonMap<String, Value>> = if let Some(geom) = geometry {
+        if let Some(sec) = section {
+            Some(section_manufacturing_plan(sec))
+        } else if let Some(ref r) = rolled {
+            Some(rolled_manufacturing_plan(r))
+        } else {
+            build_manufacturing_plan(
+                geom,
+                family,
+                spin_test.as_ref(),
+                unfold_test.as_ref(),
+                sheet_metal_analysis.as_ref(),
+                features.as_ref(),
+            )
+        }
+    } else {
+        None
+    };
+
+    let mut feature_register: Option<JsonMap<String, Value>> = None;
+    if let (Some(geom), Some(_fam)) = (geometry, family) {
+        if is_register_status(status) {
+            let started = MonotonicTimer::now();
+            let reg = build_feature_register(
+                geom,
+                family,
+                spin_test.as_ref(),
+                unfold_test.as_ref(),
+                sheet_metal_analysis.as_ref(),
+                features.as_ref(),
+            );
+            let fcount = reg
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let mut extra = JsonMap::new();
+            extra.insert("feature_count".to_string(), Value::from(fcount as i64));
+            extra.insert(
+                "seconds".to_string(),
+                Value::from(py_round(started.elapsed().as_secs_f64(), 6)),
+            );
+            debug.add(
+                "feature_register",
+                "Built the feature register",
+                Some(extra),
+            );
+            feature_register = Some(reg);
+        }
+    }
+
+    let edm_geometry = _edm_geometry(
+        geometry,
+        family,
+        status,
+        section,
+        rolled.as_ref(),
+        sheet_metal_analysis.as_ref(),
+        spin_test.as_ref(),
+        debug,
+    );
+
+    let backend_name = geometry
+        .and_then(|g| g.backend_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let backend_version = geometry
+        .and_then(|g| g.backend_version.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let mut res = ClassificationResult {
+        edm_geometry: edm_geometry.map(Value::Object),
+        family,
+        confidence: confidence.map(|c| py_round(c, 6)),
+        candidates,
+        spin_test: spin_test.map(Value::Object),
+        unfold_test: unfold_test.map(Value::Object),
+        milling_evidence: milling_evidence.map(Value::Object),
+        manufacturing_plan: manufacturing_plan.map(Value::Object),
+        sheet_metal_analysis: sheet_metal_analysis.map(Value::Object),
+        debug_log: debug.to_list().into_iter().map(Value::Object).collect(),
+        engine_version: ENGINE_VERSION.to_string(),
+        status,
+        backend_name,
+        backend_version,
+        algorithm_fingerprint: ALGORITHM_FINGERPRINT.clone(),
+        runtime_seconds: None,
+        error_code: error_code.map(str::to_string),
+        error_message: error_message.map(str::to_string),
+        feature_register: feature_register.map(Value::Object),
+        pmi: None,
+        tolerances: None,
+        flat_cut_fallback: None,
+        through_profile: None,
+        mfg_model: None,
+        feature_patterns: None,
+    };
+    res.__post_init__();
+    res
+}

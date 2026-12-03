@@ -1,0 +1,442 @@
+//! Staged zero-overhead API for in-process D2O reuse (`StepSession`).
+//!
+//! Parses STEP geometry ONCE via `d2cnc_cad::cached_solidcore_node_brep_arc` + `MfgModelCache`,
+//! then shares `Arc<MfgPartModel>` directly across classification, lathe planning, milling
+//! planning, ClearNC translation (`ClearncMfgBridge`), and ClearNC compilation/verification.
+
+use std::collections::HashSet;
+#[cfg(feature = "clearnc-compile")]
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use std::sync::{Arc, Once};
+
+#[cfg(feature = "clearnc-compile")]
+use clearnc::LathePostOptions;
+use d2cnc_classifier::models::ClassificationResult;
+#[cfg(feature = "clearnc-compile")]
+use d2cnc_clearnc::clearnc_adapter::ClearncToolOffset;
+use d2cnc_clearnc::clearnc_lathe::{translate_lathe_result, LatheClearncPlan};
+use d2cnc_clearnc::clearnc_milling::{translate_milling_program, MillingClearncPlan};
+#[cfg(feature = "clearnc-compile")]
+use d2cnc_clearnc::clearnc_pipeline::{
+    compile_clearnc_source_with_lathe_options, ClearncCompileOutcome,
+};
+use d2cnc_mfg_model::{ClearncMfgBridge, MfgPartModel};
+use d2cnc_milling_cam::machining_feature_recognition::MachiningFeatureRecognizer;
+use d2cnc_milling_cam::machining_target::SnapshotRead;
+use d2cnc_milling_cam::mfg_model_bridge::mfg_model_from_step_bytes;
+use d2cnc_milling_cam::milling_program::{build_program, BuildProgramArgs, StorageRead};
+use d2cnc_milling_cam::milling_release_programs::post_part;
+use d2cnc_milling_cam::milling_surface_extraction::{with_step_reads, StepReads};
+use sc_occ::GeomAbs::GeomAbs_SurfaceType;
+use sc_occ::TopAbs::TopAbs_ShapeEnum;
+use sc_occ::TopoDS::TopoDS_Shape;
+use sc_py::JsonMap;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::presets::MillingMachineSetup;
+use crate::{Result, StepToNcError};
+
+static MILLING_STOCK_ENGINE_INIT: Once = Once::new();
+
+fn ensure_milling_stock_engine() {
+    MILLING_STOCK_ENGINE_INIT.call_once(|| {
+        d2cnc_milling_cam::cnc_stock::set_planning_engine(Some(Arc::new(
+            |_cfg, _bbox, _proc| Ok(None),
+        )));
+    });
+}
+
+/// Configuration for [`StepSession::plan_milling`].
+#[derive(Clone, Debug)]
+pub struct MillingPlanConfig {
+    pub setup: MillingMachineSetup,
+    pub part_check: bool,
+    pub run_post_part: bool,
+}
+
+impl MillingPlanConfig {
+    pub fn new(setup: MillingMachineSetup) -> Self {
+        Self {
+            setup,
+            part_check: false,
+            run_post_part: true,
+        }
+    }
+}
+
+/// Output of [`StepSession::plan_milling`].
+#[derive(Clone, Debug)]
+pub struct MillingPlanOutput {
+    pub geometry_data: Value,
+    pub program: Value,
+    pub posted: Value,
+    pub state: Value,
+}
+
+/// Options for [`compile_and_verify`].
+#[cfg(feature = "clearnc-compile")]
+#[derive(Clone, Debug, Default)]
+pub struct CompileAndVerifyOptions {
+    pub controller: Option<String>,
+    pub tooling_map: Option<HashMap<String, usize>>,
+    pub tool_offsets: Option<BTreeMap<String, ClearncToolOffset>>,
+    pub program_number: Option<u32>,
+    pub optimize_tool_changes: Option<bool>,
+    pub resolution: Option<String>,
+    pub lathe_post: LathePostOptions,
+}
+
+/// Reusable, zero-copy STEP manufacturing session backed by Layer 2 [`MfgPartModel`].
+#[derive(Clone)]
+pub struct StepSession {
+    model: Arc<MfgPartModel>,
+    step_bytes: Option<Arc<[u8]>>,
+    label: String,
+    source_sha256: String,
+}
+
+impl StepSession {
+    /// Parse STEP bytes ONCE via SolidCore + `MfgModelCache::global()`.
+    pub fn from_step_bytes(
+        bytes: &[u8],
+        node_id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<Self> {
+        let model = mfg_model_from_step_bytes(bytes, node_id)
+            .map_err(|e| StepToNcError::StepLoad(e.to_string()))?;
+        let sha = hex::encode(Sha256::digest(bytes));
+        let owned: Arc<[u8]> = Arc::from(bytes);
+        Ok(Self {
+            model,
+            step_bytes: Some(owned),
+            label: label.unwrap_or("part.step").to_string(),
+            source_sha256: sha,
+        })
+    }
+
+    /// Wrap an already-built `Arc<MfgPartModel>` with zero STEP parsing and zero copies.
+    pub fn from_mfg_model(
+        model: Arc<MfgPartModel>,
+        step_bytes: Option<Arc<[u8]>>,
+        label: Option<&str>,
+    ) -> Self {
+        let sha = step_bytes
+            .as_deref()
+            .map(|b| hex::encode(Sha256::digest(b)))
+            .unwrap_or_else(|| format!("mfg-ptr:{:p}", Arc::as_ptr(&model)));
+        Self {
+            model,
+            step_bytes,
+            label: label.unwrap_or("part.step").to_string(),
+            source_sha256: sha,
+        }
+    }
+
+    pub fn mfg_model(&self) -> &Arc<MfgPartModel> {
+        &self.model
+    }
+
+    pub fn step_bytes(&self) -> Option<&[u8]> {
+        self.step_bytes.as_deref()
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    /// Build the read-only Layer 2 ClearNC bridge (patterns, contours, precedence).
+    pub fn clearnc_mfg_bridge(&self) -> ClearncMfgBridge {
+        self.model.clearnc_bridge()
+    }
+
+    /// Stage 2: Classify manufacturing process family reusing `Arc<MfgPartModel>`.
+    pub fn classify(&self) -> Result<ClassificationResult> {
+        d2cnc_lathe_cam::init_runtime_hooks();
+        let res = d2cnc_classifier::classify_with_mfg_model(
+            Arc::clone(&self.model),
+            &self.label,
+            Some(self.source_sha256.clone()),
+            self.step_bytes.as_deref(),
+        );
+        Ok(res)
+    }
+
+    /// Stage 3a: Run in-memory CNC lathe planning (`v1_engine::run_v1_job_with_mfg_model`).
+    pub fn plan_lathe(&self, request: &JsonMap<String, Value>) -> Result<Value> {
+        d2cnc_lathe_cam::init_runtime_hooks();
+        let map = d2cnc_lathe_cam::v1_engine::run_v1_job_with_mfg_model(
+            Arc::clone(&self.model),
+            &self.label,
+            Some(self.source_sha256.clone()),
+            request,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok(Value::Object(map))
+    }
+
+    /// Stage 3b: Run in-memory 3-axis CNC milling planning (`milling_program::build_program` + `post_part`).
+    pub fn plan_milling(&self, cfg: &MillingPlanConfig) -> Result<MillingPlanOutput> {
+        ensure_milling_stock_engine();
+        let geom_data = self.extract_milling_geometry_data(
+            &cfg.setup.material_family,
+            &cfg.setup.material_grade,
+        )?;
+        let body_bbox = geom_data.get("bounding_box").cloned().unwrap_or(json!({}));
+        let body = json!({
+            "id": format!("body-{}", self.label),
+            "material": cfg.setup.material_grade,
+            "material_family": cfg.setup.material_family,
+            "material_grade": cfg.setup.material_grade,
+            "process_type": "cnc_milling",
+            "bounding_box": body_bbox,
+            "geometry_data": geom_data,
+        });
+
+        let step_arc: Arc<[u8]> = match &self.step_bytes {
+            Some(b) => Arc::clone(b),
+            None => {
+                // Export STEP bytes in memory from the B-Rep if session was built from MfgPartModel alone.
+                let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
+                let mut writer = sc_occ::STEPControl::STEPControl_Writer::new();
+                writer
+                    .Transfer(&shape, sc_occ::STEPControl::STEPControl_AsIs)
+                    .map_err(|e| StepToNcError::MillingPlan(format!("STEP transfer failed: {e}")))?;
+                let bytes = writer
+                    .write_to_bytes(&self.label)
+                    .map_err(|e| StepToNcError::MillingPlan(format!("STEP export failed: {e}")))?;
+                Arc::from(bytes)
+            }
+        };
+
+        let bytes_a = Arc::clone(&step_arc);
+        let bytes_b = Arc::clone(&step_arc);
+        let bytes_c = Arc::clone(&step_arc);
+        let read: StorageRead = Rc::new(move |_key: &str| SnapshotRead::Contents(bytes_a.to_vec()));
+        let step_reads = StepReads {
+            private_artifact: Rc::new(move |_key: &str, _root: &str| Ok(bytes_b.to_vec())),
+            part_step_contents: Rc::new(move |_facts: &Value, _node: &str| Ok(bytes_c.to_vec())),
+        };
+        let not_needed: HashSet<String> = HashSet::new();
+
+        let program = build_program(
+            &body,
+            None,
+            BuildProgramArgs {
+                tool_snapshot: &cfg.setup.tool_snapshot,
+                milling_cutters: cfg.setup.cutters.as_slice().into(),
+                machine: &cfg.setup.machine,
+                cutting: Some(&cfg.setup.cutting),
+                keep_toolpaths: true,
+                on_operation: None,
+                plan_tools: None,
+                part_check: cfg.part_check,
+                not_needed: &not_needed,
+                plan: None,
+                replace_tools: false,
+                holder_tools: None,
+                force_limits: None,
+                read,
+                step_reads: Some(step_reads.clone()),
+            },
+        )
+        .map_err(|e| StepToNcError::MillingPlan(e.to_string()))?;
+
+        if program.get("status").and_then(Value::as_str) != Some("complete") {
+            let st = program
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("incomplete");
+            let rsn = program
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("milling program did not reach complete status");
+            return Err(StepToNcError::MillingPlan(format!("{st}: {rsn}")));
+        }
+
+        let posted = if cfg.run_post_part {
+            with_step_reads(Some(step_reads), || {
+                post_part(&program, &self.label, &cfg.setup.state, None)
+            })
+            .map_err(|e| StepToNcError::MillingPlan(format!("post_part: {e}")))?
+        } else {
+            json!({})
+        };
+
+        Ok(MillingPlanOutput {
+            geometry_data: geom_data,
+            program,
+            posted,
+            state: cfg.setup.state.clone(),
+        })
+    }
+
+    fn extract_milling_geometry_data(
+        &self,
+        material_family: &str,
+        material_grade: &str,
+    ) -> Result<Value> {
+        let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
+        if shape.IsNull() {
+            return Err(StepToNcError::StepLoad(
+                "STEP B-Rep produced null shape".to_string(),
+            ));
+        }
+
+        let mut bnd = sc_occ::Bnd::Bnd_Box::new();
+        sc_occ::BRepBndLib::brepbndlib::AddOptimal_with(&shape, &mut bnd, false, false)
+            .map_err(|e| StepToNcError::MillingPlan(format!("bbox: {e}")))?;
+        let (x_min, y_min, z_min, x_max, y_max, z_max) = bnd
+            .Get()
+            .map_err(|e| StepToNcError::MillingPlan(format!("bbox.Get: {e}")))?;
+        let bbox = json!({
+            "x_min": x_min, "y_min": y_min, "z_min": z_min,
+            "x_max": x_max, "y_max": y_max, "z_max": z_max,
+            "width": x_max - x_min,
+            "height": y_max - y_min,
+            "depth": z_max - z_min,
+        });
+
+        let mut sprops = sc_occ::GProp::GProp_GProps::new();
+        let _ = sc_occ::BRepGProp::brepgprop::SurfaceProperties(&shape, &mut sprops);
+        let surface_area = sprops.Mass();
+
+        let mut vprops = sc_occ::GProp::GProp_GProps::new();
+        let volume = match sc_occ::BRepGProp::brepgprop::VolumeProperties(&shape, &mut vprops) {
+            Ok(()) => vprops.Mass(),
+            Err(_) => 0.0,
+        };
+
+        let mut raw_holes = Vec::new();
+        if let Ok(mut faces) =
+            sc_occ::TopExp::TopExp_Explorer::new(&shape, TopAbs_ShapeEnum::TopAbs_FACE)
+        {
+            let mut idx = 0i64;
+            while faces.More() {
+                if let Ok(cur) = faces.Current() {
+                    if let Ok(face) = sc_occ::TopoDS::topods::Face(&cur) {
+                        if let Ok(surf) = sc_occ::BRepAdaptor::BRepAdaptor_Surface::new(&face) {
+                            if surf.GetType() == GeomAbs_SurfaceType::GeomAbs_Cylinder {
+                                if let Ok(cyl) = surf.Cylinder() {
+                                    let radius = cyl.Radius();
+                                    let center = cyl.Location();
+                                    let dir = cyl.Axis().Direction();
+                                    let mut fp = sc_occ::GProp::GProp_GProps::new();
+                                    let _ = sc_occ::BRepGProp::brepgprop::SurfaceProperties(
+                                        &face, &mut fp,
+                                    );
+                                    let depth = if radius > 0.0 {
+                                        fp.Mass() / (2.0 * std::f64::consts::PI * radius)
+                                    } else {
+                                        0.0
+                                    };
+                                    raw_holes.push(json!({
+                                        "face_id": format!("F{}", idx + 1),
+                                        "diameter": ((radius * 2.0) * 100.0).round() / 100.0,
+                                        "depth": if depth > 0.0 { json!((depth * 100.0).round() / 100.0) } else { Value::Null },
+                                        "center": { "x": center.X(), "y": center.Y(), "z": center.Z() },
+                                        "axis": { "x": dir.X(), "y": dir.Y(), "z": dir.Z() },
+                                        "source": "cylindrical_surface",
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+                faces.Next();
+                idx += 1;
+            }
+        }
+
+        let mf = MachiningFeatureRecognizer
+            .recognize_from_shape(&shape, &bbox, &raw_holes, Some(&[]))
+            .map_err(|e| StepToNcError::MillingPlan(format!("MachiningFeatureRecognizer: {e}")))?;
+
+        let get_or = |k: &str, d: Value| mf.get(k).cloned().filter(|v| !v.is_null()).unwrap_or(d);
+
+        Ok(json!({
+            "status": "success",
+            "parse_source": "solidcore",
+            "geometry_trusted": true,
+            "file_name": self.label,
+            "step_sha256": self.source_sha256,
+            "bounding_box": bbox,
+            "surface_area": surface_area,
+            "volume": volume,
+            "volume_is_exact": volume > 0.0,
+            "solid_count": 1,
+            "holes": get_or("holes", json!([])),
+            "excluded_hole_candidates": get_or("excluded_hole_candidates", json!([])),
+            "hole_classification": get_or("hole_classification", json!({})),
+            "threads": [],
+            "machining_features": mf,
+            "countersinks": get_or("countersinks", json!([])),
+            "counterbores": get_or("counterbores", json!([])),
+            "planar_regions": get_or("planar_regions", json!([])),
+            "planar_levels": get_or("planar_levels", json!([])),
+            "planar_steps": get_or("planar_steps", json!([])),
+            "raised_profiles": get_or("raised_profiles", json!([])),
+            "pockets": get_or("pockets", json!([])),
+            "slots": get_or("slots", json!([])),
+            "profiles": get_or("profiles", json!([])),
+            "cylindrical_grooves": get_or("cylindrical_grooves", json!([])),
+            "sheet_topology": get_or("sheet_topology", json!({})),
+            "feature_ledger": get_or("feature_ledger", json!([])),
+            "faces": get_or("faces", json!([])),
+            "node_configs": {
+                "__body__": {
+                    "process": "cnc_milling",
+                    "process_route": [{ "process": "cnc_milling", "sequence": 1 }],
+                    "material_family": material_family,
+                    "material_grade": material_grade,
+                    "tolerance_class": "standard"
+                }
+            }
+        }))
+    }
+}
+
+/// Stage 4a: Translate a D2O lathe `result_v1` payload into a typed [`LatheClearncPlan`].
+pub fn translate_lathe_to_clearnc(
+    result: &Value,
+    request: &Value,
+    title: &str,
+) -> Result<LatheClearncPlan> {
+    translate_lathe_result(result, request, title)
+        .map_err(|e| StepToNcError::Translation(e.to_string()))
+}
+
+/// Stage 4b: Translate a D2O milling `program` payload into a typed [`MillingClearncPlan`].
+pub fn translate_milling_to_clearnc(
+    program: &Value,
+    title: &str,
+    state: &Value,
+    posted: &Value,
+    mfg_bridge: Option<&ClearncMfgBridge>,
+) -> Result<MillingClearncPlan> {
+    translate_milling_program(program, title, state, posted, mfg_bridge)
+        .map_err(|e| StepToNcError::Translation(e.to_string()))
+}
+
+/// Stage 5: Compile ClearNC source via embedded `clearnc` + run independent D2O safety replay.
+#[cfg(feature = "clearnc-compile")]
+pub fn compile_and_verify(source: &str, opts: &CompileAndVerifyOptions) -> ClearncCompileOutcome {
+    compile_clearnc_source_with_lathe_options(
+        source,
+        opts.controller.as_deref(),
+        opts.tooling_map.as_ref(),
+        opts.tool_offsets.as_ref(),
+        opts.program_number,
+        opts.optimize_tool_changes,
+        opts.resolution.as_deref(),
+        opts.lathe_post.clone(),
+    )
+}
