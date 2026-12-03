@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Workspace Check, Tests & CLI Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check full workspace
+        run: cargo check --workspace
+
+      - name: Run core unit & translation tests
+        run: >
+          cargo test
+          -p design2cnc
+          -p d2cnc-clearnc
+          -p d2cnc-classifier
+          -p d2cnc-milling-math
+          -p d2cnc-toolcat
+          --lib
+
+      - name: Smoke test CLI subcommands & demo STEP files
+        run: |
+          cargo build -p design2cnc --bin design2cnc --features cli
+          ./target/debug/design2cnc machines --flavor mill_3axis
+          ./target/debug/design2cnc init-shop --process mill3axis --out /tmp/shop.json
+          ./target/debug/design2cnc compile examples/step/stepped_shaft_20_14.step \
+            --material-family steel --controller syntec_22ta --fast-lathe \
+            --out-clearnc /tmp/shaft.cnc --out-nc /tmp/shaft.nc
+          ./target/debug/design2cnc compile examples/step/hard_jaw_pocket_plate.step \
+            --material-family aluminum --controller mitsubishi_m80 \
+            --out-clearnc /tmp/plate.cnc --out-nc /tmp/plate.nc
+
+  wasm-build:
+    name: Browser WebAssembly (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build zero-import WebAssembly provider module
+        run: >
+          cargo build --profile release-wasm
+          --target wasm32-unknown-unknown
+          -p design2cnc --no-default-features --features wasm
+
+      - name: Check output artifact
+        run: ls -lh target/wasm32-unknown-unknown/release-wasm/design2cnc.wasm

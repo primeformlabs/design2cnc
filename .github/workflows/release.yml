@@ -1,0 +1,111 @@
+name: Release Binaries & WebAssembly
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-cli:
+    name: Build CLI (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: design2cnc-linux-x86_64.tar.gz
+            bin: design2cnc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: design2cnc-macos-arm64.tar.gz
+            bin: design2cnc
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: design2cnc-windows-x86_64.zip
+            bin: design2cnc.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI binary
+        run: cargo build --release --target ${{ matrix.target }} -p design2cnc --bin design2cnc --features cli
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/stage
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
+          cp LICENSE README.md dist/stage/
+          tar -C dist/stage -czf dist/${{ matrix.asset }} .
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
+          Copy-Item LICENSE, README.md dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/${{ matrix.asset }} -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  build-wasm:
+    name: Build Browser WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build size-optimized WebAssembly provider
+        run: >
+          cargo build --profile release-wasm
+          --target wasm32-unknown-unknown
+          -p design2cnc --no-default-features --features wasm
+
+      - name: Prepare WASM artifact
+        run: |
+          mkdir -p dist
+          cp target/wasm32-unknown-unknown/release-wasm/design2cnc.wasm dist/design2cnc.wasm
+          ls -lh dist/design2cnc.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: design2cnc-wasm
+          path: dist/design2cnc.wasm
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-cli, build-wasm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

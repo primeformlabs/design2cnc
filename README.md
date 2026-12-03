@@ -1,5 +1,7 @@
 # Design2CNC
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Open-source automated STEP-to-G-Code CAM engine by [Design2Order](https://design2order.in), powered by [ClearNC](https://github.com/primeformlabs/clearnc) and [SolidCore](https://github.com/tangency-labs/solidcore).**
 
 Design2CNC takes a raw 3D **STEP** file, material, machine profile, and tool crib and automatically produces:
@@ -9,21 +11,63 @@ Design2CNC takes a raw 3D **STEP** file, material, machine profile, and tool cri
 4. **Verified controller-specific G-Code** across 55 built-in machine profiles — with independent post-G-code replay, crash/workholding collision checks, and geometric verification
 
 All from a **100% pure-Rust codebase** with zero OpenCASCADE, zero GEOS, zero Python, and zero database dependencies — shipping as:
+- **Browser WebAssembly module (`design2cnc.wasm`)** — zero-install client-side execution inside [ClearNC Studio](https://primeformlabs.github.io/clearnc/studio.html)
+- **Standalone CLI (`design2cnc`)** — pre-built binaries for Windows, macOS, and Linux
 - **Embedded Rust library (`design2cnc`)** — zero-overhead in-process integration
-- **Standalone CLI (`design2cnc`)** — offline batch & CI STEP-to-NC compilation
-- **WebAssembly module (`wasm32-unknown-unknown`)** — zero-install browser execution
 
 ---
 
-## Why Design2CNC?
+## Quickstart (CLI)
 
-Traditional CAM suites require hours of manual programming per part. Commercial AI CAM tools act like closed-source black boxes. Existing open-source CAM tools require manual operation setup and have limited production turning or closed-loop verification.
+Download a pre-built binary from [GitHub Releases](https://github.com/primeformlabs/design2cnc/releases) or build from source:
 
-**Design2CNC** bridges that gap:
-- **Zero-click STEP → ClearNC → G-Code** for real 3-axis prismatic milling and 2-axis CNC turning
-- **Auditable intermediate language:** Inspect, diff, version-control, and tune ClearNC between CAD and machine G-Code
-- **Built-in physical verification:** Independent G-code replay, collision/keep-out checks, cutting-load & deflection checks, and STEP-vs-machined deviation verification
-- **Shop-agnostic & extensible:** Ships with clean generic BT40 3-axis VMC and 2-axis slant-bed lathe presets, accepts any custom shop machine/tool crib at runtime, and provides host extension hooks for multi-process factories
+```bash
+cargo build --release -p design2cnc --bin design2cnc --features cli
+```
+
+### 1. List all 55 supported controllers & machines
+```bash
+design2cnc machines
+design2cnc machines --flavor mill_3axis
+design2cnc machines --flavor lathe
+```
+
+### 2. Export an editable starter shop & tool-crib template
+```bash
+design2cnc init-shop --process mill3axis --material-family aluminum --out my_shop.json
+design2cnc init-shop --process lathe --material-family steel --out my_lathe.json
+```
+
+### 3. Convert a STEP file into ClearNC + Verified G-Code
+```bash
+# 3-axis CNC milling
+design2cnc compile examples/step/hard_jaw_pocket_plate.step \
+  --material-family aluminum \
+  --controller mitsubishi_m80 \
+  --out-clearnc plate.cnc \
+  --out-nc plate.nc
+
+# 2-axis CNC turning
+design2cnc compile examples/step/stepped_shaft_20_14.step \
+  --material-family steel \
+  --controller syntec_22ta \
+  --out-clearnc shaft.cnc \
+  --out-nc shaft.nc
+
+# Use your own shop machine & tool crib, and open 3D simulation directly in ClearNC Studio
+design2cnc compile part.step --request-json my_shop.json --out-nc part.nc --studio
+```
+
+---
+
+## Browser WebAssembly Build (for ClearNC Studio)
+
+```bash
+cargo build --profile release-wasm --target wasm32-unknown-unknown \
+  -p design2cnc --no-default-features --features wasm
+```
+
+Load the resulting `design2cnc.wasm` directly in [ClearNC Studio](https://primeformlabs.github.io/clearnc/studio.html) (Tools → STEP Provider → Select Local `.wasm` File, or via HTTPS URL). Everything executes strictly inside an isolated browser Web Worker — CAD files never leave your machine.
 
 ---
 
@@ -45,27 +89,6 @@ Traditional CAM suites require hours of manual programming per part. Commercial 
 
 ---
 
-## Quickstart
-
-```bash
-# Check the full workspace
-cargo check --workspace
-
-# Build the standalone CLI
-cargo build --release -p design2cnc --features cli
-
-# Convert a STEP file to ClearNC + verified G-Code
-./target/release/design2cnc examples/step/stepped_shaft_20_14.step \
-  --material-family steel --controller syntec_22ta \
-  --out-clearnc shaft.cnc --out-nc shaft.nc
-
-# Build the zero-dependency WebAssembly module (browser / Node.js)
-cargo build --profile release-wasm --target wasm32-unknown-unknown \
-  -p design2cnc --no-default-features --features wasm
-```
-
----
-
 ## Built & Used in Production by Design2Order
 
 Design2CNC is the core automated CNC CAM engine powering **[Design2Order (`design2order.in`)](https://design2order.in)** — an instant-quote, design-to-order CNC & sheet-metal manufacturing platform.
@@ -74,14 +97,8 @@ Need parts machined without setting up a machine yourself? Upload your STEP file
 
 ---
 
-## Contributing
+## Contributing & License
 
-Contributions are welcome — especially:
-- Real-world STEP edge cases & manufacturability bug reports
-- Machine/controller post-processor testing across the 55 built-in profiles
-- High-speed/adaptive roughing strategies, 3D surfacing, and multi-axis extensions
-- Standard ISO tool & workholding presets
-
-## License
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on submitting STEP edge cases, controller fixes, and CAM improvements.
 
 Licensed under the [MIT License](LICENSE).
