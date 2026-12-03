@@ -453,6 +453,42 @@ pub fn classify_with_mfg_model(
     result
 }
 
+/// Fast family-only classification backed by a shared Layer 2 [`d2cnc_mfg_model::MfgPartModel`].
+///
+/// Determines `status`, `family`, `confidence`, and `candidates` identically to
+/// [`classify_with_mfg_model`] while skipping the heavy feature-register build (including
+/// modeled-thread section ray-casting), PMI parsing, and EDM geometry analysis.
+pub fn classify_family_with_mfg_model(
+    model: std::sync::Arc<d2cnc_mfg_model::MfgPartModel>,
+    label: &str,
+    source_sha256: Option<String>,
+) -> ClassificationResult {
+    let started = MonotonicTimer::now();
+    let mut debug = DebugLog::new();
+    let mut result = match load_geometry_from_solidcore_brep(
+        std::sync::Arc::clone(model.brep()),
+        label,
+        source_sha256,
+        Some(&mut debug),
+    ) {
+        Ok(geometry) => classify_geometry(&geometry, Some(&mut debug), None, None, None, false),
+        Err(GeometryLoadError::BackendUnavailable(msg)) => _failure(
+            ClassificationStatus::ERROR,
+            "backend_unavailable",
+            &msg,
+            &mut debug,
+        ),
+        Err(GeometryLoadError::ReadError(msg)) => _failure(
+            ClassificationStatus::ERROR,
+            "step_read_error",
+            &msg,
+            &mut debug,
+        ),
+    };
+    result.runtime_seconds = Some(py_round(started.elapsed().as_secs_f64(), 6));
+    result
+}
+
 /// Zero-copy sheet-metal unfold entry point backed by a shared Layer 2
 /// [`d2cnc_mfg_model::MfgPartModel`].
 pub fn unfold_with_mfg_model(

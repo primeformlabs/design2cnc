@@ -182,7 +182,7 @@ pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcRe
         .to_string();
 
     let session = StepSession::from_step_bytes(step_bytes, None, Some(&part_name))?;
-    let classification = session.classify()?;
+    let classification = session.classify_family()?;
     let classification_summary = ClassificationSummary {
         status: classification.status.as_str().to_string(),
         family: classification.family.map(|f| f.as_str().to_string()),

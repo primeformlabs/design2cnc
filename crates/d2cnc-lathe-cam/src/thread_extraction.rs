@@ -611,6 +611,47 @@ impl _Sections {
             .map(|e| f64_field(e, "measured_lead_mm"))
             .collect();
         let lead = np_median(&leads);
+        // Scope the intersector to faces whose 3D bounds overlap this thread group's full ray
+        // sampling cylinder (`[z_lo - 2.5*lead, z_hi + 2.5*lead]`, radius `<= max_r + 2.5*lead`)
+        // plus every face explicitly belonging to the thread group. This is conservative for every
+        // radial/axial ray in `_Sections::at` and `_axial_profile` while excluding distant features.
+        let z_lo = group
+            .iter()
+            .map(|e| f64_field(e, "z_min_mm"))
+            .fold(f64::INFINITY, f64::min);
+        let z_hi = group
+            .iter()
+            .map(|e| f64_field(e, "z_max_mm"))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_r = radii.iter().copied().fold(0.0_f64, f64::max);
+        if z_lo.is_finite() && z_hi.is_finite() && lead.is_finite() && max_r.is_finite() {
+            let z_pad = (lead.abs() * 2.5).max(1.0);
+            let r_env = max_r + z_pad;
+            let za = z_lo - z_pad;
+            let zb = z_hi + z_pad;
+            let mut env_min = [0.0_f64; 3];
+            let mut env_max = [0.0_f64; 3];
+            for k in 0..3 {
+                let pa = origin[k] + za * direction[k];
+                let pb = origin[k] + zb * direction[k];
+                let r_k = r_env * (1.0 - direction[k] * direction[k]).max(0.0).sqrt() + 0.5;
+                env_min[k] = pa.min(pb) - r_k;
+                env_max[k] = pa.max(pb) + r_k;
+            }
+            let mut keep_faces: BTreeSet<i64> = group.iter().flat_map(face_id_set).collect();
+            for e in group {
+                for key in ["interruption_face_ids", "fragment_face_ids"] {
+                    if let Some(arr) = e.get(key).and_then(Value::as_array) {
+                        for v in arr {
+                            if let Some(id) = v.as_i64() {
+                                keep_faces.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            intersector.retain_faces_in_world_bounds(env_min, env_max, &keep_faces);
+        }
         let cylinder_ids: BTreeSet<i64> = geometry
             .face_features
             .iter()
@@ -1319,7 +1360,28 @@ pub fn _boundaries(
 pub fn extract_thread_configuration(
     geometry: &StepGeometry,
     edges: Option<&[JsonMap<String, Value>]>,
+    progress: Option<&mut dyn FnMut(&str)>,
+) -> ScResult<JsonMap<String, Value>> {
+    extract_thread_configuration_impl(geometry, edges, progress, false)
+}
+
+/// Spindle-frame variant for lathe qualification: skips heavy B-rep section ray-casting on
+/// off-axis modeled thread groups (not coaxial with spindle axis `Z` through `(0, 0, 0)`),
+/// since lathe qualification routes or rejects them immediately by axis without using section
+/// measurements.
+pub fn extract_thread_configuration_for_spindle(
+    geometry: &StepGeometry,
+    edges: Option<&[JsonMap<String, Value>]>,
+    progress: Option<&mut dyn FnMut(&str)>,
+) -> ScResult<JsonMap<String, Value>> {
+    extract_thread_configuration_impl(geometry, edges, progress, true)
+}
+
+fn extract_thread_configuration_impl(
+    geometry: &StepGeometry,
+    edges: Option<&[JsonMap<String, Value>]>,
     mut progress: Option<&mut dyn FnMut(&str)>,
+    skip_off_axis_sections: bool,
 ) -> ScResult<JsonMap<String, Value>> {
     let detected;
     let edge_slice: &[JsonMap<String, Value>] = match edges {
@@ -1507,7 +1569,19 @@ pub fn extract_thread_configuration(
 
         let mut diagnostic: Vec<String> = Vec::new();
         let mut sampler_opt: Option<_Sections> = None;
-        let section_res: ScResult<()> = (|| {
+        let is_off_axis_for_spindle = if skip_off_axis_sections {
+            let orig = vec3_field(&group[0], "axis_origin");
+            let dir = vec3_field(&group[0], "axis_direction");
+            let dn = norm(&dir);
+            let dir_z = if dn > 1e-12 { dir[2] / dn } else { 0.0 };
+            dir_z.abs() < 1.0 - 1e-7 || sc_py::py_hypot(orig[0], orig[1]) > 1e-5
+        } else {
+            false
+        };
+        let section_res: ScResult<()> = if is_off_axis_for_spindle {
+            Ok(())
+        } else {
+            (|| {
             sampler_opt = Some(_Sections::__init__(geometry, group)?);
             let sampler = sampler_opt.as_mut().unwrap();
             let (extent, end_edges) = _boundaries(geometry, group, sampler)?;
@@ -1906,7 +1980,8 @@ pub fn extract_thread_configuration(
                 None,
             );
             Ok(())
-        })();
+            })()
+        };
 
         if let Err(exc) = section_res {
             let exc_str = match &exc {

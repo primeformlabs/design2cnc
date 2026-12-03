@@ -167,6 +167,18 @@ impl StepSession {
         Ok(res)
     }
 
+    /// Fast Stage 2: Classify manufacturing process family only (`status`, `family`, `confidence`)
+    /// without building the full feature register or running modeled-thread section ray-casting.
+    pub fn classify_family(&self) -> Result<ClassificationResult> {
+        d2cnc_lathe_cam::init_runtime_hooks();
+        let res = d2cnc_classifier::classify_family_with_mfg_model(
+            Arc::clone(&self.model),
+            &self.label,
+            Some(self.source_sha256.clone()),
+        );
+        Ok(res)
+    }
+
     /// Stage 3a: Run in-memory CNC lathe planning (`v1_engine::run_v1_job_with_mfg_model`).
     pub fn plan_lathe(&self, request: &JsonMap<String, Value>) -> Result<Value> {
         d2cnc_lathe_cam::init_runtime_hooks();

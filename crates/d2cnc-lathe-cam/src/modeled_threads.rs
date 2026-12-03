@@ -27,7 +27,9 @@ use sc_py::{py_format, py_round, py_round0, JsonMap, PyFormatValue, ScError, ScR
 use crate::geometry_service::compare_solids;
 use crate::milling_sweep::boolean;
 use crate::modeled_features::{axial_reliefs, thread_termination_faces};
-use crate::thread_extraction::{_Sections, _clean, _groups, extract_thread_configuration};
+use crate::thread_extraction::{
+    _Sections, _clean, _groups, extract_thread_configuration_for_spindle,
+};
 use crate::thread_geometry::detect_modeled_threads;
 use crate::thread_spec::{
     metric_sizes, parse_thread_spec, worm_spec, ThreadSpec, TRAPEZOIDAL_PITCH_MM,
@@ -179,7 +181,7 @@ pub fn qualify(
     standard_profiles: bool,
     standard_worms: bool,
 ) -> ScResult<JsonMap<String, Value>> {
-    let mut evidence = extract_thread_configuration(geometry, Some(edges), None)?;
+    let mut evidence = extract_thread_configuration_for_spindle(geometry, Some(edges), None)?;
     evidence.insert(
         "scope".to_string(),
         Value::String(

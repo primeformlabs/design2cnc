@@ -152,9 +152,9 @@ pub mod unfold_test;
 
 // Re-exports matching `classifier/__init__.py::__all__` (T0, version 0.8.24) + zero-copy SolidCore entry points.
 pub use classifier::{
-    classify_geometry, classify_solidcore_brep, classify_solidcore_brep_with_step_bytes,
-    classify_step_file, classify_with_mfg_model, unfold_solidcore_brep, unfold_with_mfg_model,
-    ENGINE_VERSION,
+    classify_family_with_mfg_model, classify_geometry, classify_solidcore_brep,
+    classify_solidcore_brep_with_step_bytes, classify_step_file, classify_with_mfg_model,
+    unfold_solidcore_brep, unfold_with_mfg_model, ENGINE_VERSION,
 };
 pub use geometry_loader::{
     load_geometry_from_shape, load_geometry_from_solidcore_brep, load_step_geometry,

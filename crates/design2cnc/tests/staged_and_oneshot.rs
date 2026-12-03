@@ -442,3 +442,46 @@ fn aluminum_stepped_shaft_has_no_duplicate_od_tools_or_redundant_finish_passes()
         "expected exactly one turn_finish pass:\n{src}"
     );
 }
+
+#[test]
+fn classify_family_matches_full_classify_and_preview_only_is_fast() {
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/step");
+    for (file, expected_process) in [
+        ("stepped_shaft_20_14.step", "lathe"),
+        ("turnmill_cross_drilled_sleeve.step", "lathe"),
+        ("hard_jaw_pocket_plate.step", "mill_3axis"),
+    ] {
+        let step_bytes = std::fs::read(examples_dir.join(file)).expect("read example STEP");
+        let session =
+            StepSession::from_step_bytes(&step_bytes, None, Some(file)).expect("from_step_bytes");
+        let fast = session.classify_family().expect("classify_family");
+        let full = session.classify().expect("classify");
+        assert_eq!(fast.status, full.status, "status mismatch on {file}");
+        assert_eq!(fast.family, full.family, "family mismatch on {file}");
+        assert_eq!(fast.confidence, full.confidence, "confidence mismatch on {file}");
+        assert!(
+            fast.feature_register.is_none(),
+            "classify_family should skip heavy feature_register build on {file}"
+        );
+
+        let t0 = std::time::Instant::now();
+        let preview = step_to_nc(
+            &step_bytes,
+            &StepToNcRequest {
+                part_name: Some(file.to_string()),
+                preview_only: true,
+                ..Default::default()
+            },
+        )
+        .expect("preview_only");
+        let elapsed = t0.elapsed();
+        assert!(preview.ok, "preview_only not ok on {file}");
+        assert_eq!(preview.process_family, expected_process, "process mismatch on {file}");
+        assert!(
+            elapsed.as_secs_f64() < 15.0,
+            "preview_only too slow on {file}: {elapsed:?}"
+        );
+        let mesh = preview.cad_mesh.as_ref().expect("preview cad_mesh");
+        assert_valid_cad_mesh(mesh);
+    }
+}

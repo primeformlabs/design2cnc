@@ -809,34 +809,71 @@ pub fn _run(
             .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
             .unwrap_or_default();
 
+        let routing_family = request
+            .get("routing")
+            .and_then(|v| v.as_object())
+            .and_then(|r| r.get("family"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let (off_axis_limits, blocking_limits) =
+            partition_modeled_thread_limits(routing_family, limits_list);
+        let off_axis_fids: BTreeSet<String> = off_axis_limits
+            .iter()
+            .filter_map(|l| {
+                l.get("feature_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .collect();
+
         if let Some(Value::Object(ver)) = result.get_mut("verification") {
             ver.insert(
                 "modeled_thread_qualification".to_string(),
                 serde_json::json!({
                     "method": measured.get("version").cloned().unwrap_or(Value::Null),
                     "qualified_count": qual_list.len(),
-                    "unsupported_count": limits_list.len(),
+                    "unsupported_count": blocking_limits.len(),
+                    "off_axis_handoff_count": off_axis_limits.len(),
                     "helical_surface_verified": false,
                     "profile_change_count": pc_list.len(),
                     "cycle_replay_scope": "nominal_revolved_profile"
                 }),
             );
         }
-        if opts.second.is_none() {
-            if let Some(regions) = measured
-                .get("threads")
-                .and_then(|v| v.as_object())
-                .and_then(|t| t.get("regions"))
-                .and_then(|v| v.as_array())
-            {
-                for reg_v in regions {
-                    if let Some(reg) = reg_v.as_object() {
-                        let frow = modeled_feature_row(reg);
+
+        let mut off_axis_rows: Vec<JsonMap<String, Value>> = Vec::new();
+        if let Some(regions) = measured
+            .get("threads")
+            .and_then(|v| v.as_object())
+            .and_then(|t| t.get("regions"))
+            .and_then(|v| v.as_array())
+        {
+            for reg_v in regions {
+                if let Some(reg) = reg_v.as_object() {
+                    let fid = reg
+                        .get("feature_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let is_off_axis = off_axis_fids.contains(&fid);
+                    if is_off_axis {
+                        off_axis_rows.push(build_off_axis_thread_nonturning_row(&fid, reg));
+                    }
+                    if opts.second.is_none() {
+                        let mut frow = modeled_feature_row(reg);
+                        if is_off_axis {
+                            frow.insert(
+                                "route_to".to_string(),
+                                Value::String("cnc_milling".to_string()),
+                            );
+                        }
                         owned_index.face_features_rows.push(frow.clone());
                         push_json_array_item(result, "features", Value::Object(frow));
                     }
                 }
             }
+        }
+        if opts.second.is_none() {
             if let Some(reliefs) = measured.get("reliefs").and_then(|v| v.as_array()) {
                 for r_v in reliefs {
                     if let Some(r) = r_v.as_object() {
@@ -845,6 +882,26 @@ pub fn _run(
                         copy.insert("covered_by".to_string(), Value::Array(Vec::new()));
                         push_json_array_item(result, "features", Value::Object(copy));
                     }
+                }
+            }
+        }
+        if !off_axis_rows.is_empty() {
+            let existing_nt_ids: BTreeSet<String> = nonturning
+                .iter()
+                .filter_map(|f| {
+                    f.get("feature_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .collect();
+            for row in &off_axis_rows {
+                let fid = row
+                    .get("feature_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !existing_nt_ids.contains(fid) {
+                    nonturning.push(row.clone());
+                    target_nonturning.push(row.clone());
                 }
             }
         }
@@ -864,8 +921,8 @@ pub fn _run(
                     .collect(),
             ),
         );
-        if !limits_list.is_empty() || worm_limited {
-            for limit in &limits_list {
+        if !blocking_limits.is_empty() || worm_limited {
+            for limit in &blocking_limits {
                 let reason = limit.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                 let code = if reason == "modeled_thread_off_axis" {
                     "feature_not_turnable"
@@ -898,102 +955,152 @@ pub fn _run(
         }
 
         modeled_qualified = qual_list;
-        let merge_res = if opts.second.is_none() {
-            merge_requests(&request, &modeled_qualified)
-        } else {
-            let s2_threads = &opts.second.as_ref().unwrap().modeled_threads;
-            if s2_threads.is_empty() {
-                Ok(request.clone())
+        if !modeled_qualified.is_empty() {
+            let merge_res = if opts.second.is_none() {
+                merge_requests(&request, &modeled_qualified)
             } else {
-                let filtered: Vec<JsonMap<String, Value>> = modeled_qualified
-                    .iter()
-                    .filter(|q| {
-                        q.get("feature_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|fid| s2_threads.contains(fid))
-                    })
-                    .cloned()
-                    .collect();
-                merge_requests(&request, &filtered)
-            }
-        };
-        request = match merge_res {
-            Ok(req) => req,
-            Err(exc) => {
-                let fids: Vec<String> = modeled_qualified
-                    .iter()
-                    .filter_map(|q| {
-                        q.get("feature_id")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .collect();
-                _block(
-                    result,
-                    "invalid_request",
-                    Some(exc.message()),
-                    &fids,
-                    Some("modeled_thread_declaration_conflict"),
-                    None,
-                    None,
-                )?;
-                if let Some(slot) = tolerance_out.as_deref_mut() {
-                    *slot = state;
+                let s2_threads = &opts.second.as_ref().unwrap().modeled_threads;
+                if s2_threads.is_empty() {
+                    Ok(request.clone())
+                } else {
+                    let filtered: Vec<JsonMap<String, Value>> = modeled_qualified
+                        .iter()
+                        .filter(|q| {
+                            q.get("feature_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|fid| s2_threads.contains(fid))
+                        })
+                        .cloned()
+                        .collect();
+                    merge_requests(&request, &filtered)
                 }
-                if let Some((idx_slot, _, _)) = issue_geometry_out.as_mut() {
-                    **idx_slot = Some(owned_index);
+            };
+            request = match merge_res {
+                Ok(req) => req,
+                Err(exc) => {
+                    let fids: Vec<String> = modeled_qualified
+                        .iter()
+                        .filter_map(|q| {
+                            q.get("feature_id")
+                                .and_then(|v| v.as_str())
+                                .map(String::from)
+                        })
+                        .collect();
+                    _block(
+                        result,
+                        "invalid_request",
+                        Some(exc.message()),
+                        &fids,
+                        Some("modeled_thread_declaration_conflict"),
+                        None,
+                        None,
+                    )?;
+                    if let Some(slot) = tolerance_out.as_deref_mut() {
+                        *slot = state;
+                    }
+                    if let Some((idx_slot, _, _)) = issue_geometry_out.as_mut() {
+                        **idx_slot = Some(owned_index);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-        };
+            };
 
-        let prep_res = preparation_geometry(&geometry, &modeled_qualified).and_then(|prep_g| {
-            let tnt = _nonturning_features(&prep_g, &BTreeSet::new())?;
-            Ok((prep_g, tnt))
-        });
-        match prep_res {
-            Ok((prep_g, tnt)) => {
-                geometry = prep_g;
-                target_nonturning = tnt;
-                if let Some(Value::Object(mg)) = result.get_mut("modeled_geometry") {
-                    mg.insert(
-                        "preparation_target_sha256".to_string(),
-                        Value::String(geometry.source_sha256.clone().unwrap_or_default()),
-                    );
-                    mg.insert(
-                        "preparation_scope".to_string(),
-                        Value::String(
-                            "Measured thread bands only; original STEP remains the final comparison target."
-                                .to_string(),
-                        ),
-                    );
+            let prep_res = preparation_geometry(&geometry, &modeled_qualified).and_then(|prep_g| {
+                let mut tnt = _nonturning_features(&prep_g, &BTreeSet::new())?;
+                if !off_axis_rows.is_empty() {
+                    let prep_off_axis_faces: BTreeSet<i64> = detect_modeled_threads(&prep_g, true)?
+                        .into_iter()
+                        .filter(|e| {
+                            let dir_z = e
+                                .get("axis_direction")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.get(2))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            let ox = e
+                                .get("axis_origin")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(f64::INFINITY);
+                            let oy = e
+                                .get("axis_origin")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.get(1))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(f64::INFINITY);
+                            dir_z.abs() < 1.0 - 1e-7 || sc_py::py_hypot(ox, oy) > 1e-5
+                        })
+                        .flat_map(|e| i64_list_from_value(e.get("face_ids")))
+                        .collect();
+                    if !prep_off_axis_faces.is_empty() {
+                        let fids_val = Value::Array(
+                            prep_off_axis_faces.into_iter().map(Value::from).collect(),
+                        );
+                        let mut nt_row = JsonMap::new();
+                        nt_row.insert(
+                            "feature_id".to_string(),
+                            Value::String("modeled:off_axis_prep".to_string()),
+                        );
+                        nt_row.insert(
+                            "kind".to_string(),
+                            Value::String("off_axis_thread".to_string()),
+                        );
+                        nt_row.insert(
+                            "route_to".to_string(),
+                            Value::String("cnc_milling".to_string()),
+                        );
+                        nt_row.insert("source_face_ids".to_string(), fids_val.clone());
+                        nt_row.insert("face_ids".to_string(), fids_val);
+                        tnt.push(nt_row);
+                    }
                 }
-            }
-            Err(exc) => {
-                let fids: Vec<String> = modeled_qualified
-                    .iter()
-                    .filter_map(|q| {
-                        q.get("feature_id")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .collect();
-                _block(
-                    result,
-                    "modeled_thread_not_supported",
-                    Some(exc.message()),
-                    &fids,
-                    Some("modeled_thread_preparation_unresolved"),
-                    None,
-                    None,
-                )?;
-                if let Some(slot) = tolerance_out.as_deref_mut() {
-                    *slot = state;
+                Ok((prep_g, tnt))
+            });
+            match prep_res {
+                Ok((prep_g, tnt)) => {
+                    geometry = prep_g;
+                    target_nonturning = tnt;
+                    if let Some(Value::Object(mg)) = result.get_mut("modeled_geometry") {
+                        mg.insert(
+                            "preparation_target_sha256".to_string(),
+                            Value::String(geometry.source_sha256.clone().unwrap_or_default()),
+                        );
+                        mg.insert(
+                            "preparation_scope".to_string(),
+                            Value::String(
+                                "Measured thread bands only; original STEP remains the final comparison target."
+                                    .to_string(),
+                            ),
+                        );
+                    }
                 }
-                if let Some((idx_slot, _, _)) = issue_geometry_out.as_mut() {
-                    **idx_slot = Some(owned_index);
+                Err(exc) => {
+                    let fids: Vec<String> = modeled_qualified
+                        .iter()
+                        .filter_map(|q| {
+                            q.get("feature_id")
+                                .and_then(|v| v.as_str())
+                                .map(String::from)
+                        })
+                        .collect();
+                    _block(
+                        result,
+                        "modeled_thread_not_supported",
+                        Some(exc.message()),
+                        &fids,
+                        Some("modeled_thread_preparation_unresolved"),
+                        None,
+                        None,
+                    )?;
+                    if let Some(slot) = tolerance_out.as_deref_mut() {
+                        *slot = state;
+                    }
+                    if let Some((idx_slot, _, _)) = issue_geometry_out.as_mut() {
+                        **idx_slot = Some(owned_index);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
 
@@ -7283,5 +7390,112 @@ pub fn _run(
         **fid_slot = feature_id_map_local;
     }
     Ok(())
+    }
+}
+
+/// Split modeled-thread qualification limits into `(off_axis_handoff, blocking)`.
+///
+/// In `turn_mill` routing, `modeled_thread_off_axis` is routed to secondary milling rather than
+/// hard-blocking turning; strict ISO validation failures (e.g. `modeled_thread_basic_profile_mismatch`)
+/// and off-axis threads in pure `turning` remain blocking.
+pub(crate) fn partition_modeled_thread_limits(
+    routing_family: &str,
+    limits: Vec<JsonMap<String, Value>>,
+) -> (Vec<JsonMap<String, Value>>, Vec<JsonMap<String, Value>>) {
+    let mut off_axis = Vec::new();
+    let mut blocking = Vec::new();
+    for limit in limits {
+        let reason = limit.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        if routing_family == "turn_mill" && reason == "modeled_thread_off_axis" {
+            off_axis.push(limit);
+        } else {
+            blocking.push(limit);
+        }
+    }
+    (off_axis, blocking)
+}
+
+/// Build a secondary-milling `nonturning` row for an off-axis modeled thread region.
+pub(crate) fn build_off_axis_thread_nonturning_row(
+    fid: &str,
+    region: &JsonMap<String, Value>,
+) -> JsonMap<String, Value> {
+    let src_fids = region
+        .get("source_face_ids")
+        .or_else(|| region.get("face_ids"))
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let mut nt_row = JsonMap::new();
+    nt_row.insert("feature_id".to_string(), Value::String(fid.to_string()));
+    nt_row.insert(
+        "kind".to_string(),
+        Value::String("off_axis_thread".to_string()),
+    );
+    nt_row.insert(
+        "route_to".to_string(),
+        Value::String("cnc_milling".to_string()),
+    );
+    nt_row.insert("source_face_ids".to_string(), src_fids.clone());
+    nt_row.insert("face_ids".to_string(), src_fids);
+    nt_row
+}
+
+#[cfg(test)]
+mod off_axis_thread_tests {
+    use super::*;
+
+    fn limit_row(fid: &str, reason: &str) -> JsonMap<String, Value> {
+        let mut m = JsonMap::new();
+        m.insert("feature_id".to_string(), Value::String(fid.to_string()));
+        m.insert("reason".to_string(), Value::String(reason.to_string()));
+        m
+    }
+
+    #[test]
+    fn turn_mill_routes_off_axis_modeled_thread_to_milling_but_keeps_iso_mismatch_blocking() {
+        let limits = vec![
+            limit_row("modeled:thread_0", "modeled_thread_off_axis"),
+            limit_row("modeled:thread_1", "modeled_thread_basic_profile_mismatch"),
+        ];
+        let (off_axis, blocking) = partition_modeled_thread_limits("turn_mill", limits);
+        assert_eq!(off_axis.len(), 1);
+        assert_eq!(
+            off_axis[0].get("feature_id").and_then(Value::as_str),
+            Some("modeled:thread_0")
+        );
+        assert_eq!(blocking.len(), 1);
+        assert_eq!(
+            blocking[0].get("reason").and_then(Value::as_str),
+            Some("modeled_thread_basic_profile_mismatch")
+        );
+    }
+
+    #[test]
+    fn pure_turning_keeps_off_axis_modeled_thread_blocking() {
+        let limits = vec![limit_row("modeled:thread_0", "modeled_thread_off_axis")];
+        let (off_axis, blocking) = partition_modeled_thread_limits("turning", limits);
+        assert!(off_axis.is_empty());
+        assert_eq!(blocking.len(), 1);
+        assert_eq!(
+            blocking[0].get("reason").and_then(Value::as_str),
+            Some("modeled_thread_off_axis")
+        );
+    }
+
+    #[test]
+    fn off_axis_nonturning_row_includes_source_faces_and_routes_to_milling() {
+        let mut reg = JsonMap::new();
+        reg.insert(
+            "source_face_ids".to_string(),
+            serde_json::json!([12, 13, 14]),
+        );
+        let row = build_off_axis_thread_nonturning_row("modeled:thread_0", &reg);
+        assert_eq!(row.get("kind").and_then(Value::as_str), Some("off_axis_thread"));
+        assert_eq!(row.get("route_to").and_then(Value::as_str), Some("cnc_milling"));
+        assert!(row.get("handoff_reason").is_none());
+        assert_eq!(
+            row.get("source_face_ids"),
+            Some(&serde_json::json!([12, 13, 14]))
+        );
     }
 }
