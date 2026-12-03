@@ -587,10 +587,10 @@ pub fn translate_lathe_result(
 
         // Coalesce redundant per-feature full-profile passes emitted by `d2o-lathe-engine`
         // (e.g. 7x `od_rough` + 4x `od_finish` covering individual steps on the same setup profile)
-        // into one authoritative rough + one finish pass per setup profile, coalesce duplicate
-        // face passes with identical Z bounds, and suppress a redundant post-retract spot-drill
-        // when a pre-tailstock center-drill already spotted the same front face.
-        let mut setup_ops = coalesce_redundant_profile_ops(setup_ops);
+        // into one authoritative rough + one finish pass per setup profile and tool hand, coalesce
+        // duplicate face passes with identical Z bounds, and suppress a redundant post-retract
+        // spot-drill when a pre-tailstock center-drill already spotted the same front face.
+        let mut setup_ops = coalesce_redundant_profile_ops(setup_ops, &tools);
         let mut setup_od_profile = setup_od_profile;
         split_monotonic_od_envelope_and_recesses(&mut setup_od_profile, &mut setup_ops, &tools);
 
@@ -620,8 +620,8 @@ pub fn translate_lathe_result(
         });
     }
 
-    // Prune any `center_drill` tool that became completely unreferenced after deduplicating a
-    // redundant post-tailstock spot-drill op (preserving all other tools untouched).
+    // Prune any tool that became completely unreferenced across all setups after coalescing
+    // redundant full-profile passes or deduplicating a redundant post-tailstock spot-drill op.
     let used_tool_keys: HashSet<String> = setups
         .iter()
         .flat_map(|s| s.operations.iter())
@@ -639,15 +639,15 @@ pub fn translate_lathe_result(
     let mut tools = tools;
     let mut tooling_map = tooling_map;
     let mut tool_offsets = tool_offsets;
-    let dropped_center_keys: HashSet<String> = tools
+    let dropped_tool_keys: HashSet<String> = tools
         .iter()
-        .filter(|t| t.clearnc_type == "center_drill" && !used_tool_keys.contains(&t.key))
+        .filter(|t| !used_tool_keys.contains(&t.key))
         .map(|t| t.key.clone())
         .collect();
-    if !dropped_center_keys.is_empty() {
-        tools.retain(|t| !dropped_center_keys.contains(&t.key));
-        tooling_map.retain(|k, _| !dropped_center_keys.contains(k));
-        tool_offsets.retain(|k, _| !dropped_center_keys.contains(k));
+    if !dropped_tool_keys.is_empty() {
+        tools.retain(|t| !dropped_tool_keys.contains(&t.key));
+        tooling_map.retain(|k, _| !dropped_tool_keys.contains(k));
+        tool_offsets.retain(|k, _| !dropped_tool_keys.contains(k));
     }
 
     let stick_out_mm = setups[0].workholding.stick_out_mm;
@@ -3163,12 +3163,33 @@ fn scalar_or_range_mid(v: Option<&Value>) -> Option<f64> {
     None
 }
 
+fn finish_tool_hand_key(tool: Option<&ClearncLatheToolSpec>) -> String {
+    if let Some(t) = tool {
+        if let Some(ori) = t.tip_orientation {
+            return format!("tip{ori}");
+        }
+        if let Some(ref h) = t.hand {
+            if !h.is_empty() {
+                return format!("hand:{h}");
+            }
+        }
+    }
+    "default".to_string()
+}
+
 /// Coalesce redundant per-feature full-profile passes emitted by `d2o-lathe-engine`
 /// (`od_rough`/`od_finish`/`id_rough`/`id_finish` per step, or repeated identical `face` passes)
-/// into one authoritative pass per `(op_kind, profile_name)` in a setup, keeping the first
-/// position in the setup sequence while preferring the primary roughing tool (largest `doc_mm`)
-/// for roughing/facing passes.
-fn coalesce_redundant_profile_ops(ops: Vec<ClearncLatheOp>) -> Vec<ClearncLatheOp> {
+/// into one authoritative rough pass per `(op_kind, profile_name)` and one authoritative finish
+/// pass per `(op_kind, profile_name, tool_hand)` in a setup, keeping the first position in the
+/// setup sequence while preferring the primary roughing tool (largest `doc_mm`) for roughing /
+/// facing passes and the finest nose radius (smallest `nose_radius_mm`) among same-hand finishing
+/// tools so a full-profile R0.2 pass is never followed by a redundant full-profile R0.4 pass.
+fn coalesce_redundant_profile_ops(
+    ops: Vec<ClearncLatheOp>,
+    tools: &[ClearncLatheToolSpec],
+) -> Vec<ClearncLatheOp> {
+    let tool_by_key: HashMap<&str, &ClearncLatheToolSpec> =
+        tools.iter().map(|t| (t.key.as_str(), t)).collect();
     let mut out: Vec<ClearncLatheOp> = Vec::with_capacity(ops.len());
     let mut rough_slot: HashMap<(String, String), usize> = HashMap::new();
     let mut finish_slot: HashMap<(String, String, String), usize> = HashMap::new();
@@ -3227,11 +3248,34 @@ fn coalesce_redundant_profile_ops(ops: Vec<ClearncLatheOp>) -> Vec<ClearncLatheO
                         out.push(op);
                     }
                 } else {
-                    // Coalesce duplicate per-feature finish passes using the SAME tool,
-                    // while preserving distinct secondary finishing tools (e.g. left-hand
-                    // R0.2 fine-corner / back-bevel tool after primary R0.4 finish tool).
-                    let key = (op_kind.clone(), profile_name.clone(), tool.clone());
-                    if !finish_slot.contains_key(&key) {
+                    // Coalesce full-profile finish passes sharing the same cutting hand
+                    // (`tip_orientation` / `hand`), keeping the finest nose radius (e.g. R0.2
+                    // over R0.4) while preserving opposite-hand secondary finishing tools
+                    // (e.g. a left-hand tip_direction 4 back-bevel tool alongside a right-hand
+                    // tip_direction 3 primary finisher).
+                    let new_spec = tool_by_key.get(tool.as_str()).copied();
+                    let hand_key = finish_tool_hand_key(new_spec);
+                    let key = (op_kind.clone(), profile_name.clone(), hand_key);
+                    if let Some(&idx) = finish_slot.get(&key) {
+                        if let ClearncLatheOp::TurnProfile {
+                            tool: ref prev_tool,
+                            ..
+                        } = out[idx]
+                        {
+                            let prev_nr = tool_by_key
+                                .get(prev_tool.as_str())
+                                .and_then(|t| t.nose_radius_mm);
+                            let new_nr = new_spec.and_then(|t| t.nose_radius_mm);
+                            let prefer_new = match (new_nr, prev_nr) {
+                                (Some(n), Some(p)) => n + 1e-6 < p,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if prefer_new {
+                                out[idx] = op;
+                            }
+                        }
+                    } else {
                         finish_slot.insert(key, out.len());
                         out.push(op);
                     }
@@ -5151,5 +5195,73 @@ mod tests {
         // Redundant post-retract 90-deg spot drill must be deduplicated and its unused tool pruned.
         assert_eq!(src.matches("\n    center_drill {").count(), 1, "expected single center_drill op:\n{src}");
         assert!(!src.contains("t08_center_drill"), "unused spot drill tool should be pruned:\n{src}");
+    }
+
+    #[test]
+    fn coalesces_same_hand_finish_passes_to_finest_nose_radius_and_prunes_unused_duplicate_tool() {
+        let result = json!({
+            "stock": { "form": "round_bar", "diameter_mm": 40.0, "length_mm": 189.0, "grip_mm": 22.0, "face_allowance_mm": 2.0 },
+            "section_profile": {
+                "length_mm": 189.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -50.0, "diameter_mm": 19.0, "diameter_to_mm": 19.0, "kind": "turn" },
+                    { "z_from_mm": -50.0, "z_to_mm": -145.0, "diameter_mm": 25.0, "diameter_to_mm": 25.0, "kind": "turn" },
+                    { "z_from_mm": -145.0, "z_to_mm": -189.0, "diameter_mm": 32.0, "diameter_to_mm": 32.0, "kind": "turn" }
+                ],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_rough_r04", "assembly_id": "od_rough_r04", "station": 1, "offset_number": 1, "nose_radius_mm": 0.4, "tip_direction": 3 },
+                { "tool_key": "od_finish_r04", "assembly_id": "od_finish_r04", "station": 2, "offset_number": 2, "nose_radius_mm": 0.4, "tip_direction": 3 },
+                { "tool_key": "od_finish_r02_rh", "assembly_id": "od_finish_r02_rh", "station": 7, "offset_number": 7, "nose_radius_mm": 0.2, "tip_direction": 3 },
+                { "tool_key": "od_finish_r02_lh", "assembly_id": "od_finish_r02_lh", "station": 8, "offset_number": 8, "nose_radius_mm": 0.2, "tip_direction": 4 }
+            ],
+            "setups": [
+                {
+                    "setup_id": "turning",
+                    "work_offset": "G54",
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 40.0, "grip_length_mm": 22.0, "stick_out_mm": 225.0 },
+                    "operation_ids": ["op1", "op2", "op3", "op4", "op5"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_rough_r04", "spindle": { "mode": "css", "vc_m_min": 387.0, "max_rpm": 3500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_rough_r04", "spindle": { "mode": "css", "vc_m_min": 387.0, "max_rpm": 3500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0, "finish_allowance_mm": 0.8 },
+                { "op_id": "op3", "setup_id": "turning", "kind": "od_finish", "tool_key": "od_finish_r04", "spindle": { "mode": "css", "vc_m_min": 414.0, "max_rpm": 3500 }, "feed_mm_rev": 0.101 },
+                { "op_id": "op4", "setup_id": "turning", "kind": "od_finish", "tool_key": "od_finish_r02_rh", "spindle": { "mode": "css", "vc_m_min": 414.0, "max_rpm": 3500 }, "feed_mm_rev": 0.072 },
+                { "op_id": "op5", "setup_id": "turning", "kind": "od_finish", "tool_key": "od_finish_r02_lh", "spindle": { "mode": "css", "vc_m_min": 414.0, "max_rpm": 3500 }, "feed_mm_rev": 0.072 }
+            ]
+        });
+        let request = json!({
+            "machine": { "controller": "syntec_22ta", "max_spindle_rpm": 3500 },
+            "material": { "grade": "AL6061-T6" }
+        });
+
+        let plan = translate_lathe_result(&result, &request, "STEPPED_SHAFT_DEDUP")
+            .expect("translate stepped shaft dedup");
+        let src = render_lathe_clearnc(&plan);
+
+        assert_eq!(
+            src.matches("\n    turn_finish {").count(),
+            2,
+            "expected 1 RH (R0.2) + 1 LH (R0.2) turn_finish op:\n{src}"
+        );
+        assert!(
+            src.contains("tool: t07_od_turn"),
+            "finer R0.2 right-hand finisher should win over R0.4:\n{src}"
+        );
+        assert!(
+            src.contains("tool: t08_od_turn"),
+            "opposite-hand left finisher should be preserved:\n{src}"
+        );
+        assert!(
+            !src.contains("t02_od_turn"),
+            "redundant R0.4 finisher tool should be pruned once its finish pass is collapsed:\n{src}"
+        );
+        assert!(
+            !plan.tooling_map.contains_key("t02_od_turn")
+                && !plan.tool_offsets.contains_key("t02_od_turn"),
+            "pruned tool must also be removed from tooling_map and tool_offsets"
+        );
     }
 }

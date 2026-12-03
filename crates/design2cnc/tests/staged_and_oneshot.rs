@@ -384,3 +384,61 @@ fn issue_2293_taper_2grooves_simple_bore_preserves_shoulder_and_uses_tailstock_w
         res.replay_summary
     );
 }
+
+#[test]
+fn aluminum_stepped_shaft_has_no_duplicate_od_tools_or_redundant_finish_passes() {
+    let step_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/step/stepped_shaft_20_14.step");
+    let step_bytes = std::fs::read(&step_path).expect("read examples/step/stepped_shaft_20_14.step");
+
+    let res = step_to_nc(
+        &step_bytes,
+        &StepToNcRequest {
+            part_name: Some("stepped_shaft_al".to_string()),
+            material_family: Some("aluminum".to_string()),
+            material_grade: Some("AL6061-T6".to_string()),
+            controller: Some("syntec_22ta".to_string()),
+            lathe_purpose: Some("quote".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("step_to_nc for aluminum stepped_shaft");
+
+    assert!(
+        res.ok,
+        "step_to_nc failed: errors={:?}\nsrc=\n{}",
+        res.errors, res.clearnc_source
+    );
+    assert_eq!(res.process_family, "lathe");
+    let src = &res.clearnc_source;
+
+    let mut tool_decls: Vec<(String, String)> = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("tool ") {
+            if let Some((name, spec)) = rest.split_once('{') {
+                tool_decls.push((name.trim().to_string(), spec.trim().to_string()));
+            }
+        }
+    }
+    assert!(!tool_decls.is_empty(), "expected non-empty tools block:\n{src}");
+
+    let mut seen_specs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (name, spec) in &tool_decls {
+        assert!(
+            seen_specs.insert(spec.as_str()),
+            "duplicate identical tool spec emitted for '{name}': {{{spec}\nfull program:\n{src}"
+        );
+        let tool_ref = format!("tool: {name}");
+        assert!(
+            src.contains(&tool_ref),
+            "declared tool '{name}' is never used in any step:\n{src}"
+        );
+    }
+
+    assert_eq!(
+        src.matches("\n    turn_finish {").count(),
+        1,
+        "expected exactly one turn_finish pass:\n{src}"
+    );
+}

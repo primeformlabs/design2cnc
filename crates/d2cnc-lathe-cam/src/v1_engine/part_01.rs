@@ -2501,6 +2501,63 @@ pub fn _tool_tip(row: &JsonMap<String, Value>) -> (Option<i64>, Option<&'static 
     (tip, basis)
 }
 
+fn _norm_alnum_upper(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PhysicalToolIdentity {
+    tip_family: (i64, i64),
+    holder_norm: String,
+    insert_full_norm: String,
+    insert_grade_norm: String,
+    orientation_norm: String,
+    nose_radius_um: i64,
+    tip_dir: Option<i64>,
+}
+
+fn _unmounted_physical_identity(row: &JsonMap<String, Value>) -> Option<PhysicalToolIdentity> {
+    let role = row.get("role").and_then(Value::as_str)?;
+    let family = tip_family(role)?;
+    let (holder_norm, _) = physical_key(row)?;
+    let insert_raw = ["insert_iso", "insert_code"]
+        .iter()
+        .find_map(|k| row.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let insert_full_norm = _norm_alnum_upper(insert_raw);
+    if insert_full_norm.is_empty() {
+        return None;
+    }
+    let insert_grade_norm = row
+        .get("insert_grade")
+        .and_then(Value::as_str)
+        .map(_norm_alnum_upper)
+        .unwrap_or_default();
+    let orientation_norm = row
+        .get("orientation")
+        .or_else(|| row.get("hand"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let nose_radius_um = val_f64(row.get("nose_radius_mm"))
+        .map(|r| (r * 1000.0).round() as i64)
+        .unwrap_or(0);
+    let (tip_dir, _) = _tool_tip(row);
+    Some(PhysicalToolIdentity {
+        tip_family: family,
+        holder_norm,
+        insert_full_norm,
+        insert_grade_norm,
+        orientation_norm,
+        nose_radius_um,
+        tip_dir,
+    })
+}
+
 // py: lathe_cam/v1_engine.py::_one_record_per_station_tool @ 434a7b048576
 pub fn _one_record_per_station_tool(
     planned: &mut JsonMap<String, Value>,
@@ -2552,6 +2609,99 @@ pub fn _one_record_per_station_tool(
         }
     }
 
+    // Also consolidate unmounted/catalogue assemblies that represent the exact same physical
+    // holder + insert + grade + orientation + nose radius (e.g. role-split `od_rough` and
+    // `od_finish` catalogue rows for the same polished aluminum VBGT/SVUBR tool) onto a single
+    // tool record so the turret allocator assigns one station instead of duplicating it.
+    let mut unmounted_groups: IndexMap<PhysicalToolIdentity, Vec<String>> = IndexMap::new();
+    if let Some(Value::Array(ops)) = planned.get("operations") {
+        for task_val in ops {
+            let Some(aid) = task_val
+                .as_object()
+                .and_then(|t| t.get("tool_id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if stations.contains_key(aid) || excluded.contains(aid) || merged.contains_key(aid) {
+                continue;
+            }
+            let Some(row) = rows.get(aid) else {
+                continue;
+            };
+            if let Some(pk) = physical_key(row) {
+                if by_key.get(&pk).is_some_and(|targets| targets.len() > 1) {
+                    continue;
+                }
+            }
+            let Some(ident) = _unmounted_physical_identity(row) else {
+                continue;
+            };
+            let group = unmounted_groups.entry(ident).or_default();
+            if !group.iter().any(|existing| existing == aid) {
+                group.push(aid.to_string());
+            }
+        }
+    }
+    let mut unmounted_merged: IndexMap<String, String> = IndexMap::new();
+    for (_ident, group) in unmounted_groups {
+        if group.len() <= 1 {
+            continue;
+        }
+        // Prefer stocked over unstocked, then larger maximum_doc (so roughing DOC limits remain
+        // valid for all operations using the merged tool), then first appearance.
+        let target = group
+            .iter()
+            .enumerate()
+            .min_by(|(idx_a, aid_a), (idx_b, aid_b)| {
+                let row_a = rows.get(aid_a.as_str());
+                let row_b = rows.get(aid_b.as_str());
+                let stocked_a = row_a
+                    .and_then(|r| r.get("stocked"))
+                    .and_then(Value::as_bool)
+                    != Some(false);
+                let stocked_b = row_b
+                    .and_then(|r| r.get("stocked"))
+                    .and_then(Value::as_bool)
+                    != Some(false);
+                let doc_a = row_a
+                    .and_then(|r| val_f64(r.get("maximum_doc")))
+                    .unwrap_or(0.0);
+                let doc_b = row_b
+                    .and_then(|r| val_f64(r.get("maximum_doc")))
+                    .unwrap_or(0.0);
+                (!stocked_a)
+                    .cmp(&(!stocked_b))
+                    .then_with(|| PyFloat(-doc_a).cmp(&PyFloat(-doc_b)))
+                    .then_with(|| idx_a.cmp(idx_b))
+            })
+            .map(|(_, aid)| aid.clone())
+            .unwrap();
+        for aid in group {
+            if aid != target {
+                unmounted_merged.insert(aid.clone(), target.clone());
+                merged.insert(aid, target.clone());
+            }
+        }
+    }
+    if !unmounted_merged.is_empty() {
+        if let Some(Value::Array(ops)) = planned.get_mut("operations") {
+            for task_val in ops.iter_mut() {
+                if let Some(task) = task_val.as_object_mut() {
+                    if let Some(aid) = task
+                        .get("tool_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                    {
+                        if let Some(target) = unmounted_merged.get(&aid) {
+                            task.insert("tool_id".to_string(), Value::String(target.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(Value::Array(selected)) = planned.get_mut("selected_tools") {
         for sel_val in selected.iter_mut() {
             if let Some(sel) = sel_val.as_object_mut() {
@@ -2592,4 +2742,170 @@ pub fn _one_record_per_station_tool(
         planned.insert("merged_tool_records".to_string(), Value::Object(m));
     }
     merged
+}
+
+#[cfg(test)]
+mod station_merge_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_od_row(
+        role: &str,
+        holder: &str,
+        insert: &str,
+        grade: &str,
+        nose_r: f64,
+        max_doc: f64,
+        stocked: bool,
+    ) -> JsonMap<String, Value> {
+        json!({
+            "role": role,
+            "holder_sku": holder,
+            "insert_code": insert,
+            "insert_grade": grade,
+            "orientation": "right_hand",
+            "nose_radius_mm": nose_r,
+            "maximum_doc": max_doc,
+            "stocked": stocked,
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn merges_identical_unmounted_rough_and_finish_catalog_tools_onto_one_record() {
+        let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+        rows.insert(
+            "od_profile_vbgt_polished_svubr".to_string(),
+            make_od_row(
+                "od_rough",
+                "SVUBR-2525M-16",
+                "VBGT160404-AR",
+                "Korloy H01 uncoated polished",
+                0.4,
+                1.0,
+                false,
+            ),
+        );
+        rows.insert(
+            "od_finish_vbgt_polished_svubr".to_string(),
+            make_od_row(
+                "od_finish",
+                "SVUBR-2525M-16",
+                "VBGT160404-AR",
+                "Korloy H01 uncoated polished",
+                0.4,
+                0.5,
+                false,
+            ),
+        );
+        rows.insert(
+            "od_finish_dcmt_r02".to_string(),
+            make_od_row(
+                "od_finish",
+                "SDJCR-2525M-11",
+                "DCMT11T302",
+                "Carbide",
+                0.2,
+                0.5,
+                false,
+            ),
+        );
+
+        let mut planned = json!({
+            "operations": [
+                { "tool_id": "od_profile_vbgt_polished_svubr", "operation_kind": "od_rough" },
+                { "tool_id": "od_finish_dcmt_r02", "operation_kind": "od_finish" },
+                { "tool_id": "od_finish_vbgt_polished_svubr", "operation_kind": "od_finish" },
+            ],
+            "selected_tools": [
+                { "assembly_id": "od_profile_vbgt_polished_svubr" },
+                { "assembly_id": "od_finish_vbgt_polished_svubr" },
+                { "assembly_id": "od_finish_dcmt_r02" },
+            ],
+            "corner_specs": [
+                { "tool_id": "od_finish_vbgt_polished_svubr" },
+                { "tool_id": "od_finish_dcmt_r02" },
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let stations: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+        let excluded: BTreeSet<String> = BTreeSet::new();
+
+        let merged = _one_record_per_station_tool(&mut planned, &rows, &stations, &excluded);
+        assert_eq!(
+            merged.get("od_finish_vbgt_polished_svubr").map(String::as_str),
+            Some("od_profile_vbgt_polished_svubr"),
+            "identical physical unmounted rough+finish pair should merge into rough record (larger DOC)"
+        );
+        assert!(
+            !merged.contains_key("od_finish_dcmt_r02"),
+            "distinct R0.2 holder/insert must stay separate"
+        );
+
+        let ops = planned["operations"].as_array().unwrap();
+        assert_eq!(ops[0]["tool_id"], "od_profile_vbgt_polished_svubr");
+        assert_eq!(ops[1]["tool_id"], "od_finish_dcmt_r02");
+        assert_eq!(ops[2]["tool_id"], "od_profile_vbgt_polished_svubr");
+    }
+
+    #[test]
+    fn preserves_distinct_insert_grades_and_explicit_separate_turret_stations() {
+        let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+        rows.insert(
+            "cnmg_steel".to_string(),
+            make_od_row("od_rough", "MCBNR-2525", "CNMG120408", "Steel", 0.8, 3.0, true),
+        );
+        rows.insert(
+            "cnmg_stainless".to_string(),
+            make_od_row("od_finish", "MCBNR-2525", "CNMG120408-MM", "GC1125", 0.8, 1.5, false),
+        );
+        rows.insert(
+            "mounted_rough".to_string(),
+            make_od_row("od_rough", "SVUBR-2525M-16", "VBGT160404-AR", "H01", 0.4, 1.0, true),
+        );
+        rows.insert(
+            "mounted_finish".to_string(),
+            make_od_row("od_finish", "SVUBR-2525M-16", "VBGT160404-AR", "H01", 0.4, 0.5, true),
+        );
+
+        let mut planned = json!({
+            "operations": [
+                { "tool_id": "cnmg_steel" },
+                { "tool_id": "cnmg_stainless" },
+                { "tool_id": "mounted_rough" },
+                { "tool_id": "mounted_finish" },
+            ],
+            "selected_tools": [
+                { "assembly_id": "cnmg_steel" },
+                { "assembly_id": "cnmg_stainless" },
+                { "assembly_id": "mounted_rough" },
+                { "assembly_id": "mounted_finish" },
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut stations: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+        stations.insert(
+            "mounted_rough".to_string(),
+            json!({ "station": 1 }).as_object().unwrap().clone(),
+        );
+        stations.insert(
+            "mounted_finish".to_string(),
+            json!({ "station": 2 }).as_object().unwrap().clone(),
+        );
+        let excluded: BTreeSet<String> = BTreeSet::new();
+
+        let merged = _one_record_per_station_tool(&mut planned, &rows, &stations, &excluded);
+        assert!(
+            merged.is_empty(),
+            "distinct insert codes/grades and explicitly mounted turret stations must never merge: {merged:?}"
+        );
+    }
 }
