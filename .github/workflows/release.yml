@@ -5,9 +5,14 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version tag to publish to CDN (e.g. v0.2.0). Leave empty for build-only dry run."
+        required: false
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-cli:
@@ -96,6 +101,8 @@ jobs:
     name: Publish GitHub Release
     needs: [build-cli, build-wasm]
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -113,3 +120,93 @@ jobs:
         with:
           generate_release_notes: true
           files: release-assets/*
+
+  publish-cdn:
+    name: Publish WebAssembly to CDN (R2)
+    needs: [build-wasm]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    environment: cdn-release
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: design2cnc-wasm
+          path: wasm-dist
+
+      - name: Upload WebAssembly artifacts to R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PREFIX: ${{ secrets.R2_PREFIX }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+
+          if [ -z "${R2_ACCOUNT_ID}" ] || [ -z "${R2_ACCESS_KEY_ID}" ] || [ -z "${R2_SECRET_ACCESS_KEY}" ] || [ -z "${R2_BUCKET}" ]; then
+            echo "R2 CDN secrets are not configured in environment 'cdn-release'; skipping CDN upload."
+            exit 0
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${INPUT_RELEASE_TAG}"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${TAG}"
+            exit 1
+          fi
+
+          PREFIX="${R2_PREFIX:-step-provider}"
+          PREFIX="${PREFIX#/}"
+          PREFIX="${PREFIX%/}"
+
+          WASM_FILE="wasm-dist/design2cnc.wasm"
+          if [ ! -f "${WASM_FILE}" ]; then
+            echo "Missing ${WASM_FILE}"
+            exit 1
+          fi
+
+          SHA256="$(sha256sum "${WASM_FILE}" | awk '{print $1}')"
+          BYTES="$(stat -c%s "${WASM_FILE}")"
+
+          printf '%s  design2cnc.wasm\n' "${SHA256}" > wasm-dist/SHA256SUMS.txt
+          printf '{"version":"%s","sha256":"%s","bytes":%s}\n' "${TAG}" "${SHA256}" "${BYTES}" > wasm-dist/version.json
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          upload_obj() {
+            local src="$1"
+            local key="$2"
+            local content_type="$3"
+            local cache_control="$4"
+            aws s3 cp "${src}" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "${ENDPOINT}" \
+              --content-type "${content_type}" \
+              --cache-control "${cache_control}" \
+              --no-progress \
+              --only-show-errors
+          }
+
+          # Versioned immutable assets
+          upload_obj "${WASM_FILE}" "${PREFIX}/${TAG}/design2cnc.wasm" "application/wasm" "public, max-age=31536000, immutable"
+          upload_obj "${WASM_FILE}" "${PREFIX}/${TAG}/clearnc-step-provider.wasm" "application/wasm" "public, max-age=31536000, immutable"
+          upload_obj "wasm-dist/SHA256SUMS.txt" "${PREFIX}/${TAG}/SHA256SUMS.txt" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+
+          # Mutable latest pointers (short cache TTL)
+          upload_obj "${WASM_FILE}" "${PREFIX}/latest/design2cnc.wasm" "application/wasm" "public, max-age=300"
+          upload_obj "${WASM_FILE}" "${PREFIX}/latest/clearnc-step-provider.wasm" "application/wasm" "public, max-age=300"
+          upload_obj "wasm-dist/version.json" "${PREFIX}/latest/version.json" "application/json" "public, max-age=300"
+
+          echo "Published WebAssembly release ${TAG} (sha256=${SHA256}, bytes=${BYTES}) to CDN."
