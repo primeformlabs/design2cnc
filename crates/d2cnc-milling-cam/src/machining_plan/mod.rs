@@ -25,7 +25,7 @@ use crate::shared::prelude::*;
 
 pub const SMALL_CNC_HOLE_REVIEW_MM: f64 = 0.5;
 pub const CNC_STOCK_ALLOWANCE_MM: f64 = 2.0;
-pub const PLAN_VERSION: &str = "machining-geometry-plan-v26";
+pub const PLAN_VERSION: &str = "machining-geometry-plan-v27";
 pub const PROFILE_OVERLAP_MM: f64 = 0.5;
 pub const TWO_SIDED_OVERLAP_MM: f64 = 0.5;
 pub const TURNED_AXIS_KEY: &str = "turned_axis";
@@ -2757,9 +2757,21 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
                 (Some(l), Some(h)) => (l, h),
                 _ => continue,
             };
-            // The end of the hole that the cone is at: the side of the part it is nearer to.
-            let middle = (low + high) / 2.0;
-            let side = if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) { ">" } else { "<" };
+            let side = if let Some(open_side) = get_str(cone, "open_side") {
+                let trimmed = open_side.trim();
+                if trimmed.len() == 2 && trimmed[1..2].eq_ignore_ascii_case(&axis) && trimmed.starts_with('+') {
+                    ">"
+                } else if trimmed.len() == 2 && trimmed[1..2].eq_ignore_ascii_case(&axis) && trimmed.starts_with('-') {
+                    "<"
+                } else {
+                    let middle = (low + high) / 2.0;
+                    if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) { ">" } else { "<" }
+                }
+            } else {
+                // The end of the hole that the cone is at: the side of the part it is nearer to.
+                let middle = (low + high) / 2.0;
+                if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) { ">" } else { "<" }
+            };
             ends.entry(format!("{side}{}", axis.to_uppercase())).or_default().push(cone);
         }
         for (selector, found) in ends {
@@ -2824,13 +2836,57 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
     Ok(items)
 }
 
+/// Merge verified full-depth through-countersinks from B-rep geometry even when `step_classifier` owns
+/// `countersink_list` (the classifier only emits countersinks attached to cylindrical hole barrels).
+pub(crate) fn merge_through_countersinks(mut explicit: Vec<Value>, geometry: &Value, holes: &[&Value]) -> Vec<Value> {
+    let through_ids: IndexSet<String> = holes
+        .iter()
+        .filter(|h| get_str(h, "source") == Some("through_countersink"))
+        .filter_map(|h| {
+            let id = or(get(h, "feature_id"), get(h, "face_id"));
+            truthy(id).then(|| py_str(id))
+        })
+        .collect();
+    if through_ids.is_empty() {
+        return explicit;
+    }
+    let existing_linked: IndexSet<String> = explicit
+        .iter()
+        .filter_map(|c| {
+            let id = get(c, "linked_hole_id");
+            truthy(id).then(|| py_str(id))
+        })
+        .collect();
+    for item in items_if_list(get(geometry, "countersinks")) {
+        if !is_dict(item)
+            || get_str(item, "confidence") != Some("exact")
+            || !truthy(get(item, "open_side"))
+        {
+            continue;
+        }
+        let linked = get(item, "linked_hole_id");
+        if !truthy(linked) {
+            continue;
+        }
+        let linked_str = py_str(linked);
+        if through_ids.contains(&linked_str) && !existing_linked.contains(&linked_str) {
+            explicit.push(item.clone());
+        }
+    }
+    explicit
+}
+
 // py: backend/app/services/machining_plan.py::_countersink_features @ 4c557c0131e6
 /// Countersinks on the setup face of their linked hole (docs/MILLING_SETUP_PLAN.md).
 pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes: &[&Value], top_holes: &[&Value],
                              thread_keys: &IndexSet<String>, hole_face: &dyn Fn(&Value) -> Option<String>,
                              placed: &dyn Fn(&Value, &str) -> ScResult<(f64, f64)>, key_of: &HashMap<usize, String>)
     -> ScResult<(Vec<Value>, Option<String>)> {
-    let explicit = crate::part_holes::part_countersinks(cfg, &[get(cfg, "countersink_list"), get(geometry, "countersinks")]);
+    let explicit = merge_through_countersinks(
+        crate::part_holes::part_countersinks(cfg, &[get(cfg, "countersink_list"), get(geometry, "countersinks")]),
+        geometry,
+        holes,
+    );
     let mut features: Vec<Value> = vec![];
     if !explicit.is_empty() {
         for countersink in &explicit {
@@ -2855,18 +2911,28 @@ pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes:
             let angle = or_num(_number(or(get(countersink, "angle"), get(cfg, "countersink_angle"))), Some(90.0)).unwrap();
             let key = key_of_hole(key_of, linked)?;
             let id = if truthy(get(countersink, "id")) { py_str(get(countersink, "id")) } else { format!("countersink-{key}") };
-            features.push(json!({
+            let cone_depth = if 0.0 < angle && angle < 180.0 {
+                (major - hole_diameter) / 2.0 / (angle / 2.0).to_radians().tan()
+            } else {
+                (major - hole_diameter) / 2.0
+            };
+            let depth = or_num(_number(get(countersink, "depth")), Some(py_max2(cone_depth, 0.2))).unwrap();
+            let mut item = json!({
                 "id": id,
                 "hole_id": key,
                 "diameter": num_f(hole_diameter),
                 "countersink_diameter": num_f(major),
-                "depth": num_f(py_max2((major - hole_diameter) / 2.0, 0.2)),
+                "depth": num_f(py_max2(depth, 0.05)),
                 "countersink_angle": num_f(angle),
                 "cx": num_f(cx),
                 "cy": num_f(cy),
                 "face_selector": face,
                 "confidence": "exact",
-            }));
+            });
+            if truthy(get(countersink, "face_ids")) {
+                set(&mut item, "face_ids", get(countersink, "face_ids").clone());
+            }
+            features.push(item);
         }
         return Ok((features, None));
     }
@@ -3524,5 +3590,33 @@ mod tests {
         assert!(capped_reach < height - 1e-6 && capped_reach >= half - 1e-6);
         // Capped below smallest mill (R_min = 0.2 mm -> cap 0.4 mm): no mill fits
         assert_eq!(envelope_deepest_reach(&mills, Some(0.4)), None);
+    }
+
+    #[test]
+    fn merge_through_countersinks_preserves_verified_cone_holes_when_classifier_owns_countersinks() {
+        let cfg = json!({"countersink_source": "step_classifier", "countersink_list": []});
+        let hole = json!({
+            "feature_id": "F10", "face_id": "F10", "diameter": 4.0, "depth": 2.0,
+            "source": "through_countersink"
+        });
+        let geometry = json!({
+            "countersinks": [
+                {
+                    "id": "countersink-face-10", "linked_hole_id": "F10", "face_ids": ["F10", "F11"],
+                    "diameter": 4.0, "major_diameter": 8.0, "depth": 2.0, "angle": 90.0,
+                    "open_side": "-Z", "confidence": "exact"
+                },
+                {
+                    "id": "countersink-face-99", "linked_hole_id": null,
+                    "major_diameter": 12.0, "confidence": "inferred"
+                }
+            ]
+        });
+        let base = crate::part_holes::part_countersinks(&cfg, &[get(&cfg, "countersink_list"), get(&geometry, "countersinks")]);
+        assert!(base.is_empty(), "step_classifier with empty countersink_list returns empty base");
+        let merged = merge_through_countersinks(base, &geometry, &[&hole]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(get_str(&merged[0], "linked_hole_id"), Some("F10"));
+        assert_eq!(get_str(&merged[0], "open_side"), Some("-Z"));
     }
 }

@@ -259,7 +259,14 @@ impl MachiningFeatureRecognizer {
             holes,
             as_list(or_empty(get(&brep_features, "faces"))),
         )?;
-        let holes: Vec<Value> = as_list(key_of(&hole_classification, "holes")?).to_vec();
+        let mut holes: Vec<Value> = as_list(key_of(&hole_classification, "holes")?).to_vec();
+        #[cfg(feature = "solidcore")]
+        let (through_csk_holes, through_csk_items, through_csk_faces) =
+            self._through_countersinks(shape, as_list(or_empty(get(&brep_features, "faces"))), &holes)?;
+        #[cfg(not(feature = "solidcore"))]
+        let (through_csk_holes, through_csk_items, through_csk_faces): (Vec<Value>, Vec<Value>, IndexSet<String>) =
+            (Vec::new(), Vec::new(), IndexSet::new());
+        holes.extend(through_csk_holes);
         // An opening through the part with a wall of a hole (a hole with a flat) is that hole, not a pocket (#1493).
         let mut hole_faces: IndexSet<String> = IndexSet::new();
         for hole in &holes {
@@ -286,7 +293,7 @@ impl MachiningFeatureRecognizer {
         }
         let threads_value = Value::Array(threads.map(|list| list.to_vec()).unwrap_or_default());
         let mut planar_regions: Vec<Value> = Vec::new();
-        let mut countersinks: Vec<Value> = Vec::new();
+        let mut countersinks: Vec<Value> = through_csk_items;
         let counterbores: Vec<Value> = Vec::new();
 
         #[cfg(not(feature = "solidcore"))]
@@ -321,6 +328,9 @@ impl MachiningFeatureRecognizer {
                             planar_regions.push(self._planar_region_payload(face_index, &normal, &face_bbox, props.Mass())?);
                         }
                     } else if surface_type == GeomAbs_SurfaceType::GeomAbs_Cone {
+                        if through_csk_faces.contains(&format!("F{face_index}")) {
+                            return Ok(());
+                        }
                         let cone = adaptor.Cone().map_err(occ_error)?;
                         let direction = cone.Axis().Direction();
                         let axis = json!({"x": fv(direction.X()), "y": fv(direction.Y()), "z": fv(direction.Z())});
@@ -373,7 +383,8 @@ impl MachiningFeatureRecognizer {
             features["planar_regions"] = Value::Array(planar_regions);
             features["planar_levels"] = from_brep("planar_levels");
             features["planar_steps"] = from_brep("planar_steps");
-            features["countersinks"] = Value::Array(_dedupe_features(&countersinks, &["linked_hole_id", "major_diameter", "side"]));
+            features["countersinks"] =
+                Value::Array(_dedupe_features(&countersinks, &["linked_hole_id", "major_diameter", "side", "center"]));
             features["counterbores"] = Value::Array(counterbores);
             if truthy(get(&brep_features, "raised_profiles")) {
                 features["raised_profiles"] = from_brep("raised_profiles");
@@ -513,6 +524,228 @@ impl MachiningFeatureRecognizer {
             "area": fv(py_round(area, 3)),
             "confidence": "exact",
         }))
+    }
+
+    // py: backend/app/services/machining_feature_recognition.py::MachiningFeatureRecognizer._conical_feature_payload @ fb94af0e17c9
+    /// Recognize full-depth through-countersinks in thin plates where the cone spans the full plate thickness
+    /// and leaves no cylindrical barrel wall beneath it. Returns `(synthetic_holes, linked_countersinks, consumed_face_ids)`.
+    #[cfg(feature = "solidcore")]
+    pub fn _through_countersinks(
+        &self,
+        shape: &OccShape,
+        faces: &[Value],
+        existing_holes: &[Value],
+    ) -> ScResult<(Vec<Value>, Vec<Value>, IndexSet<String>)> {
+        use occ::BRepClass3d::BRepClass3d_SolidClassifier;
+        use occ::gp::gp_Pnt;
+        use occ::TopAbs::TopAbs_State;
+
+        struct ConeInfo {
+            face_id: String,
+            axis_name: String,
+            axis_idx: usize,
+            open_side: String,
+            open_sign: f64,
+            transverse: [f64; 2],
+            z_lo: f64,
+            z_hi: f64,
+            minor_d: f64,
+            major_d: f64,
+            angle_deg: f64,
+            span_deg: f64,
+        }
+
+        let mut candidates: Vec<ConeInfo> = Vec::new();
+        for face in faces {
+            if !is_dict(face) || get(face, "type").as_str() != Some("cone") {
+                continue;
+            }
+            if get(face, "material_side").as_str() != Some("internal") {
+                continue;
+            }
+            let Some(axis_name) = get(face, "axis_name").as_str().map(str::to_string) else { continue };
+            let Some(axis_idx) = ["x", "y", "z"].iter().position(|k| *k == axis_name.as_str()) else { continue };
+            let Some(open_side) = get(face, "open_side").as_str().map(str::to_string) else { continue };
+            let open_sign = if open_side.starts_with('+') { 1.0 } else if open_side.starts_with('-') { -1.0 } else { continue };
+            let analytic = get(face, "analytic_geometry");
+            let Some(minor_d) = _number(get(analytic, "minor_diameter_mm")) else { continue };
+            let Some(major_d) = _number(get(analytic, "major_diameter_mm")) else { continue };
+            let Some(angle_deg) = _number(get(analytic, "included_angle_deg")) else { continue };
+            let Some(span_deg) = _number(get(face, "angular_span_deg")) else { continue };
+            let axial = as_list(get(analytic, "axial_range_mm"));
+            if axial.len() != 2 {
+                continue;
+            }
+            let (Some(a0), Some(a1)) = (_number(&axial[0]), _number(&axial[1])) else { continue };
+            let (z_lo, z_hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
+            let depth = z_hi - z_lo;
+            // Strict geometric filters: real through-hole minor bore, clear taper, standard countersink angle band.
+            if minor_d < 0.5 || major_d <= minor_d + 0.2 || depth < 0.1 || !(50.0..=130.0).contains(&angle_deg) {
+                continue;
+            }
+            let origin = as_list(get(analytic, "axis_origin_mm"));
+            let c = if origin.len() == 3 {
+                match (_number(&origin[0]), _number(&origin[1]), _number(&origin[2])) {
+                    (Some(x), Some(y), Some(z)) => [x, y, z],
+                    _ => continue,
+                }
+            } else {
+                let ctr = get(face, "center");
+                match (_number(get(ctr, "x")), _number(get(ctr, "y")), _number(get(ctr, "z"))) {
+                    (Some(x), Some(y), Some(z)) => [x, y, z],
+                    _ => continue,
+                }
+            };
+            let other: Vec<usize> = (0..3).filter(|&i| i != axis_idx).collect();
+            let transverse = [c[other[0]], c[other[1]]];
+            // Skip cones already coaxial with an existing cylindrical hole.
+            let mid_pt = {
+                let mut p = c;
+                p[axis_idx] = 0.5 * (z_lo + z_hi);
+                json!({"x": fv(p[0]), "y": fv(p[1]), "z": fv(p[2])})
+            };
+            let axis_vec = match axis_idx {
+                0 => json!({"x": 1.0, "y": 0.0, "z": 0.0}),
+                1 => json!({"x": 0.0, "y": 1.0, "z": 0.0}),
+                _ => json!({"x": 0.0, "y": 0.0, "z": 1.0}),
+            };
+            if self._nearest_aligned_hole(&mid_pt, &axis_vec, existing_holes, 0.3).is_some() {
+                continue;
+            }
+            candidates.push(ConeInfo {
+                face_id: py_str(get(face, "id")),
+                axis_name,
+                axis_idx,
+                open_side,
+                open_sign,
+                transverse,
+                z_lo,
+                z_hi,
+                minor_d,
+                major_d,
+                angle_deg,
+                span_deg,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Ok((Vec::new(), Vec::new(), IndexSet::new()));
+        }
+
+        // Group coaxial cone faces (e.g. split 180° half-cones) belonging to the same physical through-countersink.
+        let mut groups: Vec<Vec<&ConeInfo>> = Vec::new();
+        for cand in &candidates {
+            let mut placed = false;
+            for group in &mut groups {
+                let rep = group[0];
+                if rep.axis_idx == cand.axis_idx
+                    && rep.open_side == cand.open_side
+                    && (rep.transverse[0] - cand.transverse[0]).abs() <= 0.15
+                    && (rep.transverse[1] - cand.transverse[1]).abs() <= 0.15
+                    && (rep.z_lo - cand.z_lo).abs() <= 0.15
+                    && (rep.z_hi - cand.z_hi).abs() <= 0.15
+                    && (rep.minor_d - cand.minor_d).abs() <= 0.15
+                    && (rep.major_d - cand.major_d).abs() <= 0.15
+                    && (rep.angle_deg - cand.angle_deg).abs() <= 1.0
+                {
+                    group.push(cand);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                groups.push(vec![cand]);
+            }
+        }
+
+        let mut clf = BRepClass3d_SolidClassifier::new(shape)
+            .map_err(|e| ScError::RuntimeError(format!("{e:?}")))?;
+        let mut is_air = |pt: [f64; 3]| -> bool {
+            clf.Perform(&gp_Pnt::new(pt[0], pt[1], pt[2]), 1e-4).is_ok()
+                && clf.State() == TopAbs_State::TopAbs_OUT
+        };
+
+        let mut synthetic_holes: Vec<Value> = Vec::new();
+        let mut synthetic_countersinks: Vec<Value> = Vec::new();
+        let mut consumed: IndexSet<String> = IndexSet::new();
+
+        for group in groups {
+            let total_span: f64 = group.iter().map(|c| c.span_deg).sum();
+            if total_span < 350.0 {
+                continue;
+            }
+            let rep = group[0];
+            let z_lo = group.iter().map(|c| c.z_lo).fold(f64::INFINITY, f64::min);
+            let z_hi = group.iter().map(|c| c.z_hi).fold(f64::NEG_INFINITY, f64::max);
+            let depth = z_hi - z_lo;
+            let minor_d = group.iter().map(|c| c.minor_d).fold(f64::INFINITY, f64::min);
+            let major_d = group.iter().map(|c| c.major_d).fold(f64::NEG_INFINITY, f64::max);
+            let angle_deg = group.iter().map(|c| c.angle_deg).sum::<f64>() / group.len() as f64;
+            let other: Vec<usize> = (0..3).filter(|&i| i != rep.axis_idx).collect();
+            let make_pt = |axial: f64| -> [f64; 3] {
+                let mut p = [0.0; 3];
+                p[other[0]] = rep.transverse[0];
+                p[other[1]] = rep.transverse[1];
+                p[rep.axis_idx] = axial;
+                p
+            };
+            // Verify the cone is genuinely open to air at the midpoint AND just beyond both ends (not a blind conical pocket).
+            let eps = py_min2(0.15, depth * 0.25).max(0.02);
+            let p_mid = make_pt(0.5 * (z_lo + z_hi));
+            let p_lo = make_pt(z_lo - eps);
+            let p_hi = make_pt(z_hi + eps);
+            if !(is_air(p_mid) && is_air(p_lo) && is_air(p_hi)) {
+                continue;
+            }
+
+            let mut face_ids: Vec<String> = group.iter().map(|c| c.face_id.clone()).collect();
+            face_ids.sort_by_key(|id| id.trim_start_matches('F').parse::<u64>().unwrap_or(u64::MAX));
+            face_ids.dedup();
+            let primary_id = face_ids[0].clone();
+            let primary_num = primary_id.trim_start_matches('F');
+
+            let mut open_axis = [0.0; 3];
+            open_axis[rep.axis_idx] = rep.open_sign;
+            let hole_center = make_pt(0.5 * (z_lo + z_hi));
+            let wide_axial = if rep.open_sign > 0.0 { z_hi } else { z_lo };
+            let csk_center = make_pt(wide_axial);
+
+            synthetic_holes.push(json!({
+                "feature_id": primary_id,
+                "face_id": primary_id,
+                "source_face_ids": face_ids,
+                "diameter": fv(py_round(minor_d, 3)),
+                "depth": fv(py_round(depth, 3)),
+                "axis": {"x": fv(open_axis[0]), "y": fv(open_axis[1]), "z": fv(open_axis[2])},
+                "center": {"x": fv(py_round(hole_center[0], 6)), "y": fv(py_round(hole_center[1], 6)), "z": fv(py_round(hole_center[2], 6))},
+                "angular_span_deg": 360.0,
+                "partial_cylinder": false,
+                "material_side": "internal",
+                "classification": "closed_cylindrical_hole",
+                "classification_reason": "through_countersink_cone_faces",
+                "source": "through_countersink",
+            }));
+            synthetic_countersinks.push(json!({
+                "id": format!("countersink-face-{primary_num}"),
+                "type": "countersink",
+                "linked_hole_id": primary_id,
+                "face_ids": face_ids,
+                "center": {"x": fv(py_round(csk_center[0], 6)), "y": fv(py_round(csk_center[1], 6)), "z": fv(py_round(csk_center[2], 6))},
+                "axis": {"x": fv(open_axis[0]), "y": fv(open_axis[1]), "z": fv(open_axis[2])},
+                "side": rep.open_side,
+                "open_side": rep.open_side,
+                "diameter": fv(py_round(minor_d, 3)),
+                "major_diameter": fv(py_round(major_d, 3)),
+                "depth": fv(py_round(depth, 3)),
+                "angle": fv(py_round(angle_deg, 2)),
+                "confidence": "exact",
+                "source": "conical_surface",
+            }));
+            for fid in face_ids {
+                consumed.insert(fid);
+            }
+        }
+        Ok((synthetic_holes, synthetic_countersinks, consumed))
     }
 
     // py: backend/app/services/machining_feature_recognition.py::MachiningFeatureRecognizer._conical_feature_payload @ fb94af0e17c9

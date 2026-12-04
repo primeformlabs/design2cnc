@@ -1179,10 +1179,10 @@ pub mod occt_impl {
         occ(breptools::UVBounds(wrapped(&face.wrapped)?))
     }
 
-    /// `face._geomAdaptor().Value(u, v)`: `BRep_Tool.Surface_s(face).Value(u, v)`.
+    /// `face._geomAdaptor().Value(u, v)`: evaluate in the same `BRepAdaptor_Surface` UV space as `uv_bounds()`.
     pub fn surface_value(face: &CqFace, u: f64, v: f64) -> ScResult<Vec3> {
-        let surface = occ(BRep_Tool::Surface(wrapped(&face.wrapped)?))?;
-        Ok(pnt(&occ(surface.Value(u, v))?))
+        let adaptor = occ(BRepAdaptor_Surface::new(wrapped(&face.wrapped)?))?;
+        Ok(pnt(&occ(adaptor.Value(u, v))?))
     }
 
     pub fn triangulation(face: &CqFace) -> ScResult<Option<(Vec<Vec3>, Vec<(i64, i64, i64)>)>> {

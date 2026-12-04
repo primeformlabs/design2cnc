@@ -716,8 +716,10 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
     let ids_values = if truthy(ids_source) { _py_iter(ids_source) } else { vec![get(hole, "face_id").clone()] };
     let ids: IndexSet<String> = ids_values.iter().filter(|value| truthy(value)).map(py_str).collect();
     let in_ids = |face: &Value| ids.contains(&py_str(get(face, "id")));
-    let own: Vec<&Value> =
-        faces.iter().filter(|face| is_dict(face) && in_ids(face) && get_str(face, "type") == Some("cylinder")).collect();
+    let own: Vec<&Value> = faces
+        .iter()
+        .filter(|face| is_dict(face) && in_ids(face) && matches!(get_str(face, "type"), Some("cylinder" | "cone")))
+        .collect();
     let mut ranges: Vec<(f64, f64)> = Vec::new();
     for face in &own {
         let analytic = get(face, "analytic_geometry");
@@ -1906,7 +1908,12 @@ pub fn build_requirements(
     extra: Option<&[Value]>,
 ) -> ScResult<(Vec<_Requirement>, &'static str)> {
     let planes = _planes(faces);
-    let has_brep = faces.iter().any(|face| is_dict(face) && get_str(face, "type") == Some("cylinder"));
+    let has_brep = faces.iter().any(|face| {
+        is_dict(face)
+            && (get_str(face, "type") == Some("cylinder")
+                || (get_str(face, "type") == Some("cone")
+                    && truthy(get(get(face, "analytic_geometry"), "axial_range_mm"))))
+    });
     let has_normals = planes.iter().any(|plane| truthy(get(plane, "outward_normal")));
     // The hole test needs the B-rep cylinders only; the floor test also needs the outward normals (v8). A part with
     // no holes needs no cylinder: its B-rep planes give the setups and their holding (#1694 wire EDM route).
@@ -1985,8 +1992,19 @@ pub fn build_requirements(
 // py: backend/app/services/milling_setup_plan.py::_countersink_face @ 32bdaf24068d
 pub fn _countersink_face(countersink: &Value, hole: &Value, access: &Value) -> ScResult<Option<String>> {
     let cardinal = _cardinal_axis(get(hole, "axis"));
+    let Some((axis, _)) = cardinal else { return Ok(None) };
+    if let Some(open_side) = get_str(countersink, "open_side") {
+        let trimmed = open_side.trim();
+        if trimmed.len() == 2 && trimmed[1..2].eq_ignore_ascii_case(axis) {
+            if trimmed.starts_with('+') {
+                return Ok(Some(_face(axis, 1.0)));
+            } else if trimmed.starts_with('-') {
+                return Ok(Some(_face(axis, -1.0)));
+            }
+        }
+    }
     let point = if is_dict(get(countersink, "center")) { Some(get(countersink, "center")) } else { None };
-    let (Some((axis, _)), Some(point)) = (cardinal, point) else { return Ok(None) };
+    let Some(point) = point else { return Ok(None) };
     let value = _number(get(point, axis));
     let span = get(access, "axial_range_mm");
     let Some(value) = value else { return Ok(None) };
@@ -2239,5 +2257,46 @@ mod pt008767_setup_plan_tests {
             reqs.iter().all(|r| r.note.is_null()),
             "through-slot flat walls must not trigger undercut warnings"
         );
+    }
+
+    #[test]
+    fn through_countersink_cone_access_and_open_side_pick_wide_mouth_setup() {
+        // PT-008787: 2 mm plate at z in [-2, 0] with boss reaching z = -17.
+        // Through-countersink cone opens wide (Ø8 mm) toward -Z (<Z) and narrows to Ø4 mm at z = 0 (>Z).
+        let faces = vec![
+            json!({
+                "id": "F7", "type": "cone", "material_side": "internal", "axis_name": "z",
+                "axis": {"x": 0.0, "y": 0.0, "z": -1.0}, "open_side": "-Z",
+                "analytic_geometry": {
+                    "minor_diameter_mm": 4.0, "major_diameter_mm": 8.0, "included_angle_deg": 90.0,
+                    "axial_range_mm": [-2.0, 0.0]
+                },
+                "bbox": {"x_min": 31.88, "x_max": 39.88, "y_min": 11.74, "y_max": 15.74, "z_min": -2.0, "z_max": 0.0}
+            }),
+            json!({
+                "id": "F8", "type": "cone", "material_side": "internal", "axis_name": "z",
+                "axis": {"x": 0.0, "y": 0.0, "z": -1.0}, "open_side": "-Z",
+                "analytic_geometry": {
+                    "minor_diameter_mm": 4.0, "major_diameter_mm": 8.0, "included_angle_deg": 90.0,
+                    "axial_range_mm": [-2.0, 0.0]
+                },
+                "bbox": {"x_min": 31.88, "x_max": 39.88, "y_min": 15.74, "y_max": 19.74, "z_min": -2.0, "z_max": 0.0}
+            }),
+        ];
+        let hole = json!({
+            "feature_id": "F7", "face_id": "F7", "source_face_ids": ["F7", "F8"],
+            "diameter": 4.0, "depth": 2.0, "axis": {"x": 0.0, "y": 0.0, "z": -1.0},
+            "center": {"x": 35.88, "y": 15.74, "z": -1.0}, "source": "through_countersink"
+        });
+        let access = hole_access(&hole, &faces).unwrap();
+        let dirs: Vec<String> = as_list(get(&access, "directions")).iter().map(py_str).collect();
+        assert!(dirs.contains(&">Z".to_string()) && dirs.contains(&"<Z".to_string()), "expected both ends open, got {dirs:?}");
+        assert_eq!(get(&access, "axial_range_mm"), &json!([-2.0, 0.0]));
+
+        let csk = json!({
+            "id": "countersink-face-7", "linked_hole_id": "F7", "open_side": "-Z",
+            "center": {"x": 35.88, "y": 15.74, "z": -1.0}
+        });
+        assert_eq!(_countersink_face(&csk, &hole, &access).unwrap(), Some("<Z".to_string()));
     }
 }

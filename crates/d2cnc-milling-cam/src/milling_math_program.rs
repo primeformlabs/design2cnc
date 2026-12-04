@@ -3817,6 +3817,7 @@ impl MathematicalProgram {
                 None => selector_of(&p, "face_selector", ">Z"),
             };
             let (_, top, _) = self.bounds(&selector)?;
+            let entry = number(&get_or(item, "entry_plane_mm", fnum(top)), "countersink entry plane", false)?;
             let depth_value = get(item, "depth");
             let tool = self.tool(op, &["chamfer", "spot_drill"], ToolArgs {
                 wanted: wanted.cloned(),
@@ -3845,7 +3846,7 @@ impl MathematicalProgram {
             let (x, y) = (float_or0(get(item, "cx"))?, float_or0(get(item, "cy"))?);
             let n = std::cmp::max(12, 4 * resolution(pmax(r, CHORD_MM))?);
             let points = if r > EPS { Self::ring_points(x, y, r, n) } else { vec![(x, y)] };
-            path.chain(&points, top - depth, false, None, None)?;
+            path.chain(&points, entry - depth, false, None, None)?;
             results.push(path.finish()?);
         }
         Ok(results)

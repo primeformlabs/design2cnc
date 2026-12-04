@@ -47,7 +47,8 @@ pub use occ_types::{CurveAdaptor, OccShape, SurfaceAdaptor};
 /// v12: the outer profile is the outline of the whole part across Z when no one face covers it (#1536).
 /// v13: sampled curve chords <= 0.005 mm (#1566).
 /// v14: exclude floor holes/counterbores/sub-pockets from pocket islands (#2220, #2236).
-pub const BREP_FEATURE_EXTRACTOR_VERSION: &str = "brep-planar-feature-extractor-v14";
+/// v15: extract full cone analytic geometry (radii, included angle, material side, open side, axial range) for through-countersinks.
+pub const BREP_FEATURE_EXTRACTOR_VERSION: &str = "brep-planar-feature-extractor-v15";
 /// A curved loop edge is sampled so that no chord is farther than this from the curve (#1566): the outside profile is
 /// cut from these points, and a chord inside a curve is a cut into the part (32 points on a Ø39.2 mm circle: 0.10 mm).
 pub const CURVE_CHORD_MM: f64 = 0.005;
@@ -355,17 +356,93 @@ impl BrepFeatureExtractor {
                         let cone = adaptor.Cone().map_err(occ_error)?;
                         let direction = cone.Axis().Direction();
                         let axis = json!({"x": fv(direction.X()), "y": fv(direction.Y()), "z": fv(direction.Z())});
+                        let axis_name_opt = _axis_name(&axis, None)?;
+                        let u_span = self._surface_parameter_span(&adaptor, "u");
+                        let angular_span = u_span.filter(|span| *span != 0.0).map(|span| py_min2(span.abs(), std::f64::consts::PI * 2.0));
                         let centre = cone.Location();
-                        Ok(Some(json!({
+                        let origin = [centre.X(), centre.Y(), centre.Z()];
+                        let dir_raw = [direction.X(), direction.Y(), direction.Z()];
+                        let dir_norm = (dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1] + dir_raw[2] * dir_raw[2]).sqrt();
+                        let vector = if dir_norm > 1e-12 {
+                            [dir_raw[0] / dir_norm, dir_raw[1] / dir_norm, dir_raw[2] / dir_norm]
+                        } else {
+                            dir_raw
+                        };
+                        let u_mid = (adaptor.FirstUParameter() + adaptor.LastUParameter()) / 2.0;
+                        let v_lo = adaptor.FirstVParameter();
+                        let v_hi = adaptor.LastVParameter();
+                        let mut analytic = JsonMap::new();
+                        analytic.insert("axis_origin_mm".into(), json!(origin.iter().map(|v| fv(*v)).collect::<Vec<_>>()));
+                        analytic.insert("axis_direction".into(), json!(vector.iter().map(|v| fv(*v)).collect::<Vec<_>>()));
+                        let semi_angle_rad = cone.SemiAngle().abs();
+                        if semi_angle_rad.is_finite() && semi_angle_rad > 0.0 {
+                            let semi_deg = semi_angle_rad.to_degrees();
+                            analytic.insert("semi_angle_deg".into(), fv(py_round(semi_deg, 3)));
+                            analytic.insert("included_angle_deg".into(), fv(py_round(semi_deg * 2.0, 3)));
+                        }
+                        let mut open_side: Option<String> = None;
+                        if u_mid.is_finite() && v_lo.is_finite() && v_hi.is_finite() {
+                            if let (Ok(p0), Ok(p1)) = (adaptor.Value(u_mid, v_lo), adaptor.Value(u_mid, v_hi)) {
+                                let measure_end = |p: &occ::gp::gp_Pnt| -> (f64, f64, [f64; 3]) {
+                                    let d = [p.X() - origin[0], p.Y() - origin[1], p.Z() - origin[2]];
+                                    let t = d[0] * vector[0] + d[1] * vector[1] + d[2] * vector[2];
+                                    let rx = d[0] - t * vector[0];
+                                    let ry = d[1] - t * vector[1];
+                                    let rz = d[2] - t * vector[2];
+                                    let r = (rx * rx + ry * ry + rz * rz).sqrt();
+                                    (t, r, [p.X(), p.Y(), p.Z()])
+                                };
+                                let (t0, r0, c0) = measure_end(&p0);
+                                let (t1, r1, c1) = measure_end(&p1);
+                                let (minor_r, major_r) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
+                                analytic.insert("minor_diameter_mm".into(), fv(py_round(minor_r * 2.0, 4)));
+                                analytic.insert("major_diameter_mm".into(), fv(py_round(major_r * 2.0, 4)));
+                                let dt = (t1 - t0).abs();
+                                if dt > 1e-6 && major_r > minor_r + 1e-6 {
+                                    let open_sign = if r1 >= r0 {
+                                        if t1 >= t0 { 1.0 } else { -1.0 }
+                                    } else if t0 >= t1 {
+                                        1.0
+                                    } else {
+                                        -1.0
+                                    };
+                                    let open_vec = [vector[0] * open_sign, vector[1] * open_sign, vector[2] * open_sign];
+                                    analytic.insert("open_direction".into(), json!(open_vec.iter().map(|v| fv(*v)).collect::<Vec<_>>()));
+                                    let open_dir_json = json!({"x": fv(open_vec[0]), "y": fv(open_vec[1]), "z": fv(open_vec[2])});
+                                    if _axis_name(&open_dir_json, None)?.is_some() {
+                                        open_side = Some(_axis_side(&open_dir_json)?);
+                                    }
+                                }
+                                if let Some(ref ax_name) = axis_name_opt {
+                                    let idx = ["x", "y", "z"].iter().position(|k| *k == ax_name.as_str()).unwrap_or(0);
+                                    let (a_lo, a_hi) = if c0[idx] <= c1[idx] { (c0[idx], c1[idx]) } else { (c1[idx], c0[idx]) };
+                                    analytic.insert("axial_range_mm".into(), json!([fv(py_round(a_lo, 4)), fv(py_round(a_hi, 4))]));
+                                }
+                            }
+                        }
+                        let mut payload = json!({
                             "id": format!("F{face_index}"),
                             "type": "cone",
                             "axis": axis,
                             "side": _axis_side(&axis)?,
                             "center": {"x": fv(centre.X()), "y": fv(centre.Y()), "z": fv(centre.Z())},
+                            "angular_span_deg": match angular_span {
+                                Some(span) => fv(py_round(span * (180.0 / std::f64::consts::PI), 3)),
+                                None => Value::Null,
+                            },
+                            "material_side": Self::_cone_material_side(&face, &adaptor),
+                            "analytic_geometry": Value::Object(analytic),
                             "bbox": bbox,
                             "area": fv(py_round(area, 3)),
                             "confidence": "exact",
-                        })))
+                        });
+                        if let Some(ax_name) = axis_name_opt {
+                            payload["axis_name"] = json!(ax_name);
+                        }
+                        if let Some(side) = open_side {
+                            payload["open_side"] = json!(side);
+                        }
+                        Ok(Some(payload))
                     } else {
                         Ok(Some(json!({
                             "id": format!("F{face_index}"),
@@ -463,6 +540,55 @@ impl BrepFeatureExtractor {
                 }
                 let alignment = normal.Dot(&radial) / denominator;
                 if alignment.abs() < 0.9 {
+                    return Some("unverified".into());
+                }
+                Some(if alignment > 0.0 { "external" } else { "internal" }.into())
+            };
+            side().unwrap_or_else(|| "unverified".into())
+        }
+    }
+
+    /// Use the oriented face normal to distinguish an outside tapered wall from an internal countersink/bore cone.
+    pub fn _cone_material_side(face: &OccShape, adaptor: &SurfaceAdaptor) -> String {
+        #[cfg(not(feature = "solidcore"))]
+        {
+            "unverified".to_string()
+        }
+        #[cfg(feature = "solidcore")]
+        {
+            use occ::gp::{gp_Pnt, gp_Vec};
+            use occ::TopAbs::TopAbs_Orientation;
+            let side = || -> Option<String> {
+                let orientation = face.Orientation();
+                if !matches!(orientation, TopAbs_Orientation::TopAbs_FORWARD | TopAbs_Orientation::TopAbs_REVERSED) {
+                    return Some("unverified".into());
+                }
+                let u = (adaptor.FirstUParameter() + adaptor.LastUParameter()) / 2.0;
+                let v = (adaptor.FirstVParameter() + adaptor.LastVParameter()) / 2.0;
+                if !u.is_finite() || !v.is_finite() {
+                    return Some("unverified".into());
+                }
+                let (mut point, mut du, mut dv) = (gp_Pnt::new(0.0, 0.0, 0.0), gp_Vec::new(0.0, 0.0, 0.0), gp_Vec::new(0.0, 0.0, 0.0));
+                adaptor.D1(u, v, &mut point, &mut du, &mut dv).ok()?;
+                let mut normal = du.Crossed(&dv);
+                if orientation == TopAbs_Orientation::TopAbs_REVERSED {
+                    normal = gp_Vec::new(-normal.X(), -normal.Y(), -normal.Z());
+                }
+                let cone = adaptor.Cone().ok()?;
+                let direction = cone.Axis().Direction();
+                let axis = gp_Vec::new(direction.X(), direction.Y(), direction.Z());
+                let mut radial = gp_Vec::from_pnts(&cone.Location(), &point);
+                let scale = radial.Dot(&axis);
+                radial = radial.Subtracted(&gp_Vec::new(axis.X() * scale, axis.Y() * scale, axis.Z() * scale));
+                // Project outward normal perpendicular to the cone axis to isolate radial orientation.
+                let n_axial = normal.Dot(&axis);
+                let n_radial = normal.Subtracted(&gp_Vec::new(axis.X() * n_axial, axis.Y() * n_axial, axis.Z() * n_axial));
+                let denominator = n_radial.Magnitude() * radial.Magnitude();
+                if denominator <= 1e-12 {
+                    return Some("unverified".into());
+                }
+                let alignment = n_radial.Dot(&radial) / denominator;
+                if alignment.abs() < 0.85 {
                     return Some("unverified".into());
                 }
                 Some(if alignment > 0.0 { "external" } else { "internal" }.into())

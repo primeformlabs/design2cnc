@@ -542,8 +542,11 @@ impl MachiningGeometryPlanBuilder {
         for (key, drill) in intent_tap_drills {
             tap_drills.insert(key, drill);
         }
-        let explicit_countersinks =
-            crate::part_holes::part_countersinks(&cfg, &[get(&cfg, "countersink_list"), get(&geometry, "countersinks")]);
+        let explicit_countersinks = merge_through_countersinks(
+            crate::part_holes::part_countersinks(&cfg, &[get(&cfg, "countersink_list"), get(&geometry, "countersinks")]),
+            &geometry,
+            &hole_refs,
+        );
         let mut countersinks_by_hole: IndexMap<String, Vec<Value>> = IndexMap::new();
         for countersink in &explicit_countersinks {
             let linked = if is_dict(countersink) { _find_hole_for_countersink(countersink, &hole_refs) } else { None };
@@ -1882,6 +1885,30 @@ impl MachiningGeometryPlanBuilder {
         // The entry chamfers of the planned holes, on every setup face (d2o#1363).
         let entry_items = _entry_cone_items(&part_faces, &hole_refs, &mut countersinks, &dims, &hole_face, &placed, &key_of)?;
         countersinks.extend(entry_items);
+        // Record the local entry plane of each countersink from its linked hole's axial span so recessed countersinks
+        // on stepped surfaces cut at the true local face rather than the top of the part bounding box.
+        for item in &mut countersinks {
+            if truthy(get(item, "entry_plane_mm")) {
+                continue;
+            }
+            let Some(face) = get_str(item, "face_selector").filter(|f| is_face(f)) else { continue };
+            let hole_key = py_str(get(item, "hole_id"));
+            let Some(span) = span_of(plan_features.get(&hole_key)) else { continue };
+            let axis = face[1..2].to_lowercase();
+            let sign = if face.starts_with('>') { 1.0 } else { -1.0 };
+            let centre = dk(&dims, &format!("{axis}_center"));
+            let mut best = f64::NAN;
+            for end in span {
+                let value = sign * (py_float(end)? - centre);
+                best = if best.is_nan() { value } else { py_max2(best, value) };
+            }
+            if best.is_finite() {
+                let end_plane = if sign > 0.0 { dk(&dims, &format!("{axis}_max")) } else { dk(&dims, &format!("{axis}_min")) };
+                let face_end = sign * (end_plane - centre);
+                let entry_value = if 0.0 < best - face_end && best - face_end <= 0.05 { face_end } else { best };
+                set(item, "entry_plane_mm", num_f(py_round(entry_value, 4)));
+            }
+        }
         // py-fn: build.chamfer_reaches (with its inner `ok`, uncurried: `chamfer_reaches(items, face)(cutter)`)
         // A chamfer mill reaches the countersinks of a face when its reach covers the depth from the highest part face
         // inside the circle of its holder above each countersink down to the bottom of the countersink.
@@ -1893,24 +1920,25 @@ impl MachiningGeometryPlanBuilder {
             let region = crate::milling_hole_methods::local_reach_region(&merged(cutter, vec![("category", json!("chamfer_mill"))]), 0.0);
             let (first, second) = crate::milling_setup_plan::_transverse(&face[1..2].to_lowercase())?;
             for item in items {
-                // A countersink item gives its centre on the face as cx, cy (the transverse axes of the face).
+                // A countersink item gives its centre on the face as cx, cy (origin-relative transverse coords).
+                // local_top_depth compares against part_planes in dims coordinates, so restore the dims origin.
                 let (cx, cy) = match (_number(get(item, "cx")), _number(get(item, "cy"))) {
                     (Some(x), Some(y)) => (x, y),
                     _ => continue,
                 };
                 let mut center = JsonMap::new();
-                center.insert(first.to_string(), num_f(cx));
-                center.insert(second.to_string(), num_f(cy));
+                center.insert(first.to_string(), num_f(cx + dk(dims_ref, &format!("{first}_center"))));
+                center.insert(second.to_string(), num_f(cy + dk(dims_ref, &format!("{second}_center"))));
                 let center = Value::Object(center);
                 let own = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, 0.01, None)?;
-                let top = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, region, None)?;
+                let top = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, region, Some(&part_faces))?;
                 let (own, top) = match (own, top) {
                     (Some(o), Some(t)) => (o, t),
                     _ => continue,
                 };
                 // The body of the cutter goes down to the countersink: no part face above it may lie inside its radius.
                 let body_radius = or_num(_number(get(cutter, "diameter_mm")), Some(0.0)).unwrap() / 2.0 + 0.5;
-                let wall = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, body_radius, None)?;
+                let wall = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, body_radius, Some(&part_faces))?;
                 if let Some(wall) = wall {
                     if wall < own - 1e-6 {
                         return Ok(false);
@@ -1971,6 +1999,26 @@ impl MachiningGeometryPlanBuilder {
             op.preview_mode = if exact { "exact".into() } else { "approximate".into() };
             op.geometry_source = if exact { "linked_conical_surface".into() } else { "configured_count_inference".into() };
             operations.push(op);
+        }
+        // Drop any unavailable conical-surface review ops whose B-rep face is already made by a planned countersink.
+        let mut csk_covered_indices: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for csk in &countersinks {
+            for fid in as_list(get(csk, "face_ids")) {
+                if let Some(n) = py_str(fid).trim_start_matches('F').parse::<i64>().ok().filter(|n| *n > 0) {
+                    csk_covered_indices.insert(n - 1);
+                }
+            }
+            if let Some(face) = crate::face_check::_face_number(get(csk, "id")) {
+                if let Some(n) = face.trim_start_matches('F').parse::<i64>().ok().filter(|n| *n > 0) {
+                    csk_covered_indices.insert(n - 1);
+                }
+            }
+        }
+        if !csk_covered_indices.is_empty() {
+            surface_operations.retain(|operation| {
+                operation.status == "ready"
+                    || whole_top_index(operation).map_or(true, |index| !csk_covered_indices.contains(&index))
+            });
         }
         if let Some(note) = countersink_note.as_ref().filter(|n| !n.is_empty()) {
             limitations.push(json!(note));
