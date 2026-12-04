@@ -1726,6 +1726,60 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
         removed.extend(empty_ids.iter().cloned());
         kept.retain(|operation| !empty_ids.contains(&operation.id));
     }
+    // When a side setup was opened only for features that EDM now makes, a companion level_rough
+    // on that setup may be completely redundant because earlier setups already finish its faces.
+    if !removed.is_empty() && truthy(get(&part, "faces")) {
+        let removed_set: IndexSet<&str> = removed.iter().map(String::as_str).collect();
+        let mut touched_setups: IndexSet<String> = IndexSet::new();
+        for op in &plan.operations {
+            if removed_set.contains(op.id.as_str()) {
+                if let Some(face) = get_str(&op.params, "face_selector") {
+                    touched_setups.insert(face.to_string());
+                }
+            }
+        }
+        let mut redundant_levels: Vec<String> = Vec::new();
+        for setup_face in &touched_setups {
+            let setup_ops: Vec<&Op> = kept
+                .iter()
+                .filter(|op| {
+                    !op.operation_type.starts_with("turn_")
+                        && op.operation_type != "final_step_geometry"
+                        && get_str(&op.params, "face_selector") == Some(setup_face.as_str())
+                })
+                .collect();
+            if setup_ops.is_empty() || !setup_ops.iter().all(|op| op.operation_type == "level_rough") {
+                continue;
+            }
+            let candidate_ids: IndexSet<String> = setup_ops.iter().map(|op| op.id.clone()).collect();
+            let without: Vec<Op> = kept
+                .iter()
+                .filter(|op| !candidate_ids.contains(&op.id))
+                .cloned()
+                .collect();
+            let made_of = |operations: &[Op]| -> ScResult<IndexSet<String>> {
+                let mut changed = plan.clone();
+                changed.operations = operations.to_vec();
+                changed.coverage = coverage.clone();
+                let result = crate::face_check::face_check(&part, &changed.to_dict(), None::<&[Value]>, None)?;
+                let rows = item(&result, "rows")?;
+                Ok(as_list(rows)
+                    .iter()
+                    .filter(|row| get_str(row, "status") == Some("made"))
+                    .map(|row| py_str(get(row, "id")))
+                    .collect())
+            };
+            if let (Ok(before), Ok(after)) = (made_of(&kept), made_of(&without)) {
+                if before.iter().all(|face| after.contains(face)) {
+                    redundant_levels.extend(candidate_ids);
+                }
+            }
+        }
+        if !redundant_levels.is_empty() {
+            removed.extend(redundant_levels.iter().cloned());
+            kept.retain(|op| !redundant_levels.contains(&op.id));
+        }
+    }
     if removed.is_empty() {
         let mut out = plan.clone();
         out.operations = kept;

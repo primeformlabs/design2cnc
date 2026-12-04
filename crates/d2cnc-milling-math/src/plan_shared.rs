@@ -13,7 +13,8 @@ use serde_json::Value;
 // py-diff: rc71 adds through-slot Z-side reach flipping and 2D side-corner contour fallback for vertical-flange rounds.
 // py-diff: rc73 fixes deep internal fillet reach checks, fillet-bridged level-rough walls, 2D side-profile gap milling,
 // unobstructed through-pocket/side-corner approach selection, and tool/manufacturability alignment (PT-008767).
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-04.rc75";
+// py-diff: rc76 prunes redundant side-setup level_rough ops after EDM handover (thin-wall Wire EDM handoff).
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-04.rc76";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

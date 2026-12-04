@@ -25,7 +25,7 @@ use crate::shared::prelude::*;
 
 pub const SMALL_CNC_HOLE_REVIEW_MM: f64 = 0.5;
 pub const CNC_STOCK_ALLOWANCE_MM: f64 = 2.0;
-pub const PLAN_VERSION: &str = "machining-geometry-plan-v27";
+pub const PLAN_VERSION: &str = "machining-geometry-plan-v28";
 pub const PROFILE_OVERLAP_MM: f64 = 0.5;
 pub const TWO_SIDED_OVERLAP_MM: f64 = 0.5;
 pub const TURNED_AXIS_KEY: &str = "turned_axis";
