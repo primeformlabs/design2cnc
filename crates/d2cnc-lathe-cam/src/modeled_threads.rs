@@ -161,12 +161,17 @@ pub fn _crest_matches(
             }
             let desig = format!("{prefix}{}x{}", fmt_g(diameter), fmt_g(pitch));
             let spec = parse_thread_spec(&desig, Some(side), None)?;
-            let spec_crest = if side == "od" {
-                spec.major_mm
+            let crest_ok = if side == "od" {
+                (spec.major_mm - crest).abs() <= DIAMETER_TOL_MM
+            } else if form == "metric" {
+                // Accept ISO 6H internal minor bores from basic D1 up to standard tap-drill (D - P).
+                (diameter - major_measured).abs() <= DIAMETER_TOL_MM
+                    && crest >= spec.internal_minor_mm - DIAMETER_TOL_MM
+                    && crest <= diameter - pitch + DIAMETER_TOL_MM
             } else {
-                spec.internal_minor_mm
+                (spec.internal_minor_mm - crest).abs() <= DIAMETER_TOL_MM
             };
-            if (spec_crest - crest).abs() <= DIAMETER_TOL_MM {
+            if crest_ok {
                 out.push(spec);
             }
         }

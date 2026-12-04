@@ -349,6 +349,24 @@ fn run_lathe_oneshot(
     if only_milling_handoff {
         warnings.push("Secondary milling handoff features exist beyond turning stage".to_string());
     }
+    if let Some(changes) = result_val.get("part_changes").and_then(Value::as_array) {
+        for ch in changes {
+            if ch.get("kind").and_then(Value::as_str) == Some("thread_profile") {
+                if let Some(note) = ch
+                    .get("summary")
+                    .or_else(|| ch.get("message"))
+                    .or_else(|| ch.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    warnings.push(format!("Thread profile normalized: {note}"));
+                } else if let Some(desig) = ch.get("designation").and_then(Value::as_str) {
+                    warnings.push(format!(
+                        "Modeled thread matched to standard ISO profile {desig}"
+                    ));
+                }
+            }
+        }
+    }
 
     let cad_mesh = if req.include_cad_mesh {
         let (frame, conv) = if plan.op1_transform.is_some() {

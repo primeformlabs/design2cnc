@@ -427,6 +427,32 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
         "brass" => "brass",
         _ => "mild_steel",
     };
+    let grade_upper = material_grade.to_ascii_uppercase();
+    let fam_lower = material_family.to_ascii_lowercase();
+    let material_iso_group = if grade_upper.starts_with("SS")
+        || grade_upper.contains("304")
+        || grade_upper.contains("316")
+        || fam_lower == "stainless"
+        || fam_lower == "stainless_steel"
+    {
+        "M"
+    } else if grade_upper.starts_with("AL")
+        || grade_upper.starts_with("6061")
+        || grade_upper.starts_with("7075")
+        || grade_upper.starts_with("C360")
+        || matches!(
+            fam_lower.as_str(),
+            "aluminum" | "aluminium" | "brass" | "copper" | "bronze"
+        )
+    {
+        "N"
+    } else if fam_lower == "cast_iron" {
+        "K"
+    } else if matches!(fam_lower.as_str(), "plastic" | "polymer") {
+        "O"
+    } else {
+        "P"
+    };
 
     let controller = overrides
         .controller
@@ -446,7 +472,8 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
         "material": {
             "family": material_family,
             "grade": material_grade,
-            "name": material_name
+            "name": material_name,
+            "iso_group": material_iso_group
         },
         "machine": {
             "controller": controller,
@@ -486,7 +513,8 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
         "options": {
             "plan_only": false,
             "optimize": { "enabled": false },
-            "procurable_tools": true
+            "procurable_tools": true,
+            "standard_thread_profiles": true
         }
     });
 

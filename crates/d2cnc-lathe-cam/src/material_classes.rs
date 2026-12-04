@@ -8,7 +8,7 @@ use sc_py::{py_strip, IndexSet, JsonMap, ScError, ScResult, Value};
 use crate::iso_tooling::decode_insert;
 
 static RE_PREFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:(?:AISI|SAE|DIN|EN)-?)+").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:(?:AISI|SAE|DIN|EN|SS)-?)+").unwrap());
 static RE_GF_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-?GF\d*(?:%?)$").unwrap());
 static RE_GF_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"GF\d*").unwrap());
 static RE_AL_CODE: LazyLock<Regex> =

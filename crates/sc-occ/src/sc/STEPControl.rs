@@ -23,8 +23,8 @@ use solidcore_ops::pcurve::{self, TrimFace, Trims};
 use solidcore_ops::step_assembly::placed_bodies;
 use solidcore_ops::Body;
 use solidcore_record::brep::{
-    Brep, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex,
-    VERSION,
+    check_curve2, Brep, Budget, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace,
+    Region, Shell, Vertex, VERSION,
 };
 use solidcore_record::step::product as structure;
 #[cfg(feature = "solid-modeling")]
@@ -131,6 +131,7 @@ impl Trims for KernelTrims {
                                     edge.nurbs.as_ref().unwrap_or(&edge.curve),
                                     edge.interval,
                                 )
+                                .filter(|c| check_curve2(c, &mut Budget::input()).is_ok())
                             })
                             .unwrap_or_else(|| {
                                 bare.push((0, l as u32, i as u32));

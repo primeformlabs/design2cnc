@@ -6,8 +6,8 @@ use solidcore::Kernel;
 use solidcore_convert::brep::{to_kernel_with_bare_uses, to_record};
 use solidcore_ops::pcurve::{self, TrimFace, Trims};
 use solidcore_record::brep::{
-    Brep, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex,
-    VERSION,
+    check_curve2, Brep, Budget, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace,
+    Region, Shell, Vertex, VERSION,
 };
 use std::collections::HashMap;
 
@@ -94,6 +94,7 @@ impl Trims for KernelTrims {
                                     edge.nurbs.as_ref().unwrap_or(&edge.curve),
                                     edge.interval,
                                 )
+                                .filter(|c| check_curve2(c, &mut Budget::input()).is_ok())
                             })
                             .unwrap_or_else(|| {
                                 bare.push((0, l as u32, i as u32));
