@@ -639,7 +639,13 @@ pub fn validate_corner_specs(
         let nom_nose = nominal.get("nose_radius_mm");
         let nom_ref = nominal.get("reference_point");
         // Python evaluates cutting_polygon(tool) in the `or` chain; its ValueError raises.
-        if tool.role.as_deref() != Some("od_finish")
+        // Accept `od_rough` and `od_profile` alongside `od_finish` because physical tool
+        // deduplication merges identical unmounted OD rough/finish ISO inserts onto the rough
+        // record (preserving larger maximum DOC) while keeping the exact same nominal ISO polygon.
+        if !matches!(
+            tool.role.as_deref(),
+            Some("od_finish" | "od_profile" | "od_rough")
+        )
             || row.get("role").and_then(Value::as_str) != tool.role.as_deref()
             || row.get("assembly_id").and_then(Value::as_str) != tool.assembly_id.as_deref()
             || match poly_opt.as_ref() {
@@ -1026,4 +1032,126 @@ pub fn compare_corner_deviations(
         );
     }
     Ok(comparison)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_adapters::adapt_tool;
+    use serde_json::json;
+
+    fn make_vbgt_tool(assembly_id: &str, role: &str) -> ToolContract {
+        let mut row: JsonMap<String, Value> = serde_json::from_value(json!({
+            "assembly_id": assembly_id,
+            "role": role,
+            "holder_sku": "SVUBR-2525M-16",
+            "insert_code": "VBGT160404-AR",
+            "insert_grade": "Korloy H01 uncoated polished",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose"
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        row.insert("reference_point".to_string(), json!("nose_centre"));
+        adapt_tool(&row, "test", "iso_nominal", None, None)
+    }
+
+    fn make_od_corner_features() -> Vec<JsonMap<String, Value>> {
+        let cyl: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:4",
+            "recognition": "recognized",
+            "kind": "cylinder",
+            "side": "od",
+            "face_ids": [5],
+            "points_zr": [[0.0, 47.0], [-10.0, 47.0]]
+        }))
+        .unwrap();
+        let wall: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:5",
+            "recognition": "recognized",
+            "kind": "plane",
+            "side": "radial_wall",
+            "face_ids": [6],
+            "points_zr": [[-10.0, 47.0], [-10.0, 86.95]]
+        }))
+        .unwrap();
+        vec![cyl, wall]
+    }
+
+    #[test]
+    fn corner_allowance_accepts_deduplicated_standard_iso_od_rough_insert() {
+        crate::init_runtime_hooks();
+        let tool = make_vbgt_tool("od_profile_vbgt_polished_svubr", "od_rough");
+        let features = make_od_corner_features();
+        let corners = (UPLOADED_TURNING_CORNER_HOOKS.get().unwrap().sharp_external_corners)(&features);
+        assert_eq!(corners.len(), 1);
+        let native = tool.source.restore().unwrap();
+        let nom = nominal_tool_geometry(native.as_object().unwrap());
+        let poly: Vec<(f64, f64)> = nom["cutting_polygon_zr_mm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+            .collect();
+        let specs = corner_specs_for_tool(
+            &corners,
+            &poly,
+            0.4,
+            0.5,
+            &tool.tool_id,
+            nom["polygon_excess_mm"].as_f64().unwrap(),
+        )
+        .unwrap();
+        let mut tools = IndexMap::new();
+        tools.insert(tool.tool_id.clone(), tool);
+        let options: JsonMap<String, Value> =
+            serde_json::from_value(json!({"internal_corner_radius_max_mm": 0.5})).unwrap();
+        let validated = validate_corner_specs(&features, &specs, &tools, &options);
+        assert!(
+            validated.is_ok(),
+            "deduplicated standard ISO od_rough insert should pass corner allowance validation: {:?}",
+            validated.err()
+        );
+    }
+
+    #[test]
+    fn corner_allowance_still_rejects_non_od_tool_role() {
+        crate::init_runtime_hooks();
+        let mut tool = make_vbgt_tool("od_profile_vbgt_polished_svubr", "od_rough");
+        tool.role = Some("face".to_string());
+        let features = make_od_corner_features();
+        let corners = (UPLOADED_TURNING_CORNER_HOOKS.get().unwrap().sharp_external_corners)(&features);
+        let native = tool.source.restore().unwrap();
+        let nom = nominal_tool_geometry(native.as_object().unwrap());
+        let poly: Vec<(f64, f64)> = nom["cutting_polygon_zr_mm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+            .collect();
+        let specs = corner_specs_for_tool(
+            &corners,
+            &poly,
+            0.4,
+            0.5,
+            &tool.tool_id,
+            nom["polygon_excess_mm"].as_f64().unwrap(),
+        )
+        .unwrap();
+        let mut tools = IndexMap::new();
+        tools.insert(tool.tool_id.clone(), tool);
+        let options: JsonMap<String, Value> =
+            serde_json::from_value(json!({"internal_corner_radius_max_mm": 0.5})).unwrap();
+        let err = validate_corner_specs(&features, &specs, &tools, &options).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unchanged standard ISO finishing insert"),
+            "unexpected error: {err}"
+        );
+    }
 }
