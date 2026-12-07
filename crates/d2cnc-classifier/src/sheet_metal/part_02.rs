@@ -1678,17 +1678,14 @@ pub fn _flat_cut_pattern(
     }
     let face = _coplanar_datum_face(geometry, datum_face, face_opt?);
 
-    let normal = datum_face
+    let raw_normal = datum_face
         .oriented_normal
         .or(datum_face.normal)
         .unwrap_or((0.0, 0.0, 1.0));
-    let reference = if normal.0.abs() < 0.9 {
-        (1.0, 0.0, 0.0)
-    } else {
-        (0.0, 1.0, 0.0)
-    };
-    let x_axis = _unit(_cross(reference, normal));
-    let y_axis = _unit(_cross(normal, x_axis));
+    let normal = crate::through_profile::canonical_plate_axis(
+        crate::profile_geometry::unit(raw_normal).unwrap_or((0.0, 0.0, 1.0)),
+    );
+    let (x_axis, y_axis) = crate::through_profile::plate_projection_frame(normal);
     let origin = datum_face.center;
 
     let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();

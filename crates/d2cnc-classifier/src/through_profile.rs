@@ -23,7 +23,7 @@ use sc_py::{py_max_by_key, py_round, py_round0, py_sum_f64, IndexMap, JsonMap, P
 use crate::boundary_extent::boundary_interval;
 use crate::contour_sources::_edge_lookup;
 use crate::models::{FaceFeature, StepGeometry};
-use crate::profile_geometry::{dot, transverse_frame, unit};
+use crate::profile_geometry::{cross, dot, unit};
 
 pub const THROUGH_PROFILE_VERSION: i64 = 1;
 pub const THROUGH_PROFILE_ALGORITHM: &str = "plane_section_union_with_prism_containment/v1";
@@ -38,6 +38,69 @@ const _INSIDE_LIMIT_FRACTION: f64 = 1e-3;
 const _ON_BOUNDARY_MM: f64 = 1e-3;
 
 const _ADJ_CACHE_KEY: &str = "_through_profile_adjacency";
+
+/// Canonicalize a plate normal so opposite skin faces (e.g. top `(0, 0, +1)` vs
+/// bottom `(0, 0, -1)`) always resolve to the same top-facing viewing direction.
+///
+/// Prefers `+Z`, then `+Y`, then `+X`.
+pub fn canonical_plate_axis(n: (f64, f64, f64)) -> (f64, f64, f64) {
+    let flip = if n.2.abs() > 1e-6 {
+        n.2 < 0.0
+    } else if n.1.abs() > 1e-6 {
+        n.1 < 0.0
+    } else {
+        n.0 < 0.0
+    };
+    let clean = |v: f64| if v == 0.0 { 0.0 } else { v };
+    if flip {
+        (clean(-n.0), clean(-n.1), clean(-n.2))
+    } else {
+        (clean(n.0), clean(n.1), clean(n.2))
+    }
+}
+
+/// Build an orthonormal, right-handed 2D projection frame `(x_axis, y_axis)` for
+/// a plate whose viewing normal is `axis`, guaranteeing `cross(x_axis, y_axis) == +axis`.
+///
+/// - Near-horizontal plates (`|axis.z| >= 0.9`): projects `+X = (1, 0, 0)` onto the
+///   plate plane as `x_axis` and sets `y_axis = cross(axis, x_axis)`. For
+///   `axis = (0, 0, +1)` this yields `x = (1, 0, 0)`, `y = (0, 1, 0)` — exact 1:1
+///   upright right-reading `(X, Y)` without spurious 90° rotation or mirroring.
+/// - Near-vertical / tilted plates (`|axis.z| < 0.9`): projects `+Z = (0, 0, 1)` onto
+///   the plate plane as `y_axis` (`+Z` always UP) and sets `x_axis = cross(y_axis, axis)`.
+pub fn plate_projection_frame(axis: (f64, f64, f64)) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let axis = unit(axis).unwrap_or((0.0, 0.0, 1.0));
+    let clean = |v: (f64, f64, f64)| {
+        (
+            if v.0 == 0.0 { 0.0 } else { v.0 },
+            if v.1 == 0.0 { 0.0 } else { v.1 },
+            if v.2 == 0.0 { 0.0 } else { v.2 },
+        )
+    };
+    if axis.2.abs() >= 0.9 {
+        let ref_x = (1.0, 0.0, 0.0);
+        let d = dot(ref_x, axis);
+        let proj = (
+            ref_x.0 - d * axis.0,
+            ref_x.1 - d * axis.1,
+            ref_x.2 - d * axis.2,
+        );
+        let x_axis = unit(proj).unwrap_or((1.0, 0.0, 0.0));
+        let y_axis = unit(cross(axis, x_axis)).unwrap_or((0.0, 1.0, 0.0));
+        (clean(x_axis), clean(y_axis))
+    } else {
+        let ref_z = (0.0, 0.0, 1.0);
+        let d = dot(ref_z, axis);
+        let proj = (
+            ref_z.0 - d * axis.0,
+            ref_z.1 - d * axis.1,
+            ref_z.2 - d * axis.2,
+        );
+        let y_axis = unit(proj).unwrap_or((0.0, 0.0, 1.0));
+        let x_axis = unit(cross(y_axis, axis)).unwrap_or((1.0, 0.0, 0.0));
+        (clean(x_axis), clean(y_axis))
+    }
+}
 
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     sc_py::py_hypot(a[0] - b[0], a[1] - b[1])
@@ -81,7 +144,7 @@ pub fn through_profile(
         return None;
     }
     let (axis, span, thickness, skins) = _plate(geometry, details)?;
-    let (u_dir, v_dir) = transverse_frame(axis);
+    let (u_dir, v_dir) = plate_projection_frame(axis);
     for direction in [u_dir, v_dir] {
         let side = boundary_interval(geometry, direction, None)?;
         if !(thickness < side.1 - side.0 - 1e-6) {
@@ -163,7 +226,7 @@ pub fn _plate(
     }
     let first_idx = pairs[0].get("first").and_then(|v| v.as_i64())? as usize;
     let first_normal = geometry.face_features.get(first_idx)?.normal?;
-    let axis = unit(first_normal)?;
+    let axis = canonical_plate_axis(unit(first_normal)?);
     let span = boundary_interval(geometry, axis, None)?;
     if thickness <= 0.0 {
         return None;
@@ -499,7 +562,7 @@ where
         neighbours.entry(first).or_default().insert(second);
         neighbours.entry(second).or_default().insert(first);
     }
-    let (fx, fy) = transverse_frame(axis);
+    let (fx, fy) = plate_projection_frame(axis);
     let tolerance = ((span.1 - span.0) * 1e-6).max(1e-4);
     let mut remaining = residual.clone();
     let mut features: Vec<JsonMap<String, Value>> = Vec::new();
@@ -718,7 +781,7 @@ pub fn _flat_pattern(
     _level: f64,
     walls: &BTreeSet<i64>,
 ) -> Option<JsonMap<String, Value>> {
-    let (x_axis, y_axis) = transverse_frame(axis);
+    let (x_axis, y_axis) = plate_projection_frame(axis);
     let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut explorer = TopExp_Explorer::new(profile, TopAbs_WIRE).ok()?;
     while explorer.More() {
@@ -973,4 +1036,168 @@ pub fn _profile_summary(pattern: &JsonMap<String, Value>) -> JsonMap<String, Val
     );
     out.insert("pierce_count".to_string(), Value::from(loops.len()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_vec(a: (f64, f64, f64), b: (f64, f64, f64), eps: f64) {
+        assert!(
+            (a.0 - b.0).abs() <= eps && (a.1 - b.1).abs() <= eps && (a.2 - b.2).abs() <= eps,
+            "expected {:?} ≈ {:?} (eps={})",
+            a,
+            b,
+            eps
+        );
+    }
+
+    #[test]
+    fn canonical_plate_axis_flips_negative_normals() {
+        approx_vec(canonical_plate_axis((0.0, 0.0, -1.0)), (0.0, 0.0, 1.0), 1e-12);
+        approx_vec(canonical_plate_axis((0.0, 0.0, 1.0)), (0.0, 0.0, 1.0), 1e-12);
+        approx_vec(canonical_plate_axis((0.0, -1.0, 0.0)), (0.0, 1.0, 0.0), 1e-12);
+        approx_vec(canonical_plate_axis((0.0, 1.0, 0.0)), (0.0, 1.0, 0.0), 1e-12);
+        approx_vec(canonical_plate_axis((-1.0, 0.0, 0.0)), (1.0, 0.0, 0.0), 1e-12);
+        approx_vec(canonical_plate_axis((1.0, 0.0, 0.0)), (1.0, 0.0, 0.0), 1e-12);
+        approx_vec(
+            canonical_plate_axis((0.0, 0.6, -0.8)),
+            (0.0, -0.6, 0.8),
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn plate_projection_frame_orthonormal_right_handed_across_orientations() {
+        let normals = [
+            (0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0),
+            (1.0, 0.0, 0.0),
+            unit((0.1, -0.15, 0.98)).unwrap(),
+            unit((0.6, 0.0, 0.8)).unwrap(),
+            unit((0.5, 0.5, 0.7071067811865476)).unwrap(),
+            unit((-0.3, 0.9, 0.2)).unwrap(),
+        ];
+        for n in normals {
+            let (x_axis, y_axis) = plate_projection_frame(n);
+            assert!(
+                (dot(x_axis, x_axis) - 1.0).abs() < 1e-12,
+                "x not unit for {:?}: {:?}",
+                n,
+                x_axis
+            );
+            assert!(
+                (dot(y_axis, y_axis) - 1.0).abs() < 1e-12,
+                "y not unit for {:?}: {:?}",
+                n,
+                y_axis
+            );
+            assert!(
+                dot(x_axis, y_axis).abs() < 1e-12,
+                "x and y not orthogonal for {:?}: dot={}",
+                n,
+                dot(x_axis, y_axis)
+            );
+            assert!(dot(x_axis, n).abs() < 1e-12);
+            assert!(dot(y_axis, n).abs() < 1e-12);
+            approx_vec(cross(x_axis, y_axis), n, 1e-12);
+        }
+
+        // Exact expected axes for cardinal orientations:
+        let (xz, yz) = plate_projection_frame((0.0, 0.0, 1.0));
+        approx_vec(xz, (1.0, 0.0, 0.0), 1e-12);
+        approx_vec(yz, (0.0, 1.0, 0.0), 1e-12);
+
+        let (xx, yx) = plate_projection_frame((1.0, 0.0, 0.0));
+        approx_vec(xx, (0.0, 1.0, 0.0), 1e-12);
+        approx_vec(yx, (0.0, 0.0, 1.0), 1e-12);
+
+        let (xy, yy) = plate_projection_frame((0.0, 1.0, 0.0));
+        approx_vec(xy, (-1.0, 0.0, 0.0), 1e-12);
+        approx_vec(yy, (0.0, 0.0, 1.0), 1e-12);
+    }
+
+    #[test]
+    fn xy_asymmetric_l_plate_maps_upright_and_right_reading_from_either_skin_normal() {
+        // Asymmetric 85x54 L-shape in the XY plane (bottom-left at origin, tall leg on left,
+        // low arm extending to x=85 along y=0..20). Signed CCW area is positive.
+        let l_shape_3d: &[(f64, f64, f64)] = &[
+            (0.0, 0.0, 0.0),
+            (85.0, 0.0, 0.0),
+            (85.0, 20.0, 0.0),
+            (30.0, 20.0, 0.0),
+            (30.0, 54.0, 0.0),
+            (0.0, 54.0, 0.0),
+        ];
+
+        for raw_normal in [(0.0, 0.0, -1.0), (0.0, 0.0, 1.0)] {
+            let axis = canonical_plate_axis(raw_normal);
+            let (x_axis, y_axis) = plate_projection_frame(axis);
+            let pts: Vec<[f64; 2]> = l_shape_3d
+                .iter()
+                .map(|&p| [dot(p, x_axis), dot(p, y_axis)])
+                .collect();
+
+            let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let max_x = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (max_x - min_x - 85.0).abs() < 1e-9 && (max_y - min_y - 54.0).abs() < 1e-9,
+                "expected 85x54 landscape bounds for raw_normal={:?}, got {}x{}",
+                raw_normal,
+                max_x - min_x,
+                max_y - min_y
+            );
+
+            // Right-reading check: CCW polygon stays positive area (not mirrored)
+            // and the tall leg remains at x=0..30, y=0..54 (not flipped left/right or rotated).
+            assert!(
+                _area(&pts) > 0.0,
+                "polygon was mirror-reversed for raw_normal={:?}",
+                raw_normal
+            );
+            assert!((pts[1][0] - 85.0).abs() < 1e-9 && pts[1][1].abs() < 1e-9);
+            assert!((pts[4][0] - 30.0).abs() < 1e-9 && (pts[4][1] - 54.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn flat_sheet_metal_box_preserves_xy_landscape_orientation() {
+        use sc_occ::solidcore_ops::make_box;
+        use std::sync::Arc;
+
+        let body = make_box([0.0, 0.0, 0.0], [85.0, 54.0, 2.0]).expect("make_box");
+        let (record, _order) = body.to_record().expect("to_record");
+        let brep = Arc::new(record);
+
+        let geom = crate::load_geometry_from_solidcore_brep(
+            Arc::clone(&brep),
+            "card_85x54.step",
+            Some("card-sha".into()),
+            None,
+        )
+        .expect("load_geometry_from_solidcore_brep");
+        let unfold = crate::unfold_solidcore_brep(Arc::clone(&brep), "card_85x54.step", None)
+            .expect("unfold_solidcore_brep");
+        let sm = crate::sheet_metal::analyze_sheet_metal(
+            &geom,
+            Some(&unfold.details),
+            None,
+            "mild_steel",
+            None,
+        );
+        let pattern = sm
+            .get("blanks")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|b| b.get("flat_pattern"))
+            .and_then(Value::as_object)
+            .expect("0-bend flat plate should produce flat_pattern");
+        let (w, h) = _plate_sides(pattern).expect("outer_contour bounds");
+        assert!(
+            (w - 85.0).abs() < 1e-3 && (h - 54.0).abs() < 1e-3,
+            "expected 85x54 upright landscape flat pattern, got {w}x{h}"
+        );
+    }
 }
