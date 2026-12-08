@@ -2430,7 +2430,13 @@ pub fn _tailstock_decision(
         return Ok(None);
     }
     if !has_blocker && use_ts && hole.is_none() {
-        let pilot = ts::centre_pilot(features)?;
+        let rows = tool_rows(machine)?;
+        let req_material = request.get("material");
+        let pilot = if in_bore.is_some() {
+            ts::centre_in_bore_pilot_for_rows(&blocking, &rows, req_material)
+        } else {
+            ts::centre_pilot_for_rows(features, &rows, req_material, choice == "remove")?
+        };
         decision.insert(
             "centre_pilot_mm".to_string(),
             pilot.map(Value::from).unwrap_or(Value::Null),
@@ -2487,6 +2493,9 @@ pub fn _tailstock_decision(
     }
     decision.insert("limits".to_string(), Value::Object(limits));
     decision.insert("choice".to_string(), Value::String(choice));
+    if let Some(mat) = request.get("material") {
+        decision.insert("material".to_string(), mat.clone());
+    }
     decision.insert(
         "hole".to_string(),
         hole.map(Value::Object).unwrap_or(Value::Null),
@@ -2571,21 +2580,13 @@ pub fn _tailstock_targets(
         return Ok(None);
     }
 
-    let in_bore_none = decision.get("in_bore").is_none_or(|v| v.is_null());
-    let pilot = if in_bore_none {
-        val_f64(decision.get("centre_pilot_mm"))
-            .filter(|&v| v > 0.0)
-            .unwrap_or(ts::CENTRE_HOLE_PILOT_DIAMETER_MM)
-    } else {
-        ts::CENTRE_HOLE_PILOT_DIAMETER_MM
-    };
+    let pilot = val_f64(decision.get("centre_pilot_mm"))
+        .filter(|&v| v > 0.0)
+        .unwrap_or(ts::CENTRE_HOLE_PILOT_DIAMETER_MM);
+    let mat = decision.get("material");
     let rows: Vec<JsonMap<String, Value>> = tool_rows(machine)?
         .into_iter()
-        .filter(|r| {
-            r.get("tool_kind").and_then(|v| v.as_str()) == Some("centre_drill")
-                && val_f64(r.get("drill_dia_mm")).is_some_and(|d| (d - pilot).abs() < 1e-12)
-                && val_f64(r.get("countersink_angle_deg")).is_some_and(|a| (a - 60.0).abs() < 1e-12)
-        })
+        .filter(|r| ts::centre_drill_row_matches(r, pilot, mat))
         .collect();
     if rows.is_empty() {
         return Err(TailstockTargetError::CentreDrillMissing(
@@ -2682,10 +2683,9 @@ pub fn _centre_in_bore_task(
     let turned: Vec<&&JsonMap<String, Value>> = inside
         .iter()
         .filter(|t| {
-            !matches!(
-                t.get("strategy").and_then(|v| v.as_str()),
-                Some("pilot_drilling" | "tapping")
-            )
+            let fid = t.get("feature_id").and_then(|v| v.as_str()).unwrap_or("");
+            let feat = by_id.get(fid).copied().unwrap_or(&empty_feat);
+            !ts::safe_inside_task_after_retract(t, feat, tail)
         })
         .collect();
     if !turned.is_empty() {

@@ -58,6 +58,7 @@ pub const CENTRE_HOLE_COUNTERSINK_DIAMETER_MM: f64 = 4.25;
 pub const FORM_A_COUNTERSINK_MM: [(f64, f64); 4] =
     [(1.0, 2.12), (1.25, 2.65), (1.6, 3.35), (2.0, 4.25)];
 pub const FACE_MARGIN_MM: f64 = 0.5;
+pub const SMALL_FACE_MARGIN_MM: f64 = 0.25;
 pub const EXTRA_STOCK_MIN_MM: f64 = 6.0;
 pub const EXTRA_PREFIX: &str = "extra_stock:";
 
@@ -378,7 +379,31 @@ fn section_spans(features: &[JsonMap<String, Value>]) -> ScResult<Vec<(f64, f64,
         let min_z = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
         let max_z = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let min_r = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        out.push((min_z, max_z, 2.0 * min_r, false));
+        // A front-end cone/taper narrowing toward `front` carries zero bending moment at its
+        // small tip: along `r(u) = r_tip + k*u` (`u = front - z >= 0`), the cantilever ratio
+        // `u / (2*r(u))` is strictly increasing in `u` and peaks at the cone base `z = min_z`.
+        // Evaluating the full jaw cantilever on the tip diameter (e.g. a Ø4 cone pin tapering
+        // to Ø0.5 or Ø0) would wildly inflate slenderness or zero out `min_d`.
+        let r_at_min_z = points
+            .iter()
+            .filter(|p| (p.0 - min_z).abs() < 1e-6)
+            .map(|p| p.1)
+            .fold(f64::INFINITY, f64::min);
+        let r_at_max_z = points
+            .iter()
+            .filter(|p| (p.0 - max_z).abs() < 1e-6)
+            .map(|p| p.1)
+            .fold(f64::INFINITY, f64::min);
+        let governing_r = if (max_z - front).abs() < 1e-6
+            && r_at_min_z.is_finite()
+            && r_at_max_z.is_finite()
+            && r_at_max_z < r_at_min_z - 1e-6
+        {
+            r_at_min_z
+        } else {
+            min_r
+        };
+        out.push((min_z, max_z, 2.0 * governing_r, false));
     }
     Ok(out)
 }
@@ -511,8 +536,137 @@ pub fn free_end_holes(
     (usable.into_iter().next(), Vec::new())
 }
 
-// py: lathe_cam/tailstock.py::centre_in_bore @ 7781531da458
-pub fn centre_in_bore(blocking_holes: &[JsonMap<String, Value>]) -> Option<JsonMap<String, Value>> {
+/// Standard DIN 333 Form A plunge depth (mm) for a given pilot diameter.
+pub fn form_a_plunge_mm(pilot_mm: f64) -> f64 {
+    let cs = countersink_mm(pilot_mm);
+    let pilot_len = if (pilot_mm - 2.0).abs() < 1e-6 {
+        2.5
+    } else {
+        py_round(1.24 * pilot_mm, 2)
+    };
+    pilot_len
+        + (cs - pilot_mm) / 2.0 / (CENTRE_HOLE_COUNTERSINK_ANGLE_DEG / 2.0).to_radians().tan()
+}
+
+/// Returns true when a tool row is a DIN 333 Form A (60°) centre drill matching `pilot_mm`
+/// and (when provided) compatible with `material`.
+pub fn centre_drill_row_matches(
+    row: &JsonMap<String, Value>,
+    pilot_mm: f64,
+    material: Option<&Value>,
+) -> bool {
+    if row.get("tool_kind").and_then(Value::as_str) != Some("centre_drill") {
+        return false;
+    }
+    let std_str = row.get("standard").and_then(Value::as_str).unwrap_or("");
+    if std_str.contains("form B") || std_str.contains("form R") {
+        return false;
+    }
+    if !opt_num_f64(row.get("drill_dia_mm")).is_some_and(|d| (d - pilot_mm).abs() < 1e-12) {
+        return false;
+    }
+    if !opt_num_f64(row.get("countersink_angle_deg")).is_some_and(|a| (a - 60.0).abs() < 1e-12) {
+        return false;
+    }
+    if let Some(mat) = material.filter(|v| !v.is_null()) {
+        if !crate::material_classes::materials_match(row, mat) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Minimum inner radius of a bore polyline at axial coordinate `z`.
+fn bore_radius_at_z(points: &[(f64, f64)], z: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let z_lo = a.0.min(b.0);
+        let z_hi = a.0.max(b.0);
+        if z < z_lo - 1e-7 || z > z_hi + 1e-7 {
+            continue;
+        }
+        let r = if (b.0 - a.0).abs() < 1e-9 {
+            a.1.min(b.1)
+        } else {
+            let t = ((z - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+            a.1 + t * (b.1 - a.1)
+        };
+        best = Some(best.map_or(r, |cur| cur.min(r)));
+    }
+    best
+}
+
+/// Returns true if a Form A centre hole of `pilot_mm` drilled into solid bar at the bore's
+/// front mouth is strictly enclosed (both radially and axially) by `bore`, so machining the
+/// final bore completely obliterates the centre hole without leaving any witness scar.
+pub fn bore_encloses_form_a(bore: &JsonMap<String, Value>, pilot_mm: f64) -> bool {
+    let cs_r = countersink_mm(pilot_mm) / 2.0;
+    let pilot_r = pilot_mm / 2.0;
+    let tan30 = (CENTRE_HOLE_COUNTERSINK_ANGLE_DEG / 2.0).to_radians().tan();
+    let cs_depth = (cs_r - pilot_r) / tan30;
+    let plunge = form_a_plunge_mm(pilot_mm);
+    let point_h = pilot_r / (59.0_f64).to_radians().tan();
+    let centre_r_at_depth = |d: f64| -> f64 {
+        if d <= 0.0 {
+            cs_r
+        } else if d <= cs_depth {
+            cs_r - d * tan30
+        } else if d <= plunge - point_h {
+            pilot_r
+        } else if d < plunge {
+            pilot_r * (plunge - d) / point_h
+        } else {
+            0.0
+        }
+    };
+
+    let pts = points_zr(bore);
+    if pts.len() >= 2 {
+        let z_top = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let z_bot = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        if z_top - z_bot < plunge + 1e-6 {
+            return false;
+        }
+        let mut depths = vec![0.0, cs_depth, (plunge - point_h).max(0.0), plunge - 1e-4];
+        for &(z, _) in &pts {
+            let d = z_top - z;
+            if d > 1e-6 && d < plunge - 1e-6 {
+                depths.push(d);
+            }
+        }
+        for d in depths {
+            let z = z_top - d;
+            let Some(br) = bore_radius_at_z(&pts, z) else {
+                return false;
+            };
+            if br <= centre_r_at_depth(d) + 1e-6 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Fallback for minimal bore features without `points_zr` (e.g. unit-test stubs).
+    let cyl = crate::turning_features::drill_cylinder(bore);
+    let min_dia = if val_is_truthy(cyl.get("diameter_min_mm")) {
+        val_f64(cyl.get("diameter_min_mm")).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    if min_dia <= countersink_mm(pilot_mm) + 1e-6 {
+        return false;
+    }
+    if let (Some(z0), Some(z1)) = (opt_num_f64(bore.get("z0_mm")), opt_num_f64(bore.get("z1_mm"))) {
+        if (z1 - z0).abs() < plunge + 1e-6 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Largest DIN 333 Form A pilot diameter (mm) completely enclosed by all `blocking_holes`.
+pub fn centre_in_bore_pilot(blocking_holes: &[JsonMap<String, Value>]) -> Option<f64> {
     if blocking_holes.is_empty()
         || blocking_holes
             .iter()
@@ -520,20 +674,47 @@ pub fn centre_in_bore(blocking_holes: &[JsonMap<String, Value>]) -> Option<JsonM
     {
         return None;
     }
-    let min_dia = blocking_holes
-        .iter()
-        .map(|f| {
-            let cyl = crate::turning_features::drill_cylinder(f);
-            if val_is_truthy(cyl.get("diameter_min_mm")) {
-                val_f64(cyl.get("diameter_min_mm")).unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        })
-        .fold(f64::INFINITY, f64::min);
-    if min_dia <= CENTRE_HOLE_COUNTERSINK_DIAMETER_MM + 1e-9 {
+    let mut sizes = FORM_A_COUNTERSINK_MM.to_vec();
+    sizes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (pilot, _) in sizes {
+        if blocking_holes.iter().all(|f| bore_encloses_form_a(f, pilot)) {
+            return Some(pilot);
+        }
+    }
+    None
+}
+
+/// Largest DIN 333 Form A pilot diameter (mm) enclosed by all `blocking_holes` that also has
+/// a material-compatible Form A centre drill in `rows`, falling back to `centre_in_bore_pilot`.
+pub fn centre_in_bore_pilot_for_rows(
+    blocking_holes: &[JsonMap<String, Value>],
+    rows: &[JsonMap<String, Value>],
+    material: Option<&Value>,
+) -> Option<f64> {
+    if blocking_holes.is_empty()
+        || blocking_holes
+            .iter()
+            .any(|f| f.get("kind").and_then(Value::as_str) != Some("bore"))
+    {
         return None;
     }
+    let mut sizes = FORM_A_COUNTERSINK_MM.to_vec();
+    sizes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (pilot, _) in &sizes {
+        if blocking_holes.iter().all(|f| bore_encloses_form_a(f, *pilot))
+            && rows
+                .iter()
+                .any(|r| centre_drill_row_matches(r, *pilot, material))
+        {
+            return Some(*pilot);
+        }
+    }
+    centre_in_bore_pilot(blocking_holes)
+}
+
+// py: lathe_cam/tailstock.py::centre_in_bore @ 7781531da458
+pub fn centre_in_bore(blocking_holes: &[JsonMap<String, Value>]) -> Option<JsonMap<String, Value>> {
+    centre_in_bore_pilot(blocking_holes)?;
     let mut best = &blocking_holes[0];
     let mut best_z1 = if val_is_truthy(best.get("z1_mm")) {
         val_f64(best.get("z1_mm")).unwrap_or(0.0)
@@ -561,6 +742,8 @@ pub fn in_bore_centre(
     bore: &JsonMap<String, Value>,
 ) -> ScResult<JsonMap<String, Value>> {
     let plunge = drill_plunge(row)?;
+    let pilot = opt_num_f64(row.get("drill_dia_mm")).unwrap_or(CENTRE_HOLE_PILOT_DIAMETER_MM);
+    let cs = countersink_mm(pilot);
     let mut out = JsonMap::new();
     out.insert(
         "feature_id".to_string(),
@@ -569,14 +752,8 @@ pub fn in_bore_centre(
     out.insert("kind".to_string(), Value::String("centre_hole".to_string()));
     out.insert("openings".to_string(), Value::Array(vec![Value::from(1)]));
     out.insert("centre_form".to_string(), Value::String("A".to_string()));
-    out.insert(
-        "pilot_diameter_mm".to_string(),
-        Value::from(CENTRE_HOLE_PILOT_DIAMETER_MM),
-    );
-    out.insert(
-        "diameter_max_mm".to_string(),
-        Value::from(CENTRE_HOLE_COUNTERSINK_DIAMETER_MM),
-    );
+    out.insert("pilot_diameter_mm".to_string(), Value::from(pilot));
+    out.insert("diameter_max_mm".to_string(), Value::from(cs));
     out.insert("z0_mm".to_string(), Value::from(front_z - plunge));
     out.insert("z1_mm".to_string(), Value::from(front_z));
     Ok(out)
@@ -719,12 +896,69 @@ pub fn centre_pilot(features: &[JsonMap<String, Value>]) -> ScResult<Option<f64>
     };
     let mut sizes = FORM_A_COUNTERSINK_MM.to_vec();
     sizes.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (pilot, cs) in sizes {
+    for (pilot, cs) in &sizes {
         if radius >= cs / 2.0 + FACE_MARGIN_MM - 1e-9 {
-            return Ok(Some(pilot));
+            return Ok(Some(*pilot));
         }
     }
+    // Small chamfered pins (e.g. Ø4 pin with a 0.5 mm end chamfer -> Ø3.0 mm flat face)
+    // still retain >= 0.25 mm radial land around an A1.0 countersink (Ø2.12 mm).
+    let (smallest_pilot, smallest_cs) = FORM_A_COUNTERSINK_MM[0];
+    if radius >= smallest_cs / 2.0 + SMALL_FACE_MARGIN_MM - 1e-9 {
+        return Ok(Some(smallest_pilot));
+    }
     Ok(None)
+}
+
+/// Largest DIN 333 Form A pilot diameter (mm) fitting the free-end face that also has a
+/// material-compatible Form A centre drill in `rows`, falling back to `centre_pilot`.
+/// When `for_remove` is true (`options.centre_hole == "remove"`), also requires room for the
+/// sacrificial extra-stock step (`extra_stock_radius`).
+pub fn centre_pilot_for_rows(
+    features: &[JsonMap<String, Value>],
+    rows: &[JsonMap<String, Value>],
+    material: Option<&Value>,
+    for_remove: bool,
+) -> ScResult<Option<f64>> {
+    let Some(radius) = front_face_radius(features)? else {
+        return Ok(None);
+    };
+    let fits = |pilot: f64, cs: f64, margin: f64| -> bool {
+        if radius < cs / 2.0 + margin - 1e-9 {
+            return false;
+        }
+        if for_remove && extra_stock_radius(features, Some(pilot)).is_err() {
+            return false;
+        }
+        true
+    };
+    let mut sizes = FORM_A_COUNTERSINK_MM.to_vec();
+    sizes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (pilot, cs) in &sizes {
+        if fits(*pilot, *cs, FACE_MARGIN_MM)
+            && rows
+                .iter()
+                .any(|r| centre_drill_row_matches(r, *pilot, material))
+        {
+            return Ok(Some(*pilot));
+        }
+    }
+    let (smallest_pilot, smallest_cs) = FORM_A_COUNTERSINK_MM[0];
+    if fits(smallest_pilot, smallest_cs, SMALL_FACE_MARGIN_MM)
+        && rows
+            .iter()
+            .any(|r| centre_drill_row_matches(r, smallest_pilot, material))
+    {
+        return Ok(Some(smallest_pilot));
+    }
+    if for_remove {
+        for (pilot, cs) in &sizes {
+            if fits(*pilot, *cs, FACE_MARGIN_MM) {
+                return Ok(Some(*pilot));
+            }
+        }
+    }
+    centre_pilot(features)
 }
 
 // py: lathe_cam/tailstock.py::drill_plunge @ 6ff8824eaba7
@@ -1039,7 +1273,8 @@ pub fn extra_stock_radius(
     let pilot = pilot_mm.unwrap_or(CENTRE_HOLE_PILOT_DIAMETER_MM);
     let minimum = countersink_mm(pilot) / 2.0 + FACE_MARGIN_MM;
     match radius {
-        Some(r) if r - 1.0 >= minimum => Ok(r - 1.0),
+        Some(r) if r - 1.0 >= minimum - 1e-9 => Ok(r - 1.0),
+        Some(r) if r - 0.2 >= minimum - 1e-9 => Ok(py_round(r - 0.2, 6)),
         _ => Err(ScError::ValueError(
             "The free end face is too small for the extra stock of the centre hole option remove."
                 .to_string(),
@@ -1236,11 +1471,96 @@ pub fn is_front_face(
 
 // py: lathe_cam/tailstock.py::inside_task @ 897aa2aa6b1f
 pub fn inside_task(task: &JsonMap<String, Value>, feature: &JsonMap<String, Value>) -> bool {
-    (matches!(
-        task.get("strategy").and_then(Value::as_str),
-        Some("pilot_drilling" | "tapping")
-    ) && !val_is_truthy(task.get("centre_hole")))
+    let strategy = task.get("strategy").and_then(Value::as_str);
+    let op_kind = task.get("operation_kind").and_then(Value::as_str).unwrap_or("");
+    (matches!(strategy, Some("pilot_drilling" | "tapping"))
+        && !val_is_truthy(task.get("centre_hole")))
+        || strategy == Some("boring")
+        || op_kind.starts_with("id_")
         || feature.get("side").and_then(Value::as_str) == Some("id")
+}
+
+/// Returns true when an internal operation planned after tailstock retract (in `centre_in_bore`
+/// mode) is safe without live-centre support.
+///
+/// - Axial drilling (`pilot_drilling`: spot drill, twist drill, flat-bottom drill, reamer) and
+///   rigid `tapping` produce balanced radial loads and are always safe.
+/// - Entry chamfers (`kind == "chamfer"` or axial length <= 3 mm) exert negligible radial force.
+/// - Light/blind internal boring, profiling (counterbores, step faces), and single-point
+///   internal threading (`g76`) are safe when the shaft retains adequate wall thickness
+///   (`wall >= 1.5 mm` and `bore_dia <= 0.75 * shaft_od`) and is not a deep unsupported
+///   through-bore (`!(is_through && depth > 2.5 * shaft_od)`).
+/// - Thin-walled hollow tubes, deep unsupported through-bores, and internal grooving remain
+///   blocked.
+pub fn safe_inside_task_after_retract(
+    task: &JsonMap<String, Value>,
+    feature: &JsonMap<String, Value>,
+    tail: &JsonMap<String, Value>,
+) -> bool {
+    let strategy = task.get("strategy").and_then(Value::as_str).unwrap_or("");
+    let measured = tail.get("measured").and_then(Value::as_object);
+    let shaft_od = measured
+        .and_then(|m| opt_num_f64(m.get("governing_diameter_mm")))
+        .or_else(|| measured.and_then(|m| opt_num_f64(m.get("smallest_od_mm"))))
+        .unwrap_or(0.0);
+    let pts = points_zr(feature);
+    let (z0, z1, max_r) = if !pts.is_empty() {
+        (
+            pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
+            pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+        )
+    } else {
+        (
+            opt_num_f64(feature.get("z0_mm")).unwrap_or(0.0),
+            opt_num_f64(feature.get("z1_mm")).unwrap_or(0.0),
+            opt_num_f64(feature.get("diameter_max_mm")).unwrap_or(0.0) / 2.0,
+        )
+    };
+    let bore_dia = 2.0 * max_r;
+    let is_through = feature.get("topology").and_then(Value::as_str) == Some("through")
+        || openings_vec(feature).len() >= 2
+        || tail
+            .get("in_bore")
+            .and_then(Value::as_object)
+            .is_some_and(|ib| {
+                let ib_through = ib.get("topology").and_then(Value::as_str) == Some("through")
+                    || openings_vec(ib).len() >= 2;
+                let ib_z0 = opt_num_f64(ib.get("z0_mm")).unwrap_or(z0);
+                ib_through && (z0 - ib_z0).abs() <= 1.0
+            });
+    // Thin-walled hollow tubes (> 75% bore-to-OD ratio or < 1.5 mm radial wall all the way through
+    // on a slender shaft) remain unsafe to machine unsupported after tailstock retract.
+    if is_through && shaft_od > 1e-6 && bore_dia > 0.0 {
+        let wall_mm = (shaft_od - bore_dia) / 2.0;
+        if bore_dia > 0.75 * shaft_od + 1e-6 || wall_mm < 1.5 - 1e-6 {
+            return false;
+        }
+    }
+    if matches!(strategy, "pilot_drilling" | "tapping") {
+        return true;
+    }
+    if !matches!(strategy, "boring" | "profile" | "g76") {
+        return false;
+    }
+    if feature.get("kind").and_then(Value::as_str) == Some("chamfer") {
+        return true;
+    }
+    let cut_depth = (z1 - z0).abs();
+    if cut_depth > 0.0 && cut_depth <= 3.0 + 1e-6 {
+        return true;
+    }
+    if shaft_od <= 1e-6 {
+        return false;
+    }
+    let wall_mm = (shaft_od - bore_dia) / 2.0;
+    if bore_dia > 0.75 * shaft_od + 1e-6 || wall_mm < 1.5 - 1e-6 {
+        return false;
+    }
+    if is_through && cut_depth > 2.5 * shaft_od + 1e-6 {
+        return false;
+    }
+    true
 }
 
 // py: lathe_cam/tailstock.py::order_operations @ 8fd172e83a43
@@ -1515,5 +1835,509 @@ mod tests {
         let gov_d = val_f64(res.get("governing_diameter_mm")).unwrap();
         assert!((gov_d - 9.0).abs() < 1e-6, "expected Ø9 stem to govern, got Ø{gov_d} (L/D={ld})");
         assert!(ld <= 15.0, "expected poppet valve to remain within tailstock limit 15.0, got {ld}");
+    }
+
+    fn make_bore_poly(pts: &[(f64, f64)], topology: &str, openings: &[i64]) -> JsonMap<String, Value> {
+        let z0 = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let z1 = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_r = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_r = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let mut m = JsonMap::new();
+        m.insert("feature_id".to_string(), Value::String("bore:test".to_string()));
+        m.insert("kind".to_string(), Value::String("bore".to_string()));
+        m.insert("side".to_string(), Value::String("id".to_string()));
+        m.insert("topology".to_string(), Value::String(topology.to_string()));
+        m.insert(
+            "openings".to_string(),
+            Value::Array(openings.iter().map(|&o| Value::from(o)).collect()),
+        );
+        m.insert("z0_mm".to_string(), Value::from(z0));
+        m.insert("z1_mm".to_string(), Value::from(z1));
+        m.insert("diameter_min_mm".to_string(), Value::from(2.0 * min_r));
+        m.insert("diameter_max_mm".to_string(), Value::from(2.0 * max_r));
+        m.insert(
+            "points_zr".to_string(),
+            Value::Array(
+                pts.iter()
+                    .map(|&(z, r)| serde_json::json!([z, r]))
+                    .collect(),
+            ),
+        );
+        m
+    }
+
+    #[test]
+    fn centre_in_bore_selects_fitting_form_a_sizes_and_rejects_unsafe_holes() {
+        // M8 blind hole (Ø6.8 x 16 + 45° entry chamfer to Ø8.5 + 118° drill point) -> Form A2.0
+        let m8 = make_bore_poly(
+            &[(-18.04, 0.0), (-16.0, 3.4), (-0.85, 3.4), (0.0, 4.25)],
+            "blind",
+            &[1],
+        );
+        assert_eq!(centre_in_bore_pilot(&[m8.clone()]), Some(2.0));
+        assert!(centre_in_bore(&[m8]).is_some());
+
+        // M5 blind hole (Ø4.2 x 12) -> Form A1.6 (cs 3.35 < 4.2)
+        let m5 = make_bore_poly(&[(-13.26, 0.0), (-12.0, 2.1), (0.0, 2.1)], "blind", &[1]);
+        assert_eq!(centre_in_bore_pilot(&[m5]), Some(1.6));
+
+        // M4 blind hole (Ø3.3 x 10) -> Form A1.25 (cs 2.65 < 3.3)
+        let m4 = make_bore_poly(&[(-11.0, 0.0), (-10.0, 1.65), (0.0, 1.65)], "blind", &[1]);
+        assert_eq!(centre_in_bore_pilot(&[m4]), Some(1.25));
+
+        // M3 blind hole (Ø2.5 x 8) -> Form A1.0 (cs 2.12 < 2.5)
+        let m3 = make_bore_poly(&[(-8.75, 0.0), (-8.0, 1.25), (0.0, 1.25)], "blind", &[1]);
+        assert_eq!(centre_in_bore_pilot(&[m3]), Some(1.0));
+
+        // Stepped counterbore (Ø16 x 6 + Ø10 x 20 + drill point to R=0) -> Form A2.0
+        let stepped = make_bore_poly(
+            &[
+                (-23.0, 0.0),
+                (-20.0, 5.0),
+                (-6.0, 5.0),
+                (-6.0, 8.0),
+                (0.0, 8.0),
+            ],
+            "blind",
+            &[1],
+        );
+        assert_eq!(centre_in_bore_pilot(&[stepped.clone()]), Some(2.0));
+        assert!(centre_in_bore(&[stepped]).is_some());
+
+        // Tiny Ø2.0 x 10 hole -> A1.0 countersink Ø2.12 would mar finished hole -> None
+        let tiny = make_bore_poly(&[(-10.6, 0.0), (-10.0, 1.0), (0.0, 1.0)], "blind", &[1]);
+        assert_eq!(centre_in_bore_pilot(&[tiny.clone()]), None);
+        assert!(centre_in_bore(&[tiny]).is_none());
+
+        // Shallow Ø10 x 2.0 recess -> A1.0 plunge 2.21 mm would poke past floor -> None
+        let shallow = make_bore_poly(&[(-2.0, 0.0), (-2.0, 5.0), (0.0, 5.0)], "blind", &[1]);
+        assert_eq!(centre_in_bore_pilot(&[shallow.clone()]), None);
+        assert!(centre_in_bore(&[shallow]).is_none());
+    }
+
+    #[test]
+    fn in_bore_centre_uses_selected_form_a_row_dimensions() {
+        let mut row = JsonMap::new();
+        row.insert("drill_dia_mm".to_string(), Value::from(1.25));
+        row.insert("pilot_length_mm".to_string(), Value::from(1.55));
+        row.insert("countersink_angle_deg".to_string(), Value::from(60.0));
+        let bore = make_bore_poly(&[(-10.0, 1.65), (0.0, 1.65)], "blind", &[1]);
+        let cf = in_bore_centre(&row, 0.0, &bore).unwrap();
+        assert_eq!(val_f64(cf.get("pilot_diameter_mm")).unwrap(), 1.25);
+        assert_eq!(val_f64(cf.get("diameter_max_mm")).unwrap(), 2.65);
+        let rec = hole_record(&cf, false).unwrap();
+        assert_eq!(rec.get("designation").and_then(Value::as_str), Some("A1.25"));
+    }
+
+    #[test]
+    fn safe_inside_task_after_retract_allows_end_bores_but_blocks_thin_hollow_tubes() {
+        let mut tail = JsonMap::new();
+        tail.insert(
+            "measured".to_string(),
+            serde_json::json!({
+                "governing_diameter_mm": 28.0,
+                "smallest_od_mm": 28.0,
+                "slenderness": 3.96
+            }),
+        );
+        // Blind Ø16 x 20 bore on Ø28 punch -> safe (wall 6 mm, ratio 0.57)
+        let punch_bore = make_bore_poly(&[(-20.0, 8.0), (0.0, 8.0)], "blind", &[1]);
+        let mut boring_op = JsonMap::new();
+        boring_op.insert("strategy".to_string(), Value::String("boring".to_string()));
+        assert!(safe_inside_task_after_retract(&boring_op, &punch_bore, &tail));
+
+        // Entry chamfer on M8 hole -> safe
+        let mut chamfer_feat = JsonMap::new();
+        chamfer_feat.insert("kind".to_string(), Value::String("chamfer".to_string()));
+        chamfer_feat.insert("side".to_string(), Value::String("id".to_string()));
+        chamfer_feat.insert(
+            "points_zr".to_string(),
+            serde_json::json!([[-0.85, 3.4], [0.0, 4.25]]),
+        );
+        let mut prof_op = JsonMap::new();
+        prof_op.insert("strategy".to_string(), Value::String("profile".to_string()));
+        assert!(safe_inside_task_after_retract(&prof_op, &chamfer_feat, &tail));
+
+        // Thin-walled Ø20 OD x Ø16 ID x 100 mm hollow tube -> BLOCKED
+        let mut tube_tail = JsonMap::new();
+        tube_tail.insert(
+            "measured".to_string(),
+            serde_json::json!({
+                "governing_diameter_mm": 20.0,
+                "smallest_od_mm": 20.0,
+                "slenderness": 5.3
+            }),
+        );
+        let thin_tube = make_bore_poly(&[(-100.0, 8.0), (0.0, 8.0)], "through", &[-1, 1]);
+        assert!(!safe_inside_task_after_retract(&boring_op, &thin_tube, &tube_tail));
+
+        // Deep Ø20 OD x Ø12 ID x 100 mm through-bore -> BLOCKED (depth 100 > 2.5 * 20)
+        let deep_through = make_bore_poly(&[(-100.0, 6.0), (0.0, 6.0)], "through", &[-1, 1]);
+        assert!(!safe_inside_task_after_retract(&boring_op, &deep_through, &tube_tail));
+
+        // Internal grooving after retract -> BLOCKED
+        let mut groove_op = JsonMap::new();
+        groove_op.insert("strategy".to_string(), Value::String("groove".to_string()));
+        assert!(!safe_inside_task_after_retract(&groove_op, &punch_bore, &tail));
+    }
+
+    #[test]
+    fn slenderness_and_centre_pilot_handle_4mm_cone_pin() {
+        // Stubby Ø4 x 10 cone-tip pin (taper from Ø4 to Ø0.5 at front): must evaluate at Ø4 base.
+        let stubby_pin = vec![
+            make_od_line(-10.0, 2.0, -2.5, 2.0, "cylinder"),
+            make_od_line(-2.5, 2.0, 0.0, 0.25, "taper"),
+        ];
+        let mut stock = JsonMap::new();
+        stock.insert("length_mm".to_string(), Value::from(34.0));
+        stock.insert("grip_mm".to_string(), Value::from(22.0));
+        let res = slenderness(&stubby_pin, &stock).unwrap().unwrap();
+        let gov_d = val_f64(res.get("governing_diameter_mm")).unwrap();
+        let ld = val_f64(res.get("slenderness")).unwrap();
+        assert!((gov_d - 4.0).abs() < 1e-6, "expected Ø4 base, got Ø{gov_d}");
+        assert!(ld <= 3.5, "expected stubby cone pin under chuck-only limit, got L/D={ld}");
+
+        // Flat Ø4 face -> A1.25 pilot, and extra_stock_radius works with A1.0.
+        let mut flat_wall = JsonMap::new();
+        flat_wall.insert("side".to_string(), Value::String("radial_wall".to_string()));
+        flat_wall.insert("kind".to_string(), Value::String("face".to_string()));
+        flat_wall.insert("points_zr".to_string(), serde_json::json!([[0.0, 0.0], [0.0, 2.0]]));
+        let pin_feats = vec![make_od_line(-24.0, 2.0, 0.0, 2.0, "cylinder"), flat_wall];
+        assert_eq!(centre_pilot(&pin_feats).unwrap(), Some(1.25));
+        assert_eq!(centre_pilot_for_rows(&pin_feats, &[], None, true).unwrap(), Some(1.0));
+        assert!((extra_stock_radius(&pin_feats, Some(1.0)).unwrap() - 1.8).abs() < 1e-6);
+
+        // Chamfered Ø4 pin with Ø3.0 flat end (r=1.5) -> A1.0 fits with small-face margin.
+        let mut small_wall = JsonMap::new();
+        small_wall.insert("side".to_string(), Value::String("radial_wall".to_string()));
+        small_wall.insert("kind".to_string(), Value::String("face".to_string()));
+        small_wall.insert("points_zr".to_string(), serde_json::json!([[0.0, 0.0], [0.0, 1.5]]));
+        let chamfered_pin = vec![make_od_line(-24.0, 2.0, -0.5, 2.0, "cylinder"), small_wall];
+        assert_eq!(centre_pilot(&chamfered_pin).unwrap(), Some(1.0));
+    }
+
+    fn run_e2e_lathe_profile(
+        name: &str,
+        profile_zr: &[(f64, f64)],
+        material_grade: &str,
+        iso_group: &str,
+    ) -> JsonMap<String, Value> {
+        crate::init_runtime_hooks();
+        let shape = _revolved(profile_zr).expect("revolve profile");
+        let mut writer = STEPControl_Writer::new();
+        writer
+            .Transfer(&shape, STEPControl_AsIs)
+            .expect("transfer shape");
+        let bytes = writer
+            .write_to_bytes(&format!("{name}.step"))
+            .expect("write STEP bytes");
+        let tmp = std::env::temp_dir().join(format!("d2cnc_ts_{name}_{}.step", std::process::id()));
+        std::fs::write(&tmp, &bytes).expect("write temp STEP");
+        let req_val = serde_json::json!({
+            "client_ref": { "purpose": "quote" },
+            "routing": { "family": "turn_mill" },
+            "material": {
+                "family": if iso_group == "M" { "stainless_steel" } else { "steel" },
+                "grade": material_grade,
+                "name": material_grade,
+                "iso_group": iso_group
+            },
+            "machine": {
+                "controller": "syntec_22ta",
+                "nc_dialect": "syntec_22ta_lathe",
+                "max_spindle_rpm": 3500,
+                "turret": { "insert_change_s": 120.0 },
+                "chuck": {
+                    "clamp_force_kn": 35.0,
+                    "min_grip_length_mm": 10.0,
+                    "jaw_count": 3,
+                    "reclamp_s": 45.0,
+                    "work_zero_s": 30.0,
+                    "jaw_sets": ["hard", "soft"],
+                    "soft_jaw_blank": {
+                        "height_mm": 40.0,
+                        "length_mm": 80.0,
+                        "material": "mild_steel"
+                    },
+                    "grip_ranges": [
+                        { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                        { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                        { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                    ]
+                },
+                "tailstock": {
+                    "present": true,
+                    "max_slenderness_chuck_only": 3.5,
+                    "max_slenderness_with_tailstock": 15.0,
+                    "centre_body_diameter_mm": 40.0,
+                    "centre_point_length_mm": 28.0,
+                    "tailstock_stop_s": 30.0,
+                    "centre_type": "live"
+                }
+            },
+            "options": {
+                "plan_only": false,
+                "optimize": { "enabled": false },
+                "procurable_tools": true,
+                "standard_thread_profiles": true
+            }
+        });
+        let req = req_val.as_object().unwrap().clone();
+        let res = crate::v1_engine::run_v1_job(
+            tmp.to_str().unwrap(),
+            &req,
+            None,
+            None,
+            None,
+            None,
+        );
+        let _ = std::fs::remove_file(&tmp);
+        res
+    }
+
+    #[test]
+    fn e2e_pt009047_pillar_shaft_m8_and_m4_end_holes_plan_centre_in_bore() {
+        // 1) PT-009047/PT-009048: Ø16 x 80 SS 304 pillar with M8 blind core hole (Ø6.8 x 16, 118° point)
+        let tip_m8 = -16.0 - 3.4 / (59.0_f64).to_radians().tan();
+        let profile_m8 = [
+            (-80.0, 0.0),
+            (-80.0, 8.0),
+            (0.0, 8.0),
+            (0.0, 3.4),
+            (-16.0, 3.4),
+            (tip_m8, 0.0),
+        ];
+        let res_m8 = run_e2e_lathe_profile("pt009047_pillar_m8", &profile_m8, "304", "M");
+        let verdict_m8 = res_m8.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict_m8,
+            "verified",
+            "PT-009047 pillar with M8 end hole should verify, blockers={:?}",
+            res_m8.get("blockers")
+        );
+        let ch_m8 = res_m8
+            .get("centre_hole")
+            .and_then(Value::as_object)
+            .expect("expected tailstock centre_hole record for M8 pillar");
+        assert_eq!(ch_m8.get("kept").and_then(Value::as_bool), Some(false));
+        assert_eq!(ch_m8.get("designation").and_then(Value::as_str), Some("A2"));
+
+        // Verify complete operation order: centre drill -> engage + OD turning -> retract + end-hole drill
+        let ops = res_m8
+            .get("operations")
+            .and_then(Value::as_array)
+            .expect("expected operations array");
+        let centre_idx = ops
+            .iter()
+            .position(|o| o.get("kind").and_then(Value::as_str) == Some("center_drill"))
+            .expect("expected center_drill operation");
+        let engage_idx = ops
+            .iter()
+            .position(|o| o.get("tailstock_before").and_then(Value::as_str) == Some("engage"))
+            .expect("expected tailstock engage");
+        let retract_idx = ops
+            .iter()
+            .position(|o| o.get("tailstock_before").and_then(Value::as_str) == Some("retract"))
+            .expect("expected tailstock retract");
+        let drill_idx = ops
+            .iter()
+            .position(|o| o.get("kind").and_then(Value::as_str) == Some("drill"))
+            .expect("expected end-hole drill after retract");
+        assert!(
+            centre_idx < engage_idx && engage_idx < retract_idx && retract_idx <= drill_idx,
+            "unexpected op order: centre={centre_idx}, engage={engage_idx}, retract={retract_idx}, drill={drill_idx}"
+        );
+
+        // 2) Smaller M4 blind core hole (Ø3.3 x 12, 135° HSS-Co drill point) in Ø16 x 80 SS 304
+        //    shaft: previously failed because centre_in_bore hardcoded A2.0 (Ø4.25); must now pick
+        //    Form A1.25 (Ø2.65) and verify cleanly.
+        let tip_m4 = -12.0 - 1.65 / (67.5_f64).to_radians().tan();
+        let profile_m4 = [
+            (-80.0, 0.0),
+            (-80.0, 8.0),
+            (0.0, 8.0),
+            (0.0, 1.65),
+            (-12.0, 1.65),
+            (tip_m4, 0.0),
+        ];
+        let res_m4 = run_e2e_lathe_profile("pt009047_pillar_m4", &profile_m4, "304", "M");
+        let verdict_m4 = res_m4.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict_m4,
+            "verified",
+            "pillar with M4 end hole should verify via Form A1.25 centre-in-bore, blockers={:?}",
+            res_m4.get("blockers")
+        );
+        let ch_m4 = res_m4
+            .get("centre_hole")
+            .and_then(Value::as_object)
+            .expect("expected tailstock centre_hole record for M4 pillar");
+        assert_eq!(ch_m4.get("kept").and_then(Value::as_bool), Some(false));
+        assert_eq!(ch_m4.get("designation").and_then(Value::as_str), Some("A1.25"));
+    }
+
+    #[test]
+    fn e2e_pt009053_punch_stepped_end_bore_with_chamfer_plans_cleanly() {
+        // Ø28 x 105 SS 420 punch with blind stepped end bore + 45° entry chamfer
+        // (Ø16 x 6 counterbore with 1x45° chamfer to Ø18 + Ø12 x 20 bore + 118° point)
+        let tip_z = -20.0 - 6.0 / (59.0_f64).to_radians().tan();
+        let profile = [
+            (-105.0, 0.0),
+            (-105.0, 14.0),
+            (0.0, 14.0),
+            (0.0, 9.0),
+            (-1.0, 8.0),
+            (-6.0, 8.0),
+            (-6.0, 6.0),
+            (-20.0, 6.0),
+            (tip_z, 0.0),
+        ];
+        let res = run_e2e_lathe_profile("pt009053_punch_bore", &profile, "420", "M");
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict,
+            "verified",
+            "PT-009053 punch with stepped chamfered end bore should verify, blockers={:?}",
+            res.get("blockers")
+        );
+        let ch = res
+            .get("centre_hole")
+            .and_then(Value::as_object)
+            .expect("expected tailstock centre_hole record");
+        assert_eq!(ch.get("kept").and_then(Value::as_bool), Some(false));
+        let ops = res
+            .get("operations")
+            .and_then(Value::as_array)
+            .expect("expected operations array");
+        let retract_idx = ops
+            .iter()
+            .position(|o| o.get("tailstock_before").and_then(Value::as_str) == Some("retract"))
+            .expect("expected tailstock retract");
+        let has_id_finish_after_retract = ops[retract_idx..]
+            .iter()
+            .any(|o| o.get("kind").and_then(Value::as_str) == Some("id_finish"));
+        assert!(
+            has_id_finish_after_retract,
+            "expected ID finish/chamfering operation after tailstock retract"
+        );
+    }
+
+    #[test]
+    fn e2e_pt008990_ss420_4mm_cone_pin_plans_cleanly() {
+        // 1) Slender Ø4 x 24 SS 420 pin with Ø4 flat free end (previously failed with
+        //    centre_hole_not_standard because A1.25 lacked ISO M stainless support).
+        let slender_pin = [
+            (-24.0, 0.0),
+            (-24.0, 2.0),
+            (0.0, 2.0),
+            (0.0, 0.0),
+        ];
+        let res = run_e2e_lathe_profile("pt008990_slender_4mm", &slender_pin, "420", "M");
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict,
+            "verified",
+            "PT-008990 slender Ø4 SS 420 pin should verify, blockers={:?}",
+            res.get("blockers")
+        );
+        let ch = res
+            .get("centre_hole")
+            .and_then(Value::as_object)
+            .expect("expected A1.25 centre_hole record");
+        assert_eq!(ch.get("designation").and_then(Value::as_str), Some("A1.25"));
+
+        // 2) Slender Ø4 x 24 SS 420 pin with 0.5 mm end chamfer (Ø3.0 flat end -> Form A1.0).
+        let chamfered_pin = [
+            (-24.0, 0.0),
+            (-24.0, 2.0),
+            (-0.5, 2.0),
+            (0.0, 1.5),
+            (0.0, 0.0),
+        ];
+        let res_ch = run_e2e_lathe_profile("pt008990_chamfered_4mm", &chamfered_pin, "420", "M");
+        let verdict_ch = res_ch.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict_ch,
+            "verified",
+            "PT-008990 chamfered Ø4 SS 420 pin should verify via A1.0, blockers={:?}",
+            res_ch.get("blockers")
+        );
+        let ch_small = res_ch
+            .get("centre_hole")
+            .and_then(Value::as_object)
+            .expect("expected A1 centre_hole record");
+        assert_eq!(ch_small.get("designation").and_then(Value::as_str), Some("A1"));
+
+        // 3) Short Ø4 x 7 SS 420 cone-tip pin (cone from Ø4 to Ø0.5 at free end; stick_out=14mm,
+        //    L/D = 14/4 = 3.5 <= 3.5): previously blew up to L/D = 28.0 on the Ø0.5 cone tip;
+        //    must now verify chuck-only cleanly without tailstock.
+        let cone_pin = [
+            (-7.0, 0.0),
+            (-7.0, 2.0),
+            (-2.0, 2.0),
+            (0.0, 0.25),
+            (0.0, 0.0),
+        ];
+        let res2 = run_e2e_lathe_profile("pt008990_cone_4mm", &cone_pin, "420", "M");
+        let verdict2 = res2.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict2,
+            "verified",
+            "PT-008990 Ø4 cone-tip pin should verify chuck-only, blockers={:?}",
+            res2.get("blockers")
+        );
+    }
+
+    #[test]
+    fn e2e_unsafe_tiny_end_hole_and_thin_hollow_tube_stay_blocked() {
+        // 1) Ø16 x 80 SS 304 shaft with tiny Ø1.8 x 10 blind end hole (smaller than A1.0 cs Ø2.12).
+        let tip_z = -10.0 - 0.9 / (59.0_f64).to_radians().tan();
+        let profile = [
+            (-80.0, 0.0),
+            (-80.0, 8.0),
+            (0.0, 8.0),
+            (0.0, 0.9),
+            (-10.0, 0.9),
+            (tip_z, 0.0),
+        ];
+        let res = run_e2e_lathe_profile("unsafe_tiny_hole", &profile, "304", "M");
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_ne!(verdict, "verified", "tiny end hole smaller than A1.0 must remain blocked");
+        let codes: Vec<&str> = res
+            .get("blockers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(
+            codes.contains(&"tailstock_free_end_hole"),
+            "expected tailstock_free_end_hole blocker, got {codes:?}"
+        );
+
+        // 2) Thin-walled hollow tube (Ø20 OD x Ø16 ID x 100 mm through-bore requiring unsupported boring).
+        let tube = [
+            (-100.0, 8.0),
+            (-100.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 8.0),
+        ];
+        let res_tube = run_e2e_lathe_profile("unsafe_hollow_tube", &tube, "304", "M");
+        let verdict_tube = res_tube.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_ne!(
+            verdict_tube, "verified",
+            "thin-walled hollow tube requiring unsupported boring must remain blocked"
+        );
+        let tube_codes: Vec<&str> = res_tube
+            .get("blockers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(
+            tube_codes.contains(&"tailstock_free_end_hole"),
+            "expected tailstock_free_end_hole blocker on hollow tube, got {tube_codes:?}"
+        );
     }
 }

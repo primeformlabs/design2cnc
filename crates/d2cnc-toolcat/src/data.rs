@@ -2401,7 +2401,7 @@ pub fn centre_drills() -> ScResult<Vec<Value>> {
             }
             let opts = RowOptions::new(
                 "HSS",
-                &["P", "K", "N"],
+                &["P", "M", "K", "N"],
                 Some(80.0 + 20.0 * body),
                 Some(&code),
             );
