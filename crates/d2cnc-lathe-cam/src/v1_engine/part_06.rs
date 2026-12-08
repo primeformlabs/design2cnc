@@ -4427,6 +4427,97 @@ pub fn _run(
             Value::Array(sorted.into_iter().map(Value::String).collect()),
         );
     }
+    // Clamp conservative OD roughing axial limits against the full part profile (including
+    // unplanned Setup-1 shoulders, inherited bar-OD steps, and vertical rising radial walls) so
+    // roughing inserts never overrun into adjacent larger-diameter shoulders or pads.
+    if let Some(Value::Array(ops)) = common_request.get_mut("operations") {
+        for op_val in ops.iter_mut() {
+            let Some(op) = op_val.as_object_mut() else {
+                continue;
+            };
+            if op.get("conservative_open_ends").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            let Some(fid) = op.get("feature_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(feat) = features
+                .iter()
+                .find(|f| f.get("feature_id").and_then(|v| v.as_str()) == Some(fid))
+            else {
+                continue;
+            };
+            let fpts = points_zr_of(feat);
+            if fpts.len() < 2 {
+                continue;
+            }
+            let feat_lo = fpts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let feat_hi = fpts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            let feat_r_min = fpts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let feat_r_lo = fpts
+                .iter()
+                .filter(|p| (p.0 - feat_lo).abs() <= 1e-6)
+                .map(|p| p.1)
+                .fold(0.0_f64, f64::max);
+            let feat_r_hi = fpts
+                .iter()
+                .filter(|p| (p.0 - feat_hi).abs() <= 1e-6)
+                .map(|p| p.1)
+                .fold(0.0_f64, f64::max);
+            let Some(lims_arr) = op
+                .get("conservative_axial_limits_mm")
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() == 2)
+            else {
+                continue;
+            };
+            let (Some(mut lim_lo), Some(mut lim_hi)) =
+                (val_f64(lims_arr.first()), val_f64(lims_arr.get(1)))
+            else {
+                continue;
+            };
+            for other in &features {
+                if other.get("feature_id").and_then(|v| v.as_str()) == Some(fid) {
+                    continue;
+                }
+                if !matches!(
+                    other.get("side").and_then(|v| v.as_str()),
+                    Some("od" | "radial_wall")
+                ) {
+                    continue;
+                }
+                let op_pts = points_zr_of(other);
+                for w in op_pts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let seg_r_max = a.1.max(b.1);
+                    if seg_r_max <= feat_r_min + 1e-6 {
+                        continue;
+                    }
+                    let (z0, z1) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
+                    if z0 < feat_lo - 1e-6
+                        || ((z0 - feat_lo).abs() <= 1e-6
+                            && (z1 - feat_lo).abs() <= 1e-6
+                            && seg_r_max > feat_r_lo + 1e-6)
+                    {
+                        lim_lo = lim_lo.max(z1.min(feat_lo));
+                    }
+                    if z1 > feat_hi + 1e-6
+                        || ((z0 - feat_hi).abs() <= 1e-6
+                            && (z1 - feat_hi).abs() <= 1e-6
+                            && seg_r_max > feat_r_hi + 1e-6)
+                    {
+                        lim_hi = lim_hi.min(z0.max(feat_hi));
+                    }
+                }
+            }
+            if lim_lo < lim_hi - 1e-6 {
+                op.insert(
+                    "conservative_axial_limits_mm".to_string(),
+                    Value::Array(vec![Value::from(lim_lo), Value::from(lim_hi)]),
+                );
+            }
+        }
+    }
     common_request.insert("cutting_material".to_string(), material_spec.clone());
     if tail_use {
         if let Some(cs) = tail.get("centre_spec") {

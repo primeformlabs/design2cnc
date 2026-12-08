@@ -427,6 +427,42 @@ pub fn _clip_to_windows(path: &[(f64, f64)], windows: &[(f64, f64)]) -> Vec<Vec<
     pieces
 }
 
+fn push_safe_rapid_entry(
+    moves: &mut Vec<TurningMove>,
+    side: &str,
+    initial: (f64, f64),
+    target_z: f64,
+    clearance_radius: f64,
+) {
+    let z_diff = (initial.0 - target_z).abs() > 1e-9;
+    if side == "od" && z_diff && initial.1 < clearance_radius - 1e-9 {
+        // Lift radially to the OD clearance radius first so the Z rapid never dips diagonally into stock.
+        moves.push(("rapid".to_string(), (initial.0, clearance_radius), None));
+    } else if side == "id" && z_diff && (initial.1 - clearance_radius).abs() > 1e-9 {
+        // Align radially outside the bore mouth before rapiding axially into the bore.
+        moves.push(("rapid".to_string(), (initial.0, clearance_radius), None));
+    }
+    moves.push(("rapid".to_string(), (target_z, clearance_radius), None));
+}
+
+fn push_safe_rapid_exit(
+    moves: &mut Vec<TurningMove>,
+    side: &str,
+    clearance_radius: f64,
+    initial: (f64, f64),
+) {
+    let last_z = moves.last().map(|(_, p, _)| p.0).unwrap_or(initial.0);
+    let z_diff = (initial.0 - last_z).abs() > 1e-9;
+    if side == "od" && z_diff && initial.1 < clearance_radius - 1e-9 {
+        // Return axially along the OD clearance cylinder before dropping radially to `initial`.
+        moves.push(("rapid".to_string(), (initial.0, clearance_radius), None));
+    } else if side == "id" && z_diff && (initial.1 - clearance_radius).abs() > 1e-9 {
+        // Pull axially out of the bore at bore clearance radius before moving radially to `initial`.
+        moves.push(("rapid".to_string(), (initial.0, clearance_radius), None));
+    }
+    moves.push(("rapid".to_string(), initial, None));
+}
+
 // py: lathe_cam/turning_strategies.py::plan_profile @ f61c81cd8a2d
 #[allow(clippy::too_many_arguments)]
 pub fn plan_profile(
@@ -740,8 +776,13 @@ pub fn plan_profile(
                 "conservative roughing requires finite source axial limits".to_string(),
             ));
         }
-        let zmax = -minimum((-1.0, 0.0));
-        let zmin = minimum((1.0, 0.0));
+        let poly_min_z = polygon.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let poly_max_z = polygon
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let zmax = (-minimum((-1.0, 0.0))).max(poly_max_z);
+        let zmin = minimum((1.0, 0.0)).min(poly_min_z);
         let lo = limits.0 - zmin;
         let hi = limits.1 - zmax;
         if hi <= lo {
@@ -800,7 +841,8 @@ pub fn plan_profile(
                 "end wall stock leave requires a decreasing-Z OD segment".to_string(),
             ));
         }
-        let z = points[1].0 + end_wall_leave - minimum((1.0, 0.0));
+        let poly_min_z = polygon.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let z = points[1].0 + end_wall_leave - minimum((1.0, 0.0)).min(poly_min_z);
         let (a, b) = (offset[0], offset[1]);
         if z >= a.0 - 1e-9 {
             return Err(ScError::ValueError(
@@ -882,6 +924,8 @@ pub fn plan_profile(
 
     let mut moves: Vec<TurningMove> = Vec::new();
     let min_poly_r = polygon.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let force_exit_forward =
+        opts.exit_forward || (side == "od" && after_nbr.is_some());
     let mut emit = |path: &[(f64, f64)],
                     inner_start: bool,
                     inner_end: bool,
@@ -893,7 +937,11 @@ pub fn plan_profile(
             // A face pass with a declared stock radius (a core under a cleared front) rapids down to it.
             approach_radius = clearance_radius.min(stock_radius - min_poly_r + 0.1);
         }
-        moves.push(("rapid".to_string(), (path[0].0, clearance_radius), None));
+        if moves.is_empty() {
+            push_safe_rapid_entry(&mut moves, side, initial, path[0].0, clearance_radius);
+        } else {
+            moves.push(("rapid".to_string(), (path[0].0, clearance_radius), None));
+        }
         // At an inner window limit the stock is already cleared below this
         // pass, so the tool rapids to a small gap above the pass radius.
         let mut start_radius = if inner_start {
@@ -931,21 +979,34 @@ pub fn plan_profile(
         for &p in &path[1..] {
             moves.push(("linear".to_string(), p, None));
         }
-        moves.push((
-            "linear".to_string(),
-            (path.last().unwrap().0, end_radius),
-            None,
-        ));
-        if opts.exit_forward && !inner_end && path[0].0 > path.last().unwrap().0 + 1e-9 {
-            // The pass cut the stock under the exit radius up to its start Z, where it entered.
-            moves.push(("rapid".to_string(), (path[0].0, end_radius), None));
-            moves.push(("rapid".to_string(), (path[0].0, clearance_radius), None));
-        } else if end_radius != clearance_radius {
+        if force_exit_forward && !inner_end && path[0].0 > path.last().unwrap().0 + 1e-9 {
+            // Clear the highest point of this pass before rapiding forward along +Z away from a
+            // rising shoulder or uncut neighbour stock behind the pass end.
+            let max_pass_r = path
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let exit_r = end_radius
+                .max(max_pass_r + WINDOW_GAP_MM)
+                .min(clearance_radius);
+            moves.push(("linear".to_string(), (path.last().unwrap().0, exit_r), None));
+            moves.push(("rapid".to_string(), (path[0].0, exit_r), None));
+            if exit_r != clearance_radius {
+                moves.push(("rapid".to_string(), (path[0].0, clearance_radius), None));
+            }
+        } else {
             moves.push((
-                "rapid".to_string(),
-                (path.last().unwrap().0, clearance_radius),
+                "linear".to_string(),
+                (path.last().unwrap().0, end_radius),
                 None,
             ));
+            if end_radius != clearance_radius {
+                moves.push((
+                    "rapid".to_string(),
+                    (path.last().unwrap().0, clearance_radius),
+                    None,
+                ));
+            }
         }
     };
     let same_z = |previous: Option<&[(f64, f64)]>, path: &[(f64, f64)]| -> bool {
@@ -1023,7 +1084,7 @@ pub fn plan_profile(
         }
         pieces = current;
     }
-    moves.push(("rapid".to_string(), initial, None));
+    push_safe_rapid_exit(&mut moves, side, clearance_radius, initial);
     _stream(
         &moves,
         operation,
@@ -1241,6 +1302,7 @@ pub fn plan_arc_profile(
             reverse_traversal: opts.reverse_traversal,
             conservative_open_ends: opts.conservative_open_ends,
             conservative_axial_limits_mm: Some((min_z, max_z)),
+            exit_forward: opts.exit_forward,
             ..PlanProfileOptions::default()
         };
         plan_profile(
@@ -1353,11 +1415,15 @@ pub fn plan_arc_profile(
         } else {
             joined
         };
-        moves.push((
-            "rapid".to_string(),
-            (final_paths[0].0 .0, clearance_radius),
-            None,
-        ));
+        if moves.is_empty() {
+            push_safe_rapid_entry(&mut moves, side, initial, final_paths[0].0 .0, clearance_radius);
+        } else {
+            moves.push((
+                "rapid".to_string(),
+                (final_paths[0].0 .0, clearance_radius),
+                None,
+            ));
+        }
         moves.push(("linear".to_string(), final_paths[0].0, None));
         let mut last = final_paths[0].0;
         for (a, b, path_center) in final_paths {
@@ -1374,7 +1440,7 @@ pub fn plan_arc_profile(
         }
         moves.push(("linear".to_string(), (last.0, clearance_radius), None));
     }
-    moves.push(("rapid".to_string(), initial, None));
+    push_safe_rapid_exit(&mut moves, side, clearance_radius, initial);
     let finish = _stream(
         &moves,
         operation,
@@ -1499,7 +1565,11 @@ pub fn plan_groove(
     let steps = py_ceil(depth / radial_step)?;
     let mut moves: Vec<TurningMove> = Vec::new();
     for z in stations {
-        moves.push(("rapid".to_string(), (z, clearance_radius), None));
+        if moves.is_empty() {
+            push_safe_rapid_entry(&mut moves, side, initial, z, clearance_radius);
+        } else {
+            moves.push(("rapid".to_string(), (z, clearance_radius), None));
+        }
         if top != clearance_radius {
             moves.push(("rapid".to_string(), (z, top), None));
         }
@@ -1515,7 +1585,7 @@ pub fn plan_groove(
             moves.push(("rapid".to_string(), (z, clearance_radius), None));
         }
     }
-    moves.push(("rapid".to_string(), initial, None));
+    push_safe_rapid_exit(&mut moves, side, clearance_radius, initial);
     _stream(
         &moves, operation, tool, setup_id, frame_id, feed, rpm, initial,
     )

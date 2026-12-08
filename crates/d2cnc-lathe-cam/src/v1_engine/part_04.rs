@@ -17,7 +17,7 @@ use sc_py::{py_json_dumps, py_round, py_sha256_hex, IndexMap, JsonMap, ScError, 
 
 use crate::axial_holes::_run_features;
 use crate::cam_resources::{ManufacturingResources, MotionStream, ToolContract};
-use crate::chuck_jaws::{clearance_need, setup_fixtures};
+use crate::chuck_jaws::{clearance_need, setup_fixtures, sizes as chuck_jaw_sizes};
 use crate::cutting_data::removal_rate_check;
 use crate::face_recess::shank_place;
 use crate::fast_check::FastCheckError;
@@ -173,8 +173,14 @@ pub fn _jaw_fixtures(
         return None;
     }
     let holding_map = holding.unwrap();
-    let (sections_opt, assumed_res, face_opt) =
-        setup_fixtures(request, machine, holding_map, stock_spec);
+    let is_id_grip = holding_map.get("grip_surface").and_then(|v| v.as_str())
+        == Some("finished_bore")
+        || holding_map.get("grip_mode").and_then(|v| v.as_str()) == Some("id");
+    let (sections_opt, assumed_res, face_opt) = if is_id_grip {
+        _id_jaw_fixtures(request, machine, holding_map, stock_spec)
+    } else {
+        setup_fixtures(request, machine, holding_map, stock_spec)
+    };
     let Some(sections) = sections_opt else {
         let reason = match assumed_res {
             Err(r) => r,
@@ -214,6 +220,85 @@ pub fn _jaw_fixtures(
         setup.get("setup_id").cloned().unwrap_or(Value::Null),
     );
     Some(out)
+}
+
+/// Construct true physical (Z, R) half-sections for internal 3-jaw soft-jaw gripping (`finished_bore`):
+/// a turned spigot (`r = 0..bore_r`, `z = z_min..z_min+grip`) expanding inside the finished bore,
+/// backed by the jaw base behind the part's seated face (`z = chuck..z_min`) and the chuck body.
+fn _id_jaw_fixtures(
+    request: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    workholding: &JsonMap<String, Value>,
+    stock_spec: &JsonMap<String, Value>,
+) -> (
+    Option<Vec<JsonMap<String, Value>>>,
+    Result<Vec<String>, String>,
+    Option<f64>,
+) {
+    let attempt = (|| -> ScResult<(Vec<JsonMap<String, Value>>, Vec<String>, f64)> {
+        let (size, assumed) = chuck_jaw_sizes(request, machine, workholding)?;
+        let grip = val_f64(workholding.get("grip_length_mm"))
+            .ok_or_else(|| ScError::KeyError("grip_length_mm".to_string()))?;
+        let dia = val_f64(workholding.get("grip_diameter_mm"))
+            .ok_or_else(|| ScError::KeyError("grip_diameter_mm".to_string()))?;
+        let z_min = val_f64(stock_spec.get("z_min_mm"))
+            .ok_or_else(|| ScError::KeyError("z_min_mm".to_string()))?;
+        let jaw_height = *size
+            .get("jaw_height_mm")
+            .ok_or_else(|| ScError::KeyError("jaw_height_mm".to_string()))?;
+        let jaw_length = *size
+            .get("jaw_length_mm")
+            .ok_or_else(|| ScError::KeyError("jaw_length_mm".to_string()))?;
+        let chuck_dia = *size
+            .get("chuck_diameter_mm")
+            .ok_or_else(|| ScError::KeyError("chuck_diameter_mm".to_string()))?;
+        let body_len = *size
+            .get("chuck_body_length_mm")
+            .ok_or_else(|| ScError::KeyError("chuck_body_length_mm".to_string()))?;
+
+        let bore_r = dia / 2.0;
+        let spigot_end = z_min + grip;
+        let back_thickness = (jaw_height - grip).max(10.0);
+        let chuck = z_min - back_thickness;
+        let outer = bore_r + jaw_length;
+        let jaw_pts = vec![
+            (chuck, 0.0),
+            (spigot_end, 0.0),
+            (spigot_end, bore_r),
+            (z_min, bore_r),
+            (z_min, outer),
+            (chuck, outer),
+        ];
+        let rc = chuck_dia / 2.0;
+        let body_pts = vec![
+            (chuck - body_len, 0.0),
+            (chuck, 0.0),
+            (chuck, rc),
+            (chuck - body_len, rc),
+        ];
+        let to_val = |pts: Vec<(f64, f64)>| -> Value {
+            Value::Array(
+                pts.into_iter()
+                    .map(|(z, r)| Value::Array(vec![Value::from(z), Value::from(r)]))
+                    .collect(),
+            )
+        };
+        let mut jaw_row = JsonMap::new();
+        jaw_row.insert("object".to_string(), Value::String("jaws".to_string()));
+        jaw_row.insert("section_zr_mm".to_string(), to_val(jaw_pts));
+        jaw_row.insert("jaw_face_z_mm".to_string(), Value::from(z_min));
+
+        let mut chuck_row = JsonMap::new();
+        chuck_row.insert("object".to_string(), Value::String("chuck".to_string()));
+        chuck_row.insert("section_zr_mm".to_string(), to_val(body_pts));
+        chuck_row.insert("chuck_face_z_mm".to_string(), Value::from(chuck));
+
+        Ok((vec![jaw_row, chuck_row], assumed, z_min))
+    })();
+    match attempt {
+        Ok((found, assumed, face_z)) => (Some(found), Ok(assumed), Some(face_z)),
+        Err(exc) => (None, Err(exc.message().to_string()), None),
+    }
 }
 
 // py: lathe_cam/v1_engine.py::_jaw_stick_out @ b4a549b034fd
@@ -1787,6 +1872,7 @@ pub fn _second_setup_workholding(second: &SecondSetupInput) -> JsonMap<String, V
     let grip = &second.grip;
     let grip_len = val_f64(grip.get("length_mm")).unwrap_or(0.0);
     if !grip.contains_key("soft_jaws") {
+        let front_gap = val_f64(grip.get("front_gap_mm")).unwrap_or(0.0);
         let mut out = JsonMap::new();
         out.insert("type".to_string(), Value::String("3_jaw_chuck".to_string()));
         out.insert("jaws".to_string(), Value::String("soft".to_string()));
@@ -1801,12 +1887,24 @@ pub fn _second_setup_workholding(second: &SecondSetupInput) -> JsonMap<String, V
         out.insert("grip_length_mm".to_string(), Value::from(grip_len));
         out.insert(
             "stick_out_mm".to_string(),
-            Value::from(py_round(second.length_mm - grip_len, 6)),
+            Value::from(py_round(second.length_mm - grip_len - front_gap, 6)),
         );
         out.insert(
             "grip_surface".to_string(),
-            Value::String("finished_od".to_string()),
+            grip.get("surface")
+                .cloned()
+                .unwrap_or_else(|| Value::String("finished_od".to_string())),
         );
+        if let Some(gm) = grip.get("grip_mode") {
+            out.insert("grip_mode".to_string(), gm.clone());
+        }
+        if let Some(fg) = grip.get("front_gap_mm") {
+            if grip.get("part_in_jaw_bore").and_then(|v| v.as_bool()) == Some(true) {
+                out.insert("part_in_jaw_bore_mm".to_string(), fg.clone());
+            } else {
+                out.insert("thread_in_jaw_bore_mm".to_string(), fg.clone());
+            }
+        }
         out.insert("clamp_force_checked".to_string(), Value::Bool(false));
         return out;
     }
@@ -1855,6 +1953,9 @@ pub fn _second_setup_workholding(second: &SecondSetupInput) -> JsonMap<String, V
         } else {
             out.insert("thread_in_jaw_bore_mm".to_string(), fg.clone());
         }
+    }
+    if let Some(gm) = grip.get("grip_mode") {
+        out.insert("grip_mode".to_string(), gm.clone());
     }
     if let Some(cd) = grip.get("contact_diameter_mm") {
         out.insert("contact_diameter_mm".to_string(), cd.clone());

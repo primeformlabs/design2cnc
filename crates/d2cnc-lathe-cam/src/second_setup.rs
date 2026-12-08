@@ -72,6 +72,18 @@ pub const AIR_OFFSET_MM: f64 = 1e-3;
 // planned face there is wider than a nose radius. Engineering values.
 pub const SOCKET_BAR_OVERRUN_MM: f64 = 1.0;
 pub const SOCKET_PLANNING_FACE_MM: f64 = 1.0;
+// Minimum bore diameter for standard 3-jaw internal soft-jaw gripping (ID chucking).
+pub const MIN_ID_SOFT_JAW_DIAMETER_MM: f64 = 20.0;
+// Conservative spindle/chuck through-bore clearance when machine envelope omits bar_capacity_mm.
+pub const DEFAULT_THROUGH_BORE_MM: f64 = 45.0;
+// Radial clearance between a protruding stem and the chuck/spindle through-bore.
+pub const THROUGH_BORE_CLEARANCE_MM: f64 = 2.0;
+// Maximum radial step a recessed soft jaw pocket can clear within hydraulic chuck jaw stroke.
+pub const MAX_JAW_STROKE_STEP_RADIAL_MM: f64 = 3.5;
+// Axial clearance kept between the Setup-2 soft jaw face and a back-facing shoulder machined in Setup 2
+// (clears standard 25x25 mm OD roughing/finishing holder head overhang + jaw clearance).
+pub const BACK_SHOULDER_JAW_CLEARANCE_MM: f64 = 8.0;
+pub const MIN_BACK_SHOULDER_JAW_CLEARANCE_MM: f64 = 3.5;
 
 /// Hook wired by `uploaded_turning` (`_quantity`).
 pub type UploadedTurningQuantityFn = fn(&JsonMap<String, Value>, &str) -> Option<Value>;
@@ -453,8 +465,21 @@ pub fn outside_zone(features: &[JsonMap<String, Value>]) -> Option<JsonMap<Strin
     if blind.is_empty() {
         return None;
     }
-    if blind.iter().any(|(_, _, _, qz, qr)| {
-        _blocked(*qz, *qr, "-z", &pieces) && _blocked(*qz, *qr, "+r", &pieces)
+    let groove_spans: Vec<(f64, f64)> = features
+        .iter()
+        .filter(|f| opt_str(f.get("kind")) == Some("groove"))
+        .filter_map(|g| {
+            let z0 = opt_f64(g.get("z0_mm"))?;
+            let z1 = opt_f64(g.get("z1_mm"))?;
+            Some(sort_pair(z0, z1))
+        })
+        .collect();
+    if blind.iter().any(|(_, z, _, qz, qr)| {
+        _blocked(*qz, *qr, "-z", &pieces)
+            && _blocked(*qz, *qr, "+r", &pieces)
+            && !groove_spans
+                .iter()
+                .any(|&(lo, hi)| lo - TOL <= *z && *z <= hi + TOL)
     }) {
         return None;
     }
@@ -523,10 +548,192 @@ pub fn outside_zones(
             zone = None;
         }
     }
+    if zone.is_none() {
+        zone = back_stepped_od_zone(features);
+        if zone.is_some() && !second_setup_possible(request, features) {
+            zone = None;
+        }
+    }
     match zone {
         None => Vec::new(),
         Some(z) => vec![z],
     }
+}
+
+/// Detect a back-end stepped or tapered OD zone behind a larger front shoulder (e.g. a Ø60/Ø31 pad
+/// at the front with an MT2 taper or stepped shank extending to the back face). Standard right-hand
+/// OD turning cannot plunge behind a steep back-facing shoulder, so Setup 1 leaves the back zone
+/// cylindrical at the shoulder OD and Setup 2 flips onto the front cylinder to turn the back end.
+pub fn back_stepped_od_zone(features: &[JsonMap<String, Value>]) -> Option<JsonMap<String, Value>> {
+    let pieces = _profile_pieces(features);
+    if pieces.is_empty() {
+        return None;
+    }
+    let mut back = f64::INFINITY;
+    let mut front = f64::NEG_INFINITY;
+    for (_, a, b) in &pieces {
+        back = back.min(a.0).min(b.0);
+        front = front.max(a.0).max(b.0);
+    }
+    if front - back < 6.0 {
+        return None;
+    }
+
+    // Collect OD and radial_wall segments to identify back-facing shoulder drops.
+    let mut od_segs: Vec<(String, (f64, f64), (f64, f64))> = Vec::new();
+    let mut candidate_zs: Vec<f64> = Vec::new();
+    for f in features {
+        let side = opt_str(f.get("side"));
+        if !matches!(side, Some("od" | "radial_wall")) {
+            continue;
+        }
+        let fid = opt_str(f.get("feature_id")).unwrap_or("").to_string();
+        let pts = parse_points_zr(f.get("points_zr"));
+        for (a, b) in _segments(&pts) {
+            od_segs.push((fid.clone(), a, b));
+            for z in [a.0, b.0] {
+                if z >= back + 2.5 - TOL && z <= front - 2.0 + TOL {
+                    candidate_zs.push(z);
+                }
+            }
+        }
+    }
+    if candidate_zs.is_empty() {
+        return None;
+    }
+    // Deduplicate and sort descending (prefer the front-most back-facing shoulder so the entire
+    // rear reduced-OD section is cleanly turned in Setup 2).
+    candidate_zs.sort_by(|a, b| b.total_cmp(a));
+    candidate_zs.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+
+    // Require a front cylindrical OD grip surface ahead of z_split.
+    let has_front_cyl = |z_split: f64| -> bool {
+        features.iter().any(|f| {
+            if opt_str(f.get("side")) != Some("od") || opt_str(f.get("kind")) != Some("cylinder") {
+                return false;
+            }
+            let pts = parse_points_zr(f.get("points_zr"));
+            if pts.len() < 2 {
+                return false;
+            }
+            let z0 = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let z1 = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            z0 >= z_split - 1e-4 && (z1 - z0) >= 3.0
+        })
+    };
+
+    for z_split in candidate_zs {
+        if !has_front_cyl(z_split) {
+            continue;
+        }
+        // Check max OD radius strictly ahead of z_split vs strictly behind z_split.
+        let mut r_ahead = 0.0_f64;
+        let mut r_behind_max = 0.0_f64;
+        let mut r_behind_min = f64::INFINITY;
+        let mut has_behind_od = false;
+        for (_, a, b) in &od_segs {
+            let (zlo, zhi) = sort_pair(a.0, b.0);
+            if zhi > z_split + TOL {
+                r_ahead = r_ahead.max(a.1).max(b.1);
+            }
+            if zlo < z_split - TOL {
+                // Clip segment to [back, z_split] and sample radius strictly behind z_split.
+                let r_at_lo = if a.0 <= b.0 { a.1 } else { b.1 };
+                let r_at_hi = if (b.0 - a.0).abs() < TOL {
+                    a.1.max(b.1)
+                } else if zhi > z_split {
+                    let t = (z_split - a.0) / (b.0 - a.0);
+                    a.1 + t * (b.1 - a.1)
+                } else if a.0 <= b.0 {
+                    b.1
+                } else {
+                    a.1
+                };
+                // Only count non-vertical segments or segments not sitting on the z_split wall itself.
+                if (b.0 - a.0).abs() > TOL || zhi < z_split - TOL {
+                    has_behind_od = true;
+                    r_behind_max = r_behind_max.max(r_at_lo).max(r_at_hi);
+                    r_behind_min = r_behind_min.min(r_at_lo).min(r_at_hi);
+                }
+            }
+        }
+        if !has_behind_od || !r_behind_min.is_finite() {
+            continue;
+        }
+        // Require a genuine back-facing step or taper drop (>= 1.5 mm radial drop) whose entire
+        // rear profile stays below the front shoulder OD all the way to `back`.
+        let has_step_drop = r_behind_max < r_ahead - 1.5;
+        let has_taper_drop = r_behind_max <= r_ahead + TOL && r_behind_min < r_ahead - 1.5;
+        if !(has_step_drop || has_taper_drop) {
+            continue;
+        }
+        // Confirm there is a real back-facing radial shoulder or steep decreasing profile at z_split
+        // (and not merely a groove that rises back up before `back`).
+        let mut r_at_back = 0.0_f64;
+        for (_, a, b) in &od_segs {
+            if a.0 <= back + 1e-3 {
+                r_at_back = r_at_back.max(a.1);
+            }
+            if b.0 <= back + 1e-3 {
+                r_at_back = r_at_back.max(b.1);
+            }
+        }
+        if r_at_back > r_ahead - 1.5 {
+            continue;
+        }
+
+        let mut bores = Vec::new();
+        for f in features {
+            if matches!(opt_str(f.get("kind")), Some("bore" | "centre_hole")) {
+                let fid = opt_str(f.get("feature_id")).unwrap_or("").to_string();
+                let pts = parse_points_zr(f.get("points_zr"));
+                for (a, b) in _segments(&pts) {
+                    bores.push((fid.clone(), a, b));
+                }
+            }
+        }
+        let inner = _clipped_radii(&bores, back, z_split)
+            .into_iter()
+            .fold(None, |acc: Option<f64>, r| {
+                Some(acc.map_or(r, |m| m.max(r)))
+            })
+            .unwrap_or(0.0);
+
+        let ids = ordered_unique_strings(od_segs.iter().filter_map(|(fid, a, b)| {
+            let (zlo, zhi) = sort_pair(a.0, b.0);
+            let on_split_wall =
+                (b.0 - a.0).abs() < TOL && (a.0 - z_split).abs() < 1e-4;
+            if zlo < z_split - TOL || on_split_wall {
+                Some(fid.clone())
+            } else {
+                None
+            }
+        }));
+        if ids.is_empty() {
+            continue;
+        }
+        let id_set: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        let surfaces: Vec<Value> = features
+            .iter()
+            .filter(|f| opt_str(f.get("feature_id")).is_some_and(|id| id_set.contains(id)))
+            .map(|f| points_to_val(&parse_points_zr(f.get("points_zr"))))
+            .collect();
+
+        let mut out = JsonMap::new();
+        out.insert("kind".to_string(), Value::String(OUTSIDE.to_string()));
+        out.insert("z_mm".to_string(), serde_json::json!([back, z_split]));
+        out.insert("fill_radius_mm".to_string(), serde_json::json!(r_ahead));
+        out.insert("inner_radius_mm".to_string(), serde_json::json!(inner));
+        out.insert("feature_id".to_string(), Value::String(ids[0].clone()));
+        out.insert(
+            "feature_ids".to_string(),
+            Value::Array(ids.into_iter().map(Value::String).collect()),
+        );
+        out.insert("surfaces_zr".to_string(), Value::Array(surfaces));
+        out.insert("include_edge_wall".to_string(), Value::Bool(true));
+        return Some(out);
+    }
+    None
 }
 
 // py: lathe_cam/second_setup.py::second_setup_possible @ c33712b76765
@@ -699,6 +906,7 @@ pub fn outside_planned_ids(
         .collect();
     let radius = val_f64(zone.get("fill_radius_mm"), "fill_radius_mm")?;
     let has_thread_id = val_truthy(zone.get("thread_feature_id"));
+    let include_edge_wall = has_thread_id || val_truthy(zone.get("include_edge_wall"));
     let mut ids = BTreeSet::new();
     for feature in features {
         let points = parse_points_zr(feature.get("points_zr"));
@@ -720,7 +928,7 @@ pub fn outside_planned_ids(
         }
         let max_z = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let mut inside = max_z > edge + TOL || blind.iter().any(|s| shares_surface(&points, s));
-        if has_thread_id
+        if include_edge_wall
             && opt_str(feature.get("side")) == Some("radial_wall")
             && points.iter().all(|p| (p.0 - edge).abs() < TOL)
         {
@@ -1283,6 +1491,26 @@ pub fn settings(request: &JsonMap<String, Value>) -> ScResult<JsonMap<String, Va
         }
     }
     out.insert("soft_ranges".to_string(), Value::Array(ranges));
+
+    let through_bore = raw
+        .get("through_bore_mm")
+        .filter(|v| _positive(Some(*v)))
+        .or_else(|| {
+            request
+                .get("machine")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("envelope"))
+                .and_then(Value::as_object)
+                .and_then(|e| {
+                    e.get("spindle_bore_mm")
+                        .filter(|v| _positive(Some(*v)))
+                        .or_else(|| e.get("bar_capacity_mm").filter(|v| _positive(Some(*v))))
+                })
+        })
+        .and_then(|v| opt_f64(Some(v)));
+    if let Some(tb) = through_bore {
+        out.insert("through_bore_mm".to_string(), serde_json::json!(tb));
+    }
     Ok(out)
 }
 
@@ -1354,9 +1582,15 @@ pub fn grip_surface(
         false,
     );
     let mut clear: Option<f64> = None;
+    let mut ahead_non_cyl: Option<f64> = None;
     let mut first: Option<JsonMap<String, Value>> = None;
     for feature in sorted_outside {
         let points = parse_points_zr(feature.get("points_zr"));
+        let feat_max_dia = 2.0
+            * points
+                .iter()
+                .map(|p| p.1)
+                .fold(0.0_f64, f64::max);
         if opt_str(feature.get("kind")) == Some("cylinder") {
             let z0 = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
             let z1 = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
@@ -1386,10 +1620,30 @@ pub fn grip_surface(
                 }
                 out.insert("seat_z_mm".to_string(), serde_json::json!(z1));
                 out.insert("clear_diameter_mm".to_string(), serde_json::json!(c));
+            } else if let Some(ac) = ahead_non_cyl {
+                if diameter < ac - TOL {
+                    continue;
+                }
+                out.insert("in_jaw_bore".to_string(), Value::Bool(true));
+                out.insert("clear_diameter_mm".to_string(), serde_json::json!(ac));
+                if let Some(seat) = end_face(features, z1) {
+                    if seat.1 >= diameter / 2.0 - 1e-6 {
+                        out.insert("seat_z_mm".to_string(), serde_json::json!(z1));
+                    }
+                }
             }
             return Some(_jaw_stop(&out, features));
         }
         if !matches!(opt_str(feature.get("kind")), Some("chamfer" | "arc")) && clear.is_none() {
+            // A front taper/cone (e.g. Morse taper shank) ahead of a cylindrical pad does not
+            // preclude gripping the larger cylindrical land behind it with bored soft jaws.
+            if matches!(
+                opt_str(feature.get("kind")),
+                Some("cone" | "taper" | "profile")
+            ) {
+                ahead_non_cyl = Some(ahead_non_cyl.unwrap_or(0.0).max(feat_max_dia));
+                continue;
+            }
             return None;
         }
     }
@@ -1458,16 +1712,20 @@ pub fn grip_surfaces(
         },
         false,
     );
+    let mut recessed_candidates: Vec<JsonMap<String, Value>> = Vec::new();
     for feature in sorted_cylinders {
         let points = parse_points_zr(feature.get("points_zr"));
         let z0 = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
         let z1 = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let radius = points[0].1;
-        if spans.iter().any(|&(lo, hi)| lo < z1 - TOL && hi > z0 + TOL)
-            || ahead_radius(z1) > radius + TOL
-        {
+        if spans.iter().any(|&(lo, hi)| lo < z1 - TOL && hi > z0 + TOL) {
             continue;
         }
+        let ahead_r = ahead_radius(z1);
+        if ahead_r > radius + MAX_JAW_STROKE_STEP_RADIAL_MM + TOL {
+            continue;
+        }
+        let recessed = ahead_r > radius + TOL;
         let mut surface = JsonMap::new();
         surface.insert("diameter_mm".to_string(), serde_json::json!(2.0 * radius));
         surface.insert(
@@ -1481,17 +1739,27 @@ pub fn grip_surfaces(
             feature.get("feature_id").cloned().unwrap_or(Value::Null),
         );
         surface.insert("in_jaw_bore".to_string(), Value::Bool(true));
-        if let Some(seat) = end_face(features, z1) {
+        if ahead_r > TOL {
+            surface.insert(
+                "clear_diameter_mm".to_string(),
+                serde_json::json!(2.0 * ahead_r),
+            );
+        }
+        if recessed {
+            surface.insert("recessed_pocket".to_string(), Value::Bool(true));
+        } else if let Some(seat) = end_face(features, z1) {
             if seat.1 >= radius - 1e-6 {
                 surface.insert("seat_z_mm".to_string(), serde_json::json!(z1));
-                surface.insert(
-                    "clear_diameter_mm".to_string(),
-                    serde_json::json!(2.0 * ahead_radius(z1)),
-                );
             }
         }
-        out.push(_jaw_stop(&surface, features));
+        let stopped = _jaw_stop(&surface, features);
+        if recessed {
+            recessed_candidates.push(stopped);
+        } else {
+            out.push(stopped);
+        }
     }
+    out.extend(recessed_candidates);
     for feature in features {
         let centre = pair_f64(feature.get("center_zr_mm"));
         if opt_str(feature.get("side")) != Some("od")
@@ -1671,6 +1939,28 @@ pub fn holding(
     JsonMap<String, Value>,
 )> {
     let mut surfaces = grip_surfaces(features, threads);
+    if let Some(back_step) = back_stepped_od_zone(features) {
+        if let Some((_, z_split)) = pair_f64(back_step.get("z_mm")) {
+            for s in &mut surfaces {
+                if let Some((z0, z1)) = pair_f64(s.get("z_mm")) {
+                    let span = z1 - z_split;
+                    if span > MIN_BACK_SHOULDER_JAW_CLEARANCE_MM + TOL && z0 < z_split + BACK_SHOULDER_JAW_CLEARANCE_MM {
+                        let clearance = BACK_SHOULDER_JAW_CLEARANCE_MM
+                            .min((span * 0.45).max(MIN_BACK_SHOULDER_JAW_CLEARANCE_MM));
+                        let safe_min_z = z_split + clearance;
+                        if z1 > safe_min_z + TOL && z0 < safe_min_z - TOL {
+                            let avail = opt_f64(s.get("available_length_mm")).unwrap_or(0.0);
+                            s.insert(
+                                "available_length_mm".to_string(),
+                                serde_json::json!(avail.min(z1 - safe_min_z)),
+                            );
+                            s.insert("z_mm".to_string(), serde_json::json!([safe_min_z, z1]));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(z_min) = finished_from_z_mm {
         surfaces = surfaces
             .iter()
@@ -1710,9 +2000,54 @@ pub fn holding(
             failed = Some((reason_str, values));
         }
     }
+    // Fallback to internal soft-jaw chucking (ID grip) on concentric front-opening bores
+    // (e.g. wide rings/rollers like PT-008870 Ø60x20 with Ø32 bore & contoured R2 nose) before
+    // concluding that an expanding mandrel is required.
+    let mut id_surfaces = id_grip_surfaces(features, threads);
+    if let Some(z_min) = finished_from_z_mm {
+        id_surfaces = id_surfaces
+            .iter()
+            .filter_map(|s| finished_part(s, z_min))
+            .collect();
+    }
+    let mut tried_bore_ids: BTreeSet<String> = BTreeSet::new();
+    for bore_surface in &id_surfaces {
+        if let Some(fid) = opt_str(bore_surface.get("feature_id")) {
+            tried_bore_ids.insert(fid.to_string());
+        }
+        let (grip, missing, reason, values) =
+            _holding_on_bore(limits, features, threads, bore_surface, limit_mm, max_rpm)?;
+        if grip.is_some() || !missing.is_empty() {
+            return Ok((grip, missing, reason, values));
+        }
+        let reason_str = reason.unwrap_or_default();
+        let dia = opt_f64(bore_surface.get("diameter_mm")).unwrap_or(0.0);
+        let mut entry = JsonMap::new();
+        entry.insert(
+            "feature_id".to_string(),
+            bore_surface.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "surface".to_string(),
+            Value::String("finished_bore".to_string()),
+        );
+        entry.insert(
+            "diameter_mm".to_string(),
+            serde_json::json!(py_round(dia, 6)),
+        );
+        entry.insert("reason".to_string(), Value::String(reason_str.clone()));
+        tried.push(Value::Object(entry));
+        if failed.is_none() {
+            failed = Some((reason_str, values));
+        }
+    }
+
     let (reason, mut values) =
         failed.unwrap_or_else(|| ("second_setup_no_grip_surface".to_string(), JsonMap::new()));
     for (fid, diameter) in _mandrel_bores(features) {
+        if tried_bore_ids.contains(&fid) {
+            continue;
+        }
         let mut entry = JsonMap::new();
         entry.insert("feature_id".to_string(), Value::String(fid));
         entry.insert(
@@ -1733,6 +2068,387 @@ pub fn holding(
     Ok((None, Vec::new(), Some(reason), values))
 }
 
+fn id_thread_spans(threads: &[JsonMap<String, Value>]) -> Vec<(f64, f64)> {
+    threads
+        .iter()
+        .filter(|t| opt_str(t.get("side")) == Some("id"))
+        .filter_map(|t| {
+            let a = opt_f64(t.get("z_from_mm"))?;
+            let b = opt_f64(t.get("z_to_mm"))?;
+            Some(sort_pair(a, b))
+        })
+        .collect()
+}
+
+/// Candidate front-opening cylindrical bores eligible for 3-jaw internal soft-jaw chucking
+/// (ID chucking on rings, rollers, and spacers with contoured or non-cylindrical ODs).
+pub fn id_grip_surfaces(
+    features: &[JsonMap<String, Value>],
+    threads: &[JsonMap<String, Value>],
+) -> Vec<JsonMap<String, Value>> {
+    let Some(front) = features
+        .iter()
+        .flat_map(|f| parse_points_zr(f.get("points_zr")))
+        .map(|p| p.0)
+        .fold(None, |acc: Option<f64>, z| {
+            Some(acc.map_or(z, |m| m.max(z)))
+        })
+    else {
+        return Vec::new();
+    };
+    let spans = id_thread_spans(threads);
+    let mut out = Vec::new();
+    for f in features {
+        if opt_str(f.get("kind")) != Some("bore") {
+            continue;
+        }
+        let has_front_opening = f
+            .get("openings")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_i64() == Some(1)));
+        if !has_front_opening {
+            continue;
+        }
+        let outline = _outline(f);
+        if outline.len() < 2 || (outline[0].0 - front).abs() > 1e-3 {
+            continue;
+        }
+        // Walk from the front opening backward to find the front-most cylindrical bore land
+        // (skipping a leading entry chamfer if present, provided no smaller restriction blocks entry).
+        let mut cyl_r: Option<f64> = None;
+        let mut z_hi = outline[0].0;
+        let mut z_lo = outline[0].0;
+        for seg in outline.windows(2) {
+            let (a, b) = (seg[0], seg[1]);
+            let dz = (a.0 - b.0).abs();
+            let dr = (a.1 - b.1).abs();
+            if dz < 1e-4 {
+                if cyl_r.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if dr <= 1e-3 {
+                match cyl_r {
+                    None => {
+                        cyl_r = Some((a.1 + b.1) / 2.0);
+                        z_hi = a.0.max(b.0);
+                        z_lo = a.0.min(b.0);
+                    }
+                    Some(r0) if (r0 - a.1).abs() <= 1e-3 => {
+                        z_lo = z_lo.min(a.0.min(b.0));
+                    }
+                    Some(_) => break,
+                }
+            } else if cyl_r.is_none() && a.1 >= b.1 - 1e-3 && (front - b.0) <= 5.0 {
+                // Entry chamfer/funnel narrowing into the bore cylinder.
+                continue;
+            } else {
+                break;
+            }
+        }
+        let Some(radius) = cyl_r else {
+            continue;
+        };
+        let diameter = 2.0 * radius;
+        if diameter < MIN_ID_SOFT_JAW_DIAMETER_MM - TOL || z_hi - z_lo <= TOL {
+            continue;
+        }
+        if spans
+            .iter()
+            .any(|&(lo, hi)| lo < z_hi - TOL && hi > z_lo + TOL)
+        {
+            continue;
+        }
+        let mut s = JsonMap::new();
+        s.insert("diameter_mm".to_string(), serde_json::json!(diameter));
+        s.insert(
+            "available_length_mm".to_string(),
+            serde_json::json!(z_hi - z_lo),
+        );
+        s.insert("z_mm".to_string(), serde_json::json!([z_lo, z_hi]));
+        s.insert("front_gap_mm".to_string(), serde_json::json!(front - z_hi));
+        s.insert(
+            "feature_id".to_string(),
+            f.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        s.insert(
+            "surface".to_string(),
+            Value::String("finished_bore".to_string()),
+        );
+        s.insert("grip_mode".to_string(), Value::String("id".to_string()));
+        out.push(s);
+    }
+    out
+}
+
+pub fn _holding_on_bore(
+    limits: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    threads: &[JsonMap<String, Value>],
+    surface: &JsonMap<String, Value>,
+    limit_mm: Option<f64>,
+    max_rpm: Option<f64>,
+) -> ScResult<(
+    Option<JsonMap<String, Value>>,
+    Vec<String>,
+    Option<String>,
+    JsonMap<String, Value>,
+)> {
+    let path = opt_str(limits.get("path")).ok_or_else(|| ScError::KeyError("path".into()))?;
+    let diameter = val_f64(surface.get("diameter_mm"), "diameter_mm")?;
+    let avail_len = val_f64(surface.get("available_length_mm"), "available_length_mm")?;
+    let mut values = JsonMap::new();
+    values.insert("grip_diameter_mm".to_string(), serde_json::json!(diameter));
+    values.insert(
+        "grip_length_available_mm".to_string(),
+        serde_json::json!(avail_len),
+    );
+    if let Some(Value::Array(jaw_sets)) = limits.get("jaw_sets") {
+        if !jaw_sets.iter().any(|v| v.as_str() == Some("soft")) {
+            return Ok((
+                None,
+                Vec::new(),
+                Some("second_setup_no_soft_jaws".to_string()),
+                values,
+            ));
+        }
+    }
+    let soft_ranges: Vec<&JsonMap<String, Value>> = limits
+        .get("soft_ranges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .collect();
+    if soft_ranges.is_empty() {
+        return Ok((
+            None,
+            vec![format!("{path}.grip_ranges (soft_s or soft_l)")],
+            Some("second_setup_holding_missing".to_string()),
+            values,
+        ));
+    }
+    let kind = soft_ranges.iter().find_map(|r| {
+        let lo = opt_f64(r.get("min_diameter_mm"))?;
+        let hi = opt_f64(r.get("max_diameter_mm"))?;
+        if lo - TOL <= diameter && diameter <= hi + TOL {
+            opt_str(r.get("kind")).map(String::from)
+        } else {
+            None
+        }
+    });
+    let Some(kind) = kind else {
+        return Ok((
+            None,
+            Vec::new(),
+            Some("second_setup_grip_diameter_out_of_range".to_string()),
+            values,
+        ));
+    };
+
+    let (_, surf_z1) =
+        pair_f64(surface.get("z_mm")).ok_or_else(|| ScError::KeyError("z_mm".into()))?;
+    let front_gap = opt_f64(surface.get("front_gap_mm")).unwrap_or(0.0);
+    if !force_data_sent(limits) {
+        let Some(min_len) = opt_f64(limits.get("min_grip_length_mm")) else {
+            return Ok((
+                None,
+                vec![format!("{path}.min_grip_length_mm")],
+                Some("second_setup_holding_missing".to_string()),
+                values,
+            ));
+        };
+        values.insert("min_grip_length_mm".to_string(), serde_json::json!(min_len));
+        if avail_len + TOL < min_len {
+            return Ok((
+                None,
+                Vec::new(),
+                Some("second_setup_grip_too_short".to_string()),
+                values,
+            ));
+        }
+        let grip_z = (surf_z1 - min_len, surf_z1);
+        let mut grip = JsonMap::new();
+        grip.insert("diameter_mm".to_string(), serde_json::json!(diameter));
+        grip.insert("length_mm".to_string(), serde_json::json!(min_len));
+        grip.insert("jaw_set".to_string(), Value::String("soft".to_string()));
+        grip.insert("jaw_kind".to_string(), Value::String(kind));
+        grip.insert(
+            "available_length_mm".to_string(),
+            serde_json::json!(avail_len),
+        );
+        grip.insert(
+            "surface".to_string(),
+            Value::String("finished_bore".to_string()),
+        );
+        grip.insert("grip_mode".to_string(), Value::String("id".to_string()));
+        grip.insert(
+            "feature_id".to_string(),
+            surface.get("feature_id").cloned().unwrap_or(Value::Null),
+        );
+        grip.insert("z_mm".to_string(), serde_json::json!([grip_z.0, grip_z.1]));
+        grip.insert("clamp_force_checked".to_string(), Value::Bool(false));
+        return Ok((Some(grip), Vec::new(), None, values));
+    }
+
+    let mut missing = Vec::new();
+    for key in ["clamp_force_kn", "jaw_count"] {
+        if limits.get(key).is_none_or(Value::is_null) {
+            missing.push(format!("{path}.{key}"));
+        }
+    }
+    if let Some(blank) = limits.get("soft_jaw_blank").and_then(Value::as_object) {
+        for key in BLANK_KEYS {
+            if blank.get(key).is_none_or(Value::is_null) {
+                missing.push(format!("{path}.soft_jaw_blank.{key}"));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Ok((
+            None,
+            missing,
+            Some("second_setup_holding_missing".to_string()),
+            values,
+        ));
+    }
+    let blank = limits
+        .get("soft_jaw_blank")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ScError::KeyError("soft_jaw_blank".into()))?;
+    let blank_height = val_f64(blank.get("height_mm"), "height_mm")?;
+    let blank_length = val_f64(blank.get("length_mm"), "length_mm")?;
+    let blank_material = blank.get("material").cloned().unwrap_or(Value::Null);
+    let length = avail_len
+        .min(POCKET_HEIGHT_SHARE * blank_height)
+        .min(limit_mm.unwrap_or(f64::INFINITY));
+    if length <= TOL {
+        return Ok((
+            None,
+            Vec::new(),
+            Some("second_setup_no_grip_surface".to_string()),
+            values,
+        ));
+    }
+    let grip_z = (surf_z1 - length, surf_z1);
+    for thread in threads {
+        let (Some(a), Some(b)) = (
+            opt_f64(thread.get("z_from_mm")),
+            opt_f64(thread.get("z_to_mm")),
+        ) else {
+            continue;
+        };
+        let (lo, hi) = sort_pair(a, b);
+        if opt_str(thread.get("side")) == Some("id") && lo < grip_z.1 - TOL && hi > grip_z.0 + TOL {
+            return Ok((
+                None,
+                Vec::new(),
+                Some("second_setup_grip_on_thread".to_string()),
+                values,
+            ));
+        }
+    }
+
+    let radius = diameter / 2.0;
+    let face = end_face(features, surf_z1 + front_gap);
+    let mut step: Option<JsonMap<String, Value>> = None;
+    if let Some((_f0, f1)) = face {
+        if f1 > radius + TOL {
+            let width = (f1 - radius).min(blank_length).min(radius);
+            if width > TOL {
+                let mut s = JsonMap::new();
+                s.insert(
+                    "diameter_mm".to_string(),
+                    serde_json::json!(py_round(2.0 * (radius + width), 6)),
+                );
+                s.insert(
+                    "width_mm".to_string(),
+                    serde_json::json!(py_round(width, 6)),
+                );
+                step = Some(s);
+            }
+        }
+    }
+    let form = if step.is_some() {
+        "id_stepped"
+    } else {
+        "id_plain"
+    };
+    let mut jaws = JsonMap::new();
+    jaws.insert("form".to_string(), Value::String(form.to_string()));
+    jaws.insert(
+        "bore_diameter_mm".to_string(),
+        serde_json::json!(py_round(diameter, 6)),
+    );
+    jaws.insert(
+        "spigot_diameter_mm".to_string(),
+        serde_json::json!(py_round(diameter, 6)),
+    );
+    jaws.insert(
+        "grip_length_mm".to_string(),
+        serde_json::json!(py_round(length, 6)),
+    );
+    jaws.insert(
+        "step".to_string(),
+        step.map(Value::Object).unwrap_or(Value::Null),
+    );
+    jaws.insert("material".to_string(), blank_material);
+    for (k, v) in jaw_boring(&jaws, max_rpm)? {
+        jaws.insert(k, v);
+    }
+
+    let clamp_force_kn = val_f64(limits.get("clamp_force_kn"), "clamp_force_kn")?;
+    let force = clamp_force_kn * 1000.0;
+    let axial_cap = if form == "id_stepped" {
+        Value::Null
+    } else {
+        serde_json::json!(py_round(SOFT_JAW_FRICTION * force, 6))
+    };
+    let mut capacity = JsonMap::new();
+    capacity.insert(
+        "clamp_force_kn".to_string(),
+        serde_json::json!(clamp_force_kn),
+    );
+    capacity.insert(
+        "jaw_count".to_string(),
+        limits.get("jaw_count").cloned().unwrap_or(Value::Null),
+    );
+    capacity.insert("friction".to_string(), serde_json::json!(SOFT_JAW_FRICTION));
+    capacity.insert("safety_factor".to_string(), serde_json::json!(GRIP_SAFETY));
+    capacity.insert(
+        "torque_capacity_nm".to_string(),
+        serde_json::json!(py_round(
+            SOFT_JAW_FRICTION * force * diameter / 2.0 / 1000.0,
+            6
+        )),
+    );
+    capacity.insert("axial_capacity_n".to_string(), axial_cap);
+
+    let mut grip = JsonMap::new();
+    grip.insert("diameter_mm".to_string(), serde_json::json!(diameter));
+    grip.insert("length_mm".to_string(), serde_json::json!(length));
+    grip.insert("jaw_set".to_string(), Value::String("soft".to_string()));
+    grip.insert("jaw_kind".to_string(), Value::String(kind));
+    grip.insert(
+        "available_length_mm".to_string(),
+        serde_json::json!(avail_len),
+    );
+    grip.insert(
+        "surface".to_string(),
+        Value::String("finished_bore".to_string()),
+    );
+    grip.insert("grip_mode".to_string(), Value::String("id".to_string()));
+    grip.insert(
+        "feature_id".to_string(),
+        surface.get("feature_id").cloned().unwrap_or(Value::Null),
+    );
+    grip.insert("z_mm".to_string(), serde_json::json!([grip_z.0, grip_z.1]));
+    grip.insert("soft_jaws".to_string(), Value::Object(jaws));
+    grip.insert("capacity".to_string(), Value::Object(capacity));
+    Ok((Some(grip), Vec::new(), None, values))
+}
+
 // py: lathe_cam/second_setup.py::finished_part @ 391eb78f8428
 pub fn finished_part(
     surface: &JsonMap<String, Value>,
@@ -1746,18 +2462,26 @@ pub fn finished_part(
             None
         };
     }
-    if z1 <= z_min + TOL {
+    // In a sawn-slice Setup 2, the OD tool stops `JAW_CLEARANCE_MM` in front of the Setup-2
+    // jaw face. When this cylinder continues into the raw Setup-1 jaw zone (`z0 < z_min`),
+    // reserve `JAW_CLEARANCE_MM` of finished surface ahead of `z_min` so Setup 2 clears all raw bar.
+    let effective_min = if z0 < z_min - TOL && opt_str(surface.get("grip_mode")) != Some("id") {
+        z_min + crate::sawn_blank::JAW_CLEARANCE_MM
+    } else {
+        z_min
+    };
+    if z1 <= effective_min + TOL {
         return None;
     }
-    if z0 >= z_min - TOL {
+    if z0 >= effective_min - TOL {
         return Some(surface.clone());
     }
     let avail = opt_f64(surface.get("available_length_mm")).unwrap_or(0.0);
     let mut out = surface.clone();
-    out.insert("z_mm".to_string(), serde_json::json!([z_min, z1]));
+    out.insert("z_mm".to_string(), serde_json::json!([effective_min, z1]));
     out.insert(
         "available_length_mm".to_string(),
-        serde_json::json!(avail.min(z1 - z_min)),
+        serde_json::json!(avail.min(z1 - effective_min)),
     );
     Some(out)
 }
@@ -1984,7 +2708,8 @@ pub fn _min_grip_holding(
     JsonMap<String, Value>,
 ) {
     let path = opt_str(limits.get("path")).unwrap_or("");
-    if val_truthy(surface.get("in_jaw_bore")) {
+    let in_jaw_bore = val_truthy(surface.get("in_jaw_bore"));
+    if in_jaw_bore && val_truthy(surface.get("recessed_pocket")) {
         return (
             None,
             Vec::new(),
@@ -2084,12 +2809,15 @@ pub fn _min_grip_holding(
     );
     grip.insert("z_mm".to_string(), serde_json::json!([grip_z.0, grip_z.1]));
     grip.insert("clamp_force_checked".to_string(), Value::Bool(false));
-    if surface.contains_key("clear_diameter_mm") {
+    if surface.contains_key("clear_diameter_mm") || in_jaw_bore {
         let fg = opt_f64(surface.get("front_gap_mm")).unwrap_or(0.0);
         grip.insert(
             "front_gap_mm".to_string(),
             serde_json::json!(py_round(fg, 6)),
         );
+    }
+    if in_jaw_bore {
+        grip.insert("part_in_jaw_bore".to_string(), Value::Bool(true));
     }
     (Some(grip), Vec::new(), None, values)
 }
@@ -2114,9 +2842,34 @@ pub fn soft_jaws(
     let mut length = avail
         .min(POCKET_HEIGHT_SHARE * blank_height)
         .min(limit_mm.unwrap_or(f64::INFINITY));
+    let mut passes_through_bore = false;
     if val_truthy(surface.get("in_jaw_bore")) {
         let front_gap = val_f64(surface.get("front_gap_mm"), "front_gap_mm")?;
-        length = length.min(blank_height - front_gap);
+        let is_sphere = opt_str(surface.get("surface")) == Some("finished_sphere");
+        let is_recessed = val_truthy(surface.get("recessed_pocket"));
+        let through_bore =
+            opt_f64(limits.get("through_bore_mm")).unwrap_or(DEFAULT_THROUGH_BORE_MM);
+        let clear_dia = opt_f64(surface.get("clear_diameter_mm")).unwrap_or(2.0 * radius);
+        // When a narrower front shank/taper (e.g. MT2 Ø17.78 mm) fits inside both the jaw step
+        // bore and the chuck/spindle through-bore, it extends through the jaws into the spindle
+        // bore rather than bottoming against the jaw blank height.
+        passes_through_bore = !is_sphere
+            && !is_recessed
+            && clear_dia < 2.0 * radius - TOL
+            && clear_dia <= through_bore - THROUGH_BORE_CLEARANCE_MM + TOL;
+        if !passes_through_bore {
+            length = length.min(blank_height - front_gap);
+        } else if front_gap > blank_height + TOL {
+            // Require a physically rigid grip length when a long shank extends through the chuck bore
+            // so degenerate 1–2 mm slivers reject and allow flipped-orientation planning.
+            let min_rigid = opt_f64(limits.get("min_grip_length_mm"))
+                .unwrap_or(5.0)
+                .min(POCKET_HEIGHT_SHARE * blank_height)
+                .min(5.0);
+            if length + TOL < min_rigid {
+                return Ok(None);
+            }
+        }
     }
     if length <= TOL {
         return Ok(None);
@@ -2199,6 +2952,9 @@ pub fn soft_jaws(
         step.map(Value::Object).unwrap_or(Value::Null),
     );
     jaws.insert("material".to_string(), blank_material);
+    if passes_through_bore {
+        jaws.insert("through_bore_clearance".to_string(), Value::Bool(true));
+    }
     for (k, v) in jaw_boring(&jaws, max_rpm)? {
         jaws.insert(k, v);
     }
@@ -2774,4 +3530,395 @@ pub fn flip_edge_loops(loops: &[Vec<Edge>], length: f64) -> Vec<Vec<Edge>> {
                 .collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1_engine::part_07::{_step_bytes, run_v1_job};
+
+    fn default_test_limits() -> JsonMap<String, Value> {
+        let req: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "machine": {
+                "envelope": { "bar_capacity_mm": 65.0 },
+                "chuck": {
+                    "clamp_force_kn": 35.0,
+                    "min_grip_length_mm": 10.0,
+                    "jaw_count": 3,
+                    "reclamp_s": 45.0,
+                    "work_zero_s": 30.0,
+                    "jaw_sets": ["hard", "soft"],
+                    "soft_jaw_blank": {
+                        "height_mm": 40.0,
+                        "length_mm": 80.0,
+                        "material": "mild_steel"
+                    },
+                    "grip_ranges": [
+                        { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                        { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                        { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        settings(&req).expect("settings")
+    }
+
+    fn lathe_request_for_material(family: &str, grade: &str, iso: &str) -> JsonMap<String, Value> {
+        serde_json::from_value(serde_json::json!({
+            "routing": { "family": "turn_mill" },
+            "client_ref": { "purpose": "quote" },
+            "stock": {
+                "form": "round_bar",
+                "available_diameters_mm": [20.0, 25.0, 32.0, 40.0, 50.0, 63.0, 65.0, 75.0, 80.0, 100.0]
+            },
+            "material": {
+                "family": family,
+                "grade": grade,
+                "name": grade,
+                "iso_group": iso
+            },
+            "machine": {
+                "controller": "syntec_22ta",
+                "nc_dialect": "syntec_22ta_lathe",
+                "max_spindle_rpm": 3500,
+                "turret": { "insert_change_s": 120.0 },
+                "chuck": {
+                    "clamp_force_kn": 35.0,
+                    "min_grip_length_mm": 10.0,
+                    "jaw_count": 3,
+                    "reclamp_s": 45.0,
+                    "work_zero_s": 30.0,
+                    "jaw_sets": ["hard", "soft"],
+                    "soft_jaw_blank": {
+                        "height_mm": 40.0,
+                        "length_mm": 80.0,
+                        "material": "mild_steel"
+                    },
+                    "grip_ranges": [
+                        { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                        { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                        { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                    ]
+                },
+                "tailstock": {
+                    "present": true,
+                    "max_slenderness_chuck_only": 3.5,
+                    "max_slenderness_with_tailstock": 15.0,
+                    "centre_body_diameter_mm": 40.0,
+                    "centre_point_length_mm": 28.0,
+                    "tailstock_stop_s": 30.0,
+                    "centre_type": "live"
+                }
+            },
+            "machines": {
+                "saws": [{
+                    "id": "supplier-cut-to-length",
+                    "method": "saw",
+                    "max_bar_diameter_mm": 1000.0,
+                    "kerf_mm": 3.0,
+                    "cut_accuracy_mm": 1.0,
+                    "min_slice_mm": 10.0,
+                    "materials": ["steel", "alloy_steel", "tool_steel", "stainless_steel", "aluminum", "brass"],
+                    "cut_rate_mm2_min": 1000.0
+                }]
+            },
+            "options": {
+                "plan_only": false,
+                "optimize": { "enabled": false },
+                "procurable_tools": true,
+                "standard_thread_profiles": true
+            }
+        }))
+        .unwrap()
+    }
+
+    fn write_revolved_step(tag: &str, section: &[(f64, f64)]) -> (crate::v1_engine::TempDirGuard, String) {
+        let dir = crate::v1_engine::temp_dir_guard(tag).expect("temp_dir_guard");
+        let shape = _revolved(section).expect("revolve synthetic section");
+        let bytes = _step_bytes(&shape).expect("export synthetic STEP");
+        let path = dir.path().join(format!("{tag}.step"));
+        std::fs::write(&path, bytes).expect("write synthetic STEP");
+        (dir, path.to_string_lossy().to_string())
+    }
+
+    fn feat(val: Value) -> JsonMap<String, Value> {
+        val.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn grip_surface_and_soft_jaws_accept_mt2_taper_plus_cylindrical_pad() {
+        let limits = default_test_limits();
+        // PT-008869 cover_pad: MT2 taper (Z=0..-64, Ø14.5..Ø17.78) + Ø60 pad (Z=-64..-84)
+        let features = vec![
+            feat(serde_json::json!({
+                "feature_id": "f_front", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[0.0, 0.0], [0.0, 7.25]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_mt2", "kind": "cone", "side": "od",
+                "capability": "turning_profile", "points_zr": [[0.0, 7.25], [-64.0, 8.89]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_wall", "kind": "shoulder", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[-64.0, 8.89], [-64.0, 30.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_pad", "kind": "cylinder", "side": "od",
+                "capability": "turning_profile", "points_zr": [[-64.0, 30.0], [-84.0, 30.0]]
+            })),
+        ];
+
+        let surf = grip_surface(&features, &[]).expect("should find Ø60 pad behind MT2 taper");
+        assert_eq!(opt_str(surf.get("feature_id")), Some("f_pad"));
+        assert!((opt_f64(surf.get("diameter_mm")).unwrap() - 60.0).abs() < 1e-6);
+
+        let (grip_opt, missing, reason, _vals) =
+            holding(&limits, &features, &[], None, Some(3500.0), None).expect("holding");
+        assert!(missing.is_empty(), "unexpected missing: {missing:?}");
+        assert!(reason.is_none(), "unexpected reason: {reason:?}");
+        let grip = grip_opt.expect("expected valid soft-jaw grip on Ø60 pad");
+        assert_eq!(opt_str(grip.get("feature_id")), Some("f_pad"));
+        assert_eq!(
+            grip.get("soft_jaws")
+                .and_then(Value::as_object)
+                .and_then(|j| j.get("through_bore_clearance"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "MT2 shank should clear through chuck bore"
+        );
+
+        // Also check flipped orientation (Ø31 pad at front Z=0..-15, MT2 at back Z=-15..-79 like PT-008881)
+        let flipped_features = vec![
+            feat(serde_json::json!({
+                "feature_id": "f_pad", "kind": "cylinder", "side": "od",
+                "capability": "turning_profile", "points_zr": [[0.0, 15.5], [-15.0, 15.5]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_wall", "kind": "shoulder", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[-15.0, 15.5], [-15.0, 8.89]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_mt2", "kind": "cone", "side": "od",
+                "capability": "turning_profile", "points_zr": [[-15.0, 8.89], [-79.0, 7.25]]
+            })),
+        ];
+        let zone = back_stepped_od_zone(&flipped_features)
+            .expect("should detect back-facing MT2 zone behind Ø31 front pad");
+        assert_eq!(opt_str(zone.get("kind")), Some(OUTSIDE));
+        assert!((opt_f64(zone.get("fill_radius_mm")).unwrap() - 15.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn holding_uses_id_soft_jaws_on_wide_roller_with_concentric_bore() {
+        let limits = default_test_limits();
+        // PT-008870 cover_roller: Ø60x20 ring with Ø32 concentric bore and tapered/crowned OD (no flat OD cylinder)
+        let features = vec![
+            feat(serde_json::json!({
+                "feature_id": "f_front", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[0.0, 16.0], [0.0, 26.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_taper1", "kind": "cone", "side": "od",
+                "capability": "turning_profile", "points_zr": [[0.0, 26.0], [-10.0, 30.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_taper2", "kind": "cone", "side": "od",
+                "capability": "turning_profile", "points_zr": [[-10.0, 30.0], [-20.0, 26.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_back", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[-20.0, 26.0], [-20.0, 16.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_bore32", "kind": "bore", "side": "id",
+                "openings": [-1, 1], "diameter_min_mm": 32.0,
+                "points_zr": [[0.0, 16.0], [-20.0, 16.0]]
+            })),
+        ];
+
+        let (grip_opt, missing, reason, _vals) =
+            holding(&limits, &features, &[], None, Some(3500.0), None).expect("holding");
+        assert!(missing.is_empty());
+        assert!(reason.is_none(), "unexpected reason: {reason:?}");
+        let grip = grip_opt.expect("expected ID soft-jaw grip on Ø32 bore");
+        assert_eq!(opt_str(grip.get("surface")), Some("finished_bore"));
+        assert_eq!(opt_str(grip.get("grip_mode")), Some("id"));
+        assert!((opt_f64(grip.get("diameter_mm")).unwrap() - 32.0).abs() < 1e-6);
+        assert_eq!(
+            grip.get("soft_jaws")
+                .and_then(Value::as_object)
+                .and_then(|j| j.get("form"))
+                .and_then(Value::as_str),
+            Some("id_stepped")
+        );
+
+        // Verify a tiny Ø10 bore STILL honestly refuses ID soft jaws and reports mandrel missing
+        let tiny_bore_features = vec![
+            feat(serde_json::json!({
+                "feature_id": "f_taper1", "kind": "cone", "side": "od",
+                "capability": "turning_profile", "points_zr": [[0.0, 10.0], [-20.0, 14.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_bore10", "kind": "bore", "side": "id",
+                "openings": [-1, 1], "diameter_min_mm": 10.0,
+                "points_zr": [[0.0, 5.0], [-20.0, 5.0]]
+            })),
+        ];
+        let (tiny_grip, _, tiny_reason, tiny_vals) =
+            holding(&limits, &tiny_bore_features, &[], None, Some(3500.0), None).expect("holding");
+        assert!(tiny_grip.is_none(), "Ø10 bore is too small for 3-jaw ID soft jaws");
+        assert_eq!(tiny_reason.as_deref(), Some("second_setup_no_grip_surface"));
+        let tried = tiny_vals
+            .get("holding_surfaces")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(tried
+            .iter()
+            .any(|e| opt_str(e.get("reason")) == Some("second_setup_no_mandrel_data")));
+    }
+
+    #[test]
+    fn outside_zone_allows_relief_groove_inside_back_recess() {
+        // Back-end cup/recess (Z=-30..-10) with an inner relief groove at Z=-14..-12
+        let features = vec![
+            feat(serde_json::json!({
+                "feature_id": "f_front", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[0.0, 0.0], [0.0, 25.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_od", "kind": "cylinder", "side": "od",
+                "capability": "turning_profile", "points_zr": [[0.0, 25.0], [-30.0, 25.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_rim", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[-30.0, 25.0], [-30.0, 18.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_cup_wall", "kind": "cylinder", "side": "id",
+                "capability": "turning_profile", "points_zr": [[-30.0, 18.0], [-14.0, 18.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_relief", "kind": "groove", "side": "id",
+                "capability": "turning_profile", "z0_mm": -14.0, "z1_mm": -12.0,
+                "points_zr": [[-14.0, 18.0], [-14.0, 20.0], [-12.0, 20.0], [-12.0, 18.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_cup_back", "kind": "cylinder", "side": "id",
+                "capability": "turning_profile", "points_zr": [[-12.0, 18.0], [-10.0, 18.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_cup_floor", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[-10.0, 18.0], [-10.0, 8.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_hub", "kind": "cylinder", "side": "od",
+                "capability": "turning_profile", "points_zr": [[-10.0, 8.0], [-30.0, 8.0]]
+            })),
+            feat(serde_json::json!({
+                "feature_id": "f_hub_end", "kind": "face", "side": "radial_wall",
+                "capability": "turning_profile", "points_zr": [[-30.0, 8.0], [-30.0, 0.0]]
+            })),
+        ];
+        let zone = outside_zone(&features).expect("groove inside back recess should not reject outside_zone");
+        assert_eq!(opt_str(zone.get("kind")), Some(OUTSIDE));
+    }
+
+    #[test]
+    fn end_to_end_second_setup_cover_pad_mt2_and_60mm_pad() {
+        crate::init_runtime_hooks();
+        // PT-008869 cover_pad: 4140 steel, MT2 taper (Ø14.5 -> Ø17.78, 64 mm) + Ø60x20 mm pad
+        let section = vec![
+            (0.0, 0.0),
+            (0.0, 7.25),
+            (-64.0, 8.89),
+            (-64.0, 30.0),
+            (-84.0, 30.0),
+            (-84.0, 0.0),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt008869_cover_pad", &section);
+        let req = lathe_request_for_material("alloy_steel", "4140", "P");
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-008869 cover_pad failed: verdict={verdict}, blockers={blockers}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_second_setup_stop_cup_pad_mt2_and_31mm_pad() {
+        crate::init_runtime_hooks();
+        // PT-008881 stop_cup_pad: 4140 steel, MT2 taper (Ø14.5 -> Ø17.78, 64 mm) + Ø31x18 mm pad with back cup bore Ø20x6
+        let section = vec![
+            (0.0, 0.0),
+            (0.0, 7.25),
+            (-64.0, 8.89),
+            (-64.0, 15.5),
+            (-82.0, 15.5),
+            (-82.0, 10.0),
+            (-76.0, 10.0),
+            (-76.0, 0.0),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt008881_stop_cup_pad", &section);
+        let req = lathe_request_for_material("alloy_steel", "4140", "P");
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-008881 stop_cup_pad failed: verdict={verdict}, blockers={blockers}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_second_setup_cover_roller_60x20_id_chucking() {
+        crate::init_runtime_hooks();
+        // PT-008870 cover_roller: D2 tool steel, Ø60x20 roller with Ø32 concentric bore and tapered nose flanks
+        let section = vec![
+            (0.0, 16.0),
+            (0.0, 26.0),
+            (-10.0, 30.0),
+            (-20.0, 26.0),
+            (-20.0, 16.0),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt008870_cover_roller", &section);
+        let req = lathe_request_for_material("tool_steel", "D2", "P");
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-008870 cover_roller failed: verdict={verdict}, blockers={blockers}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_second_setup_relief_inner_knife_stepped_punch() {
+        crate::init_runtime_hooks();
+        // PT-009005 relief_inner_knife: stepped cylindrical punch (Ø32 flange + Ø22 body + Ø14 nose)
+        let section = vec![
+            (0.0, 0.0),
+            (0.0, 7.0),
+            (-14.0, 7.0),
+            (-14.0, 11.0),
+            (-42.0, 11.0),
+            (-42.0, 16.0),
+            (-52.0, 16.0),
+            (-52.0, 10.0),
+            (-64.0, 10.0),
+            (-64.0, 0.0),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt009005_relief_inner_knife", &section);
+        let req = lathe_request_for_material("stainless_steel", "440B", "M");
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-009005 relief_inner_knife failed: verdict={verdict}, blockers={blockers}"
+        );
+    }
 }

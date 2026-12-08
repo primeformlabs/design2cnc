@@ -1368,3 +1368,397 @@ pub fn _fail(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_adapters::adapt_tool;
+    use crate::cam_resources::{DeclaredValue, FeedContract, MotionPoint, SourceRecord};
+    use crate::iso_tooling::nominal_tool_geometry;
+    use crate::tailstock::_revolved;
+    use crate::turning_strategies::{plan_profile, PlanProfileOptions};
+    use crate::v1_engine::part_07::{_step_bytes, run_v1_job};
+
+    fn make_od_tool(tool_id: &str) -> ToolContract {
+        let mut row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": tool_id,
+            "role": "od_rough",
+            "holder_sku": "SVUBR-2525M-16",
+            "insert_code": "VBGT160404-AR",
+            "insert_grade": "carbide",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose"
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        row.insert(
+            "holder_zr_mm".to_string(),
+            serde_json::json!([
+                [0.5, 6.0],
+                [10.0, 6.0],
+                [10.0, 26.0],
+                [0.5, 26.0]
+            ]),
+        );
+        row.insert("reference_point".to_string(), Value::String("tip".to_string()));
+        adapt_tool(&row, "test", "iso_nominal", None, None)
+    }
+
+    #[test]
+    fn stepped_mandrel_rapid_entry_exit_and_rising_retract_pass_fast_check() {
+        let tool = make_od_tool("od_test");
+        let mut tools = IndexMap::new();
+        tools.insert(tool.tool_id.clone(), tool.clone());
+
+        // Stepped mandrel: nose cylinder Ø24 (Z=0..-20) meeting rising shoulder to Ø48 (Z=-20..-50),
+        // inside a Ø52 raw stock cylinder (R=26, Z=-50..0).
+        // Deliberately pass `initial` with R=22 (< clearance_radius=30, < stock_radius=26!) at Z=15
+        // to prove orthogonal entry/exit prevents diagonal crash through the stock front corner,
+        // and pass `concave_neighbours_zr` with a rising shoulder at Z=-20 so forward retract avoids
+        // rapiding radially through uncut stock behind the shoulder.
+        let opts = PlanProfileOptions {
+            concave_neighbours_zr: Some((None, Some((-20.0, 24.0)))),
+            ..PlanProfileOptions::default()
+        };
+        let stream = plan_profile(
+            &[(0.0, 12.0), (-20.0, 12.0)],
+            "od",
+            &tool,
+            "od_nose",
+            "turning",
+            (15.0, 22.0),
+            30.0,
+            26.0,
+            2.0,
+            0.2,
+            1200.0,
+            &opts,
+        )
+        .expect("plan_profile");
+
+        let stock_spec: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "kind": "cylinder",
+            "z_min_mm": -50.0,
+            "z_max_mm": 0.0,
+            "radius_mm": 26.0
+        }))
+        .unwrap();
+        let part_regions: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "loops": [{
+                "edges": [
+                    { "kind": "line", "points_zr": [[-50.0, 0.0], [0.0, 0.0]] },
+                    { "kind": "line", "points_zr": [[0.0, 0.0], [0.0, 12.0]] },
+                    { "kind": "line", "points_zr": [[0.0, 12.0], [-20.0, 12.0]] },
+                    { "kind": "line", "points_zr": [[-20.0, 12.0], [-20.0, 24.0]] },
+                    { "kind": "line", "points_zr": [[-20.0, 24.0], [-50.0, 24.0]] },
+                    { "kind": "line", "points_zr": [[-50.0, 24.0], [-50.0, 0.0]] }
+                ]
+            }]
+        }))
+        .unwrap();
+
+        let out = check(
+            &[stream],
+            &tools,
+            &stock_spec,
+            &part_regions,
+            &[],
+            None,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .expect("fast_check");
+        // Residual stock on the back Ø48 step is expected (only the nose op was run);
+        // crucially there must be NO collision or gouge!
+        let reason = out.get("reason").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            reason != "collision" && reason != "gouge",
+            "expected collision-free rapid/retract, got: {out:?}"
+        );
+
+        // Negative test: verify a real rapid crash through the stock STILL triggers `collision`
+        // (proving collision detection was NOT weakened).
+        let mk_pt = |z: f64, r: f64| -> MotionPoint {
+            let mut lin = IndexMap::new();
+            lin.insert("Z".to_string(), Some(z));
+            lin.insert("R".to_string(), Some(r));
+            MotionPoint {
+                frame_id: "original_spindle".to_string(),
+                linear_mm: lin,
+                rotary_deg: IndexMap::new(),
+                spindle_phase_deg: None,
+            }
+        };
+        let crash_event = MotionEvent {
+            event_id: "crash:0".to_string(),
+            kind: "rapid".to_string(),
+            operation_id: Some("crash".to_string()),
+            tool_id: Some(tool.tool_id.clone()),
+            setup_id: Some("turning".to_string()),
+            start: Some(mk_pt(10.0, 10.0)),
+            end: Some(mk_pt(-15.0, 10.0)),
+            feed: FeedContract {
+                mode: "per_revolution".to_string(),
+                value: Some(0.2),
+                unit: Some("mm/rev".to_string()),
+            },
+            spindle_rpm: Some(1200.0),
+            synchronization: None,
+            reference_point: "tip".to_string(),
+            compensation: DeclaredValue::default(),
+            arc_center_offset_mm: IndexMap::new(),
+            plane: None,
+            requirement_ids: Vec::new(),
+            source_path: String::new(),
+            native_kind: None,
+            parameters: IndexMap::new(),
+        };
+        let mut crash_stream = MotionStream {
+            stream_id: "crash:motion".to_string(),
+            events: vec![crash_event],
+            source: SourceRecord::capture(&Value::Null, "test"),
+            native_convention: "canonical_radius_z".to_string(),
+            initial_position: Some(mk_pt(10.0, 10.0)),
+            offset_applications: 0,
+            limitations: Vec::new(),
+            content_sha256: String::new(),
+        };
+        crash_stream.seal().unwrap();
+        let crash_out = check(
+            &[crash_stream],
+            &tools,
+            &stock_spec,
+            &part_regions,
+            &[],
+            None,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .expect("crash fast_check");
+        assert_eq!(
+            crash_out.get("reason").and_then(Value::as_str),
+            Some("collision"),
+            "real rapid crash into stock must still fail collision: {crash_out:?}"
+        );
+    }
+
+    #[test]
+    fn id_soft_jaw_fixture_allows_od_turning_and_catches_real_spigot_collision() {
+        let tool = make_od_tool("od_test");
+        let mut tools = IndexMap::new();
+        tools.insert(tool.tool_id.clone(), tool.clone());
+
+        // Internal soft jaw holding a Ø32 bore (r=16) of a Ø60x20 roller (Z=-20..0), spigot Z=-20..-10
+        let fixtures = vec![serde_json::json!({
+            "object": "jaws",
+            "section_zr_mm": [
+                [-50.0, 0.0],
+                [-10.0, 0.0],
+                [-10.0, 16.0],
+                [-20.0, 16.0],
+                [-20.0, 96.0],
+                [-50.0, 96.0]
+            ]
+        })];
+
+        let mk_ev = |id: &str, a: (f64, f64), b: (f64, f64)| -> MotionEvent {
+            let mk_pt = |(z, r): (f64, f64)| -> MotionPoint {
+                let mut lin = IndexMap::new();
+                lin.insert("Z".to_string(), Some(z));
+                lin.insert("R".to_string(), Some(r));
+                MotionPoint {
+                    frame_id: "original_spindle".to_string(),
+                    linear_mm: lin,
+                    rotary_deg: IndexMap::new(),
+                    spindle_phase_deg: None,
+                }
+            };
+            MotionEvent {
+                event_id: id.to_string(),
+                kind: "linear".to_string(),
+                operation_id: Some("op".to_string()),
+                tool_id: Some(tool.tool_id.clone()),
+                setup_id: Some("second_setup".to_string()),
+                start: Some(mk_pt(a)),
+                end: Some(mk_pt(b)),
+                feed: FeedContract {
+                    mode: "per_revolution".to_string(),
+                    value: Some(0.2),
+                    unit: Some("mm/rev".to_string()),
+                },
+                spindle_rpm: Some(1200.0),
+                synchronization: None,
+                reference_point: "tip".to_string(),
+                compensation: DeclaredValue::default(),
+                arc_center_offset_mm: IndexMap::new(),
+                plane: None,
+                requirement_ids: Vec::new(),
+                source_path: String::new(),
+                native_kind: None,
+                parameters: IndexMap::new(),
+            }
+        };
+
+        // Turning the Ø60 OD from Z=0 to Z=-17.5 (clear of back jaw face at Z=-20) must pass
+        let safe_events = vec![mk_ev("safe", (0.0, 30.0), (-17.5, 30.0))];
+        assert!(
+            fixture_hit(&safe_events, &tools, Some(&fixtures))
+                .expect("fixture_hit")
+                .is_none(),
+            "OD pass outside internal soft-jaw spigot must be collision-free"
+        );
+
+        // Entering inside the bore into the spigot at R=10, Z=-15 MUST still be caught!
+        let bad_events = vec![mk_ev("hit_spigot", (0.0, 10.0), (-15.0, 10.0))];
+        let hit = fixture_hit(&bad_events, &tools, Some(&fixtures))
+            .expect("fixture_hit")
+            .expect("tool entering internal jaw spigot must be caught");
+        assert_eq!(hit.get("object").and_then(Value::as_str), Some("jaws"));
+    }
+
+    #[test]
+    fn end_to_end_back_cap_mandrel_stepped_turning_passes_without_collision() {
+        crate::init_runtime_hooks();
+        // PT-008856 back_cap_mandrel: D2 Q&T stepped spinning mandrel
+        // Forming nose Ø26x18 -> taper to Ø40 over 12mm -> body Ø40x20 -> shank Ø58x30
+        let section = vec![
+            (0.0, 0.0),
+            (0.0, 13.0),
+            (-18.0, 13.0),
+            (-30.0, 20.0),
+            (-50.0, 20.0),
+            (-50.0, 29.0),
+            (-80.0, 29.0),
+            (-80.0, 0.0),
+        ];
+        let dir = crate::v1_engine::temp_dir_guard("pt008856_back_cap_mandrel").expect("temp dir");
+        let shape = _revolved(&section).expect("revolve mandrel");
+        let bytes = _step_bytes(&shape).expect("export mandrel STEP");
+        let step_path = dir.path().join("pt008856_back_cap_mandrel.step");
+        std::fs::write(&step_path, bytes).expect("write mandrel STEP");
+
+        let req: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "routing": { "family": "turn_mill" },
+            "client_ref": { "purpose": "quote" },
+            "stock": {
+                "form": "round_bar",
+                "available_diameters_mm": [20.0, 25.0, 32.0, 40.0, 50.0, 63.0, 65.0, 75.0, 80.0, 100.0]
+            },
+            "material": {
+                "family": "tool_steel",
+                "grade": "D2",
+                "name": "D2",
+                "iso_group": "P"
+            },
+            "machine": {
+                "controller": "syntec_22ta",
+                "nc_dialect": "syntec_22ta_lathe",
+                "max_spindle_rpm": 3500,
+                "turret": { "insert_change_s": 120.0 },
+                "chuck": {
+                    "clamp_force_kn": 35.0,
+                    "min_grip_length_mm": 10.0,
+                    "jaw_count": 3,
+                    "reclamp_s": 45.0,
+                    "work_zero_s": 30.0,
+                    "jaw_sets": ["hard", "soft"],
+                    "soft_jaw_blank": {
+                        "height_mm": 40.0,
+                        "length_mm": 80.0,
+                        "material": "mild_steel"
+                    },
+                    "grip_ranges": [
+                        { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                        { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                        { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                    ]
+                },
+                "tailstock": {
+                    "present": true,
+                    "max_slenderness_chuck_only": 3.5,
+                    "max_slenderness_with_tailstock": 15.0,
+                    "centre_body_diameter_mm": 40.0,
+                    "centre_point_length_mm": 28.0,
+                    "tailstock_stop_s": 30.0,
+                    "centre_type": "live"
+                }
+            },
+            "machines": {
+                "saws": [{
+                    "id": "supplier-cut-to-length",
+                    "method": "saw",
+                    "max_bar_diameter_mm": 1000.0,
+                    "kerf_mm": 3.0,
+                    "cut_accuracy_mm": 1.0,
+                    "min_slice_mm": 10.0,
+                    "materials": ["steel", "alloy_steel", "tool_steel", "stainless_steel", "aluminum", "brass"],
+                    "cut_rate_mm2_min": 1000.0
+                }]
+            },
+            "options": {
+                "plan_only": false,
+                "optimize": { "enabled": false },
+                "procurable_tools": true,
+                "standard_thread_profiles": true
+            }
+        }))
+        .unwrap();
+
+        let res = run_v1_job(
+            &step_path.to_string_lossy(),
+            &req,
+            None,
+            None,
+            None,
+            None,
+        );
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-008856 back_cap_mandrel failed: verdict={verdict}, blockers={blockers}"
+        );
+
+        // Also test a tapered-nose mandrel meeting a steep vertical shoulder up to a larger shank,
+        // exercising full-profile conservative axial limit clamping against rising shoulders.
+        let tapered_section = vec![
+            (0.0, 0.0),
+            (0.0, 12.0),
+            (-26.0, 17.5),
+            (-26.0, 29.0),
+            (-68.0, 29.0),
+            (-68.0, 0.0),
+        ];
+        let dir2 = crate::v1_engine::temp_dir_guard("pt008856_taper_shoulder_mandrel")
+            .expect("temp dir 2");
+        let shape2 = _revolved(&tapered_section).expect("revolve tapered mandrel");
+        let bytes2 = _step_bytes(&shape2).expect("export tapered mandrel STEP");
+        let step_path2 = dir2.path().join("pt008856_taper_shoulder_mandrel.step");
+        std::fs::write(&step_path2, bytes2).expect("write tapered mandrel STEP");
+        let res2 = run_v1_job(
+            &step_path2.to_string_lossy(),
+            &req,
+            None,
+            None,
+            None,
+            None,
+        );
+        let verdict2 = res2.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers2 = res2.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict2, "verified",
+            "tapered-shoulder back_cap_mandrel failed: verdict={verdict2}, blockers={blockers2}"
+        );
+    }
+}
