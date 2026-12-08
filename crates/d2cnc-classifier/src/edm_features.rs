@@ -20,7 +20,7 @@ use crate::rest_material::{detect_rest_levels, rest_places, REST_VERSION};
 use crate::spin_test::_angular_repeat_count;
 
 pub const CAPABILITY: &str = "edm_features_v1";
-pub const EDM_FEATURES_VERSION: &str = "edm_features/v3";
+pub const EDM_FEATURES_VERSION: &str = "edm_features/v4";
 pub const BLOCK_VERSION: i64 = 1;
 
 // Geometric tolerances of the B-rep (not machine or tool values).

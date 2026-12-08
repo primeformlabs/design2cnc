@@ -15,7 +15,7 @@ use serde_json::Value;
 // unobstructed through-pocket/side-corner approach selection, and tool/manufacturability alignment (PT-008767).
 // py-diff: rc76 prunes redundant side-setup level_rough ops after EDM handover (thin-wall Wire EDM handoff).
 // py-diff: rc78 adds ClearNC v0.19.1 real-crib helical thread milling fallback for un-tappable holes.
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-08.rc78";
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-09.rc79";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
