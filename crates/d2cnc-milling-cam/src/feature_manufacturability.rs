@@ -1691,27 +1691,29 @@ fn indexed_angle_precision_blocker(
     change_groups: &[Value],
     setups: &[SetupInfo],
 ) -> Option<ManufacturabilityFeature> {
-    // 1. Check explicit `requires_4th_axis_rotary_indexing` blocker in verdict.missing or change_groups.
+    // 1. Check explicit `requires_4th_axis_rotary_indexing` review/blocker item in verdict or change_groups.
+    let matches_4th_axis = |g: &Value| {
+        g.get("kind").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+            || g.get("code").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+            || g.get("operation_type").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+            || g.get("requires_4th_axis").and_then(Value::as_bool) == Some(true)
+    };
     let explicit_group = change_groups
         .iter()
-        .find(|g| {
-            g.get("kind").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
-                || g.get("code").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
-                || g.get("requires_4th_axis").and_then(Value::as_bool) == Some(true)
+        .find(|g| matches_4th_axis(g))
+        .or_else(|| {
+            preview
+                .get("verdict")
+                .and_then(|v| v.get("manual_review_reasons"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find(|g| matches_4th_axis(g)))
         })
         .or_else(|| {
             preview
                 .get("verdict")
                 .and_then(|v| v.get("missing"))
                 .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find(|g| {
-                        g.get("code").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
-                            || g.get("kind").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
-                            || g.get("operation_type").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
-                            || g.get("requires_4th_axis").and_then(Value::as_bool) == Some(true)
-                    })
-                })
+                .and_then(|arr| arr.iter().find(|g| matches_4th_axis(g)))
         });
 
     if let Some(group) = explicit_group {
@@ -2555,12 +2557,17 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
     if blocked_setup_nums.is_empty() {
         if let Some(msg) = input.cannot_make_message.map(str::trim).filter(|s| !s.is_empty()) {
             let lower = msg.to_ascii_lowercase();
-            let mentions_holding_or_setup = lower.contains("setup ")
-                || lower.contains("vise")
-                || lower.contains("clamp")
-                || lower.contains("hold")
-                || lower.contains("travel");
-            if mentions_holding_or_setup || cannot_make_features.is_empty() {
+            let is_fourth_axis_only = lower.contains("4th-axis rotary")
+                && !lower.contains("vise")
+                && !lower.contains("clamp")
+                && !lower.contains("travel");
+            let mentions_holding_or_setup = !is_fourth_axis_only
+                && (lower.contains("setup ")
+                    || lower.contains("vise")
+                    || lower.contains("clamp")
+                    || lower.contains("hold")
+                    || lower.contains("travel"));
+            if !is_fourth_axis_only && (mentions_holding_or_setup || cannot_make_features.is_empty()) {
                 let setup_num = parse_setup_number_from_text(msg);
                 let setup_info = setup_num.and_then(|n| setup_by_num.get(&n).copied()).or_else(|| setups.first());
                 let resolved_num = setup_num.or_else(|| setup_info.map(|s| s.number));
@@ -3038,6 +3045,8 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
 
     // Hard volume-balance invariant (PT-008673): never show 100% Makeable when meaningful
     // positive uncut stock remains unexplained with every step accounted for by a volume rule.
+    // Credit verified Sinker EDM handed-off cavity volume (when conductive + active SEDM-01)
+    // without weakening the 1% / 500 mm³ threshold for non-EDM milling stock (d2o#2306).
     if cannot_make_features.is_empty() {
         let balance = input
             .preview
@@ -3049,8 +3058,61 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
                 .get("no_volume_rule")
                 .and_then(Value::as_array)
                 .map_or(true, Vec::is_empty);
-            let u_mm3 = balance.get("unexplained_mm3").and_then(Value::as_f64).unwrap_or(0.0);
-            let u_share = balance.get("unexplained_share").and_then(Value::as_f64).unwrap_or(0.0);
+            let raw_u_mm3 = balance.get("unexplained_mm3").and_then(Value::as_f64).unwrap_or(0.0);
+            let raw_u_share = balance.get("unexplained_share").and_then(Value::as_f64).unwrap_or(0.0);
+            let credited_sinker_mm3 = if balance.get("sinker_edm_mm3").and_then(Value::as_f64).is_some() {
+                // Already accounted for by `milling_step_document`.
+                0.0
+            } else {
+                let cov = input
+                    .preview
+                    .get("coverage")
+                    .filter(|v| v.is_object())
+                    .or_else(|| {
+                        input
+                            .preview
+                            .get("geometry_plan")
+                            .and_then(|gp| gp.get("coverage"))
+                            .filter(|v| v.is_object())
+                    });
+                let has_sinker_face = cov
+                    .and_then(|c| c.get("edm_face_methods"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.values().any(|v| v.as_str() == Some("sinker_edm")));
+                if has_sinker_face {
+                    let explicit = cov
+                        .and_then(|c| c.get("sinker_edm_burn_volume_mm3"))
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    explicit.unwrap_or_else(|| {
+                        cov.and_then(|c| c.get("sinker_edm_handoff_features"))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|f| f.get("method").and_then(Value::as_str) == Some("sinker_edm"))
+                                    .filter_map(|f| f.get("burn_volume_mm3").and_then(Value::as_f64))
+                                    .filter(|v| v.is_finite() && *v > 0.0)
+                                    .sum()
+                            })
+                            .unwrap_or(0.0)
+                    })
+                } else {
+                    0.0
+                }
+            };
+            let u_mm3 = (raw_u_mm3 - credited_sinker_mm3).max(0.0);
+            let u_share = if credited_sinker_mm3 > 0.0 && raw_u_mm3 > 0.0 {
+                let stock_mm3 = balance.get("stock_mm3").and_then(Value::as_f64).unwrap_or(0.0);
+                let part_mm3 = balance.get("part_mm3").and_then(Value::as_f64).unwrap_or(0.0);
+                let removable = stock_mm3 - part_mm3;
+                if removable > 0.0 {
+                    u_mm3 / removable
+                } else {
+                    raw_u_share * (u_mm3 / raw_u_mm3)
+                }
+            } else {
+                raw_u_share
+            };
             if no_rule_empty
                 && u_mm3 > crate::milling_step_document::UNEXPLAINED_MM3_LIMIT
                 && u_share > crate::milling_step_document::UNEXPLAINED_SHARE_LIMIT
@@ -4549,5 +4611,62 @@ mod tests {
         });
         assert_eq!(result.summary.cannot_make_count, 0);
         assert!(result.features.iter().any(|f| f.kind.as_deref() == Some("sinker_edm") && f.status == ManufacturabilityStatus::Makeable));
+    }
+
+    #[test]
+    fn volume_balance_credits_sinker_edm_handoff_while_keeping_non_edm_stock_blocked() {
+        let geom = json!({
+            "faces": [
+                {"id": "F63", "type": "torus", "area": 400.0, "center": {"x": 0.0, "y": 0.0, "z": 5.0}}
+            ]
+        });
+        let preview = json!({
+            "coverage": {
+                "setup_plan": {"setups": [{"rank": 1, "face": ">Z"}]},
+                "edm_face_methods": {"F63": "sinker_edm"},
+                "sinker_edm_burn_volume_mm3": 5290.443
+            },
+            "volume_balance": {
+                "stock_mm3": 622080.0,
+                "part_mm3": 415507.4,
+                "removed_mm3": 201243.8,
+                "left_mm3": 602.5,
+                "unexplained_mm3": 4726.3,
+                "unexplained_share": 0.0229,
+                "no_volume_rule": [],
+                "sloped_faces": []
+            },
+            "preview_verification": {
+                "face_check": {"rows": [{"id": "F63", "status": "made", "by": "sinker_edm"}]}
+            }
+        });
+        let ok = build_feature_manufacturability(&FeatureManufacturabilityInput {
+            preview: &preview,
+            part_geometry: &geom,
+            change_groups: &[],
+            accepted_changes: &json!({}),
+            sharp_corners: false,
+            edm_slots: false,
+            placement_evidence: None,
+            cannot_make_message: None,
+        });
+        assert_eq!(ok.summary.cannot_make_count, 0, "handed-off Sinker EDM volume must clear volume_balance");
+
+        // Adding 8000 mm³ of genuine non-EDM unmachined stock -> MUST remain blocked!
+        let mut mixed = preview.clone();
+        mixed["volume_balance"]["unexplained_mm3"] = json!(13290.443);
+        mixed["volume_balance"]["unexplained_share"] = json!(0.0643);
+        let blocked = build_feature_manufacturability(&FeatureManufacturabilityInput {
+            preview: &mixed,
+            part_geometry: &geom,
+            change_groups: &[],
+            accepted_changes: &json!({}),
+            sharp_corners: false,
+            edm_slots: false,
+            placement_evidence: None,
+            cannot_make_message: None,
+        });
+        assert_eq!(blocked.summary.cannot_make_count, 1);
+        assert_eq!(blocked.features[0].kind.as_deref(), Some("volume_balance"));
     }
 }

@@ -3689,6 +3689,82 @@ pub fn _merge_overlaps(features: Vec<JsonMap<String, Value>>) -> Vec<JsonMap<Str
 // ---------------------------------------------------------------------------
 // Deep narrow compression-mould cavities, R0.5 root fillets, & blind undercuts (d2o#2306)
 
+/// Sample up to 5 actual surface points on `face` (oriented outward into air, verified with
+/// `!shape.in_material(p)`) so cylindrical/conical/toroidal/annular faces whose bbox centroid
+/// (`face.center`) lies inside solid metal are never probed from inside the part.
+fn _face_air_probes(
+    face: &FaceFeature,
+    shape: &_Shape,
+    probe: f64,
+) -> Vec<((f64, f64, f64), (f64, f64, f64))> {
+    let mut out: Vec<((f64, f64, f64), (f64, f64, f64))> = Vec::new();
+    let step_distances = [probe, (probe * 4.0).max(0.15)];
+    let mut try_point = |pt: (f64, f64, f64), fallback_normal: Option<(f64, f64, f64)>| {
+        let occ_normal = shape.outward_normal(face.index, pt);
+        let Some(normal) = occ_normal.or(fallback_normal) else {
+            return;
+        };
+        for &d in &step_distances {
+            let p_pos = _add(pt, _scale(normal, d));
+            if shape.in_material(p_pos) == Some(false) {
+                out.push((p_pos, normal));
+                return;
+            }
+            // If B-rep triangle/UV normal orientation is inverted on curved surfaces (e.g. torus),
+            // accept the opposite direction only when strictly one side is air and the other is solid.
+            let neg = _scale(normal, -1.0);
+            let p_neg = _add(pt, _scale(neg, d));
+            if shape.in_material(p_pos) == Some(true) && shape.in_material(p_neg) == Some(false) {
+                out.push((p_neg, neg));
+                return;
+            }
+        }
+    };
+
+    if let Ok(mesh) = shape.mesh(false) {
+        let mut tri_indices: Vec<usize> = mesh
+            .face_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &fid)| (fid == face.index).then_some(i))
+            .collect();
+        if !tri_indices.is_empty() {
+            // Spread up to 5 triangles evenly across the face.
+            let step = (tri_indices.len() / 5).max(1);
+            let mut sampled = 0usize;
+            for &ti in tri_indices.iter().step_by(step) {
+                if sampled >= 5 {
+                    break;
+                }
+                let tri = mesh.triangles[ti];
+                let a = mesh.vertices[tri[0]];
+                let b = mesh.vertices[tri[1]];
+                let c = mesh.vertices[tri[2]];
+                let centroid = (
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                );
+                let e1 = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+                let e2 = (c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+                let cross = (
+                    e1.1 * e2.2 - e1.2 * e2.1,
+                    e1.2 * e2.0 - e1.0 * e2.2,
+                    e1.0 * e2.1 - e1.1 * e2.0,
+                );
+                try_point(centroid, _unit(cross));
+                sampled += 1;
+            }
+            tri_indices.clear();
+            return out;
+        }
+    }
+
+    // Fallback when no triangulation is available (synthetic tests): only accept if outside material.
+    try_point(face.center, face.oriented_normal);
+    out
+}
+
 /// Detect blind narrow curved/toroidal mould cavities & covered blind undercuts that 3-axis
 /// ball/end mills cannot reach and that Sinker EDM finishes on electrically conductive materials.
 pub fn _mould_cavities(
@@ -3724,18 +3800,42 @@ pub fn _mould_cavities(
         if on_outer_box {
             continue;
         }
-        let Some(normal) = shape.outward_normal(face.index, face.center) else {
+        // Convex exterior cylindrical/conical/spherical/toroidal surfaces (e.g. turned shafts,
+        // bosses, stepped outer profiles) are never covered blind undercuts or mould cavities.
+        let is_convex_curved = face.concave == Some(false)
+            && matches!(
+                face.surface_type.as_str(),
+                "cylinder" | "cone" | "sphere" | "torus"
+            );
+        if is_convex_curved {
             continue;
-        };
-        let p = _add(face.center, _scale(normal, probe));
+        }
 
-        // 1. Blind undercut: ray along outward normal AND all 6 cardinal axes hits material.
-        let normal_blocked = shape.ray_hit(p, normal).is_some();
-        let all_cardinals_blocked = normal_blocked
-            && cardinal_dirs
-                .iter()
-                .all(|&dir| shape.ray_hit(p, dir).is_some());
-        if all_cardinals_blocked {
+        let probes = _face_air_probes(face, shape, probe);
+        if probes.is_empty() {
+            continue;
+        }
+
+        // An angled cylindrical/conical hole that escapes freely along its own axis (+axis or -axis)
+        // is an indexed/angled drilled hole, NOT a covered blind undercut.
+        let open_along_own_axis = matches!(face.surface_type.as_str(), "cylinder" | "cone")
+            && face.axis_direction.and_then(_unit).is_some_and(|axis| {
+                let neg = _scale(axis, -1.0);
+                probes.iter().any(|&(p, _)| {
+                    shape.ray_hit(p, axis).is_none() || shape.ray_hit(p, neg).is_none()
+                })
+            });
+
+        // 1. Blind undercut: EVERY air-side probe on the face is blocked along its outward normal
+        //    AND along all 6 cardinal axes (and is not an open angled hole).
+        let all_probes_covered = !open_along_own_axis
+            && probes.iter().all(|&(p, normal)| {
+                shape.ray_hit(p, normal).is_some()
+                    && cardinal_dirs
+                        .iter()
+                        .all(|&dir| shape.ray_hit(p, dir).is_some())
+            });
+        if all_probes_covered {
             let depth_z = (bmax.2 - face.center.2).min(face.center.2 - bmin.2).max(0.5);
             let axis = if (bmax.2 - face.center.2) <= (face.center.2 - bmin.2) {
                 (0.0, 0.0, 1.0)
@@ -3747,18 +3847,31 @@ pub fn _mould_cavities(
             continue;
         }
 
-        // 2. Deep narrow blind curved/toroidal/cylindrical root fillet (e.g. R0.5 mm at 9-10.4 mm deep).
-        let is_tight_concave = face.concave == Some(true)
-            && matches!(
+        // 2. Deep narrow blind curved/toroidal mould cavity or root fillet (e.g. R0.5-R2.5 mm at
+        //    deep cavity depth beyond small ball end-mill reach, such as PT-009003 & PT-009014).
+        //    Plain drillable cylinders are excluded unless tight R <= 1.0 mm fillets.
+        //    Note: `geometry_loader` only populates `face.concave` for cylinders; for torus/sphere/
+        //    cone/bspline faces where `face.concave` is `None`, verify concavity geometrically via
+        //    the outward air-side normal hitting an opposing cavity wall (`ray_hit(p, normal)`).
+        let is_concave_cavity_face = face.concave == Some(true)
+            || (face.concave.is_none()
+                && matches!(
+                    face.surface_type.as_str(),
+                    "torus" | "cone" | "sphere" | "bspline" | "other"
+                )
+                && probes.iter().any(|&(p, normal)| shape.ray_hit(p, normal).is_some()));
+        let is_tight_concave = is_concave_cavity_face
+            && ((matches!(
                 face.surface_type.as_str(),
-                "torus" | "cylinder" | "cone" | "sphere" | "bspline" | "other"
-            )
-            && face.radius.is_some_and(|r| r > 0.0 && r <= 1.0);
+                "torus" | "cone" | "sphere" | "bspline" | "other"
+            ) && face.radius.is_some_and(|r| r > 0.0 && r <= 2.5))
+                || (face.surface_type == "cylinder"
+                    && face.radius.is_some_and(|r| r > 0.0 && r <= 1.0)));
         if is_tight_concave {
             let r = face.radius.unwrap_or(0.5);
             let mut best_open: Option<(f64, (f64, f64, f64))> = None;
             for &dir in &cardinal_dirs {
-                if shape.ray_hit(p, dir).is_none() {
+                if probes.iter().any(|&(p, _)| shape.ray_hit(p, dir).is_none()) {
                     let top = if dir.0 > 0.5 {
                         bmax.0 - face.center.0
                     } else if dir.0 < -0.5 {
@@ -3778,7 +3891,11 @@ pub fn _mould_cavities(
                 }
             }
             if let Some((depth, axis)) = best_open {
-                let min_deep = (4.0 * (2.0 * r).max(1.0)).max(6.0);
+                let min_deep = if r <= 1.0 {
+                    (4.0 * (2.0 * r).max(1.0)).max(6.0)
+                } else {
+                    (2.4 * (2.0 * r)).max(7.5)
+                };
                 if depth >= min_deep {
                     deep_fillet_faces.insert(face.index);
                     face_depth.insert(face.index, (depth, axis));
@@ -4275,6 +4392,51 @@ mod edm_mould_tests {
             assert!(
                 feats.is_empty(),
                 "non-conductive ({fam:?}, {grade:?}) must NOT emit EDM features, got: {feats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_repro_steps_classify_mould_cavities_without_false_undercuts() {
+        let dir = std::path::Path::new(r"C:\Users\Rajesh\dev\d2o\.tmp\repro\steps");
+        if !dir.exists() {
+            return;
+        }
+        // PT-009014 (ST-17B balance bottom plate, 1.2316 steel): 4 deep toroidal cavities
+        // must classify cleanly as `deep_mould_cavity`, NOT `blind_undercut`.
+        let p9014 = dir.join("PT-009014.step");
+        if p9014.exists() {
+            let geom = crate::geometry_loader::load_step_geometry(&p9014, None).expect("load PT-009014");
+            let shape = _Shape::__init__(&geom);
+            let cavs = _mould_cavities(&geom, &shape);
+            assert_eq!(cavs.len(), 4, "PT-009014 should detect 4 deep mould cavities, got: {cavs:?}");
+            for c in &cavs {
+                assert_eq!(c.get("kind").and_then(Value::as_str), Some(SINKER_MOULD_CAVITY_KIND));
+                assert_eq!(c.get("covered").and_then(Value::as_bool), Some(false));
+            }
+        }
+        // Turned shafts & angled-hole parts must NEVER emit false `blind_undercut` features.
+        for name in [
+            "PT-010086.step",
+            "PT-009467.step",
+            "PT-009468.step",
+            "PT-009473.step",
+            "PT-009515.step",
+            "PT-009533.step",
+            "PT-009535.step",
+            "PT-010048.step",
+            "PT-009539.step",
+        ] {
+            let p = dir.join(name);
+            if !p.exists() {
+                continue;
+            }
+            let geom = crate::geometry_loader::load_step_geometry(&p, None).expect("load");
+            let shape = _Shape::__init__(&geom);
+            let cavs = _mould_cavities(&geom, &shape);
+            assert!(
+                !cavs.iter().any(|c| c.get("kind").and_then(Value::as_str) == Some(SINKER_BLIND_UNDERCUT_KIND)),
+                "{name} must not emit false blind_undercut, got: {cavs:?}"
             );
         }
     }

@@ -1598,6 +1598,32 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     }
     let mut methods = crate::hooks::edm_face_methods(&features);
     let mut sinker_handoff_features: Vec<Value> = Vec::new();
+    let mut sinker_burn_volume_mm3: f64 = 0.0;
+    let mut sinker_counted_faces: IndexSet<i64> = IndexSet::new();
+    for feat in &features {
+        if get_str(feat, "method") != Some("sinker_edm") {
+            continue;
+        }
+        let mut fids: Vec<i64> = Vec::new();
+        for face in as_list(get(feat, "face_ids")) {
+            if let Some(fid) = face.as_i64().filter(|&n| n >= 0) {
+                fids.push(fid);
+            }
+        }
+        let new_count = fids.iter().filter(|fid| !sinker_counted_faces.contains(*fid)).count();
+        let vol = get(feat, "burn_volume_mm3").as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if vol > 0.0 {
+            if fids.is_empty() {
+                sinker_burn_volume_mm3 += vol;
+            } else if new_count > 0 {
+                sinker_burn_volume_mm3 += vol * (new_count as f64 / fids.len() as f64);
+                for fid in &fids {
+                    sinker_counted_faces.insert(*fid);
+                }
+            }
+        }
+        sinker_handoff_features.push(feat.clone());
+    }
     if conductive && !sinker_disabled {
         let op_dicts: Vec<Value> = plan.operations.iter().map(Op::to_dict).collect();
         let fallback_features = crate::milling_surface_finish::sinker_edm_handoff_features_from_ops(
@@ -1606,9 +1632,11 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
             mat_grade,
         );
         for feat in fallback_features {
+            let mut fids: Vec<i64> = Vec::new();
             let mut added_any = false;
             for face in as_list(get(&feat, "face_ids")) {
                 if let Some(fid) = face.as_i64().filter(|&n| n >= 0) {
+                    fids.push(fid);
                     let name = format!("F{}", fid + 1);
                     if !methods.contains_key(&name) {
                         methods.insert(name, "sinker_edm".to_string());
@@ -1617,6 +1645,14 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
                 }
             }
             if added_any {
+                let new_count = fids.iter().filter(|fid| !sinker_counted_faces.contains(*fid)).count();
+                let vol = get(&feat, "burn_volume_mm3").as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+                if vol > 0.0 && !fids.is_empty() && new_count > 0 {
+                    sinker_burn_volume_mm3 += vol * (new_count as f64 / fids.len() as f64);
+                    for fid in &fids {
+                        sinker_counted_faces.insert(*fid);
+                    }
+                }
                 sinker_handoff_features.push(feat.clone());
                 features.push(feat);
             }
@@ -1655,7 +1691,15 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
         }
     }
     let faces: IndexSet<String> = methods.keys().cloned().collect();
-    let outside = crate::hooks::edm_is_outside_profile(&faces.iter().cloned().collect(), &part);
+    // Only Wire EDM cuts a part's outside profile (gears / flat through profiles). Sinker EDM
+    // burns internal cavities/fillets/undercuts and must NEVER delete `finish_envelope`!
+    let wire_faces: IndexSet<String> = methods
+        .iter()
+        .filter(|(_, method)| method.as_str() == "wire_edm")
+        .map(|(face, _)| face.clone())
+        .collect();
+    let outside = !wire_faces.is_empty()
+        && crate::hooks::edm_is_outside_profile(&wire_faces.iter().cloned().collect(), &part);
     let is_ordered = get_str(&plan.coverage, "source") == Some("ordered_machining_route");
     // The step that makes each face, as the face check names it (the first step of the plan that names the face).
     let named: Dict = if truthy(get(&part, "faces")) {
@@ -1718,6 +1762,9 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     }
     if !sinker_handoff_features.is_empty() {
         pairs.push(("sinker_edm_handoff_features", Value::Array(sinker_handoff_features)));
+    }
+    if sinker_burn_volume_mm3 > 0.0 {
+        pairs.push(("sinker_edm_burn_volume_mm3", json!(py_round(sinker_burn_volume_mm3, 3))));
     }
     let mut coverage = merged(&plan.coverage, pairs);
     if !stripped.is_empty() && !named.is_empty() {
@@ -1827,7 +1874,12 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
                     .collect())
             };
             if let (Ok(before), Ok(after)) = (made_of(&kept), made_of(&without)) {
-                if before.iter().all(|face| after.contains(face)) {
+                let owns_unmade_non_edm_face = setup_ops.iter().any(|op| {
+                    made_faces(op, &regions, Some(&named))
+                        .iter()
+                        .any(|face| !faces.contains(face) && !after.contains(face))
+                });
+                if !owns_unmade_non_edm_face && before.iter().all(|face| after.contains(face)) {
                     redundant_levels.extend(candidate_ids);
                 }
             }
@@ -1947,7 +1999,19 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     if outside && !is_ordered {
         message = "Milling of the stock block: the wire EDM step cuts the outside profile.".into();
     }
+    // Remove stale limitations that came from operations handed off to EDM (e.g. ball end mill
+    // reach notes from an op81_surface_finish that Sinker EDM now burns).
+    let removed_notes: IndexSet<String> = plan
+        .operations
+        .iter()
+        .filter(|op| removed.iter().any(|id| id == &op.id))
+        .filter_map(|op| op.coverage_note.as_str().map(str::to_string))
+        .collect();
     let mut out = plan;
+    if !removed_notes.is_empty() {
+        out.limitations
+            .retain(|item| !item.as_str().is_some_and(|s| removed_notes.contains(s)));
+    }
     out.operations = kept;
     out.coverage = coverage;
     out.message = message;
@@ -2650,6 +2714,84 @@ mod sinker_edm_handover_tests {
         let sinker_feats = handed.coverage["sinker_edm_handoff_features"].as_array().unwrap();
         assert_eq!(sinker_feats.len(), 2);
         assert!(sinker_feats.iter().all(|f| f["method"] == json!("sinker_edm")));
+        assert_eq!(handed.coverage["sinker_edm_burn_volume_mm3"], json!(1290.0));
+        assert!(handed.limitations.is_empty(), "stale ball-mill limitations of EDM-handed ops must be stripped");
+    }
+
+    #[test]
+    fn sinker_edm_never_deletes_finish_envelope_outside_profile() {
+        let face_mill = Op::new(
+            "op10_face_mill",
+            10,
+            "face_mill",
+            "Face top",
+            "Face top",
+            json!({"face_selector": ">Z", "setup_rank": 1}),
+        );
+        let env = Op::new(
+            "op50_final_envelope",
+            50,
+            "finish_envelope",
+            "Cut the outside profile",
+            "Cut outside profile",
+            json!({"face_selector": ">Z", "setup_rank": 1}),
+        );
+        let mut cavity = Op::new(
+            "op81_surface_finish_01",
+            81,
+            "surface_finish",
+            "Finish 3D cavity",
+            "The faces are up to 9.1 mm below the material around them.",
+            json!({
+                "face_selector": ">Z",
+                "setup_rank": 1,
+                "limit_kind": "reach",
+                "sinker_edm_eligible": true,
+                "depth_mm": 9.1,
+                "area_mm2": 1655.9,
+                "burn_area_mm2": 1655.9,
+                "burn_volume_mm3": 5290.443,
+                "faces": [{"id": "F1", "area_mm2": 1655.9}]
+            }),
+        );
+        cavity.status = "unavailable".into();
+        cavity.feature_ids = vec!["F1".into()];
+        cavity.coverage_note = json!("The faces are up to 9.1 mm below the material around them.");
+
+        let mut plan = Plan::new(
+            "ready",
+            "Mould plate",
+            "body-1",
+            json!("0.0"),
+            json!({"length": 140.0, "width": 140.0, "height": 22.0}),
+            json!({"length": 140.0, "width": 140.0, "height": 22.0}),
+            vec![face_mill, env, cavity],
+        );
+        plan.limitations = vec![json!("The faces are up to 9.1 mm below the material around them.")];
+        plan.coverage = json!({
+            "setup_plan": {"setups": [{"rank": 1, "face": ">Z"}], "order": [">Z"]}
+        });
+        let body = json!({
+            "id": "body-1",
+            "geometry_data": {
+                "bounding_box": {"x_min": 0.0, "x_max": 140.0, "y_min": 0.0, "y_max": 140.0, "z_min": 0.0, "z_max": 22.0},
+                "faces": [{"id": "F1", "bbox": {"x_min": 0.0, "x_max": 140.0, "y_min": 0.0, "y_max": 140.0, "z_min": 0.0, "z_max": 22.0}}]
+            }
+        });
+        let cfg = json!({
+            "process": "cnc_milling",
+            "material_family": "tool_steel",
+            "material_grade": "1.2316",
+            "_available_edm_methods": ["sinker_edm", "wire_edm"]
+        });
+        let handed = edm_handover_plan(&body, Some("0.0"), &cfg, plan).unwrap();
+        assert!(
+            handed.operations.iter().any(|op| op.operation_type == "finish_envelope"),
+            "sinker_edm must NEVER delete finish_envelope"
+        );
+        assert!(handed.coverage.get("edm_outside_profile").is_none());
+        assert_eq!(handed.coverage["sinker_edm_burn_volume_mm3"], json!(5290.443));
+        assert!(handed.limitations.is_empty());
     }
 
     #[test]
