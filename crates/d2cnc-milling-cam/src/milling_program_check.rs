@@ -548,6 +548,10 @@ pub fn tool_profile(tool: &Value, record: Option<&Value>, tapping: Option<&Value
             }
             _ => pieces.push((0.0, z_cut, radius, radius, "cutter")),
         }
+    } else if kind == "thread_mill" {
+        // A helical thread mill (single-tooth or multi-form): conservative cutting envelope at
+        // its cutting diameter up to z_cut, with any relieved neck / shank / holder above from `tool_stack`.
+        pieces.push((0.0, z_cut, radius, radius, "cutter"));
     } else if FLAT_TOOLS.contains(&kind.as_str()) && (corner <= EPS || kind != "flat_endmill") {
         // An insert cutter is its envelope: the cutting diameter from the tip up (SubCAD ``envelope_cutter``).
         pieces.push((0.0, z_cut, radius, radius, "cutter"));
@@ -2453,6 +2457,7 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                 if truthy(n) { py_str(n) } else { "a tool".to_string() }
             };
             let is_tap = py_eq(get(&tool, "tool_type"), &json!("tap"));
+            let is_thread_mill = py_eq(get(&tool, "tool_type"), &json!("thread_mill"));
             let record_key = {
                 let c = get(&tool, "catalog_id");
                 if truthy(c) { py_str(c) } else { String::new() }
@@ -2486,12 +2491,43 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                 }
             };
             let tap = if is_tap && truthy(get(path, "tapping")) { Some(get(path, "tapping")) } else { None };
-            let (thread_faces, tap_span, tap_clearance_r) = match tap {
-                Some(tap) => {
+            let thread_mill_meta = if is_thread_mill && truthy(get(path, "thread_milling")) {
+                Some(get(path, "thread_milling"))
+            } else {
+                None
+            };
+            let (thread_faces, tap_span, tap_clearance_r) = match (tap, thread_mill_meta) {
+                (Some(tap), _) => {
                     let (faces, span, r) = surface.borrow()._thread_region(mesh_faces, &frame, path, tap, Some(2.0 * cutter))?;
                     (Some(faces), Some(span), r)
                 }
-                None => (None, None, 0.0),
+                (None, Some(tm)) => {
+                    let entry_mm = _number(get(tm, "entry_mm")).unwrap_or(0.0);
+                    let depth_mm = _number(get(tm, "depth_mm")).unwrap_or(0.0);
+                    let exit_mm = _number(get(tm, "exit_mm")).unwrap_or(entry_mm - depth_mm);
+                    let major_mm = _number(get(tm, "major_dia_mm")).or_else(|| {
+                        crate::milling_tapping::thread_size(&json!({
+                            "size": get(tm, "spec"),
+                            "pitch": get(tm, "pitch_mm"),
+                        }))
+                        .0
+                    });
+                    let region_spec = json!({
+                        "entry_mm": num_f(entry_mm),
+                        "exit_mm": num_f(exit_mm),
+                        "pilot_mm": get(tm, "pilot_mm").clone(),
+                        "pitch_mm": get(tm, "pitch_mm").clone(),
+                    });
+                    let (faces, span, r) = surface.borrow()._thread_region(
+                        mesh_faces,
+                        &frame,
+                        path,
+                        &region_spec,
+                        major_mm.or(Some(2.0 * cutter)),
+                    )?;
+                    (Some(faces), Some(span), r)
+                }
+                (None, None) => (None, None, 0.0),
             };
             let ball = py_str(or(get(&tool, "tool_type"), &json!(""))) == "ball_endmill";
             let mut ceiling = f64::INFINITY;
@@ -2590,6 +2626,21 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                                 (inside.0, inside.1, radius, thread_faces.as_deref()),
                                 (low.max(upper + EPS), high, radius, None),
                             ];
+                        } else if thread_mill_meta.is_some() && cutting {
+                            // Helical thread milling orbits inside the coaxial pilot cylinder to cut the thread
+                            // annulus; authorize only the coaxial thread hole faces inside `tap_span`, while
+                            // strictly checking below `lower` (including any blind hole floor at `z == lower`
+                            // when the tip penetrates below `lower`) and all non-hole geometry with `ignore = None`.
+                            let (lower, upper) = tap_span.unwrap();
+                            let inside = (low.max(lower - EPS), high.min(upper + EPS));
+                            bands = vec![
+                                (low, high.min(lower - EPS), radius, None),
+                                (inside.0, inside.1, radius, thread_faces.as_deref()),
+                                (low.max(upper + EPS), high, radius, None),
+                            ];
+                            if low < lower - EPS {
+                                bands.insert(1, (low, high.min(lower + EPS), radius.min(tap_clearance_r), None));
+                            }
                         } else if tap_shank_clear {
                             let (lower, upper) = tap_span.unwrap();
                             let boundary = upper + touch_limit;

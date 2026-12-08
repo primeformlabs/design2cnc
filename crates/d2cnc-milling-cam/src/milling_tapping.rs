@@ -438,6 +438,26 @@ pub fn made_thread(thread: &Value, tap: Option<&Value>) -> ScResult<Value> {
     };
     let (diameter, pitch) = thread_size(thread);
     let tap = tap.filter(|t| truthy(t));
+    if let Some(tm) = tap.filter(|t| crate::milling_thread_mill::is_thread_mill(t)) {
+        // Helical thread milling has zero tap-lead chamfer penalty: thread up to hole_depth (clamped by cutter reach).
+        let reach = [
+            _positive(get(tm, "flute_mm")),
+            _positive(get(tm, "reach_mm")),
+            _positive(get(tm, "cutting_length_mm")),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(py_min2);
+        let target = match reach {
+            Some(r) if hole > r + 1e-3 => py_round(r, 3),
+            _ => hole,
+        };
+        return Ok(if _positive(get(thread, "depth")) != Some(target) {
+            with(thread, &[("depth", num_f(target))])
+        } else {
+            thread.clone()
+        });
+    }
     let through = truthy(get(thread, "through"));
     let limit = if tap.is_some() { tap_thread_reach(tap, pitch, through) } else { None };
     if through {
@@ -744,6 +764,7 @@ pub fn tap_path(
     thread: &Value,
     wanted: Option<&StrSet>,
 ) -> ScResult<Value> {
+    let original_thread = thread;
     let thread = made_thread(thread, None)?;
     let machine = generator.machine.clone();
     let capability = rigid_tapping(&machine);
@@ -751,7 +772,16 @@ pub fn tap_path(
     if get(&thread, "confirmed") == &Value::Bool(false) {
         return Err(ScError::value_error("Confirm the thread requirement before tapping."));
     }
-    if !str_in(get(&thread, "hand"), &["right", "RH"]) || !py_eq(get(&thread, "starts"), &json!(1)) {
+    if !py_eq(get(&thread, "starts"), &json!(1)) {
+        return Err(ScError::value_error("The milling plan needs a right-hand single-start thread."));
+    }
+    let hand_is_right = str_in(get(&thread, "hand"), &["right", "RH", "r"]) || get(&thread, "hand").is_null();
+    if !hand_is_right {
+        // Rigid tapping supports right-hand threads only; fall back to helical thread milling
+        // ONLY when a real compatible thread mill exists in the active tool crib.
+        if let Ok(native) = crate::milling_thread_mill::thread_mill_path(generator, selector, original_thread, wanted) {
+            return Ok(native);
+        }
         return Err(ScError::value_error("The milling plan needs a right-hand single-start thread."));
     }
     let selector_text = py_str(selector);
@@ -781,6 +811,12 @@ pub fn tap_path(
     let mut depth_value = get(&thread, "depth").clone();
     if depth_value.is_null() && truthy(get(&thread, "through")) {
         depth_value = num_f(hole_depth);
+    }
+    if depth_value.is_null() {
+        // Shallow blind hole where standard tap blind_thread_depth returned None: try helical thread mill fallback.
+        if let Ok(native) = crate::milling_thread_mill::thread_mill_path(generator, selector, original_thread, wanted) {
+            return Ok(native);
+        }
     }
     let depth = number(&depth_value, "full thread depth", true)?;
     if !(0.0 < pilot_d && pilot_d < diameter) {
@@ -942,6 +978,11 @@ pub fn tap_path(
             }
             _ => return Err(ScError::key_error("'toolpath'")),
         }
+        return Ok(native);
+    }
+    // Rigid tapping was refused or no qualified tap exists: fall back to helical thread milling
+    // ONLY when a real compatible `thread_mill` exists in `generator.records` (strictly owned-only in release scope).
+    if let Ok(native) = crate::milling_thread_mill::thread_mill_path(generator, selector, original_thread, wanted) {
         return Ok(native);
     }
     let reason = failures.first().cloned().unwrap_or_else(|| "no qualified owned machine tap.".to_string());

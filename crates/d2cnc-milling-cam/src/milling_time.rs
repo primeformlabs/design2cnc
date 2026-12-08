@@ -744,11 +744,6 @@ fn _fast_quote_tapping_row(
             || (truthy(get(tool_ref, "id")) && py_str(get(c, "id")) == py_str(get(tool_ref, "id")))
     });
     let full_tool = matched_cutter.unwrap_or(tool_ref);
-    let specs = or(
-        get(full_tool, "tap_specs"),
-        or(get(or(get(full_tool, "snapshot"), &NONE), "tap_specs"), get(full_tool, "specs")),
-    );
-    let tap_vals = tap_values(if is_dict(specs) && truthy(specs) { Some(specs) } else { None })?.unwrap_or(Value::Null);
     let threads = items_if_list(get(params, "threads"));
     if threads.is_empty() {
         return Ok((0.0, 0.0, vec![], Some("The threading step has no threads.".to_string())));
@@ -756,6 +751,77 @@ fn _fast_quote_tapping_row(
     let max_rpm = _number(get(machine_values, "maximum_spindle_speed_rpm"))
         .or_else(|| _number(get(machine_values, "max_spindle_rpm")));
     let max_feed = _number(get(machine_values, "max_cutting_feed_mm_min"));
+    if crate::milling_thread_mill::is_thread_mill(full_tool) {
+        use crate::milling_thread_mill::{
+            default_passes_for_group, thread_mill_cutting, thread_mill_seconds, thread_mill_values,
+        };
+        let tm_vals = thread_mill_values(Some(full_tool))?.unwrap_or(Value::Null);
+        let tool_dia = match nz(_number(get(&tm_vals, "diameter_mm"))) {
+            Some(d) => d,
+            None => return Ok((0.0, 0.0, vec![], Some("The thread mill has no diameter.".to_string()))),
+        };
+        let flutes = get(&tm_vals, "flutes").as_i64().unwrap_or(3).max(1);
+        let teeth = get(&tm_vals, "teeth").as_i64().unwrap_or(1).max(1) as usize;
+        let keys = vec![
+            json!(tool_asm.clone()),
+            get(&tm_vals, "tool_material").clone(),
+            get(full_tool, "tool_material").clone(),
+        ];
+        let (cut, _) = thread_mill_cutting(cutting, &keys, group)?;
+        let vc = nz(_number(get(&cut, "vc_m_min"))).unwrap_or(80.0);
+        let fz = nz(_number(get(&cut, "fz_mm"))).unwrap_or(0.025);
+        let mut total_cut_s = 0.0;
+        let mut count = 0usize;
+        for raw_thread in threads {
+            if !is_dict(raw_thread) {
+                continue;
+            }
+            let (diameter, pitch) = match metric_thread(get(raw_thread, "size"), get(raw_thread, "thread_pitch")) {
+                Ok(pair) => pair,
+                Err(_) => match crate::milling_tapping::thread_size(raw_thread) {
+                    (Some(d), Some(p)) => (d, p),
+                    _ => {
+                        let p = nz(_number(get(&tm_vals, "pitch_mm"))).unwrap_or(1.5);
+                        (tool_dia + 1.5 * p, p)
+                    }
+                },
+            };
+            let hole_depth = nz(_number(get(raw_thread, "hole_depth"))).unwrap_or(diameter * 1.5);
+            let depth = nz(_number(get(raw_thread, "depth"))).unwrap_or(hole_depth);
+            let passes = nz(_number(get(raw_thread, "passes")))
+                .map(|p| (p.round() as usize).clamp(1, 10))
+                .unwrap_or_else(|| default_passes_for_group(group));
+            let spring_pass = truthy(get(raw_thread, "spring_pass"));
+            let timed = thread_mill_seconds(
+                diameter, pitch, depth, tool_dia, flutes, teeth, vc, fz, passes, spring_pass, max_rpm, max_feed,
+            )?;
+            let secs = nz(_number(get(&timed, "seconds"))).unwrap_or(0.0);
+            if secs > 0.0 {
+                total_cut_s += secs;
+                count += 1;
+            }
+        }
+        if count == 0 || total_cut_s <= 0.0 {
+            return Ok((0.0, 0.0, vec![], Some("The thread milling step has no valid thread parameters.".to_string())));
+        }
+        let rapid_s = (2.0 * (APPROACH_MM + _stock_height(stock, selector))
+            + (count.saturating_sub(1) as f64) * 20.0)
+            / rapid
+            * 60.0;
+        let rounded_cut = py_round(total_cut_s, 3);
+        let rounded_rapid = py_round(rapid_s, 3);
+        let mut rec = as_dict(&with_seconds(_tool_record(Some(full_tool)), rounded_cut))
+            .cloned()
+            .unwrap_or_default();
+        rec.insert("tool_type".into(), json!("thread_mill"));
+        rec.insert("finishing".into(), json!(false));
+        return Ok((rounded_cut, rounded_rapid, vec![Value::Object(rec)], None));
+    }
+    let specs = or(
+        get(full_tool, "tap_specs"),
+        or(get(or(get(full_tool, "snapshot"), &NONE), "tap_specs"), get(full_tool, "specs")),
+    );
+    let tap_vals = tap_values(if is_dict(specs) && truthy(specs) { Some(specs) } else { None })?.unwrap_or(Value::Null);
     let keys = vec![
         json!(tool_asm.clone()),
         get(&tap_vals, "tool_material").clone(),
@@ -1096,8 +1162,8 @@ fn formula_program_inner(
                     set(&mut row, "tools_used", json!([with_seconds(_tool_record(tool.as_ref()), seconds)]));
                 }
             }
-        } else if kind == "threading" {
-            if fast_quote {
+        } else if kind == "threading" || kind == "thread_milling" {
+            if fast_quote || kind == "thread_milling" {
                 let (cut_s, rapid_s, tools_used, reason) =
                     _fast_quote_tapping_row(&params, &stock, &selector, cutter_items, cutting, &values, rapid, group)?;
                 if let Some(reason) = reason {

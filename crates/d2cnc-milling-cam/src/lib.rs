@@ -75,6 +75,7 @@ pub mod milling_surface_extraction;
 pub mod milling_surface_finish;
 pub mod milling_surface_plan;
 pub mod milling_tapping;
+pub mod milling_thread_mill;
 pub mod milling_time;
 pub mod oriented_box;
 pub mod part_holes;

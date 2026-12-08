@@ -31,8 +31,13 @@ pub const ASSEMBLY_HOLE_CATEGORIES: &[(&str, &str)] = &[
     ("corner_round", "corner_rounding_mill"),
     ("ball_endmill", "ball_end_mill"),
     ("tap", "tap"),
+    ("thread_mill", "thread_mill"),
 ];
 pub const TAP_FIELDS: &[&str] = &["thread", "pitch_mm", "tap_type", "hand", "tap_drill_mm", "lead_length_mm", "tolerance", "assumed"];
+pub const THREAD_MILL_FIELDS: &[&str] = &[
+    "single_tooth", "teeth", "pitch_mm", "pitch_min_mm", "pitch_max_mm", "profile", "min_hole_mm",
+    "cutting_length_mm", "neck_dia_mm", "neck_diameter_mm", "comp_mode", "thread_mill_specs",
+];
 pub const FORM_KINDS: &[&str] = &["chamfer", "corner_round", "ball_endmill"];
 pub const FLOOR_ALLOWANCE_MM: f64 = 0.2;
 pub const ASSUMED_DRILL_POINT_DEG: f64 = 118.0;
@@ -369,7 +374,7 @@ const TOOL_KEYS: &[&str] = &[
 pub fn _tool(cutter: &Value) -> Value {
     let mut out = Dict::new();
     if let Value::Object(map) = cutter {
-        for key in TOOL_KEYS.iter().chain(TAP_FIELDS.iter()) {
+        for key in TOOL_KEYS.iter().chain(TAP_FIELDS.iter()).chain(THREAD_MILL_FIELDS.iter()) {
             if let Some(value) = map.get(*key) {
                 out.insert((*key).into(), value.clone());
             }

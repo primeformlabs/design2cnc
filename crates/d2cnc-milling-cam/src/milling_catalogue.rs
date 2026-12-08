@@ -7,7 +7,7 @@
 //! `request_milling_cutters`, `_kept_cutters_for`, `keep_cutters_warm`) stay in Python: the caller gives their result.
 #![allow(unused, non_snake_case, non_camel_case_types, dead_code, clippy::all)]
 
-use crate::milling_hole_methods::{cutter_flute, OwnedCutters, _number, TAP_FIELDS};
+use crate::milling_hole_methods::{cutter_flute, OwnedCutters, _number, TAP_FIELDS, THREAD_MILL_FIELDS};
 use crate::shared::prelude::*;
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -22,6 +22,8 @@ pub const SPOT_FAMILY: &str = "spot_drill";
 pub const BALL_FAMILY: &str = "ball_end_mill";
 /// The engine family of a machine tap (d2o#2056): the tap of a threading step.
 pub const TAP_FAMILY: &str = "tap";
+/// The engine family of a helical thread mill (ClearNC v0.19 real-crib fallback).
+pub const THREAD_MILL_FAMILY: &str = "thread_mill";
 
 /// The first item of the smallest key (Python `min(items, key=...)`: the first of equal keys).
 fn first_min<T, K: PartialOrd>(items: impl IntoIterator<Item = T>, mut key: impl FnMut(&T) -> K) -> Option<T> {
@@ -177,6 +179,7 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
             ROUNDING_FAMILY,
             BALL_FAMILY,
             TAP_FAMILY,
+            THREAD_MILL_FAMILY,
         ];
         if !has_vmc(row) || !get(row, "family").as_str().map_or(false, |f| known.contains(&f)) {
             continue;
@@ -200,6 +203,14 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
             specs = Value::Object(next);
         }
         let tap_on = tap.as_ref().map_or(false, truthy);
+        let thread_mill = family == THREAD_MILL_FAMILY;
+        let mut tm_vals: Option<Value> = None;
+        if thread_mill {
+            tm_vals = crate::milling_thread_mill::thread_mill_values(Some(&specs))?;
+            if tm_vals.is_none() {
+                continue;
+            }
+        }
         let drill = family == "twist_drill";
         // A spot drill cuts the cone of its point angle from a zero tip, as a chamfer mill does.
         let chamfer = family == "chamfer_mill" || family == SPOT_FAMILY;
@@ -220,7 +231,10 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
         }
         let shank = _number(get(&specs, "shank_diameter_mm"));
         let overall = _number(get(&specs, "overall_length_mm"));
-        let mut flute = _number(or(get(&specs, "length_of_cut_mm"), get(&specs, "flute_length_mm")));
+        let mut flute = _number(or(
+            or(get(&specs, "length_of_cut_mm"), get(&specs, "flute_length_mm")),
+            if thread_mill { get(&specs, "cutting_length_mm") } else { &NONE },
+        ));
         let mut point = if drill { _number(get(&specs, "point_angle_deg")) } else { None };
         let mut tip: Option<f64> = None;
         if chamfer {
@@ -253,13 +267,15 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
         {
             continue;
         }
-        if !drill && !chamfer && !rounding && !ball && !tap_on && get(&specs, "centre_cutting") != &Value::Bool(true) {
+        if !drill && !chamfer && !rounding && !ball && !tap_on && !thread_mill && get(&specs, "centre_cutting") != &Value::Bool(true) {
             continue;
         }
         // A catalogue chamfer or corner-rounding mill with no recorded flutes: 2, the usual solid carbide one (assumed).
         let recorded_flutes = _number(or(get(&specs, "flutes"), get(&specs, "num_flutes")));
         let mut flutes: Option<f64> = if drill {
             Some(2.0)
+        } else if thread_mill {
+            recorded_flutes.filter(|v| *v != 0.0).or(Some(crate::milling_thread_mill::ASSUMED_THREAD_MILL_FLUTES as f64))
         } else {
             recorded_flutes.filter(|v| *v != 0.0).or(if chamfer || rounding { Some(2.0) } else { None })
         };
@@ -363,6 +379,8 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
                 "corner_radius_end_mill"
             } else if tap_on {
                 "tap"
+            } else if thread_mill {
+                "thread_mill"
             } else {
                 "end_mill"
             };
@@ -556,6 +574,15 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
                         }
                     }
                 }
+                if let Some(tm) = tm_vals.as_ref().filter(|t| truthy(t)) {
+                    for key in THREAD_MILL_FIELDS {
+                        if !get(tm, key).is_null() {
+                            option.insert(key.to_string(), get(tm, key).clone());
+                        }
+                    }
+                    option.insert("cutting_length_mm".into(), num_f(flute));
+                    option.insert("flutes_assumed".into(), json!(flutes_assumed));
+                }
                 option.insert("flute_mm".into(), num_f(cut));
                 option.insert("reach_mm".into(), num_f(py_max2(reach, cut)));
                 option.insert("flutes".into(), json!(flutes_i));
@@ -587,6 +614,8 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
                     "bull_nose"
                 } else if tap_on {
                     "tap"
+                } else if thread_mill {
+                    "thread_mill"
                 } else {
                     "flat_endmill"
                 };
@@ -609,6 +638,26 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
                     }
                     tap_specs.insert("tool_material".into(), get(row, "tool_material").clone());
                     snapshot.insert("tap_specs".into(), Value::Object(tap_specs));
+                }
+                if let Some(tm) = tm_vals.as_ref().filter(|t| truthy(t)) {
+                    let mut tm_specs = dict_of(tm);
+                    tm_specs.insert("cutting_length_mm".into(), num_f(flute));
+                    tm_specs.insert("reach_mm".into(), num_f(projection));
+                    tm_specs.insert("shank_diameter_mm".into(), num_f(shank));
+                    tm_specs.insert("flutes".into(), json!(flutes_i));
+                    tm_specs.insert("tool_material".into(), get(row, "tool_material").clone());
+                    for key in [
+                        "single_tooth", "teeth", "pitch_mm", "pitch_min_mm", "pitch_max_mm",
+                        "profile", "min_hole_mm", "neck_dia_mm", "comp_mode",
+                    ] {
+                        if let Some(v) = tm_specs.get(key) {
+                            if !v.is_null() {
+                                snapshot.insert(key.to_string(), v.clone());
+                            }
+                        }
+                    }
+                    snapshot.insert("cutting_length_mm".into(), num_f(flute));
+                    snapshot.insert("thread_mill_specs".into(), Value::Object(tm_specs));
                 }
                 snapshot.insert("name".into(), name_v.clone());
                 if chamfer || rounding {
@@ -683,7 +732,7 @@ pub fn _catalogue_options(rows: &[Value], store: &Value, machines: &Value, mater
 
 /// The cutter kinds that the Step Classifier and SubCAD know. The roughing and facing cutters (#1404) are for the time
 /// formula only: an engine refuses a request with a category it does not know.
-pub const SOLID_CATEGORIES: &[&str] = &["drill_bit", "end_mill", "chamfer_mill", "tap"];
+pub const SOLID_CATEGORIES: &[&str] = &["drill_bit", "end_mill", "chamfer_mill", "tap", "thread_mill"];
 
 // py: backend/app/services/milling_catalogue.py::solid_cutters @ 5a3b63fbda92
 /// The planning cutters without the roughing and facing cutters, with the same context.
@@ -1240,6 +1289,9 @@ pub fn cutter_cost(
     if get(tool, "category").as_str() == Some("tap") {
         return _tap_cost(tool, &cutting, &rates, &context, &family, Some(group), depth, timed_only);
     }
+    if get(tool, "category").as_str() == Some("thread_mill") {
+        return _thread_mill_cost(tool, &cutting, &rates, &context, &family, Some(group), depth, hole_diameter, timed_only);
+    }
     let seconds: Option<f64> = if let Some(hd) = hole_diameter.filter(|v| *v != 0.0) {
         let timing = milling_hole_seconds(
             &json!({"diameter": hd, "depth": py_max2(depth, 0.001),
@@ -1434,6 +1486,69 @@ pub fn _tap_cost(
     Ok(Some(py_float(get(&timing, "seconds"))? / 60.0 * (hourly / 60.0 + unit_price / minutes)))
 }
 
+/// Cost of one helically milled thread with a real `thread_mill` cutter (cutting time + tool wear).
+#[allow(clippy::too_many_arguments)]
+pub fn _thread_mill_cost(
+    tool: &Value,
+    cutting: &Value,
+    rates: &Value,
+    context: &Value,
+    family: &Value,
+    group: Option<&str>,
+    depth: f64,
+    hole_diameter: Option<f64>,
+    timed_only: bool,
+) -> ScResult<Option<f64>> {
+    use crate::milling_roughing::assumed_tool_life;
+    use crate::milling_thread_mill::{default_passes_for_group, thread_mill_cutting, thread_mill_seconds, thread_mill_values};
+    let unit_price = unit_price_of(tool)?;
+    let tm = match thread_mill_values(Some(tool))? {
+        Some(v) => v,
+        None => return Ok(if timed_only { None } else { Some(unit_price) }),
+    };
+    let tool_dia = match _number(get(&tm, "diameter_mm")) {
+        Some(d) => d,
+        None => return Ok(if timed_only { None } else { Some(unit_price) }),
+    };
+    let pitch = _number(get(&tm, "pitch_mm"))
+        .or_else(|| _number(get(&tm, "pitch_max_mm")))
+        .or_else(|| _number(get(&tm, "pitch_min_mm")))
+        .unwrap_or(1.5);
+    let major = hole_diameter.filter(|v| *v > tool_dia).unwrap_or(tool_dia + 1.5 * pitch);
+    let flutes = get(&tm, "flutes").as_i64().unwrap_or(3).max(1);
+    let teeth = get(&tm, "teeth").as_i64().unwrap_or(1).max(1) as usize;
+    let keys = vec![get(tool, "assembly_id").clone(), get(tool, "tool_material").clone()];
+    let (cut, _) = thread_mill_cutting(Some(cutting), &keys, group)?;
+    let vc = _number(get(&cut, "vc_m_min")).unwrap_or(80.0);
+    let fz = _number(get(&cut, "fz_mm")).unwrap_or(0.025);
+    let machine = Some(get(context, "machine")).filter(|m| !m.is_null());
+    let max_rpm = machine.and_then(|m| _number(get(m, "maximum_spindle_speed_rpm")));
+    let max_feed = machine.and_then(|m| _number(get(m, "max_cutting_feed_mm_min")));
+    let timing = thread_mill_seconds(
+        major,
+        pitch,
+        py_max2(depth, 0.001),
+        tool_dia,
+        flutes,
+        teeth,
+        vc,
+        fz,
+        default_passes_for_group(group),
+        false,
+        max_rpm,
+        max_feed,
+    )?;
+    let iso = catalogue_tool_group(get(family, "material_family"));
+    let key = format!("thread_mill:{}", iso.clone().unwrap_or_else(|| "None".to_string()));
+    let minutes = _number(get(get(or(get(context, "life"), &NONE), "minutes"), &key))
+        .filter(|v| *v != 0.0)
+        .or_else(|| assumed_tool_life("end_mill", iso.as_deref().unwrap_or("")))
+        .filter(|v| *v != 0.0)
+        .unwrap_or(60.0);
+    let hourly = hourly_of(rates)?;
+    Ok(Some(py_float(get(&timing, "seconds"))? / 60.0 * (hourly / 60.0 + unit_price / minutes)))
+}
+
 // py: backend/app/services/milling_catalogue.py::tap_cutter @ 08d388a6d03d
 /// (the machine tap of a threading step, why there is none) (d2o#2056). The owned tap of the best type first, then
 /// the catalogue tap of the best type by the purchase rule (`choose_purchase`). Python default: `material=None`.
@@ -1479,6 +1594,12 @@ pub fn tap_cutter(threads: &Value, cutters: Option<&[Value]>, material: Option<&
         }
     }
     if fitting.is_empty() {
+        // Rigid tapping is refused or no tap fits: fall back to a compatible real thread mill
+        // ONLY when one exists in the real crib (owned first; catalogue only when caller included it).
+        let (tm, _) = crate::milling_thread_mill::thread_mill_cutter(threads, cutters, material)?;
+        if let Some(tm) = tm {
+            return Ok((Some(tm), None));
+        }
         // The reason of the tap of the best type for the hole (a through hole: the spiral point tap).
         let reason = match first_min(reasons.iter(), |r| (*r).clone()) {
             Some((_, text)) => text.clone(),

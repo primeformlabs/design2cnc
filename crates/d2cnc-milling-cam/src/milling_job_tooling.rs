@@ -16,14 +16,15 @@ pub const DRILLS: [&str; 1] = ["drill_bit"];
 pub const CHAMFER_MILLS: [&str; 3] = ["chamfer_mill", "countersink", "spot_drill"];
 pub const CORNER_ROUNDING_MILLS: [&str; 1] = ["corner_rounding_mill"];
 pub const TAPS: [&str; 1] = ["tap"];
+pub const THREAD_MILLS: [&str; 1] = ["thread_mill"];
 pub const BALL_END_MILLS: [&str; 2] = ["end_mill", "ball_end_mill"];
 pub const BULL_END_MILLS: [&str; 2] = ["end_mill", "corner_radius_end_mill"];
 pub const NOT_HOLE_DRILLS: [&str; 3] = ["centre", "center", "spot"];
 pub const OWNED_STATUSES: [&str; 2] = ["available", "in_use"];
 pub const INSERT_CATEGORIES: [&str; 3] = ["indexable_end_mill", "face_mill", "high_feed_mill"];
 pub const INSERT_KINDS: [&str; 3] = ["indexable_end_mill", "face_mill", "high_feed_mill"];
-pub const JOB_BUILD_KINDS: [&str; 9] =
-    ["flat_endmill", "ball_endmill", "bull_nose", "drill", "chamfer", "tap", "indexable_end_mill", "face_mill", "high_feed_mill"];
+pub const JOB_BUILD_KINDS: [&str; 10] =
+    ["flat_endmill", "ball_endmill", "bull_nose", "drill", "chamfer", "tap", "thread_mill", "indexable_end_mill", "face_mill", "high_feed_mill"];
 pub const SHELL_ARBOR: &str = "Shell mill arbor";
 pub const SIDE_LOCK: &str = "Side lock";
 pub const SEAT_DEPTH_MM: [(&str, f64); 4] = [("AP11", 10.0), ("AP16", 15.0), ("SE12", 6.0), ("LN03", 1.0)];
@@ -285,6 +286,9 @@ pub fn cutter_kind(cutter: &Value) -> Option<String> {
     if is_one_of(category, &TAPS) {
         return Some("tap".into());
     }
+    if is_one_of(category, &THREAD_MILLS) {
+        return Some("thread_mill".into());
+    }
     None
 }
 
@@ -303,6 +307,36 @@ pub fn with_tap_values(cutter: &Value) -> ScResult<Value> {
     out.insert("length_of_cut_mm".into(), get(&values, "depth_mm").clone());
     out.insert("flutes".into(), or(get(cutter, "flutes"), get(&values, "flutes")).clone());
     out.insert("tap".into(), values.clone());
+    Ok(Value::Object(out))
+}
+
+/// Normalize thread-mill dimensions and ClearNC contract fields (`teeth`, `pitch_mm`, `neck_dia_mm`, `comp_mode`).
+pub fn with_thread_mill_values(cutter: &Value) -> ScResult<Value> {
+    if !is_one_of(get(cutter, "category"), &THREAD_MILLS) {
+        return Ok(cutter.clone());
+    }
+    let values = match crate::milling_thread_mill::thread_mill_values(Some(cutter))? {
+        Some(v) if !v.is_null() => v,
+        _ => return Ok(cutter.clone()),
+    };
+    let mut out = as_dict(cutter).cloned().unwrap_or_default();
+    if _number(get(cutter, "length_of_cut_mm")).is_none() {
+        if let Some(cl) = _number(get(&values, "cutting_length_mm")) {
+            out.insert("length_of_cut_mm".into(), num_f(cl));
+        }
+    }
+    if !truthy(get(cutter, "flutes")) {
+        out.insert("flutes".into(), get(&values, "flutes").clone());
+    }
+    for key in [
+        "cutting_length_mm", "neck_dia_mm", "pitch_mm", "pitch_min_mm", "pitch_max_mm",
+        "single_tooth", "teeth", "profile", "min_hole_mm", "comp_mode",
+    ] {
+        if !get(&values, key).is_null() {
+            out.insert(key.into(), get(&values, key).clone());
+        }
+    }
+    out.insert("thread_mill_specs".into(), values);
     Ok(Value::Object(out))
 }
 
@@ -596,7 +630,8 @@ pub fn plan_job_tools(
     let planning = planning_store(store)?;
     let mut cutters: HashMap<String, Value> = HashMap::new();
     for item in as_list(req(&planning, "cutters")?) {
-        cutters.insert(py_str(req(item, "id")?), with_tap_values(item)?);
+        let enriched = with_thread_mill_values(&with_tap_values(item)?)?;
+        cutters.insert(py_str(req(item, "id")?), enriched);
     }
     let mut by_cutter: HashMap<String, Vec<&Value>> = HashMap::new();
     for assembly in as_list(req(store, "assemblies")?) {
@@ -710,7 +745,7 @@ pub fn plan_job_tools(
         let kind = match cutter_kind(&cutter) {
             Some(kind) => kind,
             None => {
-                conditions.push(json!({"cutter_id": cutter_id, "reason": "Only a solid end mill, a ball end mill, a drill, a chamfer mill, a corner-rounding mill, a machine tap or an insert cutter can be assembled for a job; this cutter needs a recorded assembly."}));
+                conditions.push(json!({"cutter_id": cutter_id, "reason": "Only a solid end mill, a ball end mill, a drill, a chamfer mill, a corner-rounding mill, a machine tap, a thread mill or an insert cutter can be assembled for a job; this cutter needs a recorded assembly."}));
                 continue;
             }
         };
@@ -1260,7 +1295,7 @@ pub fn _cutter_values(cutter: &Value, assembly: &Value) -> Value {
         "diameter_mm": opt_num(n(assembly, "diameter_mm").or_else(|| n(cutter, "diameter_mm"))),
         "flutes": or(get(assembly, "num_flutes"), get(cutter, "flutes")),
         "shank_diameter_mm": opt_num(n(assembly, "shank_diameter_mm").or_else(|| n(cutter, "shank_diameter_mm"))),
-        "length_of_cut_mm": opt_num(n(assembly, "flute_length_mm").or_else(|| n(cutter, "length_of_cut_mm")).or_else(|| n(cutter, "max_depth_mm"))),
+        "length_of_cut_mm": opt_num(n(assembly, "flute_length_mm").or_else(|| n(cutter, "length_of_cut_mm")).or_else(|| n(cutter, "cutting_length_mm")).or_else(|| n(cutter, "max_depth_mm"))),
         "overall_length_mm": opt_num(n(assembly, "overall_length_mm").or_else(|| n(cutter, "overall_length_mm"))),
         "stickout_mm": opt_num(n(assembly, "stickout_mm")),
         "reach_mm": opt_num(n(assembly, "reach_mm").or_else(|| n(assembly, "stickout_mm"))),
@@ -1272,6 +1307,19 @@ pub fn _cutter_values(cutter: &Value, assembly: &Value) -> Value {
     });
     if let Some(radius) = n(cutter, "radius_mm") {
         out["radius_mm"] = num_f(radius);
+    }
+    if is_one_of(get(cutter, "category"), &THREAD_MILLS) {
+        if let Some(cl) = n(cutter, "cutting_length_mm").or_else(|| n(cutter, "length_of_cut_mm")) {
+            out["cutting_length_mm"] = num_f(cl);
+        }
+        if let Some(nd) = n(cutter, "neck_dia_mm").or_else(|| n(cutter, "neck_diameter_mm")) {
+            out["neck_dia_mm"] = num_f(nd);
+        }
+        for key in ["pitch_mm", "pitch_min_mm", "pitch_max_mm", "single_tooth", "teeth", "profile", "min_hole_mm", "comp_mode", "thread_mill_specs"] {
+            if !get(cutter, key).is_null() {
+                out[key] = get(cutter, key).clone();
+            }
+        }
     }
     out
 }
