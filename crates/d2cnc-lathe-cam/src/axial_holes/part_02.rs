@@ -9,8 +9,8 @@ use super::part_01::{
     _run_features, _select_blind_size_tool, _select_centre_tool, _select_through_size_tools,
     _size_drill_entry_blocker, _spot_tools, _through_size_drill, _unreachable_step,
     axial_profile_blockers, flat_bottom_covers_walls, flat_bottom_features, internal_walls,
-    overhang_ratio, select_centre_flat_tool, select_flat_bottom_tool, spot_depth_mm,
-    spot_usable_mm, step_flat_tools,
+    overhang_ratio, select_centre_flat_tool, select_entry_pilot_tool, select_flat_bottom_tool,
+    spot_depth_mm, spot_usable_mm, step_flat_tools,
 };
 use super::part_03::{
     _flat_walls, _through_size_operations, flat_bottom_operations, flat_covered_ids,
@@ -918,6 +918,8 @@ pub fn _select_run_tools(
         JsonMap<String, Value>,
         Option<(JsonMap<String, Value>, f64)>,
     )> = Vec::new();
+    let mut entry_pilot: Option<(JsonMap<String, Value>, f64, f64, f64)> = None;
+    let mut entry_floor: Option<f64> = None;
     let mut sized: Option<JsonMap<String, Value>> = None;
     let mut need_bar = true;
 
@@ -965,7 +967,38 @@ pub fn _select_run_tools(
         };
         if !has_fit {
             flat_steps.clear();
-            sized = None;
+            let mut entry_ok = false;
+            if flat_tool.is_none() && through {
+                if let Some(ref sz) = sized {
+                    let sr = opt_f64(sz.get("section_radius_mm")).unwrap_or(0.0);
+                    if let Some(ef) = _bar_floor(features, &[], sr, &[]) {
+                        if ef > lo + 1e-7 && ef < hi - 1e-7 {
+                            if let Some((ep_tool, ep_end, ep_r, ep_ang, ep_bars)) =
+                                select_entry_pilot_tool(
+                                    &bores,
+                                    config,
+                                    machine,
+                                    material,
+                                    sr,
+                                    ef,
+                                    hi,
+                                    stock_front_z,
+                                    |r| bars_for(r, Some(ef)),
+                                )?
+                            {
+                                fit_bars = ep_bars;
+                                entry_pilot = Some((ep_tool, ep_end, ep_r, ep_ang));
+                                entry_floor = Some(ef);
+                                need_bar = true;
+                                entry_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !entry_ok {
+                sized = None;
+            }
         }
         for (i, step) in flat_steps.iter().enumerate() {
             selected.insert(format!("flat_step_{i}"), step.0.clone());
@@ -973,8 +1006,11 @@ pub fn _select_run_tools(
                 selected.insert(format!("flat_predrill_{i}"), pre_tool.clone());
             }
         }
+        if let Some((ref ep_tool, _, _, _)) = entry_pilot {
+            selected.insert("entry_pilot".to_string(), ep_tool.clone());
+        }
         if let Some(ref sz) = sized {
-            if !flat_steps.is_empty() {
+            if !flat_steps.is_empty() || entry_pilot.is_some() {
                 if let Some(st) = sz.get("tool").and_then(Value::as_object) {
                     selected.insert("drill".to_string(), st.clone());
                 }
@@ -1131,15 +1167,22 @@ pub fn _select_run_tools(
             "code".to_string(),
             Value::String("no_compatible_bore_tool".to_string()),
         );
-        b.insert(
-            "message".to_string(),
-            Value::String(format!(
+        let msg = if bars.is_empty() {
+            format!(
+                "The {} mm bore needs a boring bar that enters the {} mm pilot hole and reaches {} mm. No compatible boring bar is available in the tool crib for this material.",
+                fmt_g(work_diameter),
+                fmt_g(2.0 * pilot),
+                fmt_g(hi - work_lo),
+            )
+        } else {
+            format!(
                 "The {} mm bore needs a boring bar that enters the {} mm pilot hole and reaches {} mm. A steel bar must have an overhang of 4D or less.",
                 fmt_g(work_diameter),
                 fmt_g(2.0 * pilot),
                 fmt_g(hi - work_lo),
-            )),
-        );
+            )
+        };
+        b.insert("message".to_string(), Value::String(msg));
         b.insert("feature_ids".to_string(), Value::Array(ids));
         b.insert("tool_role".to_string(), Value::String("boring".to_string()));
         b.insert("values".to_string(), Value::Object(values));
@@ -1156,9 +1199,10 @@ pub fn _select_run_tools(
     } else {
         fit_bars
     };
+    let bar_lo = entry_floor.unwrap_or(work_lo);
     let stiffness = |t: &JsonMap<String, Value>| -> i64 {
         let shank = q_f64(t, "shank_diameter_mm").unwrap_or(1.0);
-        let ratio = (hi - work_lo) / shank;
+        let ratio = (hi - bar_lo) / shank;
         if !val_is_truthy(t.get("procurement")) {
             0
         } else if ratio <= 4.0 {
@@ -1223,6 +1267,14 @@ pub fn _select_run_tools(
     let mut dummy_hole = JsonMap::new();
     dummy_hole.insert("notes".to_string(), Value::Array(Vec::new()));
     let dummy_hole = _with_flat_steps(dummy_hole, features, &flat_steps, sized.as_ref());
+    let dummy_hole = _with_entry_pilot(
+        dummy_hole,
+        features,
+        entry_pilot.as_ref(),
+        entry_floor,
+        hi,
+        sized.as_ref(),
+    );
     let fcov = flat_covered_ids(features, &selected, &dummy_hole);
     let mut step_ids = internal_walls(features);
     for id in groove_owned_hook(features) {
@@ -1673,6 +1725,14 @@ pub fn _select_run_tools(
     }
     hole.insert("notes".to_string(), Value::Array(notes));
     let hole = _with_flat_steps(hole, features, &flat_steps, sized.as_ref());
+    let hole = _with_entry_pilot(
+        hole,
+        features,
+        entry_pilot.as_ref(),
+        entry_floor,
+        hi,
+        sized.as_ref(),
+    );
     Ok((selected, Vec::new(), Some(hole)))
 }
 
@@ -2656,6 +2716,125 @@ pub fn _with_flat_steps(
     hole
 }
 
+fn _with_entry_pilot(
+    mut hole: JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    entry_pilot: Option<&(JsonMap<String, Value>, f64, f64, f64)>,
+    entry_floor: Option<f64>,
+    hi: f64,
+    sized: Option<&JsonMap<String, Value>>,
+) -> JsonMap<String, Value> {
+    let Some((_, ep_end, ep_r, ep_ang)) = entry_pilot else {
+        return hole;
+    };
+    let floor = entry_floor.unwrap_or(*ep_end);
+    let mut ep = JsonMap::new();
+    ep.insert("key".to_string(), Value::String("entry_pilot".to_string()));
+    ep.insert("z_mm".to_string(), Value::from(floor));
+    ep.insert("end_z_mm".to_string(), Value::from(*ep_end));
+    ep.insert("radius_mm".to_string(), Value::from(*ep_r));
+    ep.insert("point_angle_deg".to_string(), Value::from(*ep_ang));
+    hole.insert("entry_pilot".to_string(), Value::Object(ep));
+    if let Some(sz) = sized {
+        let sr = opt_f64(sz.get("section_radius_mm")).unwrap_or(0.0);
+        let covered = _flat_walls(features, sr, f64::NEG_INFINITY);
+        hole.insert(
+            "drill_covered_ids".to_string(),
+            Value::Array(covered.into_iter().map(Value::String).collect()),
+        );
+        hole.insert(
+            "size_strategy_section".to_string(),
+            Value::String("drill_to_size".to_string()),
+        );
+        if let Some(chg) = sz.get("change").filter(|v| val_is_truthy(Some(v))) {
+            hole.insert("size_changes".to_string(), Value::Array(vec![chg.clone()]));
+        }
+        if let Some(notes) = hole.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.push(Value::String(format!(
+                "The {} mm drill finishes the through bore; the {} mm counter-pilot opens the entry bore to {} mm depth for the boring bar.",
+                fmt_g(2.0 * opt_f64(sz.get("radius_mm")).unwrap_or(sr)),
+                fmt_g(2.0 * *ep_r),
+                fmt_g(hi - floor),
+            )));
+        }
+    }
+    hole
+}
+
+fn _entry_pilot_operations(
+    selection: &IndexMap<String, JsonMap<String, Value>>,
+    hole: &JsonMap<String, Value>,
+    initial_z: f64,
+    cutting: &JsonMap<String, Value>,
+) -> ScResult<Vec<JsonMap<String, Value>>> {
+    let Some(ep) = hole.get("entry_pilot").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let key = ep
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("entry_pilot");
+    let tool = selection
+        .get(key)
+        .ok_or_else(|| ScError::KeyError(key.to_string()))?;
+    let entry_z = req_f64(hole, "entry_z_mm")?;
+    let end_z = req_f64(ep, "end_z_mm")?;
+    let angle = opt_f64(ep.get("point_angle_deg")).unwrap_or(180.0);
+    let mut c = cutting.clone();
+    c.insert(
+        "peck_mm".to_string(),
+        q_val(tool, "max_depth_mm").unwrap_or(Value::Null),
+    );
+    let is_flat = (angle - 180.0).abs() < 1e-6;
+    if is_flat {
+        c.insert("bottom_feed_factor".to_string(), Value::from(0.5));
+        c.insert(
+            "bottom_feed_distance_mm".to_string(),
+            Value::from(1.0_f64.min((entry_z - end_z) * 0.5)),
+        );
+    }
+    let mut op = JsonMap::new();
+    op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+    op.insert(
+        "feature_id".to_string(),
+        hole.get("bore_feature_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "strategy".to_string(),
+        Value::String("pilot_drilling".to_string()),
+    );
+    op.insert(
+        "operation_kind".to_string(),
+        Value::String("drill".to_string()),
+    );
+    if is_flat {
+        op.insert("flat_bottom_finish".to_string(), Value::Bool(true));
+    }
+    op.insert(
+        "tool_id".to_string(),
+        tool.get("assembly_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert(
+        "tool_code".to_string(),
+        Value::from(if is_flat { 107 } else { 103 }),
+    );
+    op.insert(
+        "initial_position_zr".to_string(),
+        Value::Array(vec![Value::from(initial_z), Value::from(0.0)]),
+    );
+    op.insert("entry_z_mm".to_string(), Value::from(entry_z));
+    op.insert("full_diameter_end_z_mm".to_string(), Value::from(end_z));
+    op.insert("point_angle_deg".to_string(), Value::from(angle));
+    op.insert(
+        "notes".to_string(),
+        Value::Array(vec![Value::String(
+            "Counter-pilot the wider entry bore to clear access for the boring bar.".to_string(),
+        )]),
+    );
+    op.insert("cutting".to_string(), Value::Object(c));
+    Ok(vec![op])
+}
+
 // py: lathe_cam/axial_holes.py::_drill_operations @ 8f06ca96438a
 pub fn _drill_operations(
     selection: &IndexMap<String, JsonMap<String, Value>>,
@@ -2965,6 +3144,9 @@ pub fn hole_operations(
         )?);
         return Ok(operations);
     }
+    operations.extend(_entry_pilot_operations(
+        selection, hole, initial_z, cutting,
+    )?);
     operations.extend(flat_bottom_operations(
         features, selection, hole, initial_z, cutting,
     )?);
@@ -3004,6 +3186,13 @@ pub fn hole_operations(
     };
 
     let mut pilot = req_f64(hole, "pilot_radius_mm")?;
+    if let Some(ep_r) = hole
+        .get("entry_pilot")
+        .and_then(Value::as_object)
+        .and_then(|ep| opt_f64(ep.get("radius_mm")))
+    {
+        pilot = pilot.max(ep_r);
+    }
     if let Some(fsteps) = hole
         .get("flat_steps")
         .and_then(Value::as_array)
@@ -3468,4 +3657,351 @@ pub fn step_corners(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{load_machine, GENERIC_LATHE_ID};
+    use crate::uploaded_turning::development_configuration;
+    use serde_json::json;
+
+    fn map_from(v: Value) -> JsonMap<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn stepped_through_bore_features(
+        lo: f64,
+        step_z: f64,
+        hi: f64,
+        small_dia: f64,
+        large_dia: f64,
+    ) -> Vec<JsonMap<String, Value>> {
+        let r_small = small_dia / 2.0;
+        let r_large = large_dia / 2.0;
+        vec![
+            map_from(json!({
+                "feature_id": "bore:0",
+                "kind": "bore",
+                "side": "id",
+                "topology": "through",
+                "openings": [-1, 1],
+                "z0_mm": lo,
+                "z1_mm": hi,
+                "diameter_min_mm": small_dia,
+                "diameter_max_mm": small_dia,
+                "points_zr": [
+                    [lo, r_small],
+                    [step_z, r_small],
+                    [step_z, r_large],
+                    [hi, r_large]
+                ],
+                "source_edges": ["e_small", "e_step", "e_large"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:id_small",
+                "kind": "cylinder",
+                "side": "id",
+                "z0_mm": lo,
+                "z1_mm": step_z,
+                "diameter_min_mm": small_dia,
+                "diameter_max_mm": small_dia,
+                "points_zr": [[lo, r_small], [step_z, r_small]],
+                "source_edges": ["e_small"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:step_wall",
+                "kind": "face",
+                "side": "radial_wall",
+                "points_zr": [[step_z, r_small], [step_z, r_large]],
+                "source_edges": ["e_step"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:id_entry",
+                "kind": "cylinder",
+                "side": "id",
+                "z0_mm": step_z,
+                "z1_mm": hi,
+                "diameter_min_mm": large_dia,
+                "diameter_max_mm": large_dia,
+                "points_zr": [[step_z, r_large], [hi, r_large]],
+                "source_edges": ["e_large"]
+            })),
+        ]
+    }
+
+    fn straight_through_bore_features(
+        lo: f64,
+        hi: f64,
+        diameter: f64,
+    ) -> Vec<JsonMap<String, Value>> {
+        let r = diameter / 2.0;
+        vec![
+            map_from(json!({
+                "feature_id": "bore:0",
+                "kind": "bore",
+                "side": "id",
+                "topology": "through",
+                "openings": [-1, 1],
+                "z0_mm": lo,
+                "z1_mm": hi,
+                "diameter_min_mm": diameter,
+                "diameter_max_mm": diameter,
+                "points_zr": [[lo, r], [hi, r]],
+                "source_edges": ["e_bore"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:id_bore",
+                "kind": "cylinder",
+                "side": "id",
+                "z0_mm": lo,
+                "z1_mm": hi,
+                "diameter_min_mm": diameter,
+                "diameter_max_mm": diameter,
+                "points_zr": [[lo, r], [hi, r]],
+                "source_edges": ["e_bore"]
+            })),
+        ]
+    }
+
+    #[test]
+    fn pt009095_ss316l_wide_entry_bore_over_small_through_hole_plans_with_real_crib() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "316L", "iso_group": "M"});
+
+        // PT-009095 (leak_cap_parked): Ø22.4 mm front entry bore × 16.8 mm deep
+        // stepping down to a Ø5.3 mm through-hole (total length 30 mm).
+        let features = stepped_through_bore_features(0.0, 13.2, 30.0, 5.3, 22.4);
+        let (selected, blockers, hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            blockers.is_empty(),
+            "PT-009095 should plan cleanly without blockers, got: {blockers:?}"
+        );
+        let hole = hole.expect("PT-009095 should produce a hole plan");
+        assert!(selected.contains_key("drill"), "should select Ø5.3 through drill");
+        assert!(
+            selected.contains_key("entry_pilot"),
+            "should select real-crib counter-pilot for the Ø22.4 entry bore"
+        );
+        let bar = selected
+            .get("bore")
+            .expect("should select a real-crib boring bar");
+        let min_bore = q_f64(bar, "min_bore_mm").unwrap_or(0.0);
+        assert!(
+            min_bore >= 11.0,
+            "must stick to real tool crib (>=11 mm min bore), got {min_bore}"
+        );
+        let ep_dia = 2.0
+            * opt_f64(
+                hole.get("entry_pilot")
+                    .and_then(Value::as_object)
+                    .and_then(|ep| ep.get("radius_mm")),
+            )
+            .unwrap_or(0.0);
+        assert!(
+            ep_dia >= min_bore - 1e-7 && ep_dia <= 22.4 - 2.0 * BORING_ALLOWANCE_MM + 1e-7,
+            "entry counter-pilot Ø{ep_dia} must fit bar min_bore Ø{min_bore} and leave boring allowance in Ø22.4"
+        );
+
+        // Verify hole_operations emits: spot -> Ø5.3 through drill -> counter-pilot -> boring passes
+        let stock = map_from(json!({"z_max_mm": 30.5}));
+        let cutting = map_from(json!({
+            "feed": 0.12,
+            "rpm": 1200.0,
+            "radial_step_mm": 1.0,
+            "finish_allowance_mm": 0.25
+        }));
+        let ops = hole_operations(&features, &selected, Some(&hole), &stock, &cutting).unwrap();
+        let kinds: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| op.get("operation_kind").and_then(Value::as_str))
+            .collect();
+        assert!(
+            kinds.contains(&"drill") && kinds.contains(&"id_finish"),
+            "expected drill + id_finish operations, got {kinds:?}"
+        );
+        assert!(
+            ops.iter().any(|op| val_is_truthy(op.get("flat_bottom_finish"))),
+            "expected flat-bottom counter-pilot operation for the entry bore"
+        );
+        // The boring bar must NOT attempt to bore the Ø5.3 through-hole cylinder
+        assert!(
+            !ops.iter().any(|op| {
+                op.get("feature_id").and_then(Value::as_str) == Some("profile:id_small")
+            }),
+            "boring bar must skip the drill-to-size Ø5.3 through-hole"
+        );
+        // The boring bar must bore the Ø22.4 entry cylinder using the counter-pilot entry diameter
+        let bore_op = ops
+            .iter()
+            .find(|op| op.get("feature_id").and_then(Value::as_str) == Some("profile:id_entry"))
+            .expect("boring bar must machine profile:id_entry");
+        let entry_d = opt_f64(bore_op.get("entry_diameter_mm")).unwrap_or(0.0);
+        assert!(
+            (entry_d - ep_dia).abs() < 1e-6,
+            "boring bar entry_diameter_mm ({entry_d}) must equal counter-pilot diameter ({ep_dia})"
+        );
+    }
+
+    #[test]
+    fn pt008842_brass_cw614n_45p4mm_bore_step_finds_real_crib_boring_bar() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "CW614N", "iso_group": "N"});
+
+        // PT-008842 (clamp_ring): Brass CW614N, Ø45.4 mm bore step at 2.2 mm depth
+        // stepping down to Ø41.8 mm through-bore.
+        let features = stepped_through_bore_features(0.0, 17.8, 20.0, 41.8, 45.4);
+        let (selected, blockers, hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            blockers.is_empty(),
+            "PT-008842 Ø45.4 mm brass bore step should plan cleanly, got: {blockers:?}"
+        );
+        assert!(hole.is_some());
+        let bar = selected
+            .get("bore")
+            .expect("should select a real-crib boring bar for CW614N");
+        assert!(q_f64(bar, "min_bore_mm").unwrap_or(0.0) >= 11.0);
+    }
+
+    #[test]
+    fn pt009307_ptfe_100mm_through_bore_selects_real_crib_boring_bar() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "PTFE (Teflon)", "iso_group": "O"});
+
+        // PT-009307 (seal_w20): PTFE (Teflon), Ø100 mm through bore, 7.5 mm deep.
+        let features = straight_through_bore_features(0.0, 7.5, 100.0);
+        let (selected, blockers, hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            blockers.is_empty(),
+            "PT-009307 Ø100 mm PTFE through bore should select a real-crib boring bar, got: {blockers:?}"
+        );
+        let hole = hole.expect("PT-009307 should produce a hole plan");
+        assert!(
+            selected.contains_key("bore"),
+            "should select a boring bar instead of drilling/reaming Ø100 mm"
+        );
+        assert!(
+            hole.get("size_strategy").is_none(),
+            "must NOT fall back to drill_to_size / drill_and_ream on a Ø100 mm bore"
+        );
+    }
+
+    #[test]
+    fn oversized_100mm_through_bore_without_boring_bars_reports_boring_blocker_not_drill() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let mut config = development_configuration(Some(&machine)).unwrap();
+        // Strip all boring bars from config to simulate a crib with no compatible boring bar.
+        let rows_list = tool_rows(&machine).unwrap();
+        let bore_ids: BTreeSet<String> = rows_list
+            .iter()
+            .filter(|r| r.get("role").and_then(Value::as_str) == Some("bore"))
+            .filter_map(|r| r.get("assembly_id").and_then(Value::as_str).map(String::from))
+            .collect();
+        if let Some(tools) = config.get_mut("tools").and_then(Value::as_object_mut) {
+            for id in &bore_ids {
+                tools.shift_remove(id);
+            }
+        }
+        let material = json!({"grade": "PTFE", "iso_group": "O"});
+        let features = straight_through_bore_features(0.0, 7.5, 100.0);
+        let (_selected, blockers, hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(hole.is_none());
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(
+            blockers[0].get("code").and_then(Value::as_str),
+            Some("no_compatible_bore_tool"),
+            "oversized Ø100 mm bore must report no_compatible_bore_tool, never a Ø100 mm drill/reamer error: {:?}",
+            blockers[0]
+        );
+    }
+
+    #[test]
+    fn pt009142_small_8p3mm_step_remains_honestly_blocked_by_real_crib_limits() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "420", "iso_group": "M"});
+
+        // PT-009142 (spigot_mandrel) / PT-009177 (drain_post): Ø8.3 mm bore step at 16 mm
+        // depth over Ø6.8 mm through-hole. No real-crib boring bar enters Ø8.3 mm (<11 mm).
+        let features = stepped_through_bore_features(0.0, 14.0, 30.0, 6.8, 8.3);
+        let (_selected, blockers, hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hole.is_none() && !blockers.is_empty(),
+            "Ø8.3 mm step must remain honestly blocked when no real-crib bar enters it"
+        );
+        assert_eq!(
+            blockers[0].get("code").and_then(Value::as_str),
+            Some("no_compatible_bore_tool"),
+            "expected honest no_compatible_bore_tool blocker, got: {:?}",
+            blockers[0]
+        );
+    }
 }

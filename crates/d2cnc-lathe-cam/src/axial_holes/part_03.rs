@@ -136,7 +136,7 @@ pub fn flat_covered_ids(
     selection: &IndexMap<String, JsonMap<String, Value>>,
     hole: &JsonMap<String, Value>,
 ) -> BTreeSet<String> {
-    if !val_is_truthy(hole.get("flat_steps")) {
+    if !val_is_truthy(hole.get("flat_steps")) && !val_is_truthy(hole.get("drill_covered_ids")) {
         return BTreeSet::new();
     }
     let mut ids: BTreeSet<String> = hole

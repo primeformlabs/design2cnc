@@ -756,6 +756,133 @@ pub fn select_centre_flat_tool(
     Ok(sorted.into_iter().next().map(|item| item.2))
 }
 
+/// Counter-pilot drill for a wider front entry bore above a smaller drill-to-size through-hole
+/// (e.g. PT-009095: Ø22.4 mm × 16.8 mm entry bore over a Ø5.3 mm through-hole).
+///
+/// Picks a real-crib 180-degree centre-cutting flat drill / end mill that opens `[floor, hi]`
+/// to at least a real-crib boring bar's `min_bore_mm` while leaving radial boring allowance
+/// (`BORING_ALLOWANCE_MM`) on the entry wall, and returns `(tool, end_z, radius, angle, bars)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn select_entry_pilot_tool(
+    bores: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    bottom_radius: f64,
+    floor: f64,
+    hi: f64,
+    stock_front_z: Option<f64>,
+    bars_for: impl Fn(f64) -> Vec<JsonMap<String, Value>>,
+) -> ScResult<Option<(JsonMap<String, Value>, f64, f64, f64, Vec<JsonMap<String, Value>>)>> {
+    let Some(access) = _access_radius(bores, floor) else {
+        return Ok(None);
+    };
+    if access <= bottom_radius + BORING_ALLOWANCE_MM + 1e-7 {
+        return Ok(None);
+    }
+    let entry = match stock_front_z.filter(|z| z.is_finite()) {
+        Some(sfz) => (hi + 2.0).max(sfz),
+        None => hi + 2.0,
+    };
+    let rows_list = tool_rows(machine)?;
+    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
+        .into_iter()
+        .filter_map(|r| {
+            let aid = r.get("assembly_id")?.as_str()?.to_string();
+            Some((aid, r))
+        })
+        .collect();
+    let mut pool: Vec<(i64, f64, JsonMap<String, Value>, Vec<JsonMap<String, Value>>)> = Vec::new();
+    for tool in candidates_hook(config, machine, "drill", material)? {
+        let aid = tool
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(row) = rows.get(aid) else {
+            continue;
+        };
+        if !val_is_truthy(row.get("centre_cutting"))
+            || opt_f64(row.get("point_angle_deg")) != Some(180.0)
+            || q_f64(&tool, "point_angle_deg") != Some(180.0)
+            || opt_f64(row.get("end_face_dish_mm")) != Some(0.0)
+        {
+            continue;
+        }
+        if _mounting_limit(&tool, row, machine).is_some() {
+            continue;
+        }
+        let Some(d_val) = q_f64(&tool, "drill_dia_mm") else {
+            continue;
+        };
+        if d_val <= 2.0 * bottom_radius + 1e-7
+            || d_val > 2.0 * (access - BORING_ALLOWANCE_MM) + 1e-7
+        {
+            continue;
+        }
+        if !row.contains_key("max_depth_mm")
+            || !row.contains_key("flute_length_mm")
+            || !_drill_reaches(
+                &tool,
+                row,
+                entry - floor,
+                &["reach_mm", "max_depth_mm", "flute_length_mm"],
+            )
+        {
+            continue;
+        }
+        let holder_val = q_val(&tool, "holder_clearance_envelope");
+        let holder = parse_poly_pairs(holder_val.as_ref());
+        let Some(holder_pts) = holder.filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        if holder_pts.iter().any(|&(z, r)| {
+            floor + z < hi - 1e-7
+                && (floor + z < floor - 1e-7
+                    || r.abs() >= _access_radius(bores, floor + z).unwrap_or(0.0) - 1e-7)
+        }) {
+            continue;
+        }
+        if !pilot_fits_envelope(bores, d_val / 2.0, floor, 180.0) {
+            continue;
+        }
+        let bars = bars_for(d_val / 2.0);
+        if !bars.is_empty() {
+            let min_bar_tier = bars.iter().map(|b| tier_rank(Some(b))).min().unwrap_or(0);
+            pool.push((tier_rank(Some(&tool)).max(min_bar_tier), -d_val, tool, bars));
+        }
+    }
+    if pool.is_empty() {
+        return Ok(None);
+    }
+    let mat_val = material.clone();
+    let sorted = py_sorted_by_key(
+        pool,
+        |item| {
+            let aid = item
+                .2
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (c0, c1) = job_cost(
+                Some(&item.2),
+                rows.get(&aid),
+                Some(machine),
+                &mat_val,
+                "drill",
+                entry - floor,
+                -item.1,
+            );
+            (item.0, PyFloat(item.1), (PyFloat(c0), PyFloat(c1)), aid)
+        },
+        false,
+    );
+    Ok(sorted.into_iter().next().map(|item| {
+        let r = -item.1 / 2.0;
+        (item.2, floor, r, 180.0, item.3)
+    }))
+}
+
 // py: lathe_cam/axial_holes.py::flat_bottom_covers_walls @ 4a56c10f6009
 pub fn flat_bottom_covers_walls(features: &[JsonMap<String, Value>], diameter: f64) -> bool {
     // A full-size cutter already finishes straight walls of the same diameter.
@@ -1986,6 +2113,11 @@ pub fn _select_through_size_tools(
             }
         }
         if reamers.is_empty() {
+            let max_drill_dia = drills
+                .iter()
+                .filter_map(|t| q_f64(t, "drill_dia_mm"))
+                .reduce(f64::max)
+                .unwrap_or(0.0);
             let exact_rows: Vec<&JsonMap<String, Value>> = drills
                 .iter()
                 .filter_map(|t| {
@@ -1999,6 +2131,34 @@ pub fn _select_through_size_tools(
                     Some(r)
                 })
                 .collect();
+            let mounts: Vec<&JsonMap<String, Value>> = drills
+                .iter()
+                .filter_map(|t| {
+                    if q_f64(t, "drill_dia_mm") != Some(diameter) {
+                        return None;
+                    }
+                    let aid = t.get("assembly_id").and_then(Value::as_str)?;
+                    let r = rows.get(aid)?;
+                    if r.get("drill_socket_compatible").and_then(Value::as_bool) != Some(false) {
+                        return None;
+                    }
+                    let md = q_f64(t, "max_depth_mm")?;
+                    if md >= entry - end {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            // Do not emit a bogus drill/reamer missing-tool blocker on oversized bores (e.g.
+            // Ø100 mm) that exceed every crib drill and reamer diameter; let the caller emit
+            // an honest `no_compatible_bore_tool` blocker instead.
+            if exact_rows.is_empty()
+                && mounts.is_empty()
+                && diameter > max_drill_dia.max(25.0) + 1e-7
+            {
+                return Ok(None);
+            }
             let mut detail = String::new();
             if let Some(row) = sc_py::py_max_by_key(exact_rows.iter().copied(), |r| {
                 PyFloat(opt_f64(r.get("max_depth_mm")).unwrap_or(0.0))
@@ -2036,25 +2196,6 @@ pub fn _select_through_size_tools(
                     tail
                 );
             }
-            let mounts: Vec<&JsonMap<String, Value>> = drills
-                .iter()
-                .filter_map(|t| {
-                    if q_f64(t, "drill_dia_mm") != Some(diameter) {
-                        return None;
-                    }
-                    let aid = t.get("assembly_id").and_then(Value::as_str)?;
-                    let r = rows.get(aid)?;
-                    if r.get("drill_socket_compatible").and_then(Value::as_bool) != Some(false) {
-                        return None;
-                    }
-                    let md = q_f64(t, "max_depth_mm")?;
-                    if md >= entry - end {
-                        Some(r)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
             let mounting_note = if let Some(m0) = mounts.first() {
                 format!(
                     " The {} drill needs socket {} and {}.",

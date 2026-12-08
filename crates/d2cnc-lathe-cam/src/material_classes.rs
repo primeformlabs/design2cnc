@@ -107,10 +107,20 @@ fn row_alias(lower: &str) -> Option<&'static str> {
         "mild_steel" | "steel" | "carbon_steel" => Some("steel"),
         "stainless_steel" | "stainless" => Some("stainless"),
         "cast_iron" => Some("cast_iron"),
-        "aluminium" | "aluminum" | "non_ferrous" => Some("non_ferrous"),
+        "aluminium" | "aluminum" | "non_ferrous" | "brass" | "bronze" | "copper" => {
+            Some("non_ferrous")
+        }
         "plastic" => Some("plastic"),
         _ => None,
     }
+}
+
+fn is_copper_alloy_grade(grade: &str) -> bool {
+    ["BRASS", "BRONZE", "COPPER", "CUSN", "CUZN", "CUCR", "C360"]
+        .iter()
+        .any(|tok| grade.contains(tok))
+        || grade.starts_with("CW")
+        || grade == "CU"
 }
 
 fn iso_class_name(group: &str) -> Option<&'static str> {
@@ -182,6 +192,12 @@ pub fn _grade_class(grade: &str) -> Option<&'static str> {
     let ci_prefixes = ["CASTIRON", "GG", "GJL", "GJS", "EN-GJL", "EN-GJS"];
     if ci_prefixes.iter().any(|p| grade.starts_with(p)) {
         return Some("cast_iron");
+    }
+    if let Some((base, _)) = grade.split_once('(') {
+        let base = base.trim();
+        if !base.is_empty() && base != grade {
+            return _grade_class(base);
+        }
     }
     None
 }
@@ -327,20 +343,42 @@ pub fn materials_match(row: &JsonMap<String, Value>, material: &Value) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    if !row_material_classes(&declarations).contains(&resolved.name) {
-        return false;
-    }
+    let declared_classes = row_material_classes(&declarations);
     let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    let insert_code = row
+        .get("insert_iso")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| row.get("insert_code").and_then(|v| v.as_str()));
+
     if resolved.name == "plastic" {
-        if matches!(
-            role,
-            "face" | "od_rough" | "od_finish" | "od_profile" | "bore"
-        ) {
-            let insert_code = row
-                .get("insert_iso")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .or_else(|| row.get("insert_code").and_then(|v| v.as_str()));
+        if role == "bore" {
+            // Real-crib ISO-N / plastic boring bars use positive-clearance inserts
+            // (ground CCGT/DCGT/VCGT or 7-deg positive carbide CCMT/DCMT/TCMT).
+            // Steel-only bars and 0-deg negative-rake inserts remain excluded.
+            if !declared_classes.contains("plastic") && !declared_classes.contains("non_ferrous") {
+                return false;
+            }
+            let insert = decode_insert(insert_code);
+            let tol_g = insert.get("tolerance_class").and_then(|v| v.as_str()) == Some("G");
+            let clr_pos = insert
+                .get("clearance_angle_deg")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                > 0.0;
+            let sharp = row.get("edge_preparation").and_then(|v| v.as_str())
+                == Some("sharp_ground_polished");
+            if tol_g && clr_pos && sharp {
+                return true;
+            }
+            let sub = row.get("substrate").and_then(|v| v.as_str()).unwrap_or("");
+            let is_carbide = sub.eq_ignore_ascii_case("carbide") || sub.is_empty();
+            return clr_pos && (tol_g || (!resolved.abrasive && is_carbide));
+        }
+        if !declared_classes.contains("plastic") {
+            return false;
+        }
+        if matches!(role, "face" | "od_rough" | "od_finish" | "od_profile") {
             let insert = decode_insert(insert_code);
             let tol_g = insert.get("tolerance_class").and_then(|v| v.as_str()) == Some("G");
             let clr_pos = insert
@@ -352,17 +390,14 @@ pub fn materials_match(row: &JsonMap<String, Value>, material: &Value) -> bool {
                 == Some("sharp_ground_polished");
             return tol_g && clr_pos && sharp;
         }
-        let code = row
-            .get("insert_iso")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| row.get("insert_code").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_uppercase();
+        let code = insert_code.unwrap_or("").to_uppercase();
         if code.starts_with("MGMN") && (code.contains("-PM") || code.contains("-MM")) {
             return false;
         }
         return true;
+    }
+    if !declared_classes.contains(&resolved.name) {
+        return false;
     }
     if resolved.name != "non_ferrous" {
         return true;
@@ -371,5 +406,139 @@ pub fn materials_match(row: &JsonMap<String, Value>, material: &Value) -> bool {
     let sub = row.get("substrate").and_then(|v| v.as_str()).unwrap_or("");
     let axial = matches!(role, "drill" | "pilot_drill" | "center_drill" | "ream")
         && (sub.to_uppercase().starts_with("HSS") || sub.to_lowercase() == "carbide");
-    full_scope || axial || resolved.cutting_grade.as_deref() == Some("aluminium")
+    let copper_alloy_bore = role == "bore" && is_copper_alloy_grade(&resolved.grade) && {
+        let insert = decode_insert(insert_code);
+        let clr_pos = insert
+            .get("clearance_angle_deg")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            > 0.0;
+        let explicit_cu = declarations.iter().any(|d| {
+            matches!(
+                d.trim().to_lowercase().as_str(),
+                "brass" | "bronze" | "copper" | "non_ferrous"
+            )
+        });
+        clr_pos || explicit_cu
+    };
+    full_scope || axial || copper_alloy_bore || resolved.cutting_grade.as_deref() == Some("aluminium")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map_from(v: Value) -> JsonMap<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn brass_cw614n_matches_real_crib_iso_n_boring_bars_and_rejects_steel_only() {
+        let brass = json!({"grade": "CW614N", "iso_group": "N"});
+
+        // Market catalogue boring bar (CCMT09T304, ISO P/M/K/N, no non_ferrous_scope)
+        let cat_bar = map_from(json!({
+            "assembly_id": "bore_cat_s_d25_ccmt09",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CCMT09T304",
+            "materials": ["aluminium", "brass", "copper", "non_ferrous", "steel"]
+        }));
+        assert!(materials_match(&cat_bar, &brass));
+
+        // Procurable carbide boring bar (CCMT060204, materials includes aluminium)
+        let carb_bar = map_from(json!({
+            "assembly_id": "bore_carbide_d12",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CCMT060204",
+            "materials": ["mild_steel", "steel", "stainless_steel", "cast_iron", "aluminium"]
+        }));
+        assert!(materials_match(&carb_bar, &brass));
+
+        // Steel-only boring bar must still be rejected for CW614N brass
+        let steel_bar = map_from(json!({
+            "assembly_id": "bore_ccmt06_d8",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CCMT060204",
+            "materials": ["mild_steel", "steel"]
+        }));
+        assert!(!materials_match(&steel_bar, &brass));
+
+        // Negative-rake (0-deg clearance) insert declaring only aluminium must still be rejected
+        let neg_bar = map_from(json!({
+            "assembly_id": "bore_neg_cnmg",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CNMG120408",
+            "materials": ["aluminium"]
+        }));
+        assert!(!materials_match(&neg_bar, &brass));
+    }
+
+    #[test]
+    fn ptfe_plastic_matches_real_crib_positive_clearance_boring_bars_and_rejects_incompatible() {
+        let ptfe = json!({"grade": "PTFE", "iso_group": "O"});
+        let ptfe_teflon = json!({"grade": "PTFE (Teflon)", "iso_group": "O"});
+        let ptfe_plain = json!("PTFE (Teflon)");
+        assert_eq!(resolve_material(&ptfe_plain).unwrap().name, "plastic");
+
+        // Real-crib ISO-N positive-clearance carbide boring bar (CCMT09T304)
+        let cat_bar = map_from(json!({
+            "assembly_id": "bore_cat_s_d25_ccmt09",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CCMT09T304",
+            "materials": ["aluminium", "brass", "copper", "non_ferrous", "steel"]
+        }));
+        assert!(materials_match(&cat_bar, &ptfe));
+        assert!(materials_match(&cat_bar, &ptfe_teflon));
+
+        // Ground positive insert (CCGT060204) without sharp_ground_polished tag
+        let ground_bar = map_from(json!({
+            "assembly_id": "bore_ccgt06_d12",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CCGT060204",
+            "materials": ["non_ferrous"]
+        }));
+        assert!(materials_match(&ground_bar, &ptfe));
+        // Ground positive insert also allowed on abrasive glass-filled plastic
+        let gf_nylon = json!({"grade": "PA66-GF30", "iso_group": "O"});
+        assert!(materials_match(&ground_bar, &gf_nylon));
+        // Unpolished pressed CCMT bar is NOT allowed on abrasive glass-filled plastic
+        assert!(!materials_match(&cat_bar, &gf_nylon));
+
+        // Steel-only boring bar must still be rejected for PTFE
+        let steel_bar = map_from(json!({
+            "assembly_id": "bore_ccmt06_d8",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CCMT060204",
+            "materials": ["mild_steel", "steel"]
+        }));
+        assert!(!materials_match(&steel_bar, &ptfe));
+
+        // Negative-rake (0-deg clearance) boring bar must still be rejected for PTFE
+        let neg_bar = map_from(json!({
+            "assembly_id": "bore_neg_cnmg",
+            "role": "bore",
+            "substrate": "carbide",
+            "insert_code": "CNMG120408",
+            "materials": ["non_ferrous", "plastic"]
+        }));
+        assert!(!materials_match(&neg_bar, &ptfe));
+
+        // OD turning plastic strictness remains intact (still requires tol_g + clr_pos + sharp)
+        let od_unpolished = map_from(json!({
+            "assembly_id": "od_ccmt",
+            "role": "od_rough",
+            "substrate": "carbide",
+            "insert_code": "CCMT09T304",
+            "materials": ["plastic", "non_ferrous"]
+        }));
+        assert!(!materials_match(&od_unpolished, &ptfe));
+    }
 }
