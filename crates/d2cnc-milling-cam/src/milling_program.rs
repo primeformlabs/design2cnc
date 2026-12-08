@@ -683,8 +683,19 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     ] {
         tool_out.insert(key.into(), get(&tool, key).clone());
     }
+    for key in [
+        "teeth", "single_tooth", "pitch_mm", "neck_dia_mm", "comp_mode", "shank_diameter_mm", "reach_mm",
+        "cutting_length_mm",
+    ] {
+        if !get(&tool, key).is_null() {
+            tool_out.insert(key.into(), get(&tool, key).clone());
+        }
+    }
     let mut out = JsonMap::new();
     out.insert("operation".into(), get(native, "operation").clone());
+    if truthy(get(native, "op_type")) {
+        out.insert("op_type".into(), get(native, "op_type").clone());
+    }
     out.insert("face_selector".into(), get(native, "face_selector").clone());
     out.insert("coordinate_system".into(), get(&metadata, "coordinate_system").clone());
     out.insert("tool_axis".into(), get(&metadata, "tool_axis").clone());
@@ -696,6 +707,9 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     }
     if truthy(get(toolpath, "tapping")) {
         out.insert("tapping".into(), get(toolpath, "tapping").clone());
+    }
+    if truthy(get(toolpath, "thread_milling")) {
+        out.insert("thread_milling".into(), get(toolpath, "thread_milling").clone());
     }
     out.insert("coolant".into(), get(toolpath, "coolant").clone());
     out.insert("moves".into(), Value::Array(or_list(get(toolpath, "moves"))));
