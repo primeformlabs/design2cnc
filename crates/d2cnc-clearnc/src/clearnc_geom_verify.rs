@@ -892,7 +892,8 @@ pub fn verify_milling_parity_and_geometry(
         }
     }
 
-    // 5. Cycle time parity (compare apples-to-apples replayed cutting+rapid+TC time)
+    // 5. Cycle time inputs (evaluated after geometry & simulator verification below so faster-only
+    //    drift is only downgraded to Warning when geometry_ok && sim_ok && v0.19 optimization active).
     let leg_replay_s: f64 = legacy_setups.iter().map(|s| s.estimated_total_seconds).sum();
     let clr_replay_s: f64 = clearnc_setups.iter().map(|s| s.estimated_total_seconds).sum();
     let leg_s = input
@@ -903,30 +904,6 @@ pub fn verify_milling_parity_and_geometry(
         .clearnc_estimated_seconds
         .filter(|&v| v > 0.0 && clr_replay_s <= 0.0)
         .unwrap_or(clr_replay_s);
-
-    let cycle_time = if leg_s > 0.0 && clr_s > 0.0 {
-        let drift_pct = ((clr_s - leg_s).abs() / leg_s) * 100.0;
-        let within_limit = drift_pct <= tol.cycle_time_drift_pct_limit;
-        if !within_limit {
-            findings.push(GeomVerifyFinding {
-                severity: FindingSeverity::Error,
-                category: "cycle_time".into(),
-                code: "cycle_time_drift_exceeded".into(),
-                message: format!(
-                    "Cycle time drift {:.1}% exceeds {:.1}% limit (legacy={:.2}s, clearnc={:.2}s)",
-                    drift_pct, tol.cycle_time_drift_pct_limit, leg_s, clr_s
-                ),
-            });
-        }
-        Some(CycleTimeParity {
-            legacy_seconds: round3(leg_s),
-            clearnc_seconds: round3(clr_s),
-            drift_pct: round3(drift_pct),
-            within_limit,
-        })
-    } else {
-        None
-    };
 
     // 6. Per-setup axis-span & 2.5D heightmap material-removal equivalence
     let default_dia = input
@@ -1119,13 +1096,58 @@ pub fn verify_milling_parity_and_geometry(
     let has_parity_err = findings
         .iter()
         .any(|f| f.severity == FindingSeverity::Error && f.category == "parity");
-    let cycle_time_ok = cycle_time.as_ref().is_none_or(|c| c.within_limit);
     let has_geom_err = findings
         .iter()
         .any(|f| f.severity == FindingSeverity::Error && f.category == "geometry");
 
     let parity_ok = !has_parity_err && setup_count_match && tool_set_match;
     let geometry_ok = !has_geom_err && !double_offset_suspected && missed_holes_total == 0 && target_bounds_ok;
+
+    // 8. Cycle time parity:
+    //    Keep ALL slower regressions and unoptimized/defective faster drifts strictly as Error.
+    //    Only downgrade faster-only drift (`clr_s < leg_s`) to Warning when `geometry_ok && sim_ok`
+    //    AND ClearNC v0.19 cycle optimization (`adaptive`, `rest_pocket`, or `thread_mill`) is active.
+    let optimization_active = milling_uses_v019_cycle_optimization(input);
+    let cycle_time = if leg_s > 0.0 && clr_s > 0.0 {
+        let drift_pct = ((clr_s - leg_s).abs() / leg_s) * 100.0;
+        let within_strict_limit = drift_pct <= tol.cycle_time_drift_pct_limit;
+        let faster_with_verified_opt = !within_strict_limit
+            && clr_s < leg_s
+            && geometry_ok
+            && sim_ok
+            && optimization_active;
+        if faster_with_verified_opt {
+            findings.push(GeomVerifyFinding {
+                severity: FindingSeverity::Warning,
+                category: "cycle_time".into(),
+                code: "cycle_time_faster_with_optimization".into(),
+                message: format!(
+                    "ClearNC is {:.1}% faster than legacy (legacy={:.2}s, clearnc={:.2}s) with v0.19 optimization active and geometry/sim verified",
+                    drift_pct, leg_s, clr_s
+                ),
+            });
+        } else if !within_strict_limit {
+            findings.push(GeomVerifyFinding {
+                severity: FindingSeverity::Error,
+                category: "cycle_time".into(),
+                code: "cycle_time_drift_exceeded".into(),
+                message: format!(
+                    "Cycle time drift {:.1}% exceeds {:.1}% limit (legacy={:.2}s, clearnc={:.2}s)",
+                    drift_pct, tol.cycle_time_drift_pct_limit, leg_s, clr_s
+                ),
+            });
+        }
+        Some(CycleTimeParity {
+            legacy_seconds: round3(leg_s),
+            clearnc_seconds: round3(clr_s),
+            drift_pct: round3(drift_pct),
+            within_limit: within_strict_limit || faster_with_verified_opt,
+        })
+    } else {
+        None
+    };
+
+    let cycle_time_ok = cycle_time.as_ref().is_none_or(|c| c.within_limit);
     let overall_ok = parity_ok && cycle_time_ok && geometry_ok && sim_ok;
 
     ClearncGeomVerifyReport {
@@ -2946,6 +2968,79 @@ fn inspect_clearnc_simulation(
     (ok && collisions.is_empty(), collisions.len())
 }
 
+/// Detect whether a ClearNC milling program uses v0.19 cycle-time optimizations (`adaptive`
+/// clearing, `rest_pocket` RestStock2D air-cut elimination, or helical `thread_mill`) by
+/// inspecting ClearNC simulation metadata and compiled G-code step/tool comments.
+fn milling_uses_v019_cycle_optimization(input: &MillingGeomVerifyInput) -> bool {
+    let text_has_marker = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("adaptive")
+            || lower.contains("rest_pocket")
+            || lower.contains("rest pocket")
+            || lower.contains("thread_mill")
+            || lower.contains("thread mill")
+    };
+
+    if let Some(sim) = input.clearnc_simulation.as_ref() {
+        if let Some(setups) = sim.get("setups").and_then(Value::as_array) {
+            for setup in setups {
+                if let Some(segments) = setup.get("segments").and_then(Value::as_array) {
+                    for seg in segments {
+                        if let Some(op_kind) = seg.get("op_kind").and_then(Value::as_str) {
+                            if matches!(op_kind, "rest_pocket" | "thread_mill") {
+                                return true;
+                            }
+                        }
+                        if let Some(st) = seg.get("step_title").and_then(Value::as_str) {
+                            if text_has_marker(st) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if let Some(profiles) = setup.get("profiles").and_then(Value::as_array) {
+                    for prof in profiles {
+                        if let Some(used_by) = prof.get("used_by").and_then(Value::as_array) {
+                            if used_by
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|u| u == "rest_pocket")
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if let Some(tools) = setup.get("tools").and_then(Value::as_object) {
+                    for t in tools.values() {
+                        if t.get("tool_type").and_then(Value::as_str) == Some("thread_mill") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, nc) in &input.clearnc_setups_nc {
+        for raw in nc.lines() {
+            // Only scan comments (`(...)` or `;...`) so executable G-code words are never misread.
+            if let Some(idx) = raw.find('(') {
+                if text_has_marker(&raw[idx..]) {
+                    return true;
+                }
+            }
+            if let Some(idx) = raw.find(';') {
+                if text_has_marker(&raw[idx..]) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn strip_comments(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut depth = 0usize;
@@ -3742,5 +3837,102 @@ M30\n\
         let err_rep = verify_lathe_parity_and_geometry(&mk(&real_gouge), &GeomVerifyTolerances::default());
         assert!(!err_rep.geometry_ok, "Genuine OD gouge must still fail with circular nose simulation");
         assert!(err_rep.findings.iter().any(|f| f.code == "lathe_radial_overcut_gouge"));
+    }
+
+    #[test]
+    fn milling_faster_cycle_time_downgrades_to_warning_only_with_opt_and_clean_geom_sim() {
+        let legacy_nc = sample_pocket_nc(20.0, 12.0, -5.0, 800.0, false);
+        // Same exact geometry cut 40% faster (F1400 vs F800) with adaptive step comment
+        let faster_opt_nc = sample_pocket_nc(20.0, 12.0, -5.0, 1400.0, false)
+            .replace("G54\n", "G54\n(STEP 1: S1 - Pocket (Adaptive))\n");
+        let faster_plain_nc = sample_pocket_nc(20.0, 12.0, -5.0, 1400.0, false);
+        let slower_opt_nc = sample_pocket_nc(20.0, 12.0, -5.0, 500.0, false)
+            .replace("G54\n", "G54\n(STEP 1: S1 - Pocket (Adaptive))\n");
+        let faster_gouge_opt_nc = sample_pocket_nc(20.0, 12.0, -8.5, 1400.0, false)
+            .replace("G54\n", "G54\n(STEP 1: S1 - Pocket (Adaptive))\n");
+
+        let mut dias = BTreeMap::new();
+        dias.insert(1, 10.0);
+
+        let clean_sim = serde_json::json!({
+            "ok": true,
+            "collisions": [],
+            "setups": [{
+                "segments": [{ "op_kind": "rest_pocket", "step_title": "S2 - Rest Pocket" }]
+            }]
+        });
+        let collision_sim = serde_json::json!({
+            "ok": false,
+            "collisions": [{ "code": "CNC-SIM01", "message": "rapid into stock" }],
+            "setups": [{
+                "segments": [{ "op_kind": "rest_pocket", "step_title": "S2 - Rest Pocket" }]
+            }]
+        });
+
+        let run = |clr_nc: String, sim: Option<Value>| {
+            verify_milling_parity_and_geometry(
+                &MillingGeomVerifyInput {
+                    legacy_setups_nc: vec![("Setup 1".into(), legacy_nc.clone())],
+                    clearnc_setups_nc: vec![("Setup 1".into(), clr_nc)],
+                    tool_diameters_mm: dias.clone(),
+                    stock_size_mm: Some([100.0, 60.0, 20.0]),
+                    target_part_bounds: None,
+                    clearnc_simulation: sim,
+                    clearnc_estimated_seconds: None,
+                    legacy_estimated_seconds: None,
+                },
+                &GeomVerifyTolerances::default(),
+            )
+        };
+
+        // 1. Faster + geometry_ok + sim_ok + adaptive comment -> Warning (passes overall_ok!)
+        let rep_ok_comment = run(faster_opt_nc.clone(), None);
+        assert!(rep_ok_comment.overall_ok, "faster + opt + clean geom/sim must pass: {:?}", rep_ok_comment.findings);
+        assert!(rep_ok_comment.cycle_time_ok);
+        assert!(rep_ok_comment.geometry_ok);
+        assert!(rep_ok_comment.sim_ok);
+        assert!(
+            rep_ok_comment.findings.iter().any(|f| {
+                f.category == "cycle_time"
+                    && f.severity == FindingSeverity::Warning
+                    && f.code == "cycle_time_faster_with_optimization"
+            }),
+            "expected Warning finding for faster optimization: {:?}",
+            rep_ok_comment.findings
+        );
+
+        // 1b. Faster + clean simulation containing `rest_pocket` op_kind (even without comment) -> Warning & pass!
+        let rep_ok_sim = run(faster_plain_nc.clone(), Some(clean_sim));
+        assert!(rep_ok_sim.overall_ok, "faster + rest_pocket sim + clean geom must pass: {:?}", rep_ok_sim.findings);
+        assert!(rep_ok_sim.cycle_time_ok);
+        assert!(rep_ok_sim.findings.iter().any(|f| f.category == "cycle_time" && f.severity == FindingSeverity::Warning));
+
+        // 2. Faster WITHOUT any v0.19 optimization -> MUST stay Error!
+        let rep_no_opt = run(faster_plain_nc, None);
+        assert!(!rep_no_opt.overall_ok);
+        assert!(!rep_no_opt.cycle_time_ok);
+        assert!(rep_no_opt.findings.iter().any(|f| f.category == "cycle_time" && f.severity == FindingSeverity::Error));
+
+        // 3. Slower WITH optimization -> MUST stay Error!
+        let rep_slower = run(slower_opt_nc, None);
+        assert!(!rep_slower.overall_ok);
+        assert!(!rep_slower.cycle_time_ok);
+        assert!(rep_slower.findings.iter().any(|f| f.category == "cycle_time" && f.severity == FindingSeverity::Error));
+
+        // 4. Faster WITH optimization BUT geometry gouge defect -> MUST stay Error!
+        let rep_gouge = run(faster_gouge_opt_nc, None);
+        assert!(!rep_gouge.overall_ok);
+        assert!(!rep_gouge.geometry_ok);
+        assert!(!rep_gouge.cycle_time_ok);
+        assert!(rep_gouge.findings.iter().any(|f| f.category == "geometry" && f.severity == FindingSeverity::Error));
+        assert!(rep_gouge.findings.iter().any(|f| f.category == "cycle_time" && f.severity == FindingSeverity::Error));
+
+        // 5. Faster WITH optimization BUT simulation collision -> MUST stay Error!
+        let rep_sim_err = run(faster_opt_nc, Some(collision_sim));
+        assert!(!rep_sim_err.overall_ok);
+        assert!(!rep_sim_err.sim_ok);
+        assert!(!rep_sim_err.cycle_time_ok);
+        assert!(rep_sim_err.findings.iter().any(|f| f.category == "simulation" && f.severity == FindingSeverity::Error));
+        assert!(rep_sim_err.findings.iter().any(|f| f.category == "cycle_time" && f.severity == FindingSeverity::Error));
     }
 }

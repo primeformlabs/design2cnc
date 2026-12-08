@@ -30,7 +30,8 @@ pub struct ClearncMillToolSpec {
     pub catalog_id: String,
     pub label: String,
     /// ClearNC tool type (`flat_end_mill`, `ball_end_mill`, `face_mill`, `twist_drill`,
-    /// `spot_drill`, `tap`, `chamfer_mill`, `corner_rounding_mill`, `reamer`, `boring_head`).
+    /// `spot_drill`, `tap`, `thread_mill`, `chamfer_mill`, `corner_rounding_mill`, `reamer`,
+    /// `boring_head`).
     pub clearnc_type: String,
     pub dia_mm: f64,
     pub flutes: u32,
@@ -42,6 +43,12 @@ pub struct ClearncMillToolSpec {
     pub tip_angle_deg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teeth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neck_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp_mode: Option<String>,
     pub center_cutting: bool,
     pub offset: ClearncToolOffset,
 }
@@ -242,6 +249,7 @@ pub fn adapt_milling_tooling(
                 .map(|n| n.clamp(1, 24) as u32)
                 .unwrap_or_else(|| default_flutes(&clearnc_type));
             let flute_len_mm = num_opt(tool.get("flute_length_mm"))
+                .or_else(|| num_opt(tool.get("cutting_length_mm")))
                 .or_else(|| num_opt(tool.get("cut_length_mm")))
                 .filter(|&v| v > 0.0)
                 .unwrap_or_else(|| (dia_mm * 2.5).max(12.0));
@@ -255,7 +263,44 @@ pub fn adapt_milling_tooling(
                 .filter(|&r| r > 0.0);
             let tip_angle_deg = num_opt(tool.get("tip_angle_deg"))
                 .or_else(|| num_opt(tool.get("point_angle_deg")));
-            let pitch_mm = num_opt(tool.get("pitch_mm")).filter(|&p| p > 0.0);
+            let pitch_mm = num_opt(tool.get("pitch_mm"))
+                .or_else(|| num_opt(tool.get("thread_pitch_mm")))
+                .filter(|&p| p > 0.0);
+            let tm_obj = tp.get("thread_milling").and_then(Value::as_object);
+            let teeth = first_pos_u64(&[
+                tool.get("teeth"),
+                tool.get("tooth_count"),
+                tool.get("num_teeth"),
+                tm_obj.and_then(|tm| tm.get("teeth")),
+            ])
+            .map(|n| n.clamp(1, 64) as u32)
+            .or_else(|| {
+                if tool.get("single_tooth").and_then(Value::as_bool) == Some(true) {
+                    Some(1)
+                } else if clearnc_type == "thread_mill" {
+                    let lbl_l = label.to_ascii_lowercase();
+                    let id_l = catalog_id.to_ascii_lowercase();
+                    if lbl_l.contains("single") || id_l.contains("single") || id_l.contains("_1t") {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            let neck_dia_mm = first_pos_num(&[
+                tool.get("neck_dia_mm"),
+                tool.get("neck_diameter_mm"),
+                tool.get("neck_dia"),
+            ])
+            .filter(|&v| v <= dia_mm + 1e-6);
+            let comp_mode = first_nonempty_str(&[
+                tool.get("comp_mode"),
+                tm_obj.and_then(|tm| tm.get("comp_mode")),
+            ])
+            .and_then(normalize_mill_comp_mode)
+            .or_else(|| (clearnc_type == "thread_mill").then(|| "wear".to_string()));
             let center_cutting = tool
                 .get("center_cutting")
                 .and_then(Value::as_bool)
@@ -295,6 +340,9 @@ pub fn adapt_milling_tooling(
                     corner_rad_mm,
                     tip_angle_deg,
                     pitch_mm,
+                    teeth,
+                    neck_dia_mm,
+                    comp_mode,
                     center_cutting,
                     offset,
                 },
@@ -1289,11 +1337,27 @@ fn normalize_lathe_hand(raw: &str) -> Option<String> {
     }
 }
 
+fn normalize_mill_comp_mode(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cam" => Some("cam".to_string()),
+        "wear" => Some("wear".to_string()),
+        "controller" => Some("controller".to_string()),
+        _ => None,
+    }
+}
+
 fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
     let cat = category.to_ascii_lowercase();
     let op = op_type.to_ascii_lowercase();
     let lbl = label.to_ascii_lowercase();
-    if cat.contains("ball") || lbl.contains("ball") || op.contains("surface_finish") {
+    if cat.contains("thread_mill")
+        || cat.contains("threadmill")
+        || op.contains("thread_mill")
+        || lbl.contains("thread mill")
+        || lbl.contains("thread_mill")
+    {
+        "thread_mill".to_string()
+    } else if cat.contains("ball") || lbl.contains("ball") || op.contains("surface_finish") {
         "ball_end_mill".to_string()
     } else if cat.contains("face") || op.contains("face") {
         "face_mill".to_string()
@@ -1348,6 +1412,7 @@ fn map_lathe_tool_type(role: &str) -> String {
 fn default_flutes(tool_type: &str) -> u32 {
     match tool_type {
         "face_mill" => 5,
+        "thread_mill" => 3,
         "twist_drill" | "spot_drill" | "ball_end_mill" => 2,
         "reamer" => 6,
         _ => 4,
@@ -1658,5 +1723,75 @@ mod tests {
         assert_eq!(whs[1].chuck_type, "soft_3jaw");
         assert_eq!(whs[1].grip_surface.as_deref(), Some("hex_bar_corners"));
         assert_eq!(whs[1].setup_stock_length_mm, Some(65.0));
+    }
+
+    #[test]
+    fn adapts_single_tooth_and_multiform_thread_mills() {
+        let program = json!({
+            "operations": [
+                {
+                    "operation_type": "thread_milling",
+                    "toolpaths": [
+                        {
+                            "tool_axis": [0, 0, 1],
+                            "tool": {
+                                "catalog_id": "TM-SINGLE-9P6",
+                                "label": "Single-Tooth Carbide Thread Mill D9.6",
+                                "category": "thread_mill",
+                                "diameter_mm": 9.6,
+                                "flutes": 3,
+                                "cutting_length_mm": 24.0,
+                                "reach_mm": 35.0,
+                                "neck_dia_mm": 6.4,
+                                "single_tooth": true
+                            },
+                            "thread_milling": {
+                                "spec": "M12x1.75",
+                                "pitch_mm": 1.75,
+                                "teeth": 1
+                            }
+                        },
+                        {
+                            "tool_axis": [0, 0, 1],
+                            "tool": {
+                                "catalog_id": "TM-FULL-M12",
+                                "label": "Full-Profile Thread Mill M12x1.75",
+                                "category": "thread_mill",
+                                "diameter_mm": 9.0,
+                                "flutes": 4,
+                                "flute_length_mm": 18.0,
+                                "reach_mm": 32.0,
+                                "pitch_mm": 1.75,
+                                "teeth": 10,
+                                "comp_mode": "cam"
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let state = json!({
+            "magazine": {
+                "mounts": {
+                    "TM-SINGLE-9P6": { "tool_number": 7, "length_offset_number": 17, "diameter_offset_number": 27 },
+                    "TM-FULL-M12": { "tool_number": 8, "length_offset_number": 18, "diameter_offset_number": 28 }
+                }
+            }
+        });
+        let (tools, offsets) = adapt_milling_tooling(&program, &state, &json!({})).expect("adapt thread mills");
+        assert_eq!(tools.len(), 2);
+
+        assert_eq!(tools[0].clearnc_type, "thread_mill");
+        assert_eq!(tools[0].teeth, Some(1));
+        assert_eq!(tools[0].neck_dia_mm, Some(6.4));
+        assert_eq!(tools[0].comp_mode.as_deref(), Some("wear"));
+        assert_eq!(tools[0].flute_len_mm, 24.0);
+        assert_eq!(offsets[&tools[0].key].tool_number, 7);
+
+        assert_eq!(tools[1].clearnc_type, "thread_mill");
+        assert_eq!(tools[1].teeth, Some(10));
+        assert_eq!(tools[1].pitch_mm, Some(1.75));
+        assert_eq!(tools[1].comp_mode.as_deref(), Some("cam"));
+        assert_eq!(offsets[&tools[1].key].tool_number, 8);
     }
 }
