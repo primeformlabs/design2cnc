@@ -1731,7 +1731,10 @@ pub fn _hole_prisms(
         let o = as_list(origin);
         (py_float(&o[ix(u)?])?, py_float(&o[ix(v)?])?)
     } else {
-        (or_f(_number(get(item, "cx")), 0.0), or_f(_number(get(item, "cy")), 0.0))
+        (
+            frame.origin[ix(u)?] + or_f(_number(get(item, "cx")), 0.0),
+            frame.origin[ix(v)?] + or_f(_number(get(item, "cy")), 0.0),
+        )
     };
     if radius <= EPS {
         return Ok(vec![]);
@@ -1946,10 +1949,14 @@ pub fn step_regions(
         } else {
             vec![params]
         };
+        let single_item_row = !(HOLE_TYPES.contains(&kind.as_str()) && truthy(holes));
         for item in items {
             let mut ids: Vec<&Value> = vec![get(item, "id")];
             let source = or(get(item, "source_face_ids"), get(params, "source_face_ids"));
             ids.extend(as_list(source).iter());
+            if single_item_row {
+                ids.extend(as_list(get(row, "feature_ids")).iter());
+            }
             let face = ids.iter().filter(|key| truthy(key)).find_map(|key| faces.get(&py_str(key)));
             let method = or(get(item, "method"), get(params, "method"));
             let drill = py_eq(method, &json!("drill")) || kind == "drill" || kind == "side_drill";
@@ -2829,9 +2836,10 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
     let remaining_sum = ledger.volume()?;
     let left_sum = ledger.overlap(&left_bands)?;
     let (remaining, left_volume) = (remaining_sum.value, left_sum.value);
+    let sinker_edm_mm3 = _sinker_edm_volume_mm3(review, edm_features);
     let removable = frame.volume - or_f(part_volume, 0.0);
     let pv_truthy = part_volume.map_or(false, |v| v != 0.0);
-    let unexplained = if pv_truthy { Some(remaining - or_f(part_volume, 0.0) - left_volume) } else { None };
+    let unexplained = if pv_truthy { Some(remaining - or_f(part_volume, 0.0) - left_volume - sinker_edm_mm3) } else { None };
     let rest = _subtract(&ledger.bands, &left_bands)?;
     let r3 = |x: f64| num_f(py_round(x, 3));
     Ok(json!({
@@ -2842,6 +2850,7 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
         "stock_mm3": num_f(py_round(frame.volume, 1)),
         "part_mm3": if pv_truthy { num_f(py_round(part_volume.unwrap(), 1)) } else { Value::Null },
         "removed_mm3": num_f(py_round(frame.volume - remaining, 1)), "left_mm3": left_sum.rounded(1),
+        "sinker_edm_mm3": num_f(py_round(sinker_edm_mm3, 1)),
         "unexplained_mm3": unexplained.map(|u| num_f(py_round(u, 1))).unwrap_or(Value::Null),
         "unexplained_share": match unexplained {
             Some(u) if removable > 0.0 => num_f(py_round(u / removable, 4)),
@@ -3018,6 +3027,40 @@ pub struct FastReviewCheck {
     pub volume_balance: Value,
 }
 
+/// Total burn volume handed off to downstream Sinker EDM cavities so milling volume-balance does not
+/// falsely count genuine EDM-burned pockets as unexplained unmachined milling stock (d2o#2302).
+fn _sinker_edm_volume_mm3(review: &Value, edm_features: Option<&Value>) -> f64 {
+    let coverage = get(review, "coverage");
+    if let Some(total) = _number(get(coverage, "sinker_edm_burn_volume_mm3")).filter(|v| v.is_finite() && *v > 0.0) {
+        return total;
+    }
+    let mut handoff_sum = 0.0f64;
+    for feat in as_list(get(coverage, "sinker_edm_handoff_features")) {
+        if let Some(v) = _number(get(feat, "burn_volume_mm3"))
+            .or_else(|| _number(get(feat, "volume_mm3")))
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            handoff_sum += v;
+        }
+    }
+    if handoff_sum > 0.0 {
+        return handoff_sum;
+    }
+    let mut edm_sum = 0.0f64;
+    for feat in as_list(edm_features.unwrap_or(&NONE)) {
+        let method = get_str(feat, "method").or_else(|| get_str(feat, "process"));
+        if method == Some("sinker_edm") {
+            if let Some(v) = _number(get(feat, "burn_volume_mm3"))
+                .or_else(|| _number(get(feat, "volume_mm3")))
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                edm_sum += v;
+            }
+        }
+    }
+    edm_sum
+}
+
 /// Extract the compact `volume_balance` summary from a full `step_document`.
 pub fn volume_balance_from_document(document: &Value) -> Value {
     let mut stays_total = 0.0f64;
@@ -3033,6 +3076,7 @@ pub fn volume_balance_from_document(document: &Value) -> Value {
         "part_mm3": get(document, "part_mm3").clone(),
         "removed_mm3": get(document, "removed_mm3").clone(),
         "left_mm3": get(document, "left_mm3").clone(),
+        "sinker_edm_mm3": get(document, "sinker_edm_mm3").clone(),
         "stays_mm3": num_f(py_round(stays_total, 1)),
         "corner_mm3": num_f(py_round(corner_total, 1)),
         "unexplained_mm3": get(document, "unexplained_mm3").clone(),
@@ -3228,14 +3272,16 @@ pub fn fast_review_check(
     let remaining_sum = ledger.volume()?;
     let left_sum = ledger.overlap(&left_bands)?;
     let (remaining, left_volume) = (remaining_sum.value, left_sum.value);
+    let sinker_edm_mm3 = _sinker_edm_volume_mm3(review, edm_features);
     let removable = frame.volume - or_f(part_volume, 0.0);
     let pv_truthy = part_volume.map_or(false, |v| v != 0.0);
-    let unexplained = if pv_truthy { Some(remaining - or_f(part_volume, 0.0) - left_volume) } else { None };
+    let unexplained = if pv_truthy { Some(remaining - or_f(part_volume, 0.0) - left_volume - sinker_edm_mm3) } else { None };
     let volume_balance = json!({
         "stock_mm3": num_f(py_round(frame.volume, 1)),
         "part_mm3": if pv_truthy { num_f(py_round(part_volume.unwrap(), 1)) } else { Value::Null },
         "removed_mm3": num_f(py_round(frame.volume - remaining, 1)),
         "left_mm3": left_sum.rounded(1),
+        "sinker_edm_mm3": num_f(py_round(sinker_edm_mm3, 1)),
         "stays_mm3": num_f(py_round(stays_total, 1)),
         "corner_mm3": num_f(py_round(corner_total, 1)),
         "unexplained_mm3": unexplained.map(|u| num_f(py_round(u, 1))).unwrap_or(Value::Null),

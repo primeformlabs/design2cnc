@@ -1100,6 +1100,20 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             hole_faces.insert(py_str(face_id), _merged(item, vec![("floor_face", json!(true))]));
         }
     }
+    // Also register promoted holes planned directly in `plan["operations"]` even when legacy `part["holes"]`
+    // omits them (e.g. a >=270° cross-hole-interrupted blind drill promoted from `cylindrical_grooves`, d2o#2303).
+    for (key, item) in &holes {
+        let src = get(item, "source_face_ids");
+        if truthy(src) {
+            for fid in as_list(src) {
+                if truthy(fid) {
+                    hole_faces.entry(py_str(fid)).or_insert_with(|| item.clone());
+                }
+            }
+        } else {
+            hole_faces.entry(key.clone()).or_insert_with(|| item.clone());
+        }
+    }
     // The walls and end planes of a shape that milling cuts after turning (a hex, flats, an offset disc, #1350).
     let mut profile_faces: IndexMap<String, (Value, Value, Value)> = IndexMap::new();
     for operation in operations {
@@ -1167,6 +1181,43 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             planned_setup_axes.insert(setup_axis);
         }
     }
+    let mut effective_holes: Vec<Value> = as_list(get(part, "holes")).to_vec();
+    {
+        let mut known_hole_fids: IndexSet<String> = IndexSet::new();
+        for h in &effective_holes {
+            if let Some(fid) = get_str(h, "face_id").filter(|s| !s.is_empty()) {
+                known_hole_fids.insert(fid.to_string());
+            }
+            for s in as_list(get(h, "source_face_ids")) {
+                if truthy(s) {
+                    known_hole_fids.insert(py_str(s));
+                }
+            }
+        }
+        for face in &faces {
+            let fid = py_str(get(face, "id"));
+            if !hole_faces.contains_key(&fid) || known_hole_fids.contains(&fid) {
+                continue;
+            }
+            if get_str(face, "type") != Some("cylinder") {
+                continue;
+            }
+            let d = _number(get(get(face, "analytic_geometry"), "radius_mm"))
+                .map(|r| r * 2.0)
+                .or_else(|| _number(get(face, "diameter")));
+            if let Some(d) = d.filter(|v| *v > 0.0) {
+                effective_holes.push(json!({
+                    "id": fid,
+                    "face_id": fid,
+                    "source_face_ids": [fid],
+                    "diameter": num_f(d),
+                    "axis": get(face, "axis"),
+                    "center": get(face, "center"),
+                }));
+                known_hole_fids.insert(fid);
+            }
+        }
+    }
     let mut rows: Vec<Value> = Vec::new();
     for face in &faces {
         let face = *face;
@@ -1216,7 +1267,11 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             } else {
                 json!("We cannot reach this shape from an end of the part or from its side.")
             };
-        } else if let Some(planned) = hole_faces.get(&face_id) {
+        } else if let Some(planned) = hole_faces.get(&face_id).filter(|p| {
+            !p.is_null()
+                || hole_reasons.contains_key(&face_id)
+                || !truthy(named_steps.get(&face_id).unwrap_or(&NONE))
+        }) {
             by = json!("hole");
             let (s, o, r) = _hole_row(face, Some(planned), hole_reasons.get(&face_id).map(String::as_str))?;
             status = s;
@@ -1224,39 +1279,61 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             reason = r;
         } else if countersink_faces.contains(&face_id) && !surface_faces.contains_key(&face_id) {
             // A cone of a surface step is on no hole axis (d2o#1440): an old record that names it a countersink is
-            // wrong.
+            // wrong. Likewise, a blind drill-point cone of a planned hole that legacy extraction tagged as an
+            // inferred countersink (d2o#2303, PT-009979 F16) is cut by its hole's drill, not a chamfer mill.
             let missing = json!({"operation_id": null, "ready": false});
             let item = match countersinks.get(&face_id) {
                 Some(item) if truthy(item) => item,
                 _ => &missing,
             };
-            by = json!("countersink");
-            operation = _item(item, "operation_id")?.clone();
-            status = if truthy(get(item, "tool")) && truthy(_item(item, "ready")?) { "made" } else { "not_made" };
-            if status != "made" {
-                let part_faces = as_list(get(part, "faces"));
-                let mut hole: Option<&Value> = None;
-                for entry in items_if_list(get(part, "holes")) {
-                    if is_dict(entry) && _hole_cone_in(face, std::slice::from_ref(entry), part_faces)?.0.is_some() {
-                        hole = Some(entry);
-                        break;
+            let part_faces = as_list(get(part, "faces"));
+            let (point_hole, point_role) = if _item(item, "operation_id")?.is_null() {
+                _hole_cone_in(face, &effective_holes, part_faces)?
+            } else {
+                (None, None)
+            };
+            if point_role == Some("point") {
+                let hole = point_hole.unwrap();
+                let hole_fid = if truthy(get(hole, "face_id")) { Some(py_str(get(hole, "face_id"))) } else { None };
+                let planned = hole_fid.as_ref().and_then(|fid| hole_faces.get(fid));
+                by = json!("hole");
+                let face_with_diameter = json!({"diameter": get(hole, "diameter")});
+                let (s, o, r) = _hole_row(
+                    &face_with_diameter,
+                    planned,
+                    hole_fid.as_ref().and_then(|fid| hole_reasons.get(fid)).map(String::as_str),
+                )?;
+                status = s;
+                operation = o;
+                reason = r;
+            } else {
+                by = json!("countersink");
+                operation = _item(item, "operation_id")?.clone();
+                status = if truthy(get(item, "tool")) && truthy(_item(item, "ready")?) { "made" } else { "not_made" };
+                if status != "made" {
+                    let mut hole: Option<&Value> = None;
+                    for entry in &effective_holes {
+                        if is_dict(entry) && _hole_cone_in(face, std::slice::from_ref(entry), part_faces)?.0.is_some() {
+                            hole = Some(entry);
+                            break;
+                        }
                     }
+                    let planned_later = _item(item, "operation_id")?.is_null()
+                        && hole.map_or(false, truthy)
+                        && _countersink_fit(face, hole.unwrap(), milling_cutters)?;
+                    reason = json!(if planned_later {
+                        "The countersink step is not planned yet."
+                    } else {
+                        "No chamfer mill for this countersink that we have or can buy."
+                    });
                 }
-                let planned_later = _item(item, "operation_id")?.is_null()
-                    && hole.map_or(false, truthy)
-                    && _countersink_fit(face, hole.unwrap(), milling_cutters)?;
-                reason = json!(if planned_later {
-                    "The countersink step is not planned yet."
-                } else {
-                    "No chamfer mill for this countersink that we have or can buy."
-                });
             }
         } else if kind == "cone" && !surface_faces.contains_key(&face_id) && {
-            let found = _hole_cone_in(face, as_list(get(part, "holes")), as_list(get(part, "faces")))?;
+            let found = _hole_cone_in(face, &effective_holes, as_list(get(part, "faces")))?;
             found.0.is_some()
         } {
             // (An outside taper on a hole axis is a surface step's face, d2o#1440.)
-            let (hole, role) = _hole_cone_in(face, as_list(get(part, "holes")), as_list(get(part, "faces")))?;
+            let (hole, role) = _hole_cone_in(face, &effective_holes, as_list(get(part, "faces")))?;
             let hole = hole.unwrap();
             let hole_fid = if truthy(get(hole, "face_id")) { Some(py_str(get(hole, "face_id"))) } else { None };
             let planned = hole_fid.as_ref().and_then(|fid| hole_faces.get(fid));

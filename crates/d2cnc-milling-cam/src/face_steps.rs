@@ -495,6 +495,9 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
         }
     }
     let mut named = Dict::new();
+    // Planar walls touched by multiple `level_rough` setups (e.g. opposite/orthogonal setups around
+    // a central shaft like PT-009869 F2..F5/F12): record each ready half-space cut `(axis, up, level, step_id)`.
+    let mut partial_level_walls: IndexMap<String, Vec<(&'static str, i64, f64, String)>> = IndexMap::new();
 
     fn claim(named: &mut Dict, faces: &Faces, face_id: &str, step_id: &str) {
         if faces.contains_key(face_id) && !named.contains_key(face_id) {
@@ -506,17 +509,19 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
     /// side (the outside profile and a through opening, cut down from the reference face).
     fn walls(
         named: &mut Dict,
+        partial_level_walls: Option<&mut IndexMap<String, Vec<(&'static str, i64, f64, String)>>>,
         faces: &Faces,
         edges: &EdgeFaces,
         extruded: &IndexMap<String, &'static str>,
         allow_extruded: bool,
         edge_ids: &IndexSet<String>,
-        axis: &str,
+        axis: &'static str,
         sign: i64,
         level: Option<f64>,
         toward_tool: bool,
         step_id: &str,
     ) {
+        let mut partial = partial_level_walls;
         for edge in edge_ids {
             let Some(owners) = edges.get(edge.as_str()) else { continue };
             for face_id in owners {
@@ -531,6 +536,11 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                     let (Some(low), Some(high)) = (low, high) else { continue };
                     let up = if toward_tool { sign } else { -sign };
                     if (up > 0 && low < level - TOLERANCE_MM) || (up < 0 && high > level + TOLERANCE_MM) {
+                        if let Some(ref mut map) = partial {
+                            if get_str(face, "type") == Some("plane") {
+                                map.entry(face_id.clone()).or_default().push((axis, up, level, step_id.to_string()));
+                            }
+                        }
                         continue;
                     }
                 }
@@ -759,6 +769,91 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                     }
                 }
             }
+            // Also claim vertical housing walls that bound the non-open side(s) of each relief pocket
+            // rectangle even when the pocket bottoms out onto a curved/cylindrical barrel instead of a
+            // flat planar floor (e.g. PT-010000 hose_adaptor F11 bounded by op15_prismatic_housing_profile).
+            if let (Some(top), Ok((first, second))) = (end, crate::milling_setup_plan::_transverse(axis)) {
+                let c_u = (_value(get(box_, &format!("{first}_min"))) + _value(get(box_, &format!("{first}_max")))) / 2.0;
+                let c_v = (_value(get(box_, &format!("{second}_min"))) + _value(get(box_, &format!("{second}_max")))) / 2.0;
+                if c_u.is_finite() && c_v.is_finite() {
+                    let pockets_list = as_list(get(params, "pockets"));
+                    for p in pockets_list {
+                        let (Some(cx), Some(cy), Some(plen), Some(pwid)) = (
+                            _number(get(p, "cx")),
+                            _number(get(p, "cy")),
+                            _number(get(p, "length")),
+                            _number(get(p, "width")),
+                        ) else {
+                            continue;
+                        };
+                        let Some(pdepth) = _number(get(p, "depth")).or(relief_depth) else { continue };
+                        let (u0, u1) = (c_u + cx - plen / 2.0, c_u + cx + plen / 2.0);
+                        let (v0, v1) = (c_v + cy - pwid / 2.0, c_v + cy + pwid / 2.0);
+                        let (a_lo, a_hi) = if sign > 0 { (top - pdepth, top) } else { (top, top + pdepth) };
+                        let open: IndexSet<String> = as_list(get(p, "open_sides"))
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                            .collect();
+                        for (face_id, face) in &faces {
+                            if named.contains_key(face_id.as_str())
+                                || get_str(face, "type") != Some("plane")
+                                || !_is_wall(face, axis)
+                            {
+                                continue;
+                            }
+                            let Some(n_axis) = _plane_normal_axis(face) else { continue };
+                            let Some(coord) = _number(get(face, "coordinate")) else { continue };
+                            let oside = py_str(or(get(face, "outward_side"), &json!("")));
+                            let fbox = get(face, "bbox");
+                            let (Some(fa_lo), Some(fa_hi)) = (
+                                _number(get(fbox, &format!("{axis}_min"))),
+                                _number(get(fbox, &format!("{axis}_max"))),
+                            ) else {
+                                continue;
+                            };
+                            if fa_lo < a_lo - 0.2 || fa_hi > a_hi + 0.2 {
+                                continue;
+                            }
+                            let wall_matches = if n_axis == first {
+                                let (Some(fv0), Some(fv1)) = (
+                                    _number(get(fbox, &format!("{second}_min"))),
+                                    _number(get(fbox, &format!("{second}_max"))),
+                                ) else {
+                                    continue;
+                                };
+                                let v_overlaps = fv0 < v1 - TOLERANCE_MM && fv1 > v0 + TOLERANCE_MM;
+                                v_overlaps
+                                    && ((oside.starts_with('+')
+                                        && !open.contains(&format!("-{first}"))
+                                        && (coord - u0).abs() <= 0.15)
+                                        || (oside.starts_with('-')
+                                            && !open.contains(&format!("+{first}"))
+                                            && (coord - u1).abs() <= 0.15))
+                            } else if n_axis == second {
+                                let (Some(fu0), Some(fu1)) = (
+                                    _number(get(fbox, &format!("{first}_min"))),
+                                    _number(get(fbox, &format!("{first}_max"))),
+                                ) else {
+                                    continue;
+                                };
+                                let u_overlaps = fu0 < u1 - TOLERANCE_MM && fu1 > u0 + TOLERANCE_MM;
+                                u_overlaps
+                                    && ((oside.starts_with('+')
+                                        && !open.contains(&format!("-{second}"))
+                                        && (coord - v0).abs() <= 0.15)
+                                        || (oside.starts_with('-')
+                                            && !open.contains(&format!("+{second}"))
+                                            && (coord - v1).abs() <= 0.15))
+                            } else {
+                                false
+                            };
+                            if wall_matches {
+                                claim(&mut named, &faces, face_id, &step_id);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if kind == "level_rough" {
             for level in items_if_list(get(params, "levels")) {
@@ -806,7 +901,20 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                 if kind != "finish_envelope" {
                     let level = level_of(&faces, Some(face_id), axis);
                     let floor_edges = _loop_edges(face);
-                    walls(&mut named, &faces, &edges, &extruded, false, &floor_edges, axis, sign, level, true, &step_id);
+                    walls(
+                        &mut named,
+                        if kind == "level_rough" { Some(&mut partial_level_walls) } else { None },
+                        &faces,
+                        &edges,
+                        &extruded,
+                        false,
+                        &floor_edges,
+                        axis,
+                        sign,
+                        level,
+                        true,
+                        &step_id,
+                    );
                     // For `level_rough` and `profile_pocket`, also credit planar vertical walls separated
                     // from the floor only by an internal root fillet cylinder or small chamfer/bevel running
                     // perpendicular to the tool axis (e.g. PT-008767 F11 sitting above floor F15 across root
@@ -853,6 +961,12 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                                             continue;
                                         };
                                         if (sign > 0 && low < lvl - TOLERANCE_MM) || (sign < 0 && high > lvl + TOLERANCE_MM) {
+                                            if kind == "level_rough" {
+                                                partial_level_walls
+                                                    .entry(owner.clone())
+                                                    .or_default()
+                                                    .push((axis, sign, lvl, step_id.clone()));
+                                            }
                                             continue;
                                         }
                                     }
@@ -870,6 +984,7 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
         for (edge_ids, level, toward_tool) in &outlines {
             walls(
                 &mut named,
+                None,
                 &faces,
                 &edges,
                 &extruded,
@@ -881,6 +996,36 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                 *toward_tool,
                 &step_id,
             );
+        }
+    }
+    // Multi-setup continuous walls (e.g. end-block shoulders around a central shaft milled from
+    // `>Z`, `<Z`, `>Y`, `<Y` level-roughing steps on PT-009869/PT-009870): claim the wall if the union
+    // of ready `level_rough` half-space cuts covers 100% of the face's interior sample points.
+    for (face_id, cuts) in &partial_level_walls {
+        if named.contains_key(face_id.as_str()) || cuts.len() < 2 {
+            continue;
+        }
+        let Some(&face) = faces.get(face_id.as_str()) else { continue };
+        let Some(normal_axis) = _plane_normal_axis(face) else { continue };
+        let Ok((first, second)) = crate::milling_setup_plan::_transverse(normal_axis) else { continue };
+        let Ok(samples) = crate::milling_setup_plan::_floor_samples(face) else { continue };
+        if samples.is_empty() {
+            continue;
+        }
+        let all_covered = samples.iter().all(|&(u, v)| {
+            cuts.iter().any(|&(cut_axis, up, level, _)| {
+                let coord = if cut_axis == first {
+                    u
+                } else if cut_axis == second {
+                    v
+                } else {
+                    return false;
+                };
+                (up > 0 && coord >= level - TOLERANCE_MM) || (up < 0 && coord <= level + TOLERANCE_MM)
+            })
+        });
+        if all_covered {
+            claim(&mut named, &faces, face_id, &cuts[0].3);
         }
     }
     // A wall on the outline of the outside profile that shares no edge with it: the profile step makes it when it

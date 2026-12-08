@@ -2804,6 +2804,50 @@ fn key_of_hole(key_of: &HashMap<usize, String>, hole: &Value) -> ScResult<String
     key_of.get(&hole_id(hole)).cloned().ok_or_else(|| ScError::key_error(format!("{}", hole_id(hole))))
 }
 
+/// Filter `cutters` for `key`, falling back to canonical family aliases when no cutter
+/// explicitly lists `key` (e.g. STEP metadata `alloy_steel_4140` vs shop crib `steel_4140`).
+pub(crate) fn cutters_for_material_aliased(
+    cutters: Option<&OwnedCutters>,
+    key: Option<&str>,
+) -> Option<OwnedCutters> {
+    let cutters = cutters?;
+    let Some(raw) = key.filter(|k| !k.is_empty()) else {
+        return crate::milling_hole_methods::cutters_for_material(Some(cutters), key);
+    };
+    let has_exact_match = cutters.items.iter().any(|cutter| {
+        as_dict(cutter).map_or(false, |map| map.contains_key("materials"))
+            && as_list(get(cutter, "materials")).iter().any(|v| v.as_str() == Some(raw))
+    });
+    if has_exact_match {
+        return crate::milling_hole_methods::cutters_for_material(Some(cutters), Some(raw));
+    }
+    let canonical = if let Some(grade) = raw.strip_prefix("alloy_steel_") {
+        Some(format!("steel_{grade}"))
+    } else if let Some(grade) = raw.strip_prefix("carbon_steel_") {
+        Some(format!("steel_{grade}"))
+    } else if let Some(grade) = raw.strip_prefix("mild_steel_") {
+        Some(format!("steel_{grade}"))
+    } else if let Some(grade) = raw.strip_prefix("stainless_steel_") {
+        Some(format!("stainless_{grade}"))
+    } else if let Some(grade) = raw.strip_prefix("aluminium_") {
+        Some(format!("aluminum_{grade}"))
+    } else if let Some(grade) = raw.strip_prefix("copper_alloy_") {
+        Some(format!("copper_{grade}"))
+    } else {
+        None
+    };
+    if let Some(alt) = canonical.as_deref() {
+        let has_alt_match = cutters.items.iter().any(|cutter| {
+            as_dict(cutter).map_or(false, |map| map.contains_key("materials"))
+                && as_list(get(cutter, "materials")).iter().any(|v| v.as_str() == Some(alt))
+        });
+        if has_alt_match {
+            return crate::milling_hole_methods::cutters_for_material(Some(cutters), Some(alt));
+        }
+    }
+    crate::milling_hole_methods::cutters_for_material(Some(cutters), Some(raw))
+}
+
 // py: backend/app/services/machining_plan.py::_entry_cone_items @ fa44fe4cd37e
 /// The entry chamfer of each end of each planned hole (d2o#1363). A countersink item of the same hole and size takes
 /// the cones of that end instead (its `face_ids`, changed in place in `countersinks`).
@@ -2881,6 +2925,24 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
             let (found, role) = crate::face_check::_hole_cone(cone, &part, &json!({}))?;
             if !(found.map_or(false, |f| py_eq(f, hole)) && role.as_deref() == Some("entry")) {
                 continue;
+            }
+            // Reject steep structural/collet tapers (e.g. 10° Morse/collet bore tapers) and unrelated coaxial
+            // cones whose minor diameter is far larger than this hole's diameter (d2o#2303, PT-009515).
+            let cone_analytic = get(cone, "analytic_geometry");
+            if let Some(inc_deg) = _number(get(cone_analytic, "included_angle_deg"))
+                .or_else(|| _number(get(cone, "angle")))
+                .filter(|a| *a > 0.0)
+            {
+                if !(45.0..=150.0).contains(&inc_deg) {
+                    continue;
+                }
+            }
+            if let Some(minor_d) = _number(get(cone_analytic, "minor_diameter_mm"))
+                .or_else(|| _number(get(cone_analytic, "minor_radius_mm")).map(|r| r * 2.0))
+            {
+                if minor_d > diameter + 2.0 {
+                    continue;
+                }
             }
             let bbox = get(cone, "bbox");
             let (low, high) = match (_number(get(bbox, &format!("{axis}_min"))), _number(get(bbox, &format!("{axis}_max")))) {

@@ -301,9 +301,9 @@ pub fn roughing_cutters(
     let cfg = selected_configuration(body, node_id);
     // The cutters for the part's material only, as the holes of the plan and the price (#878): an assembly for steel
     // is no program tool for an aluminium part.
-    use crate::milling_hole_methods::{cutters_for_material, material_key};
+    use crate::milling_hole_methods::material_key;
     let key = material_key(get(&cfg, "material_family"), get(&cfg, "material_grade"));
-    let cutters = cutters_for_material(cutters, key.as_deref());
+    let cutters = crate::machining_plan::cutters_for_material_aliased(cutters, key.as_deref());
     let group = milling_cutting_group(&cfg);
     let cutting = get(get(get(rates, "cutting_data"), "groups"), group);
     let cutting = if cutting.is_null() { None } else { Some(cutting) };
@@ -1062,11 +1062,13 @@ fn build_math_review_impl(
                 .or_insert_with(|| _or_value(get(row, "reason"), json!("We cannot make these faces.")));
         }
     }
-    use crate::milling_hole_methods::{cutters_for_material, material_key};
+    use crate::milling_hole_methods::material_key;
     use crate::hooks::selected_configuration;
     let cfg = selected_configuration(body, node_id);
     let key = material_key(get(&cfg, "material_family"), get(&cfg, "material_grade"));
-    let material_cutters: Vec<Value> = cutters_for_material(cutters, key.as_deref()).map(|cutters| cutters.items).unwrap_or_default();
+    let material_cutters: Vec<Value> = crate::machining_plan::cutters_for_material_aliased(cutters, key.as_deref())
+        .map(|cutters| cutters.items)
+        .unwrap_or_default();
     let end_mills: Vec<Value> = material_cutters
         .iter()
         .filter(|cutter| {

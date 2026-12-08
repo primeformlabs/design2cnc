@@ -350,7 +350,7 @@ impl MachiningGeometryPlanBuilder {
         }
         // Only the cutters whose assembly is for this material: the ones the milling program can select.
         let milling_cutters: Option<OwnedCutters> =
-            crate::milling_hole_methods::cutters_for_material(milling_cutters, get_str(&stock, "material"));
+            cutters_for_material_aliased(milling_cutters, get_str(&stock, "material"));
         let milling_cutters = milling_cutters.as_ref();
         let finished_envelope = json!({
             "length": get(&dims, "length"),
@@ -397,8 +397,125 @@ impl MachiningGeometryPlanBuilder {
             return _turning_geometry_plan(body, node_id, &geometry, &cfg, &dims, mf, &stock, &finished_envelope, &limitations);
         }
 
+        let part_faces: Vec<Value> = as_list(or(get(mf, "faces"), get(&geometry, "faces"))).to_vec();
+        let faces_value = Value::Array(part_faces.clone());
         let mut cylindrical_grooves: Vec<Value> =
             items_if_list(get(mf, "cylindrical_grooves")).iter().filter(|groove| is_dict(groove)).cloned().collect();
+        // A nearly-full (>= 270°) internal cylinder interrupted by a cross-hole and capped by a coaxial
+        // blind drill-point cone (105°–150°, minor diameter ~ 0) is a drilled blind hole, not a milled
+        // groove + countersink (d2o#2303, PT-009979 F15+F16).
+        let mut promoted_blind_holes: Vec<Value> = vec![];
+        let mut drill_point_cone_ids: IndexSet<String> = IndexSet::new();
+        let mut remaining_grooves: Vec<Value> = vec![];
+        for groove in std::mem::take(&mut cylindrical_grooves) {
+            let mut promoted = false;
+            let src_ids: Vec<String> = {
+                let s = get(&groove, "source_face_ids");
+                if truthy(s) {
+                    as_list(s).iter().filter(|v| truthy(v)).map(py_str).collect()
+                } else if truthy(get(&groove, "source_face_id")) {
+                    vec![py_str(get(&groove, "source_face_id"))]
+                } else {
+                    vec![]
+                }
+            };
+            if src_ids.len() == 1 {
+                let cyl_fid = &src_ids[0];
+                if let Some(cyl_face) = part_faces.iter().find(|f| is_dict(f) && py_str(get(f, "id")) == *cyl_fid) {
+                    let span_deg = _number(get(cyl_face, "angular_span_deg"))
+                        .or_else(|| _number(get(&groove, "angular_span_deg")))
+                        .unwrap_or(0.0);
+                    let is_internal = get_str(cyl_face, "material_side") == Some("internal")
+                        || truthy(get(cyl_face, "is_internal_cylinder"));
+                    let cyl_axis = crate::face_check::_cardinal(get(cyl_face, "axis"));
+                    let cyl_analytic = get(cyl_face, "analytic_geometry");
+                    let cyl_d = _number(get(cyl_analytic, "radius_mm"))
+                        .map(|r| r * 2.0)
+                        .or_else(|| _number(get(&groove, "diameter")));
+                    let cyl_range = as_list(get(cyl_analytic, "axial_range_mm"));
+                    if span_deg >= 270.0 && is_internal && cyl_axis.is_some() && cyl_d.is_some() && cyl_range.len() == 2 {
+                        let axis_name = cyl_axis.unwrap();
+                        let cyl_d = cyl_d.unwrap();
+                        let r0 = py_float(&cyl_range[0])?;
+                        let r1 = py_float(&cyl_range[1])?;
+                        let (c_lo, c_hi) = (py_min2(r0, r1), py_max2(r0, r1));
+                        let cyl_center = get(cyl_face, "center");
+                        let point_cone = part_faces.iter().find(|cone| {
+                            if !is_dict(cone) || get_str(cone, "type") != Some("cone") {
+                                return false;
+                            }
+                            if get_str(cone, "material_side") == Some("external") {
+                                return false;
+                            }
+                            if crate::face_check::_cardinal(get(cone, "axis")) != Some(axis_name) {
+                                return false;
+                            }
+                            let ca = get(cone, "analytic_geometry");
+                            let inc = match _number(get(ca, "included_angle_deg")) {
+                                Some(a) if (105.0..=150.0).contains(&a) => a,
+                                _ => return false,
+                            };
+                            let _ = inc;
+                            let minor_d = _number(get(ca, "minor_diameter_mm"))
+                                .or_else(|| _number(get(ca, "minor_radius_mm")).map(|r| r * 2.0))
+                                .unwrap_or(f64::INFINITY);
+                            let major_d = _number(get(ca, "major_diameter_mm"))
+                                .or_else(|| _number(get(ca, "major_radius_mm")).map(|r| r * 2.0))
+                                .unwrap_or(0.0);
+                            if minor_d > 0.5 || (major_d - cyl_d).abs() > 0.35 {
+                                return false;
+                            }
+                            let c_center = get(cone, "center");
+                            let coaxial = ["x", "y", "z"]
+                                .iter()
+                                .filter(|k| **k != axis_name)
+                                .all(|k| {
+                                    (_number(get(c_center, k)).unwrap_or(0.0)
+                                        - _number(get(cyl_center, k)).unwrap_or(0.0))
+                                    .abs()
+                                        <= 0.15
+                                });
+                            if !coaxial {
+                                return false;
+                            }
+                            let cb = get(cone, "bbox");
+                            let (Some(k_lo), Some(k_hi)) = (
+                                _number(get(cb, &format!("{axis_name}_min"))),
+                                _number(get(cb, &format!("{axis_name}_max"))),
+                            ) else {
+                                return false;
+                            };
+                            (k_hi - c_lo).abs() <= 0.5 || (k_lo - c_hi).abs() <= 0.5
+                        });
+                        if let Some(cone) = point_cone {
+                            let cone_fid = py_str(get(cone, "id"));
+                            if !cone_fid.is_empty() {
+                                drill_point_cone_ids.insert(cone_fid);
+                            }
+                            let depth = py_max2((c_hi - c_lo).abs(), _number(get(&groove, "depth")).unwrap_or(0.0));
+                            promoted_blind_holes.push(json!({
+                                "id": cyl_fid,
+                                "face_id": cyl_fid,
+                                "source_face_ids": [cyl_fid],
+                                "diameter": num_f(py_round(cyl_d, 4)),
+                                "depth": num_f(py_round(depth, 4)),
+                                "axis": get(cyl_face, "axis"),
+                                "center": cyl_center,
+                                "through": false,
+                                "blind": true,
+                                "angular_span_deg": num_f(span_deg),
+                                "promoted_from_groove": true,
+                            }));
+                            promoted = true;
+                        }
+                    }
+                }
+            }
+            if !promoted {
+                remaining_grooves.push(groove);
+            }
+        }
+        let mut cylindrical_grooves = remaining_grooves;
         let mut groove_face_ids: IndexSet<String> = IndexSet::new();
         for groove in &cylindrical_grooves {
             for value in [get(groove, "source_face_id"), get(groove, "id")] {
@@ -407,7 +524,111 @@ impl MachiningGeometryPlanBuilder {
                 }
             }
         }
-        let all_holes = _all_holes(&geometry);
+        let mut all_holes = _all_holes(&geometry);
+        for promoted in promoted_blind_holes {
+            let pid = py_str(get(&promoted, "face_id"));
+            if !all_holes.iter().any(|h| py_str(or(get(h, "face_id"), get(h, "id"))) == pid) {
+                all_holes.push(promoted);
+            }
+        }
+        // An internal cylinder that encloses a coaxial solid external island cylinder (e.g. an open-top
+        // annular O-ring groove like PT-010079 F13 around island F24 with annular floor F22) is a milled
+        // groove/level, never a drillable hole: drop it from `all_holes` so it does not falsely fail
+        // `hole_access` or steal its annular floor into `floor_ids` (d2o#2302, #2303).
+        all_holes.retain(|hole| {
+            let Some(h_axis) = crate::face_check::_cardinal(get(hole, "axis")) else {
+                return true;
+            };
+            let Some(h_diam) = _number(get(hole, "diameter")).filter(|d| *d > 2.0) else {
+                return true;
+            };
+            let h_rad = h_diam / 2.0;
+            let h_center = get(hole, "center");
+            let h_fids: Vec<String> = {
+                let s = get(hole, "source_face_ids");
+                if truthy(s) {
+                    as_list(s).iter().filter(|v| truthy(v)).map(py_str).collect()
+                } else if truthy(get(hole, "face_id")) {
+                    vec![py_str(get(hole, "face_id"))]
+                } else {
+                    vec![]
+                }
+            };
+            let mut h_span: Option<(f64, f64)> = None;
+            for fid in &h_fids {
+                if let Some(pf) = part_faces.iter().find(|f| is_dict(f) && py_str(get(f, "id")) == *fid) {
+                    let ar = as_list(get(get(pf, "analytic_geometry"), "axial_range_mm"));
+                    if ar.len() == 2 {
+                        if let (Some(a), Some(b)) = (_number(&ar[0]), _number(&ar[1])) {
+                            let (lo, hi) = (py_min2(a, b), py_max2(a, b));
+                            h_span = Some(match h_span {
+                                Some((p0, p1)) => (py_min2(p0, lo), py_max2(p1, hi)),
+                                None => (lo, hi),
+                            });
+                        }
+                    }
+                }
+            }
+            let Some((h_lo, h_hi)) = h_span else {
+                return true;
+            };
+            let has_coaxial_island = part_faces.iter().any(|face| {
+                if !is_dict(face)
+                    || get_str(face, "type") != Some("cylinder")
+                    || get_str(face, "material_side") != Some("external")
+                {
+                    return false;
+                }
+                if crate::face_check::_cardinal(get(face, "axis")) != Some(h_axis) {
+                    return false;
+                }
+                let fa = get(face, "analytic_geometry");
+                let Some(island_r) = _number(get(fa, "radius_mm"))
+                    .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0))
+                else {
+                    return false;
+                };
+                if island_r <= 0.5 || island_r >= h_rad - 0.5 {
+                    return false;
+                }
+                let origin = get(fa, "axis_origin_mm");
+                let coaxial = ["x", "y", "z"]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| **k != h_axis)
+                    .all(|(idx, k)| {
+                        let c_val = match origin {
+                            Value::Array(items) if items.len() == 3 => _number(&items[idx]),
+                            _ => _number(get(get(face, "center"), k)),
+                        };
+                        match (c_val, _number(get(h_center, k))) {
+                            (Some(a), Some(b)) => (a - b).abs() <= 0.15,
+                            _ => false,
+                        }
+                    });
+                if !coaxial {
+                    return false;
+                }
+                let ar = as_list(get(fa, "axial_range_mm"));
+                let (i_lo, i_hi) = if ar.len() == 2 {
+                    match (_number(&ar[0]), _number(&ar[1])) {
+                        (Some(a), Some(b)) => (py_min2(a, b), py_max2(a, b)),
+                        _ => return false,
+                    }
+                } else {
+                    let fb = get(face, "bbox");
+                    match (
+                        _number(get(fb, &format!("{h_axis}_min"))),
+                        _number(get(fb, &format!("{h_axis}_max"))),
+                    ) {
+                        (Some(a), Some(b)) => (py_min2(a, b), py_max2(a, b)),
+                        _ => return false,
+                    }
+                };
+                py_min2(h_hi, i_hi) - py_max2(h_lo, i_lo) >= 0.5
+            });
+            !has_coaxial_island
+        });
         let candidate_holes: Vec<Value> = all_holes
             .iter()
             .filter(|hole| {
@@ -440,8 +661,6 @@ impl MachiningGeometryPlanBuilder {
             holes.iter().zip(keyed_holes.iter()).map(|(hole, (key, _))| (hole_id(hole), key.clone())).collect();
         let key_str = |hole: &Value| key_of.get(&hole_id(hole)).cloned().unwrap_or_default();
         // The flat floor of a blind hole or a counterbore belongs to its hole (d2o#1350, services/hole_floors.py).
-        let part_faces: Vec<Value> = as_list(or(get(mf, "faces"), get(&geometry, "faces"))).to_vec();
-        let faces_value = Value::Array(part_faces.clone());
         let feature_intents = crate::feature_intents::parse_feature_intents(&cfg);
         let as_supplied_env = crate::feature_intents::as_supplied_envelope(&feature_intents, &part_faces, &dims);
         if as_supplied_env.both_skins() {
@@ -542,11 +761,25 @@ impl MachiningGeometryPlanBuilder {
         for (key, drill) in intent_tap_drills {
             tap_drills.insert(key, drill);
         }
-        let explicit_countersinks = merge_through_countersinks(
+        let explicit_countersinks: Vec<Value> = merge_through_countersinks(
             crate::part_holes::part_countersinks(&cfg, &[get(&cfg, "countersink_list"), get(&geometry, "countersinks")]),
             &geometry,
             &hole_refs,
-        );
+        )
+        .into_iter()
+        .filter(|csk| {
+            if drill_point_cone_ids.is_empty() {
+                return true;
+            }
+            let fnum = crate::face_check::_face_number(get(csk, "id"));
+            let fid = get_str(csk, "face_id").map(str::to_string);
+            let fids: Vec<String> = as_list(get(csk, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
+            let is_drill_point = fnum.as_ref().map_or(false, |f| drill_point_cone_ids.contains(f))
+                || fid.as_ref().map_or(false, |f| drill_point_cone_ids.contains(f))
+                || (!fids.is_empty() && fids.iter().all(|f| drill_point_cone_ids.contains(f)));
+            !is_drill_point
+        })
+        .collect();
         let mut countersinks_by_hole: IndexMap<String, Vec<Value>> = IndexMap::new();
         for countersink in &explicit_countersinks {
             let linked = if is_dict(countersink) { _find_hole_for_countersink(countersink, &hole_refs) } else { None };
@@ -746,6 +979,41 @@ impl MachiningGeometryPlanBuilder {
             });
         }
         let has_surface_plans = !surface_plans.is_empty();
+        // Any cone face already claimed by a ready 3D surface finish plan (e.g. a collet taper or angled
+        // conical boss like PT-009515 F6 or PT-010099 F5/F6) is not a countersink: drop it from
+        // `countersinks_value` before setup planning so it does not falsely block hole reach (d2o#2303).
+        let surface_planned_face_ids: IndexSet<String> = surface_plans
+            .iter()
+            .filter(|(_, plan)| !truthy(get(plan, "limit")))
+            .map(|(fid, _)| fid.clone())
+            .collect();
+        let countersinks_value = if surface_planned_face_ids.is_empty() {
+            countersinks_value
+        } else {
+            let mut filtered: JsonMap<String, Value> = JsonMap::new();
+            for (k, list) in &countersinks_by_hole {
+                let kept: Vec<Value> = list
+                    .iter()
+                    .filter(|csk| {
+                        let mut fids: Vec<String> =
+                            as_list(get(csk, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
+                        if fids.is_empty() {
+                            if let Some(fid) = get_str(csk, "face_id").filter(|s| !s.is_empty()) {
+                                fids.push(fid.to_string());
+                            } else if let Some(fnum) = crate::face_check::_face_number(get(csk, "id")) {
+                                fids.push(fnum);
+                            }
+                        }
+                        fids.is_empty() || !fids.iter().all(|f| surface_planned_face_ids.contains(f))
+                    })
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    filtered.insert(k.clone(), Value::Array(kept));
+                }
+            }
+            Value::Object(filtered)
+        };
         // The openings through the part that the stored record does not list (d2o#2283, PT-007777).
         let (late_pockets, late_slots) = crate::brep_pockets::missing_openings(
             &or_v(get(mf, "pockets"), json!([])),
@@ -1885,6 +2153,32 @@ impl MachiningGeometryPlanBuilder {
         // The entry chamfers of the planned holes, on every setup face (d2o#1363).
         let entry_items = _entry_cone_items(&part_faces, &hole_refs, &mut countersinks, &dims, &hole_face, &placed, &key_of)?;
         countersinks.extend(entry_items);
+        // Exclude cones already machined by ready 3D surface finish steps or promoted blind drill points (d2o#2303).
+        let mut non_countersink_cones: IndexSet<String> = surface_planned_face_ids.clone();
+        non_countersink_cones.extend(drill_point_cone_ids.iter().cloned());
+        for op in &finish_steps {
+            if op.status == "ready" {
+                for face in items_if_list(get(&op.params, "faces")) {
+                    if let Some(fid) = get_str(face, "id").filter(|s| !s.is_empty()) {
+                        non_countersink_cones.insert(fid.to_string());
+                    }
+                }
+            }
+        }
+        if !non_countersink_cones.is_empty() {
+            countersinks.retain(|item| {
+                let mut fids: Vec<String> =
+                    as_list(get(item, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
+                if fids.is_empty() {
+                    if let Some(fid) = get_str(item, "face_id").filter(|s| !s.is_empty()) {
+                        fids.push(fid.to_string());
+                    } else if let Some(fnum) = crate::face_check::_face_number(get(item, "id")) {
+                        fids.push(fnum);
+                    }
+                }
+                fids.is_empty() || !fids.iter().all(|f| non_countersink_cones.contains(f))
+            });
+        }
         // Record the local entry plane of each countersink from its linked hole's axial span so recessed countersinks
         // on stepped surfaces cut at the true local face rather than the top of the part bounding box.
         for item in &mut countersinks {

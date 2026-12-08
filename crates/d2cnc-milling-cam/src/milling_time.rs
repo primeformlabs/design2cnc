@@ -387,34 +387,70 @@ pub fn _polygon_area(points: &Value) -> ScResult<f64> {
 pub type PocketRow = (f64, f64, Option<Value>, Option<String>);
 
 // py: backend/app/services/milling_time.py::_level_pockets_row @ a751953589cf
+/// Closed-span width constraint for a pocket or open-sided relief (`open_sides` matches `milling_math_program.rs`).
+/// Sides open to air do not constrain end-mill diameter; returns `None` when neither X nor Y is closed on both sides.
+fn _pocket_closed_narrow(params: &Value, length: f64, width: f64) -> Option<f64> {
+    let open_sides: Vec<String> = as_list(get(params, "open_sides"))
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+        .collect();
+    if open_sides.is_empty() {
+        let sides: Vec<f64> = [length, width].into_iter().filter(|v| *v > 0.0).collect();
+        return match sides.len() {
+            2 => Some(py_min2(sides[0], sides[1])),
+            1 => Some(sides[0]),
+            _ => None,
+        };
+    }
+    let open_pos_x = open_sides.iter().any(|s| s == "+x");
+    let open_neg_x = open_sides.iter().any(|s| s == "-x");
+    let open_pos_y = open_sides.iter().any(|s| s == "+y");
+    let open_neg_y = open_sides.iter().any(|s| s == "-y");
+    let mut closed_spans: Vec<f64> = Vec::new();
+    if !open_pos_x && !open_neg_x && length > 0.0 {
+        closed_spans.push(length);
+    }
+    if !open_pos_y && !open_neg_y && width > 0.0 {
+        closed_spans.push(width);
+    }
+    closed_spans.into_iter().reduce(py_min2)
+}
+
 /// A pocket step by levels (the rough of a 3D cavity, d2o#2123): each pocket cuts only its band (`band_mm`) at its full
 /// depth for the tool reach. One end mill for the step: the one that fits the narrowest pocket at the deepest wall.
 pub fn _level_pockets_row(params: &Value, mills: &[Value], feeds: &mut _Feeds) -> ScResult<PocketRow> {
     use crate::milling_end_mill_rule::{pocket_fits, reason};
     let pockets: Vec<&Value> = items_if_list(get(params, "pockets")).iter().filter(|p| is_dict(p)).collect();
-    let mut narrow: Option<f64> = None;
+    let mut min_size: Option<f64> = None;
+    let mut narrow_limit: Option<f64> = None;
     let mut deepest: Option<f64> = None;
     for pocket in &pockets {
         let length = nz(_number(get(pocket, "length"))).unwrap_or(0.0);
         let width = nz(_number(get(pocket, "width"))).unwrap_or(0.0);
         let side = if width < length { width } else { length };
-        narrow = Some(match narrow {
+        min_size = Some(match min_size {
             Some(n) if !(side < n) => n,
             _ => side,
         });
+        if let Some(closed) = _pocket_closed_narrow(pocket, length, width) {
+            narrow_limit = Some(match narrow_limit {
+                Some(n) if !(closed < n) => n,
+                _ => closed,
+            });
+        }
         let depth = nz(_number(get(pocket, "depth"))).unwrap_or(0.0);
         deepest = Some(match deepest {
             Some(d) if !(depth > d) => d,
             _ => depth,
         });
     }
-    let (narrow, deepest) = (narrow.unwrap_or(0.0), deepest.unwrap_or(0.0));
-    if pockets.is_empty() || narrow <= 0.0 || deepest <= 0.0 {
+    let (min_size, deepest) = (min_size.unwrap_or(0.0), deepest.unwrap_or(0.0));
+    if pockets.is_empty() || min_size <= 0.0 || deepest <= 0.0 {
         return Ok((0.0, 0.0, None, Some("The pocket has no size.".to_string())));
     }
-    let fitting: Vec<Value> = mills.iter().filter(|mill| pocket_fits(mill, Some(narrow), deepest, None, false, None)).cloned().collect();
+    let fitting: Vec<Value> = mills.iter().filter(|mill| pocket_fits(mill, narrow_limit, deepest, None, false, None)).cloned().collect();
     if fitting.is_empty() {
-        return Ok((0.0, 0.0, None, Some(reason(deepest, Some(narrow), None, false))));
+        return Ok((0.0, 0.0, None, Some(reason(deepest, narrow_limit, None, false))));
     }
     let (mut seconds, mut volume) = (0.0, 0.0);
     let mut used: Option<Value> = None;
@@ -508,10 +544,12 @@ pub fn _pocket_row(params: &Value, mills: &[Value], feeds: &mut _Feeds) -> ScRes
         _ => return Ok((0.0, 0.0, None, Some("The pocket has no size.".to_string()))),
     };
     // The plan's cutter for the corners (#748, #1493): the first cutter of the rest ladder, or the cutter of a rest pass.
+    // Open-sided reliefs (e.g. raised housing profile strips) are not width-constrained on their open axes.
+    let width_limit = _pocket_closed_narrow(params, length, width);
     let limit = _number(get(params, "max_tool_diameter"));
-    let tool = match _mill_for(mills, Some(narrow), depth, limit)? {
+    let tool = match _mill_for(mills, width_limit, depth, limit)? {
         Some(tool) => tool,
-        None => return Ok((0.0, 0.0, None, Some(reason(depth, Some(narrow), None, false)))),
+        None => return Ok((0.0, 0.0, None, Some(reason(depth, width_limit, None, false)))),
     };
     if !num_truthy(feeds.feed(&tool, None, None)?) {
         return Ok((0.0, 0.0, None, Some("No end mill with cutting data for the pocket.".to_string())));
@@ -521,7 +559,7 @@ pub fn _pocket_row(params: &Value, mills: &[Value], feeds: &mut _Feeds) -> ScRes
     let unheld = feeds.unheld.len();
     // The largest fitting mill first (owned first, as `_mill_for`); a mill that cannot hold the deflection limit at
     // the pocket depth gives the step to the next one (d2o#1680).
-    let mut ordered: Vec<Value> = mills.iter().filter(|mill| pocket_fits(mill, Some(narrow), depth, limit, false, None)).cloned().collect();
+    let mut ordered: Vec<Value> = mills.iter().filter(|mill| pocket_fits(mill, width_limit, depth, limit, false, None)).cloned().collect();
     owned_largest_first(&mut ordered)?;
     for tool in &ordered {
         if let Some(found) = _pocket_timed(tool, feeds, params, depth, narrow, outline, volume)? {

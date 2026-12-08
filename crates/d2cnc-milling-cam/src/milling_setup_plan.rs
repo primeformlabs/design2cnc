@@ -1082,6 +1082,88 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
                     continue;
                 }
             }
+            // If this end of the hole opens directly into a flat outward-facing face along `sign`
+            // (e.g. a top slot floor milled into a cylinder, PT-008951 F22 opening into F15/F17),
+            // the cylinder surface at `(u, v)` was milled away unless an inward-facing overhang sits
+            // strictly between `end` and `wall` at `(u, v)`.
+            let sign_prefix = if sign > 0 { "+" } else { "-" };
+            let opp_prefix = if sign > 0 { "-" } else { "+" };
+            let opens_into_outward_plane = _planes(faces).into_iter().any(|plane| {
+                if _item(plane, "axis").ok().and_then(|v| v.as_str()) != Some(axis) {
+                    return false;
+                }
+                let side_str = py_str(or(or(get(plane, "outward_side"), get(plane, "side")), &json!("")));
+                if !side_str.starts_with(sign_prefix) {
+                    return false;
+                }
+                let Some(coord_p) = _number(get(plane, "coordinate")) else {
+                    return false;
+                };
+                if (coord_p - end).abs() > POSITION_TOLERANCE_MM {
+                    return false;
+                }
+                let pb = get(plane, "bbox");
+                let (Some(u0), Some(u1), Some(v0), Some(v1)) = (
+                    _number(get(pb, &format!("{first}_min"))),
+                    _number(get(pb, &format!("{first}_max"))),
+                    _number(get(pb, &format!("{second}_min"))),
+                    _number(get(pb, &format!("{second}_max"))),
+                ) else {
+                    return false;
+                };
+                u0 - radius <= u && u <= u1 + radius && v0 - radius <= v && v <= v1 + radius
+            });
+            if opens_into_outward_plane {
+                let (span_lo, span_hi) = (py_min2(end, wall), py_max2(end, wall));
+                let has_overhang_between = faces.iter().any(|other| {
+                    if !is_dict(other) || in_ids(other) || std::ptr::eq(other, face) {
+                        return false;
+                    }
+                    let okind = get_str(other, "type").unwrap_or("");
+                    if okind == "plane" {
+                        if get_str(other, "axis") != Some(axis) {
+                            return false;
+                        }
+                        let oside = py_str(or(or(get(other, "outward_side"), get(other, "side")), &json!("")));
+                        if !oside.starts_with(opp_prefix) {
+                            return false;
+                        }
+                        let Some(oc) = _number(get(other, "coordinate")) else {
+                            return false;
+                        };
+                        if !(span_lo + POSITION_TOLERANCE_MM < oc && oc < span_hi - POSITION_TOLERANCE_MM) {
+                            return false;
+                        }
+                        return _plane_covers(other, u, v).ok().flatten() == Some(true);
+                    }
+                    if matches!(okind, "cylinder" | "cone" | "torus" | "sphere" | "freeform") {
+                        if get_str(other, "material_side") == Some("external") && okind == "cylinder" {
+                            return false;
+                        }
+                        let ob = get(other, "bbox");
+                        let (Some(a0), Some(a1), Some(u0), Some(u1), Some(v0), Some(v1)) = (
+                            _number(get(ob, &format!("{axis}_min"))),
+                            _number(get(ob, &format!("{axis}_max"))),
+                            _number(get(ob, &format!("{first}_min"))),
+                            _number(get(ob, &format!("{first}_max"))),
+                            _number(get(ob, &format!("{second}_min"))),
+                            _number(get(ob, &format!("{second}_max"))),
+                        ) else {
+                            return false;
+                        };
+                        let overlaps_span = a1 > span_lo + POSITION_TOLERANCE_MM && a0 < span_hi - POSITION_TOLERANCE_MM;
+                        let covers_uv = u0 - POSITION_TOLERANCE_MM <= u
+                            && u <= u1 + POSITION_TOLERANCE_MM
+                            && v0 - POSITION_TOLERANCE_MM <= v
+                            && v <= v1 + POSITION_TOLERANCE_MM;
+                        return overlaps_span && covers_uv;
+                    }
+                    false
+                });
+                if !has_overhang_between {
+                    continue;
+                }
+            }
             return Ok(true);
         }
         Ok(false)
