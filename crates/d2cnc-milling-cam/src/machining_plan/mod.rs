@@ -2143,24 +2143,30 @@ pub fn _housing_profile_plan(side_bores: &[&Value], top_holes: &[&Value], thread
     let mut pockets: Vec<Value> = vec![];
     if width_step >= 1.0 && side_width >= 2.0 {
         let side_center = (upper_width / 2.0) + (side_width / 2.0);
+        let len = stock_length + 0.5;
         pockets.push(json!({
-            "width": num_f(side_width), "length": num_f(stock_length + 0.5), "depth": num_f(relief_depth),
+            "width": num_f(side_width), "length": num_f(len), "depth": num_f(relief_depth),
             "cx": 0.0, "cy": num_f(side_center), "face_selector": ">Z", "open_sides": ["+y", "+x", "-x"],
+            "profile": {"type": "rect", "length": num_f(len), "width": num_f(side_width), "cx": 0.0, "cy": num_f(side_center)},
         }));
         pockets.push(json!({
-            "width": num_f(side_width), "length": num_f(stock_length + 0.5), "depth": num_f(relief_depth),
+            "width": num_f(side_width), "length": num_f(len), "depth": num_f(relief_depth),
             "cx": 0.0, "cy": num_f(-side_center), "face_selector": ">Z", "open_sides": ["-y", "+x", "-x"],
+            "profile": {"type": "rect", "length": num_f(len), "width": num_f(side_width), "cx": 0.0, "cy": num_f(-side_center)},
         }));
     }
     if length_step >= 1.0 && end_length >= 2.0 {
         let end_center = (upper_length / 2.0) + (end_length / 2.0);
+        let wid = upper_width + 0.5;
         pockets.push(json!({
-            "width": num_f(upper_width + 0.5), "length": num_f(end_length), "depth": num_f(relief_depth),
+            "width": num_f(wid), "length": num_f(end_length), "depth": num_f(relief_depth),
             "cx": num_f(end_center), "cy": 0.0, "face_selector": ">Z", "open_sides": ["+x"],
+            "profile": {"type": "rect", "length": num_f(end_length), "width": num_f(wid), "cx": num_f(end_center), "cy": 0.0},
         }));
         pockets.push(json!({
-            "width": num_f(upper_width + 0.5), "length": num_f(end_length), "depth": num_f(relief_depth),
+            "width": num_f(wid), "length": num_f(end_length), "depth": num_f(relief_depth),
             "cx": num_f(-end_center), "cy": 0.0, "face_selector": ">Z", "open_sides": ["-x"],
+            "profile": {"type": "rect", "length": num_f(end_length), "width": num_f(wid), "cx": num_f(-end_center), "cy": 0.0},
         }));
     }
     if pockets.is_empty() {
@@ -2168,6 +2174,7 @@ pub fn _housing_profile_plan(side_bores: &[&Value], top_holes: &[&Value], thread
     }
 
     Ok(Some(json!({
+        "face_selector": ">Z",
         "base_height": num_f(base_height),
         "upper_width": num_f(upper_width),
         "upper_length": num_f(upper_length),
@@ -2627,58 +2634,145 @@ pub fn _drill_feature_payload(hole: &Value, dims: &Value, index: usize, top: boo
     }))
 }
 
+fn _open_side_direction(open_side: Option<&str>) -> Option<[f64; 3]> {
+    let trimmed = open_side?.trim();
+    if trimmed.len() != 2 {
+        return None;
+    }
+    let sign = match trimmed.as_bytes()[0] {
+        b'+' | b'>' => 1.0,
+        b'-' | b'<' => -1.0,
+        _ => return None,
+    };
+    match trimmed.as_bytes()[1].to_ascii_lowercase() {
+        b'x' => Some([sign, 0.0, 0.0]),
+        b'y' => Some([0.0, sign, 0.0]),
+        b'z' => Some([0.0, 0.0, sign]),
+        _ => None,
+    }
+}
+
+fn _open_side_selector(open_side: Option<&str>) -> Option<String> {
+    let trimmed = open_side?.trim();
+    if trimmed.len() != 2 {
+        return None;
+    }
+    let prefix = match trimmed.as_bytes()[0] {
+        b'+' | b'>' => '>',
+        b'-' | b'<' => '<',
+        _ => return None,
+    };
+    let axis = trimmed.as_bytes()[1].to_ascii_uppercase() as char;
+    if matches!(axis, 'X' | 'Y' | 'Z') {
+        Some(format!("{prefix}{axis}"))
+    } else {
+        None
+    }
+}
+
 // py: backend/app/services/machining_plan.py::_hole_on_countersink_axis @ 91f53ba16523
 /// The hole of the countersink's diameter whose axis is the countersink axis (#462).
 pub fn _hole_on_countersink_axis<'a>(countersink: &Value, center: (f64, f64, f64), holes: &[&'a Value]) -> Option<&'a Value> {
-    let axis = get(countersink, "axis");
-    let diameter = _number(get(countersink, "diameter"));
-    if !is_dict(axis) || !num_truthy(diameter) {
-        return None;
-    }
-    let diameter = diameter.unwrap();
-    let mut direction = vec![];
-    for key in ["x", "y", "z"] {
-        direction.push(_number(get(axis, key))?);
-    }
-    let norm = py_sum_f64(direction.iter().map(|v| v * v), 0.0).sqrt();
-    if norm <= 0.0 {
-        return None;
-    }
-    let direction: Vec<f64> = direction.iter().map(|v| v / norm).collect();
+    let cs_dir: Option<[f64; 3]> = {
+        let axis = get(countersink, "axis");
+        if is_dict(axis) {
+            match (_number(get(axis, "x")), _number(get(axis, "y")), _number(get(axis, "z"))) {
+                (Some(x), Some(y), Some(z)) => {
+                    let norm = (x * x + y * y + z * z).sqrt();
+                    if norm > 0.0 { Some([x / norm, y / norm, z / norm]) } else { None }
+                }
+                _ => _open_side_direction(get_str(countersink, "open_side")),
+            }
+        } else {
+            _open_side_direction(get_str(countersink, "open_side"))
+        }
+    };
+    let minor_opt = _number(get(countersink, "minor_diameter")).filter(|v| *v > 0.0);
+    let major_opt = _number(or(
+        or(get(countersink, "major_diameter"), get(countersink, "countersink_diameter")),
+        get(countersink, "outer_diameter"),
+    ))
+    .filter(|v| *v > 0.0);
+    let diam_opt = _number(get(countersink, "diameter")).filter(|v| *v > 0.0);
+    // Pilot diameter is explicit `minor_diameter`, or `diameter` when distinct from and smaller than `major_diameter`.
+    let pilot_opt = minor_opt.or_else(|| match (diam_opt, major_opt) {
+        (Some(d), Some(m)) if d < m - 1e-6 => Some(d),
+        (Some(d), None) => Some(d),
+        _ => None,
+    });
+    let upper_bound = major_opt.or(diam_opt);
     let center = [center.0, center.1, center.2];
+    let mut best_fallback: Option<(f64, &'a Value)> = None;
     for hole in holes {
         let hole_center = get(hole, "center");
         let point: Vec<Option<f64>> = ["x", "y", "z"].iter().map(|key| _number(get(hole_center, key))).collect();
-        if point.iter().any(|v| v.is_none())
-            || (or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap() - diameter).abs() > 0.05
-        {
+        if point.iter().any(|v| v.is_none()) {
+            continue;
+        }
+        let hole_d = or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap();
+        if hole_d <= 0.0 {
             continue;
         }
         let point: Vec<f64> = point.into_iter().flatten().collect();
         let hole_axis = get(hole, "axis");
-        if is_dict(hole_axis) && truthy(hole_axis) {
+        let hole_dir: Option<[f64; 3]> = if is_dict(hole_axis) && truthy(hole_axis) {
             let values: Vec<f64> =
                 ["x", "y", "z"].iter().map(|key| or_num(_number(get(hole_axis, key)), Some(0.0)).unwrap()).collect();
             let size = py_sum_f64(values.iter().map(|v| v * v), 0.0).sqrt();
-            if size > 0.0 && py_sum_f64(values.iter().zip(&direction).map(|(a, b)| a * b), 0.0).abs() / size < 0.999 {
-                continue;
+            if size > 0.0 { Some([values[0] / size, values[1] / size, values[2] / size]) } else { None }
+        } else {
+            None
+        };
+        let direction = match (cs_dir, hole_dir) {
+            (Some(cd), Some(hd)) => {
+                if (cd[0] * hd[0] + cd[1] * hd[1] + cd[2] * hd[2]).abs() < 0.999 {
+                    continue;
+                }
+                cd
+            }
+            (Some(cd), None) => cd,
+            (None, Some(hd)) => hd,
+            (None, None) => continue,
+        };
+        let offset = [point[0] - center[0], point[1] - center[1], point[2] - center[2]];
+        let along = offset[0] * direction[0] + offset[1] * direction[1] + offset[2] * direction[2];
+        let perp = py_max2(offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2] - along * along, 0.0).sqrt();
+        if perp > 0.05 {
+            continue;
+        }
+        if let Some(pilot) = pilot_opt {
+            if (hole_d - pilot).abs() <= 0.05 {
+                return Some(*hole);
             }
         }
-        let offset: Vec<f64> = point.iter().zip(center.iter()).map(|(p, c)| p - c).collect();
-        let along = py_sum_f64(offset.iter().zip(&direction).map(|(a, b)| a * b), 0.0);
-        if py_max2(py_sum_f64(offset.iter().map(|v| v * v), 0.0) - along * along, 0.0).sqrt() <= 0.05 {
-            return Some(*hole);
+        // Fallback when `countersink["diameter"]` stores the major cone diameter or pilot differs slightly:
+        // match the nearest coaxial hole narrower than the cone's major diameter within the hole's axial span.
+        if let Some(upper) = upper_bound {
+            if hole_d < upper + 0.05 {
+                let hole_depth = or_num(_number(get(hole, "depth")), Some(50.0)).unwrap();
+                let dist = along.abs();
+                if dist <= hole_depth * 0.5 + 3.0
+                    && best_fallback.map_or(true, |(best_d, _)| dist < best_d)
+                {
+                    best_fallback = Some((dist, *hole));
+                }
+            }
         }
     }
-    None
+    best_fallback.map(|(_, h)| h)
 }
 
 // py: backend/app/services/machining_plan.py::_find_hole_for_countersink @ c35d35bfc5da
 pub fn _find_hole_for_countersink<'a>(countersink: &Value, holes: &[&'a Value]) -> Option<&'a Value> {
     let linked_id = get(countersink, "linked_hole_id");
     if truthy(linked_id) {
+        let linked_str = py_str(linked_id);
         for hole in holes {
-            if py_eq(get(hole, "id"), linked_id) || py_eq(get(hole, "face_id"), linked_id) {
+            if py_eq(get(hole, "id"), linked_id)
+                || py_eq(get(hole, "face_id"), linked_id)
+                || py_eq(get(hole, "feature_id"), linked_id)
+                || as_list(get(hole, "source_face_ids")).iter().any(|fid| py_str(fid) == linked_str)
+            {
                 return Some(*hole);
             }
         }
@@ -2742,6 +2836,42 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
             _ => continue,
         };
         let axis = face[1..2].to_lowercase();
+        // Collect the linked hole's actual axial span from its B-rep cylinder faces so recessed
+        // entry cones on stepped surfaces choose the end of the hole they sit on rather than the
+        // nearest face of the overall part bounding box.
+        let hole_face_ids: IndexSet<String> = {
+            let source = get(hole, "source_face_ids");
+            if truthy(source) {
+                as_list(source).iter().filter(|v| truthy(v)).map(py_str).collect()
+            } else if truthy(get(hole, "face_id")) {
+                [py_str(get(hole, "face_id"))].into_iter().collect()
+            } else {
+                IndexSet::new()
+            }
+        };
+        let mut hole_span: Option<(f64, f64)> = None;
+        for pf in part_faces {
+            if !is_dict(pf) || !hole_face_ids.contains(&py_str(get(pf, "id"))) {
+                continue;
+            }
+            let axial = as_list(get(get(pf, "analytic_geometry"), "axial_range_mm"));
+            let (a, b) = if axial.len() == 2 {
+                match (_number(&axial[0]), _number(&axial[1])) {
+                    (Some(x), Some(y)) => (py_min2(x, y), py_max2(x, y)),
+                    _ => continue,
+                }
+            } else {
+                let b = get(pf, "bbox");
+                match (_number(get(b, &format!("{axis}_min"))), _number(get(b, &format!("{axis}_max")))) {
+                    (Some(x), Some(y)) => (py_min2(x, y), py_max2(x, y)),
+                    _ => continue,
+                }
+            };
+            hole_span = Some(match hole_span {
+                Some((lo, hi)) => (py_min2(lo, a), py_max2(hi, b)),
+                None => (a, b),
+            });
+        }
         let part = json!({"faces": faces_value, "holes": [hole]});
         let mut ends: IndexMap<String, Vec<&Value>> = IndexMap::new();
         for cone in &cones {
@@ -2757,7 +2887,9 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
                 (Some(l), Some(h)) => (l, h),
                 _ => continue,
             };
-            let side = if let Some(open_side) = get_str(cone, "open_side") {
+            let open_side_str = get_str(cone, "open_side")
+                .or_else(|| get_str(get(cone, "analytic_geometry"), "open_side"));
+            let side = if let Some(open_side) = open_side_str {
                 let trimmed = open_side.trim();
                 if trimmed.len() == 2 && trimmed[1..2].eq_ignore_ascii_case(&axis) && trimmed.starts_with('+') {
                     ">"
@@ -2765,12 +2897,24 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
                     "<"
                 } else {
                     let middle = (low + high) / 2.0;
-                    if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) { ">" } else { "<" }
+                    if let Some((h_lo, h_hi)) = hole_span {
+                        if (h_hi - middle).abs() <= (middle - h_lo).abs() { ">" } else { "<" }
+                    } else if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) {
+                        ">"
+                    } else {
+                        "<"
+                    }
                 }
             } else {
-                // The end of the hole that the cone is at: the side of the part it is nearer to.
+                // Pick the end of the hole the cone sits on (handles recessed steps), falling back to dims.
                 let middle = (low + high) / 2.0;
-                if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) { ">" } else { "<" }
+                if let Some((h_lo, h_hi)) = hole_span {
+                    if (h_hi - middle).abs() <= (middle - h_lo).abs() { ">" } else { "<" }
+                } else if dk(dims, &format!("{axis}_max")) - middle <= middle - dk(dims, &format!("{axis}_min")) {
+                    ">"
+                } else {
+                    "<"
+                }
             };
             ends.entry(format!("{side}{}", axis.to_uppercase())).or_default().push(cone);
         }
@@ -2815,6 +2959,16 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
                 set(same, "face_ids", json!(face_ids));
                 continue;
             }
+            let cone_angle = found
+                .iter()
+                .find_map(|cone| {
+                    _number(get(get(cone, "analytic_geometry"), "included_angle_deg"))
+                        .or_else(|| _number(get(cone, "angle")))
+                        .filter(|a| *a > 1.0 && *a < 179.0)
+                });
+            let angle = cone_angle.unwrap_or(90.0);
+            let angle_assumed = cone_angle.is_none();
+            let cone_depth = (width - diameter) / 2.0 / (angle / 2.0).to_radians().tan();
             let (cx, cy) = placed(hole, &selector)?;
             items.push(json!({
                 "id": format!("entry-chamfer-{key}-{selector}"),
@@ -2822,9 +2976,9 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
                 "face_ids": face_ids,
                 "diameter": num_f(diameter),
                 "countersink_diameter": rnd(width, 4),
-                "depth": num_f(py_max2((width - diameter) / 2.0, 0.05)),
-                "countersink_angle": 90.0,
-                "angle_assumed": true,
+                "depth": num_f(py_max2(cone_depth, 0.05)),
+                "countersink_angle": rnd(angle, 1),
+                "angle_assumed": angle_assumed,
                 "cx": num_f(cx),
                 "cy": num_f(cy),
                 "face_selector": selector,
@@ -2836,42 +2990,76 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
     Ok(items)
 }
 
-/// Merge verified full-depth through-countersinks from B-rep geometry even when `step_classifier` owns
-/// `countersink_list` (the classifier only emits countersinks attached to cylindrical hole barrels).
+/// Merge verified B-rep countersinks (both full-depth through-countersinks and exact linked
+/// hole countersinks, e.g. on side/recessed holes) even when `step_classifier` owns `countersink_list`.
 pub(crate) fn merge_through_countersinks(mut explicit: Vec<Value>, geometry: &Value, holes: &[&Value]) -> Vec<Value> {
-    let through_ids: IndexSet<String> = holes
-        .iter()
-        .filter(|h| get_str(h, "source") == Some("through_countersink"))
-        .filter_map(|h| {
-            let id = or(get(h, "feature_id"), get(h, "face_id"));
-            truthy(id).then(|| py_str(id))
-        })
-        .collect();
-    if through_ids.is_empty() {
-        return explicit;
+    let mut existing_ids: IndexSet<String> = IndexSet::new();
+    let mut existing_faces: IndexSet<String> = IndexSet::new();
+    let mut existing_linked_sides: IndexSet<(String, String)> = IndexSet::new();
+    for c in &explicit {
+        if !is_dict(c) {
+            continue;
+        }
+        if truthy(get(c, "id")) {
+            let cid = py_str(get(c, "id"));
+            if let Some(fnum) = crate::face_check::_face_number(get(c, "id")) {
+                existing_faces.insert(fnum);
+            }
+            existing_ids.insert(cid);
+        }
+        for fid in as_list(get(c, "face_ids")) {
+            if truthy(fid) {
+                existing_faces.insert(py_str(fid));
+            }
+        }
+        if truthy(get(c, "linked_hole_id")) {
+            let linked = py_str(get(c, "linked_hole_id"));
+            let side = get_str(c, "open_side").unwrap_or("").trim().to_uppercase();
+            existing_linked_sides.insert((linked, side));
+        }
     }
-    let existing_linked: IndexSet<String> = explicit
-        .iter()
-        .filter_map(|c| {
-            let id = get(c, "linked_hole_id");
-            truthy(id).then(|| py_str(id))
-        })
-        .collect();
     for item in items_if_list(get(geometry, "countersinks")) {
-        if !is_dict(item)
-            || get_str(item, "confidence") != Some("exact")
-            || !truthy(get(item, "open_side"))
-        {
+        if !is_dict(item) || get_str(item, "confidence") != Some("exact") {
             continue;
         }
-        let linked = get(item, "linked_hole_id");
-        if !truthy(linked) {
+        let linked_hole = _find_hole_for_countersink(item, holes);
+        let Some(linked_hole) = linked_hole else { continue };
+        let item_id = if truthy(get(item, "id")) { Some(py_str(get(item, "id"))) } else { None };
+        if item_id.as_ref().map_or(false, |id| existing_ids.contains(id)) {
             continue;
         }
-        let linked_str = py_str(linked);
-        if through_ids.contains(&linked_str) && !existing_linked.contains(&linked_str) {
-            explicit.push(item.clone());
+        let item_face_num = crate::face_check::_face_number(get(item, "id"));
+        if item_face_num.as_ref().map_or(false, |f| existing_faces.contains(f)) {
+            continue;
         }
+        let item_faces: Vec<String> = as_list(get(item, "face_ids")).iter().filter(|f| truthy(f)).map(py_str).collect();
+        if !item_faces.is_empty() && item_faces.iter().all(|f| existing_faces.contains(f)) {
+            continue;
+        }
+        let linked_key = {
+            let lid = get(item, "linked_hole_id");
+            if truthy(lid) {
+                py_str(lid)
+            } else {
+                let hid = or(get(linked_hole, "feature_id"), get(linked_hole, "face_id"));
+                py_str(hid)
+            }
+        };
+        let side = get_str(item, "open_side").unwrap_or("").trim().to_uppercase();
+        if !linked_key.is_empty() && existing_linked_sides.contains(&(linked_key.clone(), side.clone())) {
+            continue;
+        }
+        if let Some(id) = item_id {
+            existing_ids.insert(id);
+        }
+        if let Some(fnum) = item_face_num {
+            existing_faces.insert(fnum);
+        }
+        existing_faces.extend(item_faces);
+        if !linked_key.is_empty() {
+            existing_linked_sides.insert((linked_key, side));
+        }
+        explicit.push(item.clone());
     }
     explicit
 }
@@ -2897,11 +3085,21 @@ pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes:
                 Some(l) => l,
                 None => continue,
             };
-            let face = match hole_face(linked) {
-                Some(f) if !f.is_empty() => f,
-                _ => continue,
+            let linked_face = hole_face(linked).filter(|f| !f.is_empty());
+            let open_sel = _open_side_selector(get_str(countersink, "open_side"));
+            let face = match (open_sel, linked_face) {
+                (Some(os), Some(lf)) if os.len() == 2 && lf.len() == 2 && os[1..2].eq_ignore_ascii_case(&lf[1..2]) => os,
+                (Some(os), None) => os,
+                (_, Some(lf)) => lf,
+                (None, None) => continue,
             };
-            let major = _number(or(get(countersink, "major_diameter"), get(countersink, "diameter")));
+            let major = _number(or(
+                or(
+                    or(get(countersink, "major_diameter"), get(countersink, "countersink_diameter")),
+                    get(countersink, "outer_diameter"),
+                ),
+                get(countersink, "diameter"),
+            ));
             let hole_diameter = _number(get(linked, "diameter"));
             let (major, hole_diameter) = match (major, hole_diameter) {
                 (Some(m), Some(h)) if m != 0.0 && h != 0.0 && m > h => (m, h),
@@ -2929,8 +3127,20 @@ pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes:
                 "face_selector": face,
                 "confidence": "exact",
             });
-            if truthy(get(countersink, "face_ids")) {
-                set(&mut item, "face_ids", get(countersink, "face_ids").clone());
+            let mut fids: Vec<String> = as_list(get(countersink, "face_ids"))
+                .iter()
+                .filter(|v| truthy(v))
+                .map(py_str)
+                .collect();
+            if fids.is_empty() {
+                if let Some(fid) = get_str(countersink, "face_id").filter(|s| !s.is_empty()) {
+                    fids.push(fid.to_string());
+                } else if let Some(fnum) = crate::face_check::_face_number(get(countersink, "id")) {
+                    fids.push(fnum);
+                }
+            }
+            if !fids.is_empty() {
+                set(&mut item, "face_ids", json!(fids));
             }
             features.push(item);
         }
@@ -3618,5 +3828,73 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(get_str(&merged[0], "linked_hole_id"), Some("F10"));
         assert_eq!(get_str(&merged[0], "open_side"), Some("-Z"));
+    }
+
+    #[test]
+    fn side_and_recessed_countersinks_plan_on_true_setup_face_without_dropping() {
+        // Reproduces PT-009091 (#2303): exact B-rep countersinks on a recessed stepped hole and
+        // on the opposite (-Z) end of a through hole must not be dropped when step_classifier owns countersinks.
+        let cfg = json!({"countersink_source": "step_classifier", "countersink_list": []});
+        let dims = json!({
+            "x_min": 0.0, "x_max": 60.0, "x_center": 30.0, "length": 60.0,
+            "y_min": 0.0, "y_max": 40.0, "y_center": 20.0, "width": 40.0,
+            "z_min": 0.0, "z_max": 40.0, "z_center": 20.0, "height": 40.0
+        });
+        let thru_hole = json!({
+            "feature_id": "H1", "face_id": "F10", "source_face_ids": ["F10"],
+            "diameter": 6.0, "depth": 40.0,
+            "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 20.0, "y": 20.0, "z": 20.0}
+        });
+        let recessed_hole = json!({
+            "feature_id": "H2", "face_id": "F20", "source_face_ids": ["F20"],
+            "diameter": 5.0, "depth": 10.0,
+            "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 45.0, "y": 20.0, "z": 10.0}
+        });
+        let geometry = json!({
+            "countersinks": [
+                {
+                    "id": "countersink-F12", "linked_hole_id": "H1", "face_id": "F12",
+                    "diameter": 6.0, "major_diameter": 10.0, "angle": 90.0,
+                    "open_side": "-Z", "center": {"x": 20.0, "y": 20.0, "z": 0.5}, "confidence": "exact"
+                }
+            ]
+        });
+        let hole_refs = vec![&thru_hole, &recessed_hole];
+        let mut key_of = HashMap::new();
+        key_of.insert(hole_id(&thru_hole), "H1".to_string());
+        key_of.insert(hole_id(&recessed_hole), "H2".to_string());
+        let hole_face = |_: &Value| -> Option<String> { Some(">Z".to_string()) };
+        let placed = |h: &Value, _sel: &str| -> ScResult<(f64, f64)> {
+            Ok((
+                _number(get(get(h, "center"), "x")).unwrap_or(0.0) - 30.0,
+                _number(get(get(h, "center"), "y")).unwrap_or(0.0) - 20.0,
+            ))
+        };
+        let (mut csks, _) = _countersink_features(
+            &cfg, &geometry, &dims, &hole_refs, &hole_refs, &IndexSet::new(), &hole_face, &placed, &key_of,
+        ).unwrap();
+        assert_eq!(csks.len(), 1, "exact -Z countersink must be merged even when classifier countersink_list is empty");
+        assert_eq!(get_str(&csks[0], "face_selector"), Some("<Z"), "open_side -Z must place countersink on <Z, not >Z");
+        assert_eq!(get(&csks[0], "face_ids"), &json!(["F12"]));
+
+        // Now test _entry_cone_items on recessed blind hole H2 (Z=5..15 inside a Z=0..40 block):
+        // cone at Z=14..15 is closer to z_min=0 (14.5) than z_max=40 (25.5), yet sits at the +Z end of H2 -> must pick >Z!
+        let part_faces = vec![
+            json!({
+                "id": "F20", "type": "cylinder", "material_side": "internal", "diameter": 5.0,
+                "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 45.0, "y": 20.0, "z": 10.0},
+                "analytic_geometry": {"axis_origin_mm": [45.0, 20.0, 10.0], "radius_mm": 2.5, "axial_range_mm": [5.0, 15.0]},
+                "bbox": {"x_min": 42.5, "x_max": 47.5, "y_min": 17.5, "y_max": 22.5, "z_min": 5.0, "z_max": 15.0}
+            }),
+            json!({
+                "id": "F21", "type": "cone", "material_side": "internal",
+                "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 45.0, "y": 20.0, "z": 14.5},
+                "bbox": {"x_min": 41.0, "x_max": 49.0, "y_min": 16.0, "y_max": 24.0, "z_min": 14.0, "z_max": 15.0}
+            }),
+        ];
+        let entries = _entry_cone_items(&part_faces, &hole_refs, &mut csks, &dims, &hole_face, &placed, &key_of).unwrap();
+        assert_eq!(entries.len(), 1, "recessed entry cone F21 must emit an entry-chamfer item");
+        assert_eq!(get_str(&entries[0], "face_selector"), Some(">Z"), "recessed cone at top of H2 must pick >Z, not <Z");
+        assert_eq!(get(&entries[0], "face_ids"), &json!(["F21"]));
     }
 }

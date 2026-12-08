@@ -201,26 +201,42 @@ pub fn _on_outline(face: &Value, segments: &[Value], axis: &str) -> ScResult<boo
                 _ => None,
             })
             .collect();
-        if get_str(segment, "type") != Some("line") || points.len() < 2 {
+        if points.len() < 2 {
             continue;
         }
-        let mut on_line = true;
-        for point in &points {
-            if (py_float(&point[index])? - coordinate).abs() > TOLERANCE_MM {
-                on_line = false;
-                break;
-            }
-        }
-        if on_line {
-            if let (Some(low), Some(high)) = (low, high) {
-                let mut values = Vec::with_capacity(points.len());
-                for point in &points {
-                    values.push(py_float(&point[other_index])?);
+        let is_line = get_str(segment, "type") == Some("line");
+        if is_line {
+            let mut on_line = true;
+            for point in &points {
+                if (py_float(&point[index])? - coordinate).abs() > TOLERANCE_MM {
+                    on_line = false;
+                    break;
                 }
-                let least = values[1..].iter().fold(values[0], |acc, item| py_min2(acc, *item));
-                let most = values[1..].iter().fold(values[0], |acc, item| py_max2(acc, *item));
-                if least < high - TOLERANCE_MM && most > low + TOLERANCE_MM {
-                    return Ok(true);
+            }
+            if on_line {
+                if let (Some(low), Some(high)) = (low, high) {
+                    let mut values = Vec::with_capacity(points.len());
+                    for point in &points {
+                        values.push(py_float(&point[other_index])?);
+                    }
+                    let least = values[1..].iter().fold(values[0], |acc, item| py_min2(acc, *item));
+                    let most = values[1..].iter().fold(values[0], |acc, item| py_max2(acc, *item));
+                    if least < high - TOLERANCE_MM && most > low + TOLERANCE_MM {
+                        return Ok(true);
+                    }
+                }
+            }
+        } else if let (Some(low), Some(high)) = (low, high) {
+            // Also check straight sub-spans within polyline / tessellated outline segments.
+            for pair in points.windows(2) {
+                if (py_float(&pair[0][index])? - coordinate).abs() <= TOLERANCE_MM
+                    && (py_float(&pair[1][index])? - coordinate).abs() <= TOLERANCE_MM
+                {
+                    let a = py_float(&pair[0][other_index])?;
+                    let b = py_float(&pair[1][other_index])?;
+                    if py_min2(a, b) < high - TOLERANCE_MM && py_max2(a, b) > low + TOLERANCE_MM {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -720,6 +736,30 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                 }
             }
         }
+        if kind == "profile_pocket" && truthy(get(params, "pockets")) {
+            // Raised housing / multi-pocket open relief step: claim planar floors at the relief floor
+            // level and their adjacent vertical housing walls above that floor.
+            let end = _number(get(box_, &if sign > 0 { format!("{axis}_max") } else { format!("{axis}_min") }));
+            let relief_depth = _number(get(params, "relief_depth"))
+                .or_else(|| as_list(get(params, "pockets")).iter().filter_map(|p| _number(get(p, "depth"))).reduce(py_max2));
+            let base_height = _number(get(params, "base_height"));
+            let floor_coord = match (end, relief_depth, base_height, _number(get(box_, &format!("{axis}_min")))) {
+                (_, _, Some(bh), Some(lo)) if sign > 0 => Some(lo + bh),
+                (Some(top), Some(d), _, _) => Some(top - sign as f64 * d),
+                _ => None,
+            };
+            if let Some(fc) = floor_coord {
+                let side_char = if sign > 0 { "+" } else { "-" };
+                for (face_id, face) in &faces {
+                    if _plane_normal_axis(face) == Some(axis)
+                        && py_str(or(get(face, "outward_side"), &json!(""))).starts_with(side_char)
+                        && _number(get(face, "coordinate")).map_or(false, |c| (c - fc).abs() <= TOLERANCE_MM)
+                    {
+                        floors.push(face_id.clone());
+                    }
+                }
+            }
+        }
         if kind == "level_rough" {
             for level in items_if_list(get(params, "levels")) {
                 if is_dict(level) && FACE_ID().is_match(&py_str(or(get(level, "id"), &json!("")))) {
@@ -767,30 +807,33 @@ pub fn milling_face_steps(part: &Value, plan: &Value) -> ScResult<Dict> {
                     let level = level_of(&faces, Some(face_id), axis);
                     let floor_edges = _loop_edges(face);
                     walls(&mut named, &faces, &edges, &extruded, false, &floor_edges, axis, sign, level, true, &step_id);
-                    // For `level_rough`, also credit planar vertical walls separated from the floor only by an
-                    // internal root fillet cylinder running perpendicular to the tool axis (e.g. PT-008767 F11
-                    // sitting above floor F15 across root fillets F26/F27), so flat walls are never misrouted to
-                    // 3D ball-end-mill surfacing.
-                    if kind == "level_rough" {
-                        let mut root_fillets: IndexSet<String> = IndexSet::new();
+                    // For `level_rough` and `profile_pocket`, also credit planar vertical walls separated
+                    // from the floor only by an internal root fillet cylinder or small chamfer/bevel running
+                    // perpendicular to the tool axis (e.g. PT-008767 F11 sitting above floor F15 across root
+                    // fillets F26/F27), so flat walls are never misrouted to 3D ball-end-mill surfacing.
+                    if kind == "level_rough" || kind == "profile_pocket" {
+                        let mut root_bridges: IndexSet<String> = IndexSet::new();
                         for edge_id in &floor_edges {
                             if let Some(owners) = edges.get(edge_id.as_str()) {
                                 for owner in owners {
                                     if let Some(owner_face) = faces.get(owner.as_str()) {
-                                        if get_str(owner_face, "type") == Some("cylinder")
+                                        let is_root_fillet = get_str(owner_face, "type") == Some("cylinder")
                                             && get_str(owner_face, "material_side") == Some("internal")
-                                            && _cardinal(get(owner_face, "axis")).is_some_and(|ax| ax != axis)
-                                        {
-                                            root_fillets.insert(owner.clone());
+                                            && _cardinal(get(owner_face, "axis")).is_some_and(|ax| ax != axis);
+                                        let is_root_chamfer = get_str(owner_face, "type") == Some("plane")
+                                            && !_is_wall(owner_face, axis)
+                                            && _plane_normal_axis(owner_face) != Some(axis);
+                                        if is_root_fillet || is_root_chamfer {
+                                            root_bridges.insert(owner.clone());
                                         }
                                     }
                                 }
                             }
                         }
-                        if !root_fillets.is_empty() {
+                        if !root_bridges.is_empty() {
                             let mut bridged_edges: IndexSet<String> = IndexSet::new();
                             for (edge_id, owners) in &edges {
-                                if owners.iter().any(|o| root_fillets.contains(o)) {
+                                if owners.iter().any(|o| root_bridges.contains(o)) {
                                     bridged_edges.insert(edge_id.clone());
                                 }
                             }

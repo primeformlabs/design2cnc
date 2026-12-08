@@ -268,6 +268,20 @@ pub fn _loop_polygon(loop_: &Value, axis: &str) -> ScResult<Option<Vec<(f64, f64
     Ok(Some(out))
 }
 
+fn _polygon_area_2d(polygon: &[(f64, f64)]) -> f64 {
+    if polygon.len() < 3 {
+        return 0.0;
+    }
+    let n = polygon.len();
+    let mut sum = 0.0;
+    for i in 0..n {
+        let (x1, y1) = polygon[i];
+        let (x2, y2) = polygon[(i + 1) % n];
+        sum += x1 * y2 - x2 * y1;
+    }
+    0.5 * sum.abs()
+}
+
 // py: backend/app/services/milling_setup_plan.py::_plane_covers @ 91f098a70a79
 /// The plane's material covers the point (u, v) of its own plane; None without outlines.
 pub fn _plane_covers(plane: &Value, u: f64, v: f64) -> ScResult<Option<bool>> {
@@ -299,8 +313,77 @@ pub fn _plane_covers(plane: &Value, u: f64, v: f64) -> ScResult<Option<bool>> {
     if polygons.is_empty() {
         return Ok(None);
     }
-    let (outer, inner) = (&polygons[0], &polygons[1..]);
-    Ok(Some(_point_in_polygon(u, v, outer) && !inner.iter().any(|hole| _point_in_polygon(u, v, hole))))
+    // Always treat the largest-area loop as the outer boundary (B-rep loop order is not guaranteed).
+    let outer_idx = polygons
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| _polygon_area_2d(a).partial_cmp(&_polygon_area_2d(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let outer = &polygons[outer_idx];
+    let in_inner = polygons
+        .iter()
+        .enumerate()
+        .any(|(i, hole)| i != outer_idx && _point_in_polygon(u, v, hole));
+    Ok(Some(_point_in_polygon(u, v, outer) && !in_inner))
+}
+
+/// 3D plane loop containment test for both cardinal and angled planes using `loops[*].points_3d`.
+/// Returns `Some(true)` if `hit` lies inside the outer loop and outside all inner hole loops,
+/// `Some(false)` if outside the outer loop or inside an inner hole loop, and `None` without loops.
+fn _plane_covers_3d(plane: &Value, hit: [f64; 3], normal: [f64; 3]) -> Option<bool> {
+    let ref_axis = if normal[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let ux = normal[1] * ref_axis[2] - normal[2] * ref_axis[1];
+    let uy = normal[2] * ref_axis[0] - normal[0] * ref_axis[2];
+    let uz = normal[0] * ref_axis[1] - normal[1] * ref_axis[0];
+    let u_len = (ux * ux + uy * uy + uz * uz).sqrt();
+    if u_len <= 1e-9 {
+        return None;
+    }
+    let u_hat = [ux / u_len, uy / u_len, uz / u_len];
+    let v_hat = [
+        normal[1] * u_hat[2] - normal[2] * u_hat[1],
+        normal[2] * u_hat[0] - normal[0] * u_hat[2],
+        normal[0] * u_hat[1] - normal[1] * u_hat[0],
+    ];
+    let project = |p: [f64; 3]| -> (f64, f64) { (_dot3(p, u_hat), _dot3(p, v_hat)) };
+    let mut polygons: Vec<Vec<(f64, f64)>> = Vec::new();
+    for loop_ in items_if_list(get(plane, "loops")).iter().filter(|item| is_dict(item)) {
+        let Some(Value::Array(pts)) = Some(get(loop_, "points_3d")) else { continue };
+        if pts.len() < 3 {
+            continue;
+        }
+        let mut poly = Vec::with_capacity(pts.len());
+        let mut ok = true;
+        for pt in pts {
+            match _point3(pt) {
+                Some(p) => poly.push(project(p)),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && poly.len() >= 3 {
+            polygons.push(poly);
+        }
+    }
+    if polygons.is_empty() {
+        return None;
+    }
+    let (hu, hv) = project(hit);
+    let outer_idx = polygons
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| _polygon_area_2d(a).partial_cmp(&_polygon_area_2d(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let outer = &polygons[outer_idx];
+    let in_inner = polygons
+        .iter()
+        .enumerate()
+        .any(|(i, hole)| i != outer_idx && _point_in_polygon(hu, hv, hole));
+    Some(_point_in_polygon(hu, hv, outer) && !in_inner)
 }
 
 /// A feature for the setup planner. `directions` is a bit mask of the `FACES` indices.
@@ -387,10 +470,33 @@ fn _dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 fn _cyl_axial_span_3d(face: &Value, axis: [f64; 3], fallback_diam: f64) -> Option<(f64, f64, [f64; 3])> {
+    let analytic = get(face, "analytic_geometry");
+    let origin = _point3(get(analytic, "axis_origin_mm"));
+    let axial: Vec<Option<f64>> = as_list(get(analytic, "axial_range_mm")).iter().map(_number).collect();
+    if axial.len() == 2 && axial[0].is_some() && axial[1].is_some() {
+        if let Some(orig) = origin {
+            let dir = _unit_vector(get(analytic, "axis_direction"))
+                .or_else(|| _unit_vector(get(face, "axis")))
+                .map(|(x, y, z)| [x, y, z])
+                .unwrap_or(axis);
+            let sign = if _dot3(dir, axis) >= 0.0 { 1.0 } else { -1.0 };
+            let (a_raw, b_raw) = (axial[0].unwrap(), axial[1].unwrap());
+            let t0 = _dot3(orig, axis) + sign * a_raw;
+            let t1 = _dot3(orig, axis) + sign * b_raw;
+            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            let mid_shift = 0.5 * (a_raw + b_raw);
+            let mid = [
+                orig[0] + mid_shift * dir[0],
+                orig[1] + mid_shift * dir[1],
+                orig[2] + mid_shift * dir[2],
+            ];
+            return Some((lo, hi, mid));
+        }
+    }
     let (lo, hi) = _bbox3(face)?;
     let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
     let diam = _number(get(face, "diameter"))
-        .or_else(|| _number(get(get(face, "analytic_geometry"), "radius_mm")).map(|r| r * 2.0))
+        .or_else(|| _number(get(analytic, "radius_mm")).map(|r| r * 2.0))
         .unwrap_or(fallback_diam);
     let area = _number(get(face, "area")).unwrap_or(0.0);
     let span_frac = (_number(get(face, "angular_span_deg")).unwrap_or(360.0) / 360.0).clamp(0.05, 1.0);
@@ -462,13 +568,16 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
         [origin[0] + dt * a_hat[0], origin[1] + dt * a_hat[1], origin[2] + dt * a_hat[2]]
     };
 
-    // Extend across any abutting equal-or-larger coaxial counterbore cylinders
+    // Extend across any abutting equal-or-larger coaxial counterbore cylinders or entry cones/countersinks
     let mut coaxial_spans: Vec<(f64, f64)> = Vec::new();
     for face in faces {
         if !is_dict(face) || in_ids(face) {
             continue;
         }
-        if get_str(face, "type") != Some("cylinder") || get_str(face, "material_side") != Some("internal") {
+        let ftype = get_str(face, "type");
+        let is_internal_cyl = ftype == Some("cylinder") && get_str(face, "material_side") == Some("internal");
+        let is_internal_cone = ftype == Some("cone") && get_str(face, "material_side") != Some("external");
+        if !is_internal_cyl && !is_internal_cone {
             continue;
         }
         let Some((ox, oy, oz)) = _unit_vector(get(face, "axis")) else { continue };
@@ -477,11 +586,31 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
         }
         let other_diam = _number(get(face, "diameter"))
             .or_else(|| _number(get(get(face, "analytic_geometry"), "radius_mm")).map(|r| r * 2.0))
+            .or_else(|| _number(get(get(face, "analytic_geometry"), "major_radius_mm")).map(|r| r * 2.0))
             .unwrap_or(0.0);
-        if other_diam + POSITION_TOLERANCE_MM < diameter {
+        if is_internal_cyl && other_diam + POSITION_TOLERANCE_MM < diameter {
             continue;
         }
-        let Some((a, b, mid)) = _cyl_axial_span_3d(face, a_hat, other_diam) else { continue };
+        if is_internal_cone && other_diam > 0.0 && other_diam + POSITION_TOLERANCE_MM < diameter {
+            continue;
+        }
+        let span_opt = _cyl_axial_span_3d(face, a_hat, other_diam.max(diameter)).or_else(|| {
+            let (blo, bhi) = _bbox3(face)?;
+            let mid = [(blo[0] + bhi[0]) * 0.5, (blo[1] + bhi[1]) * 0.5, (blo[2] + bhi[2]) * 0.5];
+            let mut t_lo = f64::INFINITY;
+            let mut t_hi = f64::NEG_INFINITY;
+            for xi in [blo[0], bhi[0]] {
+                for yi in [blo[1], bhi[1]] {
+                    for zi in [blo[2], bhi[2]] {
+                        let p = _dot3([xi, yi, zi], a_hat);
+                        t_lo = t_lo.min(p);
+                        t_hi = t_hi.max(p);
+                    }
+                }
+            }
+            Some((t_lo, t_hi, mid))
+        });
+        let Some((a, b, mid)) = span_opt else { continue };
         let rel = [mid[0] - origin[0], mid[1] - origin[1], mid[2] - origin[2]];
         let along = _dot3(rel, a_hat);
         let perp_sq = (_dot3(rel, rel) - along * along).max(0.0);
@@ -519,7 +648,8 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
             let Some((nx, ny, nz)) = _unit_vector(get(face, "normal")).or_else(|| _unit_vector(get(face, "outward_normal"))) else {
                 continue;
             };
-            if _dot3([nx, ny, nz], a_hat).abs() < 0.999 {
+            let n = [nx, ny, nz];
+            if _dot3(n, a_hat).abs() < 0.999 {
                 continue;
             }
             let Some(center) = _point3(get(face, "center")) else { continue };
@@ -533,10 +663,34 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
             if perp > radius + POSITION_TOLERANCE_MM {
                 continue;
             }
+            // A true blind hole floor lies inside the hole cross-section and covers the centerline.
+            // A larger outer/entry face perpendicular to the angled hole has an inner loop or area >> disc_area.
             if let Some(area) = _number(get(face, "area")) {
-                if area < 0.85 * disc_area {
+                if area < 0.85 * disc_area || area > 1.35 * disc_area {
                     continue;
                 }
+            }
+            if let Some((blo, bhi)) = _bbox3(face) {
+                let mut max_r = 0.0f64;
+                for xi in [blo[0], bhi[0]] {
+                    for yi in [blo[1], bhi[1]] {
+                        for zi in [blo[2], bhi[2]] {
+                            let d = [xi - p_end[0], yi - p_end[1], zi - p_end[2]];
+                            let a_proj = _dot3(d, a_hat);
+                            let r_perp = (_dot3(d, d) - a_proj * a_proj).max(0.0).sqrt();
+                            if r_perp > max_r {
+                                max_r = r_perp;
+                            }
+                        }
+                    }
+                }
+                // A square bbox around a circle of radius R has corner distance sqrt(2) * R.
+                if max_r > std::f64::consts::SQRT_2 * (radius + POSITION_TOLERANCE_MM) + 0.25 {
+                    continue;
+                }
+            }
+            if _plane_covers_3d(face, p_end, n) == Some(false) {
+                continue;
             }
             return true;
         }
@@ -653,7 +807,8 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
                 && hit[2] >= blo[2] - POSITION_TOLERANCE_MM
                 && hit[2] <= bhi[2] + POSITION_TOLERANCE_MM
             {
-                // For cardinal planes, also check polygon loops so holes in the plane don't block
+                // Check polygon loops for BOTH cardinal and non-cardinal planes so openings/holes
+                // pierced through an angled or flat entry face do not falsely block the ray.
                 if let Some((card_ax, _)) = _cardinal_axis(get(face, "normal")) {
                     if let Ok((first, second)) = _transverse(card_ax) {
                         let u_hit = hit[_xyz(first)];
@@ -661,6 +816,24 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
                         if _plane_covers(face, u_hit, v_hit).ok().flatten() == Some(false) {
                             continue;
                         }
+                    }
+                } else if _plane_covers_3d(face, hit, n) == Some(false) {
+                    continue;
+                }
+                // If an oblique entry face has no loop polygons and faces outward along `dir`,
+                // the cylinder's centerline span can stop short of the elliptical mouth by up to
+                // `radius * tan(theta)` — treat that face as the entry plane, not blocking material.
+                let has_loops = items_if_list(get(face, "loops")).iter().any(|l| {
+                    is_dict(l) && matches!(get(l, "points_3d"), Value::Array(pts) if pts.len() >= 3)
+                });
+                if !has_loops && denom > 0.05 {
+                    let oblique_slack = radius * (1.0 - denom * denom).max(0.0).sqrt() / denom.max(0.1) + 0.6;
+                    if dist <= oblique_slack {
+                        let wall = effective_end + sign_f * dist;
+                        if (wall - outer_bound) * sign_f > 0.0 {
+                            outer_bound = wall;
+                        }
+                        continue;
                     }
                 }
                 is_blocked = true;
@@ -780,12 +953,16 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
             let span = py_max2(limits[1] - limits[0], limits[3] - limits[2]);
             let area = _number(get(face, "area"));
             if kind.as_str() == Some("plane") {
-                // Only a plane square to the hole axis sitting at `end` can close the hole (never a side wall).
+                // Only a plane square to the hole axis sitting at `end` that actually covers the hole
+                // centerline (never an annular ring or pierced face) can close the hole.
                 let face_axis = get(face, "axis");
                 if !face_axis.is_null() && face_axis.as_str() != Some(axis) {
                     continue;
                 }
                 if (lo - end).abs() > POSITION_TOLERANCE_MM || (hi - end).abs() > POSITION_TOLERANCE_MM {
+                    continue;
+                }
+                if _plane_covers(face, u, v).ok().flatten() == Some(false) {
                     continue;
                 }
                 return true;
@@ -911,29 +1088,45 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
     };
 
     // A stepped/counterbored hole's inner bore (e.g. a Ø14.5 mm inner step behind a Ø16 mm outer
-    // radial counterbore) is accessible along its axis through any abutting equal-or-larger coaxial
-    // internal cylinder. Extend each end across coaxial counterbores before testing external wall
-    // obstruction so an outer cylindrical rim already broken by the counterbore does not falsely
-    // block the inner step.
+    // radial counterbore) or chamfered/countersunk cross-hole is accessible along its axis through
+    // any abutting equal-or-larger coaxial internal cylinder or entry cone/countersink. Extend each
+    // end across coaxial counterbores/cones before testing external wall obstruction so an outer
+    // cylindrical rim already broken by the counterbore or entry chamfer does not falsely block it.
     let mut coaxial_spans: Vec<(f64, f64)> = Vec::new();
     for face in faces {
         if !is_dict(face) || in_ids(face) {
             continue;
         }
-        if get_str(face, "type") != Some("cylinder") || get_str(face, "material_side") != Some("internal") {
+        let ftype = get_str(face, "type");
+        let is_internal_cyl = ftype == Some("cylinder") && get_str(face, "material_side") == Some("internal");
+        let is_internal_cone = ftype == Some("cone") && get_str(face, "material_side") != Some("external");
+        if !is_internal_cyl && !is_internal_cone {
             continue;
         }
         if _cardinal_axis(get(face, "axis")).map(|c| c.0) != Some(axis) {
             continue;
         }
-        let other_diam = _number(get(face, "diameter")).or_else(|| {
-            _number(get(get(face, "analytic_geometry"), "radius_mm")).map(|r| r * 2.0)
-        });
+        let analytic = get(face, "analytic_geometry");
+        let other_diam = _number(get(face, "diameter"))
+            .or_else(|| _number(get(analytic, "radius_mm")).map(|r| r * 2.0))
+            .or_else(|| _number(get(analytic, "major_radius_mm")).map(|r| r * 2.0))
+            .or_else(|| {
+                if is_internal_cone {
+                    let b = get(face, "bbox");
+                    let d1 = _number(get(b, &format!("{first}_max"))).zip(_number(get(b, &format!("{first}_min")))).map(|(hi, lo)| hi - lo);
+                    let d2 = _number(get(b, &format!("{second}_max"))).zip(_number(get(b, &format!("{second}_min")))).map(|(hi, lo)| hi - lo);
+                    match (d1, d2) {
+                        (Some(a), Some(b)) => Some(py_max2(a, b)),
+                        (a, b) => a.or(b),
+                    }
+                } else {
+                    None
+                }
+            });
         let Some(other_diam) = other_diam else { continue };
         if other_diam + POSITION_TOLERANCE_MM < diameter {
             continue;
         }
-        let analytic = get(face, "analytic_geometry");
         let (cu, cv) = match get(analytic, "axis_origin_mm") {
             Value::Array(items) if items.len() == 3 => (_number(&items[_xyz(first)]), _number(&items[_xyz(second)])),
             _ => {
@@ -1717,21 +1910,24 @@ pub fn _floor_samples(plane: &Value) -> ScResult<Vec<(f64, f64)>> {
             points.push((l[0] + (l[1] - l[0]) * i as f64 / 4.0, l[2] + (l[3] - l[2]) * j as f64 / 4.0));
         }
     }
-    // Inset the edge points so that a point on the outline counts as on the face.
+    // Inset the edge points so that a point on the outline counts as on the face, clamping to
+    // 25% of the span so narrow flats and thin O-ring groove floors do not invert.
+    let du_step = py_min2(0.5, (l[1] - l[0]) * 0.25);
+    let dv_step = py_min2(0.5, (l[3] - l[2]) * 0.25);
     let inset: Vec<(f64, f64)> = points
         .iter()
         .map(|&(u, v)| {
             let du = if u == l[0] {
-                0.5
+                du_step
             } else if u == l[1] {
-                -0.5
+                -du_step
             } else {
                 0.0
             };
             let dv = if v == l[2] {
-                0.5
+                dv_step
             } else if v == l[3] {
-                -0.5
+                -dv_step
             } else {
                 0.0
             };
@@ -1742,6 +1938,45 @@ pub fn _floor_samples(plane: &Value) -> ScResult<Vec<(f64, f64)>> {
     for point in inset {
         if _plane_covers(plane, point.0, point.1)? != Some(false) {
             on_face.push(point);
+        }
+    }
+    // For narrow annular faces (e.g. O-ring groove floors) where the coarse 5x5 grid misses the ring,
+    // sample midpoints between the outer and inner loop vertices (or nudged inward from the outer loop).
+    if on_face.is_empty() {
+        let axis = py_str(_item(plane, "axis")?);
+        let mut polygons = Vec::new();
+        for loop_ in items_if_list(get(plane, "loops")).iter().filter(|item| is_dict(item)) {
+            if let Some(poly) = _loop_polygon(loop_, &axis)? {
+                if poly.len() >= 3 {
+                    polygons.push(poly);
+                }
+            }
+        }
+        if !polygons.is_empty() {
+            let outer_idx = polygons
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| _polygon_area_2d(a).partial_cmp(&_polygon_area_2d(b)).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let outer = &polygons[outer_idx];
+            let (cu, cv) = (0.5 * (l[0] + l[1]), 0.5 * (l[2] + l[3]));
+            let step = (outer.len() / 16).max(1);
+            for i in (0..outer.len()).step_by(step) {
+                let (u0, v0) = outer[i];
+                let (du, dv) = (cu - u0, cv - v0);
+                let dist = py_hypot(du, dv);
+                if dist <= 1e-6 {
+                    continue;
+                }
+                for frac in [0.02, 0.05, 0.1, 0.2] {
+                    let cand = (u0 + du * frac, v0 + dv * frac);
+                    if _plane_covers(plane, cand.0, cand.1)? == Some(true) {
+                        on_face.push(cand);
+                        break;
+                    }
+                }
+            }
         }
     }
     Ok(on_face)
@@ -1931,14 +2166,31 @@ pub fn build_requirements(
         };
         // Both ends open: a through hole, before a countersink keeps one of the two directions.
         let through = directions.len() == 2;
+        let mut cs_sides: Vec<String> = Vec::new();
         for countersink in as_list(get(countersinks.unwrap_or(&NONE), key)) {
             let side = _countersink_face(countersink, hole, &access)?;
             if let Some(side) = side.filter(|s| !s.is_empty()) {
-                // The hole and its countersink: one setup, so the cone is concentric with the hole.
-                directions.retain(|face| *face == side);
-                if directions.is_empty() {
-                    note = json!("The countersink is at an end of the hole that a setup cannot reach.");
+                if !cs_sides.contains(&side) {
+                    cs_sides.push(side);
                 }
+            }
+        }
+        if cs_sides.len() == 1 {
+            // Single-end countersink: prefer drilling from that setup so the cone is concentric with the hole.
+            let side = &cs_sides[0];
+            directions.retain(|face| face == side);
+            if directions.is_empty() {
+                note = json!("The countersink is at an end of the hole that a setup cannot reach.");
+            }
+        } else if cs_sides.len() >= 2 {
+            // Double-ended countersinks on a through hole: retain all reachable countersink ends
+            // instead of intersecting opposite ends to empty.
+            let reachable: Vec<String> = directions.iter().filter(|face| cs_sides.contains(face)).cloned().collect();
+            if reachable.is_empty() {
+                directions.clear();
+                note = json!("The countersink is at an end of the hole that a setup cannot reach.");
+            } else {
+                directions = reachable;
             }
         }
         let diameter = or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap();
@@ -2298,5 +2550,148 @@ mod pt008767_setup_plan_tests {
             "center": {"x": 35.88, "y": 15.74, "z": -1.0}
         });
         assert_eq!(_countersink_face(&csk, &hole, &access).unwrap(), Some("<Z".to_string()));
+    }
+
+    #[test]
+    fn angled_hole_on_angled_entry_face_and_chamfered_cross_hole_are_reachable_while_undercut_stays_blocked() {
+        // 1. PT-009227 (#2303): 45° angled hole perpendicular to a large angled entry face (with inner hole loop).
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let angled_hole = json!({
+            "feature_id": "H_ang", "face_id": "F_cyl", "source_face_ids": ["F_cyl"],
+            "diameter": 6.0, "depth": 15.0,
+            "axis": {"x": inv_s2, "y": 0.0, "z": inv_s2},
+            "center": {"x": 5.0, "y": 10.0, "z": 5.0}
+        });
+        let angled_faces = vec![
+            json!({
+                "id": "F_cyl", "type": "cylinder", "material_side": "internal", "diameter": 6.0,
+                "axis": {"x": inv_s2, "y": 0.0, "z": inv_s2},
+                "analytic_geometry": {
+                    "axis_origin_mm": [5.0, 10.0, 5.0],
+                    "axis_direction": [inv_s2, 0.0, inv_s2],
+                    "radius_mm": 3.0,
+                    "axial_range_mm": [-7.5, 7.5]
+                },
+                "bbox": {"x_min": -3.0, "x_max": 13.0, "y_min": 7.0, "y_max": 13.0, "z_min": -3.0, "z_max": 13.0}
+            }),
+            // Large angled entry face at t = +7.5 perpendicular to the hole (area 400 >> disc_area 28.3)
+            json!({
+                "id": "F_entry", "type": "plane", "normal": {"x": inv_s2, "y": 0.0, "z": inv_s2},
+                "center": {"x": 5.0 + 7.5 * inv_s2, "y": 10.0, "z": 5.0 + 7.5 * inv_s2},
+                "area": 400.0,
+                "bbox": {"x_min": 0.0, "x_max": 25.0, "y_min": 0.0, "y_max": 20.0, "z_min": 0.0, "z_max": 25.0}
+            }),
+            // Back solid plane blocking the negative end
+            json!({
+                "id": "F_back", "type": "plane", "axis": "z", "coordinate": -10.0,
+                "normal": {"x": 0.0, "y": 0.0, "z": -1.0}, "center": {"x": 0.0, "y": 10.0, "z": -10.0},
+                "area": 600.0,
+                "bbox": {"x_min": -20.0, "x_max": 20.0, "y_min": 0.0, "y_max": 20.0, "z_min": -10.0, "z_max": -10.0}
+            }),
+        ];
+        let ang_access = hole_access(&angled_hole, &angled_faces).unwrap();
+        let ang_dirs: Vec<String> = as_list(get(&ang_access, "directions")).iter().map(py_str).collect();
+        assert!(
+            !ang_dirs.is_empty(),
+            "45° angled hole opening on large angled entry face must be reachable, got: {ang_access}"
+        );
+
+        // 2. PT-009199 (#2303): Radial cross-hole breaking through external cylinder OD via entry chamfer cone.
+        let cross_hole = json!({
+            "feature_id": "H_rad", "face_id": "F_rad", "source_face_ids": ["F_rad"],
+            "diameter": 6.0, "depth": 10.0,
+            "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+            "center": {"x": 14.0, "y": 0.0, "z": 10.0}
+        });
+        let cross_faces = vec![
+            json!({
+                "id": "F_rad", "type": "cylinder", "material_side": "internal", "diameter": 6.0,
+                "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+                "analytic_geometry": {"axis_origin_mm": [14.0, 0.0, 10.0], "radius_mm": 3.0, "axial_range_mm": [10.0, 18.5]},
+                "bbox": {"x_min": 10.0, "x_max": 18.5, "y_min": -3.0, "y_max": 3.0, "z_min": 7.0, "z_max": 13.0}
+            }),
+            // Entry chamfer cone bridging from x=18.5 out to the Ø40 OD at x=20.0
+            json!({
+                "id": "F_cone", "type": "cone", "material_side": "internal",
+                "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+                "center": {"x": 19.25, "y": 0.0, "z": 10.0},
+                "analytic_geometry": {"axis_origin_mm": [19.25, 0.0, 10.0], "major_radius_mm": 4.5, "axial_range_mm": [18.5, 20.0]},
+                "bbox": {"x_min": 18.5, "x_max": 20.0, "y_min": -4.5, "y_max": 4.5, "z_min": 5.5, "z_max": 14.5}
+            }),
+            // External cylinder OD R=20 around Z axis (opposite -X wall at x=-20 blocks -X, +X is open via F_cone)
+            json!({
+                "id": "F_od", "type": "cylinder", "material_side": "external", "diameter": 40.0,
+                "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+                "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, 0.0], "radius_mm": 20.0, "axial_range_mm": [0.0, 20.0]},
+                "bbox": {"x_min": -20.0, "x_max": 20.0, "y_min": -20.0, "y_max": 20.0, "z_min": 0.0, "z_max": 20.0}
+            }),
+        ];
+        let cross_access = hole_access(&cross_hole, &cross_faces).unwrap();
+        let cross_dirs: Vec<String> = as_list(get(&cross_access, "directions")).iter().map(py_str).collect();
+        assert_eq!(cross_dirs, vec![">X".to_string()], "chamfered radial cross-hole must open on >X and stay blocked on <X: {cross_access}");
+
+        // 3. Annular O-ring groove floor (inner loop listed BEFORE outer loop!) -> open ("full"),
+        //    whereas a truly covered internal undercut groove behind a solid top plane stays "none".
+        let make_circle_3d = |r: f64, z: f64| -> Vec<Value> {
+            (0..24)
+                .map(|i| {
+                    let a = 2.0 * std::f64::consts::PI * (i as f64) / 24.0;
+                    json!([r * a.cos(), r * a.sin(), z])
+                })
+                .collect()
+        };
+        let oring_floor = json!({
+            "id": "F_oring", "type": "plane", "axis": "z", "coordinate": 18.0, "outward_side": "+Z",
+            "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "bbox": {"x_min": -20.0, "x_max": 20.0, "y_min": -20.0, "y_max": 20.0, "z_min": 18.0, "z_max": 18.0},
+            // Inner loop intentionally first to test area-based outer loop detection!
+            "loops": [
+                {"points_3d": make_circle_3d(18.5, 18.0)},
+                {"points_3d": make_circle_3d(20.0, 18.0)}
+            ]
+        });
+        let top_with_groove_opening = json!({
+            "id": "F_top", "type": "plane", "axis": "z", "coordinate": 20.0, "outward_side": "+Z",
+            "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "bbox": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": 20.0, "z_max": 20.0},
+            "loops": [
+                {"points_3d": [[-30.0, -30.0, 20.0], [30.0, -30.0, 20.0], [30.0, 30.0, 20.0], [-30.0, 30.0, 20.0]]},
+                {"points_3d": make_circle_3d(20.0, 20.0)}
+            ]
+        });
+        let solid_ceiling = json!({
+            "id": "F_ceil", "type": "plane", "axis": "z", "coordinate": 20.0, "outward_side": "+Z",
+            "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "bbox": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": 20.0, "z_max": 20.0},
+            "loops": [
+                {"points_3d": [[-30.0, -30.0, 20.0], [30.0, -30.0, 20.0], [30.0, 30.0, 20.0], [-30.0, 30.0, 20.0]]}
+            ]
+        });
+        assert_eq!(floor_reach(&oring_floor, &[&oring_floor, &top_with_groove_opening]).unwrap(), "full");
+        assert_eq!(floor_reach(&oring_floor, &[&oring_floor, &solid_ceiling]).unwrap(), "none");
+
+        // 4. Double-ended countersunk through-hole must NOT collapse directions to empty in build_requirements.
+        let thru_hole = json!({
+            "feature_id": "H_thru", "face_id": "F10", "source_face_ids": ["F10"],
+            "diameter": 6.0, "depth": 20.0,
+            "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": 10.0}
+        });
+        let thru_faces = vec![json!({
+            "id": "F10", "type": "cylinder", "material_side": "internal", "diameter": 6.0,
+            "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, 10.0], "radius_mm": 3.0, "axial_range_mm": [0.0, 20.0]},
+            "bbox": {"x_min": -3.0, "x_max": 3.0, "y_min": -3.0, "y_max": 3.0, "z_min": 0.0, "z_max": 20.0}
+        })];
+        let csks = json!({
+            "H_thru": [
+                {"id": "countersink-face-11", "open_side": "+Z", "center": {"x": 0.0, "y": 0.0, "z": 20.0}},
+                {"id": "countersink-face-12", "open_side": "-Z", "center": {"x": 0.0, "y": 0.0, "z": 0.0}}
+            ]
+        });
+        let dims = json!({"x_min": -20.0, "x_max": 20.0, "y_min": -20.0, "y_max": 20.0, "z_min": 0.0, "z_max": 20.0, "length": 40.0, "width": 40.0, "height": 20.0});
+        let (reqs, _) = build_requirements(&[("H_thru".to_string(), thru_hole)], &thru_faces, &dims, Some(&csks), None, None, None).unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_ne!(reqs[0].directions, 0, "double-ended countersunk through-hole must remain reachable");
+        assert_eq!(reqs[0].directions, (1 << 0) | (1 << 1), "both >Z and <Z must stay available");
     }
 }

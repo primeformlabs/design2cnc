@@ -1918,7 +1918,15 @@ impl MachiningGeometryPlanBuilder {
                 _ => return Ok(true),
             };
             let region = crate::milling_hole_methods::local_reach_region(&merged(cutter, vec![("category", json!("chamfer_mill"))]), 0.0);
-            let (first, second) = crate::milling_setup_plan::_transverse(&face[1..2].to_lowercase())?;
+            let axis_key = face[1..2].to_lowercase();
+            let sign_f = if face.starts_with('>') { 1.0 } else { -1.0 };
+            let (first, second) = crate::milling_setup_plan::_transverse(&axis_key)?;
+            let axis_top = if sign_f > 0.0 {
+                dk(dims_ref, &format!("{axis_key}_max"))
+            } else {
+                dk(dims_ref, &format!("{axis_key}_min"))
+            };
+            let axis_center = dk(dims_ref, &format!("{axis_key}_center"));
             for item in items {
                 // A countersink item gives its centre on the face as cx, cy (origin-relative transverse coords).
                 // local_top_depth compares against part_planes in dims coordinates, so restore the dims origin.
@@ -1930,15 +1938,36 @@ impl MachiningGeometryPlanBuilder {
                 center.insert(first.to_string(), num_f(cx + dk(dims_ref, &format!("{first}_center"))));
                 center.insert(second.to_string(), num_f(cy + dk(dims_ref, &format!("{second}_center"))));
                 let center = Value::Object(center);
-                let own = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, 0.01, None)?;
-                let top = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, region, Some(&part_faces))?;
+                let mut own_ids: IndexSet<String> = as_list(get(item, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
+                if let Some(fnum) = crate::face_check::_face_number(get(item, "id")) {
+                    own_ids.insert(fnum);
+                }
+                let other_faces: Vec<Value> = if own_ids.is_empty() {
+                    part_faces.clone()
+                } else {
+                    part_faces
+                        .iter()
+                        .filter(|pf| !own_ids.contains(&py_str(get(pf, "id"))))
+                        .cloned()
+                        .collect()
+                };
+                let entry_depth = _number(get(item, "entry_plane_mm"))
+                    .map(|ep| py_max2((axis_top - (axis_center + sign_f * ep)) * sign_f, 0.0));
+                let own_plane = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, 0.01, None)?;
+                let own = match (own_plane, entry_depth) {
+                    (Some(o), Some(e)) => Some(py_min2(o, e)),
+                    (Some(o), None) => Some(o),
+                    (None, Some(e)) => Some(e),
+                    (None, None) => None,
+                };
+                let top = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, region, Some(&other_faces))?;
                 let (own, top) = match (own, top) {
                     (Some(o), Some(t)) => (o, t),
                     _ => continue,
                 };
                 // The body of the cutter goes down to the countersink: no part face above it may lie inside its radius.
                 let body_radius = or_num(_number(get(cutter, "diameter_mm")), Some(0.0)).unwrap() / 2.0 + 0.5;
-                let wall = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, body_radius, Some(&part_faces))?;
+                let wall = crate::milling_setup_plan::local_top_depth(part_planes_ref, face, dims_ref, &center, body_radius, Some(&other_faces))?;
                 if let Some(wall) = wall {
                     if wall < own - 1e-6 {
                         return Ok(false);
@@ -1961,19 +1990,12 @@ impl MachiningGeometryPlanBuilder {
                 countersink_faces.push(pair);
             }
         }
-        for (face_index, (face, angle)) in countersink_faces.iter().enumerate() {
-            let items: Vec<Value> = countersinks
-                .iter()
-                .filter(|item| get(item, "face_selector").as_str() == Some(face.as_str()) && countersink_angle(item) == *angle)
-                .cloned()
-                .collect();
-            let exact = items.iter().all(|item| get_str(item, "confidence") == Some("exact"));
-            let mut params = json!({"countersinks": items, "face_selector": face});
+        let pick_countersink_tool = |items: &[Value], face: &str| -> ScResult<Option<Value>> {
             let choice = match milling_cutters {
                 Some(cutters) => {
                     let mut kept = vec![];
                     for cutter in &cutters.items {
-                        if get_str(cutter, "category") != Some("chamfer_mill") || chamfer_reaches(&items, face, cutter)? {
+                        if get_str(cutter, "category") != Some("chamfer_mill") || chamfer_reaches(items, face, cutter)? {
                             kept.push(cutter.clone());
                         }
                     }
@@ -1981,24 +2003,58 @@ impl MachiningGeometryPlanBuilder {
                 }
                 None => None,
             };
-            if let Some(tool) = _countersink_tool(&items, choice.as_ref(), &stock)? {
-                set(&mut params, "tool", tool);
+            _countersink_tool(items, choice.as_ref(), &stock)
+        };
+        let mut op_counter = 0usize;
+        for (face, angle) in &countersink_faces {
+            let group_items: Vec<Value> = countersinks
+                .iter()
+                .filter(|item| get(item, "face_selector").as_str() == Some(face.as_str()) && countersink_angle(item) == *angle)
+                .cloned()
+                .collect();
+            let group_tool = pick_countersink_tool(&group_items, face)?;
+            // If no single chamfer mill covers all countersinks on this face/angle (e.g. mixed small and
+            // large pilot diameters or recessed vs surface holes), split into per-item tool batches.
+            let batches: Vec<(Vec<Value>, Option<Value>)> = if group_tool.is_some() || group_items.len() <= 1 {
+                vec![(group_items, group_tool)]
+            } else {
+                let mut grouped: Vec<(Vec<Value>, Option<Value>)> = vec![];
+                for item in group_items {
+                    let tool = pick_countersink_tool(std::slice::from_ref(&item), face)?;
+                    let tool_id = tool.as_ref().map(|t| py_str(or(get(t, "catalog_id"), get(t, "id"))));
+                    if let Some(slot) = grouped.iter_mut().find(|(_, t)| {
+                        t.as_ref().map(|v| py_str(or(get(v, "catalog_id"), get(v, "id")))) == tool_id
+                    }) {
+                        slot.0.push(item);
+                    } else {
+                        grouped.push((vec![item], tool));
+                    }
+                }
+                grouped
+            };
+            for (items, tool) in batches {
+                let exact = items.iter().all(|item| get_str(item, "confidence") == Some("exact"));
+                let mut params = json!({"countersinks": items, "face_selector": face});
+                if let Some(tool) = tool {
+                    set(&mut params, "tool", tool);
+                }
+                let mut op = MachiningPlanOperation::new(
+                    if op_counter == 0 { "op25_countersinks".to_string() } else { format!("op25_countersinks_{:02}", op_counter + 1) },
+                    // Top countersinks follow both clearance drilling (21) and tap drilling (27), before threading (30).
+                    if face == ">Z" { 28 } else { 42 },
+                    "countersink",
+                    format!("Countersink/chamfer {} {}feature{}", items.len(), if face == ">Z" { "top-access " } else { "" }, plural(items.len())),
+                    "Preview of countersink/chamfer material removal for the linked holes.",
+                    params,
+                );
+                op_counter += 1;
+                op.confidence = if exact { "exact".into() } else { "inferred".into() };
+                op.feature_ids = items.iter().map(|item| py_str(get(item, "id"))).collect();
+                op.coverage_note = opt_text(&countersink_note);
+                op.preview_mode = if exact { "exact".into() } else { "approximate".into() };
+                op.geometry_source = if exact { "linked_conical_surface".into() } else { "configured_count_inference".into() };
+                operations.push(op);
             }
-            let mut op = MachiningPlanOperation::new(
-                if face_index == 0 { "op25_countersinks".to_string() } else { format!("op25_countersinks_{:02}", face_index + 1) },
-                // Top countersinks follow both clearance drilling (21) and tap drilling (27), before threading (30).
-                if face == ">Z" { 28 } else { 42 },
-                "countersink",
-                format!("Countersink/chamfer {} {}feature{}", items.len(), if face == ">Z" { "top-access " } else { "" }, plural(items.len())),
-                "Preview of countersink/chamfer material removal for the linked holes.",
-                params,
-            );
-            op.confidence = if exact { "exact".into() } else { "inferred".into() };
-            op.feature_ids = items.iter().map(|item| py_str(get(item, "id"))).collect();
-            op.coverage_note = opt_text(&countersink_note);
-            op.preview_mode = if exact { "exact".into() } else { "approximate".into() };
-            op.geometry_source = if exact { "linked_conical_surface".into() } else { "configured_count_inference".into() };
-            operations.push(op);
         }
         // Drop any unavailable conical-surface review ops whose B-rep face is already made by a planned countersink.
         let mut csk_covered_indices: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -2966,10 +3022,18 @@ impl MachiningGeometryPlanBuilder {
 
         // py-fn: build.inside_pocket_column
         let inside_pocket_column = |plane: &Value| -> bool {
+            let plane_axis = get_str(plane, "axis").unwrap_or("");
+            let plane_side = str_or(plane, "outward_side", "");
+            let plane_sign = plane_side.chars().next();
             let plane_box = or_v(get(plane, "bbox"), json!({}));
             let keys: Vec<String> =
                 ["x", "y", "z"].iter().flat_map(|name| ["min", "max"].iter().map(move |end| format!("{name}_{end}"))).collect();
             for (axis, sign, column) in &pocket_columns {
+                // Only suppress planes facing the same setup axis & direction as the pocket itself;
+                // a >Z pocket must never suppress <Z or ±X/±Y steps inside its XY footprint.
+                if plane_axis != axis.as_str() || plane_sign != Some(*sign) {
+                    continue;
+                }
                 let values: HashMap<&str, Option<f64>> = keys.iter().map(|key| (key.as_str(), _number(get(&plane_box, key)))).collect();
                 let limits: HashMap<&str, Option<f64>> = keys.iter().map(|key| (key.as_str(), _number(get(column, key)))).collect();
                 if values.values().any(|v| v.is_none()) || limits.values().any(|v| v.is_none()) {
@@ -3004,7 +3068,7 @@ impl MachiningGeometryPlanBuilder {
             let upper = axis.to_uppercase();
             let coordinate = match coordinate {
                 Some(c) if (side == format!("+{upper}") || side == format!("-{upper}"))
-                    && or_num(_number(get(plane, "area")), Some(0.0)).unwrap() >= 4.0 => c,
+                    && or_num(_number(get(plane, "area")), Some(0.0)).unwrap() >= 0.5 => c,
                 _ => continue,
             };
             if floor_ids.contains(&py_str(get(plane, "id")))
@@ -3023,11 +3087,17 @@ impl MachiningGeometryPlanBuilder {
             let face = format!("{}{upper}", if side.starts_with('+') { ">" } else { "<" });
             planes_by_face.entry(face).or_default().push(plane.clone());
         }
-        // Only the levels that an end mill that D2O has or can buy reaches (its projection below the setup face).
+        // Only the levels that an end mill that D2O has or can buy reaches (total reach for depth,
+        // and flute/wall_reach for each step's incremental band wall height).
         let mut level_reach = 0.0f64;
         let mut level_wall_reach = 0.0f64;
         let mut first_mill = true;
-        for cutter in cutter_items.iter().filter(|cutter| get_str(cutter, "category") == Some("end_mill")) {
+        for cutter in cutter_items.iter().filter(|cutter| {
+            matches!(
+                get_str(cutter, "category"),
+                Some("end_mill" | "roughing_end_mill" | "indexable_end_mill" | "corner_radius_end_mill")
+            )
+        }) {
             let reach = or_num(or_num(_number(get(cutter, "reach_mm")), crate::milling_hole_methods::cutter_flute(cutter)), Some(0.0)).unwrap();
             let wall = crate::milling_end_mill_rule::wall_reach(cutter);
             if first_mill {
@@ -3039,21 +3109,30 @@ impl MachiningGeometryPlanBuilder {
                 level_wall_reach = py_max2(level_wall_reach, wall);
             }
         }
-        // The flutes cut the band wall of a level (`milling_end_mill_rule.wall_reach`, PT-008367).
-        if level_wall_reach > 0.0 {
-            level_reach = py_min2(level_reach, level_wall_reach);
-        }
 
         // py-fn: build.level_operation
         // The level roughing of one setup face (none when the face has no level in reach). Python default: `exclude=None`.
         let level_operation = |face: &str, exclude: Option<&IndexSet<String>>| -> ScResult<Option<MachiningPlanOperation>> {
             let (axis, top) = face_plane(&dims, face);
-            let mut levels: Vec<&Value> = vec![];
+            let mut candidates: Vec<(f64, &Value)> = vec![];
             for plane in planes_by_face.get(face).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if (top - fitem(plane, "coordinate")?).abs() <= level_reach + 1e-6
-                    && exclude.map_or(true, |ex| ex.is_empty() || !ex.contains(&py_str(get(plane, "id"))))
-                {
+                if exclude.map_or(true, |ex| ex.is_empty() || !ex.contains(&py_str(get(plane, "id")))) {
+                    candidates.push(((top - fitem(plane, "coordinate")?).abs(), plane));
+                }
+            }
+            // Check stepped floors shallowest-first: total depth must fit `level_reach`, and each
+            // vertical band jump between consecutive floors must fit `level_wall_reach` (so stepped
+            // jaws/bosses with multiple moderate steps are cleared while a single sheer deep wall
+            // exceeding flute length remains gated, PT-008367).
+            candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut levels: Vec<&Value> = vec![];
+            let mut prev_depth = 0.0f64;
+            for (plane_depth, plane) in candidates {
+                let reach_ok = level_reach <= 0.0 || plane_depth <= level_reach + 1e-6;
+                let band_ok = level_wall_reach <= 0.0 || (plane_depth - prev_depth) <= level_wall_reach + 1e-6;
+                if reach_ok && band_ok {
                     levels.push(plane);
+                    prev_depth = plane_depth;
                 }
             }
             if levels.is_empty() {
@@ -3238,6 +3317,35 @@ impl MachiningGeometryPlanBuilder {
                         operations.push(level.clone());
                         gap_ops.push(level);
                         added.push(face);
+                    }
+                }
+                // Also ensure any horizontal side step (±X/±Y) that is overhung along BOTH +Z and -Z
+                // (e.g. a side tenon channel or jaw waist groove whose stock cannot be removed from Z)
+                // gets a side level-roughing op even if an adjacent wall was already claimed by another step.
+                for side_face in [">X", "<X", ">Y", "<Y"] {
+                    if gap_setups.iter().any(|s| s == side_face) || added.iter().any(|s| s == side_face) {
+                        continue;
+                    }
+                    let has_z_overhung_step = planes_by_face
+                        .get(side_face)
+                        .map(|planes| {
+                            planes.iter().any(|plane| {
+                                let pbox = get(plane, "bbox");
+                                let (Some(z_lo), Some(z_hi)) = (_number(get(pbox, "z_min")), _number(get(pbox, "z_max"))) else {
+                                    return false;
+                                };
+                                let z_open_top = crate::face_check::_wall_open(plane, "z", 1, z_hi, &part_planes).unwrap_or(true);
+                                let z_open_bot = crate::face_check::_wall_open(plane, "z", -1, z_lo, &part_planes).unwrap_or(true);
+                                !z_open_top && !z_open_bot
+                            })
+                        })
+                        .unwrap_or(false);
+                    if has_z_overhung_step {
+                        if let Some(level) = level_operation(side_face, laser_cut.as_ref())? {
+                            operations.push(level.clone());
+                            gap_ops.push(level);
+                            added.push(side_face.to_string());
+                        }
                     }
                 }
                 if !added.is_empty() {

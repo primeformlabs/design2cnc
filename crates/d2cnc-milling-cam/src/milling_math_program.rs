@@ -3105,19 +3105,70 @@ impl MathematicalProgram {
         {
             wall_height = pmin(wall_height, depth_value.as_f64().unwrap());
         }
+        let open_sides: Vec<String> = as_list(get(&p, "open_sides"))
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+            .collect();
+        let open_pos_x = open_sides.iter().any(|s| s == "+x");
+        let open_neg_x = open_sides.iter().any(|s| s == "-x");
+        let open_pos_y = open_sides.iter().any(|s| s == "+y");
+        let open_neg_y = open_sides.iter().any(|s| s == "-y");
+        let has_open_sides = open_pos_x || open_neg_x || open_pos_y || open_neg_y;
         let kind = op_type(op).to_string();
+        let is_slot_kind = kind == "slot_mill" || kind == "keyway_milling";
+        let pocket_constraint = if !has_open_sides {
+            Some((narrow, is_slot_kind))
+        } else {
+            let b = region.bounds()?;
+            let mut closed_spans: Vec<f64> = vec![];
+            if !open_pos_x && !open_neg_x {
+                closed_spans.push(b.2 - b.0);
+            }
+            if !open_pos_y && !open_neg_y {
+                closed_spans.push(b.3 - b.1);
+            }
+            pmin_iter(closed_spans.into_iter()).map(|span| (span, is_slot_kind))
+        };
         let tool = self.tool(op, &["flat_endmill", "end_mill"], ToolArgs {
             wanted: wanted.cloned(),
             maximum: limit,
             wall: wall_height,
             depth: reach_top - floor,
             local,
-            pocket: Some((narrow, kind == "slot_mill" || kind == "keyway_milling")),
+            pocket: pocket_constraint,
             ..Default::default()
         })?;
-        let centre = offset(&region, -tool.radius()?)?;
+        // For open-sided reliefs (e.g. raised housing pockets), extend `region` outward along each
+        // open side so the cutter clears the full strip without crossing any closed wall and even
+        // when the relief width is narrower than the end mill diameter.
+        let effective_region = if has_open_sides {
+            let r = tool.radius()?;
+            let pad = r + 0.5;
+            let (mut x0, mut y0, mut x1, mut y1) = region.bounds()?;
+            if open_neg_x && open_pos_x {
+                x0 -= pad;
+                x1 += pad;
+            } else if open_neg_x {
+                x0 = pmin(x0 - pad, x1 - 2.0 * r - 0.2);
+            } else if open_pos_x {
+                x1 = pmax(x1 + pad, x0 + 2.0 * r + 0.2);
+            }
+            if open_neg_y && open_pos_y {
+                y0 -= pad;
+                y1 += pad;
+            } else if open_neg_y {
+                y0 = pmin(y0 - pad, y1 - 2.0 * r - 0.2);
+            } else if open_pos_y {
+                y1 = pmax(y1 + pad, y0 + 2.0 * r + 0.2);
+            }
+            let ext_box = rc(shapely::box_(x0, y0, x1, y1, true)?);
+            rc(region.union(&ext_box)?)
+        } else {
+            region.clone()
+        };
+        let centre = offset(&effective_region, -tool.radius()?)?;
         // The cutter fills the width: one pass along the centre line with the whole diameter engaged.
-        let slot = centre.is_empty()? && (narrow - tool.diameter()?).abs() <= SLOT_WIDTH_TOLERANCE_MM;
+        let slot = !has_open_sides && centre.is_empty()? && (narrow - tool.diameter()?).abs() <= SLOT_WIDTH_TOLERANCE_MM;
         let chains = if slot { None } else { Self::rest_corner_chains(&region, &centre, &tool, &p)? };
         // A slot and a corner rest pass cut with the whole diameter: the feed and the pass depth of the full slot.
         let (tool, step, stepover) = self.roughing(&tool, &p, slot || chains.is_some())?;
@@ -3460,10 +3511,11 @@ impl MathematicalProgram {
                     // Pull the blind end back by FIT_MM, and extend the open mouth end into the already-cleared zone.
                     m1 = (m1.0 + ux * FIT_MM, m1.1 + uy * FIT_MM);
                     let extended = (m0.0 + ux * small.radius()?, m0.1 + uy * small.radius()?);
-                    if rc(Geometry::line_string(&[extended, m1])?).distance(region)? >= small.radius()? - 0.002 {
+                    let min_clear = pmax(small.radius()? - FIT_MM - 0.002, EPS);
+                    if rc(Geometry::line_string(&[extended, m1])?).distance(region)? >= min_clear {
                         m0 = extended;
                     }
-                    if rc(Geometry::line_string(&[m0, m1])?).distance(region)? >= small.radius()? - 0.002 {
+                    if rc(Geometry::line_string(&[m0, m1])?).distance(region)? >= min_clear {
                         slot_chains.push(vec![m0, m1]);
                     }
                 }
@@ -5660,5 +5712,76 @@ mod tests {
         assert!(plunge_count >= 2, "expected plunges for both corners");
         assert!(feed_count > 20, "expected smooth arc chord feed moves");
         assert!(chain_count >= 2, "expected open arc chains for both corners");
+    }
+
+    #[test]
+    fn raised_housing_open_profile_pocket_generates_non_gouging_cutter_paths() {
+        // Reproduces PT-009190 (#2303): raised housing profile with narrow open side reliefs (3.0 mm wide,
+        // 18 mm deep) around a central raised boss (upper_width=30, upper_length=50 in 36x60 stock).
+        // A Ø10 end mill (reach 35 mm) must cut the open reliefs cleanly without failing closed-pocket width
+        // checks or gouging inside |y| < 15.0 / |x| < 25.0.
+        let dims = json!({
+            "x_min": -28.0, "x_max": 28.0, "x_center": 0.0, "length": 56.0,
+            "y_min": -18.0, "y_max": 18.0, "y_center": 0.0, "width": 36.0,
+            "z_min": 0.0, "z_max": 26.0, "z_center": 13.0, "height": 26.0
+        });
+        let stock = json!({"length": 60.0, "width": 40.0, "height": 30.0, "stock_form": "block"});
+        let side_bore = json!({"diameter": 14.0, "center": {"x": 0.0, "y": 0.0, "z": 16.0}});
+        let raised = vec![json!({
+            "id": "raised-1", "confidence": "exact",
+            "base_height": 8.0, "upper_width": 30.0, "upper_length": 50.0
+        })];
+        let housing_plan = crate::machining_plan::_housing_profile_plan(
+            &[&side_bore], &[], &[], &dims, &stock, Some(&raised),
+        ).unwrap().expect("expected housing plan");
+
+        let op = json!({
+            "id": "op15_prismatic_housing_profile",
+            "operation_type": "profile_pocket",
+            "status": "ready",
+            "params": housing_plan
+        });
+        let plan = json!({
+            "stock": stock,
+            "finished_envelope": {"length": 56.0, "width": 36.0, "height": 26.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 13.0}},
+            "operations": [op.clone()]
+        });
+        let snapshot = json!({
+            "tools": [{
+                "assembly_id": "asm-em10",
+                "cutter_tool_item_id": "em-10",
+                "tool_type": "end_mill",
+                "diameter_mm": 10.0,
+                "flute_length_mm": 25.0,
+                "stickout_mm": 35.0,
+                "num_flutes": 4,
+                "owned": true
+            }]
+        });
+        let cutters = vec![json!({
+            "id": "em-10", "category": "end_mill",
+            "diameter_mm": 10.0, "flute_mm": 25.0, "reach_mm": 35.0, "flutes": 4, "source": "owned"
+        })];
+        let machine = json!({"maximum_spindle_speed_rpm": 12000.0, "max_power_kw": 7.5});
+        let cutting = json!({
+            "end_mill": {"vc_m_min": 140.0, "feed_per_tooth_ratio": 0.005, "ap_ratio": 0.5, "ae_ratio": 0.4}
+        });
+        let mut prog = MathematicalProgram::__init__(&plan, json!({}), &snapshot, &cutters, &machine, &cutting)
+            .expect("MathematicalProgram::__init__");
+        let paths = prog.generate(&op, None).expect("raised housing profile must generate paths cleanly");
+        assert_eq!(paths.len(), 4, "expected 2 side + 2 end relief paths, got {}", paths.len());
+        for (idx, p) in paths.iter().enumerate() {
+            let moves = as_list(get(get(p, "toolpath"), "moves"));
+            assert!(!moves.is_empty(), "relief path {idx} must have moves");
+            // Verify side reliefs (0, 1) keep cutter center outside |y| >= upper_width/2 + r = 20.0 mm (zero gouge).
+            if idx < 2 {
+                for m in moves {
+                    if get_str(m, "kind") == Some("feed") {
+                        let y = py_float(get(m, "y")).unwrap();
+                        assert!(y.abs() >= 20.0 - 0.01, "side relief {idx} gouged raised boss wall at y={y}");
+                    }
+                }
+            }
+        }
     }
 }

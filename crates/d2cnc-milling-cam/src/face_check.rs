@@ -112,6 +112,11 @@ pub fn _face_number(feature_id: &Value) -> Option<String> {
     if text.starts_with("countersink-face-") {
         return Some(format!("F{}", text.rsplit('-').next().unwrap_or("")));
     }
+    if let Some(rest) = text.strip_prefix("countersink-F") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("F{rest}"));
+        }
+    }
     let rest: String = text.chars().skip(1).collect();
     if text.starts_with('F') && !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
         Some(text)
@@ -1664,5 +1669,79 @@ mod extruded_wall_face_check_tests {
 
         let f26 = rows.iter().find(|r| r["id"] == "F26").expect("F26 row");
         assert_eq!(f26["status"], json!("made"), "open 38 mm R5 fillet side-profiled by Ø10: {f26}");
+    }
+
+    #[test]
+    fn planned_countersink_and_raised_housing_side_walls_pass_face_check() {
+        // Verifies PT-009091 (countersink F12 with countersink-F12 id) and PT-009190 (raised housing
+        // base floor F_base + vertical housing wall F_wall) both pass face_check cleanly.
+        let part = json!({
+            "bounding_box": {"x_min": -28.0, "x_max": 28.0, "y_min": -18.0, "y_max": 18.0, "z_min": 0.0, "z_max": 26.0},
+            "holes": [
+                {"feature_id": "H1", "face_id": "F10", "source_face_ids": ["F10"], "diameter": 6.0, "depth": 26.0,
+                 "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": 13.0}}
+            ],
+            "countersinks": [
+                {"id": "countersink-F12", "linked_hole_id": "H1", "diameter": 6.0, "major_diameter": 10.0, "angle": 90.0}
+            ],
+            "faces": [
+                {
+                    "id": "F10", "type": "cylinder", "material_side": "internal", "diameter": 6.0,
+                    "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": 13.0},
+                    "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, 13.0], "radius_mm": 3.0, "axial_range_mm": [0.0, 26.0]},
+                    "bbox": {"x_min": -3.0, "x_max": 3.0, "y_min": -3.0, "y_max": 3.0, "z_min": 0.0, "z_max": 26.0}
+                },
+                {
+                    "id": "F12", "type": "cone", "material_side": "internal",
+                    "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": 25.0},
+                    "bbox": {"x_min": -5.0, "x_max": 5.0, "y_min": -5.0, "y_max": 5.0, "z_min": 24.0, "z_max": 26.0}
+                },
+                {
+                    "id": "F_base", "type": "plane", "axis": "z", "coordinate": 8.0, "outward_side": "+Z",
+                    "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+                    "bbox": {"x_min": -28.0, "x_max": 28.0, "y_min": -18.0, "y_max": 18.0, "z_min": 8.0, "z_max": 8.0},
+                    "loops": [{"edge_ids": ["E_base_wall"]}]
+                },
+                {
+                    "id": "F_wall", "type": "plane", "axis": "y", "coordinate": 15.0, "outward_side": "+Y",
+                    "normal": {"x": 0.0, "y": 1.0, "z": 0.0},
+                    "bbox": {"x_min": -25.0, "x_max": 25.0, "y_min": 15.0, "y_max": 15.0, "z_min": 8.0, "z_max": 26.0},
+                    "loops": [{"edge_ids": ["E_base_wall"]}]
+                }
+            ]
+        });
+        let plan = json!({
+            "stock": {"length": 60.0, "width": 40.0, "height": 30.0, "stock_form": "block"},
+            "coverage": {},
+            "operations": [
+                {
+                    "id": "op15_prismatic_housing_profile", "operation_type": "profile_pocket", "status": "ready",
+                    "params": {"face_selector": ">Z", "base_height": 8.0, "relief_depth": 18.0, "pockets": [{"depth": 18.0}]}
+                },
+                {
+                    "id": "op20_drill", "operation_type": "drill", "status": "ready",
+                    "params": {"face_selector": ">Z", "holes": [{"id": "H1", "diameter": 6.0, "depth": 26.0, "tool": {"id": "d6", "diameter_mm": 6.0}}]}
+                },
+                {
+                    "id": "op25_countersinks", "operation_type": "countersink", "status": "ready",
+                    "params": {
+                        "face_selector": ">Z",
+                        "tool": {"id": "cm12", "diameter_mm": 12.0, "tip_angle_deg": 90.0},
+                        "countersinks": [{"id": "countersink-F12", "hole_id": "H1", "face_ids": ["F12"], "diameter": 6.0, "countersink_diameter": 10.0, "countersink_angle": 90.0}]
+                    }
+                }
+            ]
+        });
+        let cutters = vec![
+            json!({"id": "em-10", "category": "end_mill", "diameter_mm": 10.0, "flute_mm": 25.0, "reach_mm": 35.0}),
+            json!({"id": "cm-12", "category": "chamfer_mill", "diameter_mm": 12.0, "tip_diameter_mm": 1.0, "tip_angle_deg": 90.0, "flute_mm": 12.0, "reach_mm": 25.0}),
+        ];
+        let report = face_check(&part, &plan, Some(cutters.as_slice()), None).unwrap();
+        let rows = as_list(&report["rows"]);
+        for fid in ["F10", "F12", "F_base", "F_wall"] {
+            let row = rows.iter().find(|r| r["id"] == fid).expect(fid);
+            assert_eq!(row["status"], json!("made"), "face {fid} must be made, got: {row}");
+        }
+        assert_eq!(get_str(&report, "status"), Some("made"));
     }
 }

@@ -123,10 +123,10 @@ pub const SLIVER_MM: f64 = 0.1;
 pub const PATH_SIMPLIFY_MM: f64 = 0.3;
 pub const PATH_POINTS: usize = 1500;
 pub const EPS: f64 = 1e-6;
-pub const HOLE_TYPES: [&str; 5] = ["drill", "side_drill", "bore", "side_bore_rough", "side_bore_finish"];
-pub const NO_VOLUME_TYPES: [&str; 3] = ["final_step_geometry", "threading", "countersink"];
+pub const HOLE_TYPES: [&str; 6] = ["drill", "side_drill", "bore", "side_bore_rough", "side_bore_finish", "mill_cross_hole"];
+pub const NO_VOLUME_TYPES: [&str; 6] = ["final_step_geometry", "threading", "countersink", "ream", "ream_hole", "fine_bore"];
 pub const SURFACE_TYPE: &str = "surface_finish";
-pub const POCKET_TYPES: [&str; 3] = ["pocket", "profile_pocket", "profile_pocket_exact"];
+pub const POCKET_TYPES: [&str; 6] = ["pocket", "profile_pocket", "profile_pocket_exact", "slot_mill", "keyway_milling", "circular_pocket"];
 pub const WALL_NORMAL: f64 = 0.01;
 pub const WALL_TOUCH_MM: f64 = 0.5;
 pub const CORNER_ZONE: f64 = 1.5;
@@ -698,17 +698,30 @@ fn sort_by_area_desc(rings: &mut Vec<Shape>) -> ScResult<()> {
     Ok(())
 }
 
+fn _face_matches_axis(face: &Value, axis: &str) -> bool {
+    let f_axis = str_or_empty(get(face, "axis"));
+    if f_axis == axis {
+        return true;
+    }
+    if f_axis.is_empty() {
+        return last_lower(&str_or_empty(get(face, "side"))) == axis;
+    }
+    false
+}
+
 // py: backend/app/services/milling_step_document.py::_loops_polygon @ adcc13ecafae
 pub fn _loops_polygon(face: &Value, axis: &str) -> ScResult<Option<Shape>> {
     let (u, v) = plane(axis)?;
-    let mut rings = loop_rings(face)?;
-    if axis == "z" && !rings.is_empty() {
-        sort_by_area_desc(&mut rings)?;
-        let mut shape = rings[0].clone();
-        for inner in &rings[1..] {
-            shape = rc(shape.difference(inner)?);
+    if _face_matches_axis(face, axis) {
+        let mut rings = loop_rings(face)?;
+        if !rings.is_empty() {
+            sort_by_area_desc(&mut rings)?;
+            let mut shape = rings[0].clone();
+            for inner in &rings[1..] {
+                shape = rc(shape.difference(inner)?);
+            }
+            return Ok(Some(shape));
         }
-        return Ok(Some(shape));
     }
     let bounds = or(get(face, "bbox"), &NONE);
     let values = [
@@ -727,7 +740,7 @@ pub fn _loops_polygon(face: &Value, axis: &str) -> ScResult<Option<Shape>> {
 
 // py: backend/app/services/milling_step_document.py::_outer_polygon @ c21d5b998462
 pub fn _outer_polygon(face: &Value, axis: &str) -> ScResult<Option<Shape>> {
-    if axis == "z" {
+    if _face_matches_axis(face, axis) {
         let rings = loop_rings(face)?;
         if !rings.is_empty() {
             let areas = rings.iter().map(|ring| ring.area()).collect::<ScResult<Vec<f64>>>()?;
@@ -882,14 +895,26 @@ pub fn _find_tops(face: &Value, faces: &PartFaces, axis: &str, outward: i64) -> 
             Some(h) if !std::ptr::eq(other, face) && (h - floor) * outward as f64 > EPS => h,
             _ => continue,
         };
-        if _ceiling(other, axis, outward) {
+        let is_ceiling = _ceiling(other, axis, outward);
+        if is_ceiling {
             height = f64::INFINITY * outward as f64;
         }
-        if axis == "z" {
+        if _face_matches_axis(other, axis) {
             let rings = _memo(faces, &[MemoObj::Face(other)], "inner", || _inner_rings(other))?;
-            for ring in rings.iter() {
-                if rc(ring.buffer(SIMPLIFY_MM, 16, Cap::Round, Join::Round, 5.0)?).contains(&outer)? {
-                    outline = rc(outline.difference(ring)?);
+            if !rings.is_empty() {
+                let face_mat = _memo(faces, &[MemoObj::Face(face)], &format!("loops|{axis}"), || _loops_polygon(face, axis))?;
+                for ring in rings.iter() {
+                    let contains_outer = rc(ring.buffer(SIMPLIFY_MM, 16, Cap::Round, Join::Round, 5.0)?).contains(&outer)?;
+                    let exposes_floor = !is_ceiling
+                        && face_mat.as_ref().as_ref().map_or(false, |m| {
+                            rc(m.intersection(ring).unwrap_or_else(|_| Geometry::empty_polygon().unwrap()))
+                                .area()
+                                .unwrap_or(0.0)
+                                > EPS
+                        });
+                    if contains_outer || exposes_floor {
+                        outline = rc(outline.difference(ring)?);
+                    }
                 }
             }
         }
@@ -936,6 +961,52 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
         _ => return Ok(vec![]),
     };
     let outward = side;
+    let mut outer = outer;
+    // Include outer edge-break chamfers/fillets sitting strictly below `floor` adjoining `outer`
+    // (e.g. a 2 mm edge chamfer on a stepped plate/jaw/flange rim) so `level_rough` clears the
+    // open air above the chamfer instead of leaving a phantom perimeter wall in the stock ledger.
+    let mut edge_extensions: Vec<Shape> = vec![];
+    let near_outer = rc(outer.buffer(WALL_TOUCH_MM, 16, Cap::Round, Join::Round, 5.0)?);
+    let part_bounds = _part_rect(frame, axis)?;
+    for other in faces.faces.values() {
+        if std::ptr::eq(other, face) {
+            continue;
+        }
+        let kind = str_or_empty(get(other, "type"));
+        if kind == "plane" {
+            // Skip flat planes perpendicular to `axis` (|n_axis| >= 0.999) and vertical walls (|n_axis| < WALL_NORMAL).
+            // Keep sloped edge-break / chamfer planes (WALL_NORMAL <= |n_axis| < 0.999) sitting strictly below `floor`.
+            let normal = or(get(other, "outward_normal"), get(other, "normal"));
+            let n_along = if is_dict(normal) { _number(get(normal, axis)) } else { None };
+            match n_along {
+                Some(n) if n.abs() >= WALL_NORMAL && n.abs() < 0.999 => {}
+                _ => continue,
+            }
+        }
+        let ob = or(get(other, "bbox"), &NONE);
+        let (Some(o_lo), Some(o_hi)) = (_number(get(ob, &format!("{axis}_min"))), _number(get(ob, &format!("{axis}_max")))) else {
+            continue;
+        };
+        let strictly_below = if outward > 0 {
+            o_hi <= floor + SIMPLIFY_MM && o_hi >= floor - WALL_TOUCH_MM && o_lo < floor - EPS
+        } else {
+            o_lo >= floor - SIMPLIFY_MM && o_lo <= floor + WALL_TOUCH_MM && o_hi > floor + EPS
+        };
+        if !strictly_below {
+            continue;
+        }
+        if let Some(foot) = _loops_polygon(&json!({"bbox": ob}), axis)? {
+            let clipped = rc(foot.intersection(&part_bounds)?);
+            if clipped.area()? > EPS && clipped.intersects(&near_outer)? {
+                edge_extensions.push(clipped);
+            }
+        }
+    }
+    if !edge_extensions.is_empty() {
+        let mut all_shapes = vec![outer.clone()];
+        all_shapes.extend(edge_extensions);
+        outer = geo::unary_union(&all_shapes)?;
+    }
     let mut tops = _tops(face, faces, axis, outward)?;
     tops.extend(_sloped_tops(face, faces, axis, outward)?);
     let entry = frame.entry(axis, side)?;
@@ -1746,15 +1817,47 @@ pub fn _outline(params: &Value, frame: &Frame, axis: Option<&str>) -> ScResult<O
     if points.len() >= 3 {
         return Ok(Some(rc(rc(Geometry::polygon(&points, &[])?).buffer(0.0, 16, Cap::Round, Join::Round, 5.0)?)));
     }
-    let length = _number(get(profile, "length"));
-    let width = _number(get(profile, "width"));
-    let kind = str_or_empty(get(profile, "type")).to_lowercase();
-    if (kind == "rect" || kind == "rectangle") && length.map_or(false, |l| l != 0.0) && width.map_or(false, |w| w != 0.0)
+    let (u, v) = plane(axis)?;
+    let (cu, cv) = (frame.origin[ix(u)?], frame.origin[ix(v)?]);
+    let src = if is_dict(profile) && truthy(profile) { profile } else { params };
+    let cx = cu + _number(get(src, "cx")).or_else(|| _number(get(params, "cx"))).unwrap_or(0.0);
+    let cy = cv + _number(get(src, "cy")).or_else(|| _number(get(params, "cy"))).unwrap_or(0.0);
+    let kind = str_or_empty(or(get(src, "type"), get(src, "shape"))).to_lowercase();
+    if kind == "circle" || kind == "circular" {
+        let radius = _number(get(src, "radius"))
+            .filter(|r| *r > EPS)
+            .or_else(|| _number(get(src, "diameter")).filter(|d| *d > EPS).map(|d| d / 2.0))
+            .or_else(|| _number(get(params, "diameter")).filter(|d| *d > EPS).map(|d| d / 2.0));
+        if let Some(r) = radius {
+            return Ok(Some(rc(rc(Geometry::point(cx, cy)?).buffer(r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?)));
+        }
+    }
+    let length = _number(get(src, "length")).or_else(|| _number(get(params, "length")));
+    let width = _number(get(src, "width")).or_else(|| _number(get(params, "width")));
+    if (kind == "slot" || kind == "obround" || kind == "obround_slot" || kind == "slot2d")
+        && length.map_or(false, |l| l > EPS)
+        && width.map_or(false, |w| w > EPS)
     {
         let (length, width) = (length.unwrap(), width.unwrap());
-        let (u, v) = plane(axis)?;
-        let (cu, cv) = (frame.origin[ix(u)?], frame.origin[ix(v)?]);
-        return Ok(Some(rc(shapely::box_(cu - length / 2.0, cv - width / 2.0, cu + length / 2.0, cv + width / 2.0, true)?)));
+        let r = width / 2.0;
+        let shape = if length > width + EPS {
+            let half = (length - width) / 2.0;
+            let angle = _number(get(src, "angle")).or_else(|| _number(get(params, "angle"))).unwrap_or(0.0).to_radians();
+            let dx = half * angle.cos();
+            let dy = half * angle.sin();
+            rc(Geometry::line_string(&[(cx - dx, cy - dy), (cx + dx, cy + dy)])?
+                .buffer(r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?)
+        } else {
+            rc(Geometry::point(cx, cy)?.buffer(r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?)
+        };
+        return Ok(Some(shape));
+    }
+    if (kind == "rect" || kind == "rectangle" || kind.is_empty())
+        && length.map_or(false, |l| l > EPS)
+        && width.map_or(false, |w| w > EPS)
+    {
+        let (length, width) = (length.unwrap(), width.unwrap());
+        return Ok(Some(rc(shapely::box_(cx - length / 2.0, cy - width / 2.0, cx + length / 2.0, cy + width / 2.0, true)?)));
     }
     Ok(None)
 }
@@ -1811,6 +1914,7 @@ pub fn step_regions(
     let radius = or_f(tool.as_ref().and_then(|t| _number(get(t, "diameter_mm"))), 0.0) / 2.0;
     let mut whole: Vec<Prism> = vec![];
     let mut rule: Option<&str> = None;
+    let mut pocket_open_sides: Vec<Vec<String>> = vec![];
     if kind == "face_mill" {
         let depth = or_f(_number(get(params, "depth")), 0.0);
         let entry = frame.entry(axis, side)?;
@@ -1898,6 +2002,11 @@ pub fn step_regions(
                     outline = rc(outline.difference(&rc(rc(Geometry::polygon(&points, &[])?).buffer(0.0, 16, Cap::Round, Join::Round, 5.0)?))?);
                 }
             }
+            let open: Vec<String> = as_list(get(entry, "open_sides"))
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+                .collect();
+            pocket_open_sides.push(open);
             whole.push(Prism::__init__(axis, outline, floor, frame.entry(axis, side)?, false, None));
             rule = Some("pocket");
         }
@@ -2024,15 +2133,19 @@ pub fn step_regions(
     if (rule == "level" || rule == "outside_profile") && radius > EPS {
         let tools = get(params, "rest_tools");
         let mut outside_depth: Option<f64> = None;
+        let mut outside_two_sided = false;
+        let mut outside_active: Option<(f64, f64)> = None;
         if rule == "outside_profile" {
             if truthy(get(params, "two_sided")) && _number(get(params, "depth")).map_or(false, |d| d != 0.0) {
                 outside_depth = _number(get(params, "depth"));
+                outside_two_sided = true;
             } else if let (Some(ledger), true) = (ledger, axis == "z") {
                 let active: Vec<(f64, f64)> =
                     try_filter(ledger.bands.iter(), |(_, _, shape)| Ok(shape.area()? > EPS))?.into_iter().map(|(a, b, _)| (*a, *b)).collect();
                 if !active.is_empty() {
                     let top = py_max_by_key(active.iter().map(|(_, z1)| *z1), |z| PyFloat(*z)).unwrap();
                     let bottom = py_min_by_key(active.iter().map(|(z0, _)| *z0), |z| PyFloat(*z)).unwrap();
+                    outside_active = Some((bottom, top));
                     outside_depth = Some(top - bottom);
                 }
             }
@@ -2048,15 +2161,24 @@ pub fn step_regions(
         for (prism, owners) in _level_bands(&pieces)? {
             let free = _free_space(&prism, radius, side, faces, frame, ledger, later)?;
             let entry = frame.entry(&prism.axis, side)?;
-            let depth = match outside_depth {
-                Some(d) => d,
-                None => {
-                    if side > 0 {
-                        entry - prism.low
-                    } else {
-                        prism.high - entry
+            let depth = if rule == "outside_profile" {
+                let band_depth = match outside_active {
+                    Some((bottom, top)) => {
+                        if side > 0 { pmax(top - prism.low, 0.0) } else { pmax(prism.high - bottom, 0.0) }
                     }
+                    None => {
+                        if side > 0 { pmax(entry - prism.low, 0.0) } else { pmax(prism.high - entry, 0.0) }
+                    }
+                };
+                match outside_depth {
+                    Some(d) if outside_two_sided => pmin(band_depth, d),
+                    Some(d) => pmin(band_depth, d),
+                    None => band_depth,
                 }
+            } else if side > 0 {
+                entry - prism.low
+            } else {
+                prism.high - entry
             };
             let (reached, more, kept) = _band_cut(&prism, radius, &free, depth, tools)?;
             cut.push(Prism::__init__(&prism.axis, reached, prism.low, prism.high, false, None));
@@ -2073,9 +2195,32 @@ pub fn step_regions(
         }
         return Ok((cut, left, Some(rule.to_string())));
     }
-    for prism in whole {
+    for (idx, prism) in whole.into_iter().enumerate() {
         if rule == "pocket" && radius > EPS {
-            let reached = _reachable(&prism.shape, radius, None)?;
+            let open_free: Option<Shape> = pocket_open_sides
+                .get(idx)
+                .filter(|sides| !sides.is_empty())
+                .and_then(|sides| {
+                    let (u0, v0, u1, v1) = prism.shape.bounds().ok()?;
+                    let pad = 2.0 * radius + 1.0;
+                    let mut x0 = u0;
+                    let mut x1 = u1;
+                    let mut y0 = v0;
+                    let mut y1 = v1;
+                    for s in sides {
+                        match s.as_str() {
+                            "-x" => x0 -= pad,
+                            "+x" => x1 += pad,
+                            "-y" => y0 -= pad,
+                            "+y" => y1 += pad,
+                            _ => {}
+                        }
+                    }
+                    let expanded = rc(shapely::box_(x0, y0, x1, y1, true).ok()?);
+                    let extra = rc(expanded.difference(&prism.shape).ok()?);
+                    if extra.area().ok().unwrap_or(0.0) > EPS { Some(extra) } else { None }
+                });
+            let reached = _reachable(&prism.shape, radius, open_free.as_ref())?;
             let rest = _without_slivers(&rc(prism.shape.difference(&reached)?), None)?;
             cut.push(Prism::__init__(&prism.axis, reached, prism.low, prism.high, false, None));
             if rest.area()? > EPS {
@@ -3204,5 +3349,159 @@ mod pt008673_tests {
         let mm3 = fast.volume_balance["unexplained_mm3"].as_f64().unwrap();
         assert!(share > UNEXPLAINED_SHARE_LIMIT && mm3 > UNEXPLAINED_MM3_LIMIT,
             "expected unexplained sloped wedge (>1%, >500 mm^3), got share={share}, mm3={mm3}");
+    }
+
+    #[test]
+    fn stepped_chamfered_jaw_and_side_step_leave_zero_unexplained_stock() {
+        // Reproduces #2302: stepped prismatic jaw (100x60x30 in 104x64x34 stock) with:
+        // - Lower base Z=0..10 (100x60) with a 2 mm edge chamfer along X=98..100 (Z=8..10)
+        // - Upper boss Z=10..30 (X=0..40, Y=0..60)
+        // - L-shaped side recess from >X at X=40 (Y=0..30, Z=10..20)
+        // Exact part volume: base (100*60*10 = 60000) - chamfer strip (0.5*2*2*60 = 120)
+        //   + upper boss (40*60*20 = 48000) = 107880 mm^3.
+        let part = json!({
+            "volume": 107880.0,
+            "volume_is_exact": true,
+            "bounding_box": {"x_min": 0.0, "x_max": 100.0, "y_min": 0.0, "y_max": 60.0, "z_min": 0.0, "z_max": 30.0},
+            "faces": [
+                {
+                    "id": "F_step", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                    "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 10.0,
+                    "bbox": {"x_min": 40.0, "x_max": 98.0, "y_min": 0.0, "y_max": 60.0, "z_min": 10.0, "z_max": 10.0},
+                    "loops": [{"points": [[-10.0, -30.0], [48.0, -30.0], [48.0, 30.0], [-10.0, 30.0]]}]
+                },
+                {
+                    "id": "F_chamfer", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                    "outward_normal": {"x": 0.7071, "y": 0.0, "z": 0.7071}, "coordinate": 9.0,
+                    "bbox": {"x_min": 98.0, "x_max": 100.0, "y_min": 0.0, "y_max": 60.0, "z_min": 8.0, "z_max": 10.0}
+                },
+                {
+                    "id": "F_boss_top", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                    "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 30.0,
+                    "bbox": {"x_min": 0.0, "x_max": 40.0, "y_min": 0.0, "y_max": 60.0, "z_min": 30.0, "z_max": 30.0},
+                    "loops": [{"points": [[-50.0, -30.0], [-10.0, -30.0], [-10.0, 30.0], [-50.0, 30.0]]}]
+                }
+            ]
+        });
+        let review = json!({
+            "stock": {
+                "length": 104.0, "width": 64.0, "height": 34.0,
+                "datums": {"stock_frame": "part_centered_mm", "stock_top_mm": 17.0, "stock_bottom_mm": -17.0}
+            },
+            "finished_envelope": {"length": 100.0, "width": 60.0, "height": 30.0, "center_mm": {"x": 50.0, "y": 30.0, "z": 15.0}},
+            "operations": [
+                {"id": "op10_datum_face", "operation_type": "face_mill", "status": "ready",
+                 "params": {"face_selector": ">Z", "depth": 2.0}, "native_operations": [{"tool": {"diameter_mm": 50.0, "reach_mm": 40.0}}]},
+                {"id": "op14_level_rough_1", "operation_type": "level_rough", "status": "ready",
+                 "params": {"face_selector": ">Z", "depth": 20.0, "levels": [{"id": "F_step", "axis": "z", "depth": 20.0}],
+                            "rest_tools": [{"diameter_mm": 10.0, "reach_mm": 35.0, "label": "D10", "tool": {"catalog_id": "CAT-10", "diameter_mm": 10.0}}]},
+                 "native_operations": [{"tool": {"diameter_mm": 16.0, "reach_mm": 40.0}}]},
+                {"id": "op50_final_envelope", "operation_type": "finish_envelope", "status": "ready",
+                 "params": {"face_selector": ">Z", "depth": 30.0, "profile": {"type": "rect", "length": 100.0, "width": 60.0}},
+                 "native_operations": [{"tool": {"diameter_mm": 16.0, "reach_mm": 40.0}}]},
+                {"id": "op12_bottom_face", "operation_type": "face_mill", "status": "ready",
+                 "params": {"face_selector": "<Z", "depth": 2.0}, "native_operations": [{"tool": {"diameter_mm": 50.0, "reach_mm": 40.0}}]}
+            ]
+        });
+        let doc = build_step_document(&review, &part, None).unwrap();
+        let fast = fast_review_check(&review, &part, None).unwrap();
+        assert_eq!(fast.volume_balance["no_volume_rule"], json!([]));
+        let share = fast.volume_balance["unexplained_share"].as_f64().unwrap();
+        let mm3 = fast.volume_balance["unexplained_mm3"].as_f64().unwrap();
+        assert!(
+            share <= UNEXPLAINED_SHARE_LIMIT || mm3 <= UNEXPLAINED_MM3_LIMIT,
+            "chamfered stepped jaw must not leave phantom perimeter wall stock: share={share}, mm3={mm3}, doc={}",
+            doc["unexplained_mm3"]
+        );
+    }
+
+    #[test]
+    fn outside_profile_rest_pass_cleans_shallow_upper_step_notch_while_deep_notch_stays_flagged() {
+        // Reproduces PT-008866 (#2302): 35 mm tall block with a 4.5 mm wide x 6 mm deep perimeter notch
+        // in the upper Z=25..35 step (depth 10 mm from top). Primary Ø16 mill cannot enter the 4.5 mm notch,
+        // while a Ø4 rest mill (reach 15 mm < 35 mm total height, >= 10 mm upper band) CAN clean it.
+        let notched_poly = json!([
+            [-50.0, -30.0], [50.0, -30.0], [50.0, 30.0],
+            [2.25, 30.0], [2.25, 14.0], [-2.25, 14.0], [-2.25, 30.0],
+            [-50.0, 30.0]
+        ]);
+        let part_stepped = json!({
+            "volume": 200000.0,
+            "volume_is_exact": true,
+            "bounding_box": {"x_min": 0.0, "x_max": 100.0, "y_min": 0.0, "y_max": 60.0, "z_min": 0.0, "z_max": 35.0},
+            "faces": [
+                {
+                    "id": "F_top", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                    "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 35.0,
+                    "bbox": {"x_min": 0.0, "x_max": 100.0, "y_min": 0.0, "y_max": 60.0, "z_min": 35.0, "z_max": 35.0},
+                    "loops": [{"points": notched_poly}]
+                },
+                {
+                    "id": "F_step", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                    "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 25.0,
+                    "bbox": {"x_min": 0.0, "x_max": 100.0, "y_min": 0.0, "y_max": 60.0, "z_min": 25.0, "z_max": 25.0}
+                }
+            ]
+        });
+        let review_stepped = json!({
+            "stock": {
+                "length": 104.0, "width": 64.0, "height": 35.0,
+                "datums": {"stock_frame": "part_centered_mm", "stock_top_mm": 17.5, "stock_bottom_mm": -17.5}
+            },
+            "finished_envelope": {"length": 100.0, "width": 60.0, "height": 35.0, "center_mm": {"x": 50.0, "y": 30.0, "z": 17.5}},
+            "operations": [
+                {
+                    "id": "op50_final_envelope", "operation_type": "finish_envelope", "status": "ready",
+                    "label": "Cut outside profile",
+                    "params": {
+                        "face_selector": ">Z", "depth": 10.0, "two_sided": false,
+                        "profile": {"type": "polygon", "points": notched_poly},
+                        "rest_tools": [{"diameter_mm": 4.0, "reach_mm": 15.0, "label": "D4", "tool": {"catalog_id": "CAT-4", "diameter_mm": 4.0}}]
+                    },
+                    "native_operations": [{"tool": {"diameter_mm": 16.0, "reach_mm": 40.0}}]
+                }
+            ]
+        });
+        let fast_stepped = fast_review_check(&review_stepped, &part_stepped, None).unwrap();
+        assert!(
+            fast_stepped.staying_steps.is_empty(),
+            "shallow 10 mm upper notch must be cleaned by Ø4 (reach 15 mm) rest pass, got stays: {:?}",
+            fast_stepped.staying_steps
+        );
+        assert!(
+            fast_stepped.rest_by_step.iter().any(|(id, tools)| id == "op50_final_envelope"
+                && tools.iter().any(|t| t["diameter_mm"].as_f64() == Some(4.0))),
+            "expected Ø4 rest tool to be recorded on op50_final_envelope: {:?}",
+            fast_stepped.rest_by_step
+        );
+
+        // Full 35 mm deep notch with only a 15 mm reach Ø4 rest mill must STILL stay flagged (no threshold weakening).
+        let review_deep = json!({
+            "stock": {
+                "length": 104.0, "width": 64.0, "height": 35.0,
+                "datums": {"stock_frame": "part_centered_mm", "stock_top_mm": 17.5, "stock_bottom_mm": -17.5}
+            },
+            "finished_envelope": {"length": 100.0, "width": 60.0, "height": 35.0, "center_mm": {"x": 50.0, "y": 30.0, "z": 17.5}},
+            "operations": [
+                {
+                    "id": "op50_final_envelope", "operation_type": "finish_envelope", "status": "ready",
+                    "label": "Cut outside profile",
+                    "params": {
+                        "face_selector": ">Z", "depth": 35.0,
+                        "profile": {"type": "polygon", "points": notched_poly},
+                        "rest_tools": [{"diameter_mm": 4.0, "reach_mm": 15.0, "label": "D4", "tool": {"catalog_id": "CAT-4", "diameter_mm": 4.0}}]
+                    },
+                    "native_operations": [{"tool": {"diameter_mm": 16.0, "reach_mm": 40.0}}]
+                }
+            ]
+        });
+        let fast_deep = fast_review_check(&review_deep, &json!({
+            "bounding_box": part_stepped["bounding_box"],
+            "faces": [part_stepped["faces"][0]]
+        }), None).unwrap();
+        assert!(
+            !fast_deep.staying_steps.is_empty(),
+            "full-height 35 mm notch with only 15 mm reach Ø4 mill must remain flagged as staying material"
+        );
     }
 }
