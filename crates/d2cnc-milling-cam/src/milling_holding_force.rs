@@ -21,12 +21,13 @@ pub const STRAP_LEVER_SHARE: f64 = 0.5;
 pub const ASSUMED_STUD_MM: f64 = 16.0;
 pub const ASSUMED_STRAP_FORCE_N: f64 = 10_000.0;
 pub const VISE_KN_PER_NM: f64 = 0.3;
-pub const YOUNGS_MODULUS_MPA: [(&str, f64); 19] = [
+pub const YOUNGS_MODULUS_MPA: [(&str, f64); 23] = [
     ("steel", 200_000.0), ("mild_steel", 200_000.0), ("carbon_steel", 200_000.0), ("alloy_steel", 205_000.0),
     ("tool_steel", 205_000.0), ("spring_steel", 205_000.0), ("stainless", 193_000.0),
     ("stainless_steel", 193_000.0), ("cast_iron", 110_000.0), ("aluminum", 69_000.0), ("aluminium", 69_000.0),
     ("brass", 100_000.0), ("bronze", 110_000.0), ("copper", 117_000.0), ("titanium", 114_000.0),
-    ("magnesium", 45_000.0), ("zinc", 100_000.0), ("nickel", 200_000.0), ("plastic", 3_000.0),
+    ("magnesium", 45_000.0), ("zinc", 100_000.0), ("nickel", 200_000.0), ("fr4", 20_000.0),
+    ("g10", 20_000.0), ("composite", 18_000.0), ("ptfe", 500.0), ("plastic", 3_000.0),
 ];
 pub const DEFAULT_YOUNGS_MPA: f64 = 69_000.0;
 pub const GRAVITY: f64 = 9.81;

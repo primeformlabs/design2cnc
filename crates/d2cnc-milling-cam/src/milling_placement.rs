@@ -1297,6 +1297,14 @@ pub fn least_force_grip(vise: &Value, force: &Value, size: (f64, f64), height: f
 
 pub const MIN_THIN_VISE_GRIP_MM: f64 = 3.0;
 pub const THIN_VISE_GRIP_SHARE: f64 = 0.4;
+/// Minimum step-jaw vise grip height (mm) for thin plates (<= `THIN_PLATE_MAX_HEIGHT_MM`).
+pub const STEP_JAW_MIN_GRIP_MM: f64 = 1.5;
+/// Maximum workpiece thickness (mm) treated as a thin plate for step-jaw / sacrificial-carrier vise
+/// gripping and custom-fixture fallback when standard vise/clamp holding is impossible.
+pub const THIN_PLATE_MAX_HEIGHT_MM: f64 = 6.0;
+/// Sacrificial carrier base height (mm) gripped in the vise below a Setup 1 part whose outside
+/// profile cuts full depth through the raw stock (e.g. thin plates and curved ring halves).
+pub const SACRIFICIAL_CARRIER_GRIP_MM: f64 = 5.0;
 
 // py: backend/app/services/milling_placement.py::_min_vise_grip @ 63f283bc7062
 pub fn _min_vise_grip(height: f64, values: &Value) -> ScResult<f64> {
@@ -1304,7 +1312,48 @@ pub fn _min_vise_grip(height: f64, values: &Value) -> ScResult<f64> {
     if grip > placement_default("vise_grip_mm") + EPS {
         return Ok(grip);
     }
-    Ok(py_min2(grip, py_max2(MIN_THIN_VISE_GRIP_MM, py_round(THIN_VISE_GRIP_SHARE * height, 3))))
+    let floor = if height <= THIN_PLATE_MAX_HEIGHT_MM + EPS {
+        STEP_JAW_MIN_GRIP_MM
+    } else {
+        MIN_THIN_VISE_GRIP_MM
+    };
+    Ok(py_min2(grip, py_max2(floor, py_round(THIN_VISE_GRIP_SHARE * height, 3))))
+}
+
+/// True when `setup` is Setup 1 (`rank == 1`) gripping unmachined rectangular raw stock in the vise
+/// (no earlier setups have machined away the flat outer stock walls, and the blank is not explicitly
+/// a pre-cut non-rectangular laser/gas blank or turned part).
+pub fn is_setup1_raw_stock(setup: &Value) -> bool {
+    if rank_of(setup).unwrap_or(0) != 1 {
+        return false;
+    }
+    if truthy(get(setup, "turned_part")) || truthy(get(setup, "precut_blank")) {
+        return false;
+    }
+    if !as_list(get(setup, "grip_outlines")).is_empty() {
+        return false;
+    }
+    for key in ["stock_source", "blank_kind"] {
+        let src = lower(get(setup, key));
+        if matches!(src.as_str(), "laser_blank" | "gas_cut" | "gas_cut_blank" | "precut_blank") {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when a jaw-adjacent cut region on a non-thin block sweeps substantially past the stock's
+/// jaw walls (e.g. an oversized face mill sweeping across a narrow thick block into the jaws).
+fn has_oversized_jaw_sweep(boxes: &[Bx], depths: &[f64], half_jaw: f64, half_v: f64, height: f64) -> bool {
+    if height <= THIN_PLATE_MAX_HEIGHT_MM + EPS {
+        return false;
+    }
+    boxes.iter().zip(depths).any(|(bx, &depth)| {
+        bx[0] < half_jaw - EPS
+            && bx[1] > -half_jaw + EPS
+            && (bx[2] < -half_v - 0.5 || bx[3] > half_v + 0.5)
+            && depth > 0.5 * height
+    })
 }
 
 /// The cut depths at the jaws (``at_jaws`` of ``_vise_grip`` and ``_soft_jaw_holding``).
@@ -1322,6 +1371,23 @@ fn at_jaws_of(boxes: &[Bx], depths: &[f64], half_jaw: f64, half_v: f64) -> Vec<f
 pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], depths: &[f64], values: &Value, force: Option<&Value>,
                   density: Option<f64>, modulus: Option<f64>, section: Option<SectionFn>, form_fit: bool)
                   -> ScResult<(Option<f64>, Option<String>, Option<Value>)> {
+    _vise_grip_with_options(vise, size, height, boxes, depths, values, force, density, modulus, section, form_fit, false)
+}
+
+fn _vise_grip_with_options(
+    vise: &Value,
+    size: (f64, f64),
+    height: f64,
+    boxes: &[Bx],
+    depths: &[f64],
+    values: &Value,
+    force: Option<&Value>,
+    density: Option<f64>,
+    modulus: Option<f64>,
+    section: Option<SectionFn>,
+    form_fit: bool,
+    allow_carrier_stock: bool,
+) -> ScResult<(Option<f64>, Option<String>, Option<Value>)> {
     let density = density.unwrap_or(DEFAULT_DENSITY_G_CM3);
     let mut size = size;
     let (grip, clearance) = (_min_vise_grip(height, values)?, fget(values, "jaw_clearance_mm", 0.0)?);
@@ -1330,7 +1396,28 @@ pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], dep
     let at_jaws = at_jaws_of(boxes, depths, half_jaw, half_v);
     let deepest = fmax(&at_jaws).unwrap_or(0.0);
     let gap = if !at_jaws.is_empty() { clearance } else { 0.0 };
-    let held = py_min2(jaw, height - deepest - gap);
+    let mut held = py_min2(jaw, height - deepest - gap);
+    let mut effective_height = height;
+    let mut carrier_mm: Option<f64> = None;
+    let mut using_step_jaws = false;
+
+    if held < grip - EPS {
+        let full_depth_cut = deepest >= height - 0.5;
+        let can_use_carrier = allow_carrier_stock
+            && !form_fit
+            && !has_oversized_jaw_sweep(boxes, depths, half_jaw, half_v, height)
+            && (height <= THIN_PLATE_MAX_HEIGHT_MM + EPS || full_depth_cut);
+        if can_use_carrier {
+            let carrier_grip = py_min2(jaw, py_max2(grip, SACRIFICIAL_CARRIER_GRIP_MM));
+            let carrier_gap = py_max2(gap, clearance);
+            if carrier_grip >= grip - EPS {
+                held = carrier_grip;
+                effective_height = height + carrier_gap + carrier_grip;
+                carrier_mm = Some(carrier_grip);
+            }
+        }
+    }
+
     if held < grip - EPS {
         return Ok((
             None,
@@ -1344,10 +1431,15 @@ pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], dep
             None,
         ));
     }
+
+    if carrier_mm.is_none() && held < MIN_THIN_VISE_GRIP_MM - EPS {
+        using_step_jaws = true;
+    }
+
     let mut record: Option<Value> = None;
     match force {
         None => {
-            let reason = vise_tipping_reason((py_min2(size.0, ff(vise, "jaw_width")?), size.1), height, held,
+            let reason = vise_tipping_reason((py_min2(size.0, ff(vise, "jaw_width")?), size.1), effective_height, held,
                                              fg(vise, "clamp_force_n", VISE_CLAMP_FORCE_N)?, values)?;
             if let Some(r) = reason {
                 if !r.is_empty() {
@@ -1358,7 +1450,7 @@ pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], dep
         Some(force) => {
             let mut contact: Option<f64> = None;
             let shape = match section {
-                Some(f) if !form_fit => f(held)?,
+                Some(f) if !form_fit && carrier_mm.is_none() => f(held)?,
                 _ => None,
             };
             let mut grip_box: Option<Vec<f64>> = None;
@@ -1376,12 +1468,19 @@ pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], dep
                     size = (py_min2(size.0, x1 - x0), y1 - y0);
                 }
             }
-            let mut rec = vise_force_checks(vise, force, size, height, held, values, density, modulus, contact, form_fit)?;
+            let mut rec = vise_force_checks(vise, force, size, effective_height, held, values, density, modulus, contact, form_fit)?;
             set(&mut rec, "jaw_opening_mm", vf(py_round(size.1, 3)));
             if let Some(g) = &grip_box {
                 if !g.is_empty() {
                     set(&mut rec, "grip_box_mm", vfl(g));
                 }
+            }
+            if let Some(carrier) = carrier_mm {
+                set(&mut rec, "sacrificial_carrier_mm", vf(py_round(carrier, 1)));
+                set(&mut rec, "carrier_stock_height_mm", vf(py_round(effective_height, 1)));
+            }
+            if using_step_jaws {
+                set(&mut rec, "step_jaws", json!(true));
             }
             if !truthy(idx(&rec, "ok")?) {
                 let text = holding_force::failure_text(&rec, if form_fit { "soft jaws" } else { "vise" })?;
@@ -1393,7 +1492,12 @@ pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], dep
     if !truthy(get(vise, "jaw_height")) {
         return Ok((None, None, record));
     }
-    Ok((Some(py_round(py_max2(0.0, jaw - (height - deepest - gap)), 1)), None, record))
+    let parallels_needed = if carrier_mm.is_some() {
+        py_round(py_max2(0.0, jaw - held), 1)
+    } else {
+        py_round(py_max2(0.0, jaw - (height - deepest - gap)), 1)
+    };
+    Ok((Some(parallels_needed), None, record))
 }
 
 // py: backend/app/services/milling_placement.py::_vise_on_table @ 42ed68458feb
@@ -1676,8 +1780,9 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
         let m = fg(setup, "youngs_modulus_mpa", 0.0)?;
         if m != 0.0 { Some(m) } else { None }
     };
+    let raw_stock_setup1 = is_setup1_raw_stock(setup);
     let mut outline_items: Vec<Value> = as_list(get(setup, "grip_outlines")).to_vec();
-    if truthy(get(setup, "workpiece_outline")) {
+    if truthy(get(setup, "workpiece_outline")) && !raw_stock_setup1 {
         outline_items.push(obj(vec![("points", setup["workpiece_outline"].clone()), ("depth_mm", vf(height)), ("from", s("same"))]));
     }
     let outlines = Value::Array(outline_items);
@@ -1688,8 +1793,10 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
     let holder = fg(&values, "holder_diameter_mm", placement_default("holder_diameter_mm"))?;
     let mut station_reason: Option<Value> = None;
     if py_eq(get(setup, "holding"), &s("vise")) && truthy(get(kit, "station")) {
-        let at_station = _station_vise(&kit["station"], kit, layout, &values, &regions, (u, v, height), &outlines, &force, density,
-                                       modulus, turn_check)?;
+        let at_station = _station_vise_with_options(
+            &kit["station"], kit, layout, &values, &regions, (u, v, height), &outlines, &force, density,
+            modulus, turn_check, raw_stock_setup1,
+        )?;
         if py_eq(get(&at_station, "status"), &s("placed")) {
             return Ok(at_station);
         }
@@ -1788,8 +1895,9 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     reasons.push("The vise body does not fit on the table on a T-slot line where the spindle reaches the cuts.".into());
                     continue;
                 }
-                let (parallels, reason, record) =
-                    _vise_grip(vise, size, height, &boxes, &depths, &values, Some(&force), Some(density), modulus, Some(&section_fn), false)?;
+                let (parallels, reason, record) = _vise_grip_with_options(
+                    vise, size, height, &boxes, &depths, &values, Some(&force), Some(density), modulus, Some(&section_fn), false, raw_stock_setup1,
+                )?;
                 if let Some(reason) = reason.filter(|r| !r.is_empty()) {
                     add_kind(&mut kinds, if record.is_some() {
                         "force"
@@ -1802,8 +1910,12 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     continue;
                 }
                 let y = valid_slots[0];
+                let effective_height = record
+                    .as_ref()
+                    .and_then(|r| _number(get(r, "carrier_stock_height_mm")))
+                    .unwrap_or(height);
                 let top = if truthy(get(vise, "height")) && truthy(get(vise, "jaw_height")) {
-                    Some(ff(vise, "height")? - ff(vise, "jaw_height")? + parallels.unwrap_or(0.0) + height)
+                    Some(ff(vise, "height")? - ff(vise, "jaw_height")? + parallels.unwrap_or(0.0) + effective_height)
                 } else {
                     None
                 };
@@ -1823,8 +1935,18 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     ("stock_top_mm", opt_v(top.map(|t| py_round(t, 1)))),
                 ]);
                 placed = merge(&[&placed, &_vise_station(vise, record.as_ref())?]);
+                if let Some(rec) = record.as_ref() {
+                    if let Some(carrier) = _number(get(rec, "sacrificial_carrier_mm")) {
+                        set(&mut placed, "sacrificial_carrier_mm", vf(py_round(carrier, 1)));
+                        set(&mut placed, "carrier_stock_height_mm", vf(py_round(effective_height, 1)));
+                        assumed.push("sacrificial carrier stock in vise".into());
+                    }
+                    if truthy(get(rec, "step_jaws")) {
+                        set(&mut placed, "step_jaws", json!(true));
+                    }
+                }
                 if !assumed.is_empty() {
-                    set(&mut placed, "assumed", vstrs(&assumed));
+                    set(&mut placed, "assumed", vstrs(&fromkeys(assumed)));
                 }
                 if let Some(reason) = station_reason.as_ref().filter(|r| truthy(r)) {
                     set(&mut placed, "vise_station", json!(false));
@@ -2004,14 +2126,17 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
             Held::Placed(placed) => found.push((3.5, placed)),
         }
     }
+    let mut unreleasable_best: Option<Value> = None;
     if !found.is_empty() {
-        let mut best = 0;
-        for i in 1..found.len() {
-            if found[i].0 < found[best].0 {
-                best = i;
-            }
+        found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(pos) = found.iter().position(|(_, p)| release_rule_reason(p).is_none()) {
+            return Ok(found.remove(pos).1);
         }
-        return Ok(found.swap_remove(best).1);
+        let candidate = found.remove(0).1;
+        if let Some(rule_why) = release_rule_reason(&candidate) {
+            reasons.push(rule_why);
+        }
+        unreleasable_best = Some(candidate);
     }
     let reach = "The cuts do not fit in the area that the spindle reaches with the workpiece on the table.";
     let holding: Vec<String> = fromkeys(reasons.iter().filter(|item| item.as_str() != reach).cloned());
@@ -2024,7 +2149,19 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
     };
     let is_turned_part = truthy(get(setup, "turned_part"));
     let setup_needs_fixture = py_eq(get(setup, "holding"), &s("needs_fixture"));
-    if fallback && (is_turned_part || setup_needs_fixture) && !holding.is_empty() {
+    if py_eq(get(&force, "source"), &s("assumed")) && kinds_has(&kinds, "force") && !is_turned_part && !setup_needs_fixture {
+        let free = place_setup(setup, layout, kit, &values, jaw_tools, Some(&*NO_FORCE), Some(false), turn_check)?;
+        if py_eq(get(&free, "status"), &s("placed")) {
+            return with_assumed_force(&free, &force, &reason);
+        }
+    }
+    let is_thin_plate = height <= THIN_PLATE_MAX_HEIGHT_MM + EPS;
+    let vise_genuinely_unholdable = is_turned_part
+        || setup_needs_fixture
+        || kinds_has(&kinds, "grip_faces")
+        || kinds_has(&kinds, "force")
+        || is_thin_plate;
+    if fallback && vise_genuinely_unholdable && !holding.is_empty() {
         if let Some(centre) = centre_0 {
             let item_label = if is_turned_part {
                 "fixture for the turned part"
@@ -2041,6 +2178,7 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                 ("clampings", json!([])),
                 ("stock_top_mm", vf(py_round(height, 1))),
                 ("fixture_reason", s(&reason)),
+                ("custom_fixture_review", json!(true)),
                 ("needs", json!([{"item": item_label, "count": 1, "action": "make"}])),
                 ("holding_force", record),
                 ("assumed", json!([item_label])),
@@ -2052,6 +2190,9 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
         if py_eq(get(&free, "status"), &s("placed")) {
             return with_assumed_force(&free, &force, &reason);
         }
+    }
+    if let Some(candidate) = unreleasable_best {
+        return Ok(candidate);
     }
     let customer_kinds: Vec<&str> = if !holding.is_empty() { kinds.iter().copied().filter(|k| *k != "reach").collect() } else { vec!["reach"] };
     Ok(obj(vec![("status", s("no_placement")), ("reason", s(&reason)), ("customer_reason", s(customer_reason(&customer_kinds)))]))
@@ -2095,6 +2236,23 @@ fn choose_parallels_call(needed: f64, parallels: &Value) -> ScResult<Option<Valu
 pub fn _station_vise(station: &Value, kit: &Value, layout: &Value, values: &Value, regions: &[Value], dims: (f64, f64, f64),
                      outlines: &Value, force: &Value, density: f64, modulus: Option<f64>,
                      turn_check: Option<&dyn Fn(&Value) -> ScResult<Option<String>>>) -> ScResult<Value> {
+    _station_vise_with_options(station, kit, layout, values, regions, dims, outlines, force, density, modulus, turn_check, false)
+}
+
+fn _station_vise_with_options(
+    station: &Value,
+    kit: &Value,
+    layout: &Value,
+    values: &Value,
+    regions: &[Value],
+    dims: (f64, f64, f64),
+    outlines: &Value,
+    force: &Value,
+    density: f64,
+    modulus: Option<f64>,
+    turn_check: Option<&dyn Fn(&Value) -> ScResult<Option<String>>>,
+    allow_carrier_stock: bool,
+) -> ScResult<Value> {
     let (u, v, height) = dims;
     let lay_ = lay(layout)?;
     let vises: Vec<Value> = as_list(get(kit, "vises")).to_vec();
@@ -2151,8 +2309,9 @@ pub fn _station_vise(station: &Value, kit: &Value, layout: &Value, values: &Valu
         for region in regions {
             depths.push(fg(region, "depth_mm", height)?);
         }
-        let (needed, reason, record) =
-            _vise_grip(&vise, size, height, &boxes, &depths, values, Some(force), Some(density), modulus, Some(&section_fn), false)?;
+        let (needed, reason, record) = _vise_grip_with_options(
+            &vise, size, height, &boxes, &depths, values, Some(force), Some(density), modulus, Some(&section_fn), false, allow_carrier_stock,
+        )?;
         if let Some(reason) = reason.filter(|r| !r.is_empty()) {
             reasons.push(reason);
             continue;
@@ -2229,9 +2388,18 @@ pub fn _station_vise(station: &Value, kit: &Value, layout: &Value, values: &Valu
             ));
             continue;
         }
-        let top = if truthy(get(&vise, "height")) { Some(ff(&vise, "height")? - jaw_f + lift + height) } else { None };
+        let effective_height = record
+            .as_ref()
+            .and_then(|r| _number(get(r, "carrier_stock_height_mm")))
+            .unwrap_or(height);
+        let top = if truthy(get(&vise, "height")) { Some(ff(&vise, "height")? - jaw_f + lift + effective_height) } else { None };
         let mut assumed = strs(get(&vise, "assumed"));
         assumed.extend(strs(get(station, "assumed")));
+        if let Some(rec) = record.as_ref() {
+            if _number(get(rec, "sacrificial_carrier_mm")).is_some() {
+                assumed.push("sacrificial carrier stock in vise".into());
+            }
+        }
         if truthy(get(&pair, "assumed")) {
             assumed.push("parallels heights".into());
         }
@@ -2269,6 +2437,15 @@ pub fn _station_vise(station: &Value, kit: &Value, layout: &Value, values: &Valu
         pairs.push(("stock_top_mm", opt_v(top.map(|t| py_round(t, 1)))));
         let mut placed = obj(pairs);
         placed = merge(&[&placed, &_vise_station(&vise, record.as_ref())?]);
+        if let Some(rec) = record.as_ref() {
+            if let Some(carrier) = _number(get(rec, "sacrificial_carrier_mm")) {
+                set(&mut placed, "sacrificial_carrier_mm", vf(py_round(carrier, 1)));
+                set(&mut placed, "carrier_stock_height_mm", vf(py_round(effective_height, 1)));
+            }
+            if truthy(get(rec, "step_jaws")) {
+                set(&mut placed, "step_jaws", json!(true));
+            }
+        }
         if !assumed.is_empty() {
             set(&mut placed, "assumed", vstrs(&fromkeys(assumed)));
         }
@@ -3005,7 +3182,16 @@ pub fn _soft_jaw_holding(size: (f64, f64), height: f64, layout: &Lay, vises: &[V
         depths.push(fg(region, "depth_mm", height)?);
     }
     let e = empty();
-    let grip_outlines = get(or(setup, &e), "grip_outlines");
+    let mut outline_items: Vec<Value> = as_list(get(or(setup, &e), "grip_outlines")).to_vec();
+    if truthy(get(or(setup, &e), "workpiece_outline")) && !is_setup1_raw_stock(or(setup, &e)) {
+        outline_items.push(obj(vec![
+            ("points", get(or(setup, &e), "workpiece_outline").clone()),
+            ("depth_mm", vf(height)),
+            ("from", s("same")),
+        ]));
+    }
+    let grip_outlines_val = Value::Array(outline_items);
+    let grip_outlines = &grip_outlines_val;
     let mut reasons: Vec<String> = vec![];
     for vise in vises {
         if size.1 > ff(vise, "opening")? + EPS {
@@ -3883,6 +4069,19 @@ pub fn with_placements(setups: Option<Vec<Value>>, placements: Option<&[Value]>,
             ("placement_holding", idx(placed, "holding")?.clone()),
             ("clampings", json!(std::cmp::max(as_list(idx(placed, "clampings")?).len(), 1))),
         ];
+        if py_eq(idx(placed, "holding")?, &s("fixture")) {
+            pairs.push(("holding", s("needs_fixture")));
+            pairs.push(("custom_fixture_review", json!(true)));
+            if truthy(get(placed, "fixture_reason")) {
+                pairs.push(("fixture_reason", get(placed, "fixture_reason").clone()));
+            }
+        }
+        if truthy(get(placed, "sacrificial_carrier_mm")) {
+            pairs.push(("sacrificial_carrier_mm", get(placed, "sacrificial_carrier_mm").clone()));
+        }
+        if truthy(get(placed, "step_jaws")) {
+            pairs.push(("step_jaws", json!(true)));
+        }
         if truthy(get(limited, "limited_from_n")) {
             pairs.push(("force_limited", json!(true)));
         }
@@ -4164,6 +4363,17 @@ pub fn placement_text(entry: &Value) -> ScResult<Option<String>> {
             gv(at(blank, 0)?)?,
             gv(at(blank, 1)?)?,
             gv(at(blank, 2)?)?
+        )));
+    }
+    if holding == "fixture" {
+        let why = if truthy(get(entry, "fixture_reason")) {
+            format!(" ({})", py_str(get(entry, "fixture_reason")))
+        } else {
+            String::new()
+        };
+        return Ok(Some(format!(
+            "Mount the custom fixture for this setup on the table with the workpiece centre at X {x} Y {y} mm and its {} mm side along X.{why}",
+            gf(along_x)
         )));
     }
     let text = format!(

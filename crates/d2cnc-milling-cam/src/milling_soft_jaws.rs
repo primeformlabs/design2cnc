@@ -172,7 +172,8 @@ pub fn _turned(point: &[f64], rotation: i64) -> Pt {
 
 // py: backend/app/services/milling_soft_jaws.py::grip_section @ 7ac32b36584b
 pub fn grip_section(size: (f64, f64), outlines: Option<&[Value]>, depth: f64, height: f64, rotation: i64) -> ScResult<Geom> {
-    let mut section = rc(shapely::box_(-size.0 / 2.0, -size.1 / 2.0, size.0 / 2.0, size.1 / 2.0, true)?);
+    let (su, sv) = if (rotation.rem_euclid(360) / 90) % 2 == 1 { (size.1, size.0) } else { size };
+    let mut section = rc(shapely::box_(-su / 2.0, -sv / 2.0, su / 2.0, sv / 2.0, true)?);
     for outline in outlines.unwrap_or(&[]) {
         let reach = _number(get(outline, "depth_mm")).unwrap_or(0.0);
         let needed = if py_eq(get(outline, "from"), &json!("opposite")) { depth } else { height };
