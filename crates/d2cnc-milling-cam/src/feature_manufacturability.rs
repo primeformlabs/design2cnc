@@ -3060,10 +3060,12 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
                 .map_or(true, Vec::is_empty);
             let raw_u_mm3 = balance.get("unexplained_mm3").and_then(Value::as_f64).unwrap_or(0.0);
             let raw_u_share = balance.get("unexplained_share").and_then(Value::as_f64).unwrap_or(0.0);
-            let credited_sinker_mm3 = if balance.get("sinker_edm_mm3").and_then(Value::as_f64).is_some() {
-                // Already accounted for by `milling_step_document`.
-                0.0
-            } else {
+            let already_credited_mm3 = balance
+                .get("sinker_edm_mm3")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let total_sinker_mm3 = {
                 let cov = input
                     .preview
                     .get("coverage")
@@ -3100,6 +3102,7 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
                     0.0
                 }
             };
+            let credited_sinker_mm3 = (total_sinker_mm3 - already_credited_mm3).max(0.0);
             let u_mm3 = (raw_u_mm3 - credited_sinker_mm3).max(0.0);
             let u_share = if credited_sinker_mm3 > 0.0 && raw_u_mm3 > 0.0 {
                 let stock_mm3 = balance.get("stock_mm3").and_then(Value::as_f64).unwrap_or(0.0);

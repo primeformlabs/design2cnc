@@ -3046,6 +3046,15 @@ fn _sinker_edm_volume_mm3(review: &Value, edm_features: Option<&Value>) -> f64 {
     if handoff_sum > 0.0 {
         return handoff_sum;
     }
+    // If coverage is populated (i.e. post-edm_handover_plan) and has no active sinker_edm face
+    // methods (e.g. non-conductive FR-4/PTFE or SEDM disabled), never credit raw edm_features.
+    if is_dict(coverage) && truthy(coverage) {
+        let has_sinker_face = as_dict(get(coverage, "edm_face_methods"))
+            .is_some_and(|m| m.values().any(|v| v.as_str() == Some("sinker_edm")));
+        if !has_sinker_face {
+            return 0.0;
+        }
+    }
     let mut edm_sum = 0.0f64;
     for feat in as_list(edm_features.unwrap_or(&NONE)) {
         let method = get_str(feat, "method").or_else(|| get_str(feat, "process"));

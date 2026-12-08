@@ -1205,6 +1205,7 @@ fn build_math_review_impl(
                          "completed_operations": operations.len(), "total_operations": operations.len()}));
     }
     let result_operations = json!({"stock": stock, "finished_envelope": get(&plan, "finished_envelope"),
+                                   "coverage": get(&plan, "coverage"),
                                    "operations": operations.clone()});
     let mut added_rest = false;
     let mut fast_staying_steps: Vec<Value> = Vec::new();
