@@ -14,7 +14,7 @@ use serde_json::Value;
 // py-diff: rc73 fixes deep internal fillet reach checks, fillet-bridged level-rough walls, 2D side-profile gap milling,
 // unobstructed through-pocket/side-corner approach selection, and tool/manufacturability alignment (PT-008767).
 // py-diff: rc76 prunes redundant side-setup level_rough ops after EDM handover (thin-wall Wire EDM handoff).
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-04.rc76";
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-08.rc77";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
