@@ -493,3 +493,254 @@ fn curved_ring_setup2_without_soft_jaw_plan_falls_back_to_custom_fixture() {
     assert_eq!(placements[1]["custom_fixture_review"], json!(true));
 }
 
+#[test]
+fn setup1_8mm_raw_stock_and_deep_profiles_use_sacrificial_carrier_in_vise() {
+    let machines = vec![vm11_machine_row()];
+    let fixtures = vm11_fixtures();
+
+    // 1. PT-009547 / PT-009548 (purge_ring_a/b, CuCrZr): 8 mm raw stock for ~4.5 mm curved ring half,
+    //    full-depth 8 mm outside-profile perimeter strips on Setup 1, curved Setup 2 (<Z).
+    let purge_ring = vec![
+        json!({
+            "rank": 1,
+            "face": ">Z",
+            "holding": "vise",
+            "workpiece_mm": {"length": 65.2, "width": 126.998, "height": 8.0},
+            "reach_mm": {"x": 65.2, "y": 126.998, "z": 8.0},
+            "faced_mm": 2.0,
+            "density_g_cm3": 8.96,
+            "cut_regions": [
+                {"box": [-32.6, 32.6, -63.499, 63.499], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 25.0},
+                {"box": [-32.6, 32.6, -63.499, -61.499], "depth_mm": 8.0, "divisible": true, "tool_diameter_mm": 25.0},
+                {"box": [-32.6, 32.6, 61.499, 63.499], "depth_mm": 8.0, "divisible": true, "tool_diameter_mm": 25.0},
+                {"box": [-32.6, -30.6, -61.499, 61.499], "depth_mm": 8.0, "divisible": true, "tool_diameter_mm": 25.0},
+                {"box": [30.6, 32.6, -61.499, 61.499], "depth_mm": 8.0, "divisible": true, "tool_diameter_mm": 25.0}
+            ]
+        }),
+        json!({
+            "rank": 2,
+            "face": "<Z",
+            "holding": "needs_fixture",
+            "workpiece_mm": {"length": 65.2, "width": 126.998, "height": 8.0},
+            "reach_mm": {"x": 65.2, "y": 126.998, "z": 3.0},
+            "faced_mm": 2.0,
+            "density_g_cm3": 8.96,
+            "cut_regions": [
+                {"box": [-32.6, 32.6, -63.499, 63.499], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 25.0},
+                {"box": [-30.6, 27.4, -58.299, 58.299], "depth_mm": 3.0, "divisible": true, "tool_diameter_mm": 25.0}
+            ]
+        }),
+    ];
+    let (reach_ring, blocker_ring) = milling_reach_check(
+        &machines,
+        Some(&purge_ring),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &Value::Null,
+        &Value::Null,
+    )
+    .expect("milling_reach_check purge_ring");
+    assert!(blocker_ring.is_none(), "PT-009547 purge_ring must not block: {blocker_ring:?}");
+    assert_eq!(reach_ring["status"], json!("fits"));
+    assert_eq!(reach_ring["placements"][0]["holding"], json!("vise"));
+    assert!(reach_ring["placements"][0]["sacrificial_carrier_mm"].as_f64().unwrap_or(0.0) >= 5.0);
+    assert_eq!(reach_ring["placements"][1]["holding"], json!("fixture"));
+    assert_eq!(reach_ring["placements"][1]["custom_fixture_review"], json!(true));
+
+    // 2. PT-009871 / PT-009873 (g10_column_pad / g10_washer, FR-4): 8 mm raw stock for 3 mm FR-4 plate.
+    for (name, len, wid) in [("PT-009871", 74.0, 104.0), ("PT-009873", 134.0, 134.0)] {
+        let fr4 = vec![json!({
+            "rank": 1,
+            "face": ">Z",
+            "holding": "vise",
+            "workpiece_mm": {"length": len, "width": wid, "height": 8.0},
+            "reach_mm": {"x": len, "y": wid, "z": 8.0},
+            "faced_mm": 5.0,
+            "density_g_cm3": 1.85,
+            "youngs_modulus_mpa": 20000.0,
+            "cut_regions": [
+                {"box": [-len / 2.0, len / 2.0, -wid / 2.0, wid / 2.0], "depth_mm": 5.0, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-len / 2.0, len / 2.0, -wid / 2.0, -wid / 2.0 + 2.0], "depth_mm": 8.0, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-len / 2.0, len / 2.0, wid / 2.0 - 2.0, wid / 2.0], "depth_mm": 8.0, "divisible": true, "tool_diameter_mm": 12.0}
+            ]
+        })];
+        let (reach, blocker) = milling_reach_check(
+            &machines,
+            Some(&fr4),
+            Some(&fixtures),
+            &json!({}),
+            None,
+            &Value::Null,
+            &Value::Null,
+        )
+        .expect("milling_reach_check FR-4");
+        assert!(blocker.is_none(), "{name} must not block: {blocker:?}");
+        assert_eq!(reach["placements"][0]["holding"], json!("vise"));
+        assert!(reach["placements"][0]["sacrificial_carrier_mm"].as_f64().unwrap_or(0.0) >= 5.0);
+    }
+
+    // 3. PT-010087 / PT-010111 (back_cap_roller / stop_cup_roller, D2): 43.081 mm deep cut in 47.598 mm
+    //    Setup 1 raw stock leaves only 3.517 mm < 5.0 mm grip -> uses sacrificial carrier in vise.
+    let roller = vec![json!({
+        "rank": 1,
+        "face": ">Z",
+        "holding": "vise",
+        "workpiece_mm": {"length": 50.0, "width": 64.0, "height": 47.598},
+        "reach_mm": {"x": 50.0, "y": 64.0, "z": 43.081},
+        "faced_mm": 2.0,
+        "density_g_cm3": 7.8,
+        "cut_regions": [
+            {"box": [-25.0, 25.0, -32.0, 32.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 25.0},
+            {"box": [-25.0, 25.0, -32.0, -30.0], "depth_mm": 41.598, "divisible": true, "tool_diameter_mm": 25.0},
+            {"box": [-25.0, 25.0, 30.0, 32.0], "depth_mm": 41.598, "divisible": true, "tool_diameter_mm": 25.0},
+            {"box": [-25.0, 25.0, -32.0, 32.0], "depth_mm": 43.081, "divisible": true, "tool_diameter_mm": 25.0}
+        ]
+    })];
+    let (reach_roller, blocker_roller) = milling_reach_check(
+        &machines,
+        Some(&roller),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &Value::Null,
+        &Value::Null,
+    )
+    .expect("milling_reach_check roller");
+    assert!(blocker_roller.is_none(), "PT-010087 Setup 1 deep profile must use sacrificial carrier: {blocker_roller:?}");
+    assert_eq!(reach_roller["placements"][0]["holding"], json!("vise"));
+    assert!(reach_roller["placements"][0]["sacrificial_carrier_mm"].as_f64().unwrap_or(0.0) >= 5.0);
+}
+
+#[test]
+fn setup1_raw_stock_ignores_populated_grip_outlines_unless_precut_blank() {
+    let machines = vec![vm11_machine_row()];
+    let fixtures = vm11_fixtures();
+    let ring = semicircle_ring_outline(55.0, 24);
+
+    // Setup 1 from rectangular raw stock with populated grip_outlines still treats stock as rectangular raw stock.
+    let setup1_raw = json!({
+        "rank": 1,
+        "face": ">Z",
+        "holding": "vise",
+        "workpiece_mm": {"length": 115.0, "width": 65.0, "height": 8.0},
+        "reach_mm": {"x": 115.0, "y": 65.0, "z": 8.0},
+        "density_g_cm3": 8.9,
+        "grip_outlines": [{"points": ring, "depth_mm": 8.0, "from": "same"}],
+        "cut_regions": [
+            {"box": [-57.5, 57.5, -32.5, 32.5], "divisible": true, "depth_mm": 8.0}
+        ]
+    });
+    assert!(is_setup1_raw_stock(&setup1_raw));
+
+    let (reach, blocker) = milling_reach_check(
+        &machines,
+        Some(&[setup1_raw]),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &Value::Null,
+        &Value::Null,
+    )
+    .expect("milling_reach_check setup1 raw with grip_outlines");
+    assert!(blocker.is_none(), "Setup 1 raw stock must not fail on populated grip_outlines: {blocker:?}");
+    assert_eq!(reach["placements"][0]["holding"], json!("vise"));
+
+    // Explicit pre-cut blank is NOT raw stock.
+    let precut = json!({
+        "rank": 1,
+        "face": ">Z",
+        "holding": "vise",
+        "stock_source": "laser_blank",
+        "workpiece_mm": {"length": 115.0, "width": 65.0, "height": 8.0},
+        "reach_mm": {"x": 115.0, "y": 65.0, "z": 8.0}
+    });
+    assert!(!is_setup1_raw_stock(&precut));
+}
+
+#[test]
+fn pt009972_setup4_deep_jaw_zone_cut_falls_back_to_custom_fixture() {
+    let machines = vec![vm11_machine_row()];
+    let fixtures = vm11_fixtures();
+    let rect_outline = json!([[-10.0, -9.0], [10.0, -9.0], [10.0, 9.0], [-10.0, 9.0]]);
+
+    // Exact PT-009972 (drain_pad, 316L) 4-setup geometry:
+    // Setup 1..3 hold in vise; Setup 4 (<Y) has 17.4–20 mm deep cuts on shrunk 18 mm block
+    // where standard vise jaws cannot grip 5 mm below the cut -> custom fixture, NOT cannot_reach.
+    let setups = vec![
+        json!({
+            "rank": 1,
+            "face": ">Z",
+            "holding": "vise",
+            "workpiece_mm": {"length": 24.0, "width": 22.0, "height": 20.0},
+            "reach_mm": {"x": 24.0, "y": 22.0, "z": 14.0},
+            "faced_mm": 2.0,
+            "density_g_cm3": 8.0,
+            "outlines": [{"points": rect_outline, "depth_mm": 14.0}],
+            "cut_regions": [
+                {"box": [-12.0, 12.0, -11.0, 11.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-12.0, 12.0, -11.0, -9.0], "depth_mm": 14.0, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-12.0, 12.0, 9.0, 11.0], "depth_mm": 14.0, "divisible": true, "tool_diameter_mm": 12.0}
+            ]
+        }),
+        json!({
+            "rank": 2,
+            "face": ">X",
+            "holding": "vise",
+            "workpiece_mm": {"length": 22.0, "width": 20.0, "height": 24.0},
+            "reach_mm": {"x": 9.73, "y": 9.73, "z": 10.01},
+            "density_g_cm3": 8.0,
+            "cut_regions": [
+                {"box": [-4.865, 4.865, -3.503, 6.227], "depth_mm": 7.0, "divisible": false, "tool": {"diameter_mm": 6.0, "flute_mm": 18.0, "holder_diameter_mm": 50.0, "stickout_mm": 30.0}}
+            ]
+        }),
+        json!({
+            "rank": 3,
+            "face": "<Z",
+            "holding": "vise",
+            "workpiece_mm": {"length": 24.0, "width": 22.0, "height": 20.0},
+            "reach_mm": {"x": 24.0, "y": 22.0, "z": 12.01},
+            "faced_mm": 3.275,
+            "density_g_cm3": 8.0,
+            "outlines": [{"points": rect_outline, "depth_mm": 6.5}],
+            "cut_regions": [
+                {"box": [-12.0, 12.0, -11.0, 11.0], "depth_mm": 3.275, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-6.4, 6.4, -6.4, 6.4], "depth_mm": 5.595, "divisible": false, "tool": {"diameter_mm": 12.8, "flute_mm": 88.2, "shank_diameter_mm": 12.8, "stickout_mm": 123.0}}
+            ]
+        }),
+        json!({
+            "rank": 4,
+            "face": "<Y",
+            "holding": "vise",
+            "workpiece_mm": {"length": 24.0, "width": 20.0, "height": 22.0},
+            "reach_mm": {"x": 24.0, "y": 14.957, "z": 20.0},
+            "density_g_cm3": 8.0,
+            "cut_regions": [
+                {"box": [-3.975, 3.975, -6.499, -6.338], "depth_mm": 14.975, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-10.0, 10.0, -7.363, -6.338], "depth_mm": 20.0, "divisible": true, "tool_diameter_mm": 12.0},
+                {"box": [-12.0, 12.0, -10.0, 4.957], "depth_mm": 17.401, "divisible": true, "tool_diameter_mm": 12.0}
+            ]
+        }),
+    ];
+
+    let (reach, blocker) = milling_reach_check(
+        &machines,
+        Some(&setups),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &Value::Null,
+        &Value::Null,
+    )
+    .expect("milling_reach_check PT-009972");
+    assert!(blocker.is_none(), "PT-009972 Setup 4 must fall back to custom fixture, not block: {blocker:?}");
+    assert_eq!(reach["status"], json!("fits"));
+    let placements = reach["placements"].as_array().expect("placements");
+    assert_eq!(placements.len(), 4);
+    assert_eq!(placements[0]["holding"], json!("vise"));
+    assert_eq!(placements[1]["holding"], json!("vise"));
+    assert_eq!(placements[2]["holding"], json!("vise"));
+    assert_eq!(placements[3]["holding"], json!("fixture"));
+    assert_eq!(placements[3]["custom_fixture_review"], json!(true));
+}
+

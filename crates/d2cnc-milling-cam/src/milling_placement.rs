@@ -1330,9 +1330,6 @@ pub fn is_setup1_raw_stock(setup: &Value) -> bool {
     if truthy(get(setup, "turned_part")) || truthy(get(setup, "precut_blank")) {
         return false;
     }
-    if !as_list(get(setup, "grip_outlines")).is_empty() {
-        return false;
-    }
     for key in ["stock_source", "blank_kind"] {
         let src = lower(get(setup, key));
         if matches!(src.as_str(), "laser_blank" | "gas_cut" | "gas_cut_blank" | "precut_blank") {
@@ -1342,8 +1339,10 @@ pub fn is_setup1_raw_stock(setup: &Value) -> bool {
     true
 }
 
-/// True when a jaw-adjacent cut region on a non-thin block sweeps substantially past the stock's
-/// jaw walls (e.g. an oversized face mill sweeping across a narrow thick block into the jaws).
+/// True when a single jaw-adjacent cut region on a non-thin block sweeps past BOTH opposing jaw
+/// walls simultaneously (e.g. an oversized Ø63 mm face mill sweeping across a 32 mm wide block
+/// into both vise jaws). A normal outside-profile perimeter strip along one edge never spans past
+/// both `-half_v` and `+half_v`.
 fn has_oversized_jaw_sweep(boxes: &[Bx], depths: &[f64], half_jaw: f64, half_v: f64, height: f64) -> bool {
     if height <= THIN_PLATE_MAX_HEIGHT_MM + EPS {
         return false;
@@ -1351,7 +1350,8 @@ fn has_oversized_jaw_sweep(boxes: &[Bx], depths: &[f64], half_jaw: f64, half_v: 
     boxes.iter().zip(depths).any(|(bx, &depth)| {
         bx[0] < half_jaw - EPS
             && bx[1] > -half_jaw + EPS
-            && (bx[2] < -half_v - 0.5 || bx[3] > half_v + 0.5)
+            && bx[2] < -half_v - 0.5
+            && bx[3] > half_v + 0.5
             && depth > 0.5 * height
     })
 }
@@ -1402,17 +1402,15 @@ fn _vise_grip_with_options(
     let mut using_step_jaws = false;
 
     if held < grip - EPS {
-        let full_depth_cut = deepest >= height - 0.5;
         let can_use_carrier = allow_carrier_stock
             && !form_fit
-            && !has_oversized_jaw_sweep(boxes, depths, half_jaw, half_v, height)
-            && (height <= THIN_PLATE_MAX_HEIGHT_MM + EPS || full_depth_cut);
+            && !has_oversized_jaw_sweep(boxes, depths, half_jaw, half_v, height);
         if can_use_carrier {
             let carrier_grip = py_min2(jaw, py_max2(grip, SACRIFICIAL_CARRIER_GRIP_MM));
             let carrier_gap = py_max2(gap, clearance);
             if carrier_grip >= grip - EPS {
                 held = carrier_grip;
-                effective_height = height + carrier_gap + carrier_grip;
+                effective_height = py_max2(height, deepest + carrier_gap + carrier_grip);
                 carrier_mm = Some(carrier_grip);
             }
         }
@@ -1752,6 +1750,8 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
     let e = empty();
     let workpiece = or(get(setup, "workpiece_mm"), &e);
     let (u, v, height) = (fg(workpiece, "length", 0.0)?, fg(workpiece, "width", 0.0)?, fg(workpiece, "height", 0.0)?);
+    let raw_wp = or(get(setup, "raw_workpiece_mm"), workpiece);
+    let (raw_u, raw_v) = (fg(raw_wp, "length", u)?, fg(raw_wp, "width", v)?);
     let regions: Vec<Value> = items_if_list(get(setup, "cut_regions")).iter().filter(|item| is_dict(item)).cloned().collect();
     if !(u != 0.0 && v != 0.0) || regions.is_empty() {
         return Ok(json!({"status": "not_checked", "reason": "no_cut_regions"}));
@@ -1781,7 +1781,11 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
         if m != 0.0 { Some(m) } else { None }
     };
     let raw_stock_setup1 = is_setup1_raw_stock(setup);
-    let mut outline_items: Vec<Value> = as_list(get(setup, "grip_outlines")).to_vec();
+    let mut outline_items: Vec<Value> = if raw_stock_setup1 {
+        vec![]
+    } else {
+        as_list(get(setup, "grip_outlines")).to_vec()
+    };
     if truthy(get(setup, "workpiece_outline")) && !raw_stock_setup1 {
         outline_items.push(obj(vec![("points", setup["workpiece_outline"].clone()), ("depth_mm", vf(height)), ("from", s("same"))]));
     }
@@ -1895,6 +1899,7 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     reasons.push("The vise body does not fit on the table on a T-slot line where the spindle reaches the cuts.".into());
                     continue;
                 }
+                let raw_half_v = if rotation == 0 { raw_v / 2.0 } else { raw_u / 2.0 };
                 let (parallels, reason, record) = _vise_grip_with_options(
                     vise, size, height, &boxes, &depths, &values, Some(&force), Some(density), modulus, Some(&section_fn), false, raw_stock_setup1,
                 )?;
@@ -1903,6 +1908,12 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                         "force"
                     } else if reason.starts_with(GRIP_FACE_WORDS) {
                         "grip_faces"
+                    } else if reason.starts_with("The cuts at the vise jaws are ") {
+                        if has_oversized_jaw_sweep(&boxes, &depths, ff(vise, "jaw_width")? / 2.0, py_max2(size.1 / 2.0, raw_half_v), height) {
+                            "jaw_collision"
+                        } else {
+                            "grip_depth"
+                        }
                     } else {
                         "other"
                     });
@@ -2156,10 +2167,12 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
         }
     }
     let is_thin_plate = height <= THIN_PLATE_MAX_HEIGHT_MM + EPS;
+    let has_jaw_collision = kinds_has(&kinds, "jaw_collision");
     let vise_genuinely_unholdable = is_turned_part
         || setup_needs_fixture
         || kinds_has(&kinds, "grip_faces")
         || kinds_has(&kinds, "force")
+        || (kinds_has(&kinds, "grip_depth") && !has_jaw_collision)
         || is_thin_plate;
     if fallback && vise_genuinely_unholdable && !holding.is_empty() {
         if let Some(centre) = centre_0 {
@@ -3182,8 +3195,13 @@ pub fn _soft_jaw_holding(size: (f64, f64), height: f64, layout: &Lay, vises: &[V
         depths.push(fg(region, "depth_mm", height)?);
     }
     let e = empty();
-    let mut outline_items: Vec<Value> = as_list(get(or(setup, &e), "grip_outlines")).to_vec();
-    if truthy(get(or(setup, &e), "workpiece_outline")) && !is_setup1_raw_stock(or(setup, &e)) {
+    let raw_stock_setup1 = is_setup1_raw_stock(or(setup, &e));
+    let mut outline_items: Vec<Value> = if raw_stock_setup1 {
+        vec![]
+    } else {
+        as_list(get(or(setup, &e), "grip_outlines")).to_vec()
+    };
+    if truthy(get(or(setup, &e), "workpiece_outline")) && !raw_stock_setup1 {
         outline_items.push(obj(vec![
             ("points", get(or(setup, &e), "workpiece_outline").clone()),
             ("depth_mm", vf(height)),
@@ -3745,10 +3763,16 @@ pub fn in_setup_frame(setup: &Value) -> ScResult<Option<Value>> {
     };
     let e = empty();
     let mut workpiece = or(get(setup, "workpiece_mm"), &e).clone();
+    let mut raw_workpiece = get(setup, "raw_workpiece_mm").clone();
     if frame[0] == 0 {
         let (w, l) = (get(&workpiece, "width").clone(), get(&workpiece, "length").clone());
         set(&mut workpiece, "length", w);
         set(&mut workpiece, "width", l);
+        if is_dict(&raw_workpiece) {
+            let (rw, rl) = (get(&raw_workpiece, "width").clone(), get(&raw_workpiece, "length").clone());
+            set(&mut raw_workpiece, "length", rw);
+            set(&mut raw_workpiece, "width", rl);
+        }
     }
     let mut regions = vec![];
     for region in items_if_list(get(setup, "cut_regions")) {
@@ -3772,6 +3796,9 @@ pub fn in_setup_frame(setup: &Value) -> ScResult<Option<Value>> {
         ("bottom_holes", Value::Array(holes)),
         ("grip_outlines", Value::Array(outlines)),
     ])]);
+    if is_dict(&raw_workpiece) {
+        set(&mut framed, "raw_workpiece_mm", raw_workpiece);
+    }
     if truthy(get(setup, "workpiece_outline")) {
         let points = framed_points(&setup["workpiece_outline"], frame)?;
         set(&mut framed, "workpiece_outline", points);
