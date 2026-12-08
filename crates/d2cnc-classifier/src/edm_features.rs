@@ -32,9 +32,226 @@ const _MATCH_MM: f64 = 0.01;
 
 pub const WIRE_EDM: &str = "wire_edm";
 pub const SINKER_EDM: &str = "sinker_edm";
+pub const SINKER_MOULD_CAVITY_KIND: &str = "deep_mould_cavity";
+pub const SINKER_BLIND_UNDERCUT_KIND: &str = "blind_undercut";
+pub const SINKER_OVERFLOW_GROOVE_KIND: &str = "narrow_overflow_groove";
 
 pub const END_MILL: &str = "end_mill";
+pub const BALL_END_MILL: &str = "ball_end_mill";
 pub const DRILL: &str = "drill_bit";
+
+const CONDUCTIVE_FAMILIES: &[&str] = &[
+    "steel",
+    "mild_steel",
+    "carbon_steel",
+    "alloy_steel",
+    "mould_steel",
+    "mold_steel",
+    "stainless",
+    "stainless_steel",
+    "aluminum",
+    "aluminium",
+    "magnesium",
+    "brass",
+    "copper",
+    "bronze",
+    "tool_steel",
+    "spring_steel",
+    "titanium",
+    "gi",
+    "galvanized",
+    "galvanized_steel",
+    "cast_iron",
+    "nickel",
+    "inconel",
+    "zinc",
+];
+
+const NON_CONDUCTIVE_TOKENS: &[&str] = &[
+    "plastic",
+    "plastics",
+    "polymer",
+    "composite",
+    "ceramic",
+    "wood",
+    "rubber",
+    "elastomer",
+    "silicone",
+    "glass",
+    "fiberglass",
+    "resin",
+    "epoxy",
+    "carbon_fiber",
+    "fr4",
+    "fr_4",
+    "g10",
+    "g_10",
+    "ptfe",
+    "teflon",
+    "pom",
+    "delrin",
+    "acetal",
+    "nylon",
+    "pa6",
+    "pa66",
+    "pa12",
+    "abs",
+    "pla",
+    "petg",
+    "pc",
+    "polycarbonate",
+    "peek",
+    "pei",
+    "ultem",
+    "pmma",
+    "acrylic",
+    "pvc",
+    "pp",
+    "pe",
+    "hdpe",
+    "ldpe",
+    "uhmw",
+    "uhmwpe",
+    "pps",
+    "pbt",
+    "pet",
+    "ps",
+    "hips",
+    "tpu",
+    "bakelite",
+    "phenolic",
+    "garolite",
+];
+
+const CONDUCTIVE_GRADE_PREFIXES: &[&str] = &[
+    "1.2316",
+    "1.2344",
+    "1.2738",
+    "1.2083",
+    "1.2379",
+    "1.2510",
+    "p20",
+    "h13",
+    "d2",
+    "s7",
+    "o1",
+    "a2",
+    "m2",
+    "nak80",
+    "stavax",
+    "ss304",
+    "ss316",
+    "304",
+    "316",
+    "420",
+    "410",
+    "17_4",
+    "1045",
+    "1018",
+    "4140",
+    "4340",
+    "en8",
+    "en19",
+    "en24",
+    "a36",
+    "s235",
+    "s355",
+    "al6061",
+    "al7075",
+    "6061",
+    "7075",
+    "5052",
+    "2024",
+    "c360",
+    "c110",
+    "cw614",
+    "ti_6al",
+    "grade_5",
+    "inconel",
+];
+
+fn normalize_material_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .replace(' ', "_")
+}
+
+fn matches_non_conductive(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    NON_CONDUCTIVE_TOKENS.iter().any(|&nc| {
+        token == nc
+            || token.starts_with(&format!("{nc}_"))
+            || token.starts_with(&format!("{nc}("))
+            || token.contains(&format!("_{nc}_"))
+            || token.ends_with(&format!("_{nc}"))
+    })
+}
+
+fn matches_conductive_grade(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    CONDUCTIVE_GRADE_PREFIXES.iter().any(|&g| {
+        token == g
+            || token.starts_with(&format!("{g}_"))
+            || token.starts_with(&format!("{g}("))
+            || token.starts_with(g)
+    })
+}
+
+/// Whether a material is electrically conductive (eligible for Wire/Sinker EDM).
+/// Returns `true` when both family and grade are absent/empty (geometry-only classification
+/// prior to material selection), and strictly `false` for non-conductive plastics/composites
+/// (`FR-4`, `PTFE`, `POM`, `Nylon`, etc.).
+pub fn is_conductive_material(
+    material_family: Option<&str>,
+    material_grade: Option<&str>,
+) -> bool {
+    let fam = material_family.map(normalize_material_token).unwrap_or_default();
+    let grade = material_grade.map(normalize_material_token).unwrap_or_default();
+    if matches_non_conductive(&fam) || matches_non_conductive(&grade) {
+        return false;
+    }
+    if fam.is_empty() && grade.is_empty() {
+        return true;
+    }
+    if !fam.is_empty() && CONDUCTIVE_FAMILIES.contains(&fam.as_str()) {
+        return true;
+    }
+    if !grade.is_empty()
+        && (CONDUCTIVE_FAMILIES.contains(&grade.as_str()) || matches_conductive_grade(&grade))
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract optional material family & grade from a classification or feature map and test conductivity.
+pub fn classification_is_conductive(classification: &JsonMap<String, Value>) -> bool {
+    let mat_obj = classification.get("material").and_then(|v| v.as_object());
+    let family = classification
+        .get("material_family")
+        .and_then(|v| v.as_str())
+        .or_else(|| mat_obj.and_then(|m| m.get("family")).and_then(|v| v.as_str()))
+        .or_else(|| {
+            mat_obj
+                .and_then(|m| m.get("material_family"))
+                .and_then(|v| v.as_str())
+        });
+    let grade = classification
+        .get("material_grade")
+        .and_then(|v| v.as_str())
+        .or_else(|| mat_obj.and_then(|m| m.get("grade")).and_then(|v| v.as_str()))
+        .or_else(|| {
+            mat_obj
+                .and_then(|m| m.get("material_grade"))
+                .and_then(|v| v.as_str())
+        });
+    is_conductive_material(family, grade)
+}
 pub const EXTERNAL_GEAR_TOOLS: &[&str] = &["hob", "gear_form_cutter", "gear_shaper_cutter"];
 pub const INTERNAL_GEAR_TOOLS: &[&str] = &[
     "spline_broach",
@@ -2028,6 +2245,7 @@ pub fn detect_edm_geometry(
         .map(|face| face.index)
         .collect();
     let rest = detect_rest_levels(geometry, &corners, &hole_faces);
+    let mould_cavities = _mould_cavities(geometry, &shape);
     for profile in &mut profiles {
         let p_faces: BTreeSet<i64> = profile
             .get("face_ids")
@@ -2054,6 +2272,7 @@ pub fn detect_edm_geometry(
     out.insert("profiles".to_string(), serde_json::json!(profiles));
     out.insert("teeth".to_string(), serde_json::json!(teeth));
     out.insert("rest".to_string(), Value::Object(rest));
+    out.insert("mould_cavities".to_string(), serde_json::json!(mould_cavities));
     Ok(out)
 }
 
@@ -2114,7 +2333,9 @@ pub fn parse_owned_cutters(raw: Option<&Value>) -> ScResult<Option<Vec<JsonMap<S
             category = END_MILL.to_string();
         }
         let diameter_mm = _number(item.get("diameter_mm"));
-        if (category == END_MILL || category == DRILL) && diameter_mm.is_none() {
+        if (category == END_MILL || category == BALL_END_MILL || category == DRILL)
+            && diameter_mm.is_none()
+        {
             continue;
         }
         let mut cutter = JsonMap::new();
@@ -2515,6 +2736,15 @@ pub fn _kind(profile: &JsonMap<String, Value>, rule: &str) -> &'static str {
         rule,
         "slot_width_below_tool" | "depth_beyond_reach" | "no_tool_access"
     ) {
+        if !through
+            && rule == "slot_width_below_tool"
+            && profile
+                .get("width_mm")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|w| w > 0.0 && w < 1.0)
+        {
+            return SINKER_OVERFLOW_GROOVE_KIND;
+        }
         return if closed && !through {
             "deep_rib_slot"
         } else {
@@ -2601,6 +2831,21 @@ pub fn edm_features_block(
     if geometry.get("version").and_then(|v| v.as_str()) != Some(EDM_FEATURES_VERSION) {
         return None;
     }
+    if !classification_is_conductive(classification) {
+        let mut out = JsonMap::new();
+        out.insert("version".to_string(), Value::from(BLOCK_VERSION));
+        out.insert("cutters_checked".to_string(), Value::Bool(cutters.is_some()));
+        out.insert(
+            "hardness_hrc".to_string(),
+            match hardness_hrc {
+                Some(h) => serde_json::json!(h),
+                None => Value::Null,
+            },
+        );
+        out.insert("features".to_string(), serde_json::json!(Vec::<Value>::new()));
+        out.insert("measures".to_string(), serde_json::json!(Vec::<Value>::new()));
+        return Some(out);
+    }
     let family = classification.get("family").and_then(|v| v.as_str());
     let usable = cutters.map(|cs| _usable(cs, hardness_hrc));
     let mills: Vec<JsonMap<String, Value>> = usable
@@ -2608,6 +2853,15 @@ pub fn edm_features_block(
         .map(|u| {
             u.iter()
                 .filter(|c| c.get("category").and_then(|v| v.as_str()) == Some(END_MILL))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let balls: Vec<JsonMap<String, Value>> = usable
+        .as_ref()
+        .map(|u| {
+            u.iter()
+                .filter(|c| c.get("category").and_then(|v| v.as_str()) == Some(BALL_END_MILL))
                 .cloned()
                 .collect()
         })
@@ -2718,6 +2972,19 @@ pub fn edm_features_block(
         measures.push(meas);
         if let Some(ref v) = verdict {
             features.push(_teeth_feature(item, v));
+        }
+    }
+    let mould_cavities_arr = geometry
+        .get("mould_cavities")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for cavity_val in &mould_cavities_arr {
+        let Some(cavity) = cavity_val.as_object() else {
+            continue;
+        };
+        if let Some(verdict) = _mould_cavity_verdict(cavity, &mills, &balls, usable.is_some()) {
+            features.push(_mould_cavity_feature(cavity, &verdict));
         }
     }
     features = _merge_overlaps(features);
@@ -3417,4 +3684,598 @@ pub fn _merge_overlaps(features: Vec<JsonMap<String, Value>>) -> Vec<JsonMap<Str
         kept[idx].insert("edge_ids".to_string(), serde_json::json!(edge_vec));
     }
     kept
+}
+
+// ---------------------------------------------------------------------------
+// Deep narrow compression-mould cavities, R0.5 root fillets, & blind undercuts (d2o#2306)
+
+/// Detect blind narrow curved/toroidal mould cavities & covered blind undercuts that 3-axis
+/// ball/end mills cannot reach and that Sinker EDM finishes on electrically conductive materials.
+pub fn _mould_cavities(
+    geometry: &StepGeometry,
+    shape: &_Shape,
+) -> Vec<JsonMap<String, Value>> {
+    let (Some(bmin), Some(bmax)) = (geometry.bounds_min, geometry.bounds_max) else {
+        return Vec::new();
+    };
+    let probe = _probe_step(geometry);
+    let tol = _tolerance(geometry) * 100.0;
+    let cardinal_dirs: [(f64, f64, f64); 6] = [
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, -1.0),
+        (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, -1.0, 0.0),
+    ];
+
+    let mut undercut_faces: BTreeSet<i64> = BTreeSet::new();
+    let mut deep_fillet_faces: BTreeSet<i64> = BTreeSet::new();
+    let mut face_depth: IndexMap<i64, (f64, (f64, f64, f64))> = IndexMap::new();
+
+    for face in &geometry.face_features {
+        // Skip outer boundary faces flush with the bounding box.
+        let on_outer_box = (face.center.0 - bmin.0).abs() <= tol
+            || (face.center.0 - bmax.0).abs() <= tol
+            || (face.center.1 - bmin.1).abs() <= tol
+            || (face.center.1 - bmax.1).abs() <= tol
+            || (face.center.2 - bmin.2).abs() <= tol
+            || (face.center.2 - bmax.2).abs() <= tol;
+        if on_outer_box {
+            continue;
+        }
+        let Some(normal) = shape.outward_normal(face.index, face.center) else {
+            continue;
+        };
+        let p = _add(face.center, _scale(normal, probe));
+
+        // 1. Blind undercut: ray along outward normal AND all 6 cardinal axes hits material.
+        let normal_blocked = shape.ray_hit(p, normal).is_some();
+        let all_cardinals_blocked = normal_blocked
+            && cardinal_dirs
+                .iter()
+                .all(|&dir| shape.ray_hit(p, dir).is_some());
+        if all_cardinals_blocked {
+            let depth_z = (bmax.2 - face.center.2).min(face.center.2 - bmin.2).max(0.5);
+            let axis = if (bmax.2 - face.center.2) <= (face.center.2 - bmin.2) {
+                (0.0, 0.0, 1.0)
+            } else {
+                (0.0, 0.0, -1.0)
+            };
+            undercut_faces.insert(face.index);
+            face_depth.insert(face.index, (depth_z, axis));
+            continue;
+        }
+
+        // 2. Deep narrow blind curved/toroidal/cylindrical root fillet (e.g. R0.5 mm at 9-10.4 mm deep).
+        let is_tight_concave = face.concave == Some(true)
+            && matches!(
+                face.surface_type.as_str(),
+                "torus" | "cylinder" | "cone" | "sphere" | "bspline" | "other"
+            )
+            && face.radius.is_some_and(|r| r > 0.0 && r <= 1.0);
+        if is_tight_concave {
+            let r = face.radius.unwrap_or(0.5);
+            let mut best_open: Option<(f64, (f64, f64, f64))> = None;
+            for &dir in &cardinal_dirs {
+                if shape.ray_hit(p, dir).is_none() {
+                    let top = if dir.0 > 0.5 {
+                        bmax.0 - face.center.0
+                    } else if dir.0 < -0.5 {
+                        face.center.0 - bmin.0
+                    } else if dir.1 > 0.5 {
+                        bmax.1 - face.center.1
+                    } else if dir.1 < -0.5 {
+                        face.center.1 - bmin.1
+                    } else if dir.2 > 0.5 {
+                        bmax.2 - face.center.2
+                    } else {
+                        face.center.2 - bmin.2
+                    };
+                    if best_open.is_none_or(|(prev, _)| top < prev) {
+                        best_open = Some((top.max(0.0), dir));
+                    }
+                }
+            }
+            if let Some((depth, axis)) = best_open {
+                let min_deep = (4.0 * (2.0 * r).max(1.0)).max(6.0);
+                if depth >= min_deep {
+                    deep_fillet_faces.insert(face.index);
+                    face_depth.insert(face.index, (depth, axis));
+                }
+            }
+        }
+    }
+
+    let mut links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
+    for &(a, b) in &geometry.face_adjacency {
+        links.entry(a).or_default().insert(b);
+        links.entry(b).or_default().insert(a);
+    }
+
+    let mut out: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut emit_group = |nodes: &BTreeSet<i64>, covered: bool| {
+        for comp in _components(nodes, &links) {
+            let fids: Vec<i64> = comp.iter().copied().collect();
+            let area: f64 = fids
+                .iter()
+                .map(|&fid| geometry.face_features[fid as usize].area)
+                .sum();
+            let depth = fids
+                .iter()
+                .filter_map(|fid| face_depth.get(fid).map(|(d, _)| *d))
+                .fold(0.0_f64, f64::max);
+            let axis = fids
+                .iter()
+                .filter_map(|fid| face_depth.get(fid).map(|(_, a)| *a))
+                .next()
+                .unwrap_or((0.0, 0.0, 1.0));
+            let min_r = fids
+                .iter()
+                .filter_map(|&fid| geometry.face_features[fid as usize].radius)
+                .filter(|&r| r > 0.0)
+                .reduce(f64::min);
+            let edge_ids: Vec<i64> = fids
+                .iter()
+                .filter_map(|fid| geometry.face_edges.get(fid))
+                .flat_map(|e| e.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let burn_area = area.max(1.0);
+            let burn_volume = if covered {
+                (burn_area * depth.max(1.0) * 0.35).max(1.0)
+            } else {
+                let eff_w = min_r.map(|r| (2.0 * r).max(0.5)).unwrap_or(1.5);
+                (burn_area * eff_w).max(1.0)
+            };
+            let mut rec = JsonMap::new();
+            rec.insert(
+                "cavity_id".to_string(),
+                Value::String(format!("mould_cavity:{}", out.len() + 1)),
+            );
+            rec.insert(
+                "kind".to_string(),
+                Value::String(
+                    if covered {
+                        SINKER_BLIND_UNDERCUT_KIND
+                    } else {
+                        SINKER_MOULD_CAVITY_KIND
+                    }
+                    .to_string(),
+                ),
+            );
+            rec.insert(
+                "axis".to_string(),
+                serde_json::json!([
+                    py_round(axis.0, 6),
+                    py_round(axis.1, 6),
+                    py_round(axis.2, 6)
+                ]),
+            );
+            rec.insert("through".to_string(), Value::Bool(false));
+            rec.insert("covered".to_string(), Value::Bool(covered));
+            rec.insert("depth_mm".to_string(), r_json(Some(depth), 4));
+            rec.insert("min_concave_radius_mm".to_string(), r_json(min_r, 4));
+            rec.insert("width_mm".to_string(), Value::Null);
+            rec.insert("area_mm2".to_string(), r_json(Some(area), 3));
+            rec.insert("burn_area_mm2".to_string(), r_json(Some(burn_area), 3));
+            rec.insert("burn_volume_mm3".to_string(), r_json(Some(burn_volume), 3));
+            rec.insert("face_ids".to_string(), serde_json::json!(fids));
+            rec.insert("edge_ids".to_string(), serde_json::json!(edge_ids));
+            out.push(rec);
+        }
+    };
+    emit_group(&undercut_faces, true);
+    emit_group(&deep_fillet_faces, false);
+    out
+}
+
+pub fn _mould_cavity_verdict(
+    cavity: &JsonMap<String, Value>,
+    mills: &[JsonMap<String, Value>],
+    balls: &[JsonMap<String, Value>],
+    cutters_checked: bool,
+) -> Option<JsonMap<String, Value>> {
+    if cavity
+        .get("through")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let covered = cavity
+        .get("covered")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if covered {
+        let mut out = JsonMap::new();
+        out.insert(
+            "rule".to_string(),
+            Value::String("covered_blind_undercut".to_string()),
+        );
+        out.insert(
+            "value".to_string(),
+            cavity.get("depth_mm").cloned().unwrap_or(Value::Null),
+        );
+        out.insert("limit".to_string(), Value::Null);
+        out.insert("tool".to_string(), Value::Null);
+        return Some(out);
+    }
+
+    let depth = cavity.get("depth_mm").and_then(|v| v.as_f64());
+    let width = cavity.get("width_mm").and_then(|v| v.as_f64());
+    let min_r = cavity
+        .get("min_concave_radius_mm")
+        .or_else(|| cavity.get("min_corner_radius_mm"))
+        .and_then(|v| v.as_f64());
+
+    if !cutters_checked {
+        if width.is_some_and(|w| w > 0.0 && w < 1.0) {
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String("overflow_groove_width_below_tool".to_string()),
+            );
+            out.insert("value".to_string(), serde_json::json!(width.unwrap()));
+            out.insert("limit".to_string(), Value::Null);
+            out.insert("tool".to_string(), Value::Null);
+            return Some(out);
+        }
+        if min_r.is_some_and(|r| r > 0.0 && r <= 0.75) && depth.is_some_and(|d| d >= 6.0) {
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String("cavity_depth_beyond_ball_reach".to_string()),
+            );
+            out.insert("value".to_string(), serde_json::json!(depth.unwrap()));
+            out.insert("limit".to_string(), Value::Null);
+            out.insert("tool".to_string(), Value::Null);
+            return Some(out);
+        }
+        return None;
+    }
+
+    // Check overflow groove / narrow slot width against end mills & ball mills.
+    let all_cutters: Vec<&JsonMap<String, Value>> = mills.iter().chain(balls.iter()).collect();
+    if let Some(w) = width.filter(|&w| w > 0.0) {
+        let fitting: Vec<&JsonMap<String, Value>> = all_cutters
+            .iter()
+            .copied()
+            .filter(|c| cutter_diam(c) <= w + 1e-6 && _reaches(c, depth))
+            .collect();
+        if fitting.is_empty() {
+            let smallest = py_min_by_key(all_cutters.iter().copied(), |c| PyFloat(cutter_diam(c)));
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String(
+                    if w < 1.0 {
+                        "overflow_groove_width_below_tool"
+                    } else {
+                        "cavity_depth_beyond_ball_reach"
+                    }
+                    .to_string(),
+                ),
+            );
+            out.insert("value".to_string(), serde_json::json!(w));
+            out.insert(
+                "limit".to_string(),
+                smallest
+                    .and_then(|s| s.get("diameter_mm").cloned())
+                    .unwrap_or(Value::Null),
+            );
+            out.insert("tool".to_string(), _tool(smallest));
+            return Some(out);
+        }
+    }
+
+    // Check concave root fillet radius + cavity depth against ball end mills (falling back to all mills).
+    let pool: Vec<&JsonMap<String, Value>> = if !balls.is_empty() {
+        balls.iter().collect()
+    } else {
+        mills.iter().collect()
+    };
+    if let Some(r) = min_r.filter(|&r| r > 0.0) {
+        let radius_ok: Vec<&JsonMap<String, Value>> = pool
+            .iter()
+            .copied()
+            .filter(|c| cutter_diam(c) / 2.0 <= r + 1e-6)
+            .collect();
+        if radius_ok.is_empty() {
+            let smallest = py_min_by_key(pool.iter().copied(), |c| PyFloat(cutter_diam(c)));
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String("concave_radius_below_ball_tool".to_string()),
+            );
+            out.insert("value".to_string(), serde_json::json!(r));
+            out.insert(
+                "limit".to_string(),
+                r_json(smallest.map(|s| cutter_diam(s) / 2.0), 6),
+            );
+            out.insert("tool".to_string(), _tool(smallest));
+            return Some(out);
+        }
+        if let Some(d) = depth.filter(|&d| d > 0.0) {
+            if !radius_ok.iter().any(|c| _reaches(c, Some(d))) {
+                let longest = py_max_by_key(radius_ok.iter().copied(), |c| {
+                    PyFloat(c.get("reach_mm").and_then(|v| v.as_f64()).unwrap_or(0.0))
+                });
+                let mut out = JsonMap::new();
+                out.insert(
+                    "rule".to_string(),
+                    Value::String("cavity_depth_beyond_ball_reach".to_string()),
+                );
+                out.insert("value".to_string(), serde_json::json!(d));
+                out.insert(
+                    "limit".to_string(),
+                    longest
+                        .and_then(|c| c.get("reach_mm").cloned())
+                        .unwrap_or(Value::Null),
+                );
+                out.insert("tool".to_string(), _tool(longest));
+                return Some(out);
+            }
+        }
+        return None;
+    }
+
+    if let Some(d) = depth.filter(|&d| d > 0.0) {
+        if !pool.iter().any(|c| _reaches(c, Some(d))) {
+            let longest = py_max_by_key(pool.iter().copied(), |c| {
+                PyFloat(c.get("reach_mm").and_then(|v| v.as_f64()).unwrap_or(0.0))
+            });
+            let mut out = JsonMap::new();
+            out.insert(
+                "rule".to_string(),
+                Value::String("cavity_depth_beyond_ball_reach".to_string()),
+            );
+            out.insert("value".to_string(), serde_json::json!(d));
+            out.insert(
+                "limit".to_string(),
+                longest
+                    .and_then(|c| c.get("reach_mm").cloned())
+                    .unwrap_or(Value::Null),
+            );
+            out.insert("tool".to_string(), _tool(longest));
+            return Some(out);
+        }
+    }
+    None
+}
+
+pub fn _mould_cavity_feature(
+    cavity: &JsonMap<String, Value>,
+    verdict: &JsonMap<String, Value>,
+) -> JsonMap<String, Value> {
+    let rule = verdict.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = if rule == "covered_blind_undercut"
+        || cavity
+            .get("covered")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        SINKER_BLIND_UNDERCUT_KIND
+    } else if rule == "overflow_groove_width_below_tool" {
+        SINKER_OVERFLOW_GROOVE_KIND
+    } else {
+        cavity
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .filter(|k| !k.is_empty())
+            .unwrap_or(SINKER_MOULD_CAVITY_KIND)
+    };
+    let depth = cavity.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let area = cavity
+        .get("burn_area_mm2")
+        .or_else(|| cavity.get("area_mm2"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let width = cavity.get("width_mm").and_then(|v| v.as_f64());
+    let min_r = cavity
+        .get("min_concave_radius_mm")
+        .or_else(|| cavity.get("min_corner_radius_mm"))
+        .and_then(|v| v.as_f64());
+    let volume = cavity
+        .get("burn_volume_mm3")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v > 0.0)
+        .unwrap_or_else(|| {
+            if let Some(w) = width.filter(|&w| w > 0.0) {
+                (area * w).max(1.0)
+            } else if depth > 0.0 && area > 0.0 {
+                (area * depth * 0.35).max(1.0)
+            } else {
+                area.max(1.0)
+            }
+        });
+    let mut start_hole = JsonMap::new();
+    start_hole.insert("needed".to_string(), Value::Bool(false));
+    let mut limit = JsonMap::new();
+    for key in ["rule", "value", "limit", "tool"] {
+        limit.insert(
+            key.to_string(),
+            verdict.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    let mut out = JsonMap::new();
+    out.insert("feature_id".to_string(), Value::Null);
+    out.insert("kind".to_string(), Value::String(kind.to_string()));
+    out.insert("method".to_string(), Value::String(SINKER_EDM.to_string()));
+    out.insert("through".to_string(), Value::Bool(false));
+    out.insert(
+        "axis".to_string(),
+        cavity
+            .get("axis")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([0.0, 0.0, 1.0])),
+    );
+    out.insert("depth_mm".to_string(), r_json(Some(depth), 4));
+    out.insert("cut_length_mm".to_string(), serde_json::json!(0.0));
+    out.insert("contours".to_string(), Value::from(1));
+    out.insert("burn_volume_mm3".to_string(), r_json(Some(volume), 3));
+    out.insert("burn_area_mm2".to_string(), r_json(Some(area), 3));
+    out.insert("min_corner_radius_mm".to_string(), r_json(min_r, 4));
+    out.insert("width_mm".to_string(), r_json(width, 4));
+    out.insert("start_hole".to_string(), Value::Object(start_hole));
+    out.insert("binding_limit".to_string(), Value::Object(limit));
+    out.insert("milling_option".to_string(), Value::Null);
+    out.insert(
+        "face_ids".to_string(),
+        cavity
+            .get("face_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "edge_ids".to_string(),
+        cavity
+            .get("edge_ids")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "source".to_string(),
+        cavity
+            .get("cavity_id")
+            .cloned()
+            .unwrap_or_else(|| Value::String("mould_cavity".to_string())),
+    );
+    out
+}
+
+#[cfg(test)]
+mod edm_mould_tests {
+    use super::*;
+
+    fn sample_cutters() -> Vec<JsonMap<String, Value>> {
+        vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "em-1", "category": "end_mill", "diameter_mm": 1.0, "reach_mm": 3.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "ball-1", "category": "ball_end_mill", "diameter_mm": 1.0, "reach_mm": 4.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "ball-3", "category": "ball_end_mill", "diameter_mm": 3.0, "reach_mm": 12.0
+            }))
+            .unwrap(),
+        ]
+    }
+
+    fn mould_classification(material_family: Option<&str>, material_grade: Option<&str>) -> JsonMap<String, Value> {
+        let mut cls: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "status": "classified",
+            "family": "milling",
+            "edm_geometry": {
+                "version": EDM_FEATURES_VERSION,
+                "profiles": [],
+                "teeth": [],
+                "mould_cavities": [
+                    {
+                        "cavity_id": "mould_cavity:pt009003",
+                        "kind": "deep_mould_cavity",
+                        "axis": [0.0, 0.0, 1.0],
+                        "through": false,
+                        "covered": false,
+                        "depth_mm": 10.4,
+                        "min_concave_radius_mm": 0.5,
+                        "area_mm2": 420.0,
+                        "burn_area_mm2": 420.0,
+                        "burn_volume_mm3": 840.0,
+                        "face_ids": [12, 13, 14]
+                    },
+                    {
+                        "cavity_id": "mould_cavity:pt008998_groove",
+                        "kind": "narrow_overflow_groove",
+                        "axis": [0.0, 0.0, 1.0],
+                        "through": false,
+                        "covered": false,
+                        "depth_mm": 2.5,
+                        "width_mm": 0.8,
+                        "area_mm2": 65.0,
+                        "burn_area_mm2": 180.0,
+                        "burn_volume_mm3": 162.5,
+                        "face_ids": [20, 21]
+                    },
+                    {
+                        "cavity_id": "mould_cavity:pt009061_undercut",
+                        "kind": "blind_undercut",
+                        "axis": [0.0, 0.0, 1.0],
+                        "through": false,
+                        "covered": true,
+                        "depth_mm": 9.1,
+                        "area_mm2": 140.0,
+                        "burn_area_mm2": 140.0,
+                        "burn_volume_mm3": 450.0,
+                        "face_ids": [30, 31, 32]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        if let Some(fam) = material_family {
+            cls.insert("material_family".to_string(), Value::String(fam.to_string()));
+        }
+        if let Some(grade) = material_grade {
+            cls.insert("material_grade".to_string(), Value::String(grade.to_string()));
+        }
+        cls
+    }
+
+    #[test]
+    fn conductive_12316_steel_mould_emits_sinker_edm_features() {
+        assert!(is_conductive_material(Some("tool_steel"), Some("1.2316")));
+        assert!(is_conductive_material(None, Some("1.2316")));
+        assert!(is_conductive_material(Some("stainless"), Some("316L")));
+        assert!(is_conductive_material(Some("aluminum"), Some("6061")));
+        assert!(is_conductive_material(Some("titanium"), Some("Ti-6Al-4V")));
+
+        let cls = mould_classification(Some("tool_steel"), Some("1.2316"));
+        let cutters = sample_cutters();
+        let block = edm_features_block(&cls, Some(&cutters), None).expect("edm block");
+        let feats = block["features"].as_array().unwrap();
+        assert_eq!(feats.len(), 3, "expected cavity + groove + undercut sinker_edm features: {feats:?}");
+        for feat in feats {
+            assert_eq!(feat["method"], Value::String(SINKER_EDM.to_string()));
+            assert!(feat["milling_option"].is_null());
+            assert!(feat["depth_mm"].as_f64().unwrap() > 0.0);
+            assert!(feat["burn_area_mm2"].as_f64().unwrap() > 0.0);
+            assert!(feat["burn_volume_mm3"].as_f64().unwrap() > 0.0);
+        }
+        let kinds: Vec<&str> = feats.iter().filter_map(|f| f["kind"].as_str()).collect();
+        assert!(kinds.contains(&SINKER_MOULD_CAVITY_KIND));
+        assert!(kinds.contains(&SINKER_OVERFLOW_GROOVE_KIND));
+        assert!(kinds.contains(&SINKER_BLIND_UNDERCUT_KIND));
+    }
+
+    #[test]
+    fn non_conductive_fr4_and_ptfe_never_emit_sinker_edm_features() {
+        assert!(!is_conductive_material(Some("composite"), Some("FR-4")));
+        assert!(!is_conductive_material(None, Some("FR-4")));
+        assert!(!is_conductive_material(Some("plastic"), Some("PTFE")));
+        assert!(!is_conductive_material(None, Some("PTFE")));
+        assert!(!is_conductive_material(Some("pom"), Some("Delrin")));
+        assert!(!is_conductive_material(Some("nylon"), Some("PA6")));
+
+        let cutters = sample_cutters();
+        for (fam, grade) in [
+            (Some("composite"), Some("FR-4")),
+            (Some("plastic"), Some("PTFE")),
+            (None, Some("FR-4")),
+            (Some("pom"), None),
+        ] {
+            let cls = mould_classification(fam, grade);
+            let block = edm_features_block(&cls, Some(&cutters), None).expect("edm block");
+            let feats = block["features"].as_array().unwrap();
+            assert!(
+                feats.is_empty(),
+                "non-conductive ({fam:?}, {grade:?}) must NOT emit EDM features, got: {feats:?}"
+            );
+        }
+    }
 }

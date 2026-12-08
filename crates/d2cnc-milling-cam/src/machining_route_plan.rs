@@ -1447,6 +1447,13 @@ pub fn made_faces(operation: &Op, regions: &IndexMap<String, IndexSet<String>>, 
             own.extend(_edm_op_faces(operation));
         }
     }
+    if operation.operation_type == "surface_finish" && own.is_empty() {
+        for face in as_list(get(&operation.params, "faces")) {
+            if let Some(id) = get_str(face, "id").and_then(_face_name) {
+                own.insert(id);
+            }
+        }
+    }
     out.extend(own);
     out
 }
@@ -1566,8 +1573,55 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     }
     let empty = json!({});
     let geometry = or(get(body, "geometry_data"), &empty);
-    let features = crate::hooks::route_edm_features(geometry, Some(node_key(node_id)), Some(cfg))?;
+    let mat_family = get_str(cfg, "material_family")
+        .or_else(|| get_str(body, "material_family"))
+        .or_else(|| get_str(get(body, "material"), "family"));
+    let mat_grade = get_str(cfg, "material_grade")
+        .or_else(|| get_str(body, "material_grade"))
+        .or_else(|| get_str(get(body, "material"), "grade"))
+        .or_else(|| get_str(body, "material"));
+    let has_material = mat_family.is_some_and(|s| !s.trim().is_empty())
+        || mat_grade.is_some_and(|s| !s.trim().is_empty());
+    let conductive = crate::milling_surface_finish::is_sinker_edm_conductive(mat_family, mat_grade);
+    if has_material && !conductive {
+        // Non-conductive materials (FR-4, PTFE, POM, Nylon, etc.) can NEVER be routed to Wire or Sinker EDM.
+        return Ok(plan);
+    }
+    let sinker_disabled = get(cfg, "sinker_edm_available") == &Value::Bool(false)
+        || (is_list(get(cfg, "_available_edm_methods"))
+            && !as_list(get(cfg, "_available_edm_methods"))
+                .iter()
+                .any(|m| m.as_str() == Some("sinker_edm")));
+    let mut features = crate::hooks::route_edm_features(geometry, Some(node_key(node_id)), Some(cfg))?;
+    if sinker_disabled {
+        features.retain(|f| get_str(f, "method") != Some("sinker_edm"));
+    }
     let mut methods = crate::hooks::edm_face_methods(&features);
+    let mut sinker_handoff_features: Vec<Value> = Vec::new();
+    if conductive && !sinker_disabled {
+        let op_dicts: Vec<Value> = plan.operations.iter().map(Op::to_dict).collect();
+        let fallback_features = crate::milling_surface_finish::sinker_edm_handoff_features_from_ops(
+            &op_dicts,
+            mat_family,
+            mat_grade,
+        );
+        for feat in fallback_features {
+            let mut added_any = false;
+            for face in as_list(get(&feat, "face_ids")) {
+                if let Some(fid) = face.as_i64().filter(|&n| n >= 0) {
+                    let name = format!("F{}", fid + 1);
+                    if !methods.contains_key(&name) {
+                        methods.insert(name, "sinker_edm".to_string());
+                        added_any = true;
+                    }
+                }
+            }
+            if added_any {
+                sinker_handoff_features.push(feat.clone());
+                features.push(feat);
+            }
+        }
+    }
     if methods.is_empty() {
         return Ok(plan);
     }
@@ -1661,6 +1715,9 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     ];
     if outside {
         pairs.push(("edm_outside_profile", json!(true)));
+    }
+    if !sinker_handoff_features.is_empty() {
+        pairs.push(("sinker_edm_handoff_features", Value::Array(sinker_handoff_features)));
     }
     let mut coverage = merged(&plan.coverage, pairs);
     if !stripped.is_empty() && !named.is_empty() {
@@ -2500,6 +2557,139 @@ pub fn _ordered_route_plan(body: &Value, node_id: Option<&str>, cfg: &Value, ins
     plan.limitations = unique;
     plan.coverage = Value::Object(coverage);
     Ok(plan)
+}
+
+#[cfg(test)]
+mod sinker_edm_handover_tests {
+    use super::*;
+
+    fn sample_mould_plan() -> Plan {
+        let face_mill = Op::new(
+            "op10_face_mill",
+            10,
+            "face_mill",
+            "Face the top",
+            "Face top stock",
+            json!({"face_selector": ">Z", "setup_rank": 1}),
+        );
+        let mut cavity_finish = Op::new(
+            "op81_surface_finish_01",
+            81,
+            "surface_finish",
+            "Finish the 3D surfaces with a ball end mill",
+            "The faces are up to 10.4 mm below the material around them. No ball end mill that we have or can buy reaches them.",
+            json!({
+                "face_selector": ">Z",
+                "setup_rank": 1,
+                "limit_kind": "reach",
+                "sinker_edm_eligible": true,
+                "depth_mm": 10.4,
+                "min_concave_radius_mm": 0.5,
+                "area_mm2": 420.0,
+                "burn_area_mm2": 420.0,
+                "burn_volume_mm3": 840.0,
+                "faces": [{"id": "F13", "area_mm2": 220.0}, {"id": "F14", "area_mm2": 200.0}]
+            }),
+        );
+        cavity_finish.status = "unavailable".into();
+        cavity_finish.feature_ids = vec!["F13".into(), "F14".into()];
+        cavity_finish.coverage_note = json!("The faces are up to 10.4 mm below the material around them. No ball end mill that we have or can buy reaches them.");
+
+        let mut undercut_finish = Op::new(
+            "op81_surface_finish_02",
+            81,
+            "surface_finish",
+            "Finish the 3D surfaces with a ball end mill",
+            "Material covers part of these faces on every side a tool can come from. A 3-axis setup cannot reach it.",
+            json!({
+                "face_selector": ">Z",
+                "setup_rank": 1,
+                "limit_kind": "covered",
+                "sinker_edm_eligible": true,
+                "depth_mm": 9.1,
+                "area_mm2": 140.0,
+                "burn_area_mm2": 140.0,
+                "burn_volume_mm3": 450.0,
+                "faces": [{"id": "F31", "area_mm2": 140.0}]
+            }),
+        );
+        undercut_finish.status = "unavailable".into();
+        undercut_finish.feature_ids = vec!["F31".into()];
+        undercut_finish.coverage_note = json!("Material covers part of these faces on every side a tool can come from. A 3-axis setup cannot reach it.");
+
+        let mut plan = Plan::new(
+            "ready",
+            "Mould plate milling plan",
+            "body-1",
+            json!("0.0"),
+            json!({"length": 120.0, "width": 120.0, "height": 25.0}),
+            json!({"length": 110.0, "width": 110.0, "height": 22.0}),
+            vec![face_mill, cavity_finish, undercut_finish],
+        );
+        plan.coverage = json!({
+            "setup_plan": {"setups": [{"rank": 1, "face": ">Z"}], "order": [">Z"]}
+        });
+        plan
+    }
+
+    #[test]
+    fn conductive_12316_mould_hands_deep_cavity_and_undercut_to_sinker_edm() {
+        let body = json!({"id": "body-1", "geometry_data": {}});
+        let cfg = json!({
+            "process": "cnc_milling",
+            "material_family": "tool_steel",
+            "material_grade": "1.2316",
+            "_available_edm_methods": ["sinker_edm", "wire_edm"]
+        });
+        let handed = edm_handover_plan(&body, Some("0.0"), &cfg, sample_mould_plan()).unwrap();
+        assert_eq!(handed.operations.len(), 1, "unavailable surface_finish ops should be handed off to sinker_edm");
+        assert_eq!(handed.operations[0].id, "op10_face_mill");
+        assert_eq!(handed.coverage["edm_face_methods"]["F13"], json!("sinker_edm"));
+        assert_eq!(handed.coverage["edm_face_methods"]["F14"], json!("sinker_edm"));
+        assert_eq!(handed.coverage["edm_face_methods"]["F31"], json!("sinker_edm"));
+        let sinker_feats = handed.coverage["sinker_edm_handoff_features"].as_array().unwrap();
+        assert_eq!(sinker_feats.len(), 2);
+        assert!(sinker_feats.iter().all(|f| f["method"] == json!("sinker_edm")));
+    }
+
+    #[test]
+    fn non_conductive_fr4_or_ptfe_stays_blocked_and_never_hands_off_to_sinker_edm() {
+        let body = json!({"id": "body-1", "geometry_data": {}});
+        for (fam, grade) in [("composite", "FR-4"), ("plastic", "PTFE")] {
+            let cfg = json!({
+                "process": "cnc_milling",
+                "material_family": fam,
+                "material_grade": grade,
+                "_available_edm_methods": ["sinker_edm", "wire_edm"]
+            });
+            let result = edm_handover_plan(&body, Some("0.0"), &cfg, sample_mould_plan()).unwrap();
+            assert_eq!(
+                result.operations.len(),
+                3,
+                "non-conductive {fam}/{grade} must keep unavailable surface ops blocked"
+            );
+            assert!(result.coverage.get("sinker_edm_handoff_features").is_none());
+            assert!(result.coverage.get("edm_face_methods").is_none());
+        }
+    }
+
+    #[test]
+    fn conductive_mould_stays_blocked_when_no_active_sinker_edm_machine_in_setup() {
+        let body = json!({"id": "body-1", "geometry_data": {}});
+        let cfg = json!({
+            "process": "cnc_milling",
+            "material_family": "tool_steel",
+            "material_grade": "1.2316",
+            "_available_edm_methods": ["wire_edm"]
+        });
+        let result = edm_handover_plan(&body, Some("0.0"), &cfg, sample_mould_plan()).unwrap();
+        assert_eq!(
+            result.operations.len(),
+            3,
+            "without active sinker_edm machine in Setup, milling must stay cleanly blocked"
+        );
+        assert!(result.coverage.get("sinker_edm_handoff_features").is_none());
+    }
 }
 
 

@@ -524,7 +524,13 @@ pub fn build_process_routes(
 ) -> JsonMap<String, Value> {
     let status = classification.get("status").and_then(|v| v.as_str());
     let family = classification.get("family").and_then(|v| v.as_str());
-    let required = required_edm_features(edm_features);
+    let conductive = crate::edm_features::classification_is_conductive(classification)
+        && edm_features.is_none_or(crate::edm_features::classification_is_conductive);
+    let required = if conductive {
+        required_edm_features(edm_features)
+    } else {
+        Vec::new()
+    };
     let mut routes: Vec<JsonMap<String, Value>> = Vec::new();
 
     if status == Some("ambiguous") || family == Some("ambiguous") {
@@ -661,5 +667,89 @@ fn val_to_f64(v: &Value) -> Option<f64> {
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod edm_route_tests {
+    use super::*;
+
+    fn sinker_edm_block() -> JsonMap<String, Value> {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "features": [
+                {
+                    "feature_id": "edm-1",
+                    "kind": "deep_mould_cavity",
+                    "method": "sinker_edm",
+                    "depth_mm": 10.4,
+                    "burn_area_mm2": 420.0,
+                    "burn_volume_mm3": 840.0,
+                    "milling_option": null,
+                    "face_ids": [12, 13, 14]
+                },
+                {
+                    "feature_id": "edm-2",
+                    "kind": "blind_undercut",
+                    "method": "sinker_edm",
+                    "depth_mm": 9.1,
+                    "burn_area_mm2": 140.0,
+                    "burn_volume_mm3": 450.0,
+                    "milling_option": null,
+                    "face_ids": [30, 31]
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn conductive_steel_mould_emits_cnc_milling_to_sinker_edm_route() {
+        let cls: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "status": "classified",
+            "family": "milling",
+            "material_family": "tool_steel",
+            "material_grade": "1.2316"
+        }))
+        .unwrap();
+        let edm = sinker_edm_block();
+        let result = build_process_routes(&cls, Some(&edm));
+        let routes = result["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        let steps = routes[0]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["process"], Value::String(CNC_MILLING.to_string()));
+        assert_eq!(steps[1]["process"], Value::String(SINKER_EDM.to_string()));
+        assert_eq!(steps[1]["start"], Value::String(PREVIOUS.to_string()));
+        assert_eq!(steps[1]["features"], serde_json::json!(["edm-1", "edm-2"]));
+    }
+
+    #[test]
+    fn non_conductive_fr4_or_ptfe_never_emits_sinker_edm_route() {
+        let edm = sinker_edm_block();
+        for (fam, grade) in [
+            ("composite", "FR-4"),
+            ("plastic", "PTFE"),
+            ("pom", "POM"),
+            ("nylon", "Nylon"),
+        ] {
+            let cls: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+                "status": "classified",
+                "family": "milling",
+                "material_family": fam,
+                "material_grade": grade
+            }))
+            .unwrap();
+            let result = build_process_routes(&cls, Some(&edm));
+            let routes = result["routes"].as_array().unwrap();
+            assert_eq!(routes.len(), 1);
+            let steps = routes[0]["steps"].as_array().unwrap();
+            assert_eq!(
+                steps.len(),
+                1,
+                "non-conductive ({fam}/{grade}) must stay single cnc_milling step, got: {steps:?}"
+            );
+            assert_eq!(steps[0]["process"], Value::String(CNC_MILLING.to_string()));
+        }
     }
 }

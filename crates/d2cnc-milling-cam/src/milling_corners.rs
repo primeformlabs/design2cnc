@@ -119,7 +119,22 @@ fn is_multi_part(geometry: &Value) -> bool {
     crate::step_sorter_parts::is_multi_part(geometry)
 }
 fn part_edm_features(sorter: &Value) -> Vec<Value> {
-    crate::hooks::part_edm_features(sorter)
+    let from_hook = crate::hooks::part_edm_features(sorter);
+    if !from_hook.is_empty() {
+        return from_hook;
+    }
+    let block = if is_dict(get(sorter, "edm_features")) {
+        get(sorter, "edm_features")
+    } else if is_dict(get(sorter, "classification")) {
+        get(get(sorter, "classification"), "edm_features")
+    } else {
+        &NONE
+    };
+    items_if_list(get(block, "features"))
+        .iter()
+        .filter(|item| is_dict(item) && matches!(get_str(item, "method"), Some("wire_edm" | "sinker_edm")))
+        .cloned()
+        .collect()
 }
 fn edm_corner_kinds() -> Vec<String> {
     crate::hooks::EDM_CORNER_KINDS.iter().map(|kind| kind.to_string()).collect()
@@ -1449,11 +1464,50 @@ pub fn slot_rows(geometry: &Value, node_id: &str, config: &Value) -> ScResult<Ve
     let empty = json!({});
     let slot_kinds = edm_slot_kinds();
     let areas = _face_areas(geometry, node_id)?;
+    let mat_family = get_str(config, "material_family");
+    let mat_grade = get_str(config, "material_grade");
+    let conductive = crate::milling_surface_finish::is_sinker_edm_conductive(mat_family, mat_grade);
+    let sinker_disabled = get(config, "sinker_edm_available") == &Value::Bool(false)
+        || (is_list(get(config, "_available_edm_methods"))
+            && !as_list(get(config, "_available_edm_methods"))
+                .iter()
+                .any(|m| m.as_str() == Some("sinker_edm")));
+    let mut handed_ids: HashSet<String> = HashSet::new();
+    let mut handed_faces: HashSet<i64> = HashSet::new();
+    if conductive && !sinker_disabled {
+        for item in route_edm_features(geometry, node_id, Some(config))?
+            .into_iter()
+            .chain(items_if_list(get(config, "_edm_features")).iter().cloned())
+            .chain(items_if_list(get(config, "_sinker_edm_handoff_features")).iter().cloned())
+        {
+            if get_str(&item, "method") == Some("sinker_edm") {
+                let fid = py_str(get(&item, "feature_id"));
+                if !fid.is_empty() {
+                    handed_ids.insert(fid);
+                }
+                for f in as_list(get(&item, "face_ids")) {
+                    if is_int(f) || f.is_boolean() {
+                        handed_faces.insert(py_int_of(f).unwrap_or(0));
+                    }
+                }
+            }
+        }
+    }
     let mut rows = Vec::new();
     for feature in part_edm_features(&step_sorter_for_node(or(geometry, &empty), node_id)) {
         let kind = get(&feature, "kind");
         if !(kind.is_string() && slot_kinds.contains(&py_str(kind))) {
             continue;
+        }
+        let ints: Vec<i64> =
+            as_list(get(&feature, "face_ids")).iter().filter(|f| is_int(f) || f.is_boolean()).map(|f| py_int_of(f).unwrap_or(0)).collect();
+        if conductive && !sinker_disabled && get_str(&feature, "method") == Some("sinker_edm") {
+            let fid = py_str(get(&feature, "feature_id"));
+            if (!fid.is_empty() && handed_ids.contains(&fid))
+                || (!ints.is_empty() && ints.iter().all(|f| handed_faces.contains(f)))
+            {
+                continue;
+            }
         }
         let limit = or(get(&feature, "binding_limit"), &empty).clone();
         let rule = get(&limit, "rule");
@@ -1468,8 +1522,6 @@ pub fn slot_rows(geometry: &Value, node_id: &str, config: &Value) -> ScResult<Ve
             }
         }
         let reach = if rule == &json!("depth_beyond_reach") { get(&limit, "limit").clone() } else { Value::Null };
-        let ints: Vec<i64> =
-            as_list(get(&feature, "face_ids")).iter().filter(|f| is_int(f) || f.is_boolean()).map(|f| py_int_of(f).unwrap_or(0)).collect();
         let faces = _slot_faces(&ints, &areas);
         let source = or(get(&feature, "source"), get(&feature, "feature_id"));
         let mut base = JsonMap::new();
@@ -2519,5 +2571,54 @@ mod tests {
             rows.iter().any(|r| r["kind"] == SLOT_UNCUT_KIND),
             "expected sharp no_tool_access deep_rib_slot to not be silently dropped, got: {rows:?}"
         );
+    }
+
+    #[test]
+    fn sinker_edm_handed_overflow_groove_skipped_on_conductive_steel_but_kept_on_non_conductive_fr4() {
+        let geometry = json!({
+            "step_sha256": "pt8998sha",
+            "step_sorter": {
+                "classification": {
+                    "edm_features": {
+                        "version": 1,
+                        "features": [{
+                            "feature_id": "edm-groove-1",
+                            "kind": "narrow_gap",
+                            "method": "sinker_edm",
+                            "source": "rest:0/0/1:5:d1:1",
+                            "depth_mm": 2.5,
+                            "width_mm": 0.8,
+                            "face_ids": [20, 21],
+                            "milling_option": null,
+                            "binding_limit": {"rule": "gap_width_below_tool", "limit": 1.0}
+                        }]
+                    }
+                }
+            }
+        });
+        let handed = json!([{
+            "feature_id": "edm-groove-1",
+            "kind": "narrow_overflow_groove",
+            "method": "sinker_edm",
+            "face_ids": [20, 21]
+        }]);
+        // Conductive 1.2316 steel with active sinker_edm handoff -> no false "stays uncut" row!
+        let steel_cfg = json!({
+            "material_family": "tool_steel",
+            "material_grade": "1.2316",
+            "_edm_features": handed
+        });
+        let steel_rows = slot_rows(&geometry, "0.0", &steel_cfg).unwrap();
+        assert!(steel_rows.is_empty(), "handed-off sinker groove should not warn uncut on 1.2316: {steel_rows:?}");
+
+        // Non-conductive FR-4 -> MUST still report uncut!
+        let fr4_cfg = json!({
+            "material_family": "composite",
+            "material_grade": "FR-4",
+            "_edm_features": handed
+        });
+        let fr4_rows = slot_rows(&geometry, "0.0", &fr4_cfg).unwrap();
+        assert_eq!(fr4_rows.len(), 1);
+        assert_eq!(fr4_rows[0]["kind"], json!(GAP_UNCUT_KIND));
     }
 }

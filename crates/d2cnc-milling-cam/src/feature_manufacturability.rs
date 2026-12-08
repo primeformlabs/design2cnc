@@ -15,6 +15,9 @@ use serde_json::Value;
 use crate::hooks::milling_feature_geometry;
 
 pub const SCHEMA: &str = "feature-manufacturability/v1";
+pub const REQUIRES_4TH_AXIS_KIND: &str = "requires_4th_axis_rotary_indexing";
+const MANUAL_INDEX_ANGULAR_ERROR_DEG: f64 = 1.0;
+const DEFAULT_INDEXED_POSITIONAL_TOLERANCE_MM: f64 = 0.50;
 
 const SLOT_CHANGE_KINDS: [&str; 3] = ["milling_slot_uncut", "milling_slot_depth", "milling_gap_uncut"];
 
@@ -1061,6 +1064,25 @@ fn change_group_label_and_reason(group: &Value) -> (String, String, Option<Strin
                 Some("Accept ±1° manual angular indexing tolerance to proceed with automatic pricing.".into()),
             )
         }
+        "requires_4th_axis_rotary_indexing" => {
+            let label = if !raw_label.is_empty() {
+                raw_label.to_string()
+            } else if count == 1 {
+                "1 angled setup: requires 4th-axis rotary indexing".into()
+            } else {
+                format!("{count} angled setups: requires 4th-axis rotary indexing")
+            };
+            let reason = if !raw_reason.is_empty() {
+                raw_reason.to_string()
+            } else {
+                "Manual angular indexing (±1°) exceeds the required positional tolerance and needs a 4th-axis rotary table (not available in our shop).".into()
+            };
+            (
+                label,
+                reason,
+                Some("This part requires a 4th-axis rotary table (not available in our shop). Request manual engineering review or align holes to cardinal axes.".into()),
+            )
+        }
         "milling_not_made" => {
             let label = if !raw_label.is_empty() {
                 if count > 1 {
@@ -1498,6 +1520,442 @@ fn count_distinct_coaxial_holes(face_meta: &BTreeMap<i64, FaceMeta>, faces: &[i6
         }
     }
     axes.len()
+}
+
+/// Parse an ISO precision fit token (`H6`, `H7`, `H8`, `G7`, `JS7`, `K7`, `M7`, `P7`, `h6`, `g6`, etc.)
+/// and return `(fit_label, approximate_positional_tolerance_mm)`.
+fn detect_precision_fit_token(text: &str) -> Option<(String, f64)> {
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() < 2 || raw.len() > 3 {
+            continue;
+        }
+        let bytes = raw.as_bytes();
+        let last = *bytes.last()?;
+        if !last.is_ascii_digit() {
+            continue;
+        }
+        let grade = last - b'0';
+        if !(5..=8).contains(&grade) {
+            continue;
+        }
+        let prefix = &raw[..raw.len() - 1];
+        let valid_prefix = matches!(
+            prefix,
+            "H" | "G" | "F" | "J" | "JS" | "K" | "M" | "N" | "P" | "h" | "g" | "f" | "j" | "js" | "k" | "m" | "n" | "p"
+        );
+        if valid_prefix {
+            let tol = match grade {
+                5 => 0.01,
+                6 => 0.015,
+                7 => 0.02,
+                _ => 0.03,
+            };
+            return Some((raw.to_string(), tol));
+        }
+    }
+    None
+}
+
+fn general_tolerance_class_mm(class: &str) -> Option<f64> {
+    match class.trim().to_ascii_lowercase().as_str() {
+        "f" | "fine" | "precision" | "tight" | "iso2768-f" | "iso_2768_f" => Some(0.10),
+        "m" | "medium" | "standard" | "iso2768-m" | "iso_2768_m" => Some(0.30),
+        "c" | "coarse" | "iso2768-c" | "iso_2768_c" => Some(0.80),
+        "v" | "very_coarse" | "iso2768-v" | "iso_2768_v" => Some(1.50),
+        _ => None,
+    }
+}
+
+fn radial_dist_perp_to_axis(pt: [f64; 3], center: [f64; 3], rot_axis: char) -> f64 {
+    let dx = pt[0] - center[0];
+    let dy = pt[1] - center[1];
+    let dz = pt[2] - center[2];
+    match rot_axis {
+        'X' => (dy * dy + dz * dz).sqrt(),
+        'Y' => (dx * dx + dz * dz).sqrt(),
+        _ => (dx * dx + dy * dy).sqrt(),
+    }
+}
+
+fn part_center_and_max_radius(
+    preview: &Value,
+    face_meta: &BTreeMap<i64, FaceMeta>,
+    indexed_faces: &[i64],
+    rot_axis: char,
+) -> Option<f64> {
+    // 1. Compute part center from all faces in `face_meta`, else bounding_box / finished_envelope.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut has_bounds = false;
+    for meta in face_meta.values() {
+        if let Some((flo, fhi)) = meta.bbox {
+            has_bounds = true;
+            for k in 0..3 {
+                lo[k] = lo[k].min(flo[k]);
+                hi[k] = hi[k].max(fhi[k]);
+            }
+        } else if let Some(c) = meta.center {
+            has_bounds = true;
+            for k in 0..3 {
+                lo[k] = lo[k].min(c[k]);
+                hi[k] = hi[k].max(c[k]);
+            }
+        }
+    }
+    let env = preview
+        .get("finished_envelope")
+        .filter(|v| v.is_object())
+        .or_else(|| preview.get("geometry_plan").and_then(|g| g.get("finished_envelope")).filter(|v| v.is_object()))
+        .or_else(|| preview.get("bounding_box").filter(|v| v.is_object()));
+
+    let center = if has_bounds {
+        [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]
+    } else if let Some(e) = env {
+        let cx = e.get("center_mm").and_then(|c| c.get("x")).and_then(Value::as_f64).unwrap_or(0.0);
+        let cy = e.get("center_mm").and_then(|c| c.get("y")).and_then(Value::as_f64).unwrap_or(0.0);
+        let cz = e.get("center_mm").and_then(|c| c.get("z")).and_then(Value::as_f64).unwrap_or(0.0);
+        [cx, cy, cz]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    let mut max_r: Option<f64> = None;
+    for fid in indexed_faces {
+        if let Some(meta) = face_meta.get(fid) {
+            if let Some((flo, fhi)) = meta.bbox {
+                for &x in &[flo[0], fhi[0]] {
+                    for &y in &[flo[1], fhi[1]] {
+                        for &z in &[flo[2], fhi[2]] {
+                            let r = radial_dist_perp_to_axis([x, y, z], center, rot_axis);
+                            max_r = Some(max_r.map_or(r, |cur| cur.max(r)));
+                        }
+                    }
+                }
+            } else if let Some(c) = meta.center {
+                let r = radial_dist_perp_to_axis(c, center, rot_axis);
+                max_r = Some(max_r.map_or(r, |cur| cur.max(r)));
+            }
+        }
+    }
+    if max_r.is_some_and(|r| r > 0.0) {
+        return max_r;
+    }
+    if has_bounds {
+        let sx = (hi[0] - lo[0]).max(0.0);
+        let sy = (hi[1] - lo[1]).max(0.0);
+        let sz = (hi[2] - lo[2]).max(0.0);
+        let diam = match rot_axis {
+            'X' => sy.max(sz),
+            'Y' => sx.max(sz),
+            _ => sx.max(sy),
+        };
+        if diam > 0.0 {
+            return Some(diam * 0.5);
+        }
+    }
+    if let Some(e) = env {
+        if let Some((elo, ehi)) = parse_bbox(e) {
+            let sx = (ehi[0] - elo[0]).max(0.0);
+            let sy = (ehi[1] - elo[1]).max(0.0);
+            let sz = (ehi[2] - elo[2]).max(0.0);
+            let diam = match rot_axis {
+                'X' => sy.max(sz),
+                'Y' => sx.max(sz),
+                _ => sx.max(sy),
+            };
+            if diam > 0.0 {
+                return Some(diam * 0.5);
+            }
+        }
+        let l = e.get("length").or_else(|| e.get("width_mm")).and_then(Value::as_f64).unwrap_or(0.0);
+        let w = e.get("width").or_else(|| e.get("height_mm")).and_then(Value::as_f64).unwrap_or(0.0);
+        let h = e.get("height").or_else(|| e.get("depth_mm")).and_then(Value::as_f64).unwrap_or(0.0);
+        let diam = match rot_axis {
+            'X' => w.max(h),
+            'Y' => l.max(h),
+            _ => l.max(w),
+        };
+        if diam > 0.0 {
+            return Some(diam * 0.5);
+        }
+    }
+    None
+}
+
+/// Evaluate whether manual ±1° angular indexing on this part exceeds positional tolerance or affects
+/// precision/H7 holes, returning a hard `CannotMake` card (`requires_4th_axis_rotary_indexing`) when
+/// a 4th-axis rotary table (not available in our shop) is required.
+fn indexed_angle_precision_blocker(
+    preview: &Value,
+    face_meta: &BTreeMap<i64, FaceMeta>,
+    change_groups: &[Value],
+    setups: &[SetupInfo],
+) -> Option<ManufacturabilityFeature> {
+    // 1. Check explicit `requires_4th_axis_rotary_indexing` blocker in verdict.missing or change_groups.
+    let explicit_group = change_groups
+        .iter()
+        .find(|g| {
+            g.get("kind").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+                || g.get("code").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+                || g.get("requires_4th_axis").and_then(Value::as_bool) == Some(true)
+        })
+        .or_else(|| {
+            preview
+                .get("verdict")
+                .and_then(|v| v.get("missing"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|g| {
+                        g.get("code").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+                            || g.get("kind").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+                            || g.get("operation_type").and_then(Value::as_str) == Some(REQUIRES_4TH_AXIS_KIND)
+                            || g.get("requires_4th_axis").and_then(Value::as_bool) == Some(true)
+                    })
+                })
+        });
+
+    if let Some(group) = explicit_group {
+        let face_ids = extract_i64_vec(&group["face_ids"]);
+        let count = group.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let label = group
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if count == 1 {
+                    "1 angled setup: requires 4th-axis rotary indexing".into()
+                } else {
+                    format!("{count} angled setups: requires 4th-axis rotary indexing")
+                }
+            });
+        let reason = group
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                "Manual angular indexing (±1°) exceeds the required positional tolerance and requires a 4th-axis rotary table (not available in our shop).".into()
+            });
+        let centroid = centroid_for_faces(face_meta, &face_ids);
+        return Some(ManufacturabilityFeature {
+            id: "requires-4th-axis-rotary-indexing".into(),
+            status: ManufacturabilityStatus::CannotMake,
+            label,
+            setup_number: None,
+            setup_face: None,
+            reason,
+            suggestion: Some(
+                "This part requires a 4th-axis rotary table (not available in our shop). Request manual engineering review or align holes to cardinal axes.".into(),
+            ),
+            face_ids,
+            edge_ids: Vec::new(),
+            change_group_key: None,
+            change_group_signature: None,
+            centroid,
+            approach_dir: None,
+            kind: Some(REQUIRES_4TH_AXIS_KIND.into()),
+            count: Some(count),
+            spatial_zones: Vec::new(),
+        });
+    }
+
+    // 2. Inspect indexed setups in setup_plan + indexed_angle change_groups.
+    let mut indexed_setups: Vec<(&SetupInfo, char, f64)> = Vec::new();
+    for s in setups {
+        if let Some((rot_axis, deg, _)) = crate::milling_setup_frame::parse_indexed_face(&s.face) {
+            indexed_setups.push((s, rot_axis, deg));
+        }
+    }
+    let amber_group = change_groups
+        .iter()
+        .find(|g| g.get("kind").and_then(Value::as_str) == Some("indexed_angle"));
+    if indexed_setups.is_empty() && amber_group.is_none() {
+        return None;
+    }
+
+    let mut face_set: BTreeSet<i64> = BTreeSet::new();
+    if let Some(g) = amber_group {
+        face_set.extend(extract_i64_vec(&g["face_ids"]));
+    }
+    let setup_plan = preview
+        .get("coverage")
+        .and_then(|c| c.get("setup_plan"))
+        .or_else(|| preview.get("geometry_plan").and_then(|g| g.get("coverage")).and_then(|c| c.get("setup_plan")));
+    let mut indexed_selectors: BTreeSet<String> = indexed_setups.iter().map(|(s, _, _)| s.face.clone()).collect();
+    let mut indexed_ranks: BTreeSet<i64> = indexed_setups.iter().map(|(s, _, _)| s.number as i64).collect();
+    if let Some(arr) = setup_plan.and_then(|sp| sp.get("setups")).and_then(Value::as_array) {
+        for s in arr {
+            let face = s.get("face").and_then(Value::as_str).unwrap_or("");
+            if s.get("indexed").and_then(Value::as_bool) == Some(true)
+                || crate::milling_setup_frame::is_indexed_face(face)
+            {
+                if !face.is_empty() {
+                    indexed_selectors.insert(face.to_string());
+                }
+                if let Some(rank) = s.get("rank").and_then(Value::as_i64) {
+                    indexed_ranks.insert(rank);
+                }
+                face_set.extend(extract_i64_vec(&s["feature_ids"]));
+            }
+        }
+    }
+
+    let mut precision_fit: Option<String> = None;
+    let mut required_tol: Option<f64> = None;
+    let record_tol_val = |required_tol: &mut Option<f64>, tol: f64| {
+        if tol.is_finite() && tol > 0.0 {
+            *required_tol = Some(required_tol.map_or(tol, |cur| cur.min(tol)));
+        }
+    };
+    let inspect_tol_obj = |obj: &Value, precision_fit: &mut Option<String>, required_tol: &mut Option<f64>| {
+        for key in ["positional_tolerance_mm", "position_tolerance_mm", "tolerance_mm", "required_tolerance_mm"] {
+            if let Some(v) = obj.get(key).and_then(Value::as_f64) {
+                record_tol_val(required_tol, v);
+            }
+        }
+        for key in ["fit", "tolerance", "tolerance_class", "label", "notes"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                if let Some((fit_name, tol)) = detect_precision_fit_token(s) {
+                    if precision_fit.is_none() {
+                        *precision_fit = Some(fit_name);
+                    }
+                    record_tol_val(required_tol, tol);
+                }
+            }
+        }
+        if let Some(spec) = obj.get("spec").and_then(Value::as_object) {
+            if let Some(fit) = spec.get("fit").and_then(Value::as_str) {
+                if let Some((fit_name, tol)) = detect_precision_fit_token(fit) {
+                    if precision_fit.is_none() {
+                        *precision_fit = Some(fit_name);
+                    }
+                    record_tol_val(required_tol, tol);
+                }
+            }
+            if let Some(val) = spec.get("value").and_then(Value::as_f64) {
+                record_tol_val(required_tol, val.abs());
+            }
+            if let Some(upper) = spec.get("upper").and_then(Value::as_f64) {
+                let lower = spec.get("lower").and_then(Value::as_f64).map(f64::abs).unwrap_or(upper.abs());
+                record_tol_val(required_tol, upper.abs().min(lower));
+            }
+        }
+    };
+
+    if let Some(g) = amber_group {
+        inspect_tol_obj(g, &mut precision_fit, &mut required_tol);
+    }
+    inspect_tol_obj(preview, &mut precision_fit, &mut required_tol);
+    if let Some(cfg) = preview.get("config") {
+        inspect_tol_obj(cfg, &mut precision_fit, &mut required_tol);
+        if let Some(class) = cfg
+            .get("feature_tolerance_general")
+            .and_then(|v| v.get("class"))
+            .and_then(Value::as_str)
+            .or_else(|| cfg.get("tolerance_grade").and_then(Value::as_str))
+        {
+            if let Some(tol) = general_tolerance_class_mm(class) {
+                record_tol_val(&mut required_tol, tol);
+            }
+        }
+        if let Some(ft_map) = cfg.get("feature_tolerances").and_then(Value::as_object) {
+            for entry in ft_map.values() {
+                if entry.get("stale").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                inspect_tol_obj(entry, &mut precision_fit, &mut required_tol);
+            }
+        }
+    }
+    if let Some(ft_map) = preview.get("feature_tolerances").and_then(Value::as_object) {
+        for entry in ft_map.values() {
+            if entry.get("stale").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            inspect_tol_obj(entry, &mut precision_fit, &mut required_tol);
+        }
+    }
+    for op in preview.get("operations").and_then(Value::as_array).into_iter().flatten() {
+        let params = op.get("params").unwrap_or(&Value::Null);
+        let sel = params.get("face_selector").and_then(Value::as_str).unwrap_or("");
+        let rank = params.get("setup_rank").and_then(Value::as_i64);
+        if !indexed_selectors.contains(sel) && !rank.is_some_and(|r| indexed_ranks.contains(&r)) {
+            continue;
+        }
+        face_set.extend(extract_i64_vec(&op["feature_ids"]));
+        inspect_tol_obj(op, &mut precision_fit, &mut required_tol);
+        inspect_tol_obj(params, &mut precision_fit, &mut required_tol);
+        for hole in params.get("holes").and_then(Value::as_array).into_iter().flatten() {
+            inspect_tol_obj(hole, &mut precision_fit, &mut required_tol);
+            for key in ["id", "face_id"] {
+                if let Some(s) = hole.get(key).and_then(Value::as_str).and_then(parse_face_id) {
+                    face_set.insert(s);
+                } else if let Some(n) = hole.get(key).and_then(Value::as_i64).filter(|&v| v >= 0) {
+                    face_set.insert(n);
+                }
+            }
+        }
+    }
+
+    let face_ids: Vec<i64> = face_set.into_iter().collect();
+    let rot_axis = indexed_setups.first().map(|(_, a, _)| *a).unwrap_or('Z');
+    let max_radius_mm = amber_group
+        .and_then(|g| g.get("radius_mm").and_then(Value::as_f64))
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .or_else(|| part_center_and_max_radius(preview, face_meta, &face_ids, rot_axis));
+    let arc_error_mm = max_radius_mm.map(|r| r * MANUAL_INDEX_ANGULAR_ERROR_DEG.to_radians().sin());
+    let effective_tol = required_tol.unwrap_or(DEFAULT_INDEXED_POSITIONAL_TOLERANCE_MM);
+
+    let exceeds_tol = arc_error_mm.is_some_and(|err| err > effective_tol + 1e-6);
+    if precision_fit.is_none() && !exceeds_tol {
+        return None;
+    }
+
+    let count = indexed_selectors
+        .len()
+        .max(indexed_ranks.len())
+        .max(amber_group.and_then(|g| g.get("count").and_then(Value::as_u64)).unwrap_or(1) as usize);
+    let label = if count == 1 {
+        "1 angled setup: requires 4th-axis rotary indexing".to_string()
+    } else {
+        format!("{count} angled setups: requires 4th-axis rotary indexing")
+    };
+    let tol_desc = match &precision_fit {
+        Some(fit) => format!("±{} mm ({fit})", format_mm(effective_tol)),
+        None => format!("±{} mm positional", format_mm(effective_tol)),
+    };
+    let reason = match (max_radius_mm, arc_error_mm) {
+        (Some(r), Some(err)) => format!(
+            "Manual angular indexing (±1°) at R{} mm produces ±{:.2} mm positional error, which exceeds the required {tol_desc} tolerance. This part requires a 4th-axis rotary table (not available in our shop) and needs manual engineering review.",
+            format_mm(r),
+            err
+        ),
+        _ => format!(
+            "Manual angular indexing (±1°) cannot hold the required {tol_desc} tolerance. This part requires a 4th-axis rotary table (not available in our shop) and needs manual engineering review."
+        ),
+    };
+    let centroid = centroid_for_faces(face_meta, &face_ids);
+    Some(ManufacturabilityFeature {
+        id: "requires-4th-axis-rotary-indexing".into(),
+        status: ManufacturabilityStatus::CannotMake,
+        label,
+        setup_number: None,
+        setup_face: None,
+        reason,
+        suggestion: Some(
+            "This part requires a 4th-axis rotary table (not available in our shop). Request manual engineering review or align holes to cardinal axes.".into(),
+        ),
+        face_ids,
+        edge_ids: Vec::new(),
+        change_group_key: None,
+        change_group_signature: None,
+        centroid,
+        approach_dir: None,
+        kind: Some(REQUIRES_4TH_AXIS_KIND.into()),
+        count: Some(count),
+        spatial_zones: Vec::new(),
+    })
 }
 
 /// Build the additive `feature_manufacturability` payload for a milled part.
@@ -2148,7 +2606,36 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
     let mut unmade_by_reason: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let mut extra_made_faces: Vec<i64> = Vec::new();
     let mut as_supplied_faces: BTreeSet<i64> = BTreeSet::new();
+    let mut sinker_edm_faces: BTreeSet<i64> = BTreeSet::new();
     let mut all_known_faces: BTreeSet<i64> = face_meta.keys().copied().collect();
+
+    for edm_map in [
+        input
+            .preview
+            .get("geometry_plan")
+            .and_then(|gp| gp.get("coverage"))
+            .and_then(|cov| cov.get("edm_face_methods"))
+            .and_then(Value::as_object),
+        input
+            .preview
+            .get("coverage")
+            .and_then(|cov| cov.get("edm_face_methods"))
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (face_key, method_val) in edm_map {
+            if method_val.as_str() == Some("sinker_edm") {
+                if let Some(face_id) = parse_face_id(face_key)
+                    .or_else(|| face_key.parse::<i64>().ok().filter(|id| *id >= 0))
+                {
+                    sinker_edm_faces.insert(face_id);
+                    all_known_faces.insert(face_id);
+                }
+            }
+        }
+    }
 
     if let Some(arr) = input
         .preview
@@ -2185,6 +2672,10 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
             let status = row.get("status").and_then(Value::as_str).unwrap_or("");
             if by == "as_supplied" || as_supplied_faces.contains(&face_id) {
                 as_supplied_faces.insert(face_id);
+                continue;
+            }
+            if by == "sinker_edm" || sinker_edm_faces.contains(&face_id) {
+                sinker_edm_faces.insert(face_id);
                 continue;
             }
             if status == "made" {
@@ -2253,6 +2744,48 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
             kind: Some("as_supplied".into()),
             spatial_zones: Vec::new(),
         });
+    }
+
+    // Faces handed off to Sinker EDM are never red/blocking on milling.
+    if !sinker_edm_faces.is_empty() {
+        for feature in &mut cannot_make_features {
+            feature.face_ids.retain(|fid| !sinker_edm_faces.contains(fid));
+        }
+        cannot_make_features.retain(|f| !f.face_ids.is_empty());
+        let sinker_list: Vec<i64> = sinker_edm_faces.iter().copied().collect();
+        let centroid = centroid_for_faces(&face_meta, &sinker_list);
+        makeable_features.push(ManufacturabilityFeature {
+            id: "sinker-edm-faces".into(),
+            status: ManufacturabilityStatus::Makeable,
+            label: "Sinker EDM cavities & undercuts".into(),
+            setup_number: None,
+            setup_face: None,
+            reason: "Handed off to Sinker EDM for deep narrow cavities, tight fillets, or blind undercuts.".into(),
+            suggestion: None,
+            count: Some(sinker_list.len()),
+            face_ids: sinker_list,
+            edge_ids: Vec::new(),
+            change_group_key: None,
+            change_group_signature: None,
+            centroid,
+            approach_dir: None,
+            kind: Some("sinker_edm".into()),
+            spatial_zones: Vec::new(),
+        });
+    }
+
+    // Hard 4th-axis rotary indexing blocker (d2o#2306): refuse ±1° manual angular indexing
+    // whenever R*sin(1°) exceeds positional tolerance or indexed holes require precision/H7.
+    let fourth_axis_blocker = indexed_angle_precision_blocker(
+        input.preview,
+        &face_meta,
+        input.change_groups,
+        &setups,
+    );
+    let has_fourth_axis_blocker = fourth_axis_blocker.is_some();
+    if let Some(blocker) = fourth_axis_blocker {
+        covered_red_faces.extend(blocker.face_ids.iter().copied());
+        cannot_make_features.push(blocker);
     }
 
     for (idx, (reason, mut faces)) in unmade_by_reason.into_iter().enumerate() {
@@ -2345,6 +2878,12 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
         let key = group.get("key").and_then(Value::as_str).unwrap_or("");
         let sig = group.get("signature").and_then(Value::as_str).unwrap_or("");
         if key.is_empty() || used_not_made_keys.contains(key) {
+            continue;
+        }
+        if has_fourth_axis_blocker
+            && matches!(kind, "indexed_angle" | "requires_4th_axis_rotary_indexing")
+        {
+            // Never emit amber ±1° manual indexing when 4th-axis rotary indexing is required.
             continue;
         }
         // Respect EDM choices (matching millingChangeGroups in webapp/lib/milling-card.ts)
@@ -3847,5 +4386,168 @@ mod tests {
         assert_eq!(makeable.len(), 2, "expected consolidated makeable cards: {makeable:?}");
         assert!(makeable.iter().any(|f| f.label == "Rough stock levels" && f.count == Some(2)));
         assert!(makeable.iter().any(|f| f.label == "2 × Mill 15 x 9 mm through pocket" && f.count == Some(2)));
+    }
+
+    #[test]
+    fn pt009304_od220_h7_indexed_holes_refuse_amber_manual_indexing_and_block_for_4th_axis() {
+        // PT-009304 receiver: Ø220 x 25 mm (R = 110 mm -> ±1.92 mm arc error at ±1°) with Ø8 H7 radial holes.
+        let geom = json!({
+            "faces": [
+                {
+                    "id": "F1", "type": "cylinder", "material_side": "external", "area": 17278.0,
+                    "center": {"x": 0.0, "y": 0.0, "z": 12.5},
+                    "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+                    "bbox": {"x_min": -110.0, "x_max": 110.0, "y_min": -110.0, "y_max": 110.0, "z_min": 0.0, "z_max": 25.0}
+                },
+                {
+                    "id": "F10", "type": "cylinder", "material_side": "internal", "area": 300.0, "diameter": 8.0,
+                    "center": {"x": 70.71, "y": 70.71, "z": 12.5},
+                    "axis": {"x": 0.7071, "y": 0.7071, "z": 0.0},
+                    "bbox": {"x_min": 60.0, "x_max": 77.78, "y_min": 60.0, "y_max": 77.78, "z_min": 8.5, "z_max": 16.5}
+                }
+            ]
+        });
+        let preview = json!({
+            "coverage": {
+                "setup_plan": {
+                    "setups": [
+                        {"rank": 1, "face": ">Z"},
+                        {"rank": 2, "face": "@Z+45", "indexed": true},
+                        {"rank": 3, "face": "@Z-45", "indexed": true},
+                        {"rank": 4, "face": "@Z+75", "indexed": true},
+                        {"rank": 5, "face": "@Z+105", "indexed": true},
+                        {"rank": 6, "face": "@Z+135", "indexed": true},
+                        {"rank": 7, "face": "@Z-135", "indexed": true}
+                    ]
+                }
+            },
+            "operations": [{
+                "id": "op20_drill_indexed",
+                "operation_type": "drill",
+                "status": "ready",
+                "feature_ids": ["F10"],
+                "params": {
+                    "face_selector": "@Z+45",
+                    "setup_rank": 2,
+                    "holes": [{"id": "F10", "diameter": 8.0, "fit": "H7"}]
+                }
+            }]
+        });
+        let amber_attempt = json!({
+            "key": "indexed_angle:pt9304",
+            "signature": "sig-9304",
+            "kind": "indexed_angle",
+            "count": 6,
+            "label": "6 angled setups (+45°, -45°, +75°, +105°, +135°, -135°): manual angular indexing (±1°)",
+            "face_ids": [9]
+        });
+
+        // Even if someone passes an amber indexed_angle group AND tries to accept it, it MUST be CannotMake!
+        let result = build_feature_manufacturability(&FeatureManufacturabilityInput {
+            preview: &preview,
+            part_geometry: &geom,
+            change_groups: &[amber_attempt],
+            accepted_changes: &json!({"indexed_angle:pt9304": "sig-9304"}),
+            sharp_corners: false,
+            edm_slots: false,
+            placement_evidence: None,
+            cannot_make_message: None,
+        });
+        assert_eq!(result.summary.with_change_count, 0, "must never auto-quote amber ±1° for Ø220 H7 receiver");
+        assert_eq!(result.summary.cannot_make_count, 1);
+        let blocker = &result.features[0];
+        assert_eq!(blocker.status, ManufacturabilityStatus::CannotMake);
+        assert_eq!(blocker.kind.as_deref(), Some(REQUIRES_4TH_AXIS_KIND));
+        assert!(blocker.reason.contains("±1.92 mm"), "expected ±1.92 mm error in reason: {}", blocker.reason);
+        assert!(blocker.reason.contains("H7"), "expected H7 in reason: {}", blocker.reason);
+        assert!(blocker.reason.contains("4th-axis rotary table"), "reason: {}", blocker.reason);
+    }
+
+    #[test]
+    fn small_radius_coarse_tolerance_indexed_hole_stays_amber_with_change() {
+        // Small Ø30 mm collar (R = 15 mm -> ±0.26 mm error <= ±0.50 mm default / ±0.80 mm coarse, no H7).
+        let geom = json!({
+            "faces": [
+                {
+                    "id": "F1", "type": "cylinder", "material_side": "external", "area": 1000.0,
+                    "center": {"x": 0.0, "y": 0.0, "z": 10.0},
+                    "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+                    "bbox": {"x_min": -15.0, "x_max": 15.0, "y_min": -15.0, "y_max": 15.0, "z_min": 0.0, "z_max": 20.0}
+                },
+                {
+                    "id": "F2", "type": "cylinder", "material_side": "internal", "area": 100.0, "diameter": 5.0,
+                    "center": {"x": 12.0, "y": 0.0, "z": 10.0},
+                    "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+                    "bbox": {"x_min": 9.0, "x_max": 15.0, "y_min": -2.5, "y_max": 2.5, "z_min": 7.5, "z_max": 12.5}
+                }
+            ]
+        });
+        let preview = json!({
+            "config": {"tolerance_grade": "coarse"},
+            "coverage": {
+                "setup_plan": {
+                    "setups": [
+                        {"rank": 1, "face": ">Z"},
+                        {"rank": 2, "face": "@Z+120", "indexed": true}
+                    ]
+                }
+            }
+        });
+        let group = json!({
+            "key": "indexed_angle:small",
+            "signature": "sig-small",
+            "kind": "indexed_angle",
+            "count": 1,
+            "face_ids": [1]
+        });
+        let result = build_feature_manufacturability(&FeatureManufacturabilityInput {
+            preview: &preview,
+            part_geometry: &geom,
+            change_groups: &[group],
+            accepted_changes: &json!({}),
+            sharp_corners: false,
+            edm_slots: false,
+            placement_evidence: None,
+            cannot_make_message: None,
+        });
+        assert_eq!(result.summary.cannot_make_count, 0);
+        assert_eq!(result.summary.with_change_count, 1);
+        assert_eq!(result.features[0].kind.as_deref(), Some("indexed_angle"));
+    }
+
+    #[test]
+    fn sinker_edm_handed_faces_render_makeable_instead_of_cannot_make() {
+        let geom = json!({
+            "faces": [
+                {"id": "F13", "type": "torus", "area": 220.0, "center": {"x": 0.0, "y": 0.0, "z": 5.0}},
+                {"id": "F14", "type": "torus", "area": 200.0, "center": {"x": 5.0, "y": 0.0, "z": 5.0}}
+            ]
+        });
+        let preview = json!({
+            "coverage": {
+                "setup_plan": {"setups": [{"rank": 1, "face": ">Z"}]},
+                "edm_face_methods": {"F13": "sinker_edm", "F14": "sinker_edm"}
+            },
+            "preview_verification": {
+                "face_check": {
+                    "rows": [
+                        {"id": "F13", "status": "made", "by": "sinker_edm"},
+                        {"id": "F14", "status": "made", "by": "sinker_edm"}
+                    ]
+                }
+            }
+        });
+        let result = build_feature_manufacturability(&FeatureManufacturabilityInput {
+            preview: &preview,
+            part_geometry: &geom,
+            change_groups: &[],
+            accepted_changes: &json!({}),
+            sharp_corners: false,
+            edm_slots: false,
+            placement_evidence: None,
+            cannot_make_message: None,
+        });
+        assert_eq!(result.summary.cannot_make_count, 0);
+        assert!(result.features.iter().any(|f| f.kind.as_deref() == Some("sinker_edm") && f.status == ManufacturabilityStatus::Makeable));
     }
 }

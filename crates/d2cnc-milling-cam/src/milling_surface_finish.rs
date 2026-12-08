@@ -1974,20 +1974,101 @@ pub fn finish_operations(
     }
     let mut kinds: Vec<(&String, &Vec<(String, Value)>)> = missing.iter().collect();
     kinds.sort_by(|a, b| a.0.cmp(b.0));
-    for (index, (_, items)) in kinds.into_iter().enumerate() {
+    for (index, (kind, items)) in kinds.into_iter().enumerate() {
         let index = index + 1;
         let limits: Vec<Value> = items.iter().map(|(_, limit)| limit.clone()).collect();
         let reason = limit_reason(&limits)?;
         let face_ids: Vec<String> = items.iter().map(|(face_id, _)| face_id.clone()).collect();
         let mut sorted_ids = face_ids.clone();
         sorted_ids.sort();
+        let total_area = py_sum_f64(
+            face_ids
+                .iter()
+                .filter_map(|id| facts.get(id).map(|f| f.area_mm2.max(0.0))),
+            0.0,
+        );
+        let mut max_depth: Option<f64> = None;
+        let mut min_concave: Option<f64> = None;
+        let mut smallest_ball: Option<f64> = None;
+        for limit in &limits {
+            let parts = as_list(limit);
+            if kind == "reach" {
+                if let Some(d) = parts.get(1).and_then(|v| py_float(v).ok()).filter(|v| *v > 0.0) {
+                    max_depth = Some(max_depth.map_or(d, |cur| cur.max(d)));
+                }
+            } else if kind == "concave" {
+                if let Some(r) = parts.get(1).and_then(|v| py_float(v).ok()).filter(|v| *v > 0.0) {
+                    min_concave = Some(min_concave.map_or(r, |cur| cur.min(r)));
+                }
+                if let Some(d) = parts.get(2).and_then(|v| py_float(v).ok()).filter(|v| *v > 0.0) {
+                    smallest_ball = Some(smallest_ball.map_or(d, |cur| cur.min(d)));
+                }
+            }
+        }
+        for id in &face_ids {
+            if let Some(f) = facts.get(id) {
+                if let Some(r) = f.concave_radius_mm.filter(|v| *v > 0.0) {
+                    min_concave = Some(min_concave.map_or(r, |cur| cur.min(r)));
+                }
+                if max_depth.is_none() && !f.triangles.is_empty() {
+                    let mut z_min = f64::INFINITY;
+                    let mut z_max = f64::NEG_INFINITY;
+                    for tri in &f.triangles {
+                        for pt in tri {
+                            z_min = z_min.min(pt[2]);
+                            z_max = z_max.max(pt[2]);
+                        }
+                    }
+                    let span = (z_max - z_min).max(0.0);
+                    if span > 0.0 {
+                        max_depth = Some(max_depth.map_or(span, |cur| cur.max(span)));
+                    }
+                }
+            }
+        }
+        let sinker_eligible = matches!(kind.as_str(), "reach" | "concave" | "covered");
+        let burn_area = py_round(total_area.max(1.0), 3);
+        let eff_depth = max_depth.unwrap_or(5.0).max(0.5);
+        let burn_volume = if kind == "concave" {
+            let tool_r = smallest_ball.map(|d| d * 0.5).unwrap_or(1.0);
+            let drawn_r = min_concave.unwrap_or(0.5);
+            let rest_thickness = (tool_r - drawn_r).max(0.5);
+            py_round((burn_area * rest_thickness).max(1.0), 3)
+        } else {
+            py_round((burn_area * eff_depth * 0.35).max(1.0), 3)
+        };
+        let mut params = JsonMap::new();
+        params.insert("face_selector".into(), json!(">Z"));
+        params.insert(
+            "faces".into(),
+            Value::Array(
+                face_ids
+                    .iter()
+                    .map(|id| {
+                        let a = facts.get(id).map(|f| py_round(f.area_mm2, 3)).unwrap_or(0.0);
+                        json!({"id": id, "area_mm2": num_f(a)})
+                    })
+                    .collect(),
+            ),
+        );
+        params.insert("limit_kind".into(), json!(kind));
+        params.insert("sinker_edm_eligible".into(), json!(sinker_eligible));
+        params.insert("area_mm2".into(), num_f(py_round(total_area, 3)));
+        params.insert("burn_area_mm2".into(), num_f(burn_area));
+        params.insert("burn_volume_mm3".into(), num_f(burn_volume));
+        if let Some(d) = max_depth {
+            params.insert("depth_mm".into(), num_f(py_round(d, 4)));
+        }
+        if let Some(r) = min_concave {
+            params.insert("min_concave_radius_mm".into(), num_f(py_round(r, 4)));
+        }
         operations.push(plan_operation(
             format!("op81_{name}_{index:02}"),
             81,
             OPERATION_TYPE,
             "Finish the 3D surfaces with a ball end mill".into(),
             reason.clone(),
-            json!({"face_selector": ">Z", "faces": face_ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()}),
+            Value::Object(params),
             "unavailable",
             "exact",
             sorted_ids.into_iter().map(Value::String).collect(),
@@ -1997,6 +2078,345 @@ pub fn finish_operations(
         ));
     }
     Ok(operations)
+}
+
+const SINKER_CONDUCTIVE_FAMILIES: &[&str] = &[
+    "steel",
+    "mild_steel",
+    "carbon_steel",
+    "alloy_steel",
+    "mould_steel",
+    "mold_steel",
+    "stainless",
+    "stainless_steel",
+    "aluminum",
+    "aluminium",
+    "magnesium",
+    "brass",
+    "copper",
+    "bronze",
+    "tool_steel",
+    "spring_steel",
+    "titanium",
+    "gi",
+    "galvanized",
+    "galvanized_steel",
+    "cast_iron",
+    "nickel",
+    "inconel",
+    "zinc",
+];
+
+const SINKER_NON_CONDUCTIVE_TOKENS: &[&str] = &[
+    "plastic",
+    "plastics",
+    "polymer",
+    "composite",
+    "ceramic",
+    "wood",
+    "rubber",
+    "elastomer",
+    "silicone",
+    "glass",
+    "fiberglass",
+    "resin",
+    "epoxy",
+    "carbon_fiber",
+    "fr4",
+    "fr_4",
+    "g10",
+    "g_10",
+    "ptfe",
+    "teflon",
+    "pom",
+    "delrin",
+    "acetal",
+    "nylon",
+    "pa6",
+    "pa66",
+    "pa12",
+    "abs",
+    "pla",
+    "petg",
+    "pc",
+    "polycarbonate",
+    "peek",
+    "pei",
+    "ultem",
+    "pmma",
+    "acrylic",
+    "pvc",
+    "pp",
+    "pe",
+    "hdpe",
+    "ldpe",
+    "uhmw",
+    "uhmwpe",
+    "pps",
+    "pbt",
+    "pet",
+    "ps",
+    "hips",
+    "tpu",
+    "bakelite",
+    "phenolic",
+    "garolite",
+];
+
+const SINKER_CONDUCTIVE_GRADE_PREFIXES: &[&str] = &[
+    "1.2316",
+    "1.2344",
+    "1.2738",
+    "1.2083",
+    "1.2379",
+    "1.2510",
+    "p20",
+    "h13",
+    "d2",
+    "s7",
+    "o1",
+    "a2",
+    "m2",
+    "nak80",
+    "stavax",
+    "ss304",
+    "ss316",
+    "304",
+    "316",
+    "420",
+    "410",
+    "17_4",
+    "1045",
+    "1018",
+    "4140",
+    "4340",
+    "en8",
+    "en19",
+    "en24",
+    "a36",
+    "s235",
+    "s355",
+    "al6061",
+    "al7075",
+    "6061",
+    "7075",
+    "5052",
+    "2024",
+    "c360",
+    "c110",
+    "cw614",
+    "ti_6al",
+    "grade_5",
+    "inconel",
+];
+
+fn normalize_sinker_material_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .replace(' ', "_")
+}
+
+fn is_non_conductive_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    SINKER_NON_CONDUCTIVE_TOKENS.iter().any(|&nc| {
+        token == nc
+            || token.starts_with(&format!("{nc}_"))
+            || token.starts_with(&format!("{nc}("))
+            || token.contains(&format!("_{nc}_"))
+            || token.ends_with(&format!("_{nc}"))
+    })
+}
+
+/// Whether the part's material is electrically conductive and therefore eligible for Sinker EDM
+/// fallback from 3-axis milling (steels like `1.2316`, stainless, aluminum, brass, copper,
+/// titanium -> `true`; non-conductive plastics/composites like `FR-4`, `PTFE`, `POM`, `Nylon` or
+/// unknown material -> `false`).
+pub fn is_sinker_edm_conductive(
+    material_family: Option<&str>,
+    material_grade: Option<&str>,
+) -> bool {
+    let fam = material_family
+        .map(normalize_sinker_material_token)
+        .unwrap_or_default();
+    let grade = material_grade
+        .map(normalize_sinker_material_token)
+        .unwrap_or_default();
+    if is_non_conductive_token(&fam) || is_non_conductive_token(&grade) {
+        return false;
+    }
+    if !fam.is_empty() && SINKER_CONDUCTIVE_FAMILIES.contains(&fam.as_str()) {
+        return true;
+    }
+    if !grade.is_empty()
+        && (SINKER_CONDUCTIVE_FAMILIES.contains(&grade.as_str())
+            || SINKER_CONDUCTIVE_GRADE_PREFIXES
+                .iter()
+                .any(|&g| grade == g || grade.starts_with(g)))
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_zero_based_face_id(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return (n >= 0).then_some(n);
+    }
+    let s = value.as_str()?.trim();
+    let digits = s.strip_prefix('F').or_else(|| s.strip_prefix('f'))?;
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        let one_based = digits.parse::<i64>().ok()?;
+        return (one_based > 0).then_some(one_based - 1);
+    }
+    None
+}
+
+fn infer_limit_kind_from_text(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("material covers part of")
+        || lower.contains("undercut")
+        || lower.contains("cannot reach this flat face")
+        || lower.contains("no open end of the hole")
+    {
+        Some("covered")
+    } else if lower.contains("below the material around") || lower.contains("exceeds tool reach") {
+        Some("reach")
+    } else if lower.contains("concave radi") {
+        Some("concave")
+    } else {
+        None
+    }
+}
+
+fn parse_depth_from_text(text: &str) -> Option<f64> {
+    let lower = text.to_ascii_lowercase();
+    for needle in [" mm below", " mm deep", " mm reach"] {
+        if let Some(pos) = lower.find(needle) {
+            let prefix = &text[..pos];
+            let token: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(val) = token.parse::<f64>() {
+                if val.is_finite() && val > 0.0 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Convert unavailable 3-axis `surface_finish` operations (deep narrow mould cavities, tight R0.5
+/// concave root fillets, or covered blind undercuts) into canonical `sinker_edm` handoff features
+/// on electrically conductive materials ONLY.
+pub fn sinker_edm_handoff_features_from_ops(
+    operations: &[Value],
+    material_family: Option<&str>,
+    material_grade: Option<&str>,
+) -> Vec<Value> {
+    if !is_sinker_edm_conductive(material_family, material_grade) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, op) in operations.iter().enumerate() {
+        if get_str(op, "status") != Some("unavailable") {
+            continue;
+        }
+        let op_type = get_str(op, "operation_type").unwrap_or("");
+        let params = get(op, "params");
+        let explicit_eligible = get(params, "sinker_edm_eligible") == &Value::Bool(true);
+        let note = get_str(op, "coverage_note")
+            .or_else(|| get_str(op, "description"))
+            .unwrap_or("");
+        let limit_kind = get_str(params, "limit_kind")
+            .or_else(|| infer_limit_kind_from_text(note))
+            .unwrap_or("");
+        if !explicit_eligible
+            && !(op_type == OPERATION_TYPE && matches!(limit_kind, "reach" | "concave" | "covered"))
+        {
+            continue;
+        }
+        let mut face_ids: Vec<i64> = Vec::new();
+        for fid in as_list(get(op, "feature_ids")) {
+            if let Some(id) = parse_zero_based_face_id(fid) {
+                if !face_ids.contains(&id) {
+                    face_ids.push(id);
+                }
+            }
+        }
+        for face in as_list(get(params, "faces")) {
+            if let Some(id) = parse_zero_based_face_id(get(face, "id")) {
+                if !face_ids.contains(&id) {
+                    face_ids.push(id);
+                }
+            }
+        }
+        face_ids.sort_unstable();
+        if face_ids.is_empty() {
+            continue;
+        }
+        let depth_mm = _number(get(params, "depth_mm"))
+            .or_else(|| parse_depth_from_text(note))
+            .unwrap_or(8.0)
+            .max(0.5);
+        let area_mm2 = _number(get(params, "burn_area_mm2"))
+            .or_else(|| _number(get(params, "area_mm2")))
+            .unwrap_or_else(|| (face_ids.len() as f64) * 50.0)
+            .max(1.0);
+        let min_r = _number(get(params, "min_concave_radius_mm"));
+        let volume_mm3 = _number(get(params, "burn_volume_mm3"))
+            .filter(|v| *v > 0.0)
+            .unwrap_or_else(|| (area_mm2 * depth_mm * 0.35).max(1.0));
+        let kind = if limit_kind == "covered" {
+            "blind_undercut"
+        } else {
+            "deep_mould_cavity"
+        };
+        let rule = match limit_kind {
+            "covered" => "covered_blind_undercut",
+            "concave" => "concave_radius_below_ball_tool",
+            _ => "cavity_depth_beyond_ball_reach",
+        };
+        let op_id = get_str(op, "id").unwrap_or("surface_finish");
+        out.push(json!({
+            "feature_id": format!("sinker-surface-{}", idx + 1),
+            "kind": kind,
+            "method": "sinker_edm",
+            "through": false,
+            "axis": [0.0, 0.0, 1.0],
+            "depth_mm": num_f(py_round(depth_mm, 4)),
+            "cut_length_mm": 0.0,
+            "contours": 1,
+            "burn_volume_mm3": num_f(py_round(volume_mm3, 3)),
+            "burn_area_mm2": num_f(py_round(area_mm2, 3)),
+            "min_corner_radius_mm": min_r.map(|r| num_f(py_round(r, 4))).unwrap_or(Value::Null),
+            "width_mm": Value::Null,
+            "start_hole": {"needed": false},
+            "binding_limit": {
+                "rule": rule,
+                "value": if limit_kind == "concave" {
+                    min_r.map(|r| num_f(py_round(r, 4))).unwrap_or(Value::Null)
+                } else {
+                    num_f(py_round(depth_mm, 4))
+                },
+                "limit": Value::Null,
+                "tool": Value::Null,
+            },
+            "milling_option": Value::Null,
+            "face_ids": face_ids,
+            "edge_ids": [],
+            "source": op_id,
+        }));
+    }
+    out
 }
 
 // py: backend/app/services/milling_surface_finish.py::step_label @ 98aaabf71579
@@ -2356,5 +2776,50 @@ mod extruded_wall_tests {
                 "{kind} surface must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn deep_mould_cavity_and_undercut_emit_sinker_edm_handoff_only_on_conductive_materials() {
+        let mut plans: IndexMap<String, Value> = IndexMap::new();
+        plans.insert("F13".into(), json!({"limit": ["reach", 10.4]}));
+        plans.insert("F14".into(), json!({"limit": ["concave", 0.5, 2.0]}));
+        plans.insert("F31".into(), json!({"limit": ["covered", null]}));
+
+        let mk_fact = |area: f64, r: Option<f64>| FaceFacts {
+            area_mm2: area,
+            concave_radius_mm: r,
+            concave: true,
+            turned: false,
+            extruded_wall: None,
+            surface: json!({"kind": "torus"}),
+            triangles: vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 9.1]]],
+            setups: IndexMap::new(),
+        };
+        let mut facts: IndexMap<String, FaceFacts> = IndexMap::new();
+        facts.insert("F13".into(), mk_fact(260.0, Some(0.5)));
+        facts.insert("F14".into(), mk_fact(160.0, Some(0.5)));
+        facts.insert("F31".into(), mk_fact(140.0, None));
+
+        let ops = finish_operations(&plans, &facts, &json!({}), None).expect("finish_operations");
+        assert_eq!(ops.len(), 3);
+        for op in &ops {
+            assert_eq!(op["status"], json!("unavailable"));
+            assert_eq!(op["params"]["sinker_edm_eligible"], json!(true));
+            assert!(op["params"]["burn_area_mm2"].as_f64().unwrap() > 0.0);
+            assert!(op["params"]["burn_volume_mm3"].as_f64().unwrap() > 0.0);
+        }
+
+        // Conductive 1.2316 tool steel -> 3 sinker_edm handoff features (0-based face_ids: 12, 13, 30)
+        let conductive = sinker_edm_handoff_features_from_ops(&ops, Some("tool_steel"), Some("1.2316"));
+        assert_eq!(conductive.len(), 3);
+        assert!(conductive.iter().all(|f| f["method"] == json!("sinker_edm")));
+        assert!(conductive.iter().any(|f| f["kind"] == json!("deep_mould_cavity") && f["face_ids"] == json!([12])));
+        assert!(conductive.iter().any(|f| f["kind"] == json!("deep_mould_cavity") && f["face_ids"] == json!([13])));
+        assert!(conductive.iter().any(|f| f["kind"] == json!("blind_undercut") && f["face_ids"] == json!([30])));
+
+        // Non-conductive FR-4 / PTFE -> zero sinker_edm handoff features (remains blocked!)
+        assert!(sinker_edm_handoff_features_from_ops(&ops, Some("composite"), Some("FR-4")).is_empty());
+        assert!(sinker_edm_handoff_features_from_ops(&ops, Some("plastic"), Some("PTFE")).is_empty());
+        assert!(sinker_edm_handoff_features_from_ops(&ops, None, Some("FR-4")).is_empty());
     }
 }
