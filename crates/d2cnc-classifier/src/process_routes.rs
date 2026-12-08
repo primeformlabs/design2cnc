@@ -368,6 +368,13 @@ pub fn turn_mill_milling(
     let axis = _turning_axis(classification);
     let mut edm_faces: IndexSet<i64> = IndexSet::new();
     for feature in required_edm {
+        // Only wire_edm replaces secondary milling directly after turning (e.g. a through keyway or
+        // internal polygon cut on WEDM after turning). Sinker EDM features (such as external gear
+        // teeth or blind cavities) are handed off by lathe-cam with `route_to: "cnc_milling"` and
+        // require the `cnc_milling` retained-stock handoff step before `sinker_edm`.
+        if feature.get("method").and_then(|v| v.as_str()) != Some(WIRE_EDM) {
+            continue;
+        }
         if let Some(fids) = feature.get("face_ids").and_then(|v| v.as_array()) {
             for f in fids {
                 if let Some(id) = f.as_i64() {
@@ -750,6 +757,157 @@ mod edm_route_tests {
                 "non-conductive ({fam}/{grade}) must stay single cnc_milling step, got: {steps:?}"
             );
             assert_eq!(steps[0]["process"], Value::String(CNC_MILLING.to_string()));
+        }
+    }
+
+    #[test]
+    fn turn_mill_gear_teeth_with_sinker_edm_preserves_cnc_milling_handoff_step() {
+        // Reproduces ST-05 mandrels (PT-010085, PT-010097, PT-010109): classifier emits
+        // family=turn_mill with gear teeth + edm_features emits sinker_edm external_teeth on the
+        // same faces. `cnc_milling` MUST remain in the turn_mill route so D2O runs retained-stock
+        // milling handoff instead of leaving `milling_handoff_pending` stuck in review.
+        let cls: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "status": "classified",
+            "family": "turn_mill",
+            "material_family": "tool_steel",
+            "material_grade": "D2",
+            "manufacturing_plan": {
+                "operations": [
+                    {
+                        "process_family": "gear_cutting",
+                        "feature_ids": ["gear_teeth:1"]
+                    }
+                ]
+            },
+            "feature_register": {
+                "features": [
+                    {
+                        "id": "gear_teeth:1",
+                        "kind": "gear_teeth",
+                        "face_ids": [101, 102, 103, 104]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let edm: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "features": [
+                {
+                    "feature_id": "edm-2",
+                    "kind": "external_teeth",
+                    "method": "sinker_edm",
+                    "depth_mm": 4.2,
+                    "burn_area_mm2": 320.0,
+                    "burn_volume_mm3": 640.0,
+                    "milling_option": null,
+                    "face_ids": [101, 102, 103, 104]
+                }
+            ]
+        }))
+        .unwrap();
+        let result = build_process_routes(&cls, Some(&edm));
+        let routes = result["routes"].as_array().unwrap();
+        let turn_mill = &routes[0];
+        let procs: Vec<&str> = turn_mill["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["process"].as_str().unwrap())
+            .collect();
+        assert_eq!(procs, vec![CNC_TURNING, CNC_MILLING, SINKER_EDM]);
+    }
+
+    #[test]
+    fn turn_mill_wire_edm_keyway_only_omits_unnecessary_cnc_milling_step() {
+        let cls: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "status": "classified",
+            "family": "turn_mill",
+            "material_family": "steel",
+            "material_grade": "4140",
+            "manufacturing_plan": {
+                "operations": [
+                    {
+                        "process_family": "turn_mill",
+                        "feature_ids": ["keyway:1"]
+                    }
+                ]
+            },
+            "feature_register": {
+                "features": [
+                    {
+                        "id": "keyway:1",
+                        "kind": "keyway",
+                        "face_ids": [201, 202, 203]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let edm: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "features": [
+                {
+                    "feature_id": "edm-1",
+                    "kind": "internal_keyway",
+                    "method": "wire_edm",
+                    "depth_mm": 12.0,
+                    "cut_area_mm2": 90.0,
+                    "milling_option": null,
+                    "face_ids": [201, 202, 203]
+                }
+            ]
+        }))
+        .unwrap();
+        let result = build_process_routes(&cls, Some(&edm));
+        let routes = result["routes"].as_array().unwrap();
+        let turn_mill = &routes[0];
+        let procs: Vec<&str> = turn_mill["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["process"].as_str().unwrap())
+            .collect();
+        assert_eq!(procs, vec![CNC_TURNING, WIRE_EDM]);
+    }
+
+    #[test]
+    #[ignore = "local real-STEP repro test reading c:/Users/Rajesh/dev/d2o/.tmp/repro/prod_diagnostics.json"]
+    fn real_st05_mandrels_emit_cnc_milling_in_turn_mill_route() {
+        let diag_path =
+            std::path::Path::new(r"c:\Users\Rajesh\dev\d2o\.tmp\repro\prod_diagnostics.json");
+        if !diag_path.exists() {
+            return;
+        }
+        let raw = std::fs::read_to_string(diag_path).unwrap();
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let diag: Value = serde_json::from_str(raw).unwrap();
+        for pt in ["PT-010085", "PT-010097", "PT-010109"] {
+            let sn = &diag[pt]["sorter_node"];
+            let mut cls = sn["classification"].as_object().unwrap().clone();
+            if let Some(mf) = diag[pt]["node_config"]["material_family"].as_str() {
+                cls.insert("material_family".to_string(), Value::String(mf.to_string()));
+            }
+            if let Some(mg) = diag[pt]["node_config"]["material_grade"].as_str() {
+                cls.insert("material_grade".to_string(), Value::String(mg.to_string()));
+            }
+            let edm = sn["manufacturing"]["edm_features"]
+                .as_object()
+                .or_else(|| cls.get("edm_features").and_then(Value::as_object));
+            let result = build_process_routes(&cls, edm);
+            let routes = result["routes"].as_array().unwrap();
+            let tm = &routes[0];
+            let procs: Vec<&str> = tm["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["process"].as_str().unwrap())
+                .collect();
+            eprintln!("[{pt}] turn_mill route steps = {procs:?}");
+            assert!(
+                procs.contains(&CNC_TURNING) && procs.contains(&CNC_MILLING),
+                "{pt}: expected cnc_turning + cnc_milling in turn_mill route, got {procs:?}"
+            );
         }
     }
 }

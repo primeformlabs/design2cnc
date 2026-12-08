@@ -702,13 +702,32 @@ pub fn validate_pilot_drilling(
 ) -> ScResult<()> {
     let feat_id = feature_id_str(feature);
     let feat_edges: BTreeSet<String> = source_edges_vec(feature).into_iter().collect();
-    let bores: Vec<JsonMap<String, Value>> = recognize_bores(model)
-        .into_iter()
+    let all_model_bores = recognize_bores(model);
+    let mut bores: Vec<JsonMap<String, Value>> = all_model_bores
+        .iter()
         .filter(|b| {
-            feature_id_str(b) == feat_id
-                || source_edges_vec(b).iter().any(|e| feat_edges.contains(e))
+            b.get("kind").and_then(Value::as_str) == Some("bore")
+                && (feature_id_str(b) == feat_id
+                    || source_edges_vec(b).iter().any(|e| feat_edges.contains(e)))
         })
+        .cloned()
         .collect();
+    // When a shallow free-end blind bore is temporarily covered by a sacrificial tailstock
+    // extra-stock stub during planning, `model` is the stub section (containing a front
+    // `centre_hole` above `feature.z1_mm`) while `feature` is the final-part bore carried
+    // through `align_features`. Validate against the final-part bore directly in that case.
+    if bores.is_empty()
+        && feature.get("kind").and_then(Value::as_str) == Some("bore")
+        && openings_vec(feature).contains(&1)
+        && opt_f64(feature.get("z1_mm")).is_some_and(|fz1| {
+            all_model_bores.iter().any(|b| {
+                b.get("kind").and_then(Value::as_str) == Some("centre_hole")
+                    && opt_f64(b.get("z0_mm")).is_some_and(|cz0| cz0 >= fz1 - 1e-6)
+            })
+        })
+    {
+        bores.push(feature.clone());
+    }
     if feature.get("kind").and_then(Value::as_str) != Some("bore")
         || bores.is_empty()
         || bores.iter().any(|f| !openings_vec(f).contains(&1))
@@ -772,11 +791,16 @@ pub fn plan_centre_drilling(
     initial: (f64, f64),
 ) -> ScResult<MotionStream> {
     let feat_id = feature_id_str(feature);
-    let bore = recognize_bores(model)
-        .into_iter()
-        .find(|b| feature_id_str(b) == feat_id);
+    let raw_id = feat_id
+        .strip_prefix(crate::tailstock::EXTRA_PREFIX)
+        .unwrap_or(&feat_id);
     let in_bore = val_is_truthy(task.get("in_bore"));
     let source_kind = if in_bore { "bore" } else { "centre_hole" };
+    let bore = recognize_bores(model).into_iter().find(|b| {
+        let bid = feature_id_str(b);
+        (bid == feat_id || bid == raw_id)
+            && b.get("kind").and_then(Value::as_str) == Some(source_kind)
+    });
     let Some(bore) = bore else {
         return Err(ScError::ValueError(
             "centre drilling requires a centre hole open at the facing end".to_string(),

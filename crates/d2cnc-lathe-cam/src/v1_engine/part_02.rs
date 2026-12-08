@@ -2411,11 +2411,16 @@ pub fn _tailstock_decision(
         return Ok(None);
     }
     let in_bore = ts::centre_in_bore(&blocking);
+    let extra_for_bore = if in_bore.is_none() && !blocking.is_empty() {
+        ts::shallow_blind_bore_for_extra_stock(features, &blocking)?
+    } else {
+        None
+    };
     let empty_blocking: Vec<JsonMap<String, Value>> = Vec::new();
     let mut decision = ts::decide(
         &measured,
         &limits,
-        if in_bore.is_some() {
+        if in_bore.is_some() || extra_for_bore.is_some() {
             &empty_blocking
         } else {
             &blocking
@@ -2435,7 +2440,12 @@ pub fn _tailstock_decision(
         let pilot = if in_bore.is_some() {
             ts::centre_in_bore_pilot_for_rows(&blocking, &rows, req_material)
         } else {
-            ts::centre_pilot_for_rows(features, &rows, req_material, choice == "remove")?
+            ts::centre_pilot_for_rows(
+                features,
+                &rows,
+                req_material,
+                choice == "remove" || extra_for_bore.is_some(),
+            )?
         };
         decision.insert(
             "centre_pilot_mm".to_string(),
@@ -2492,7 +2502,14 @@ pub fn _tailstock_decision(
         return Ok(None);
     }
     decision.insert("limits".to_string(), Value::Object(limits));
-    decision.insert("choice".to_string(), Value::String(choice));
+    decision.insert(
+        "choice".to_string(),
+        Value::String(if use_ts && extra_for_bore.is_some() {
+            "remove".to_string()
+        } else {
+            choice
+        }),
+    );
     if let Some(mat) = request.get("material") {
         decision.insert("material".to_string(), mat.clone());
     }
@@ -2505,6 +2522,14 @@ pub fn _tailstock_decision(
         "in_bore".to_string(),
         if use_ts {
             in_bore.map(Value::Object).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    decision.insert(
+        "extra_stock_for_bore".to_string(),
+        if use_ts {
+            extra_for_bore.map(Value::Object).unwrap_or(Value::Null)
         } else {
             Value::Null
         },
@@ -2626,7 +2651,17 @@ pub fn _tailstock_targets(
 
     let allowance = ts::extra_stock_mm(ts::drill_plunge(&row)?);
     let extra_r = ts::extra_stock_radius(features, Some(pilot))?;
-    let extended = ts::with_extra_stock(geometry, front, extra_r, allowance)?;
+    let efb = decision
+        .get("extra_stock_for_bore")
+        .and_then(|v| v.as_object())
+        .cloned();
+    let extended = if let Some(ref info) = efb {
+        let bz_min = val_f64(info.get("z_min_mm")).unwrap_or(front);
+        let br = val_f64(info.get("max_radius_mm")).unwrap_or(0.0);
+        ts::with_extra_stock_covering_bore(geometry, front, extra_r, allowance, bz_min, br)?
+    } else {
+        ts::with_extra_stock(geometry, front, extra_r, allowance)?
+    };
     let planning = ts::with_centre_hole(&extended, &row, front + allowance)?;
     let (_sec, planned, _pts) = recognize_uploaded_part(&planning)?;
     let (aligned, missing) = ts::align_features(&planned, features);
@@ -2637,13 +2672,58 @@ pub fn _tailstock_targets(
                 && points_zr_of(f).iter().all(|p| (p.0 - front).abs() < 1e-6)
         })
         .collect();
-    if walls.len() != 1 || missing.len() != 1 {
+    let missing_valid = if let Some(ref info) = efb {
+        let bz_min = val_f64(info.get("z_min_mm")).unwrap_or(front);
+        let br = val_f64(info.get("max_radius_mm")).unwrap_or(0.0);
+        walls.len() == 1
+            && missing.iter().all(|f| {
+                let is_front = f.get("side").and_then(|v| v.as_str()) == Some("radial_wall")
+                    && points_zr_of(f).iter().all(|p| (p.0 - front).abs() < 1e-6);
+                let is_bore_piece = f.get("side").and_then(|v| v.as_str()) == Some("id")
+                    || (f.get("side").and_then(|v| v.as_str()) == Some("radial_wall")
+                        && points_zr_of(f)
+                            .iter()
+                            .all(|p| p.0 >= bz_min - 1e-4 && p.0 <= front + 1e-4 && p.1 <= br + 1e-4));
+                is_front || is_bore_piece
+            })
+    } else {
+        walls.len() == 1 && missing.len() == 1
+    };
+    if !missing_valid {
         return Err(TailstockTargetError::Error(ScError::ValueError(
             "The extra stock target does not keep the final part features.".to_string(),
         )));
     }
+    let default_wall = walls[0].clone();
+    let mut missing = missing;
+    if efb.is_some() {
+        // Extend the final front_wall to R=0 for `_face_off_tasks` so the sacrificial centre stub
+        // is faced completely down to the axis before the shallow blind bore is drilled.
+        for f in &mut missing {
+            if f.get("side").and_then(|v| v.as_str()) == Some("radial_wall")
+                && points_zr_of(f).iter().all(|p| (p.0 - front).abs() < 1e-6)
+            {
+                let max_r = points_zr_of(f)
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(0.0_f64, f64::max);
+                f.insert(
+                    "points_zr".to_string(),
+                    serde_json::json!([[front, 0.0], [front, max_r]]),
+                );
+            }
+        }
+    }
+    let front_wall_final = missing
+        .iter()
+        .find(|f| {
+            f.get("side").and_then(|v| v.as_str()) == Some("radial_wall")
+                && points_zr_of(f).iter().all(|p| (p.0 - front).abs() < 1e-6)
+        })
+        .cloned()
+        .unwrap_or(default_wall);
     decision.insert("allowance_mm".to_string(), Value::from(allowance));
-    decision.insert("front_wall".to_string(), Value::Object(walls[0].clone()));
+    decision.insert("front_wall".to_string(), Value::Object(front_wall_final));
     Ok(Some(TailstockTargets {
         geometry: None,
         section: None,

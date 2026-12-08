@@ -1421,3 +1421,467 @@ fn _run_v1_job_inner(
 
     Ok(result)
 }
+
+#[cfg(test)]
+mod real_step_repro_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn strip_bom(s: &str) -> &str {
+        s.strip_prefix('\u{feff}').unwrap_or(s)
+    }
+
+    fn iso_group_for(family: &str) -> &'static str {
+        match family {
+            "steel" | "tool_steel" | "gi" => "P",
+            "stainless" => "M",
+            "cast_iron" => "K",
+            "aluminum" | "brass" | "copper" | "bronze" | "nylon" | "pom" | "ptfe" | "peek"
+            | "pp" | "pe" | "pmma" | "polycarbonate" | "bakelite" | "plastic" | "composite" => "N",
+            "titanium" | "inconel" => "S",
+            _ => "P",
+        }
+    }
+
+    fn build_tl460_request(
+        snap: &Value,
+        manifest_entry: &Value,
+    ) -> JsonMap<String, Value> {
+        let machine = snap["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["code"] == "LOKESH-TL460")
+            .expect("LOKESH-TL460 in snapshot");
+        let values = &machine["process_configuration"]["values"];
+        let chuck_v = &values["chuck"];
+
+        let mat_family = manifest_entry["material_family"]
+            .as_str()
+            .unwrap_or("steel");
+        let mat_grade = manifest_entry["material_grade"]
+            .as_str()
+            .unwrap_or("4140");
+        let routing_family = manifest_entry
+            .get("sorter_node")
+            .and_then(|s| s.get("classification"))
+            .and_then(|c| c.get("family"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                manifest_entry
+                    .get("process_route")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        let has_mill = arr.iter().any(|r| r["process"] == "cnc_milling");
+                        if has_mill { Some("turn_mill") } else { Some("turning") }
+                    })
+            })
+            .unwrap_or("turning");
+
+        let active_table_id = snap["pricing_tables"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|t| t["is_active"] == true))
+            .and_then(|t| t["id"].as_str());
+        let mut stock_sizes: Vec<f64> = snap["pricing_rates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| {
+                r["category"] == "material"
+                    && r["is_active"] == true
+                    && active_table_id.is_none_or(|tid| r["table_id"].as_str() == Some(tid))
+                    && r["rate_data"]["form_factor"] == "bar"
+                    && r["rate_data"]["material_family"].as_str() == Some(mat_family)
+                    && r["rate_data"]["material_grade"]
+                        .as_str()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(mat_grade))
+            })
+            .and_then(|r| r["rate_data"]["stock_sizes_mm"].as_array())
+            .map(|arr| arr.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default();
+        if stock_sizes.is_empty() {
+            stock_sizes = vec![
+                3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0, 28.0,
+                30.0, 32.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 90.0,
+                100.0, 110.0, 120.0, 130.0, 140.0, 150.0,
+            ];
+        }
+
+        let mut spares = Vec::new();
+        let mut not_available = Vec::new();
+        for a in snap["lathe_tool_assemblies"].as_array().into_iter().flatten() {
+            if a["availability"] == "not_available" {
+                not_available.push(serde_json::json!({
+                    "tool_key": a["assembly_id"],
+                    "assembly_id": a["assembly_id"],
+                    "insert_iso": a["insert_iso"],
+                    "holder_iso": a["holder_iso"],
+                    "nose_radius_mm": a["nose_radius_mm"],
+                    "tip_direction": Value::Null,
+                    "role": a["role"],
+                    "hand": a["hand"],
+                    "min_bore_mm": a["min_bore_mm"],
+                    "shank_diameter_mm": a["shank_diameter_mm"],
+                    "width_mm": a["width_mm"],
+                    "max_depth_mm": a["max_depth_mm"],
+                    "pitch_range": a["pitch_range"],
+                    "profile_angle": a["profile_angle"],
+                    "diameter_mm": a["diameter_mm"],
+                    "availability": "not_available",
+                }));
+                continue;
+            }
+            if a["active"] != true {
+                continue;
+            }
+            spares.push(serde_json::json!({
+                "tool_key": a["assembly_id"],
+                "assembly_id": a["assembly_id"],
+                "insert_iso": a["insert_iso"],
+                "holder_iso": a["holder_iso"],
+                "nose_radius_mm": a["nose_radius_mm"],
+                "tip_direction": a["tip_direction"],
+                "offset_number": Value::Null,
+                "measured": Value::Null,
+                "role": a["role"],
+                "hand": a["hand"],
+                "min_bore_mm": a["min_bore_mm"],
+                "shank_diameter_mm": a["shank_diameter_mm"],
+                "width_mm": a["width_mm"],
+                "max_depth_mm": a["max_depth_mm"],
+                "pitch_range": a["pitch_range"],
+                "profile_angle": a["profile_angle"],
+                "diameter_mm": a["diameter_mm"],
+            }));
+        }
+
+        let holder_cats = [
+            "turning_holder",
+            "boring_bar",
+            "lathe_drill",
+            "lathe_socket",
+            "grooving_holder",
+            "threading_holder",
+            "knurling_tool",
+        ];
+        let insert_cats = [
+            "turning_insert",
+            "u_drill_insert",
+            "grooving_insert",
+            "threading_insert",
+        ];
+        let solid_cats = ["drill_bit", "reamer", "tap", "spot_drill", "centre_drill"];
+        let mut holders = Vec::new();
+        let mut inserts = Vec::new();
+        let mut tools = Vec::new();
+        let mut sockets_map = std::collections::BTreeMap::<String, Value>::new();
+        for item in snap["tool_items"].as_array().into_iter().flatten() {
+            let status = item["status"].as_str().unwrap_or("");
+            let qty = item["quantity"].as_f64().unwrap_or(0.0).trunc() as i64;
+            if !matches!(status, "available" | "in_use") || qty <= 0 {
+                continue;
+            }
+            let cat = item["category_key"].as_str().unwrap_or("");
+            let mut specs = if item["specs"].is_object() {
+                item["specs"].clone()
+            } else {
+                serde_json::json!({})
+            };
+            if let Some(pr) = specs.as_object_mut().and_then(|m| m.remove("pitch_range")) {
+                if let Some(s) = pr.as_str() {
+                    let nums: Vec<f64> = s
+                        .split(|c: char| !c.is_ascii_digit() && c != '.')
+                        .filter(|p| !p.is_empty())
+                        .filter_map(|p| p.parse().ok())
+                        .collect();
+                    if nums.len() == 2 {
+                        specs["pitch_range"] = serde_json::json!(nums);
+                    }
+                }
+            }
+            if holder_cats.contains(&cat) {
+                holders.push(serde_json::json!({
+                    "item_id": item["id"],
+                    "type_id": item["tool_master_id"],
+                    "category": cat,
+                    "iso_code": specs["iso_code"],
+                    "quantity": qty,
+                    "specs": specs,
+                }));
+                if cat == "lathe_socket" {
+                    let iso = specs["iso_code"].as_str().unwrap_or("").to_uppercase();
+                    if let Some(bore) = specs["bore_mm"].as_f64().filter(|b| *b > 0.0) {
+                        let name = format!("LML-40-{:02}", bore as i64);
+                        sockets_map.entry(name.clone()).or_insert_with(|| {
+                            serde_json::json!({
+                                "id": name,
+                                "bore_mm": bore,
+                                "taper": Value::Null,
+                                "outer_diameter_mm": 40,
+                                "item_id": item["id"],
+                            })
+                        });
+                    } else if iso.contains("MT4") && !iso.contains("JT6") {
+                        sockets_map
+                            .entry("OD40-MT4".to_string())
+                            .or_insert_with(|| {
+                                serde_json::json!({
+                                    "id": "OD40-MT4",
+                                    "bore_mm": Value::Null,
+                                    "taper": "MT4",
+                                    "outer_diameter_mm": 40,
+                                    "item_id": item["id"],
+                                })
+                            });
+                    }
+                }
+            } else if insert_cats.contains(&cat) {
+                inserts.push(serde_json::json!({
+                    "item_id": item["id"],
+                    "type_id": item["tool_master_id"],
+                    "category": cat,
+                    "iso_code": specs["iso_code"],
+                    "quantity": qty,
+                    "grade": specs["grade"],
+                    "specs": specs,
+                }));
+            } else if solid_cats.contains(&cat) {
+                tools.push(serde_json::json!({
+                    "item_id": item["id"],
+                    "category": cat,
+                    "quantity": qty,
+                    "specs": specs,
+                }));
+            }
+        }
+        let sockets: Vec<Value> = sockets_map.into_values().collect();
+
+        let hardness_hb: f64 = match (mat_family, mat_grade) {
+            ("tool_steel", "D2") => 220.0,
+            ("stainless", "17-4PH") => 330.0,
+            ("stainless", "420") | ("stainless", "1.4112") => 230.0,
+            ("stainless", _) => 185.0,
+            ("copper", _) => 110.0,
+            ("steel", "4140") => 210.0,
+            _ => 180.0,
+        };
+
+        let req_val = serde_json::json!({
+            "schema_version": "lathe-cam-request/v1",
+            "client_ref": {
+                "body_id": manifest_entry["body_id"],
+                "node_id": manifest_entry["node_id"],
+                "config_hash": "repro",
+                "purpose": "quote",
+            },
+            "part": {
+                "sha256": "repro",
+                "units": "mm",
+                "body_selector": Value::Null,
+            },
+            "routing": {
+                "family": routing_family,
+                "classifier_part_id": "repro",
+                "spindle_axis": Value::Null,
+            },
+            "material": {
+                "grade": mat_grade,
+                "iso_group": iso_group_for(mat_family),
+                "hardness_hb": hardness_hb,
+            },
+            "quantity": 1,
+            "threads": [],
+            "stock": {
+                "form": "round_bar",
+                "available_diameters_mm": stock_sizes,
+                "fixed_diameter_mm": Value::Null,
+            },
+            "machine": Value::Null,
+            "tooling": {
+                "stations": [],
+                "spares": spares,
+                "not_available": not_available,
+                "inventory": {
+                    "holders": holders,
+                    "inserts": inserts,
+                    "tools": tools,
+                },
+            },
+            "machines": {
+                "saws": [
+                    {
+                        "id": "SAW-01",
+                        "method": "saw",
+                        "max_bar_diameter_mm": 150.0,
+                        "kerf_mm": 2.0,
+                        "cut_accuracy_mm": 0.5,
+                        "min_slice_mm": 10.0,
+                        "materials": [mat_family],
+                        "cut_rate_mm2_min": 3000.0,
+                    },
+                    {
+                        "id": "supplier-cut-to-length",
+                        "method": "saw",
+                        "max_bar_diameter_mm": 1000.0,
+                        "kerf_mm": 3.0,
+                        "cut_accuracy_mm": 1.0,
+                        "min_slice_mm": 10.0,
+                        "materials": [mat_family],
+                        "cut_rate_mm2_min": 2970.0,
+                    }
+                ]
+            },
+            "options": {
+                "tool_fallback": {"catalogue": true},
+                "standard_centre_holes": true,
+                "standard_thread_profiles": true,
+                "standard_worm_profiles": true,
+                "deeper_tap_drills": true,
+                "drill_point_bottoms": true,
+                "standard_reliefs": true,
+                "through_tool_coolant": false,
+                "machine_rate_inr_per_hour": 1200.0,
+                "sockets": sockets,
+                "tailstock": {
+                    "present": values["tailstock_supported"],
+                    "taper": values["tailstock_taper"],
+                    "centre_type": values["tailstock_centre_type"],
+                    "quill_pressure_adjustable": values["tailstock_quill_pressure_adjustable"],
+                    "max_slenderness_chuck_only": values["max_slenderness_chuck_only"],
+                    "max_slenderness_with_tailstock": values["max_slenderness_with_tailstock"],
+                    "centre_body_diameter_mm": values["tailstock_centre_body_diameter_mm"],
+                    "centre_point_length_mm": values["tailstock_centre_point_length_mm"],
+                    "tailstock_stop_s": values["tailstock_stop_s"],
+                },
+                "chuck": {
+                    "jaw_sets": chuck_v["jaw_sets"],
+                    "min_grip_length_mm": 20.0,
+                    "grip_ranges": chuck_v["grip_ranges"],
+                    "reclamp_s": chuck_v["reclamp_s"],
+                    "work_zero_s": chuck_v["work_zero_s"],
+                    "clamp_force_kn": chuck_v["clamp_force_kn"],
+                    "jaw_count": chuck_v["jaw_count"],
+                    "soft_jaw_blank": chuck_v["soft_jaw_blank"],
+                },
+                "turret": {
+                    "stations": 8,
+                    "external_shank_mm": [25.0, 25.0],
+                    "max_boring_bar_od_mm": 40.0,
+                    "insert_change_s": 120.0,
+                    "tool_side": "x_positive",
+                },
+                "layout": {
+                    "headstock_side": "left",
+                    "turret_position": "rear",
+                    "insert_faces": "up",
+                    "turning_spindle_direction": "M04",
+                    "assumed": ["insert_faces", "turning_spindle_direction"],
+                },
+                "threading_z_servo_time_constant_s": 0.033,
+            },
+        });
+        req_val.as_object().unwrap().clone()
+    }
+
+    #[test]
+    #[ignore = "local real-STEP repro harness reading c:/Users/Rajesh/dev/d2o/.tmp/repro"]
+    fn repro_all_15_real_steps_against_prod_tl460() {
+        crate::init_runtime_hooks();
+        let repro_dir = PathBuf::from(r"c:\Users\Rajesh\dev\d2o\.tmp\repro");
+        let snap_path = repro_dir.join("prod_shop_snapshot.json");
+        let manifest_path = repro_dir.join("manifest.json");
+        let diag_path = repro_dir.join("prod_diagnostics.json");
+        if !snap_path.exists() || !manifest_path.exists() {
+            eprintln!("repro bundle not found at {}", repro_dir.display());
+            return;
+        }
+        let snap_txt = std::fs::read_to_string(&snap_path).unwrap();
+        let snap: Value = serde_json::from_str(strip_bom(&snap_txt)).unwrap();
+        let manifest_txt = std::fs::read_to_string(&manifest_path).unwrap();
+        let manifest: Value = serde_json::from_str(strip_bom(&manifest_txt)).unwrap();
+        let diag_txt = std::fs::read_to_string(&diag_path).unwrap();
+        let diag: Value = serde_json::from_str(strip_bom(&diag_txt)).unwrap();
+
+        let default_pts = [
+            "PT-010086",
+            "PT-010085",
+            "PT-010097",
+            "PT-010109",
+            "PT-009473",
+            "PT-009808",
+            "PT-009005",
+            "PT-009515",
+            "PT-009533",
+            "PT-009535",
+            "PT-009505",
+            "PT-009467",
+            "PT-009468",
+            "PT-009974",
+            "PT-009010",
+        ];
+        let filter = std::env::var("REPRO_PT").ok();
+        for pt in default_pts {
+            if let Some(ref f) = filter {
+                if !f.split(',').any(|x| x.trim() == pt) {
+                    continue;
+                }
+            }
+            let mut entry = manifest[pt].clone();
+            if let Some(d_entry) = diag.get(pt) {
+                entry["sorter_node"] = d_entry["sorter_node"].clone();
+            }
+            let step_path = repro_dir.join("steps").join(format!("{pt}.step"));
+            let req = build_tl460_request(&snap, &entry);
+            let t0 = Instant::now();
+            let trace = std::env::var_os("REPRO_TRACE").is_some();
+            let mut cb = |stage: &str, pct: f64| {
+                if trace {
+                    eprintln!("  [{pt}] ({:.2}s) {stage} {pct:.0}%", t0.elapsed().as_secs_f64());
+                }
+            };
+            let res = run_v1_job(
+                step_path.to_str().unwrap(),
+                &req,
+                Some(&mut cb),
+                None,
+                None,
+                None,
+            );
+            let dt = t0.elapsed().as_secs_f64();
+            let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("?");
+            let blockers: Vec<String> = res
+                .get("blockers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|b| {
+                            format!(
+                                "{}({}): {} fids={:?}",
+                                b.get("code").and_then(Value::as_str).unwrap_or(""),
+                                b.get("reason").and_then(Value::as_str).unwrap_or(""),
+                                b.get("message").and_then(Value::as_str).unwrap_or(""),
+                                b.get("feature_ids").and_then(Value::as_array),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let uncovered = res
+                .get("uncovered_features")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let verif_ok = res
+                .get("verification")
+                .and_then(|v| v.get("collisions"))
+                .and_then(|c| c.get("result"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            eprintln!(
+                "[{pt}] ({:.2}s) verdict={verdict} collisions={verif_ok} uncovered={uncovered} blockers={blockers:?}",
+                dt
+            );
+        }
+    }
+}

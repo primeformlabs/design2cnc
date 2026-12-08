@@ -152,7 +152,7 @@ pub fn _merge_second_setup(
                 if let Some(mfid) = mapped {
                     row.insert("feature_id".to_string(), Value::String(mfid));
                 }
-                for key in ["z_from_mm", "z_to_mm", "modelled_z_from_mm"] {
+                for key in ["z_from_mm", "z_to_mm", "modelled_z_from_mm", "floor_z_mm", "apex_z_mm"] {
                     if let Some(z) = val_f64(obj.get(key)) {
                         let flipped = ss::flip_points(&[(z, 0.0)], second.length_mm)[0].0;
                         row.insert(key.to_string(), Value::from(flipped));
@@ -254,7 +254,10 @@ pub fn _merge_second_setup(
                 let flipped = ss::flip_points(&[(cz, 0.0)], second.length_mm)[0].0;
                 row.insert("corner_z_mm".to_string(), Value::from(flipped));
             }
-            if obj.get("kind").and_then(|v| v.as_str()) == Some("socket_standard_depth") {
+            if matches!(
+                obj.get("kind").and_then(|v| v.as_str()),
+                Some("socket_standard_depth" | "drill_point_bottom")
+            ) {
                 let z0 = ss::flip_points(
                     &[(val_f64(obj.get("z_from_mm")).unwrap_or(0.0), 0.0)],
                     second.length_mm,
@@ -268,6 +271,12 @@ pub fn _merge_second_setup(
                 let (lo, hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
                 row.insert("z_from_mm".to_string(), Value::from(lo));
                 row.insert("z_to_mm".to_string(), Value::from(hi));
+                for key in ["floor_z_mm", "apex_z_mm"] {
+                    if let Some(z) = val_f64(obj.get(key)) {
+                        let flipped = ss::flip_points(&[(z, 0.0)], second.length_mm)[0].0;
+                        row.insert(key.to_string(), Value::from(flipped));
+                    }
+                }
             }
             push_json_array_item(result, "deviations", Value::Object(row));
         }
@@ -486,6 +495,74 @@ pub fn _merge_second_setup(
             "covered_by".to_string(),
             Value::Array(sorted.into_iter().map(Value::String).collect()),
         );
+    }
+
+    // When Setup 2 applies `drill_point_bottom`, the blind bore's flat bottom wall in
+    // `split.final_features` was converted to a 118-deg drill cone in Setup 2 and therefore
+    // has no direct `sub_ids` match. Propagate the Setup-2 bore's drill coverage onto that
+    // flat bottom `radial_wall` so feature coverage accounts for the drilled floor cleanly.
+    if let Some(pcs) = result.get("part_changes").and_then(|v| v.as_array()) {
+        let drill_floors: Vec<(String, f64)> = pcs
+            .iter()
+            .filter_map(|v| v.as_object())
+            .filter(|o| {
+                o.get("kind").and_then(|v| v.as_str()) == Some("drill_point_bottom")
+                    && o.get("setup_id").and_then(|v| v.as_str()) == Some(ss::SETUP_ID)
+            })
+            .filter_map(|o| {
+                let bore_fid = o.get("feature_id")?.as_str()?.to_string();
+                let floor_z = val_f64(o.get("floor_z_mm"))?;
+                Some((bore_fid, floor_z))
+            })
+            .collect();
+        if !drill_floors.is_empty() {
+            let bore_rows: Vec<(String, f64, f64, Vec<Value>)> = rows
+                .iter()
+                .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("bore"))
+                .filter_map(|r| {
+                    let fid = r.get("feature_id")?.as_str()?.to_string();
+                    let zf = val_f64(r.get("z_from_mm"))?;
+                    let zt = val_f64(r.get("z_to_mm"))?;
+                    let cov = r.get("covered_by")?.as_array()?.clone();
+                    if cov.is_empty() {
+                        return None;
+                    }
+                    Some((fid, zf.min(zt), zf.max(zt), cov))
+                })
+                .collect();
+            for (bore_fid, floor_z) in &drill_floors {
+                let cov_opt = bore_rows
+                    .iter()
+                    .find(|(fid, _, _, _)| fid == bore_fid)
+                    .or_else(|| {
+                        bore_rows.iter().find(|(_, zlo, zhi, _)| {
+                            (zlo - floor_z).abs() < 1e-3 || (zhi - floor_z).abs() < 1e-3
+                        })
+                    })
+                    .map(|(_, _, _, cov)| cov.clone());
+                let Some(cov) = cov_opt else {
+                    continue;
+                };
+                for row in rows.iter_mut() {
+                    let cov_empty = row
+                        .get("covered_by")
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|a| a.is_empty());
+                    if !cov_empty || row.get("side").and_then(|v| v.as_str()) != Some("radial_wall")
+                    {
+                        continue;
+                    }
+                    let (Some(zf), Some(zt)) =
+                        (val_f64(row.get("z_from_mm")), val_f64(row.get("z_to_mm")))
+                    else {
+                        continue;
+                    };
+                    if (zf - floor_z).abs() < 1e-4 && (zt - floor_z).abs() < 1e-4 {
+                        row.insert("covered_by".to_string(), Value::Array(cov.clone()));
+                    }
+                }
+            }
+        }
     }
 
     for key in ["part_changes", "deviations"] {

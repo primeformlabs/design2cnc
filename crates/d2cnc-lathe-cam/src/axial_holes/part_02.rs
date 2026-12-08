@@ -1301,10 +1301,12 @@ pub fn _select_run_tools(
                 continue;
             }
             let z = pts[0].0;
+            let inner = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
             let outer = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let degenerate_step = (outer - inner).abs() <= 1e-4;
             if f.get("side").and_then(Value::as_str) == Some("radial_wall")
-                && pts.iter().all(|p| (p.0 - z).abs() < 1e-7)
-                && _access_radius(&bores, z).unwrap_or(0.0) >= outer - 1e-7
+                && pts.iter().all(|p| (p.0 - z).abs() < 1e-5)
+                && (degenerate_step || _access_radius(&bores, z).unwrap_or(0.0) >= outer - 1e-4)
             {
                 let mut w = JsonMap::new();
                 w.insert(
@@ -2856,8 +2858,25 @@ pub fn _drill_operations(
             .get("procurement")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
-        let spot_depth = spot_depth_mm(pilot_r, spot_d, spot_usable_mm(spot, proc));
+        let mut spot_depth = spot_depth_mm(pilot_r, spot_d, spot_usable_mm(spot, proc));
         let face = entry_z - HOLE_ENTRY_CLEARANCE_MM;
+        // Clamp 90-degree spot-drill depth inside shallow blind bores so the 90-degree cone
+        // never extends past a shallower 135/140/180-degree bore bottom.
+        if let (Some(full_end), Some(pt_angle)) = (
+            opt_f64(hole.get("full_end_z_mm")),
+            opt_f64(hole.get("point_angle_deg")),
+        ) {
+            let drill_point = if pt_angle >= 180.0 {
+                0.0
+            } else {
+                pilot_r / (pt_angle / 2.0).to_radians().tan()
+            };
+            let drill_tip = full_end - drill_point;
+            let max_depth = (face - drill_tip - 0.05).max(0.0);
+            if max_depth > 0.0 && spot_depth > max_depth {
+                spot_depth = max_depth;
+            }
+        }
         let mut c = cutting.clone();
         c.insert("peck_mm".to_string(), Value::from(10.0));
         let mut op = JsonMap::new();

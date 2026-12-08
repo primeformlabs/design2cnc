@@ -1243,6 +1243,156 @@ pub fn with_extra_stock(
     }
 }
 
+/// Returns `Some(info)` when `blocking` is a single shallow blind free-end bore that cannot hold
+/// an inline `centre_in_bore` (e.g. Ø3.6 × 1.0 mm on PT-009473), yet the free end has enough
+/// solid OD wall to carry a sacrificial extra-stock centre stub (`with_extra_stock_covering_bore`).
+/// After tailstock retract, the stub is faced off to Z=0 and the blind hole is drilled safely.
+/// Through-holes and thin-walled hollow tubes are strictly rejected.
+pub fn shallow_blind_bore_for_extra_stock(
+    features: &[JsonMap<String, Value>],
+    blocking: &[JsonMap<String, Value>],
+) -> ScResult<Option<JsonMap<String, Value>>> {
+    if blocking.len() != 1 {
+        return Ok(None);
+    }
+    let bore = &blocking[0];
+    if bore.get("kind").and_then(Value::as_str) != Some("bore")
+        || bore.get("topology").and_then(Value::as_str) != Some("blind")
+        || openings_vec(bore) != [1]
+    {
+        return Ok(None);
+    }
+    let run_feats = crate::axial_holes::_run_features(features, bore);
+    let mut bore_z_min = f64::INFINITY;
+    let mut bore_z_max = f64::NEG_INFINITY;
+    let mut bore_r = 0.0_f64;
+    for rf in &run_feats {
+        for (z, r) in points_zr(rf) {
+            bore_z_min = bore_z_min.min(z);
+            bore_z_max = bore_z_max.max(z);
+            bore_r = bore_r.max(r);
+        }
+    }
+    if !bore_z_min.is_finite() {
+        return Ok(None);
+    }
+    let (rear, front) = _ends(features)?;
+    if (bore_z_max - front).abs() > 1e-4 || bore_r <= 1e-6 || bore_z_min <= rear + 1.0 {
+        return Ok(None);
+    }
+    // Only shallow blind holes with a rigid drill diameter (>= 2.5 mm, depth <= 2D) may be drilled
+    // unsupported after facing off a sacrificial centre stub; fragile micro-holes (e.g. Ø1.8x10)
+    // stay blocked.
+    let bore_dia = 2.0 * bore_r;
+    let bore_depth = front - bore_z_min;
+    if bore_dia < 2.5 - 1e-9 || bore_depth > 2.0 * bore_dia + 1e-9 {
+        return Ok(None);
+    }
+    // Verify a solid OD wall surrounds the entire blind bore span and the front face has room
+    // for a sacrificial extra-stock stub.
+    let Some(front_r) = front_face_radius(features)? else {
+        return Ok(None);
+    };
+    if front_r - bore_r < 1.5 - 1e-9 {
+        return Ok(None);
+    }
+    // Check smallest OD along the blind bore span so the bore plug stays strictly inside solid material.
+    let mut min_od_r = front_r;
+    for f in features {
+        if f.get("side").and_then(Value::as_str) != Some("od") {
+            continue;
+        }
+        for &(z, r) in &points_zr(f) {
+            if z >= bore_z_min - 0.5 && z <= front + 1e-4 {
+                min_od_r = min_od_r.min(r);
+            }
+        }
+    }
+    if min_od_r - bore_r < 1.5 - 1e-9 {
+        return Ok(None);
+    }
+    // Require at least the smallest Form A pilot (1.0 mm) to fit on a sacrificial stub.
+    if extra_stock_radius(features, Some(FORM_A_COUNTERSINK_MM[0].0)).is_err() {
+        return Ok(None);
+    }
+    let mut out = JsonMap::new();
+    out.insert(
+        "feature_id".to_string(),
+        bore.get("feature_id").cloned().unwrap_or(Value::Null),
+    );
+    out.insert("z_min_mm".to_string(), Value::from(py_round(bore_z_min, 6)));
+    out.insert("front_z_mm".to_string(), Value::from(py_round(front, 6)));
+    out.insert("max_radius_mm".to_string(), Value::from(py_round(bore_r, 6)));
+    Ok(Some(out))
+}
+
+/// Fuse a sacrificial extra-stock stub AND fill a shallow free-end blind bore so the planning
+/// geometry has a solid stub at `Z = face_z + length` ready for a standard DIN 333 Form A centre
+/// hole. After tailstock retract, `_face_off_tasks` faces the stub to `face_z` and the shallow
+/// blind bore is drilled.
+pub fn with_extra_stock_covering_bore(
+    geometry: &StepGeometry,
+    face_z: f64,
+    radius: f64,
+    length: f64,
+    bore_z_min: f64,
+    _bore_r: f64,
+) -> ScResult<StepGeometry> {
+    // A single cylinder from slightly below the blind bore apex to `face_z + length` of radius
+    // `radius` (strictly inside the front OD wall) both fills the shallow blind cavity without
+    // slivers and creates the sacrificial centre-hole stub.
+    let base_z = bore_z_min - 0.5;
+    let poly_pts = [
+        (base_z, 0.0),
+        (face_z + length, 0.0),
+        (face_z + length, radius),
+        (base_z, radius),
+    ];
+    let poly_3d = [
+        (base_z, 0.0),
+        (base_z, radius),
+        (face_z + length, radius),
+        (face_z + length, 0.0),
+    ];
+    let attempt = (|| -> ScResult<StepGeometry> {
+        let base = base_section(geometry)?;
+        let stub = crate::section_boolean::polygon(&poly_pts, &[]);
+        let loops = crate::section_boolean::boolean("fuse", &base, &stub)?;
+        let geom_clone = geometry.clone();
+        let mut prov = JsonMap::new();
+        prov.insert("face_z_mm".to_string(), Value::from(face_z));
+        prov.insert("radius_mm".to_string(), Value::from(radius));
+        prov.insert("length_mm".to_string(), Value::from(length));
+        prov.insert("bore_z_min_mm".to_string(), Value::from(bore_z_min));
+        let target = SectionTarget::new(
+            &loops,
+            "tailstock_extra_stock_over_bore",
+            Arc::new(move || {
+                let g3d = crate::section_target::geometry_3d(&geom_clone)?;
+                let shape = g3d
+                    .shape_ref()
+                    .ok_or_else(|| ScError::ValueError("geometry.shape is None".to_string()))?;
+                _reload(&_boolean("fuse", shape, &_revolved(&poly_3d)?)?)
+            }),
+            Some(prov),
+        )?;
+        Ok(attach_section_target(Arc::new(target)))
+    })();
+    match attempt {
+        Ok(geom) => Ok(geom),
+        Err(ScError::Custom { kind, message: msg }) if kind == "Unsupported" => {
+            let short: String = msg.chars().take(60).collect();
+            _fallback("tailstock_extra_stock_over_bore", &format!("Unsupported:{short}"));
+            let g3d = crate::section_target::geometry_3d(geometry)?;
+            let shape = g3d
+                .shape_ref()
+                .ok_or_else(|| ScError::ValueError("geometry.shape is None".to_string()))?;
+            _reload(&_boolean("fuse", shape, &_revolved(&poly_3d)?)?)
+        }
+        Err(other) => Err(other),
+    }
+}
+
 // py: lathe_cam/tailstock.py::with_extra_stock_3d @ a6d4d1f32a93
 pub fn with_extra_stock_3d(
     geometry: &StepGeometry,
@@ -1354,6 +1504,24 @@ pub fn _same_face_groove(
     )
 }
 
+fn _same_groove(
+    planning: &JsonMap<String, Value>,
+    final_feat: &JsonMap<String, Value>,
+) -> bool {
+    if planning.get("kind").and_then(Value::as_str) != Some("groove")
+        || final_feat.get("kind").and_then(Value::as_str) != Some("groove")
+        || planning.get("side") != final_feat.get("side")
+    {
+        return false;
+    }
+    ["z0_mm", "z1_mm", "radius_mm"].iter().all(|&k| {
+        match (opt_num_f64(planning.get(k)), opt_num_f64(final_feat.get(k))) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-6,
+            _ => false,
+        }
+    })
+}
+
 // py: lathe_cam/tailstock.py::_contains @ ac5c41cb4e28
 pub fn _contains(planning: &JsonMap<String, Value>, final_feat: &JsonMap<String, Value>) -> bool {
     if planning.get("side") != final_feat.get("side") {
@@ -1407,12 +1575,21 @@ pub fn align_features(
             feature.get("kind").and_then(Value::as_str),
             Some("bore" | "centre_hole")
         ) {
-            names.insert(fid.clone(), fid);
+            let conflicts_with_final = final_feats
+                .iter()
+                .find(|f| feature_id_str(f) == fid)
+                .is_some_and(|f| !_contains(feature, f));
+            if conflicts_with_final {
+                names.insert(fid.clone(), format!("{EXTRA_PREFIX}{fid}"));
+            } else {
+                names.insert(fid.clone(), fid);
+            }
             continue;
         }
         let matched = candidates.iter().copied().find(|f| {
             let cfid = feature_id_str(f);
-            !used.contains(&cfid) && (_contains(feature, f) || _same_face_groove(feature, f))
+            !used.contains(&cfid)
+                && (_contains(feature, f) || _same_face_groove(feature, f) || _same_groove(feature, f))
         });
         if let Some(m) = matched {
             let mfid = feature_id_str(m);
@@ -1434,7 +1611,7 @@ pub fn align_features(
         })
         .collect();
     let taken: BTreeSet<String> = names.values().cloned().collect();
-    let missing_feats: Vec<JsonMap<String, Value>> = final_feats
+    let mut missing_feats: Vec<JsonMap<String, Value>> = final_feats
         .iter()
         .filter(|f| {
             let fid = feature_id_str(f);
@@ -1442,6 +1619,48 @@ pub fn align_features(
         })
         .cloned()
         .collect();
+    // When a sacrificial extra-stock stub covered a shallow blind front bore, the recovered
+    // front radial wall stops at the bore's mouth radius. Extend that face-off wall to R = 0
+    // so facing off the stub clears the entire solid stub before drilling the bore.
+    let covers_front_bore = missing_feats.iter().any(|f| {
+        f.get("kind").and_then(Value::as_str) == Some("bore")
+            && f.get("openings")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 1 && a[0].as_i64() == Some(1))
+    });
+    if covers_front_bore {
+        let final_front = final_feats
+            .iter()
+            .flat_map(points_zr)
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for feat in &mut missing_feats {
+            if feat.get("side").and_then(Value::as_str) != Some("radial_wall") {
+                continue;
+            }
+            let mut pts = points_zr(feat);
+            if pts.is_empty() || pts.iter().any(|p| (p.0 - final_front).abs() > 1e-6) {
+                continue;
+            }
+            if let Some((low_idx, _)) = pts.iter().enumerate().min_by(|a, b| {
+                a.1 .1
+                    .partial_cmp(&b.1 .1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if pts[low_idx].1 > 1e-6 {
+                    pts[low_idx] = (pts[low_idx].0, 0.0);
+                    feat.insert(
+                        "points_zr".to_string(),
+                        Value::Array(
+                            pts.iter()
+                                .map(|(z, r)| serde_json::json!([*z, *r]))
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
     (aligned, missing_feats)
 }
 
@@ -1504,20 +1723,34 @@ pub fn safe_inside_task_after_retract(
         .or_else(|| measured.and_then(|m| opt_num_f64(m.get("smallest_od_mm"))))
         .unwrap_or(0.0);
     let pts = points_zr(feature);
-    let (z0, z1, max_r) = if !pts.is_empty() {
+    let (z0, z1, min_r, max_r) = if !pts.is_empty() {
+        let min_pos_r = pts
+            .iter()
+            .map(|p| p.1)
+            .filter(|&r| r > 1e-6)
+            .fold(f64::INFINITY, f64::min);
+        let mr = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
         (
             pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
             pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-            pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+            if min_pos_r.is_finite() { min_pos_r } else { mr },
+            mr,
         )
     } else {
+        let mr = opt_num_f64(feature.get("diameter_max_mm")).unwrap_or(0.0) / 2.0;
+        let mnr = opt_num_f64(feature.get("diameter_min_mm"))
+            .filter(|&d| d > 1e-6)
+            .map(|d| d / 2.0)
+            .unwrap_or(mr);
         (
             opt_num_f64(feature.get("z0_mm")).unwrap_or(0.0),
             opt_num_f64(feature.get("z1_mm")).unwrap_or(0.0),
-            opt_num_f64(feature.get("diameter_max_mm")).unwrap_or(0.0) / 2.0,
+            mnr,
+            mr,
         )
     };
     let bore_dia = 2.0 * max_r;
+    let through_dia = 2.0 * min_r;
     let is_through = feature.get("topology").and_then(Value::as_str) == Some("through")
         || openings_vec(feature).len() >= 2
         || tail
@@ -1529,11 +1762,19 @@ pub fn safe_inside_task_after_retract(
                 let ib_z0 = opt_num_f64(ib.get("z0_mm")).unwrap_or(z0);
                 ib_through && (z0 - ib_z0).abs() <= 1.0
             });
-    // Thin-walled hollow tubes (> 75% bore-to-OD ratio or < 1.5 mm radial wall all the way through
-    // on a slender shaft) remain unsafe to machine unsupported after tailstock retract.
-    if is_through && shaft_od > 1e-6 && bore_dia > 0.0 {
-        let wall_mm = (shaft_od - bore_dia) / 2.0;
-        if bore_dia > 0.75 * shaft_od + 1e-6 || wall_mm < 1.5 - 1e-6 {
+    // Thin-walled hollow tubes (> 75% continuous through-bore-to-OD ratio or < 1.5 mm radial wall
+    // all the way through on a slender shaft) remain unsafe to machine unsupported after tailstock
+    // retract. For stepped through-bores drilled axially (e.g. Ø7 through with shallow Ø8/Ø9
+    // counterbores on PT-009808), evaluate the continuous through-bore diameter (`through_dia`)
+    // rather than the shallow front counterbore mouth.
+    if is_through && shaft_od > 1e-6 && through_dia > 0.0 {
+        let check_dia = if matches!(strategy, "pilot_drilling" | "tapping") {
+            through_dia
+        } else {
+            bore_dia
+        };
+        let wall_mm = (shaft_od - check_dia) / 2.0;
+        if check_dia > 0.75 * shaft_od + 1e-6 || wall_mm < 1.5 - 1e-6 {
             return false;
         }
     }
@@ -1623,8 +1864,8 @@ pub fn order_operations(
         Value::String("engage".to_string()),
     );
     let mut after: Vec<JsonMap<String, Value>> = Vec::new();
-    after.extend(inside);
     after.extend(face_off_vec);
+    after.extend(inside);
     after.extend(parting);
     if !after.is_empty() {
         after[0].insert(
@@ -2338,6 +2579,143 @@ mod tests {
         assert!(
             tube_codes.contains(&"tailstock_free_end_hole"),
             "expected tailstock_free_end_hole blocker on hollow tube, got {tube_codes:?}"
+        );
+    }
+
+    #[test]
+    fn stepped_through_bore_pilot_drilling_allowed_after_retract_while_thin_tube_blocked() {
+        // Reproduces PT-009808 (17-4PH, governing OD 11.4 mm): continuous through-bore Ø7.0 with
+        // shallow front counterbores Ø8.0/Ø9.0 — axial pilot_drilling is balanced and safe, while
+        // unsupported boring (strategy="profile") and thin-walled tubes remain blocked.
+        let mut tail = JsonMap::new();
+        tail.insert(
+            "measured".to_string(),
+            serde_json::json!({
+                "governing_diameter_mm": 11.4,
+                "smallest_od_mm": 11.0,
+            }),
+        );
+        let stepped_bore: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "feature_id": "bore:section:0:2",
+            "kind": "bore",
+            "side": "id",
+            "topology": "through",
+            "points_zr": [
+                [-57.2, 3.5],
+                [-10.8, 3.5],
+                [-10.8, 4.0],
+                [-5.4, 4.0],
+                [-5.4, 4.5],
+                [0.0, 4.5],
+            ]
+        }))
+        .unwrap();
+        let drill_task: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "strategy": "pilot_drilling",
+            "feature_id": "bore:section:0:2"
+        }))
+        .unwrap();
+        let bore_task: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "strategy": "profile",
+            "feature_id": "bore:section:0:2"
+        }))
+        .unwrap();
+        assert!(safe_inside_task_after_retract(&drill_task, &stepped_bore, &tail));
+        assert!(!safe_inside_task_after_retract(&bore_task, &stepped_bore, &tail));
+
+        // Thin-walled hollow tube (Ø9.5 continuous through-bore in Ø11.4 OD -> 0.95 mm wall) stays blocked.
+        let thin_tube: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "feature_id": "bore:section:0:2",
+            "kind": "bore",
+            "side": "id",
+            "topology": "through",
+            "points_zr": [[-57.2, 4.75], [0.0, 4.75]]
+        }))
+        .unwrap();
+        assert!(!safe_inside_task_after_retract(&drill_task, &thin_tube, &tail));
+    }
+
+    #[test]
+    fn order_operations_faces_off_sacrificial_stub_before_drilling_inside_bore() {
+        let feats: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({
+                "feature_id": "stub_front",
+                "side": "radial_wall",
+                "points_zr": [[7.5, 0.0], [7.5, 4.5]]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "feature_id": "od_cyl",
+                "side": "od",
+                "points_zr": [[0.0, 5.5], [-80.0, 5.5]]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "feature_id": "bore_shallow",
+                "kind": "bore",
+                "side": "id",
+                "points_zr": [[-1.0, 1.8], [0.0, 1.8]]
+            }))
+            .unwrap(),
+        ];
+        let ops: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({"op": "face_stub", "strategy": "profile", "feature_id": "stub_front"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"op": "centre", "strategy": "pilot_drilling", "centre_hole": true, "feature_id": "stub_front"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"op": "turn_od", "strategy": "profile", "feature_id": "od_cyl"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"op": "drill_bore", "strategy": "pilot_drilling", "feature_id": "bore_shallow"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"op": "part", "strategy": "parting", "feature_id": "od_cyl"})).unwrap(),
+        ];
+        let face_off: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({"op": "face_off_stub", "strategy": "profile", "feature_id": "final_front"})).unwrap(),
+        ];
+        let ordered = order_operations(&ops, &feats, &face_off, true).unwrap();
+        let names: Vec<&str> = ordered.iter().map(|o| o["op"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec!["face_stub", "centre", "turn_od", "face_off_stub", "drill_bore", "part"]
+        );
+        assert_eq!(ordered[2]["tailstock_before"].as_str(), Some("engage"));
+        assert_eq!(ordered[3]["tailstock_before"].as_str(), Some("retract"));
+    }
+
+    #[test]
+    fn e2e_slender_shaft_with_shallow_blind_free_end_bore_verifies_via_sacrificial_extra_stock() {
+        // Reproduces PT-009473's tailstock regime: Ø11.0 x 88 mm slender stainless shaft (L/D > 8)
+        // with a shallow Ø3.6 x 1.0 mm blind free-end dimple too shallow for Form A1.0 in-bore.
+        let tip_z = -1.0 - 1.8 / (67.5_f64).to_radians().tan();
+        let profile = [
+            (-88.0, 0.0),
+            (-88.0, 12.0),
+            (-80.0, 12.0),
+            (-80.0, 5.5),
+            (0.0, 5.5),
+            (0.0, 1.8),
+            (-1.0, 1.8),
+            (tip_z, 0.0),
+        ];
+        let res = run_e2e_lathe_profile("pt009473_shallow_blind_bore", &profile, "304", "M");
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            verdict,
+            "verified",
+            "slender shaft with shallow Ø3.6x1.0 blind bore must verify via sacrificial extra stock, blockers={:?}",
+            res.get("blockers")
+        );
+        let ops = res
+            .get("operations")
+            .and_then(Value::as_array)
+            .expect("expected operations array");
+        let retract_idx = ops
+            .iter()
+            .position(|o| o.get("tailstock_before").and_then(Value::as_str) == Some("retract"))
+            .expect("expected tailstock retract");
+        let drill_idx = ops
+            .iter()
+            .position(|o| o.get("kind").and_then(Value::as_str) == Some("drill"))
+            .expect("expected shallow blind bore drill after stub face-off");
+        assert!(
+            retract_idx < drill_idx,
+            "sacrificial stub face-off (retract at {retract_idx}) must run before shallow bore drill ({drill_idx})"
         );
     }
 }

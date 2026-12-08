@@ -829,6 +829,28 @@ pub fn plan_profile(
             ));
         }
         offset = clipped;
+    } else if side == "od"
+        && !opts.conservative_open_ends
+        && points.len() >= 2
+        && points[0].0 > points.last().unwrap().0 + 1e-9
+    {
+        if let Some((wall_z, _)) = opts.conservative_axial_limits_mm {
+            if finite_f64(wall_z) {
+                let poly_min_z = polygon.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let zmin = minimum((1.0, 0.0)).min(poly_min_z);
+                // Keep the full insert polygon strictly in front of the adjacent rising wall `wall_z`.
+                let lo = wall_z + 0.002 - zmin;
+                let n = offset.len();
+                if n >= 2 && offset[n - 1].0 < lo && offset[0].0 > lo + 1e-6 {
+                    let prev = offset[n - 2];
+                    let last = offset[n - 1];
+                    if (prev.0 - last.0).abs() > 1e-9 && prev.0 > lo {
+                        let t = (lo - prev.0) / (last.0 - prev.0);
+                        offset[n - 1] = (lo, prev.1 + t * (last.1 - prev.1));
+                    }
+                }
+            }
+        }
     }
     if let Some(end_wall_leave) = opts.end_wall_stock_leave_mm {
         if side != "od"
@@ -989,7 +1011,22 @@ pub fn plan_profile(
             let exit_r = end_radius
                 .max(max_pass_r + WINDOW_GAP_MM)
                 .min(clearance_radius);
-            moves.push(("linear".to_string(), (path.last().unwrap().0, exit_r), None));
+            let &(end_z, end_r) = path.last().unwrap();
+            let rising_shoulder = after_nbr.is_some_and(|ap| ap.1 > end_r + 1e-6)
+                || (opts.exit_forward && !opts.conservative_open_ends && opts.conservative_axial_limits_mm.is_some());
+            if rising_shoulder {
+                // Back off slightly in +Z and +R (45-deg pull-off, clamped strictly inside the cut
+                // span) before lifting radially so the insert edge never grazes a vertical shoulder.
+                let dz = 0.05_f64.min(0.5 * (path[0].0 - end_z));
+                let pull_z = end_z + dz;
+                let pull_r = (end_r + dz).min(exit_r);
+                moves.push(("linear".to_string(), (pull_z, pull_r), None));
+                if (exit_r - pull_r).abs() > 1e-9 {
+                    moves.push(("linear".to_string(), (pull_z, exit_r), None));
+                }
+            } else {
+                moves.push(("linear".to_string(), (end_z, exit_r), None));
+            }
             moves.push(("rapid".to_string(), (path[0].0, exit_r), None));
             if exit_r != clearance_radius {
                 moves.push(("rapid".to_string(), (path[0].0, clearance_radius), None));
@@ -2021,4 +2058,97 @@ pub fn plan_parting(
     _stream(
         &moves, operation, tool, setup_id, frame_id, feed, rpm, initial,
     )
+}
+
+#[cfg(test)]
+mod rising_shoulder_exit_tests {
+    use super::*;
+    use crate::iso_tooling::nominal_tool_geometry;
+    use crate::resource_adapters::adapt_tool;
+
+    fn make_vbmt_r04_tool() -> ToolContract {
+        let mut row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "od_finish_vbmt",
+            "role": "od_finish",
+            "holder_sku": "SVUBR-2525M-16",
+            "insert_code": "VBMT160404",
+            "insert_grade": "carbide",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose"
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        row.insert(
+            "reference_point".to_string(),
+            Value::String("tip".to_string()),
+        );
+        adapt_tool(&row, "test", "iso_nominal", None, None)
+    }
+
+    #[test]
+    fn non_conservative_od_finish_clamps_before_rising_shoulder_and_pulls_off_diagonally() {
+        // Reproduces PT-010086 op10: taper ending at Z=-54.61 right before a Z=-55.0 rising wall
+        // with an R0.40 VBMT insert. No motion point may push the insert's left edge past Z=-55.0,
+        // and forward exit must pull off in +Z/+R before lifting radially.
+        let tool = make_vbmt_r04_tool();
+        let poly = cutting_polygon(&tool).unwrap();
+        let poly_min_z = poly.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let pts = vec![(0.0, 7.51), (-54.61, 8.88)];
+        let opts = PlanProfileOptions {
+            finish_only: true,
+            conservative_open_ends: false,
+            conservative_axial_limits_mm: Some((-55.0, 0.0)),
+            exit_forward: true,
+            ..PlanProfileOptions::default()
+        };
+        let stream = plan_profile(
+            &pts,
+            "od",
+            &tool,
+            "op10",
+            "turning",
+            (2.0, 18.0),
+            17.0,
+            16.0,
+            1.0,
+            0.1,
+            1200.0,
+            &opts,
+        )
+        .unwrap();
+        let mut cut_z_min = f64::INFINITY;
+        let mut linear_pts: Vec<(f64, f64)> = Vec::new();
+        for ev in &stream.events {
+            if ev.kind == "linear" {
+                if let Some(ref target) = ev.end {
+                    let z = target.linear_mm["Z"].unwrap();
+                    let r = target.linear_mm["R"].unwrap();
+                    cut_z_min = cut_z_min.min(z);
+                    linear_pts.push((z, r));
+                }
+            }
+        }
+        // Full insert left edge = cut_z_min + poly_min_z must stay strictly > -55.0.
+        assert!(
+            cut_z_min + poly_min_z > -55.0 + 1e-4,
+            "expected insert left edge ({}) strictly > -55.0 wall (cut_z_min={cut_z_min}, poly_min_z={poly_min_z})",
+            cut_z_min + poly_min_z
+        );
+        // After reaching cut_z_min, the very next linear move must back off in +Z AND +R.
+        let min_idx = linear_pts
+            .iter()
+            .position(|&(z, _)| (z - cut_z_min).abs() < 1e-9)
+            .unwrap();
+        let (z_end, r_end) = linear_pts[min_idx];
+        let (z_pull, r_pull) = linear_pts[min_idx + 1];
+        assert!(
+            z_pull > z_end + 1e-4 && r_pull > r_end + 1e-4,
+            "expected diagonal +Z/+R pull-off from ({z_end}, {r_end}), got ({z_pull}, {r_pull})"
+        );
+    }
 }
