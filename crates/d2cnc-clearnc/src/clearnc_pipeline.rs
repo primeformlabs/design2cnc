@@ -18,6 +18,7 @@ use clearnc::{
     CompileOptions, CompiledGcode, LathePostOptions, Mill3PostOptions, ToolSlot, ToolingMap,
 };
 use crate::clearnc_adapter::ClearncToolOffset;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::clearnc_geom_verify::{
@@ -360,7 +361,7 @@ pub fn simulate_clearnc_source(
 }
 
 /// Result of compiling ClearNC source + running D2O's authoritative independent safety verifier.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClearncCompileOutcome {
     pub ok: bool,
     pub program_name: Option<String>,
@@ -377,6 +378,12 @@ pub struct ClearncCompileOutcome {
     pub replay: Option<ClearncReplaySummary>,
     pub gcode_verification: Option<ClearncGcodeVerifySummary>,
     pub simulation: Option<Value>,
+    /// Auto-derived cutting parameters surfaced from ClearNC v0.19+ (`compiled.auto_derived_ops`).
+    #[serde(default)]
+    pub auto_derived_ops: Vec<Value>,
+    /// Per-setup referencing plans surfaced from ClearNC v0.19+ (`simulation.setups[].referencing`).
+    #[serde(default)]
+    pub referencing_plans: Vec<Value>,
 }
 
 impl ClearncCompileOutcome {
@@ -394,6 +401,8 @@ impl ClearncCompileOutcome {
             "replay": self.replay,
             "gcode_verification": self.gcode_verification,
             "simulation": self.simulation,
+            "auto_derived_ops": self.auto_derived_ops,
+            "referencing_plans": self.referencing_plans,
         })
     }
 
@@ -556,6 +565,30 @@ pub fn compile_clearnc_source_with_lathe_options(
         .optimization
         .as_ref()
         .map(|o| o.tool_changes_saved);
+    let auto_derived_ops: Vec<Value> = compiled
+        .auto_derived_ops
+        .iter()
+        .filter_map(|op| serde_json::to_value(op).ok())
+        .collect();
+    let referencing_plans: Vec<Value> = compiled
+        .simulation
+        .as_ref()
+        .map(|sim| {
+            sim.setups
+                .iter()
+                .filter_map(|setup| {
+                    let ref_plan = setup.referencing.as_ref()?;
+                    let mut val = serde_json::to_value(ref_plan).ok()?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("setup_index".to_string(), json!(setup.setup_index));
+                        obj.insert("setup_title".to_string(), json!(setup.title));
+                        obj.insert("orientation".to_string(), json!(setup.orientation));
+                    }
+                    Some(val)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     ClearncCompileOutcome {
         ok: compiled.ok && sim_ok && replay_ok && gcode_verify_ok,
@@ -582,6 +615,8 @@ pub fn compile_clearnc_source_with_lathe_options(
             .simulation
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok()),
+        auto_derived_ops,
+        referencing_plans,
     }
 }
 
@@ -1188,4 +1223,138 @@ pub fn evaluate_lathe_primary_gates(
         Vec::new()
     };
     (reasons, primary_nc, geom_summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surfaces_auto_derived_ops_and_referencing_plans_in_outcome_and_api_json() {
+        // Lathe program omitting explicit speed/feed on face + turn_rough so ClearNC v0.19.1
+        // auto_params derives them, while simulation emits a structured SetupReferencingPlan.
+        let src = r#"clearnc v1
+program "PIPELINE_TRANSPARENCY_TEST" {
+  flavor:   lathe
+  units:    metric
+  material: "EN8"
+  author:   auto_cam
+}
+stock {
+  form:      round_bar
+  dia:       40mm
+  stick_out: 60mm
+}
+tools {
+  tool t01_od_turn { type: od_turn, nose_rad: 0.8mm, tip_direction: 3, nose_comp: true, hand: right }
+}
+profile od_main (side: od) {
+  start dia 34mm, z 0mm
+  line  dia 34mm, z -28mm
+}
+setup "Op 1 - Main" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   20mm
+    jaw_face_z: -45mm
+  }
+  datum {
+    z_zero:      finished_front_face
+    work_offset: "G54"
+  }
+  safety {
+    max_spindle:   2500 rpm
+    safe_index:    (dia 80mm, 25mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+  }
+  step "Face" {
+    face {
+      tool:   t01_od_turn
+      from_z: 1mm
+      to_z:   0mm
+    }
+  }
+  step "Turn Rough" {
+    turn_rough {
+      tool:    t01_od_turn
+      profile: od_main
+    }
+  }
+}
+"#;
+
+        let outcome = compile_clearnc_source(
+            src,
+            Some("syntec_22ta"),
+            None,
+            None,
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "pipeline transparency compile failed: validation={}\nreplay={:?}\ngcode_verify={:?}",
+            outcome.validation, outcome.replay, outcome.gcode_verification
+        );
+        assert!(
+            !outcome.auto_derived_ops.is_empty(),
+            "expected non-empty auto_derived_ops when speed/feed omitted"
+        );
+        assert!(
+            outcome.auto_derived_ops.iter().any(|op| {
+                op.get("op_kind").and_then(Value::as_str) == Some("turn_rough")
+                    && op
+                        .get("fields")
+                        .and_then(Value::as_array)
+                        .is_some_and(|f| !f.is_empty())
+            }),
+            "expected turn_rough in auto_derived_ops: {:?}",
+            outcome.auto_derived_ops
+        );
+        assert_eq!(
+            outcome.referencing_plans.len(),
+            1,
+            "expected 1 setup referencing plan, got: {:?}",
+            outcome.referencing_plans
+        );
+        let rp0 = &outcome.referencing_plans[0];
+        assert_eq!(rp0.get("setup_index").and_then(Value::as_u64), Some(1));
+        assert_eq!(rp0.get("work_offset").and_then(Value::as_str), Some("G54"));
+        assert!(
+            rp0.get("axes")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()),
+            "expected populated axes in referencing plan: {rp0}"
+        );
+
+        // Verify backward-compatible JSON keys in `to_api_json()` and `#[serde(default)]` deserialization.
+        let api = outcome.to_api_json();
+        assert_eq!(
+            api.get("auto_derived_ops")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(outcome.auto_derived_ops.len())
+        );
+        assert_eq!(
+            api.get("referencing_plans")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(api.get("ok").and_then(Value::as_bool) == Some(true));
+        assert!(api.get("validation").is_some());
+        assert!(api.get("simulation").is_some());
+
+        // Older serialized ClearncCompileOutcome JSON omitting the new fields must still deserialize cleanly.
+        let mut legacy_json = serde_json::to_value(&outcome).expect("serialize outcome");
+        let obj = legacy_json.as_object_mut().expect("object");
+        obj.remove("auto_derived_ops");
+        obj.remove("referencing_plans");
+        let roundtrip: ClearncCompileOutcome =
+            serde_json::from_value(legacy_json).expect("deserialize legacy outcome without new keys");
+        assert!(roundtrip.auto_derived_ops.is_empty());
+        assert!(roundtrip.referencing_plans.is_empty());
+    }
 }

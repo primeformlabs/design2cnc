@@ -716,8 +716,19 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
     use clearnc::builder::{expr, ProgramBuilder};
 
     let mut b = ProgramBuilder::new(&plan.program_name, "lathe", &plan.material);
-    b.author("auto_cam")
-        .stock_round_bar(plan.bar_dia_mm, plan.stick_out_mm, plan.pre_bore_mm);
+    b.author("auto_cam");
+    if plan.stock_form == "hex_bar" {
+        if let Some(af) = plan.across_flats_mm.filter(|&v| v > 0.0) {
+            b.stock_hex_bar(af, plan.stick_out_mm);
+            if let Some(pb) = plan.pre_bore_mm.filter(|&v| v > 0.0) {
+                b.stock_field("pre_bore", expr::mm(pb));
+            }
+        } else {
+            b.stock_round_bar(plan.bar_dia_mm, plan.stick_out_mm, plan.pre_bore_mm);
+        }
+    } else {
+        b.stock_round_bar(plan.bar_dia_mm, plan.stick_out_mm, plan.pre_bore_mm);
+    }
 
     for t in &plan.tools {
         b.tool(&t.key, &t.clearnc_type, |tb| {
@@ -828,6 +839,10 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
             };
             sb.workholding_chuck(chuck_kind, wh.grip_length_mm, wh.jaw_face_z_mm, false, None);
             if setup.flipped {
+                if setup.index > 0 {
+                    sb.workholding_field("from_setup", expr::count(setup.index as f64));
+                }
+                sb.workholding_field("workpiece", expr::ident("parted"));
                 sb.workholding_field("flipped", expr::bool(true));
             }
             sb.datum_lathe(if !setup.flipped {
@@ -4522,6 +4537,9 @@ mod tests {
         assert!(src.contains("tailstock"), "{src}");
         assert!(src.contains("work_offset: \"G55\""), "{src}");
         assert!(src.contains("chuck: soft_jaws"), "{src}");
+        assert!(src.contains("from_setup: 1"), "{src}");
+        assert!(src.contains("workpiece: parted"), "{src}");
+        assert!(src.contains("flipped: true"), "{src}");
 
         let pockets: HashMap<String, usize> = plan
             .tooling_map
@@ -4761,7 +4779,9 @@ mod tests {
         assert_eq!(part_off, (-35.0, 145.0, 0.09));
 
         let src = render_lathe_clearnc(&plan);
-        assert!(src.contains("dia: 27.713mm"), "{src}");
+        assert!(src.contains("form: hex_bar"), "{src}");
+        assert!(src.contains("across_flats: 24mm"), "{src}");
+        assert!(!src.contains("form: round_bar"), "{src}");
         assert!(src.contains("spec: \"M8x1.25\""), "{src}");
 
         let pockets: HashMap<String, usize> = plan
@@ -5262,6 +5282,354 @@ mod tests {
             !plan.tooling_map.contains_key("t02_od_turn")
                 && !plan.tool_offsets.contains_key("t02_od_turn"),
             "pruned tool must also be removed from tooling_map and tool_offsets"
+        );
+    }
+
+    #[test]
+    fn hex_bar_emits_native_hex_stock_and_enforces_clearnc_l04_thin_wall_gate() {
+        let make_hex_result = |bore_dia_mm: f64| {
+            json!({
+                "stock": {
+                    "form": "hex_bar",
+                    "across_flats_mm": 32.0,
+                    "pre_bore_mm": 16.0,
+                    "length_mm": 85.0,
+                    "grip_mm": 20.0,
+                    "face_allowance_mm": 1.0
+                },
+                "section_profile": {
+                    "length_mm": 30.0,
+                    "outside": [
+                        { "z_from_mm": 0.0, "z_to_mm": -30.0, "diameter_mm": 32.0, "diameter_to_mm": 32.0, "kind": "turn" }
+                    ],
+                    "inside": [
+                        { "z_from_mm": 0.0, "z_to_mm": -20.0, "diameter_mm": bore_dia_mm, "diameter_to_mm": bore_dia_mm, "kind": "bore" }
+                    ]
+                },
+                "tools": [
+                    { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "nose_radius_mm": 0.8, "tip_direction": 3 },
+                    { "tool_key": "id_bore_14", "station": 2, "offset_number": 2, "nose_radius_mm": 0.4, "tip_direction": 2, "values": { "min_bore_diameter_mm": 14.0, "max_overhang_mm": 40.0 } }
+                ],
+                "setups": [
+                    {
+                        "setup_id": "turning",
+                        "work_offset": "G54",
+                        "tailstock": false,
+                        "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 32.0, "grip_length_mm": 20.0, "stick_out_mm": 65.0 }
+                    }
+                ],
+                "operations": [
+                    { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.20, "doc_mm": 1.0 },
+                    { "op_id": "op2", "setup_id": "turning", "kind": "id_rough", "tool_key": "id_bore_14", "spindle": { "mode": "css", "vc_m_min": 150.0, "max_rpm": 2500 }, "feed_mm_rev": 0.15, "doc_mm": 1.5, "finish_allowance_mm": 0.15 },
+                    { "op_id": "op3", "setup_id": "turning", "kind": "id_finish", "tool_key": "id_bore_14", "spindle": { "mode": "css", "vc_m_min": 170.0, "max_rpm": 2500 }, "feed_mm_rev": 0.09, "doc_mm": 0.15 }
+                ]
+            })
+        };
+        let request = json!({
+            "machine": { "controller": { "post_id": "syntec_22ta" }, "spindle": { "max_rpm": 2500 } },
+            "material": { "grade": "EN8" }
+        });
+
+        // 1. Unsafe Ø34mm bore in AF=32mm hex bar (smaller than circumscribed AC=36.95mm,
+        //    but breaks through all 6 flats!): ClearNC's CNC-L04 thin-wall gate MUST reject it.
+        let unsafe_plan = translate_lathe_result(&make_hex_result(34.0), &request, "HEX_UNSAFE_BORE")
+            .expect("translate unsafe hex bore");
+        assert_eq!(unsafe_plan.stock_form, "hex_bar");
+        assert_eq!(unsafe_plan.across_flats_mm, Some(32.0));
+        assert_eq!(unsafe_plan.pre_bore_mm, Some(16.0));
+        let unsafe_src = render_lathe_clearnc(&unsafe_plan);
+        assert!(unsafe_src.contains("form: hex_bar"), "{unsafe_src}");
+        assert!(unsafe_src.contains("across_flats: 32mm"), "{unsafe_src}");
+        assert!(unsafe_src.contains("pre_bore: 16mm"), "{unsafe_src}");
+        let unsafe_outcome = compile_clearnc_source(
+            &unsafe_src,
+            Some("syntec_22ta"),
+            None,
+            Some(&unsafe_plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(!unsafe_outcome.ok, "expected CNC-L04 failure on Ø34mm bore in AF=32mm hex bar");
+        let diag_codes: Vec<&str> = unsafe_outcome
+            .validation
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(|d| d.get("code").and_then(Value::as_str)).collect())
+            .unwrap_or_default();
+        assert!(
+            diag_codes.contains(&"CNC-L04"),
+            "expected CNC-L04 thin-wall hex-bar error, got codes={diag_codes:?}\nvalidation={}",
+            unsafe_outcome.validation
+        );
+
+        // 2. Safe Ø26mm bore in AF=32mm hex bar: MUST pass validation, simulation, gcode_verify,
+        //    and Syntec 22TA replay cleanly!
+        let safe_plan = translate_lathe_result(&make_hex_result(26.0), &request, "HEX_SAFE_BORE")
+            .expect("translate safe hex bore");
+        let safe_src = render_lathe_clearnc(&safe_plan);
+        assert!(safe_src.contains("form: hex_bar"), "{safe_src}");
+        assert!(safe_src.contains("across_flats: 32mm"), "{safe_src}");
+        assert!(safe_src.contains("pre_bore: 16mm"), "{safe_src}");
+        let safe_outcome = compile_clearnc_source(
+            &safe_src,
+            Some("syntec_22ta"),
+            None,
+            Some(&safe_plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            safe_outcome.ok,
+            "safe hex_bar bore compile failed: validation={}\nreplay={:?}\ngcode_verify={:?}\nsim={:?}\nsrc=\n{safe_src}",
+            safe_outcome.validation,
+            safe_outcome.replay,
+            safe_outcome.gcode_verification,
+            safe_outcome.simulation
+        );
+        assert_eq!(safe_outcome.error_count, 0);
+        assert!(safe_outcome.replay.as_ref().is_some_and(|r| r.ok));
+        assert!(safe_outcome.gcode_verification.as_ref().is_some_and(|g| g.ok && g.sim_collisions_total == 0));
+    }
+
+    #[test]
+    fn op1_through_drill_carries_bore_into_flipped_op2_id_bore_and_groove_without_sim01() {
+        // Op 1 drills a Ø20mm through-bore (depth 38mm) and parts off at Z=-32mm.
+        // Op 2 flips the parted piece (`from_setup: 1`, `workpiece: parted`, `flipped: true`)
+        // and performs ID boring + ID grooving WITHOUT re-drilling in Op 2.
+        let result = json!({
+            "stock": {
+                "form": "round_bar",
+                "diameter_mm": 50.0,
+                "length_mm": 90.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 32.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -32.0, "diameter_mm": 44.0, "diameter_to_mm": 44.0, "kind": "turn" }
+                ],
+                "inside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -18.0, "diameter_mm": 20.0, "diameter_to_mm": 20.0, "kind": "drill" },
+                    { "z_from_mm": -18.0, "z_to_mm": -32.0, "diameter_mm": 24.0, "diameter_to_mm": 24.0, "kind": "bore" }
+                ]
+            },
+            "features": [
+                { "feature_id": "od:1", "kind": "od_cylinder", "side": "od", "diameter_mm": 44.0, "z_from_mm": 0.0, "z_to_mm": 32.0, "covered_by": ["op2"] },
+                { "feature_id": "bore:thru", "kind": "bore", "side": "id", "diameter_mm": 20.0, "z_from_mm": 0.0, "z_to_mm": 32.0, "covered_by": ["op3"] },
+                { "feature_id": "bore:op2", "kind": "bore", "side": "id", "diameter_mm": 24.0, "z_from_mm": 0.0, "z_to_mm": 14.0, "covered_by": ["op6", "op7"] },
+                { "feature_id": "grv:id", "kind": "groove", "side": "id", "diameter_mm": 28.0, "z_from_mm": 6.0, "z_to_mm": 8.0, "width_mm": 2.0, "covered_by": ["op8"] }
+            ],
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "drill_20", "station": 2, "offset_number": 2, "values": { "diameter_mm": 20.0, "max_depth_mm": 60.0 } },
+                { "tool_key": "partoff_3mm", "station": 3, "offset_number": 3, "values": { "blade_width_mm": 3.0, "max_depth_mm": 28.0 } },
+                { "tool_key": "id_bore_16", "station": 4, "offset_number": 4, "nose_radius_mm": 0.4, "tip_direction": 2, "values": { "min_bore_diameter_mm": 16.0, "max_overhang_mm": 40.0 } },
+                { "tool_key": "id_grv_2mm", "station": 5, "offset_number": 5, "values": { "blade_width_mm": 2.0, "min_bore_diameter_mm": 16.0, "max_depth_mm": 6.0, "max_overhang_mm": 40.0 } }
+            ],
+            "setups": [
+                {
+                    "setup_id": "turning",
+                    "work_offset": "G54",
+                    "tailstock": false,
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 50.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 },
+                    "operation_ids": ["op1", "op2", "op3", "op4"]
+                },
+                {
+                    "setup_id": "second_setup",
+                    "work_offset": "G54",
+                    "tailstock": false,
+                    "stock": { "length_mm": 32.0, "diameter_mm": 44.0 },
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "soft", "jaw_kind": "soft_s", "grip_diameter_mm": 44.0, "grip_length_mm": 14.0, "stick_out_mm": 18.0, "grip_surface": "finished_od" },
+                    "operation_ids": ["op5", "op6", "op7", "op8"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.20, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 2.0, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "turning", "kind": "drill", "tool_key": "drill_20", "spindle": { "mode": "rpm", "rpm": 800 }, "feed_mm_rev": 0.15, "depth_mm": 38.0 },
+                { "op_id": "op4", "setup_id": "turning", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 100.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -32.0 },
+                { "op_id": "op5", "setup_id": "second_setup", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.18, "doc_mm": 0.5, "z_start_mm": 0.5, "z_end_mm": 0.0 },
+                { "op_id": "op6", "setup_id": "second_setup", "kind": "id_rough", "tool_key": "id_bore_16", "spindle": { "mode": "css", "vc_m_min": 150.0, "max_rpm": 2500 }, "feed_mm_rev": 0.15, "doc_mm": 1.5, "finish_allowance_mm": 0.15 },
+                { "op_id": "op7", "setup_id": "second_setup", "kind": "id_finish", "tool_key": "id_bore_16", "spindle": { "mode": "css", "vc_m_min": 170.0, "max_rpm": 2500 }, "feed_mm_rev": 0.09, "doc_mm": 0.15 },
+                { "op_id": "op8", "setup_id": "second_setup", "kind": "groove_id", "tool_key": "id_grv_2mm", "spindle": { "mode": "css", "vc_m_min": 100.0, "max_rpm": 2000 }, "feed_mm_rev": 0.06, "z_start_mm": -6.0, "z_end_mm": -8.0, "bottom_diameter_mm": 28.0 }
+            ]
+        });
+        let request = json!({
+            "machine": { "controller": { "post_id": "syntec_22ta" }, "spindle": { "max_rpm": 2500 } },
+            "material": { "grade": "EN8" }
+        });
+
+        let plan = translate_lathe_result(&result, &request, "OP2_CARRYOVER_ID_BORE_GROOVE")
+            .expect("translate Op1->Op2 carryover");
+        assert_eq!(plan.setups.len(), 2);
+        assert!(!plan.setups[0].flipped);
+        assert!(plan.setups[1].flipped);
+
+        let src = render_lathe_clearnc(&plan);
+        assert!(src.contains("from_setup: 1"), "missing from_setup: 1:\n{src}");
+        assert!(src.contains("workpiece: parted"), "missing workpiece: parted:\n{src}");
+        assert!(src.contains("flipped: true"), "missing flipped: true:\n{src}");
+
+        // Compile split per-setup Syntec 22TA NC and verify ZERO CNC-SIM01 collisions,
+        // clean gcode_verify, and clean Syntec 22TA replay!
+        let outcome = crate::clearnc_pipeline::compile_clearnc_source_with_lathe_options(
+            &src,
+            Some("syntec_22ta"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+            clearnc::LathePostOptions {
+                split_setups: true,
+                ..Default::default()
+            },
+        );
+        let sim_collisions = outcome
+            .simulation
+            .as_ref()
+            .and_then(|s| s.get("collision_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        assert_eq!(
+            sim_collisions, 0,
+            "expected ZERO simulation collisions (no false CNC-SIM01 on Op 2 ID bore/groove): sim={:?}\nsrc=\n{src}",
+            outcome.simulation
+        );
+        assert_eq!(
+            outcome.error_count, 0,
+            "expected zero validation errors: validation={}\nsrc=\n{src}",
+            outcome.validation
+        );
+        assert!(
+            outcome.gcode_verification.as_ref().is_some_and(|g| g.ok && g.sim_collisions_total == 0),
+            "expected clean gcode_verify: {:?}",
+            outcome.gcode_verification
+        );
+        assert!(
+            outcome.referencing_plans.len() == 2,
+            "expected 2 per-setup referencing plans, got: {:?}",
+            outcome.referencing_plans
+        );
+        // Verify independent Syntec 22TA replay passed on Op 1 and Op 2!
+        assert!(
+            outcome.ok && outcome.replay.as_ref().is_some_and(|r| r.ok),
+            "expected full Syntec 22TA compile+replay pass: replay={:?}\ngcode={:?}\nsrc=\n{src}",
+            outcome.replay,
+            outcome.gcode
+        );
+    }
+
+    #[test]
+    fn id_bore_and_g76_id_thread_passes_cleared_id_bore_certification_and_syntec_replay() {
+        let result = json!({
+            "stock": {
+                "form": "round_bar",
+                "diameter_mm": 50.0,
+                "length_mm": 80.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 35.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -35.0, "diameter_mm": 45.0, "diameter_to_mm": 45.0, "kind": "turn" }
+                ],
+                "inside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -25.0, "diameter_mm": 22.376, "diameter_to_mm": 22.376, "kind": "bore" }
+                ]
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "drill_16", "station": 2, "offset_number": 2, "values": { "diameter_mm": 16.0, "max_depth_mm": 55.0 } },
+                { "tool_key": "id_bore_14", "station": 3, "offset_number": 3, "nose_radius_mm": 0.4, "tip_direction": 2, "values": { "min_bore_diameter_mm": 14.0, "max_overhang_mm": 40.0 } },
+                { "tool_key": "id_grv_3mm", "station": 4, "offset_number": 4, "values": { "blade_width_mm": 3.0, "min_bore_diameter_mm": 16.0, "max_depth_mm": 5.0, "max_overhang_mm": 40.0 } },
+                { "tool_key": "id_thr_60", "station": 5, "offset_number": 5, "tip_direction": 2, "values": { "min_bore_diameter_mm": 16.0, "max_overhang_mm": 40.0 } }
+            ],
+            "setups": [
+                {
+                    "setup_id": "turning",
+                    "work_offset": "G54",
+                    "tailstock": false,
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 50.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 }
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.20, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "turning", "kind": "drill", "tool_key": "drill_16", "spindle": { "mode": "rpm", "rpm": 900 }, "feed_mm_rev": 0.15, "depth_mm": 30.0 },
+                { "op_id": "op3", "setup_id": "turning", "kind": "id_rough", "tool_key": "id_bore_14", "spindle": { "mode": "css", "vc_m_min": 150.0, "max_rpm": 2500 }, "feed_mm_rev": 0.15, "doc_mm": 1.5, "finish_allowance_mm": 0.15 },
+                { "op_id": "op4", "setup_id": "turning", "kind": "id_finish", "tool_key": "id_bore_14", "spindle": { "mode": "css", "vc_m_min": 175.0, "max_rpm": 2500 }, "feed_mm_rev": 0.08, "doc_mm": 0.15 },
+                { "op_id": "op5", "setup_id": "turning", "kind": "groove_id", "tool_key": "id_grv_3mm", "spindle": { "mode": "css", "vc_m_min": 100.0, "max_rpm": 2000 }, "feed_mm_rev": 0.06, "z_start_mm": -20.0, "z_end_mm": -23.0, "bottom_diameter_mm": 25.0 },
+                { "op_id": "op6", "setup_id": "turning", "kind": "thread_id", "tool_key": "id_thr_60", "spindle": { "mode": "rpm", "rpm": 600, "max_rpm": 2500 }, "feed_mm_rev": 1.5, "pitch_mm": 1.5, "thread": { "designation": "M24x1.5", "side": "id", "form": "metric", "profile_angle_deg": 60.0, "pitch_mm": 1.5, "major_diameter_mm": 24.0, "minor_diameter_mm": 22.376, "hand": "right", "z_start_mm": 0.0, "z_end_mm": -20.0 } }
+            ]
+        });
+        let request = json!({
+            "machine": { "controller": { "post_id": "syntec_22ta" }, "spindle": { "max_rpm": 2500 } },
+            "material": { "grade": "EN8" }
+        });
+
+        let plan = translate_lathe_result(&result, &request, "ID_BORE_G76_THREAD")
+            .expect("translate ID bore + G76 ID thread");
+        let src = render_lathe_clearnc(&plan);
+        assert!(src.contains("side: id"), "{src}");
+        assert!(src.contains("cycle: g76"), "{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("syntec_22ta"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "ID bore + G76 ID thread compile failed: validation={}\nreplay={:?}\ngcode_verify={:?}\nsim={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay, outcome.gcode_verification, outcome.simulation
+        );
+        assert!(outcome.replay.as_ref().is_some_and(|r| r.ok));
+        assert!(outcome.gcode_verification.as_ref().is_some_and(|g| g.ok && g.sim_collisions_total == 0));
+        let gcode = match &outcome.gcode {
+            Some(clearnc::CompiledGcode::Single(s)) => s.as_str(),
+            _ => "",
+        };
+        assert!(gcode.contains("G76"), "expected G76 ID thread in emitted NC:\n{gcode}");
+
+        // ClearNC v0.19.1 cleared-ID-bore certification must certify cleanly!
+        let pockets: HashMap<String, usize> = plan
+            .tooling_map
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let cert = clearnc::certify_program(
+            &clearnc::CertifyRequest {
+                source: src.clone(),
+                controller: Some("syntec_22ta".to_string()),
+                tooling_map: Some(pockets),
+                tool_offsets: None,
+                program_number: None,
+                optimize_tool_changes: Some(false),
+                resolution: Some("standard".to_string()),
+                mill3_post: None,
+                lathe_post: None,
+                has_probe: None,
+                pickup_mode: None,
+                gcode_override: None,
+            },
+            &clearnc::CertifyExecOptions {
+                force_wasm_engine: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            cert.ok && cert.status == "certified",
+            "expected ClearNC v0.19.1 cleared-ID-bore certification to pass, got status={} failures={:?}",
+            cert.status,
+            cert.failures
         );
     }
 }
