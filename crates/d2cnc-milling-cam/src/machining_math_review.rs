@@ -1211,7 +1211,7 @@ fn build_math_review_impl(
     let mut fast_staying_steps: Vec<Value> = Vec::new();
     let mut volume_balance: Option<Value> = None;
     let mut step_document = if fast_quote {
-        let edm_features = crate::milling_step_document::document_edm_features(body, node_id);
+        let edm_features = crate::milling_step_document::document_edm_features(geometry, node_id);
         if let Ok(checked) = crate::milling_step_document::fast_review_check(&result_operations, &part, Some(&edm_features)) {
             fast_staying_steps = checked.staying_steps;
             volume_balance = Some(checked.volume_balance);
@@ -1259,7 +1259,7 @@ fn build_math_review_impl(
         let built = (|| -> ScResult<Value> {
             use crate::milling_step_document::{build_step_document, document_edm_features};
             // The regions of each step, the material left and the volume balance, for the Milling card player.
-            let edm_features = document_edm_features(body, node_id);
+            let edm_features = document_edm_features(geometry, node_id);
             build_step_document(&result_operations, &part, Some(&edm_features))
         })();
         match built {

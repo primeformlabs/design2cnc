@@ -2673,12 +2673,30 @@ pub fn _region_step(
 }
 
 // py: backend/app/services/milling_step_document.py::document_edm_features @ a70d777398d7
-/// ``body.geometry_data`` is the input (Python reads the body).
+/// ``body.geometry_data`` is the input (Python reads the body); also accepts a full `body` dict
+/// containing `geometry_data` defensively so callers passing either shape resolve `step_sorter`.
 pub fn document_edm_features(body_geometry_data: &Value, node_id: Option<&str>) -> Value {
     let empty = json!({});
-    let geometry = if truthy(body_geometry_data) { body_geometry_data } else { &empty };
+    let raw = if truthy(body_geometry_data) { body_geometry_data } else { &empty };
+    let geometry = if !truthy(get(raw, "step_sorter"))
+        && !truthy(get(raw, "step_sorter_parts"))
+        && is_dict(get(raw, "geometry_data"))
+    {
+        get(raw, "geometry_data")
+    } else {
+        raw
+    };
     let sorter = crate::step_sorter_parts::step_sorter_for_node(geometry, node_id.unwrap_or(""), None).cloned().unwrap_or(Value::Null);
     Value::Array(crate::hooks::part_edm_features(&sorter))
+}
+
+fn _machining_frame<'a>(part: &'a Value, review: &'a Value) -> &'a Value {
+    let from_part = get(part, "machining_frame");
+    if truthy(from_part) {
+        from_part
+    } else {
+        get(or(get(review, "stock"), &NONE), "machining_frame")
+    }
 }
 
 // py: backend/app/services/milling_step_document.py::build_step_document @ 056799e2de79
@@ -2695,8 +2713,9 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
     let mut floors: Vec<(&Value, String, i64)> = vec![];
     let mut number: i64 = 0;
     let mut edm: Vec<(&Value, Vec<Prism>)> = vec![];
+    let frame_rot = _machining_frame(part, review);
     for feature in as_list(edm_features.unwrap_or(&NONE)) {
-        edm.push((feature, wire_edm_prisms(feature, &faces, Some(get(part, "machining_frame")))?));
+        edm.push((feature, wire_edm_prisms(feature, &faces, Some(frame_rot))?));
     }
     let operations = as_list(or(get(review, "operations"), &NONE));
     let turned = turning_prisms(operations, &faces, &frame)?;
@@ -2874,7 +2893,7 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
             )?);
         }
     }
-    let wire_corner_faces = _wire_edm_sharp_corner_faces(review, edm_features, Some(get(part, "machining_frame")))?;
+    let wire_corner_faces = _wire_edm_sharp_corner_faces(review, edm_features, Some(frame_rot))?;
     if !wire_corner_faces.is_empty() {
         let mut corner_removed: Vec<Band> = vec![];
         let mut corner_axis: Option<String> = None;
@@ -3462,8 +3481,9 @@ pub fn fast_review_check(
     let mut floors: Vec<(&Value, String, i64)> = vec![];
 
     let mut edm: Vec<(&Value, Vec<Prism>)> = vec![];
+    let frame_rot = _machining_frame(part, review);
     for feature in as_list(edm_features.unwrap_or(&NONE)) {
-        edm.push((feature, wire_edm_prisms(feature, &faces, Some(get(part, "machining_frame")))?));
+        edm.push((feature, wire_edm_prisms(feature, &faces, Some(frame_rot))?));
     }
     let operations = as_list(or(get(review, "operations"), &NONE));
     for prism in &turning_prisms(operations, &faces, &frame)? {
@@ -3591,7 +3611,7 @@ pub fn fast_review_check(
         }
     }
 
-    let wire_corner_faces = _wire_edm_sharp_corner_faces(review, edm_features, Some(get(part, "machining_frame")))?;
+    let wire_corner_faces = _wire_edm_sharp_corner_faces(review, edm_features, Some(frame_rot))?;
     if !wire_corner_faces.is_empty() {
         for (_, _, kind, step_axis, ready, staying, _) in &step_records {
             if !*ready || kind != "finish_envelope" || staying.is_empty() {
@@ -3917,6 +3937,33 @@ mod pt008673_tests {
         assert!(
             !fast_deep.staying_steps.is_empty(),
             "full-height 35 mm notch with only 15 mm reach Ø4 mill must remain flagged as staying material"
+        );
+    }
+
+    #[test]
+    fn wire_edm_sharp_corner_faces_rotates_via_stock_machining_frame_fallback() {
+        // PT-010095 regression: `edm-1` has CAD axis [0, 1, 0], while stock.machining_frame
+        // rotates Y -> -Z (so in machining coordinates the through wire axis is `z`).
+        let review = json!({
+            "stock": {
+                "material": "alloy_steel_4140",
+                "machining_frame": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]
+            }
+        });
+        let part_without_frame = json!({});
+        let edm = json!([{
+            "feature_id": "edm-1",
+            "kind": "sharp_internal_corner",
+            "method": "wire_edm",
+            "through": true,
+            "axis": [0.0, 1.0, 0.0],
+            "face_ids": [2, 8]
+        }]);
+        let rot = _machining_frame(&part_without_frame, &review);
+        let by_axis = _wire_edm_sharp_corner_faces(&review, Some(&edm), Some(rot)).unwrap();
+        assert!(
+            by_axis.get("z").is_some_and(|s| s.contains(&2) && s.contains(&8)),
+            "expected sharp_internal_corner faces rotated to machining Z axis, got {by_axis:?}"
         );
     }
 }
