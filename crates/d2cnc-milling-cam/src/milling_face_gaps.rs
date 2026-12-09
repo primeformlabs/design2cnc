@@ -625,8 +625,14 @@ pub fn side_extruded_steps(
     for face_id in gaps {
         let Some(&face) = faces.get(face_id) else { continue };
         let ftype = get_str(face, "type").unwrap_or("");
-        let (ax, max_diam, internal_radius, outline_est, vol_est): (String, Option<f64>, Option<f64>, f64, f64) =
-            if ftype == "cylinder" {
+        let (ax, max_diam, internal_radius, outline_est, vol_est, cardinal_shoulder): (
+            String,
+            Option<f64>,
+            Option<f64>,
+            f64,
+            f64,
+            Option<(String, f64, f64)>,
+        ) = if ftype == "cylinder" {
                 let Some(ax) = call_cardinal(get(face, "axis")) else { continue };
                 let r = _number(get(get(face, "analytic_geometry"), "radius_mm"))
                     .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0))
@@ -645,6 +651,7 @@ pub fn side_extruded_steps(
                     if is_internal { Some(r) } else { None },
                     arc_len,
                     vol,
+                    None,
                 )
             } else if ftype == "plane"
                 && call_cardinal(or(get(face, "outward_normal"), get(face, "normal"))).is_none()
@@ -682,7 +689,122 @@ pub fn side_extruded_steps(
                 };
                 let ax_len = pmax((a1 - a0).abs(), 1.0);
                 let profile_len = area / ax_len;
-                (ax, None, None, profile_len, area * 2.0)
+                (ax, None, None, profile_len, area * 2.0, None)
+            } else if ftype == "plane" && call_square(face) {
+                // Cardinal shoulder plane shadowed along its own normal (e.g. an exterior annular
+                // flange shoulder like PT-010098 F10 facing -Z above a narrower neck, shadowed by
+                // a wider base flange along -Z, yet 100% open radially for side-milling from >X/<X).
+                let Some(p_ax) = get_str(face, "axis").filter(|a| matches!(*a, "x" | "y" | "z")) else {
+                    continue;
+                };
+                let side_str = text(get(face, "outward_side"));
+                let p_sign = if side_str.starts_with('+') {
+                    1.0_f64
+                } else if side_str.starts_with('-') {
+                    -1.0_f64
+                } else {
+                    continue;
+                };
+                let Some(coord) = _number(get(face, "coordinate")) else {
+                    continue;
+                };
+                let area = _number(get(face, "area")).unwrap_or(0.0);
+                if area < 0.5 || call_floor_reach(face, &square_planes)? != "none" {
+                    continue;
+                }
+                let fbox = get(face, "bbox");
+                let perp_axes: Vec<&str> = ["x", "y", "z"].into_iter().filter(|a| *a != p_ax).collect();
+                let mut best_side_ax: Option<(String, f64, f64)> = None;
+                for &cand_ax in &perp_axes {
+                    let other_ax = perp_axes.iter().copied().find(|a| *a != cand_ax).unwrap();
+                    let (Some(c0), Some(c1), Some(o0), Some(o1)) = (
+                        _number(get(fbox, &format!("{cand_ax}_min"))),
+                        _number(get(fbox, &format!("{cand_ax}_max"))),
+                        _number(get(fbox, &format!("{other_ax}_min"))),
+                        _number(get(fbox, &format!("{other_ax}_max"))),
+                    ) else {
+                        continue;
+                    };
+                    if (c1 - c0).abs() <= 0.1 || (o1 - o0).abs() <= 0.1 {
+                        continue;
+                    }
+                    // Compute axial clearance along `p_sign` from `coord` to any opposing exterior
+                    // face that overlaps the outer rim of `face` on `(cand_ax, other_ax)`.
+                    // Smaller interior necks strictly inside `face`'s bbox (like F8 Ø24 inside F10 Ø30)
+                    // are contoured around by the side flute and do not block the axial gap.
+                    let mut gap_mm = if p_sign > 0.0 {
+                        (dim(dims, &format!("{p_ax}_max")).unwrap_or(coord) - coord).abs()
+                    } else {
+                        (coord - dim(dims, &format!("{p_ax}_min")).unwrap_or(coord)).abs()
+                    };
+                    for other in &all_faces {
+                        if py_str(get(other, "id")) == *face_id {
+                            continue;
+                        }
+                        let ob = get(other, "bbox");
+                        let (Some(op0), Some(op1), Some(oc0), Some(oc1), Some(oo0), Some(oo1)) = (
+                            _number(get(ob, &format!("{p_ax}_min"))),
+                            _number(get(ob, &format!("{p_ax}_max"))),
+                            _number(get(ob, &format!("{cand_ax}_min"))),
+                            _number(get(ob, &format!("{cand_ax}_max"))),
+                            _number(get(ob, &format!("{other_ax}_min"))),
+                            _number(get(ob, &format!("{other_ax}_max"))),
+                        ) else {
+                            continue;
+                        };
+                        // Must extend to or past the outer rim of `face` (not a smaller coaxial neck).
+                        let reaches_rim = oc0 <= c0 + 0.5 || oc1 >= c1 - 0.5 || oo0 <= o0 + 0.5 || oo1 >= o1 - 0.5;
+                        let overlaps_footprint = oc1 >= c0 - 0.1 && oc0 <= c1 + 0.1 && oo1 >= o0 - 0.1 && oo0 <= o1 + 0.1;
+                        if !reaches_rim || !overlaps_footprint {
+                            continue;
+                        }
+                        let dist = if p_sign > 0.0 {
+                            if op0 > coord + 0.5 { Some(op0 - coord) } else { None }
+                        } else if op1 < coord - 0.5 {
+                            Some(coord - op1)
+                        } else {
+                            None
+                        };
+                        if let Some(d) = dist {
+                            gap_mm = pmin(gap_mm, d);
+                        }
+                    }
+                    if gap_mm < 1.0 {
+                        continue;
+                    }
+                    // Verify the air side of `face` (`coord + p_sign * probe`) is clear toward `+cand_ax`
+                    // or `-cand_ax` at the outer rim on `other_ax`.
+                    let probe_p = coord + p_sign * pmin(gap_mm * 0.5, 1.0);
+                    let (u_name, v_name) = call_transverse(cand_ax)?;
+                    let make_uv = |o_val: f64| -> (f64, f64) {
+                        if u_name == other_ax && v_name == p_ax {
+                            (o_val, probe_p)
+                        } else {
+                            (probe_p, o_val)
+                        }
+                    };
+                    let samples = [make_uv((o0 + o1) / 2.0), make_uv(o0 + 0.25), make_uv(o1 - 0.25)];
+                    let mid_c = (c0 + c1) / 2.0;
+                    let b_pos = crate::milling_setup_plan::path_blocked(&square_plane_refs, cand_ax, 1, mid_c, &samples)?;
+                    let b_neg = crate::milling_setup_plan::path_blocked(&square_plane_refs, cand_ax, -1, mid_c, &samples)?;
+                    if b_pos && b_neg {
+                        continue;
+                    }
+                    let pos_sel = format!(">{}", cand_ax.to_uppercase());
+                    let neg_sel = format!("<{}", cand_ax.to_uppercase());
+                    let pref_score = (prefer.contains(&pos_sel) as i32) + (prefer.contains(&neg_sel) as i32);
+                    let replace = best_side_ax.as_ref().map_or(true, |(_, prev_score, prev_gap)| {
+                        (pref_score as f64) > *prev_score || ((pref_score as f64) == *prev_score && gap_mm > *prev_gap)
+                    });
+                    if replace {
+                        best_side_ax = Some((cand_ax.to_string(), pref_score as f64, gap_mm));
+                    }
+                }
+                let Some((ax, _, gap_mm)) = best_side_ax else {
+                    continue;
+                };
+                let perim = pmax(area.sqrt() * 4.0, 4.0);
+                (ax, Some(gap_mm), None, perim, area * 1.0, Some((p_ax.to_string(), coord, p_sign)))
             } else {
                 continue;
             };
@@ -712,7 +834,14 @@ pub fn side_extruded_steps(
         };
         let mut sample_u = (u0 + u1) / 2.0;
         let mut sample_v = (v0 + v1) / 2.0;
-        if ftype == "plane" {
+        if let Some((ref p_ax, coord, p_sign)) = cardinal_shoulder {
+            let probe_p = coord + p_sign * pmin(max_diam.unwrap_or(2.0) * 0.5, 1.0);
+            if u_name == *p_ax {
+                sample_u = probe_p;
+            } else if v_name == *p_ax {
+                sample_v = probe_p;
+            }
+        } else if ftype == "plane" {
             let normal = or(get(face, "outward_normal"), get(face, "normal"));
             sample_u += _number(get(normal, &u_name)).unwrap_or(0.0) * 0.5;
             sample_v += _number(get(normal, &v_name)).unwrap_or(0.0) * 0.5;
@@ -741,18 +870,19 @@ pub fn side_extruded_steps(
                 }
             }
         }
+        let mid_ax = (ax_min + ax_max) / 2.0;
         let blocked_pos = crate::milling_setup_plan::path_blocked(
             &square_plane_refs,
             &ax,
             1,
-            ax_min,
+            if cardinal_shoulder.is_some() { mid_ax } else { ax_min },
             &[(sample_u, sample_v)],
         )?;
         let blocked_neg = crate::milling_setup_plan::path_blocked(
             &square_plane_refs,
             &ax,
             -1,
-            ax_max,
+            if cardinal_shoulder.is_some() { mid_ax } else { ax_max },
             &[(sample_u, sample_v)],
         )?;
         if blocked_pos && blocked_neg {
@@ -779,6 +909,39 @@ pub fn side_extruded_steps(
             }
             call_best_cutter(&fitting, material, pmax(need_reach, 0.001))
         };
+
+        // For annular/open cardinal shoulders (like PT-010098 F10 around a central neck), prefer
+        // two-sided contouring from `>AX` and `<AX` when both sides are open so each setup clears
+        // its half around the central neck without colliding across the core.
+        if cardinal_shoulder.is_some() && !blocked_pos && !blocked_neg {
+            let half_pos = (dim_max - mid_ax).abs();
+            let half_neg = (mid_ax - dim_min).abs();
+            if let (Some(t_pos), Some(t_neg)) = (pick_mill_for(half_pos)?, pick_mill_for(half_neg)?) {
+                let half_span = span_mm / 2.0;
+                covered_ids.insert(face_id.clone());
+                for (sel, depth, tool) in [(pos_sel, half_pos, t_pos), (neg_sel, half_neg, t_neg)] {
+                    let tool_key = format!(
+                        "{}:{}",
+                        get_str(&tool, "category").unwrap_or("end_mill"),
+                        py_round(_number(get(&tool, "diameter_mm")).unwrap_or(0.0), 3)
+                    );
+                    picked.push(SideCandidate {
+                        face_id: face_id.clone(),
+                        axis: ax.clone(),
+                        selector: sel,
+                        tool,
+                        tool_key,
+                        depth_mm: depth,
+                        span_mm: half_span,
+                        outline_mm: outline_est,
+                        volume_mm3: vol_est / 2.0,
+                        internal_radius,
+                        two_sided: true,
+                    });
+                }
+                continue;
+            }
+        }
 
         // Evaluate single-sided options first (preferring already-planned setups and shallower depth).
         let mut single_options: Vec<(bool, f64, String, Value)> = Vec::new();

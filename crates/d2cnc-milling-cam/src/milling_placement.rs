@@ -1339,15 +1339,33 @@ pub fn is_setup1_raw_stock(setup: &Value) -> bool {
     true
 }
 
-/// True when a single jaw-adjacent cut region on a non-thin block sweeps past BOTH opposing jaw
-/// walls simultaneously (e.g. an oversized Ø63 mm face mill sweeping across a 32 mm wide block
-/// into both vise jaws). A normal outside-profile perimeter strip along one edge never spans past
-/// both `-half_v` and `+half_v`.
-fn has_oversized_jaw_sweep(boxes: &[Bx], depths: &[f64], half_jaw: f64, half_v: f64, height: f64) -> bool {
+/// True when a single non-perimeter jaw-adjacent cut region on a non-thin block sweeps past BOTH
+/// opposing jaw walls simultaneously (e.g. an oversized Ø63 mm face mill sweeping across a 32 mm
+/// wide block into both vise jaws, `pt000264`). Outside-profile perimeter cuts (`perimeter_cut: true`,
+/// `operation_type: "finish_envelope"`, or cut regions at the exact depth of an outside-profile
+/// entry in `outlines`) run around the outside above the sacrificial carrier stock / fixture
+/// rather than sweeping a solid face across the jaw zone, so they must not trigger false jaw
+/// collisions (`PT-009467`, `PT-009468`, d2o#2307).
+fn has_oversized_jaw_sweep(
+    boxes: &[Bx],
+    depths: &[f64],
+    regions: &[Value],
+    outline_depths: &[f64],
+    half_jaw: f64,
+    half_v: f64,
+    height: f64,
+) -> bool {
     if height <= THIN_PLATE_MAX_HEIGHT_MM + EPS {
         return false;
     }
-    boxes.iter().zip(depths).any(|(bx, &depth)| {
+    boxes.iter().zip(depths).enumerate().any(|(idx, (bx, &depth))| {
+        let is_perimeter = regions.get(idx).is_some_and(|r| {
+            truthy(get(r, "perimeter_cut"))
+                || get_str(r, "operation_type") == Some("finish_envelope")
+        }) || outline_depths.iter().any(|&od| (od - depth).abs() <= 0.5);
+        if is_perimeter {
+            return false;
+        }
         bx[0] < half_jaw - EPS
             && bx[1] > -half_jaw + EPS
             && bx[2] < -half_v - 0.5
@@ -1371,7 +1389,7 @@ fn at_jaws_of(boxes: &[Bx], depths: &[f64], half_jaw: f64, half_v: f64) -> Vec<f
 pub fn _vise_grip(vise: &Value, size: (f64, f64), height: f64, boxes: &[Bx], depths: &[f64], values: &Value, force: Option<&Value>,
                   density: Option<f64>, modulus: Option<f64>, section: Option<SectionFn>, form_fit: bool)
                   -> ScResult<(Option<f64>, Option<String>, Option<Value>)> {
-    _vise_grip_with_options(vise, size, height, boxes, depths, values, force, density, modulus, section, form_fit, false)
+    _vise_grip_with_options(vise, size, height, boxes, depths, &[], &[], values, force, density, modulus, section, form_fit, false)
 }
 
 fn _vise_grip_with_options(
@@ -1380,6 +1398,8 @@ fn _vise_grip_with_options(
     height: f64,
     boxes: &[Bx],
     depths: &[f64],
+    regions: &[Value],
+    outline_depths: &[f64],
     values: &Value,
     force: Option<&Value>,
     density: Option<f64>,
@@ -1404,7 +1424,7 @@ fn _vise_grip_with_options(
     if held < grip - EPS {
         let can_use_carrier = allow_carrier_stock
             && !form_fit
-            && !has_oversized_jaw_sweep(boxes, depths, half_jaw, half_v, height);
+            && !has_oversized_jaw_sweep(boxes, depths, regions, outline_depths, half_jaw, half_v, height);
         if can_use_carrier {
             let carrier_grip = py_min2(jaw, py_max2(grip, SACRIFICIAL_CARRIER_GRIP_MM));
             let carrier_gap = py_max2(gap, clearance);
@@ -1781,6 +1801,10 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
         if m != 0.0 { Some(m) } else { None }
     };
     let raw_stock_setup1 = is_setup1_raw_stock(setup);
+    let setup_outline_depths: Vec<f64> = as_list(get(setup, "outlines"))
+        .iter()
+        .filter_map(|o| _number(get(o, "depth_mm")))
+        .collect();
     let mut outline_items: Vec<Value> = if raw_stock_setup1 {
         vec![]
     } else {
@@ -1798,7 +1822,7 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
     let mut station_reason: Option<Value> = None;
     if py_eq(get(setup, "holding"), &s("vise")) && truthy(get(kit, "station")) {
         let at_station = _station_vise_with_options(
-            &kit["station"], kit, layout, &values, &regions, (u, v, height), &outlines, &force, density,
+            &kit["station"], kit, layout, &values, &regions, &setup_outline_depths, (u, v, height), &outlines, &force, density,
             modulus, turn_check, raw_stock_setup1,
         )?;
         if py_eq(get(&at_station, "status"), &s("placed")) {
@@ -1901,7 +1925,7 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                 }
                 let raw_half_v = if rotation == 0 { raw_v / 2.0 } else { raw_u / 2.0 };
                 let (parallels, reason, record) = _vise_grip_with_options(
-                    vise, size, height, &boxes, &depths, &values, Some(&force), Some(density), modulus, Some(&section_fn), false, raw_stock_setup1,
+                    vise, size, height, &boxes, &depths, &regions, &setup_outline_depths, &values, Some(&force), Some(density), modulus, Some(&section_fn), false, raw_stock_setup1,
                 )?;
                 if let Some(reason) = reason.filter(|r| !r.is_empty()) {
                     add_kind(&mut kinds, if record.is_some() {
@@ -1909,7 +1933,7 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     } else if reason.starts_with(GRIP_FACE_WORDS) {
                         "grip_faces"
                     } else if reason.starts_with("The cuts at the vise jaws are ") {
-                        if has_oversized_jaw_sweep(&boxes, &depths, ff(vise, "jaw_width")? / 2.0, py_max2(size.1 / 2.0, raw_half_v), height) {
+                        if has_oversized_jaw_sweep(&boxes, &depths, &regions, &setup_outline_depths, ff(vise, "jaw_width")? / 2.0, py_max2(size.1 / 2.0, raw_half_v), height) {
                             "jaw_collision"
                         } else {
                             "grip_depth"
@@ -2249,7 +2273,7 @@ fn choose_parallels_call(needed: f64, parallels: &Value) -> ScResult<Option<Valu
 pub fn _station_vise(station: &Value, kit: &Value, layout: &Value, values: &Value, regions: &[Value], dims: (f64, f64, f64),
                      outlines: &Value, force: &Value, density: f64, modulus: Option<f64>,
                      turn_check: Option<&dyn Fn(&Value) -> ScResult<Option<String>>>) -> ScResult<Value> {
-    _station_vise_with_options(station, kit, layout, values, regions, dims, outlines, force, density, modulus, turn_check, false)
+    _station_vise_with_options(station, kit, layout, values, regions, &[], dims, outlines, force, density, modulus, turn_check, false)
 }
 
 fn _station_vise_with_options(
@@ -2258,6 +2282,7 @@ fn _station_vise_with_options(
     layout: &Value,
     values: &Value,
     regions: &[Value],
+    outline_depths: &[f64],
     dims: (f64, f64, f64),
     outlines: &Value,
     force: &Value,
@@ -2323,7 +2348,7 @@ fn _station_vise_with_options(
             depths.push(fg(region, "depth_mm", height)?);
         }
         let (needed, reason, record) = _vise_grip_with_options(
-            &vise, size, height, &boxes, &depths, values, Some(force), Some(density), modulus, Some(&section_fn), false, allow_carrier_stock,
+            &vise, size, height, &boxes, &depths, regions, outline_depths, values, Some(force), Some(density), modulus, Some(&section_fn), false, allow_carrier_stock,
         )?;
         if let Some(reason) = reason.filter(|r| !r.is_empty()) {
             reasons.push(reason);

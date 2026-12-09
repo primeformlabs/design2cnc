@@ -624,3 +624,498 @@ fn reopen_2303_open_sided_profile_pocket_and_multi_setup_level_wall() {
     let named_top = milling_face_steps(&wall_part, &top_only_plan).unwrap();
     assert!(!named_top.contains_key("F12"), "partially covered wall must NOT be claimed: {named_top:?}");
 }
+
+// =========================================================================
+// Issue #2307 permanent synthetic regression tests (Fixes 1, 2, 3, 4, 5, 7)
+// =========================================================================
+
+#[test]
+fn issue_2307_coaxial_island_without_planar_annular_floor_keeps_hole_planned() {
+    // Regression for PT-010367 (F7 Ø12.8 x 1.3 mm enclosing coaxial external boss F11 R3.975):
+    // When there is NO reachable planar annular floor for `level_rough` to own the bore,
+    // `has_coaxial_island` must NOT drop F7 from `all_holes`.
+    init_stock_engine();
+    let analysis = json!({
+        "bounding_box": {"x_min": -10.0, "x_max": 10.0, "y_min": -9.0, "y_max": 9.0, "z_min": -7.36, "z_max": 7.36},
+        "holes": [
+            {"id": "hole-F7", "face_id": "F7", "diameter": 12.8, "depth": 1.3,
+             "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": -6.71},
+             "through": false, "source": "cylindrical_surface"}
+        ],
+        "faces": [
+            {"id": "F3", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 7.36, "area": 360.0,
+             "bbox": {"x_min": -10.0, "x_max": 10.0, "y_min": -9.0, "y_max": 9.0, "z_min": 7.36, "z_max": 7.36}},
+            {"id": "F12", "type": "plane", "axis": "z", "outward_side": "-Z", "coordinate": -7.36, "area": 230.0,
+             "bbox": {"x_min": -10.0, "x_max": 10.0, "y_min": -9.0, "y_max": 9.0, "z_min": -7.36, "z_max": -7.36}},
+            // Internal cylinder F7 (Ø12.8, z=-7.36..-6.06) with NO flat annular floor at z=-6.06 (joins a fillet/cone)
+            {"id": "F7", "type": "cylinder", "material_side": "internal", "diameter": 12.8, "depth": 1.3,
+             "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": -6.71},
+             "bbox": {"x_min": -6.4, "x_max": 6.4, "y_min": -6.4, "y_max": 6.4, "z_min": -7.36, "z_max": -6.06}},
+            // Coaxial external boss F11 (Ø7.95, overlapping axially z=-7.36..-1.0)
+            {"id": "F11", "type": "cylinder", "material_side": "external", "diameter": 7.95, "depth": 6.36,
+             "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": -4.18},
+             "bbox": {"x_min": -3.975, "x_max": 3.975, "y_min": -3.975, "y_max": 3.975, "z_min": -7.36, "z_max": -1.0}}
+        ],
+        "machining_features": {
+            "source": "pythonocc_topology",
+            "holes": [
+                {"id": "hole-F7", "face_id": "F7", "diameter": 12.8, "depth": 1.3,
+                 "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": -6.71},
+                 "through": false, "source": "cylindrical_surface"}
+            ],
+            "faces": [
+                {"id": "F3", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 7.36, "area": 360.0,
+                 "bbox": {"x_min": -10.0, "x_max": 10.0, "y_min": -9.0, "y_max": 9.0, "z_min": 7.36, "z_max": 7.36}},
+                {"id": "F12", "type": "plane", "axis": "z", "outward_side": "-Z", "coordinate": -7.36, "area": 230.0,
+                 "bbox": {"x_min": -10.0, "x_max": 10.0, "y_min": -9.0, "y_max": 9.0, "z_min": -7.36, "z_max": -7.36}},
+                {"id": "F7", "type": "cylinder", "material_side": "internal", "diameter": 12.8, "depth": 1.3,
+                 "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": -6.71},
+                 "bbox": {"x_min": -6.4, "x_max": 6.4, "y_min": -6.4, "y_max": 6.4, "z_min": -7.36, "z_max": -6.06}},
+                {"id": "F11", "type": "cylinder", "material_side": "external", "diameter": 7.95, "depth": 6.36,
+                 "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": -4.18},
+                 "bbox": {"x_min": -3.975, "x_max": 3.975, "y_min": -3.975, "y_max": 3.975, "z_min": -7.36, "z_max": -1.0}}
+            ],
+            "planar_levels": [], "planar_steps": [], "pockets": [], "slots": [], "profiles": []
+        }
+    });
+    let cutters = OwnedCutters::__init__(
+        vec![
+            json!({"id": "em-6", "category": "end_mill", "diameter_mm": 6.0, "flute_mm": 18.0, "reach_mm": 30.0, "source": "owned", "owned": true}),
+            json!({"id": "em-10", "category": "end_mill", "diameter_mm": 10.0, "flute_mm": 25.0, "reach_mm": 40.0, "source": "owned", "owned": true}),
+            json!({"id": "d-12.8", "category": "drill_bit", "diameter_mm": 12.8, "flute_mm": 80.0, "reach_mm": 100.0, "source": "catalogue", "owned": false}),
+        ],
+        None,
+        None,
+    );
+    let body = body_with_analysis("PT-010367-synth", "stainless", "316L", analysis);
+    let plan = MachiningGeometryPlanBuilder.build(&body, None, Some(&cutters), "").unwrap().to_dict();
+    let ops = plan["operations"].as_array().unwrap();
+    let f7_planned = ops.iter().any(|op| {
+        op["feature_ids"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f == "F7" || f == "hole-F7"))
+    });
+    assert!(f7_planned, "F7 must remain planned when no planar annular floor exists for level_rough: {ops:?}");
+}
+
+#[test]
+fn issue_2307_silhouette_protruding_horizontal_boss_and_surface_finish_cylinder_volume() {
+    // Regression for PT-010277 (hose_carrier):
+    // 1) `_silhouette_profile_with_faces` folds protruding horizontal exterior cylinder F17 into
+    //    `profile-silhouette` so `finish_envelope` cuts the true stepped outline instead of bbox.
+    // 2) Ready `surface_finish` on protruding horizontal cylinder F17 accounts for the exact
+    //    air/spandrel volume outside the cylinder without leaving `no_volume_rule` or >1% stock.
+    use d2cnc_milling_cam::brep_feature_extractor::BrepFeatureExtractor;
+
+    let bbox = json!({
+        "x_min": 0.0, "x_max": 60.0, "y_min": -14.0, "y_max": 14.0, "z_min": 0.0, "z_max": 20.0
+    });
+    // Z-planar profiles only cover x=0..50 (y=-9..9 for x=0..40, y=-14..14 for x=40..50),
+    // leaving horizontal cylinder F17 protruding at x=50..60, y=-7..7, z=3..17 (R=7).
+    // Coordinates in profile points are part-centered (cx=30, cy=0).
+    let candidates = vec![
+        json!({
+            "id": "profile-F2",
+            "profile": {"points": [[10.0, -14.0], [20.0, -14.0], [20.0, 14.0], [10.0, 14.0]], "area": 280.0}
+        }),
+        json!({
+            "id": "profile-F6",
+            "profile": {"points": [[-30.0, -9.0], [10.0, -9.0], [10.0, 9.0], [-30.0, 9.0]], "area": 720.0}
+        }),
+    ];
+    let faces = vec![
+        json!({"id": "F2", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 20.0,
+               "bbox": {"x_min": 40.0, "x_max": 50.0, "y_min": -14.0, "y_max": 14.0, "z_min": 20.0, "z_max": 20.0}}),
+        json!({"id": "F6", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 20.0,
+               "bbox": {"x_min": 0.0, "x_max": 40.0, "y_min": -9.0, "y_max": 9.0, "z_min": 20.0, "z_max": 20.0}}),
+        json!({"id": "F17", "type": "cylinder", "material_side": "external",
+               "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+               "center": {"x": 55.0, "y": 0.0, "z": 10.0},
+               "analytic_geometry": {"radius_mm": 7.0, "axis_origin_mm": [55.0, 0.0, 10.0]},
+               "bbox": {"x_min": 50.0, "x_max": 60.0, "y_min": -7.0, "y_max": 7.0, "z_min": 3.0, "z_max": 17.0}}),
+    ];
+    let sil = BrepFeatureExtractor::_silhouette_profile_with_faces(&candidates, &faces, &bbox)
+        .unwrap()
+        .expect("expected augmented profile-silhouette");
+    assert_eq!(sil["id"], json!("profile-silhouette"));
+    let sil_len = sil["length"].as_f64().unwrap();
+    let sil_wid = sil["width"].as_f64().unwrap();
+    assert!((sil_len - 60.0).abs() < 0.2, "silhouette must span full X=60 including F17, got {sil_len}");
+    assert!((sil_wid - 28.0).abs() < 0.2, "silhouette must span full Y=28, got {sil_wid}");
+    let sil_area = sil["area"].as_f64().unwrap();
+    // Exact silhouette area = 40*18 + 10*28 + 10*14 = 1140 mm² (well below 60*28 = 1680 mm² bbox!)
+    assert!((sil_area - 1140.0).abs() < 5.0, "expected stepped silhouette area ~1140 mm², got {sil_area}");
+
+    // Now verify volume balance WITH ready surface_finish on F17 vs WITHOUT it:
+    let exact_part_vol = 40.0 * 18.0 * 20.0 + 10.0 * 28.0 * 20.0 + std::f64::consts::PI * 7.0 * 7.0 * 10.0;
+    let part = json!({
+        "bounding_box": bbox,
+        "volume": exact_part_vol,
+        "volume_is_exact": true,
+        "faces": faces,
+        "profiles": [sil.clone()]
+    });
+    let base_ops = vec![
+        json!({"id": "op10_datum_face", "operation_type": "face_mill", "status": "ready",
+               "params": {"face_selector": ">Z", "depth": 2.0}}),
+        json!({"id": "op12_bottom_face", "operation_type": "face_mill", "status": "ready",
+               "params": {"face_selector": "<Z", "depth": 2.0}}),
+        json!({"id": "op50_final_envelope", "operation_type": "finish_envelope", "status": "ready",
+               "feature_ids": ["profile-silhouette"],
+               "params": {"face_selector": ">Z", "depth": 22.0, "profile": sil["profile"],
+                          "tool": {"id": "em-6", "diameter_mm": 6.0}}}),
+    ];
+    let stock = json!({
+        "length": 64.0, "width": 32.0, "height": 24.0, "material": "stainless_420",
+        "datums": {"stock_top_mm": 12.0, "stock_bottom_mm": -12.0, "part_top_mm": 10.0, "part_bottom_mm": -10.0}
+    });
+    let finished_env = json!({"center_mm": {"x": 30.0, "y": 0.0, "z": 10.0}, "length": 60.0, "width": 28.0, "height": 20.0});
+    // Without surface_finish on F17: ~1260 mm³ of stock around F17 remains unexplained (>500 mm³ & >1%)!
+    let rev_without = json!({"stock": stock, "finished_envelope": finished_env, "operations": base_ops});
+    let fast_without = fast_review_check(&rev_without, &part, None).unwrap();
+    let u_without = fast_without.volume_balance["unexplained_mm3"].as_f64().unwrap();
+    assert!(u_without > UNEXPLAINED_MM3_LIMIT, "unplanned cylinder must still fail unexplained gate: {u_without}");
+
+    // With ready surface_finish on F17: unexplained drops to ~0 (<1% & <500 mm³) and no_volume_rule == []!
+    let mut ops_with = base_ops;
+    ops_with.push(json!({
+        "id": "op80_surface_finish_gap_01", "operation_type": "surface_finish", "status": "ready",
+        "feature_ids": ["F17"],
+        "params": {"face_selector": ">Z", "faces": [{"id": "F17"}], "tool": {"id": "bm-6", "diameter_mm": 6.0}}
+    }));
+    let rev_with = json!({"stock": stock, "finished_envelope": finished_env, "operations": ops_with});
+    let fast_with = fast_review_check(&rev_with, &part, None).unwrap();
+    let doc_with = build_step_document(&rev_with, &part, None).unwrap();
+    assert_eq!(fast_with.volume_balance["no_volume_rule"], json!([]));
+    let u_with = fast_with.volume_balance["unexplained_mm3"].as_f64().unwrap();
+    let share_with = fast_with.volume_balance["unexplained_share"].as_f64().unwrap();
+    assert!(u_with.abs() < UNEXPLAINED_MM3_LIMIT && share_with.abs() < UNEXPLAINED_SHARE_LIMIT,
+        "expected <1% / <500 mm³ unexplained after F17 surface_finish, got {u_with} mm³ ({share_with})");
+    assert!((doc_with["unexplained_mm3"].as_f64().unwrap() - u_with).abs() < 1.0);
+}
+
+#[test]
+fn issue_2307_turned_profile_side_profile_curved_cylinder_removes_exact_spandrel_without_gouging_planes() {
+    // Regression for PT-010138 (backing_bar F3 R47.7 mm external cylinder crown):
+    // `turned_profile` with `approach = "side_profile"` must shift part-centered `regions[].box`
+    // by `frame.origin` and subtract the cylinder disc so exact spandrel waste is removed without
+    // gouging the cylinder, while planar `side_profile` regions return empty cut (no `no_volume_rule`).
+    let r: f64 = 47.7;
+    let half_w: f64 = 15.0; // y in [-15, 15]
+    let crown_h = r - (r * r - half_w * half_w).sqrt(); // ~2.42 mm
+    let len_x: f64 = 156.2;
+    let base_h: f64 = 20.0;
+    let total_h = base_h + crown_h;
+    // Shift part bbox away from origin (like PT-010138 at z=82..106.7) to prove frame.origin offset works!
+    let z0 = 80.0;
+    let z_cyl_center = z0 + total_h - r;
+    let half_angle = (half_w / r).asin();
+    let seg_area = r * r * half_angle - half_w * (r * r - half_w * half_w).sqrt();
+    let exact_spandrel_vol = (2.0 * half_w * crown_h - seg_area) * len_x;
+    let exact_part_vol = (2.0 * half_w * base_h + seg_area) * len_x;
+
+    let part = json!({
+        "bounding_box": {
+            "x_min": 0.0, "x_max": len_x, "y_min": -half_w, "y_max": half_w,
+            "z_min": z0, "z_max": z0 + total_h
+        },
+        "volume": exact_part_vol,
+        "volume_is_exact": true,
+        "faces": [
+            {"id": "F3", "type": "cylinder", "material_side": "external",
+             "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+             "center": {"x": len_x / 2.0, "y": 0.0, "z": z_cyl_center},
+             "analytic_geometry": {"radius_mm": r, "axis_origin_mm": [len_x / 2.0, 0.0, z_cyl_center]},
+             "bbox": {"x_min": 0.0, "x_max": len_x, "y_min": -half_w, "y_max": half_w,
+                      "z_min": z0 + base_h, "z_max": z0 + total_h}},
+            {"id": "F_SLOPE", "type": "plane", "axis": "y", "outward_side": "+Y", "coordinate": half_w,
+             "normal": {"x": 0.0, "y": 0.707, "z": 0.707},
+             "bbox": {"x_min": 0.0, "x_max": len_x, "y_min": 0.0, "y_max": half_w,
+                      "z_min": z0, "z_max": z0 + base_h}}
+        ]
+    });
+    let stock = json!({
+        "length": len_x + 4.0, "width": 2.0 * half_w + 4.0, "height": total_h + 4.0,
+        "material": "copper_cucrzr",
+        "datums": {
+            "stock_top_mm": total_h / 2.0 + 2.0, "stock_bottom_mm": -(total_h / 2.0 + 2.0),
+            "part_top_mm": total_h / 2.0, "part_bottom_mm": -total_h / 2.0
+        }
+    });
+    let review = json!({
+        "stock": stock,
+        "finished_envelope": {
+            "center_mm": {"x": len_x / 2.0, "y": 0.0, "z": z0 + total_h / 2.0},
+            "length": len_x, "width": 2.0 * half_w, "height": total_h
+        },
+        "operations": [
+            {"id": "op10_datum_face", "operation_type": "face_mill", "status": "ready",
+             "params": {"face_selector": ">Z", "depth": 2.0}},
+            {"id": "op12_bottom_face", "operation_type": "face_mill", "status": "ready",
+             "params": {"face_selector": "<Z", "depth": 2.0}},
+            {"id": "op50_final_envelope", "operation_type": "finish_envelope", "status": "ready",
+             "params": {"face_selector": ">Z", "depth": total_h + 2.0,
+                        "profile": {"type": "rect", "length": len_x, "width": 2.0 * half_w},
+                        "tool": {"id": "em-10", "diameter_mm": 10.0}}},
+            {"id": "op56_side_profile_01", "operation_type": "turned_profile", "status": "ready",
+             "feature_ids": ["F3"],
+             "params": {
+                 "face_selector": ">X", "approach": "side_profile", "axis": "x",
+                 "regions": [{"face": "F3", "box": [-half_w, half_w, total_h / 2.0 - crown_h, total_h / 2.0],
+                              "depth_mm": len_x + 2.0}]
+             }},
+            // Sloped plane side_profile region must NOT gouge solid and must NOT emit no_volume_rule
+            {"id": "op56_side_profile_plane", "operation_type": "turned_profile", "status": "ready",
+             "feature_ids": ["F_SLOPE"],
+             "params": {
+                 "face_selector": ">X", "approach": "side_profile", "axis": "x",
+                 "regions": [{"face": "F_SLOPE", "box": [0.0, half_w, -total_h / 2.0, total_h / 2.0 - crown_h],
+                              "depth_mm": len_x + 2.0}]
+             }}
+        ]
+    });
+    let fast = fast_review_check(&review, &part, None).unwrap();
+    let doc = build_step_document(&review, &part, None).unwrap();
+    assert_eq!(fast.volume_balance["no_volume_rule"], json!([]));
+    let u = fast.volume_balance["unexplained_mm3"].as_f64().unwrap();
+    let share = fast.volume_balance["unexplained_share"].as_f64().unwrap();
+    assert!(exact_spandrel_vol > 3000.0, "sanity: synthetic crown spandrel should be >3000 mm³");
+    assert!(u.abs() < UNEXPLAINED_MM3_LIMIT && share.abs() < UNEXPLAINED_SHARE_LIMIT,
+        "curved side_profile must remove exact spandrel without gouging planes: u={u}, share={share}");
+    assert!((doc["unexplained_mm3"].as_f64().unwrap() - u).abs() < 1.0);
+}
+
+#[test]
+fn issue_2307_wire_edm_sharp_internal_corner_clears_stays_only_when_conductive_and_active() {
+    // Regression for PT-010095 (cover_holder, alloy_steel/4140):
+    // An outer notched profile (narrow 6 mm x 12 mm notch on a 60 x 60 x 30 mm block) cut by a
+    // Ø16 end mill leaves an unreachable sharp internal notch wedge (~2160 mm³ staying).
+    // 1) Without EDM features -> stays_mm3 > 0 and fast.staying_steps non-empty (blocked).
+    // 2) With active through `wire_edm` `sharp_internal_corner` + conductive `alloy_steel_4140` -> stays == 0.
+    // 3) With non-conductive material (`plastic_delrin`) -> stays STILL > 0 (strictly blocked!).
+    let l_pts = json!([
+        [-30.0, -30.0], [30.0, -30.0], [30.0, 30.0],
+        [2.25, 30.0], [2.25, 14.0], [-2.25, 14.0], [-2.25, 30.0], [-30.0, 30.0]
+    ]);
+    let part = json!({
+        "bounding_box": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": -15.0, "z_max": 15.0},
+        "volume": (60.0 * 60.0 - 4.5 * 16.0) * 30.0,
+        "volume_is_exact": true,
+        "faces": [
+            {"id": "F1", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+             "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 15.0,
+             "bbox": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": 15.0, "z_max": 15.0},
+             "loops": [{"points": l_pts}]},
+            // Notch walls F3 (face_id 2) at y=14, x=-2.25..2.25 and F9 (face_id 8) at x=-2.25, y=14..30
+            {"id": "F3", "type": "plane", "axis": "y", "side": "+Y", "outward_side": "+Y", "coordinate": 14.0,
+             "bbox": {"x_min": -2.25, "x_max": 2.25, "y_min": 14.0, "y_max": 14.0, "z_min": -15.0, "z_max": 15.0}},
+            {"id": "F9", "type": "plane", "axis": "x", "side": "+X", "outward_side": "+X", "coordinate": -2.25,
+             "bbox": {"x_min": -2.25, "x_max": -2.25, "y_min": 14.0, "y_max": 30.0, "z_min": -15.0, "z_max": 15.0}}
+        ],
+        "profiles": [{"id": "profile-F1", "profile": {"points": l_pts}}]
+    });
+    let make_review = |mat: &str| json!({
+        "stock": {
+            "length": 64.0, "width": 64.0, "height": 34.0, "material": mat,
+            "datums": {"stock_frame": "part_centered_mm", "stock_top_mm": 17.0, "stock_bottom_mm": -17.0, "part_top_mm": 15.0, "part_bottom_mm": -15.0}
+        },
+        "finished_envelope": {"center_mm": {"x": 0.0, "y": 0.0, "z": 0.0}, "length": 60.0, "width": 60.0, "height": 30.0},
+        "operations": [
+            {"id": "op10_datum_face", "operation_type": "face_mill", "status": "ready",
+             "params": {"face_selector": ">Z", "depth": 2.0}},
+            {"id": "op12_bottom_face", "operation_type": "face_mill", "status": "ready",
+             "params": {"face_selector": "<Z", "depth": 2.0}},
+            {"id": "op50_final_envelope", "operation_type": "finish_envelope", "status": "ready",
+             "feature_ids": ["profile-F1"],
+             "params": {"face_selector": ">Z", "depth": 32.0,
+                        "profile": {"type": "polygon", "points": l_pts},
+                        "rest_tools": [{"diameter_mm": 4.0, "reach_mm": 15.0, "label": "D4", "tool": {"catalog_id": "CAT-4", "diameter_mm": 4.0}}]},
+             "native_operations": [{"tool": {"diameter_mm": 16.0, "reach_mm": 40.0}}]}
+        ]
+    });
+    let edm_feats = json!([{
+        "id": "edm-1", "kind": "sharp_internal_corner", "method": "wire_edm",
+        "through": true, "axis": [0.0, 0.0, 1.0], "face_ids": [2, 8]
+    }]);
+
+    // 1) Conductive WITHOUT EDM -> stays > 0
+    let rev_steel = make_review("alloy_steel_4140");
+    let fast_no_edm = fast_review_check(&rev_steel, &part, None).unwrap();
+    assert!(fast_no_edm.volume_balance["stays_mm3"].as_f64().unwrap() > 100.0,
+        "without wire EDM handoff, sharp internal corner must stay blocked: {:?}", fast_no_edm.volume_balance);
+    assert!(!fast_no_edm.staying_steps.is_empty());
+
+    // 2) Conductive WITH active through wire_edm sharp_internal_corner -> stays == 0
+    let fast_with_edm = fast_review_check(&rev_steel, &part, Some(&edm_feats)).unwrap();
+    let doc_with_edm = build_step_document(&rev_steel, &part, Some(&edm_feats)).unwrap();
+    assert_eq!(fast_with_edm.volume_balance["stays_mm3"].as_f64().unwrap(), 0.0,
+        "active wire EDM sharp_internal_corner on conductive steel must clear stays: {:?}", fast_with_edm.volume_balance);
+    assert!(fast_with_edm.staying_steps.is_empty());
+    let doc_stays: f64 = doc_with_edm["steps"].as_array().unwrap().iter().filter_map(|s| s["stays_mm3"].as_f64()).sum();
+    assert_eq!(doc_stays, 0.0);
+
+    // 3) Non-conductive material WITH EDM features -> MUST stay blocked!
+    let rev_plastic = make_review("plastic_delrin");
+    let fast_plastic = fast_review_check(&rev_plastic, &part, Some(&edm_feats)).unwrap();
+    assert!(fast_plastic.volume_balance["stays_mm3"].as_f64().unwrap() > 100.0,
+        "non-conductive material must NEVER credit wire EDM: {:?}", fast_plastic.volume_balance);
+    assert!(!fast_plastic.staying_steps.is_empty());
+}
+
+#[test]
+fn issue_2307_shadowed_flange_shoulder_side_milled_while_enclosed_undercut_stays_blocked() {
+    // Regression for PT-010098 (cover_pad F10):
+    // 1) An exterior downward-facing (-Z) flange shoulder shadowed from -Z by a wider lower flange
+    //    (floor_reach == "none") but radially open between flanges (axial gap 24 mm >= tool_d)
+    //    is planned via two-sided `side_extruded_steps` (>X/<X) and passes `face_check`.
+    // 2) A genuinely enclosed blind ceiling surrounded by walls on all 4 sides stays blocked!
+    use d2cnc_milling_cam::milling_face_gaps::side_extruded_steps;
+    use sc_py::{IndexMap, IndexSet};
+
+    let mut dims = IndexMap::new();
+    for (k, v) in [
+        ("x_min", -30.0), ("x_max", 30.0), ("x_center", 0.0),
+        ("y_min", -30.0), ("y_max", 30.0), ("y_center", 0.0),
+        ("z_min", 0.0), ("z_max", 100.0), ("z_center", 50.0),
+    ] {
+        dims.insert(k.to_string(), v);
+    }
+    let stock = json!({"length": 64.0, "width": 64.0, "height": 104.0, "material": "steel_4140"});
+    let cutters = vec![
+        json!({"id": "em-12", "category": "end_mill", "diameter_mm": 12.0, "flute_mm": 35.0, "reach_mm": 45.0, "source": "owned", "owned": true}),
+    ];
+
+    // Open-necked flange: lower flange z=0..56 (R=30), neck z=56..80 (R=12), upper flange F10 at z=80 (R=15)
+    let open_part = json!({
+        "bounding_box": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": 0.0, "z_max": 100.0},
+        "faces": [
+            {"id": "F4", "type": "plane", "axis": "z", "outward_side": "-Z", "coordinate": 0.0, "area": 2800.0, "normal": {"x": 0.0, "y": 0.0, "z": -1.0},
+             "bbox": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": 0.0, "z_max": 0.0},
+             "loops": [square_loop("z", 0.0, -30.0, 30.0, -30.0, 30.0, "E4_")]},
+            {"id": "F6", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 56.0, "area": 2400.0, "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+             "bbox": {"x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": 56.0, "z_max": 56.0},
+             "loops": [square_loop("z", 56.0, -30.0, 30.0, -30.0, 30.0, "E6_")]},
+            {"id": "F10", "type": "plane", "axis": "z", "outward_side": "-Z", "coordinate": 80.0, "area": 250.0, "normal": {"x": 0.0, "y": 0.0, "z": -1.0},
+             "bbox": {"x_min": -15.0, "x_max": 15.0, "y_min": -15.0, "y_max": 15.0, "z_min": 80.0, "z_max": 80.0},
+             "loops": [square_loop("z", 80.0, -15.0, 15.0, -15.0, 15.0, "E10_")]},
+            {"id": "F1", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 100.0, "area": 700.0, "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+             "bbox": {"x_min": -15.0, "x_max": 15.0, "y_min": -15.0, "y_max": 15.0, "z_min": 100.0, "z_max": 100.0},
+             "loops": [square_loop("z", 100.0, -15.0, 15.0, -15.0, 15.0, "E1_")]}
+        ]
+    });
+    let empty_setups = IndexSet::new();
+    let open_ops = side_extruded_steps(&open_part, &["F10".to_string()], &stock, &dims, Some(&cutters), &json!("steel_4140"), &empty_setups).unwrap();
+    assert!(!open_ops.is_empty(), "radially open flange shoulder F10 must be planned via side_extruded_steps");
+    assert!(open_ops.iter().all(|o| o["status"] == "ready" && o["feature_ids"].as_array().unwrap().contains(&json!("F10"))));
+
+    // Enclosed blind cavity ceiling: surrounded on +X, -X, +Y, -Y by solid walls spanning z=56..80 -> MUST NOT be planned!
+    let mut enclosed_faces = open_part["faces"].as_array().unwrap().clone();
+    enclosed_faces.extend([
+        json!({"id": "W_PX", "type": "plane", "axis": "x", "outward_side": "+X", "coordinate": 25.0, "normal": {"x": 1.0, "y": 0.0, "z": 0.0},
+               "bbox": {"x_min": 25.0, "x_max": 25.0, "y_min": -25.0, "y_max": 25.0, "z_min": 56.0, "z_max": 80.0},
+               "loops": [square_loop("x", 25.0, -25.0, 25.0, 56.0, 80.0, "EW1_")]}),
+        json!({"id": "W_NX", "type": "plane", "axis": "x", "outward_side": "-X", "coordinate": -25.0, "normal": {"x": -1.0, "y": 0.0, "z": 0.0},
+               "bbox": {"x_min": -25.0, "x_max": -25.0, "y_min": -25.0, "y_max": 25.0, "z_min": 56.0, "z_max": 80.0},
+               "loops": [square_loop("x", -25.0, -25.0, 25.0, 56.0, 80.0, "EW2_")]}),
+        json!({"id": "W_PY", "type": "plane", "axis": "y", "outward_side": "+Y", "coordinate": 25.0, "normal": {"x": 0.0, "y": 1.0, "z": 0.0},
+               "bbox": {"x_min": -25.0, "x_max": 25.0, "y_min": 25.0, "y_max": 25.0, "z_min": 56.0, "z_max": 80.0},
+               "loops": [square_loop("y", 25.0, -25.0, 25.0, 56.0, 80.0, "EW3_")]}),
+        json!({"id": "W_NY", "type": "plane", "axis": "y", "outward_side": "-Y", "coordinate": -25.0, "normal": {"x": 0.0, "y": -1.0, "z": 0.0},
+               "bbox": {"x_min": -25.0, "x_max": 25.0, "y_min": -25.0, "y_max": -25.0, "z_min": 56.0, "z_max": 80.0},
+               "loops": [square_loop("y", -25.0, -25.0, 25.0, 56.0, 80.0, "EW4_")]}),
+    ]);
+    let enclosed_part = json!({"bounding_box": open_part["bounding_box"], "faces": enclosed_faces});
+    let enclosed_ops = side_extruded_steps(&enclosed_part, &["F10".to_string()], &stock, &dims, Some(&cutters), &json!("steel_4140"), &empty_setups).unwrap();
+    assert!(enclosed_ops.is_empty(), "enclosed blind ceiling surrounded on all 4 sides must stay blocked: {enclosed_ops:?}");
+}
+
+#[test]
+fn issue_2307_split_coaxial_through_cross_hole_plans_full_depth_and_marks_both_faces_made() {
+    // Regression for PT-009010 (seat_punch_body F2 + F5 Ø12 cross-hole split by central bore):
+    // Both coaxial halves F2 (x=-58..-41) and F5 (x=-75..-58) share one through axis along X
+    // (total span 34 mm). The drill step must plan full through depth (~36 mm), merge both F2 and F5
+    // into `feature_ids` / `source_face_ids`, and mark BOTH F2 and F5 `made` in `face_check`.
+    init_stock_engine();
+    let analysis = json!({
+        "bounding_box": {"x_min": -75.0, "x_max": -41.0, "y_min": -17.0, "y_max": 17.0, "z_min": -36.0, "z_max": 0.0},
+        "holes": [
+            {"id": "F2", "face_id": "F2", "diameter": 12.0, "depth": 12.64,
+             "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -49.5, "y": 0.0, "z": -18.0},
+             "axial_range_mm": [-58.0, -41.0], "through": true, "source": "cylindrical_surface"},
+            {"id": "F5", "face_id": "F5", "diameter": 12.0, "depth": 12.64,
+             "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -66.5, "y": 0.0, "z": -18.0},
+             "axial_range_mm": [-75.0, -58.0], "through": true, "source": "cylindrical_surface"}
+        ],
+        "faces": [
+            {"id": "F1", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 0.0, "area": 900.0,
+             "bbox": {"x_min": -75.0, "x_max": -41.0, "y_min": -17.0, "y_max": 17.0, "z_min": 0.0, "z_max": 0.0}},
+            {"id": "F6", "type": "plane", "axis": "z", "outward_side": "-Z", "coordinate": -36.0, "area": 900.0,
+             "bbox": {"x_min": -75.0, "x_max": -41.0, "y_min": -17.0, "y_max": 17.0, "z_min": -36.0, "z_max": -36.0}},
+            {"id": "F2", "type": "cylinder", "material_side": "internal", "diameter": 12.0, "depth": 12.64,
+             "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -49.5, "y": 0.0, "z": -18.0},
+             "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, -18.0], "axis_direction": [1.0, 0.0, 0.0], "radius_mm": 6.0, "axial_range_mm": [-58.0, -41.0]},
+             "bbox": {"x_min": -58.0, "x_max": -41.0, "y_min": -6.0, "y_max": 6.0, "z_min": -24.0, "z_max": -12.0}},
+            {"id": "F5", "type": "cylinder", "material_side": "internal", "diameter": 12.0, "depth": 12.64,
+             "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -66.5, "y": 0.0, "z": -18.0},
+             "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, -18.0], "axis_direction": [1.0, 0.0, 0.0], "radius_mm": 6.0, "axial_range_mm": [-75.0, -58.0]},
+             "bbox": {"x_min": -75.0, "x_max": -58.0, "y_min": -6.0, "y_max": 6.0, "z_min": -24.0, "z_max": -12.0}}
+        ],
+        "machining_features": {
+            "source": "pythonocc_topology",
+            "holes": [
+                {"id": "F2", "face_id": "F2", "diameter": 12.0, "depth": 12.64,
+                 "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -49.5, "y": 0.0, "z": -18.0},
+                 "axial_range_mm": [-58.0, -41.0], "through": true, "source": "cylindrical_surface"},
+                {"id": "F5", "face_id": "F5", "diameter": 12.0, "depth": 12.64,
+                 "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -66.5, "y": 0.0, "z": -18.0},
+                 "axial_range_mm": [-75.0, -58.0], "through": true, "source": "cylindrical_surface"}
+            ],
+            "faces": [
+                {"id": "F1", "type": "plane", "axis": "z", "outward_side": "+Z", "coordinate": 0.0, "area": 900.0,
+                 "bbox": {"x_min": -75.0, "x_max": -41.0, "y_min": -17.0, "y_max": 17.0, "z_min": 0.0, "z_max": 0.0}},
+                {"id": "F6", "type": "plane", "axis": "z", "outward_side": "-Z", "coordinate": -36.0, "area": 900.0,
+                 "bbox": {"x_min": -75.0, "x_max": -41.0, "y_min": -17.0, "y_max": 17.0, "z_min": -36.0, "z_max": -36.0}},
+                {"id": "F2", "type": "cylinder", "material_side": "internal", "diameter": 12.0, "depth": 12.64,
+                 "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -49.5, "y": 0.0, "z": -18.0},
+                 "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, -18.0], "axis_direction": [1.0, 0.0, 0.0], "radius_mm": 6.0, "axial_range_mm": [-58.0, -41.0]},
+                 "bbox": {"x_min": -58.0, "x_max": -41.0, "y_min": -6.0, "y_max": 6.0, "z_min": -24.0, "z_max": -12.0}},
+                {"id": "F5", "type": "cylinder", "material_side": "internal", "diameter": 12.0, "depth": 12.64,
+                 "axis": {"x": 1.0, "y": 0.0, "z": 0.0}, "center": {"x": -66.5, "y": 0.0, "z": -18.0},
+                 "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, -18.0], "axis_direction": [1.0, 0.0, 0.0], "radius_mm": 6.0, "axial_range_mm": [-75.0, -58.0]},
+                 "bbox": {"x_min": -75.0, "x_max": -58.0, "y_min": -6.0, "y_max": 6.0, "z_min": -24.0, "z_max": -12.0}}
+            ],
+            "planar_levels": [], "planar_steps": [], "pockets": [], "slots": [], "profiles": []
+        }
+    });
+    let cutters = OwnedCutters::__init__(
+        vec![
+            json!({"id": "em-10", "category": "end_mill", "diameter_mm": 10.0, "flute_mm": 25.0, "reach_mm": 40.0, "source": "owned", "owned": true}),
+            json!({"id": "d-12", "category": "drill_bit", "diameter_mm": 12.0, "flute_mm": 101.0, "reach_mm": 101.0, "source": "catalogue", "owned": false}),
+        ],
+        None,
+        None,
+    );
+    let body = body_with_analysis("PT-009010-synth", "stainless", "304", analysis);
+    let plan = MachiningGeometryPlanBuilder.build(&body, None, Some(&cutters), "").unwrap().to_dict();
+    let side_op = plan["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["operation_type"] == "side_drill")
+        .expect("expected side_drill for F2+F5");
+    let feats = side_op["feature_ids"].as_array().unwrap();
+    assert!(feats.contains(&json!("F2")) && feats.contains(&json!("F5")),
+        "side_drill must claim both F2 and F5: {side_op}");
+    let depth = side_op["params"]["holes"][0]["depth"].as_f64().unwrap();
+    assert!(depth >= 34.0, "through cross-hole must drill full span >= 34 mm, got {depth}");
+
+    let part_framed = d2cnc_milling_cam::machining_source_analysis::machining_geometry_for_node(
+        &body["geometry_data"], None, None,
+    ).unwrap();
+    let fc = face_check(&part_framed, &plan, Some(&cutters), None).unwrap();
+    for fid in ["F2", "F5"] {
+        let row = fc["rows"].as_array().unwrap().iter().find(|r| r["id"] == fid).unwrap();
+        assert_eq!(row["status"], json!("made"), "face {fid} must be marked made: {row}");
+    }
+}
+

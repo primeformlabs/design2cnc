@@ -533,8 +533,10 @@ impl MachiningGeometryPlanBuilder {
         }
         // An internal cylinder that encloses a coaxial solid external island cylinder (e.g. an open-top
         // annular O-ring groove like PT-010079 F13 around island F24 with annular floor F22) is a milled
-        // groove/level, never a drillable hole: drop it from `all_holes` so it does not falsely fail
-        // `hole_access` or steal its annular floor into `floor_ids` (d2o#2302, #2303).
+        // groove/level, never a drillable hole: drop it from `all_holes` ONLY when `level_rough` will
+        // actually own a reachable planar annular floor at one of its ends (so counterbores/recesses
+        // without a planar annular level floor like PT-010367 F7 remain planned as holes, d2o#2307).
+        let island_planes: Vec<&Value> = crate::milling_setup_plan::_planes(&part_faces);
         all_holes.retain(|hole| {
             let Some(h_axis) = crate::face_check::_cardinal(get(hole, "axis")) else {
                 return true;
@@ -572,24 +574,21 @@ impl MachiningGeometryPlanBuilder {
             let Some((h_lo, h_hi)) = h_span else {
                 return true;
             };
-            let has_coaxial_island = part_faces.iter().any(|face| {
+            let coaxial_island_r: Option<f64> = part_faces.iter().find_map(|face| {
                 if !is_dict(face)
                     || get_str(face, "type") != Some("cylinder")
                     || get_str(face, "material_side") != Some("external")
                 {
-                    return false;
+                    return None;
                 }
                 if crate::face_check::_cardinal(get(face, "axis")) != Some(h_axis) {
-                    return false;
+                    return None;
                 }
                 let fa = get(face, "analytic_geometry");
-                let Some(island_r) = _number(get(fa, "radius_mm"))
-                    .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0))
-                else {
-                    return false;
-                };
+                let island_r = _number(get(fa, "radius_mm"))
+                    .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0))?;
                 if island_r <= 0.5 || island_r >= h_rad - 0.5 {
-                    return false;
+                    return None;
                 }
                 let origin = get(fa, "axis_origin_mm");
                 let coaxial = ["x", "y", "z"]
@@ -607,13 +606,13 @@ impl MachiningGeometryPlanBuilder {
                         }
                     });
                 if !coaxial {
-                    return false;
+                    return None;
                 }
                 let ar = as_list(get(fa, "axial_range_mm"));
                 let (i_lo, i_hi) = if ar.len() == 2 {
                     match (_number(&ar[0]), _number(&ar[1])) {
                         (Some(a), Some(b)) => (py_min2(a, b), py_max2(a, b)),
-                        _ => return false,
+                        _ => return None,
                     }
                 } else {
                     let fb = get(face, "bbox");
@@ -622,12 +621,72 @@ impl MachiningGeometryPlanBuilder {
                         _number(get(fb, &format!("{h_axis}_max"))),
                     ) {
                         (Some(a), Some(b)) => (py_min2(a, b), py_max2(a, b)),
-                        _ => return false,
+                        _ => return None,
                     }
                 };
-                py_min2(h_hi, i_hi) - py_max2(h_lo, i_lo) >= 0.5
+                if py_min2(h_hi, i_hi) - py_max2(h_lo, i_lo) >= 0.5 {
+                    Some(island_r)
+                } else {
+                    None
+                }
             });
-            !has_coaxial_island
+            let Some(island_r) = coaxial_island_r else {
+                return true;
+            };
+            // Verify that a reachable non-outer-bbox planar annular floor actually sits at an end
+            // of the hole so `level_rough` will machine it and credit the outer groove wall.
+            let upper = h_axis.to_uppercase();
+            let pos_side = format!("+{upper}");
+            let neg_side = format!("-{upper}");
+            let dim_min = dk(&dims, &format!("{h_axis}_min"));
+            let dim_max = dk(&dims, &format!("{h_axis}_max"));
+            let has_reachable_annular_floor = part_faces.iter().any(|plane| {
+                if !is_dict(plane)
+                    || get_str(plane, "type") != Some("plane")
+                    || get_str(plane, "axis") != Some(h_axis)
+                    || !crate::face_check::_square(plane)
+                {
+                    return false;
+                }
+                if _number(get(plane, "area")).unwrap_or(0.0) < 0.5 {
+                    return false;
+                }
+                let Some(coord) = _number(get(plane, "coordinate")) else {
+                    return false;
+                };
+                if py_min2((coord - dim_max).abs(), (coord - dim_min).abs()) <= 0.05 {
+                    return false;
+                }
+                let side = str_or(plane, "outward_side", "");
+                let at_end = ((coord - h_lo).abs() <= 0.15 && side == pos_side)
+                    || ((coord - h_hi).abs() <= 0.15 && side == neg_side);
+                if !at_end {
+                    return false;
+                }
+                let pb = get(plane, "bbox");
+                let spans_annulus = ["x", "y", "z"]
+                    .iter()
+                    .filter(|k| **k != h_axis)
+                    .all(|k| {
+                        let (Some(p0), Some(p1), Some(hc)) = (
+                            _number(get(pb, &format!("{k}_min"))),
+                            _number(get(pb, &format!("{k}_max"))),
+                            _number(get(h_center, k)),
+                        ) else {
+                            return false;
+                        };
+                        p0 <= hc - island_r + 0.25
+                            && p1 >= hc + island_r - 0.25
+                            && (p1 - p0) >= 2.0 * island_r - 0.5
+                    });
+                if !spans_annulus {
+                    return false;
+                }
+                crate::milling_setup_plan::floor_reach(plane, &island_planes)
+                    .map(|r| r != "none")
+                    .unwrap_or(false)
+            });
+            !has_reachable_annular_floor
         });
         let candidate_holes: Vec<Value> = all_holes
             .iter()
@@ -855,8 +914,25 @@ impl MachiningGeometryPlanBuilder {
         let legacy_brep_order = get_str(mf, "source") == Some("pythonocc_topology")
             && get_str(or(get(mf, "brep_extractor"), &json!({})), "version") == Some("brep-planar-feature-extractor-v4");
         let profiles: Vec<Value> = as_list(or(get(mf, "profiles"), get(&geometry, "profiles"))).to_vec();
-        let outer_profile = _outer_profile_payload(&profiles, legacy_brep_order, Some((dk(&dims, "length"), dk(&dims, "width"))))?
+        let mut outer_profile = _outer_profile_payload(&profiles, legacy_brep_order, Some((dk(&dims, "length"), dk(&dims, "width"))))?
             .filter(|p| truthy(p));
+        if outer_profile.is_none() && !profiles.is_empty() && !part_faces.is_empty() {
+            // Cached analyses extracted before protruding non-Z exterior faces were folded into
+            // `profile-silhouette` (e.g. horizontal side boss F17 on PT-010277): rebuild the
+            // augmented Z-silhouette on the fly so `finish_envelope` cuts the true stepped profile.
+            if let Ok(Some(aug)) = crate::brep_feature_extractor::BrepFeatureExtractor::_silhouette_profile_with_faces(
+                &profiles,
+                &part_faces,
+                &bbox,
+            ) {
+                outer_profile = _outer_profile_payload(
+                    &[aug],
+                    legacy_brep_order,
+                    Some((dk(&dims, "length"), dk(&dims, "width"))),
+                )?
+                .filter(|p| truthy(p));
+            }
+        }
         // The faces that only a ball end mill makes (d2o#1440, milling_surface_finish).
         let mut surface_plans: IndexMap<String, Value> = IndexMap::new();
         let mut surface_facts: IndexMap<String, crate::milling_surface_finish::FaceFacts> = IndexMap::new();
@@ -1920,6 +1996,11 @@ impl MachiningGeometryPlanBuilder {
                     set(&mut payload, "depth", rnd(far, 4));
                     set(&mut payload, "depth_from_face", json!(true));
                     set(&mut payload, "cut_mm", rnd(cut, 4));
+                } else if far > depth + 0.05 {
+                    // A through hole whose far end spans across the part (e.g. a cross-hole split
+                    // by an axial bore where raw cylinder area-averaged depth is shorter than extent,
+                    // PT-009010 F5) drills through to its full far end.
+                    set(&mut payload, "depth", num_f(py_min2(far, extent + 2.0)));
                 }
             }
             if let Some(method) = hole_methods.get(&key).filter(|m| truthy(m)) {
@@ -1952,7 +2033,9 @@ impl MachiningGeometryPlanBuilder {
         };
 
         // A through drill cuts the whole axis line from its face: a coaxial hole of the same diameter on that line
-        // (the far part of a stepped column) is cut by it and gets no drill of its own.
+        // (the far part of a stepped column, or a split cross-hole like PT-009010 F2+F5) is cut by it ONLY when the
+        // winning drill actually reaches the coaxial sibling's far end, and the winning drill records all absorbed
+        // sibling face IDs in `source_face_ids` / `op.feature_ids` so `face_check` credits every segment (d2o#2307).
         let line_key = |face: &str, payload: &Value| -> ScResult<String> {
             Ok(format!(
                 "{face}|{:?}|{:?}|{:?}",
@@ -1976,6 +2059,24 @@ impl MachiningGeometryPlanBuilder {
                 }
             }
         }
+        let mut through_absorbed: HashMap<String, Vec<String>> = HashMap::new();
+        for hole in &hole_refs {
+            if let Some(face) = hole_face(hole) {
+                if let Some(payload) = drill_payload(hole, &face)?.filter(|p| truthy(p)) {
+                    let line = line_key(&face, &payload)?;
+                    let id = py_str(item(&payload, "id")?);
+                    let depth = fitem(&payload, "depth")?;
+                    if let Some(owner) = through_lines.get(&line) {
+                        if owner.1 != id && owner.0 + 0.5 >= depth {
+                            let list = through_absorbed.entry(owner.1.clone()).or_default();
+                            if !list.contains(&id) {
+                                list.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // py-fn: build.drill_groups
         let drill_groups = |group_holes: &[&Value]| -> ScResult<Vec<(String, f64, Vec<Value>)>> {
@@ -1986,16 +2087,34 @@ impl MachiningGeometryPlanBuilder {
                     Some(f) => drill_payload(hole, f)?,
                     None => None,
                 };
-                let payload = match payload.filter(|p| truthy(p)) {
+                let mut payload = match payload.filter(|p| truthy(p)) {
                     Some(p) => p,
                     None => continue,
                 };
                 let face = face.unwrap();
                 let line = line_key(&face, &payload)?;
+                let id = py_str(item(&payload, "id")?);
+                let depth = fitem(&payload, "depth")?;
                 if let Some(owner) = through_lines.get(&line) {
-                    if owner.1 != py_str(item(&payload, "id")?) {
+                    if owner.1 != id && owner.0 + 0.5 >= depth {
                         continue;
                     }
+                }
+                if let Some(absorbed) = through_absorbed.get(&id) {
+                    let mut src: Vec<String> = as_list(get(&payload, "source_face_ids"))
+                        .iter()
+                        .filter(|v| truthy(v))
+                        .map(py_str)
+                        .collect();
+                    if !src.contains(&id) {
+                        src.push(id.clone());
+                    }
+                    for other in absorbed {
+                        if !src.contains(other) {
+                            src.push(other.clone());
+                        }
+                    }
+                    set(&mut payload, "source_face_ids", json!(src));
                 }
                 let key = format!(
                     "{face}|{:?}|{:?}|{}",
@@ -2021,6 +2140,23 @@ impl MachiningGeometryPlanBuilder {
             }
         }
 
+        let drill_feature_ids = |drill_features: &[Value]| -> Vec<String> {
+            let mut fids: Vec<String> = Vec::new();
+            for feature in drill_features {
+                let id = py_str(get(feature, "id"));
+                if !id.is_empty() && !fids.contains(&id) {
+                    fids.push(id);
+                }
+                for s in as_list(get(feature, "source_face_ids")) {
+                    let sid = py_str(s);
+                    if !sid.is_empty() && !fids.contains(&sid) {
+                        fids.push(sid);
+                    }
+                }
+            }
+            fids
+        };
+
         // One sequence number for each operation kind: the stable sort keeps the features of a kind in their order (#563).
         for (group_index, (face, diameter, drill_features)) in drill_groups(&non_thread_top_holes)?.into_iter().enumerate() {
             let count = drill_features.len();
@@ -2033,7 +2169,7 @@ impl MachiningGeometryPlanBuilder {
                 json!({"holes": drill_features, "spot_drill": false, "face_selector": face}),
             );
             op.confidence = "exact".into();
-            op.feature_ids = drill_features.iter().map(|feature| py_str(get(feature, "id"))).collect();
+            op.feature_ids = drill_feature_ids(&drill_features);
             op.preview_mode = "exact".into();
             op.geometry_source = "hole_axis_center_diameter".into();
             operations.push(op);
@@ -2141,7 +2277,7 @@ impl MachiningGeometryPlanBuilder {
                 json!({"holes": drill_features, "spot_drill": false, "face_selector": face}),
             );
             op.confidence = "exact".into();
-            op.feature_ids = drill_features.iter().map(|feature| py_str(get(feature, "id"))).collect();
+            op.feature_ids = drill_feature_ids(&drill_features);
             op.preview_mode = "exact".into();
             op.geometry_source = "hole_axis_center_diameter".into();
             operations.push(op);
@@ -2385,7 +2521,7 @@ impl MachiningGeometryPlanBuilder {
                 json!({"holes": drill_features, "spot_drill": false, "face_selector": face}),
             );
             op.confidence = "exact".into();
-            op.feature_ids = drill_features.iter().map(|feature| py_str(get(feature, "id"))).collect();
+            op.feature_ids = drill_feature_ids(&drill_features);
             op.preview_mode = "exact".into();
             op.geometry_source = "tap_drill_hole_axis_center_diameter".into();
             operations.push(op);
@@ -2779,7 +2915,20 @@ impl MachiningGeometryPlanBuilder {
                 json!({"holes": drill_features, "spot_drill": false, "face_selector": face}),
             );
             op.confidence = "exact".into();
-            op.feature_ids = drill_features.iter().map(|feature| py_str(get(feature, "id"))).collect();
+            let mut fids: Vec<String> = Vec::new();
+            for feature in &drill_features {
+                let id = py_str(get(feature, "id"));
+                if !id.is_empty() && !fids.contains(&id) {
+                    fids.push(id);
+                }
+                for s in as_list(get(feature, "source_face_ids")) {
+                    let sid = py_str(s);
+                    if !sid.is_empty() && !fids.contains(&sid) {
+                        fids.push(sid);
+                    }
+                }
+            }
+            op.feature_ids = fids;
             op.preview_mode = "exact".into();
             op.geometry_source = "side_hole_axis_center_diameter".into();
             operations.push(op);

@@ -744,3 +744,105 @@ fn pt009972_setup4_deep_jaw_zone_cut_falls_back_to_custom_fixture() {
     assert_eq!(placements[3]["custom_fixture_review"], json!(true));
 }
 
+#[test]
+fn issue_2307_pillar_perimeter_cut_clears_vise_or_fixture_while_face_mill_jaw_sweep_stays_blocked() {
+    // Regression test for Issue #2307 (PT-009467 / PT-009468):
+    // A 20 x 20 x 80.7 mm vertical pillar has a deep `finish_envelope` perimeter cut (76.7 mm)
+    // whose cut_region box is expanded to [-16, 16, -16, 16] by Ø32 cutter radius.
+    // Because it is a perimeter envelope cut (marked `perimeter_cut: true` and/or matching an
+    // outline depth in `setup.outlines`), it must NOT falsely trigger `has_oversized_jaw_sweep`
+    // and must fit cleanly under both assumed force (sacrificial carrier vise) and real program
+    // force (custom fixture fallback).
+    let machines = vec![vm11_machine_row()];
+    let fixtures = vm11_fixtures();
+    let pillar_outline = json!([[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]]);
+    let pillar_setups = vec![
+        json!({
+            "rank": 1,
+            "face": ">Z",
+            "holding": "vise",
+            "workpiece_mm": {"length": 20.0, "width": 20.0, "height": 80.7},
+            "reach_mm": {"x": 20.0, "y": 20.0, "z": 76.7},
+            "faced_mm": 2.0,
+            "density_g_cm3": 8.0,
+            "outlines": [{"points": pillar_outline, "depth_mm": 76.7}],
+            "cut_regions": [
+                {"box": [-10.0, 10.0, -10.0, 10.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 32.0},
+                {"box": [-16.0, 16.0, -16.0, 16.0], "depth_mm": 76.7, "divisible": false, "perimeter_cut": true, "tool_diameter_mm": 32.0}
+            ]
+        }),
+        json!({
+            "rank": 2,
+            "face": "<Z",
+            "holding": "vise",
+            "workpiece_mm": {"length": 20.0, "width": 20.0, "height": 80.7},
+            "reach_mm": {"x": 20.0, "y": 20.0, "z": 10.0},
+            "faced_mm": 2.0,
+            "density_g_cm3": 8.0,
+            "cut_regions": [
+                {"box": [-10.0, 10.0, -10.0, 10.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 32.0}
+            ]
+        }),
+    ];
+
+    // 1) Assumed force -> fits on vise with sacrificial carrier stock
+    let (reach_assumed, blk_assumed) = milling_reach_check(
+        &machines,
+        Some(&pillar_setups),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &Value::Null,
+        &Value::Null,
+    )
+    .expect("milling_reach_check pillar assumed force");
+    assert!(blk_assumed.is_none(), "pillar perimeter cut must not block assumed force: {blk_assumed:?}");
+    assert_eq!(reach_assumed["status"], json!("fits"));
+    assert_eq!(reach_assumed["placements"][0]["holding"], json!("vise"));
+
+    // 2) Program force (1500 N side) -> falls back cleanly to custom fixture, NOT jaw-collision block
+    let prog_forces = json!({"1": {"side_n": 1500.0, "lift_n": 500.0, "ap_mm": 4.0, "source": "program"}});
+    let (reach_prog, blk_prog) = milling_reach_check(
+        &machines,
+        Some(&pillar_setups),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &prog_forces,
+        &Value::Null,
+    )
+    .expect("milling_reach_check pillar program force");
+    assert!(blk_prog.is_none(), "pillar perimeter cut must fall back to custom fixture under high force: {blk_prog:?}");
+    assert_eq!(reach_prog["status"], json!("fits"));
+    assert_eq!(reach_prog["placements"][0]["holding"], json!("fixture"));
+    assert_eq!(reach_prog["placements"][0]["custom_fixture_review"], json!(true));
+
+    // 3) Negative safety test (pt000264 class): genuine oversized non-perimeter Ø63 face-mill sweep
+    //    across the full jaw zone (no `perimeter_cut`, no matching `outlines`) MUST remain strictly blocked!
+    let unsafe_face_mill = vec![json!({
+        "rank": 1,
+        "face": ">Z",
+        "holding": "vise",
+        "workpiece_mm": {"length": 44.0, "width": 16.0, "height": 18.0},
+        "reach_mm": {"x": 44.0, "y": 16.0, "z": 16.0},
+        "faced_mm": 2.0,
+        "density_g_cm3": 2.7,
+        "cut_regions": [
+            {"box": [-31.5, 31.5, -31.5, 31.5], "depth_mm": 16.0, "divisible": false, "tool_diameter_mm": 63.0}
+        ]
+    })];
+    let (reach_unsafe, blk_unsafe) = milling_reach_check(
+        &machines,
+        Some(&unsafe_face_mill),
+        Some(&fixtures),
+        &json!({}),
+        None,
+        &Value::Null,
+        &Value::Null,
+    )
+    .expect("milling_reach_check unsafe face mill");
+    assert!(blk_unsafe.is_some(), "genuine oversized Ø63 face-mill jaw sweep MUST remain blocked");
+    assert_eq!(reach_unsafe["status"], json!("cannot_reach"));
+}
+
+

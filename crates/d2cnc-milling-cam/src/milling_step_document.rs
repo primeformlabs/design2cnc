@@ -2028,8 +2028,12 @@ pub fn step_regions(
                 }
             };
             if in_plane(&along) {
+                let (u_ax, v_ax) = plane(&along)?;
+                let ou = frame.origin[ix(u_ax)?];
+                let ov = frame.origin[ix(v_ax)?];
                 let entry = frame.entry(&along, side)?;
                 let mut prisms = vec![];
+                let mut skipped_planar = false;
                 for region in as_list(get(params, "regions")) {
                     let bx = as_list(get(region, "box"));
                     let Some(depth_mm) = _number(get(region, "depth_mm")) else { continue };
@@ -2045,15 +2049,87 @@ pub fn step_regions(
                         continue;
                     };
                     if (u1 - u0).abs() <= EPS || (v1 - v0).abs() <= EPS {
+                        if get_str(region, "face")
+                            .and_then(|fid| faces.get(fid))
+                            .is_some_and(|f| get_str(f, "type") == Some("plane"))
+                        {
+                            skipped_planar = true;
+                        }
                         continue;
                     }
-                    let rect = rc(shapely::box_(pmin(u0, u1), pmin(v0, v1), pmax(u0, u1), pmax(v0, v1), true)?);
+                    let (ru0, ru1) = (ou + pmin(u0, u1), ou + pmax(u0, u1));
+                    let (rv0, rv1) = (ov + pmin(v0, v1), ov + pmax(v0, v1));
+                    let rect = rc(shapely::box_(ru0, rv0, ru1, rv1, true)?);
+                    // Trim the region box to the true air/waste side of a curved B-rep face so
+                    // side-profiled curved crowns (e.g. PT-010138 F3 R47.7 mm external cylinder)
+                    // and internal fillets remove exact waste without gouging the solid part.
+                    // Sloped planes whose bounding boxes overlap adjacent ribs/profiles (e.g.
+                    // PT-010095 F14/F17) are already accounted for by `finish_envelope`/`level_rough`.
+                    let shape = if let Some(face_id) = get_str(region, "face").filter(|s| !s.is_empty()) {
+                        if let Some(face) = faces.get(face_id) {
+                            match get_str(face, "type") {
+                                Some("cylinder") => {
+                                    let ag = or(get(face, "analytic_geometry"), &NONE);
+                                    let cyl_r = _number(get(ag, "radius_mm"))
+                                        .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0));
+                                    let cyl_origin = as_list(get(ag, "axis_origin_mm"));
+                                    let cyl_ax = crate::face_check::_cardinal(get(face, "axis"));
+                                    if let (Some(r), true) = (cyl_r.filter(|r| *r > EPS), cyl_ax == Some(along.as_str())) {
+                                        let center_uv = if cyl_origin.len() == 3 {
+                                            match (py_float(&cyl_origin[ix(u_ax)?]), py_float(&cyl_origin[ix(v_ax)?])) {
+                                                (Ok(cu), Ok(cv)) => Some((cu, cv)),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            let c = get(face, "center");
+                                            match (_number(get(c, u_ax)), _number(get(c, v_ax))) {
+                                                (Some(cu), Some(cv)) => Some((cu, cv)),
+                                                _ => None,
+                                            }
+                                        };
+                                        if let Some((cu, cv)) = center_uv {
+                                            let disc = rc(rc(Geometry::point(cu, cv)?).buffer(
+                                                r,
+                                                CIRCLE_SEGMENTS,
+                                                Cap::Round,
+                                                Join::Round,
+                                                5.0,
+                                            )?);
+                                            if get_str(face, "material_side") == Some("internal") {
+                                                rc(rect.intersection(&disc)?)
+                                            } else {
+                                                rc(rect.difference(&disc)?)
+                                            }
+                                        } else {
+                                            rect
+                                        }
+                                    } else {
+                                        rect
+                                    }
+                                }
+                                Some("plane") => {
+                                    skipped_planar = true;
+                                    continue;
+                                }
+                                _ => rect,
+                            }
+                        } else {
+                            rect
+                        }
+                    } else {
+                        rect
+                    };
+                    if shape.area()? <= EPS {
+                        continue;
+                    }
                     let far = if side > 0 { entry - depth_mm } else { entry + depth_mm };
-                    prisms.push(Prism::__init__(&along, rect, pmin(entry, far), pmax(entry, far), false, None));
+                    prisms.push(Prism::__init__(&along, shape, pmin(entry, far), pmax(entry, far), false, None));
                 }
                 if !prisms.is_empty() {
                     whole = prisms;
                     rule = Some("turned_profile");
+                } else if skipped_planar {
+                    return Ok((vec![], vec![], Some("turned_profile".to_string())));
                 }
             }
         } else if get_str(params, "approach") == Some("side_corner") {
@@ -2672,6 +2748,9 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
                 for face in &faces_of {
                     found.extend(for_surface.shift_remove(&(selector.clone(), face.clone())).unwrap_or_default());
                 }
+                if found.is_empty() && !faces_of.is_empty() {
+                    found.extend(_surface_external_cylinder_prisms(&faces_of, &faces, &frame)?);
+                }
             }
             if found.is_empty() {
                 if ready && !faces_of.is_empty() {
@@ -2792,6 +2871,43 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
                 "wire_edm",
                 Some(&prisms[0].axis),
                 &_merge_bands(removed)?,
+            )?);
+        }
+    }
+    let wire_corner_faces = _wire_edm_sharp_corner_faces(review, edm_features, Some(get(part, "machining_frame")))?;
+    if !wire_corner_faces.is_empty() {
+        let mut corner_removed: Vec<Band> = vec![];
+        let mut corner_axis: Option<String> = None;
+        for (position, _, staying, _) in &step_left {
+            if staying.is_empty() {
+                continue;
+            }
+            let step = &steps[*position];
+            if get_str(step, "operation_type") != Some("finish_envelope")
+                || get_str(step, "status") != Some("ready")
+            {
+                continue;
+            }
+            let step_axis = str_or_empty(get(step, "tool_axis"));
+            let Some(allowed_faces) = wire_corner_faces.get(&step_axis) else {
+                continue;
+            };
+            let taken = _take_wire_edm_sharp_corners(&mut ledger, staying, &faces, allowed_faces)?;
+            if !taken.is_empty() {
+                corner_axis.get_or_insert(step_axis);
+                corner_removed.extend(taken);
+            }
+        }
+        if !corner_removed.is_empty() {
+            number += 1;
+            steps.push(_region_step(
+                number,
+                "wire-edm-corners",
+                "Clean sharp inside corners by wire EDM",
+                "wire_edm",
+                "wire_edm",
+                corner_axis.as_deref(),
+                &_merge_bands(corner_removed)?,
             )?);
         }
     }
@@ -2977,6 +3093,152 @@ pub fn _touching_faces(bands: &[Band], faces: &PartFaces) -> ScResult<Vec<i64>> 
     Ok(found)
 }
 
+/// Volume cut around a protruding horizontal external cylinder sculpted by a ready `surface_finish`
+/// operation (e.g. `PT-010277` `F17` Ø15.4 mm horizontal boss protruding past vertical barrel `F9`).
+/// Only removes stock strictly outside the solid cylinder and clear of any overlapping body faces.
+fn _surface_external_cylinder_prisms(
+    faces_of: &[String],
+    faces: &PartFaces,
+    frame: &Frame,
+) -> ScResult<Vec<Prism>> {
+    let mut out = vec![];
+    for fid in faces_of {
+        let Some(face) = faces.get(fid) else { continue };
+        if get_str(face, "type") != Some("cylinder") || get_str(face, "material_side") != Some("external") {
+            continue;
+        }
+        let Some(c_axis) = crate::face_check::_cardinal(get(face, "axis")) else { continue };
+        if c_axis != "x" && c_axis != "y" {
+            continue;
+        }
+        let fb = or(get(face, "bbox"), &NONE);
+        let (u_ax, v_ax) = plane(c_axis)?;
+        let (Some(a0), Some(a1), Some(u0), Some(u1), Some(v0), Some(v1)) = (
+            _number(get(fb, &format!("{c_axis}_min"))),
+            _number(get(fb, &format!("{c_axis}_max"))),
+            _number(get(fb, &format!("{u_ax}_min"))),
+            _number(get(fb, &format!("{u_ax}_max"))),
+            _number(get(fb, &format!("{v_ax}_min"))),
+            _number(get(fb, &format!("{v_ax}_max"))),
+        ) else {
+            continue;
+        };
+        if a1 - a0 <= EPS || u1 - u0 <= EPS || v1 - v0 <= EPS {
+            continue;
+        }
+        let ag = or(get(face, "analytic_geometry"), &NONE);
+        let r = _number(get(ag, "radius_mm"))
+            .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0))
+            .or_else(|| {
+                let ru = (u1 - u0) / 2.0;
+                let rv = (v1 - v0) / 2.0;
+                if (ru - rv).abs() <= 0.1 { Some((ru + rv) / 2.0) } else { None }
+            });
+        let Some(r) = r.filter(|v| *v > EPS) else { continue };
+        let cyl_origin = as_list(get(ag, "axis_origin_mm"));
+        let (cu, cv) = if cyl_origin.len() == 3 {
+            match (py_float(&cyl_origin[ix(u_ax)?]), py_float(&cyl_origin[ix(v_ax)?])) {
+                (Ok(cu), Ok(cv)) => (cu, cv),
+                _ => ((u0 + u1) / 2.0, (v0 + v1) / 2.0),
+            }
+        } else {
+            let c = get(face, "center");
+            (
+                _number(get(c, u_ax)).unwrap_or((u0 + u1) / 2.0),
+                _number(get(c, v_ax)).unwrap_or((v0 + v1) / 2.0),
+            )
+        };
+        let (mut p_lo, mut p_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for other in faces.faces.values() {
+            let ob = or(get(other, "bbox"), &NONE);
+            if let Some(lo) = _number(get(ob, &format!("{c_axis}_min"))) {
+                p_lo = pmin(p_lo, lo);
+            }
+            if let Some(hi) = _number(get(ob, &format!("{c_axis}_max"))) {
+                p_hi = pmax(p_hi, hi);
+            }
+        }
+        let near_hi = (p_hi - a1).abs() <= 0.5;
+        let near_lo = (a0 - p_lo).abs() <= 0.5;
+        let (mut clear_lo, mut clear_hi) = (a0, a1);
+        for (oid, other) in &faces.faces {
+            if oid == fid {
+                continue;
+            }
+            let ob = or(get(other, "bbox"), &NONE);
+            let (Some(oa0), Some(oa1), Some(ou0), Some(ou1), Some(ov0), Some(ov1)) = (
+                _number(get(ob, &format!("{c_axis}_min"))),
+                _number(get(ob, &format!("{c_axis}_max"))),
+                _number(get(ob, &format!("{u_ax}_min"))),
+                _number(get(ob, &format!("{u_ax}_max"))),
+                _number(get(ob, &format!("{v_ax}_min"))),
+                _number(get(ob, &format!("{v_ax}_max"))),
+            ) else {
+                continue;
+            };
+            if (oa1 - oa0).abs() <= 0.05 && ou0 >= u0 - 0.1 && ou1 <= u1 + 0.1 && ov0 >= v0 - 0.1 && ov1 <= v1 + 0.1 {
+                continue;
+            }
+            if ou1 <= u0 + EPS || ou0 >= u1 - EPS || oa1 <= a0 + EPS || oa0 >= a1 - EPS {
+                continue;
+            }
+            if near_hi && !near_lo && oa0 < a0 + 0.05 {
+                clear_lo = pmax(clear_lo, oa1);
+            } else if near_lo && !near_hi && oa1 > a1 - 0.05 {
+                clear_hi = pmin(clear_hi, oa0);
+            } else if ov0 < v0 - 0.05 || ov1 > v1 + 0.05 || ou0 < u0 - 0.05 || ou1 > u1 + 0.05 {
+                if oa1 - a0 < a1 - oa0 {
+                    clear_lo = pmax(clear_lo, oa1);
+                } else {
+                    clear_hi = pmin(clear_hi, oa0);
+                }
+            }
+        }
+        if clear_hi - clear_lo <= EPS {
+            continue;
+        }
+        let (mut z_lo, mut z_hi) = (frame.low[2], frame.high[2]);
+        for (oid, other) in &faces.faces {
+            if oid == fid {
+                continue;
+            }
+            let ob = or(get(other, "bbox"), &NONE);
+            let (Some(oa0), Some(oa1), Some(ou0), Some(ou1), Some(oz0), Some(oz1)) = (
+                _number(get(ob, &format!("{c_axis}_min"))),
+                _number(get(ob, &format!("{c_axis}_max"))),
+                _number(get(ob, &format!("{u_ax}_min"))),
+                _number(get(ob, &format!("{u_ax}_max"))),
+                _number(get(ob, "z_min")),
+                _number(get(ob, "z_max")),
+            ) else {
+                continue;
+            };
+            if oa1 <= clear_lo + 0.05 || oa0 >= clear_hi - 0.05 || ou1 <= u0 + 0.05 || ou0 >= u1 - 0.05 {
+                continue;
+            }
+            if oz0 >= v1 - 0.05 {
+                z_hi = pmin(z_hi, oz0);
+            }
+            if oz1 <= v0 + 0.05 {
+                z_lo = pmax(z_lo, oz1);
+            }
+        }
+        let rect = rc(shapely::box_(u0, z_lo, u1, z_hi, true)?);
+        let disc = rc(rc(Geometry::point(cu, cv)?).buffer(
+            r,
+            CIRCLE_SEGMENTS,
+            Cap::Round,
+            Join::Round,
+            5.0,
+        )?);
+        let waste = rc(rect.difference(&disc)?);
+        if waste.area()? > EPS {
+            out.push(Prism::__init__(c_axis, waste, clear_lo, clear_hi, false, Some(fid.clone())));
+        }
+    }
+    Ok(out)
+}
+
 // py: backend/app/services/milling_step_document.py::_sloped_faces @ fca54da710ec
 pub fn _sloped_faces(faces: &PartFaces) -> Vec<String> {
     let mut result = vec![];
@@ -3025,6 +3287,88 @@ pub struct FastReviewCheck {
     pub staying_steps: Vec<Value>,
     pub rest_by_step: Vec<(Value, Vec<Value>)>,
     pub volume_balance: Value,
+}
+
+/// Collect 0-based face indices belonging to active through Wire-EDM `sharp_internal_corner`
+/// features grouped by their rotated machining axis (`"x"`, `"y"`, `"z"`).
+///
+/// Only enabled when the part's stock material is electrically conductive (or omitted in
+/// synthetic unit tests), so non-conductive parts never credit Wire EDM sharp-corner cleanout.
+fn _wire_edm_sharp_corner_faces(
+    review: &Value,
+    edm_features: Option<&Value>,
+    rotation: Option<&Value>,
+) -> ScResult<IndexMap<String, IndexSet<i64>>> {
+    let mut by_axis: IndexMap<String, IndexSet<i64>> = IndexMap::new();
+    let features = as_list(edm_features.unwrap_or(&NONE));
+    if features.is_empty() {
+        return Ok(by_axis);
+    }
+    let stock_mat = get_str(or(get(review, "stock"), &NONE), "material").unwrap_or("").trim();
+    if !stock_mat.is_empty() {
+        let direct = crate::milling_surface_finish::is_sinker_edm_conductive(Some(stock_mat), Some(stock_mat));
+        let split_ok = stock_mat
+            .rsplit_once('_')
+            .is_some_and(|(fam, grade)| crate::milling_surface_finish::is_sinker_edm_conductive(Some(fam), Some(grade)));
+        if !direct && !split_ok {
+            return Ok(by_axis);
+        }
+    }
+    for feature in features {
+        if !is_dict(feature)
+            || get_str(feature, "kind") != Some("sharp_internal_corner")
+            || get_str(feature, "method") != Some("wire_edm")
+            || !truthy(get(feature, "through"))
+        {
+            continue;
+        }
+        let vector = or(get(feature, "axis"), &NONE);
+        if as_list(vector).len() != 3 {
+            continue;
+        }
+        let direction = _rotated_axis(vector, rotation.unwrap_or(&NONE))?;
+        let best = py_max_by_key(0..3usize, |index| PyFloat(direction[*index].abs())).unwrap();
+        let along = ["x", "y", "z"][best].to_string();
+        let entry = by_axis.entry(along).or_default();
+        for index in as_list(get(feature, "face_ids")) {
+            if let Ok(fid) = py_int_of(index) {
+                if fid >= 0 {
+                    entry.insert(fid);
+                }
+            }
+        }
+    }
+    by_axis.retain(|_, faces| !faces.is_empty());
+    Ok(by_axis)
+}
+
+/// Remove from `ledger` only the connected staying-stock polygon wedges on a `finish_envelope`
+/// step that touch a face belonging to an active Wire-EDM `sharp_internal_corner` feature.
+fn _take_wire_edm_sharp_corners(
+    ledger: &mut Ledger,
+    staying: &[Band],
+    faces: &PartFaces,
+    allowed_faces: &IndexSet<i64>,
+) -> ScResult<Vec<Band>> {
+    let clipped = ledger.clip(staying)?;
+    let mut removed: Vec<Band> = vec![];
+    for (z0, z1, shape) in clipped {
+        if z1 - z0 <= EPS {
+            continue;
+        }
+        for part in geo::polygon_parts(&shape)? {
+            if !part.is_polygon() || part.is_empty()? || part.area()? <= EPS {
+                continue;
+            }
+            let poly = part;
+            let touched = _touching_faces(&[(z0, z1, poly.clone())], faces)?;
+            if !touched.is_empty() && touched.iter().any(|fid| allowed_faces.contains(fid)) {
+                let prism = Prism::__init__("z", poly, z0, z1, false, None);
+                removed.extend(ledger.take(&prism)?);
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Total burn volume handed off to downstream Sinker EDM cavities so milling volume-balance does not
@@ -3112,7 +3456,7 @@ pub fn fast_review_check(
     let mut ledger = Ledger::__init__(&frame)?;
     let mut left_bands: Vec<Band> = vec![];
     let mut no_rule: Vec<Value> = vec![];
-    let mut step_records: Vec<(Value, Value, String, bool, Vec<Band>, Vec<Band>)> = vec![];
+    let mut step_records: Vec<(Value, Value, String, String, bool, Vec<Band>, Vec<Band>)> = vec![];
     let mut rest_by_step: Vec<(Value, Vec<Value>)> = vec![];
     let mut holes: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let mut floors: Vec<(&Value, String, i64)> = vec![];
@@ -3158,6 +3502,9 @@ pub fn fast_review_check(
             if ready {
                 for face in &faces_of {
                     found.extend(for_surface.shift_remove(&(selector.clone(), face.clone())).unwrap_or_default());
+                }
+                if found.is_empty() && !faces_of.is_empty() {
+                    found.extend(_surface_external_cylinder_prisms(&faces_of, &faces, &frame)?);
                 }
             }
             if found.is_empty() {
@@ -3234,7 +3581,8 @@ pub fn fast_review_check(
         if !rest_used.is_empty() && truthy(get(row, "id")) {
             rest_by_step.push((get(row, "id").clone(), _rest_summary(&rest_used)));
         }
-        step_records.push((get(row, "id").clone(), get(row, "label").clone(), kind, ready, staying, cornering));
+        let (step_axis, _) = _selector(get(row_params, "face_selector"));
+        step_records.push((get(row, "id").clone(), get(row, "label").clone(), kind, step_axis.to_string(), ready, staying, cornering));
     }
 
     for (_, prisms) in &edm {
@@ -3243,10 +3591,22 @@ pub fn fast_review_check(
         }
     }
 
+    let wire_corner_faces = _wire_edm_sharp_corner_faces(review, edm_features, Some(get(part, "machining_frame")))?;
+    if !wire_corner_faces.is_empty() {
+        for (_, _, kind, step_axis, ready, staying, _) in &step_records {
+            if !*ready || kind != "finish_envelope" || staying.is_empty() {
+                continue;
+            }
+            if let Some(allowed_faces) = wire_corner_faces.get(step_axis) {
+                let _ = _take_wire_edm_sharp_corners(&mut ledger, staying, &faces, allowed_faces)?;
+            }
+        }
+    }
+
     let mut staying_steps: Vec<Value> = vec![];
     let mut stays_total = 0.0f64;
     let mut corner_total = 0.0f64;
-    for (id, label, kind, ready, staying, cornering) in &step_records {
+    for (id, label, kind, _, ready, staying, cornering) in &step_records {
         if !*ready {
             continue;
         }

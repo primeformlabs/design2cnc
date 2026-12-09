@@ -1100,18 +1100,23 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             hole_faces.insert(py_str(face_id), _merged(item, vec![("floor_face", json!(true))]));
         }
     }
-    // Also register promoted holes planned directly in `plan["operations"]` even when legacy `part["holes"]`
-    // omits them (e.g. a >=270° cross-hole-interrupted blind drill promoted from `cylindrical_grooves`, d2o#2303).
+    // Also register promoted holes and absorbed coaxial through-hole segments planned directly in
+    // `plan["operations"]` even when legacy `part["holes"]` splits them into separate entries
+    // (e.g. a >=270° cross-hole-interrupted blind drill promoted from `cylindrical_grooves`, d2o#2303,
+    // or a split coaxial through cross-hole like PT-009010 F2+F5, d2o#2307).
     for (key, item) in &holes {
         let src = get(item, "source_face_ids");
         if truthy(src) {
             for fid in as_list(src) {
                 if truthy(fid) {
-                    hole_faces.entry(py_str(fid)).or_insert_with(|| item.clone());
+                    let fid_str = py_str(fid);
+                    if hole_faces.get(&fid_str).is_none_or(Value::is_null) {
+                        hole_faces.insert(fid_str, item.clone());
+                    }
                 }
             }
-        } else {
-            hole_faces.entry(key.clone()).or_insert_with(|| item.clone());
+        } else if hole_faces.get(key).is_none_or(Value::is_null) {
+            hole_faces.insert(key.clone(), item.clone());
         }
     }
     // The walls and end planes of a shape that milling cuts after turning (a hex, flats, an offset disc, #1350).

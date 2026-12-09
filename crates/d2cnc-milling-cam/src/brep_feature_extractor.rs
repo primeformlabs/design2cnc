@@ -211,7 +211,7 @@ impl BrepFeatureExtractor {
         let planar_steps = self._planar_steps(&levels);
         let raised_profiles = self._raised_profiles(&levels, bbox)?;
         let (pockets, slots) = self._pockets_and_slots(&levels, bbox, Some(&faces), Some(&topology))?;
-        let profiles = self._profile_features(&planar_regions, bbox)?;
+        let profiles = self._profile_features_with_faces(&planar_regions, &faces, bbox)?;
         // The round walls of a pocket or a slot are cut with it: they are not grooves of their own (#1493).
         let mut walls: IndexSet<String> = IndexSet::new();
         for feature in pockets.iter().chain(slots.iter()) {
@@ -1192,6 +1192,15 @@ impl BrepFeatureExtractor {
 
     // py: backend/app/services/brep_feature_extractor.py::BrepFeatureExtractor._profile_features @ 021598eb9652
     pub fn _profile_features(&self, planar_regions: &[Value], bbox: &Value) -> ScResult<Vec<Value>> {
+        self._profile_features_with_faces(planar_regions, &[], bbox)
+    }
+
+    pub fn _profile_features_with_faces(
+        &self,
+        planar_regions: &[Value],
+        faces: &[Value],
+        bbox: &Value,
+    ) -> ScResult<Vec<Value>> {
         let mut candidates: Vec<Value> = Vec::new();
         for region in planar_regions {
             if !str_in(get(region, "side"), &["+Z", "-Z"]) {
@@ -1244,7 +1253,7 @@ impl BrepFeatureExtractor {
         }
         let candidates: Vec<Value> =
             py_sorted_by_key(keyed, |item| item.0, !(target_area > 0.0)).into_iter().map(|item| item.1).collect();
-        let silhouette = Self::_silhouette_profile(&candidates)?;
+        let silhouette = Self::_silhouette_profile_with_faces(&candidates, faces, bbox)?;
         let mut out: Vec<Value> = silhouette.into_iter().collect();
         out.extend(candidates.into_iter().take(3));
         Ok(out)
@@ -1258,6 +1267,19 @@ impl BrepFeatureExtractor {
     /// the outer loops of the faces across Z is the outline; a part with a face that covers it keeps that face's loop
     /// (exact, with its segments). None when the union is not one piece.
     pub fn _silhouette_profile(candidates: &[Value]) -> ScResult<Option<Value>> {
+        Self::_silhouette_profile_with_faces(candidates, &[], &json!({}))
+    }
+
+    /// Like [`Self::_silhouette_profile`], but when the union of Z-planar face loops falls short of
+    /// the part's XY bounding box (e.g. a horizontal side boss/cylinder like `PT-010277` `F17`
+    /// protruding past the Z-planar faces), unions the XY footprints of protruding exterior faces
+    /// into the silhouette so `finish_envelope` cuts the true stepped outline instead of falling
+    /// back to a full bounding-box rectangle.
+    pub fn _silhouette_profile_with_faces(
+        candidates: &[Value],
+        faces: &[Value],
+        bbox: &Value,
+    ) -> ScResult<Option<Value>> {
         if !shapely::available() {
             return Ok(None);
         }
@@ -1281,14 +1303,77 @@ impl BrepFeatureExtractor {
             return Ok(None);
         }
         // Touching faces at different levels share an edge: close the seams before the outline is read.
-        let geoms: Vec<Geometry> = shapes.iter().map(|(_, shape)| shape.clone()).collect();
-        let union = match shapely::unary_union(&geoms) {
+        let mut geoms: Vec<Geometry> = shapes.iter().map(|(_, shape)| shape.clone()).collect();
+        let mut union = match shapely::unary_union(&geoms) {
             Ok(union) => union,
             // Nearly collinear edges of two loops can stop the float union with a GEOS "non-noded intersection"
             // (ST-18, PT-003288, #1708). Python then tries the union on a 0.0001 mm grid; the shared helpers have no
             // grid union, so the part has no silhouette here, and the file parse goes on.
             Err(_) => return Ok(None),
         };
+        let mut augmented_with_protruding = false;
+        if !faces.is_empty() {
+            if let (Some(bx0), Some(bx1), Some(by0), Some(by1)) = (
+                _number(get(bbox, "x_min")),
+                _number(get(bbox, "x_max")),
+                _number(get(bbox, "y_min")),
+                _number(get(bbox, "y_max")),
+            ) {
+                let span_x = bx1 - bx0;
+                let span_y = by1 - by0;
+                let cx = (bx0 + bx1) / 2.0;
+                let cy = (by0 + by1) / 2.0;
+                if let Ok((ux0, uy0, ux1, uy1)) = union.bounds() {
+                    if (ux1 - ux0) < span_x - 0.5 || (uy1 - uy0) < span_y - 0.5 {
+                        let mut extras: Vec<Geometry> = Vec::new();
+                        for face in faces {
+                            if !is_dict(face) {
+                                continue;
+                            }
+                            if get_str(face, "type") == Some("plane")
+                                && str_in(get(face, "outward_side"), &["+Z", "-Z"])
+                            {
+                                continue;
+                            }
+                            if get_str(face, "material_side") == Some("internal") {
+                                continue;
+                            }
+                            let fb = get(face, "bbox");
+                            let (Some(fx0), Some(fx1), Some(fy0), Some(fy1)) = (
+                                _number(get(fb, "x_min")),
+                                _number(get(fb, "x_max")),
+                                _number(get(fb, "y_min")),
+                                _number(get(fb, "y_max")),
+                            ) else {
+                                continue;
+                            };
+                            let (lx0, lx1) = (fx0 - cx, fx1 - cx);
+                            let (ly0, ly1) = (fy0 - cy, fy1 - cy);
+                            if (lx1 - lx0) <= 0.05 || (ly1 - ly0) <= 0.05 {
+                                continue;
+                            }
+                            let protrudes = lx0 < ux0 - 0.25
+                                || lx1 > ux1 + 0.25
+                                || ly0 < uy0 - 0.25
+                                || ly1 > uy1 + 0.25;
+                            if !protrudes {
+                                continue;
+                            }
+                            if let Ok(rect) = shapely::box_(lx0, ly0, lx1, ly1, true) {
+                                extras.push(rect);
+                            }
+                        }
+                        if !extras.is_empty() {
+                            geoms.extend(extras);
+                            if let Ok(merged) = shapely::unary_union(&geoms) {
+                                union = merged;
+                                augmented_with_protruding = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let union = union
             .buffer(0.01, 16, Cap::Round, Join::Round, 5.0)?
             .buffer(-0.01, 16, Cap::Round, Join::Round, 5.0)?;
@@ -1296,9 +1381,11 @@ impl BrepFeatureExtractor {
             return Ok(None);
         }
         let union_area = union.area()?;
-        for (_, shape) in &shapes {
-            if shape.area()? >= union_area * (1.0 - 1e-3) {
-                return Ok(None);
+        if !augmented_with_protruding {
+            for (_, shape) in &shapes {
+                if shape.area()? >= union_area * (1.0 - 1e-3) {
+                    return Ok(None);
+                }
             }
         }
         let coords = union.exterior_coords()?;

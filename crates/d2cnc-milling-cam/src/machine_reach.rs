@@ -644,7 +644,7 @@ fn strip_regions(strips: &Option<Vec<Vec<Num>>>, whole: &[f64; 4], cut: f64) -> 
     };
     rounded
         .into_iter()
-        .map(|b| json!({"box": b, "divisible": true, "depth_mm": num_f(py_round(cut, 3))}))
+        .map(|b| json!({"box": b, "divisible": true, "depth_mm": num_f(py_round(cut, 3)), "perimeter_cut": true}))
         .collect()
 }
 
