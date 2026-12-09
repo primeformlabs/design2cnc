@@ -703,6 +703,13 @@ pub fn plan_profile(
         // Cylinders contact along an edge, so their endpoints are already covered.
         // A taper or chamfer can contact on one vertex; extend the open ends along
         // the boundary until that vertex reaches them. Radial shift is unchanged.
+        let nose_r = tool
+            .cutting
+            .parameters
+            .get("nose_radius_mm")
+            .filter(|v| known(Some(v)))
+            .and_then(|v| v.value.as_f64())
+            .unwrap_or(0.0);
         let cover = |index: usize, tangent: (f64, f64)| -> (f64, f64) {
             if circular_radius.is_some() {
                 return (0.0, 0.0);
@@ -713,6 +720,19 @@ pub fn plan_profile(
                 .map(|p| normal.0 * p.0 + normal.1 * p.1)
                 .collect();
             let lim = projections.iter().copied().fold(f64::INFINITY, f64::min);
+            // A nose-centred insert whose discretized nose arc is tangent to `normal`
+            // already contacts the segment at the exact foot `-nose_r * normal` (projection 0
+            // along `tangent`); do not slide it by polygon-sampling phase jitter.
+            if nose_r > 1e-6 && (-lim - nose_r).abs() <= (nose_r * 0.01).max(1e-3) {
+                let on_nose = support
+                    .iter()
+                    .zip(projections.iter())
+                    .filter(|(_, &v)| (v - lim).abs() <= 1e-12)
+                    .all(|(p, _)| (sc_py::py_hypot(p.0, p.1) - nose_r).abs() <= (nose_r * 0.01).max(1e-3));
+                if on_nose {
+                    return (0.0, 0.0);
+                }
+            }
             let along: Vec<f64> = support
                 .iter()
                 .zip(projections.iter())
@@ -721,7 +741,21 @@ pub fn plan_profile(
                 .collect();
             let min_a = along.iter().copied().fold(f64::INFINITY, f64::min);
             let max_a = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            (0.0_f64.max(min_a), 0.0_f64.max(-max_a))
+            let back = if min_a > 0.0 {
+                min_a
+            } else if max_a < 0.0 {
+                max_a
+            } else {
+                0.0
+            };
+            let forward = if max_a < 0.0 {
+                -max_a
+            } else if min_a > 0.0 {
+                -min_a
+            } else {
+                0.0
+            };
+            (back, forward)
         };
         let tangent = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
             let dz = b.0 - a.0;
@@ -830,6 +864,7 @@ pub fn plan_profile(
         }
         offset = clipped;
     } else if side == "od"
+        && opts.finish_only
         && !opts.conservative_open_ends
         && points.len() >= 2
         && points[0].0 > points.last().unwrap().0 + 1e-9
@@ -1013,7 +1048,10 @@ pub fn plan_profile(
                 .min(clearance_radius);
             let &(end_z, end_r) = path.last().unwrap();
             let rising_shoulder = after_nbr.is_some_and(|ap| ap.1 > end_r + 1e-6)
-                || (opts.exit_forward && !opts.conservative_open_ends && opts.conservative_axial_limits_mm.is_some());
+                || (opts.exit_forward
+                    && opts.finish_only
+                    && !opts.conservative_open_ends
+                    && opts.conservative_axial_limits_mm.is_some());
             if rising_shoulder {
                 // Back off slightly in +Z and +R (45-deg pull-off, clamped strictly inside the cut
                 // span) before lifting radially so the insert edge never grazes a vertical shoulder.
@@ -2150,5 +2188,126 @@ mod rising_shoulder_exit_tests {
             z_pull > z_end + 1e-4 && r_pull > r_end + 1e-4,
             "expected diagonal +Z/+R pull-off from ({z_end}, {r_end}), got ({z_pull}, {r_pull})"
         );
+    }
+
+    #[test]
+    fn pt010098_blade_arc_roughing_no_right_overshoot_and_left_vbmt_finish_no_nose_jitter() {
+        // 1. PT-010098 op11: 2.5 mm parting blade roughing concave R0.2 fillet behind Z=-67.0
+        // shoulder must keep blade right edge (z_ref + 2.5) strictly <= -67.0 (no +Z overshoot).
+        let blade_row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "partoff_cat_w2p5_h25",
+            "role": "partoff",
+            "nose_radius_mm": 0.2,
+            "cutting_polygon": [[0.0, 0.0], [2.5, 0.0], [2.5, 0.4], [0.0, 0.4]],
+            "reference_point": "left_corner",
+            "maximum_doc": 3.0
+        }))
+        .unwrap();
+        let blade = adapt_tool(&blade_row, "test", "iso_nominal", None, None);
+        let c = (-67.2_f64, 12.2_f64);
+        let r = 0.2_f64;
+        let arc_pts = vec![
+            (c.0 + r, c.1),
+            (
+                c.0 + r * (-std::f64::consts::FRAC_PI_4).cos(),
+                c.1 + r * (-std::f64::consts::FRAC_PI_4).sin(),
+            ),
+            (c.0, c.1 - r),
+        ];
+        let arc_map: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "center_zr_mm": [c.0, c.1],
+            "radius_mm": r,
+            "sweep_rad": -std::f64::consts::FRAC_PI_2
+        }))
+        .unwrap();
+        let rough_opts = PlanProfileOptions {
+            arc: Some(arc_map),
+            finish_allowance_mm: 0.1,
+            ..PlanProfileOptions::default()
+        };
+        let blade_stream = plan_profile(
+            &arc_pts,
+            "od",
+            &blade,
+            "op11",
+            "turning",
+            (12.0, 38.5),
+            38.5,
+            16.0,
+            0.38,
+            0.08,
+            1200.0,
+            &rough_opts,
+        )
+        .unwrap();
+        for ev in &blade_stream.events {
+            if ev.kind == "linear" {
+                for pt in [ev.start.as_ref(), ev.end.as_ref()].into_iter().flatten() {
+                    let z = pt.linear_mm["Z"].unwrap();
+                    let r_val = pt.linear_mm["R"].unwrap();
+                    if r_val < 15.5 {
+                        assert!(
+                            z + 2.5 <= -67.0 + 1e-6,
+                            "blade right edge ({}) must not cross Z=-67.0 shoulder at R={r_val}",
+                            z + 2.5
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. PT-010098 op21: left-hand VBMT160402 R0.2 finishing Ø24 cylinder between two R0.2
+        // fillets must not shift past Z=-90.917157 by 2-deg nose polygon sampling jitter.
+        let mut lh_row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "od_finish_vbmt_left_r02",
+            "role": "od_finish",
+            "holder_sku": "SVJBL-2525M-16",
+            "insert_code": "VBMT160402",
+            "insert_grade": "carbide",
+            "orientation": "left_hand",
+            "nose_radius_mm": 0.2,
+            "kind": "nose",
+            "maximum_doc": 0.5
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&lh_row);
+        lh_row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        lh_row.insert("reference_point".to_string(), Value::String("nose_centre".to_string()));
+        let lh_tool = adapt_tool(&lh_row, "test", "iso_nominal", None, None);
+        let cyl_pts = vec![(-67.2, 12.0), (-90.917157, 12.0)];
+        let fin_opts = PlanProfileOptions {
+            finish_only: true,
+            finish_stock_allowance_mm: Some(0.4),
+            ..PlanProfileOptions::default()
+        };
+        let fin_stream = plan_profile(
+            &cyl_pts,
+            "od",
+            &lh_tool,
+            "op21",
+            "turning",
+            (12.0, 38.5),
+            38.5,
+            32.5,
+            0.5,
+            0.07,
+            2900.0,
+            &fin_opts,
+        )
+        .unwrap();
+        for ev in &fin_stream.events {
+            if ev.kind == "linear" {
+                if let Some(ref end) = ev.end {
+                    let z = end.linear_mm["Z"].unwrap();
+                    assert!(
+                        z >= -90.917157 - 1e-6 && z <= -67.2 + 1e-6,
+                        "nose-centred finish pass must stay inside [-90.917157, -67.2], got Z={z}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1884,4 +1884,158 @@ mod real_step_repro_tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "local real-STEP repro harness for issue #2307 reading c:/Users/Rajesh/dev/d2o/.tmp/repro"]
+    fn repro_issue_2307_real_steps_against_prod_tl460() {
+        crate::init_runtime_hooks();
+        let repro_dir = PathBuf::from(r"c:\Users\Rajesh\dev\d2o\.tmp\repro");
+        let snap_path = repro_dir.join("prod_shop_snapshot_clean.json");
+        let diag_path = repro_dir.join("issue_2307_diagnostics.json");
+        let raw_path = repro_dir.join("q_2307_raw.json");
+        if !snap_path.exists() || !diag_path.exists() {
+            eprintln!("repro bundle not found at {}", repro_dir.display());
+            return;
+        }
+        let snap_txt = std::fs::read_to_string(&snap_path).unwrap();
+        let snap: Value = serde_json::from_str(strip_bom(&snap_txt)).unwrap();
+        let diag_txt = std::fs::read_to_string(&diag_path).unwrap();
+        let diag: Value = serde_json::from_str(strip_bom(&diag_txt)).unwrap();
+        let parts = &diag["issue_2307_parts"];
+        let mut prod_requests: std::collections::HashMap<String, JsonMap<String, Value>> =
+            std::collections::HashMap::new();
+        if raw_path.exists() {
+            let raw_txt = std::fs::read_to_string(&raw_path).unwrap();
+            if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(strip_bom(&raw_txt)) {
+                for row in rows {
+                    if let (Some(pn), Some(req)) = (
+                        row.get("part_number").and_then(Value::as_str),
+                        row.get("lathe_cam_runs")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(|r| r.get("request"))
+                            .and_then(Value::as_object),
+                    ) {
+                        prod_requests.insert(pn.to_string(), req.clone());
+                    }
+                }
+            }
+        }
+
+        let issue_pts = ["PT-009506", "PT-010098", "PT-009010"];
+        let filter = std::env::var("REPRO_PT").ok();
+        let trace = std::env::var_os("REPRO_TRACE").is_some();
+        let detail = std::env::var_os("REPRO_DETAIL").is_some();
+        let use_snapshot = std::env::var_os("REPRO_USE_SNAPSHOT").is_some();
+        let use_outdir = std::env::var_os("REPRO_NO_OUTDIR").is_none();
+        for pt in issue_pts {
+            if let Some(ref f) = filter {
+                if !f.split(',').any(|x| x.trim() == pt) {
+                    continue;
+                }
+            }
+            let p = &parts[pt];
+            let entry = serde_json::json!({
+                "body_id": p["body_id"],
+                "node_id": p["node_id"],
+                "material_family": p["material_family"],
+                "material_grade": p["material_grade"],
+                "sorter_node": {
+                    "classification": {
+                        "family": p["classifier_family"],
+                    }
+                }
+            });
+            let step_path = repro_dir.join("steps").join(format!("{pt}.step"));
+            let mut req = if !use_snapshot {
+                prod_requests
+                    .get(pt)
+                    .cloned()
+                    .unwrap_or_else(|| build_tl460_request(&snap, &entry))
+            } else {
+                build_tl460_request(&snap, &entry)
+            };
+            if let Ok(purpose_override) = std::env::var("REPRO_PURPOSE") {
+                if let Some(Value::Object(cref)) = req.get_mut("client_ref") {
+                    cref.insert("purpose".to_string(), Value::String(purpose_override));
+                }
+            }
+            let out_guard = if use_outdir {
+                Some(crate::v1_engine::temp_dir_guard("repro-2307-").unwrap())
+            } else {
+                None
+            };
+            let t0 = Instant::now();
+            let mut cb = |stage: &str, pct: f64| {
+                if trace {
+                    eprintln!(
+                        "  [{pt}] ({:.2}s) {stage} {pct:.0}%",
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+            };
+            let res = run_v1_job(
+                step_path.to_str().unwrap(),
+                &req,
+                Some(&mut cb),
+                out_guard.as_ref().map(|g| g.path()),
+                None,
+                None,
+            );
+            let dt = t0.elapsed().as_secs_f64();
+            let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("?");
+            let blockers: Vec<String> = res
+                .get("blockers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|b| {
+                            format!(
+                                "{}({}): {} fids={:?}",
+                                b.get("code").and_then(Value::as_str).unwrap_or(""),
+                                b.get("reason").and_then(Value::as_str).unwrap_or(""),
+                                b.get("message").and_then(Value::as_str).unwrap_or(""),
+                                b.get("feature_ids").and_then(Value::as_array),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let uncovered = res
+                .get("uncovered_features")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let verif_ok = res
+                .get("verification")
+                .and_then(|v| v.get("collisions"))
+                .and_then(|c| c.get("result"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            eprintln!(
+                "[{pt}] ({:.2}s) verdict={verdict} collisions={verif_ok} uncovered={uncovered} blockers={blockers:?}",
+                dt
+            );
+            if detail {
+                if let Some(feats) = res.get("features").and_then(Value::as_array) {
+                    eprintln!("  [{pt}] features ({}):", feats.len());
+                    for f in feats {
+                        eprintln!("    {}", serde_json::to_string(f).unwrap_or_default());
+                    }
+                }
+                if let Some(ops) = res.get("operations").and_then(Value::as_array) {
+                    eprintln!("  [{pt}] operations ({}):", ops.len());
+                    for op in ops {
+                        eprintln!("    {}", serde_json::to_string(op).unwrap_or_default());
+                    }
+                }
+                if let Some(ver) = res.get("verification") {
+                    eprintln!("  [{pt}] verification: {}", serde_json::to_string(ver).unwrap_or_default());
+                }
+                if let Some(tl) = res.get("tooling") {
+                    eprintln!("  [{pt}] tooling: {}", serde_json::to_string(tl).unwrap_or_default());
+                }
+            }
+        }
+    }
 }

@@ -460,6 +460,7 @@ pub fn parameters(
             "The chipbreaker has no cutting limits: {chip_name}"
         )));
     };
+    let mut chip_lo: Option<f64> = None;
     if matches!(
         role,
         "face" | "od_rough" | "od_finish" | "id_rough" | "id_finish"
@@ -471,6 +472,7 @@ pub fn parameters(
         let c_lo = chip_feed.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
         let c_hi = chip_feed.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let c_ap = chip.get("max_ap_mm").and_then(|v| v.as_f64()).unwrap_or(ap);
+        chip_lo = Some(c_lo);
         lo = lo.max(c_lo);
         hi = hi.min(c_hi);
         if c_ap < ap {
@@ -518,7 +520,18 @@ pub fn parameters(
     if let Some(nr) = nose {
         if nr > 0.0 && matches!(role, "face" | "od_rough" | "id_rough") {
             hi = hi.min(0.5 * nr);
-            feed = feed.min(hi);
+            // When a small-nose finishing insert (e.g. R0.2 CCMT060202 / VBMT160402) is used
+            // for light roughing, its nose-radius feed cap (0.5 * nr) can sit below the generic
+            // roughing table floor (e.g. 0.12 mm/rev in ISO M); allow the feed floor down to
+            // the finishing chipbreaker's own minimum (0.05 mm/rev).
+            if matches!(chip_name, "finish" | "polished_positive") {
+                if let Some(c_lo) = chip_lo {
+                    if hi < lo && c_lo <= hi {
+                        lo = c_lo;
+                    }
+                }
+            }
+            feed = feed.min(hi).max(lo);
         }
     }
     if role.ends_with("finish") {

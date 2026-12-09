@@ -294,9 +294,22 @@ pub fn verify_manual_transition(
         };
         let contained = |body: &TopoDS_Shape, container: &TopoDS_Shape| -> ScResult<bool> {
             let (v, e) = volume(body)?;
-            let common = boolean("common", body, container)?;
-            let (inside, uncertainty) = volume(&common)?;
-            Ok((v - inside).abs() + e + uncertainty <= 1e-6)
+            match boolean("common", body, container) {
+                Ok(common) => {
+                    let (inside, uncertainty) = volume(&common)?;
+                    Ok((v - inside).abs() + e + uncertainty <= 1e-6)
+                }
+                Err(common_err) if common_err.message().contains("brepcheck_invalid") => {
+                    // Exact equivalent 3D BRep containment proof when coaxial revolved
+                    // bodies (e.g. a 72-face revolved nose insert strictly inside a stepped
+                    // cylinder exchange enclosure) trigger a BRepCheck flag on `common`:
+                    // `body ⊆ container` iff `body \ container` has zero volume.
+                    let outside = boolean("cut", body, container)?;
+                    let (out_v, out_e) = volume(&outside)?;
+                    Ok(out_v + out_e <= 1e-6)
+                }
+                Err(err) => Err(err),
+            }
         };
 
         if volume(enclosure)?.0 <= 1e-6 {
@@ -419,4 +432,193 @@ pub fn verify_manual_transition(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cam_resources::{FeedContract, MotionEvent, SourceRecord};
+    use crate::iso_tooling::nominal_tool_geometry;
+    use crate::resource_adapters::adapt_tool;
+    use crate::general_pipeline::_initial_stock as initial_stock;
+    use crate::v1_engine::temp_dir_guard;
+    use serde_json::json;
+
+    fn make_zr_point(z: f64, r: f64) -> MotionPoint {
+        let mut linear_mm = IndexMap::new();
+        linear_mm.insert("Z".to_string(), Some(z));
+        linear_mm.insert("R".to_string(), Some(r));
+        MotionPoint {
+            frame_id: "original_spindle".to_string(),
+            linear_mm,
+            rotary_deg: IndexMap::new(),
+            spindle_phase_deg: None,
+        }
+    }
+
+    fn make_parked_stream(stream_id: &str, op_id: &str, tool_id: &str, z: f64, r: f64) -> MotionStream {
+        let pt = make_zr_point(z, r);
+        let mut s = MotionStream {
+            stream_id: stream_id.to_string(),
+            events: vec![MotionEvent {
+                event_id: format!("{op_id}:0"),
+                kind: "rapid".to_string(),
+                operation_id: Some(op_id.to_string()),
+                tool_id: Some(tool_id.to_string()),
+                setup_id: Some("turning".to_string()),
+                start: Some(pt.clone()),
+                end: Some(pt.clone()),
+                feed: FeedContract::default(),
+                spindle_rpm: Some(1000.0),
+                synchronization: None,
+                reference_point: "nose_centre".to_string(),
+                compensation: Default::default(),
+                arc_center_offset_mm: IndexMap::new(),
+                plane: None,
+                requirement_ids: Vec::new(),
+                source_path: String::new(),
+                native_kind: None,
+                parameters: IndexMap::new(),
+            }],
+            source: SourceRecord::capture(&json!({"stream": stream_id}), "test"),
+            native_convention: "canonical_radius_z".to_string(),
+            initial_position: Some(pt),
+            offset_applications: 0,
+            limitations: Vec::new(),
+            content_sha256: String::new(),
+        };
+        s.seal().unwrap();
+        s
+    }
+
+    #[test]
+    fn pt010098_verify_manual_transition_accepts_contained_revolved_vbmt_and_rejects_protruding() {
+        // Reproduces PT-010098: 72-face revolved VBMT160404 insert parked at (Z=12, R=38.5)
+        // inside a coaxial stepped_cylinder exchange enclosure.
+        let mut row: JsonMap<String, Value> = serde_json::from_value(json!({
+            "assembly_id": "od_finish_vbmt",
+            "role": "od_finish",
+            "holder_sku": "SVUBR-2525M-16",
+            "insert_code": "VBMT160404",
+            "insert_grade": "carbide",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose"
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        row.insert("reference_point".to_string(), json!("nose_centre"));
+        row.insert(
+            "holder_zr_mm".to_string(),
+            json!([[0.0, 2.0], [25.0, 2.0], [25.0, 27.0], [0.0, 27.0]]),
+        );
+        let tool = adapt_tool(&row, "test", "iso_nominal", None, None);
+        let tid = tool.tool_id.clone();
+        let mut tools = IndexMap::new();
+        tools.insert(tid.clone(), tool);
+
+        let home = make_zr_point(12.0, 38.5);
+        let prev = make_parked_stream("s1", "op1", &tid, 12.0, 38.5);
+        let next = make_parked_stream("s2", "op2", &tid, 12.0, 38.5);
+        let decl: JsonMap<String, Value> = serde_json::from_value(json!({
+            "kind": "automatic_tool_change",
+            "spindles_stopped": true,
+            "enclosure_basis": "declared_complete_tool_exchange_sweep",
+            "from_position": serde_json::to_value(&home).unwrap(),
+            "to_position": serde_json::to_value(&home).unwrap(),
+        }))
+        .unwrap();
+
+        let stock_spec: JsonMap<String, Value> = serde_json::from_value(json!({
+            "kind": "cylinder",
+            "radius_mm": 32.5,
+            "z_min_mm": -120.0,
+            "z_max_mm": 0.0,
+        }))
+        .unwrap();
+        let (stock_shape, _) = initial_stock(&stock_spec).unwrap();
+        let _tmp = temp_dir_guard("setup-tr-test-").unwrap();
+        let store = StockArtifacts::__init__(_tmp.path()).unwrap();
+        let stock_ref = store
+            .put(
+                Some(&stock_shape),
+                "stock",
+                "brep_3d",
+                "original_step",
+                None,
+                "retained",
+            )
+            .unwrap();
+
+        let enc_ok_spec: JsonMap<String, Value> = serde_json::from_value(json!({
+            "kind": "stepped_cylinder",
+            "radius_mm": 198.5,
+            "z_min_mm": -20.1,
+            "z_max_mm": 145.0,
+            "z_step_mm": 4.0,
+            "inner_radius_mm": 37.599878,
+        }))
+        .unwrap();
+        let (enc_ok, _) = initial_stock(&enc_ok_spec).unwrap();
+        let frame: SpindleFrame = ((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0));
+        let res_ok = verify_manual_transition(
+            &stock_ref,
+            &store,
+            &prev,
+            &next,
+            &tools,
+            &decl,
+            &enc_ok,
+            &[],
+            Some(frame),
+            None,
+            None,
+            Some(&home),
+        );
+        assert_eq!(
+            res_ok.get("ok").and_then(Value::as_bool),
+            Some(true),
+            "contained revolved VBMT insert must pass verify_manual_transition, got: {res_ok:?}"
+        );
+
+        // Negative guard: shrinking the enclosure so the parked insert protrudes must still fail.
+        let enc_small_spec: JsonMap<String, Value> = serde_json::from_value(json!({
+            "kind": "stepped_cylinder",
+            "radius_mm": 42.0,
+            "z_min_mm": -20.1,
+            "z_max_mm": 145.0,
+            "z_step_mm": 4.0,
+            "inner_radius_mm": 37.6,
+        }))
+        .unwrap();
+        let (enc_small, _) = initial_stock(&enc_small_spec).unwrap();
+        let res_bad = verify_manual_transition(
+            &stock_ref,
+            &store,
+            &prev,
+            &next,
+            &tools,
+            &decl,
+            &enc_small,
+            &[],
+            Some(frame),
+            None,
+            None,
+            Some(&home),
+        );
+        assert_eq!(
+            res_bad.get("ok").and_then(Value::as_bool),
+            Some(false),
+            "protruding parked insert must fail verify_manual_transition"
+        );
+        let issues_str = serde_json::to_string(res_bad.get("issues").unwrap()).unwrap();
+        assert!(
+            issues_str.contains("transfer envelope omits parked assembly"),
+            "expected omission error, got: {issues_str}"
+        );
+    }
 }

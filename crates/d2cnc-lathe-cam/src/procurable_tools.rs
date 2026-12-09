@@ -311,17 +311,128 @@ pub fn _catalogue_prices(rows: &mut [JsonMap<String, Value>]) {
     }
 }
 
+/// Emit standard R0.2 market-catalogue boring bar rows (`CCMT060202` / `DCMT070202`) by pairing
+/// existing `bore_cat_*` bars with their real R0.2 turning inserts from `d2cnc_toolcat::catalogue()`.
+fn _r02_boring_rows(market: &[JsonMap<String, Value>]) -> Vec<JsonMap<String, Value>> {
+    let cat = catalogue();
+    let Some(cat_rows) = cat.get("rows").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut bar_by_id: BTreeMap<&str, &JsonMap<String, Value>> = BTreeMap::new();
+    let mut r02_by_seat: BTreeMap<&str, &JsonMap<String, Value>> = BTreeMap::new();
+    for rv in cat_rows {
+        let Some(r) = rv.as_object() else {
+            continue;
+        };
+        let fam = r.get("family").and_then(Value::as_str).unwrap_or("");
+        if fam == "boring_bar" {
+            if let Some(id) = r.get("id").and_then(Value::as_str) {
+                bar_by_id.insert(id, r);
+            }
+        } else if fam == "turning_insert" {
+            let Some(p) = r.get("params").and_then(Value::as_object) else {
+                continue;
+            };
+            if val_f64(p.get("corner_radius_mm")).is_none_or(|cr| (cr - 0.2).abs() > 1e-6) {
+                continue;
+            }
+            let Some(seat) = p.get("insert_seat").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_p_only = r
+                .get("material_groups")
+                .and_then(Value::as_array)
+                .is_some_and(|mg| mg.len() == 1 && mg[0].as_str() == Some("P"));
+            if is_p_only || !r02_by_seat.contains_key(seat) {
+                r02_by_seat.insert(seat, r);
+            }
+        }
+    }
+    let mut out: Vec<JsonMap<String, Value>> = Vec::new();
+    for row in market {
+        if row.get("role").and_then(Value::as_str) != Some("bore") {
+            continue;
+        }
+        let Some(aid) = row.get("assembly_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !aid.starts_with("bore_cat_") || aid.ends_with("_r02") {
+            continue;
+        }
+        let Some(bar_id) = row
+            .get("catalogue_ids")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(bar) = bar_by_id.get(bar_id).copied() else {
+            continue;
+        };
+        let Some(seat) = bar
+            .get("params")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("insert_seat"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(ins) = r02_by_seat.get(seat).copied() else {
+            continue;
+        };
+        let Some(ins_id) = ins.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(ins_code) = ins
+            .get("params")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("insert_code"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let mut r02 = row.clone();
+        r02.insert("assembly_id".to_string(), Value::String(format!("{aid}_r02")));
+        r02.insert("insert_code".to_string(), Value::String(ins_code.to_string()));
+        r02.insert("nose_radius_mm".to_string(), Value::from(0.2_f64));
+        // Standard R0.2 boring inserts (CCMT060202 / DCMT070202) use a finishing chipbreaker
+        // envelope (feed 0.05..0.2 mm/rev, max DOC 0.5 mm), matching `od_finish_vbmt_r02`.
+        r02.insert("chipbreaker".to_string(), Value::String("finish".to_string()));
+        r02.insert("maximum_doc".to_string(), Value::from(0.5_f64));
+        r02.insert("maximum_feed".to_string(), Value::from(0.2_f64));
+        r02.insert(
+            "catalogue_ids".to_string(),
+            Value::Array(vec![
+                Value::String(bar_id.to_string()),
+                Value::String(ins_id.to_string()),
+            ]),
+        );
+        if let (Some(bp), Some(ip)) = (
+            bar.get("price_inr").and_then(Value::as_i64),
+            ins.get("price_inr").and_then(Value::as_i64),
+        ) {
+            r02.insert("price_inr".to_string(), Value::from(bp + ip));
+        }
+        out.push(r02);
+    }
+    out
+}
+
 // py: lathe_cam/procurable_tools.py::_market_rows @ e1abb358b6de
 pub fn _market_rows(existing: &[Value]) -> &'static Vec<JsonMap<String, Value>> {
     static MARKET: OnceLock<Vec<JsonMap<String, Value>>> = OnceLock::new();
     MARKET.get_or_init(|| {
-        planner_rows(existing)
+        let mut rows: Vec<JsonMap<String, Value>> = planner_rows(existing)
             .into_iter()
             .filter_map(|v| match v {
                 Value::Object(m) if _plannable(&m) => Some(m),
                 _ => None,
             })
-            .collect()
+            .collect();
+        let r02 = _r02_boring_rows(&rows);
+        rows.extend(r02);
+        rows
     })
 }
 

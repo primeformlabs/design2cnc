@@ -172,6 +172,11 @@ pub fn corner_specs_for_tool(
         let m = normals[1];
         let det = n.0 * m.1 - n.1 * m.0;
         if det.abs() < 1e-9 {
+            // Two collinear segments continuing in the same direction (~180 deg straight join)
+            // form no internal corner and require no corner-radius allowance.
+            if n.0 * m.0 + n.1 * m.1 > 0.0 {
+                continue;
+            }
             return Err(ScError::ValueError(
                 "internal corner angle is unresolved".to_string(),
             ));
@@ -1152,6 +1157,82 @@ mod tests {
             err.to_string()
                 .contains("unchanged standard ISO finishing insert"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn corner_specs_skips_collinear_straight_join_but_rejects_hairpin_reversal() {
+        let row: JsonMap<String, Value> = serde_json::from_value(json!({
+            "assembly_id": "bore_ccmt06_d12",
+            "role": "bore",
+            "holder_sku": "S12M-SCLCR-06",
+            "insert_code": "CCMT060204",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        let poly: Vec<(f64, f64)> = nom["cutting_polygon_zr_mm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+            .collect();
+        let excess = nom["polygon_excess_mm"].as_f64().unwrap();
+
+        // Collinear straight join (angle ~180 deg, n . m > 0): PT-009010 Ø12 -> Ø12 split bore.
+        let seg_a: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:8",
+            "kind": "cylinder",
+            "side": "id",
+            "points_zr": [[-35.0, 6.0], [-25.0, 6.0]]
+        }))
+        .unwrap();
+        let seg_b: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:10",
+            "kind": "cylinder",
+            "side": "id",
+            "points_zr": [[-25.0, 6.0], [-10.0, 6.0]]
+        }))
+        .unwrap();
+        let specs = corner_specs_for_tool(
+            &[(seg_a.clone(), seg_b, (-25.0, 6.0))],
+            &poly,
+            0.4,
+            0.4,
+            "bore_ccmt06_d12",
+            excess,
+        )
+        .expect("collinear 180-deg ID join must be skipped cleanly");
+        assert!(specs.is_empty());
+
+        // Hairpin reversal (0 deg fold-back, n . m < 0) must still fail closed with unresolved angle.
+        let circle_poly: Vec<(f64, f64)> = (0..72)
+            .map(|i| {
+                let a = (i as f64) * 2.0 * PI / 72.0;
+                (0.4 * a.cos(), 0.4 * a.sin())
+            })
+            .collect();
+        let seg_rev: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:rev",
+            "kind": "cylinder",
+            "side": "id",
+            "points_zr": [[-25.0, 6.0], [-35.0, 6.0]]
+        }))
+        .unwrap();
+        let err = corner_specs_for_tool(
+            &[(seg_a, seg_rev, (-25.0, 6.0))],
+            &circle_poly,
+            0.4,
+            0.4,
+            "bore_ccmt06_d12",
+            1e-3,
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("internal corner angle is unresolved"),
+            "hairpin fold-back must remain unresolved, got: {}",
+            err.message()
         );
     }
 }

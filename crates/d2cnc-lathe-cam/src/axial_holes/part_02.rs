@@ -24,6 +24,7 @@ use super::{
     TAPER_REAM_STOCK_MM, TAPER_STEP_MM, TOLERANCE_GRADES,
 };
 use crate::cam_resources::{finite, MotionStream, ToolContract};
+use crate::corner_deviations::corner_specs_for_tool;
 use crate::cutting_data::load_cutting_data;
 use crate::iso_tooling::{decode_holder, nominal_tool_geometry};
 use crate::material_regions::SectionModel;
@@ -1194,6 +1195,7 @@ pub fn _select_run_tools(
         .filter(|t| !val_is_truthy(t.get("procurement")))
         .cloned()
         .collect();
+    let all_fit_bars = fit_bars.clone();
     let pool = if !stocked.is_empty() {
         stocked.clone()
     } else {
@@ -1213,45 +1215,44 @@ pub fn _select_run_tools(
             2
         }
     };
-    let sorted_bars = py_sorted_by_key(
-        pool,
-        |t| {
-            let aid = t
-                .get("assembly_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
+    let bar_sort_key = |t: &JsonMap<String, Value>| {
+        let aid = t
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let shank_mat = rows
+            .get(&aid)
+            .and_then(|r| r.get("shank_material"))
+            .and_then(Value::as_str);
+        (
+            tier_rank(Some(t)),
+            aid.starts_with("bore_cat_"),
+            stiffness(t),
+            PyFloat(purchase_cost(Some(t))),
+            shank_mat != Some("carbide"),
+            PyFloat(-q_f64(t, "shank_diameter_mm").unwrap_or(0.0)),
+            PyFloat(q_f64(t, "nose_radius_mm").unwrap_or(0.0)),
+            aid,
+        )
+    };
+    let sorted_bars = py_sorted_by_key(pool, &bar_sort_key, false);
+    let mut chosen_bar = sorted_bars[0].clone();
+    let make_bar_note = |bar: &JsonMap<String, Value>| -> String {
+        if !val_is_truthy(bar.get("procurement")) {
+            return "The stocked boring bar fits the pilot bore and reaches the complete bore."
                 .to_string();
-            let shank_mat = rows
-                .get(&aid)
-                .and_then(|r| r.get("shank_material"))
-                .and_then(Value::as_str);
-            (
-                tier_rank(Some(t)),
-                aid.starts_with("bore_cat_"),
-                stiffness(t),
-                PyFloat(purchase_cost(Some(t))),
-                shank_mat != Some("carbide"),
-                PyFloat(-q_f64(t, "shank_diameter_mm").unwrap_or(0.0)),
-                PyFloat(q_f64(t, "nose_radius_mm").unwrap_or(0.0)),
-                aid,
-            )
-        },
-        false,
-    );
-    let chosen_bar = sorted_bars[0].clone();
-    let chosen_aid = chosen_bar
-        .get("assembly_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let chosen_row = rows.get(chosen_aid).cloned().unwrap_or_default();
-    let shank_mat = chosen_row
-        .get("shank_material")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("steel");
-    let bar_note = if !stocked.is_empty() {
-        "The stocked boring bar fits the pilot bore and reaches the complete bore.".to_string()
-    } else {
+        }
+        let aid = bar
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let row = rows.get(aid).cloned().unwrap_or_default();
+        let shank_mat = row
+            .get("shank_material")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("steel");
         let kind_label = if shank_mat.contains("damped") || shank_mat.contains("antivibration") {
             "damped"
         } else {
@@ -1259,10 +1260,11 @@ pub fn _select_run_tools(
         };
         format!(
             "The procurable {kind_label} boring bar fits the pilot bore and reaches the complete bore within the {}D limit.",
-            fmt_g(overhang_ratio(&chosen_row))
+            fmt_g(overhang_ratio(&row))
         )
     };
-    selected.insert("bore".to_string(), chosen_bar);
+    let mut bar_note = make_bar_note(&chosen_bar);
+    selected.insert("bore".to_string(), chosen_bar.clone());
 
     let mut dummy_hole = JsonMap::new();
     dummy_hole.insert("notes".to_string(), Value::Array(Vec::new()));
@@ -1343,6 +1345,45 @@ pub fn _select_run_tools(
                     Value::from(pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max)),
                 );
                 bar_faced.push(w);
+            }
+        }
+    }
+
+    // If the default (typically R0.4) boring bar cannot fit a shallow bore step corner
+    // (e.g. a 0.2225 mm radial step where an R0.4 nose exceeds the step height), upgrade to
+    // the highest-priority compatible smaller-nose boring bar (e.g. R0.2 CCMT060202) from
+    // the active tool pool that geometrically reaches every step corner cleanly.
+    if !bar_faced.is_empty() || !flat_steps.is_empty() {
+        let mut corner_hole = dummy_hole.clone();
+        if !bar_faced.is_empty() {
+            corner_hole.insert(
+                "bar_faced_walls".to_string(),
+                Value::Array(bar_faced.iter().cloned().map(Value::Object).collect()),
+            );
+        }
+        let corners = step_corners(features, &corner_hole);
+        if !corners.is_empty() {
+            let bar_fits_corners = |bar: &JsonMap<String, Value>| -> bool {
+                let Some(aid) = bar.get("assembly_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some(row) = rows.get(aid) else {
+                    return false;
+                };
+                let nominal = nominal_tool_geometry(row);
+                let poly =
+                    parse_poly_pairs(nominal.get("cutting_polygon_zr_mm")).unwrap_or_default();
+                let nose_r = opt_f64(nominal.get("nose_radius_mm")).unwrap_or(0.0);
+                let excess = opt_f64(nominal.get("polygon_excess_mm")).unwrap_or(0.0);
+                corner_specs_for_tool(&corners, &poly, nose_r, f64::INFINITY, aid, excess).is_ok()
+            };
+            if !bar_fits_corners(&chosen_bar) {
+                let all_sorted = py_sorted_by_key(all_fit_bars, &bar_sort_key, false);
+                if let Some(alt) = all_sorted.into_iter().find(|b| bar_fits_corners(b)) {
+                    chosen_bar = alt;
+                    bar_note = make_bar_note(&chosen_bar);
+                    selected.insert("bore".to_string(), chosen_bar.clone());
+                }
             }
         }
     }
@@ -3657,6 +3698,17 @@ pub fn step_corners(
             let Some(wall) = run_feats.iter().find(|f| feature_id_str(f) == wid) else {
                 continue;
             };
+            let wall_pts = points_zr(wall);
+            let wall_r_min = wall_pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let wall_r_max = wall_pts
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            // Ignore sub-0.1 um degenerate bore walls (cross-hole intersection FP noise):
+            // they are not real step shoulders and carry no internal step corner.
+            if wall_pts.len() < 2 || (wall_r_max - wall_r_min).abs() <= 1e-4 {
+                continue;
+            }
             let (Some(sz), Some(sr)) = (opt_f64(step.get("z_mm")), opt_f64(step.get("radius_mm")))
             else {
                 continue;
@@ -4021,6 +4073,235 @@ mod tests {
             Some("no_compatible_bore_tool"),
             "expected honest no_compatible_bore_tool blocker, got: {:?}",
             blockers[0]
+        );
+    }
+
+    #[test]
+    fn pt009506_shallow_0p2225mm_bore_step_upgrades_to_r02_catalogue_bar_and_computes_316l_cutting_data() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "316L", "iso_group": "M", "hardness_hb": 217.0});
+
+        // PT-009506 (thread_guard, 316L): Ø10.0 through -> Ø21.455 at z=-35.2 -> shallow 0.2225 mm
+        // radial step at z=-1.3 to Ø21.9 entry bore. An R0.4 bar exceeds the 0.2225 mm step; the
+        // planner must upgrade to a real catalogue R0.2 boring bar (e.g. CCMT060202).
+        let r0 = 5.0;
+        let r1 = 21.455 / 2.0;
+        let r2 = 21.9 / 2.0;
+        let features = vec![
+            map_from(json!({
+                "feature_id": "bore:section:0:2",
+                "kind": "bore",
+                "side": "id",
+                "topology": "through",
+                "openings": [-1, 1],
+                "z0_mm": -52.4,
+                "z1_mm": 0.0,
+                "diameter_min_mm": 10.0,
+                "diameter_max_mm": 10.0,
+                "points_zr": [
+                    [-52.4, r0],
+                    [-35.2, r0],
+                    [-35.2, r1],
+                    [-1.3, r1],
+                    [-1.3, r2],
+                    [0.0, r2]
+                ],
+                "source_edges": ["e2", "e3", "e4", "e5", "e6"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:2",
+                "kind": "cylinder",
+                "side": "id",
+                "z0_mm": -52.4,
+                "z1_mm": -35.2,
+                "diameter_min_mm": 10.0,
+                "diameter_max_mm": 10.0,
+                "points_zr": [[-52.4, r0], [-35.2, r0]],
+                "source_edges": ["e2"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:3",
+                "kind": "face",
+                "side": "radial_wall",
+                "points_zr": [[-35.2, r0], [-35.2, r1]],
+                "source_edges": ["e3"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:4",
+                "kind": "cylinder",
+                "side": "id",
+                "z0_mm": -35.2,
+                "z1_mm": -1.3,
+                "diameter_min_mm": 21.455,
+                "diameter_max_mm": 21.455,
+                "points_zr": [[-35.2, r1], [-1.3, r1]],
+                "source_edges": ["e4"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:5",
+                "kind": "face",
+                "side": "radial_wall",
+                "points_zr": [[-1.3, r1], [-1.3, r2]],
+                "source_edges": ["e5"]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:6",
+                "kind": "cylinder",
+                "side": "id",
+                "z0_mm": -1.3,
+                "z1_mm": 0.0,
+                "diameter_min_mm": 21.9,
+                "diameter_max_mm": 21.9,
+                "points_zr": [[-1.3, r2], [0.0, r2]],
+                "source_edges": ["e6"]
+            })),
+        ];
+
+        let (selected, blockers, hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(blockers.is_empty(), "expected zero blockers, got: {blockers:?}");
+        let hole = hole.expect("should produce a hole plan");
+        let bar = selected.get("bore").expect("should select a boring bar");
+        let nose_r = q_f64(bar, "nose_radius_mm").unwrap_or(0.0);
+        assert!(
+            (nose_r - 0.2).abs() <= 1e-6,
+            "shallow 0.2225 mm step must upgrade to an R0.2 catalogue boring bar, got nose_r={nose_r} aid={:?}",
+            bar.get("assembly_id")
+        );
+
+        let (specs, corner_blockers) = crate::axial_holes::part_03::step_corner_specs(
+            &features,
+            &selected,
+            &hole,
+            &machine,
+            0.4,
+            false,
+        )
+        .unwrap();
+        assert!(
+            corner_blockers.is_empty(),
+            "R0.2 boring bar must satisfy step_corner_specs cleanly, got: {corner_blockers:?}"
+        );
+        assert_eq!(specs.len(), 2, "expected corner specs for both real bore steps");
+
+        // Verify both id_rough and id_finish cutting parameters resolve cleanly in 316L (ISO M).
+        let aid = bar.get("assembly_id").and_then(Value::as_str).unwrap();
+        let row = tool_rows(&machine)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.get("assembly_id").and_then(Value::as_str) == Some(aid))
+            .expect("selected R0.2 bar row must exist in tool_rows");
+        let rough_cd = crate::cutting_data::parameters(
+            &material,
+            "id_rough",
+            &row,
+            21.455,
+            3500.0,
+            3.2,
+            None,
+            None,
+            None,
+        )
+        .expect("id_rough cutting_data::parameters must succeed for R0.2 bar in 316L");
+        assert!(
+            rough_cd["feed"].as_f64().unwrap() <= 0.10 + 1e-9,
+            "R0.2 roughing feed must obey 0.5*nose_r cap: {rough_cd:?}"
+        );
+        let fin_cd = crate::cutting_data::parameters(
+            &material,
+            "id_finish",
+            &row,
+            21.455,
+            3500.0,
+            3.2,
+            None,
+            None,
+            None,
+        )
+        .expect("id_finish cutting_data::parameters must succeed for R0.2 bar in 316L");
+        assert!(fin_cd["feed"].as_f64().unwrap() > 0.05);
+
+        // Negative guard: a 0.15 mm radial step (< 0.2 mm smallest R0.2 insert) must stay blocked.
+        let r2_tiny = r1 + 0.15;
+        let mut tiny_features = features.clone();
+        tiny_features[4].insert("points_zr".to_string(), json!([[-1.3, r1], [-1.3, r2_tiny]]));
+        tiny_features[5].insert("points_zr".to_string(), json!([[-1.3, r2_tiny], [0.0, r2_tiny]]));
+        tiny_features[5].insert("diameter_min_mm".to_string(), json!(2.0 * r2_tiny));
+        tiny_features[5].insert("diameter_max_mm".to_string(), json!(2.0 * r2_tiny));
+        let (tiny_sel, _, tiny_hole) = select_hole_tools(
+            &tiny_features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (_tiny_specs, tiny_blockers) = crate::axial_holes::part_03::step_corner_specs(
+            &tiny_features,
+            &tiny_sel,
+            tiny_hole.as_ref().unwrap(),
+            &machine,
+            0.4,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !tiny_blockers.is_empty(),
+            "0.15 mm radial step (< R0.2) must still block honestly with bore_corner_unreachable"
+        );
+    }
+
+    #[test]
+    fn pt009010_degenerate_submicron_bore_step_wall_emits_no_step_corner() {
+        let features = vec![
+            map_from(json!({
+                "feature_id": "profile:section:0:8",
+                "kind": "cylinder",
+                "side": "id",
+                "points_zr": [[-35.0, 6.0], [-25.0, 6.0]]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:9",
+                "kind": "face",
+                "side": "radial_wall",
+                "points_zr": [[-25.0, 6.0], [-25.0, 6.0 + 1e-8]]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:10",
+                "kind": "cylinder",
+                "side": "id",
+                "points_zr": [[-25.0, 6.0 + 1e-8], [-10.0, 6.0 + 1e-8]]
+            })),
+        ];
+        let hole = map_from(json!({
+            "bar_faced_walls": [
+                {
+                    "wall_feature_id": "profile:section:0:9",
+                    "z_mm": -25.0,
+                    "radius_mm": 6.0 + 1e-8
+                }
+            ]
+        }));
+        let corners = step_corners(&features, &hole);
+        assert!(
+            corners.is_empty(),
+            "sub-0.1 um degenerate bore wall must emit zero step corners, got: {corners:?}"
         );
     }
 }
