@@ -3765,6 +3765,350 @@ fn _face_air_probes(
     out
 }
 
+/// Compute the part's physical `[min, max]` projection along unit axis `dir`, using vertex points
+/// when available (accurate for parts rotated in an assembly) and falling back to the 8 corners
+/// of `(bmin, bmax)` for synthetic test geometry without vertices.
+fn _part_extent_along_axis(
+    geometry: &StepGeometry,
+    dir: (f64, f64, f64),
+    bmin: (f64, f64, f64),
+    bmax: (f64, f64, f64),
+) -> (f64, f64) {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    if !geometry.vertex_points.is_empty() {
+        for &pt in geometry.vertex_points.values() {
+            let p = _dot(pt, dir);
+            if p < lo {
+                lo = p;
+            }
+            if p > hi {
+                hi = p;
+            }
+        }
+    } else {
+        for &x in &[bmin.0, bmax.0] {
+            for &y in &[bmin.1, bmax.1] {
+                for &z in &[bmin.2, bmax.2] {
+                    let p = _dot((x, y, z), dir);
+                    if p < lo {
+                        lo = p;
+                    }
+                    if p > hi {
+                        hi = p;
+                    }
+                }
+            }
+        }
+    }
+    if lo.is_finite() && hi.is_finite() && hi >= lo {
+        (lo, hi)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// True when two axis lines `(o1, d1)` and `(o2, d2)` are coaxial within tolerance.
+fn _axes_coaxial(
+    o1: (f64, f64, f64),
+    d1: (f64, f64, f64),
+    o2: (f64, f64, f64),
+    d2: (f64, f64, f64),
+    dist_tol: f64,
+) -> bool {
+    if _dot(d1, d2).abs() < 0.999 {
+        return false;
+    }
+    let delta = _sub(o2, o1);
+    let proj = _scale(d1, _dot(delta, d1));
+    _norm(_sub(delta, proj)) <= dist_tol
+}
+
+/// Distance from point `pt` to the axis line `(origin, dir)`.
+fn _point_axis_dist(pt: (f64, f64, f64), origin: (f64, f64, f64), dir: (f64, f64, f64)) -> f64 {
+    let delta = _sub(pt, origin);
+    let proj = _scale(dir, _dot(delta, dir));
+    _norm(_sub(delta, proj))
+}
+
+/// Identify faces belonging to coaxial/axisymmetric turned internal grooves (such as O-ring
+/// grooves inside turned caps, adaptors, and hex-bar fittings) that a lathe internal grooving
+/// tool cuts along the primary turned axis rather than Sinker EDM.
+///
+/// Genuine off-center mould cavities in prismatic plates (e.g. PT-009014) have neither a coaxial
+/// turned exterior nor a coaxial regular-polygon bar exterior, so they are never excluded.
+fn _turned_internal_groove_faces(
+    geometry: &StepGeometry,
+    shape: &_Shape,
+    probe: f64,
+    links: &IndexMap<i64, BTreeSet<i64>>,
+) -> BTreeSet<i64> {
+    let mut excluded: BTreeSet<i64> = BTreeSet::new();
+    let by_id: IndexMap<i64, &FaceFeature> = geometry
+        .face_features
+        .iter()
+        .map(|f| (f.index, f))
+        .collect();
+
+    // 1. Cluster revolved faces into coaxial axis lines.
+    let mut axes: Vec<((f64, f64, f64), (f64, f64, f64))> = Vec::new();
+    for face in &geometry.face_features {
+        if !matches!(face.surface_type.as_str(), "cylinder" | "cone" | "torus") {
+            continue;
+        }
+        let (Some(orig), Some(dir)) = (face.axis_origin, face.axis_direction.and_then(_unit)) else {
+            continue;
+        };
+        if !axes
+            .iter()
+            .any(|&(ao, ad)| _axes_coaxial(ao, ad, orig, dir, 0.1))
+        {
+            axes.push((orig, dir));
+        }
+    }
+    if axes.is_empty() {
+        return excluded;
+    }
+
+    for (a_orig, a_dir) in axes {
+        let neg_dir = _scale(a_dir, -1.0);
+        let mut max_ext_r = 0.0_f64;
+        let mut has_turned_exterior = false;
+        let mut has_open_coaxial_bore = false;
+        let mut coaxial_internal: BTreeSet<i64> = BTreeSet::new();
+
+        for face in &geometry.face_features {
+            if !matches!(face.surface_type.as_str(), "cylinder" | "cone" | "torus") {
+                continue;
+            }
+            let (Some(orig), Some(dir)) = (face.axis_origin, face.axis_direction.and_then(_unit))
+            else {
+                continue;
+            };
+            if !_axes_coaxial(a_orig, a_dir, orig, dir, 0.1) {
+                continue;
+            }
+            let span_ok = face
+                .angular_span
+                .is_none_or(|a| a >= std::f64::consts::PI - 0.05);
+            // Only an actual convex external cylinder (never a torus/cone with `concave == None`,
+            // which includes concave mould cavity tori like PT-009014) proves a turned OD.
+            if face.surface_type == "cylinder" && face.concave == Some(false) && span_ok {
+                if let Some(r) = face.radius {
+                    if r > max_ext_r {
+                        max_ext_r = r;
+                    }
+                    has_turned_exterior = true;
+                }
+                continue;
+            }
+            let is_internal = face.concave == Some(true)
+                || (face.concave.is_none()
+                    && matches!(face.surface_type.as_str(), "cone" | "torus")
+                    && face.orientation == 1);
+            if is_internal {
+                coaxial_internal.insert(face.index);
+                if !has_open_coaxial_bore
+                    && span_ok
+                    && matches!(face.surface_type.as_str(), "cylinder" | "cone")
+                {
+                    let probes = _face_air_probes(face, shape, probe);
+                    if probes.iter().any(|&(p, _)| {
+                        shape.ray_hit(p, a_dir).is_none() || shape.ray_hit(p, neg_dir).is_none()
+                    }) {
+                        has_open_coaxial_bore = true;
+                    }
+                }
+            }
+        }
+
+        // Also recognize hex/polygonal bar stock around the turned axis (e.g. PT-010931):
+        // >= 5 exterior planar flats parallel to `a_dir` at equal radial distance from the axis.
+        if !has_turned_exterior && has_open_coaxial_bore {
+            let mut flat_dists: Vec<f64> = Vec::new();
+            for face in &geometry.face_features {
+                if face.surface_type != "plane" || face.area < 1.0 {
+                    continue;
+                }
+                let Some(n) = face.normal.and_then(_unit) else {
+                    continue;
+                };
+                if _dot(n, a_dir).abs() <= 0.01 {
+                    flat_dists.push(_point_axis_dist(face.center, a_orig, a_dir));
+                }
+            }
+            if flat_dists.len() >= 5 {
+                flat_dists.sort_by(|a, b| a.total_cmp(b));
+                let median = flat_dists[flat_dists.len() / 2];
+                let matching = flat_dists
+                    .iter()
+                    .filter(|&&d| (d - median).abs() <= 0.25 && d > 1.0)
+                    .count();
+                if matching >= 5 {
+                    has_turned_exterior = true;
+                    max_ext_r = median;
+                }
+            }
+        }
+
+        if !has_turned_exterior || !has_open_coaxial_bore || coaxial_internal.is_empty() {
+            continue;
+        }
+        // Only keep internal faces that actually sit inside the turned exterior envelope.
+        coaxial_internal.retain(|fid| {
+            by_id.get(fid).is_some_and(|f| {
+                f.radius.is_none_or(|r| r < max_ext_r - 1e-3)
+                    && _point_axis_dist(f.center, a_orig, a_dir) < max_ext_r + 0.5
+            })
+        });
+        if coaxial_internal.is_empty() {
+            continue;
+        }
+
+        // 2. Propagate across face adjacency to capture axisymmetric groove sidewalls (annular
+        //    planes perpendicular to `a_dir`) and groove root fillets (torus/cone/bspline) that
+        //    connect directly to coaxial internal bore/groove surfaces inside the turned exterior.
+        let mut groove_cluster = coaxial_internal.clone();
+        for _ in 0..4 {
+            let mut added = Vec::new();
+            for &fid in &groove_cluster {
+                let Some(neighbors) = links.get(&fid) else {
+                    continue;
+                };
+                for &nid in neighbors {
+                    if groove_cluster.contains(&nid) {
+                        continue;
+                    }
+                    let Some(nf) = by_id.get(&nid).copied() else {
+                        continue;
+                    };
+                    if nf.concave == Some(false) {
+                        continue;
+                    }
+                    if _point_axis_dist(nf.center, a_orig, a_dir) >= max_ext_r {
+                        continue;
+                    }
+                    let include = match nf.surface_type.as_str() {
+                        "plane" => nf
+                            .normal
+                            .and_then(_unit)
+                            .is_some_and(|n| _dot(n, a_dir).abs() > 0.995),
+                        "cylinder" | "cone" | "torus" => nf
+                            .axis_origin
+                            .zip(nf.axis_direction.and_then(_unit))
+                            .is_some_and(|(o, d)| _axes_coaxial(a_orig, a_dir, o, d, 0.1)),
+                        "bspline" | "other" | "sphere" => {
+                            // Coaxial groove corner fillet/blended surface sandwiched inside
+                            // the coaxial bore: require at least 2 adjacent faces already in
+                            // `groove_cluster` OR all neighbors are coaxial/perpendicular-plane.
+                            let adj_in_cluster = links
+                                .get(&nid)
+                                .map(|ns| {
+                                    ns.iter().filter(|id| groove_cluster.contains(id)).count()
+                                })
+                                .unwrap_or(0);
+                            adj_in_cluster >= 2
+                                || links.get(&nid).is_some_and(|ns| {
+                                    !ns.is_empty()
+                                        && ns.iter().all(|id| {
+                                            groove_cluster.contains(id)
+                                                || by_id.get(id).is_some_and(|f| {
+                                                    f.surface_type == "plane"
+                                                        && f.normal
+                                                            .and_then(_unit)
+                                                            .is_some_and(|n| {
+                                                                _dot(n, a_dir).abs() > 0.995
+                                                            })
+                                                })
+                                        })
+                                })
+                        }
+                        _ => false,
+                    };
+                    if include {
+                        added.push(nid);
+                    }
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            groove_cluster.extend(added);
+        }
+
+        excluded.extend(groove_cluster);
+    }
+
+    excluded
+}
+
+/// Compute `(depth_mm, opening_axis)` for a covered blind undercut face along its true feature /
+/// opening axis, strictly clamped to the part's physical extent along that axis (never hardcoded
+/// world Z).
+fn _undercut_depth_and_axis(
+    face: &FaceFeature,
+    geometry: &StepGeometry,
+    links: &IndexMap<i64, BTreeSet<i64>>,
+    bmin: (f64, f64, f64),
+    bmax: (f64, f64, f64),
+) -> (f64, (f64, f64, f64)) {
+    let by_id: IndexMap<i64, &FaceFeature> = geometry
+        .face_features
+        .iter()
+        .map(|f| (f.index, f))
+        .collect();
+
+    // 1. Prefer the face's own axis (cylinder/cone/torus), then plane normal, then adjacent
+    //    revolved face's axis, else the cardinal axis with shortest distance to the part bbox.
+    let chosen_dir = face
+        .axis_direction
+        .and_then(_unit)
+        .or_else(|| {
+            (face.surface_type == "plane")
+                .then(|| face.oriented_normal.or(face.normal).and_then(_unit))
+                .flatten()
+        })
+        .or_else(|| {
+            links.get(&face.index).and_then(|ns| {
+                ns.iter().find_map(|nid| {
+                    by_id
+                        .get(nid)
+                        .and_then(|nf| nf.axis_direction.and_then(_unit))
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            let candidates = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)];
+            *candidates
+                .iter()
+                .min_by(|&&a, &&b| {
+                    let (a_lo, a_hi) = _part_extent_along_axis(geometry, a, bmin, bmax);
+                    let (b_lo, b_hi) = _part_extent_along_axis(geometry, b, bmin, bmax);
+                    let da = (a_hi - _dot(face.center, a))
+                        .max(0.0)
+                        .min((_dot(face.center, a) - a_lo).max(0.0));
+                    let db = (b_hi - _dot(face.center, b))
+                        .max(0.0)
+                        .min((_dot(face.center, b) - b_lo).max(0.0));
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(&(0.0, 0.0, 1.0))
+        });
+
+    let (p_min, p_max) = _part_extent_along_axis(geometry, chosen_dir, bmin, bmax);
+    let extent = (p_max - p_min).max(0.0);
+    let c_proj = _dot(face.center, chosen_dir);
+    let d_pos = (p_max - c_proj).max(0.0);
+    let d_neg = (c_proj - p_min).max(0.0);
+    let (raw_depth, axis) = if d_pos <= d_neg {
+        (d_pos, chosen_dir)
+    } else {
+        (d_neg, _scale(chosen_dir, -1.0))
+    };
+    let clamped = raw_depth.clamp(0.0, extent).max(0.5_f64.min(extent));
+    (clamped, axis)
+}
+
 /// Detect blind narrow curved/toroidal mould cavities & covered blind undercuts that 3-axis
 /// ball/end mills cannot reach and that Sinker EDM finishes on electrically conductive materials.
 pub fn _mould_cavities(
@@ -3785,11 +4129,25 @@ pub fn _mould_cavities(
         (0.0, -1.0, 0.0),
     ];
 
+    let mut links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
+    for &(a, b) in &geometry.face_adjacency {
+        links.entry(a).or_default().insert(b);
+        links.entry(b).or_default().insert(a);
+    }
+
+    // Coaxial/axisymmetric internal grooves (e.g. O-ring grooves inside turned caps, adaptors,
+    // and hex fittings) are machined by a lathe internal grooving bar, not Sinker EDM.
+    let turned_groove_faces = _turned_internal_groove_faces(geometry, shape, probe, &links);
+
     let mut undercut_faces: BTreeSet<i64> = BTreeSet::new();
     let mut deep_fillet_faces: BTreeSet<i64> = BTreeSet::new();
     let mut face_depth: IndexMap<i64, (f64, (f64, f64, f64))> = IndexMap::new();
 
     for face in &geometry.face_features {
+        // Skip degenerate CAD intersection slivers (e.g. 0.01 mm cross-hole artifacts).
+        if face.area < 0.05 {
+            continue;
+        }
         // Skip outer boundary faces flush with the bounding box.
         let on_outer_box = (face.center.0 - bmin.0).abs() <= tol
             || (face.center.0 - bmax.0).abs() <= tol
@@ -3827,8 +4185,10 @@ pub fn _mould_cavities(
             });
 
         // 1. Blind undercut: EVERY air-side probe on the face is blocked along its outward normal
-        //    AND along all 6 cardinal axes (and is not an open angled hole).
+        //    AND along all 6 cardinal axes (and is not an open angled hole or coaxial turned
+        //    internal groove cut by a lathe grooving bar).
         let all_probes_covered = !open_along_own_axis
+            && !turned_groove_faces.contains(&face.index)
             && probes.iter().all(|&(p, normal)| {
                 shape.ray_hit(p, normal).is_some()
                     && cardinal_dirs
@@ -3836,20 +4196,16 @@ pub fn _mould_cavities(
                         .all(|&dir| shape.ray_hit(p, dir).is_some())
             });
         if all_probes_covered {
-            let depth_z = (bmax.2 - face.center.2).min(face.center.2 - bmin.2).max(0.5);
-            let axis = if (bmax.2 - face.center.2) <= (face.center.2 - bmin.2) {
-                (0.0, 0.0, 1.0)
-            } else {
-                (0.0, 0.0, -1.0)
-            };
+            let (depth, axis) = _undercut_depth_and_axis(face, geometry, &links, bmin, bmax);
             undercut_faces.insert(face.index);
-            face_depth.insert(face.index, (depth_z, axis));
+            face_depth.insert(face.index, (depth, axis));
             continue;
         }
 
         // 2. Deep narrow blind curved/toroidal mould cavity or root fillet (e.g. R0.5-R2.5 mm at
         //    deep cavity depth beyond small ball end-mill reach, such as PT-009003 & PT-009014).
-        //    Plain drillable cylinders are excluded unless tight R <= 1.0 mm fillets.
+        //    Plain full-360° drillable cylindrical holes are excluded; only partial-arc tight
+        //    R <= 1.0 mm corner fillets qualify as cylinder root fillets.
         //    Note: `geometry_loader` only populates `face.concave` for cylinders; for torus/sphere/
         //    cone/bspline faces where `face.concave` is `None`, verify concavity geometrically via
         //    the outward air-side normal hitting an opposing cavity wall (`ray_hit(p, normal)`).
@@ -3866,27 +4222,18 @@ pub fn _mould_cavities(
                 "torus" | "cone" | "sphere" | "bspline" | "other"
             ) && face.radius.is_some_and(|r| r > 0.0 && r <= 2.5))
                 || (face.surface_type == "cylinder"
-                    && face.radius.is_some_and(|r| r > 0.0 && r <= 1.0)));
+                    && face.radius.is_some_and(|r| r > 0.0 && r <= 1.0)
+                    && face.angular_span.is_none_or(|a| a < 5.0)));
         if is_tight_concave {
             let r = face.radius.unwrap_or(0.5);
             let mut best_open: Option<(f64, (f64, f64, f64))> = None;
             for &dir in &cardinal_dirs {
                 if probes.iter().any(|&(p, _)| shape.ray_hit(p, dir).is_none()) {
-                    let top = if dir.0 > 0.5 {
-                        bmax.0 - face.center.0
-                    } else if dir.0 < -0.5 {
-                        face.center.0 - bmin.0
-                    } else if dir.1 > 0.5 {
-                        bmax.1 - face.center.1
-                    } else if dir.1 < -0.5 {
-                        face.center.1 - bmin.1
-                    } else if dir.2 > 0.5 {
-                        bmax.2 - face.center.2
-                    } else {
-                        face.center.2 - bmin.2
-                    };
+                    let (p_min, p_max) = _part_extent_along_axis(geometry, dir, bmin, bmax);
+                    let extent = (p_max - p_min).max(0.0);
+                    let top = (p_max - _dot(face.center, dir)).clamp(0.0, extent);
                     if best_open.is_none_or(|(prev, _)| top < prev) {
-                        best_open = Some((top.max(0.0), dir));
+                        best_open = Some((top, dir));
                     }
                 }
             }
@@ -3902,12 +4249,6 @@ pub fn _mould_cavities(
                 }
             }
         }
-    }
-
-    let mut links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
-    for &(a, b) in &geometry.face_adjacency {
-        links.entry(a).or_default().insert(b);
-        links.entry(b).or_default().insert(a);
     }
 
     let mut out: Vec<JsonMap<String, Value>> = Vec::new();
@@ -4439,5 +4780,152 @@ mod edm_mould_tests {
                 "{name} must not emit false blind_undercut, got: {cavs:?}"
             );
         }
+    }
+
+    #[test]
+    fn turned_cap_coaxial_groove_excluded_and_undercut_depth_clamped_to_feature_axis() {
+        use crate::models::{FaceFeature, StepGeometry};
+
+        let make_face = |index: i64,
+                         surface_type: &str,
+                         area: f64,
+                         center: (f64, f64, f64),
+                         normal: Option<(f64, f64, f64)>,
+                         axis_origin: Option<(f64, f64, f64)>,
+                         axis_direction: Option<(f64, f64, f64)>,
+                         radius: Option<f64>,
+                         concave: Option<bool>,
+                         angular_span: Option<f64>| FaceFeature {
+            index,
+            surface_type: surface_type.to_string(),
+            area,
+            center,
+            orientation: 0,
+            normal,
+            oriented_normal: normal,
+            axis_origin,
+            axis_direction,
+            radius,
+            angular_span,
+            body_id: 0,
+            concave,
+            extrusion_direction: None,
+        };
+
+        // Synthetic PT-010866-like Ø26 × 8 mm turned cap whose primary axis is X (NOT world Z),
+        // so world Z extent is 26 mm while physical cap thickness along X is only 8 mm.
+        let mut geom = StepGeometry::new(std::path::PathBuf::from("cap.step"), "cap.step".to_string());
+        geom.bounds_min = Some((0.0, -13.0, -13.0));
+        geom.bounds_max = Some((8.0, 13.0, 13.0));
+        geom.face_features = vec![
+            make_face(
+                1,
+                "cylinder",
+                2.0 * std::f64::consts::PI * 13.0 * 8.0,
+                (4.0, 13.0, 0.0),
+                None,
+                Some((0.0, 0.0, 0.0)),
+                Some((1.0, 0.0, 0.0)),
+                Some(13.0),
+                Some(false),
+                Some(2.0 * std::f64::consts::PI),
+            ),
+            make_face(
+                2,
+                "cylinder",
+                2.0 * std::f64::consts::PI * 9.0 * 4.0,
+                (6.0, 9.0, 0.0),
+                Some((0.0, -1.0, 0.0)),
+                Some((0.0, 0.0, 0.0)),
+                Some((1.0, 0.0, 0.0)),
+                Some(9.0),
+                Some(true),
+                Some(2.0 * std::f64::consts::PI),
+            ),
+            make_face(
+                3,
+                "cylinder",
+                2.0 * std::f64::consts::PI * 10.5 * 2.0,
+                (3.0, 10.5, 0.0),
+                None,
+                Some((0.0, 0.0, 0.0)),
+                Some((1.0, 0.0, 0.0)),
+                Some(10.5),
+                Some(true),
+                Some(2.0 * std::f64::consts::PI),
+            ),
+            make_face(
+                4,
+                "plane",
+                90.0,
+                (4.0, 9.75, 0.0),
+                Some((-1.0, 0.0, 0.0)),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        ];
+        geom.face_adjacency = vec![(2, 4), (4, 3)];
+
+        let mut links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
+        for &(a, b) in &geom.face_adjacency {
+            links.entry(a).or_default().insert(b);
+            links.entry(b).or_default().insert(a);
+        }
+
+        // 1. Axis-aligned undercut depth on the 8 mm thick cap oriented along X must be measured
+        //    along X (<= 8.0 mm), NEVER the 13.0 mm world-Z half-diameter!
+        let (depth, axis) = _undercut_depth_and_axis(
+            &geom.face_features[2],
+            &geom,
+            &links,
+            (0.0, -13.0, -13.0),
+            (8.0, 13.0, 13.0),
+        );
+        assert!(
+            depth <= 8.0 + 1e-6 && (depth - 3.0).abs() < 1e-6,
+            "undercut depth on 8 mm X-axis cap must be 3.0 mm (<= 8.0), never world-Z 13 mm; got {depth}"
+        );
+        assert!(
+            axis.0.abs() > 0.99,
+            "undercut opening axis must follow the X bore axis, got {axis:?}"
+        );
+
+        // 2. Build a REAL 3D Ø26 × 8 mm turned cap oriented along X with a coaxial Ø18 blind
+        //    bore and a recessed Ø21 × 2 mm internal O-ring groove, proving `_mould_cavities`
+        //    emits ZERO Sinker EDM cavities (no false `covered_blind_undercut`).
+        use sc_occ::BRepAlgoAPI::BRepAlgoAPI_Cut;
+        use sc_occ::BRepPrimAPI::BRepPrimAPI_MakeCylinder;
+        use sc_occ::gp::{gp_Ax2, gp_Dir, gp_Pnt};
+        use sc_occ::STEPControl::{STEPControl_AsIs, STEPControl_Writer};
+
+        let dir_x = gp_Dir::new(1.0, 0.0, 0.0).unwrap();
+        let outer = BRepPrimAPI_MakeCylinder::new(&gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, 0.0), &dir_x).unwrap(), 13.0, 8.0)
+            .unwrap()
+            .Shape()
+            .unwrap();
+        let bore = BRepPrimAPI_MakeCylinder::new(&gp_Ax2::new(&gp_Pnt::new(2.0, 0.0, 0.0), &dir_x).unwrap(), 9.0, 7.0)
+            .unwrap()
+            .Shape()
+            .unwrap();
+        let groove = BRepPrimAPI_MakeCylinder::new(&gp_Ax2::new(&gp_Pnt::new(3.0, 0.0, 0.0), &dir_x).unwrap(), 10.5, 2.0)
+            .unwrap()
+            .Shape()
+            .unwrap();
+        let cap1 = BRepAlgoAPI_Cut::new(&outer, &bore).unwrap().Shape().unwrap();
+        let cap2 = BRepAlgoAPI_Cut::new(&cap1, &groove).unwrap().Shape().unwrap();
+        let mut writer = STEPControl_Writer::new();
+        writer.Transfer(&cap2, STEPControl_AsIs).unwrap();
+        let bytes = writer.write_to_bytes("pt010866_cap.step").unwrap();
+        let cap_geom = crate::geometry_loader::load_step_geometry_from_bytes(&bytes, "pt010866_cap.step", None)
+            .expect("load synthetic cap");
+        let cap_shape = _Shape::__init__(&cap_geom);
+        let cap_cavs = _mould_cavities(&cap_geom, &cap_shape);
+        assert!(
+            cap_cavs.is_empty(),
+            "Ø26 x 8 mm turned cap with coaxial internal O-ring groove must emit 0 Sinker EDM cavities, got: {cap_cavs:?}"
+        );
     }
 }

@@ -1372,16 +1372,11 @@ pub fn _turning_target_3d(
     let mut z_bands: Option<Vec<JsonMap<String, Value>>> = None;
     let mut final_shape: Option<TopoDS_Shape> = None;
     let mut pending: Vec<JsonMap<String, Value>> = handed_off.to_vec();
-    for rem in &attempts {
-        let (sh, pend) = heal(rem)?;
-        pending = pend;
-        if pending.is_empty() {
-            final_shape = sh;
-            break;
-        }
-    }
 
-    if !pending.is_empty() {
+    // Try fast axisymmetric section revolution and Z-banded target construction FIRST before
+    // invoking SolidCore's 3D `BRepAlgoAPI_Defeaturing`, which can hang (>180s) on intersecting
+    // cross-holes and multi-face turn-mill features (SolidCore HANG-52).
+    {
         let meets = |section: &SectionModel,
                      section_envelope: &BTreeSet<i64>,
                      face_ids: &BTreeSet<i64>|
@@ -1438,7 +1433,6 @@ pub fn _turning_target_3d(
             &gp_Dir::new(0.0, 0.0, 1.0)
                 .map_err(|e| TargetUnresolvedError::simple(e.to_string()))?,
         );
-        final_shape = None;
         let nonturned_ids: BTreeSet<i64> = by_id
             .iter()
             .filter(|(_, f)| !_turned_face(f))
@@ -1473,6 +1467,7 @@ pub fn _turning_target_3d(
                     if let Ok(rev_shape) = rev.Shape() {
                         if unresolved(&rev_shape, rem)?.is_empty() {
                             final_shape = Some(rev_shape);
+                            pending.clear();
                             break;
                         }
                     }
@@ -1498,14 +1493,27 @@ pub fn _turning_target_3d(
                     if unresolved(&banded, rem)?.is_empty() {
                         final_shape = Some(banded);
                         z_bands = Some(bands);
+                        pending.clear();
                         break;
                     }
                 }
             }
         }
-        if final_shape.is_none() {
-            return Err(failed(&pending));
+    }
+
+    if final_shape.is_none() {
+        for rem in &attempts {
+            let (sh, pend) = heal(rem)?;
+            pending = pend;
+            if pending.is_empty() {
+                final_shape = sh;
+                break;
+            }
         }
+    }
+
+    if final_shape.is_none() {
+        return Err(failed(&pending));
     }
 
     let shape = final_shape.ok_or_else(|| failed(&pending))?;

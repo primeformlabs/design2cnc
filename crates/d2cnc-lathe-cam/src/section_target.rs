@@ -1214,12 +1214,50 @@ pub fn _bridge(e: &Edge, f: &Edge) -> Option<Edge> {
             None
         };
     }
-    if !_same_line_or_circle(e, f) {
-        return None;
-    }
     let mut fset: BTreeSet<i64> = e.face_ids.iter().copied().collect();
     fset.extend(f.face_ids.iter().copied());
     let faces: Vec<i64> = fset.into_iter().collect();
+    if !_same_line_or_circle(e, f) {
+        // Also bridge a turned 90°/angled corner when a cross-hole clipped one leg right up
+        // to the corner vertex: e.g. `e` ends at the corner `p` on the backward extension of
+        // line `f`, or `f` starts at corner `q` on the forward extension of line `e`.
+        if e.kind == "line" && f.kind == "line" {
+            let g = (q.0 - p.0, q.1 - p.1);
+            let glen = sc_py::py_hypot(g.0, g.1);
+            if glen > 1e-9 {
+                let df = (f.b.0 - f.a.0, f.b.1 - f.a.1);
+                let nf = sc_py::py_hypot(df.0, df.1);
+                let on_f = nf > 1e-12
+                    && (g.0 * df.1 - g.1 * df.0).abs() <= 1e-6 * glen * nf
+                    && (g.0 * df.0 + g.1 * df.1) > 1e-9 * glen * nf;
+                let de = (e.b.0 - e.a.0, e.b.1 - e.a.1);
+                let ne = sc_py::py_hypot(de.0, de.1);
+                let on_e = ne > 1e-12
+                    && (g.0 * de.1 - g.1 * de.0).abs() <= 1e-6 * glen * ne
+                    && (g.0 * de.0 + g.1 * de.1) > 1e-9 * glen * ne;
+                if on_f || on_e {
+                    let bridge_faces = if on_f && !on_e {
+                        f.face_ids.clone()
+                    } else if on_e && !on_f {
+                        e.face_ids.clone()
+                    } else {
+                        faces
+                    };
+                    return Some(Edge {
+                        kind: "line".to_string(),
+                        a: p,
+                        b: q,
+                        c: None,
+                        radius: None,
+                        sweep: None,
+                        face_ids: bridge_faces,
+                        axis: false,
+                    });
+                }
+            }
+        }
+        return None;
+    }
     if e.kind == "line" {
         let d = (e.b.0 - e.a.0, e.b.1 - e.a.1);
         return if (q.0 - p.0) * d.0 + (q.1 - p.1) * d.1 > 1e-9 {
@@ -1884,4 +1922,56 @@ pub fn turning_target_loops(
         }
     }
     Err(ScError::custom("Unsupported", outside.unwrap_or(reason)))
+}
+
+#[cfg(test)]
+mod bridge_corner_tests {
+    use super::*;
+
+    #[test]
+    fn pt009007_bridge_closes_90deg_bore_corner_clipped_by_tangent_cross_hole() {
+        // Blind bore floor at z = -29.5 ending at the r = 2.5 corner, meeting bore cylinder wall
+        // restarting at z = -20.5 after a tangent Ø9 cross-hole clipped [-29.5, -20.5].
+        let floor = Edge {
+            kind: "line".to_string(),
+            a: (-29.5, 0.0),
+            b: (-29.5, 2.5),
+            c: None,
+            radius: None,
+            sweep: None,
+            face_ids: vec![10],
+            axis: false,
+        };
+        let bore_wall = Edge {
+            kind: "line".to_string(),
+            a: (-20.5, 2.5),
+            b: (-18.3, 2.5),
+            c: None,
+            radius: None,
+            sweep: None,
+            face_ids: vec![7],
+            axis: false,
+        };
+        let br = _bridge(&floor, &bore_wall)
+            .expect("90-degree bore corner clipped by cross-hole must bridge cleanly");
+        assert_eq!(br.a, (-29.5, 2.5));
+        assert_eq!(br.b, (-20.5, 2.5));
+        assert_eq!(br.face_ids, vec![7]);
+
+        // Unrelated OD line offset in Z at r = 17.0 must NOT bridge from (-29.5, 2.5).
+        let od_wall = Edge {
+            kind: "line".to_string(),
+            a: (-24.0, 17.0),
+            b: (-36.0, 17.0),
+            c: None,
+            radius: None,
+            sweep: None,
+            face_ids: vec![1],
+            axis: false,
+        };
+        assert!(
+            _bridge(&floor, &od_wall).is_none(),
+            "non-collinear unrelated OD edge must NOT bridge"
+        );
+    }
 }

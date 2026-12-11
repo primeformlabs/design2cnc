@@ -1313,7 +1313,7 @@ pub fn classify_geometry(
             None,
         );
     }
-    if spin_match >= 0.90 {
+    if spin_match >= 0.90 && !_is_thin_flat_plate_for_partial_spin(geometry, spin_details) {
         candidates.push(Value::Object(_candidate(
             ProcessFamily::TURN_MILL,
             spin_match,
@@ -1896,6 +1896,162 @@ pub fn _is_thin_stock(geometry: &StepGeometry, unfold_details: &JsonMap<String, 
     measured_thin_plate(geometry, unfold_details)
 }
 
+/// Reject thin flat plates (e.g. PT-010855 `202 x 171 x 10 mm`, D/L ≈ 20.2, or large flat
+/// cover plates like PT-010898 `Ø219 x 10 mm`, D/L ≈ 21.9 with no coaxial turned bores/steps)
+/// from taking the `partial_rotational_volume_overlap` (`0.90 <= spin_match < 0.97`) `turn_mill`
+/// shortcut so they fall through to `sheet_metal` / `milling` (and laser + milling routes).
+pub fn _is_thin_flat_plate_for_partial_spin(
+    geometry: &StepGeometry,
+    spin_details: &JsonMap<String, Value>,
+) -> bool {
+    let best_axis = spin_details
+        .get("best_axis")
+        .and_then(Value::as_object);
+    let axis_dir = best_axis
+        .and_then(|ba| vec3_from_val(ba.get("direction")))
+        .and_then(|d| {
+            let n = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt();
+            (n > 1e-9).then_some((d.0 / n, d.1 / n, d.2 / n))
+        });
+    let Some(axis) = axis_dir else {
+        return false;
+    };
+    let axis_origin = best_axis
+        .and_then(|ba| vec3_from_val(ba.get("origin")))
+        .or(geometry.center_of_mass)
+        .unwrap_or((0.0, 0.0, 0.0));
+
+    let mut spans: Vec<(f64, f64)> = geometry
+        .face_features
+        .iter()
+        .filter_map(|f| face_interval(geometry, f, axis))
+        .collect();
+    let pts = points(geometry);
+    if let Some(span) = interval(&pts, axis) {
+        spans.push(span);
+    }
+    if spans.is_empty() {
+        return false;
+    }
+    let lo = spans.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+    let hi = spans.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+    let length = hi - lo;
+    if length <= 0.0 || length > 25.0 {
+        return false;
+    }
+
+    // Build an orthonormal basis (u, v) perpendicular to `axis` to measure transverse plate spans.
+    let ref_v = if axis.0.abs() < 0.9 {
+        (1.0, 0.0, 0.0)
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+    let ux = axis.1 * ref_v.2 - axis.2 * ref_v.1;
+    let uy = axis.2 * ref_v.0 - axis.0 * ref_v.2;
+    let uz = axis.0 * ref_v.1 - axis.1 * ref_v.0;
+    let un = (ux * ux + uy * uy + uz * uz).sqrt();
+    if un <= 1e-9 {
+        return false;
+    }
+    let u = (ux / un, uy / un, uz / un);
+    let v = (
+        axis.1 * u.2 - axis.2 * u.1,
+        axis.2 * u.0 - axis.0 * u.2,
+        axis.0 * u.1 - axis.1 * u.0,
+    );
+
+    let (span_u, span_v) = if !pts.is_empty() {
+        let su = interval(&pts, u).map(|(a, b)| b - a).unwrap_or(0.0);
+        let sv = interval(&pts, v).map(|(a, b)| b - a).unwrap_or(0.0);
+        (su, sv)
+    } else if let Some(dims) = _bounds_dimensions(geometry) {
+        let mut sorted = dims;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        (sorted[1], sorted[2])
+    } else {
+        (0.0, 0.0)
+    };
+    let max_perp = span_u.max(span_v);
+    let min_perp = span_u.min(span_v);
+    let width = _radial_width(geometry, axis).unwrap_or(0.0).max(max_perp);
+    if width <= 0.0 {
+        return false;
+    }
+
+    let aspect = width / length;
+    if aspect < 6.0 {
+        return false;
+    }
+
+    // Check whether the outer perimeter is non-circular (aspect > 1.05, planar outer side faces,
+    // or missing a near-complete 315° coaxial outer cylinder at the outer radius).
+    let non_circular_bbox = min_perp > 1e-6 && (max_perp / min_perp) > 1.05;
+    let outer_r_threshold = 0.45 * width;
+    let coaxial_outer_cyl_span: f64 = geometry
+        .face_features
+        .iter()
+        .filter(|f| {
+            f.surface_type == "cylinder"
+                && f.concave != Some(true)
+                && f.radius.is_some_and(|r| r >= outer_r_threshold)
+                && parallel(f.axis_direction, Some(axis))
+        })
+        .map(|f| f.angular_span.unwrap_or(std::f64::consts::TAU))
+        .sum();
+    let missing_full_od = coaxial_outer_cyl_span < 1.75 * std::f64::consts::PI;
+
+    let has_planar_side_walls = geometry.face_features.iter().any(|f| {
+        f.surface_type == "plane"
+            && f.area >= 0.5 * length * length
+            && f.normal.is_some_and(|n| {
+                let d = (n.0 * axis.0 + n.1 * axis.1 + n.2 * axis.2).abs();
+                d <= 0.05
+            })
+    });
+
+    if non_circular_bbox || missing_full_od || has_planar_side_walls {
+        return true;
+    }
+
+    // Large thin flat circular plate (e.g. Ø219 x 10 mm cover plate, D/L >= 10, D >= 120 mm)
+    // with NO coaxial internal bores or turned steps on the spin axis: cut from sheet/plate
+    // and mill off-axis holes rather than turning from giant round bar.
+    if aspect >= 10.0 && width >= 120.0 {
+        let has_coaxial_turned_feature = geometry.face_features.iter().any(|f| {
+            if !matches!(f.surface_type.as_str(), "cylinder" | "cone" | "torus") {
+                return false;
+            }
+            if !parallel(f.axis_direction, Some(axis)) {
+                return false;
+            }
+            let Some(fo) = f.axis_origin else {
+                return false;
+            };
+            let dx = fo.0 - axis_origin.0;
+            let dy = fo.1 - axis_origin.1;
+            let dz = fo.2 - axis_origin.2;
+            let proj = dx * axis.0 + dy * axis.1 + dz * axis.2;
+            let perp = ((dx - proj * axis.0).powi(2)
+                + (dy - proj * axis.1).powi(2)
+                + (dz - proj * axis.2).powi(2))
+            .sqrt();
+            if perp > 0.25 {
+                return false;
+            }
+            // Exclude the single outer rim cylinder at full plate diameter.
+            let is_outer_rim = f.surface_type == "cylinder"
+                && f.concave != Some(true)
+                && f.radius.is_some_and(|r| (2.0 * r - width).abs() <= 1.0);
+            !is_outer_rim
+        });
+        if !has_coaxial_turned_feature {
+            return true;
+        }
+    }
+
+    false
+}
+
 // py: classifier/classifier.py::_flat_revolution_candidate @ e0c03a421b3d
 pub fn _flat_revolution_candidate(
     geometry: &StepGeometry,
@@ -2303,4 +2459,106 @@ pub fn _result(
     };
     res.__post_init__();
     res
+}
+
+#[cfg(test)]
+mod thin_plate_partial_spin_tests {
+    use super::*;
+    use crate::models::{FaceFeature, StepGeometry};
+
+    #[test]
+    fn pt010855_thin_flat_plate_rejected_from_partial_spin_while_turned_body_passes() {
+        let make_plane = |index: i64, area: f64, normal: (f64, f64, f64)| FaceFeature {
+            index,
+            surface_type: "plane".to_string(),
+            area,
+            center: (0.0, 0.0, 0.0),
+            orientation: 0,
+            normal: Some(normal),
+            oriented_normal: Some(normal),
+            axis_origin: None,
+            axis_direction: None,
+            radius: None,
+            angular_span: None,
+            body_id: 0,
+            concave: None,
+            extrusion_direction: None,
+        };
+
+        // Synthetic PT-010855 (front_plate): 202 x 171 x 10 mm flat plate with planar side walls.
+        let mut plate = StepGeometry::new(std::path::PathBuf::from("plate.step"), "plate.step".to_string());
+        plate.bounds_min = Some((-101.0, -85.5, 0.0));
+        plate.bounds_max = Some((101.0, 85.5, 10.0));
+        for (idx, pt) in [
+            (-101.0, -85.5, 0.0),
+            (101.0, -85.5, 0.0),
+            (101.0, 85.5, 0.0),
+            (-101.0, 85.5, 0.0),
+            (-101.0, -85.5, 10.0),
+            (101.0, -85.5, 10.0),
+            (101.0, 85.5, 10.0),
+            (-101.0, 85.5, 10.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            plate.vertex_points.insert(idx as i64, pt);
+        }
+        plate.face_features = vec![
+            make_plane(1, 202.0 * 171.0, (0.0, 0.0, 1.0)),
+            make_plane(2, 202.0 * 171.0, (0.0, 0.0, -1.0)),
+            make_plane(3, 202.0 * 10.0, (0.0, 1.0, 0.0)),
+            make_plane(4, 171.0 * 10.0, (1.0, 0.0, 0.0)),
+        ];
+        let mut plate_spin = JsonMap::new();
+        plate_spin.insert(
+            "best_axis".to_string(),
+            serde_json::json!({"direction": [0.0, 0.0, 1.0], "origin": [0.0, 0.0, 5.0]}),
+        );
+        assert!(
+            _is_thin_flat_plate_for_partial_spin(&plate, &plate_spin),
+            "202 x 171 x 10 mm flat plate must NOT route to turn_mill via partial_rotational_volume_overlap"
+        );
+
+        // Genuine stepped turned body (Ø34 x 45 mm with full 360° OD) must NOT be rejected.
+        let mut turned = StepGeometry::new(std::path::PathBuf::from("turned.step"), "turned.step".to_string());
+        turned.bounds_min = Some((-17.0, -17.0, 0.0));
+        turned.bounds_max = Some((17.0, 17.0, 45.0));
+        for (idx, pt) in [
+            (-17.0, 0.0, 0.0),
+            (17.0, 0.0, 0.0),
+            (0.0, 17.0, 45.0),
+            (0.0, -17.0, 45.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            turned.vertex_points.insert(idx as i64, pt);
+        }
+        turned.face_features = vec![FaceFeature {
+            index: 1,
+            surface_type: "cylinder".to_string(),
+            area: std::f64::consts::PI * 34.0 * 45.0,
+            center: (17.0, 0.0, 22.5),
+            orientation: 0,
+            normal: None,
+            oriented_normal: None,
+            axis_origin: Some((0.0, 0.0, 0.0)),
+            axis_direction: Some((0.0, 0.0, 1.0)),
+            radius: Some(17.0),
+            angular_span: Some(2.0 * std::f64::consts::PI),
+            body_id: 0,
+            concave: Some(false),
+            extrusion_direction: None,
+        }];
+        let mut turned_spin = JsonMap::new();
+        turned_spin.insert(
+            "best_axis".to_string(),
+            serde_json::json!({"direction": [0.0, 0.0, 1.0], "origin": [0.0, 0.0, 22.5]}),
+        );
+        assert!(
+            !_is_thin_flat_plate_for_partial_spin(&turned, &turned_spin),
+            "genuine Ø34 x 45 mm turned body must remain eligible for turn_mill"
+        );
+    }
 }

@@ -430,6 +430,55 @@ pub fn _select_run_tools(
         .iter()
         .filter_map(|f| opt_f64(f.get("z1_mm")))
         .fold(f64::NEG_INFINITY, f64::max);
+    // Collect per-step cylindrical spans from both `bores` and ID profile `cylinder` features
+    // so stepped bores represented either as multiple bore rows or as one compound bore + ID
+    // cylinder profiles resolve the narrowest step's own axial depth accurately.
+    let mut step_cyls: Vec<(f64, f64, f64)> = Vec::new();
+    for f in features {
+        if f.get("side").and_then(Value::as_str) == Some("id")
+            && f.get("kind").and_then(Value::as_str) == Some("cylinder")
+        {
+            let pts = points_zr(f);
+            if pts.len() >= 2 {
+                let z0 = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let z1 = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let rmin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let rmax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                if z1 > z0 + 1e-7 && (rmax - rmin).abs() < 1e-5 {
+                    step_cyls.push((z0, z1, 2.0 * rmin));
+                }
+            }
+        }
+    }
+    if step_cyls.is_empty() {
+        for f in &cylinders {
+            if let (Some(z0), Some(z1), Some(d)) = (
+                opt_f64(f.get("z0_mm")),
+                opt_f64(f.get("z1_mm")),
+                opt_f64(f.get("diameter_min_mm")),
+            ) {
+                if z1 > z0 + 1e-7 {
+                    step_cyls.push((z0, z1, d));
+                }
+            }
+        }
+    }
+    let narrow_lo = step_cyls
+        .iter()
+        .filter(|&&(_, _, d)| d <= diameter + 1e-5)
+        .map(|&(z0, _, _)| z0)
+        .fold(f64::INFINITY, f64::min);
+    let narrow_hi = step_cyls
+        .iter()
+        .filter(|&&(_, _, d)| d <= diameter + 1e-5)
+        .map(|&(_, z1, _)| z1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let narrow_step_depth = if narrow_lo.is_finite() && narrow_hi.is_finite() && narrow_hi > narrow_lo {
+        narrow_hi - narrow_lo
+    } else {
+        hi - lo
+    };
+    let is_stepped_bore = step_cyls.iter().any(|&(_, _, d)| d > diameter + 1e-5);
     let ids = unique_ids(&bores);
 
     let flat_bottom = bores
@@ -714,6 +763,59 @@ pub fn _select_run_tools(
                     return Ok(fallback.unwrap());
                 }
             }
+            let bar_fits_narrow = bars.iter().any(|t| {
+                q_f64(t, "min_bore_mm").is_some_and(|m| m <= diameter + 1e-8)
+                    && q_f64(t, "shank_diameter_mm").is_some_and(|s| s < diameter - 1e-8)
+            });
+            // For a stepped through-bore whose narrowest step is too small for any boring bar
+            // (e.g. a Ø2-Ø5 mm bottom through-step under a wide counterbore), do not bail out
+            // demanding a `diameter - 1.0 mm` pilot drill before trying drill-to-size + entry
+            // counter-pilot + boring bar on the wider upper bore.
+            if through && is_stepped_bore && flat_tool.is_none() && !bar_fits_narrow {
+                if let Some(sz) = _through_size_drill(
+                    features,
+                    &bores,
+                    config,
+                    machine,
+                    material,
+                    lo,
+                    hi,
+                    tolerance_grade,
+                    size_limits,
+                    general_tolerance,
+                    false,
+                )? {
+                    let sr = opt_f64(sz.get("section_radius_mm")).unwrap_or(0.0);
+                    if let Some(ef) = _bar_floor(features, &[], sr, &[]) {
+                        if ef > lo + 1e-7 && ef < hi - 1e-7 {
+                            if let Some((ep_tool, _ep_end, _ep_r, _ep_ang, _ep_bars)) =
+                                select_entry_pilot_tool(
+                                    &bores,
+                                    config,
+                                    machine,
+                                    material,
+                                    sr,
+                                    ef,
+                                    hi,
+                                    stock_front_z,
+                                    |r| bars_for(r, Some(ef)),
+                                )?
+                            {
+                                let _ = ep_tool;
+                                // Seed `drill` with the exact-size through drill so the stepped
+                                // bore path below (lines 943+) selects `sized` + `entry_pilot` +
+                                // boring bar cleanly without demanding a smaller pilot drill.
+                                if let Some(st) = sz.get("tool").and_then(Value::as_object) {
+                                    fit.push(st.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if fit.is_empty() {
+            let fallback = size_fallback(pilot)?;
             if !unqualified.is_empty() {
                 let mut best = &unqualified[0];
                 let key_fn = |item: &(JsonMap<String, Value>, bool, bool)| {
@@ -777,26 +879,61 @@ pub fn _select_run_tools(
             if let Some(fb) = fallback {
                 return Ok(fb);
             }
+            let bar_fits_narrow = bars.iter().any(|t| {
+                q_f64(t, "min_bore_mm").is_some_and(|m| m <= diameter + 1e-8)
+                    && q_f64(t, "shank_diameter_mm").is_some_and(|s| s < diameter - 1e-8)
+            });
+            let max_drill_dia = if !bar_fits_narrow {
+                diameter
+            } else {
+                (diameter - 2.0 * BORING_ALLOWANCE_MM).max(0.0)
+            };
+            let use_step_depth = is_stepped_bore
+                && narrow_step_depth > 1e-6
+                && narrow_step_depth < (hi - lo) - 1e-6;
+            let reported_depth = if use_step_depth {
+                narrow_step_depth
+            } else {
+                hi - lo
+            };
             let mut vals = JsonMap::new();
             vals.insert("bore_diameter_mm".to_string(), Value::from(diameter));
             vals.insert(
                 "max_drill_diameter_mm".to_string(),
-                Value::from(diameter - 1.0),
+                Value::from(max_drill_dia),
             );
-            vals.insert("hole_depth_mm".to_string(), Value::from(hi - lo));
+            vals.insert("hole_depth_mm".to_string(), Value::from(reported_depth));
+            if use_step_depth {
+                vals.insert("step_depth_mm".to_string(), Value::from(narrow_step_depth));
+                vals.insert("total_bore_depth_mm".to_string(), Value::from(hi - lo));
+            }
+            let message = if use_step_depth && !bar_fits_narrow {
+                format!(
+                    "Needs a {} mm turret drill for the {} mm deep bore step (overall stepped bore depth {} mm). No drill meets the diameter, depth, shank, socket, and sleeve limits.",
+                    fmt_g(max_drill_dia),
+                    fmt_g(reported_depth),
+                    fmt_g(hi - lo),
+                )
+            } else if use_step_depth {
+                format!(
+                    "Needs a turret drill at most {} mm in diameter for the {} mm deep bore step (overall stepped bore depth {} mm). No drill meets the diameter, depth, shank, socket, and sleeve limits.",
+                    fmt_g(max_drill_dia),
+                    fmt_g(reported_depth),
+                    fmt_g(hi - lo),
+                )
+            } else {
+                format!(
+                    "Needs a turret drill at most {} mm in diameter with at least {} mm usable depth. No drill meets the diameter, depth, shank, socket, and sleeve limits.",
+                    fmt_g(max_drill_dia),
+                    fmt_g(reported_depth),
+                )
+            };
             let mut b = JsonMap::new();
             b.insert(
                 "code".to_string(),
                 Value::String("tool_missing_for_feature".to_string()),
             );
-            b.insert(
-                "message".to_string(),
-                Value::String(format!(
-                    "Needs a turret drill at most {} mm in diameter with at least {} mm usable depth. No drill meets the diameter, depth, shank, socket, and sleeve limits.",
-                    fmt_g(diameter - 1.0),
-                    fmt_g(hi - lo),
-                )),
-            );
+            b.insert("message".to_string(), Value::String(message));
             b.insert("feature_ids".to_string(), Value::Array(ids));
             b.insert(
                 "detail".to_string(),
@@ -4302,6 +4439,78 @@ mod tests {
         assert!(
             corners.is_empty(),
             "sub-0.1 um degenerate bore wall must emit zero step corners, got: {corners:?}"
+        );
+    }
+
+    #[test]
+    fn pt010931_stepped_bore_never_requests_1mm_drill_for_full_44p2mm_length() {
+        crate::init_runtime_hooks();
+        let machine = load_machine(GENERIC_LATHE_ID).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "316L", "iso_group": "M"});
+
+        // 1. PT-010931-like stepped through-bore: 44.2 mm overall with a 2.0 mm deep Ø2.0 mm
+        //    bottom step under a 42.2 mm deep Ø22.755 mm entry bore. Must NEVER fail with
+        //    drill_unavailable demanding Ø1.0 mm x 44.2 mm.
+        let features = stepped_through_bore_features(-44.2, -42.2, 0.0, 2.0, 22.755);
+        let (_selected, blockers, _hole) = select_hole_tools(
+            &features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !blockers.iter().any(|b| {
+                b.get("detail").and_then(Value::as_str) == Some("drill_unavailable")
+                    && b.get("values")
+                        .and_then(|v| v.get("hole_depth_mm"))
+                        .and_then(Value::as_f64)
+                        .is_some_and(|d| d > 40.0)
+            }),
+            "PT-010931 stepped bore must never demand a 44.2 mm drill for a 2.0 mm step, got: {blockers:?}"
+        );
+
+        // 2. When no turret drill fits an unboreable narrow step (Ø0.8 mm x 2.0 mm under a
+        //    42.2 mm deep Ø22.755 mm entry bore), drill_unavailable must report the step's
+        //    actual drill-to-size diameter (0.8 mm) and step depth (2.0 mm), NOT full 44.2 mm.
+        let tiny_features = stepped_through_bore_features(-44.2, -42.2, 0.0, 0.8, 22.755);
+        let (_sel2, blk2, _h2) = select_hole_tools(
+            &tiny_features,
+            &config,
+            &machine,
+            &material,
+            0.0,
+            "standard",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let blk = blk2
+            .iter()
+            .find(|b| b.get("detail").and_then(Value::as_str) == Some("drill_unavailable"))
+            .unwrap_or_else(|| panic!("expected drill_unavailable blocker, got: {blk2:?}"));
+        let vals = blk["values"].as_object().unwrap();
+        let max_d = vals["max_drill_diameter_mm"].as_f64().unwrap();
+        let depth = vals["hole_depth_mm"].as_f64().unwrap();
+        let total = vals["total_bore_depth_mm"].as_f64().unwrap();
+        assert!(
+            (max_d - 0.8).abs() < 1e-6,
+            "unboreable Ø0.8 step must request Ø0.8 drill-to-size, NOT d - 1.0; got {max_d}"
+        );
+        assert!(
+            (depth - 2.0).abs() < 1e-6,
+            "stepped bore must report 2.0 mm narrow-step depth, NOT full 44.2 mm length; got {depth}"
+        );
+        assert!(
+            (total - 44.2).abs() < 1e-6,
+            "total_bore_depth_mm should preserve 44.2 mm overall bore depth; got {total}"
         );
     }
 }

@@ -1119,3 +1119,188 @@ fn issue_2307_split_coaxial_through_cross_hole_plans_full_depth_and_marks_both_f
     }
 }
 
+/// Audit Bug #4 (PT-010841): laser-cut blank (`stock.source == "laser_blank"`) credits outer
+/// laser profile scrap and full-thickness through-holes, and `profile_pocket` operations carrying
+/// `feature_ids` without explicit `cx`/`cy` resolve each residual counterbore at its true B-Rep
+/// position — while keeping pure milling's strict 1% / 500 mm^3 guard 100% intact.
+#[test]
+fn audit_bug4_laser_blank_and_feature_id_residual_pockets_balance_without_weakening_pure_milling() {
+    // 50 x 40 x 4 mm plate with a 10 x 10 mm corner cutout (laser-cut outer blank),
+    // a through-hole Ø6 at (15, 10), and a Ø10 x 1.5 mm counterbore centered at (15, 10)
+    // addressed solely via `feature_ids: ["F_CB"]` (like PT-010841 `op17_laser_residual_01`).
+    let outer_area = 50.0 * 40.0 - 10.0 * 10.0; // 1900 mm^2
+    let through_area = std::f64::consts::PI * 3.0 * 3.0;
+    let cb_annulus_area = std::f64::consts::PI * (5.0 * 5.0 - 3.0 * 3.0);
+    let part_vol = (outer_area - through_area) * 4.0 - cb_annulus_area * 1.5;
+
+    let circle_pts = |cx: f64, cy: f64, r: f64| -> Vec<Value> {
+        (0..32)
+            .map(|k| {
+                let th = 2.0 * std::f64::consts::PI * (k as f64) / 32.0;
+                json!([cx + r * th.cos(), cy + r * th.sin()])
+            })
+            .collect()
+    };
+    let skin_outer = json!([
+        [-25.0, -20.0],
+        [25.0, -20.0],
+        [25.0, 10.0],
+        [15.0, 10.0],
+        [15.0, 20.0],
+        [-25.0, 20.0],
+    ]);
+    let part = json!({
+        "bounding_box": {"x_min": -25.0, "x_max": 25.0, "y_min": -20.0, "y_max": 20.0, "z_min": 0.0, "z_max": 4.0},
+        "volume": part_vol,
+        "volume_is_exact": true,
+        "faces": [
+            {
+                "id": "F_BOT", "type": "plane", "axis": "z", "side": "-Z", "outward_side": "-Z",
+                "outward_normal": {"x": 0.0, "y": 0.0, "z": -1.0}, "coordinate": 0.0,
+                "bbox": {"x_min": -25.0, "x_max": 25.0, "y_min": -20.0, "y_max": 20.0, "z_min": 0.0, "z_max": 0.0},
+                "loops": [
+                    {"is_outer": true, "points": skin_outer},
+                    {"is_outer": false, "points": circle_pts(15.0, -5.0, 3.0)}
+                ]
+            },
+            {
+                "id": "F_TOP", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 4.0,
+                "bbox": {"x_min": -25.0, "x_max": 25.0, "y_min": -20.0, "y_max": 20.0, "z_min": 4.0, "z_max": 4.0},
+                "loops": [
+                    {"is_outer": true, "points": skin_outer},
+                    {"is_outer": false, "points": circle_pts(15.0, -5.0, 5.0)}
+                ]
+            },
+            {
+                "id": "F_CB", "type": "plane", "axis": "z", "side": "+Z", "outward_side": "+Z",
+                "outward_normal": {"x": 0.0, "y": 0.0, "z": 1.0}, "coordinate": 2.5,
+                "bbox": {"x_min": 10.0, "x_max": 20.0, "y_min": -10.0, "y_max": 0.0, "z_min": 2.5, "z_max": 2.5},
+                "loops": [
+                    {"is_outer": true, "points": circle_pts(15.0, -5.0, 5.0)},
+                    {"is_outer": false, "points": circle_pts(15.0, -5.0, 3.0)}
+                ]
+            }
+        ]
+    });
+    let laser_review = json!({
+        "stock": {
+            "source": "laser_blank",
+            "length": 50.0, "width": 40.0, "height": 4.0,
+            "outline_mm": [[-25.0, -20.0], [25.0, -20.0], [25.0, 10.0], [15.0, 10.0], [15.0, 20.0], [-25.0, 20.0]],
+            "datums": {"stock_center_offset_mm": 0.0}
+        },
+        "finished_envelope": {"length": 50.0, "width": 40.0, "height": 4.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 2.0}},
+        "operations": [
+            {
+                "id": "op17_laser_residual_01", "operation_type": "profile_pocket", "status": "ready",
+                "feature_ids": ["F_CB"],
+                "params": {"face_selector": ">Z", "depth": 1.5, "length": 10.0, "width": 10.0, "source": "through_profile_residual"}
+            }
+        ]
+    });
+    let doc = build_step_document(&laser_review, &part, None).unwrap();
+    let fast = fast_review_check(&laser_review, &part, None).unwrap();
+    let unexp = fast.volume_balance["unexplained_mm3"].as_f64().unwrap();
+    let share = fast.volume_balance["unexplained_share"].as_f64().unwrap();
+    assert!(
+        unexp.abs() < 20.0 && share.abs() < 0.02,
+        "laser_blank + feature_ids counterbore must balance cleanly, got unexp={unexp}, share={share}, doc={}",
+        doc["unexplained_mm3"]
+    );
+    assert_eq!(doc["unexplained_mm3"], fast.volume_balance["unexplained_mm3"]);
+
+    // Pure milling review (`source != "laser_blank"`, no `turn_*` ops) on the EXACT SAME part
+    // without envelope/hole ops MUST still fail the strict 1% / 500 mm^3 guard!
+    let pure_mill_review = json!({
+        "stock": {"source": "finished_bbox_allowance", "length": 54.0, "width": 44.0, "height": 6.0, "datums": {"stock_center_offset_mm": 0.0}},
+        "finished_envelope": {"length": 50.0, "width": 40.0, "height": 4.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 2.0}},
+        "operations": [
+            {"id": "op10_face", "operation_type": "face_mill", "status": "ready", "feature_ids": [], "params": {"face_selector": ">Z", "depth": 1.0}},
+            {"id": "op12_bot", "operation_type": "face_mill", "status": "ready", "feature_ids": [], "params": {"face_selector": "<Z", "depth": 1.0}}
+        ]
+    });
+    let pure_fast = fast_review_check(&pure_mill_review, &part, None).unwrap();
+    assert!(
+        pure_fast.volume_balance["unexplained_mm3"].as_f64().unwrap() > UNEXPLAINED_MM3_LIMIT
+            && pure_fast.volume_balance["unexplained_share"].as_f64().unwrap() > UNEXPLAINED_SHARE_LIMIT,
+        "pure milling strict 1% / 500 mm^3 unexplained-stock guard MUST NOT be weakened: {}",
+        pure_fast.volume_balance
+    );
+}
+
+/// Audit Bug #4 (PT-010822 & PT-010877): `turning_prisms` credits coaxial internal cones,
+/// `turned_profile` OD rings over `span`, and preserves coaxial external islands inside face grooves.
+#[test]
+fn audit_bug4_turn_mill_coaxial_internal_cone_and_turned_profile_balance_volume() {
+    // Ø40 x 20 mm turned bar (z = 0..20) with:
+    // - Upper boss (z = 10..20) turned to Ø24 (`turned_profile` `turned_radius = 12.0`),
+    // - Coaxial internal taper cone (z = 0..10, Ø16 -> Ø12, frustum),
+    // - Coaxial face groove (z = 0..2, inner boss Ø20 `F_EXT`, outer groove wall Ø30 `F_INT`).
+    let cyl_lo = std::f64::consts::PI * 20.0 * 20.0 * 10.0;
+    let cyl_hi = std::f64::consts::PI * 12.0 * 12.0 * 10.0;
+    let cone_vol = (std::f64::consts::PI * 10.0 / 3.0) * (8.0 * 8.0 + 8.0 * 6.0 + 6.0 * 6.0);
+    let groove_vol = std::f64::consts::PI * (15.0 * 15.0 - 10.0 * 10.0) * 2.0;
+    let part_vol = cyl_lo + cyl_hi - cone_vol - groove_vol;
+
+    let part = json!({
+        "bounding_box": {"x_min": -20.0, "x_max": 20.0, "y_min": -20.0, "y_max": 20.0, "z_min": 0.0, "z_max": 20.0},
+        "volume": part_vol,
+        "volume_is_exact": true,
+        "faces": [
+            {
+                "id": "F_CONE", "type": "cone", "material_side": "internal",
+                "analytic_geometry": {
+                    "axis_direction": [0.0, 0.0, -1.0],
+                    "axis_origin_mm": [0.0, 0.0, 10.0],
+                    "open_direction": [0.0, 0.0, -1.0],
+                    "axial_range_mm": [0.0, 10.0],
+                    "major_diameter_mm": 16.0,
+                    "minor_diameter_mm": 12.0
+                }
+            },
+            {
+                "id": "F_EXT", "type": "cylinder", "material_side": "external",
+                "analytic_geometry": {
+                    "axis_direction": [0.0, 0.0, 1.0],
+                    "axis_origin_mm": [0.0, 0.0, 0.0],
+                    "axial_range_mm": [0.0, 2.0],
+                    "radius_mm": 10.0
+                }
+            },
+            {
+                "id": "F_INT", "type": "cylinder", "material_side": "internal",
+                "analytic_geometry": {
+                    "axis_direction": [0.0, 0.0, 1.0],
+                    "axis_origin_mm": [0.0, 0.0, 0.0],
+                    "axial_range_mm": [0.0, 2.0],
+                    "radius_mm": 15.0
+                }
+            }
+        ]
+    });
+    let review = json!({
+        "stock": {"axis": "Z", "diameter": 44.0, "length": 44.0, "width": 44.0, "height": 22.0, "stock_form": "round_bar", "datums": {"stock_center_offset_mm": 0.0}},
+        "finished_envelope": {"length": 40.0, "width": 40.0, "height": 20.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 10.0}},
+        "operations": [
+            {
+                "id": "op20_turn_finish_profile", "operation_type": "turn_finish_profile", "status": "ready",
+                "params": {"axis": "Z", "profile_points": [{"x": -10.0, "radius": 20.0}, {"x": 0.0, "radius": 20.0}, {"x": 10.0, "radius": 12.0}]}
+            },
+            {
+                "id": "op45_turned_profile", "operation_type": "turned_profile", "status": "ready",
+                "params": {"axis": "z", "approach": "end", "face_selector": ">Z", "span": [10.0, 20.0], "turned_radius": 12.0}
+            }
+        ]
+    });
+    let doc = build_step_document(&review, &part, None).unwrap();
+    let fast = fast_review_check(&review, &part, None).unwrap();
+    let unexp = fast.volume_balance["unexplained_mm3"].as_f64().unwrap();
+    let share = fast.volume_balance["unexplained_share"].as_f64().unwrap();
+    assert!(
+        unexp.abs() < 250.0 && share.abs() < UNEXPLAINED_SHARE_LIMIT,
+        "turn_mill cone + turned_profile + face-groove island must balance within 1% / 250 mm^3, got unexp={unexp}, share={share}"
+    );
+    assert_eq!(doc["unexplained_mm3"], fast.volume_balance["unexplained_mm3"]);
+}
+

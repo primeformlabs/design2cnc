@@ -1986,9 +1986,52 @@ pub fn step_regions(
             entries.push(params.clone());
         }
         for entry in &entries {
-            let mut outline = match _outline(entry, frame, Some(axis))? {
-                Some(outline) => outline,
-                None => continue,
+            let has_explicit_xy = truthy(get(entry, "profile"))
+                || _number(get(entry, "cx")).is_some()
+                || _number(get(entry, "cy")).is_some();
+            let mut outline = if !has_explicit_xy && entries.len() == 1 {
+                let mut f_shapes: Vec<Shape> = vec![];
+                for fid_val in as_list(get(row, "feature_ids")) {
+                    let fid = py_str(fid_val);
+                    let Some(face) = faces.get(&fid) else { continue };
+                    if get_str(face, "type") == Some("plane") && _face_matches_axis(face, axis) {
+                        if let Some(poly) = _face_outer(faces, face, axis)? {
+                            if !poly.is_empty()? && poly.area()? > EPS {
+                                f_shapes.push(poly);
+                            }
+                        }
+                    } else if get_str(face, "type") == Some("cylinder") {
+                        let ag = or(get(face, "analytic_geometry"), &NONE);
+                        let dir = as_list(or(get(ag, "axis_direction"), &NONE));
+                        let orig = as_list(or(get(ag, "axis_origin_mm"), &NONE));
+                        if let Some(r) = _number(get(ag, "radius_mm")) {
+                            if r > EPS
+                                && dir.len() == 3
+                                && orig.len() == 3
+                                && (py_float(&dir[ix(axis)?])?.abs() - 1.0).abs() <= 1e-3
+                            {
+                                let (u, v) = plane(axis)?;
+                                let cu = py_float(&orig[ix(u)?])?;
+                                let cv = py_float(&orig[ix(v)?])?;
+                                f_shapes.push(rc(rc(Geometry::point(cu, cv)?)
+                                    .buffer(r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?));
+                            }
+                        }
+                    }
+                }
+                if !f_shapes.is_empty() {
+                    geo::unary_union(&f_shapes)?
+                } else {
+                    match _outline(entry, frame, Some(axis))? {
+                        Some(outline) => outline,
+                        None => continue,
+                    }
+                }
+            } else {
+                match _outline(entry, frame, Some(axis))? {
+                    Some(outline) => outline,
+                    None => continue,
+                }
             };
             let i = ix(axis)?;
             let plane_mm = _number(get(entry, "floor_plane_mm"));
@@ -2462,6 +2505,100 @@ pub fn _coaxial(face: &Value, along: &str, centre: (f64, f64)) -> ScResult<Optio
     Ok(Some(radius))
 }
 
+/// Pre-milling removal prisms from a laser-cut blank (`stock.source == "laser_blank"`).
+/// Credits only the outer laser-cut scrap outside `stock.outline_mm` and full-thickness
+/// through-openings that appear on both top and bottom plate skins; never fires for pure milling.
+pub fn laser_blank_prisms(review: &Value, faces: &PartFaces, frame: &Frame) -> ScResult<Vec<Prism>> {
+    let stock = or(get(review, "stock"), &NONE);
+    if get_str(stock, "source") != Some("laser_blank") {
+        return Ok(vec![]);
+    }
+    let axis = "z";
+    let i = ix(axis)?;
+    let (z_lo, z_hi) = (frame.low[i], frame.high[i]);
+    if z_hi - z_lo <= EPS {
+        return Ok(vec![]);
+    }
+    let mut prisms: Vec<Prism> = vec![];
+    let outline_pts = _from_centre(get(stock, "outline_mm"), frame, axis)?;
+    if outline_pts.len() >= 3 {
+        let blank = rc(rc(Geometry::polygon(&outline_pts, &[])?)
+            .buffer(0.0, 16, Cap::Round, Join::Round, 5.0)?);
+        if !blank.is_empty()? && blank.area()? > EPS {
+            let outer_scrap = rc(frame.section(axis)?.difference(&blank)?);
+            if !outer_scrap.is_empty()? && outer_scrap.area()? > EPS {
+                prisms.push(Prism::__init__(axis, outer_scrap, z_lo, z_hi, false, None));
+            }
+        }
+    }
+    let tol = 0.05;
+    let mut bot_holes: Vec<Shape> = vec![];
+    let mut top_holes: Vec<Shape> = vec![];
+    for face in faces.faces.values() {
+        if get_str(face, "type") != Some("plane") || !_face_matches_axis(face, axis) {
+            continue;
+        }
+        let Some(level) = _face_level(face, axis) else { continue };
+        if (level - frame.part_low[i]).abs() <= tol {
+            bot_holes.extend(_inner_rings(face)?);
+        } else if (level - frame.part_high[i]).abs() <= tol {
+            top_holes.extend(_inner_rings(face)?);
+        }
+    }
+    if !bot_holes.is_empty() && !top_holes.is_empty() {
+        let bot_u = geo::unary_union(&bot_holes)?;
+        let top_u = geo::unary_union(&top_holes)?;
+        let through_holes = rc(bot_u.intersection(&top_u)?);
+        if !through_holes.is_empty()? && through_holes.area()? > EPS {
+            prisms.push(Prism::__init__(axis, through_holes, z_lo, z_hi, false, None));
+        }
+    }
+    try_filter(prisms, |prism| Ok(prism.high - prism.low > EPS && !prism.shape.is_empty()?))
+}
+
+fn _coaxial_cone(face: &Value, along: &str, centre: (f64, f64)) -> ScResult<Option<(f64, f64, f64, f64)>> {
+    if !py_eq(get(face, "type"), &json!("cone")) {
+        return Ok(None);
+    }
+    let geometry = or(get(face, "analytic_geometry"), &NONE);
+    let direction = as_list(or(get(geometry, "axis_direction"), &NONE));
+    let origin = as_list(or(get(geometry, "axis_origin_mm"), &NONE));
+    let span = as_list(or(get(geometry, "axial_range_mm"), &NONE));
+    let (Some(d_maj), Some(d_min)) = (
+        _number(get(geometry, "major_diameter_mm")),
+        _number(get(geometry, "minor_diameter_mm")),
+    ) else {
+        return Ok(None);
+    };
+    if direction.len() != 3 || origin.len() != 3 || span.len() != 2 || d_maj <= EPS {
+        return Ok(None);
+    }
+    let i = ix(along)?;
+    if (py_float(&direction[i])?.abs() - 1.0).abs() > 1e-3 {
+        return Ok(None);
+    }
+    let (u, v) = plane(along)?;
+    if py_hypot(py_float(&origin[ix(u)?])? - centre.0, py_float(&origin[ix(v)?])? - centre.1) > 0.05 {
+        return Ok(None);
+    }
+    let (z0, z1) = (py_float(&span[0])?, py_float(&span[1])?);
+    if z1 - z0 <= EPS {
+        return Ok(None);
+    }
+    let open = as_list(or(get(geometry, "open_direction"), &NONE));
+    let open_pos = if open.len() == 3 {
+        py_float(&open[i]).unwrap_or(1.0) >= 0.0
+    } else {
+        true
+    };
+    let (r0, r1) = if open_pos {
+        (d_min / 2.0, d_maj / 2.0)
+    } else {
+        (d_maj / 2.0, d_min / 2.0)
+    };
+    Ok(Some((z0, z1, r0, r1)))
+}
+
 // py: backend/app/services/milling_step_document.py::turning_prisms @ 5387e5da929a
 pub fn turning_prisms(operations: &[Value], faces: &PartFaces, frame: &Frame) -> ScResult<Vec<Prism>> {
     let along = match frame.along {
@@ -2517,19 +2654,106 @@ pub fn turning_prisms(operations: &[Value], faces: &PartFaces, frame: &Frame) ->
             }
         }
     }
+    // Credit turned OD stock removed outside `turned_radius` over `span` for `turned_profile`
+    // milling handoffs (e.g. hex/flat bosses turned round before milling flats).
+    for row in operations {
+        if get_str(row, "operation_type") != Some("turned_profile") {
+            continue;
+        }
+        let params = or(get(row, "params"), &NONE);
+        let op_axis = get_str(params, "axis").map(|s| s.to_lowercase());
+        if op_axis.as_deref() != Some(along) {
+            continue;
+        }
+        let Some(turned_r) = _number(get(params, "turned_radius")).filter(|r| *r > EPS) else {
+            continue;
+        };
+        let span = as_list(get(params, "span"));
+        if span.len() != 2 {
+            continue;
+        }
+        let (Ok(s0), Ok(s1)) = (py_float(&span[0]), py_float(&span[1])) else {
+            continue;
+        };
+        let (a, b) = (pmin(s0, s1), pmax(s0, s1));
+        if b - a <= EPS {
+            continue;
+        }
+        let ring = rc(section.difference(&rc(rc(Geometry::point(centre.0, centre.1)?)
+            .buffer(turned_r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?))?);
+        if ring.area()? > EPS {
+            prisms.push(Prism::__init__(along, ring, a, b, false, None));
+        }
+    }
+    // Collect coaxial external cylinders so internal face-groove rings do not erase inner bosses.
+    let mut ext_cyls: Vec<(f64, f64, f64)> = vec![];
     for face in faces.faces.values() {
-        let radius = _coaxial(face, along, centre)?;
-        let span = as_list(or(get(or(get(face, "analytic_geometry"), &NONE), "axial_range_mm"), &NONE));
-        if let Some(radius) = radius {
-            if radius != 0.0 && py_eq(get(face, "material_side"), &json!("internal")) && span.len() == 2 {
-                prisms.push(Prism::__init__(
-                    along,
-                    rc(rc(Geometry::point(centre.0, centre.1)?).buffer(radius, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?),
-                    py_float(&span[0])?,
-                    py_float(&span[1])?,
-                    false,
-                    None,
-                ));
+        if py_eq(get(face, "material_side"), &json!("external")) {
+            if let Some(radius) = _coaxial(face, along, centre)? {
+                let span = as_list(or(get(or(get(face, "analytic_geometry"), &NONE), "axial_range_mm"), &NONE));
+                if radius > EPS && span.len() == 2 {
+                    let (z0, z1) = (py_float(&span[0])?, py_float(&span[1])?);
+                    if z1 - z0 > EPS {
+                        ext_cyls.push((radius, z0, z1));
+                    }
+                }
+            }
+        }
+    }
+    for face in faces.faces.values() {
+        if !py_eq(get(face, "material_side"), &json!("internal")) {
+            continue;
+        }
+        if let Some(radius) = _coaxial(face, along, centre)? {
+            let span = as_list(or(get(or(get(face, "analytic_geometry"), &NONE), "axial_range_mm"), &NONE));
+            if radius > EPS && span.len() == 2 {
+                let (z0, z1) = (py_float(&span[0])?, py_float(&span[1])?);
+                if z1 - z0 <= EPS {
+                    continue;
+                }
+                let mut cuts: Vec<f64> = vec![z0, z1];
+                for &(er, ez0, ez1) in &ext_cyls {
+                    if er < radius - EPS && ez1 > z0 + EPS && ez0 < z1 - EPS {
+                        cuts.push(ez0.clamp(z0, z1));
+                        cuts.push(ez1.clamp(z0, z1));
+                    }
+                }
+                cuts.sort_by(|a, b| a.total_cmp(b));
+                let outer_disk = rc(rc(Geometry::point(centre.0, centre.1)?)
+                    .buffer(radius, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?);
+                for seg in cuts.windows(2) {
+                    let (a, b) = (seg[0], seg[1]);
+                    if b - a <= EPS {
+                        continue;
+                    }
+                    let mid = 0.5 * (a + b);
+                    let island_r = ext_cyls
+                        .iter()
+                        .filter(|&&(er, ez0, ez1)| er < radius - EPS && ez0 <= mid && mid <= ez1)
+                        .map(|&(er, _, _)| er)
+                        .fold(0.0_f64, f64::max);
+                    let shape = if island_r > EPS {
+                        rc(outer_disk.difference(&rc(rc(Geometry::point(centre.0, centre.1)?)
+                            .buffer(island_r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?))?)
+                    } else {
+                        outer_disk.clone()
+                    };
+                    if shape.area()? > EPS {
+                        prisms.push(Prism::__init__(along, shape, a, b, false, None));
+                    }
+                }
+            }
+        } else if let Some((z0, z1, r0, r1)) = _coaxial_cone(face, along, centre)? {
+            let count = if (r1 - r0).abs() <= EPS { 1 } else { TAPER_BANDS };
+            for index in 0..count {
+                let a = z0 + (z1 - z0) * index as f64 / count as f64;
+                let b = z0 + (z1 - z0) * (index + 1) as f64 / count as f64;
+                let radius = r0 + (r1 - r0) * (index as f64 + 0.5) / count as f64;
+                if radius > EPS {
+                    let disk = rc(rc(Geometry::point(centre.0, centre.1)?)
+                        .buffer(radius, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?);
+                    prisms.push(Prism::__init__(along, disk, a, b, false, None));
+                }
             }
         }
     }
@@ -2718,6 +2942,23 @@ pub fn build_step_document(review: &Value, part: &Value, edm_features: Option<&V
         edm.push((feature, wire_edm_prisms(feature, &faces, Some(frame_rot))?));
     }
     let operations = as_list(or(get(review, "operations"), &NONE));
+    let laser_cut = laser_blank_prisms(review, &faces, &frame)?;
+    let mut laser_removed: Vec<Band> = vec![];
+    for prism in &laser_cut {
+        laser_removed.extend(ledger.take(prism)?);
+    }
+    if !laser_removed.is_empty() {
+        number += 1;
+        steps.push(_region_step(
+            number,
+            "laser",
+            "Laser cut the blank profile",
+            "laser",
+            "laser",
+            Some("z"),
+            &_merge_bands(laser_removed)?,
+        )?);
+    }
     let turned = turning_prisms(operations, &faces, &frame)?;
     let mut removed: Vec<Band> = vec![];
     for prism in &turned {
@@ -3486,6 +3727,9 @@ pub fn fast_review_check(
         edm.push((feature, wire_edm_prisms(feature, &faces, Some(frame_rot))?));
     }
     let operations = as_list(or(get(review, "operations"), &NONE));
+    for prism in &laser_blank_prisms(review, &faces, &frame)? {
+        let _ = ledger.take(prism)?;
+    }
     for prism in &turning_prisms(operations, &faces, &frame)? {
         let _ = ledger.take(prism)?;
     }

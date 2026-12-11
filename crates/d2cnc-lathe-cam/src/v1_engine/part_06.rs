@@ -5965,15 +5965,27 @@ pub fn _run(
 
     #[cfg(feature = "full-3d-sim")]
     {
-    report(&mut progress, "simulate", 45.0)?;
-    let executed = run_common_pipeline(
-        &geometry,
-        &common_request,
-        true,
-        None,
-        false,
-        planning_geometry.as_ref(),
-    )?;
+    // If plan_only (`planned_run`) already failed during motion planning with zero planned
+    // motions, running full 3D simulation on the identical request will hit the exact same
+    // planning error after wasting tens of seconds on 3D solid setup. Reuse it directly.
+    let executed = if let Some(pr) = planned_run.filter(|pr| {
+        pr.get("issues")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+            && crate::v1_engine::extract_planned_motions(pr).is_empty()
+    }) {
+        pr
+    } else {
+        report(&mut progress, "simulate", 45.0)?;
+        run_common_pipeline(
+            &geometry,
+            &common_request,
+            true,
+            None,
+            false,
+            planning_geometry.as_ref(),
+        )?
+    };
 
     if !threads.is_empty() {
         if let Some(Value::Object(ver)) = result.get_mut("verification") {
