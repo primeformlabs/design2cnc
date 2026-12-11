@@ -16,7 +16,7 @@ use serde_json::Value;
 // py-diff: rc76 prunes redundant side-setup level_rough ops after EDM handover (thin-wall Wire EDM handoff).
 // py-diff: rc78 adds ClearNC v0.19.1 real-crib helical thread milling fallback for un-tappable holes.
 // py-diff: rc80 integrates #2307 lathe CAM & 7 milling CAM/placement fixes so cached plans recompute.
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-09.rc80";
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-11.rc81";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
