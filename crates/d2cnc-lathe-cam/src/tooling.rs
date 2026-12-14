@@ -121,6 +121,7 @@ pub fn evaluate_tool_requirements(
             mat_ok,
         );
     }
+    const LIMIT_EPS: f64 = 1e-6;
     for (field, needed_key) in [
         ("max_depth_mm", "depth_mm"),
         ("reach_mm", "reach_mm"),
@@ -136,7 +137,7 @@ pub fn evaluate_tool_requirements(
                     finite(&l.value)
                         && l.value
                             .as_f64()
-                            .is_some_and(|lv| lv >= needed.as_f64().unwrap())
+                            .is_some_and(|lv| lv + LIMIT_EPS >= needed.as_f64().unwrap())
                 });
             require(&format!("{field}_unresolved_or_exceeded"), cond);
         }
@@ -150,7 +151,7 @@ pub fn evaluate_tool_requirements(
                 finite(&l.value)
                     && l.value
                         .as_f64()
-                        .is_some_and(|lv| lv > 0.0 && lv <= entry.unwrap().as_f64().unwrap())
+                        .is_some_and(|lv| lv > 0.0 && lv <= entry.unwrap().as_f64().unwrap() + LIMIT_EPS)
             });
         require("minimum_bore_unresolved_or_incompatible", cond);
     }
@@ -162,7 +163,7 @@ pub fn evaluate_tool_requirements(
                 finite(&c.value)
                     && c.value
                         .as_f64()
-                        .is_some_and(|cv| cv > 0.0 && cv <= width.as_f64().unwrap())
+                        .is_some_and(|cv| cv > 0.0 && cv <= width.as_f64().unwrap() + LIMIT_EPS)
             });
         require("cutting_width_unresolved_or_incompatible", cond);
     }
@@ -1026,4 +1027,88 @@ pub fn _suitability(
         Value::String(evidence.to_string()),
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::part_grooves::_groove;
+    use crate::resource_adapters::adapt_tool;
+
+    fn grooving_blade_3mm() -> ToolContract {
+        let row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "groover-3mm",
+            "role": "od_groove",
+            "groove_width_mm": 3.0,
+            "max_depth_mm": 10.0,
+            "reach_mm": 20.0,
+            "min_bore_mm": 12.0,
+            "materials": ["steel"],
+            "reference_point": "tip_center",
+            "cutting_polygon": [[-1.5, 0.0], [1.5, 0.0], [1.5, 10.0], [-1.5, 10.0]],
+            "holder_zr_mm": [[-2.0, 10.0], [2.0, 10.0], [2.0, 30.0], [-2.0, 30.0]]
+        }))
+        .unwrap();
+        adapt_tool(&row, "test", "verified", None, None)
+    }
+
+    #[test]
+    fn relief_groove_float_subtraction_and_3mm_blade_fit_pt011907() {
+        // Reproduce PT-011907: 3.0 mm DIN 509 Form E relief groove where IEEE-754 subtraction
+        // `z1 - z0` across a power-of-two exponent boundary drops below 3.0 (e.g. 2.9999999999999964
+        // or PT-011907's 2.999999999999993 = 3.0 - 7.1e-15).
+        let z_wall = -31.999999999999989_f64;
+        let width = 3.0_f64;
+        let z_other = z_wall - width;
+        assert!(z_wall - z_other < 3.0, "expected IEEE-754 float subtraction drift < 3.0");
+
+        let mut cyl = JsonMap::new();
+        cyl.insert("feature_id".to_string(), Value::String("cyl:0".to_string()));
+        cyl.insert(
+            "points_zr".to_string(),
+            serde_json::json!([[z_wall, 10.0], [-57.0, 10.0]]),
+        );
+        let mut wall = JsonMap::new();
+        wall.insert("feature_id".to_string(), Value::String("wall:0".to_string()));
+        let groove = _groove(&cyl, &wall, (z_wall, 10.0), width, 9.7, "relief_groove", JsonMap::new())
+            .expect("_groove must succeed");
+        assert_eq!(
+            groove.get("width_mm").and_then(Value::as_f64),
+            Some(3.0),
+            "_groove must preserve exact requested width_mm without float subtraction drift"
+        );
+
+        let tool = grooving_blade_3mm();
+        // Direct regression: even when caller passes drifted 2.999999999999993, evaluate_tool_requirements passes.
+        let mut req_drifted = JsonMap::new();
+        req_drifted.insert("material".to_string(), Value::String("steel".to_string()));
+        req_drifted.insert("groove_width_mm".to_string(), Value::from(2.999999999999993_f64));
+        req_drifted.insert("depth_mm".to_string(), Value::from(10.0 + 1e-12));
+        req_drifted.insert("reach_mm".to_string(), Value::from(20.0 + 1e-12));
+        req_drifted.insert("entry_diameter_mm".to_string(), Value::from(12.0 - 1e-12));
+        let eval_ok = evaluate_tool_requirements(&tool, &req_drifted);
+        assert_eq!(
+            eval_ok.get("ok").and_then(Value::as_bool),
+            Some(true),
+            "3.0 mm blade must fit 3.0 mm relief groove within 1e-6 float tolerance: {eval_ok:?}"
+        );
+
+        // Genuine mismatch (blade 3.0 mm > groove 2.95 mm) must still be rejected.
+        let mut req_narrow = JsonMap::new();
+        req_narrow.insert("material".to_string(), Value::String("steel".to_string()));
+        req_narrow.insert("groove_width_mm".to_string(), Value::from(2.95_f64));
+        let eval_fail = evaluate_tool_requirements(&tool, &req_narrow);
+        assert_eq!(eval_fail.get("ok").and_then(Value::as_bool), Some(false));
+        let codes: Vec<&str> = eval_fail
+            .get("issues")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|i| i.as_object()?.get("code")?.as_str())
+            .collect();
+        assert!(
+            codes.contains(&"cutting_width_unresolved_or_incompatible"),
+            "expected cutting_width_unresolved_or_incompatible, got {codes:?}"
+        );
+    }
 }

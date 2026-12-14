@@ -799,7 +799,7 @@ impl MachiningGeometryPlanBuilder {
                 }
             }
             if !overridden_keys.is_empty() {
-                let existing_pairs = _thread_holes(&threads, &hole_refs);
+                let existing_pairs = _thread_holes_with_faces(&threads, &hole_refs, &part_faces);
                 let mut kept_threads: Vec<Value> = Vec::new();
                 for (thread, linked) in existing_pairs {
                     let matched_overridden = linked
@@ -814,9 +814,9 @@ impl MachiningGeometryPlanBuilder {
             }
         }
         let threads = threads;
-        let mut thread_keys = _thread_hole_keys(&threads, &hole_refs);
+        let mut thread_keys = _thread_hole_keys_with_faces(&threads, &hole_refs, &part_faces);
         thread_keys.extend(intent_tapped_hole_keys.iter().cloned());
-        let mut tap_drills = _tap_drill_diameters(&threads, &hole_refs);
+        let mut tap_drills = _tap_drill_diameters_with_faces(&threads, &hole_refs, &part_faces);
         for (key, drill) in intent_tap_drills {
             tap_drills.insert(key, drill);
         }
@@ -1600,6 +1600,14 @@ impl MachiningGeometryPlanBuilder {
         // py-fn: build.hole_through
         let hole_through = |hole: &Value| -> bool {
             plan_features.get(&key_str(hole)).map_or(false, |feature| truthy(get(feature, "through")))
+        };
+        let hole_far_end_open = |hole: &Value| -> bool {
+            plan_features
+                .get(&key_str(hole))
+                .map_or(false, |feature| truthy(get(feature, "through")) || truthy(get(feature, "far_end_open")))
+        };
+        let hole_far_clearance = |hole: &Value| -> Option<f64> {
+            plan_features.get(&key_str(hole)).and_then(|feature| _number(get(feature, "far_clearance_mm")))
         };
 
         // py-fn: build.face_depth
@@ -2528,7 +2536,7 @@ impl MachiningGeometryPlanBuilder {
         }
 
         let mut threads_by_face: IndexMap<String, Vec<Value>> = IndexMap::new();
-        for (position, (thread, hole)) in _thread_holes(&threads, &hole_refs).into_iter().enumerate() {
+        for (position, (thread, hole)) in _thread_holes_with_faces(&threads, &hole_refs, &part_faces).into_iter().enumerate() {
             let index = position + 1;
             if !internal_thread(thread) {
                 continue;
@@ -2592,7 +2600,16 @@ impl MachiningGeometryPlanBuilder {
                 set(&mut item_value, "cy", num_f(cy));
                 set(&mut item_value, "hole_id", json!(key));
                 set(&mut item_value, "drill_mm", opt_f(tap_drills.get(&key).copied()));
-                set(&mut item_value, "through", json!(hole_through(hole)));
+                let is_through = hole_through(hole);
+                let is_through_wall = !is_through && hole_far_end_open(hole);
+                set(&mut item_value, "through", json!(is_through));
+                if is_through_wall {
+                    set(&mut item_value, "through_wall", json!(true));
+                    set(&mut item_value, "far_end_open", json!(true));
+                    if let Some(clearance) = hole_far_clearance(hole) {
+                        set(&mut item_value, "far_clearance_mm", num_f(clearance));
+                    }
+                }
                 set(&mut item_value, "hole_depth", opt_f(hole_depth));
                 set(&mut item_value, "entry_plane_mm", opt_f(entry));
                 // A blind thread as deep as its hole is as deep as the tap goes (d2o#2061, milling_tapping.made_thread).
@@ -2607,7 +2624,7 @@ impl MachiningGeometryPlanBuilder {
                     "{}|{}|{}",
                     sc_py::py_upper(&py_str(or(get(feature, "size"), &json!("")))),
                     py_repr(get(feature, "thread_pitch")),
-                    truthy(get(feature, "through"))
+                    crate::milling_tapping::thread_is_open_exit(feature)
                 );
                 groups.entry(key).or_default().push(feature.clone());
             }
@@ -2650,6 +2667,13 @@ impl MachiningGeometryPlanBuilder {
                 op.preview_mode = "symbolic".into();
                 op.geometry_source = "thread_requirement_linked_hole".into();
                 op.can_affect_final_shape = false;
+                if face == "unknown" {
+                    let note = "One or more threads could not be linked to a specific hole setup face; defaulted to >Z.";
+                    op.coverage_note = json!(note);
+                    if !limitations.iter().any(|l| l.as_str() == Some(note)) {
+                        limitations.push(json!(note));
+                    }
+                }
                 operations.push(op);
             }
         }

@@ -886,7 +886,7 @@ fn _fast_quote_tapping_row(
         let lead = nz(_number(get(&tap_vals, "lead_length_mm"))).unwrap_or(3.0 * pitch);
         let hole_depth = nz(_number(get(&thread, "hole_depth"))).unwrap_or(diameter * 2.0);
         let mut depth = nz(_number(get(&thread, "depth"))).unwrap_or(hole_depth);
-        if truthy(get(&thread, "depth_assumed")) && !truthy(get(&thread, "through")) {
+        if truthy(get(&thread, "depth_assumed")) && !crate::milling_tapping::thread_is_open_exit(&thread) {
             if let Some(fitted) = blind_thread_depth(Some(hole_depth), Some(pitch), Some(diameter), Some(lead)) {
                 depth = py_min2(depth, fitted);
             }

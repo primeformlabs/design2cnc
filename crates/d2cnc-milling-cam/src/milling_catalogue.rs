@@ -1574,7 +1574,7 @@ pub fn tap_cutter(threads: &Value, cutters: Option<&[Value]>, material: Option<&
     let iso = catalogue_tool_group(&family);
     let mut fitting: Vec<&Value> = Vec::new();
     let mut reasons: Vec<(i64, String)> = Vec::new();
-    let through = items.iter().all(|item| truthy(get(item, "through")));
+    let through = items.iter().all(|item| crate::milling_tapping::thread_is_open_exit(item));
     for cutter in &taps {
         // The assumed depth of a thread is what this tap reaches (B6, d2o#2122 open 2: not the fixed 3 x D).
         let mut found: Option<String> = None;

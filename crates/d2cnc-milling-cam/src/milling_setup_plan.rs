@@ -398,6 +398,8 @@ pub struct _Requirement {
     pub toleranced: bool,
     pub thread: bool,
     pub through: Option<bool>,
+    pub far_end_open: Option<bool>,
+    pub far_clearance_mm: Option<f64>,
     pub note: Value,
     pub axial_range: Value,
 }
@@ -433,6 +435,8 @@ impl _Requirement {
             toleranced,
             thread,
             through,
+            far_end_open: None,
+            far_clearance_mm: None,
             note,
             axial_range,
         }
@@ -894,9 +898,142 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
         (is_blocked, outer_bound)
     };
 
+    let far_end_clearance_3d = |effective_end: f64, sign: i64| -> Option<f64> {
+        let sign_f = sign as f64;
+        let dir = [sign_f * a_hat[0], sign_f * a_hat[1], sign_f * a_hat[2]];
+        let p_end = axis_point(effective_end);
+        let mut min_clear = f64::INFINITY;
+        for face in faces {
+            if !is_dict(face) || in_ids(face) {
+                continue;
+            }
+            let ftype = get_str(face, "type");
+            if ftype == Some("cylinder") {
+                let Some((cx_a, cy_a, cz_a)) = _unit_vector(get(face, "axis")) else { continue };
+                let c_axis = [cx_a, cy_a, cz_a];
+                let analytic = get(face, "analytic_geometry");
+                let cyl_r = _number(get(analytic, "radius_mm"))
+                    .or_else(|| _number(get(face, "diameter")).map(|d| d * 0.5))
+                    .unwrap_or(0.0);
+                if cyl_r <= 0.0 {
+                    continue;
+                }
+                if _dot3(c_axis, a_hat).abs() > 0.999 && get_str(face, "material_side") == Some("internal") {
+                    if cyl_r * 2.0 < diameter - POSITION_TOLERANCE_MM {
+                        if let Some((a, b, mid)) = _cyl_axial_span_3d(face, a_hat, cyl_r * 2.0) {
+                            let rel = [mid[0] - origin[0], mid[1] - origin[1], mid[2] - origin[2]];
+                            let along = _dot3(rel, a_hat);
+                            let perp = (_dot3(rel, rel) - along * along).max(0.0).sqrt();
+                            if perp <= 0.25 {
+                                let abuts = if sign > 0 {
+                                    a <= effective_end + POSITION_TOLERANCE_MM && b > effective_end + POSITION_TOLERANCE_MM
+                                } else {
+                                    b >= effective_end - POSITION_TOLERANCE_MM && a < effective_end - POSITION_TOLERANCE_MM
+                                };
+                                if abuts {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if _dot3(c_axis, a_hat).abs() > 0.02 {
+                    continue;
+                }
+                let Some(cyl_o) = _point3(get(analytic, "axis_origin_mm")).or_else(|| _point3(get(face, "center"))) else {
+                    continue;
+                };
+                let Some((blo, bhi)) = _bbox3(face) else { continue };
+                let mut c_lo = f64::INFINITY;
+                let mut c_hi = f64::NEG_INFINITY;
+                for xi in [blo[0], bhi[0]] {
+                    for yi in [blo[1], bhi[1]] {
+                        for zi in [blo[2], bhi[2]] {
+                            let proj = _dot3([xi, yi, zi], c_axis);
+                            c_lo = c_lo.min(proj);
+                            c_hi = c_hi.max(proj);
+                        }
+                    }
+                }
+                let h_c = _dot3(p_end, c_axis);
+                if h_c < c_lo - POSITION_TOLERANCE_MM || h_c > c_hi + POSITION_TOLERANCE_MM {
+                    continue;
+                }
+                let w_vec = [
+                    c_axis[1] * a_hat[2] - c_axis[2] * a_hat[1],
+                    c_axis[2] * a_hat[0] - c_axis[0] * a_hat[2],
+                    c_axis[0] * a_hat[1] - c_axis[1] * a_hat[0],
+                ];
+                let rel = [p_end[0] - cyl_o[0], p_end[1] - cyl_o[1], p_end[2] - cyl_o[2]];
+                let offset = _dot3(rel, w_vec).abs();
+                if offset >= cyl_r - POSITION_TOLERANCE_MM {
+                    continue;
+                }
+                let delta = (cyl_r * cyl_r - offset * offset).max(0.0).sqrt();
+                let t_cyl = _dot3(cyl_o, a_hat);
+                let wall = t_cyl + sign_f * delta;
+                let beyond = (wall - effective_end) * sign_f;
+                if beyond > 0.6 {
+                    let hit_pt = axis_point(wall);
+                    let in_box = hit_pt[0] >= blo[0] - 0.5
+                        && hit_pt[0] <= bhi[0] + 0.5
+                        && hit_pt[1] >= blo[1] - 0.5
+                        && hit_pt[1] <= bhi[1] + 0.5
+                        && hit_pt[2] >= blo[2] - 0.5
+                        && hit_pt[2] <= bhi[2] + 0.5;
+                    if in_box {
+                        min_clear = min_clear.min(beyond);
+                    }
+                }
+            } else if ftype == Some("plane") {
+                let Some((nx, ny, nz)) = _unit_vector(get(face, "normal")).or_else(|| _unit_vector(get(face, "outward_normal"))) else {
+                    continue;
+                };
+                let n = [nx, ny, nz];
+                let denom = _dot3(n, dir);
+                if denom.abs() < 0.05 {
+                    continue;
+                }
+                let Some(center) = _point3(get(face, "center")) else { continue };
+                let Some((blo, bhi)) = _bbox3(face) else { continue };
+                let dist = _dot3([center[0] - p_end[0], center[1] - p_end[1], center[2] - p_end[2]], n) / denom;
+                if dist < -POSITION_TOLERANCE_MM {
+                    continue;
+                }
+                let hit = [p_end[0] + dist * dir[0], p_end[1] + dist * dir[1], p_end[2] + dist * dir[2]];
+                if hit[0] >= blo[0] - POSITION_TOLERANCE_MM
+                    && hit[0] <= bhi[0] + POSITION_TOLERANCE_MM
+                    && hit[1] >= blo[1] - POSITION_TOLERANCE_MM
+                    && hit[1] <= bhi[1] + POSITION_TOLERANCE_MM
+                    && hit[2] >= blo[2] - POSITION_TOLERANCE_MM
+                    && hit[2] <= bhi[2] + POSITION_TOLERANCE_MM
+                {
+                    if _plane_covers_3d(face, hit, n) == Some(false) {
+                        continue;
+                    }
+                    if dist <= 0.6 {
+                        if denom < -0.5 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    min_clear = min_clear.min(dist);
+                }
+            }
+        }
+        if min_clear.is_finite() && min_clear > POSITION_TOLERANCE_MM {
+            Some(min_clear)
+        } else {
+            None
+        }
+    };
+
     let mut directions: Vec<Value> = Vec::new();
     let mut approach_planes = Dict::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut cavity_open_ends = 0usize;
+    let mut cavity_clearance: Option<f64> = None;
     for (end, open_end, sign, sel) in [
         (high, open_high, 1i64, &pos_sel),
         (low, open_low, -1i64, &neg_sel),
@@ -907,6 +1044,10 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
         }
         let (is_blocked, outer_bound) = blocked_ray(open_end, sign);
         if is_blocked {
+            if let Some(clear) = far_end_clearance_3d(open_end, sign) {
+                cavity_open_ends += 1;
+                cavity_clearance = Some(cavity_clearance.map_or(clear, |prev| py_min2(prev, clear)));
+            }
             notes.push(format!("Material covers the {sel} end of the hole."));
             continue;
         }
@@ -916,14 +1057,22 @@ fn indexed_hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
     if directions.is_empty() {
         notes.push("No open end of the angled hole can be reached along its axis.".to_string());
     }
+    let far_end_open = directions.len() == 2 || (directions.len() == 1 && cavity_open_ends == 1);
     let note = notes.join(" ");
-    Ok(json!({
+    let mut out = json!({
         "directions": directions,
         "indexed": true,
         "axial_range_mm": [num_f(py_round(low, 4)), num_f(py_round(high, 4))],
         "approach_planes": Value::Object(approach_planes),
+        "far_end_open": far_end_open,
         "note": if note.is_empty() { Value::Null } else { Value::String(note) }
-    }))
+    });
+    if let Some(clear) = cavity_clearance.filter(|_| far_end_open && directions.len() == 1) {
+        if let Value::Object(map) = &mut out {
+            map.insert("far_clearance_mm".into(), num_f(py_round(clear, 4)));
+        }
+    }
+    Ok(out)
 }
 
 // py: backend/app/services/milling_setup_plan.py::hole_access @ 3677a352c833
@@ -1304,8 +1453,164 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
         }
     }
 
+    // When an open (unclosed) hole end is blocked externally by a far wall (e.g. a radial cross-hole
+    // breaking into an internal bore inside a flanged shaft), verify it is not capped by a planar
+    // shoulder or narrower coaxial step at `effective_end`, and return the open cavity clearance to
+    // the nearest solid wall along `sign`.
+    let far_end_clearance = |effective_end: f64, sign: i64| -> ScResult<Option<f64>> {
+        let sign_f = sign as f64;
+        let opp_prefix = if sign > 0 { "-" } else { "+" };
+        let rim_r = (diameter / 2.0) * 0.85;
+        let mut rim_pts = Vec::with_capacity(9);
+        rim_pts.push((u, v));
+        for k in 0..8 {
+            let theta = (k as f64) * std::f64::consts::FRAC_PI_4;
+            rim_pts.push((u + rim_r * theta.cos(), v + rim_r * theta.sin()));
+        }
+
+        let mut min_clear = f64::INFINITY;
+        for plane in _planes(faces) {
+            if _item(plane, "axis")?.as_str() != Some(axis) {
+                continue;
+            }
+            let coord = py_float(_item(plane, "coordinate")?)?;
+            let dist = (coord - effective_end) * sign_f;
+            if dist.abs() <= POSITION_TOLERANCE_MM {
+                let side_str = py_str(or(or(get(plane, "outward_side"), get(plane, "side")), &json!("")));
+                // A plane facing into the hole (-sign) or with unknown orientation that covers the
+                // centerline or hole rim right at effective_end is a blind floor / annular shoulder.
+                if side_str.is_empty() || side_str.starts_with(opp_prefix) {
+                    for &(pu, pv) in &rim_pts {
+                        if _plane_covers(plane, pu, pv)? == Some(true) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                continue;
+            }
+            if dist > POSITION_TOLERANCE_MM {
+                let mut covers = false;
+                for &(pu, pv) in &rim_pts {
+                    if _plane_covers(plane, pu, pv)? == Some(true) {
+                        covers = true;
+                        break;
+                    }
+                }
+                if covers {
+                    min_clear = min_clear.min(dist);
+                }
+            }
+        }
+
+        let coord_of = |name: &str| if name == first { u } else { v };
+        for face in faces {
+            if !is_dict(face) || in_ids(face) || get_str(face, "type") != Some("cylinder") {
+                continue;
+            }
+            let Some((c_axis, _)) = _cardinal_axis(get(face, "axis")) else { continue };
+            let analytic = get(face, "analytic_geometry");
+            let cyl_r = or_num(
+                _number(get(analytic, "radius_mm")),
+                Some(or_num(_number(get(face, "diameter")), Some(0.0)).unwrap() / 2.0),
+            )
+            .unwrap();
+            if !num_truthy(Some(cyl_r)) || cyl_r <= 0.0 {
+                continue;
+            }
+            if c_axis == axis {
+                // Reject narrower coaxial internal cylinders abutting effective_end along sign (stepped shoulder).
+                if get_str(face, "material_side") == Some("internal") && cyl_r * 2.0 < diameter - POSITION_TOLERANCE_MM {
+                    let (cu, cv) = match get(analytic, "axis_origin_mm") {
+                        Value::Array(items) if items.len() == 3 => (_number(&items[_xyz(first)]), _number(&items[_xyz(second)])),
+                        _ => {
+                            let c = get(face, "center");
+                            (_number(get(c, first)), _number(get(c, second)))
+                        }
+                    };
+                    if let (Some(cu), Some(cv)) = (cu, cv) {
+                        if (cu - u).abs() <= POSITION_TOLERANCE_MM && (cv - v).abs() <= POSITION_TOLERANCE_MM {
+                            let axial: Vec<Option<f64>> = as_list(get(analytic, "axial_range_mm")).iter().map(_number).collect();
+                            let span = if axial.len() == 2 && axial.iter().all(|item| item.is_some()) {
+                                let (a, b) = (axial[0].unwrap(), axial[1].unwrap());
+                                Some((py_min2(a, b), py_max2(a, b)))
+                            } else {
+                                let b = get(face, "bbox");
+                                match (_number(get(b, &format!("{axis}_min"))), _number(get(b, &format!("{axis}_max")))) {
+                                    (Some(a), Some(b)) => Some((py_min2(a, b), py_max2(a, b))),
+                                    _ => None,
+                                }
+                            };
+                            if let Some((a, b)) = span {
+                                let abuts = if sign > 0 {
+                                    a <= effective_end + POSITION_TOLERANCE_MM && b > effective_end + POSITION_TOLERANCE_MM
+                                } else {
+                                    b >= effective_end - POSITION_TOLERANCE_MM && a < effective_end - POSITION_TOLERANCE_MM
+                                };
+                                if abuts {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Perpendicular cylinder (internal bore far wall or external OD wall).
+            let w_axis = ["x", "y", "z"].into_iter().find(|name| *name != axis && *name != c_axis).unwrap();
+            let origin = get(analytic, "axis_origin_mm");
+            let (c_along, c_w) = match origin {
+                Value::Array(items) if items.len() == 3 => (_number(&items[_xyz(axis)]), _number(&items[_xyz(w_axis)])),
+                _ => {
+                    let cyl_c = get(face, "center");
+                    (_number(get(cyl_c, axis)), _number(get(cyl_c, w_axis)))
+                }
+            };
+            let (Some(c_along), Some(c_w)) = (c_along, c_w) else { continue };
+            let axial: Vec<Option<f64>> = as_list(get(analytic, "axial_range_mm")).iter().map(_number).collect();
+            let box_ = get(face, "bbox");
+            let (z_lo, z_hi) = if axial.len() == 2 && axial.iter().all(|item| item.is_some()) {
+                let (a, b) = (axial[0].unwrap(), axial[1].unwrap());
+                (py_min2(a, b), py_max2(a, b))
+            } else {
+                match (_number(get(box_, &format!("{c_axis}_min"))), _number(get(box_, &format!("{c_axis}_max")))) {
+                    (Some(a), Some(b)) => (py_min2(a, b), py_max2(a, b)),
+                    _ => continue,
+                }
+            };
+            let (h_c, h_w) = (coord_of(c_axis), coord_of(w_axis));
+            if !(z_lo - POSITION_TOLERANCE_MM <= h_c && h_c <= z_hi + POSITION_TOLERANCE_MM) {
+                continue;
+            }
+            let offset = (h_w - c_w).abs();
+            if offset >= cyl_r - POSITION_TOLERANCE_MM {
+                continue;
+            }
+            let delta = py_max2(cyl_r * cyl_r - offset * offset, 0.0).sqrt();
+            let wall = c_along + sign_f * delta;
+            let dist = (wall - effective_end) * sign_f;
+            if dist <= POSITION_TOLERANCE_MM {
+                continue;
+            }
+            let (b_lo, b_hi) = (_number(get(box_, &format!("{axis}_min"))), _number(get(box_, &format!("{axis}_max"))));
+            if let (Some(b_lo), Some(b_hi)) = (b_lo, b_hi) {
+                if !(b_lo - POSITION_TOLERANCE_MM <= wall && wall <= b_hi + POSITION_TOLERANCE_MM) {
+                    continue;
+                }
+            }
+            min_clear = min_clear.min(dist);
+        }
+
+        if min_clear.is_finite() && min_clear > POSITION_TOLERANCE_MM {
+            Ok(Some(min_clear))
+        } else {
+            Ok(None)
+        }
+    };
+
     let mut directions: Vec<Value> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut cavity_open_ends = 0usize;
+    let mut cavity_clearance: Option<f64> = None;
     for (end, sign) in [(high, 1i64), (low, -1i64)] {
         let effective_end = if sign > 0 { open_high } else { open_low };
         let extended = (effective_end - end) * (sign as f64) > POSITION_TOLERANCE_MM;
@@ -1313,6 +1618,10 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
             continue;
         }
         if blocked(effective_end, sign)? {
+            if let Some(clear) = far_end_clearance(effective_end, sign)? {
+                cavity_open_ends += 1;
+                cavity_clearance = Some(cavity_clearance.map_or(clear, |prev| py_min2(prev, clear)));
+            }
             notes.push(format!(
                 "Material covers the {}{} end of the hole.",
                 if sign > 0 { "+" } else { "-" },
@@ -1325,9 +1634,21 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
     if directions.is_empty() {
         notes.push("No open end of the hole can be reached along its axis.".to_string());
     }
+    let far_end_open = directions.len() == 2 || (directions.len() == 1 && cavity_open_ends == 1);
     let note = notes.join(" ");
-    Ok(json!({"directions": directions, "axial_range_mm": [num_f(py_round(low, 4)), num_f(py_round(high, 4))],
-        "axis": axis, "note": if note.is_empty() { Value::Null } else { Value::String(note) }}))
+    let mut out = json!({
+        "directions": directions,
+        "axial_range_mm": [num_f(py_round(low, 4)), num_f(py_round(high, 4))],
+        "axis": axis,
+        "far_end_open": far_end_open,
+        "note": if note.is_empty() { Value::Null } else { Value::String(note) }
+    });
+    if let Some(clear) = cavity_clearance.filter(|_| far_end_open && directions.len() == 1) {
+        if let Value::Object(map) = &mut out {
+            map.insert("far_clearance_mm".into(), num_f(py_round(clear, 4)));
+        }
+    }
+    Ok(out)
 }
 
 // py: backend/app/services/milling_setup_plan.py::_square_planes @ 3cd2b92a83f4
@@ -1941,6 +2262,12 @@ pub fn plan_setups(
         if let Some(through) = requirement.through {
             item.insert("through".into(), json!(through));
         }
+        if let Some(far_end_open) = requirement.far_end_open {
+            item.insert("far_end_open".into(), json!(far_end_open));
+        }
+        if let Some(far_clearance) = requirement.far_clearance_mm {
+            item.insert("far_clearance_mm".into(), num_f(far_clearance));
+        }
         if truthy(&requirement.axial_range) {
             item.insert("axial_range_mm".into(), requirement.axial_range.clone());
         }
@@ -2300,6 +2627,8 @@ pub fn build_requirements(
         };
         // Both ends open: a through hole, before a countersink keeps one of the two directions.
         let through = directions.len() == 2;
+        let far_end_open = through || truthy(get(&access, "far_end_open"));
+        let far_clearance_mm = _number(get(&access, "far_clearance_mm"));
         let mut cs_sides: Vec<String> = Vec::new();
         for countersink in as_list(get(countersinks.unwrap_or(&NONE), key)) {
             let side = _countersink_face(countersink, hole, &access)?;
@@ -2339,6 +2668,8 @@ pub fn build_requirements(
             note,
             get(&access, "axial_range_mm").clone(),
         );
+        req.far_end_open = Some(far_end_open);
+        req.far_clearance_mm = far_clearance_mm;
         if let Some(planes_obj) = as_dict(get(&access, "approach_planes")) {
             for (k, v) in planes_obj {
                 if let Some(coord) = _number(v) {

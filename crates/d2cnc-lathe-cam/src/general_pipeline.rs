@@ -1975,9 +1975,10 @@ pub fn run_common_pipeline(
                                 codes.join(",")
                             )));
                         }
-                        return Err(ScError::ValueError(
-                            "tool geometry/material/access constraints unresolved".to_string(),
-                        ));
+                        return Err(ScError::ValueError(format!(
+                            "tool geometry/material/access constraints unresolved: {}",
+                            codes.join(",")
+                        )));
                     }
 
                     let init_zr = pair_f64(task.get("initial_position_zr"))?;

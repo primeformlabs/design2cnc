@@ -428,6 +428,15 @@ pub fn own_depth(thread: &Value) -> bool {
     }
 }
 
+/// True when the far end of a threaded hole breaks open into free space — either a two-sided
+/// through hole (`through`) or a single-wall cross-hole opening into an internal bore/cavity
+/// (`through_wall` / `far_end_open`).
+pub fn thread_is_open_exit(thread: &Value) -> bool {
+    truthy(get(thread, "through"))
+        || truthy(get(thread, "through_wall"))
+        || truthy(get(thread, "far_end_open"))
+}
+
 // py: backend/app/services/milling_tapping.py::made_thread @ ec466889981f
 /// The thread as the tap makes it (d2o#2061). `tap`: the tap of the plan (B6, d2o#2122 open 2): an assumed depth is
 /// at most what this tap reaches less its lead. Python default: `tap=None`.
@@ -458,7 +467,7 @@ pub fn made_thread(thread: &Value, tap: Option<&Value>) -> ScResult<Value> {
             thread.clone()
         });
     }
-    let through = truthy(get(thread, "through"));
+    let through = thread_is_open_exit(thread);
     let limit = if tap.is_some() { tap_thread_reach(tap, pitch, through) } else { None };
     if through {
         let mut reach = standard_thread_reach(diameter, pitch, true);
@@ -527,7 +536,23 @@ pub fn tap_thread_reach(tap: Option<&Value>, pitch: Option<f64>, through: bool) 
 /// Why a tap of this lead cannot cut this blind thread: the thread, the lead and the clearance below the tip need a
 /// deeper hole.
 pub fn blind_tip_refusal(thread: &Value, lead: Option<f64>) -> Option<String> {
-    if truthy(get(thread, "through")) {
+    if thread_is_open_exit(thread) {
+        if let (Some(clear), Some(hole), Some(depth), Some(lead)) = (
+            _positive(get(thread, "far_clearance_mm")),
+            _positive(get(thread, "hole_depth")),
+            _positive(get(thread, "depth")),
+            pos(lead),
+        ) {
+            let protrusion = depth + lead - hole;
+            if protrusion > clear - 1e-3 {
+                return Some(format!(
+                    "{}: the tap tip protrudes {} mm into the internal cavity, which has only {} mm clearance.",
+                    thread_words(thread),
+                    fmt_g(py_round(protrusion, 3)),
+                    fmt_g(py_round(clear, 3)),
+                ));
+            }
+        }
         return None;
     }
     let (hole, depth, lead) = (_positive(get(thread, "hole_depth")), _positive(get(thread, "depth")), pos(lead));
@@ -581,7 +606,7 @@ pub fn tap_refusal(tap: &Value, thread: &Value, iso: Option<&str>, owned: bool) 
         return Ok(Some(String::new()));
     }
     let kind = get(tap, "tap_type");
-    let through = truthy(get(thread, "through"));
+    let through = thread_is_open_exit(thread);
     if !str_in(kind, tap_order(through)) {
         if kind.as_str() == Some("spiral_point") && !through {
             return Ok(Some(format!("{words}: a spiral point tap pushes the chips into the blind hole.")));
@@ -809,7 +834,7 @@ pub fn tap_path(
     };
     let hole_depth = number(get(&thread, "hole_depth"), "pilot hole depth", true)?;
     let mut depth_value = get(&thread, "depth").clone();
-    if depth_value.is_null() && truthy(get(&thread, "through")) {
+    if depth_value.is_null() && thread_is_open_exit(&thread) {
         depth_value = num_f(hole_depth);
     }
     if depth_value.is_null() {
@@ -862,7 +887,7 @@ pub fn tap_path(
             continue;
         }
         let tap_type = get_str(&values, "tap_type").unwrap_or("").to_string();
-        if !truthy(get(&thread, "through")) && tap_type == "spiral_point" {
+        if !thread_is_open_exit(&thread) && tap_type == "spiral_point" {
             failures.push("The blind hole requires a tap suitable for blind holes.".into());
             continue;
         }
@@ -895,16 +920,20 @@ pub fn tap_path(
         }
         let lead = number(lead_value, "tap lead length", true)?;
         let mut tap_depth = depth;
-        if truthy(get(&thread, "depth_assumed")) && !truthy(get(&thread, "through")) {
+        if truthy(get(&thread, "depth_assumed")) && !thread_is_open_exit(&thread) {
             if let Some(fitted) = blind_thread_depth(Some(hole_depth), Some(pitch), Some(diameter), Some(lead)) {
                 tap_depth = py_min2(depth, fitted);
             }
         }
         let tip = entry - tap_depth - lead;
-        let through_exit = truthy(get(&thread, "through")) && pilot_bottom <= entry - hole_depth + 0.001;
+        let through_exit = thread_is_open_exit(&thread) && pilot_bottom <= entry - hole_depth + 0.001;
         // One rule with the plan check (tap_refusal): the thread, the lead and the clearance below the tip in the hole.
         let at_depth = with(&thread, &[("depth", num_f(tap_depth))]);
-        let refusal = if through_exit { None } else { blind_tip_refusal(&at_depth, Some(lead)) };
+        let refusal = if through_exit && _positive(get(&thread, "far_clearance_mm")).is_none() {
+            None
+        } else {
+            blind_tip_refusal(&at_depth, Some(lead))
+        };
         if let Some(refusal) = refusal.filter(|r| !r.is_empty()) {
             failures.push(refusal.splitn(2, ": ").last().unwrap_or("").to_string());
             continue;

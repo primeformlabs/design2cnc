@@ -43,8 +43,8 @@ pub use tapping::{
     metric_thread, minor_band, npt_thread, own_depth, parse_thread_spec, pilot_refusal,
     rigid_tapping, standard_pilot, standard_thread_reach, tap_cutting, tap_cutter, tap_kind,
     tap_life_minutes, tap_rank, tap_reach_needed, tap_refusal, tap_stroke, tap_thread_reach,
-    tap_timing, tap_values, tapping_seconds, thread_size, thread_through, thread_words,
-    TappingTiming, ThreadSpec,
+    tap_timing, tap_values, tapping_seconds, thread_is_open_exit, thread_size, thread_through,
+    thread_words, TappingTiming, ThreadSpec,
 };
 pub use time_formula::{
     closed_width, end_mills, finish_row, formula_program, level_pockets_row, pocket_row,

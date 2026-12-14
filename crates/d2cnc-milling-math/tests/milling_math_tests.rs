@@ -397,6 +397,22 @@ fn tapping_metric_imperial_npt_bsp_and_cycle_time() {
     let short_ref = blind_tip_refusal(&json!({"size": "M8", "hole_depth": 10.0, "depth": 9.0, "through": false}), Some(3.125));
     assert!(short_ref.is_some());
 
+    // Open-bore cross-hole (through_wall=true, far_clearance_mm=21.876): spiral-point allowed & no blind refusal
+    let open_bore_m4 = json!({
+        "size": "M4", "hole_depth": 11.03, "depth": 11.0625,
+        "through": false, "through_wall": true, "far_end_open": true, "far_clearance_mm": 21.876
+    });
+    let sp_m4 = tap_values(Some(&json!({"thread": "M4", "tap_type": "spiral point"}))).unwrap();
+    let made_m4 = made_thread(&open_bore_m4, Some(&sp_m4));
+    assert!(tap_refusal(&sp_m4, &made_m4, Some("P"), true).is_none());
+    assert!(blind_tip_refusal(&made_m4, Some(3.15)).is_none());
+    // Tight cavity clearance (only 0.5 mm) refuses excessive tap tip protrusion
+    let tight_bore = json!({
+        "size": "M4", "hole_depth": 10.0, "depth": 9.0,
+        "through": false, "through_wall": true, "far_clearance_mm": 0.5
+    });
+    assert!(blind_tip_refusal(&tight_bore, Some(3.15)).is_some());
+
     // Tapping seconds (with and without peck)
     let stroke = tap_stroke(8.0, 12.0, Some(2.0));
     approx(stroke, 4.0 + 12.0 + 2.0, 1e-9);

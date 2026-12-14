@@ -969,7 +969,7 @@ pub fn _groove(
     groove.insert("kind".to_string(), Value::String(kind.to_string()));
     groove.insert("z0_mm".to_string(), Value::from(z0));
     groove.insert("z1_mm".to_string(), Value::from(z1));
-    groove.insert("width_mm".to_string(), Value::from(z1 - z0));
+    groove.insert("width_mm".to_string(), Value::from(width));
     groove.insert("floor_radius_mm".to_string(), Value::from(floor_radius));
     groove.insert("radius_mm".to_string(), Value::from(point.1));
     groove.insert("depth_mm".to_string(), Value::from(point.1 - floor_radius));

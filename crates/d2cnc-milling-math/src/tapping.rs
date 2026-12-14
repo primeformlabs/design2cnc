@@ -735,6 +735,15 @@ pub fn tap_thread_reach(tap: Option<&Value>, pitch: Option<f64>, through: bool) 
     Some(round_dp(min_val - lead, 3))
 }
 
+/// True when the far end of a threaded hole breaks open into free space — either a two-sided
+/// through hole (`through`) or a single-wall cross-hole opening into an internal bore/cavity
+/// (`through_wall` / `far_end_open`).
+pub fn thread_is_open_exit(thread: &Value) -> bool {
+    thread.get("through").and_then(Value::as_bool).unwrap_or(false)
+        || thread.get("through_wall").and_then(Value::as_bool).unwrap_or(false)
+        || thread.get("far_end_open").and_then(Value::as_bool).unwrap_or(false)
+}
+
 /// The thread as the tap makes it (`milling_tapping.made_thread`).
 pub fn made_thread(thread: &Value, tap: Option<&Value>) -> Value {
     let Some(hole) = pos_num(thread.get("hole_depth")) else {
@@ -744,10 +753,7 @@ pub fn made_thread(thread: &Value, tap: Option<&Value>) -> Value {
         return thread.clone();
     }
     let (diameter, pitch) = thread_size(thread);
-    let through = thread
-        .get("through")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let through = thread_is_open_exit(thread);
     let limit = tap.and_then(|t| tap_thread_reach(Some(t), pitch, through));
     if through {
         let mut reach = standard_thread_reach(diameter, pitch, true);
@@ -805,11 +811,23 @@ pub fn made_thread(thread: &Value, tap: Option<&Value>) -> Value {
 
 /// Why a tap of this lead cannot cut this blind thread (`milling_tapping.blind_tip_refusal`).
 pub fn blind_tip_refusal(thread: &Value, lead: Option<f64>) -> Option<String> {
-    if thread
-        .get("through")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if thread_is_open_exit(thread) {
+        if let (Some(clear), Some(hole), Some(depth), Some(lead)) = (
+            pos_num(thread.get("far_clearance_mm")),
+            pos_num(thread.get("hole_depth")),
+            pos_num(thread.get("depth")),
+            pos_f64(lead),
+        ) {
+            let protrusion = depth + lead - hole;
+            if protrusion > clear - 1e-3 {
+                return Some(format!(
+                    "{}: the tap tip protrudes {} mm into the internal cavity, which has only {} mm clearance.",
+                    thread_words(thread),
+                    fmt_g(round_dp(protrusion, 3)),
+                    fmt_g(round_dp(clear, 3)),
+                ));
+            }
+        }
         return None;
     }
     let hole = pos_num(thread.get("hole_depth"))?;
@@ -882,10 +900,7 @@ pub fn tap_refusal(
         return Some(String::new());
     }
     let kind = tap.get("tap_type").and_then(Value::as_str);
-    let through = thread
-        .get("through")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let through = thread_is_open_exit(thread);
     let order = tap_order(through);
     if !kind.map_or(false, |k| order.contains(&k)) {
         if kind == Some("spiral_point") && !through {
@@ -1261,9 +1276,7 @@ pub fn tap_cutter(
             })
         });
     let iso = catalogue_tool_group(family);
-    let through = items
-        .iter()
-        .all(|item| item.get("through").and_then(Value::as_bool).unwrap_or(false));
+    let through = items.iter().all(|item| thread_is_open_exit(item));
 
     let is_cat = |c: &Value| {
         c.get("source").and_then(Value::as_str) == Some("catalogue")

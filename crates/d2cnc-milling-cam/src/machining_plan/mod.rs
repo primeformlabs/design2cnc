@@ -1294,8 +1294,191 @@ fn is_unit(direction: &Value, a: &str) -> bool {
     (or_num(_number(get(direction, a)), Some(0.0)).unwrap().abs() - 1.0).abs() < 1e-6
 }
 
+fn _thread_expected_diameters(thread: &Value) -> (Option<f64>, Option<f64>) {
+    let size = sc_py::py_upper(&py_str(or(or(get(thread, "thread_size"), get(thread, "size")), &json!(""))))
+        .replace(' ', "")
+        .replace('×', "X");
+    let base_size = size.split('X').next().unwrap_or(&size);
+    let table_drill = METRIC_THREAD_DRILLS.iter().find(|(name, _)| *name == base_size).map(|(_, drill)| *drill);
+    let drill = or_num(_number(get(thread, "drill_diameter")), table_drill);
+    let (nominal, _pitch) = crate::milling_tapping::thread_size(thread);
+    let nominal = or_num(nominal, _number(get(thread, "diameter")));
+    (drill, nominal)
+}
+
+fn _hole_axial_span(hole: &Value, axial: &str, faces: &[Value]) -> Option<(f64, f64)> {
+    let direct = as_list(get(hole, "axial_range_mm"));
+    if direct.len() == 2 {
+        if let (Some(a), Some(b)) = (_number(&direct[0]), _number(&direct[1])) {
+            return Some((py_min2(a, b), py_max2(a, b)));
+        }
+    }
+    if !faces.is_empty() {
+        let mut fids: Vec<String> = as_list(get(hole, "source_face_ids"))
+            .iter()
+            .filter(|v| truthy(v))
+            .map(py_str)
+            .collect();
+        if fids.is_empty() && truthy(get(hole, "face_id")) {
+            fids.push(py_str(get(hole, "face_id")));
+        }
+        if fids.is_empty() && truthy(get(hole, "id")) {
+            fids.push(py_str(get(hole, "id")));
+        }
+        let mut span: Option<(f64, f64)> = None;
+        for fid in &fids {
+            if let Some(pf) = faces.iter().find(|f| is_dict(f) && py_str(get(f, "id")) == *fid) {
+                let ar = as_list(get(get(pf, "analytic_geometry"), "axial_range_mm"));
+                let pair = if ar.len() == 2 {
+                    match (_number(&ar[0]), _number(&ar[1])) {
+                        (Some(a), Some(b)) => Some((py_min2(a, b), py_max2(a, b))),
+                        _ => None,
+                    }
+                } else {
+                    let fb = get(pf, "bbox");
+                    match (_number(get(fb, &format!("{axial}_min"))), _number(get(fb, &format!("{axial}_max")))) {
+                        (Some(a), Some(b)) => Some((py_min2(a, b), py_max2(a, b))),
+                        _ => None,
+                    }
+                };
+                if let Some((lo, hi)) = pair {
+                    span = Some(match span {
+                        Some((p0, p1)) => (py_min2(p0, lo), py_max2(p1, hi)),
+                        None => (lo, hi),
+                    });
+                }
+            }
+        }
+        if span.is_some() {
+            return span;
+        }
+    }
+    let hb = get(hole, "bbox");
+    if let (Some(a), Some(b)) = (_number(get(hb, &format!("{axial}_min"))), _number(get(hb, &format!("{axial}_max")))) {
+        return Some((py_min2(a, b), py_max2(a, b)));
+    }
+    None
+}
+
+fn _point_to_interval_distance(p: f64, lo: f64, hi: f64) -> f64 {
+    if p < lo {
+        lo - p
+    } else if p > hi {
+        p - hi
+    } else {
+        0.0
+    }
+}
+
+fn _disambiguate_coaxial_holes<'a>(
+    thread: &Value,
+    matches: &[&'a Value],
+    axial: Option<&str>,
+    faces: &[Value],
+) -> Option<&'a Value> {
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0]);
+    }
+
+    // Stage 1: Diameter filter — prefer holes matching thread.drill_diameter (within 0.35 mm),
+    // falling back to the minor..nominal diameter band (separates tap drills from coaxial counterbores).
+    let (expected_drill, nominal) = _thread_expected_diameters(thread);
+    let mut pool: Vec<&'a Value> = matches.to_vec();
+    if let Some(drill) = expected_drill {
+        let tight: Vec<&'a Value> = pool
+            .iter()
+            .copied()
+            .filter(|h| _number(get(h, "diameter")).is_some_and(|d| (d - drill).abs() <= 0.35))
+            .collect();
+        if !tight.is_empty() {
+            pool = tight;
+        } else if let Some(nom) = nominal {
+            let lo = py_min2(drill, nom) - 0.35;
+            let hi = py_max2(drill, nom) + 0.35;
+            let band: Vec<&'a Value> = pool
+                .iter()
+                .copied()
+                .filter(|h| _number(get(h, "diameter")).is_some_and(|d| d >= lo && d <= hi))
+                .collect();
+            if !band.is_empty() {
+                pool = band;
+            }
+        }
+    } else if let Some(nom) = nominal {
+        let lo = nom * 0.70 - 0.35;
+        let hi = nom + 0.35;
+        let band: Vec<&'a Value> = pool
+            .iter()
+            .copied()
+            .filter(|h| _number(get(h, "diameter")).is_some_and(|d| d >= lo && d <= hi))
+            .collect();
+        if !band.is_empty() {
+            pool = band;
+        }
+    }
+    if pool.len() == 1 {
+        return Some(pool[0]);
+    }
+
+    // Stage 2: Axial interval proximity / overlap along the hole axis (separates opposite radial
+    // holes +X vs -X / +Y vs -Y and axially separated coaxial holes).
+    let axial = axial?;
+    let tc = _number(get(get(thread, "center"), axial))?;
+    let t_depth = _number(get(thread, "depth")).filter(|d| *d > 0.0);
+    let (t_lo, t_hi) = match t_depth {
+        Some(d) => (tc - d * 0.5, tc + d * 0.5),
+        None => (tc, tc),
+    };
+
+    let mut scored: Vec<((f64, f64, f64), &'a Value)> = Vec::with_capacity(pool.len());
+    for hole in &pool {
+        if let Some((h_lo, h_hi)) = _hole_axial_span(hole, axial, faces) {
+            let pt_dist = _point_to_interval_distance(tc, h_lo, h_hi);
+            let overlap = (py_min2(t_hi, h_hi) - py_max2(t_lo, h_lo)).max(0.0);
+            let mid_dist = (tc - 0.5 * (h_lo + h_hi)).abs();
+            scored.push(((pt_dist, -overlap, mid_dist), *hole));
+        } else if let Some(hc) = _number(get(get(hole, "center"), axial)) {
+            let end_dist = _point_to_interval_distance(hc, t_lo, t_hi);
+            let center_dist = (hc - tc).abs();
+            scored.push(((end_dist, 0.0, center_dist), *hole));
+        }
+    }
+    if scored.len() != pool.len() || scored.len() < 2 {
+        return None;
+    }
+    scored.sort_by(|a, b| {
+        a.0 .0
+            .total_cmp(&b.0 .0)
+            .then_with(|| a.0 .1.total_cmp(&b.0 .1))
+            .then_with(|| a.0 .2.total_cmp(&b.0 .2))
+    });
+    let best = scored[0].0;
+    let second = scored[1].0;
+    let distinct = (second.0 - best.0) > 0.25
+        || ((second.0 - best.0).abs() <= 0.25 && (second.1 - best.1) > 0.25)
+        || ((second.0 - best.0).abs() <= 0.25
+            && (second.1 - best.1).abs() <= 0.25
+            && (second.2 - best.2) > 0.25);
+    if distinct {
+        Some(scored[0].1)
+    } else {
+        None
+    }
+}
+
 // py: backend/app/services/machining_plan.py::_thread_holes @ 7b53970b6e8f
 pub fn _thread_holes<'t, 'a>(threads: &'t [Value], holes: &[&'a Value]) -> Vec<(&'t Value, Option<&'a Value>)> {
+    _thread_holes_with_faces(threads, holes, &[])
+}
+
+pub fn _thread_holes_with_faces<'t, 'a>(
+    threads: &'t [Value],
+    holes: &[&'a Value],
+    faces: &[Value],
+) -> Vec<(&'t Value, Option<&'a Value>)> {
     let holes_by_id = _hole_by_id(holes);
     let mut pairs = vec![];
     for thread in threads {
@@ -1309,10 +1492,11 @@ pub fn _thread_holes<'t, 'a>(threads: &'t [Value], holes: &[&'a Value]) -> Vec<(
             let center = get(thread, "center");
             let direction = or(get(thread, "axis"), &NONE);
             let axial = ["x", "y", "z"].into_iter().find(|a| is_unit(direction, a));
-            let matches: Vec<&'a Value> = if axial.is_some()
+            let is_cardinal = axial.is_some()
                 && ["x", "y", "z"].iter().filter(|a| Some(**a) != axial).all(|a| {
                     or_num(_number(get(direction, a)), Some(0.0)).unwrap().abs() < 1e-6
-                }) {
+                });
+            let matches: Vec<&'a Value> = if is_cardinal {
                 let axial = axial.unwrap();
                 holes
                     .iter()
@@ -1335,7 +1519,7 @@ pub fn _thread_holes<'t, 'a>(threads: &'t [Value], holes: &[&'a Value]) -> Vec<(
             };
             let inside = linked.map_or(false, |l| matches.iter().any(|m| std::ptr::eq(*m, l) || py_eq(m, l)));
             if !inside {
-                linked = if matches.len() == 1 { Some(matches[0]) } else { None };
+                linked = _disambiguate_coaxial_holes(thread, &matches, if is_cardinal { axial } else { None }, faces);
             }
         }
         pairs.push((thread, linked));
@@ -1350,8 +1534,12 @@ fn internal_thread(thread: &Value) -> bool {
 
 // py: backend/app/services/machining_plan.py::_thread_hole_keys @ 2ee19abfe63f
 pub fn _thread_hole_keys(threads: &[Value], holes: &[&Value]) -> IndexSet<String> {
+    _thread_hole_keys_with_faces(threads, holes, &[])
+}
+
+pub fn _thread_hole_keys_with_faces(threads: &[Value], holes: &[&Value], faces: &[Value]) -> IndexSet<String> {
     let mut keys = IndexSet::new();
-    for (index, (thread, hole)) in _thread_holes(threads, holes).into_iter().enumerate() {
+    for (index, (thread, hole)) in _thread_holes_with_faces(threads, holes, faces).into_iter().enumerate() {
         if !internal_thread(thread) {
             continue;
         }
@@ -1365,8 +1553,12 @@ pub fn _thread_hole_keys(threads: &[Value], holes: &[&Value]) -> IndexSet<String
 // py: backend/app/services/machining_plan.py::_tap_drill_diameters @ 756d89d0806a
 /// The drill of each tapped hole: the standard tap drill of its thread, not the hole diameter in the CAD.
 pub fn _tap_drill_diameters(threads: &[Value], holes: &[&Value]) -> IndexMap<String, f64> {
+    _tap_drill_diameters_with_faces(threads, holes, &[])
+}
+
+pub fn _tap_drill_diameters_with_faces(threads: &[Value], holes: &[&Value], faces: &[Value]) -> IndexMap<String, f64> {
     let mut drills = IndexMap::new();
-    for (index, (thread, hole)) in _thread_holes(threads, holes).into_iter().enumerate() {
+    for (index, (thread, hole)) in _thread_holes_with_faces(threads, holes, faces).into_iter().enumerate() {
         let hole = match hole.filter(|h| truthy(h)) {
             Some(h) if internal_thread(thread) => h,
             _ => continue,
