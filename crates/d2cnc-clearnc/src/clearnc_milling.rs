@@ -5979,9 +5979,9 @@ mod tests {
             "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -25.0, "z_max": 0.0 },
             "operations": [
                 {
-                    "operation_type": "facing",
+                    "operation_type": "face_mill",
                     "toolpaths": [{
-                        "operation_type": "face_milling",
+                        "operation_type": "face_mill",
                         "coordinate_system": "part_mm",
                         "tool_axis": [0, 0, 1],
                         "spindle_rpm": 600.0,
@@ -5999,11 +5999,11 @@ mod tests {
                             "center_cutting": false
                         },
                         "moves": [
-                            { "type": "rapid", "position": [-50.0, -20.0, 10.0] },
-                            { "type": "linear", "position": [-50.0, -20.0, -1.0] },
-                            { "type": "linear", "position": [50.0, -20.0, -1.0] },
-                            { "type": "linear", "position": [50.0, 20.0, -1.0] },
-                            { "type": "linear", "position": [-50.0, 20.0, -1.0] }
+                            { "type": "rapid", "position": [-90.0, -20.0, 10.0] },
+                            { "type": "linear", "position": [-90.0, -20.0, -1.0] },
+                            { "type": "linear", "position": [90.0, -20.0, -1.0] },
+                            { "type": "linear", "position": [90.0, 20.0, -1.0] },
+                            { "type": "linear", "position": [-90.0, 20.0, -1.0] }
                         ]
                     }]
                 },
@@ -6106,5 +6106,11 @@ mod tests {
             "M80 shop metadata compile failed: validation={} gcode_verify={:?} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.gcode_verification, outcome.replay
         );
+        let nc = match outcome.gcode.as_ref() {
+            Some(clearnc::CompiledGcode::Single(s)) => s.clone(),
+            Some(clearnc::CompiledGcode::Setups(m)) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+            None => String::new(),
+        };
+        assert!(nc.contains("M01"), "expected M01 optional stop in compiled M80 G-code:\n{nc}");
     }
 }
