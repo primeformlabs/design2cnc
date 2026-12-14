@@ -799,6 +799,14 @@ pub fn translate_milling_program(
                     },
                     _ => "linear",
                 };
+                // Plan arcs are named looking down part +Z. A -Z setup looks from the other side,
+                // so the same arc has the opposite sense in setup-local XY. ClearNC must not flip
+                // again (`flip_arcs_on_neg_z: false`): its own contour arcs are already local.
+                let kind = match kind {
+                    "arc_cw" if setup_axis == [0, 0, -1] => "arc_ccw",
+                    "arc_ccw" if setup_axis == [0, 0, -1] => "arc_cw",
+                    other => other,
+                };
                 let (mut arc_i, mut arc_j) = (
                     m.get("i").and_then(num_f64).map(round4),
                     m.get("j").and_then(num_f64).map(round4),
