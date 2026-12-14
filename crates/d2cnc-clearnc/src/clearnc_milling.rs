@@ -1170,12 +1170,18 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     }
                 }
                 // In ClearNC, `parallels_top_z` is the Z coordinate of the top of the parallels
-                // (where the bottom of the workpiece sits = `-setup.stock_size_mm[2]`), NOT
-                // `-stock_z + parallels_height` (which would sit above the stock for tall parallels).
-                sb.workholding_vise(
-                    jaw_top_z,
-                    vise.parallels_mm.map(|_| -setup.stock_size_mm[2]),
-                );
+                // (= `-setup.stock_size_mm[2]` on Setup 1 before opposite-face stock removal).
+                // On flipped setups (`from_setup.is_some()`), earlier setups may have faced off the
+                // opposite face so the actual workpiece bottom sits higher than `-raw_stock_size_mm[2]`;
+                // omit `parallels_top_z` there so ClearNC seats the real simulated bottom directly on
+                // parallels (avoiding false CNC-SIM09 floating errors) while `max_drill_tip_z` still
+                // enforces full parallels breakthrough clearance.
+                let parallels_top_z = if setup.from_setup.is_none() {
+                    vise.parallels_mm.map(|_| -setup.stock_size_mm[2])
+                } else {
+                    None
+                };
+                sb.workholding_vise(jaw_top_z, parallels_top_z);
             } else if !setup.workholding.clamps.is_empty() {
                 // When a two-clamping M00 clamp_swap is present, declare initial stage-1 clamps
                 // in the starting keep_out so stage-1 cuts never false-collide with stage-2 clamps.
@@ -1481,6 +1487,26 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             && is_stainless
                             && matches!(t_mat, Some("hss" | "hss_oxide" | "hss_co"));
 
+                        // Determine whether an owned pilot drill will precede this drill so the
+                        // spot-drill cone diameter stays strictly smaller than the very next drill.
+                        let auto_pilot_spec = if is_hss_stainless_drill
+                            && t_mat != Some("hss_co")
+                            && t_dia >= 8.0
+                        {
+                            plan.tools
+                                .iter()
+                                .filter(|c| {
+                                    c.key != *tool
+                                        && c.clearnc_type == "twist_drill"
+                                        && c.dia_mm >= 4.0
+                                        && c.dia_mm <= t_dia * 0.78
+                                        && c.flute_len_mm + 0.5 >= depth
+                                })
+                                .max_by(|a, b| a.dia_mm.total_cmp(&b.dia_mm))
+                        } else {
+                            None
+                        };
+
                         // Auto-spot deep (> 2.2xD) plain HSS drills in SUS304 when an owned
                         // spot_drill (e.g. T06 10mm 120deg) is available in the shop crib so
                         // 118deg HSS drills never wander on entry (CNC-M14).
@@ -1500,7 +1526,12 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     })
                                     .collect();
                                 if !unspotted.is_empty() {
-                                    let spot_depth = round3((t_dia * 0.22).clamp(1.2, 2.0));
+                                    let next_dia = auto_pilot_spec.map(|p| p.dia_mm).unwrap_or(t_dia);
+                                    let half_angle_rad = (spot.tip_angle_deg.unwrap_or(120.0) * 0.5).to_radians();
+                                    let target_spot_dia = (next_dia * 0.78).min(spot.dia_mm * 0.90);
+                                    let spot_depth = round3(
+                                        (target_spot_dia / (2.0 * half_angle_rad.tan())).clamp(0.8, 1.8),
+                                    );
                                     sb.step(format!("S{n}0 - Spot Drill"), None, |st| {
                                         st.op("spot_drill", |ob| {
                                             ob.tool(&spot.key)
@@ -1522,19 +1553,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         // Auto-pilot Ø >= 8.0 mm plain HSS drills in SUS304 when a smaller owned
                         // pilot drill (e.g. Ø6.5 before Ø9.0) is present in the shop crib and
                         // these holes have not already been piloted in this setup.
-                        if is_hss_stainless_drill && t_mat != Some("hss_co") && t_dia >= 8.0 {
-                            let pilot_spec = plan
-                                .tools
-                                .iter()
-                                .filter(|c| {
-                                    c.key != *tool
-                                        && c.clearnc_type == "twist_drill"
-                                        && c.dia_mm >= 4.0
-                                        && c.dia_mm <= t_dia * 0.78
-                                        && c.flute_len_mm + 0.5 >= depth
-                                })
-                                .max_by(|a, b| a.dia_mm.total_cmp(&b.dia_mm));
-                            if let Some(pilot) = pilot_spec {
+                        if let Some(pilot) = auto_pilot_spec {
                                 let unpiloted: Vec<(f64, f64)> = pts
                                     .iter()
                                     .copied()
@@ -1576,7 +1595,6 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         drilled_xy_max_dia.push((px, py, pilot.dia_mm));
                                     }
                                 }
-                            }
                         }
 
                         let (eff_rpm, eff_feed, eff_peck) = if is_hss_stainless_drill {
