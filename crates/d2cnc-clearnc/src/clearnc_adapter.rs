@@ -1540,7 +1540,7 @@ fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
         "thread_mill".to_string()
     } else if cat.contains("ball") || lbl.contains("ball") || op.contains("surface_finish") {
         "ball_end_mill".to_string()
-    } else if cat.contains("face") || op.contains("face") {
+    } else if cat.contains("face") {
         "face_mill".to_string()
     } else if cat.contains("spot") || op.contains("spot") {
         "spot_drill".to_string()
@@ -1556,6 +1556,10 @@ fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
         "twist_drill".to_string()
     } else if cat.contains("bore") || op.contains("bore") {
         "boring_head".to_string()
+    } else if cat.contains("end_mill") || cat.contains("endmill") {
+        "flat_end_mill".to_string()
+    } else if cat.is_empty() && (op == "facing" || op.contains("face_mill") || op.starts_with("face_")) {
+        "face_mill".to_string()
     } else {
         "flat_end_mill".to_string()
     }
