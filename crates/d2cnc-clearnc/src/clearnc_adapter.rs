@@ -570,6 +570,7 @@ pub fn adapt_lathe_tooling(
             .unwrap_or(&[]);
 
         let role = resolve_lathe_tool_role(obj, aux, op_kinds, &assembly_id, tool_key.as_deref());
+        let clearnc_type = map_lathe_tool_type(&role);
 
         let station = first_pos_u64(&[
             obj.get("turret_station"),
@@ -633,7 +634,12 @@ pub fn adapt_lathe_tooling(
             aux.and_then(|a| a.get("groove_width_mm")),
             aux_vals.and_then(|v| v.get("blade_width_mm")),
         ])
-        .or_else(|| blade_width_from_cutting_outline(obj.get("cutting_outline_zr_mm")));
+        .or_else(|| {
+            blade_width_from_cutting_outline(
+                obj.get("cutting_outline_zr_mm"),
+                clearnc_type == "face_groove",
+            )
+        });
         let dia_mm = first_pos_num(&[
             obj.get("diameter_mm"),
             obj.get("drill_dia_mm"),
@@ -702,12 +708,16 @@ pub fn adapt_lathe_tooling(
         ]);
         let max_depth_mm = first_pos_num(&[
             obj.get("max_depth_mm"),
+            obj.get("max_groove_depth_mm"),
             obj.get("max_cut_depth_mm"),
             vals.and_then(|v| v.get("max_depth_mm")),
+            vals.and_then(|v| v.get("max_groove_depth_mm")),
             aux.and_then(|a| a.get("max_depth_mm")),
+            aux.and_then(|a| a.get("max_groove_depth_mm")),
             aux.and_then(|a| a.get("max_cut_depth_mm")),
             aux.and_then(|a| a.get("flute_length_mm")),
             aux_vals.and_then(|v| v.get("max_depth_mm")),
+            aux_vals.and_then(|v| v.get("max_groove_depth_mm")),
         ]);
         let pitch_mm = first_pos_num(&[
             obj.get("pitch_mm"),
@@ -725,7 +735,6 @@ pub fn adapt_lathe_tooling(
         ])
         .and_then(normalize_lathe_hand);
 
-        let clearnc_type = map_lathe_tool_type(&role);
         let base_key = format!("t{:02}_{}", station, sanitize_ident(&clearnc_type));
         let mut key = base_key.clone();
         let mut suffix = 2usize;
@@ -1164,6 +1173,7 @@ fn collect_lathe_op_kinds_by_tool(result: &Value) -> HashMap<String, Vec<String>
         else {
             continue;
         };
+        let is_face_groove = op.get("face_groove").is_some_and(|v| v.is_object());
         for id_key in ["tool_key", "tool_assembly_id", "assembly_id"] {
             if let Some(id) = op
                 .get(id_key)
@@ -1172,7 +1182,11 @@ fn collect_lathe_op_kinds_by_tool(result: &Value) -> HashMap<String, Vec<String>
                 .filter(|s| !s.is_empty())
             {
                 let entry = map.entry(id.to_string()).or_default();
-                let k = kind.to_ascii_lowercase();
+                let k = if is_face_groove {
+                    "face_groove".to_string()
+                } else {
+                    kind.to_ascii_lowercase()
+                };
                 if !entry.contains(&k) {
                     entry.push(k);
                 }
@@ -1218,6 +1232,9 @@ fn resolve_lathe_tool_role(
             }
             if matches!(k.as_str(), "thread_od" | "od_thread" | "thread") {
                 return "od_thread".to_string();
+            }
+            if matches!(k.as_str(), "groove_face" | "face_groove") {
+                return "groove_face".to_string();
             }
             if matches!(k.as_str(), "groove_id" | "id_groove") {
                 return "id_groove".to_string();
@@ -1267,6 +1284,9 @@ fn resolve_lathe_tool_role(
         if lower.contains("thread") || lower.contains("thr") {
             return "od_thread".to_string();
         }
+        if (lower.contains("groove") || lower.contains("grv")) && lower.contains("face") {
+            return "groove_face".to_string();
+        }
         if (lower.contains("groove") || lower.contains("grv")) && (lower.contains("id") || lower.contains("int")) {
             return "id_groove".to_string();
         }
@@ -1309,6 +1329,9 @@ fn resolve_lathe_tool_role(
     }
     if insert_iso.contains("ER") || holder_iso.starts_with("SER") {
         return "od_thread".to_string();
+    }
+    if holder_iso.starts_with("MGFH") || holder_iso.starts_with("HFHP") || holder_iso.starts_with("RLG123") {
+        return "groove_face".to_string();
     }
     if insert_iso.starts_with("MGMN") || insert_iso.starts_with("GDMN") || holder_iso.starts_with("MGEHR") {
         return "od_groove".to_string();
@@ -1388,6 +1411,8 @@ fn map_lathe_tool_type(role: &str) -> String {
         "id_thread".to_string()
     } else if r.contains("thread") {
         "od_thread".to_string()
+    } else if (r.contains("groove") && r.contains("face")) || r == "face_groove" {
+        "face_groove".to_string()
     } else if r.contains("groove") && (r.contains("id") || r.contains("internal")) {
         "id_groove".to_string()
     } else if r.contains("groove") {
@@ -1442,22 +1467,23 @@ fn first_nonempty_str<'a>(candidates: &[Option<&'a Value>]) -> Option<&'a str> {
     })
 }
 
-/// Extract groove/part-off blade axial width from `d2o-lathe-engine`'s `cutting_outline_zr_mm`
-/// polygon (e.g. `[[0.0, 0.0], [1.5, 0.0], [1.5, 0.4], [0.0, 0.4]]` -> `1.5mm`).
-fn blade_width_from_cutting_outline(outline: Option<&Value>) -> Option<f64> {
+/// Extract groove/part-off blade width from `d2o-lathe-engine`'s `cutting_outline_zr_mm`
+/// polygon (axial Z span for radial OD/ID/part-off blades; radial R span for axial face-grooving blades).
+fn blade_width_from_cutting_outline(outline: Option<&Value>, is_face: bool) -> Option<f64> {
     let pts = outline?.as_array()?;
     if pts.len() < 2 {
         return None;
     }
-    let mut z_min = f64::INFINITY;
-    let mut z_max = f64::NEG_INFINITY;
+    let idx = if is_face { 1 } else { 0 };
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
     for p in pts {
         let arr = p.as_array()?;
-        let z = num_opt(arr.first())?;
-        z_min = z_min.min(z);
-        z_max = z_max.max(z);
+        let v = num_opt(arr.get(idx))?;
+        lo = lo.min(v);
+        hi = hi.max(v);
     }
-    let w = z_max - z_min;
+    let w = hi - lo;
     (w.is_finite() && w > 0.05 && w <= 25.0).then_some(round3(w))
 }
 

@@ -2332,14 +2332,57 @@ pub fn run_common_pipeline(
                             opt_f64(task.get("plunge_start_radius_mm")),
                         )?;
                     } else if strategy == "face_groove" {
-                        if feature.get("kind").and_then(Value::as_str) != Some("face_groove") {
+                        let fg_feature = if feature.get("kind").and_then(Value::as_str)
+                            == Some("face_groove")
+                        {
+                            feature.clone()
+                        } else if let Some(pocket) = task
+                            .get("face_groove_pocket")
+                            .and_then(Value::as_object)
+                        {
+                            // Verify pocket bounds against the recovered annular floor feature.
+                            let pts = points_zr(&feature);
+                            if feature.get("side").and_then(Value::as_str) != Some("radial_wall")
+                                || feature.get("recognition").and_then(Value::as_str)
+                                    != Some("recognized")
+                                || pts.len() < 2
+                            {
+                                return Err(ScError::ValueError(
+                                    "annular bore face groove requires a recognized radial floor"
+                                        .to_string(),
+                                ));
+                            }
+                            let z0 = req_f64(pocket, "z0_mm")?;
+                            let z1 = req_f64(pocket, "z1_mm")?;
+                            let r_in = req_f64(pocket, "r_in_mm")?;
+                            let r_out = req_f64(pocket, "r_out_mm")?;
+                            let f_min_r =
+                                pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                            let f_max_r =
+                                pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                            if !pts.iter().all(|p| (p.0 - z0).abs() <= 1e-5)
+                                || (f_min_r - r_in).abs() > 1e-5
+                                || (f_max_r - r_out).abs() > 1e-5
+                                || z1 <= z0 + 1e-6
+                            {
+                                return Err(ScError::ValueError(
+                                    "annular bore face groove bounds differ from recovered floor"
+                                        .to_string(),
+                                ));
+                            }
+                            let mut combined = pocket.clone();
+                            if let Some(bw) = task.get("boss_wall_zr_mm") {
+                                combined.insert("boss_wall_zr_mm".to_string(), bw.clone());
+                            }
+                            combined
+                        } else {
                             return Err(ScError::ValueError(
                                 "face groove strategy requires a recognized face pocket"
                                     .to_string(),
                             ));
-                        }
+                        };
                         stream = plan_face_groove(
-                            &feature,
+                            &fg_feature,
                             tool,
                             &oid,
                             sid,

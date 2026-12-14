@@ -379,6 +379,9 @@ pub fn internal_walls(features: &[JsonMap<String, Value>]) -> BTreeSet<String> {
     for f in flat_bottom_features(features) {
         out.insert(feature_id_str(&f));
     }
+    for id in central_boss_feature_ids(features) {
+        out.insert(id);
+    }
     for f in features {
         if f.get("side").and_then(Value::as_str) == Some("radial_wall") {
             let pts = points_zr(f);
@@ -465,6 +468,392 @@ pub fn flat_bottom_features(features: &[JsonMap<String, Value>]) -> Vec<JsonMap<
         })
         .cloned()
         .collect()
+}
+
+/// Geometry and recovered profile features of an integral raised central stop boss
+/// closing the bottom of a blind bore (`PT-012493`, `8812`).
+#[derive(Debug, Clone)]
+pub struct BlindBoreCentralBoss {
+    pub back: bool,
+    pub z_floor: f64,
+    pub z_boss: f64,
+    pub z_open: f64,
+    pub r_boss_top: f64,
+    pub r_boss_base: f64,
+    pub r_floor_outer: f64,
+    pub boss_top: Option<JsonMap<String, Value>>,
+    pub boss_walls: Vec<JsonMap<String, Value>>,
+    pub annular_floor: JsonMap<String, Value>,
+    /// Ordered meridian polyline from `(z_boss, r_boss_top)` down to `(z_floor, r_boss_base)`.
+    pub boss_wall_zr: Vec<(f64, f64)>,
+}
+
+impl BlindBoreCentralBoss {
+    pub fn all_feature_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(self.boss_walls.len() + 2);
+        ids.push(feature_id_str(&self.annular_floor));
+        for w in &self.boss_walls {
+            ids.push(feature_id_str(w));
+        }
+        if let Some(ref top) = self.boss_top {
+            ids.push(feature_id_str(top));
+        }
+        ids
+    }
+}
+
+/// Detect a closed blind-bore bottom formed by an annular floor plus a raised central stop boss
+/// whose top face closes on the spindle axis (`R = 0`).
+///
+/// Preserves strict safety: returns `None` if the annular floor does not join the bore bottom,
+/// if any boss wall undercuts inward, if the boss does not close on `R = 0`, or if the boss
+/// protrudes to/beyond the bore opening (handled instead as a front-face recess).
+pub fn find_blind_bore_central_boss(
+    features: &[JsonMap<String, Value>],
+    bores: &[JsonMap<String, Value>],
+) -> Option<BlindBoreCentralBoss> {
+    let blind: Vec<JsonMap<String, Value>> = bores
+        .iter()
+        .filter(|f| {
+            f.get("kind").and_then(Value::as_str) == Some("bore")
+                && f.get("topology").and_then(Value::as_str) == Some("blind")
+        })
+        .cloned()
+        .collect();
+    if blind.is_empty()
+        || blind
+            .iter()
+            .any(|f| opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0) < 1e-7)
+    {
+        return None;
+    }
+    let back = blind.iter().all(|f| openings_vec(f) == vec![-1]);
+    let front = blind.iter().all(|f| openings_vec(f) == vec![1]);
+    if !front && !back {
+        return None;
+    }
+    let dir = if back { -1.0 } else { 1.0 };
+    let z_floor = if back {
+        blind
+            .iter()
+            .filter_map(|f| opt_f64(f.get("z1_mm")))
+            .reduce(f64::max)?
+    } else {
+        blind
+            .iter()
+            .filter_map(|f| opt_f64(f.get("z0_mm")))
+            .reduce(f64::min)?
+    };
+    let z_open = if back {
+        blind
+            .iter()
+            .filter_map(|f| opt_f64(f.get("z0_mm")))
+            .reduce(f64::min)?
+    } else {
+        blind
+            .iter()
+            .filter_map(|f| opt_f64(f.get("z1_mm")))
+            .reduce(f64::max)?
+    };
+    let r_floor_outer = if back {
+        blind
+            .iter()
+            .flat_map(points_zr)
+            .filter(|p| (p.0 - z_floor).abs() <= 1e-5)
+            .map(|p| p.1)
+            .reduce(f64::min)?
+    } else {
+        _access_radius(&blind, z_floor)?
+    };
+    if r_floor_outer <= 1e-6 {
+        return None;
+    }
+
+    // 1. Annular floor at `z_floor`: horizontal radial_wall from `r_boss_base > 0` to `r_floor_outer`.
+    let annular_floor = features
+        .iter()
+        .find(|f| {
+            if f.get("side").and_then(Value::as_str) != Some("radial_wall")
+                || matches!(
+                    f.get("kind").and_then(Value::as_str),
+                    Some("bore" | "centre_hole" | "groove" | "face_groove")
+                )
+            {
+                return false;
+            }
+            let pts = points_zr(f);
+            if pts.len() < 2 || !pts.iter().all(|p| (p.0 - z_floor).abs() <= 1e-5) {
+                return false;
+            }
+            let min_r = pts.iter().map(|p| p.1).reduce(f64::min).unwrap_or(0.0);
+            let max_r = pts.iter().map(|p| p.1).reduce(f64::max).unwrap_or(0.0);
+            min_r > 1e-6
+                && max_r > min_r + 1e-6
+                && (max_r - r_floor_outer).abs() <= 1e-5
+        })?
+        .clone();
+
+    let floor_pts = points_zr(&annular_floor);
+    let r_boss_base = floor_pts.iter().map(|p| p.1).reduce(f64::min)?;
+
+    // 2. Walk contiguous `side == "od"` boss walls rising from `(z_floor, r_boss_base)` toward `z_open`.
+    let mut cur = (z_floor, r_boss_base);
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    used.insert(feature_id_str(&annular_floor));
+    let mut boss_walls: Vec<JsonMap<String, Value>> = Vec::new();
+    let mut rising_zr: Vec<(f64, f64)> = vec![cur];
+
+    loop {
+        let mut next_match: Option<(JsonMap<String, Value>, Vec<(f64, f64)>)> = None;
+        for f in features {
+            let fid = feature_id_str(f);
+            if used.contains(&fid) {
+                continue;
+            }
+            if f.get("side").and_then(Value::as_str) != Some("od")
+                || matches!(
+                    f.get("kind").and_then(Value::as_str),
+                    Some("bore" | "centre_hole" | "groove" | "face_groove")
+                )
+            {
+                continue;
+            }
+            let mut pts = points_zr(f);
+            if pts.len() < 2 {
+                continue;
+            }
+            if dist2(pts[0], cur) <= 1e-5 {
+                // Already oriented starting at `cur`.
+            } else if dist2(*pts.last().unwrap(), cur) <= 1e-5 {
+                pts.reverse();
+            } else {
+                continue;
+            }
+            // Monotonic toward bore opening (non-reversing in Z) and non-increasing in R (no undercut).
+            let valid_mono = pts.windows(2).all(|w| {
+                dir * (w[1].0 - w[0].0) >= -1e-6 && w[1].1 <= w[0].1 + 1e-6
+            });
+            let end = *pts.last().unwrap();
+            let advances = dir * (end.0 - cur.0) > 1e-7 || (cur.1 - end.1) > 1e-7;
+            if valid_mono && advances {
+                next_match = Some((f.clone(), pts));
+                break;
+            }
+        }
+        let Some((edge_feat, pts)) = next_match else {
+            break;
+        };
+        used.insert(feature_id_str(&edge_feat));
+        for &p in pts.iter().skip(1) {
+            if rising_zr.last().is_none_or(|&last| dist2(last, p) > 1e-7) {
+                rising_zr.push(p);
+            }
+        }
+        cur = *pts.last().unwrap();
+        boss_walls.push(edge_feat);
+    }
+
+    let (z_boss, r_boss_top) = cur;
+    if boss_walls.is_empty()
+        || dir * (z_boss - z_floor) <= 1e-5
+        || dir * (z_open - z_boss) <= 1e-5
+    {
+        return None;
+    }
+
+    // 3. Central boss top face at `z_boss` closing cleanly onto the spindle axis (`R = 0`).
+    let boss_top = if r_boss_top <= 1e-6 {
+        None
+    } else {
+        let top_feat = features
+            .iter()
+            .find(|f| {
+                let fid = feature_id_str(f);
+                if used.contains(&fid)
+                    || f.get("side").and_then(Value::as_str) != Some("radial_wall")
+                {
+                    return false;
+                }
+                let pts = points_zr(f);
+                if pts.len() < 2 || !pts.iter().all(|p| (p.0 - z_boss).abs() <= 1e-5) {
+                    return false;
+                }
+                let min_r = pts.iter().map(|p| p.1).reduce(f64::min).unwrap_or(1.0);
+                let max_r = pts.iter().map(|p| p.1).reduce(f64::max).unwrap_or(0.0);
+                min_r < 1e-6 && (max_r - r_boss_top).abs() <= 1e-5
+            })?
+            .clone();
+        Some(top_feat)
+    };
+
+    rising_zr.reverse();
+    Some(BlindBoreCentralBoss {
+        back,
+        z_floor,
+        z_boss,
+        z_open,
+        r_boss_top,
+        r_boss_base,
+        r_floor_outer,
+        boss_top,
+        boss_walls,
+        annular_floor,
+        boss_wall_zr: rising_zr,
+    })
+}
+
+/// Collect feature IDs of all blind-bore central stop bosses (`annular_floor`, `boss_walls`, `boss_top`).
+pub fn central_boss_feature_ids(features: &[JsonMap<String, Value>]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bores: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            f.get("kind").and_then(Value::as_str) == Some("bore")
+                && f.get("topology").and_then(Value::as_str) == Some("blind")
+        })
+        .cloned()
+        .collect();
+    if bores.is_empty() {
+        return out;
+    }
+    if bores.iter().any(|f| val_is_truthy(f.get("segments"))) {
+        for bore in &bores {
+            if let Some(boss) = find_blind_bore_central_boss(features, std::slice::from_ref(bore)) {
+                out.extend(boss.all_feature_ids());
+            }
+        }
+    } else if let Some(boss) = find_blind_bore_central_boss(features, &bores) {
+        out.extend(boss.all_feature_ids());
+    }
+    out
+}
+
+/// Select a 180-degree centre-cutting flat-bottom drill stopping at `boss.z_boss` (NEVER deeper!).
+///
+/// Prefers an owned/lowest-tier drill whose diameter covers the entire central boss top face
+/// (`d >= 2 * boss.r_boss_top`) and leaves boring allowance for the upper bore (or matches the
+/// straight upper bore directly when no boring bar is needed).
+#[allow(clippy::too_many_arguments)]
+pub fn select_central_boss_flat_tool(
+    bores: &[JsonMap<String, Value>],
+    boss: &BlindBoreCentralBoss,
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    stock_front_z: Option<f64>,
+    require_bar: bool,
+    bars_for: impl Fn(f64) -> Vec<JsonMap<String, Value>>,
+) -> ScResult<Option<(JsonMap<String, Value>, bool)>> {
+    let boss_access = _access_radius(bores, boss.z_boss).unwrap_or(boss.r_floor_outer);
+    let hi = boss.z_open;
+    let entry = match stock_front_z.filter(|z| z.is_finite()) {
+        Some(sfz) => (hi + 2.0).max(sfz),
+        None => hi + 2.0,
+    };
+    let rows_list = tool_rows(machine)?;
+    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
+        .into_iter()
+        .filter_map(|r| {
+            let aid = r.get("assembly_id")?.as_str()?.to_string();
+            Some((aid, r))
+        })
+        .collect();
+
+    // (tier, needs_bar, -dia, tool)
+    let mut pool: Vec<(i64, bool, f64, JsonMap<String, Value>)> = Vec::new();
+    for tool in candidates_hook(config, machine, "drill", material)? {
+        let aid = tool
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(row) = rows.get(aid) else {
+            continue;
+        };
+        if !val_is_truthy(row.get("centre_cutting"))
+            || opt_f64(row.get("point_angle_deg")) != Some(180.0)
+            || q_f64(&tool, "point_angle_deg") != Some(180.0)
+            || opt_f64(row.get("end_face_dish_mm")) != Some(0.0)
+        {
+            continue;
+        }
+        if _mounting_limit(&tool, row, machine).is_some() {
+            continue;
+        }
+        let Some(d_val) = q_f64(&tool, "drill_dia_mm") else {
+            continue;
+        };
+        // Must cover the entire central boss top face without gouging the outer bore wall.
+        if d_val < 2.0 * boss.r_boss_top - 1e-7 {
+            continue;
+        }
+        let exact_full = !require_bar && (d_val - 2.0 * boss_access).abs() <= 1e-7;
+        let fits_pilot = d_val <= 2.0 * (boss_access - BORING_ALLOWANCE_MM) + 1e-7;
+        if !exact_full && !fits_pilot {
+            continue;
+        }
+        if !row.contains_key("max_depth_mm")
+            || !row.contains_key("flute_length_mm")
+            || !_drill_reaches(
+                &tool,
+                row,
+                entry - boss.z_boss,
+                &["reach_mm", "max_depth_mm", "flute_length_mm"],
+            )
+        {
+            continue;
+        }
+        let holder_val = q_val(&tool, "holder_clearance_envelope");
+        let holder = parse_poly_pairs(holder_val.as_ref());
+        let Some(holder_pts) = holder.filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        if holder_pts.iter().any(|&(z, r)| {
+            boss.z_boss + z < hi - 1e-7
+                && (boss.z_boss + z < boss.z_boss - 1e-7
+                    || r.abs() >= _access_radius(bores, boss.z_boss + z).unwrap_or(0.0) - 1e-7)
+        }) {
+            continue;
+        }
+        if !pilot_fits_envelope(bores, d_val / 2.0, boss.z_boss, 180.0) {
+            continue;
+        }
+        if exact_full {
+            pool.push((tier_rank(Some(&tool)), false, -d_val, tool));
+        } else {
+            let bars = bars_for(d_val / 2.0);
+            if !bars.is_empty() {
+                let min_bar_tier = bars.iter().map(|b| tier_rank(Some(b))).min().unwrap_or(0);
+                pool.push((tier_rank(Some(&tool)).max(min_bar_tier), true, -d_val, tool));
+            }
+        }
+    }
+    if pool.is_empty() {
+        return Ok(None);
+    }
+    let mat_val = material.clone();
+    let sorted = py_sorted_by_key(
+        pool,
+        |item| {
+            let aid = item
+                .3
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (c0, c1) = job_cost(
+                Some(&item.3),
+                rows.get(&aid),
+                Some(machine),
+                &mat_val,
+                "drill",
+                entry - boss.z_boss,
+                -item.2,
+            );
+            (item.0, item.1, PyFloat(item.2), (PyFloat(c0), PyFloat(c1)), aid)
+        },
+        false,
+    );
+    Ok(sorted.into_iter().next().map(|item| (item.3, item.1)))
 }
 
 // py: lathe_cam/axial_holes.py::select_flat_bottom_tool @ 75dcfb9d3685
@@ -1108,6 +1497,9 @@ pub fn _bar_floor(
     let mut done: BTreeSet<String> = covered_ids.iter().cloned().collect();
     for f in flat_bottom_features(features) {
         done.insert(feature_id_str(&f));
+    }
+    for id in central_boss_feature_ids(features) {
+        done.insert(id);
     }
     for id in _flat_walls(features, bottom_radius, f64::NEG_INFINITY) {
         done.insert(id);
@@ -2379,6 +2771,21 @@ pub fn _run_features(
                         });
                 if matches_closed_end && !group.contains(f) {
                     group.push(f.clone());
+                }
+            }
+        }
+        if let Some(boss) = find_blind_bore_central_boss(features, std::slice::from_ref(bore)) {
+            if !group.contains(&boss.annular_floor) {
+                group.push(boss.annular_floor);
+            }
+            for w in boss.boss_walls {
+                if !group.contains(&w) {
+                    group.push(w);
+                }
+            }
+            if let Some(top) = boss.boss_top {
+                if !group.contains(&top) {
+                    group.push(top);
                 }
             }
         }

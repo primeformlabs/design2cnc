@@ -5320,6 +5320,77 @@ pub fn _run(
                 op_row.insert("depth_mm".to_string(), Value::from(py_round(d, 6)));
             }
         }
+        // Propagate exact plunge depth on flat-bottom drilling operations (critical for raised
+        // central stop bosses inside blind bores so ClearNC stops strictly at the boss top face).
+        let datum_z = if max_f_z.is_finite() { max_f_z } else { 0.0 };
+        if task
+            .get("flat_bottom_finish")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            if let Some(z_end) = val_f64(task.get("full_diameter_end_z_mm")) {
+                let d = (datum_z - z_end).abs();
+                if d > 0.0 {
+                    op_row.insert("depth_mm".to_string(), Value::from(py_round(d, 6)));
+                }
+            }
+            op_row.insert("flat_bottom_finish".to_string(), Value::Bool(true));
+        }
+        // Propagate face-grooving pocket bounds so downstream ClearNC emits a native axial
+        // `groove (side: face)` cycle rather than a radial OD groove.
+        if strategy == "face_groove" {
+            let pocket_src = task
+                .get("face_groove_pocket")
+                .and_then(|v| v.as_object())
+                .unwrap_or(feature);
+            if let (Some(z0), Some(z1), Some(r_in), Some(r_out)) = (
+                val_f64(pocket_src.get("z0_mm")),
+                val_f64(pocket_src.get("z1_mm")),
+                val_f64(pocket_src.get("r_in_mm")),
+                val_f64(pocket_src.get("r_out_mm")),
+            ) {
+                let mut fg = JsonMap::new();
+                fg.insert(
+                    "z_face_mm".to_string(),
+                    Value::from(py_round(z1 - datum_z, 6)),
+                );
+                fg.insert(
+                    "z_end_mm".to_string(),
+                    Value::from(py_round(z0 - datum_z, 6)),
+                );
+                fg.insert(
+                    "inner_diameter_mm".to_string(),
+                    Value::from(py_round(2.0 * r_in, 6)),
+                );
+                fg.insert(
+                    "outer_diameter_mm".to_string(),
+                    Value::from(py_round(2.0 * r_out, 6)),
+                );
+                fg.insert(
+                    "width_mm".to_string(),
+                    Value::from(py_round(r_out - r_in, 6)),
+                );
+                fg.insert("depth_mm".to_string(), Value::from(py_round(z1 - z0, 6)));
+                if let Some(arr) = task.get("boss_wall_zr_mm").and_then(|v| v.as_array()) {
+                    let shifted: Vec<Value> = arr
+                        .iter()
+                        .filter_map(|p| {
+                            let pa = p.as_array()?;
+                            let pz = val_f64(pa.first())?;
+                            let pr = val_f64(pa.get(1))?;
+                            Some(Value::Array(vec![
+                                Value::from(py_round(pz - datum_z, 6)),
+                                Value::from(py_round(pr, 6)),
+                            ]))
+                        })
+                        .collect();
+                    if shifted.len() >= 2 {
+                        fg.insert("boss_wall_zr_mm".to_string(), Value::Array(shifted));
+                    }
+                }
+                op_row.insert("face_groove".to_string(), Value::Object(fg));
+            }
+        }
         push_json_array_item(result, "operations", Value::Object(op_row));
 
         if matches!(strategy, "g76" | "tapping") {

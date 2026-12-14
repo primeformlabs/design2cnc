@@ -8,9 +8,10 @@ use super::part_01::{
     _access_radius, _bar_floor, _bar_reaches, _drill_reaches, _mounting_limit, _point_size_change,
     _run_features, _select_blind_size_tool, _select_centre_tool, _select_through_size_tools,
     _size_drill_entry_blocker, _spot_tools, _through_size_drill, _unreachable_step,
-    axial_profile_blockers, flat_bottom_covers_walls, flat_bottom_features, internal_walls,
-    overhang_ratio, select_centre_flat_tool, select_entry_pilot_tool, select_flat_bottom_tool,
-    spot_depth_mm, spot_usable_mm, step_flat_tools,
+    axial_profile_blockers, find_blind_bore_central_boss, flat_bottom_covers_walls,
+    flat_bottom_features, internal_walls, overhang_ratio, select_central_boss_flat_tool,
+    select_centre_flat_tool, select_entry_pilot_tool, select_flat_bottom_tool, spot_depth_mm,
+    spot_usable_mm, step_flat_tools, BlindBoreCentralBoss,
 };
 use super::part_03::{
     _flat_walls, _through_size_operations, flat_bottom_operations, flat_covered_ids,
@@ -26,6 +27,7 @@ use super::{
 use crate::cam_resources::{finite, MotionStream, ToolContract};
 use crate::corner_deviations::corner_specs_for_tool;
 use crate::cutting_data::load_cutting_data;
+use crate::face_recess::face_pocket_fit;
 use crate::iso_tooling::{decode_holder, nominal_tool_geometry};
 use crate::material_regions::SectionModel;
 use crate::procurable_tools::tool_rows;
@@ -226,8 +228,9 @@ pub fn select_hole_tools(
                 let size_limits = hole_preferences
                     .and_then(|hp| hp.get("size_limits"))
                     .and_then(Value::as_object);
-                _select_run_tools(
+                _select_run_tools_with_context(
                     group,
+                    Some(features),
                     config,
                     machine,
                     material,
@@ -288,6 +291,35 @@ pub fn select_hole_tools(
 #[allow(clippy::too_many_arguments)]
 pub fn _select_run_tools(
     features: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    pilot: f64,
+    tolerance_grade: &str,
+    owned_reamers: Option<&BTreeSet<String>>,
+    size_limits: Option<&JsonMap<String, Value>>,
+    general_tolerance: Option<&str>,
+    stock_front_z: Option<f64>,
+) -> ScResult<HoleSelectionResult> {
+    _select_run_tools_with_context(
+        features,
+        None,
+        config,
+        machine,
+        material,
+        pilot,
+        tolerance_grade,
+        owned_reamers,
+        size_limits,
+        general_tolerance,
+        stock_front_z,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn _select_run_tools_with_context(
+    features: &[JsonMap<String, Value>],
+    all_features: Option<&[JsonMap<String, Value>]>,
     config: &JsonMap<String, Value>,
     machine: &JsonMap<String, Value>,
     material: &Value,
@@ -487,10 +519,15 @@ pub fn _select_run_tools(
         && !bores
             .iter()
             .any(|f| opt_f64(f.get("diameter_min_mm")).unwrap_or(0.0) < 1e-7);
+    let central_boss: Option<BlindBoreCentralBoss> = if flat_bottom && flat_bottom_features(features).is_empty() {
+        find_blind_bore_central_boss(features, &bores)
+    } else {
+        None
+    };
     let mut flat_tool: Option<JsonMap<String, Value>> = None;
     let mut centre_flat_pending = false;
     let mut flat_issues: Vec<JsonMap<String, Value>> = Vec::new();
-    if flat_bottom {
+    if flat_bottom && central_boss.is_none() {
         let (ft, f_iss) =
             select_flat_bottom_tool(features, config, machine, material, None, None, false)?;
         flat_tool = ft;
@@ -666,7 +703,236 @@ pub fn _select_run_tools(
     };
 
     let mut centre_flat_used = false;
-    if centre_flat_pending {
+    if let Some(ref boss) = central_boss {
+        // 1. Select a face-grooving tool that reaches the annular floor from `boss.z_open`
+        //    without colliding with either the outer bore wall or the raised central boss.
+        let context_feats = all_features.unwrap_or(features);
+        let pocket_depth = boss.z_open - boss.z_floor;
+        let mut pocket = JsonMap::new();
+        pocket.insert("r_in_mm".to_string(), Value::from(boss.r_boss_base));
+        pocket.insert("r_out_mm".to_string(), Value::from(boss.r_floor_outer));
+        pocket.insert("depth_mm".to_string(), Value::from(pocket_depth));
+        pocket.insert("z0_mm".to_string(), Value::from(boss.z_floor));
+        pocket.insert("z1_mm".to_string(), Value::from(boss.z_open));
+
+        let mut fg_fits: Vec<JsonMap<String, Value>> = Vec::new();
+        let mut fg_attempts: Vec<JsonMap<String, Value>> = Vec::new();
+        let mut fg_assumed: BTreeSet<String> = BTreeSet::new();
+        for tool in candidates_hook(config, machine, "groove_face", material)? {
+            let aid = tool
+                .get("assembly_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let empty_r = JsonMap::new();
+            let row = tool
+                .get("procurement")
+                .and_then(Value::as_object)
+                .or_else(|| rows.get(&aid))
+                .unwrap_or(&empty_r);
+            let (mut reason, numbers) = face_pocket_fit(context_feats, &pocket, row);
+            // If the central boss has a sloped/chamfered wall (`r_boss_top < r_boss_base`),
+            // verify the face-grooving blade outer edge clears the outer bore wall while
+            // its inner corner traces the entire boss wall down to `z_floor`.
+            if reason.is_none() && boss.r_boss_top < boss.r_boss_base - 1e-7 {
+                if let Some(gw) = q_f64(&tool, "groove_width_mm")
+                    .or_else(|| opt_f64(row.get("groove_width_mm")))
+                {
+                    let clears_outer = boss.boss_wall_zr.iter().all(|&(zp, rp)| {
+                        let acc = _access_radius(&bores, zp).unwrap_or(boss.r_floor_outer);
+                        rp + gw <= acc + 1e-6
+                    });
+                    if !clears_outer {
+                        reason = Some("blade_wider_than_boss_clearance");
+                    }
+                }
+            }
+            let mut att = JsonMap::new();
+            att.insert("assembly_id".to_string(), Value::String(aid.clone()));
+            att.insert(
+                "reason".to_string(),
+                reason
+                    .map(|r| Value::String(r.to_string()))
+                    .unwrap_or(Value::Null),
+            );
+            att.insert("values".to_string(), Value::Object(numbers.clone()));
+            fg_attempts.push(att);
+            if reason.is_none() {
+                fg_fits.push(tool);
+            }
+            if numbers.keys().any(|n| n.starts_with("assumed_")) {
+                fg_assumed.insert(aid);
+            }
+        }
+        if fg_fits.is_empty() {
+            let mut vals = JsonMap::new();
+            vals.insert(
+                "inner_diameter_mm".to_string(),
+                Value::from(2.0 * boss.r_boss_base),
+            );
+            vals.insert(
+                "outer_diameter_mm".to_string(),
+                Value::from(2.0 * boss.r_floor_outer),
+            );
+            vals.insert("depth_mm".to_string(), Value::from(pocket_depth));
+            vals.insert("boss_top_z_mm".to_string(), Value::from(boss.z_boss));
+            vals.insert("floor_z_mm".to_string(), Value::from(boss.z_floor));
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("tool_missing_for_feature".to_string()),
+            );
+            b.insert(
+                "detail".to_string(),
+                Value::String("face_groove_tool_unavailable".to_string()),
+            );
+            b.insert(
+                "tool_role".to_string(),
+                Value::String("groove_face".to_string()),
+            );
+            b.insert(
+                "feature_ids".to_string(),
+                Value::Array(
+                    boss.all_feature_ids()
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(format!(
+                    "The annular bore recess from \u{00d8}{} to \u{00d8}{} mm, {} mm deep, needs a face grooving tool that fits it.",
+                    fmt_g(2.0 * boss.r_boss_base),
+                    fmt_g(2.0 * boss.r_floor_outer),
+                    fmt_g(pocket_depth),
+                )),
+            );
+            b.insert("values".to_string(), Value::Object(vals));
+            b.insert(
+                "tool_attempts".to_string(),
+                Value::Array(fg_attempts.into_iter().map(Value::Object).collect()),
+            );
+            return Ok((IndexMap::new(), vec![b], None));
+        }
+        let chosen_fg = fg_fits
+            .into_iter()
+            .min_by_key(|tool| {
+                let aid = tool
+                    .get("assembly_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let gw = q_f64(tool, "groove_width_mm").unwrap_or(0.0);
+                (
+                    tier_rank(Some(tool)),
+                    fg_assumed.contains(&aid),
+                    PyFloat(purchase_cost(Some(tool))),
+                    PyFloat(-gw),
+                    aid,
+                )
+            })
+            .unwrap();
+        selected.insert("bore_face_groove".to_string(), chosen_fg);
+
+        // 2. Select a 180-degree centre-cutting flat-bottom drill stopping strictly at
+        //    `boss.z_boss` (NEVER deeper than `boss.z_boss`, so the central stop boss is never gouged).
+        let boss_access = _access_radius(&bores, boss.z_boss).unwrap_or(boss.r_floor_outer);
+        let upper_needs_bar = features.iter().any(|f| {
+            if f.get("side").and_then(Value::as_str) != Some("id")
+                || matches!(
+                    f.get("kind").and_then(Value::as_str),
+                    Some("bore" | "groove")
+                )
+            {
+                return false;
+            }
+            let pts = points_zr(f);
+            let above_boss = pts.iter().any(|p| p.0 > boss.z_boss + 1e-6);
+            if !above_boss {
+                return false;
+            }
+            f.get("kind").and_then(Value::as_str) != Some("cylinder")
+                || val_is_truthy(f.get("diameter_tolerance_mm"))
+                || pts.iter().any(|p| (p.1 - boss_access).abs() > 1e-6)
+        });
+        let cf = select_central_boss_flat_tool(
+            &bores,
+            boss,
+            config,
+            machine,
+            material,
+            stock_front_z,
+            upper_needs_bar,
+            |r| bars_for(r, Some(boss.z_boss)),
+        )?;
+        let Some((cf_tool, needs_bar)) = cf else {
+            let mut vals = JsonMap::new();
+            vals.insert(
+                "boss_diameter_mm".to_string(),
+                Value::from(2.0 * boss.r_boss_top),
+            );
+            vals.insert(
+                "bore_diameter_mm".to_string(),
+                Value::from(2.0 * boss_access),
+            );
+            vals.insert(
+                "required_reach_mm".to_string(),
+                Value::from(hi + 2.0 - boss.z_boss),
+            );
+            let mut b = JsonMap::new();
+            b.insert(
+                "code".to_string(),
+                Value::String("flat_bottom_tool_diameter_unavailable".to_string()),
+            );
+            b.insert(
+                "message".to_string(),
+                Value::String(format!(
+                    "The central stop boss (\u{00d8}{} mm at {} mm depth) needs a centre-cutting flat-bottom tool that stops at the boss top without gouging it.",
+                    fmt_g(2.0 * boss.r_boss_top),
+                    fmt_g(hi - boss.z_boss),
+                )),
+            );
+            b.insert("feature_ids".to_string(), Value::Array(ids));
+            b.insert("values".to_string(), Value::Object(vals));
+            return Ok((IndexMap::new(), vec![b], None));
+        };
+        let d = q_f64(&cf_tool, "drill_dia_mm").unwrap_or(0.0);
+        selected.insert("drill".to_string(), cf_tool);
+        pilot = d / 2.0;
+        angle = Some(180.0);
+        full_end = Some(boss.z_boss);
+        centre_flat_used = true;
+
+        if !needs_bar {
+            let mut h = JsonMap::new();
+            h.insert("pilot_radius_mm".to_string(), Value::from(pilot));
+            h.insert("entry_z_mm".to_string(), Value::from(hi + 2.0));
+            h.insert("full_end_z_mm".to_string(), Value::from(boss.z_boss));
+            h.insert("point_angle_deg".to_string(), Value::from(180.0));
+            h.insert("through".to_string(), Value::Bool(false));
+            h.insert("depth_mm".to_string(), Value::from(hi - boss.z_boss));
+            h.insert("centre_flat".to_string(), Value::Bool(true));
+            h.insert(
+                "bore_feature_id".to_string(),
+                Value::String(feature_id_str(cylinders[0])),
+            );
+            h.insert(
+                "central_boss".to_string(),
+                Value::Object(_central_boss_meta(boss)),
+            );
+            h.insert(
+                "notes".to_string(),
+                Value::Array(vec![Value::String(format!(
+                    "Flat-bottom drill ({} mm) stops at the central stop boss top (Z{} mm); face-grooving cuts the annular floor down to Z{} mm without gouging the boss.",
+                    fmt_g(d),
+                    fmt_g(boss.z_boss),
+                    fmt_g(boss.z_floor),
+                ))]),
+            );
+            return Ok((selected, Vec::new(), Some(h)));
+        }
+    } else if centre_flat_pending {
         let cf =
             select_centre_flat_tool(features, config, machine, material, |r| bars_for(r, None))?;
         let Some(cf_tool) = cf else {
@@ -1048,7 +1314,7 @@ pub fn _select_run_tools(
         }
     }
 
-    let mut fit_bars = bars_for(pilot, None);
+    let mut fit_bars = bars_for(pilot, central_boss.as_ref().map(|b| b.z_boss));
     let mut flat_steps: Vec<(
         JsonMap<String, Value>,
         f64,
@@ -1421,6 +1687,11 @@ pub fn _select_run_tools(
     }
     for f in flat_bottom_features(features) {
         step_ids.remove(&feature_id_str(&f));
+    }
+    if let Some(ref boss) = central_boss {
+        for id in boss.all_feature_ids() {
+            step_ids.remove(&id);
+        }
     }
     for step in &flat_steps {
         step_ids.remove(&feature_id_str(&step.3));
@@ -1896,12 +2167,25 @@ pub fn _select_run_tools(
     }
     if centre_flat_used {
         hole.insert("centre_flat".to_string(), Value::Bool(true));
-        let floor_dia = 2.0 * _access_radius(&bores, lo).unwrap_or(0.0);
-        notes.push(Value::String(format!(
-            "No flat-bottom tool has the {} mm floor diameter: the {} mm flat drill makes the centre of the floor, the boring bar faces the rest.",
-            fmt_g(floor_dia),
-            fmt_g(2.0 * pilot),
-        )));
+        if let Some(ref boss) = central_boss {
+            hole.insert(
+                "central_boss".to_string(),
+                Value::Object(_central_boss_meta(boss)),
+            );
+            notes.push(Value::String(format!(
+                "Flat-bottom drill ({} mm) stops at the central stop boss top (Z{} mm); boring bar finishes the upper bore above the boss and face-grooving cuts the annular floor down to Z{} mm.",
+                fmt_g(2.0 * pilot),
+                fmt_g(boss.z_boss),
+                fmt_g(boss.z_floor),
+            )));
+        } else {
+            let floor_dia = 2.0 * _access_radius(&bores, lo).unwrap_or(0.0);
+            notes.push(Value::String(format!(
+                "No flat-bottom tool has the {} mm floor diameter: the {} mm flat drill makes the centre of the floor, the boring bar faces the rest.",
+                fmt_g(floor_dia),
+                fmt_g(2.0 * pilot),
+            )));
+        }
     }
     hole.insert("notes".to_string(), Value::Array(notes));
     let hole = _with_flat_steps(hole, features, &flat_steps, sized.as_ref());
@@ -3015,6 +3299,157 @@ fn _entry_pilot_operations(
     Ok(vec![op])
 }
 
+fn _central_boss_meta(boss: &BlindBoreCentralBoss) -> JsonMap<String, Value> {
+    let mut m = JsonMap::new();
+    m.insert("z_floor_mm".to_string(), Value::from(boss.z_floor));
+    m.insert("z_boss_mm".to_string(), Value::from(boss.z_boss));
+    m.insert("z_open_mm".to_string(), Value::from(boss.z_open));
+    m.insert("r_boss_top_mm".to_string(), Value::from(boss.r_boss_top));
+    m.insert("r_boss_base_mm".to_string(), Value::from(boss.r_boss_base));
+    m.insert(
+        "r_floor_outer_mm".to_string(),
+        Value::from(boss.r_floor_outer),
+    );
+    m.insert(
+        "annular_floor_feature_id".to_string(),
+        Value::String(feature_id_str(&boss.annular_floor)),
+    );
+    if let Some(ref top) = boss.boss_top {
+        m.insert(
+            "boss_top_feature_id".to_string(),
+            Value::String(feature_id_str(top)),
+        );
+    }
+    m.insert(
+        "boss_wall_feature_ids".to_string(),
+        Value::Array(
+            boss.boss_walls
+                .iter()
+                .map(|w| Value::String(feature_id_str(w)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "boss_wall_zr_mm".to_string(),
+        Value::Array(
+            boss.boss_wall_zr
+                .iter()
+                .map(|&(z, r)| Value::Array(vec![Value::from(z), Value::from(r)]))
+                .collect(),
+        ),
+    );
+    m
+}
+
+fn _central_boss_face_groove_op(
+    features: &[JsonMap<String, Value>],
+    selection: &IndexMap<String, JsonMap<String, Value>>,
+    hole: &JsonMap<String, Value>,
+    stock: &JsonMap<String, Value>,
+    initial_z: f64,
+    cutting: &JsonMap<String, Value>,
+    bar_stop_margin: f64,
+) -> ScResult<Option<JsonMap<String, Value>>> {
+    let Some(cb) = hole.get("central_boss").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(fg_tool) = selection.get("bore_face_groove") else {
+        return Ok(None);
+    };
+    let fid = cb
+        .get("annular_floor_feature_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ScError::KeyError("annular_floor_feature_id".to_string()))?;
+    let z_floor = req_f64(cb, "z_floor_mm")?;
+    let z_boss = req_f64(cb, "z_boss_mm")?;
+    let z_open = req_f64(cb, "z_open_mm")?;
+    let r_boss_top = req_f64(cb, "r_boss_top_mm")?;
+    let r_in = req_f64(cb, "r_boss_base_mm")?;
+    let r_out = req_f64(cb, "r_floor_outer_mm")?;
+
+    let stock_r = opt_f64(stock.get("radius_mm"))
+        .or_else(|| opt_f64(stock.get("outer_radius_mm")))
+        .unwrap_or(r_out);
+    let clearance = stock_r + 5.0;
+
+    let mut covered: Vec<Value> = vec![Value::String(fid.to_string())];
+    if let Some(arr) = cb.get("boss_wall_feature_ids").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                covered.push(Value::String(s.to_string()));
+            }
+        }
+    }
+    if !selection.contains_key("bore") {
+        for f in features {
+            if f.get("side").and_then(Value::as_str) == Some("id") {
+                let id = feature_id_str(f);
+                if id.starts_with("profile:") {
+                    covered.push(Value::String(id));
+                }
+            }
+        }
+    }
+
+    let plunge_start_z = (z_boss + bar_stop_margin.max(0.0) + 0.5).min(z_open);
+    let mut pocket = JsonMap::new();
+    pocket.insert("z0_mm".to_string(), Value::from(z_floor));
+    pocket.insert("z1_mm".to_string(), Value::from(z_open));
+    pocket.insert("r_in_mm".to_string(), Value::from(r_in));
+    pocket.insert("r_out_mm".to_string(), Value::from(r_out));
+    pocket.insert("width_mm".to_string(), Value::from(r_out - r_in));
+    pocket.insert("depth_mm".to_string(), Value::from(z_open - z_floor));
+    pocket.insert("plunge_start_z_mm".to_string(), Value::from(plunge_start_z));
+
+    let mut groove_cut = cutting.clone();
+    let rs = opt_f64(groove_cut.get("radial_step_mm")).unwrap_or(1.0);
+    groove_cut.insert("radial_step_mm".to_string(), Value::from(rs.min(1.0)));
+
+    let mut op = JsonMap::new();
+    op.insert("setup_id".to_string(), Value::String("turning".to_string()));
+    op.insert("feature_id".to_string(), Value::String(fid.to_string()));
+    op.insert(
+        "strategy".to_string(),
+        Value::String("face_groove".to_string()),
+    );
+    op.insert(
+        "operation_kind".to_string(),
+        Value::String("groove_od".to_string()),
+    );
+    op.insert(
+        "cutting_role".to_string(),
+        Value::String("groove".to_string()),
+    );
+    op.insert(
+        "tool_id".to_string(),
+        fg_tool.get("assembly_id").cloned().unwrap_or(Value::Null),
+    );
+    op.insert("tool_code".to_string(), Value::from(102));
+    op.insert(
+        "initial_position_zr".to_string(),
+        Value::Array(vec![Value::from(initial_z), Value::from(clearance)]),
+    );
+    op.insert("clearance_radius_mm".to_string(), Value::from(clearance));
+    op.insert("covered_feature_ids".to_string(), Value::Array(covered));
+    op.insert("face_groove_pocket".to_string(), Value::Object(pocket));
+    if r_boss_top < r_in - 1e-7 {
+        if let Some(bw) = cb.get("boss_wall_zr_mm") {
+            op.insert("boss_wall_zr_mm".to_string(), bw.clone());
+        }
+    }
+    op.insert("cutting".to_string(), Value::Object(groove_cut));
+    op.insert(
+        "notes".to_string(),
+        Value::Array(vec![Value::String(format!(
+            "Face-grooving cuts the annular bore floor (\u{00d8}{} to \u{00d8}{} mm) down to Z{} mm around the raised central stop boss.",
+            fmt_g(2.0 * r_in),
+            fmt_g(2.0 * r_out),
+            fmt_g(z_floor),
+        ))]),
+    );
+    Ok(Some(op))
+}
+
 // py: lathe_cam/axial_holes.py::_drill_operations @ 8f06ca96438a
 pub fn _drill_operations(
     selection: &IndexMap<String, JsonMap<String, Value>>,
@@ -3150,6 +3585,18 @@ pub fn _drill_operations(
     );
     if val_is_truthy(hole.get("centre_flat")) {
         op.insert("flat_bottom_finish".to_string(), Value::Bool(true));
+    }
+    if let Some(boss_top_id) = hole
+        .get("central_boss")
+        .and_then(Value::as_object)
+        .and_then(|cb| cb.get("boss_top_feature_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        op.insert(
+            "covered_feature_ids".to_string(),
+            Value::Array(vec![Value::String(boss_top_id.to_string())]),
+        );
     }
     op.insert("cutting".to_string(), Value::Object(dc));
     op.insert("notes".to_string(), Value::Array(notes));
@@ -3302,6 +3749,7 @@ pub fn hole_operations(
     if cylinders.is_empty()
         || (!selection.contains_key("bore")
             && !selection.contains_key("flat_bottom_finish")
+            && !selection.contains_key("bore_face_groove")
             && !val_is_truthy(hole.get("size_strategy"))
             && !val_is_truthy(hole.get("flat_steps")))
     {
@@ -3348,6 +3796,9 @@ pub fn hole_operations(
         features, selection, hole, initial_z, cutting,
     )?);
     let Some(bar) = selection.get("bore") else {
+        if let Some(fg_op) = _central_boss_face_groove_op(features, selection, hole, stock, initial_z, cutting, 0.0)? {
+            operations.push(fg_op);
+        }
         return Ok(operations);
     };
 
@@ -3459,6 +3910,21 @@ pub fn hole_operations(
         .map(|f| feature_id_str(&f))
         .collect();
     skip_ids.extend(flat_done);
+    if let Some(cb) = hole.get("central_boss").and_then(Value::as_object) {
+        if let Some(id) = cb.get("annular_floor_feature_id").and_then(Value::as_str) {
+            skip_ids.insert(id.to_string());
+        }
+        if let Some(id) = cb.get("boss_top_feature_id").and_then(Value::as_str) {
+            skip_ids.insert(id.to_string());
+        }
+        if let Some(arr) = cb.get("boss_wall_feature_ids").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(id) = v.as_str() {
+                    skip_ids.insert(id.to_string());
+                }
+            }
+        }
+    }
     if let Some(bfw) = hole.get("bar_faced_walls").and_then(Value::as_array) {
         for w in bfw {
             if let Some(wid) = w
@@ -3552,13 +4018,14 @@ pub fn hole_operations(
         }
         let leave = finish_allow_cfg.min((target - pilot).max(0.0) / 2.0);
         let f_min_z = f_pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let f_max_z = f_pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let touches_wall = features.iter().any(|f| {
             walls.contains(&feature_id_str(f))
                 && points_zr(f)
                     .first()
                     .is_some_and(|p| (f_min_z - p.0).abs() < 1e-7)
         });
-        let axial_end_cl = if selection.contains_key("point_finish")
+        let mut axial_end_cl = if selection.contains_key("point_finish")
             || selection.contains_key("flat_bottom_finish")
             || touches_wall
         {
@@ -3566,6 +4033,21 @@ pub fn hole_operations(
         } else {
             0.0
         };
+        if let Some(boss_z) = hole
+            .get("central_boss")
+            .and_then(Value::as_object)
+            .and_then(|cb| opt_f64(cb.get("z_boss_mm")))
+        {
+            // Keep the boring bar insert strictly above the raised central stop boss;
+            // the face-grooving pass finishes the lower annulus and boss wall down to `z_floor`.
+            let safe_stop_z = boss_z + (-poly_min_z).max(0.0) + 0.05;
+            if f_max_z <= safe_stop_z + 1e-4 {
+                continue;
+            }
+            if f_min_z < safe_stop_z {
+                axial_end_cl = axial_end_cl.max(safe_stop_z - f_min_z);
+            }
+        }
         let is_cyl = feature.get("kind").and_then(Value::as_str) == Some("cylinder")
             || (feature.get("kind").and_then(Value::as_str) == Some("bore")
                 && (opt_f64(feature.get("diameter_max_mm")).unwrap_or(0.0)
@@ -3691,6 +4173,18 @@ pub fn hole_operations(
             }
             operations.push(op);
         }
+    }
+
+    if let Some(fg_op) = _central_boss_face_groove_op(
+        features,
+        selection,
+        hole,
+        stock,
+        initial_z,
+        cutting,
+        (-poly_min_z).max(0.0) + 0.05,
+    )? {
+        operations.push(fg_op);
     }
 
     if let Some(final_tool) = selection.get("point_finish") {

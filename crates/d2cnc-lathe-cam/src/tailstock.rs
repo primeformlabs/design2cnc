@@ -349,9 +349,13 @@ pub fn _ends(features: &[JsonMap<String, Value>]) -> ScResult<(f64, f64)> {
 /// Returns `(z_min, z_max, min_diameter, is_groove)` for each non-end-chamfer OD section.
 fn section_spans(features: &[JsonMap<String, Value>]) -> ScResult<Vec<(f64, f64, f64, bool)>> {
     let (rear, front) = _ends(features)?;
+    let boss_ids = crate::axial_holes::central_boss_feature_ids(features);
     let mut out: Vec<(f64, f64, f64, bool)> = Vec::new();
     for feature in features {
         if feature.get("side").and_then(Value::as_str) != Some("od") {
+            continue;
+        }
+        if boss_ids.contains(&feature_id_str(feature)) {
             continue;
         }
         if feature.get("kind").and_then(Value::as_str) == Some("groove") {
@@ -1694,7 +1698,7 @@ pub fn inside_task(task: &JsonMap<String, Value>, feature: &JsonMap<String, Valu
     let op_kind = task.get("operation_kind").and_then(Value::as_str).unwrap_or("");
     (matches!(strategy, Some("pilot_drilling" | "tapping"))
         && !val_is_truthy(task.get("centre_hole")))
-        || strategy == Some("boring")
+        || matches!(strategy, Some("boring" | "face_groove"))
         || op_kind.starts_with("id_")
         || feature.get("side").and_then(Value::as_str) == Some("id")
 }
@@ -1781,7 +1785,7 @@ pub fn safe_inside_task_after_retract(
     if matches!(strategy, "pilot_drilling" | "tapping") {
         return true;
     }
-    if !matches!(strategy, "boring" | "profile" | "g76") {
+    if !matches!(strategy, "boring" | "profile" | "g76" | "face_groove") {
         return false;
     }
     if feature.get("kind").and_then(Value::as_str) == Some("chamfer") {

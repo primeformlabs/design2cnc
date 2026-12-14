@@ -1733,18 +1733,64 @@ pub fn plan_face_groove(
         .map(|i| r_out - width - (r_out - r_in - width) * (i as f64) / (n as f64))
         .collect();
     let mut moves: Vec<TurningMove> = vec![("rapid".to_string(), (above, clearance_radius), None)];
-    let depth = above - floor;
-    let steps = py_ceil(depth / radial_step)?;
+    let plunge_start = feature
+        .get("plunge_start_z_mm")
+        .and_then(Value::as_f64)
+        .filter(|&z| z.is_finite() && z > floor + 1e-6 && z < above - 1e-6)
+        .unwrap_or(above);
+    let depth = plunge_start - floor;
+    let steps = py_ceil(depth / radial_step)?.max(1);
     for r in stations {
         moves.push(("rapid".to_string(), (above, r), None));
+        if plunge_start < above - 1e-6 {
+            moves.push(("linear".to_string(), (plunge_start, r), None));
+        }
         for j in 1..=steps {
             moves.push((
                 "linear".to_string(),
-                (above - depth.min((j as f64) * radial_step), r),
+                (plunge_start - depth.min((j as f64) * radial_step), r),
                 None,
             ));
         }
         moves.push(("linear".to_string(), (above, r), None));
+    }
+    if let Some(bw_arr) = feature.get("boss_wall_zr_mm").and_then(Value::as_array) {
+        if bw_arr.len() >= 2 {
+            let mut bw_pts: Vec<(f64, f64)> = Vec::with_capacity(bw_arr.len());
+            for item in bw_arr {
+                let a = item.as_array().ok_or_else(|| {
+                    ScError::TypeError("boss wall point must be array".to_string())
+                })?;
+                if a.len() != 2 {
+                    return Err(ScError::ValueError(
+                        "boss wall point must have [z, r]".to_string(),
+                    ));
+                }
+                bw_pts.push((a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)));
+            }
+            let first = bw_pts[0];
+            let last = *bw_pts.last().unwrap();
+            let mono_ok = bw_pts
+                .windows(2)
+                .all(|w| w[1].0 <= w[0].0 + 1e-6 && w[1].1 >= w[0].1 - 1e-6);
+            let outer_clears = bw_pts.iter().all(|&(_, r)| r + width <= r_out + 1e-6);
+            if !mono_ok
+                || !outer_clears
+                || first.0 >= above
+                || (last.0 - floor).abs() > 1e-5
+                || (last.1 - r_in).abs() > 1e-5
+            {
+                return Err(ScError::ValueError(
+                    "central boss wall contour cannot be cut cleanly by the face grooving blade"
+                        .to_string(),
+                ));
+            }
+            moves.push(("rapid".to_string(), (above, first.1), None));
+            for &pt in &bw_pts {
+                moves.push(("linear".to_string(), pt, None));
+            }
+            moves.push(("linear".to_string(), (above, last.1), None));
+        }
     }
     for (side, shift) in [("inner", 0.0), ("outer", width)] {
         let Some(chamfer_arr) = mouth

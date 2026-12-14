@@ -790,6 +790,29 @@ pub fn _axial_up(edge: &JsonMap<String, Value>, z: f64, r: f64) -> Option<f64> {
     }
 }
 
+/// Height of an inner OD boss wall starting at `(z, r)` and rising monotonically toward `+Z`
+/// with non-increasing radius (vertical cylinder or sloped chamfer/taper).
+fn _boss_wall_up(edge: &JsonMap<String, Value>, z: f64, r: f64) -> Option<f64> {
+    if edge_str(edge, "kind") != "line" {
+        return None;
+    }
+    let pts = edge_points(edge);
+    if pts.len() < 2 {
+        return None;
+    }
+    let (a, b) = (pts[0], *pts.last().unwrap());
+    let (low, high) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+    if (low.0 - z).abs() < 1e-7
+        && (low.1 - r).abs() < 1e-7
+        && high.0 > low.0 + 1e-7
+        && high.1 <= low.1 + 1e-7
+    {
+        Some(high.0 - low.0)
+    } else {
+        None
+    }
+}
+
 // py: lathe_cam/turning_features.py::recognize_face_recesses @ 931df7e6bcd8
 pub fn recognize_face_recesses(edges: &[JsonMap<String, Value>]) -> Vec<JsonMap<String, Value>> {
     // Annular pockets in a face that open to +Z (step-classifier#175, L1-302 under the lip ring).
@@ -816,24 +839,51 @@ pub fn recognize_face_recesses(edges: &[JsonMap<String, Value>]) -> Vec<JsonMap<
             let z = a.0;
             let r_in = a.1.min(b.1);
             let r_out = a.1.max(b.1);
-            let mut walls: BTreeMap<&str, (&JsonMap<String, Value>, f64)> = BTreeMap::new();
+            let mut walls: BTreeMap<&str, (&JsonMap<String, Value>, f64, bool)> = BTreeMap::new();
             for other in [lp[(i + n - 1) % n], lp[(i + 1) % n]] {
-                for (side, r) in [("od", r_in), ("id", r_out)] {
-                    let height = if edge_str(other, "side") == side {
-                        _axial_up(other, z, r)
-                    } else {
-                        None
-                    };
-                    if let Some(h) = height {
-                        walls.insert(side, (other, h));
+                if edge_str(other, "side") == "od" {
+                    if let Some(h) = _axial_up(other, z, r_in) {
+                        walls.insert("od", (other, h, false));
+                    } else if let Some(h) = _boss_wall_up(other, z, r_in) {
+                        walls.insert("od", (other, h, true));
+                    }
+                } else if edge_str(other, "side") == "id" {
+                    if let Some(h) = _axial_up(other, z, r_out) {
+                        walls.insert("id", (other, h, false));
                     }
                 }
             }
             if walls.len() != 2 || !walls.contains_key("od") || !walls.contains_key("id") {
                 continue;
             }
-            let (od_edge, od_h) = walls["od"];
-            let (id_edge, id_h) = walls["id"];
+            let (od_edge, od_h, od_sloped) = walls["od"];
+            let (id_edge, id_h, _) = walls["id"];
+            // Keep recessed central stop bosses inside deeper blind bores (`od_h < id_h`)
+            // in the blind-bore pipeline so the centerline flat drill stops at the boss top
+            // and the face-grooving reach check accounts for the full bore depth.
+            let od_top_z = z + od_h;
+            let id_top_z = z + id_h;
+            let closes_to_axis_below_bore = od_h < id_h - 1e-6
+                && lp.iter().any(|e| {
+                    edge_str(e, "side") == "radial_wall" && {
+                        let ep = edge_points(e);
+                        ep.len() >= 2
+                            && ep.iter().all(|p| (p.0 - od_top_z).abs() <= 1e-5)
+                            && ep.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) < 1e-6
+                    }
+                });
+            let enclosed_in_deeper_bore = lp.iter().any(|e| {
+                edge_str(e, "side") == "id"
+                    && edge_points(e)
+                        .iter()
+                        .any(|p| p.0 > od_top_z.max(id_top_z) + 1e-5)
+            });
+            if closes_to_axis_below_bore
+                || (od_sloped && od_h < id_h - 1e-6)
+                || enclosed_in_deeper_bore
+            {
+                continue;
+            }
             let depth = od_h.min(id_h);
 
             let mut row = JsonMap::new();

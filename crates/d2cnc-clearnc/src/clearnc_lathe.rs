@@ -100,6 +100,20 @@ pub enum ClearncLatheOp {
         rpm: Option<u32>,
         feed_mm_rev: f64,
     },
+    FaceGroove {
+        tool: String,
+        z_face: f64,
+        z_end: f64,
+        outer_dia: f64,
+        inner_dia: f64,
+        width_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peck_mm: Option<f64>,
+        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rpm: Option<u32>,
+        feed_mm_rev: f64,
+    },
     Thread {
         tool: String,
         side: String, // "od" | "id"
@@ -564,7 +578,9 @@ pub fn translate_lathe_result(
                 } else if tailstock_active
                     && matches!(
                         lowered,
-                        ClearncLatheOp::PartOff { .. } | ClearncLatheOp::AxialHole { .. }
+                        ClearncLatheOp::PartOff { .. }
+                            | ClearncLatheOp::AxialHole { .. }
+                            | ClearncLatheOp::FaceGroove { .. }
                     )
                 {
                     tailstock_active = false;
@@ -592,7 +608,9 @@ pub fn translate_lathe_result(
         // spot-drill when a pre-tailstock center-drill already spotted the same front face.
         let mut setup_ops = coalesce_redundant_profile_ops(setup_ops, &tools);
         let mut setup_od_profile = setup_od_profile;
+        let mut setup_id_profile = setup_id_profile;
         split_monotonic_od_envelope_and_recesses(&mut setup_od_profile, &mut setup_ops, &tools);
+        clamp_id_profile_for_central_boss_face_groove(&mut setup_id_profile, &setup_ops, &tools);
 
         let (z_min_mm, z_max_mm) = compute_setup_z_bounds(&setup_od_profile, &setup_id_profile);
         let setup_title = if idx == 0 {
@@ -629,6 +647,7 @@ pub fn translate_lathe_result(
             ClearncLatheOp::Face { tool, .. }
             | ClearncLatheOp::TurnProfile { tool, .. }
             | ClearncLatheOp::Groove { tool, .. }
+            | ClearncLatheOp::FaceGroove { tool, .. }
             | ClearncLatheOp::Thread { tool, .. }
             | ClearncLatheOp::AxialHole { tool, .. }
             | ClearncLatheOp::Chamfer { tool, .. }
@@ -740,7 +759,10 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
             }
             if let Some(w) = t.width_mm {
                 tb.width(w);
-                if matches!(t.clearnc_type.as_str(), "od_groove" | "id_groove" | "part_off") {
+                if matches!(
+                    t.clearnc_type.as_str(),
+                    "od_groove" | "id_groove" | "face_groove" | "part_off"
+                ) {
                     let md = t
                         .max_depth_mm
                         .or(t.max_reach_mm)
@@ -752,6 +774,13 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                 tb.dia(d);
                 if let Some(md) = t.max_depth_mm.or(t.max_reach_mm) {
                     tb.max_depth(md);
+                }
+            }
+            if t.clearnc_type == "twist_drill" {
+                if let Some(ang) = t.angle_deg.filter(|&v| (60.0..=180.0).contains(&v)) {
+                    // ClearNC CNC-U03 enforces 10deg..=179deg (and treats >=175deg as flat-bottom
+                    // in 3D CSG); map 180deg flat-bottom drills to 179deg.
+                    tb.field("angle", expr::deg(round3(ang.min(179.0))));
                 }
             }
             if t.clearnc_type == "center_drill" {
@@ -947,6 +976,36 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                                     .field("z_start", expr::mm(*z_start))
                                     .field("width", expr::mm(width))
                                     .field("to_dia", expr::dia(*dia_bottom))
+                                    .feed_mm_rev(*feed_mm_rev)
+                                    .coolant("flood");
+                                if let Some(p) = peck_mm {
+                                    ob.field("peck", expr::mm(*p));
+                                }
+                                apply_speed(ob, *css_m_min, *rpm);
+                            });
+                        });
+                    }
+                    ClearncLatheOp::FaceGroove {
+                        tool,
+                        z_face,
+                        z_end,
+                        outer_dia,
+                        width_mm,
+                        peck_mm,
+                        css_m_min,
+                        rpm,
+                        feed_mm_rev,
+                        ..
+                    } => {
+                        sb.step(format!("S{n} - Face Groove"), None, |st| {
+                            st.op("groove", |ob| {
+                                ob.tool(tool)
+                                    .field("side", expr::ident("face"))
+                                    .field("z_face", expr::mm(*z_face))
+                                    .field("z_start", expr::mm(*z_face))
+                                    .field("z_end", expr::mm(*z_end))
+                                    .field("width", expr::mm(*width_mm))
+                                    .field("to_dia", expr::dia(*outer_dia))
                                     .feed_mm_rev(*feed_mm_rev)
                                     .coolant("flood");
                                 if let Some(p) = peck_mm {
@@ -2014,6 +2073,104 @@ fn split_monotonic_od_envelope_and_recesses(
     ops.splice(insert_idx..insert_idx, new_ops);
 }
 
+/// When a blind bore has a raised central stop boss, the centerline flat-bottom drill stops at
+/// `z_boss` and a subsequent `FaceGroove` finishes the annular zone from `z_boss` down to
+/// `z_floor`. Clamp the bored ID profile so `bore_rough`/`bore_finish` stay strictly inside the
+/// pre-drilled pilot above `z_boss` (accounting for both drill point cone and boring-bar nose
+/// radius compensation), preventing the boring bar from colliding into solid stock below `z_boss`.
+fn clamp_id_profile_for_central_boss_face_groove(
+    id_profile: &mut Vec<ClearncProfileSegment>,
+    ops: &[ClearncLatheOp],
+    tools: &[ClearncLatheToolSpec],
+) {
+    if id_profile.is_empty() {
+        return;
+    }
+    let deepest_fg_z = ops
+        .iter()
+        .filter_map(|op| match op {
+            ClearncLatheOp::FaceGroove { z_end, .. } => Some(*z_end),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    if !deepest_fg_z.is_finite() {
+        return;
+    }
+    let drill_full_z = ops
+        .iter()
+        .filter_map(|op| match op {
+            ClearncLatheOp::AxialHole {
+                op_kind,
+                tool,
+                z_end,
+                ..
+            } if op_kind == "drill" => {
+                let spec = tools.iter().find(|t| t.key == *tool);
+                let tip_h = spec
+                    .and_then(|t| t.dia_mm)
+                    .filter(|&d| d > 1e-6)
+                    .map(|d| {
+                        let ang = spec
+                            .and_then(|t| t.angle_deg)
+                            .unwrap_or(118.0)
+                            .clamp(10.0, 179.0);
+                        (d * 0.5) / (ang * 0.5).to_radians().tan()
+                    })
+                    .unwrap_or(0.0);
+                Some(*z_end + tip_h)
+            }
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    if !drill_full_z.is_finite() || deepest_fg_z >= drill_full_z - 0.05 {
+        return;
+    }
+    let max_bore_nose = ops
+        .iter()
+        .filter_map(|op| match op {
+            ClearncLatheOp::TurnProfile { op_kind, tool, .. }
+                if op_kind.starts_with("bore_") =>
+            {
+                tools
+                    .iter()
+                    .find(|t| t.key == *tool)
+                    .and_then(|t| t.nose_radius_mm)
+            }
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    let z_limit = round3(drill_full_z + max_bore_nose + 0.05);
+    let mut clamped: Vec<ClearncProfileSegment> = Vec::with_capacity(id_profile.len());
+    for seg in id_profile.iter() {
+        let z_hi = seg.z_from_mm.max(seg.z_to_mm);
+        let z_lo = seg.z_from_mm.min(seg.z_to_mm);
+        if z_hi <= z_limit + 1e-6 {
+            continue;
+        }
+        if z_lo >= z_limit - 1e-6 {
+            clamped.push(seg.clone());
+        } else {
+            let mut s = seg.clone();
+            let dz = seg.z_to_mm - seg.z_from_mm;
+            if dz.abs() > 1e-9 {
+                let t = ((z_limit - seg.z_from_mm) / dz).clamp(0.0, 1.0);
+                let d_at = round3(seg.dia_from_mm + t * (seg.dia_to_mm - seg.dia_from_mm));
+                if seg.z_to_mm < seg.z_from_mm {
+                    s.z_to_mm = z_limit;
+                    s.dia_to_mm = d_at;
+                } else {
+                    s.z_from_mm = z_limit;
+                    s.dia_from_mm = d_at;
+                }
+            }
+            clamped.push(s);
+        }
+    }
+    if !clamped.is_empty() {
+        *id_profile = clamped;
+    }
+}
+
 fn profile_z_span(segs: &[ClearncProfileSegment]) -> f64 {
     let max_z = segs
         .iter()
@@ -2110,6 +2267,41 @@ fn derive_profiles_from_features(
         }
     }
 
+    // Collect op_ids of face-grooving operations so internal central-boss walls (which have
+    // `side == "od"` inside an ID bore or front face recess) are never merged into `od_primary`.
+    let face_groove_op_ids: HashSet<String> = result
+        .get("operations")
+        .and_then(Value::as_array)
+        .map(|ops| {
+            ops.iter()
+                .filter_map(|op| {
+                    let is_fg = op.get("face_groove").is_some_and(|v| v.is_object())
+                        || matches!(
+                            op.get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "groove_face" | "face_groove"
+                        );
+                    if is_fg {
+                        op.get("op_id").and_then(Value::as_str).map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_face_groove_only = |feat: &FeatureRecord| -> bool {
+        !face_groove_op_ids.is_empty()
+            && !feat.covered_by.is_empty()
+            && feat
+                .covered_by
+                .iter()
+                .all(|oid| face_groove_op_ids.contains(oid))
+    };
+
     // Pass 1: collect exact cylinder spans and explicit radial-wall/shoulder Z positions first
     // so neighboring tapers/chamfers/arcs can resolve endpoint diameters without ever bridging
     // across a vertical shoulder.
@@ -2135,7 +2327,10 @@ fn derive_profiles_from_features(
             continue;
         }
         let side = infer_feature_side(feat);
-        if matches!(feat.kind.as_str(), "od_cylinder" | "cylinder" | "hex_section" | "hex") && side == Some("od") {
+        if matches!(feat.kind.as_str(), "od_cylinder" | "cylinder" | "hex_section" | "hex")
+            && side == Some("od")
+            && !is_face_groove_only(feat)
+        {
             let dia = feat
                 .turned_diameter_mm
                 .or(feat.diameter_mm)
@@ -2154,6 +2349,12 @@ fn derive_profiles_from_features(
             }
         }
     }
+    // Also drop any `od_cyls` entry that sits strictly inside a surrounding ID bore (internal central boss).
+    od_cyls.retain(|&(z_hi, z_lo, dia)| {
+        !id_cyls
+            .iter()
+            .any(|&(bz_hi, bz_lo, b_dia)| z_lo >= bz_lo - 0.1 && z_hi <= bz_hi + 0.1 && dia < b_dia - 0.1)
+    });
 
     let mut od_primary: Vec<ClearncProfileSegment> = Vec::new();
     let mut od_grooves: Vec<ClearncProfileSegment> = Vec::new();
@@ -2207,6 +2408,27 @@ fn derive_profiles_from_features(
         // Skip purely radial faces/shoulders (`z_hi == z_lo`) â€” they are implicit radial steps.
         if z_hi - z_lo <= GEOM_TOL || matches!(feat.kind.as_str(), "face" | "end_face" | "shoulder" | "thread" | "od_thread" | "id_thread") {
             continue;
+        }
+        // Skip internal central-boss walls (`side == "od"` inside an ID bore or covered exclusively
+        // by a face-grooving op) so they never corrupt the external OD turning profile.
+        if side == "od" {
+            if is_face_groove_only(feat) {
+                continue;
+            }
+            let max_d = feat
+                .diameter_max_mm
+                .or(feat.turned_diameter_mm)
+                .or(feat.diameter_mm)
+                .or(feat.diameter_from_mm)
+                .or(feat.diameter_to_mm);
+            if let Some(d) = max_d.filter(|&v| v > 0.0) {
+                if id_cyls
+                    .iter()
+                    .any(|&(bz_hi, bz_lo, b_dia)| z_lo >= bz_lo - 0.1 && z_hi <= bz_hi + 0.1 && d < b_dia - 0.1)
+                {
+                    continue;
+                }
+            }
         }
 
         let cyl_ref = if side == "od" { &od_cyls } else { &id_cyls };
@@ -3515,16 +3737,80 @@ fn lower_lathe_op(
             })
         }
 
-        // --- 4. Grooving (OD & ID radial grooves) ---
+        // --- 4. Grooving (OD & ID radial grooves, plus axial face grooves carrying `face_groove`) ---
         "groove"
         | "groove_od"
         | "od_groove"
         | "groove_id"
         | "id_groove"
+        | "groove_face"
+        | "face_groove"
         | "relief"
         | "relief_groove"
         | "thread_runout_groove"
         | "undercut" => {
+            if op.get("face_groove").is_some_and(|v| v.is_object())
+                || matches!(k.as_str(), "groove_face" | "face_groove")
+            {
+                let tool = resolve_lathe_tool(
+                    op,
+                    &["face_groove", "od_groove"],
+                    tool_by_id,
+                    tool_by_role,
+                    all_tools,
+                )?;
+                let fg = op.get("face_groove").unwrap_or(op);
+                let z_face = num_opt(fg.get("z_face_mm"))
+                    .or_else(|| num_opt(fg.get("z_start_mm")))
+                    .unwrap_or(0.0);
+                let z_end = num_opt(fg.get("z_end_mm"))
+                    .or_else(|| num_opt(fg.get("depth_mm")).map(|d| z_face - d.abs()))
+                    .ok_or_else(|| {
+                        ClearncLatheSchemaError(
+                            "face groove operation missing z_end_mm / depth_mm".to_string(),
+                        )
+                    })?;
+                let outer_dia = num_opt(fg.get("outer_diameter_mm"))
+                    .or_else(|| num_opt(fg.get("to_dia_mm")))
+                    .filter(|&d| d > 0.0)
+                    .ok_or_else(|| {
+                        ClearncLatheSchemaError(
+                            "face groove operation missing positive outer_diameter_mm".to_string(),
+                        )
+                    })?;
+                let inner_dia = num_opt(fg.get("inner_diameter_mm"))
+                    .filter(|&d| d >= 0.0)
+                    .or_else(|| {
+                        num_opt(fg.get("width_mm"))
+                            .filter(|&w| w > 0.0)
+                            .map(|w| (outer_dia - 2.0 * w).max(0.0))
+                    })
+                    .ok_or_else(|| {
+                        ClearncLatheSchemaError(
+                            "face groove operation missing inner_diameter_mm / width_mm".to_string(),
+                        )
+                    })?;
+                let width_mm = num_opt(fg.get("width_mm"))
+                    .filter(|&w| w > 0.0)
+                    .unwrap_or_else(|| (outer_dia - inner_dia) * 0.5);
+                if width_mm <= 0.0 || outer_dia <= inner_dia + 1e-6 || z_end >= z_face - 1e-6 {
+                    return Err(ClearncLatheSchemaError(format!(
+                        "face groove geometry invalid: z_face={z_face}, z_end={z_end}, inner_dia={inner_dia}, outer_dia={outer_dia}, width={width_mm}"
+                    )));
+                }
+                return Ok(ClearncLatheOp::FaceGroove {
+                    tool: tool.key.clone(),
+                    z_face: round3(z_face),
+                    z_end: round3(z_end),
+                    outer_dia: round3(outer_dia),
+                    inner_dia: round3(inner_dia),
+                    width_mm: round3(width_mm),
+                    peck_mm: cut.peck_mm.or(cut.doc_mm).map(round3),
+                    css_m_min: round3(cut.css_m_min.unwrap_or(90.0)),
+                    rpm: rpm_opt_for_turn,
+                    feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.08)),
+                });
+            }
             let side = if matches!(k.as_str(), "groove_id" | "id_groove") {
                 "id"
             } else {
@@ -3644,11 +3930,6 @@ fn lower_lathe_op(
                 feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.08)),
             })
         }
-
-        // --- 5. Face Grooving (explicitly unsupported by ClearNC radial groove compiler) ---
-        "groove_face" | "face_groove" => Err(ClearncLatheSchemaError(
-            "face grooving ('groove_face') is not supported by ClearNC lathe compiler".to_string(),
-        )),
 
         // --- 6. Single-Point Threading (G76 / G92) ---
         "thread" | "thread_od" | "od_thread" | "thread_id" | "id_thread" => {
@@ -4905,7 +5186,7 @@ mod tests {
             })
         };
 
-        for unsupported in ["live_mill", "c_axis_pocket", "cross_drill", "form_knurl", "groove_face", "gear_hob"] {
+        for unsupported in ["live_mill", "c_axis_pocket", "cross_drill", "form_knurl", "gear_hob"] {
             let err = translate_lathe_result(&make_case(unsupported), &json!({}), "UNSUPPORTED")
                 .expect_err(&format!("must explicitly reject '{unsupported}'"));
             assert!(
@@ -5133,11 +5414,193 @@ mod tests {
             failures.join("\n---\n")
         );
         assert_eq!(translated_count, planned_count, "expected 100% live corpus translation");
-        assert_eq!(compiled_count, 3, "expected all 3 sim-gated live corpus parts to compile+simulate cleanly");
+        assert_eq!(
+            compiled_count, 3,
+            "expected all 3 sim-gated live corpus parts to compile+simulate cleanly; failures:\n{}",
+            failures.join("\n---\n")
+        );
         assert!(
             failures.is_empty(),
             "live corpus failures:\n{}",
             failures.join("\n---\n")
+        );
+    }
+
+    #[test]
+    fn pt012493_blind_bore_with_raised_central_stop_boss_compiles_and_simulates_in_clearnc() {
+        d2cnc_lathe_cam::init_runtime_hooks();
+        // Exact PT-012493 (`front_head`, SS 304) 3D revolved STEP -> `run_v1_job` -> ClearNC compile + replay + sim.
+        let section = vec![
+            (-16.330951, 0.0),
+            (-16.330951, 5.8),
+            (-16.775476, 6.244525),
+            (-16.775476, 16.5),
+            (-1.1, 16.5),
+            (0.0, 16.900367),
+            (0.0, 24.0),
+            (-28.851, 24.0),
+            (-28.851, 0.0),
+        ];
+        let dir = d2cnc_lathe_cam::v1_engine::temp_dir_guard("clearnc_pt012493").expect("temp dir");
+        let shape = d2cnc_lathe_cam::tailstock::_revolved(&section).expect("revolve PT-012493");
+        let bytes = d2cnc_lathe_cam::v1_engine::_step_bytes(&shape).expect("export PT-012493 STEP");
+        let step_path = dir.path().join("pt012493_front_head.step");
+        std::fs::write(&step_path, bytes).expect("write STEP");
+
+        let request = json!({
+            "routing": { "family": "turn_mill" },
+            "client_ref": { "purpose": "quote" },
+            "stock": {
+                "form": "round_bar",
+                "available_diameters_mm": [20.0, 25.0, 32.0, 40.0, 50.0, 55.0, 63.0]
+            },
+            "material": {
+                "family": "stainless_steel",
+                "grade": "SS 304",
+                "name": "SS 304",
+                "iso_group": "M",
+                "hardness_hb": 201.0
+            },
+            "machine": {
+                "controller": "syntec_22ta",
+                "nc_dialect": "syntec_22ta_lathe",
+                "max_spindle_rpm": 3500,
+                "turret": { "insert_change_s": 120.0 },
+                "chuck": {
+                    "clamp_force_kn": 35.0,
+                    "min_grip_length_mm": 10.0,
+                    "jaw_count": 3,
+                    "reclamp_s": 45.0,
+                    "work_zero_s": 30.0,
+                    "jaw_sets": ["hard", "soft"],
+                    "soft_jaw_blank": { "height_mm": 40.0, "length_mm": 80.0, "material": "mild_steel" },
+                    "grip_ranges": [
+                        { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                        { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                        { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                    ]
+                },
+                "tailstock": {
+                    "present": true,
+                    "max_slenderness_chuck_only": 3.5,
+                    "max_slenderness_with_tailstock": 15.0,
+                    "centre_body_diameter_mm": 40.0,
+                    "centre_point_length_mm": 28.0,
+                    "tailstock_stop_s": 30.0,
+                    "centre_type": "live"
+                }
+            },
+            "machines": {
+                "saws": [{
+                    "id": "supplier-cut-to-length",
+                    "method": "saw",
+                    "max_bar_diameter_mm": 1000.0,
+                    "kerf_mm": 3.0,
+                    "cut_accuracy_mm": 1.0,
+                    "min_slice_mm": 10.0,
+                    "materials": ["steel", "alloy_steel", "tool_steel", "stainless_steel", "aluminum", "brass"],
+                    "cut_rate_mm2_min": 1000.0
+                }]
+            },
+            "options": {
+                "plan_only": false,
+                "optimize": { "enabled": false },
+                "procurable_tools": true,
+                "standard_thread_profiles": true
+            }
+        });
+        let req_map = request.as_object().unwrap().clone();
+        let result_map = d2cnc_lathe_cam::v1_engine::run_v1_job(
+            step_path.to_str().unwrap(),
+            &req_map,
+            None,
+            None,
+            None,
+            None,
+        );
+        let result_val = Value::Object(result_map);
+        assert_eq!(
+            result_val.get("verdict").and_then(Value::as_str),
+            Some("verified"),
+            "PT-012493 v1_engine failed: blockers={:?}",
+            result_val.get("blockers")
+        );
+
+        let plan = translate_lathe_result(&result_val, &request, "PT_012493_FRONT_HEAD")
+            .expect("translate PT-012493 to ClearNC plan");
+        // Verify internal central-boss chamfer (`side == "od"`, Ø11.6..12.49) did NOT leak into OD profile!
+        for seg in &plan.outside_profile {
+            assert!(
+                seg.dia_from_mm >= 40.0 && seg.dia_to_mm >= 40.0,
+                "internal central boss leaked into OD profile: {seg:?}"
+            );
+        }
+        // Verify flat-bottom drill stops at z_boss (-16.331) and face_groove op reaches z_floor (-16.775)
+        let s1 = &plan.setups[0];
+        let drill_z = s1.operations.iter().find_map(|o| match o {
+            ClearncLatheOp::AxialHole { op_kind, z_end, .. } if op_kind == "drill" => Some(*z_end),
+            _ => None,
+        }).expect("flat-bottom drill op in ClearNC plan");
+        assert!(
+            (drill_z - (-16.331)).abs() < 0.01,
+            "ClearNC drill must stop at z_boss (-16.331); got {drill_z}"
+        );
+        let fg_op = s1.operations.iter().find_map(|o| match o {
+            ClearncLatheOp::FaceGroove { z_face, z_end, outer_dia, inner_dia, width_mm, .. } => {
+                Some((*z_face, *z_end, *outer_dia, *inner_dia, *width_mm))
+            }
+            _ => None,
+        }).expect("FaceGroove op in ClearNC plan");
+        assert!((fg_op.1 - (-16.775)).abs() < 0.01, "FaceGroove z_end={}", fg_op.1);
+        assert!((fg_op.2 - 33.0).abs() < 0.05, "FaceGroove outer_dia={}", fg_op.2);
+
+        let src = render_lathe_clearnc(&plan);
+        assert!(src.contains("type: face_groove"), "expected face_groove tool:\n{src}");
+        assert!(src.contains("side: face"), "expected groove side: face:\n{src}");
+
+        let compiled = compile_clearnc_source(
+            &src,
+            Some(&plan.controller),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            compiled.ok,
+            "PT-012493 ClearNC compile failed: validation={}\nsim={:?}\nreplay={:?}\nsrc=\n{src}",
+            compiled.validation, compiled.simulation, compiled.replay
+        );
+        let sim_ok = compiled
+            .simulation
+            .as_ref()
+            .is_some_and(|s| {
+                s.get("ok").and_then(Value::as_bool) == Some(true)
+                    && s.get("collision_count").and_then(Value::as_u64).unwrap_or(0) == 0
+            });
+        assert!(
+            sim_ok,
+            "PT-012493 ClearNC sim had collisions or failed: {:?}\nsrc=\n{src}",
+            compiled.simulation
+        );
+        assert!(
+            compiled.replay.as_ref().is_some_and(|r| r.ok),
+            "PT-012493 ClearNC G-code replay failed: {:?}\nsrc=\n{src}",
+            compiled.replay
+        );
+        let gcode = match &compiled.gcode {
+            Some(clearnc::CompiledGcode::Single(s)) => s.clone(),
+            Some(clearnc::CompiledGcode::Setups(m)) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+            None => String::new(),
+        };
+        assert!(
+            gcode.contains("-16.331") || gcode.contains("-16.33"),
+            "expected flat-bottom drill stopping at Z-16.331 in ClearNC G-code:\n{gcode}"
+        );
+        assert!(
+            gcode.contains("-16.775") || gcode.contains("-16.78"),
+            "expected face-groove plunge reaching Z-16.775 in ClearNC G-code:\n{gcode}"
         );
     }
 

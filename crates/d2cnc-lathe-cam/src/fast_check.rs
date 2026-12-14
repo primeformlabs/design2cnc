@@ -1761,4 +1761,407 @@ mod tests {
             "tapered-shoulder back_cap_mandrel failed: verdict={verdict2}, blockers={blockers2}"
         );
     }
+
+    #[test]
+    fn end_to_end_pt012493_blind_bore_with_chamfered_central_stop_boss_passes_verified() {
+        crate::init_runtime_hooks();
+        // Exact PT-012493 (`front_head`, SS 304) meridian profile from live production DB:
+        // - Front face R=16.900367..24.0 at Z=0.0
+        // - 20 deg bore lead-in: (0.0, 16.900367) -> (-1.1, 16.5)
+        // - Bore Ø33.0 cylinder: (-1.1, 16.5) -> (-16.775476, 16.5)
+        // - Annular flat floor: (-16.775476, 16.5) -> (-16.775476, 6.244525)
+        // - 45 deg chamfered central stop boss: (-16.775476, 6.244525) -> (-16.330951, 5.8)
+        // - Central stop boss top face: (-16.330951, 5.8) -> (-16.330951, 0.0)
+        // - OD Ø48.0 cylinder: (0.0, 24.0) -> (-28.851, 24.0) -> back face (-28.851, 0.0)
+        let section = vec![
+            (-16.330951, 0.0),
+            (-16.330951, 5.8),
+            (-16.775476, 6.244525),
+            (-16.775476, 16.5),
+            (-1.1, 16.5),
+            (0.0, 16.900367),
+            (0.0, 24.0),
+            (-28.851, 24.0),
+            (-28.851, 0.0),
+        ];
+        let dir = crate::v1_engine::temp_dir_guard("pt012493_front_head").expect("temp dir");
+        let shape = _revolved(&section).expect("revolve PT-012493");
+        let bytes = _step_bytes(&shape).expect("export PT-012493 STEP");
+        let step_path = dir.path().join("pt012493_front_head.step");
+        std::fs::write(&step_path, bytes).expect("write PT-012493 STEP");
+
+        let req: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "routing": { "family": "turn_mill" },
+            "client_ref": { "purpose": "quote" },
+            "stock": {
+                "form": "round_bar",
+                "available_diameters_mm": [20.0, 25.0, 32.0, 40.0, 50.0, 55.0, 63.0, 65.0, 75.0, 80.0]
+            },
+            "material": {
+                "family": "stainless_steel",
+                "grade": "SS 304",
+                "name": "SS 304",
+                "iso_group": "M",
+                "hardness_hb": 201.0
+            },
+            "machine": {
+                "controller": "syntec_22ta",
+                "nc_dialect": "syntec_22ta_lathe",
+                "max_spindle_rpm": 3500,
+                "turret": { "insert_change_s": 120.0 },
+                "chuck": {
+                    "clamp_force_kn": 35.0,
+                    "min_grip_length_mm": 10.0,
+                    "jaw_count": 3,
+                    "reclamp_s": 45.0,
+                    "work_zero_s": 30.0,
+                    "jaw_sets": ["hard", "soft"],
+                    "soft_jaw_blank": {
+                        "height_mm": 40.0,
+                        "length_mm": 80.0,
+                        "material": "mild_steel"
+                    },
+                    "grip_ranges": [
+                        { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                        { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                        { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                    ]
+                },
+                "tailstock": {
+                    "present": true,
+                    "max_slenderness_chuck_only": 3.5,
+                    "max_slenderness_with_tailstock": 15.0,
+                    "centre_body_diameter_mm": 40.0,
+                    "centre_point_length_mm": 28.0,
+                    "tailstock_stop_s": 30.0,
+                    "centre_type": "live"
+                }
+            },
+            "machines": {
+                "saws": [{
+                    "id": "supplier-cut-to-length",
+                    "method": "saw",
+                    "max_bar_diameter_mm": 1000.0,
+                    "kerf_mm": 3.0,
+                    "cut_accuracy_mm": 1.0,
+                    "min_slice_mm": 10.0,
+                    "materials": ["steel", "alloy_steel", "tool_steel", "stainless_steel", "aluminum", "brass"],
+                    "cut_rate_mm2_min": 1000.0
+                }]
+            },
+            "options": {
+                "plan_only": false,
+                "optimize": { "enabled": false },
+                "procurable_tools": true,
+                "standard_thread_profiles": true
+            }
+        }))
+        .unwrap();
+
+        let res = run_v1_job(
+            &step_path.to_string_lossy(),
+            &req,
+            None,
+            None,
+            None,
+            None,
+        );
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-012493 front_head failed: verdict={verdict}, blockers={blockers}"
+        );
+        assert!(
+            res.get("blockers")
+                .and_then(Value::as_array)
+                .is_some_and(|b| b.is_empty()),
+            "PT-012493 must have zero blockers: {blockers}"
+        );
+
+        let ver = res
+            .get("verification")
+            .and_then(Value::as_object)
+            .expect("verification object");
+        let svs = ver
+            .get("stock_vs_step")
+            .and_then(Value::as_object)
+            .expect("stock_vs_step");
+        assert_eq!(svs.get("result").and_then(Value::as_str), Some("pass"), "svs={svs:?}");
+        assert_eq!(svs.get("gouge").and_then(Value::as_bool), Some(false), "svs={svs:?}");
+        assert_eq!(
+            ver.get("collisions")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("result"))
+                .and_then(Value::as_str),
+            Some("pass")
+        );
+
+        let ops = res
+            .get("operations")
+            .and_then(Value::as_array)
+            .expect("operations");
+        let drill_op = ops
+            .iter()
+            .find(|o| o.get("flat_bottom_finish").and_then(Value::as_bool) == Some(true))
+            .expect("flat-bottom drill op stopping at boss top");
+        let drill_depth = drill_op
+            .get("depth_mm")
+            .and_then(Value::as_f64)
+            .expect("drill depth_mm");
+        assert!(
+            (drill_depth - 16.330951).abs() < 0.01,
+            "drill must stop at z_boss (-16.330951) and NEVER gouge boss; got depth={drill_depth}"
+        );
+        let fg_op = ops
+            .iter()
+            .find(|o| o.get("face_groove").is_some_and(Value::is_object))
+            .expect("face_groove op for annular floor + boss chamfer");
+        let fg = fg_op.get("face_groove").and_then(Value::as_object).unwrap();
+        let fg_z_end = fg.get("z_end_mm").and_then(Value::as_f64).unwrap();
+        assert!(
+            (fg_z_end - (-16.775476)).abs() < 0.01,
+            "face_groove must reach annular floor Z=-16.775476; got {fg_z_end}"
+        );
+        assert!(
+            fg.get("boss_wall_zr_mm").and_then(Value::as_array).is_some_and(|a| a.len() >= 2),
+            "face_groove must carry boss_wall_zr_mm contour for 45 deg boss chamfer"
+        );
+    }
+
+    #[test]
+    fn end_to_end_deeper_cylindrical_central_boss_inside_blind_bore() {
+        crate::init_runtime_hooks();
+        let make_req = || -> JsonMap<String, Value> {
+            serde_json::from_value(serde_json::json!({
+                "routing": { "family": "turn_mill" },
+                "client_ref": { "purpose": "quote" },
+                "stock": {
+                    "form": "round_bar",
+                    "available_diameters_mm": [20.0, 25.0, 32.0, 40.0, 50.0]
+                },
+                "material": {
+                    "family": "stainless_steel",
+                    "grade": "SS 304",
+                    "name": "SS 304",
+                    "iso_group": "M"
+                },
+                "machine": {
+                    "controller": "syntec_22ta",
+                    "nc_dialect": "syntec_22ta_lathe",
+                    "max_spindle_rpm": 3500,
+                    "turret": { "insert_change_s": 120.0 },
+                    "chuck": {
+                        "clamp_force_kn": 35.0,
+                        "min_grip_length_mm": 10.0,
+                        "jaw_count": 3,
+                        "reclamp_s": 45.0,
+                        "work_zero_s": 30.0,
+                        "jaw_sets": ["hard", "soft"],
+                        "soft_jaw_blank": {
+                            "height_mm": 40.0,
+                            "length_mm": 80.0,
+                            "material": "mild_steel"
+                        },
+                        "grip_ranges": [
+                            { "kind": "hard", "min_diameter_mm": 6.0, "max_diameter_mm": 160.0 },
+                            { "kind": "soft_s", "min_diameter_mm": 6.0, "max_diameter_mm": 80.0 },
+                            { "kind": "soft_l", "min_diameter_mm": 60.0, "max_diameter_mm": 160.0 }
+                        ]
+                    },
+                    "tailstock": {
+                        "present": true,
+                        "max_slenderness_chuck_only": 3.5,
+                        "max_slenderness_with_tailstock": 15.0,
+                        "centre_body_diameter_mm": 40.0,
+                        "centre_point_length_mm": 28.0,
+                        "tailstock_stop_s": 30.0,
+                        "centre_type": "live"
+                    }
+                },
+                "machines": {
+                    "saws": [{
+                        "id": "supplier-cut-to-length",
+                        "method": "saw",
+                        "max_bar_diameter_mm": 1000.0,
+                        "kerf_mm": 3.0,
+                        "cut_accuracy_mm": 1.0,
+                        "min_slice_mm": 10.0,
+                        "materials": ["steel", "alloy_steel", "tool_steel", "stainless_steel", "aluminum", "brass"],
+                        "cut_rate_mm2_min": 1000.0
+                    }]
+                },
+                "options": {
+                    "plan_only": false,
+                    "optimize": { "enabled": false },
+                    "procurable_tools": true,
+                    "standard_thread_profiles": true
+                }
+            }))
+            .unwrap()
+        };
+
+        // Case A: Reachable deeper cylindrical central boss (Ø4.0 boss Z=-5.0..-14.0 inside Ø16.0 blind bore).
+        let reachable_section = vec![
+            (-5.0, 0.0),
+            (-5.0, 2.0),
+            (-14.0, 2.0),
+            (-14.0, 8.0),
+            (0.0, 8.0),
+            (0.0, 18.0),
+            (-28.0, 18.0),
+            (-28.0, 0.0),
+        ];
+        let dir_a = crate::v1_engine::temp_dir_guard("cyl_central_boss_reachable").expect("dir");
+        let step_a = dir_a.path().join("cyl_boss_reachable.step");
+        std::fs::write(&step_a, _step_bytes(&_revolved(&reachable_section).unwrap()).unwrap())
+            .unwrap();
+        let res_a = run_v1_job(&step_a.to_string_lossy(), &make_req(), None, None, None, None);
+        let verdict_a = res_a.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers_a = res_a.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict_a, "verified",
+            "reachable cylindrical central boss failed: verdict={verdict_a}, blockers={blockers_a}"
+        );
+        let svs_a = res_a
+            .get("verification")
+            .and_then(|v| v.get("stock_vs_step"))
+            .and_then(Value::as_object)
+            .expect("stock_vs_step");
+        assert_eq!(svs_a.get("result").and_then(Value::as_str), Some("pass"));
+        assert_eq!(svs_a.get("gouge").and_then(Value::as_bool), Some(false));
+
+        // Case B: Sibling fleet part `8812` geometry (Ø4.0 central boss Z=-17.9..-30.0 inside Ø16..Ø20 blind bore).
+        // 30mm deep narrow annulus exceeds max 20mm face-grooving blade reach — MUST fail with an accurate
+        // tooling/clearance blocker (`tool_missing_for_feature`), NEVER `hole_profile_incomplete`!
+        let deep_8812_section = vec![
+            (-17.9, 0.0),
+            (-17.9, 1.7),
+            (-18.2, 2.0),
+            (-30.0, 2.0),
+            (-30.0, 8.0),
+            (-20.0, 8.0),
+            (-20.0, 9.0),
+            (-10.0, 9.0),
+            (-10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 18.0),
+            (-42.0, 18.0),
+            (-42.0, 0.0),
+        ];
+        let dir_b = crate::v1_engine::temp_dir_guard("part_8812_deep_central_boss").expect("dir");
+        let step_b = dir_b.path().join("part_8812.step");
+        std::fs::write(&step_b, _step_bytes(&_revolved(&deep_8812_section).unwrap()).unwrap())
+            .unwrap();
+        let res_b = run_v1_job(&step_b.to_string_lossy(), &make_req(), None, None, None, None);
+        let blockers_b = res_b
+            .get("blockers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !blockers_b.is_empty(),
+            "30mm deep Ø16 annulus (part 8812) must report a tooling reach blocker"
+        );
+        for b in &blockers_b {
+            let reason = b.get("reason").and_then(Value::as_str).unwrap_or("");
+            let msg = b.get("message").and_then(Value::as_str).unwrap_or("");
+            assert_ne!(
+                reason, "hole_profile_incomplete",
+                "part 8812 must NEVER misreport hole_profile_incomplete: {b:?}"
+            );
+            assert!(
+                !msg.contains("no complete flat-bottom wall"),
+                "part 8812 must NEVER report missing flat-bottom wall: {b:?}"
+            );
+        }
+        assert!(
+            blockers_b.iter().any(|b| {
+                b.get("code").and_then(Value::as_str) == Some("tool_missing_for_feature")
+            }),
+            "expected tool_missing_for_feature blocker for 30mm deep annulus; got {blockers_b:?}"
+        );
+    }
+
+    #[test]
+    fn genuine_incomplete_blind_bore_still_fails_hole_profile_incomplete() {
+        // An open/broken blind bore missing its floor wall (and an unclosed boss top that does NOT
+        // reach R=0) must still be rejected cleanly with `hole_profile_incomplete`.
+        let broken_bore: Vec<JsonMap<String, Value>> = serde_json::from_value(serde_json::json!([
+            {
+                "feature_id": "bore:broken",
+                "kind": "bore",
+                "topology": "blind",
+                "side": "id",
+                "z0_mm": -16.0,
+                "z1_mm": 0.0,
+                "diameter_min_mm": 30.0,
+                "diameter_max_mm": 30.0,
+                "points_zr": [[0.0, 15.0], [-16.0, 15.0]]
+            },
+            {
+                "feature_id": "profile:floor",
+                "kind": "shoulder",
+                "side": "radial_wall",
+                "z0_mm": -16.0,
+                "z1_mm": -16.0,
+                "points_zr": [[-16.0, 15.0], [-16.0, 6.0]]
+            },
+            {
+                "feature_id": "profile:boss_wall",
+                "kind": "chamfer",
+                "side": "od",
+                "z0_mm": -16.0,
+                "z1_mm": -15.5,
+                "points_zr": [[-16.0, 6.0], [-15.5, 5.5]]
+            },
+            {
+                "feature_id": "profile:unclosed_top",
+                "kind": "shoulder",
+                "side": "radial_wall",
+                "z0_mm": -15.5,
+                "z1_mm": -15.5,
+                "points_zr": [[-15.5, 5.5], [-15.5, 2.0]]
+            }
+        ]))
+        .unwrap();
+        let bores: Vec<JsonMap<String, Value>> = broken_bore
+            .iter()
+            .filter(|f| f.get("kind").and_then(Value::as_str) == Some("bore"))
+            .cloned()
+            .collect();
+        assert!(
+            crate::axial_holes::find_blind_bore_central_boss(&broken_bore, &bores).is_none(),
+            "boss top stopping at R=2.0 (not reaching axis R=0) must NOT match central boss"
+        );
+        let flat_bottoms = crate::axial_holes::flat_bottom_features(&broken_bore);
+        assert!(
+            flat_bottoms.is_empty(),
+            "incomplete blind bore without closed central boss must NOT match flat_bottom_features: {flat_bottoms:?}"
+        );
+        let machine = crate::machine::load_machine(&crate::machine::default_machine_id())
+            .expect("default machine");
+        let config =
+            crate::uploaded_turning::development_configuration(Some(&machine)).expect("dev config");
+        let mat = serde_json::json!({ "name": "SS 304", "iso_group": "M" });
+        let (_, blockers, _) = crate::axial_holes::select_hole_tools(
+            &broken_bore,
+            &config,
+            &machine,
+            &mat,
+            0.0,
+            "standard",
+            None,
+            None,
+            Some(0.0),
+        )
+        .expect("select_hole_tools");
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.get("code").and_then(Value::as_str) == Some("hole_profile_incomplete")
+                    || b.get("reason").and_then(Value::as_str) == Some("hole_profile_incomplete")),
+            "incomplete blind bore without closed central boss must still emit hole_profile_incomplete: {blockers:?}"
+        );
+    }
 }
