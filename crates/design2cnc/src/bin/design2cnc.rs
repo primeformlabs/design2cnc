@@ -490,6 +490,11 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                             res.setups_nc.iter().map(|(_, s)| s.len()).sum::<usize>(),
                             res.estimated_cycle_seconds.unwrap_or(0.0),
                         );
+                        if !res.ok && !res.errors.is_empty() {
+                            for err in &res.errors {
+                                eprintln!("diagnostic error: {err}");
+                            }
+                        }
                     } else if args.out_clearnc.is_some() || args.out_nc.is_some() || args.studio {
                         println!(
                             "ok={} process={} controller={} material={} setups={} clearnc_lines={} nc_bytes={} cycle_s={:.1}",
@@ -502,6 +507,11 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                             res.setups_nc.iter().map(|(_, s)| s.len()).sum::<usize>(),
                             res.estimated_cycle_seconds.unwrap_or(0.0),
                         );
+                        if !res.ok && !res.errors.is_empty() {
+                            for err in &res.errors {
+                                eprintln!("diagnostic error: {err}");
+                            }
+                        }
                     } else {
                         println!("{json_out}");
                     }
