@@ -19,7 +19,7 @@ pub fn default_family_revisions() -> BTreeMap<String, i64> {
     rev.insert("sheet_metal".to_string(), 3);
     rev.insert("turning".to_string(), 2);
     rev.insert("turn_mill".to_string(), 1);
-    rev.insert("milling".to_string(), 3);
+    rev.insert("milling".to_string(), 4);
     rev
 }
 
