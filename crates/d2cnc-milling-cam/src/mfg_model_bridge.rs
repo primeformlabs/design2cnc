@@ -910,6 +910,7 @@ mod tests {
             color: None,
             faces: vec![],
             layer: String::new(),
+            material: None,
         };
         let header = Header {
             file_name: format!("{name}.step"),

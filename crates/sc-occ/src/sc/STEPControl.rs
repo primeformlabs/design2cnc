@@ -595,6 +595,7 @@ impl STEPControl_Writer {
                 color: None,
                 faces: Vec::new(),
                 layer: String::new(),
+                material: None,
             })
             .collect();
         let header = Header {

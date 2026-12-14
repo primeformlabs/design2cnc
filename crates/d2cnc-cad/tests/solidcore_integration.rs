@@ -189,6 +189,7 @@ fn placed_step_geometry_and_queries_use_world_millimetres() {
             color: None,
             faces: vec![],
             layer: String::new(),
+            material: None,
         }],
         children: vec![],
     };

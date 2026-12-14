@@ -656,6 +656,7 @@ impl SolidCoreDoc {
                     }),
                     faces: vec![],
                     layer: String::new(),
+                    material: None,
                 })
             })
             .collect::<Result<_>>()?;
