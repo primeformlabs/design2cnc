@@ -31,7 +31,7 @@ pub struct ClearncMillToolSpec {
     pub label: String,
     /// ClearNC tool type (`flat_end_mill`, `ball_end_mill`, `face_mill`, `twist_drill`,
     /// `spot_drill`, `tap`, `thread_mill`, `chamfer_mill`, `corner_rounding_mill`, `reamer`,
-    /// `boring_head`).
+    /// `bore_head`).
     pub clearnc_type: String,
     pub dia_mm: f64,
     pub flutes: u32,
@@ -376,7 +376,7 @@ pub fn adapt_milling_tooling(
                 .and_then(Value::as_bool)
                 .or_else(|| snap_tool.and_then(|s| s.get("center_cutting")).and_then(Value::as_bool))
                 .unwrap_or_else(|| {
-                    !matches!(clearnc_type.as_str(), "face_mill" | "boring_head")
+                    !matches!(clearnc_type.as_str(), "face_mill" | "bore_head" | "boring_head")
                 });
 
             let offset = if let Some(m) = mounts_by_asm.get(&catalog_id) {
@@ -1554,10 +1554,10 @@ fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
         "corner_rounding_mill".to_string()
     } else if cat.contains("drill") || op.contains("drill") {
         "twist_drill".to_string()
-    } else if cat.contains("bore") || op.contains("bore") {
-        "boring_head".to_string()
     } else if cat.contains("end_mill") || cat.contains("endmill") {
         "flat_end_mill".to_string()
+    } else if cat.contains("bore") || (cat.is_empty() && op.contains("bore")) {
+        "bore_head".to_string()
     } else if cat.is_empty() && (op == "facing" || op.contains("face_mill") || op.starts_with("face_")) {
         "face_mill".to_string()
     } else {

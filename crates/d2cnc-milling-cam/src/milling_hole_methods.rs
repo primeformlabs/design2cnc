@@ -16,6 +16,11 @@ pub const INTERPOLATION: &str = "circular_interpolation";
 pub const MISSING: &str = "missing_tool";
 pub const DRILL_MATCH_MM: f64 = 0.01;
 pub const INTERPOLATION_MAX_TOOL_RATIO: f64 = 0.8;
+/// Tight-clearance helical interpolation fallback ratio used only when no exact drill and no
+/// standard `<= 0.8 * D` end mill exist in the shop crib (e.g. Ø6.0 mm end mill helically
+/// boring an ISO M6 Ø6.6 mm clearance hole with R0.30 mm radial orbit).
+pub const INTERPOLATION_TIGHT_MAX_TOOL_RATIO: f64 = 0.93;
+pub const INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM: f64 = 0.35;
 pub const CUTTER_CATEGORIES: &[&str] = &["drill_bit", "end_mill", "indexable_end_mill"];
 pub const NOT_HOLE_DRILLS: &[&str] = &["centre", "center", "spot"];
 pub const REACH_KEYS: &[&str] = &["length_of_cut_mm", "flute_length_mm", "reach_mm", "max_depth_mm"];
@@ -511,12 +516,23 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
     );
     let mut short: Vec<&Value> = Vec::new();
     let mut mills: Vec<&Value> = Vec::new();
+    let mut tight_mills: Vec<&Value> = Vec::new();
+    let tight_max_dia = py_min2(
+        diameter * INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
+        diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+    );
     for cutter in cutters.items.iter().copied() {
-        if get_str(cutter, "category") == Some("end_mill") && diameter_of(cutter)? <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
-            mills.push(cutter);
+        if get_str(cutter, "category") == Some("end_mill") {
+            let cd = diameter_of(cutter)?;
+            if cd <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
+                mills.push(cutter);
+            } else if cd > 0.0 && cd <= tight_max_dia + 1e-9 {
+                tight_mills.push(cutter);
+            }
         }
     }
     let mills = py_sorted_by_key(mills, |c| PyFloat(-diameter_of(c).unwrap_or(0.0)), false);
+    let tight_mills = py_sorted_by_key(tight_mills, |c| PyFloat(-diameter_of(c).unwrap_or(0.0)), false);
     let kinds = if mill_first { ["mill", "drill"] } else { ["drill", "mill"] };
     for kind in kinds {
         if kind == "drill" && !drills.is_empty() {
@@ -545,6 +561,20 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
                 short.push(mill);
             }
         }
+    }
+    // Tight-clearance helical interpolation fallback when no exact drill and no <= 0.8*D end mill fits
+    // (e.g. Ø6.0 mm shop end mill helically interpolating an ISO M6 Ø6.6 mm clearance hole).
+    for mill in &tight_mills {
+        let status = _reach_status(mill, length, reach);
+        if status != "short" {
+            let mut out = Dict::new();
+            out.insert("method".into(), json!(INTERPOLATION));
+            out.insert("tool".into(), _tool(mill));
+            out.insert("reach".into(), json!(status));
+            out.extend(_cut_field(mill, length, reach));
+            return Ok(Value::Object(out));
+        }
+        short.push(mill);
     }
     // The tool to buy: a drill of the hole size with the assumed holder.
     let reach_value = reach.of(&json!({"category": "drill_bit", "diameter_mm": num_f(diameter)}));

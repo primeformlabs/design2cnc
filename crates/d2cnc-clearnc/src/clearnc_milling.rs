@@ -438,12 +438,14 @@ pub fn translate_milling_program(
         &tooling_program
     };
 
-    let (mut tools, tool_offsets) = adapt_milling_tooling(program_for_tooling, state, posted)
+    let (mut tools, mut tool_offsets) = adapt_milling_tooling(program_for_tooling, state, posted)
         .map_err(ClearncMillingSchemaError)?;
     // Hydrate real shop tool reach/flute/pitch from `state` (`plan_cutters`, `parts[].values.snapshot.tools`,
     // `store.cutters`) because `_kept_toolpath` omits `reach_mm` when `stickout_mm` is absent, which would
     // otherwise shrink e.g. a 45mm-reach face mill to 20mm and trigger false `CNC-M05`/`CNC-SIM03` reach errors.
     hydrate_tool_specs_from_state(&mut tools, state);
+    let material_for_pilot = extract_material(program, state, posted, title);
+    inject_stainless_pilot_drill_from_state(&mut tools, &mut tool_offsets, state, &material_for_pilot);
     let tool_idx_by_catalog: HashMap<String, usize> = tools
         .iter()
         .enumerate()
@@ -617,9 +619,12 @@ pub fn translate_milling_program(
             .iter()
             .any(|tp| tp.get("clamp_change").and_then(Value::as_bool) == Some(true));
 
+        let effective_placement = placement_opt
+            .as_ref()
+            .or_else(|| state.get("workholding").filter(|v| v.is_object()));
         let workholding = adapt_milling_workholding(
             &setup_posted,
-            placement_opt.as_ref(),
+            effective_placement,
             has_clamp_swap,
             idx,
         );
@@ -992,7 +997,7 @@ fn safe_stainless_hss_drill_params(
     let feed = round3((rpm * f_rev).max(12.0));
     let peck_needed = depth_mm > d * if is_cobalt { 1.5 } else { 1.0 };
     let peck = if peck_needed {
-        let default_q = (d * if is_cobalt { 0.30 } else { 0.24 }).clamp(1.2, 2.2);
+        let default_q = (d * if is_cobalt { 0.25 } else { 0.18 }).clamp(1.0, 1.8);
         let q = raw_peck_mm
             .filter(|&p| p > 0.0)
             .map(|p| p.clamp(1.0, default_q))
@@ -2800,6 +2805,205 @@ fn hydrate_tool_specs_from_state(tools: &mut [ClearncMillToolSpec], state: &Valu
                 .filter(|s| matches!(s.as_str(), "cam" | "wear" | "controller"));
         }
     }
+}
+
+/// When machining austenitic stainless steel (SUS304/316L) with a plain M2 HSS twist drill
+/// of Ø >= 8.0 mm and no smaller pilot drill is already declared in the program's used tools,
+/// pull the largest matching owned pilot drill (e.g. Ø6.5 mm `drill_65`) from `state`'s shop
+/// tool crib so `build_milling_clearnc_ast` emits a real shop pilot step before the large drill.
+fn inject_stainless_pilot_drill_from_state(
+    tools: &mut Vec<ClearncMillToolSpec>,
+    tool_offsets: &mut BTreeMap<String, ClearncToolOffset>,
+    state: &Value,
+    material: &str,
+) {
+    if !is_stainless_material_name(material) {
+        return;
+    }
+    let max_large_hss_dia = tools
+        .iter()
+        .filter(|t| {
+            t.clearnc_type == "twist_drill"
+                && t.dia_mm >= 8.0
+                && matches!(t.tool_material.as_deref(), Some("hss" | "hss_oxide"))
+        })
+        .map(|t| t.dia_mm)
+        .fold(0.0_f64, f64::max);
+    if max_large_hss_dia < 8.0 {
+        return;
+    }
+    let already_has_pilot = tools.iter().any(|t| {
+        t.clearnc_type == "twist_drill"
+            && t.dia_mm >= 4.0
+            && t.dia_mm <= max_large_hss_dia * 0.78
+    });
+    if already_has_pilot {
+        return;
+    }
+
+    let mut catalog: Vec<&Value> = Vec::new();
+    if let Some(arr) = state.get("plan_cutters").and_then(Value::as_array) {
+        catalog.extend(arr.iter());
+    }
+    if let Some(parts) = state.get("parts").and_then(Value::as_array) {
+        for p in parts {
+            if let Some(arr) = p
+                .get("values")
+                .and_then(|v| v.get("snapshot"))
+                .and_then(|s| s.get("tools"))
+                .and_then(Value::as_array)
+            {
+                catalog.extend(arr.iter());
+            }
+        }
+    }
+
+    let mut best: Option<(&Value, f64)> = None;
+    for rec in catalog {
+        let cat = rec
+            .get("category")
+            .or_else(|| rec.get("tool_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !cat.contains("drill") || cat.contains("spot") {
+            continue;
+        }
+        let Some(dia) = rec.get("diameter_mm").and_then(num_f64) else {
+            continue;
+        };
+        if dia < 4.0 || dia > max_large_hss_dia * 0.78 {
+            continue;
+        }
+        if best.map_or(true, |(_, bd)| dia > bd) {
+            best = Some((rec, dia));
+        }
+    }
+    let Some((rec, dia)) = best else {
+        return;
+    };
+
+    let tnum = rec
+        .get("tool_number")
+        .or_else(|| rec.get("pocket"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            tools
+                .iter()
+                .map(|t| t.offset.tool_number)
+                .max()
+                .unwrap_or(0)
+                + 1
+        });
+    let h_off = rec
+        .get("length_offset_number")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(tnum);
+    let d_off = rec
+        .get("diameter_offset_number")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(tnum);
+    let pocket = rec
+        .get("pocket")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .or(Some(tnum));
+    let catalog_id = rec
+        .get("assembly_id")
+        .or_else(|| rec.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("pilot_drill")
+        .to_string();
+    let dia_tag = format!("{dia:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', "p");
+    let key = format!("t{tnum:02}_twist_drill_{dia_tag}");
+    if tools.iter().any(|t| t.key == key || t.catalog_id == catalog_id) {
+        return;
+    }
+    let flute_len = rec
+        .get("flute_length_mm")
+        .or_else(|| rec.get("flute_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or((dia * 4.5).max(30.0));
+    let reach = rec
+        .get("reach_mm")
+        .or_else(|| rec.get("usable_length_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v >= flute_len)
+        .unwrap_or(flute_len + 10.0);
+    let flutes = rec
+        .get("flutes")
+        .or_else(|| rec.get("num_flutes"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 12) as u32)
+        .unwrap_or(2);
+    let tool_material = rec
+        .get("tool_material")
+        .or_else(|| rec.get("material"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let shank_dia = rec
+        .get("shank_diameter_mm")
+        .or_else(|| rec.get("shank_dia_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0);
+    let holder_dia = rec
+        .get("holder_diameter_mm")
+        .or_else(|| rec.get("holder_dia_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0);
+    let tip_angle = rec
+        .get("angle_deg")
+        .or_else(|| rec.get("tip_angle_deg"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0)
+        .or(Some(118.0));
+    let depth_ref = rec
+        .get("depth_ref")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let offset = ClearncToolOffset {
+        tool_number: tnum,
+        length_offset: h_off,
+        diameter_offset: d_off,
+        pocket,
+    };
+    let spec = ClearncMillToolSpec {
+        key: key.clone(),
+        catalog_id,
+        label: rec
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&key)
+            .to_string(),
+        clearnc_type: "twist_drill".to_string(),
+        dia_mm: dia,
+        flutes,
+        flute_len_mm: flute_len,
+        reach_mm: reach,
+        corner_rad_mm: None,
+        tip_angle_deg: tip_angle,
+        pitch_mm: None,
+        teeth: None,
+        neck_dia_mm: None,
+        comp_mode: None,
+        tool_material,
+        shank_dia_mm: shank_dia,
+        holder_dia_mm: holder_dia,
+        tip_rad_mm: None,
+        depth_ref,
+        max_step_over_pct: None,
+        center_cutting: true,
+        offset: offset.clone(),
+    };
+    tool_offsets.insert(key, offset);
+    tools.push(spec);
 }
 
 /// Derive canonical ClearNC plain-English `flip` string relative to `from_axis` so ClearNC's

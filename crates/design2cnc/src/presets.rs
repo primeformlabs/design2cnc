@@ -546,7 +546,7 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         .cloned()
         .unwrap_or_else(|| json!({ "x": 800.0, "y": 500.0, "z": 500.0 }));
 
-    let placement = build_milling_placement(overrides.workholding);
+    let (placement, workholding) = build_milling_placement_and_workholding(overrides.workholding);
     let mut safety = json!({
         "optional_stop": overrides.optional_stop,
     });
@@ -580,6 +580,7 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
             "planned": []
         },
         "placement": placement,
+        "workholding": workholding,
         "parts": [
             {
                 "material_family": material_family,
@@ -609,9 +610,19 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
     }
 }
 
-fn build_milling_placement(workholding: Option<&Value>) -> Value {
+fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Value, Value) {
     let Some(wh) = workholding.and_then(Value::as_object) else {
-        return Value::Null;
+        return (Value::Null, Value::Null);
+    };
+    // `state["placement"]` is consumed by `milling_release_programs::_post_part` as a full
+    // factory `milling_placement::placement_inputs` object (`layout`, `kit`, `values`).
+    // Only forward it there when the caller supplied a complete placement kit; otherwise store
+    // the simplified ClearNC workholding settings under `state["workholding"]` so `post_part`
+    // does not fail with `KeyError: 'kit'` while `clearnc_milling` still honors grip/parallels.
+    let full_placement = if wh.contains_key("kit") && wh.contains_key("layout") && wh.contains_key("values") {
+        Value::Object(wh.clone())
+    } else {
+        Value::Null
     };
     let wh_type = wh
         .get("type")
@@ -667,7 +678,7 @@ fn build_milling_placement(workholding: Option<&Value>) -> Value {
     if let Some(cz) = wh.get("clamp_clearance_z_mm").and_then(Value::as_f64) {
         obj.insert("clamp_clearance_z_mm".to_string(), json!(cz));
     }
-    Value::Object(obj)
+    (full_placement, Value::Object(obj))
 }
 
 /// Build a canonical `d2o-lathe-engine` v1 request map from caller overrides.
@@ -901,9 +912,10 @@ mod tests {
         assert_eq!(face63["max_step_over_pct"], 60.0);
         assert_eq!(face63["center_cutting"], false);
 
-        assert_eq!(setup.state["placement"]["method"], "vise");
-        assert_eq!(setup.state["placement"]["grip_mm"], 6.0);
-        assert_eq!(setup.state["placement"]["parallels_mm"], 32.0);
+        assert!(setup.state["placement"].is_null());
+        assert_eq!(setup.state["workholding"]["method"], "vise");
+        assert_eq!(setup.state["workholding"]["grip_mm"], 6.0);
+        assert_eq!(setup.state["workholding"]["parallels_mm"], 32.0);
         assert_eq!(setup.state["safety"]["optional_stop"], true);
         assert!(setup.strict_owned_tools);
         assert_eq!(setup.stock_override, Some(stock));
