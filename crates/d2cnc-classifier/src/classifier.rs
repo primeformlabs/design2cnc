@@ -3010,6 +3010,7 @@ mod turned_exterior_turn_mill_tests {
         geom: &StepGeometry,
         spin_score: f64,
     ) -> (ClassificationResult, JsonMap<String, Value>) {
+        crate::solidcore_tests::register_stub_lathe_cam_bridge();
         let spin_runner = |_g: &StepGeometry, _d: Option<&mut DebugLog>| TestResult {
             passed: false,
             confidence: spin_score,
@@ -3079,10 +3080,10 @@ mod turned_exterior_turn_mill_tests {
         add_circle_vertices(&mut geom, 24.0, 47.5, 12);
         geom.face_features = vec![
             // Coaxial bottom boss (Ø32, z = 0..8 mm)
-            make_cyl(1, 16.0, 0.0, 8.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(0, 16.0, 0.0, 8.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
             // Main Ø48 exterior cylinder cut on +X by the deep battery cavity (z = 8..39.7 mm)
             make_cyl(
-                2,
+                1,
                 24.0,
                 8.0,
                 39.7,
@@ -3091,17 +3092,17 @@ mod turned_exterior_turn_mill_tests {
                 false,
             ),
             // 360° external radial groove floor (Ø42, width 3.8 mm, split into two 180° halves)
+            make_cyl(2, 21.0, 39.7, 43.5, std::f64::consts::PI, (0.0, 0.0, 0.0), false),
             make_cyl(3, 21.0, 39.7, 43.5, std::f64::consts::PI, (0.0, 0.0, 0.0), false),
-            make_cyl(4, 21.0, 39.7, 43.5, std::f64::consts::PI, (0.0, 0.0, 0.0), false),
             // Top rim above groove (Ø48, z = 43.5..47.5 mm)
-            make_cyl(5, 24.0, 43.5, 47.5, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(4, 24.0, 43.5, 47.5, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
             // End caps & groove shoulders
-            make_plane(6, std::f64::consts::PI * 16.0 * 16.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
-            make_plane(7, std::f64::consts::PI * 24.0 * 24.0, (0.0, 0.0, 47.5), (0.0, 0.0, 1.0)),
+            make_plane(5, std::f64::consts::PI * 16.0 * 16.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(6, std::f64::consts::PI * 24.0 * 24.0, (0.0, 0.0, 47.5), (0.0, 0.0, 1.0)),
             // Planar walls of the deep +X side battery cavity
-            make_plane(8, 22.0 * 30.0, (4.0, 0.0, 24.0), (1.0, 0.0, 0.0)),
-            make_plane(9, 18.0 * 30.0, (12.0, 11.0, 24.0), (0.0, -1.0, 0.0)),
-            make_plane(10, 18.0 * 30.0, (12.0, -11.0, 24.0), (0.0, 1.0, 0.0)),
+            make_plane(7, 22.0 * 30.0, (4.0, 0.0, 24.0), (1.0, 0.0, 0.0)),
+            make_plane(8, 18.0 * 30.0, (12.0, 11.0, 24.0), (0.0, -1.0, 0.0)),
+            make_plane(9, 18.0 * 30.0, (12.0, -11.0, 24.0), (0.0, 1.0, 0.0)),
         ];
         geom
     }
@@ -3155,9 +3156,9 @@ mod turned_exterior_turn_mill_tests {
         add_circle_vertices(&mut geom, 24.0, 8.0, 12);
         add_circle_vertices(&mut geom, 24.0, 47.5, 12);
         geom.face_features = vec![
-            make_cyl(1, 16.0, 0.0, 8.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(0, 16.0, 0.0, 8.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
             make_cyl(
-                2,
+                1,
                 24.0,
                 8.0,
                 47.5,
@@ -3165,9 +3166,9 @@ mod turned_exterior_turn_mill_tests {
                 (0.0, 0.0, 0.0),
                 false,
             ),
-            make_plane(3, std::f64::consts::PI * 16.0 * 16.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
-            make_plane(4, std::f64::consts::PI * 24.0 * 24.0, (0.0, 0.0, 47.5), (0.0, 0.0, 1.0)),
-            make_plane(5, 22.0 * 35.0, (6.0, 0.0, 28.0), (1.0, 0.0, 0.0)),
+            make_plane(2, std::f64::consts::PI * 16.0 * 16.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(3, std::f64::consts::PI * 24.0 * 24.0, (0.0, 0.0, 47.5), (0.0, 0.0, 1.0)),
+            make_plane(4, 22.0 * 35.0, (6.0, 0.0, 28.0), (1.0, 0.0, 0.0)),
         ];
 
         let (res, routes) = classify_as_milling_with_spin(&geom, 0.70);
@@ -3212,10 +3213,10 @@ mod turned_exterior_turn_mill_tests {
             pt010855.vertex_points.insert(idx as i64, pt);
         }
         pt010855.face_features = vec![
-            make_plane(1, 202.0 * 171.0, (0.0, 0.0, 10.0), (0.0, 0.0, 1.0)),
-            make_plane(2, 202.0 * 171.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
-            make_plane(3, 202.0 * 10.0, (0.0, 85.5, 5.0), (0.0, 1.0, 0.0)),
-            make_plane(4, 171.0 * 10.0, (101.0, 0.0, 5.0), (1.0, 0.0, 0.0)),
+            make_plane(0, 202.0 * 171.0, (0.0, 0.0, 10.0), (0.0, 0.0, 1.0)),
+            make_plane(1, 202.0 * 171.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(2, 202.0 * 10.0, (0.0, 85.5, 5.0), (0.0, 1.0, 0.0)),
+            make_plane(3, 171.0 * 10.0, (101.0, 0.0, 5.0), (1.0, 0.0, 0.0)),
         ];
         let (res_855, routes_855) = classify_as_milling_with_spin(&pt010855, 0.78);
         assert_eq!(res_855.family, Some(ProcessFamily::MILLING));
@@ -3239,16 +3240,16 @@ mod turned_exterior_turn_mill_tests {
         add_circle_vertices(&mut pt010898, 109.5, 0.0, 16);
         add_circle_vertices(&mut pt010898, 109.5, 10.0, 16);
         pt010898.face_features = vec![
-            make_cyl(1, 109.5, 0.0, 10.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
-            make_cyl(2, 5.0, 0.0, 10.0, std::f64::consts::TAU, (80.0, 0.0, 0.0), true),
+            make_cyl(0, 109.5, 0.0, 10.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(1, 5.0, 0.0, 10.0, std::f64::consts::TAU, (80.0, 0.0, 0.0), true),
             make_plane(
-                3,
+                2,
                 std::f64::consts::PI * 109.5 * 109.5,
                 (0.0, 0.0, 10.0),
                 (0.0, 0.0, 1.0),
             ),
             make_plane(
-                4,
+                3,
                 std::f64::consts::PI * 109.5 * 109.5,
                 (0.0, 0.0, 0.0),
                 (0.0, 0.0, -1.0),
@@ -3293,12 +3294,12 @@ mod turned_exterior_turn_mill_tests {
         }
         bored_block.face_features = vec![
             // Internal stepped bores (concave = true) must never count as turned exterior
-            make_cyl(1, 15.0, 0.0, 25.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), true),
-            make_cyl(2, 20.0, 25.0, 40.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), true),
-            make_plane(3, 80.0 * 50.0, (0.0, 0.0, 40.0), (0.0, 0.0, 1.0)),
-            make_plane(4, 80.0 * 50.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
-            make_plane(5, 80.0 * 40.0, (0.0, 25.0, 20.0), (0.0, 1.0, 0.0)),
-            make_plane(6, 50.0 * 40.0, (40.0, 0.0, 20.0), (1.0, 0.0, 0.0)),
+            make_cyl(0, 15.0, 0.0, 25.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), true),
+            make_cyl(1, 20.0, 25.0, 40.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), true),
+            make_plane(2, 80.0 * 50.0, (0.0, 0.0, 40.0), (0.0, 0.0, 1.0)),
+            make_plane(3, 80.0 * 50.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(4, 80.0 * 40.0, (0.0, 25.0, 20.0), (0.0, 1.0, 0.0)),
+            make_plane(5, 50.0 * 40.0, (40.0, 0.0, 20.0), (1.0, 0.0, 0.0)),
         ];
         let (res_bored, routes_bored) = classify_as_milling_with_spin(&bored_block, 0.75);
         assert_eq!(res_bored.family, Some(ProcessFamily::MILLING));
@@ -3338,12 +3339,12 @@ mod turned_exterior_turn_mill_tests {
             bossed_block.vertex_points.insert(idx as i64, pt);
         }
         bossed_block.face_features = vec![
-            make_cyl(1, 30.0, 20.0, 38.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
-            make_cyl(2, 20.0, 38.0, 50.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
-            make_plane(3, 60.0 * 60.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
-            make_plane(4, std::f64::consts::PI * 20.0 * 20.0, (0.0, 0.0, 50.0), (0.0, 0.0, 1.0)),
-            make_plane(5, 60.0 * 20.0, (0.0, 30.0, 10.0), (0.0, 1.0, 0.0)),
-            make_plane(6, 60.0 * 20.0, (30.0, 0.0, 10.0), (1.0, 0.0, 0.0)),
+            make_cyl(0, 30.0, 20.0, 38.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(1, 20.0, 38.0, 50.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_plane(2, 60.0 * 60.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(3, std::f64::consts::PI * 20.0 * 20.0, (0.0, 0.0, 50.0), (0.0, 0.0, 1.0)),
+            make_plane(4, 60.0 * 20.0, (0.0, 30.0, 10.0), (0.0, 1.0, 0.0)),
+            make_plane(5, 60.0 * 20.0, (30.0, 0.0, 10.0), (1.0, 0.0, 0.0)),
         ];
         let (res_bossed, routes_bossed) = classify_as_milling_with_spin(&bossed_block, 0.74);
         assert_eq!(res_bossed.family, Some(ProcessFamily::MILLING));
