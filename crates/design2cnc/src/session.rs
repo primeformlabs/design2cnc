@@ -210,7 +210,7 @@ impl StepSession {
             "material_grade": cfg.setup.material_grade,
             "process_type": "cnc_milling",
             "bounding_box": body_bbox,
-            "geometry_data": geom_data,
+            "geometry_data": with_stored_analysis(&geom_data)?,
         });
 
         let step_arc: Arc<[u8]> = match &self.step_bytes {
@@ -380,6 +380,7 @@ impl StepSession {
             "geometry_trusted": true,
             "file_name": self.label,
             "step_sha256": self.source_sha256,
+            "file_key": "part.step",
             "bounding_box": bbox,
             "surface_area": surface_area,
             "volume": volume,
@@ -414,6 +415,29 @@ impl StepSession {
             }
         }))
     }
+}
+
+/// The planner reads the features of a part only from its stored part analysis and drops the ones on the body
+/// document itself (`machining_source_analysis::without_file_features`). Without this record every recognised hole,
+/// pocket and slot is lost, and the plan is only the faced and squared block.
+fn with_stored_analysis(geometry: &Value) -> Result<Value> {
+    use d2cnc_milling_cam::machining_source_analysis as analysis;
+    let failed = |e| StepToNcError::MillingPlan(format!("part analysis record: {e}"));
+    let sha = &geometry["step_sha256"];
+    let fields: serde_json::Map<String, Value> = geometry
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            *key == "bounding_box" || analysis::PART_FEATURE_FIELDS.contains(&key.as_str())
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let key = analysis::part_key(geometry, None);
+    let record =
+        analysis::part_record(&Value::Null, sha, &key, sha, None, Some(&Value::Object(fields)))
+            .map_err(failed)?;
+    analysis::with_part_record(geometry, &record, Some(true)).map_err(failed)
 }
 
 /// Stage 4a: Translate a D2O lathe `result_v1` payload into a typed [`LatheClearncPlan`].
