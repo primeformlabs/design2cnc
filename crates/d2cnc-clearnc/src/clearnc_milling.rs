@@ -1142,7 +1142,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 // grip-stock outer contours never graze `jaw_top_z` (CNC-SIM02).
                 if !setup.is_soft_jaw_setup {
                     let min_outer_z = setup
-                        .ops
+                        .operations
                         .iter()
                         .filter_map(|op| match op {
                             ClearncMillingOp::PolygonProfile { side, z_end, .. }
