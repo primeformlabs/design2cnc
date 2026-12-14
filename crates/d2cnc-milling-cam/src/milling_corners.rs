@@ -578,6 +578,12 @@ mod occt_corners {
         let curve = occ(BRepAdaptor_Curve::new(edge))?;
         let (first, last) = (curve.FirstParameter(), curve.LastParameter());
         let middle = occ(curve.Value((first + last) / 2.0))?;
+        if curve.GetType() == GeomAbs_CurveType::GeomAbs_Line {
+            let p0 = pnt(&occ(curve.Value(first))?);
+            let p1 = pnt(&occ(curve.Value(last))?);
+            let len = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+            return Ok((pnt(&middle), 0.0, len));
+        }
         Ok((pnt(&middle), first, last))
     }
 
@@ -735,9 +741,11 @@ fn corner_features_on_shape(shape: CornerShape, pockets: &[Value], outline: Opti
             found.insert(feature_id.clone(), Value::Array(items));
         }
     }
-    // Also detect open-cavity / level-rough concave vertical edges and trihedral inside corners
-    // (three mutually orthogonal planar faces pairwise meeting in concave edges, e.g. gusset-to-wall-to-base
-    // on PT-008673) that closed-pocket and outer-outline scanning miss.
+    // Also detect open-cavity / level-rough concave vertical edges (and mark trihedral inside corners,
+    // e.g. gusset-to-wall-to-base on PT-008673) that closed-pocket and outer-outline scanning miss.
+    // On a 3-axis mill with a flat-bottom end mill, only vertical wall-to-wall edges parallel to the
+    // spindle approach axis (Z) receive the end-mill corner radius; horizontal floor/ceiling edges
+    // (X/Y) and floor edges of already-detected pockets are cut sharp by the flat bottom of the tool.
     let mut covered_edges: HashSet<i64> = HashSet::new();
     for items in found.values() {
         for item in as_list(items) {
@@ -746,6 +754,7 @@ fn corner_features_on_shape(shape: CornerShape, pockets: &[Value], outline: Opti
             }
         }
     }
+    let pocket_floor_faces = pocket_floor_faces_from_pockets(pockets);
     let cardinal_axes: [(&str, Vec3); 3] = [
         ("x", [1.0, 0.0, 0.0]),
         ("y", [0.0, 1.0, 0.0]),
@@ -807,8 +816,14 @@ fn corner_features_on_shape(shape: CornerShape, pockets: &[Value], outline: Opti
             .get(&a)
             .zip(adj.get(&b))
             .is_some_and(|(na, nb)| na.iter().any(|c| *c != a && *c != b && nb.contains(c)));
-        // Record every vertical (Z) concave wall-to-wall edge plus any trihedral inside corner edge.
-        if ax_idx == 2 || is_trihedral {
+        // Record vertical (Z) concave wall-to-wall edges (marking trihedral inside corners for
+        // reporting), while excluding horizontal floor/ceiling edges (X/Y) and edges bordering a
+        // known pocket floor face: a flat-bottom 3-axis end mill cuts floor-to-wall junctions sharp
+        // and only leaves a corner radius on vertical wall-to-wall edges (Issue #2314 / PT-010816).
+        if ax_idx == 2
+            && !pocket_floor_faces.contains(&a)
+            && !pocket_floor_faces.contains(&b)
+        {
             open_corners.push(json!({
                 "edge_id": edge_id,
                 "axis": cardinal_axes[ax_idx].0,
@@ -1631,6 +1646,50 @@ fn smallest_reaching_corner_cutter(cutters: &[Value], depth_mm: f64, iso: Option
     smallest(if !practical.is_empty() { &practical } else { pool })
 }
 
+fn parse_face_number(value: &Value) -> Option<i64> {
+    let text = py_str(value);
+    let stripped = lstrip_f(&text);
+    if isdigit(stripped) {
+        stripped.parse::<i64>().ok().filter(|&n| n > 0)
+    } else {
+        None
+    }
+}
+
+fn pocket_floor_faces_from_pockets(pockets: &[Value]) -> HashSet<i64> {
+    let mut floors = HashSet::new();
+    for pocket in pockets {
+        if let Some(n) = parse_face_number(get(pocket, "source_region_id")) {
+            floors.insert(n);
+        }
+    }
+    floors
+}
+
+/// Whether an `open_corners` entry represents a physical vertical end-mill wall-to-wall corner
+/// rather than a horizontal floor/ceiling edge perpendicular to the 3-axis Z spindle approach
+/// (or a floor-to-wall edge of an already-detected pocket).
+///
+/// Filtering here as well as in `corner_features_on_shape` fixes already-stored `milling-corners-v7`
+/// / `v6` records (e.g. `PT-010816`) without bumping `VERSION` or triggering a global re-extraction.
+pub fn open_corner_is_milling_wall_edge(item: &Value, pocket_floor_faces: &HashSet<i64>) -> bool {
+    if let Some(axis) = get_str(item, "axis") {
+        if !axis.eq_ignore_ascii_case("z") {
+            return false;
+        }
+    }
+    if !pocket_floor_faces.is_empty() {
+        for wall in as_list(get(item, "walls")) {
+            if let Some(n) = wall.as_i64() {
+                if pocket_floor_faces.contains(&n) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Detect open-cavity / level-rough sharp vertical inside corners and trihedral inside corners
 /// from `milling_corners.open_corners` (v6+) and/or `step_sorter.classification.edm_features.measures`
 /// (`closed == false && min_corner_radius_mm == 0`), surfacing their achievable corner radius as
@@ -1653,10 +1712,24 @@ pub fn open_cavity_corner_rows(
     let mut rows = Vec::new();
     let mut seen_edges: HashSet<i64> = HashSet::new();
     let mut seen_face_sets: HashSet<Vec<i64>> = HashSet::new();
+    let pocket_floor_faces = current_part_analysis(or(geometry, &empty), node_id)?
+        .map(|analysis_rec| {
+            let analysis = or(get(&analysis_rec, "analysis"), &empty);
+            let pockets: Vec<Value> = items_if_list(get(analysis, "pockets"))
+                .iter()
+                .filter(|item| is_dict(item))
+                .cloned()
+                .collect();
+            pocket_floor_faces_from_pockets(&pockets)
+        })
+        .unwrap_or_default();
 
     // 1. Direct B-rep open_corners from v6+ corner_record
     if let Some(record) = corner_record(geometry, node_id, false)? {
         for item in items_if_list(get(&record, "open_corners")) {
+            if !open_corner_is_milling_wall_edge(item, &pocket_floor_faces) {
+                continue;
+            }
             let Some(edge_id) = get(item, "edge_id").as_i64() else {
                 continue;
             };
@@ -2787,5 +2860,64 @@ mod tests {
         let fr4_rows = slot_rows(&geometry, "0.0", &fr4_cfg).unwrap();
         assert_eq!(fr4_rows.len(), 1);
         assert_eq!(fr4_rows[0]["kind"], json!(GAP_UNCUT_KIND));
+    }
+
+    #[test]
+    fn pt010816_open_corners_keep_only_vertical_tool_axis_wall_edges_and_exclude_pocket_floors() {
+        let analysis = json!({
+            "bounding_box": {"x_min": -24.0, "x_max": 24.0, "y_min": -24.0, "y_max": 24.0, "z_min": -10.0, "z_max": 12.2},
+            "faces": [],
+            "pockets": [
+                {"id": "pocket-F17", "source_region_id": "F17", "side": "+Y", "depth": 58.0, "width": 144.4, "length": 348.4}
+            ],
+            "slots": []
+        });
+        let analysis_sha256 = crate::machining_source_analysis::_analysis_digest(&analysis, None).unwrap();
+        let geometry = json!({
+            "step_sha256": "pt10816sha",
+            "machining_part_analysis": {
+                "__body__": {
+                    "node_id": "__body__",
+                    "source_sha256": "pt10816sha",
+                    "extractor_version": crate::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION,
+                    "analysis_sha256": analysis_sha256,
+                    "analysis": analysis
+                }
+            },
+            "milling_corners": {
+                "__body__": {
+                    "version": VERSION,
+                    "source_step_sha256": "pt10816sha",
+                    "analysis_sha256": analysis_sha256,
+                    "part_step_sha256": "pt10816part",
+                    "pockets": {},
+                    "outline": null,
+                    "open_corners": [
+                        {"axis": "y", "walls": [13, 25], "edge_id": 45, "turn_deg": 90.0, "length_mm": 2.0, "trihedral": true},
+                        {"axis": "x", "walls": [13, 24], "edge_id": 46, "turn_deg": 90.0, "length_mm": 4.6029, "trihedral": true},
+                        {"axis": "x", "walls": [13, 14], "edge_id": 47, "turn_deg": 90.0, "length_mm": 4.6029, "trihedral": true},
+                        {"axis": "x", "walls": [14, 26], "edge_id": 50, "turn_deg": 90.0, "length_mm": 1.5137, "trihedral": true},
+                        {"axis": "z", "walls": [14, 25], "edge_id": 51, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": true},
+                        {"axis": "z", "walls": [16, 29], "edge_id": 55, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [18, 29], "edge_id": 63, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [20, 31], "edge_id": 67, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [22, 31], "edge_id": 75, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [24, 25], "edge_id": 78, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": true},
+                        {"axis": "x", "walls": [24, 26], "edge_id": 79, "turn_deg": 90.0, "length_mm": 1.5137, "trihedral": true},
+                        {"axis": "y", "walls": [25, 26], "edge_id": 81, "turn_deg": 90.0, "length_mm": 2.0, "trihedral": true},
+                        {"axis": "z", "walls": [9, 17], "edge_id": 30, "turn_deg": 90.0, "length_mm": 144.4, "trihedral": true}
+                    ]
+                }
+            }
+        });
+        let cutters = vec![
+            json!({"id": "em-2", "category": "end_mill", "diameter_mm": 2.0, "flute_mm": 6.0, "reach_mm": 12.0, "source": "owned"}),
+        ];
+        let rows = open_cavity_corner_rows(&geometry, "__body__", CutterList::Plain(&cutters), &json!({"material_family": "stainless"})).unwrap();
+        let edge_ids: Vec<i64> = rows.iter().filter_map(|r| r["edge_id"].as_i64()).collect();
+        // Only the 6 vertical Z wall-to-wall edges survive: all 6 horizontal X/Y floor/ceiling edges
+        // (E45, E46, E47, E50, E79, E81) and the pocket-F17 floor edge (E30) are excluded.
+        assert_eq!(edge_ids, vec![51, 55, 63, 67, 75, 78]);
+        assert!(rows.iter().any(|r| r["edge_id"] == json!(51) && r["trihedral"] == json!(true)));
     }
 }

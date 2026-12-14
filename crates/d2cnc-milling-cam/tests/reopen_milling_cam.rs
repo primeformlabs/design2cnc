@@ -2014,5 +2014,143 @@ fn issue_2314_check_inputs_recognizes_open_sharp_cavity_measures() {
     assert!(!corners_pending(&geom_radiused, "0.0.1").unwrap());
 }
 
+/// #2314 / PT-010816: 3-axis open-cavity corners must include ONLY vertical tool-axis (Z)
+/// wall-to-wall edges and exclude horizontal X/Y floor/ceiling edges and known pocket floor edges.
+#[test]
+fn issue_2314_pt010816_open_corners_exclude_horizontal_floor_and_ceiling_edges() {
+    use d2cnc_milling_cam::machining_source_analysis::{part_record, with_part_record};
+    use d2cnc_milling_cam::milling_corners::{open_cavity_corner_rows, VERSION};
+    use d2cnc_milling_cam::milling_hole_methods::CutterList;
+
+    let sha = json!("pt10816sha");
+    let analysis = json!({
+        "bounding_box": {"x_min": -24.0, "x_max": 24.0, "y_min": -24.0, "y_max": 24.0, "z_min": -10.0, "z_max": 12.2},
+        "faces": [],
+        "pockets": [
+            {"id": "pocket-F17", "source_region_id": "F17", "side": "+Y", "depth": 58.0, "width": 144.4, "length": 348.4}
+        ],
+        "slots": []
+    });
+    let rec = part_record(&json!({}), &sha, "0.0.29", &sha, None, Some(&analysis)).unwrap();
+    let analysis_sha = rec["analysis_sha256"].clone();
+
+    let geom = with_part_record(
+        &json!({
+            "step_sha256": sha,
+            "step_part_nodes": {"status": "ready", "source_step_sha256": sha, "node_ids": ["0.0.29"]},
+            "milling_corners": {
+                "0.0.29": {
+                    "version": VERSION,
+                    "source_step_sha256": sha,
+                    "analysis_sha256": analysis_sha,
+                    "part_step_sha256": "pt10816part",
+                    "pockets": {},
+                    "outline": null,
+                    "open_corners": [
+                        {"axis": "y", "walls": [13, 25], "edge_id": 45, "turn_deg": 90.0, "length_mm": 2.0, "trihedral": true},
+                        {"axis": "x", "walls": [13, 24], "edge_id": 46, "turn_deg": 90.0, "length_mm": 4.6029, "trihedral": true},
+                        {"axis": "x", "walls": [13, 14], "edge_id": 47, "turn_deg": 90.0, "length_mm": 4.6029, "trihedral": true},
+                        {"axis": "x", "walls": [14, 26], "edge_id": 50, "turn_deg": 90.0, "length_mm": 1.5137, "trihedral": true},
+                        {"axis": "z", "walls": [14, 25], "edge_id": 51, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": true},
+                        {"axis": "z", "walls": [16, 29], "edge_id": 55, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [18, 29], "edge_id": 63, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [20, 31], "edge_id": 67, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [22, 31], "edge_id": 75, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": false},
+                        {"axis": "z", "walls": [24, 25], "edge_id": 78, "turn_deg": 90.0, "length_mm": 1.4, "trihedral": true},
+                        {"axis": "x", "walls": [24, 26], "edge_id": 79, "turn_deg": 90.0, "length_mm": 1.5137, "trihedral": true},
+                        {"axis": "y", "walls": [25, 26], "edge_id": 81, "turn_deg": 90.0, "length_mm": 2.0, "trihedral": true},
+                        {"axis": "z", "walls": [9, 17], "edge_id": 30, "turn_deg": 90.0, "length_mm": 144.4, "trihedral": true}
+                    ]
+                }
+            }
+        }),
+        &rec,
+        Some(false),
+    )
+    .unwrap();
+
+    let cutters = vec![
+        json!({"id": "em-2", "category": "end_mill", "diameter_mm": 2.0, "flute_mm": 6.0, "reach_mm": 12.0, "source": "owned"}),
+    ];
+    let rows = open_cavity_corner_rows(
+        &geom,
+        "0.0.29",
+        CutterList::Plain(&cutters),
+        &json!({"material_family": "stainless"}),
+    )
+    .unwrap();
+    let edge_ids: Vec<i64> = rows.iter().filter_map(|r| r["edge_id"].as_i64()).collect();
+    assert_eq!(edge_ids, vec![51, 55, 63, 67, 75, 78]);
+    assert!(rows.iter().any(|r| r["edge_id"] == json!(51) && r["trihedral"] == json!(true)));
+}
+
+/// #2314 / PT-010816: Real B-rep `corner_features` on a 3-axis stepped recess (block with a
+/// 2.0 mm wide x 1.4 mm tall radial slot) extracts ONLY the 2 vertical Z wall-to-wall concave
+/// corners (with `trihedral: true`) and ZERO horizontal X/Y floor/ceiling edges!
+#[cfg(feature = "solidcore")]
+#[test]
+fn issue_2314_pt010816_brep_corner_features_extracts_only_vertical_z_open_corners() {
+    use d2cnc_milling_cam::milling_corners::corner_features;
+    use solidcore_ops::{
+        boolean::{boolean, BooleanOp},
+        prism::extrude_planar_regions,
+    };
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcore_step::write::product::{self, ExportBody, Header};
+
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(x0, y0), b: Vec2::new(x1, y0) },
+                Seg2::Line { a: Vec2::new(x1, y0), b: Vec2::new(x1, y1) },
+                Seg2::Line { a: Vec2::new(x1, y1), b: Vec2::new(x0, y1) },
+                Seg2::Line { a: Vec2::new(x0, y1), b: Vec2::new(x0, y0) },
+            ],
+        },
+        holes: vec![],
+    };
+    let xy = Plane::XY;
+    // Block x in [-10, 10], y in [-10, 10], z in [-5, 5], with a 2.0 mm wide x 1.4 mm tall
+    // x 4.6 mm deep radial slot cut into the +X face (exact PT-010816 Slot 1 dimensions).
+    let stock = extrude_planar_regions(&xy, &[rect(-10.0, -10.0, 10.0, 10.0)], -5.0, 5.0).unwrap();
+    let slot = extrude_planar_regions(&xy, &[rect(5.4, -1.0, 12.0, 1.0)], -0.7, 0.7).unwrap();
+    let body = boolean(stock, slot, BooleanOp::Subtract)
+        .unwrap()
+        .expect("subtracted slot solid");
+    let (record, _) = body.to_record().unwrap();
+    let step = product::bodies(
+        vec![ExportBody {
+            name: "slot_test".into(),
+            record: &record,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        }],
+        &Header {
+            file_name: "slot_test.step".into(),
+            originating_system: "D2O".into(),
+            ..Header::default()
+        },
+    )
+    .unwrap();
+
+    let found = corner_features(step.as_bytes(), &[], None).unwrap();
+    let open_corners = found["open_corners"].as_array().expect("open_corners array");
+    assert_eq!(
+        open_corners.len(),
+        2,
+        "expected only 2 vertical Z wall-to-wall open corners (no horizontal X/Y floor/ceiling edges), got: {open_corners:?}"
+    );
+    for oc in open_corners {
+        assert_eq!(oc["axis"], json!("z"), "open_corners={open_corners:?}");
+        assert_eq!(oc["trihedral"], json!(true), "open_corners={open_corners:?}");
+        assert!(
+            (oc["length_mm"].as_f64().unwrap() - 1.4).abs() < 1e-3,
+            "open_corners={open_corners:?}"
+        );
+    }
+}
+
 
 
