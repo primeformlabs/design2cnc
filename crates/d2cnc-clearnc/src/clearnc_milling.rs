@@ -948,6 +948,62 @@ pub fn translate_milling_program(
     })
 }
 
+fn is_stainless_material_name(mat: &str) -> bool {
+    let m = mat.trim().to_ascii_lowercase();
+    m.contains("304")
+        || m.contains("316")
+        || m.contains("17-4")
+        || m.contains("17_4")
+        || m.contains("stainless")
+        || m.starts_with("ss")
+        || m.starts_with("sus")
+}
+
+/// Clamp HSS / Cobalt twist-drill RPM, feed, and peck depth in austenitic stainless steel
+/// (SUS304/316L) to physically safe shop windows so plain M2 HSS drills never overheat or snap.
+fn safe_stainless_hss_drill_params(
+    dia_mm: f64,
+    tool_material: Option<&str>,
+    depth_mm: f64,
+    raw_rpm: f64,
+    raw_feed_mm_min: f64,
+    raw_peck_mm: Option<f64>,
+) -> (f64, f64, Option<f64>) {
+    let d = dia_mm.max(1.0);
+    let is_cobalt = tool_material == Some("hss_co");
+    let (vc_target, vc_max, f_rev_min, f_rev_target, f_rev_max) = if is_cobalt {
+        (13.5_f64, 15.5_f64, 0.07_f64, 0.10_f64, 0.13_f64)
+    } else {
+        (7.5_f64, 8.5_f64, 0.06_f64, 0.09_f64, 0.11_f64)
+    };
+    let target_rpm = (1000.0 * vc_target) / (std::f64::consts::PI * d);
+    let max_rpm = (1000.0 * vc_max) / (std::f64::consts::PI * d);
+    let min_rpm = ((1000.0 * 5.0) / (std::f64::consts::PI * d)).max(120.0);
+    let rpm = if raw_rpm > 0.0 {
+        raw_rpm.clamp(min_rpm, max_rpm).round()
+    } else {
+        target_rpm.round().max(120.0)
+    };
+    let f_rev = if raw_rpm > 0.0 && raw_feed_mm_min > 0.0 {
+        (raw_feed_mm_min / raw_rpm).clamp(f_rev_min, f_rev_max)
+    } else {
+        f_rev_target
+    };
+    let feed = round3((rpm * f_rev).max(12.0));
+    let peck_needed = depth_mm > d * if is_cobalt { 1.5 } else { 1.0 };
+    let peck = if peck_needed {
+        let default_q = (d * if is_cobalt { 0.30 } else { 0.24 }).clamp(1.2, 2.2);
+        let q = raw_peck_mm
+            .filter(|&p| p > 0.0)
+            .map(|p| p.clamp(1.0, default_q))
+            .unwrap_or(default_q);
+        Some(round3(q))
+    } else {
+        raw_peck_mm.filter(|&p| p > 0.0)
+    };
+    (rpm, feed, peck)
+}
+
 /// Build a typed ClearNC v2 [`clearnc::ProgramAst`] from a validated [`MillingClearncPlan`]
 /// using `clearnc::ProgramBuilder` (zero fragile string concatenation!).
 pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramAst {
@@ -1131,9 +1187,21 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             if setup.safety.optional_stop {
                 sb.safety_field("optional_stop", expr::bool(true));
             }
-            if let Some(max_tip_z) = setup.safety.max_drill_tip_z_mm {
+            let effective_max_drill_tip_z = setup.safety.max_drill_tip_z_mm.or_else(|| {
+                setup
+                    .workholding
+                    .vise
+                    .as_ref()
+                    .and_then(|v| v.parallels_mm)
+                    .filter(|&p| p >= 8.0)
+                    .map(|p| round3(-(setup.stock_size_mm[2] + (p - 5.0).max(4.0))))
+            });
+            if let Some(max_tip_z) = effective_max_drill_tip_z {
                 sb.safety_field("max_drill_tip_z", expr::mm(max_tip_z));
             }
+
+            let is_stainless = is_stainless_material_name(&plan.material);
+            let mut drilled_xy_max_dia: Vec<(f64, f64, f64)> = Vec::new();
 
             for (op_idx, op) in setup.operations.iter().enumerate() {
                 let n = op_idx + 1;
@@ -1366,20 +1434,97 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     } => {
                         let pts: Vec<(f64, f64)> = points.iter().map(|&[x, y]| (x, y)).collect();
                         let depth = round4((*z_start - *z_end).abs().max(0.5));
+                        let tspec = plan.tools.iter().find(|t| t.key == *tool);
+                        let t_dia = tspec.map(|t| t.dia_mm).unwrap_or(6.0);
+                        let t_mat = tspec.and_then(|t| t.tool_material.as_deref());
+                        let is_hss_stainless_drill = op_kind == "drill"
+                            && is_stainless
+                            && matches!(t_mat, Some("hss" | "hss_oxide" | "hss_co"));
+
+                        // Auto-pilot Ø >= 8.0 mm plain HSS drills in SUS304 when a smaller owned
+                        // pilot drill (e.g. Ø6.5 before Ø9.0) is present in the shop crib and
+                        // these holes have not already been piloted in this setup.
+                        if is_hss_stainless_drill && t_mat != Some("hss_co") && t_dia >= 8.0 {
+                            let pilot_spec = plan
+                                .tools
+                                .iter()
+                                .filter(|c| {
+                                    c.key != *tool
+                                        && c.clearnc_type == "twist_drill"
+                                        && c.dia_mm >= 4.0
+                                        && c.dia_mm <= t_dia * 0.78
+                                        && c.flute_len_mm + 0.5 >= depth
+                                })
+                                .max_by(|a, b| a.dia_mm.total_cmp(&b.dia_mm));
+                            if let Some(pilot) = pilot_spec {
+                                let unpiloted: Vec<(f64, f64)> = pts
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(px, py)| {
+                                        !drilled_xy_max_dia.iter().any(|&(dx, dy, dd)| {
+                                            (dx - px).hypot(dy - py) < 0.5 && dd >= 3.0
+                                        })
+                                    })
+                                    .collect();
+                                if !unpiloted.is_empty() {
+                                    let (p_rpm, p_feed, p_peck) = safe_stainless_hss_drill_params(
+                                        pilot.dia_mm,
+                                        pilot.tool_material.as_deref(),
+                                        depth,
+                                        0.0,
+                                        0.0,
+                                        None,
+                                    );
+                                    let pilot_full_dia =
+                                        pilot.depth_ref.as_deref() == Some("full_dia");
+                                    sb.step(format!("S{n}a - Pilot Drill"), None, |st| {
+                                        st.op("drill", |ob| {
+                                            ob.tool(&pilot.key)
+                                                .at_points(&unpiloted)
+                                                .z_top(*z_start)
+                                                .depth(depth)
+                                                .speed_rpm(p_rpm)
+                                                .feed_mm_min(p_feed)
+                                                .coolant("flood");
+                                            if pilot_full_dia {
+                                                ob.field("depth_ref", expr::ident("tip"));
+                                            }
+                                            if let Some(pk) = p_peck {
+                                                ob.peck(pk);
+                                            }
+                                        });
+                                    });
+                                    for &(px, py) in &unpiloted {
+                                        drilled_xy_max_dia.push((px, py, pilot.dia_mm));
+                                    }
+                                }
+                            }
+                        }
+
+                        let (eff_rpm, eff_feed, eff_peck) = if is_hss_stainless_drill {
+                            safe_stainless_hss_drill_params(
+                                t_dia,
+                                t_mat,
+                                depth,
+                                *rpm as f64,
+                                *feed_mm_min,
+                                *peck_mm,
+                            )
+                        } else {
+                            (*rpm as f64, *feed_mm_min, *peck_mm)
+                        };
+
                         sb.step(format!("S{n} - {op_kind}"), None, |st| {
                             st.op(op_kind, |ob| {
                                 ob.tool(tool)
                                     .at_points(&pts)
                                     .z_top(*z_start)
                                     .depth(depth)
-                                    .speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min)
+                                    .speed_rpm(eff_rpm)
+                                    .feed_mm_min(eff_feed)
                                     .coolant("flood");
                                 if op_kind == "drill" {
-                                    let tool_uses_full_dia = plan
-                                        .tools
-                                        .iter()
-                                        .find(|t| t.key == *tool)
+                                    let tool_uses_full_dia = tspec
                                         .and_then(|t| t.depth_ref.as_deref())
                                         == Some("full_dia");
                                     if tool_uses_full_dia {
@@ -1387,7 +1532,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         // emit explicit `depth_ref: tip` so ClearNC never double-adds cone height.
                                         ob.field("depth_ref", expr::ident("tip"));
                                     }
-                                    if let Some(peck) = peck_mm.filter(|&p| p > 0.0) {
+                                    if let Some(peck) = eff_peck.filter(|&p| p > 0.0) {
                                         ob.peck(peck);
                                     }
                                 }
@@ -1401,6 +1546,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 });
                             }
                         });
+                        if op_kind == "drill" {
+                            for &(px, py) in &pts {
+                                drilled_xy_max_dia.push((px, py, t_dia));
+                            }
+                        }
                     }
                     ClearncMillingOp::EdgeBreak {
                         tool,
@@ -6112,5 +6262,118 @@ mod tests {
             None => String::new(),
         };
         assert!(nc.contains("M01"), "expected M01 optional stop in compiled M80 G-code:\n{nc}");
+    }
+
+    #[test]
+    fn stainless_hss_drill_clamps_rpm_pecks_and_auto_pilots_large_holes() {
+        // Simulates upstream planner emitting carbide RPM (1400 rpm) for Ø9.0 plain M2 HSS drill in SS304
+        // while Ø6.5 plain HSS pilot drill is also in the magazine -> must auto-pilot with Ø6.5, clamp RPM
+        // into 6-8.5 m/min window, emit peck cycles, and auto-derive max_drill_tip_z from 32mm parallels.
+        let program = json!({
+            "material": "SS304",
+            "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -20.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "drilling",
+                    "toolpaths": [{
+                        "operation_type": "drilling",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 1400.0,
+                        "feed_mm_min": 220.0,
+                        "tool": {
+                            "catalog_id": "drill_65",
+                            "label": "6.5mm Miranda HSS Drill",
+                            "category": "drill_bit",
+                            "diameter_mm": 6.5,
+                            "flutes": 2,
+                            "flute_length_mm": 35.0,
+                            "reach_mm": 42.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [-20.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [-20.0, 0.0, -15.0] },
+                            { "type": "retract", "position": [-20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "drilling",
+                    "toolpaths": [{
+                        "operation_type": "drilling",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 1200.0,
+                        "feed_mm_min": 180.0,
+                        "tool": {
+                            "catalog_id": "drill_90",
+                            "label": "9.0mm Miranda HSS Drill",
+                            "category": "drill_bit",
+                            "diameter_mm": 9.0,
+                            "flutes": 2,
+                            "flute_length_mm": 35.0,
+                            "reach_mm": 45.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [20.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [20.0, 0.0, -16.0] },
+                            { "type": "retract", "position": [20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "stainless",
+            "material_grade": "SS304",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "safety": { "optional_stop": true },
+            "magazine": {
+                "mounts": {
+                    "drill_65": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                    "drill_90": { "tool_number": 8, "length_offset_number": 8, "diameter_offset_number": 8 }
+                }
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            { "assembly_id": "drill_65", "tool_material": "hss", "shank_diameter_mm": 6.5, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" },
+                            { "assembly_id": "drill_90", "tool_material": "hss", "shank_diameter_mm": 9.0, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 100.0, "y": 80.0, "z": 20.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0, "parallels_mm": 32.0 }
+            }]
+        });
+        let plan = translate_milling_program(&program, "SS304_HSS_SAFETY", &state, &posted, None)
+            .expect("translate SS304 HSS drills");
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("S2a - Pilot Drill"), "expected auto pilot drill before Ø9.0 HSS in SS304:\n{src}");
+        assert!(src.contains("max_drill_tip_z: -47mm"), "expected auto max_drill_tip_z from 32mm parallels:\n{src}");
+        assert!(src.contains("peck:"), "expected automatic G83 peck on deep SS304 HSS holes:\n{src}");
+        assert!(!src.contains("1400 rpm") && !src.contains("1200 rpm"), "unsafe carbide RPM must be clamped for plain M2 HSS:\n{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "SS304 HSS auto-pilot compile failed: validation={} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay
+        );
     }
 }

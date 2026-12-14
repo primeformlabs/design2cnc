@@ -39,32 +39,35 @@ pub struct MillingMachineSetup {
 }
 
 fn cutting_data_for_material(family: &str) -> Value {
+    // Note: `drill.vc_m_min` is plain-HSS base speed (`cutting_data_model::tool_speed` scales
+    // `hss_co` by 1.8x and `carbide` by 3.0x). Keeping HSS base prevents plain M2 HSS drills
+    // from burning up in SUS304 while still giving carbide drills full carbide surface speed.
     match family.to_ascii_lowercase().as_str() {
         "steel" | "mild_steel" | "mild steel" | "carbon_steel" | "carbon steel" => json!({
             "_group": "ST",
             "end_mill": { "vc_m_min": 110.0, "feed_per_tooth_ratio": 0.006 },
-            "drill": { "vc_m_min": 55.0, "feed_per_rev_ratio": 0.016 },
+            "drill": { "vc_m_min": 20.0, "feed_per_rev_ratio": 0.015 },
             "indexable": { "vc_m_min": 160.0, "fz_mm": 0.10 },
             "high_feed": { "vc_m_min": 140.0, "fz_mm": 0.25 }
         }),
         "stainless" | "stainless_steel" | "stainless steel" => json!({
             "_group": "SS",
-            "end_mill": { "vc_m_min": 80.0, "feed_per_tooth_ratio": 0.005 },
-            "drill": { "vc_m_min": 35.0, "feed_per_rev_ratio": 0.014 },
-            "indexable": { "vc_m_min": 110.0, "fz_mm": 0.08 },
+            "end_mill": { "vc_m_min": 75.0, "feed_per_tooth_ratio": 0.0045 },
+            "drill": { "vc_m_min": 7.5, "feed_per_rev_ratio": 0.012 },
+            "indexable": { "vc_m_min": 115.0, "fz_mm": 0.09 },
             "high_feed": { "vc_m_min": 100.0, "fz_mm": 0.20 }
         }),
         "brass" | "copper" => json!({
             "_group": "BR",
             "end_mill": { "vc_m_min": 220.0, "feed_per_tooth_ratio": 0.008 },
-            "drill": { "vc_m_min": 80.0, "feed_per_rev_ratio": 0.02 },
+            "drill": { "vc_m_min": 30.0, "feed_per_rev_ratio": 0.018 },
             "indexable": { "vc_m_min": 280.0, "fz_mm": 0.12 },
             "high_feed": { "vc_m_min": 250.0, "fz_mm": 0.30 }
         }),
         _ => json!({
             "_group": "AL",
             "end_mill": { "vc_m_min": 240.0, "feed_per_tooth_ratio": 0.008 },
-            "drill": { "vc_m_min": 90.0, "feed_per_rev_ratio": 0.02 },
+            "drill": { "vc_m_min": 35.0, "feed_per_rev_ratio": 0.020 },
             "indexable": { "vc_m_min": 350.0, "fz_mm": 0.12 },
             "high_feed": { "vc_m_min": 300.0, "fz_mm": 0.35 }
         }),
