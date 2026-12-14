@@ -20,6 +20,7 @@ pub const PREVIOUS: &str = "previous";
 pub const MILLING_FALLBACK: &str = "milling_fallback";
 pub const FLAT_THROUGH_PROFILE: &str = "flat_through_profile";
 pub const LASER_THROUGH_PROFILE: &str = "laser_through_profile";
+pub const TURNED_EXTERIOR_TURN_MILL: &str = "turned_exterior_turn_mill";
 pub const UNDECIDED: &str = "classifier_undecided";
 pub const UNDECIDED_TURNING: &str = "classifier_undecided_spindle_axis";
 
@@ -524,6 +525,46 @@ pub fn _flat_fallback(classification: &JsonMap<String, Value>) -> Option<JsonMap
     Some(fallback.clone())
 }
 
+/// True when a `family == "milling"` classification carries strict geometric evidence of a turned
+/// cylindrical exterior (measured `best_axis` with `spin_match >= 0.55`, NOT a thin flat plate,
+/// plus coaxial external steps or an external radial groove around `best_axis`), warranting
+/// `turn_mill` (`[cnc_turning, cnc_milling]`) as a secondary candidate route alongside milling.
+pub fn _secondary_turn_mill_candidate(classification: &JsonMap<String, Value>) -> bool {
+    if !spindle_axis(classification) {
+        return false;
+    }
+    let Some(spin) = classification.get("spin_test").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let spin_match = spin
+        .get("best_match")
+        .and_then(val_to_f64)
+        .or_else(|| {
+            spin.get("best_axis")
+                .and_then(|v| v.as_object())
+                .and_then(|ba| ba.get("score"))
+                .and_then(val_to_f64)
+        });
+    if !spin_match.is_some_and(|s| {
+        s.is_finite() && s >= crate::classifier::SECONDARY_TURN_MILL_MIN_SPIN_MATCH
+    }) {
+        return false;
+    }
+    let Some(ev) = spin
+        .get("turned_exterior_evidence")
+        .and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    let eligible = ev.get("eligible").and_then(|v| v.as_bool()) == Some(true);
+    let is_thin_plate = ev.get("is_thin_flat_plate").and_then(|v| v.as_bool()) == Some(true);
+    let has_groove =
+        ev.get("has_external_radial_groove").and_then(|v| v.as_bool()) == Some(true);
+    let has_steps =
+        ev.get("has_coaxial_external_steps").and_then(|v| v.as_bool()) == Some(true);
+    eligible && !is_thin_plate && (has_groove || has_steps)
+}
+
 // py: classifier/process_routes.py::build_process_routes @ c1daf87bd8ac
 pub fn build_process_routes(
     classification: &JsonMap<String, Value>,
@@ -606,6 +647,7 @@ pub fn build_process_routes(
         ));
         routes.push(_milling_route(&required, Some(MILLING_FALLBACK)));
     } else if family == Some("milling") {
+        let mut has_through_profile = false;
         if let Some(through) = classification
             .get("through_profile")
             .and_then(|v| v.as_object())
@@ -613,6 +655,7 @@ pub fn build_process_routes(
             let has_profile = through.get("profile").map(is_truthy).unwrap_or(false)
                 || through.get("flat_pattern").map(is_truthy).unwrap_or(false);
             if has_profile {
+                has_through_profile = true;
                 let mut steps = vec![_step(LASER_CUTTING, SHEET, &[])];
                 let residual: Vec<String> = through
                     .get("residual_features")
@@ -639,6 +682,14 @@ pub fn build_process_routes(
         }
         let fam_ev = _family_evidence(classification, family);
         routes.push(_milling_route(&required, fam_ev.as_deref()));
+        if !has_through_profile && _secondary_turn_mill_candidate(classification) {
+            let mut steps = vec![
+                _step(CNC_TURNING, BAR, &[]),
+                _step(CNC_MILLING, PREVIOUS, &[]),
+            ];
+            steps.extend(_edm_steps(&required, false));
+            routes.push(_route(steps, Some(TURNED_EXTERIOR_TURN_MILL)));
+        }
     }
 
     let mut out = JsonMap::new();
@@ -907,6 +958,120 @@ mod edm_route_tests {
             assert!(
                 procs.contains(&CNC_TURNING) && procs.contains(&CNC_MILLING),
                 "{pt}: expected cnc_turning + cnc_milling in turn_mill route, got {procs:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod turned_exterior_route_tests {
+    use super::*;
+
+    fn milling_with_turned_exterior(
+        spin_match: f64,
+        is_thin_flat_plate: bool,
+        has_groove: bool,
+        has_steps: bool,
+    ) -> JsonMap<String, Value> {
+        serde_json::from_value(serde_json::json!({
+            "status": "classified",
+            "family": "milling",
+            "candidates": [
+                {
+                    "family": "milling",
+                    "confidence": 0.85,
+                    "evidence": "positive_internal_cut_evidence"
+                }
+            ],
+            "spin_test": {
+                "best_match": spin_match,
+                "best_axis": {
+                    "origin": [0.0, 0.0, 0.0],
+                    "direction": [0.0, 0.0, 1.0],
+                    "score": spin_match
+                },
+                "turned_exterior_evidence": {
+                    "eligible": true,
+                    "spin_match": spin_match,
+                    "is_thin_flat_plate": is_thin_flat_plate,
+                    "has_external_radial_groove": has_groove,
+                    "has_coaxial_external_steps": has_steps
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn milling_with_turned_exterior_evidence_emits_milling_then_turn_mill() {
+        let cls = milling_with_turned_exterior(0.72, false, true, true);
+        let result = build_process_routes(&cls, None);
+        let routes = result["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+
+        let r0_steps = routes[0]["steps"].as_array().unwrap();
+        assert_eq!(r0_steps.len(), 1);
+        assert_eq!(r0_steps[0]["process"], Value::String(CNC_MILLING.to_string()));
+        assert_eq!(r0_steps[0]["start"], Value::String(BLOCK.to_string()));
+
+        let r1_steps = routes[1]["steps"].as_array().unwrap();
+        assert_eq!(r1_steps.len(), 2);
+        assert_eq!(r1_steps[0]["process"], Value::String(CNC_TURNING.to_string()));
+        assert_eq!(r1_steps[0]["start"], Value::String(BAR.to_string()));
+        assert_eq!(r1_steps[1]["process"], Value::String(CNC_MILLING.to_string()));
+        assert_eq!(r1_steps[1]["start"], Value::String(PREVIOUS.to_string()));
+        assert_eq!(
+            routes[1]["evidence"],
+            Value::String(TURNED_EXTERIOR_TURN_MILL.to_string())
+        );
+    }
+
+    #[test]
+    fn milling_with_through_profile_plate_never_emits_turn_mill() {
+        let mut cls = milling_with_turned_exterior(0.78, false, false, true);
+        cls.insert(
+            "through_profile".to_string(),
+            serde_json::json!({
+                "profile": {"outer": [[0.0, 0.0], [100.0, 0.0], [100.0, 80.0]]},
+                "residual_features": [{"id": "pocket:1"}]
+            }),
+        );
+        let result = build_process_routes(&cls, None);
+        let routes = result["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes[0]["evidence"],
+            Value::String(LASER_THROUGH_PROFILE.to_string())
+        );
+        assert_eq!(
+            routes[1]["steps"][0]["process"],
+            Value::String(CNC_MILLING.to_string())
+        );
+    }
+
+    #[test]
+    fn milling_guards_reject_low_spin_thin_plate_or_missing_evidence() {
+        let cases = [
+            milling_with_turned_exterior(0.54, false, true, true),
+            milling_with_turned_exterior(0.75, true, true, true),
+            milling_with_turned_exterior(0.75, false, false, false),
+            serde_json::from_value(serde_json::json!({
+                "status": "classified",
+                "family": "milling",
+                "spin_test": {
+                    "best_match": 0.75,
+                    "best_axis": {"origin": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, 1.0], "score": 0.75}
+                }
+            }))
+            .unwrap(),
+        ];
+        for cls in &cases {
+            let result = build_process_routes(cls, None);
+            let routes = result["routes"].as_array().unwrap();
+            assert_eq!(routes.len(), 1, "expected only milling route for {cls:?}");
+            assert_eq!(
+                routes[0]["steps"][0]["process"],
+                Value::String(CNC_MILLING.to_string())
             );
         }
     }

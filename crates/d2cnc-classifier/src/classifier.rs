@@ -37,8 +37,8 @@ use crate::sheet_metal::{analyze_sheet_metal, SHEET_METAL_ANALYSIS_VERSION};
 use crate::sheet_tolerances::BEND_SKIN_TOLERANCE_MM;
 use crate::solid_check::single_solid_blocker;
 use crate::spin_test::{
-    run_spin_test, MAX_AXIS_CANDIDATES, MIN_COAXIAL_CURVE_FRACTION, ROTATION_ANGLES_DEGREES,
-    SPIN_METHOD, SPIN_TIME_BUDGET_SECONDS,
+    _bounds_diagonal, run_spin_test, MAX_AXIS_CANDIDATES, MIN_COAXIAL_CURVE_FRACTION,
+    ROTATION_ANGLES_DEGREES, SPIN_METHOD, SPIN_TIME_BUDGET_SECONDS,
 };
 use crate::thin_plate::{measured_thin_plate, FLAT_BLANK_RULE};
 use crate::threaded_turning::threaded_turning_evidence;
@@ -1464,6 +1464,12 @@ pub fn classify_geometry(
             "Positive cut evidence passed as Milling",
             Some(extra),
         );
+        if let Some(turned_ext) = _turned_exterior_turn_mill_evidence(geometry, spin_details) {
+            spin_details.insert(
+                "turned_exterior_evidence".to_string(),
+                Value::Object(turned_ext),
+            );
+        }
         let res = build_fn(
             Some(ProcessFamily::MILLING),
             Some(milling.confidence),
@@ -1608,6 +1614,12 @@ pub fn classify_geometry(
             "Every face is reached along a file axis: Milling",
             Some(extra),
         );
+        if let Some(turned_ext) = _turned_exterior_turn_mill_evidence(geometry, spin_details) {
+            spin_details.insert(
+                "turned_exterior_evidence".to_string(),
+                Value::Object(turned_ext),
+            );
+        }
         let res = build_fn(
             Some(ProcessFamily::MILLING),
             Some(0.9),
@@ -2050,6 +2062,346 @@ pub fn _is_thin_flat_plate_for_partial_spin(
     }
 
     false
+}
+
+/// Minimum measured spin overlap (`best_match`) for a `family == "milling"` part with a proven
+/// turned cylindrical exterior to emit `turn_mill` (`[cnc_turning, cnc_milling]`) as a secondary
+/// candidate route in `process_routes`. The primary `turn_mill` threshold stays at `0.90`.
+pub const SECONDARY_TURN_MILL_MIN_SPIN_MATCH: f64 = 0.55;
+
+/// Strict geometric proof that a `family == "milling"` part whose `spin_match` fell below the
+/// `0.90` primary `turn_mill` threshold (e.g. a cylindrical housing with a deep side cavity like
+/// `PT-011908`) still has a genuine turned cylindrical exterior with coaxial external steps or an
+/// external radial groove around `best_axis`.
+///
+/// Rejects thin flat plates (PT-010855, PT-010898) and rectangular milled blocks with bores or
+/// smaller bosses so `process_routes` can safely emit `turn_mill` as a secondary candidate route
+/// without lowering the primary `0.90` threshold.
+pub fn _turned_exterior_turn_mill_evidence(
+    geometry: &StepGeometry,
+    spin_details: &JsonMap<String, Value>,
+) -> Option<JsonMap<String, Value>> {
+    if is_truthy(spin_details.get("spin_timeout")) {
+        return None;
+    }
+    let best_axis = spin_details.get("best_axis").and_then(Value::as_object)?;
+    let axis_dir = vec3_from_val(best_axis.get("direction")).and_then(|d| {
+        let n = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt();
+        (n > 1e-9).then_some((d.0 / n, d.1 / n, d.2 / n))
+    })?;
+    let axis_origin = vec3_from_val(best_axis.get("origin"))?;
+    let spin_match = spin_details
+        .get("best_match")
+        .and_then(Value::as_f64)
+        .or_else(|| best_axis.get("score").and_then(Value::as_f64))?;
+    if !spin_match.is_finite() || spin_match < SECONDARY_TURN_MILL_MIN_SPIN_MATCH {
+        return None;
+    }
+    if _is_thin_flat_plate_for_partial_spin(geometry, spin_details) {
+        return None;
+    }
+
+    // Measure axial extent along `axis_dir` and transverse envelope perpendicular to `axis_dir`.
+    let mut part_spans: Vec<(f64, f64)> = geometry
+        .face_features
+        .iter()
+        .filter_map(|f| face_interval(geometry, f, axis_dir))
+        .collect();
+    let pts = points(geometry);
+    if let Some(span) = interval(&pts, axis_dir) {
+        part_spans.push(span);
+    }
+    if part_spans.is_empty() {
+        return None;
+    }
+    let part_z_lo = part_spans.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+    let part_z_hi = part_spans
+        .iter()
+        .map(|s| s.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let part_length = part_z_hi - part_z_lo;
+    if !part_length.is_finite() || part_length <= 0.0 {
+        return None;
+    }
+
+    let ref_v = if axis_dir.0.abs() < 0.9 {
+        (1.0, 0.0, 0.0)
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+    let ux = axis_dir.1 * ref_v.2 - axis_dir.2 * ref_v.1;
+    let uy = axis_dir.2 * ref_v.0 - axis_dir.0 * ref_v.2;
+    let uz = axis_dir.0 * ref_v.1 - axis_dir.1 * ref_v.0;
+    let un = (ux * ux + uy * uy + uz * uz).sqrt();
+    if un <= 1e-9 {
+        return None;
+    }
+    let u = (ux / un, uy / un, uz / un);
+    let v = (
+        axis_dir.1 * u.2 - axis_dir.2 * u.1,
+        axis_dir.2 * u.0 - axis_dir.0 * u.2,
+        axis_dir.0 * u.1 - axis_dir.1 * u.0,
+    );
+
+    let (span_u, span_v) = if !pts.is_empty() {
+        let su = interval(&pts, u).map(|(a, b)| b - a).unwrap_or(0.0);
+        let sv = interval(&pts, v).map(|(a, b)| b - a).unwrap_or(0.0);
+        (su, sv)
+    } else if let Some(dims) = _bounds_dimensions(geometry) {
+        let mut sorted = dims;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        (sorted[1], sorted[2])
+    } else {
+        (0.0, 0.0)
+    };
+    let max_perp = span_u.max(span_v);
+    if !max_perp.is_finite() || max_perp <= 0.0 {
+        return None;
+    }
+
+    // Collect external (convex) cylindrical faces coaxial with `best_axis`.
+    let coaxial_tol = (_bounds_diagonal(geometry) * 1e-4).clamp(1e-3, 0.25);
+    struct ExtCyl {
+        radius: f64,
+        z_lo: f64,
+        z_hi: f64,
+        angular_span: f64,
+    }
+    let mut ext_cyls: Vec<ExtCyl> = Vec::new();
+    for face in &geometry.face_features {
+        if face.surface_type != "cylinder" {
+            continue;
+        }
+        let is_external = match face.concave {
+            Some(c) => !c,
+            None => face.orientation == 0,
+        };
+        if !is_external {
+            continue;
+        }
+        let Some(radius) = face.radius.filter(|&r| r.is_finite() && r > 0.0) else {
+            continue;
+        };
+        if !parallel(face.axis_direction, Some(axis_dir)) {
+            continue;
+        }
+        let Some(fo) = face.axis_origin else {
+            continue;
+        };
+        let dx = fo.0 - axis_origin.0;
+        let dy = fo.1 - axis_origin.1;
+        let dz = fo.2 - axis_origin.2;
+        let proj = dx * axis_dir.0 + dy * axis_dir.1 + dz * axis_dir.2;
+        let perp = ((dx - proj * axis_dir.0).powi(2)
+            + (dy - proj * axis_dir.1).powi(2)
+            + (dz - proj * axis_dir.2).powi(2))
+        .sqrt();
+        if perp > coaxial_tol {
+            continue;
+        }
+        let Some((z_lo, z_hi)) = face_interval(geometry, face, axis_dir) else {
+            continue;
+        };
+        if !z_lo.is_finite() || !z_hi.is_finite() || z_hi - z_lo < 0.3 {
+            continue;
+        }
+        let angular_span = face
+            .angular_span
+            .unwrap_or(0.0)
+            .clamp(0.0, std::f64::consts::TAU);
+        if angular_span <= 0.0 {
+            continue;
+        }
+        ext_cyls.push(ExtCyl {
+            radius,
+            z_lo,
+            z_hi,
+            angular_span,
+        });
+    }
+    if ext_cyls.is_empty() {
+        return None;
+    }
+
+    // Compute exact angular wrap at each face's midpoint Z across faces of matching radius
+    // (within 0.25 mm) so split 180° half-cylinders combine accurately without inflating stacked
+    // axial segments. Keep only coaxial exterior faces with at least ~180° wrap.
+    const RADIUS_CLUSTER_TOL_MM: f64 = 0.25;
+    struct SubstantialCyl {
+        radius: f64,
+        z_lo: f64,
+        z_hi: f64,
+        effective_span: f64,
+    }
+    let mut substantial_cyls: Vec<SubstantialCyl> = Vec::new();
+    for c in &ext_cyls {
+        let z_mid = 0.5 * (c.z_lo + c.z_hi);
+        let wrap_at_mid: f64 = ext_cyls
+            .iter()
+            .filter(|other| {
+                (other.radius - c.radius).abs() <= RADIUS_CLUSTER_TOL_MM
+                    && other.z_lo <= z_mid + 1e-6
+                    && other.z_hi >= z_mid - 1e-6
+            })
+            .map(|other| other.angular_span)
+            .sum::<f64>()
+            .min(std::f64::consts::TAU);
+        if wrap_at_mid >= std::f64::consts::PI - 0.05 {
+            substantial_cyls.push(SubstantialCyl {
+                radius: c.radius,
+                z_lo: c.z_lo,
+                z_hi: c.z_hi,
+                effective_span: wrap_at_mid,
+            });
+        }
+    }
+    if substantial_cyls.is_empty() {
+        return None;
+    }
+
+    let max_od_radius = substantial_cyls
+        .iter()
+        .map(|b| b.radius)
+        .fold(0.0_f64, f64::max);
+
+    // Outer cylindrical envelope checks:
+    // 1. Largest coaxial exterior OD must span at least 90% of the widest transverse extent,
+    //    rejecting rectangular blocks with smaller bosses or elongated plates.
+    if 2.0 * max_od_radius < 0.90 * max_perp {
+        return None;
+    }
+    // 2. When vertex coordinates are present (all real B-reps), no part vertex may protrude
+    //    significantly beyond the coaxial OD (rejects even a square block with a flush ØW boss,
+    //    whose corners sit at radius W/√2 ≈ 1.414 * R_od).
+    if !geometry.vertex_points.is_empty() {
+        let max_vertex_r = geometry
+            .vertex_points
+            .values()
+            .map(|p| {
+                let dx = p.0 - axis_origin.0;
+                let dy = p.1 - axis_origin.1;
+                let dz = p.2 - axis_origin.2;
+                let proj = dx * axis_dir.0 + dy * axis_dir.1 + dz * axis_dir.2;
+                ((dx - proj * axis_dir.0).powi(2)
+                    + (dy - proj * axis_dir.1).powi(2)
+                    + (dz - proj * axis_dir.2).powi(2))
+                .sqrt()
+            })
+            .fold(0.0_f64, f64::max);
+        if max_vertex_r > 0.0 && max_od_radius + 0.25 < 0.90 * max_vertex_r {
+            return None;
+        }
+    }
+
+    // At least one coaxial exterior cylinder (e.g., top rim, groove floor, or coaxial boss) must
+    // wrap nearly 360° (>= 315°), and coaxial exterior cylinders must span >= 50% of part length.
+    let max_any_span = substantial_cyls
+        .iter()
+        .map(|b| b.effective_span)
+        .fold(0.0_f64, f64::max);
+    if max_any_span < 1.75 * std::f64::consts::PI - 0.05 {
+        return None;
+    }
+
+    let mut axial_intervals: Vec<(f64, f64)> = substantial_cyls
+        .iter()
+        .map(|b| (b.z_lo, b.z_hi))
+        .collect();
+    axial_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged_axial: Vec<(f64, f64)> = Vec::new();
+    for (lo, hi) in axial_intervals {
+        if let Some(last) = merged_axial.last_mut() {
+            if lo <= last.1 + 0.05 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged_axial.push((lo, hi));
+    }
+    let covered_length: f64 = merged_axial.iter().map(|(lo, hi)| (hi - lo).max(0.0)).sum();
+    let axial_coverage_ratio = (covered_length / part_length).clamp(0.0, 1.0);
+    if axial_coverage_ratio < 0.50 {
+        return None;
+    }
+
+    // Strict turned-exterior feature evidence:
+    // (a) External radial groove: a near-360° coaxial exterior cylinder axially flanked on both
+    //     sides by strictly larger-radius (>= +0.4 mm) coaxial exterior cylinders.
+    let has_external_radial_groove = substantial_cyls.iter().any(|groove| {
+        if groove.effective_span < 1.75 * std::f64::consts::PI - 0.05 {
+            return false;
+        }
+        let has_lower_shoulder = substantial_cyls
+            .iter()
+            .any(|b| b.radius >= groove.radius + 0.4 && b.z_lo < groove.z_lo - 0.1);
+        let has_upper_shoulder = substantial_cyls
+            .iter()
+            .any(|b| b.radius >= groove.radius + 0.4 && b.z_hi > groove.z_hi + 0.1);
+        has_lower_shoulder && has_upper_shoulder
+    });
+
+    // (b) Coaxial external cylindrical steps: at least 2 distinct radii (separated by >= 0.5 mm)
+    //     among substantial coaxial exterior cylinders with axial length >= 0.5 mm.
+    let mut step_radii: Vec<f64> = Vec::new();
+    let mut sorted_step_cyls: Vec<&SubstantialCyl> = substantial_cyls
+        .iter()
+        .filter(|b| b.z_hi - b.z_lo >= 0.5)
+        .collect();
+    sorted_step_cyls.sort_by(|a, b| a.radius.total_cmp(&b.radius));
+    for b in sorted_step_cyls {
+        if step_radii
+            .last()
+            .is_none_or(|&prev| (b.radius - prev).abs() >= 0.5)
+        {
+            step_radii.push(b.radius);
+        }
+    }
+    let has_coaxial_external_steps = step_radii.len() >= 2;
+
+    if !has_external_radial_groove && !has_coaxial_external_steps {
+        return None;
+    }
+
+    let mut all_radii: Vec<f64> = Vec::new();
+    let mut sorted_all: Vec<f64> = substantial_cyls.iter().map(|b| b.radius).collect();
+    sorted_all.sort_by(|a, b| a.total_cmp(b));
+    for r in sorted_all {
+        if all_radii
+            .last()
+            .is_none_or(|&prev| (r - prev).abs() >= RADIUS_CLUSTER_TOL_MM)
+        {
+            all_radii.push(py_round(r, 6));
+        }
+    }
+
+    let mut ev = JsonMap::new();
+    ev.insert("eligible".to_string(), Value::Bool(true));
+    ev.insert(
+        "spin_match".to_string(),
+        Value::from(py_round(spin_match, 6)),
+    );
+    ev.insert("is_thin_flat_plate".to_string(), Value::Bool(false));
+    ev.insert(
+        "has_external_radial_groove".to_string(),
+        Value::Bool(has_external_radial_groove),
+    );
+    ev.insert(
+        "has_coaxial_external_steps".to_string(),
+        Value::Bool(has_coaxial_external_steps),
+    );
+    ev.insert(
+        "max_od_radius_mm".to_string(),
+        Value::from(py_round(max_od_radius, 6)),
+    );
+    ev.insert(
+        "distinct_exterior_radii_mm".to_string(),
+        serde_json::json!(all_radii),
+    );
+    ev.insert(
+        "axial_coverage_ratio".to_string(),
+        Value::from(py_round(axial_coverage_ratio, 6)),
+    );
+    Some(ev)
 }
 
 // py: classifier/classifier.py::_flat_revolution_candidate @ e0c03a421b3d
@@ -2559,6 +2911,469 @@ mod thin_plate_partial_spin_tests {
         assert!(
             !_is_thin_flat_plate_for_partial_spin(&turned, &turned_spin),
             "genuine Ø34 x 45 mm turned body must remain eligible for turn_mill"
+        );
+    }
+}
+
+#[cfg(test)]
+mod turned_exterior_turn_mill_tests {
+    use super::*;
+    use crate::models::{FaceFeature, StepGeometry, TestResult};
+    use crate::process_routes::{
+        build_process_routes, CNC_MILLING, CNC_TURNING, TURNED_EXTERIOR_TURN_MILL,
+    };
+
+    fn make_plane(
+        index: i64,
+        area: f64,
+        center: (f64, f64, f64),
+        normal: (f64, f64, f64),
+    ) -> FaceFeature {
+        FaceFeature {
+            index,
+            surface_type: "plane".to_string(),
+            area,
+            center,
+            orientation: 0,
+            normal: Some(normal),
+            oriented_normal: Some(normal),
+            axis_origin: None,
+            axis_direction: None,
+            radius: None,
+            angular_span: None,
+            body_id: 0,
+            concave: None,
+            extrusion_direction: None,
+        }
+    }
+
+    fn make_cyl(
+        index: i64,
+        radius: f64,
+        z_lo: f64,
+        z_hi: f64,
+        angular_span: f64,
+        axis_origin: (f64, f64, f64),
+        concave: bool,
+    ) -> FaceFeature {
+        let z_mid = 0.5 * (z_lo + z_hi);
+        let height = (z_hi - z_lo).max(0.0);
+        FaceFeature {
+            index,
+            surface_type: "cylinder".to_string(),
+            area: radius * angular_span * height,
+            center: (axis_origin.0 + radius, axis_origin.1, z_mid),
+            orientation: if concave { 1 } else { 0 },
+            normal: None,
+            oriented_normal: None,
+            axis_origin: Some(axis_origin),
+            axis_direction: Some((0.0, 0.0, 1.0)),
+            radius: Some(radius),
+            angular_span: Some(angular_span),
+            body_id: 0,
+            concave: Some(concave),
+            extrusion_direction: None,
+        }
+    }
+
+    fn add_circle_vertices(geom: &mut StepGeometry, radius: f64, z: f64, count: usize) {
+        let base = geom.vertex_points.len() as i64;
+        for i in 0..count {
+            let theta = (i as f64) * std::f64::consts::TAU / (count as f64);
+            geom.vertex_points
+                .insert(base + i as i64, (radius * theta.cos(), radius * theta.sin(), z));
+        }
+    }
+
+    fn make_spin_details(score: f64) -> JsonMap<String, Value> {
+        let mut spin = JsonMap::new();
+        spin.insert("best_match".to_string(), Value::from(score));
+        spin.insert(
+            "best_axis".to_string(),
+            serde_json::json!({
+                "label": "cylinder face 1",
+                "origin": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+                "score": score,
+            }),
+        );
+        spin.insert(
+            "measurement_status".to_string(),
+            Value::String("measured".to_string()),
+        );
+        spin.insert("spin_timeout".to_string(), Value::Bool(false));
+        spin.insert("non_axisymmetric_features".to_string(), serde_json::json!([]));
+        spin
+    }
+
+    fn classify_as_milling_with_spin(
+        geom: &StepGeometry,
+        spin_score: f64,
+    ) -> (ClassificationResult, JsonMap<String, Value>) {
+        crate::solidcore_tests::register_stub_lathe_cam_bridge();
+        let spin_runner = |_g: &StepGeometry, _d: Option<&mut DebugLog>| TestResult {
+            passed: false,
+            confidence: spin_score,
+            details: make_spin_details(spin_score),
+        };
+        let unfold_runner = |_g: &StepGeometry, _d: Option<&mut DebugLog>| TestResult {
+            passed: false,
+            confidence: 0.0,
+            details: JsonMap::new(),
+        };
+        let milling_runner = |_g: &StepGeometry, _d: Option<&mut DebugLog>| {
+            let mut details = JsonMap::new();
+            details.insert(
+                "evidence".to_string(),
+                Value::String("positive_internal_cut_evidence".to_string()),
+            );
+            TestResult {
+                passed: true,
+                confidence: 0.85,
+                details,
+            }
+        };
+        let res = classify_geometry(
+            geom,
+            None,
+            Some(&spin_runner),
+            Some(&unfold_runner),
+            Some(&milling_runner),
+            true,
+        );
+        let routes = build_process_routes(&res.to_dict(), None);
+        (res, routes)
+    }
+
+    fn route_process_chains(routes_block: &JsonMap<String, Value>) -> Vec<Vec<String>> {
+        routes_block["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["process"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Synthetic PT-011908 (`battery_block`): Ø48 × 47.5 mm cylindrical housing with coaxial
+    /// bottom boss, 360° external radial groove (3.8 mm wide) near top rim, and a large deep +X
+    /// side battery cavity.
+    fn pt011908_battery_block_geometry() -> StepGeometry {
+        let mut geom = StepGeometry::new(
+            std::path::PathBuf::from("battery_block.step"),
+            "battery_block.step".to_string(),
+        );
+        geom.body_count = 1;
+        geom.bounds_min = Some((-24.0, -24.0, 0.0));
+        geom.bounds_max = Some((24.0, 24.0, 47.5));
+        geom.center_of_mass = Some((-2.0, 0.0, 23.75));
+        add_circle_vertices(&mut geom, 16.0, 0.0, 8);
+        add_circle_vertices(&mut geom, 24.0, 8.0, 12);
+        add_circle_vertices(&mut geom, 21.0, 39.7, 8);
+        add_circle_vertices(&mut geom, 24.0, 43.5, 12);
+        add_circle_vertices(&mut geom, 24.0, 47.5, 12);
+        geom.face_features = vec![
+            // Coaxial bottom boss (Ø32, z = 0..8 mm)
+            make_cyl(0, 16.0, 0.0, 8.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            // Main Ø48 exterior cylinder cut on +X by the deep battery cavity (z = 8..39.7 mm)
+            make_cyl(
+                1,
+                24.0,
+                8.0,
+                39.7,
+                1.35 * std::f64::consts::PI,
+                (0.0, 0.0, 0.0),
+                false,
+            ),
+            // 360° external radial groove floor (Ø42, width 3.8 mm, split into two 180° halves)
+            make_cyl(2, 21.0, 39.7, 43.5, std::f64::consts::PI, (0.0, 0.0, 0.0), false),
+            make_cyl(3, 21.0, 39.7, 43.5, std::f64::consts::PI, (0.0, 0.0, 0.0), false),
+            // Top rim above groove (Ø48, z = 43.5..47.5 mm)
+            make_cyl(4, 24.0, 43.5, 47.5, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            // End caps & groove shoulders
+            make_plane(5, std::f64::consts::PI * 16.0 * 16.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(6, std::f64::consts::PI * 24.0 * 24.0, (0.0, 0.0, 47.5), (0.0, 0.0, 1.0)),
+            // Planar walls of the deep +X side battery cavity
+            make_plane(7, 22.0 * 30.0, (4.0, 0.0, 24.0), (1.0, 0.0, 0.0)),
+            make_plane(8, 18.0 * 30.0, (12.0, 11.0, 24.0), (0.0, -1.0, 0.0)),
+            make_plane(9, 18.0 * 30.0, (12.0, -11.0, 24.0), (0.0, 1.0, 0.0)),
+        ];
+        geom
+    }
+
+    #[test]
+    fn pt011908_cylindrical_housing_with_side_cavity_emits_milling_and_turn_mill_routes() {
+        let geom = pt011908_battery_block_geometry();
+        for spin_score in [0.65, 0.72, 0.85] {
+            let (res, routes) = classify_as_milling_with_spin(&geom, spin_score);
+            assert_eq!(res.status, ClassificationStatus::CLASSIFIED);
+            assert_eq!(
+                res.family,
+                Some(ProcessFamily::MILLING),
+                "primary 0.90 threshold must remain unchanged at spin_match={spin_score}"
+            );
+            let spin_obj = res.spin_test.as_ref().unwrap().as_object().unwrap();
+            let ev = spin_obj
+                .get("turned_exterior_evidence")
+                .and_then(Value::as_object)
+                .expect("turned_exterior_evidence should be recorded for PT-011908");
+            assert_eq!(ev.get("eligible"), Some(&Value::Bool(true)));
+            assert_eq!(ev.get("has_external_radial_groove"), Some(&Value::Bool(true)));
+            assert_eq!(ev.get("has_coaxial_external_steps"), Some(&Value::Bool(true)));
+
+            let chains = route_process_chains(&routes);
+            assert_eq!(
+                chains,
+                vec![
+                    vec![CNC_MILLING.to_string()],
+                    vec![CNC_TURNING.to_string(), CNC_MILLING.to_string()],
+                ],
+                "expected milling + secondary turn_mill at spin_match={spin_score}"
+            );
+            assert_eq!(
+                routes["routes"][1]["evidence"],
+                Value::String(TURNED_EXTERIOR_TURN_MILL.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn cylindrical_housing_with_coaxial_steps_only_emits_secondary_turn_mill() {
+        let mut geom = StepGeometry::new(
+            std::path::PathBuf::from("stepped_housing.step"),
+            "stepped_housing.step".to_string(),
+        );
+        geom.body_count = 1;
+        geom.bounds_min = Some((-24.0, -24.0, 0.0));
+        geom.bounds_max = Some((24.0, 24.0, 47.5));
+        add_circle_vertices(&mut geom, 16.0, 0.0, 8);
+        add_circle_vertices(&mut geom, 24.0, 8.0, 12);
+        add_circle_vertices(&mut geom, 24.0, 47.5, 12);
+        geom.face_features = vec![
+            make_cyl(0, 16.0, 0.0, 8.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(
+                1,
+                24.0,
+                8.0,
+                47.5,
+                1.4 * std::f64::consts::PI,
+                (0.0, 0.0, 0.0),
+                false,
+            ),
+            make_plane(2, std::f64::consts::PI * 16.0 * 16.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(3, std::f64::consts::PI * 24.0 * 24.0, (0.0, 0.0, 47.5), (0.0, 0.0, 1.0)),
+            make_plane(4, 22.0 * 35.0, (6.0, 0.0, 28.0), (1.0, 0.0, 0.0)),
+        ];
+
+        let (res, routes) = classify_as_milling_with_spin(&geom, 0.70);
+        assert_eq!(res.family, Some(ProcessFamily::MILLING));
+        let ev = res.spin_test.as_ref().unwrap()["turned_exterior_evidence"]
+            .as_object()
+            .unwrap();
+        assert_eq!(ev.get("has_external_radial_groove"), Some(&Value::Bool(false)));
+        assert_eq!(ev.get("has_coaxial_external_steps"), Some(&Value::Bool(true)));
+        assert_eq!(
+            route_process_chains(&routes),
+            vec![
+                vec![CNC_MILLING.to_string()],
+                vec![CNC_TURNING.to_string(), CNC_MILLING.to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_plates_pt010855_and_pt010898_never_emit_turn_mill() {
+        // 1. PT-010855 shape: 202 x 171 x 10 mm flat rectangular plate with planar side walls.
+        let mut pt010855 = StepGeometry::new(
+            std::path::PathBuf::from("pt010855.step"),
+            "pt010855.step".to_string(),
+        );
+        pt010855.body_count = 1;
+        pt010855.bounds_min = Some((-101.0, -85.5, 0.0));
+        pt010855.bounds_max = Some((101.0, 85.5, 10.0));
+        for (idx, pt) in [
+            (-101.0, -85.5, 0.0),
+            (101.0, -85.5, 0.0),
+            (101.0, 85.5, 0.0),
+            (-101.0, 85.5, 0.0),
+            (-101.0, -85.5, 10.0),
+            (101.0, -85.5, 10.0),
+            (101.0, 85.5, 10.0),
+            (-101.0, 85.5, 10.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pt010855.vertex_points.insert(idx as i64, pt);
+        }
+        pt010855.face_features = vec![
+            make_plane(0, 202.0 * 171.0, (0.0, 0.0, 10.0), (0.0, 0.0, 1.0)),
+            make_plane(1, 202.0 * 171.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(2, 202.0 * 10.0, (0.0, 85.5, 5.0), (0.0, 1.0, 0.0)),
+            make_plane(3, 171.0 * 10.0, (101.0, 0.0, 5.0), (1.0, 0.0, 0.0)),
+        ];
+        let (res_855, routes_855) = classify_as_milling_with_spin(&pt010855, 0.78);
+        assert_eq!(res_855.family, Some(ProcessFamily::MILLING));
+        assert!(
+            res_855.spin_test.as_ref().unwrap().get("turned_exterior_evidence").is_none(),
+            "PT-010855 flat plate must not get turned_exterior_evidence"
+        );
+        assert_eq!(
+            route_process_chains(&routes_855),
+            vec![vec![CNC_MILLING.to_string()]]
+        );
+
+        // 2. PT-010898 shape: Ø219 x 10 mm flat circular cover plate with off-axis bolt holes.
+        let mut pt010898 = StepGeometry::new(
+            std::path::PathBuf::from("pt010898.step"),
+            "pt010898.step".to_string(),
+        );
+        pt010898.body_count = 1;
+        pt010898.bounds_min = Some((-109.5, -109.5, 0.0));
+        pt010898.bounds_max = Some((109.5, 109.5, 10.0));
+        add_circle_vertices(&mut pt010898, 109.5, 0.0, 16);
+        add_circle_vertices(&mut pt010898, 109.5, 10.0, 16);
+        pt010898.face_features = vec![
+            make_cyl(0, 109.5, 0.0, 10.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(1, 5.0, 0.0, 10.0, std::f64::consts::TAU, (80.0, 0.0, 0.0), true),
+            make_plane(
+                2,
+                std::f64::consts::PI * 109.5 * 109.5,
+                (0.0, 0.0, 10.0),
+                (0.0, 0.0, 1.0),
+            ),
+            make_plane(
+                3,
+                std::f64::consts::PI * 109.5 * 109.5,
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, -1.0),
+            ),
+        ];
+        let (res_898, routes_898) = classify_as_milling_with_spin(&pt010898, 0.85);
+        assert_eq!(res_898.family, Some(ProcessFamily::MILLING));
+        assert!(
+            res_898.spin_test.as_ref().unwrap().get("turned_exterior_evidence").is_none(),
+            "PT-010898 circular cover plate must not get turned_exterior_evidence"
+        );
+        assert_eq!(
+            route_process_chains(&routes_898),
+            vec![vec![CNC_MILLING.to_string()]]
+        );
+    }
+
+    #[test]
+    fn rectangular_milled_blocks_with_bores_or_bosses_never_emit_turn_mill() {
+        // 1. Rectangular 80 x 50 x 40 mm block with stepped coaxial internal bores.
+        let mut bored_block = StepGeometry::new(
+            std::path::PathBuf::from("bored_block.step"),
+            "bored_block.step".to_string(),
+        );
+        bored_block.body_count = 1;
+        bored_block.bounds_min = Some((-40.0, -25.0, 0.0));
+        bored_block.bounds_max = Some((40.0, 25.0, 40.0));
+        for (idx, pt) in [
+            (-40.0, -25.0, 0.0),
+            (40.0, -25.0, 0.0),
+            (40.0, 25.0, 0.0),
+            (-40.0, 25.0, 0.0),
+            (-40.0, -25.0, 40.0),
+            (40.0, -25.0, 40.0),
+            (40.0, 25.0, 40.0),
+            (-40.0, 25.0, 40.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bored_block.vertex_points.insert(idx as i64, pt);
+        }
+        bored_block.face_features = vec![
+            // Internal stepped bores (concave = true) must never count as turned exterior
+            make_cyl(0, 15.0, 0.0, 25.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), true),
+            make_cyl(1, 20.0, 25.0, 40.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), true),
+            make_plane(2, 80.0 * 50.0, (0.0, 0.0, 40.0), (0.0, 0.0, 1.0)),
+            make_plane(3, 80.0 * 50.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(4, 80.0 * 40.0, (0.0, 25.0, 20.0), (0.0, 1.0, 0.0)),
+            make_plane(5, 50.0 * 40.0, (40.0, 0.0, 20.0), (1.0, 0.0, 0.0)),
+        ];
+        let (res_bored, routes_bored) = classify_as_milling_with_spin(&bored_block, 0.75);
+        assert_eq!(res_bored.family, Some(ProcessFamily::MILLING));
+        assert!(res_bored
+            .spin_test
+            .as_ref()
+            .unwrap()
+            .get("turned_exterior_evidence")
+            .is_none());
+        assert_eq!(
+            route_process_chains(&routes_bored),
+            vec![vec![CNC_MILLING.to_string()]]
+        );
+
+        // 2. Square 60 x 60 x 50 mm milled block with flush Ø60 + Ø40 coaxial bosses on top:
+        //    corners protrude to radius 30*sqrt(2) ≈ 42.43 mm > max_od_radius = 30.0 mm.
+        let mut bossed_block = StepGeometry::new(
+            std::path::PathBuf::from("bossed_block.step"),
+            "bossed_block.step".to_string(),
+        );
+        bossed_block.body_count = 1;
+        bossed_block.bounds_min = Some((-30.0, -30.0, 0.0));
+        bossed_block.bounds_max = Some((30.0, 30.0, 50.0));
+        for (idx, pt) in [
+            (-30.0, -30.0, 0.0),
+            (30.0, -30.0, 0.0),
+            (30.0, 30.0, 0.0),
+            (-30.0, 30.0, 0.0),
+            (-30.0, -30.0, 20.0),
+            (30.0, -30.0, 20.0),
+            (30.0, 30.0, 20.0),
+            (-30.0, 30.0, 20.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bossed_block.vertex_points.insert(idx as i64, pt);
+        }
+        bossed_block.face_features = vec![
+            make_cyl(0, 30.0, 20.0, 38.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_cyl(1, 20.0, 38.0, 50.0, std::f64::consts::TAU, (0.0, 0.0, 0.0), false),
+            make_plane(2, 60.0 * 60.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            make_plane(3, std::f64::consts::PI * 20.0 * 20.0, (0.0, 0.0, 50.0), (0.0, 0.0, 1.0)),
+            make_plane(4, 60.0 * 20.0, (0.0, 30.0, 10.0), (0.0, 1.0, 0.0)),
+            make_plane(5, 60.0 * 20.0, (30.0, 0.0, 10.0), (1.0, 0.0, 0.0)),
+        ];
+        let (res_bossed, routes_bossed) = classify_as_milling_with_spin(&bossed_block, 0.74);
+        assert_eq!(res_bossed.family, Some(ProcessFamily::MILLING));
+        assert!(res_bossed
+            .spin_test
+            .as_ref()
+            .unwrap()
+            .get("turned_exterior_evidence")
+            .is_none());
+        assert_eq!(
+            route_process_chains(&routes_bossed),
+            vec![vec![CNC_MILLING.to_string()]]
+        );
+    }
+
+    #[test]
+    fn low_spin_match_below_threshold_never_emits_turn_mill() {
+        let geom = pt011908_battery_block_geometry();
+        let (res, routes) = classify_as_milling_with_spin(&geom, 0.50);
+        assert_eq!(res.family, Some(ProcessFamily::MILLING));
+        assert!(res
+            .spin_test
+            .as_ref()
+            .unwrap()
+            .get("turned_exterior_evidence")
+            .is_none());
+        assert_eq!(
+            route_process_chains(&routes),
+            vec![vec![CNC_MILLING.to_string()]]
         );
     }
 }

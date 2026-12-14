@@ -160,6 +160,10 @@ impl crate::LatheCamBridge for StubLatheCamBridge {
 
 static STUB_LATHE_BRIDGE: StubLatheCamBridge = StubLatheCamBridge;
 
+pub(crate) fn register_stub_lathe_cam_bridge() {
+    crate::register_lathe_cam_bridge(&STUB_LATHE_BRIDGE);
+}
+
 #[test]
 fn classify_and_unfold_with_mfg_model_preserve_parity_and_populate_dedup_summary() {
     use sc_occ::solidcore_ops::boolean::{boolean, BooleanOp};

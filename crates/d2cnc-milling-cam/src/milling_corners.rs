@@ -728,8 +728,11 @@ fn corner_features_on_shape(shape: CornerShape, pockets: &[Value], outline: Opti
                 // The turn between the two walls: 90 for a square corner, a few degrees at a joint of a faceted arc.
                 let cosine = py_max2(-1.0, py_min2(1.0, _dot(&first.0, &second.0)));
                 let turn = cosine.acos().to_degrees();
+                let mut edge_walls: Vec<i64> = edge.numbers.iter().flatten().copied().collect();
+                edge_walls.sort_unstable();
+                edge_walls.dedup();
                 items.push(json!({"edge_id": edge.id, "length_mm": num_f(py_round(end - start, 4)),
-                                  "turn_deg": num_f(py_round(turn, 4))}));
+                                  "turn_deg": num_f(py_round(turn, 4)), "walls": edge_walls}));
             }
         }
         for number in walls {
@@ -1666,6 +1669,591 @@ fn pocket_floor_faces_from_pockets(pockets: &[Value]) -> HashSet<i64> {
     floors
 }
 
+fn side_to_axis_sign(side: &str) -> Option<(&'static str, f64)> {
+    match side {
+        "+X" => Some(("x", 1.0)),
+        "-X" => Some(("x", -1.0)),
+        "+Y" => Some(("y", 1.0)),
+        "-Y" => Some(("y", -1.0)),
+        "+Z" => Some(("z", 1.0)),
+        "-Z" => Some(("z", -1.0)),
+        _ => None,
+    }
+}
+
+fn selector_to_side(selector: &str) -> Option<&'static str> {
+    match selector.trim() {
+        ">X" | "+X" => Some("+X"),
+        "<X" | "-X" => Some("-X"),
+        ">Y" | "+Y" => Some("+Y"),
+        "<Y" | "-Y" => Some("-Y"),
+        ">Z" | "+Z" => Some("+Z"),
+        "<Z" | "-Z" => Some("-Z"),
+        _ => None,
+    }
+}
+
+fn opposite_side(side: &str) -> Option<&'static str> {
+    match side {
+        "+X" => Some("-X"),
+        "-X" => Some("+X"),
+        "+Y" => Some("-Y"),
+        "-Y" => Some("+Y"),
+        "+Z" => Some("-Z"),
+        "-Z" => Some("+Z"),
+        _ => None,
+    }
+}
+
+fn plane_unit_normal(face: &Value) -> Option<Vec3> {
+    if let Some(side) = get_str(face, "outward_side") {
+        if let Some((axis, sign)) = side_to_axis_sign(side) {
+            return Some(match axis {
+                "x" => [sign, 0.0, 0.0],
+                "y" => [0.0, sign, 0.0],
+                _ => [0.0, 0.0, sign],
+            });
+        }
+    }
+    let normal = get(face, "outward_normal");
+    let (Some(x), Some(y), Some(z)) = (
+        get(normal, "x").as_f64(),
+        get(normal, "y").as_f64(),
+        get(normal, "z").as_f64(),
+    ) else {
+        return None;
+    };
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1e-9 && len.is_finite() {
+        Some([x / len, y / len, z / len])
+    } else {
+        None
+    }
+}
+
+fn analysis_bucket_items<'a>(analysis: &'a Value, bucket: &str) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    for item in items_if_list(get(analysis, bucket)) {
+        if is_dict(item) {
+            out.push(item);
+        }
+    }
+    if out.is_empty() {
+        for item in items_if_list(get(get(analysis, "machining_features"), bucket)) {
+            if is_dict(item) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+fn analysis_faces_slice(analysis: &Value) -> &[Value] {
+    let direct = items_if_list(get(analysis, "faces"));
+    if !direct.is_empty() {
+        direct
+    } else {
+        items_if_list(get(get(analysis, "machining_features"), "faces"))
+    }
+}
+
+fn pocket_and_slot_floor_faces_from_analysis(analysis: &Value) -> HashSet<i64> {
+    let mut floors = HashSet::new();
+    for bucket in ["pockets", "slots"] {
+        for feat in analysis_bucket_items(analysis, bucket) {
+            if let Some(n) = parse_face_number(get(feat, "source_region_id")) {
+                floors.insert(n);
+            }
+        }
+    }
+    floors
+}
+
+fn pocket_face_sets_from_analysis(analysis: &Value) -> Vec<HashSet<i64>> {
+    let empty = json!({});
+    let mut sets = Vec::new();
+    for bucket in ["pockets", "slots"] {
+        for feat in analysis_bucket_items(analysis, bucket) {
+            let mut fset: HashSet<i64> = HashSet::new();
+            if let Some(n) = parse_face_number(get(feat, "source_region_id")) {
+                fset.insert(n - 1);
+            }
+            for wall in as_list(get(or(get(feat, "boundary_check"), &empty), "wall_face_ids")) {
+                if let Some(n) = parse_face_number(wall) {
+                    fset.insert(n - 1);
+                }
+            }
+            if !fset.is_empty() {
+                sets.push(fset);
+            }
+        }
+    }
+    sets
+}
+
+/// Active orthogonal 3-axis setup sides for a part: primary `"+Z"` / `"-Z"` setups (Top / Bottom)
+/// plus any side setup (`"+X"`, `"-X"`, `"+Y"`, `"-Y"`) that already machines a pocket, slot,
+/// hole, planar step/level, or cylindrical groove on that side.
+fn orthogonal_setup_sides(analysis: &Value) -> HashSet<String> {
+    let mut sides: HashSet<String> = HashSet::new();
+    sides.insert("+Z".into());
+    sides.insert("-Z".into());
+    for bucket in ["pockets", "slots", "planar_steps", "planar_levels"] {
+        for feat in analysis_bucket_items(analysis, bucket) {
+            for key in ["face_selector", "side", "outward_side"] {
+                if let Some(raw) = get_str(feat, key) {
+                    if let Some(side) = selector_to_side(raw) {
+                        sides.insert(side.into());
+                        if truthy(get(feat, "through")) {
+                            if let Some(opp) = opposite_side(side) {
+                                sides.insert(opp.into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for bucket in ["holes", "cylindrical_grooves"] {
+        for feat in analysis_bucket_items(analysis, bucket) {
+            for key in ["open_side", "face_selector", "side"] {
+                if let Some(raw) = get_str(feat, key) {
+                    if let Some(side) = selector_to_side(raw) {
+                        sides.insert(side.into());
+                    }
+                }
+            }
+            if let Some((axis, sign)) = crate::milling_setup_plan::_cardinal_axis(get(feat, "axis")) {
+                if axis == "x" || axis == "y" {
+                    let pos = format!("{}{}", if sign > 0.0 { "+" } else { "-" }, axis.to_uppercase());
+                    let neg = format!("{}{}", if sign > 0.0 { "-" } else { "+" }, axis.to_uppercase());
+                    sides.insert(pos);
+                    if truthy(get(feat, "through")) {
+                        sides.insert(neg);
+                    }
+                }
+            }
+        }
+    }
+    sides
+}
+
+/// Returns `true` when `plane` is a cardinal planar face with zero overhanging planes covering
+/// any sample point on its surface along its outward normal.
+fn plane_unobstructed_from_outward_side(plane: &Value, planes: &[&Value]) -> ScResult<bool> {
+    if planes.is_empty() || get_str(plane, "type") != Some("plane") {
+        return Ok(false);
+    }
+    let Some(side) = get_str(plane, "outward_side") else {
+        return Ok(false);
+    };
+    let Some((axis, sign)) = side_to_axis_sign(side) else {
+        return Ok(false);
+    };
+    if get_str(plane, "axis") != Some(axis) || !is_dict(get(plane, "bbox")) {
+        return Ok(false);
+    }
+    let Some(coordinate) = get(plane, "coordinate").as_f64().filter(|v| v.is_finite()) else {
+        return Ok(false);
+    };
+    let samples = crate::milling_setup_plan::_floor_samples(plane)?;
+    if samples.is_empty() {
+        return Ok(false);
+    }
+    let plane_id = get_str(plane, "id");
+    for other in planes {
+        if std::ptr::eq(*other, plane) || (plane_id.is_some() && get_str(other, "id") == plane_id) {
+            continue;
+        }
+        if get_str(other, "axis") != Some(axis) {
+            continue;
+        }
+        let Some(other_coord) = get(other, "coordinate").as_f64().filter(|v| v.is_finite()) else {
+            continue;
+        };
+        if (other_coord - coordinate) * sign <= crate::milling_setup_plan::POSITION_TOLERANCE_MM {
+            continue;
+        }
+        for &(u, v) in &samples {
+            // `_plane_covers` returns `Some(true)` inside outer loop & outside inner holes,
+            // `Some(false)` outside bbox or inside a hole, and `None` when loops are absent but
+            // `(u, v)` lies inside `other`'s bbox. Treating `!= Some(false)` as blocking is exact
+            // for looped B-rep faces and conservative for bbox-only faces.
+            if crate::milling_setup_plan::_plane_covers(other, u, v)? != Some(false) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Returns `true` when a non-trihedral concave edge between two orthogonal cardinal planar faces
+/// (`face_a`, `face_b`) can be cut sharp (`R0 mm`) by an unobstructed orthogonal 3-axis setup in
+/// `setup_sides` (flat bottom of the end mill on one face, side flutes on the perpendicular face).
+fn edge_cut_sharp_by_orthogonal_setup(
+    face_a: &Value,
+    face_b: &Value,
+    is_trihedral: bool,
+    planes: &[&Value],
+    setup_sides: &HashSet<String>,
+) -> ScResult<bool> {
+    if is_trihedral || planes.is_empty() {
+        return Ok(false);
+    }
+    let (Some(na), Some(nb)) = (plane_unit_normal(face_a), plane_unit_normal(face_b)) else {
+        return Ok(false);
+    };
+    if _dot(&na, &nb).abs() > 0.05 {
+        return Ok(false);
+    }
+    for candidate in [face_a, face_b] {
+        let Some(side) = get_str(candidate, "outward_side") else {
+            continue;
+        };
+        if !setup_sides.contains(side) {
+            continue;
+        }
+        if plane_unobstructed_from_outward_side(candidate, planes)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_corner_cut_sharp_by_orthogonal_setup(
+    item: &Value,
+    faces_by_num: &IndexMap<i64, &Value>,
+    planes: &[&Value],
+    setup_sides: &HashSet<String>,
+) -> ScResult<bool> {
+    if truthy(get(item, "trihedral")) || planes.is_empty() {
+        return Ok(false);
+    }
+    let wall_nums: Vec<i64> = as_list(get(item, "walls"))
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    if wall_nums.len() != 2 {
+        return Ok(false);
+    }
+    let (Some(&face_a), Some(&face_b)) = (faces_by_num.get(&wall_nums[0]), faces_by_num.get(&wall_nums[1])) else {
+        return Ok(false);
+    };
+    edge_cut_sharp_by_orthogonal_setup(face_a, face_b, false, planes, setup_sides)
+}
+
+fn open_measure_cut_sharp_by_orthogonal_setup(
+    fids: &[i64],
+    is_trihedral: bool,
+    faces_by_num: &IndexMap<i64, &Value>,
+    planes: &[&Value],
+    setup_sides: &HashSet<String>,
+) -> ScResult<bool> {
+    if is_trihedral || planes.is_empty() || fids.is_empty() {
+        return Ok(false);
+    }
+    let mut resolved: Vec<&Value> = Vec::with_capacity(fids.len());
+    for &fid in fids {
+        // `edm_features.measures.face_ids` are 0-based; `analysis.faces` ids are 1-based (`F{n}`).
+        let Some(&face) = faces_by_num.get(&(fid + 1)) else {
+            return Ok(false);
+        };
+        if get_str(face, "type") != Some("plane") {
+            return Ok(false);
+        }
+        resolved.push(face);
+    }
+    let mut saw_corner_pair = false;
+    for i in 0..resolved.len() {
+        for j in (i + 1)..resolved.len() {
+            let (Some(na), Some(nb)) = (plane_unit_normal(resolved[i]), plane_unit_normal(resolved[j])) else {
+                return Ok(false);
+            };
+            if _dot(&na, &nb).abs() >= 0.95 {
+                continue;
+            }
+            saw_corner_pair = true;
+            if !edge_cut_sharp_by_orthogonal_setup(resolved[i], resolved[j], false, planes, setup_sides)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(saw_corner_pair)
+}
+
+fn shared_edge_axis_span(face_a: &Value, face_b: &Value, axis: &str) -> Option<(f64, f64)> {
+    let min_key = format!("{axis}_min");
+    let max_key = format!("{axis}_max");
+    let (a0, a1) = (
+        get(get(face_a, "bbox"), &min_key).as_f64()?,
+        get(get(face_a, "bbox"), &max_key).as_f64()?,
+    );
+    let (b0, b1) = (
+        get(get(face_b, "bbox"), &min_key).as_f64()?,
+        get(get(face_b, "bbox"), &max_key).as_f64()?,
+    );
+    let lo = py_max2(py_min2(a0, a1), py_min2(b0, b1));
+    let hi = py_min2(py_max2(a0, a1), py_max2(b0, b1));
+    (hi > lo + 1e-6).then_some((lo, hi))
+}
+
+/// True axial cut depth along `floor_face`'s outward setup direction down to `floor_face`,
+/// bounded below by the height of `wall_faces` rising above `floor_face` and accounting for
+/// nearby higher local rims via `local_top_depth`.
+fn face_axial_cut_depth_mm(
+    floor_face: &Value,
+    wall_faces: &[&Value],
+    planes: &[&Value],
+    dims: Option<&Value>,
+    all_faces: &[Value],
+) -> ScResult<Option<f64>> {
+    let Some(side) = get_str(floor_face, "outward_side") else {
+        return Ok(None);
+    };
+    let Some((axis, sign)) = side_to_axis_sign(side) else {
+        return Ok(None);
+    };
+    let Some(floor_coord) = get(floor_face, "coordinate").as_f64().filter(|v| v.is_finite()) else {
+        return Ok(None);
+    };
+    let far_key = if sign > 0.0 { format!("{axis}_max") } else { format!("{axis}_min") };
+    let mut wall_rise = 0.0_f64;
+    for wall in wall_faces {
+        if let Some(far) = get(get(wall, "bbox"), &far_key).as_f64().filter(|v| v.is_finite()) {
+            let rise = sign * (far - floor_coord);
+            if rise > wall_rise {
+                wall_rise = rise;
+            }
+        }
+    }
+    if wall_rise <= 0.05 {
+        return Ok(None);
+    }
+    let mut depth = wall_rise;
+    if let Some(dims) = dims.filter(|d| truthy(d)) {
+        if let Some(top) = get(dims, &far_key).as_f64().filter(|v| v.is_finite()) {
+            let floor_to_bbox_top = (top - floor_coord).abs();
+            let selector = format!("{}{}", if sign > 0.0 { ">" } else { "<" }, axis.to_uppercase());
+            if let Ok((first, second)) = crate::milling_setup_plan::_transverse(axis) {
+                let fbox = get(floor_face, "bbox");
+                let (u0, u1, v0, v1) = (
+                    get(fbox, &format!("{first}_min")).as_f64(),
+                    get(fbox, &format!("{first}_max")).as_f64(),
+                    get(fbox, &format!("{second}_min")).as_f64(),
+                    get(fbox, &format!("{second}_max")).as_f64(),
+                );
+                if let (Some(u0), Some(u1), Some(v0), Some(v1)) = (u0, u1, v0, v1) {
+                    let mut center = JsonMap::new();
+                    center.insert(first.into(), num_f(0.5 * (u0 + u1)));
+                    center.insert(second.into(), num_f(0.5 * (v0 + v1)));
+                    let radius = py_hypot(u1 - u0, v1 - v0) * 0.5 + 4.0;
+                    if let Ok(Some(local_top)) = crate::milling_setup_plan::local_top_depth(
+                        planes,
+                        &selector,
+                        dims,
+                        &Value::Object(center),
+                        radius,
+                        Some(all_faces),
+                    ) {
+                        let local_floor_depth = py_max2(floor_to_bbox_top - local_top, 0.0);
+                        depth = py_max2(depth, local_floor_depth);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(py_round(depth, 4)))
+}
+
+/// True axial cut depth for an `open_corners` entry rather than blindly passing `edge.length_mm`
+/// (which inflates long shallow side-step edges to Ø10 / R5 mm end mills).
+fn open_corner_cut_depth_mm(
+    item: &Value,
+    faces_by_num: &IndexMap<i64, &Value>,
+    planes: &[&Value],
+    dims: Option<&Value>,
+    all_faces: &[Value],
+    setup_sides: &HashSet<String>,
+    cutters: &[Value],
+) -> ScResult<f64> {
+    let length_mm = fnum(get(item, "length_mm")).unwrap_or(0.0);
+    if let Some(explicit) = get(item, "axial_depth_mm").as_f64().filter(|&v| v.is_finite() && v > 0.0) {
+        return Ok(explicit);
+    }
+    let mut best_depth = length_mm;
+    let wall_nums: Vec<i64> = as_list(get(item, "walls"))
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    if wall_nums.len() != 2 || planes.is_empty() {
+        return Ok(best_depth);
+    }
+    let (Some(&face_a), Some(&face_b)) = (faces_by_num.get(&wall_nums[0]), faces_by_num.get(&wall_nums[1])) else {
+        return Ok(best_depth);
+    };
+    let is_trihedral = truthy(get(item, "trihedral"));
+    // 1. Non-trihedral vertical Z-edge open on both +Z and -Z can be milled two-sided (>Z + <Z).
+    if !is_trihedral && get_str(item, "axis").map_or(true, |a| a.eq_ignore_ascii_case("z")) {
+        if let Some((z0, z1)) = shared_edge_axis_span(face_a, face_b, "z") {
+            if let Some(dims_v) = dims.filter(|d| truthy(d)) {
+                if let (Some(part_zmin), Some(part_zmax)) = (
+                    get(dims_v, "z_min").as_f64(),
+                    get(dims_v, "z_max").as_f64(),
+                ) {
+                    if (z0 - part_zmin).abs() <= 0.5 && (z1 - part_zmax).abs() <= 0.5 {
+                        let two_sided = two_sided_depth(length_mm, Some(cutters), None, two_sided_overlap_mm());
+                        best_depth = py_min2(best_depth, two_sided);
+                    }
+                }
+            }
+        }
+    }
+    // 2. When one face is an unobstructed floor of an active orthogonal setup (e.g. a recessed +X
+    //    flat pad on Setup 3 · +X side), the true plunge depth along that setup is the wall depth
+    //    along that face's outward normal — NOT the lateral edge length along Z.
+    for (floor_face, wall_face) in [(face_a, face_b), (face_b, face_a)] {
+        let Some(side) = get_str(floor_face, "outward_side") else {
+            continue;
+        };
+        if !setup_sides.contains(side) {
+            continue;
+        }
+        if !plane_unobstructed_from_outward_side(floor_face, planes)? {
+            continue;
+        }
+        if let Some(axial_depth) = face_axial_cut_depth_mm(floor_face, &[wall_face], planes, dims, all_faces)? {
+            if axial_depth > 0.05 {
+                best_depth = py_min2(best_depth, axial_depth);
+            }
+        }
+    }
+    Ok(best_depth)
+}
+
+fn measure_axial_depth_mm(
+    m: &Value,
+    fids: &[i64],
+    raw_depth_mm: f64,
+    faces_by_num: &IndexMap<i64, &Value>,
+    planes: &[&Value],
+    dims: Option<&Value>,
+    all_faces: &[Value],
+    setup_sides: &HashSet<String>,
+    cutters: &[Value],
+) -> ScResult<f64> {
+    let mut best_depth = raw_depth_mm;
+    if truthy(get(m, "through")) {
+        let two_sided = two_sided_depth(raw_depth_mm, Some(cutters), None, two_sided_overlap_mm());
+        best_depth = py_min2(best_depth, two_sided);
+    }
+    if planes.is_empty() || fids.is_empty() {
+        return Ok(best_depth);
+    }
+    let resolved: Vec<&Value> = fids
+        .iter()
+        .filter_map(|&fid| faces_by_num.get(&(fid + 1)).copied())
+        .collect();
+    if resolved.len() < 2 {
+        return Ok(best_depth);
+    }
+    for (idx, &floor_face) in resolved.iter().enumerate() {
+        let Some(side) = get_str(floor_face, "outward_side") else {
+            continue;
+        };
+        if !setup_sides.contains(side) {
+            continue;
+        }
+        if !plane_unobstructed_from_outward_side(floor_face, planes)? {
+            continue;
+        }
+        let others: Vec<&Value> = resolved
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &f)| (j != idx).then_some(f))
+            .collect();
+        if let Some(axial_depth) = face_axial_cut_depth_mm(floor_face, &others, planes, dims, all_faces)? {
+            if axial_depth > 0.05 {
+                best_depth = py_min2(best_depth, axial_depth);
+            }
+        }
+    }
+    Ok(best_depth)
+}
+
+/// Returns `true` when a sharp pocket corner edge (`edge_id` item) on a non-outline pocket can be
+/// cut sharp (`R0 mm`) from an unobstructed orthogonal setup (e.g. `>Z` / `<Z` on an open-sided
+/// side-face relief). For any truly closed 4-walled pocket, every inward wall faces an opposite
+/// wall so `plane_unobstructed_from_outward_side` is `false` and the corner remains flagged.
+fn pocket_edge_cut_sharp_by_orthogonal_setup(
+    pocket: &Value,
+    item: &Value,
+    faces_by_num: &IndexMap<i64, &Value>,
+    planes: &[&Value],
+    setup_sides: &HashSet<String>,
+) -> ScResult<bool> {
+    if planes.is_empty() || !as_dict(item).is_some_and(|m| m.contains_key("edge_id")) {
+        return Ok(false);
+    }
+    let pocket_sel = py_str(or(or(get(pocket, "face_selector"), get(pocket, "side")), &json!(">Z")));
+    let pocket_axis = selector_to_side(&pocket_sel).and_then(side_to_axis_sign).map(|(ax, _)| ax);
+    let item_walls: Vec<i64> = as_list(get(item, "walls"))
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    if item_walls.len() == 2 {
+        if let (Some(&face_a), Some(&face_b)) = (faces_by_num.get(&item_walls[0]), faces_by_num.get(&item_walls[1])) {
+            let (Some(na), Some(nb)) = (plane_unit_normal(face_a), plane_unit_normal(face_b)) else {
+                return Ok(false);
+            };
+            if _dot(&na, &nb).abs() <= 0.05 {
+                for candidate in [face_a, face_b] {
+                    let Some(side) = get_str(candidate, "outward_side") else {
+                        continue;
+                    };
+                    let cand_axis = side_to_axis_sign(side).map(|(ax, _)| ax);
+                    if cand_axis == pocket_axis || !setup_sides.contains(side) {
+                        continue;
+                    }
+                    if plane_unobstructed_from_outward_side(candidate, planes)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        return Ok(false);
+    }
+    // Legacy stored corner records (without `walls` on pocket edge items): for a side-face relief
+    // (`±X` or `±Y`), if EVERY planar Z-facing wall (`+Z` / `-Z`) of the pocket is completely
+    // unobstructed from `>Z` / `<Z`, then no opposing Z overhang encloses it and `>Z` / `<Z` cuts
+    // its shoulder corners sharp (`R0`).
+    if matches!(pocket_axis, Some("x" | "y")) {
+        let empty = json!({});
+        let mut z_walls: Vec<&Value> = Vec::new();
+        for w in as_list(get(or(get(pocket, "boundary_check"), &empty), "wall_face_ids")) {
+            if let Some(n) = parse_face_number(w) {
+                if let Some(&face) = faces_by_num.get(&n) {
+                    if matches!(get_str(face, "outward_side"), Some("+Z" | "-Z")) {
+                        z_walls.push(face);
+                    }
+                }
+            }
+        }
+        if !z_walls.is_empty() {
+            let mut all_unobstructed = true;
+            for wall in &z_walls {
+                if !plane_unobstructed_from_outward_side(wall, planes)? {
+                    all_unobstructed = false;
+                    break;
+                }
+            }
+            if all_unobstructed {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether an `open_corners` entry represents a physical vertical end-mill wall-to-wall corner
 /// rather than a horizontal floor/ceiling edge perpendicular to the 3-axis Z spindle approach
 /// (or a floor-to-wall edge of an already-detected pocket).
@@ -1712,17 +2300,25 @@ pub fn open_cavity_corner_rows(
     let mut rows = Vec::new();
     let mut seen_edges: HashSet<i64> = HashSet::new();
     let mut seen_face_sets: HashSet<Vec<i64>> = HashSet::new();
-    let pocket_floor_faces = current_part_analysis(or(geometry, &empty), node_id)?
-        .map(|analysis_rec| {
-            let analysis = or(get(&analysis_rec, "analysis"), &empty);
-            let pockets: Vec<Value> = items_if_list(get(analysis, "pockets"))
-                .iter()
-                .filter(|item| is_dict(item))
-                .cloned()
-                .collect();
-            pocket_floor_faces_from_pockets(&pockets)
-        })
-        .unwrap_or_default();
+    let part = crate::machining_source_analysis::machining_geometry_with_base(
+        or(geometry, &empty),
+        Some(node_id),
+        Some(true),
+        json!({"bounding_box": get(or(geometry, &empty), "bounding_box")}),
+    )?;
+    let part = or(&part, &empty);
+    let pocket_floor_faces = pocket_and_slot_floor_faces_from_analysis(part);
+    let pocket_face_sets = pocket_face_sets_from_analysis(part);
+    let part_faces = analysis_faces_slice(part);
+    let planes = crate::milling_setup_plan::_planes(part_faces);
+    let dims = crate::machining_plan::_bbox_dims(get(part, "bounding_box"));
+    let setup_sides = orthogonal_setup_sides(part);
+    let mut faces_by_num: IndexMap<i64, &Value> = IndexMap::new();
+    for face in part_faces {
+        if let Some(n) = parse_face_number(get(face, "id")) {
+            faces_by_num.insert(n, face);
+        }
+    }
 
     // 1. Direct B-rep open_corners from v6+ corner_record
     if let Some(record) = corner_record(geometry, node_id, false)? {
@@ -1740,7 +2336,22 @@ pub fn open_cavity_corner_rows(
             if length_mm <= 0.0 {
                 continue;
             }
-            let Some(cutter) = smallest_reaching_corner_cutter(&material, length_mm, iso.as_deref())? else {
+            if open_corner_cut_sharp_by_orthogonal_setup(item, &faces_by_num, &planes, &setup_sides)? {
+                continue;
+            }
+            let cut_depth_mm = open_corner_cut_depth_mm(
+                item,
+                &faces_by_num,
+                &planes,
+                dims.as_ref(),
+                part_faces,
+                &setup_sides,
+                &material,
+            )?;
+            if cut_depth_mm <= 0.0 {
+                continue;
+            }
+            let Some(cutter) = smallest_reaching_corner_cutter(&material, cut_depth_mm, iso.as_deref())? else {
                 continue;
             };
             let radius = py_round(diameter(&cutter)? / 2.0, 4);
@@ -1822,10 +2433,39 @@ pub fn open_cavity_corner_rows(
         if !is_trihedral && fids.len() < 3 {
             continue;
         }
+        // Never duplicate or resurrect a known pocket/slot (handled by `corner_rows`) or a
+        // non-trihedral profile whose corner count comes from a pocket/slot floor face (cut sharp
+        // by the flat-bottom end mill).
+        if pocket_face_sets.iter().any(|pset| fids.iter().all(|f| pset.contains(f))) {
+            continue;
+        }
+        if !is_trihedral && !pocket_floor_faces.is_empty() {
+            let non_floor_walls = fids
+                .iter()
+                .filter(|&&fid| !pocket_floor_faces.contains(&(fid + 1)))
+                .count();
+            if non_floor_walls < 3 {
+                continue;
+            }
+        }
+        if open_measure_cut_sharp_by_orthogonal_setup(fids, is_trihedral, &faces_by_num, &planes, &setup_sides)? {
+            continue;
+        }
         if seen_face_sets.iter().any(|existing| existing.iter().all(|f| fids.contains(f))) {
             continue;
         }
-        let Some(cutter) = smallest_reaching_corner_cutter(&material, *depth_mm, iso.as_deref())? else {
+        let cut_depth_mm = measure_axial_depth_mm(
+            m,
+            fids,
+            *depth_mm,
+            &faces_by_num,
+            &planes,
+            dims.as_ref(),
+            part_faces,
+            &setup_sides,
+            &material,
+        )?;
+        let Some(cutter) = smallest_reaching_corner_cutter(&material, cut_depth_mm, iso.as_deref())? else {
             continue;
         };
         let radius = py_round(diameter(&cutter)? / 2.0, 4);
@@ -1902,6 +2542,15 @@ pub fn _corner_cutters(
         json!({"bounding_box": get(geometry, "bounding_box")}),
     )?;
     let part = or(&part, &empty);
+    let part_faces = analysis_faces_slice(part);
+    let planes = crate::milling_setup_plan::_planes(part_faces);
+    let setup_sides = orthogonal_setup_sides(part);
+    let mut faces_by_num: IndexMap<i64, &Value> = IndexMap::new();
+    for face in part_faces {
+        if let Some(n) = parse_face_number(get(face, "id")) {
+            faces_by_num.insert(n, face);
+        }
+    }
     let mut pockets: IndexMap<String, Value> = IndexMap::new();
     for bucket in ["pockets", "slots"] {
         for item in items_if_list(get(&part, bucket)).iter().filter(|i| is_dict(i)) {
@@ -1944,6 +2593,26 @@ pub fn _corner_cutters(
             items = kept;
             if items.is_empty() {
                 continue;
+            }
+        }
+        if !is_outline && !planes.is_empty() {
+            if let Some(pocket) = pockets.get(&feature_id) {
+                let mut kept = Vec::new();
+                for item in items {
+                    if !pocket_edge_cut_sharp_by_orthogonal_setup(
+                        pocket,
+                        &item,
+                        &faces_by_num,
+                        &planes,
+                        &setup_sides,
+                    )? {
+                        kept.push(item);
+                    }
+                }
+                items = kept;
+                if items.is_empty() {
+                    continue;
+                }
             }
         }
         let feature = if is_outline {
@@ -2919,5 +3588,384 @@ mod tests {
         // (E45, E46, E47, E50, E79, E81) and the pocket-F17 floor edge (E30) are excluded.
         assert_eq!(edge_ids, vec![51, 55, 63, 67, 75, 78]);
         assert!(rows.iter().any(|r| r["edge_id"] == json!(51) && r["trihedral"] == json!(true)));
+    }
+
+    fn test_plane_face(
+        id: &str,
+        axis: &str,
+        outward_side: &str,
+        coordinate: f64,
+        bbox: [f64; 6],
+    ) -> Value {
+        let normal = match outward_side {
+            "+X" => json!({"x": 1.0, "y": 0.0, "z": 0.0}),
+            "-X" => json!({"x": -1.0, "y": 0.0, "z": 0.0}),
+            "+Y" => json!({"x": 0.0, "y": 1.0, "z": 0.0}),
+            "-Y" => json!({"x": 0.0, "y": -1.0, "z": 0.0}),
+            "+Z" => json!({"x": 0.0, "y": 0.0, "z": 1.0}),
+            _ => json!({"x": 0.0, "y": 0.0, "z": -1.0}),
+        };
+        let [x0, x1, y0, y1, z0, z1] = bbox;
+        let area = match axis {
+            "x" => (y1 - y0).abs() * (z1 - z0).abs(),
+            "y" => (x1 - x0).abs() * (z1 - z0).abs(),
+            _ => (x1 - x0).abs() * (y1 - y0).abs(),
+        };
+        json!({
+            "id": id,
+            "type": "plane",
+            "axis": axis,
+            "outward_side": outward_side,
+            "outward_normal": normal,
+            "coordinate": coordinate,
+            "area": area.max(1.0),
+            "bbox": {
+                "x_min": x0, "x_max": x1,
+                "y_min": y0, "y_max": y1,
+                "z_min": z0, "z_max": z1
+            }
+        })
+    }
+
+    fn standard_corner_cutters() -> Vec<Value> {
+        vec![
+            json!({"id": "em-2", "category": "end_mill", "diameter_mm": 2.0, "flute_mm": 6.0, "reach_mm": 12.0, "holder_diameter_mm": 20.0, "source": "owned"}),
+            json!({"id": "em-4", "category": "end_mill", "diameter_mm": 4.0, "flute_mm": 12.0, "reach_mm": 20.0, "holder_diameter_mm": 24.0, "source": "owned"}),
+            json!({"id": "em-6", "category": "end_mill", "diameter_mm": 6.0, "flute_mm": 18.0, "reach_mm": 30.0, "holder_diameter_mm": 32.0, "source": "owned"}),
+            json!({"id": "em-10", "category": "end_mill", "diameter_mm": 10.0, "flute_mm": 30.0, "reach_mm": 45.0, "holder_diameter_mm": 40.0, "source": "owned"}),
+        ]
+    }
+
+    #[test]
+    fn pt011908_open_sided_side_flat_relief_cut_sharp_from_top_bottom_and_side_no_false_r5() {
+        // PT-011908 battery_block: Ø48 x 47.5 mm cylinder with a recessed 37.4 x 21.6 mm flat pad
+        // on +X (F10 at x=21.0, recessed 3.0 mm below x_max=24.0). Its top/bottom shoulders are
+        // unobstructed from >Z / <Z and its non-trihedral +X pad-to-cheek vertical edges are cut
+        // sharp by Setup 3 (+X side). Neither pocket corner_rows nor open_cavity_corner_rows
+        // (Part 1 or Part 2) may emit a false R0 -> R5 mm inside corner.
+        let bbox = json!({
+            "x_min": -24.0, "x_max": 24.0,
+            "y_min": -24.0, "y_max": 24.0,
+            "z_min": 0.0, "z_max": 47.5
+        });
+        let faces = json!([
+            // F10: recessed +X flat pad at x=21.0, y in [-10.8, 10.8], z in [5.0, 42.4]
+            test_plane_face("F10", "x", "+X", 21.0, [21.0, 21.0, -10.8, 10.8, 5.0, 42.4]),
+            // F11 / F12: +/-Y cheek walls rising 3.0 mm from x=21.0 to x=24.0
+            test_plane_face("F11", "y", "+Y", -10.8, [21.0, 24.0, -10.8, -10.8, 5.0, 42.4]),
+            test_plane_face("F12", "y", "-Y", 10.8, [21.0, 24.0, 10.8, 10.8, 5.0, 42.4]),
+            // F13: +Z bottom shoulder open to Setup 1 (>Z) — NO overhanging -Z rim covers x in [21, 24]
+            test_plane_face("F13", "z", "+Z", 5.0, [21.0, 24.0, -10.8, 10.8, 5.0, 5.0]),
+            // F14: cylinder top cap at z=47.5 limited to x <= 19.0 so F13 is completely unobstructed from >Z
+            test_plane_face("F14", "z", "+Z", 47.5, [-24.0, 19.0, -24.0, 24.0, 47.5, 47.5])
+        ]);
+        let analysis = json!({
+            "bounding_box": bbox,
+            "faces": faces,
+            "pockets": [
+                {
+                    "id": "pocket-F10",
+                    "type": "pocket",
+                    "source_region_id": "F10",
+                    "side": "+X",
+                    "face_selector": ">X",
+                    "length": 37.4,
+                    "width": 21.6,
+                    "depth": 3.0,
+                    "floor_coordinate_mm": 21.0,
+                    "center": {"x": 21.0, "y": 0.0, "z": 23.7},
+                    "boundary_check": {
+                        "status": "enclosed",
+                        "wall_face_ids": ["F11", "F12", "F13"]
+                    }
+                }
+            ],
+            "slots": []
+        });
+        let analysis_sha256 = crate::machining_source_analysis::_analysis_digest(&analysis, None).unwrap();
+        let geometry = json!({
+            "step_sha256": "pt011908sha",
+            "bounding_box": bbox,
+            "machining_part_analysis": {
+                "__body__": {
+                    "node_id": "__body__",
+                    "source_sha256": "pt011908sha",
+                    "extractor_version": crate::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION,
+                    "analysis_sha256": analysis_sha256,
+                    "analysis": analysis
+                }
+            },
+            "milling_corners": {
+                "__body__": {
+                    "version": VERSION,
+                    "source_step_sha256": "pt011908sha",
+                    "analysis_sha256": analysis_sha256,
+                    "part_step_sha256": "pt011908part",
+                    "pockets": {
+                        // Both explicit-wall and legacy (no-walls) pocket corners on the open-top
+                        // side relief shoulder (F13 +Z unobstructed from >Z) must be suppressed.
+                        "pocket-F10": [
+                            {"edge_id": 101, "length_mm": 3.0, "turn_deg": 90.0, "walls": [11, 13]},
+                            {"edge_id": 102, "length_mm": 3.0, "turn_deg": 90.0}
+                        ]
+                    },
+                    "outline": null,
+                    "open_corners": [
+                        // Non-trihedral 37.4 mm Z-edge along the unobstructed +X flat pad
+                        {"axis": "z", "walls": [10, 11], "edge_id": 201, "turn_deg": 90.0, "length_mm": 37.4, "trihedral": false}
+                    ]
+                }
+            },
+            "step_sorter": {
+                "classification": {
+                    "edm_features": {
+                        "version": 1,
+                        "features": [],
+                        "measures": [
+                            // Open U-profile measure across the 37.4 mm side flat pad (0-based face_ids 9, 10, 11 = F10, F11, F12)
+                            {
+                                "profile_id": "profile:15",
+                                "axis": [0.0, 0.0, 1.0],
+                                "closed": false,
+                                "through": false,
+                                "depth_mm": 37.4,
+                                "face_ids": [9, 10, 11],
+                                "min_corner_radius_mm": 0.0
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let cutters = standard_corner_cutters();
+        let cfg = json!({"material_family": "aluminum", "material_grade": "6061"});
+
+        let rows = change_rows(&geometry, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+        assert!(
+            rows.is_empty(),
+            "open-sided side flat relief cut sharp from Top/Side must emit ZERO false corner rows, got: {rows:?}"
+        );
+
+        // Even when the +X flat pad is NOT in `analysis.pockets` (pure open-sided side relief with
+        // an active +X feature elsewhere on the part), non-trihedral Part 1 open_corners and Part 2
+        // measures on the unobstructed +X pad must still emit ZERO false R5 mm rows.
+        let mut analysis_no_pad_pocket = analysis.clone();
+        analysis_no_pad_pocket["pockets"] = json!([
+            {
+                "id": "pocket-battery-F20",
+                "type": "pocket",
+                "source_region_id": "F20",
+                "side": "+X",
+                "face_selector": ">X",
+                "length": 32.0,
+                "width": 16.2,
+                "depth": 18.0,
+                "floor_coordinate_mm": 3.0,
+                "center": {"x": 3.0, "y": 0.0, "z": 23.7},
+                "boundary_check": {"status": "enclosed", "wall_face_ids": ["F21", "F22"]}
+            }
+        ]);
+        let sha2 = crate::machining_source_analysis::_analysis_digest(&analysis_no_pad_pocket, None).unwrap();
+        let mut geom_open = geometry.clone();
+        geom_open["machining_part_analysis"]["__body__"]["analysis"] = analysis_no_pad_pocket;
+        geom_open["machining_part_analysis"]["__body__"]["analysis_sha256"] = json!(sha2);
+        geom_open["milling_corners"]["__body__"]["analysis_sha256"] = json!(sha2);
+        geom_open["milling_corners"]["__body__"]["pockets"] = json!({});
+        let open_rows = open_cavity_corner_rows(&geom_open, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+        assert!(
+            open_rows.is_empty(),
+            "unobstructed non-trihedral +X side flat relief must not emit false R5 corner rows, got: {open_rows:?}"
+        );
+    }
+
+    #[test]
+    fn long_shallow_concave_edge_uses_true_axial_plunge_depth_not_lateral_length() {
+        // A 37.4 mm long vertical Z-edge along a 3.0 mm shallow trihedral +X recess (where F10 is
+        // an unobstructed +X face on a part with an active +X setup, NOT listed in analysis.pockets).
+        // Because it is trihedral it MUST still be flagged, but its cutter must be sized for the
+        // true 3.0 mm axial cut depth (Ø2 -> R1 mm), NOT the 37.4 mm lateral length (Ø10 -> R5 mm).
+        let bbox = json!({
+            "x_min": -24.0, "x_max": 24.0,
+            "y_min": -24.0, "y_max": 24.0,
+            "z_min": 0.0, "z_max": 47.5
+        });
+        let faces = json!([
+            test_plane_face("F10", "x", "+X", 21.0, [21.0, 21.0, -10.8, 10.8, 5.0, 42.4]),
+            test_plane_face("F11", "y", "+Y", -10.8, [21.0, 24.0, -10.8, -10.8, 5.0, 42.4]),
+            test_plane_face("F12", "z", "+Z", 5.0, [21.0, 24.0, -10.8, 10.8, 5.0, 5.0]),
+            // Also a full-height (30 mm) non-trihedral Z-edge on a 1-setup Z corner (F30 +X, F31 +Y
+            // spanning z in [0.0, 47.5] is tested separately below for two-sided depth).
+            test_plane_face("F30", "x", "-X", -20.0, [-20.0, -20.0, -10.0, 10.0, 0.0, 47.5]),
+            test_plane_face("F31", "y", "-Y", 10.0, [-24.0, -20.0, 10.0, 10.0, 0.0, 47.5])
+        ]);
+        let analysis = json!({
+            "bounding_box": bbox,
+            "faces": faces,
+            "pockets": [
+                {
+                    "id": "pocket-battery-F20",
+                    "type": "pocket",
+                    "source_region_id": "F20",
+                    "side": "+X",
+                    "face_selector": ">X",
+                    "length": 32.0,
+                    "width": 16.2,
+                    "depth": 18.0,
+                    "floor_coordinate_mm": 3.0,
+                    "center": {"x": 3.0, "y": 0.0, "z": 23.7},
+                    "boundary_check": {"status": "enclosed", "wall_face_ids": ["F21", "F22"]}
+                }
+            ],
+            "slots": []
+        });
+        let analysis_sha256 = crate::machining_source_analysis::_analysis_digest(&analysis, None).unwrap();
+        let geometry = json!({
+            "step_sha256": "shallowlongsha",
+            "bounding_box": bbox,
+            "machining_part_analysis": {
+                "__body__": {
+                    "node_id": "__body__",
+                    "source_sha256": "shallowlongsha",
+                    "extractor_version": crate::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION,
+                    "analysis_sha256": analysis_sha256,
+                    "analysis": analysis
+                }
+            },
+            "milling_corners": {
+                "__body__": {
+                    "version": VERSION,
+                    "source_step_sha256": "shallowlongsha",
+                    "analysis_sha256": analysis_sha256,
+                    "part_step_sha256": "shallowlongpart",
+                    "pockets": {},
+                    "outline": null,
+                    "open_corners": [
+                        // 37.4 mm long, 3.0 mm deep shallow trihedral edge -> MUST pick R1 (Ø2), NOT R5 (Ø10)
+                        {"axis": "z", "walls": [10, 11], "edge_id": 301, "turn_deg": 90.0, "length_mm": 37.4, "trihedral": true},
+                        // 47.5 mm full-height non-trihedral through edge (F30 -X, F31 -Y, no -X/-Y setup)
+                        // -> two-sided depth = 24.25 mm -> Ø6 (R3), NOT >45 mm refused or Ø10 (R5)
+                        {"axis": "z", "walls": [30, 31], "edge_id": 302, "turn_deg": 90.0, "length_mm": 47.5, "trihedral": false}
+                    ]
+                }
+            }
+        });
+        let cutters = standard_corner_cutters();
+        let cfg = json!({"material_family": "aluminum", "material_grade": "6061"});
+
+        let rows = open_cavity_corner_rows(&geometry, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+        let e301 = rows.iter().find(|r| r["edge_id"] == json!(301)).expect("trihedral shallow edge E301 should remain flagged");
+        assert_eq!(e301["made_radius_mm"], json!(1.0), "3.0 mm axial depth should choose Ø2 (R1), not R5: {e301}");
+        assert_eq!(e301["trihedral"], json!(true));
+
+        let e302 = rows.iter().find(|r| r["edge_id"] == json!(302)).expect("full-height non-trihedral edge E302 should remain flagged");
+        assert_eq!(e302["made_radius_mm"], json!(3.0), "47.5 mm two-sided edge (24.25 mm/side) should choose Ø6 (R3): {e302}");
+    }
+
+    #[test]
+    fn true_closed_blind_pocket_and_trihedral_corner_remain_flagged_accurately() {
+        // 1. True closed 4-walled blind pocket on +X (all 4 walls enclose each other so none is
+        //    unobstructed from >Z/<Z/>Y/<Y) AND a true closed 4-walled blind pocket on +Z.
+        // 2. Deep trihedral inside corner (40 mm deep in every direction) in open_corners.
+        // 3. 1-setup >Z open Z-edge between +X and +Y walls when no +X/+Y setup exists.
+        let bbox = json!({
+            "x_min": 0.0, "x_max": 60.0,
+            "y_min": 0.0, "y_max": 60.0,
+            "z_min": 0.0, "z_max": 50.0
+        });
+        let faces = json!([
+            // Closed +X pocket: floor F1 at x=54, walls F2(+Y at y=20), F3(-Y at y=40), F4(+Z at z=10), F5(-Z at z=40)
+            test_plane_face("F1", "x", "+X", 54.0, [54.0, 54.0, 20.0, 40.0, 10.0, 40.0]),
+            test_plane_face("F2", "y", "+Y", 20.0, [54.0, 60.0, 20.0, 20.0, 10.0, 40.0]),
+            test_plane_face("F3", "y", "-Y", 40.0, [54.0, 60.0, 40.0, 40.0, 10.0, 40.0]),
+            test_plane_face("F4", "z", "+Z", 10.0, [54.0, 60.0, 20.0, 40.0, 10.0, 10.0]),
+            test_plane_face("F5", "z", "-Z", 40.0, [54.0, 60.0, 20.0, 40.0, 40.0, 40.0]),
+            // Deep 40 mm trihedral corner: F6 (+X at x=10, wall x=10..50), F7 (+Y at y=10, wall y=10..50)
+            test_plane_face("F6", "x", "+X", 10.0, [10.0, 10.0, 10.0, 50.0, 10.0, 50.0]),
+            test_plane_face("F7", "y", "+Y", 10.0, [10.0, 50.0, 10.0, 10.0, 10.0, 50.0]),
+            test_plane_face("F8", "z", "+Z", 10.0, [10.0, 50.0, 10.0, 50.0, 10.0, 10.0])
+        ]);
+        let analysis = json!({
+            "bounding_box": bbox,
+            "faces": faces,
+            "pockets": [
+                {
+                    "id": "pocket-F1",
+                    "type": "pocket",
+                    "source_region_id": "F1",
+                    "side": "+X",
+                    "face_selector": ">X",
+                    "length": 30.0,
+                    "width": 20.0,
+                    "depth": 6.0,
+                    "floor_coordinate_mm": 54.0,
+                    "center": {"x": 54.0, "y": 30.0, "z": 25.0},
+                    "boundary_check": {
+                        "status": "enclosed",
+                        "wall_face_ids": ["F2", "F3", "F4", "F5"]
+                    }
+                }
+            ],
+            "slots": []
+        });
+        let analysis_sha256 = crate::machining_source_analysis::_analysis_digest(&analysis, None).unwrap();
+        let geometry = json!({
+            "step_sha256": "closedpocketsha",
+            "bounding_box": bbox,
+            "machining_part_analysis": {
+                "__body__": {
+                    "node_id": "__body__",
+                    "source_sha256": "closedpocketsha",
+                    "extractor_version": crate::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION,
+                    "analysis_sha256": analysis_sha256,
+                    "analysis": analysis
+                }
+            },
+            "milling_corners": {
+                "__body__": {
+                    "version": VERSION,
+                    "source_step_sha256": "closedpocketsha",
+                    "analysis_sha256": analysis_sha256,
+                    "part_step_sha256": "closedpocketpart",
+                    "pockets": {
+                        "pocket-F1": [
+                            {"edge_id": 11, "length_mm": 6.0, "turn_deg": 90.0, "walls": [2, 4]},
+                            {"edge_id": 12, "length_mm": 6.0, "turn_deg": 90.0, "walls": [2, 5]},
+                            {"edge_id": 13, "length_mm": 6.0, "turn_deg": 90.0, "walls": [3, 4]},
+                            {"edge_id": 14, "length_mm": 6.0, "turn_deg": 90.0, "walls": [3, 5]}
+                        ]
+                    },
+                    "outline": null,
+                    "open_corners": [
+                        {"axis": "z", "walls": [6, 7], "edge_id": 90, "turn_deg": 90.0, "length_mm": 40.0, "trihedral": true}
+                    ]
+                }
+            }
+        });
+        let cutters = standard_corner_cutters();
+        let cfg = json!({"material_family": "stainless", "material_grade": "304"});
+
+        let rows = change_rows(&geometry, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+        let pocket_edges: Vec<i64> = rows
+            .iter()
+            .filter(|r| r["pocket_id"] == json!("pocket-F1"))
+            .filter_map(|r| r["edge_id"].as_i64())
+            .collect();
+        assert_eq!(
+            pocket_edges,
+            vec![11, 12, 13, 14],
+            "all 4 enclosed blind pocket corners on +X must stay flagged: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .filter(|r| r["pocket_id"] == json!("pocket-F1"))
+                .all(|r| r["made_radius_mm"] == json!(1.0)),
+            "6 mm deep closed +X pocket must choose Ø2 (R1 mm): {rows:?}"
+        );
+        let tri = rows
+            .iter()
+            .find(|r| r["edge_id"] == json!(90))
+            .expect("deep 40 mm trihedral corner E90 must remain flagged");
+        assert_eq!(tri["trihedral"], json!(true));
+        assert_eq!(tri["made_radius_mm"], json!(5.0), "40 mm deep trihedral corner needs Ø10 (R5 mm): {tri}");
     }
 }

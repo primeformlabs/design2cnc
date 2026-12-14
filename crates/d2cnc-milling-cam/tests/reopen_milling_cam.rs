@@ -2152,5 +2152,368 @@ fn issue_2314_pt010816_brep_corner_features_extracts_only_vertical_z_open_corner
     }
 }
 
+fn pt011908_test_plane_face(
+    id: &str,
+    axis: &str,
+    outward_side: &str,
+    coordinate: f64,
+    bbox: [f64; 6],
+) -> Value {
+    let normal = match outward_side {
+        "+X" => json!({"x": 1.0, "y": 0.0, "z": 0.0}),
+        "-X" => json!({"x": -1.0, "y": 0.0, "z": 0.0}),
+        "+Y" => json!({"x": 0.0, "y": 1.0, "z": 0.0}),
+        "-Y" => json!({"x": 0.0, "y": -1.0, "z": 0.0}),
+        "+Z" => json!({"x": 0.0, "y": 0.0, "z": 1.0}),
+        _ => json!({"x": 0.0, "y": 0.0, "z": -1.0}),
+    };
+    let [x0, x1, y0, y1, z0, z1] = bbox;
+    let area = match axis {
+        "x" => (y1 - y0).abs() * (z1 - z0).abs(),
+        "y" => (x1 - x0).abs() * (z1 - z0).abs(),
+        _ => (x1 - x0).abs() * (y1 - y0).abs(),
+    };
+    json!({
+        "id": id,
+        "type": "plane",
+        "axis": axis,
+        "outward_side": outward_side,
+        "outward_normal": normal,
+        "coordinate": coordinate,
+        "area": area.max(1.0),
+        "bbox": {
+            "x_min": x0, "x_max": x1,
+            "y_min": y0, "y_max": y1,
+            "z_min": z0, "z_max": z1
+        }
+    })
+}
+
+fn pt011908_standard_corner_cutters() -> Vec<Value> {
+    vec![
+        json!({"id": "em-2", "category": "end_mill", "diameter_mm": 2.0, "flute_mm": 6.0, "reach_mm": 12.0, "holder_diameter_mm": 20.0, "source": "owned"}),
+        json!({"id": "em-4", "category": "end_mill", "diameter_mm": 4.0, "flute_mm": 12.0, "reach_mm": 20.0, "holder_diameter_mm": 24.0, "source": "owned"}),
+        json!({"id": "em-6", "category": "end_mill", "diameter_mm": 6.0, "flute_mm": 18.0, "reach_mm": 30.0, "holder_diameter_mm": 32.0, "source": "owned"}),
+        json!({"id": "em-10", "category": "end_mill", "diameter_mm": 10.0, "flute_mm": 30.0, "reach_mm": 45.0, "holder_diameter_mm": 40.0, "source": "owned"}),
+    ]
+}
+
+#[test]
+fn pt011908_open_sided_side_flat_relief_cut_sharp_from_top_bottom_and_side_no_false_r5() {
+    use d2cnc_milling_cam::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION;
+    use d2cnc_milling_cam::machining_source_analysis::_analysis_digest;
+    use d2cnc_milling_cam::milling_corners::{change_rows, open_cavity_corner_rows, VERSION};
+    use d2cnc_milling_cam::milling_hole_methods::CutterList;
+
+    let bbox = json!({
+        "x_min": -24.0, "x_max": 24.0,
+        "y_min": -24.0, "y_max": 24.0,
+        "z_min": 0.0, "z_max": 47.5
+    });
+    let faces = json!([
+        pt011908_test_plane_face("F10", "x", "+X", 21.0, [21.0, 21.0, -10.8, 10.8, 5.0, 42.4]),
+        pt011908_test_plane_face("F11", "y", "+Y", -10.8, [21.0, 24.0, -10.8, -10.8, 5.0, 42.4]),
+        pt011908_test_plane_face("F12", "y", "-Y", 10.8, [21.0, 24.0, 10.8, 10.8, 5.0, 42.4]),
+        pt011908_test_plane_face("F13", "z", "+Z", 5.0, [21.0, 24.0, -10.8, 10.8, 5.0, 5.0]),
+        pt011908_test_plane_face("F14", "z", "+Z", 47.5, [-24.0, 19.0, -24.0, 24.0, 47.5, 47.5])
+    ]);
+    let analysis = json!({
+        "bounding_box": bbox,
+        "faces": faces,
+        "pockets": [
+            {
+                "id": "pocket-F10",
+                "type": "pocket",
+                "source_region_id": "F10",
+                "side": "+X",
+                "face_selector": ">X",
+                "length": 37.4,
+                "width": 21.6,
+                "depth": 3.0,
+                "floor_coordinate_mm": 21.0,
+                "center": {"x": 21.0, "y": 0.0, "z": 23.7},
+                "boundary_check": {
+                    "status": "enclosed",
+                    "wall_face_ids": ["F11", "F12", "F13"]
+                }
+            }
+        ],
+        "slots": []
+    });
+    let analysis_sha256 = _analysis_digest(&analysis, None).unwrap();
+    let geometry = json!({
+        "step_sha256": "pt011908sha",
+        "bounding_box": bbox,
+        "machining_part_analysis": {
+            "__body__": {
+                "node_id": "__body__",
+                "source_sha256": "pt011908sha",
+                "extractor_version": BREP_FEATURE_EXTRACTOR_VERSION,
+                "analysis_sha256": analysis_sha256,
+                "analysis": analysis
+            }
+        },
+        "milling_corners": {
+            "__body__": {
+                "version": VERSION,
+                "source_step_sha256": "pt011908sha",
+                "analysis_sha256": analysis_sha256,
+                "part_step_sha256": "pt011908part",
+                "pockets": {
+                    "pocket-F10": [
+                        {"edge_id": 101, "length_mm": 3.0, "turn_deg": 90.0, "walls": [11, 13]},
+                        {"edge_id": 102, "length_mm": 3.0, "turn_deg": 90.0}
+                    ]
+                },
+                "outline": null,
+                "open_corners": [
+                    {"axis": "z", "walls": [10, 11], "edge_id": 201, "turn_deg": 90.0, "length_mm": 37.4, "trihedral": false}
+                ]
+            }
+        },
+        "step_sorter": {
+            "classification": {
+                "edm_features": {
+                    "version": 1,
+                    "features": [],
+                    "measures": [
+                        {
+                            "profile_id": "profile:15",
+                            "axis": [0.0, 0.0, 1.0],
+                            "closed": false,
+                            "through": false,
+                            "depth_mm": 37.4,
+                            "face_ids": [9, 10, 11],
+                            "min_corner_radius_mm": 0.0
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let cutters = pt011908_standard_corner_cutters();
+    let cfg = json!({"material_family": "aluminum", "material_grade": "6061"});
+
+    let rows = change_rows(&geometry, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+    assert!(
+        rows.is_empty(),
+        "open-sided side flat relief cut sharp from Top/Side must emit ZERO false corner rows, got: {rows:?}"
+    );
+
+    let mut analysis_no_pad_pocket = analysis.clone();
+    analysis_no_pad_pocket["pockets"] = json!([
+        {
+            "id": "pocket-battery-F20",
+            "type": "pocket",
+            "source_region_id": "F20",
+            "side": "+X",
+            "face_selector": ">X",
+            "length": 32.0,
+            "width": 16.2,
+            "depth": 18.0,
+            "floor_coordinate_mm": 3.0,
+            "center": {"x": 3.0, "y": 0.0, "z": 23.7},
+            "boundary_check": {"status": "enclosed", "wall_face_ids": ["F21", "F22"]}
+        }
+    ]);
+    let sha2 = _analysis_digest(&analysis_no_pad_pocket, None).unwrap();
+    let mut geom_open = geometry.clone();
+    geom_open["machining_part_analysis"]["__body__"]["analysis"] = analysis_no_pad_pocket;
+    geom_open["machining_part_analysis"]["__body__"]["analysis_sha256"] = json!(sha2);
+    geom_open["milling_corners"]["__body__"]["analysis_sha256"] = json!(sha2);
+    geom_open["milling_corners"]["__body__"]["pockets"] = json!({});
+    let open_rows = open_cavity_corner_rows(&geom_open, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+    assert!(
+        open_rows.is_empty(),
+        "unobstructed non-trihedral +X side flat relief must not emit false R5 corner rows, got: {open_rows:?}"
+    );
+}
+
+#[test]
+fn pt011908_long_shallow_concave_edge_uses_true_axial_plunge_depth_not_lateral_length() {
+    use d2cnc_milling_cam::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION;
+    use d2cnc_milling_cam::machining_source_analysis::_analysis_digest;
+    use d2cnc_milling_cam::milling_corners::{open_cavity_corner_rows, VERSION};
+    use d2cnc_milling_cam::milling_hole_methods::CutterList;
+
+    let bbox = json!({
+        "x_min": -24.0, "x_max": 24.0,
+        "y_min": -24.0, "y_max": 24.0,
+        "z_min": 0.0, "z_max": 47.5
+    });
+    let faces = json!([
+        pt011908_test_plane_face("F10", "x", "+X", 21.0, [21.0, 21.0, -10.8, 10.8, 5.0, 42.4]),
+        pt011908_test_plane_face("F11", "y", "+Y", -10.8, [21.0, 24.0, -10.8, -10.8, 5.0, 42.4]),
+        pt011908_test_plane_face("F12", "z", "+Z", 5.0, [21.0, 24.0, -10.8, 10.8, 5.0, 5.0]),
+        pt011908_test_plane_face("F30", "x", "-X", -20.0, [-20.0, -20.0, -10.0, 10.0, 0.0, 47.5]),
+        pt011908_test_plane_face("F31", "y", "-Y", 10.0, [-24.0, -20.0, 10.0, 10.0, 0.0, 47.5])
+    ]);
+    let analysis = json!({
+        "bounding_box": bbox,
+        "faces": faces,
+        "pockets": [
+            {
+                "id": "pocket-battery-F20",
+                "type": "pocket",
+                "source_region_id": "F20",
+                "side": "+X",
+                "face_selector": ">X",
+                "length": 32.0,
+                "width": 16.2,
+                "depth": 18.0,
+                "floor_coordinate_mm": 3.0,
+                "center": {"x": 3.0, "y": 0.0, "z": 23.7},
+                "boundary_check": {"status": "enclosed", "wall_face_ids": ["F21", "F22"]}
+            }
+        ],
+        "slots": []
+    });
+    let analysis_sha256 = _analysis_digest(&analysis, None).unwrap();
+    let geometry = json!({
+        "step_sha256": "shallowlongsha",
+        "bounding_box": bbox,
+        "machining_part_analysis": {
+            "__body__": {
+                "node_id": "__body__",
+                "source_sha256": "shallowlongsha",
+                "extractor_version": BREP_FEATURE_EXTRACTOR_VERSION,
+                "analysis_sha256": analysis_sha256,
+                "analysis": analysis
+            }
+        },
+        "milling_corners": {
+            "__body__": {
+                "version": VERSION,
+                "source_step_sha256": "shallowlongsha",
+                "analysis_sha256": analysis_sha256,
+                "part_step_sha256": "shallowlongpart",
+                "pockets": {},
+                "outline": null,
+                "open_corners": [
+                    {"axis": "z", "walls": [10, 11], "edge_id": 301, "turn_deg": 90.0, "length_mm": 37.4, "trihedral": true},
+                    {"axis": "z", "walls": [30, 31], "edge_id": 302, "turn_deg": 90.0, "length_mm": 47.5, "trihedral": false}
+                ]
+            }
+        }
+    });
+    let cutters = pt011908_standard_corner_cutters();
+    let cfg = json!({"material_family": "aluminum", "material_grade": "6061"});
+
+    let rows = open_cavity_corner_rows(&geometry, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+    let e301 = rows.iter().find(|r| r["edge_id"] == json!(301)).expect("trihedral shallow edge E301 should remain flagged");
+    assert_eq!(e301["made_radius_mm"], json!(1.0), "3.0 mm axial depth should choose Ø2 (R1), not R5: {e301}");
+    assert_eq!(e301["trihedral"], json!(true));
+
+    let e302 = rows.iter().find(|r| r["edge_id"] == json!(302)).expect("full-height non-trihedral edge E302 should remain flagged");
+    assert_eq!(e302["made_radius_mm"], json!(3.0), "47.5 mm two-sided edge (24.25 mm/side) should choose Ø6 (R3): {e302}");
+}
+
+#[test]
+fn pt011908_true_closed_blind_pocket_and_trihedral_corner_remain_flagged_accurately() {
+    use d2cnc_milling_cam::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION;
+    use d2cnc_milling_cam::machining_source_analysis::_analysis_digest;
+    use d2cnc_milling_cam::milling_corners::{change_rows, VERSION};
+    use d2cnc_milling_cam::milling_hole_methods::CutterList;
+
+    let bbox = json!({
+        "x_min": 0.0, "x_max": 60.0,
+        "y_min": 0.0, "y_max": 60.0,
+        "z_min": 0.0, "z_max": 50.0
+    });
+    let faces = json!([
+        pt011908_test_plane_face("F1", "x", "+X", 54.0, [54.0, 54.0, 20.0, 40.0, 10.0, 40.0]),
+        pt011908_test_plane_face("F2", "y", "+Y", 20.0, [54.0, 60.0, 20.0, 20.0, 10.0, 40.0]),
+        pt011908_test_plane_face("F3", "y", "-Y", 40.0, [54.0, 60.0, 40.0, 40.0, 10.0, 40.0]),
+        pt011908_test_plane_face("F4", "z", "+Z", 10.0, [54.0, 60.0, 20.0, 40.0, 10.0, 10.0]),
+        pt011908_test_plane_face("F5", "z", "-Z", 40.0, [54.0, 60.0, 20.0, 40.0, 40.0, 40.0]),
+        pt011908_test_plane_face("F6", "x", "+X", 10.0, [10.0, 10.0, 10.0, 50.0, 10.0, 50.0]),
+        pt011908_test_plane_face("F7", "y", "+Y", 10.0, [10.0, 50.0, 10.0, 10.0, 10.0, 50.0]),
+        pt011908_test_plane_face("F8", "z", "+Z", 10.0, [10.0, 50.0, 10.0, 50.0, 10.0, 10.0])
+    ]);
+    let analysis = json!({
+        "bounding_box": bbox,
+        "faces": faces,
+        "pockets": [
+            {
+                "id": "pocket-F1",
+                "type": "pocket",
+                "source_region_id": "F1",
+                "side": "+X",
+                "face_selector": ">X",
+                "length": 30.0,
+                "width": 20.0,
+                "depth": 6.0,
+                "floor_coordinate_mm": 54.0,
+                "center": {"x": 54.0, "y": 30.0, "z": 25.0},
+                "boundary_check": {
+                    "status": "enclosed",
+                    "wall_face_ids": ["F2", "F3", "F4", "F5"]
+                }
+            }
+        ],
+        "slots": []
+    });
+    let analysis_sha256 = _analysis_digest(&analysis, None).unwrap();
+    let geometry = json!({
+        "step_sha256": "closedpocketsha",
+        "bounding_box": bbox,
+        "machining_part_analysis": {
+            "__body__": {
+                "node_id": "__body__",
+                "source_sha256": "closedpocketsha",
+                "extractor_version": BREP_FEATURE_EXTRACTOR_VERSION,
+                "analysis_sha256": analysis_sha256,
+                "analysis": analysis
+            }
+        },
+        "milling_corners": {
+            "__body__": {
+                "version": VERSION,
+                "source_step_sha256": "closedpocketsha",
+                "analysis_sha256": analysis_sha256,
+                "part_step_sha256": "closedpocketpart",
+                "pockets": {
+                    "pocket-F1": [
+                        {"edge_id": 11, "length_mm": 6.0, "turn_deg": 90.0, "walls": [2, 4]},
+                        {"edge_id": 12, "length_mm": 6.0, "turn_deg": 90.0, "walls": [2, 5]},
+                        {"edge_id": 13, "length_mm": 6.0, "turn_deg": 90.0, "walls": [3, 4]},
+                        {"edge_id": 14, "length_mm": 6.0, "turn_deg": 90.0, "walls": [3, 5]}
+                    ]
+                },
+                "outline": null,
+                "open_corners": [
+                    {"axis": "z", "walls": [6, 7], "edge_id": 90, "turn_deg": 90.0, "length_mm": 40.0, "trihedral": true}
+                ]
+            }
+        }
+    });
+    let cutters = pt011908_standard_corner_cutters();
+    let cfg = json!({"material_family": "stainless", "material_grade": "304"});
+
+    let rows = change_rows(&geometry, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+    let pocket_edges: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["pocket_id"] == json!("pocket-F1"))
+        .filter_map(|r| r["edge_id"].as_i64())
+        .collect();
+    assert_eq!(
+        pocket_edges,
+        vec![11, 12, 13, 14],
+        "all 4 enclosed blind pocket corners on +X must stay flagged: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .filter(|r| r["pocket_id"] == json!("pocket-F1"))
+            .all(|r| r["made_radius_mm"] == json!(1.0)),
+        "6 mm deep closed +X pocket must choose Ø2 (R1 mm): {rows:?}"
+    );
+    let tri = rows
+        .iter()
+        .find(|r| r["edge_id"] == json!(90))
+        .expect("deep 40 mm trihedral corner E90 must remain flagged");
+    assert_eq!(tri["trihedral"], json!(true));
+    assert_eq!(tri["made_radius_mm"], json!(5.0), "40 mm deep trihedral corner needs Ø10 (R5 mm): {tri}");
+}
+
 
 
