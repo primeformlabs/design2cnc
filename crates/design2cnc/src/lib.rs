@@ -38,7 +38,8 @@ pub use oneshot::{
     step_to_nc, ClassificationSummary, ProcessOverride, StepToNcRequest, StepToNcResult,
 };
 pub use presets::{
-    build_lathe_request, build_milling_setup, MillingMachineSetup, PresetOverrides,
+    build_lathe_request, build_milling_setup, internal_shop_m80_milling_tools,
+    MillingMachineSetup, PresetOverrides,
 };
 #[cfg(feature = "clearnc-compile")]
 pub use session::{compile_and_verify, CompileAndVerifyOptions};

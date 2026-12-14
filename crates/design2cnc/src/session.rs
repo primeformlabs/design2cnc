@@ -201,6 +201,7 @@ impl StepSession {
         let geom_data = self.extract_milling_geometry_data(
             &cfg.setup.material_family,
             &cfg.setup.material_grade,
+            cfg.setup.stock_override.as_ref(),
         )?;
         let body_bbox = geom_data.get("bounding_box").cloned().unwrap_or(json!({}));
         let body = json!({
@@ -295,6 +296,7 @@ impl StepSession {
         &self,
         material_family: &str,
         material_grade: &str,
+        stock_override: Option<&Value>,
     ) -> Result<Value> {
         let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
         if shape.IsNull() {
@@ -374,6 +376,41 @@ impl StepSession {
 
         let get_or = |k: &str, d: Value| mf.get(k).cloned().filter(|v| !v.is_null()).unwrap_or(d);
 
+        let mut body_node_cfg = json!({
+            "process": "cnc_milling",
+            "process_route": [{ "process": "cnc_milling", "sequence": 1 }],
+            "material_family": material_family,
+            "material_grade": material_grade,
+            "tolerance_class": "standard"
+        });
+        if let Some(so) = stock_override.and_then(Value::as_object) {
+            let sx = so
+                .get("x_mm")
+                .or_else(|| so.get("length_mm"))
+                .or_else(|| so.get("length"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0);
+            let sy = so
+                .get("y_mm")
+                .or_else(|| so.get("width_mm"))
+                .or_else(|| so.get("width"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0);
+            let sz = so
+                .get("z_mm")
+                .or_else(|| so.get("height_mm"))
+                .or_else(|| so.get("height"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0);
+            if let (Some(lx), Some(wy), Some(hz)) = (sx, sy, sz) {
+                body_node_cfg["stock_size_mm"] = json!({
+                    "length": lx,
+                    "width": wy,
+                    "height": hz
+                });
+            }
+        }
+
         Ok(json!({
             "status": "success",
             "parse_source": "solidcore",
@@ -405,13 +442,7 @@ impl StepSession {
             "feature_ledger": get_or("feature_ledger", json!([])),
             "faces": get_or("faces", json!([])),
             "node_configs": {
-                "__body__": {
-                    "process": "cnc_milling",
-                    "process_route": [{ "process": "cnc_milling", "sequence": 1 }],
-                    "material_family": material_family,
-                    "material_grade": material_grade,
-                    "tolerance_class": "standard"
-                }
+                "__body__": body_node_cfg
             }
         }))
     }

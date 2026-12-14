@@ -76,6 +76,13 @@ pub struct StepToNcRequest {
     pub stock_allowance_mm: Option<f64>,
     #[serde(default)]
     pub workholding: Option<Value>,
+    /// When `true`, restrict tool selection strictly to caller-supplied owned shop tools
+    /// (never auto-procure or substitute unowned catalog cutters).
+    #[serde(default)]
+    pub strict_owned_tools: bool,
+    /// When `Some(true)`, emit `optional_stop: true` (M01 between tools) in milling `safety {}`.
+    #[serde(default)]
+    pub optional_stop: Option<bool>,
     /// Optional lathe execution purpose (e.g. `"quote"` for fast meridian verification or omitted for full 3D).
     #[serde(default)]
     pub lathe_purpose: Option<String>,
@@ -275,6 +282,10 @@ pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcRe
         machine_profile: req.machine_profile.as_ref(),
         tools: req.tools.as_deref(),
         stock_override: req.stock_override.as_ref(),
+        stock_allowance_mm: req.stock_allowance_mm,
+        workholding: req.workholding.as_ref(),
+        strict_owned_tools: req.strict_owned_tools,
+        optional_stop: req.optional_stop.unwrap_or(false),
         lathe_purpose: effective_lathe_purpose,
     };
 

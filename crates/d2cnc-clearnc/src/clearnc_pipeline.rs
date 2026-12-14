@@ -491,6 +491,7 @@ pub fn compile_clearnc_source_with_lathe_options(
             ..Default::default()
         },
         lathe_post,
+        ..Default::default()
     };
 
     let compiled = compile_program_with_config(source, &options);

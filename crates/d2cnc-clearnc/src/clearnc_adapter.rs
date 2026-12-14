@@ -49,6 +49,18 @@ pub struct ClearncMillToolSpec {
     pub neck_dia_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shank_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_step_over_pct: Option<f64>,
     pub center_cutting: bool,
     pub offset: ClearncToolOffset,
 }
@@ -104,6 +116,10 @@ pub struct ClearncMillSafety {
     pub clearance_z_mm: f64,
     pub max_spindle_rpm: u32,
     pub max_feed_mm_min: f64,
+    #[serde(default)]
+    pub optional_stop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_drill_tip_z_mm: Option<f64>,
 }
 
 /// Typed CNC lathe tool mapped from D2O `d2o-lathe-engine::result_v1["tools"]`.
@@ -174,6 +190,7 @@ pub fn adapt_milling_tooling(
     posted: &Value,
 ) -> Result<(Vec<ClearncMillToolSpec>, BTreeMap<String, ClearncToolOffset>), String> {
     let mounts_by_asm = extract_magazine_mounts(state, posted);
+    let snapshot_by_id = extract_snapshot_tools_by_id(state);
     let mut specs_by_catalog: BTreeMap<String, ClearncMillToolSpec> = BTreeMap::new();
     let mut next_fallback_t: usize = 1;
 
@@ -258,14 +275,25 @@ pub fn adapt_milling_tooling(
                 .or_else(|| num_opt(tool.get("gauge_length_mm")))
                 .filter(|&v| v >= flute_len_mm)
                 .unwrap_or_else(|| (flute_len_mm * 1.35).max(flute_len_mm + 8.0));
+            let snap_tool = snapshot_by_id.get(&catalog_id).copied();
             let corner_rad_mm = num_opt(tool.get("corner_radius_mm"))
                 .or_else(|| num_opt(tool.get("radius_mm")))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("corner_radius_mm"))))
                 .filter(|&r| r > 0.0);
-            let tip_angle_deg = num_opt(tool.get("tip_angle_deg"))
-                .or_else(|| num_opt(tool.get("point_angle_deg")));
-            let pitch_mm = num_opt(tool.get("pitch_mm"))
-                .or_else(|| num_opt(tool.get("thread_pitch_mm")))
-                .filter(|&p| p > 0.0);
+            let tip_angle_deg = first_pos_num(&[
+                tool.get("tip_angle_deg"),
+                tool.get("point_angle_deg"),
+                tool.get("angle_deg"),
+                snap_tool.and_then(|s| s.get("tip_angle_deg")),
+                snap_tool.and_then(|s| s.get("point_angle_deg")),
+                snap_tool.and_then(|s| s.get("angle_deg")),
+            ]);
+            let pitch_mm = first_pos_num(&[
+                tool.get("pitch_mm"),
+                tool.get("thread_pitch_mm"),
+                snap_tool.and_then(|s| s.get("pitch_mm")),
+                snap_tool.and_then(|s| s.get("thread_pitch_mm")),
+            ]);
             let tm_obj = tp.get("thread_milling").and_then(Value::as_object);
             let teeth = first_pos_u64(&[
                 tool.get("teeth"),
@@ -293,17 +321,60 @@ pub fn adapt_milling_tooling(
                 tool.get("neck_dia_mm"),
                 tool.get("neck_diameter_mm"),
                 tool.get("neck_dia"),
+                snap_tool.and_then(|s| s.get("neck_dia_mm")),
+                snap_tool.and_then(|s| s.get("neck_diameter_mm")),
             ])
             .filter(|&v| v <= dia_mm + 1e-6);
             let comp_mode = first_nonempty_str(&[
                 tool.get("comp_mode"),
                 tm_obj.and_then(|tm| tm.get("comp_mode")),
+                snap_tool.and_then(|s| s.get("comp_mode")),
             ])
             .and_then(normalize_mill_comp_mode)
             .or_else(|| (clearnc_type == "thread_mill").then(|| "wear".to_string()));
+            let tool_material = first_nonempty_str(&[
+                tool.get("tool_material"),
+                tool.get("material"),
+                snap_tool.and_then(|s| s.get("tool_material")),
+                snap_tool.and_then(|s| s.get("material")),
+            ])
+            .and_then(normalize_mill_tool_material);
+            let shank_dia_mm = first_pos_num(&[
+                tool.get("shank_dia_mm"),
+                tool.get("shank_diameter_mm"),
+                snap_tool.and_then(|s| s.get("shank_dia_mm")),
+                snap_tool.and_then(|s| s.get("shank_diameter_mm")),
+            ]);
+            let holder_dia_mm = first_pos_num(&[
+                tool.get("holder_dia_mm"),
+                tool.get("holder_diameter_mm"),
+                snap_tool.and_then(|s| s.get("holder_dia_mm")),
+                snap_tool.and_then(|s| s.get("holder_diameter_mm")),
+            ]);
+            let tip_rad_mm = [
+                tool.get("tip_rad_mm"),
+                tool.get("tip_radius_mm"),
+                snap_tool.and_then(|s| s.get("tip_rad_mm")),
+                snap_tool.and_then(|s| s.get("tip_radius_mm")),
+            ]
+            .into_iter()
+            .find_map(|c| num_opt(c).filter(|&v| v >= 0.0));
+            let depth_ref = first_nonempty_str(&[
+                tool.get("depth_ref"),
+                snap_tool.and_then(|s| s.get("depth_ref")),
+            ])
+            .and_then(normalize_mill_depth_ref);
+            let max_step_over_pct = first_pos_num(&[
+                tool.get("max_step_over_pct"),
+                tool.get("max_step_over"),
+                snap_tool.and_then(|s| s.get("max_step_over_pct")),
+                snap_tool.and_then(|s| s.get("max_step_over")),
+            ])
+            .map(|p| p.clamp(5.0, 100.0));
             let center_cutting = tool
                 .get("center_cutting")
                 .and_then(Value::as_bool)
+                .or_else(|| snap_tool.and_then(|s| s.get("center_cutting")).and_then(Value::as_bool))
                 .unwrap_or_else(|| {
                     !matches!(clearnc_type.as_str(), "face_mill" | "boring_head")
                 });
@@ -343,6 +414,12 @@ pub fn adapt_milling_tooling(
                     teeth,
                     neck_dia_mm,
                     comp_mode,
+                    tool_material,
+                    shank_dia_mm,
+                    holder_dia_mm,
+                    tip_rad_mm,
+                    depth_ref,
+                    max_step_over_pct,
                     center_cutting,
                     offset,
                 },
@@ -490,11 +567,22 @@ pub fn adapt_milling_safety(
         .and_then(|v| num_opt(v.get("max_feed_mm_min")))
         .filter(|&f| f > 0.0)
         .unwrap_or(5000.0);
+    let safety_cfg = state.get("safety").and_then(Value::as_object);
+    let optional_stop = safety_cfg
+        .and_then(|s| s.get("optional_stop"))
+        .and_then(Value::as_bool)
+        .or_else(|| state.get("optional_stop").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let max_drill_tip_z_mm = safety_cfg
+        .and_then(|s| num_opt(s.get("max_drill_tip_z_mm")).or_else(|| num_opt(s.get("max_drill_tip_z"))))
+        .map(round3);
     ClearncMillSafety {
         retract_z_mm: round3(retract_z),
         clearance_z_mm: round3(clearance_z),
         max_spindle_rpm: max_rpm,
         max_feed_mm_min: round3(max_feed),
+        optional_stop,
+        max_drill_tip_z_mm,
     }
 }
 
@@ -1361,12 +1449,64 @@ fn normalize_lathe_hand(raw: &str) -> Option<String> {
 }
 
 fn normalize_mill_comp_mode(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "cam" => Some("cam".to_string()),
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "cam" | "computer" | "g40" => Some("cam".to_string()),
         "wear" => Some("wear".to_string()),
-        "controller" => Some("controller".to_string()),
+        "controller" | "control" | "in_control" | "crc" => Some("controller".to_string()),
         _ => None,
     }
+}
+
+fn normalize_mill_tool_material(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "hss" | "m2" | "hss_m2" => Some("hss".to_string()),
+        "hss_oxide" => Some("hss_oxide".to_string()),
+        "hss_co" | "hssco" | "cobalt" | "m35" | "m42" => Some("hss_co".to_string()),
+        "coated_carbide" | "tialn" | "altin" => Some("coated_carbide".to_string()),
+        "carbide" | "solid_carbide" => Some("carbide".to_string()),
+        "indexable" | "indexable_carbide" => Some("indexable_carbide".to_string()),
+        "cbn" => Some("cbn".to_string()),
+        "ceramic" => Some("ceramic".to_string()),
+        "pcd" => Some("pcd".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_mill_depth_ref(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "full_dia" | "full" => Some("full_dia".to_string()),
+        "tip" | "point" => Some("tip".to_string()),
+        _ => None,
+    }
+}
+
+fn extract_snapshot_tools_by_id(state: &Value) -> HashMap<String, &serde_json::Map<String, Value>> {
+    let mut map: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    let mut collect_from = |arr: Option<&Vec<Value>>| {
+        if let Some(tools) = arr {
+            for item in tools {
+                if let Some(obj) = item.as_object() {
+                    for key in ["assembly_id", "catalog_id", "id"] {
+                        if let Some(id) = obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            map.entry(id.to_string()).or_insert(obj);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    collect_from(state.get("snapshot").and_then(|s| s.get("tools")).and_then(Value::as_array));
+    if let Some(parts) = state.get("parts").and_then(Value::as_array) {
+        for part in parts {
+            collect_from(
+                part.get("values")
+                    .and_then(|v| v.get("snapshot"))
+                    .and_then(|s| s.get("tools"))
+                    .and_then(Value::as_array),
+            );
+        }
+    }
+    map
 }
 
 fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
@@ -1819,5 +1959,62 @@ mod tests {
         assert_eq!(tools[1].pitch_mm, Some(1.75));
         assert_eq!(tools[1].comp_mode.as_deref(), Some("cam"));
         assert_eq!(offsets[&tools[1].key].tool_number, 8);
+    }
+
+    #[test]
+    fn adapts_shop_tool_metadata_from_state_snapshot_and_safety_flags() {
+        let program = json!({
+            "operations": [
+                {
+                    "operation_type": "drilling",
+                    "toolpaths": [
+                        {
+                            "tool_axis": [0, 0, 1],
+                            "tool": {
+                                "catalog_id": "drill_65",
+                                "label": "6.5mm Miranda HSS Drill",
+                                "category": "drill_bit",
+                                "diameter_mm": 6.5,
+                                "flutes": 2,
+                                "flute_length_mm": 35.0,
+                                "reach_mm": 42.0
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let state = json!({
+            "safety": {
+                "optional_stop": true,
+                "max_drill_tip_z_mm": -24.5
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [{
+                            "assembly_id": "drill_65",
+                            "tool_material": "hss",
+                            "shank_diameter_mm": 6.5,
+                            "holder_diameter_mm": 36.0,
+                            "angle_deg": 118.0,
+                            "depth_ref": "full_dia"
+                        }]
+                    }
+                }
+            }]
+        });
+        let (tools, _) = adapt_milling_tooling(&program, &state, &json!({})).expect("adapt drill_65");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tool_material.as_deref(), Some("hss"));
+        assert_eq!(tools[0].shank_dia_mm, Some(6.5));
+        assert_eq!(tools[0].holder_dia_mm, Some(36.0));
+        assert_eq!(tools[0].tip_angle_deg, Some(118.0));
+        assert_eq!(tools[0].depth_ref.as_deref(), Some("full_dia"));
+
+        let wh = adapt_milling_workholding(&json!({}), None, false, 0);
+        let safety = adapt_milling_safety(&state, &wh, 0.0);
+        assert!(safety.optional_stop);
+        assert_eq!(safety.max_drill_tip_z_mm, Some(-24.5));
     }
 }

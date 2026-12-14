@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
-use design2cnc::{build_milling_setup, step_to_nc, PresetOverrides, ProcessOverride, StepToNcRequest};
+use design2cnc::{
+    build_milling_setup, internal_shop_m80_milling_tools, step_to_nc, PresetOverrides,
+    ProcessOverride, StepToNcRequest,
+};
 use serde_json::{json, Value};
 
 #[global_allocator]
@@ -39,6 +42,14 @@ impl From<ProcessArg> for ProcessOverride {
 enum InitProcessArg {
     Mill3axis,
     Lathe,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ShopCribArg {
+    /// Generic 24-pocket metric VMC starter magazine
+    Default,
+    /// Physical Mitsubishi M80 VMC shop crib (11 proven cutters incl. Miranda M2 HSS drills)
+    M80,
 }
 
 #[derive(Parser, Debug)]
@@ -92,6 +103,14 @@ struct CompileArgs {
     /// Target CNC controller profile ID (run `design2cnc machines` to list all 55).
     #[arg(long)]
     controller: Option<String>,
+
+    /// Built-in physical tool crib preset (`default` or `m80` for internal Mitsubishi M80 shop tools).
+    #[arg(long, value_enum)]
+    shop_crib: Option<ShopCribArg>,
+
+    /// Emit `optional_stop: true` (M01) between tool changes in generated milling programs.
+    #[arg(long)]
+    optional_stop: bool,
 
     /// Fast lathe meridian verification mode (`client_ref.purpose = "quote"`).
     #[arg(long)]
@@ -150,6 +169,10 @@ struct InitShopArgs {
     /// Target controller ID (defaults to `mitsubishi_m80` for milling, `syntec_22ta` for lathe).
     #[arg(long)]
     controller: Option<String>,
+
+    /// Built-in physical tool crib preset (`default` or `m80` for internal Mitsubishi M80 shop tools).
+    #[arg(long, value_enum, default_value = "default")]
+    shop_crib: ShopCribArg,
 
     /// Write the template to a file instead of stdout.
     #[arg(long)]
@@ -236,9 +259,16 @@ fn run_init_shop(args: InitShopArgs) -> ExitCode {
         InitProcessArg::Mill3axis => {
             let fam = args.material_family.as_deref().unwrap_or("aluminum");
             let ctrl = args.controller.as_deref().unwrap_or("mitsubishi_m80");
+            let shop_tools = match args.shop_crib {
+                ShopCribArg::M80 => Some(internal_shop_m80_milling_tools()),
+                ShopCribArg::Default => None,
+            };
             let setup = build_milling_setup(&PresetOverrides {
                 material_family: Some(fam),
                 controller: Some(ctrl),
+                tools: shop_tools.as_deref(),
+                strict_owned_tools: matches!(args.shop_crib, ShopCribArg::M80),
+                optional_stop: matches!(args.shop_crib, ShopCribArg::M80),
                 ..Default::default()
             });
             let tools: Vec<Value> = setup
@@ -253,11 +283,15 @@ fn run_init_shop(args: InitShopArgs) -> ExitCode {
                         "diameter_mm": c["diameter_mm"],
                         "flute_length_mm": c["flute_length_mm"],
                         "reach_mm": c["reach_mm"],
+                        "shank_diameter_mm": c["shank_diameter_mm"],
+                        "holder_diameter_mm": c["holder_diameter_mm"],
                         "flutes": c["flutes"],
                         "tool_material": c["tool_material"],
                     });
-                    if let Some(pitch) = c.get("pitch_mm") {
-                        row["pitch_mm"] = pitch.clone();
+                    for opt_key in ["pitch_mm", "angle_deg", "depth_ref", "comp_mode", "max_step_over_pct", "tip_rad_mm", "center_cutting"] {
+                        if let Some(v) = c.get(opt_key) {
+                            row[opt_key] = v.clone();
+                        }
                     }
                     row
                 })
@@ -267,6 +301,8 @@ fn run_init_shop(args: InitShopArgs) -> ExitCode {
                 "material_family": setup.material_family,
                 "material_grade": setup.material_grade,
                 "controller": setup.controller,
+                "strict_owned_tools": setup.strict_owned_tools,
+                "optional_stop": matches!(args.shop_crib, ShopCribArg::M80),
                 "machine_profile": setup.machine,
                 "tools": tools
             })
@@ -381,6 +417,19 @@ fn run_compile(args: CompileArgs) -> ExitCode {
     }
     if let Some(c) = args.controller {
         req.controller = Some(c);
+    }
+    if let Some(ShopCribArg::M80) = args.shop_crib {
+        req.tools = Some(internal_shop_m80_milling_tools());
+        req.strict_owned_tools = true;
+        if req.optional_stop.is_none() {
+            req.optional_stop = Some(true);
+        }
+        if req.controller.is_none() {
+            req.controller = Some("mitsubishi_m80".to_string());
+        }
+    }
+    if args.optional_stop {
+        req.optional_stop = Some(true);
     }
     if args.fast_lathe {
         req.lathe_purpose = Some("quote".to_string());
