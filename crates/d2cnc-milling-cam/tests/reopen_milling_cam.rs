@@ -1542,4 +1542,477 @@ fn issue_2312_yz_plane_angled_hole_resolves_for_v_range_and_legacy_v15_fallback(
     assert!(!d2cnc_milling_cam::face_steps::_on_cylinder(&face_with_v, &[pt_in_1, pt_out], Some(true)).unwrap());
 }
 
+struct Issue2314Hooks;
+
+impl d2cnc_milling_cam::hooks::MillingCamHooks for Issue2314Hooks {
+    fn sharp_corners_chosen(&self, config: &Value) -> bool {
+        config.get("milling_sharp_corners") == Some(&Value::Bool(true))
+    }
+
+    fn make_groups(&self, rows: &[Vec<Value>]) -> d2cnc_milling_cam::shared::prelude::ScResult<Vec<Value>> {
+        use std::collections::BTreeMap;
+        let mut grouped: BTreeMap<(String, String), (String, f64, Vec<String>)> = BTreeMap::new();
+        for row in rows {
+            let kind = row[0].as_str().unwrap_or_default().to_string();
+            let radius = row[1].as_f64().unwrap_or(0.0);
+            let feat = row[2].as_str().unwrap_or_default().to_string();
+            let key = if radius.fract() == 0.0 {
+                format!("{kind}:{}", radius as i64)
+            } else {
+                format!("{kind}:{radius}")
+            };
+            grouped
+                .entry((kind.clone(), key))
+                .or_insert_with(|| (kind, radius, Vec::new()))
+                .2
+                .push(feat);
+        }
+        let mut out = Vec::new();
+        for ((_k, key), (kind, radius, mut features)) in grouped {
+            features.sort();
+            let sig = format!("sig:{key}:{}", features.join(","));
+            out.push(json!({
+                "key": key,
+                "kind": kind,
+                "made_radius_mm": radius,
+                "count": features.len(),
+                "features": features,
+                "signature": sig,
+            }));
+        }
+        Ok(out)
+    }
+
+    fn open_groups(&self, groups: &[Value], config: &Value) -> d2cnc_milling_cam::shared::prelude::ScResult<Vec<Value>> {
+        let accepted = config.get("accepted_part_changes").and_then(Value::as_object);
+        let mut out = Vec::new();
+        for group in groups {
+            let key = group["key"].as_str().unwrap_or_default();
+            let sig = &group["signature"];
+            let is_accepted = accepted.and_then(|m| m.get(key)).is_some_and(|v| v == sig);
+            if !is_accepted {
+                out.push(group.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn milling_shape_state(
+        &self,
+        groups: &[Value],
+        corners: Option<&Value>,
+        config: &Value,
+    ) -> d2cnc_milling_cam::shared::prelude::ScResult<String> {
+        let Some(corners) = corners.filter(|c| c.is_object() && !c.as_object().unwrap().is_empty()) else {
+            return Ok("preparing".to_string());
+        };
+        let Some(record) = config.get("accepted_shape").filter(|r| r.is_object()) else {
+            return Ok("preparing".to_string());
+        };
+        let sharp = self.sharp_corners_chosen(config);
+        let stored_sharp = record.get("sharp").and_then(Value::as_bool).unwrap_or(false);
+        let mut stored: Vec<String> = record["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g["signature"].as_str().map(str::to_string))
+            .collect();
+        let mut current: Vec<String> = groups
+            .iter()
+            .filter_map(|g| g["signature"].as_str().map(str::to_string))
+            .collect();
+        stored.sort();
+        current.sort();
+        let same = record["source"] == json!("milling")
+            && stored_sharp == sharp
+            && record["source_step_sha256"] == corners["part_step_sha256"]
+            && stored == current;
+        if same && record["status"] == json!("ready") {
+            return Ok("ready".to_string());
+        }
+        if same && record["status"] == json!("failed") {
+            return Ok("failed".to_string());
+        }
+        Ok("preparing".to_string())
+    }
+}
+
+fn init_issue_2314_hooks() {
+    static HOOK_INIT: Once = Once::new();
+    static HOOKS: Issue2314Hooks = Issue2314Hooks;
+    HOOK_INIT.call_once(|| {
+        let _ = d2cnc_milling_cam::hooks::register_hooks(&HOOKS);
+    });
+}
+
+/// #2314 (9 stuck milled parts): Part with `pockets = []`, no concave outline, `corner_record = None`,
+/// and `open_cavity_corner_rows` Part 2 fallback rows (no `edge_id`/`face_id`, only `face_ids`)
+/// accepted MUST NOT deadlock in `accepted_shape_preparing`.
+#[test]
+fn issue_2314_open_cavity_part2_rows_without_brep_targets_never_deadlock_in_accepted_shape_preparing() {
+    use d2cnc_milling_cam::machining_source_analysis::{part_record, with_part_record};
+    use d2cnc_milling_cam::milling_corners::{
+        groups_from_change_rows, open_cavity_corner_rows, order_blocker_from_groups, shape_groups, VERSION,
+    };
+    use d2cnc_milling_cam::milling_hole_methods::CutterList;
+
+    init_issue_2314_hooks();
+
+    let sha = json!("sha-2314-open-only");
+    let analysis = json!({
+        "bounding_box": {"x_min": 0.0, "x_max": 60.0, "y_min": 0.0, "y_max": 60.0, "z_min": 0.0, "z_max": 30.0},
+        "pockets": [],
+        "profiles": [],
+        "faces": []
+    });
+    let rec = part_record(&json!({}), &sha, "0.0.1", &sha, None, Some(&analysis)).unwrap();
+    let analysis_sha = rec["analysis_sha256"].clone();
+    let mut geometry = json!({
+        "step_sha256": sha,
+        "step_part_nodes": {"status": "ready", "source_step_sha256": sha, "node_ids": ["0.0.1", "0.0.2"]},
+        "step_sorter_parts": {
+            "source_step_sha256": sha,
+            "nodes": {
+                "0.0.1": {
+                    "classification": {
+                        "edm_features": {
+                            "version": 1,
+                            "features": [],
+                            "measures": [
+                                {"profile_id": "profile:2", "axis": [0.0, 1.0, 0.0], "closed": false, "through": false, "depth_mm": 12.0, "face_ids": [3, 4, 5], "min_corner_radius_mm": 0.0},
+                                {"profile_id": "profile:5", "axis": [0.0, 0.0, 1.0], "closed": false, "through": false, "depth_mm": 12.0, "face_ids": [4, 5, 6], "min_corner_radius_mm": 0.0}
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    });
+    geometry = with_part_record(&geometry, &rec, Some(false)).unwrap();
+
+    let cutters = vec![
+        json!({"id": "em-6", "category": "end_mill", "diameter_mm": 6.0, "flute_mm": 18.0, "reach_mm": 24.0, "source": "owned"}),
+    ];
+    let base_cfg = json!({"process": "cnc_milling", "material_family": "steel"});
+    let rows = open_cavity_corner_rows(&geometry, "0.0.1", CutterList::Plain(&cutters), &base_cfg).unwrap();
+    assert!(!rows.is_empty(), "expected open_cavity_corner_rows Part 2 fallback rows");
+    assert!(
+        rows.iter().all(|r| r.get("edge_id").is_none() && r.get("face_id").is_none()),
+        "Part 2 fallback rows must carry no edge_id/face_id: {rows:?}"
+    );
+
+    let groups = groups_from_change_rows(&rows).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert!(
+        shape_groups(&groups).is_empty(),
+        "shape_groups must exclude open-cavity fallback groups without B-rep edge_id/face_id targets"
+    );
+
+    // Before acceptance: still prompts customer to accept the corner radius change.
+    let unaccepted = order_blocker_from_groups(&geometry, "0.0.1", &base_cfg, &groups).unwrap();
+    assert_eq!(unaccepted.as_ref().map(|(c, _)| c.as_str()), Some("part_changes_not_accepted"));
+
+    // After acceptance, with corner_record = None: MUST NOT deadlock in `accepted_shape_preparing`!
+    let mut accepted_map = serde_json::Map::new();
+    for g in &groups {
+        accepted_map.insert(g["key"].as_str().unwrap().to_string(), g["signature"].clone());
+    }
+    let accepted_cfg = json!({
+        "process": "cnc_milling",
+        "material_family": "steel",
+        "accepted_part_changes": accepted_map,
+    });
+    let blocker = order_blocker_from_groups(&geometry, "0.0.1", &accepted_cfg, &groups).unwrap();
+    assert_eq!(
+        blocker, None,
+        "Part 2 fallback rows with corner_record = None must NOT stall in accepted_shape_preparing"
+    );
+
+    // Even after corner extraction writes an empty v7 corner_record (`open_corners: []`), still no deadlock.
+    geometry["milling_corners"] = json!({
+        "0.0.1": {
+            "version": VERSION,
+            "source_step_sha256": sha,
+            "analysis_sha256": analysis_sha,
+            "part_step_sha256": "part-sha-001",
+            "pockets": {},
+            "outline": null,
+            "open_corners": []
+        }
+    });
+    let blocker_with_empty_record = order_blocker_from_groups(&geometry, "0.0.1", &accepted_cfg, &groups).unwrap();
+    assert_eq!(
+        blocker_with_empty_record, None,
+        "Part 2 fallback rows with empty corner_record must NOT stall in accepted_shape_preparing"
+    );
+
+    // Mixed case (PT-010139): real B-rep edge group + Part 2 fallback group -> only real edge group
+    // requires an accepted STEP and enters `accepted_shape_preparing` when accepted_shape is absent.
+    let real_group = json!({
+        "key": "milling_corner_radius:5",
+        "kind": "milling_corner_radius",
+        "made_radius_mm": 5.0,
+        "count": 2,
+        "features": ["profile-F14:E40", "profile-F14:E47"],
+        "signature": "sig:milling_corner_radius:5:profile-F14:E40,profile-F14:E47"
+    });
+    let mut mixed_groups = groups.clone();
+    mixed_groups.push(real_group.clone());
+    let filtered = shape_groups(&mixed_groups);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["key"], json!("milling_corner_radius:5"));
+
+    let mut mixed_accepted = accepted_cfg.clone();
+    mixed_accepted["accepted_part_changes"]["milling_corner_radius:5"] = real_group["signature"].clone();
+    let mixed_blocker = order_blocker_from_groups(&geometry, "0.0.1", &mixed_accepted, &mixed_groups).unwrap();
+    assert_eq!(
+        mixed_blocker.as_ref().map(|(c, _)| c.as_str()),
+        Some("accepted_shape_preparing"),
+        "real B-rep edge group without accepted_shape must still wait in accepted_shape_preparing"
+    );
+}
+
+/// #2314: `accepted_shape_failed` message must only mention `"Choose sharp corners"` when
+/// `sharp_option.available == true` (and sharp corners are not already chosen).
+#[test]
+fn issue_2314_accepted_shape_failed_message_only_mentions_sharp_corners_when_available() {
+    use d2cnc_milling_cam::hooks::{SHAPE_FAILED, SHAPE_FAILED_NO_SHARP};
+    use d2cnc_milling_cam::machining_source_analysis::{part_record, with_part_record};
+    use d2cnc_milling_cam::milling_corners::{
+        order_blocker_from_groups, order_blocker_from_groups_with_sharp, VERSION,
+    };
+
+    init_issue_2314_hooks();
+
+    let sha = json!("sha-2314-clamp-head");
+    let analysis = json!({
+        "bounding_box": {"x_min": 0.0, "x_max": 50.0, "y_min": 0.0, "y_max": 50.0, "z_min": 0.0, "z_max": 20.0},
+        "pockets": [],
+        "profiles": []
+    });
+    let rec = part_record(&json!({}), &sha, "__body__", &sha, None, Some(&analysis)).unwrap();
+    let analysis_sha = rec["analysis_sha256"].clone();
+    let base_geometry = with_part_record(
+        &json!({
+            "step_sha256": sha,
+            "milling_corners": {
+                "__body__": {
+                    "version": VERSION,
+                    "source_step_sha256": sha,
+                    "analysis_sha256": analysis_sha,
+                    "part_step_sha256": "part-sha-clamp",
+                    "pockets": {
+                        "profile-F14": [
+                            {"edge_id": 40, "length_mm": 19.816, "turn_deg": 90.0},
+                            {"edge_id": 47, "length_mm": 19.816, "turn_deg": 90.0}
+                        ]
+                    },
+                    "outline": {"id": "profile-F14", "depth": 21.35},
+                    "open_corners": []
+                }
+            }
+        }),
+        &rec,
+        Some(true),
+    )
+    .unwrap();
+
+    let group_sig = "sig:milling_corner_radius:5:profile-F14:E40,profile-F14:E47";
+    let groups = vec![json!({
+        "key": "milling_corner_radius:5",
+        "kind": "milling_corner_radius",
+        "made_radius_mm": 5.0,
+        "count": 2,
+        "features": ["profile-F14:E40", "profile-F14:E47"],
+        "signature": group_sig
+    })];
+    let failed_shape = json!({
+        "source": "milling",
+        "status": "failed",
+        "sharp": false,
+        "source_step_sha256": "part-sha-clamp",
+        "groups": [{"key": "milling_corner_radius:5", "signature": group_sig}],
+        "error": "fillet failed"
+    });
+
+    // 1. No EDM sharp-corner option in step_sorter (`sharp_option.available == false`): no "Choose sharp corners".
+    let cfg_no_sharp = json!({
+        "process": "cnc_milling",
+        "accepted_part_changes": {"milling_corner_radius:5": group_sig},
+        "accepted_shape": failed_shape
+    });
+    let (code, msg) = order_blocker_from_groups(&base_geometry, "__body__", &cfg_no_sharp, &groups)
+        .unwrap()
+        .expect("expected accepted_shape_failed blocker");
+    assert_eq!(code, "accepted_shape_failed");
+    assert_eq!(msg, SHAPE_FAILED_NO_SHARP);
+    assert!(!msg.contains("Choose sharp corners"), "unexpected sharp suggestion: {msg}");
+
+    // 2. Explicit `sharp_option.available == true`: mentions "Choose sharp corners".
+    let mut cfg_sharp_true = cfg_no_sharp.clone();
+    cfg_sharp_true["sharp_option"] = json!({"available": true, "methods": ["wire_edm"], "corners": 2});
+    let (code, msg) = order_blocker_from_groups(&base_geometry, "__body__", &cfg_sharp_true, &groups)
+        .unwrap()
+        .expect("expected accepted_shape_failed blocker");
+    assert_eq!(code, "accepted_shape_failed");
+    assert_eq!(msg, SHAPE_FAILED);
+    assert!(msg.contains("Choose sharp corners"), "expected sharp suggestion: {msg}");
+
+    // 3. Explicit `sharp_option.available == false` overrides step_sorter EDM features.
+    let mut geom_with_edm = base_geometry.clone();
+    geom_with_edm["step_sorter"] = json!({
+        "classification": {
+            "edm_features": {
+                "version": 1,
+                "features": [{
+                    "feature_id": "edm-corner-1",
+                    "kind": "sharp_internal_corner",
+                    "method": "wire_edm",
+                    "face_ids": [12, 13]
+                }]
+            }
+        }
+    });
+    let (code, msg) = order_blocker_from_groups(&geom_with_edm, "__body__", &cfg_no_sharp, &groups)
+        .unwrap()
+        .expect("expected accepted_shape_failed blocker");
+    assert_eq!(code, "accepted_shape_failed");
+    assert_eq!(msg, SHAPE_FAILED, "step_sorter sharp_internal_corner should enable sharp suggestion");
+
+    let mut cfg_sharp_false = cfg_no_sharp.clone();
+    cfg_sharp_false["sharp_option"] = json!({"available": false, "methods": [], "corners": 0});
+    let (code, msg) = order_blocker_from_groups(&geom_with_edm, "__body__", &cfg_sharp_false, &groups)
+        .unwrap()
+        .expect("expected accepted_shape_failed blocker");
+    assert_eq!(code, "accepted_shape_failed");
+    assert_eq!(msg, SHAPE_FAILED_NO_SHARP);
+    assert!(!msg.contains("Choose sharp corners"));
+
+    // 4. Direct helper override `order_blocker_from_groups_with_sharp`.
+    let (_, msg_yes) =
+        order_blocker_from_groups_with_sharp(&base_geometry, "__body__", &cfg_no_sharp, &groups, Some(true))
+            .unwrap()
+            .unwrap();
+    let (_, msg_no) =
+        order_blocker_from_groups_with_sharp(&geom_with_edm, "__body__", &cfg_no_sharp, &groups, Some(false))
+            .unwrap()
+            .unwrap();
+    assert!(msg_yes.contains("Choose sharp corners"));
+    assert!(!msg_no.contains("Choose sharp corners"));
+}
+
+/// #2314: `check_inputs_with_open_corners`, `has_open_sharp_cavity_measures`, `has_corner_check_work`,
+/// `corners_pending`, and `unchecked_milled` recognize open sharp cavity measures
+/// (`closed == false && min_corner_radius_mm == 0.0`) even when `pockets == []` and outline is convex.
+#[test]
+fn issue_2314_check_inputs_recognizes_open_sharp_cavity_measures() {
+    use d2cnc_milling_cam::machining_source_analysis::{part_record, with_part_record};
+    use d2cnc_milling_cam::milling_corners::{
+        check_inputs, check_inputs_with_open_corners, corners_pending, has_corner_check_work,
+        has_open_sharp_cavity_measures, unchecked_milled, VERSION,
+    };
+
+    let sha = json!("sha-2314-measures");
+    let analysis = json!({
+        "bounding_box": {"x_min": 0.0, "x_max": 40.0, "y_min": 0.0, "y_max": 40.0, "z_min": 0.0, "z_max": 20.0},
+        "pockets": [],
+        "profiles": []
+    });
+    let rec = part_record(&json!({}), &sha, "0.0.1", &sha, None, Some(&analysis)).unwrap();
+    let analysis_sha = rec["analysis_sha256"].clone();
+
+    let mut geom_open_sharp = with_part_record(
+        &json!({
+            "step_sha256": sha,
+            "step_part_nodes": {"status": "ready", "source_step_sha256": sha, "node_ids": ["0.0.1", "0.0.2"]},
+            "node_configs": {
+                "0.0.1": {"process": "cnc_milling"},
+                "0.0.2": {"process": "laser_cutting"}
+            },
+            "milling_corners_status": {
+                "version": VERSION,
+                "source_sha256": sha,
+                "milled_keys": []
+            },
+            "step_sorter_parts": {
+                "source_step_sha256": sha,
+                "nodes": {
+                    "0.0.1": {
+                        "classification": {
+                            "edm_features": {
+                                "measures": [
+                                    {"profile_id": "profile:2", "axis": [0.0, 0.0, 1.0], "closed": false, "depth_mm": 15.0, "face_ids": [3, 4, 5], "min_corner_radius_mm": 0.0}
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        &rec,
+        Some(false),
+    )
+    .unwrap();
+
+    // Backward-compatible 3-tuple `check_inputs` still returns empty pockets/outline + analysis_sha.
+    let (pockets, outline, a_sha) = check_inputs(&geom_open_sharp, "0.0.1").unwrap();
+    assert!(pockets.is_empty());
+    assert!(outline.is_none());
+    assert_eq!(a_sha, analysis_sha);
+
+    // Open sharp cavity helpers & pending/unchecked_milled all see the work!
+    assert!(has_open_sharp_cavity_measures(&geom_open_sharp, "0.0.1"));
+    let (_, _, _, has_open) = check_inputs_with_open_corners(&geom_open_sharp, "0.0.1").unwrap();
+    assert!(has_open);
+    assert!(has_corner_check_work(&geom_open_sharp, "0.0.1").unwrap());
+    assert!(corners_pending(&geom_open_sharp, "0.0.1").unwrap());
+    assert!(unchecked_milled(&geom_open_sharp).unwrap());
+
+    // Once a current (or readable v6) corner record exists, `corners_pending` clears to false.
+    geom_open_sharp["milling_corners"] = json!({
+        "0.0.1": {
+            "version": "milling-corners-v6",
+            "source_step_sha256": sha,
+            "analysis_sha256": analysis_sha,
+            "part_step_sha256": "part-sha-001",
+            "pockets": {},
+            "outline": null,
+            "open_corners": []
+        }
+    });
+    assert!(!corners_pending(&geom_open_sharp, "0.0.1").unwrap());
+    assert!(!unchecked_milled(&geom_open_sharp).unwrap());
+
+    // Negative cases: `closed: true` or `min_corner_radius_mm > 0.0` must NOT trigger open-cavity work.
+    let geom_radiused = with_part_record(
+        &json!({
+            "step_sha256": sha,
+            "step_part_nodes": {"status": "ready", "source_step_sha256": sha, "node_ids": ["0.0.1", "0.0.2"]},
+            "step_sorter_parts": {
+                "source_step_sha256": sha,
+                "nodes": {
+                    "0.0.1": {
+                        "classification": {
+                            "edm_features": {
+                                "measures": [
+                                    {"profile_id": "profile:2", "axis": [0.0, 0.0, 1.0], "closed": false, "depth_mm": 15.0, "face_ids": [3, 4, 5], "min_corner_radius_mm": 3.0},
+                                    {"profile_id": "profile:3", "axis": [0.0, 0.0, 1.0], "closed": true, "depth_mm": 15.0, "face_ids": [6, 7, 8], "min_corner_radius_mm": 0.0}
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        &rec,
+        Some(false),
+    )
+    .unwrap();
+    assert!(!has_open_sharp_cavity_measures(&geom_radiused, "0.0.1"));
+    assert!(!check_inputs_with_open_corners(&geom_radiused, "0.0.1").unwrap().3);
+    assert!(!has_corner_check_work(&geom_radiused, "0.0.1").unwrap());
+    assert!(!corners_pending(&geom_radiused, "0.0.1").unwrap());
+}
+
+
 

@@ -17,6 +17,19 @@ pub const SHAPE_PREPARING: &str =
 pub const SHAPE_FAILED: &str =
     "The changes that you accepted cannot be made on your part. Choose sharp corners, \
      or replace the STEP file on the project page.";
+pub const SHAPE_FAILED_NO_SHARP: &str =
+    "The changes that you accepted cannot be made on your part. \
+     Replace the STEP file on the project page.";
+
+/// Customer-facing message when rebuilding the accepted STEP fails on a milled part.
+/// Only suggests `"Choose sharp corners"` when an EDM sharp-corner option is actually available.
+pub fn shape_failed_message(sharp_available: bool) -> &'static str {
+    if sharp_available {
+        SHAPE_FAILED
+    } else {
+        SHAPE_FAILED_NO_SHARP
+    }
+}
 pub const EDM_CORNER_KINDS: &[&str] = &["sharp_internal_corner"];
 pub const EDM_SLOT_KINDS: &[&str] = &["narrow_slot", "deep_rib_slot", "narrow_gap"];
 pub const LATHE_MAKES_EVERY_FACE_KEY: &str = "lathe_makes_every_face";

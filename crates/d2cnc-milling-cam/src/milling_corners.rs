@@ -15,8 +15,8 @@ use crate::shared::prelude::*;
 use crate::shared::shapely::{Cap, Coord, Geometry, Join};
 use std::collections::{BTreeSet, HashSet};
 
-pub const VERSION: &str = "milling-corners-v6";
-pub const READABLE_VERSIONS: [&str; 3] = [VERSION, "milling-corners-v5", "milling-corners-v4"];
+pub const VERSION: &str = "milling-corners-v7";
+pub const READABLE_VERSIONS: [&str; 4] = [VERSION, "milling-corners-v6", "milling-corners-v5", "milling-corners-v4"];
 pub const FIELD: &str = "milling_corners";
 pub const STATUS_KEY: &str = "milling_corners_status";
 pub const CHANGE_KIND: &str = "milling_corner_radius";
@@ -173,8 +173,8 @@ fn open_groups(groups: &[Value], config: &Value) -> ScResult<Vec<Value>> {
 fn milling_shape_state(groups: &[Value], corners: Option<&Value>, config: &Value) -> ScResult<String> {
     crate::hooks::milling_shape_state(groups, corners, config)
 }
-fn shape_failed() -> String {
-    crate::hooks::SHAPE_FAILED.to_string()
+fn shape_failed(sharp_available: bool) -> String {
+    crate::hooks::shape_failed_message(sharp_available).to_string()
 }
 fn shape_preparing() -> String {
     crate::hooks::SHAPE_PREPARING.to_string()
@@ -897,6 +897,35 @@ pub fn outline_feature(features: &Value) -> ScResult<Option<Value>> {
     Ok(None)
 }
 
+fn edm_measures_of(sorter: &Value) -> &[Value] {
+    let block = if is_dict(get(sorter, "edm_features")) {
+        get(sorter, "edm_features")
+    } else if is_dict(get(sorter, "classification")) {
+        get(get(sorter, "classification"), "edm_features")
+    } else {
+        &NONE
+    };
+    items_if_list(get(block, "measures"))
+}
+
+/// Whether `step_sorter` recorded any open sharp cavity measure
+/// (`closed == false && min_corner_radius_mm == 0.0`) for `node_id`.
+///
+/// Parts with `pockets = []` and no concave outer profile can still have open-cavity concave
+/// corners that `corner_features` extracts into `open_corners` (Issue #2314).
+pub fn has_open_sharp_cavity_measures(geometry: &Value, node_id: &str) -> bool {
+    if truthy(&relief_facts(geometry)) {
+        return false;
+    }
+    let empty = json!({});
+    let sorter = step_sorter_for_node(or(geometry, &empty), node_id);
+    edm_measures_of(&sorter).iter().any(|m| {
+        is_dict(m)
+            && !truthy(get(m, "closed"))
+            && get(m, "min_corner_radius_mm").as_f64() == Some(0.0)
+    })
+}
+
 // py: backend/app/services/milling_corners.py::check_inputs @ a5a0de086de7
 pub fn check_inputs(geometry: &Value, node_id: &str) -> ScResult<(Vec<Value>, Option<Value>, Value)> {
     if truthy(&relief_facts(geometry)) {
@@ -911,6 +940,28 @@ pub fn check_inputs(geometry: &Value, node_id: &str) -> ScResult<(Vec<Value>, Op
     let analysis = or(get(&record, "analysis"), &empty).clone();
     let pockets: Vec<Value> = items_if_list(get(&analysis, "pockets")).iter().filter(|item| is_dict(item)).cloned().collect();
     Ok((pockets, outline_feature(&analysis)?, get(&record, "analysis_sha256").clone()))
+}
+
+/// Extended [`check_inputs`] that also reports whether `step_sorter` has open sharp cavity
+/// measures (`closed == false && min_corner_radius_mm == 0.0`), so parts with `pockets = []`
+/// and no concave outline still trigger B-rep `open_corners` extraction (Issue #2314).
+pub fn check_inputs_with_open_corners(
+    geometry: &Value,
+    node_id: &str,
+) -> ScResult<(Vec<Value>, Option<Value>, Value, bool)> {
+    let (pockets, outline, analysis_sha) = check_inputs(geometry, node_id)?;
+    if !truthy(&analysis_sha) {
+        return Ok((pockets, outline, analysis_sha, false));
+    }
+    let has_open = has_open_sharp_cavity_measures(geometry, node_id);
+    Ok((pockets, outline, analysis_sha, has_open))
+}
+
+/// Whether `node_id` has corner-check work (closed pockets, concave outer profile, or open sharp
+/// cavity measures) bound to a current `machining_part_analysis` record.
+pub fn has_corner_check_work(geometry: &Value, node_id: &str) -> ScResult<bool> {
+    let (pockets, outline, _, has_open) = check_inputs_with_open_corners(geometry, node_id)?;
+    Ok(!pockets.is_empty() || outline.as_ref().is_some_and(truthy) || has_open)
 }
 
 // py: backend/app/services/milling_corners.py::small_cutter_refused @ ddc108f48325
@@ -1652,7 +1703,7 @@ pub fn open_cavity_corner_rows(
     // 2. Open-cavity sharp measures from step_sorter (`closed == false && min_corner_radius_mm == 0`)
     // Works immediately even on v5 corner records where `open_corners` wasn't recorded yet.
     let sorter = step_sorter_for_node(or(geometry, &empty), node_id);
-    let measures = items_if_list(get(get(get(&sorter, "classification"), "edm_features"), "measures"));
+    let measures = edm_measures_of(&sorter);
     // Collect open sharp measures with axis + face_ids to detect orthogonal trihedral pairs.
     let mut open_sharp: Vec<(&Value, [f64; 3], Vec<i64>, f64)> = Vec::new();
     for m in measures {
@@ -2058,11 +2109,64 @@ pub fn groups_from_change_rows(rows: &[Value]) -> ScResult<Vec<Value>> {
     make_groups(&tuples)
 }
 
+fn feature_id_has_brep_target(feature_id: &str) -> bool {
+    if feature_id.starts_with("open:") {
+        return false;
+    }
+    match feature_id.rsplit_once(':') {
+        Some((_, suffix)) => {
+            let mut chars = suffix.chars();
+            matches!(chars.next(), Some('E' | 'F')) && isdigit(chars.as_str())
+        }
+        None => false,
+    }
+}
+
+/// Whether a milling change group carries concrete B-rep geometric edit targets (`edge_id` or
+/// `face_id`) that `accepted_shape` can actually fillet on the STEP solid.
+///
+/// Synthetic fallback rows from [`open_cavity_corner_rows`] Part 2 (`feature_id = "open:<pid>"`,
+/// carrying only display `face_ids` with no `edge_id` / `face_id`) cannot be passed to the solid
+/// filletter and therefore must NOT require an accepted STEP rebuild (Issue #2314).
+pub fn group_has_geometric_edits(group: &Value) -> bool {
+    if !is_dict(group) {
+        return false;
+    }
+    let kind = get_str(group, "kind").unwrap_or("");
+    if !SHAPE_KINDS.contains(&kind) {
+        return false;
+    }
+    if group.get("edge_id").is_some_and(|v| !v.is_null())
+        || group.get("face_id").is_some_and(|v| !v.is_null())
+        || !as_list(get(group, "edge_ids")).is_empty()
+    {
+        return true;
+    }
+    let features = if is_list(get(group, "features")) {
+        as_list(get(group, "features"))
+    } else {
+        as_list(get(group, "feature_ids"))
+    };
+    if !features.is_empty() {
+        return features.iter().any(|feat| feature_id_has_brep_target(&py_str(feat)));
+    }
+    if kind == FILLET_KIND && !as_list(get(group, "face_ids")).is_empty() {
+        return true;
+    }
+    if group.get("edge_ids").is_some()
+        || group.get("features").is_some()
+        || group.get("feature_ids").is_some()
+    {
+        return false;
+    }
+    true
+}
+
 // py: backend/app/services/milling_corners.py::shape_groups @ 4e141f6704e7
 pub fn shape_groups(groups: &[Value]) -> Vec<Value> {
     groups
         .iter()
-        .filter(|group| get(group, "kind").is_string() && SHAPE_KINDS.contains(&py_str(get(group, "kind")).as_str()))
+        .filter(|group| group_has_geometric_edits(group))
         .cloned()
         .collect()
 }
@@ -2085,8 +2189,7 @@ pub fn change_geometry(rows: &[Value]) -> ScResult<Value> {
 
 // py: backend/app/services/milling_corners.py::corners_pending @ fcdce6470888
 pub fn corners_pending(geometry: &Value, node_id: &str) -> ScResult<bool> {
-    let (pockets, outline, _) = check_inputs(geometry, node_id)?;
-    Ok((!pockets.is_empty() || outline.as_ref().is_some_and(truthy)) && corner_record(geometry, node_id, false)?.is_none())
+    Ok(has_corner_check_work(geometry, node_id)? && corner_record(geometry, node_id, false)?.is_none())
 }
 
 // py: backend/app/services/milling_corners.py::whole_file @ 08cb5b74fc93
@@ -2198,8 +2301,7 @@ pub fn unchecked_milled(geometry: &Value) -> ScResult<bool> {
         if as_list(checked).iter().any(|k| k == &json!(key)) || !milled_part(geometry, &key) {
             continue;
         }
-        let (pockets, outline, _) = check_inputs(geometry, &key)?;
-        if (!pockets.is_empty() || outline.as_ref().is_some_and(truthy)) && corner_record(geometry, &key, false)?.is_none() {
+        if has_corner_check_work(geometry, &key)? && corner_record(geometry, &key, false)?.is_none() {
             return Ok(true);
         }
     }
@@ -2212,9 +2314,52 @@ pub fn has_corners(geometry: &Value, node_id: &str) -> ScResult<bool> {
     Ok(match record {
         Some(record) if truthy(&record) => {
             as_dict(get(&record, "pockets")).is_some_and(|p| p.values().any(truthy))
+                || !items_if_list(get(&record, "open_corners")).is_empty()
         }
         _ => false,
     })
+}
+
+/// Whether an EDM sharp-corner option is available for `node_id` (and not already chosen).
+///
+/// Honors an explicit `config["sharp_option"]["available"]` boolean when provided; otherwise
+/// inspects `step_sorter` `sharp_internal_corner` EDM features (respecting
+/// `config["_available_edm_methods"]` and `config["sinker_edm_available"]` when present).
+pub fn sharp_option_available(geometry: &Value, node_id: &str, config: &Value) -> bool {
+    if sharp_corners_chosen(config) {
+        return false;
+    }
+    let empty = json!({});
+    let cfg = or(config, &empty);
+    if let Some(opt) = as_dict(get(cfg, "sharp_option")) {
+        if let Some(avail) = opt.get("available").and_then(Value::as_bool) {
+            return avail;
+        }
+    }
+    let corner_kinds = edm_corner_kinds();
+    let sorter = step_sorter_for_node(or(geometry, &empty), node_id);
+    let items: Vec<Value> = part_edm_features(&sorter)
+        .into_iter()
+        .filter(|item| get(item, "kind").is_string() && corner_kinds.contains(&py_str(get(item, "kind"))))
+        .collect();
+    if items.is_empty() {
+        return false;
+    }
+    if is_list(get(cfg, "_available_edm_methods")) {
+        let avail: HashSet<String> = as_list(get(cfg, "_available_edm_methods"))
+            .iter()
+            .filter_map(|m| m.as_str().map(str::to_string))
+            .collect();
+        if !items.iter().all(|item| get_str(item, "method").is_some_and(|m| avail.contains(m))) {
+            return false;
+        }
+    }
+    if get(cfg, "sinker_edm_available") == &Value::Bool(false)
+        && items.iter().any(|item| get_str(item, "method") == Some("sinker_edm"))
+    {
+        return false;
+    }
+    true
 }
 
 // py: backend/app/services/milling_corners.py::order_blocker @ 61101efa3aad
@@ -2237,24 +2382,46 @@ pub fn order_blocker_from_groups(
     config: &Value,
     groups: &[Value],
 ) -> ScResult<Option<(String, String)>> {
+    order_blocker_from_groups_with_sharp(geometry, node_id, config, groups, None)
+}
+
+pub fn order_blocker_from_groups_with_sharp(
+    geometry: &Value,
+    node_id: &str,
+    config: &Value,
+    groups: &[Value],
+    sharp_available: Option<bool>,
+) -> ScResult<Option<(String, String)>> {
     if groups.is_empty() {
         return Ok(None);
     }
     if !open_groups(groups, config)?.is_empty() {
         return Ok(Some(("part_changes_not_accepted".into(), CHANGES_NOT_ACCEPTED.into())));
     }
-    // Only corner radii change the accepted STEP; accepted slot changes need no file.
+    // Only corner/fillet groups with concrete B-rep targets (`edge_id` / `face_id`) change the
+    // accepted STEP; slot changes and open-cavity fallback rows without B-rep targets need no file.
     let groups = shape_groups(groups);
     if groups.is_empty() {
         return Ok(None);
     }
     let record = corner_record(geometry, node_id, false)?;
+    if !record.as_ref().is_some_and(truthy) {
+        // Without a current corner record, `accepted_shape::build_for_node` returns `None` (`made=0`).
+        // Never deadlock in `accepted_shape_preparing` when no corner extraction is pending.
+        if corners_pending(geometry, node_id)? {
+            return Ok(Some(("milling_corners_checking".into(), CORNERS_CHECKING.into())));
+        }
+        return Ok(None);
+    }
     let state = milling_shape_state(&groups, record.as_ref(), config)?;
-    if state == "ready" {
+    if state == "ready" || state == "none" {
         return Ok(None);
     }
     Ok(Some(if state == "failed" {
-        ("accepted_shape_failed".into(), shape_failed())
+        let can_choose_sharp = sharp_available
+            .map(|avail| avail && !sharp_corners_chosen(config))
+            .unwrap_or_else(|| sharp_option_available(geometry, node_id, config));
+        ("accepted_shape_failed".into(), shape_failed(can_choose_sharp))
     } else {
         ("accepted_shape_preparing".into(), shape_preparing())
     }))
