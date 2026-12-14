@@ -268,10 +268,42 @@ impl StepSession {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("incomplete");
-            let rsn = program
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("milling program did not reach complete status");
+            let mut details: Vec<String> = Vec::new();
+            if let Some(ops) = program.get("operations").and_then(Value::as_array) {
+                for op in ops {
+                    let op_status = op.get("status").and_then(Value::as_str).unwrap_or("");
+                    if op_status != "ready" {
+                        let id = op.get("id").and_then(Value::as_str).unwrap_or("op");
+                        let kind = op
+                            .get("operation_type")
+                            .or_else(|| op.get("operation"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let label = op.get("label").and_then(Value::as_str).unwrap_or("");
+                        let reason = op
+                            .get("reason")
+                            .or_else(|| op.get("error"))
+                            .or_else(|| op.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("no reason recorded");
+                        if label.is_empty() {
+                            details.push(format!("{id} [{kind}] ({op_status}): {reason}"));
+                        } else {
+                            details.push(format!("{id} [{kind} - {label}] ({op_status}): {reason}"));
+                        }
+                    }
+                }
+            }
+            let rsn = if !details.is_empty() {
+                details.join(" | ")
+            } else {
+                program
+                    .get("reason")
+                    .or_else(|| program.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("milling program did not reach complete status")
+                    .to_string()
+            };
             return Err(StepToNcError::MillingPlan(format!("{st}: {rsn}")));
         }
 
