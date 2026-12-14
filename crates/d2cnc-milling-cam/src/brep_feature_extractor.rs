@@ -321,15 +321,40 @@ impl BrepFeatureExtractor {
                         let origin = [location.X(), location.Y(), location.Z()];
                         let vector = [direction.X(), direction.Y(), direction.Z()];
                         let coordinate = ["x", "y", "z"].iter().position(|key| *key == axis_name).unwrap_or(0);
-                        let mut axial_range: Vec<f64> = [adaptor.FirstVParameter(), adaptor.LastVParameter()]
+                        let (v_first, v_last) = (adaptor.FirstVParameter(), adaptor.LastVParameter());
+                        let (v_lo, v_hi) = if v_first <= v_last { (v_first, v_last) } else { (v_last, v_first) };
+                        let mut axial_range: Vec<f64> = [v_first, v_last]
                             .iter()
                             .map(|parameter| origin[coordinate] + vector[coordinate] * parameter)
                             .collect();
                         if axial_range[1] < axial_range[0] {
                             axial_range.swap(0, 1);
                         }
+                        let dir_norm = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+                        let max_dir_comp = if dir_norm > 1e-12 {
+                            vector[0].abs().max(vector[1].abs()).max(vector[2].abs()) / dir_norm
+                        } else {
+                            0.0
+                        };
+                        let cyl_length = if max_dir_comp < crate::milling_setup_plan::CARDINAL_AXIS_DOT
+                            && v_lo.is_finite()
+                            && v_hi.is_finite()
+                        {
+                            (v_hi - v_lo).abs()
+                        } else {
+                            self._cylinder_length(&axis_name, &bbox)?
+                        };
                         let centre = cyl.Location();
                         let radius = cyl.Radius();
+                        let mut analytic = json!({
+                            "radius_mm": fv(radius),
+                            "axis_origin_mm": origin.iter().map(|v| fv(*v)).collect::<Vec<_>>(),
+                            "axis_direction": vector.iter().map(|v| fv(*v)).collect::<Vec<_>>(),
+                            "axial_range_mm": axial_range.iter().map(|v| fv(*v)).collect::<Vec<_>>(),
+                        });
+                        if v_lo.is_finite() && v_hi.is_finite() {
+                            analytic["v_range_mm"] = json!([fv(v_lo), fv(v_hi)]);
+                        }
                         Ok(Some(json!({
                             "id": format!("F{face_index}"),
                             "type": "cylinder",
@@ -338,16 +363,14 @@ impl BrepFeatureExtractor {
                             "axis_name": axis_name,
                             "center": {"x": fv(centre.X()), "y": fv(centre.Y()), "z": fv(centre.Z())},
                             "diameter": fv(py_round(radius * 2.0, 3)),
-                            "length": fv(py_round(self._cylinder_length(&axis_name, &bbox)?, 3)),
+                            "length": fv(py_round(cyl_length, 3)),
                             "angular_span_deg": match angular_span {
                                 Some(span) => fv(py_round(span * (180.0 / std::f64::consts::PI), 3)),
                                 None => Value::Null,
                             },
                             "partial_cylinder": angular_span.is_some_and(|span| span < std::f64::consts::PI * 1.85),
                             "material_side": Self::_cylinder_material_side(&face, &adaptor),
-                            "analytic_geometry": {"radius_mm": fv(radius), "axis_origin_mm": origin.iter().map(|v| fv(*v)).collect::<Vec<_>>(),
-                                "axis_direction": vector.iter().map(|v| fv(*v)).collect::<Vec<_>>(),
-                                "axial_range_mm": axial_range.iter().map(|v| fv(*v)).collect::<Vec<_>>()},
+                            "analytic_geometry": analytic,
                             "bbox": bbox,
                             "area": fv(py_round(area, 3)),
                             "confidence": "exact",
@@ -394,6 +417,10 @@ impl BrepFeatureExtractor {
                                 };
                                 let (t0, r0, c0) = measure_end(&p0);
                                 let (t1, r1, c1) = measure_end(&p1);
+                                let (t_lo, t_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+                                if t_lo.is_finite() && t_hi.is_finite() {
+                                    analytic.insert("v_range_mm".into(), json!([fv(py_round(t_lo, 4)), fv(py_round(t_hi, 4))]));
+                                }
                                 let (minor_r, major_r) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
                                 analytic.insert("minor_diameter_mm".into(), fv(py_round(minor_r * 2.0, 4)));
                                 analytic.insert("major_diameter_mm".into(), fv(py_round(major_r * 2.0, 4)));

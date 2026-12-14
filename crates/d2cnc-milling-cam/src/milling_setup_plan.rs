@@ -472,32 +472,83 @@ fn _dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 fn _cyl_axial_span_3d(face: &Value, axis: [f64; 3], fallback_diam: f64) -> Option<(f64, f64, [f64; 3])> {
     let analytic = get(face, "analytic_geometry");
     let origin = _point3(get(analytic, "axis_origin_mm"));
-    let axial: Vec<Option<f64>> = as_list(get(analytic, "axial_range_mm")).iter().map(_number).collect();
-    if axial.len() == 2 && axial[0].is_some() && axial[1].is_some() {
-        if let Some(orig) = origin {
-            let dir = _unit_vector(get(analytic, "axis_direction"))
-                .or_else(|| _unit_vector(get(face, "axis")))
-                .map(|(x, y, z)| [x, y, z])
-                .unwrap_or(axis);
-            let sign = if _dot3(dir, axis) >= 0.0 { 1.0 } else { -1.0 };
+    let diam = _number(get(face, "diameter"))
+        .or_else(|| _number(get(analytic, "radius_mm")).map(|r| r * 2.0))
+        .or_else(|| _number(get(analytic, "major_radius_mm")).map(|r| r * 2.0))
+        .or_else(|| _number(get(analytic, "major_diameter_mm")))
+        .unwrap_or(fallback_diam);
+    let radius = diam * 0.5;
+    let span_from_v = |orig: [f64; 3], dir: [f64; 3], v0: f64, v1: f64| -> (f64, f64, [f64; 3]) {
+        let sign = if _dot3(dir, axis) >= 0.0 { 1.0 } else { -1.0 };
+        let t0 = _dot3(orig, axis) + sign * v0;
+        let t1 = _dot3(orig, axis) + sign * v1;
+        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        let mid_shift = 0.5 * (v0 + v1);
+        let mid = [
+            orig[0] + mid_shift * dir[0],
+            orig[1] + mid_shift * dir[1],
+            orig[2] + mid_shift * dir[2],
+        ];
+        (lo, hi, mid)
+    };
+    let mid_in_bbox = |mid: [f64; 3], margin: f64| -> bool {
+        match _bbox3(face) {
+            Some((blo, bhi)) => {
+                mid[0] >= blo[0] - margin
+                    && mid[0] <= bhi[0] + margin
+                    && mid[1] >= blo[1] - margin
+                    && mid[1] <= bhi[1] + margin
+                    && mid[2] >= blo[2] - margin
+                    && mid[2] <= bhi[2] + margin
+            }
+            None => true,
+        }
+    };
+    if let Some(orig) = origin {
+        let dir = _unit_vector(get(analytic, "axis_direction"))
+            .or_else(|| _unit_vector(get(face, "axis")))
+            .map(|(x, y, z)| [x, y, z])
+            .unwrap_or(axis);
+
+        // Priority 1: exact signed axial parameter span along `axis_direction` from `axis_origin_mm`.
+        let v_range: Vec<Option<f64>> = as_list(get(analytic, "v_range_mm")).iter().map(_number).collect();
+        if v_range.len() == 2 && v_range[0].is_some() && v_range[1].is_some() {
+            return Some(span_from_v(orig, dir, v_range[0].unwrap(), v_range[1].unwrap()));
+        }
+
+        // Priority 2 (backward-compatible self-heal for cached v15 payloads & synthetic tests):
+        // v15 `brep_feature_extractor` stores `axial_range_mm` as world coordinates projected onto
+        // `face.axis_name` (`origin[c] + dir[c] * v`). Unproject back to `v` when `|dir[c]| > 0.05`
+        // and sanity-check `mid` against `face.bbox`; otherwise fall through to bbox + area path.
+        let axial: Vec<Option<f64>> = as_list(get(analytic, "axial_range_mm")).iter().map(_number).collect();
+        if axial.len() == 2 && axial[0].is_some() && axial[1].is_some() {
             let (a_raw, b_raw) = (axial[0].unwrap(), axial[1].unwrap());
-            let t0 = _dot3(orig, axis) + sign * a_raw;
-            let t1 = _dot3(orig, axis) + sign * b_raw;
-            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-            let mid_shift = 0.5 * (a_raw + b_raw);
-            let mid = [
-                orig[0] + mid_shift * dir[0],
-                orig[1] + mid_shift * dir[1],
-                orig[2] + mid_shift * dir[2],
-            ];
-            return Some((lo, hi, mid));
+            let margin = radius + 1.0;
+            if let Some(coord_idx) = get_str(face, "axis_name").and_then(|name| match name {
+                "x" => Some(0usize),
+                "y" => Some(1usize),
+                "z" => Some(2usize),
+                _ => None,
+            }) {
+                if dir[coord_idx].abs() > 0.05 {
+                    let v0 = (a_raw - orig[coord_idx]) / dir[coord_idx];
+                    let v1 = (b_raw - orig[coord_idx]) / dir[coord_idx];
+                    let (lo, hi, mid) = span_from_v(orig, dir, v0, v1);
+                    if mid_in_bbox(mid, margin) {
+                        return Some((lo, hi, mid));
+                    }
+                }
+            } else {
+                // Synthetic unit tests without `axis_name` pass relative `v` offsets directly.
+                let (lo, hi, mid) = span_from_v(orig, dir, a_raw, b_raw);
+                if mid_in_bbox(mid, margin) {
+                    return Some((lo, hi, mid));
+                }
+            }
         }
     }
     let (lo, hi) = _bbox3(face)?;
     let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
-    let diam = _number(get(face, "diameter"))
-        .or_else(|| _number(get(analytic, "radius_mm")).map(|r| r * 2.0))
-        .unwrap_or(fallback_diam);
     let area = _number(get(face, "area")).unwrap_or(0.0);
     let span_frac = (_number(get(face, "angular_span_deg")).unwrap_or(360.0) / 360.0).clamp(0.05, 1.0);
     let length = if area > 0.0 && diam > 0.0 {
@@ -2229,7 +2280,8 @@ pub fn build_requirements(
         is_dict(face)
             && (get_str(face, "type") == Some("cylinder")
                 || (get_str(face, "type") == Some("cone")
-                    && truthy(get(get(face, "analytic_geometry"), "axial_range_mm"))))
+                    && (truthy(get(get(face, "analytic_geometry"), "axial_range_mm"))
+                        || truthy(get(get(face, "analytic_geometry"), "v_range_mm")))))
     });
     let has_normals = planes.iter().any(|plane| truthy(get(plane, "outward_normal")));
     // The hole test needs the B-rep cylinders only; the floor test also needs the outward normals (v8). A part with
@@ -2775,5 +2827,221 @@ mod pt008767_setup_plan_tests {
         assert_eq!(reqs.len(), 1);
         assert_ne!(reqs[0].directions, 0, "double-ended countersunk through-hole must remain reachable");
         assert_eq!(reqs[0].directions, (1 << 0) | (1 << 1), "both >Z and <Z must stay available");
+    }
+
+    #[test]
+    fn non_cardinal_rim_holes_resolve_exact_axial_span_for_v_range_and_legacy_v15() {
+        // Issue #2312 (PT-011784 receiver): Ø220 x 25 mm circular hub (z in [223.5, 248.5]) with 6 blind
+        // Ø8 x 15 mm radial rim holes at ±45°, ±135°, and ±15° around Z (r = 95 -> 110 mm, z = 234 mm).
+        let od_face = json!({
+            "id": "F1", "type": "cylinder", "material_side": "external",
+            "axis_name": "z", "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "center": {"x": 0.0, "y": 0.0, "z": 223.5},
+            "diameter": 220.0, "length": 25.0, "angular_span_deg": 360.0,
+            "analytic_geometry": {
+                "radius_mm": 110.0,
+                "axis_origin_mm": [0.0, 0.0, 223.5],
+                "axis_direction": [0.0, 0.0, 1.0],
+                "axial_range_mm": [223.5, 248.5]
+            },
+            "bbox": {"x_min": -110.0, "x_max": 110.0, "y_min": -110.0, "y_max": 110.0, "z_min": 223.5, "z_max": 248.5}
+        });
+        let z_mid = 234.0f64;
+        let r_floor = 95.0f64;
+        let r_od = 110.0f64;
+        let hole_r = 4.0f64;
+        let disc_area = std::f64::consts::PI * hole_r * hole_r;
+        let cyl_area = std::f64::consts::PI * 8.0 * 15.0;
+
+        let cases: &[(&str, &str, f64, &str)] = &[
+            ("F8", "F23", 45.0_f64.to_radians(), "@Z+45"),
+            ("F10", "F27", 135.0_f64.to_radians(), "@Z-45"),
+            ("F13", "F30", (-45.0_f64).to_radians(), "@Z+135"),
+            ("F14", "F31", (-15.0_f64).to_radians(), "@Z+105"),
+            ("F15", "F32", 15.0_f64.to_radians(), "@Z+75"),
+            ("F16", "F33", (-135.0_f64).to_radians(), "@Z-135"),
+        ];
+
+        for &use_v_range in &[true, false] {
+            for &(cyl_id, floor_id, theta, expected_sel) in cases {
+                let (dx, dy) = (theta.cos(), theta.sin());
+                let (ox, oy) = (r_floor * dx, r_floor * dy);
+                let (ex, ey) = (r_od * dx, r_od * dy);
+                let (ax0, ax1) = if ox <= ex { (ox, ex) } else { (ex, ox) };
+                let x_lo = ox.min(ex) - hole_r * dy.abs();
+                let x_hi = ox.max(ex) + hole_r * dy.abs();
+                let y_lo = oy.min(ey) - hole_r * dx.abs();
+                let y_hi = oy.max(ey) + hole_r * dx.abs();
+
+                let mut analytic = json!({
+                    "radius_mm": hole_r,
+                    "axis_origin_mm": [ox, oy, z_mid],
+                    "axis_direction": [dx, dy, 0.0],
+                    "axial_range_mm": [ax0, ax1]
+                });
+                if use_v_range {
+                    analytic["v_range_mm"] = json!([0.0, 15.0]);
+                }
+
+                let cyl_face = json!({
+                    "id": cyl_id, "type": "cylinder", "material_side": "internal",
+                    "axis_name": "x",
+                    "axis": {"x": dx, "y": dy, "z": 0.0},
+                    "center": {"x": ox, "y": oy, "z": z_mid},
+                    "diameter": 8.0, "length": 16.2, "angular_span_deg": 360.0,
+                    "area": cyl_area,
+                    "analytic_geometry": analytic,
+                    "bbox": {
+                        "x_min": x_lo, "x_max": x_hi,
+                        "y_min": y_lo, "y_max": y_hi,
+                        "z_min": z_mid - hole_r, "z_max": z_mid + hole_r
+                    }
+                });
+                let floor_face = json!({
+                    "id": floor_id, "type": "plane",
+                    "normal": {"x": dx, "y": dy, "z": 0.0},
+                    "center": {"x": ox, "y": oy, "z": z_mid},
+                    "area": disc_area,
+                    "bbox": {
+                        "x_min": ox - hole_r * dy.abs(), "x_max": ox + hole_r * dy.abs(),
+                        "y_min": oy - hole_r * dx.abs(), "y_max": oy + hole_r * dx.abs(),
+                        "z_min": z_mid - hole_r, "z_max": z_mid + hole_r
+                    }
+                });
+                let hole = json!({
+                    "feature_id": cyl_id, "face_id": cyl_id, "source_face_ids": [cyl_id],
+                    "diameter": 8.0, "depth": 15.0,
+                    "axis": {"x": dx, "y": dy, "z": 0.0},
+                    "center": {"x": ox, "y": oy, "z": z_mid}
+                });
+
+                let faces = vec![od_face.clone(), cyl_face, floor_face];
+                let access = hole_access(&hole, &faces).unwrap();
+                let dirs: Vec<String> = as_list(get(&access, "directions")).iter().map(py_str).collect();
+                assert_eq!(
+                    dirs,
+                    vec![expected_sel.to_string()],
+                    "{cyl_id} (use_v_range={use_v_range}) expected [{expected_sel}], got {access}"
+                );
+                assert!(
+                    get(&access, "note").is_null(),
+                    "{cyl_id} (use_v_range={use_v_range}) expected no error note, got {access}"
+                );
+                let span = as_list(get(&access, "axial_range_mm"));
+                assert_eq!(span.len(), 2);
+                let lo = _number(&span[0]).unwrap();
+                let hi = _number(&span[1]).unwrap();
+                assert!(
+                    (lo - 95.0).abs() < 1e-3 && (hi - 110.0).abs() < 1e-3,
+                    "{cyl_id} (use_v_range={use_v_range}) expected axial_range_mm [95, 110], got [{lo}, {hi}]"
+                );
+                let approach = _number(get(get(&access, "approach_planes"), expected_sel)).unwrap();
+                assert!(
+                    (approach - 110.0).abs() < 1e-3,
+                    "{cyl_id} (use_v_range={use_v_range}) expected approach_plane 110.0, got {approach}"
+                );
+                assert!(
+                    ((approach - lo) - 15.0).abs() < 1e-3,
+                    "{cyl_id} (use_v_range={use_v_range}) expected reach_mm 15.0, got {}",
+                    approach - lo
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yz_plane_angled_hole_resolves_for_v_range_and_legacy_v15_fallback() {
+        // YZ-plane 45° blind radial hole (dx == 0) on an X-axis external cylinder OD (R = 110 mm).
+        // Under v15, `axis_name` defaulted to "x" and `axial_range_mm` collapsed to [x, x] = [10.0, 10.0].
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let x_pos = 10.0f64;
+        let r_floor = 95.0f64;
+        let r_od = 110.0f64;
+        let hole_r = 4.0f64;
+        let oy = r_floor * inv_s2;
+        let oz = r_floor * inv_s2;
+        let ey = r_od * inv_s2;
+        let ez = r_od * inv_s2;
+        let cyl_area = std::f64::consts::PI * 8.0 * 15.0;
+        let disc_area = std::f64::consts::PI * hole_r * hole_r;
+
+        let od_face = json!({
+            "id": "F_od", "type": "cylinder", "material_side": "external",
+            "axis_name": "x", "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+            "center": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "diameter": 220.0, "length": 25.0, "angular_span_deg": 360.0,
+            "analytic_geometry": {
+                "radius_mm": 110.0,
+                "axis_origin_mm": [0.0, 0.0, 0.0],
+                "axis_direction": [1.0, 0.0, 0.0],
+                "axial_range_mm": [0.0, 25.0]
+            },
+            "bbox": {"x_min": 0.0, "x_max": 25.0, "y_min": -110.0, "y_max": 110.0, "z_min": -110.0, "z_max": 110.0}
+        });
+        let floor_face = json!({
+            "id": "F_floor", "type": "plane",
+            "normal": {"x": 0.0, "y": inv_s2, "z": inv_s2},
+            "center": {"x": x_pos, "y": oy, "z": oz},
+            "area": disc_area,
+            "bbox": {
+                "x_min": x_pos - hole_r, "x_max": x_pos + hole_r,
+                "y_min": oy - hole_r * inv_s2, "y_max": oy + hole_r * inv_s2,
+                "z_min": oz - hole_r * inv_s2, "z_max": oz + hole_r * inv_s2
+            }
+        });
+        let hole = json!({
+            "feature_id": "F_yz", "face_id": "F_yz", "source_face_ids": ["F_yz"],
+            "diameter": 8.0, "depth": 15.0,
+            "axis": {"x": 0.0, "y": inv_s2, "z": inv_s2},
+            "center": {"x": x_pos, "y": oy, "z": oz}
+        });
+
+        for &use_v_range in &[true, false] {
+            let mut analytic = json!({
+                "radius_mm": hole_r,
+                "axis_origin_mm": [x_pos, oy, oz],
+                "axis_direction": [0.0, inv_s2, inv_s2],
+                "axial_range_mm": [x_pos, x_pos]
+            });
+            if use_v_range {
+                analytic["v_range_mm"] = json!([0.0, 15.0]);
+            }
+            let cyl_face = json!({
+                "id": "F_yz", "type": "cylinder", "material_side": "internal",
+                "axis_name": "x",
+                "axis": {"x": 0.0, "y": inv_s2, "z": inv_s2},
+                "center": {"x": x_pos, "y": oy, "z": oz},
+                "diameter": 8.0, "length": 8.0, "angular_span_deg": 360.0,
+                "area": cyl_area,
+                "analytic_geometry": analytic,
+                "bbox": {
+                    "x_min": x_pos - hole_r, "x_max": x_pos + hole_r,
+                    "y_min": oy - hole_r * inv_s2, "y_max": ey + hole_r * inv_s2,
+                    "z_min": oz - hole_r * inv_s2, "z_max": ez + hole_r * inv_s2
+                }
+            });
+
+            let faces = vec![od_face.clone(), cyl_face, floor_face.clone()];
+            let access = hole_access(&hole, &faces).unwrap();
+            let dirs: Vec<String> = as_list(get(&access, "directions")).iter().map(py_str).collect();
+            assert_eq!(dirs.len(), 1, "YZ-plane hole (use_v_range={use_v_range}) expected 1 open direction, got {access}");
+            assert!(
+                get(&access, "note").is_null(),
+                "YZ-plane hole (use_v_range={use_v_range}) expected no error note, got {access}"
+            );
+            let span = as_list(get(&access, "axial_range_mm"));
+            let lo = _number(&span[0]).unwrap();
+            let hi = _number(&span[1]).unwrap();
+            assert!(
+                (lo - 95.0).abs() < 0.05 && (hi - 110.0).abs() < 0.05,
+                "YZ-plane hole (use_v_range={use_v_range}) expected axial_range_mm [95, 110], got [{lo}, {hi}]"
+            );
+            let sel = &dirs[0];
+            let approach = _number(get(get(&access, "approach_planes"), sel)).unwrap();
+            assert!(
+                (approach - 110.0).abs() < 0.05,
+                "YZ-plane hole (use_v_range={use_v_range}) expected approach_plane 110.0, got {approach}"
+            );
+        }
     }
 }

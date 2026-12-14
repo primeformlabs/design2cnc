@@ -303,9 +303,17 @@ pub fn _on_cylinder(face: &Value, points: &[Value], span: Option<bool>) -> ScRes
     for item in direction {
         axis.push(py_float(item)? / size);
     }
+    // Prefer exact signed `v_range_mm` along `axis_direction` from `axis_origin_mm` when available.
+    let v_values = as_list(get(geometry, "v_range_mm"));
+    let v_range: Option<(f64, f64)> = if span && v_values.len() == 2 {
+        let (a, b) = (py_float(&v_values[0])?, py_float(&v_values[1])?);
+        Some(if b < a { (b, a) } else { (a, b) })
+    } else {
+        None
+    };
     // sorted(geometry.get("axial_range_mm") or []): only a range of two values is read.
     let axial_values = as_list(get(geometry, "axial_range_mm"));
-    let axial: Option<(f64, f64)> = if span && axial_values.len() == 2 {
+    let axial: Option<(f64, f64)> = if span && v_range.is_none() && axial_values.len() == 2 {
         let (a, b) = (py_float(&axial_values[0])?, py_float(&axial_values[1])?);
         Some(if b < a { (b, a) } else { (a, b) })
     } else {
@@ -333,7 +341,11 @@ pub fn _on_cylinder(face: &Value, points: &[Value], span: Option<bool>) -> ScRes
         if (radial - radius).abs() > TOLERANCE_MM {
             return Ok(false);
         }
-        if let Some((low, high)) = axial {
+        if let Some((low, high)) = v_range {
+            if !(low - TOLERANCE_MM <= along && along <= high + TOLERANCE_MM) {
+                return Ok(false);
+            }
+        } else if let Some((low, high)) = axial {
             // The axial range is along the axis line, from the origin or as a coordinate, in either direction.
             let mut parts = [0.0f64; 3];
             for index in 0..3 {

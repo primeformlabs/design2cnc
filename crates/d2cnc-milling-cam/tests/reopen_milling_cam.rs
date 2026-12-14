@@ -1304,3 +1304,242 @@ fn audit_bug4_turn_mill_coaxial_internal_cone_and_turned_profile_balance_volume(
     assert_eq!(doc["unexplained_mm3"], fast.volume_balance["unexplained_mm3"]);
 }
 
+/// Issue #2312 (`PT-011784` `receiver`): radial rim holes at ±45°, ±135°, and ±15° must resolve
+/// exact `[95.0, 110.0]` axial spans, `approach_plane = 110.0`, `reach_mm = 15.0`, and zero
+/// `"Material covers..."` / `"No open end..."` errors under both `v_range_mm` and legacy `v15`
+/// `axial_range_mm` payloads.
+#[test]
+fn issue_2312_pt011784_angled_rim_holes_resolve_under_v_range_and_legacy_v15() {
+    let od_face = json!({
+        "id": "F1", "type": "cylinder", "material_side": "external",
+        "axis_name": "z", "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+        "center": {"x": 0.0, "y": 0.0, "z": 223.5},
+        "diameter": 220.0, "length": 25.0, "angular_span_deg": 360.0,
+        "analytic_geometry": {
+            "radius_mm": 110.0,
+            "axis_origin_mm": [0.0, 0.0, 223.5],
+            "axis_direction": [0.0, 0.0, 1.0],
+            "axial_range_mm": [223.5, 248.5]
+        },
+        "bbox": {"x_min": -110.0, "x_max": 110.0, "y_min": -110.0, "y_max": 110.0, "z_min": 223.5, "z_max": 248.5}
+    });
+    let z_mid = 234.0f64;
+    let r_floor = 95.0f64;
+    let r_od = 110.0f64;
+    let hole_r = 4.0f64;
+    let disc_area = std::f64::consts::PI * hole_r * hole_r;
+    let cyl_area = std::f64::consts::PI * 8.0 * 15.0;
+
+    let cases: &[(&str, &str, f64, &str)] = &[
+        ("F8", "F23", 45.0_f64.to_radians(), "@Z+45"),
+        ("F10", "F27", 135.0_f64.to_radians(), "@Z-45"),
+        ("F13", "F30", (-45.0_f64).to_radians(), "@Z+135"),
+        ("F14", "F31", (-15.0_f64).to_radians(), "@Z+105"),
+        ("F15", "F32", 15.0_f64.to_radians(), "@Z+75"),
+        ("F16", "F33", (-135.0_f64).to_radians(), "@Z-135"),
+    ];
+
+    for &use_v_range in &[true, false] {
+        for &(cyl_id, floor_id, theta, expected_sel) in cases {
+            let (dx, dy) = (theta.cos(), theta.sin());
+            let (ox, oy) = (r_floor * dx, r_floor * dy);
+            let (ex, ey) = (r_od * dx, r_od * dy);
+            let (ax0, ax1) = if ox <= ex { (ox, ex) } else { (ex, ox) };
+            let x_lo = ox.min(ex) - hole_r * dy.abs();
+            let x_hi = ox.max(ex) + hole_r * dy.abs();
+            let y_lo = oy.min(ey) - hole_r * dx.abs();
+            let y_hi = oy.max(ey) + hole_r * dx.abs();
+
+            let mut analytic = json!({
+                "radius_mm": hole_r,
+                "axis_origin_mm": [ox, oy, z_mid],
+                "axis_direction": [dx, dy, 0.0],
+                "axial_range_mm": [ax0, ax1]
+            });
+            if use_v_range {
+                analytic["v_range_mm"] = json!([0.0, 15.0]);
+            }
+
+            let cyl_face = json!({
+                "id": cyl_id, "type": "cylinder", "material_side": "internal",
+                "axis_name": "x",
+                "axis": {"x": dx, "y": dy, "z": 0.0},
+                "center": {"x": ox, "y": oy, "z": z_mid},
+                "diameter": 8.0, "length": 16.2, "angular_span_deg": 360.0,
+                "area": cyl_area,
+                "analytic_geometry": analytic,
+                "bbox": {
+                    "x_min": x_lo, "x_max": x_hi,
+                    "y_min": y_lo, "y_max": y_hi,
+                    "z_min": z_mid - hole_r, "z_max": z_mid + hole_r
+                }
+            });
+            let floor_face = json!({
+                "id": floor_id, "type": "plane",
+                "normal": {"x": dx, "y": dy, "z": 0.0},
+                "center": {"x": ox, "y": oy, "z": z_mid},
+                "area": disc_area,
+                "bbox": {
+                    "x_min": ox - hole_r * dy.abs(), "x_max": ox + hole_r * dy.abs(),
+                    "y_min": oy - hole_r * dx.abs(), "y_max": oy + hole_r * dx.abs(),
+                    "z_min": z_mid - hole_r, "z_max": z_mid + hole_r
+                }
+            });
+            let hole = json!({
+                "feature_id": cyl_id, "face_id": cyl_id, "source_face_ids": [cyl_id],
+                "diameter": 8.0, "depth": 15.0,
+                "axis": {"x": dx, "y": dy, "z": 0.0},
+                "center": {"x": ox, "y": oy, "z": z_mid}
+            });
+
+            let faces = vec![od_face.clone(), cyl_face, floor_face];
+            let access = hole_access(&hole, &faces).unwrap();
+            let dirs: Vec<&str> = access["directions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(
+                dirs,
+                vec![expected_sel],
+                "{cyl_id} (use_v_range={use_v_range}) expected [{expected_sel}], got {access}"
+            );
+            assert!(
+                access["note"].is_null(),
+                "{cyl_id} (use_v_range={use_v_range}) expected null note, got {access}"
+            );
+            let span = access["axial_range_mm"].as_array().unwrap();
+            let lo = span[0].as_f64().unwrap();
+            let hi = span[1].as_f64().unwrap();
+            assert!(
+                (lo - 95.0).abs() < 1e-3 && (hi - 110.0).abs() < 1e-3,
+                "{cyl_id} (use_v_range={use_v_range}) expected [95, 110], got [{lo}, {hi}]"
+            );
+            let approach = access["approach_planes"][expected_sel].as_f64().unwrap();
+            assert!(
+                (approach - 110.0).abs() < 1e-3 && ((approach - lo) - 15.0).abs() < 1e-3,
+                "{cyl_id} (use_v_range={use_v_range}) expected approach=110.0 / reach=15.0, got approach={approach}, lo={lo}"
+            );
+        }
+    }
+}
+
+/// Issue #2312: YZ-plane 45° angled blind hole (`dx == 0`) must resolve cleanly both with
+/// `v_range_mm` and under legacy `v15` payloads where `axial_range_mm` collapsed to `[x, x]`.
+#[test]
+fn issue_2312_yz_plane_angled_hole_resolves_for_v_range_and_legacy_v15_fallback() {
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let x_pos = 10.0f64;
+    let r_floor = 95.0f64;
+    let r_od = 110.0f64;
+    let hole_r = 4.0f64;
+    let oy = r_floor * inv_s2;
+    let oz = r_floor * inv_s2;
+    let ey = r_od * inv_s2;
+    let ez = r_od * inv_s2;
+    let cyl_area = std::f64::consts::PI * 8.0 * 15.0;
+    let disc_area = std::f64::consts::PI * hole_r * hole_r;
+
+    let od_face = json!({
+        "id": "F_od", "type": "cylinder", "material_side": "external",
+        "axis_name": "x", "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "center": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "diameter": 220.0, "length": 25.0, "angular_span_deg": 360.0,
+        "analytic_geometry": {
+            "radius_mm": 110.0,
+            "axis_origin_mm": [0.0, 0.0, 0.0],
+            "axis_direction": [1.0, 0.0, 0.0],
+            "axial_range_mm": [0.0, 25.0]
+        },
+        "bbox": {"x_min": 0.0, "x_max": 25.0, "y_min": -110.0, "y_max": 110.0, "z_min": -110.0, "z_max": 110.0}
+    });
+    let floor_face = json!({
+        "id": "F_floor", "type": "plane",
+        "normal": {"x": 0.0, "y": inv_s2, "z": inv_s2},
+        "center": {"x": x_pos, "y": oy, "z": oz},
+        "area": disc_area,
+        "bbox": {
+            "x_min": x_pos - hole_r, "x_max": x_pos + hole_r,
+            "y_min": oy - hole_r * inv_s2, "y_max": oy + hole_r * inv_s2,
+            "z_min": oz - hole_r * inv_s2, "z_max": oz + hole_r * inv_s2
+        }
+    });
+    let hole = json!({
+        "feature_id": "F_yz", "face_id": "F_yz", "source_face_ids": ["F_yz"],
+        "diameter": 8.0, "depth": 15.0,
+        "axis": {"x": 0.0, "y": inv_s2, "z": inv_s2},
+        "center": {"x": x_pos, "y": oy, "z": oz}
+    });
+
+    for &use_v_range in &[true, false] {
+        let mut analytic = json!({
+            "radius_mm": hole_r,
+            "axis_origin_mm": [x_pos, oy, oz],
+            "axis_direction": [0.0, inv_s2, inv_s2],
+            "axial_range_mm": [x_pos, x_pos]
+        });
+        if use_v_range {
+            analytic["v_range_mm"] = json!([0.0, 15.0]);
+        }
+        let cyl_face = json!({
+            "id": "F_yz", "type": "cylinder", "material_side": "internal",
+            "axis_name": "x",
+            "axis": {"x": 0.0, "y": inv_s2, "z": inv_s2},
+            "center": {"x": x_pos, "y": oy, "z": oz},
+            "diameter": 8.0, "length": 8.0, "angular_span_deg": 360.0,
+            "area": cyl_area,
+            "analytic_geometry": analytic,
+            "bbox": {
+                "x_min": x_pos - hole_r, "x_max": x_pos + hole_r,
+                "y_min": oy - hole_r * inv_s2, "y_max": ey + hole_r * inv_s2,
+                "z_min": oz - hole_r * inv_s2, "z_max": ez + hole_r * inv_s2
+            }
+        });
+
+        let faces = vec![od_face.clone(), cyl_face, floor_face.clone()];
+        let access = hole_access(&hole, &faces).unwrap();
+        let dirs: Vec<&str> = access["directions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(dirs.len(), 1, "YZ-plane hole (use_v_range={use_v_range}) expected 1 direction, got {access}");
+        assert!(
+            access["note"].is_null(),
+            "YZ-plane hole (use_v_range={use_v_range}) expected null note, got {access}"
+        );
+        let span = access["axial_range_mm"].as_array().unwrap();
+        let lo = span[0].as_f64().unwrap();
+        let hi = span[1].as_f64().unwrap();
+        assert!(
+            (lo - 95.0).abs() < 0.05 && (hi - 110.0).abs() < 0.05,
+            "YZ-plane hole (use_v_range={use_v_range}) expected [95, 110], got [{lo}, {hi}]"
+        );
+        let approach = access["approach_planes"][dirs[0]].as_f64().unwrap();
+        assert!(
+            (approach - 110.0).abs() < 0.05 && ((approach - lo) - 15.0).abs() < 0.05,
+            "YZ-plane hole (use_v_range={use_v_range}) expected approach=110.0 / reach=15.0, got approach={approach}, lo={lo}"
+        );
+    }
+
+    // Also verify `face_steps::_on_cylinder` honors `v_range_mm` on non-cardinal cylinders.
+    let face_with_v = json!({
+        "type": "cylinder",
+        "analytic_geometry": {
+            "radius_mm": hole_r,
+            "axis_origin_mm": [x_pos, oy, oz],
+            "axis_direction": [0.0, inv_s2, inv_s2],
+            "axial_range_mm": [x_pos, x_pos],
+            "v_range_mm": [0.0, 15.0]
+        }
+    });
+    let pt_in_1 = json!([x_pos + hole_r, oy + 5.0 * inv_s2, oz + 5.0 * inv_s2]);
+    let pt_in_2 = json!([x_pos - hole_r, oy + 10.0 * inv_s2, oz + 10.0 * inv_s2]);
+    let pt_out = json!([x_pos + hole_r, oy + 20.0 * inv_s2, oz + 20.0 * inv_s2]);
+    assert!(d2cnc_milling_cam::face_steps::_on_cylinder(&face_with_v, &[pt_in_1.clone(), pt_in_2], Some(true)).unwrap());
+    assert!(!d2cnc_milling_cam::face_steps::_on_cylinder(&face_with_v, &[pt_in_1, pt_out], Some(true)).unwrap());
+}
+
+
