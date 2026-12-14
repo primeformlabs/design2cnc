@@ -487,7 +487,7 @@ pub fn compile_clearnc_source_with_lathe_options(
         optimize_tool_changes,
         resolution: resolution.map(str::to_string),
         mill3_post: Mill3PostOptions {
-            flip_arcs_on_neg_z: true,
+            flip_arcs_on_neg_z: false,
             ..Default::default()
         },
         lathe_post,
