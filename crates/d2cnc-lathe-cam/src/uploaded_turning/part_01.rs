@@ -1545,13 +1545,69 @@ pub fn select_tools(
                     } else {
                         "a standard finishing assembly".to_string()
                     };
+                    let mut segment_too_short = false;
+                    let mut body_unreachable = false;
+                    let mut tool_conflict = false;
+                    if !strict && minimum <= allowance + 1e-9 {
+                        let corner_ref = (a.clone(), b.clone(), *point);
+                        for tool in &finish_pool {
+                            let aid = tool
+                                .get("assembly_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let nominal = nominal_tool_geometry(&rows[aid]);
+                            let poly = poly_from_val(nominal.get("cutting_polygon_zr_mm"))
+                                .unwrap_or_default();
+                            let nose = val_f64(nominal.get("nose_radius_mm")).unwrap_or(0.0);
+                            if nose > allowance + 1e-9 {
+                                continue;
+                            }
+                            let excess = val_f64(nominal.get("polygon_excess_mm")).unwrap_or(0.0);
+                            match corner_specs_for_tool(
+                                std::slice::from_ref(&corner_ref),
+                                &poly,
+                                nose,
+                                allowance,
+                                aid,
+                                excess,
+                            ) {
+                                Ok(_) => tool_conflict = true,
+                                Err(err) => {
+                                    let msg = err.message();
+                                    if msg.contains("does not fit the adjacent profile segment") {
+                                        segment_too_short = true;
+                                    } else if msg.contains("cannot reach the corner") {
+                                        body_unreachable = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let limit_str = if strict {
                         " with sharp internal corners required.".to_string()
                     } else if minimum <= allowance + 1e-9 {
-                        format!(
-                            ". The smallest nose radius ({} mm) fits; no insert body reaches the corner.",
-                            fmt_g(minimum)
-                        )
+                        if tool_conflict {
+                            format!(
+                                ". The smallest nose radius ({} mm) fits this corner individually, but conflicts with another corner's assigned finishing tool.",
+                                fmt_g(minimum),
+                            )
+                        } else if segment_too_short {
+                            format!(
+                                ". An insert body reaches the corner, but an adjacent profile segment ({} mm) is shorter than the smallest available nose radius ({} mm) requires.",
+                                fmt_g(lu.min(lv)),
+                                fmt_g(minimum),
+                            )
+                        } else if body_unreachable {
+                            format!(
+                                ". The smallest nose radius ({} mm) fits; no insert body reaches the corner.",
+                                fmt_g(minimum),
+                            )
+                        } else {
+                            format!(
+                                ". The smallest nose radius ({} mm) fits the allowance, but corner geometry could not be resolved.",
+                                fmt_g(minimum),
+                            )
+                        }
                     } else {
                         ".".to_string()
                     };
@@ -2924,4 +2980,145 @@ pub fn parting_depth(
     };
     let stock_r = val_f64(stock.get("radius_mm"))?;
     Some((wall, stock_r - stop, inner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::load_machine;
+    use serde_json::json;
+
+    fn json_obj(v: Value) -> JsonMap<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    fn stepped_od_features(step_height_mm: f64) -> Vec<JsonMap<String, Value>> {
+        let r0 = 5.5;
+        let r1 = r0 + step_height_mm;
+        vec![
+            json_obj(json!({
+                "feature_id": "profile:section:0:4",
+                "recognition": "recognized",
+                "kind": "plane",
+                "side": "radial_wall",
+                "points_zr": [[0.0, 0.0], [0.0, r0]]
+            })),
+            json_obj(json!({
+                "feature_id": "profile:section:0:5",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "side": "od",
+                "diameter_min_mm": 2.0 * r0,
+                "diameter_max_mm": 2.0 * r0,
+                "points_zr": [[0.0, r0], [-12.0, r0]]
+            })),
+            json_obj(json!({
+                "feature_id": "profile:section:0:6",
+                "recognition": "recognized",
+                "kind": "plane",
+                "side": "radial_wall",
+                "points_zr": [[-12.0, r0], [-12.0, r1]]
+            })),
+            json_obj(json!({
+                "feature_id": "profile:section:0:7",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "side": "od",
+                "diameter_min_mm": 2.0 * r1,
+                "diameter_max_mm": 2.0 * r1,
+                "points_zr": [[-12.0, r1], [-24.0, r1]]
+            })),
+        ]
+    }
+
+    #[test]
+    fn pt010784_select_tools_accepts_exact_0p20mm_step_and_distinguishes_short_segment_vs_body_reach()
+    {
+        crate::init_runtime_hooks();
+        let machine = load_machine(&crate::machine::default_machine_id()).unwrap();
+        let config = development_configuration(Some(&machine)).unwrap();
+        let material = json!({"grade": "1.4112", "iso_group": "M", "hardness_hb": 250.0});
+        let opts = SelectToolsOptions::default_opts();
+
+        // 1. PT-010784 exact 0.20 mm step (Ø11.0 -> Ø11.4 at Z = -12) must succeed with R0.2 tool.
+        let mut exact_feats = stepped_od_features(0.20);
+        let exact_res = select_tools(&mut exact_feats, &config, &material, Some(&machine), &opts)
+            .expect("select_tools on exact 0.20 mm step");
+        assert_eq!(
+            exact_res.get("ok"),
+            Some(&Value::Bool(true)),
+            "exact 0.20 mm OD step must succeed with R0.2 finish tool, blockers: {:?}",
+            exact_res.get("blockers")
+        );
+        let ext_fin = exact_res["tools"]["external_finish"]
+            .as_object()
+            .expect("external_finish selected");
+        let nose_r = _quantity(ext_fin, "nose_radius_mm")
+            .and_then(|v| val_f64(Some(&v)))
+            .unwrap_or(0.0);
+        assert!(
+            (nose_r - 0.2).abs() <= 1e-6,
+            "expected R0.2 finish insert for 0.20 mm step, got {nose_r}"
+        );
+
+        // 2. Truly short 0.05 mm step (< R0.2): body reaches, only segment length fails (Bug 1C).
+        let mut short_feats = stepped_od_features(0.05);
+        let short_res = select_tools(&mut short_feats, &config, &material, Some(&machine), &opts)
+            .expect("select_tools on 0.05 mm step");
+        assert_eq!(short_res.get("ok"), Some(&Value::Bool(false)));
+        let short_blocker = short_res["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["code"] == "profile_corner_tool_unavailable")
+            .expect("expected profile_corner_tool_unavailable for 0.05 mm step");
+        let short_msg = short_blocker["message"].as_str().unwrap();
+        assert!(
+            short_msg.contains("An insert body reaches the corner")
+                && short_msg.contains("shorter than the smallest available nose radius"),
+            "short-segment blocker must report segment-length limit, not body reach failure; got: {short_msg}"
+        );
+        assert!(
+            !short_msg.contains("no insert body reaches the corner"),
+            "short-segment blocker must not claim no insert body reaches the corner; got: {short_msg}"
+        );
+
+        // 3. Genuine body-unreachable corner (narrow 20-deg angled relief with 5 mm walls):
+        //    segment lengths are plenty (> 5 mm), so body collision genuinely blocks reach.
+        let mut narrow_feats = vec![
+            json_obj(json!({
+                "feature_id": "profile:section:0:1",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "side": "od",
+                "diameter_min_mm": 11.0,
+                "diameter_max_mm": 11.0,
+                "points_zr": [[0.0, 5.5], [-12.0, 5.5]]
+            })),
+            json_obj(json!({
+                "feature_id": "profile:section:0:2",
+                "recognition": "recognized",
+                "kind": "taper",
+                "side": "od",
+                "diameter_min_mm": 11.0,
+                "diameter_max_mm": 14.5,
+                "points_zr": [[-12.0, 5.5], [-7.301536896, 7.210100717]]
+            })),
+        ];
+        let narrow_res =
+            select_tools(&mut narrow_feats, &config, &material, Some(&machine), &opts)
+                .expect("select_tools on narrow 20-deg relief");
+        assert_eq!(narrow_res.get("ok"), Some(&Value::Bool(false)));
+        let narrow_blocker = narrow_res["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["code"] == "profile_corner_tool_unavailable")
+            .expect("expected profile_corner_tool_unavailable for narrow relief");
+        let narrow_msg = narrow_blocker["message"].as_str().unwrap();
+        assert!(
+            narrow_msg.contains("no insert body reaches the corner"),
+            "genuine body-unreachable corner must still report body reach failure; got: {narrow_msg}"
+        );
+    }
 }

@@ -185,6 +185,17 @@ pub fn corner_specs_for_tool(
         let d = m.0 * point.0 + m.1 * point.1 + supports[1];
         let centre = ((c * m.1 - d * n.1) / det, (n.0 * d - m.0 * c) / det);
 
+        let c_nom = n.0 * point.0 + n.1 * point.1 + radius;
+        let d_nom = m.0 * point.0 + m.1 * point.1 + radius;
+        let centre_nom = (
+            (c_nom * m.1 - d_nom * n.1) / det,
+            (n.0 * d_nom - m.0 * c_nom) / det,
+        );
+        let nom_feet = [
+            (centre_nom.0 - radius * n.0, centre_nom.1 - radius * n.1),
+            (centre_nom.0 - radius * m.0, centre_nom.1 - radius * m.1),
+        ];
+
         let mut feet: Vec<(f64, f64)> = Vec::with_capacity(2);
         for (normal, h) in normals.iter().zip(supports.iter()) {
             let raw_contacts: Vec<(f64, f64)> = polygon
@@ -210,11 +221,33 @@ pub fn corner_specs_for_tool(
             );
             feet.push((centre.0 + contact.0, centre.1 + contact.1));
         }
-        for (&foot, edge) in feet.iter().zip([a, b]) {
-            if dist2(foot, *point) > dist2(edge, *point) + 1e-8 {
-                return Err(ScError::ValueError(
-                    "insert nose radius does not fit the adjacent profile segment".to_string(),
-                ));
+        // The nominal nose arc is discretized as a circumscribed polygon (radius / cos(delta/2)),
+        // so its discrete support contact can drift slightly along a wall beyond the true
+        // nominal-circle tangent point. Reject only when the analytical nominal tangent itself
+        // exceeds the segment length or when the discrete contact lies outside circumscribed-polygon
+        // discretization slack; otherwise clamp discretization overshoot onto [point, edge] so
+        // region_polygon_zr stays bounded by the adjacent segment.
+        let discretization_slack =
+            (8.0 * radius * excess.max(0.0)).sqrt() + 4.0 * excess.max(0.0) / det.abs() + 1e-6;
+        for (idx, edge) in [a, b].into_iter().enumerate() {
+            let seg_len = dist2(edge, *point);
+            let foot = feet[idx];
+            let foot_dist = dist2(foot, *point);
+            if foot_dist > seg_len + 1e-8 {
+                let nom_foot = nom_feet[idx];
+                let nom_dist = dist2(nom_foot, *point);
+                if nom_dist > seg_len + 1e-6 || dist2(foot, nom_foot) > discretization_slack {
+                    return Err(ScError::ValueError(
+                        "insert nose radius does not fit the adjacent profile segment".to_string(),
+                    ));
+                }
+                if foot_dist > 0.0 {
+                    let scale = seg_len / foot_dist;
+                    feet[idx] = (
+                        point.0 + (foot.0 - point.0) * scale,
+                        point.1 + (foot.1 - point.1) * scale,
+                    );
+                }
             }
         }
         let in_fid = req_str(incoming, "feature_id")?;
@@ -1232,6 +1265,137 @@ mod tests {
         assert!(
             err.message().contains("internal corner angle is unresolved"),
             "hairpin fold-back must remain unresolved, got: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn pt010784_exact_0p20mm_step_with_r02_vbmt_passes_specs_validation_and_corner_region() {
+        crate::init_runtime_hooks();
+        let mut row: JsonMap<String, Value> = serde_json::from_value(json!({
+            "assembly_id": "od_cat_svubr2525m16_vbmt160402_m",
+            "role": "od_finish",
+            "holder_sku": "SVUBR-2525M-16",
+            "insert_code": "VBMT160402",
+            "insert_grade": "ISO M",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.2,
+            "kind": "nose"
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        row.insert("reference_point".to_string(), json!("nose_centre"));
+        let tool = adapt_tool(&row, "test", "iso_nominal", None, None);
+
+        // PT-010784 exact 0.20 mm OD step: Ø11.0 (R5.5) cylinder to Ø11.4 (R5.7) at Z = -12.0 mm.
+        let cyl: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:5",
+            "recognition": "recognized",
+            "kind": "cylinder",
+            "side": "od",
+            "face_ids": [5],
+            "points_zr": [[0.0, 5.5], [-12.0, 5.5]]
+        }))
+        .unwrap();
+        let wall: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:6",
+            "recognition": "recognized",
+            "kind": "plane",
+            "side": "radial_wall",
+            "face_ids": [6],
+            "points_zr": [[-12.0, 5.5], [-12.0, 5.7]]
+        }))
+        .unwrap();
+        let features = vec![cyl, wall];
+        let corners = (UPLOADED_TURNING_CORNER_HOOKS.get().unwrap().sharp_external_corners)(&features);
+        assert_eq!(corners.len(), 1);
+
+        let poly: Vec<(f64, f64)> = nom["cutting_polygon_zr_mm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+            .collect();
+        let excess = nom["polygon_excess_mm"].as_f64().unwrap();
+
+        let specs = corner_specs_for_tool(&corners, &poly, 0.2, 0.4, &tool.tool_id, excess)
+            .expect("exact 0.20 mm step must pass R0.2 VBMT without circumscribed-polygon overshoot");
+        assert_eq!(specs.len(), 1);
+
+        // Clamped foot[1] must stay bounded on the 0.20 mm wall at (-12.0, 5.7).
+        let region = pts_zr(&specs[0], "region_polygon_zr");
+        assert_eq!(region.len(), 4);
+        assert!(
+            dist2(region[3], (-12.0, 5.7)) <= 1e-9,
+            "clamped wall foot must land on (-12.0, 5.7), got {:?}",
+            region[3]
+        );
+        assert!(
+            dist2(region[3], region[0]) <= 0.2 + 1e-9,
+            "wall foot distance must not exceed 0.20 mm segment length"
+        );
+
+        let mut tools = IndexMap::new();
+        tools.insert(tool.tool_id.clone(), tool.clone());
+        let options: JsonMap<String, Value> =
+            serde_json::from_value(json!({"internal_corner_radius_max_mm": 0.4})).unwrap();
+        validate_corner_specs(&features, &specs, &tools, &options)
+            .expect("validate_corner_specs must accept the clamped PT-010784 corner spec");
+
+        // Verify corner_region succeeds cleanly against the actual revolved Ø11.0 -> Ø11.4 solid.
+        let profile_pts = vec![
+            (0.0, 0.0),
+            (0.0, 5.5),
+            (-12.0, 5.5),
+            (-12.0, 5.7),
+            (-20.0, 5.7),
+            (-20.0, 0.0),
+        ];
+        let target_sec = face(&profile_pts).expect("target profile face");
+        let target_shape = revolve_section(
+            &target_sec,
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0),
+        )
+        .expect("revolve target shaft");
+        let reg = corner_region(
+            &target_shape,
+            &specs[0],
+            &tool,
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0),
+        )
+        .expect("corner_region must succeed cleanly on PT-010784 0.20 mm step");
+        assert!(
+            !reg.IsNull(),
+            "corner_region must return a valid non-null corner residual solid"
+        );
+
+        // Negative guard: a truly shorter 0.15 mm step (< R0.2) must still fail closed.
+        let short_wall: JsonMap<String, Value> = serde_json::from_value(json!({
+            "feature_id": "profile:section:0:6",
+            "recognition": "recognized",
+            "kind": "plane",
+            "side": "radial_wall",
+            "face_ids": [6],
+            "points_zr": [[-12.0, 5.5], [-12.0, 5.65]]
+        }))
+        .unwrap();
+        let short_features = vec![features[0].clone(), short_wall];
+        let short_corners =
+            (UPLOADED_TURNING_CORNER_HOOKS.get().unwrap().sharp_external_corners)(&short_features);
+        let err = corner_specs_for_tool(&short_corners, &poly, 0.2, 0.4, &tool.tool_id, excess)
+            .unwrap_err();
+        assert!(
+            err.message()
+                .contains("insert nose radius does not fit the adjacent profile segment"),
+            "0.15 mm step must still fail segment-fit check, got: {}",
             err.message()
         );
     }
