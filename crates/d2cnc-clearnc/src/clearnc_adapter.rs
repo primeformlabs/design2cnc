@@ -1480,25 +1480,43 @@ fn normalize_mill_depth_ref(raw: &str) -> Option<String> {
     }
 }
 
-fn extract_snapshot_tools_by_id(state: &Value) -> HashMap<String, &serde_json::Map<String, Value>> {
-    let mut map: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
-    let mut collect_from = |arr: Option<&Vec<Value>>| {
+fn extract_snapshot_tools_by_id<'a>(
+    state: &'a Value,
+) -> HashMap<String, &'a serde_json::Map<String, Value>> {
+    fn collect_from<'a>(
+        map: &mut HashMap<String, &'a serde_json::Map<String, Value>>,
+        arr: Option<&'a Vec<Value>>,
+    ) {
         if let Some(tools) = arr {
             for item in tools {
                 if let Some(obj) = item.as_object() {
                     for key in ["assembly_id", "catalog_id", "id"] {
-                        if let Some(id) = obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(id) = obj
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             map.entry(id.to_string()).or_insert(obj);
                         }
                     }
                 }
             }
         }
-    };
-    collect_from(state.get("snapshot").and_then(|s| s.get("tools")).and_then(Value::as_array));
+    }
+
+    let mut map: HashMap<String, &'a serde_json::Map<String, Value>> = HashMap::new();
+    collect_from(
+        &mut map,
+        state
+            .get("snapshot")
+            .and_then(|s| s.get("tools"))
+            .and_then(Value::as_array),
+    );
     if let Some(parts) = state.get("parts").and_then(Value::as_array) {
         for part in parts {
             collect_from(
+                &mut map,
                 part.get("values")
                     .and_then(|v| v.get("snapshot"))
                     .and_then(|s| s.get("tools"))
