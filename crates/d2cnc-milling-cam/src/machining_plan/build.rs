@@ -3359,9 +3359,12 @@ impl MachiningGeometryPlanBuilder {
                         op.operation_type == "finish_envelope"
                             && get_str(&op.params, "face_selector") == Some("<Z")
                     });
+                    let top_alw = fitem(&datums, "top_cleanup_depth_mm").unwrap_or(0.0).max(0.0);
                     let mut template_for_opposite: Option<(MachiningPlanOperation, f64)> = None;
                     for &(idx, deepest) in &unreachable_indices {
-                        let safe_depth = py_max2(1.0, py_round(deepest - 1.0, 3));
+                        // Leave top facing allowance + 2.0 mm holder clearance above the stock top
+                        // so total immersion stays strictly within the owned tool's reach (CNC-M05).
+                        let safe_depth = py_max2(1.0, py_round(deepest - top_alw - 2.0, 3));
                         let env = &mut operations[idx];
                         set(&mut env.params, "depth", num_f(safe_depth));
                         set(&mut env.params, "two_sided", json!(true));
