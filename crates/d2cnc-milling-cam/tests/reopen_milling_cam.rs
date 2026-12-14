@@ -2515,5 +2515,38 @@ fn pt011908_true_closed_blind_pocket_and_trihedral_corner_remain_flagged_accurat
     assert_eq!(tri["made_radius_mm"], json!(5.0), "40 mm deep trihedral corner needs Ø10 (R5 mm): {tri}");
 }
 
+#[test]
+fn pt012492_boss_rejects_partial_outer_arc_cover_rim_and_keeps_full_boss() {
+    use d2cnc_milling_cam::milling_face_gaps::_boss;
+
+    let cover_arc = json!({
+        "id": "F1",
+        "type": "cylinder",
+        "axis": "z",
+        "material_side": "external",
+        "angular_span_deg": 62.0,
+        "area": 24.0 * 62.0_f64.to_radians() * 10.4,
+        "analytic_geometry": {"radius_mm": 24.0, "axis_origin_mm": [0.0, 0.0, 0.0]},
+        "bbox": {"x_min": -12.35, "x_max": 12.35, "y_min": 20.5, "y_max": 24.0, "z_min": 0.0, "z_max": 10.4},
+    });
+    assert!(
+        _boss(&cover_arc).unwrap().is_none(),
+        "partial outer cover arc must not be planned as a 360° Ø48 mm boss"
+    );
+
+    let full_boss = json!({
+        "id": "F2",
+        "type": "cylinder",
+        "axis": "x",
+        "material_side": "external",
+        "angular_span_deg": 360.0,
+        "area": 2.0 * std::f64::consts::PI * 7.0 * 10.0,
+        "analytic_geometry": {"radius_mm": 7.0, "axis_origin_mm": [55.0, 0.0, 10.0]},
+        "bbox": {"x_min": 50.0, "x_max": 60.0, "y_min": -7.0, "y_max": 7.0, "z_min": 3.0, "z_max": 17.0},
+    });
+    assert!(_boss(&full_boss).unwrap().is_some());
+}
+
+
 
 

@@ -339,6 +339,146 @@ pub fn _revolution_target(
             && (spindle_axis.2 - 1.0).abs() <= 1e-12)
 }
 
+/// True when two coaxial internal cylinder faces on the same line belong to separate blind holes
+/// facing opposite directions (separated by solid material with a closing flat floor or conical
+/// drill tip at the inner end of at least one hole), rather than seam-split or bore-interrupted
+/// pieces of one through hole.
+fn separated_blind_holes(
+    geometry: &StepGeometry,
+    faces_by_id: &BTreeMap<i64, &FaceFeature>,
+    adj: &BTreeMap<i64, BTreeSet<i64>>,
+    a: &FaceFeature,
+    b: &FaceFeature,
+    axis: (f64, f64, f64),
+    origin: (f64, f64, f64),
+) -> bool {
+    let axial_span = |fid: i64| -> Option<(f64, f64)> {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for p in face_vertices(geometry, fid) {
+            let t = _dot(_sub(p, origin), axis);
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    };
+    let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (axial_span(a.index), axial_span(b.index))
+    else {
+        return false;
+    };
+    let (left, left_hi, right, right_lo) = if a_hi < b_lo {
+        (a, a_hi, b, b_lo)
+    } else if b_hi < a_lo {
+        (b, b_hi, a, a_lo)
+    } else {
+        return false;
+    };
+    if right_lo - left_hi <= 1e-4 {
+        return false;
+    }
+    let has_inner_cap = |cyl: &FaceFeature, inner_t: f64, into_gap_sign: f64| -> bool {
+        let cyl_r = cyl.radius.unwrap_or(0.0);
+        let Some(neighbours) = adj.get(&cyl.index) else {
+            return false;
+        };
+        neighbours.iter().any(|nid| {
+            if *nid == a.index || *nid == b.index {
+                return false;
+            }
+            let Some(nb) = faces_by_id.get(nid) else {
+                return false;
+            };
+            match nb.surface_type.as_str() {
+                "plane" => {
+                    let parallel = nb
+                        .oriented_normal
+                        .is_some_and(|n| _dot(n, axis).abs() > 1.0 - 1e-6);
+                    if !parallel {
+                        return false;
+                    }
+                    let t = _dot(_sub(nb.center, origin), axis);
+                    if (t - inner_t).abs() > 1e-3 {
+                        return false;
+                    }
+                    let verts = face_vertices(geometry, nb.index);
+                    !verts.is_empty()
+                        && verts
+                            .iter()
+                            .all(|&p| _line_offset(origin, axis, p) <= cyl_r + 1e-2)
+                }
+                "cone" => {
+                    let coaxial_cone = nb
+                        .axis_direction
+                        .is_some_and(|d| _dot(d, axis).abs() > 1.0 - 1e-6)
+                        && nb
+                            .axis_origin
+                            .is_some_and(|o| _line_offset(origin, axis, o) < 1e-4);
+                    if !coaxial_cone {
+                        return false;
+                    }
+                    let Some((c_lo, c_hi)) = axial_span(nb.index) else {
+                        return false;
+                    };
+                    if into_gap_sign > 0.0 {
+                        c_lo >= inner_t - 1e-3 && c_hi > inner_t + 1e-4 && c_hi <= right_lo + 1e-3
+                    } else {
+                        c_hi <= inner_t + 1e-3 && c_lo < inner_t - 1e-4 && c_lo >= left_hi - 1e-3
+                    }
+                }
+                _ => false,
+            }
+        })
+    };
+    has_inner_cap(left, left_hi, 1.0) || has_inner_cap(right, right_lo, -1.0)
+}
+
+/// True when a planar face has no planar walls and every concave rising neighbour (`blends`) is a
+/// coaxial internal hole wall (or concentric fillet/chamfer transition) whose axis is perpendicular
+/// to the plane — i.e., a flat-bottomed blind hole floor or counterbore annular seat, never a
+/// milled flat or slot.
+fn is_hole_floor_or_counterbore_seat(
+    f_normal: (f64, f64, f64),
+    walls: &[&FaceFeature],
+    blends: &BTreeSet<i64>,
+    faces: &IndexMap<i64, &FaceFeature>,
+) -> bool {
+    if !walls.is_empty() || blends.is_empty() {
+        return false;
+    }
+    let mut ref_axis: Option<((f64, f64, f64), (f64, f64, f64))> = None;
+    let mut has_cylinder = false;
+    for bid in blends {
+        let Some(b) = faces.get(bid) else {
+            return false;
+        };
+        if b.orientation != 1
+            || !matches!(b.surface_type.as_str(), "cylinder" | "cone" | "torus")
+        {
+            return false;
+        }
+        let (Some(b_axis), Some(b_orig)) = (b.axis_direction, b.axis_origin) else {
+            return false;
+        };
+        if _dot(b_axis, f_normal).abs() <= 1.0 - 1e-6 {
+            return false;
+        }
+        if b.surface_type == "cylinder" {
+            has_cylinder = true;
+        }
+        match ref_axis {
+            None => ref_axis = Some((b_orig, b_axis)),
+            Some((r_orig, r_axis)) => {
+                if _dot(r_axis, b_axis).abs() <= 1.0 - 1e-6
+                    || _line_offset(r_orig, r_axis, b_orig) >= 1e-4
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    has_cylinder
+}
+
 // py: lathe_cam/milling_features.py::recognize_holes @ ff3d13f68bef
 pub fn recognize_holes(
     geometry: &StepGeometry,
@@ -348,8 +488,20 @@ pub fn recognize_holes(
     if _revolution_target(geometry, spindle_origin, spindle_axis) {
         return Vec::new();
     }
+    let faces_by_id: BTreeMap<i64, &FaceFeature> = geometry
+        .face_features
+        .iter()
+        .map(|f| (f.index, f))
+        .collect();
+    let mut adj: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for &(a, b) in &geometry.face_adjacency {
+        adj.entry(a).or_default().insert(b);
+        adj.entry(b).or_default().insert(a);
+    }
     // One hole can be several cylinder faces on one axis line: a seam split, a keyway ledge
     // (PT-002277: the M6 tap drill is 3 faces) or a cross hole through an axial bore. One row.
+    // Separate blind opposing holes on the same line (closed by a flat floor or drill-point cone
+    // facing solid material between them) remain distinct hole rows.
     let mut groups: Vec<Vec<&FaceFeature>> = Vec::new();
     for f in &geometry.face_features {
         if f.surface_type != "cylinder" || f.orientation != 1 {
@@ -377,6 +529,17 @@ pub fn recognize_holes(
             (g0_r - radius).abs() <= 1e-6
                 && _dot(g0_axis, axis).abs() > 1.0 - 1e-8
                 && _line_offset(g0_origin, g0_axis, origin) < 1e-6
+                && !g.iter().any(|member| {
+                    separated_blind_holes(
+                        geometry,
+                        &faces_by_id,
+                        &adj,
+                        member,
+                        f,
+                        g0_axis,
+                        g0_origin,
+                    )
+                })
         });
         if let Some(group) = found {
             group.push(f);
@@ -885,6 +1048,12 @@ pub fn recognize_flats_slots_pockets(
         // Only extreme planes and full annuli can be skipped before the wall
         // test. OD contact does not make a recessed end slot a turning shoulder.
         if is_axial && walls.is_empty() && blends.is_empty() {
+            continue;
+        }
+        // Flat-bottomed off-axis blind hole floors and counterbore annular seats have no planar
+        // walls and only coaxial internal hole wall(s) rising from them. They belong to their hole
+        // feature (recognize_holes), never as separate "flats" or "slots" (PT-012494).
+        if is_hole_floor_or_counterbore_seat(f_normal, &walls, &blends, &faces) {
             continue;
         }
         if kind == "flat" && walls.len() + blends.len() >= 3 {
@@ -2089,4 +2258,231 @@ pub fn _hex_socket_size(
         "depth_mm".to_string(),
         serde_json::json!(py_round(h_max, 6)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(
+        index: i64,
+        surface_type: &str,
+        orientation: i64,
+        center: (f64, f64, f64),
+        oriented_normal: Option<(f64, f64, f64)>,
+        axis_origin: Option<(f64, f64, f64)>,
+        axis_direction: Option<(f64, f64, f64)>,
+        radius: Option<f64>,
+    ) -> FaceFeature {
+        FaceFeature {
+            index,
+            surface_type: surface_type.to_string(),
+            area: 10.0,
+            center,
+            orientation,
+            normal: oriented_normal,
+            oriented_normal,
+            axis_origin,
+            axis_direction,
+            radius,
+            angular_span: None,
+            body_id: 0,
+            concave: None,
+            extrusion_direction: None,
+        }
+    }
+
+    fn edge(
+        index: i64,
+        curve_type: &str,
+        length: f64,
+        vertex_ids: Vec<i64>,
+        center: (f64, f64, f64),
+        radius: Option<f64>,
+        face_ids: Vec<i64>,
+    ) -> EdgeFeature {
+        EdgeFeature {
+            index,
+            curve_type: curve_type.to_string(),
+            length,
+            center,
+            orientation: 0,
+            vertex_ids,
+            face_ids,
+            radius,
+            body_ids: vec![0],
+            curve_origin: None,
+            curve_x_direction: None,
+            curve_y_direction: None,
+            parameter_range: None,
+            minor_radius: None,
+            convexity: None,
+            dihedral_deg: None,
+        }
+    }
+
+    #[test]
+    fn blind_hole_floor_and_counterbore_seat_are_not_flats() {
+        let mut faces: IndexMap<i64, &FaceFeature> = IndexMap::new();
+        let hole_cyl = face(
+            1,
+            "cylinder",
+            1,
+            (10.0, 0.0, 2.5),
+            None,
+            Some((10.0, 0.0, 0.0)),
+            Some((0.0, 0.0, 1.0)),
+            Some(0.8),
+        );
+        let seam_cyl_b = face(
+            2,
+            "cylinder",
+            1,
+            (10.0, 0.0, 2.5),
+            None,
+            Some((10.0, 0.0, 5.0)),
+            Some((0.0, 0.0, -1.0)),
+            Some(0.8),
+        );
+        let non_coaxial_cyl = face(
+            3,
+            "cylinder",
+            1,
+            (18.0, 0.0, 2.5),
+            None,
+            Some((18.0, 0.0, 0.0)),
+            Some((0.0, 0.0, 1.0)),
+            Some(2.0),
+        );
+        faces.insert(1, &hole_cyl);
+        faces.insert(2, &seam_cyl_b);
+        faces.insert(3, &non_coaxial_cyl);
+
+        // Single cylinder blind-hole floor (PT-012494 nose_cap 3x Ø1.6 mm flat-bottom holes)
+        let single_blend: BTreeSet<i64> = [1].into_iter().collect();
+        assert!(is_hole_floor_or_counterbore_seat(
+            (0.0, 0.0, 1.0),
+            &[],
+            &single_blend,
+            &faces
+        ));
+
+        // Seam-split coaxial hole cylinder (2 half-cylinders)
+        let split_blend: BTreeSet<i64> = [1, 2].into_iter().collect();
+        assert!(is_hole_floor_or_counterbore_seat(
+            (0.0, 0.0, 1.0),
+            &[],
+            &split_blend,
+            &faces
+        ));
+
+        // Two non-coaxial cylinders (e.g. curved-end pocket) must NOT be skipped
+        let two_center_blend: BTreeSet<i64> = [1, 3].into_iter().collect();
+        assert!(!is_hole_floor_or_counterbore_seat(
+            (0.0, 0.0, 1.0),
+            &[],
+            &two_center_blend,
+            &faces
+        ));
+    }
+
+    #[test]
+    fn opposing_blind_radial_holes_stay_separate_while_through_cross_hole_merges() {
+        // Build a synthetic Ø48 body (Z=0..40) with two opposing radial holes along X at Z=20:
+        // +X hole spans X=10.9..24.0 (closed by flat bottom F2 at X=10.9),
+        // -X hole spans X=-24.0..-10.9 (closed by flat bottom F3 at X=-10.9).
+        let mut geom = StepGeometry::new(PathBuf::new(), String::new());
+        geom.bounds_min = Some((-24.0, -24.0, 0.0));
+        geom.bounds_max = Some((24.0, 24.0, 40.0));
+        geom.face_features = vec![
+            face(
+                0,
+                "cylinder",
+                1,
+                (17.45, 0.0, 20.0),
+                None,
+                Some((0.0, 0.0, 20.0)),
+                Some((1.0, 0.0, 0.0)),
+                Some(1.65),
+            ),
+            face(
+                1,
+                "cylinder",
+                1,
+                (-17.45, 0.0, 20.0),
+                None,
+                Some((0.0, 0.0, 20.0)),
+                Some((1.0, 0.0, 0.0)),
+                Some(1.65),
+            ),
+            face(
+                2,
+                "plane",
+                0,
+                (10.9, 0.0, 20.0),
+                Some((1.0, 0.0, 0.0)),
+                None,
+                None,
+                None,
+            ),
+            face(
+                3,
+                "plane",
+                0,
+                (-10.9, 0.0, 20.0),
+                Some((-1.0, 0.0, 0.0)),
+                None,
+                None,
+                None,
+            ),
+        ];
+        geom.vertex_points.insert(1, (10.9, 1.65, 20.0));
+        geom.vertex_points.insert(2, (24.0, 1.65, 20.0));
+        geom.vertex_points.insert(3, (-10.9, 1.65, 20.0));
+        geom.vertex_points.insert(4, (-24.0, 1.65, 20.0));
+        geom.edge_features = vec![
+            edge(0, "line", 13.1, vec![1, 2], (17.45, 1.65, 20.0), None, vec![0]),
+            edge(
+                1,
+                "circle",
+                2.0 * PI * 1.65,
+                vec![1],
+                (10.9, 0.0, 20.0),
+                Some(1.65),
+                vec![0, 2],
+            ),
+            edge(2, "line", 13.1, vec![3, 4], (-17.45, 1.65, 20.0), None, vec![1]),
+            edge(
+                3,
+                "circle",
+                2.0 * PI * 1.65,
+                vec![3],
+                (-10.9, 0.0, 20.0),
+                Some(1.65),
+                vec![1, 3],
+            ),
+        ];
+        geom.face_edges.insert(0, vec![0, 1]);
+        geom.face_edges.insert(2, vec![1]);
+        geom.face_edges.insert(1, vec![2, 3]);
+        geom.face_edges.insert(3, vec![3]);
+        geom.face_adjacency = vec![(0, 2), (1, 3)];
+
+        let blind_rows = recognize_holes(&geom, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0));
+        assert_eq!(
+            blind_rows.len(),
+            2,
+            "two opposing blind radial holes must stay 2 distinct holes, got: {blind_rows:?}"
+        );
+
+        // Now remove the flat bottoms (simulating a through cross-hole crossing an axial bore):
+        // the two halves must merge back into 1 cross hole.
+        geom.face_adjacency.clear();
+        let through_rows = recognize_holes(&geom, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0));
+        assert_eq!(
+            through_rows.len(),
+            1,
+            "through cross-hole split by axial bore must merge into 1 row, got: {through_rows:?}"
+        );
+    }
 }
