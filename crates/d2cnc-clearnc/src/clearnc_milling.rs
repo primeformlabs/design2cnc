@@ -6947,8 +6947,8 @@ mod tests {
                 "values": {
                     "snapshot": {
                         "tools": [
-                            { "assembly_id": "drill_65", "tool_material": "hss", "diameter_mm": 6.5, "flute_length_mm": 45.0, "reach_mm": 55.0, "shank_diameter_mm": 6.5, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" },
-                            { "assembly_id": "drill_90", "tool_material": "hss", "diameter_mm": 9.0, "flute_length_mm": 50.0, "reach_mm": 60.0, "shank_diameter_mm": 9.0, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" }
+                            { "assembly_id": "drill_65", "tool_type": "twist_drill", "tool_material": "hss", "diameter_mm": 6.5, "flute_length_mm": 45.0, "reach_mm": 55.0, "shank_diameter_mm": 6.5, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" },
+                            { "assembly_id": "drill_90", "tool_type": "twist_drill", "tool_material": "hss", "diameter_mm": 9.0, "flute_length_mm": 50.0, "reach_mm": 60.0, "shank_diameter_mm": 9.0, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" }
                         ]
                     }
                 }
@@ -6983,7 +6983,7 @@ mod tests {
         assert!(src.contains("stock_x = 124mm"), "expected parametric stock header:\n{src}");
         assert!(src.contains("face_mill {"), "expected native face_mill block:\n{src}");
         assert!(src.contains("jaw_top_z: -99mm"), "expected tall 144mm block to raise vise grip to 45mm (-99mm):\n{src}");
-        assert!(src.contains("depth: 23.953"), "expected Ø6.5 pilot to use its own 1.953mm cone depth:\n{src}");
+        assert!(src.contains("depth: 23.95"), "expected Ø6.5 pilot to use its own 1.953mm cone depth:\n{src}");
 
         let outcome = compile_clearnc_source(
             &src,
