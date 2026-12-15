@@ -2203,10 +2203,29 @@ fn lower_toolpath_to_op(
                 true,
             ) {
                 let step_over = extract_calibrated_step_over(tp, &moves, tool.dia_mm * 0.45);
-                let (strategy, micro_lift_mm, max_engagement_pct, chip_thinning) =
+                let bounds_opt = contour_bounds_xy(&contour);
+                let (mut strategy, mut micro_lift_mm, mut max_engagement_pct, mut chip_thinning) =
                     resolve_pocket_adaptive_params(tp, ctx.material, tool.dia_mm, step_over);
+                // Trochoidal / adaptive clearing requires >= 1.45x cutter diameter radial room;
+                // tight slot-like pockets (e.g. 20mm wide with Ø16mm endmill) use standard
+                // offset contour clearing so entry arcs never encroach on narrow pocket walls.
+                let has_explicit_strategy = tp
+                    .get("op_params")
+                    .and_then(|p| p.get("strategy"))
+                    .and_then(Value::as_str)
+                    .is_some();
+                if !has_explicit_strategy
+                    && matches!(strategy.as_deref(), Some("adaptive" | "hem"))
+                    && bounds_opt
+                        .is_some_and(|(x0, x1, y0, y1)| (x1 - x0).min(y1 - y0) < tool.dia_mm * 1.45)
+                {
+                    strategy = None;
+                    micro_lift_mm = None;
+                    max_engagement_pct = None;
+                    chip_thinning = None;
+                }
 
-                if let Some(bounds_xy) = contour_bounds_xy(&contour) {
+                if let Some(bounds_xy) = bounds_opt {
                     let cname = format!("s{}_op{}_pocket", ctx.setup_index + 1, op_idx + 1);
                     let inames: Vec<String> = (0..islands.len())
                         .map(|i| {
