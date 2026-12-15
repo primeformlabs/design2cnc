@@ -1750,6 +1750,7 @@ pub fn _shaft_features(
         let mut nominal = JsonMap::new();
         for k in [
             "offset_mm",
+            "phase_deg",
             "diameter_mm",
             "length_mm",
             "width_mm",
@@ -1759,6 +1760,9 @@ pub fn _shaft_features(
             "handedness",
             "form",
             "standard",
+            "bore_diameter_mm",
+            "flat_distance_mm",
+            "across_flat_mm",
         ] {
             if let Some(v) = operation.get(k) {
                 nominal.insert(k.to_string(), v.clone());

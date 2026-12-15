@@ -32,6 +32,7 @@ use crate::rolled_shell::{
     rolled_manufacturing_plan, rolled_sheet_analysis, rolled_shell_evidence, rolled_unfold_result,
 };
 use crate::section::{section_manufacturing_plan, section_profile_evidence};
+use crate::eccentric_turning::eccentric_turning_evidence;
 use crate::shaft_routing::shaft_routing_evidence;
 use crate::sheet_metal::{analyze_sheet_metal, SHEET_METAL_ANALYSIS_VERSION};
 use crate::sheet_tolerances::BEND_SKIN_TOLERANCE_MM;
@@ -49,7 +50,7 @@ use crate::tolerance_questions::{
 };
 use crate::unfold_test::run_unfold_test;
 
-pub const ENGINE_VERSION: &str = "0.8.27";
+pub const ENGINE_VERSION: &str = "0.8.28";
 
 // One part per STEP file: D2O splits assemblies and sends each part on its own.
 pub const MULTIPLE_PARTS_CODE: &str = "multiple_parts_not_supported";
@@ -81,10 +82,14 @@ pub fn algorithm_config() -> JsonMap<String, Value> {
     );
 
     let mut cfg = JsonMap::new();
-    cfg.insert("implementation_revision".to_string(), Value::from(45));
+    cfg.insert("implementation_revision".to_string(), Value::from(46));
     cfg.insert(
         "shaft_routing".to_string(),
         Value::String("two_journals_complete_face_partition/v2".to_string()),
+    );
+    cfg.insert(
+        "eccentric_turning".to_string(),
+        Value::String(crate::eccentric_turning::VERSION.to_string()),
     );
     cfg.insert(
         "cross_hole_routing".to_string(),
@@ -1136,6 +1141,65 @@ pub fn classify_geometry(
         );
         return build_fn(
             Some(ProcessFamily::TURN_MILL),
+            Some(conf),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            Some(spin_details.clone()),
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+    }
+
+    if let Some(eccentric) = eccentric_turning_evidence(geometry, &threads_vec) {
+        // The same evidence key: the manufacturing plan and feature register read its operations.
+        spin_details.insert(
+            "shaft_routing_evidence".to_string(),
+            Value::Object(eccentric.clone()),
+        );
+        let milled = eccentric
+            .get("secondary_operations")
+            .and_then(Value::as_array)
+            .map_or(false, |ops| {
+                ops.iter()
+                    .any(|op| op.get("machine_role").and_then(Value::as_str) == Some("vmc"))
+            });
+        let family = if milled {
+            ProcessFamily::TURN_MILL
+        } else {
+            ProcessFamily::TURNING
+        };
+        let conf = eccentric
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let method = eccentric
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        candidates.push(Value::Object(_candidate(family, conf, &method)));
+        let mut extra = JsonMap::new();
+        extra.insert(
+            "family".to_string(),
+            Value::String(family.as_str().to_string()),
+        );
+        extra.insert("evidence".to_string(), Value::Object(eccentric));
+        debug.add(
+            "classifier",
+            if milled {
+                "Parallel offset axes are eccentric turning setups with secondary milling"
+            } else {
+                "Parallel offset axes are eccentric turning setups"
+            },
+            Some(extra),
+        );
+        return build_fn(
+            Some(family),
             Some(conf),
             ClassificationStatus::CLASSIFIED,
             candidates,

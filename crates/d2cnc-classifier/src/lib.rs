@@ -117,6 +117,7 @@ pub mod cross_hole_routing;
 pub mod cut_clearance;
 pub mod debug_log;
 pub mod dxf_hole_overrides;
+pub mod eccentric_turning;
 pub mod edge_convexity;
 pub mod edm;
 pub mod edm_features;
@@ -150,7 +151,7 @@ pub mod through_profile;
 pub mod tolerance_questions;
 pub mod unfold_test;
 
-// Re-exports matching `classifier/__init__.py::__all__` (T0, version 0.8.24) + zero-copy SolidCore entry points.
+// Re-exports matching `classifier/__init__.py::__all__` (T0, version 0.8.28) + zero-copy SolidCore entry points.
 pub use classifier::{
     classify_family_with_mfg_model, classify_geometry, classify_solidcore_brep,
     classify_solidcore_brep_with_step_bytes, classify_step_file, classify_with_mfg_model,
@@ -164,3 +165,5 @@ pub use models::{ClassificationResult, ClassificationStatus, ProcessFamily, Step
 
 #[cfg(test)]
 mod solidcore_tests;
+#[cfg(test)]
+mod eccentric_turning_tests;

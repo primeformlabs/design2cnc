@@ -40,7 +40,7 @@ pub const SHARED_KEYS: [&str; 10] = [
 ];
 
 // Steps 2 to 7: every family except section (a section part returns at step 1).
-pub const CHAIN_KEYS: [&str; 23] = [
+pub const CHAIN_KEYS: [&str; 24] = [
     "rolled_shell",
     "sheet_metal_unfold",
     "sheet_coverage_threshold",
@@ -49,6 +49,7 @@ pub const CHAIN_KEYS: [&str; 23] = [
     "machined_plate",
     "bar_stock_routing",
     "shaft_routing",
+    "eccentric_turning",
     "cross_hole_routing",
     "spin_method",
     "spin_prefilter",

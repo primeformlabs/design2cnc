@@ -385,6 +385,7 @@ pub fn turn_mill_milling(
         }
     }
     let mut candidates: IndexMap<String, Option<IndexSet<i64>>> = IndexMap::new();
+    let mut lathe_work: IndexSet<String> = IndexSet::new();
     for operation in _operations(classification) {
         if matches!(
             operation.get("process_family").and_then(|v| v.as_str()),
@@ -421,6 +422,9 @@ pub fn turn_mill_milling(
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
                     .unwrap_or_default();
+                if issue.get("machine_role").and_then(|v| v.as_str()) == Some("lathe") {
+                    lathe_work.insert(issue_id.clone());
+                }
                 candidates.insert(issue_id, Some(face_set));
             }
         }
@@ -435,7 +439,7 @@ pub fn turn_mill_milling(
                 named_faces.insert(f);
             }
         }
-        if _turned_hole(register.get(feature_id), axis.as_ref()) {
+        if lathe_work.contains(feature_id) || _turned_hole(register.get(feature_id), axis.as_ref()) {
             continue;
         }
         if let Some(faces) = faces_opt {

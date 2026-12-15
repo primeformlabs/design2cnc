@@ -238,6 +238,10 @@ pub fn build_manufacturing_plan(
                 );
                 issue.insert("edge_ids".to_string(), Value::Array(Vec::new()));
                 issue.insert("alternatives".to_string(), Value::Array(Vec::new()));
+                // An eccentric setup is lathe work; the process routes keep it off the milling step.
+                if let Some(role) = operation.get("machine_role").filter(|v| !v.is_null()) {
+                    issue.insert("machine_role".to_string(), role.clone());
+                }
                 issues.push(issue);
             }
         }
