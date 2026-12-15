@@ -122,6 +122,32 @@ pub struct ClearncMfgBridge {
     pub contours: Vec<ClearncContour2D>,
 }
 
+impl ClearncMfgBridge {
+    /// Translate all 3D contour origins by `delta_mm` (for example `-raw_part_center_mm` to align
+    /// raw STEP B-Rep contours 1:1 with `d2cnc-milling-cam`'s centered `part_mm` coordinate frame).
+    /// Local 2D vertices (`outer`, `islands`) are already relative to `origin_mm`, so shifting
+    /// `origin_mm` moves every polygon and arc bulge losslessly.
+    pub fn translated(&self, delta_mm: [f64; 3]) -> Self {
+        let mut out = self.clone();
+        if delta_mm[0].abs() <= 1e-9 && delta_mm[1].abs() <= 1e-9 && delta_mm[2].abs() <= 1e-9 {
+            return out;
+        }
+        for c in &mut out.contours {
+            c.origin_mm = round_vec3([
+                c.origin_mm[0] + delta_mm[0],
+                c.origin_mm[1] + delta_mm[1],
+                c.origin_mm[2] + delta_mm[2],
+            ]);
+            let proj = dot(c.origin_mm, c.approach_dir);
+            c.floor_z_mm = match c.kind.as_str() {
+                "raised_boss" | "through_cutout" => round3(proj - c.depth_mm),
+                _ => round3(proj),
+            };
+        }
+        out
+    }
+}
+
 impl MfgPartModel {
     /// Extract ClearNC pattern hints (`apply` / `macro`), `Contains` machining precedence order,
     /// and exact 2D polygon+arc contours for milling pockets, slots, cutouts, and bosses.
@@ -846,6 +872,17 @@ mod tests {
                     "expected CCW quarter-circle bulge ~{expected_bulge:.6}, got {b:.6}"
                 );
             }
+        }
+
+        // 4. `translated()` shifts raw STEP contour origins into centered `part_mm` cleanly.
+        let shifted = bridge.translated([-10.0, 5.0, -3.0]);
+        assert_eq!(shifted.contours.len(), bridge.contours.len());
+        for (orig, mov) in bridge.contours.iter().zip(shifted.contours.iter()) {
+            assert!((mov.origin_mm[0] - (orig.origin_mm[0] - 10.0)).abs() < 1e-2);
+            assert!((mov.origin_mm[1] - (orig.origin_mm[1] + 5.0)).abs() < 1e-2);
+            assert!((mov.origin_mm[2] - (orig.origin_mm[2] - 3.0)).abs() < 1e-2);
+            assert_eq!(mov.outer, orig.outer);
+            assert_eq!(mov.islands, orig.islands);
         }
     }
 

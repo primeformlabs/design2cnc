@@ -523,7 +523,13 @@ fn run_milling_oneshot(
     let tool_dias = setup.tool_diameters.clone();
     let cfg = MillingPlanConfig::new(setup);
     let planned = session.plan_milling(&cfg)?;
-    let bridge = session.clearnc_mfg_bridge();
+    // Align raw STEP B-Rep contours into `d2cnc-milling-cam`'s centered `part_mm` coordinate
+    // frame so non-origin-centered STEP files lower pockets, cutouts, slots, and bosses to
+    // native ClearNC `pocket` / `rest_pocket` / `profile_*` ops with exact B-Rep arcs.
+    let bridge = match session.raw_part_center_mm() {
+        Some(c) => session.clearnc_mfg_bridge().translated([-c[0], -c[1], -c[2]]),
+        None => session.clearnc_mfg_bridge(),
+    };
     let plan = translate_milling_to_clearnc(
         &planned.program,
         part_name,
