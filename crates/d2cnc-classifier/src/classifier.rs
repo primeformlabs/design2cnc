@@ -50,7 +50,7 @@ use crate::tolerance_questions::{
 };
 use crate::unfold_test::run_unfold_test;
 
-pub const ENGINE_VERSION: &str = "0.8.29";
+pub const ENGINE_VERSION: &str = "0.8.30";
 
 // One part per STEP file: D2O splits assemblies and sends each part on its own.
 pub const MULTIPLE_PARTS_CODE: &str = "multiple_parts_not_supported";
@@ -82,7 +82,7 @@ pub fn algorithm_config() -> JsonMap<String, Value> {
     );
 
     let mut cfg = JsonMap::new();
-    cfg.insert("implementation_revision".to_string(), Value::from(47));
+    cfg.insert("implementation_revision".to_string(), Value::from(48));
     cfg.insert(
         "shaft_routing".to_string(),
         Value::String("two_journals_complete_face_partition/v2".to_string()),
@@ -2575,32 +2575,119 @@ pub fn _through_sheet_profile_cuts(
         return false;
     };
     let sheet_thickness = dimensions[0].min(dimensions[1]).min(dimensions[2]);
+    if sheet_thickness <= 0.0 {
+        return false;
+    }
+    let plate_span = crate::boundary_extent::boundary_interval(geometry, normal, None).or_else(
+        || {
+            let (Some(bmin), Some(bmax)) = (geometry.bounds_min, geometry.bounds_max) else {
+                return None;
+            };
+            let lo = normal.0 * bmin.0 + normal.1 * bmin.1 + normal.2 * bmin.2;
+            let hi = normal.0 * bmax.0 + normal.1 * bmax.1 + normal.2 * bmax.2;
+            Some((lo.min(hi), lo.max(hi)))
+        },
+    );
+    let end_tol = (sheet_thickness * 0.05).max(1e-3);
+
     for feature in features {
-        if feature.get("kind").and_then(Value::as_str) != Some("non_coaxial_internal_cylinder") {
-            return false;
-        }
-        let Some(direction) = vec3_from_val(feature.get("axis_direction")) else {
-            return false;
-        };
-        let Some(diameter) = feature
-            .get("diameter_mm")
-            .and_then(Value::as_f64)
-            .filter(|&d| d != 0.0)
-        else {
-            return false;
-        };
-        let Some(area) = feature.get("area").and_then(Value::as_f64) else {
-            return false;
-        };
-        let alignment =
-            (normal.0 * direction.0 + normal.1 * direction.1 + normal.2 * direction.2).abs();
-        let wall_height = area / (std::f64::consts::PI * diameter);
-        if alignment < 1.0 - 1e-5 {
-            return false;
-        }
-        if sheet_thickness <= 0.0 || (wall_height - sheet_thickness).abs() / sheet_thickness > 0.15
-        {
-            return false;
+        let kind = feature.get("kind").and_then(Value::as_str);
+        let face_opt = feature.get("face").and_then(Value::as_i64).and_then(|idx| {
+            if idx >= 0 {
+                if let Some(f) = geometry.face_features.get(idx as usize) {
+                    if f.index == idx {
+                        return Some(f);
+                    }
+                }
+            }
+            geometry.face_features.iter().find(|f| f.index == idx)
+        });
+
+        match kind {
+            Some("non_coaxial_internal_cylinder") => {
+                let Some(direction) = vec3_from_val(feature.get("axis_direction"))
+                    .or_else(|| face_opt.and_then(|f| f.axis_direction))
+                else {
+                    return false;
+                };
+                let alignment = (normal.0 * direction.0
+                    + normal.1 * direction.1
+                    + normal.2 * direction.2)
+                    .abs();
+                if alignment < 1.0 - 1e-5 {
+                    return false;
+                }
+                // Prefer exact axial span when face geometry is available so partial-arc through
+                // cutouts (e.g. 180° stadium slot ends, 90° corner fillets, split STEP cylinders)
+                // pass while blind holes and stepped counterbores are rejected.
+                let span_ok = face_opt
+                    .and_then(|face| face_interval(geometry, face, normal))
+                    .and_then(|(f_lo, f_hi)| {
+                        let (p_lo, p_hi) = plate_span?;
+                        let height = f_hi - f_lo;
+                        Some(
+                            (height - sheet_thickness).abs() / sheet_thickness <= 0.15
+                                && (f_lo - p_lo).abs() <= end_tol
+                                && (f_hi - p_hi).abs() <= end_tol,
+                        )
+                    });
+                if let Some(ok) = span_ok {
+                    if !ok {
+                        return false;
+                    }
+                    continue;
+                }
+                let Some(diameter) = feature
+                    .get("diameter_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&d| d != 0.0)
+                else {
+                    return false;
+                };
+                let Some(area) = feature.get("area").and_then(Value::as_f64) else {
+                    return false;
+                };
+                let arc_length = match face_opt.and_then(|f| f.angular_span) {
+                    Some(span) if span.is_finite() && span > 1e-6 => 0.5 * diameter * span,
+                    _ => std::f64::consts::PI * diameter,
+                };
+                let wall_height = area / arc_length;
+                if (wall_height - sheet_thickness).abs() / sheet_thickness > 0.15 {
+                    return false;
+                }
+            }
+            Some("axial_side_flat") => {
+                let Some(face) = face_opt else {
+                    return false;
+                };
+                if face.surface_type != "plane" {
+                    return false;
+                }
+                let Some(face_normal) = face.normal else {
+                    return false;
+                };
+                let alignment = (normal.0 * face_normal.0
+                    + normal.1 * face_normal.1
+                    + normal.2 * face_normal.2)
+                    .abs();
+                if alignment > 1e-5 {
+                    return false;
+                }
+                let Some((p_lo, p_hi)) = plate_span else {
+                    return false;
+                };
+                let Some((f_lo, f_hi)) = face_interval(geometry, face, normal) else {
+                    return false;
+                };
+                let height = f_hi - f_lo;
+                if (height - sheet_thickness).abs() / sheet_thickness > 0.15
+                    || (f_lo - p_lo).abs() > end_tol
+                    || (f_hi - p_hi).abs() > end_tol
+                {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
     true

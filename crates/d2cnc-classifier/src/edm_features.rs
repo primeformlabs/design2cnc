@@ -1917,6 +1917,15 @@ pub fn _ring_patterns(
         }
         let mut member_ids: Vec<i64> = members.iter().map(|f| f.index).collect();
         member_ids.sort();
+        let member_set: BTreeSet<i64> = member_ids.iter().copied().collect();
+        if crate::spin_test::_is_closed_interior_cutout_ring(
+            geometry,
+            origin,
+            direction,
+            &member_set,
+        ) {
+            continue;
+        }
         let span = _extent(&_face_points(geometry, &member_ids), direction);
         let mut m = JsonMap::new();
         m.insert(
@@ -2027,6 +2036,15 @@ pub fn _teeth(
         };
         let mut face_ids: Vec<i64> = raw_fids.iter().filter_map(|v| v.as_i64()).collect();
         face_ids.sort();
+        let face_set: BTreeSet<i64> = face_ids.iter().copied().collect();
+        if crate::spin_test::_is_closed_interior_cutout_ring(
+            geometry,
+            origin,
+            direction,
+            &face_set,
+        ) {
+            continue;
+        }
         let span = _extent(&_face_points(geometry, &face_ids), direction);
         let region = _tooth_region(geometry, &pattern, direction);
         let region_vec: Vec<i64> = region.iter().copied().collect();

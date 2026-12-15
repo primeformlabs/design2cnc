@@ -486,10 +486,36 @@ pub fn _repeating_pattern(
     }
 
     let mut rings: Vec<(i64, Vec<(f64, &FaceFeature, f64)>)> = Vec::new();
+    let mesh_opt = part_mesh(geometry, false);
+    let heights_opt: Option<Vec<f64>> = mesh_opt.as_ref().map(|m| {
+        let dn = _dot(direction, direction).sqrt();
+        let d = if dn > 1e-12 {
+            [direction.0 / dn, direction.1 / dn, direction.2 / dn]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        m.heights(d)
+    });
+    let mut section_cache: BTreeMap<i64, crate::mesh2d::SectionResult> = BTreeMap::new();
     for (_, mut members) in groups {
         members = py_sorted_by_key(members, |item| PyFloat(item.0), false);
         let angles: Vec<f64> = members.iter().map(|item| item.0).collect();
         if let Some(count) = _angular_repeat_count(&angles) {
+            let ring_face_ids: BTreeSet<i64> = members.iter().map(|item| item.1.index).collect();
+            let mesh_ctx = match (&mesh_opt, &heights_opt) {
+                (Some(m), Some(h)) => Some((m.as_ref(), h.as_slice())),
+                _ => None,
+            };
+            if _is_closed_interior_cutout_ring_with_mesh(
+                geometry,
+                origin,
+                direction,
+                &ring_face_ids,
+                mesh_ctx,
+                &mut section_cache,
+            ) {
+                continue;
+            }
             rings.push((count, members));
         }
     }
@@ -730,6 +756,330 @@ pub fn _repeating_pattern(
         );
     }
     Some(row)
+}
+
+fn _point_in_polygon(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let (px, py) = (pt[0], pt[1]);
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn _loop_bbox(poly: &[[f64; 2]]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in poly {
+        if x < min_x {
+            min_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+fn _bbox_contains(outer: [f64; 4], inner: [f64; 4], tol: f64) -> bool {
+    outer[0] <= inner[0] + tol
+        && outer[1] <= inner[1] + tol
+        && outer[2] >= inner[2] - tol
+        && outer[3] >= inner[3] - tol
+}
+
+fn _face_by_id(geometry: &StepGeometry, face_id: i64) -> Option<&FaceFeature> {
+    if face_id >= 0 {
+        if let Some(f) = geometry.face_features.get(face_id as usize) {
+            if f.index == face_id {
+                return Some(f);
+            }
+        }
+    }
+    geometry.face_features.iter().find(|f| f.index == face_id)
+}
+
+fn _face_axial_midpoint(
+    geometry: &StepGeometry,
+    face_id: i64,
+    dir: (f64, f64, f64),
+) -> Option<f64> {
+    let mut z_lo = f64::INFINITY;
+    let mut z_hi = f64::NEG_INFINITY;
+    if let Some(edge_ids) = geometry.face_edges.get(&face_id) {
+        for &eid in edge_ids {
+            if let Some(edge) = geometry.edge_features.get(eid as usize) {
+                for &vid in &edge.vertex_ids {
+                    if let Some(&pt) = geometry.vertex_points.get(&vid) {
+                        let z = _dot(pt, dir);
+                        if z < z_lo {
+                            z_lo = z;
+                        }
+                        if z > z_hi {
+                            z_hi = z;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if z_lo.is_finite() && z_hi.is_finite() {
+        return Some(0.5 * (z_lo + z_hi));
+    }
+    _face_by_id(geometry, face_id).map(|f| _dot(f.center, dir))
+}
+
+/// Returns `true` when a repeating angular ring of `face_ids` around `(origin, direction)` is
+/// proven to belong to closed interior cutouts strictly inside surrounding solid material (such as
+/// vent slots, lightening windows, or bolt-circle slots inside an unbroken outer rim) rather than
+/// external gear/sprocket/knurl teeth (1 outer boundary loop enclosing the axis), internal
+/// gear/spline teeth (1 inner bore loop enclosing the axis), or protruding axial face/dog-clutch
+/// teeth (solid islands with even nesting depth).
+pub fn _is_closed_interior_cutout_ring(
+    geometry: &StepGeometry,
+    origin: (f64, f64, f64),
+    direction: (f64, f64, f64),
+    face_ids: &BTreeSet<i64>,
+) -> bool {
+    let d_norm = _dot(direction, direction).sqrt();
+    if d_norm <= 1e-12 || face_ids.len() < 6 {
+        return false;
+    }
+    let dir = (direction.0 / d_norm, direction.1 / d_norm, direction.2 / d_norm);
+    let mesh_opt = part_mesh(geometry, false);
+    let heights_opt = mesh_opt
+        .as_ref()
+        .map(|m| m.heights([dir.0, dir.1, dir.2]));
+    let mesh_ctx = match (&mesh_opt, &heights_opt) {
+        (Some(m), Some(h)) => Some((m.as_ref(), h.as_slice())),
+        _ => None,
+    };
+    let mut cache: BTreeMap<i64, crate::mesh2d::SectionResult> = BTreeMap::new();
+    _is_closed_interior_cutout_ring_with_mesh(geometry, origin, dir, face_ids, mesh_ctx, &mut cache)
+}
+
+pub(crate) fn _is_closed_interior_cutout_ring_with_mesh(
+    geometry: &StepGeometry,
+    origin: (f64, f64, f64),
+    direction: (f64, f64, f64),
+    face_ids: &BTreeSet<i64>,
+    mesh_and_heights: Option<(&crate::mesh2d::PartMesh, &[f64])>,
+    section_cache: &mut BTreeMap<i64, crate::mesh2d::SectionResult>,
+) -> bool {
+    if face_ids.len() < 6 {
+        return false;
+    }
+    let d_norm = _dot(direction, direction).sqrt();
+    if d_norm <= 1e-12 {
+        return false;
+    }
+    let dir = (direction.0 / d_norm, direction.1 / d_norm, direction.2 / d_norm);
+
+    if let Some((mesh, heights)) = mesh_and_heights {
+        let Some(&first_fid) = face_ids.iter().next() else {
+            return false;
+        };
+        let Some(z_level) = _face_axial_midpoint(geometry, first_fid, dir) else {
+            return false;
+        };
+        if !z_level.is_finite() {
+            return false;
+        }
+        let z_key = py_round0(z_level * 1e4).unwrap_or(0);
+        let (loops, chains, loop_faces) = section_cache.entry(z_key).or_insert_with(|| {
+            mesh.section(
+                [origin.0, origin.1, origin.2],
+                [dir.0, dir.1, dir.2],
+                z_level,
+                Some(heights),
+            )
+        });
+
+        // Open chains touching the pattern indicate an incomplete slice; fail closed (keep pattern).
+        if chains
+            .iter()
+            .any(|(_, cfaces)| cfaces.iter().any(|f| face_ids.contains(f)))
+        {
+            return false;
+        }
+
+        let matching_indices: Vec<usize> = loop_faces
+            .iter()
+            .enumerate()
+            .filter(|(_, lfaces)| lfaces.iter().any(|f| face_ids.contains(f)))
+            .map(|(i, _)| i)
+            .collect();
+
+        // External gears, internal gears/splines, sprockets, ratchets, and knurls all place their
+        // teeth on a single connected boundary loop (or at most 2 coaxial loops), never >= 6
+        // separate closed loops.
+        if matching_indices.len() < 6 {
+            return false;
+        }
+
+        let bboxes: Vec<[f64; 4]> = loops.iter().map(|lp| _loop_bbox(lp)).collect();
+        for &idx in &matching_indices {
+            let lp = &loops[idx];
+            if lp.len() < 3 {
+                return false;
+            }
+            // Internal gear/spline bore loops enclose the rotational axis (0, 0).
+            if _point_in_polygon([0.0, 0.0], lp) {
+                return false;
+            }
+            // Count strictly enclosing loops in the 2D section: odd nesting depth means a void
+            // hole surrounded on all sides by solid material; even nesting depth means a solid
+            // outer boundary or protruding axial tooth island (e.g. dog clutch / face gear).
+            let pt = lp[0];
+            let mut nesting_depth: usize = 0;
+            for other in 0..loops.len() {
+                if other == idx {
+                    continue;
+                }
+                if _bbox_contains(bboxes[other], bboxes[idx], 1e-5)
+                    && _point_in_polygon(pt, &loops[other])
+                {
+                    nesting_depth += 1;
+                }
+            }
+            if nesting_depth % 2 == 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Topological fallback when no B-Rep mesh is attached (e.g. face-only synthetic tests):
+    // require >= 6 disconnected side-wall components AND an unbroken 360° coaxial outer rim
+    // strictly outside the pattern's radial extent at the same axial station.
+    let mut adj: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let is_wall_face = |fid: i64| -> bool {
+        let Some(f) = _face_by_id(geometry, fid) else {
+            return false;
+        };
+        if f.surface_type == "plane"
+            && f.normal
+                .is_some_and(|n| _dot(n, dir).abs() > 1.0 - 1e-4)
+        {
+            return false;
+        }
+        if f.surface_type == "cylinder"
+            && f.angular_span.unwrap_or(0.0) >= 2.0 * PI - 0.01
+            && f.axis_origin.is_some()
+            && f.axis_direction.is_some()
+        {
+            return false;
+        }
+        true
+    };
+    for &(a, b) in &geometry.face_adjacency {
+        if is_wall_face(a) && is_wall_face(b) {
+            adj.entry(a).or_default().push(b);
+            adj.entry(b).or_default().push(a);
+        }
+    }
+    let mut visited: BTreeSet<i64> = BTreeSet::new();
+    let mut component_count: usize = 0;
+    for &seed in face_ids {
+        if visited.contains(&seed) {
+            continue;
+        }
+        component_count += 1;
+        let mut stack = vec![seed];
+        visited.insert(seed);
+        while let Some(curr) = stack.pop() {
+            if let Some(nbrs) = adj.get(&curr) {
+                for &nxt in nbrs {
+                    if visited.insert(nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+    }
+    if component_count < 6 {
+        return false;
+    }
+
+    let tol = (_bounds_diagonal(geometry) * 1e-4).max(1e-3);
+    let mut max_pattern_r: f64 = 0.0;
+    let mut z_lo = f64::INFINITY;
+    let mut z_hi = f64::NEG_INFINITY;
+    for &fid in face_ids {
+        if let Some(f) = _face_by_id(geometry, fid) {
+            let delta = (
+                f.center.0 - origin.0,
+                f.center.1 - origin.1,
+                f.center.2 - origin.2,
+            );
+            let z = _dot(delta, dir);
+            let r = ((delta.0 - z * dir.0).powi(2)
+                + (delta.1 - z * dir.1).powi(2)
+                + (delta.2 - z * dir.2).powi(2))
+            .sqrt()
+                + f.radius.unwrap_or(0.0);
+            max_pattern_r = max_pattern_r.max(r);
+            let abs_z = _dot(f.center, dir);
+            z_lo = z_lo.min(abs_z);
+            z_hi = z_hi.max(abs_z);
+        }
+    }
+    let z_mid = 0.5 * (z_lo + z_hi);
+    let axis_cand = AxisCandidate {
+        label: String::new(),
+        score: 0.0,
+        origin: Some(origin),
+        direction: Some(dir),
+    };
+    let mut outer_rim_span_by_r: BTreeMap<i64, f64> = BTreeMap::new();
+    for f in &geometry.face_features {
+        if f.surface_type != "cylinder" || f.orientation != 0 {
+            continue;
+        }
+        let Some(r) = f.radius.filter(|&r| r > max_pattern_r + tol) else {
+            continue;
+        };
+        if !_same_axis(
+            &axis_cand,
+            &AxisCandidate {
+                label: String::new(),
+                score: 0.0,
+                origin: f.axis_origin,
+                direction: f.axis_direction,
+            },
+            tol,
+        ) {
+            continue;
+        }
+        if let Some((flo, fhi)) = crate::profile_geometry::face_interval(geometry, f, dir) {
+            if z_mid < flo - tol || z_mid > fhi + tol {
+                continue;
+            }
+        }
+        let rk = py_round0(r / tol).unwrap_or(0);
+        *outer_rim_span_by_r.entry(rk).or_insert(0.0) += f.angular_span.unwrap_or(0.0);
+    }
+    outer_rim_span_by_r
+        .values()
+        .any(|&span| span >= 2.0 * PI - 0.05)
 }
 
 // py: classifier/spin_test.py::_straight_knurl @ 4968de2dc5df
