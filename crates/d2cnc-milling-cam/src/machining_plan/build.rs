@@ -1738,12 +1738,10 @@ impl MachiningGeometryPlanBuilder {
             if half_method(diameter, length, reach.as_ref())?.is_some() {
                 return Ok(true);
             }
-            if hole_through(hole) {
-                if let Ok(other) = _opposite_face(face) {
-                    let far_reach = local_reach(hole, &other, span, diameter, None, req_planes.as_ref())?;
-                    if asymmetric_two_sided_method(diameter, length, reach.as_ref(), length, far_reach.as_ref())?.is_some() {
-                        return Ok(true);
-                    }
+            if let Ok(other) = _opposite_face(face) {
+                let far_reach = local_reach(hole, &other, span, diameter, None, req_planes.as_ref())?;
+                if asymmetric_two_sided_method(diameter, length, reach.as_ref(), length, far_reach.as_ref())?.is_some() {
+                    return Ok(true);
                 }
             }
             Ok(false)
