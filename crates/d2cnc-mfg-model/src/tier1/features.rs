@@ -1087,6 +1087,8 @@ impl FeatureGraph {
             }
         }
         let mut seen_cutout_wall_sets: HashSet<Vec<FaceId>> = HashSet::new();
+        let mut cutout_candidates: Vec<(MfgFeatureKind, Vec<FaceId>, Option<Vec3>, Option<FeatureId>)> =
+            Vec::new();
         for f in &topo.faces {
             if f.surface_class != SurfaceClass::Plane {
                 continue;
@@ -1184,8 +1186,7 @@ impl FeatureGraph {
                 for &wid in &wall_vec {
                     claimed_non_panel.insert(wid);
                 }
-                let cid = push_feature(
-                    "CUTOUT",
+                cutout_candidates.push((
                     MfgFeatureKind::ThroughCutout(CutoutFeature {
                         wall_faces: wall_vec.clone(),
                         depth_mm,
@@ -1194,14 +1195,32 @@ impl FeatureGraph {
                     }),
                     wall_vec,
                     Some(axis_dir),
-                );
-                if let Some(&panel_feat_id) = sheet_panel_faces.get(&f.id) {
-                    relations.push(FeatureRelation {
-                        from: panel_feat_id,
-                        to: cid,
-                        kind: FeatureRelationKind::Contains,
-                    });
-                }
+                    sheet_panel_faces.get(&f.id).copied(),
+                ));
+            }
+        }
+        for (kind, face_ids, primary_axis, panel_feat_id) in cutout_candidates {
+            let count = label_counts.entry("CUTOUT").or_insert(0);
+            *count += 1;
+            let cid = FeatureId(features.len() as u32);
+            let label = format!("CUTOUT-{}", *count);
+            let (face_ids, edge_ids, aabb_mm, centroid_mm) = summarize_faces(&face_ids, topo);
+            features.push(MfgFeature {
+                id: cid,
+                label,
+                kind,
+                face_ids,
+                edge_ids,
+                aabb_mm,
+                centroid_mm,
+                primary_axis,
+            });
+            if let Some(pid) = panel_feat_id {
+                relations.push(FeatureRelation {
+                    from: pid,
+                    to: cid,
+                    kind: FeatureRelationKind::Contains,
+                });
             }
         }
 
