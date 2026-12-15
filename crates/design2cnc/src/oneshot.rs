@@ -537,6 +537,25 @@ fn run_milling_oneshot(
         .clone()
         .unwrap_or_else(|| plan.controller.clone());
 
+    // Surface any skipped / failed milling operations (e.g. deep walls exceeding owned tool flute
+    // reach) as explicit warnings instead of silently omitting those features from the program.
+    let mut warnings = Vec::new();
+    if let Some(ops) = planned.program.get("operations").and_then(Value::as_array) {
+        for op in ops {
+            let status = op.get("status").and_then(Value::as_str).unwrap_or("");
+            if status != "ready" && status != "ok" && !status.is_empty() {
+                let op_id = op.get("id").and_then(Value::as_str).unwrap_or("op");
+                let label = op.get("label").and_then(Value::as_str).unwrap_or(op_id);
+                let reason = op
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Operation could not be planned with the current tool crib");
+                warnings.push(format!("Skipped {op_id} ({label}): {reason}"));
+            }
+        }
+    }
+
     let cad_mesh = if req.include_cad_mesh {
         let (frame, conv) = if plan.op1_transform.is_some() {
             ("op1_datum", "mill_op1_workpiece")
@@ -586,7 +605,7 @@ fn run_milling_oneshot(
             geom_verify: None,
             simulation: None,
             estimated_cycle_seconds: None,
-            warnings: Vec::new(),
+            warnings,
             errors: Vec::new(),
             cad_mesh,
         });
@@ -717,7 +736,7 @@ fn run_milling_oneshot(
         geom_verify,
         simulation,
         estimated_cycle_seconds: outcome.estimated_cycle_seconds,
-        warnings: Vec::new(),
+        warnings,
         errors,
         cad_mesh,
     })

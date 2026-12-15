@@ -502,6 +502,22 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         {
             entry["tip_rad_mm"] = json!(tr);
         }
+        if let Some(nd) = raw
+            .get("neck_diameter_mm")
+            .or_else(|| raw.get("neck_dia_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            entry["neck_diameter_mm"] = json!(nd);
+        }
+        if let Some(nl) = raw
+            .get("neck_length_mm")
+            .or_else(|| raw.get("neck_len_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            entry["neck_length_mm"] = json!(nl);
+        }
 
         snapshot_tools.push(entry.clone());
         cutters.push(entry);
