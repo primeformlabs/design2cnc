@@ -2228,9 +2228,10 @@ fn lower_toolpath_to_op(
                 let bounds_opt = contour_bounds_xy(&contour);
                 let (mut strategy, mut micro_lift_mm, mut max_engagement_pct, mut chip_thinning) =
                     resolve_pocket_adaptive_params(tp, ctx.material, tool.dia_mm, step_over);
-                // Trochoidal / adaptive clearing requires >= 1.45x cutter diameter radial room;
-                // tight slot-like pockets (e.g. 20mm wide with Ø16mm endmill) use standard
-                // offset contour clearing so entry arcs never encroach on narrow pocket walls.
+                // Trochoidal / adaptive clearing requires >= 2.0x cutter diameter radial room so
+                // trochoidal entry and linking loops never swing past narrow pocket walls
+                // (e.g. 24mm wide pocket with Ø16mm endmill = 1.5xD triggers CNC-GC06);
+                // narrower slot-like pockets use standard offset contour clearing cleanly.
                 let has_explicit_strategy = tp
                     .get("op_params")
                     .and_then(|p| p.get("strategy"))
@@ -2239,7 +2240,7 @@ fn lower_toolpath_to_op(
                 if !has_explicit_strategy
                     && matches!(strategy.as_deref(), Some("adaptive" | "hem"))
                     && bounds_opt
-                        .is_some_and(|(x0, x1, y0, y1)| (x1 - x0).min(y1 - y0) < tool.dia_mm * 1.45)
+                        .is_some_and(|(x0, x1, y0, y1)| (x1 - x0).min(y1 - y0) < tool.dia_mm * 2.0)
                 {
                     strategy = None;
                     micro_lift_mm = None;
