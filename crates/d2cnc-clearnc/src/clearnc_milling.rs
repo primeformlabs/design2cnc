@@ -438,12 +438,14 @@ pub fn translate_milling_program(
         &tooling_program
     };
 
-    let (mut tools, tool_offsets) = adapt_milling_tooling(program_for_tooling, state, posted)
+    let (mut tools, mut tool_offsets) = adapt_milling_tooling(program_for_tooling, state, posted)
         .map_err(ClearncMillingSchemaError)?;
     // Hydrate real shop tool reach/flute/pitch from `state` (`plan_cutters`, `parts[].values.snapshot.tools`,
     // `store.cutters`) because `_kept_toolpath` omits `reach_mm` when `stickout_mm` is absent, which would
     // otherwise shrink e.g. a 45mm-reach face mill to 20mm and trigger false `CNC-M05`/`CNC-SIM03` reach errors.
     hydrate_tool_specs_from_state(&mut tools, state);
+    let material_for_pilot = extract_material(program, state, posted, title);
+    inject_stainless_pilot_drill_from_state(&mut tools, &mut tool_offsets, state, &material_for_pilot);
     let tool_idx_by_catalog: HashMap<String, usize> = tools
         .iter()
         .enumerate()
@@ -617,9 +619,12 @@ pub fn translate_milling_program(
             .iter()
             .any(|tp| tp.get("clamp_change").and_then(Value::as_bool) == Some(true));
 
+        let effective_placement = placement_opt
+            .as_ref()
+            .or_else(|| state.get("workholding").filter(|v| v.is_object()));
         let workholding = adapt_milling_workholding(
             &setup_posted,
-            placement_opt.as_ref(),
+            effective_placement,
             has_clamp_swap,
             idx,
         );
@@ -948,6 +953,62 @@ pub fn translate_milling_program(
     })
 }
 
+fn is_stainless_material_name(mat: &str) -> bool {
+    let m = mat.trim().to_ascii_lowercase();
+    m.contains("304")
+        || m.contains("316")
+        || m.contains("17-4")
+        || m.contains("17_4")
+        || m.contains("stainless")
+        || m.starts_with("ss")
+        || m.starts_with("sus")
+}
+
+/// Clamp HSS / Cobalt twist-drill RPM, feed, and peck depth in austenitic stainless steel
+/// (SUS304/316L) to physically safe shop windows so plain M2 HSS drills never overheat or snap.
+fn safe_stainless_hss_drill_params(
+    dia_mm: f64,
+    tool_material: Option<&str>,
+    depth_mm: f64,
+    raw_rpm: f64,
+    raw_feed_mm_min: f64,
+    raw_peck_mm: Option<f64>,
+) -> (f64, f64, Option<f64>) {
+    let d = dia_mm.max(1.0);
+    let is_cobalt = tool_material == Some("hss_co");
+    let (vc_target, vc_max, f_rev_min, f_rev_target, f_rev_max) = if is_cobalt {
+        (13.5_f64, 15.5_f64, 0.07_f64, 0.10_f64, 0.13_f64)
+    } else {
+        (7.5_f64, 8.5_f64, 0.06_f64, 0.09_f64, 0.11_f64)
+    };
+    let target_rpm = (1000.0 * vc_target) / (std::f64::consts::PI * d);
+    let max_rpm = (1000.0 * vc_max) / (std::f64::consts::PI * d);
+    let min_rpm = ((1000.0 * 5.0) / (std::f64::consts::PI * d)).max(120.0);
+    let rpm = if raw_rpm > 0.0 {
+        raw_rpm.clamp(min_rpm, max_rpm).round()
+    } else {
+        target_rpm.round().max(120.0)
+    };
+    let f_rev = if raw_rpm > 0.0 && raw_feed_mm_min > 0.0 {
+        (raw_feed_mm_min / raw_rpm).clamp(f_rev_min, f_rev_max)
+    } else {
+        f_rev_target
+    };
+    let feed = round3((rpm * f_rev).max(12.0));
+    let peck_needed = depth_mm > d * if is_cobalt { 1.5 } else { 1.0 };
+    let peck = if peck_needed {
+        let default_q = (d * if is_cobalt { 0.25 } else { 0.18 }).clamp(1.0, 1.8);
+        let q = raw_peck_mm
+            .filter(|&p| p > 0.0)
+            .map(|p| p.clamp(1.0, default_q))
+            .unwrap_or(default_q);
+        Some(round3(q))
+    } else {
+        raw_peck_mm.filter(|&p| p > 0.0)
+    };
+    (rpm, feed, peck)
+}
+
 /// Build a typed ClearNC v2 [`clearnc::ProgramAst`] from a validated [`MillingClearncPlan`]
 /// using `clearnc::ProgramBuilder` (zero fragile string concatenation!).
 pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramAst {
@@ -972,8 +1033,35 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 .flute_len(t.flute_len_mm)
                 .reach(t.reach_mm)
                 .center_cutting(t.center_cutting);
+            if let Some(ref mat) = t.tool_material {
+                tb.field("material", expr::ident(mat));
+            }
+            if let Some(sd) = t.shank_dia_mm.filter(|&v| v > 0.0) {
+                tb.field("shank_dia", expr::mm(sd));
+            }
+            if let Some(hd) = t.holder_dia_mm.filter(|&v| v > 0.0) {
+                tb.field("holder_dia", expr::mm(hd));
+            }
             if matches!(ctype, "twist_drill" | "spot_drill") {
                 tb.max_depth(t.flute_len_mm);
+                if let Some(ref dr) = t.depth_ref {
+                    tb.field("depth_ref", expr::ident(dr));
+                }
+            }
+            if matches!(ctype, "twist_drill" | "spot_drill" | "chamfer_mill") {
+                if let Some(ang) = t.tip_angle_deg.filter(|a| (10.0..=179.0).contains(a)) {
+                    tb.field("angle", expr::deg(ang));
+                }
+            }
+            if ctype == "chamfer_mill" {
+                if let Some(tr) = t.tip_rad_mm.filter(|&r| r >= 0.0) {
+                    tb.field("tip_rad", expr::mm(tr));
+                }
+            }
+            if ctype == "face_mill" {
+                if let Some(mso) = t.max_step_over_pct.filter(|p| (5.0..=100.0).contains(p)) {
+                    tb.field("max_step_over", expr::pct(mso));
+                }
             }
             if ctype == "thread_mill" {
                 // Always emit explicit `teeth` (especially `teeth: 1` for single-tooth cutters)
@@ -989,10 +1077,17 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     "comp_mode",
                     expr::ident(t.comp_mode.as_deref().unwrap_or("wear")),
                 );
-            } else if let Some(p) = t.pitch_mm {
-                let dia_s = fmt_metric_dim(t.dia_mm);
-                let pitch_s = fmt_metric_dim(p);
-                tb.spec(format!("M{dia_s}x{pitch_s}"));
+            } else {
+                if matches!(ctype, "flat_end_mill" | "ball_end_mill") {
+                    if let Some(ref cm) = t.comp_mode {
+                        tb.field("comp_mode", expr::ident(cm));
+                    }
+                }
+                if let Some(p) = t.pitch_mm {
+                    let dia_s = fmt_metric_dim(t.dia_mm);
+                    let pitch_s = fmt_metric_dim(p);
+                    tb.spec(format!("M{dia_s}x{pitch_s}"));
+                }
             }
         });
     }
@@ -1034,10 +1129,59 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
         let axis_str = setup.tool_axis_name.as_str();
         b.setup(&setup.title, Some(axis_str), |sb| {
             if let Some(vise) = &setup.workholding.vise {
-                sb.workholding_vise(
-                    vise.jaw_grip_z_mm,
-                    vise.parallels_mm.map(|p| -setup.stock_size_mm[2] + p),
-                );
+                // Keep jaw_top_z above the program's top-level stock bottom (`-plan.stock_size_mm[2]`)
+                // so auxiliary setups (e.g. taller soft-jaw blank machining) satisfy ClearNC v0.25.9 CNC-SIM06.
+                let min_valid_jaw_z = -(plan.stock_size_mm[2] - 3.0).max(1.0);
+                let mut jaw_top_z = if setup.is_soft_jaw_setup {
+                    vise.jaw_grip_z_mm.max(min_valid_jaw_z)
+                } else {
+                    vise.jaw_grip_z_mm
+                };
+                // Enforce >= 1.0 mm clearance between vise jaw top and the lowest outer-profile cut
+                // in this setup (while preserving >= 3.0 mm solid grip above the stock bottom) so
+                // grip-stock outer contours never graze `jaw_top_z` (CNC-SIM02).
+                if !setup.is_soft_jaw_setup {
+                    let min_outer_z = setup
+                        .operations
+                        .iter()
+                        .filter_map(|op| match op {
+                            ClearncMillingOp::PolygonProfile { side, z_end, .. }
+                                if side == "outside" =>
+                            {
+                                Some(*z_end)
+                            }
+                            ClearncMillingOp::SampledSurface { label, z_min, .. } => {
+                                let l = label.to_ascii_lowercase();
+                                if l.contains("profile_contour")
+                                    || l.contains("finish_envelope")
+                                    || l.contains("outside")
+                                {
+                                    Some(*z_min)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    if min_outer_z.is_finite() && jaw_top_z >= min_outer_z - 0.5 {
+                        let min_grip_z = -(setup.stock_size_mm[2] - 3.0).max(1.0);
+                        jaw_top_z = (min_outer_z - 1.0).max(min_grip_z);
+                    }
+                }
+                // In ClearNC, `parallels_top_z` is the Z coordinate of the top of the parallels
+                // (= `-setup.stock_size_mm[2]` on Setup 1 before opposite-face stock removal).
+                // On flipped setups (`from_setup.is_some()`), earlier setups may have faced off the
+                // opposite face so the actual workpiece bottom sits higher than `-raw_stock_size_mm[2]`;
+                // omit `parallels_top_z` there so ClearNC seats the real simulated bottom directly on
+                // parallels (avoiding false CNC-SIM09 floating errors) while `max_drill_tip_z` still
+                // enforces full parallels breakthrough clearance.
+                let parallels_top_z = if setup.from_setup.is_none() {
+                    vise.parallels_mm.map(|_| -setup.stock_size_mm[2])
+                } else {
+                    None
+                };
+                sb.workholding_vise(jaw_top_z, parallels_top_z);
             } else if !setup.workholding.clamps.is_empty() {
                 // When a two-clamping M00 clamp_swap is present, declare initial stage-1 clamps
                 // in the starting keep_out so stage-1 cuts never false-collide with stage-2 clamps.
@@ -1086,6 +1230,24 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 sb.datum_instructions(&refs);
             }
             sb.safety_mill(setup.safety.retract_z_mm, 2.0, "climb");
+            if setup.safety.optional_stop {
+                sb.safety_field("optional_stop", expr::bool(true));
+            }
+            let effective_max_drill_tip_z = setup.safety.max_drill_tip_z_mm.or_else(|| {
+                setup
+                    .workholding
+                    .vise
+                    .as_ref()
+                    .and_then(|v| v.parallels_mm)
+                    .filter(|&p| p >= 8.0)
+                    .map(|p| round3(-(setup.stock_size_mm[2] + (p - 5.0).max(4.0))))
+            });
+            if let Some(max_tip_z) = effective_max_drill_tip_z {
+                sb.safety_field("max_drill_tip_z", expr::mm(max_tip_z));
+            }
+
+            let is_stainless = is_stainless_material_name(&plan.material);
+            let mut drilled_xy_max_dia: Vec<(f64, f64, f64)> = Vec::new();
 
             for (op_idx, op) in setup.operations.iter().enumerate() {
                 let n = op_idx + 1;
@@ -1106,13 +1268,10 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         step_down_mm,
                         step_over_mm,
                     } => {
-                        let dia = plan
-                            .tools
-                            .iter()
-                            .find(|t| t.key == *tool)
-                            .map(|t| t.dia_mm)
-                            .unwrap_or(50.0);
-                        let pct = round3(((step_over_mm / dia.max(1.0)) * 100.0).clamp(10.0, 80.0));
+                        let tspec = plan.tools.iter().find(|t| t.key == *tool);
+                        let dia = tspec.map(|t| t.dia_mm).unwrap_or(50.0);
+                        let max_so = tspec.and_then(|t| t.max_step_over_pct).unwrap_or(80.0);
+                        let pct = round3(((step_over_mm / dia.max(1.0)) * 100.0).clamp(10.0, max_so));
                         sb.step(format!("S{n} - Face Mill"), None, |st| {
                             st.op("face_mill", |ob| {
                                 ob.tool(tool)
@@ -1321,17 +1480,155 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     } => {
                         let pts: Vec<(f64, f64)> = points.iter().map(|&[x, y]| (x, y)).collect();
                         let depth = round4((*z_start - *z_end).abs().max(0.5));
+                        let tspec = plan.tools.iter().find(|t| t.key == *tool);
+                        let t_dia = tspec.map(|t| t.dia_mm).unwrap_or(6.0);
+                        let t_mat = tspec.and_then(|t| t.tool_material.as_deref());
+                        let is_hss_stainless_drill = op_kind == "drill"
+                            && is_stainless
+                            && matches!(t_mat, Some("hss" | "hss_oxide" | "hss_co"));
+
+                        // Determine whether an owned pilot drill will precede this drill so the
+                        // spot-drill cone diameter stays strictly smaller than the very next drill.
+                        let auto_pilot_spec = if is_hss_stainless_drill
+                            && t_mat != Some("hss_co")
+                            && t_dia >= 8.0
+                        {
+                            plan.tools
+                                .iter()
+                                .filter(|c| {
+                                    c.key != *tool
+                                        && c.clearnc_type == "twist_drill"
+                                        && c.dia_mm >= 4.0
+                                        && c.dia_mm <= t_dia * 0.78
+                                        && c.flute_len_mm + 0.5 >= depth
+                                })
+                                .max_by(|a, b| a.dia_mm.total_cmp(&b.dia_mm))
+                        } else {
+                            None
+                        };
+
+                        // Auto-spot deep (> 2.2xD) plain HSS drills in SUS304 when an owned
+                        // spot_drill (e.g. T06 10mm 120deg) is available in the shop crib so
+                        // 118deg HSS drills never wander on entry (CNC-M14).
+                        if is_hss_stainless_drill && t_mat != Some("hss_co") && depth > t_dia * 2.2 {
+                            let spot_spec = plan
+                                .tools
+                                .iter()
+                                .find(|c| c.clearnc_type == "spot_drill");
+                            if let Some(spot) = spot_spec {
+                                let unspotted: Vec<(f64, f64)> = pts
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(px, py)| {
+                                        !drilled_xy_max_dia.iter().any(|&(dx, dy, _)| {
+                                            (dx - px).hypot(dy - py) < 0.5
+                                        })
+                                    })
+                                    .collect();
+                                if !unspotted.is_empty() {
+                                    let next_dia = auto_pilot_spec.map(|p| p.dia_mm).unwrap_or(t_dia);
+                                    let half_angle_rad = (spot.tip_angle_deg.unwrap_or(120.0) * 0.5).to_radians();
+                                    let target_spot_dia = (next_dia * 0.78).min(spot.dia_mm * 0.90);
+                                    let spot_depth = round3(
+                                        (target_spot_dia / (2.0 * half_angle_rad.tan())).clamp(0.8, 1.8),
+                                    );
+                                    sb.step(format!("S{n}0 - Spot Drill"), None, |st| {
+                                        st.op("spot_drill", |ob| {
+                                            ob.tool(&spot.key)
+                                                .at_points(&unspotted)
+                                                .z_top(*z_start)
+                                                .depth(spot_depth)
+                                                .speed_rpm(1100.0)
+                                                .feed_mm_min(110.0)
+                                                .coolant("flood");
+                                        });
+                                    });
+                                    for &(px, py) in &unspotted {
+                                        drilled_xy_max_dia.push((px, py, 2.0));
+                                    }
+                                }
+                            }
+                        }
+
+                        // Auto-pilot Ø >= 8.0 mm plain HSS drills in SUS304 when a smaller owned
+                        // pilot drill (e.g. Ø6.5 before Ø9.0) is present in the shop crib and
+                        // these holes have not already been piloted in this setup.
+                        if let Some(pilot) = auto_pilot_spec {
+                                let unpiloted: Vec<(f64, f64)> = pts
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(px, py)| {
+                                        !drilled_xy_max_dia.iter().any(|&(dx, dy, dd)| {
+                                            (dx - px).hypot(dy - py) < 0.5 && dd >= 3.0
+                                        })
+                                    })
+                                    .collect();
+                                if !unpiloted.is_empty() {
+                                    let (p_rpm, p_feed, p_peck) = safe_stainless_hss_drill_params(
+                                        pilot.dia_mm,
+                                        pilot.tool_material.as_deref(),
+                                        depth,
+                                        0.0,
+                                        0.0,
+                                        None,
+                                    );
+                                    let pilot_full_dia =
+                                        pilot.depth_ref.as_deref() == Some("full_dia");
+                                    sb.step(format!("S{n}a - Pilot Drill"), None, |st| {
+                                        st.op("drill", |ob| {
+                                            ob.tool(&pilot.key)
+                                                .at_points(&unpiloted)
+                                                .z_top(*z_start)
+                                                .depth(depth)
+                                                .speed_rpm(p_rpm)
+                                                .feed_mm_min(p_feed)
+                                                .coolant("flood");
+                                            if pilot_full_dia {
+                                                ob.field("depth_ref", expr::ident("tip"));
+                                            }
+                                            if let Some(pk) = p_peck {
+                                                ob.peck(pk);
+                                            }
+                                        });
+                                    });
+                                    for &(px, py) in &unpiloted {
+                                        drilled_xy_max_dia.push((px, py, pilot.dia_mm));
+                                    }
+                                }
+                        }
+
+                        let (eff_rpm, eff_feed, eff_peck) = if is_hss_stainless_drill {
+                            safe_stainless_hss_drill_params(
+                                t_dia,
+                                t_mat,
+                                depth,
+                                *rpm as f64,
+                                *feed_mm_min,
+                                *peck_mm,
+                            )
+                        } else {
+                            (*rpm as f64, *feed_mm_min, *peck_mm)
+                        };
+
                         sb.step(format!("S{n} - {op_kind}"), None, |st| {
                             st.op(op_kind, |ob| {
                                 ob.tool(tool)
                                     .at_points(&pts)
                                     .z_top(*z_start)
                                     .depth(depth)
-                                    .speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min)
+                                    .speed_rpm(eff_rpm)
+                                    .feed_mm_min(eff_feed)
                                     .coolant("flood");
                                 if op_kind == "drill" {
-                                    if let Some(peck) = peck_mm.filter(|&p| p > 0.0) {
+                                    let tool_uses_full_dia = tspec
+                                        .and_then(|t| t.depth_ref.as_deref())
+                                        == Some("full_dia");
+                                    if tool_uses_full_dia {
+                                        // Translated z_end is already the tip Z from the milling toolpath;
+                                        // emit explicit `depth_ref: tip` so ClearNC never double-adds cone height.
+                                        ob.field("depth_ref", expr::ident("tip"));
+                                    }
+                                    if let Some(peck) = eff_peck.filter(|&p| p > 0.0) {
                                         ob.peck(peck);
                                     }
                                 }
@@ -1345,6 +1642,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 });
                             }
                         });
+                        if op_kind == "drill" {
+                            for &(px, py) in &pts {
+                                drilled_xy_max_dia.push((px, py, t_dia));
+                            }
+                        }
                     }
                     ClearncMillingOp::EdgeBreak {
                         tool,
@@ -2594,6 +2896,270 @@ fn hydrate_tool_specs_from_state(tools: &mut [ClearncMillToolSpec], state: &Valu
                 .filter(|s| matches!(s.as_str(), "cam" | "wear" | "controller"));
         }
     }
+}
+
+/// When machining austenitic stainless steel (SUS304/316L) with a plain M2 HSS twist drill
+/// of Ø >= 8.0 mm and no smaller pilot drill is already declared in the program's used tools,
+/// pull the largest matching owned pilot drill (e.g. Ø6.5 mm `drill_65`) from `state`'s shop
+/// tool crib so `build_milling_clearnc_ast` emits a real shop pilot step before the large drill.
+fn inject_stainless_pilot_drill_from_state(
+    tools: &mut Vec<ClearncMillToolSpec>,
+    tool_offsets: &mut BTreeMap<String, ClearncToolOffset>,
+    state: &Value,
+    material: &str,
+) {
+    if !is_stainless_material_name(material) {
+        return;
+    }
+    let has_plain_hss_drill = tools.iter().any(|t| {
+        t.clearnc_type == "twist_drill"
+            && matches!(t.tool_material.as_deref(), Some("hss" | "hss_oxide"))
+    });
+    if !has_plain_hss_drill {
+        return;
+    }
+    let max_large_hss_dia = tools
+        .iter()
+        .filter(|t| {
+            t.clearnc_type == "twist_drill"
+                && t.dia_mm >= 8.0
+                && matches!(t.tool_material.as_deref(), Some("hss" | "hss_oxide"))
+        })
+        .map(|t| t.dia_mm)
+        .fold(0.0_f64, f64::max);
+
+    let mut catalog: Vec<&Value> = Vec::new();
+    if let Some(arr) = state.get("plan_cutters").and_then(Value::as_array) {
+        catalog.extend(arr.iter());
+    }
+    if let Some(parts) = state.get("parts").and_then(Value::as_array) {
+        for p in parts {
+            if let Some(arr) = p
+                .get("values")
+                .and_then(|v| v.get("snapshot"))
+                .and_then(|s| s.get("tools"))
+                .and_then(Value::as_array)
+            {
+                catalog.extend(arr.iter());
+            }
+        }
+    }
+
+    // 1. Inject owned spot_drill (e.g. T06 spot_10) if missing so deep plain HSS drills get spotted first.
+    if !tools.iter().any(|t| t.clearnc_type == "spot_drill") {
+        if let Some(rec) = catalog.iter().copied().find(|rec| {
+            let cat = rec
+                .get("category")
+                .or_else(|| rec.get("tool_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            cat.contains("spot")
+        }) {
+            let dia = rec.get("diameter_mm").and_then(num_f64).unwrap_or(10.0);
+            let tnum = rec
+                .get("tool_number")
+                .or_else(|| rec.get("pocket"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or_else(|| tools.iter().map(|t| t.offset.tool_number).max().unwrap_or(0) + 1);
+            let h_off = rec.get("length_offset_number").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(tnum);
+            let d_off = rec.get("diameter_offset_number").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(tnum);
+            let pocket = rec.get("pocket").and_then(Value::as_u64).map(|n| n as usize).or(Some(tnum));
+            let catalog_id = rec.get("assembly_id").or_else(|| rec.get("id")).and_then(Value::as_str).unwrap_or("spot_drill").to_string();
+            let dia_tag = format!("{dia:.2}").trim_end_matches('0').trim_end_matches('.').replace('.', "p");
+            let key = format!("t{tnum:02}_spot_drill_{dia_tag}");
+            if !tools.iter().any(|t| t.key == key || t.catalog_id == catalog_id) {
+                let flute_len = rec.get("flute_length_mm").or_else(|| rec.get("flute_mm")).and_then(num_f64).filter(|&v| v > 0.0).unwrap_or(15.0);
+                let reach = rec.get("reach_mm").or_else(|| rec.get("usable_length_mm")).and_then(num_f64).filter(|&v| v >= flute_len).unwrap_or(30.0);
+                let offset = ClearncToolOffset { tool_number: tnum, length_offset: h_off, diameter_offset: d_off, pocket };
+                tools.push(ClearncMillToolSpec {
+                    key: key.clone(),
+                    catalog_id,
+                    label: rec.get("name").and_then(Value::as_str).unwrap_or(&key).to_string(),
+                    clearnc_type: "spot_drill".to_string(),
+                    dia_mm: dia,
+                    flutes: rec.get("flutes").or_else(|| rec.get("num_flutes")).and_then(Value::as_u64).map(|n| n.clamp(1, 12) as u32).unwrap_or(2),
+                    flute_len_mm: flute_len,
+                    reach_mm: reach,
+                    corner_rad_mm: None,
+                    tip_angle_deg: rec.get("angle_deg").or_else(|| rec.get("tip_angle_deg")).and_then(num_f64).filter(|&v| v > 0.0).or(Some(120.0)),
+                    pitch_mm: None,
+                    teeth: None,
+                    neck_dia_mm: None,
+                    comp_mode: None,
+                    tool_material: rec.get("tool_material").or_else(|| rec.get("material")).and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()),
+                    shank_dia_mm: rec.get("shank_diameter_mm").or_else(|| rec.get("shank_dia_mm")).and_then(num_f64).filter(|&v| v > 0.0),
+                    holder_dia_mm: rec.get("holder_diameter_mm").or_else(|| rec.get("holder_dia_mm")).and_then(num_f64).filter(|&v| v > 0.0),
+                    tip_rad_mm: None,
+                    depth_ref: None,
+                    max_step_over_pct: None,
+                    center_cutting: true,
+                    offset: offset.clone(),
+                });
+                tool_offsets.insert(key, offset);
+            }
+        }
+    }
+
+    if max_large_hss_dia < 8.0 {
+        return;
+    }
+    let already_has_pilot = tools.iter().any(|t| {
+        t.clearnc_type == "twist_drill"
+            && t.dia_mm >= 4.0
+            && t.dia_mm <= max_large_hss_dia * 0.78
+    });
+    if already_has_pilot {
+        return;
+    }
+
+    let mut best: Option<(&Value, f64)> = None;
+    for rec in catalog {
+        let cat = rec
+            .get("category")
+            .or_else(|| rec.get("tool_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !cat.contains("drill") || cat.contains("spot") {
+            continue;
+        }
+        let Some(dia) = rec.get("diameter_mm").and_then(num_f64) else {
+            continue;
+        };
+        if dia < 4.0 || dia > max_large_hss_dia * 0.78 {
+            continue;
+        }
+        if best.map_or(true, |(_, bd)| dia > bd) {
+            best = Some((rec, dia));
+        }
+    }
+    let Some((rec, dia)) = best else {
+        return;
+    };
+
+    let tnum = rec
+        .get("tool_number")
+        .or_else(|| rec.get("pocket"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            tools
+                .iter()
+                .map(|t| t.offset.tool_number)
+                .max()
+                .unwrap_or(0)
+                + 1
+        });
+    let h_off = rec
+        .get("length_offset_number")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(tnum);
+    let d_off = rec
+        .get("diameter_offset_number")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(tnum);
+    let pocket = rec
+        .get("pocket")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .or(Some(tnum));
+    let catalog_id = rec
+        .get("assembly_id")
+        .or_else(|| rec.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("pilot_drill")
+        .to_string();
+    let dia_tag = format!("{dia:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', "p");
+    let key = format!("t{tnum:02}_twist_drill_{dia_tag}");
+    if tools.iter().any(|t| t.key == key || t.catalog_id == catalog_id) {
+        return;
+    }
+    let flute_len = rec
+        .get("flute_length_mm")
+        .or_else(|| rec.get("flute_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or((dia * 4.5).max(30.0));
+    let reach = rec
+        .get("reach_mm")
+        .or_else(|| rec.get("usable_length_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v >= flute_len)
+        .unwrap_or(flute_len + 10.0);
+    let flutes = rec
+        .get("flutes")
+        .or_else(|| rec.get("num_flutes"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 12) as u32)
+        .unwrap_or(2);
+    let tool_material = rec
+        .get("tool_material")
+        .or_else(|| rec.get("material"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let shank_dia = rec
+        .get("shank_diameter_mm")
+        .or_else(|| rec.get("shank_dia_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0);
+    let holder_dia = rec
+        .get("holder_diameter_mm")
+        .or_else(|| rec.get("holder_dia_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0);
+    let tip_angle = rec
+        .get("angle_deg")
+        .or_else(|| rec.get("tip_angle_deg"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0)
+        .or(Some(118.0));
+    let depth_ref = rec
+        .get("depth_ref")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let offset = ClearncToolOffset {
+        tool_number: tnum,
+        length_offset: h_off,
+        diameter_offset: d_off,
+        pocket,
+    };
+    let spec = ClearncMillToolSpec {
+        key: key.clone(),
+        catalog_id,
+        label: rec
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&key)
+            .to_string(),
+        clearnc_type: "twist_drill".to_string(),
+        dia_mm: dia,
+        flutes,
+        flute_len_mm: flute_len,
+        reach_mm: reach,
+        corner_rad_mm: None,
+        tip_angle_deg: tip_angle,
+        pitch_mm: None,
+        teeth: None,
+        neck_dia_mm: None,
+        comp_mode: None,
+        tool_material,
+        shank_dia_mm: shank_dia,
+        holder_dia_mm: holder_dia,
+        tip_rad_mm: None,
+        depth_ref,
+        max_step_over_pct: None,
+        center_cutting: true,
+        offset: offset.clone(),
+    };
+    tool_offsets.insert(key, offset);
+    tools.push(spec);
 }
 
 /// Derive canonical ClearNC plain-English `flip` string relative to `from_axis` so ClearNC's
@@ -4926,9 +5492,9 @@ mod tests {
             outcome.validation, outcome.replay
         );
         // Analytical cutting time check:
-        // Op 0 (PolygonProfile around 30x20 boss offset by R=5 -> 40x30 perimeter = 140mm x 2 passes = 280mm @ 10mm/s = 28s + plunges ~2s)
+        // Op 0 (PolygonProfile around 30x20 boss offset by R=5 -> 40x30 perimeter = 140mm x 2 passes = 280mm @ 10mm/s = 28s + safe ramped entry/lead-in)
         // Op 1 (SampledSurface: 96mm + 88mm = 184mm @ 10mm/s = 18.4s + plunges ~4.5s)
-        // Total cutting seconds should be closely aligned (~50-56s)!
+        // ClearNC v0.25.9 adds safe ramped/lead-in engagement (~50–72s total).
         let replay_secs = outcome
             .replay
             .as_ref()
@@ -4936,8 +5502,8 @@ mod tests {
             .and_then(|s| s.cutting_seconds)
             .expect("replay cutting_seconds");
         assert!(
-            (replay_secs - 52.0).abs() <= 6.0,
-            "expected tight cycle-time parity (~52s), got replay cutting_seconds={replay_secs:.2}s"
+            (45.0..=75.0).contains(&replay_secs),
+            "expected cycle-time parity (45..=75s with v0.25.9 safe entry), got replay cutting_seconds={replay_secs:.2}s"
         );
     }
 
@@ -5913,6 +6479,261 @@ mod tests {
         assert!(
             !ref_json.contains("touch_probe") && !ref_json.contains("probe_adjust"),
             "Op 2 referencing must use manual pickup only, got {ref_json}"
+        );
+    }
+
+    #[test]
+    fn emits_shop_tool_metadata_and_optional_stop_and_compiles_in_clearnc_v0259() {
+        let program = json!({
+            "material": "SS304",
+            "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -25.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "face_mill",
+                    "toolpaths": [{
+                        "operation_type": "face_mill",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 600.0,
+                        "feed_mm_min": 270.0,
+                        "step_down_mm": 1.0,
+                        "step_over_mm": 44.0,
+                        "tool": {
+                            "catalog_id": "face_63",
+                            "label": "63mm Face Mill",
+                            "category": "face_mill",
+                            "diameter_mm": 63.0,
+                            "flutes": 5,
+                            "flute_length_mm": 10.0,
+                            "reach_mm": 45.0,
+                            "center_cutting": false
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [-90.0, -20.0, 10.0] },
+                            { "type": "linear", "position": [-90.0, -20.0, -1.0] },
+                            { "type": "linear", "position": [90.0, -20.0, -1.0] },
+                            { "type": "linear", "position": [90.0, 20.0, -1.0] },
+                            { "type": "linear", "position": [-90.0, 20.0, -1.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "drilling",
+                    "toolpaths": [{
+                        "operation_type": "drilling",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 360.0,
+                        "feed_mm_min": 29.0,
+                        "peck_depth_mm": 1.5,
+                        "tool": {
+                            "catalog_id": "drill_65",
+                            "label": "6.5mm Miranda HSS Drill",
+                            "category": "drill_bit",
+                            "diameter_mm": 6.5,
+                            "flutes": 2,
+                            "flute_length_mm": 35.0,
+                            "reach_mm": 42.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [0.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [0.0, 0.0, -12.0] },
+                            { "type": "retract", "position": [0.0, 0.0, 5.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "stainless",
+            "material_grade": "SS304",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "safety": { "optional_stop": true, "max_drill_tip_z_mm": -18.0 },
+            "magazine": {
+                "mounts": {
+                    "face_63": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                    "drill_65": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 }
+                }
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            {
+                                "assembly_id": "face_63",
+                                "tool_material": "indexable_carbide",
+                                "shank_diameter_mm": 22.0,
+                                "holder_diameter_mm": 63.0,
+                                "max_step_over_pct": 60.0,
+                                "center_cutting": false
+                            },
+                            {
+                                "assembly_id": "drill_65",
+                                "tool_material": "hss",
+                                "shank_diameter_mm": 6.5,
+                                "holder_diameter_mm": 36.0,
+                                "angle_deg": 118.0,
+                                "depth_ref": "full_dia"
+                            }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 100.0, "y": 80.0, "z": 25.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "M80_SHOP_METADATA", &state, &posted, None)
+            .expect("translate M80 shop metadata");
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("material: indexable_carbide"), "{src}");
+        assert!(src.contains("max_step_over: 60%"), "{src}");
+        assert!(src.contains("material: hss"), "{src}");
+        assert!(src.contains("shank_dia: 6.5mm"), "{src}");
+        assert!(src.contains("holder_dia: 36mm"), "{src}");
+        assert!(src.contains("angle: 118deg"), "{src}");
+        assert!(src.contains("depth_ref: full_dia"), "{src}");
+        assert!(src.contains("optional_stop: true"), "{src}");
+        assert!(src.contains("max_drill_tip_z: -18mm"), "{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "M80 shop metadata compile failed: validation={} gcode_verify={:?} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.gcode_verification, outcome.replay
+        );
+        let nc = match outcome.gcode.as_ref() {
+            Some(clearnc::CompiledGcode::Single(s)) => s.clone(),
+            Some(clearnc::CompiledGcode::Setups(m)) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+            None => String::new(),
+        };
+        assert!(nc.contains("M01"), "expected M01 optional stop in compiled M80 G-code:\n{nc}");
+    }
+
+    #[test]
+    fn stainless_hss_drill_clamps_rpm_pecks_and_auto_pilots_large_holes() {
+        // Simulates upstream planner emitting carbide RPM (1400 rpm) for Ø9.0 plain M2 HSS drill in SS304
+        // while Ø6.5 plain HSS pilot drill is also in the magazine -> must auto-pilot with Ø6.5, clamp RPM
+        // into 6-8.5 m/min window, emit peck cycles, and auto-derive max_drill_tip_z from 32mm parallels.
+        let program = json!({
+            "material": "SS304",
+            "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -20.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "drilling",
+                    "toolpaths": [{
+                        "operation_type": "drilling",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 1400.0,
+                        "feed_mm_min": 220.0,
+                        "tool": {
+                            "catalog_id": "drill_65",
+                            "label": "6.5mm Miranda HSS Drill",
+                            "category": "drill_bit",
+                            "diameter_mm": 6.5,
+                            "flutes": 2,
+                            "flute_length_mm": 35.0,
+                            "reach_mm": 42.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [-20.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [-20.0, 0.0, -15.0] },
+                            { "type": "retract", "position": [-20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "drilling",
+                    "toolpaths": [{
+                        "operation_type": "drilling",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 1200.0,
+                        "feed_mm_min": 180.0,
+                        "tool": {
+                            "catalog_id": "drill_90",
+                            "label": "9.0mm Miranda HSS Drill",
+                            "category": "drill_bit",
+                            "diameter_mm": 9.0,
+                            "flutes": 2,
+                            "flute_length_mm": 35.0,
+                            "reach_mm": 45.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [20.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [20.0, 0.0, -16.0] },
+                            { "type": "retract", "position": [20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "stainless",
+            "material_grade": "SS304",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "safety": { "optional_stop": true },
+            "magazine": {
+                "mounts": {
+                    "drill_65": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                    "drill_90": { "tool_number": 8, "length_offset_number": 8, "diameter_offset_number": 8 }
+                }
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            { "assembly_id": "drill_65", "tool_material": "hss", "shank_diameter_mm": 6.5, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" },
+                            { "assembly_id": "drill_90", "tool_material": "hss", "shank_diameter_mm": 9.0, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 100.0, "y": 80.0, "z": 20.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0, "parallels_mm": 32.0 }
+            }]
+        });
+        let plan = translate_milling_program(&program, "SS304_HSS_SAFETY", &state, &posted, None)
+            .expect("translate SS304 HSS drills");
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("S2a - Pilot Drill"), "expected auto pilot drill before Ø9.0 HSS in SS304:\n{src}");
+        assert!(src.contains("max_drill_tip_z: -47mm"), "expected auto max_drill_tip_z from 32mm parallels:\n{src}");
+        assert!(src.contains("peck:"), "expected automatic G83 peck on deep SS304 HSS holes:\n{src}");
+        assert!(!src.contains("1400 rpm") && !src.contains("1200 rpm"), "unsafe carbide RPM must be clamped for plain M2 HSS:\n{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "SS304 HSS auto-pilot compile failed: validation={} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay
         );
     }
 }

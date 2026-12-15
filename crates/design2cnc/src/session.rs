@@ -138,6 +138,30 @@ impl StepSession {
         &self.model
     }
 
+    /// Bounding-box center `[cx, cy, cz]` (mm) of the raw STEP B-Rep geometry before milling
+    /// centering (`p_centered = p_raw - c_raw`).
+    pub fn raw_part_center_mm(&self) -> Option<[f64; 3]> {
+        let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
+        if shape.IsNull() {
+            return None;
+        }
+        let mut bnd = sc_occ::Bnd::Bnd_Box::new();
+        sc_occ::BRepBndLib::brepbndlib::AddOptimal_with(&shape, &mut bnd, false, false).ok()?;
+        let (x_min, y_min, z_min, x_max, y_max, z_max) = bnd.Get().ok()?;
+        if [x_min, y_min, z_min, x_max, y_max, z_max]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            Some([
+                0.5 * (x_min + x_max),
+                0.5 * (y_min + y_max),
+                0.5 * (z_min + z_max),
+            ])
+        } else {
+            None
+        }
+    }
+
     pub fn step_bytes(&self) -> Option<&[u8]> {
         self.step_bytes.as_deref()
     }
@@ -201,6 +225,7 @@ impl StepSession {
         let geom_data = self.extract_milling_geometry_data(
             &cfg.setup.material_family,
             &cfg.setup.material_grade,
+            cfg.setup.stock_override.as_ref(),
         )?;
         let body_bbox = geom_data.get("bounding_box").cloned().unwrap_or(json!({}));
         let body = json!({
@@ -267,10 +292,42 @@ impl StepSession {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("incomplete");
-            let rsn = program
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("milling program did not reach complete status");
+            let mut details: Vec<String> = Vec::new();
+            if let Some(ops) = program.get("operations").and_then(Value::as_array) {
+                for op in ops {
+                    let op_status = op.get("status").and_then(Value::as_str).unwrap_or("");
+                    if op_status != "ready" {
+                        let id = op.get("id").and_then(Value::as_str).unwrap_or("op");
+                        let kind = op
+                            .get("operation_type")
+                            .or_else(|| op.get("operation"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let label = op.get("label").and_then(Value::as_str).unwrap_or("");
+                        let reason = op
+                            .get("reason")
+                            .or_else(|| op.get("error"))
+                            .or_else(|| op.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("no reason recorded");
+                        if label.is_empty() {
+                            details.push(format!("{id} [{kind}] ({op_status}): {reason}"));
+                        } else {
+                            details.push(format!("{id} [{kind} - {label}] ({op_status}): {reason}"));
+                        }
+                    }
+                }
+            }
+            let rsn = if !details.is_empty() {
+                details.join(" | ")
+            } else {
+                program
+                    .get("reason")
+                    .or_else(|| program.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("milling program did not reach complete status")
+                    .to_string()
+            };
             return Err(StepToNcError::MillingPlan(format!("{st}: {rsn}")));
         }
 
@@ -295,6 +352,7 @@ impl StepSession {
         &self,
         material_family: &str,
         material_grade: &str,
+        stock_override: Option<&Value>,
     ) -> Result<Value> {
         let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
         if shape.IsNull() {
@@ -374,6 +432,41 @@ impl StepSession {
 
         let get_or = |k: &str, d: Value| mf.get(k).cloned().filter(|v| !v.is_null()).unwrap_or(d);
 
+        let mut body_node_cfg = json!({
+            "process": "cnc_milling",
+            "process_route": [{ "process": "cnc_milling", "sequence": 1 }],
+            "material_family": material_family,
+            "material_grade": material_grade,
+            "tolerance_class": "standard"
+        });
+        if let Some(so) = stock_override.and_then(Value::as_object) {
+            let sx = so
+                .get("x_mm")
+                .or_else(|| so.get("length_mm"))
+                .or_else(|| so.get("length"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0);
+            let sy = so
+                .get("y_mm")
+                .or_else(|| so.get("width_mm"))
+                .or_else(|| so.get("width"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0);
+            let sz = so
+                .get("z_mm")
+                .or_else(|| so.get("height_mm"))
+                .or_else(|| so.get("height"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0);
+            if let (Some(lx), Some(wy), Some(hz)) = (sx, sy, sz) {
+                body_node_cfg["stock_size_mm"] = json!({
+                    "length": lx,
+                    "width": wy,
+                    "height": hz
+                });
+            }
+        }
+
         Ok(json!({
             "status": "success",
             "parse_source": "solidcore",
@@ -405,13 +498,7 @@ impl StepSession {
             "feature_ledger": get_or("feature_ledger", json!([])),
             "faces": get_or("faces", json!([])),
             "node_configs": {
-                "__body__": {
-                    "process": "cnc_milling",
-                    "process_route": [{ "process": "cnc_milling", "sequence": 1 }],
-                    "material_family": material_family,
-                    "material_grade": material_grade,
-                    "tolerance_class": "standard"
-                }
+                "__body__": body_node_cfg
             }
         }))
     }

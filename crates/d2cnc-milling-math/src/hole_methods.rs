@@ -22,6 +22,8 @@ pub const INTERPOLATION: &str = "circular_interpolation";
 pub const MISSING: &str = "missing_tool";
 pub const DRILL_MATCH_MM: f64 = 0.01;
 pub const INTERPOLATION_MAX_TOOL_RATIO: f64 = 0.8;
+pub const INTERPOLATION_TIGHT_MAX_TOOL_RATIO: f64 = 0.93;
+pub const INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM: f64 = 0.35;
 pub const HOLDER_CLEARANCE_MM: f64 = 2.0;
 
 pub const FLOOR_ALLOWANCE_MM: f64 = 0.2;
@@ -1212,15 +1214,27 @@ pub fn hole_method(
         .collect();
     drills.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| (-a.3).total_cmp(&(-b.3))));
 
-    let mut mills: Vec<&Value> = cutters
-        .iter()
-        .filter(|c| {
-            c.get("category").and_then(Value::as_str) == Some("end_mill")
-                && fin_num(c.get("diameter_mm")).unwrap_or(0.0)
-                    <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9
-        })
-        .collect();
+    let tight_max_dia = (diameter * INTERPOLATION_TIGHT_MAX_TOOL_RATIO)
+        .min(diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM);
+    let mut mills: Vec<&Value> = Vec::new();
+    let mut tight_mills: Vec<&Value> = Vec::new();
+    for c in cutters {
+        if c.get("category").and_then(Value::as_str) != Some("end_mill") {
+            continue;
+        }
+        let cd = fin_num(c.get("diameter_mm")).unwrap_or(0.0);
+        if cd <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
+            mills.push(c);
+        } else if cd > 0.0 && cd <= tight_max_dia + 1e-9 {
+            tight_mills.push(c);
+        }
+    }
     mills.sort_by(|a, b| {
+        let da = fin_num(a.get("diameter_mm")).unwrap_or(0.0);
+        let db = fin_num(b.get("diameter_mm")).unwrap_or(0.0);
+        (-da).total_cmp(&(-db))
+    });
+    tight_mills.sort_by(|a, b| {
         let da = fin_num(a.get("diameter_mm")).unwrap_or(0.0);
         let db = fin_num(b.get("diameter_mm")).unwrap_or(0.0);
         (-da).total_cmp(&(-db))
@@ -1265,6 +1279,21 @@ pub fn hole_method(
                 short.push(mill);
             }
         }
+    }
+    for &mill in &tight_mills {
+        let r = reach_lookup.resolve_for(mill);
+        let status = reach_status(mill, length, r);
+        if status != "short" {
+            let mut m = Map::new();
+            m.insert("method".to_string(), json!(INTERPOLATION));
+            m.insert("tool".to_string(), summarize_tool(mill));
+            m.insert("reach".to_string(), json!(status));
+            if let Some(cut) = cut_of(length, r) {
+                m.insert("cut".to_string(), cut);
+            }
+            return Value::Object(m);
+        }
+        short.push(mill);
     }
 
     let probe_reach = reach.resolve_drill_probe();

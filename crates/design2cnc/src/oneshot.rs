@@ -76,6 +76,13 @@ pub struct StepToNcRequest {
     pub stock_allowance_mm: Option<f64>,
     #[serde(default)]
     pub workholding: Option<Value>,
+    /// When `true`, restrict tool selection strictly to caller-supplied owned shop tools
+    /// (never auto-procure or substitute unowned catalog cutters).
+    #[serde(default)]
+    pub strict_owned_tools: bool,
+    /// When `Some(true)`, emit `optional_stop: true` (M01 between tools) in milling `safety {}`.
+    #[serde(default)]
+    pub optional_stop: Option<bool>,
     /// Optional lathe execution purpose (e.g. `"quote"` for fast meridian verification or omitted for full 3D).
     #[serde(default)]
     pub lathe_purpose: Option<String>,
@@ -275,6 +282,10 @@ pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcRe
         machine_profile: req.machine_profile.as_ref(),
         tools: req.tools.as_deref(),
         stock_override: req.stock_override.as_ref(),
+        stock_allowance_mm: req.stock_allowance_mm,
+        workholding: req.workholding.as_ref(),
+        strict_owned_tools: req.strict_owned_tools,
+        optional_stop: req.optional_stop.unwrap_or(false),
         lathe_purpose: effective_lathe_purpose,
     };
 
@@ -526,16 +537,47 @@ fn run_milling_oneshot(
         .clone()
         .unwrap_or_else(|| plan.controller.clone());
 
+    // Surface any skipped / failed milling operations (e.g. deep walls exceeding owned tool flute
+    // reach) as explicit warnings instead of silently omitting those features from the program.
+    let mut warnings = Vec::new();
+    if let Some(ops) = planned.program.get("operations").and_then(Value::as_array) {
+        for op in ops {
+            let status = op.get("status").and_then(Value::as_str).unwrap_or("");
+            if status != "ready" && status != "ok" && !status.is_empty() {
+                let op_id = op.get("id").and_then(Value::as_str).unwrap_or("op");
+                let label = op.get("label").and_then(Value::as_str).unwrap_or(op_id);
+                let reason = op
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Operation could not be planned with the current tool crib");
+                warnings.push(format!("Skipped {op_id} ({label}): {reason}"));
+            }
+        }
+    }
+
     let cad_mesh = if req.include_cad_mesh {
         let (frame, conv) = if plan.op1_transform.is_some() {
             ("op1_datum", "mill_op1_workpiece")
         } else {
             ("raw_step", "raw_step_mm")
         };
+        // Milling `plan.op1_transform` maps part-centered coordinates `p_centered = p_raw - c_raw`
+        // into ClearNC Op 1 stock coordinates (`p_op1 = R * (p_raw - c_raw) + t`).
+        // Fold `-R * c_raw` into the translation column so raw STEP B-Rep vertices exported with
+        // non-zero CAD origins (e.g. corner at (0,0,0)) align 1:1 with Op 1 machined stock!
+        let aligned_op1_transform = plan.op1_transform.map(|mut m| {
+            if let Some(c) = session.raw_part_center_mm() {
+                for row in 0..3 {
+                    m[row][3] -= m[row][0] * c[0] + m[row][1] * c[1] + m[row][2] * c[2];
+                }
+            }
+            m
+        });
         Some(build_cad_mesh(
             session.mfg_model(),
             req.mesh_deflection_mm,
-            plan.op1_transform,
+            aligned_op1_transform,
             frame,
             conv,
         )?)
@@ -563,7 +605,7 @@ fn run_milling_oneshot(
             geom_verify: None,
             simulation: None,
             estimated_cycle_seconds: None,
-            warnings: Vec::new(),
+            warnings,
             errors: Vec::new(),
             cad_mesh,
         });
@@ -694,7 +736,7 @@ fn run_milling_oneshot(
         geom_verify,
         simulation,
         estimated_cycle_seconds: outcome.estimated_cycle_seconds,
-        warnings: Vec::new(),
+        warnings,
         errors,
         cad_mesh,
     })

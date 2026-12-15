@@ -30,6 +30,7 @@ pub const DRILL_POINT_RATIO: f64 = 0.3;
 pub const PECK_DEPTH_RATIO: f64 = 3.0;
 pub const MAX_RADIAL_STEP_RATIO: f64 = 0.4;
 pub const CARBIDE_TO_HSS_SPEED: f64 = 3.0;
+pub const COBALT_TO_HSS_SPEED: f64 = 1.8;
 /// `CUTTING_DATA_FIELDS`.
 pub const CUTTING_DATA_FIELDS: &[(&str, &[&str])] = &[
     ("drill", &["vc_m_min", "feed_per_rev_ratio"]),
@@ -136,10 +137,19 @@ pub fn cutter_material(tool: Option<&Value>) -> Option<&'static str> {
         }
     };
     let text = sc_py::py_lower(&format!("{} {}", part("tool_material"), part("name")));
+    if text.contains("hss_co")
+        || text.contains("hss-co")
+        || text.contains("hssco")
+        || text.contains("cobalt")
+        || text.contains("m35")
+        || text.contains("m42")
+    {
+        return Some("hss_co");
+    }
     if text.contains("hss") || text.contains("high speed") {
         return Some("hss");
     }
-    if text.contains("carbide") {
+    if text.contains("carbide") || text.contains("indexable") {
         Some("carbide")
     } else {
         None
@@ -382,11 +392,21 @@ pub fn tool_speed(speed: Option<f64>, kind: &str, tool: Option<&Value>) -> Optio
     }
     let speed = speed.unwrap();
     let material = cutter_material(tool);
-    if kind == "drill" && material == Some("carbide") {
-        return Some(speed * CARBIDE_TO_HSS_SPEED);
+    if kind == "drill" {
+        if material == Some("carbide") {
+            return Some(speed * CARBIDE_TO_HSS_SPEED);
+        }
+        if material == Some("hss_co") {
+            return Some(speed * COBALT_TO_HSS_SPEED);
+        }
     }
-    if kind == "end_mill" && material == Some("hss") {
-        return Some(speed / CARBIDE_TO_HSS_SPEED);
+    if kind == "end_mill" {
+        if material == Some("hss") {
+            return Some(speed / CARBIDE_TO_HSS_SPEED);
+        }
+        if material == Some("hss_co") {
+            return Some(speed / 2.0);
+        }
     }
     Some(speed)
 }

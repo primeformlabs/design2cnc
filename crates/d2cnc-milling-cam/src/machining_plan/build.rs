@@ -3296,6 +3296,162 @@ impl MachiningGeometryPlanBuilder {
             }
         }
 
+        // Tall rectangular prismatic block fallback: when the outer silhouette is a plain
+        // axis-aligned rectangle and NO owned end mill has enough flute length to contour the
+        // required `finish_envelope` depth from Z (e.g. a 90 mm tall L-bracket with 45 mm flute
+        // end mills), square the 4 planar outer walls with side `face_mill` setups (>X/<X/>Y/<Y)
+        // just like real 4-setup/6-setup VMC shop practice.
+        let is_plain_rect_envelope = |prof: &Value| -> bool {
+            let ptype = get_str(prof, "type").unwrap_or("").to_ascii_lowercase();
+            if ptype == "rect" || ptype == "rectangle" {
+                let cr = _number(get(prof, "corner_radius")).or_else(|| _number(get(prof, "corner_rad"))).unwrap_or(0.0);
+                return cr <= 1e-3;
+            }
+            if ptype == "polygon" {
+                let pts = as_list(get(prof, "points"));
+                let mut uniq: Vec<(f64, f64)> = Vec::new();
+                for pt in pts {
+                    let arr = as_list(pt);
+                    if arr.len() < 2 {
+                        return false;
+                    }
+                    let (Some(x), Some(y)) = (_number(&arr[0]).or_else(|| arr[0].as_f64()), _number(&arr[1]).or_else(|| arr[1].as_f64())) else {
+                        return false;
+                    };
+                    if !uniq.iter().any(|&(ux, uy)| (ux - x).hypot(uy - y) <= 0.05) {
+                        uniq.push((x, y));
+                    }
+                }
+                if uniq.len() == 4 {
+                    let mut xs: Vec<f64> = uniq.iter().map(|p| p.0).collect();
+                    let mut ys: Vec<f64> = uniq.iter().map(|p| p.1).collect();
+                    xs.sort_by(|a, b| a.total_cmp(b));
+                    ys.sort_by(|a, b| a.total_cmp(b));
+                    let x_ok = (xs[0] - xs[1]).abs() <= 0.1 && (xs[2] - xs[3]).abs() <= 0.1;
+                    let y_ok = (ys[0] - ys[1]).abs() <= 0.1 && (ys[2] - ys[3]).abs() <= 0.1;
+                    let w_ok = ((xs[3] - xs[0]) - dk(&dims, "length")).abs() <= 0.25
+                        && ((ys[3] - ys[0]) - dk(&dims, "width")).abs() <= 0.25;
+                    let swapped_ok = ((xs[3] - xs[0]) - dk(&dims, "width")).abs() <= 0.25
+                        && ((ys[3] - ys[0]) - dk(&dims, "length")).abs() <= 0.25;
+                    return x_ok && y_ok && (w_ok || swapped_ok);
+                }
+            }
+            false
+        };
+        if !mills.is_empty() {
+            let mut unreachable_indices: Vec<(usize, f64)> = Vec::new();
+            for (idx, op) in operations.iter().enumerate() {
+                if op.operation_type != "finish_envelope" {
+                    continue;
+                }
+                let cap = _number(get(&op.params, "max_tool_diameter"));
+                let Some(deepest) = envelope_deepest_reach(&mills, cap) else {
+                    continue;
+                };
+                let req_depth = _number(get(&op.params, "depth")).unwrap_or_else(|| dk(&dims, "height"));
+                if req_depth > deepest + crate::milling_end_mill_rule::TOLERANCE_MM {
+                    unreachable_indices.push((idx, deepest));
+                }
+            }
+            if !unreachable_indices.is_empty() {
+                if is_plain_rect_envelope(&profile) {
+                    operations.retain(|op| op.operation_type != "finish_envelope");
+                } else {
+                    // Tall non-rectangular part (e.g. L-bracket with R10 base corners): clamp each
+                    // Z-axis `finish_envelope` pass to the deepest owned end mill's safe flute reach
+                    // and ensure both >Z and <Z ends are profiled, then square the planar outer walls
+                    // from the side setups (>X/<X/>Y/<Y) to cover the middle height cleanly.
+                    let had_pos_z = operations.iter().any(|op| {
+                        op.operation_type == "finish_envelope"
+                            && get_str(&op.params, "face_selector").unwrap_or(">Z") == ">Z"
+                    });
+                    let had_neg_z = operations.iter().any(|op| {
+                        op.operation_type == "finish_envelope"
+                            && get_str(&op.params, "face_selector") == Some("<Z")
+                    });
+                    let top_alw = fitem(&datums, "top_cleanup_depth_mm").unwrap_or(0.0).max(0.0);
+                    let mut template_for_opposite: Option<(MachiningPlanOperation, f64)> = None;
+                    for &(idx, deepest) in &unreachable_indices {
+                        // Leave top facing allowance + 2.0 mm holder clearance above the stock top
+                        // so total immersion stays strictly within the owned tool's reach (CNC-M05).
+                        let safe_depth = py_max2(1.0, py_round(deepest - top_alw - 2.0, 3));
+                        let env = &mut operations[idx];
+                        set(&mut env.params, "depth", num_f(safe_depth));
+                        set(&mut env.params, "two_sided", json!(true));
+                        if template_for_opposite.is_none() {
+                            template_for_opposite = Some((env.clone(), safe_depth));
+                        }
+                    }
+                    if let Some((tmpl, safe_depth)) = template_for_opposite {
+                        if had_pos_z && !had_neg_z {
+                            let mut opp = MachiningPlanOperation::new(
+                                format!("{}_opposite_end", tmpl.id),
+                                tmpl.sequence,
+                                "finish_envelope",
+                                format!("{} (opposite end)", tmpl.label),
+                                "Profile the opposite end of the tall outer contour within owned end-mill flute reach.",
+                                merged(&tmpl.params, vec![("depth", num_f(safe_depth)), ("face_selector", json!("<Z"))]),
+                            );
+                            opp.confidence = tmpl.confidence.clone();
+                            opp.feature_ids = tmpl.feature_ids.clone();
+                            opp.coverage_note = tmpl.coverage_note.clone();
+                            opp.preview_mode = tmpl.preview_mode.clone();
+                            opp.geometry_source = tmpl.geometry_source.clone();
+                            opp.can_affect_final_shape = tmpl.can_affect_final_shape;
+                            operations.push(opp);
+                        } else if had_neg_z && !had_pos_z {
+                            let mut opp = MachiningPlanOperation::new(
+                                format!("{}_opposite_end", tmpl.id),
+                                tmpl.sequence,
+                                "finish_envelope",
+                                format!("{} (opposite end)", tmpl.label),
+                                "Profile the opposite end of the tall outer contour within owned end-mill flute reach.",
+                                merged(&tmpl.params, vec![("depth", num_f(safe_depth)), ("face_selector", json!(">Z"))]),
+                            );
+                            opp.confidence = tmpl.confidence.clone();
+                            opp.feature_ids = tmpl.feature_ids.clone();
+                            opp.coverage_note = tmpl.coverage_note.clone();
+                            opp.preview_mode = tmpl.preview_mode.clone();
+                            opp.geometry_source = tmpl.geometry_source.clone();
+                            opp.can_affect_final_shape = tmpl.can_affect_final_shape;
+                            operations.push(opp);
+                        }
+                    }
+                }
+                for (seq, id, face, axis_key, label) in [
+                    (51, "op51_face_pos_x", ">X", "x", "Face +X outer side wall"),
+                    (52, "op52_face_neg_x", "<X", "x", "Face -X outer side wall"),
+                    (53, "op53_face_pos_y", ">Y", "y", "Face +Y outer side wall"),
+                    (54, "op54_face_neg_y", "<Y", "y", "Face -Y outer side wall"),
+                ] {
+                    let already_faced = operations.iter().any(|op| {
+                        op.operation_type == "face_mill"
+                            && get_str(&op.params, "face_selector") == Some(face)
+                    });
+                    let alw = extent_allowance(axis_key);
+                    if !already_faced && alw > 1e-6 {
+                        let mut op = MachiningPlanOperation::new(
+                            id,
+                            seq,
+                            "face_mill",
+                            label,
+                            "Square the tall outer wall by face milling from its side setup instead of exceeding end-mill flute reach from Z.",
+                            json!({
+                                "depth": num_f(alw),
+                                "face_selector": face,
+                                "side_square": true
+                            }),
+                        );
+                        op.confidence = stock_confidence.clone();
+                        op.preview_mode = "approximate".into();
+                        op.geometry_source = stock_source.clone();
+                        op.can_affect_final_shape = true;
+                        operations.push(op);
+                    }
+                }
+            }
+        }
+
         let mut operations = operations_of(crate::milling_hole_finishing_plan::apply_hole_finishing(
             &operation_dicts(&operations),
             &geometry,

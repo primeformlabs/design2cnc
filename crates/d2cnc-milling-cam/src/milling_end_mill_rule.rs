@@ -37,7 +37,28 @@ pub fn wall_reach(cutter: &Value) -> f64 {
     if str_in(get(cutter, "category"), INSERT_KINDS) {
         return reach(cutter).unwrap_or(0.0);
     }
-    py_min2(or_num(flute(cutter), Some(0.0)).unwrap(), or_num(reach(cutter), Some(0.0)).unwrap())
+    let reach_val = or_num(reach(cutter), Some(0.0)).unwrap();
+    let mut length = py_min2(or_num(flute(cutter), Some(0.0)).unwrap(), reach_val);
+    let diameter = or_num(_number(get(cutter, "diameter_mm")), Some(0.0)).unwrap();
+    if diameter > 0.0 && reach_val > length + 1e-6 {
+        let narrow = diameter - NECK_RELIEF_MM + 1e-9;
+        if let (Some(neck), Some(neck_length)) =
+            (_number(get(cutter, "neck_diameter_mm")), _number(get(cutter, "neck_length_mm")))
+        {
+            if neck <= narrow {
+                length = py_max2(length, py_min2(neck_length, reach_val));
+                if neck_length < reach_val - 1e-6 {
+                    return length;
+                }
+            }
+        }
+        if let Some(shank) = _number(get(cutter, "shank_diameter_mm")) {
+            if shank <= narrow {
+                length = py_max2(length, reach_val);
+            }
+        }
+    }
+    length
 }
 
 // py: backend/app/services/milling_end_mill_rule.py::hole_reach @ 668e09e067de

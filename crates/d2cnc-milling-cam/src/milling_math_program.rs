@@ -703,6 +703,17 @@ pub const MILL_TYPES: &[&str] = &[
     "high_feed_mill",
     "shoulder_mill",
 ];
+/// Center-cutting / side-cutting end-mill categories allowed for profiling, level roughing,
+/// pocketing, and 3D lofting (excludes non-center-cutting `face_mill` and `high_feed_mill`
+/// which are valid only for open-air top/bottom facing in `face()`).
+pub const END_MILL_TYPES: &[&str] = &[
+    "end_mill",
+    "flat_endmill",
+    "roughing_endmill",
+    "finish_endmill",
+    "indexable_end_mill",
+    "shoulder_mill",
+];
 pub const NATIVE_KIND: &[(&str, &str)] = &[
     ("end_mill", "flat_endmill"),
     ("drill_bit", "drill"),
@@ -3312,7 +3323,7 @@ impl MathematicalProgram {
             for k in wanted.unwrap() {
                 if let Some(row) = self.records.get(k) {
                     let d = float_or0(get(row, "diameter_mm"))?;
-                    if kind_in(&native_kind(key(row, "tool_type")?), MILL_TYPES) && 0.0 < d && d < tool.diameter()? - EPS {
+                    if kind_in(&native_kind(key(row, "tool_type")?), END_MILL_TYPES) && 0.0 < d && d < tool.diameter()? - EPS {
                         wanted_smaller.insert(k.clone());
                     }
                 }
@@ -3337,7 +3348,7 @@ impl MathematicalProgram {
             if listed.is_empty() {
                 let mut all = vec![];
                 for row in self.records.values() {
-                    if kind_in(&native_kind(key(row, "tool_type")?), MILL_TYPES) {
+                    if kind_in(&native_kind(key(row, "tool_type")?), END_MILL_TYPES) {
                         all.push(float_or0(get(row, "diameter_mm"))?);
                     }
                 }
@@ -3351,7 +3362,7 @@ impl MathematicalProgram {
         for diameter in &sizes {
             let mut keys = StrSet::new();
             for (k, row) in &self.records {
-                if kind_in(&native_kind(key(row, "tool_type")?), MILL_TYPES)
+                if kind_in(&native_kind(key(row, "tool_type")?), END_MILL_TYPES)
                     && pool.as_ref().map_or(true, |pl| pl.contains(k))
                     && (float_or0(get(row, "diameter_mm"))? - diameter).abs() <= 0.01
                 {
@@ -3361,7 +3372,7 @@ impl MathematicalProgram {
             if keys.is_empty() {
                 continue;
             }
-            let candidate = match self.tool(op, MILL_TYPES, ToolArgs { wanted: Some(keys), wall: top - floor, depth: top - floor, ..Default::default() }) {
+            let candidate = match self.tool(op, END_MILL_TYPES, ToolArgs { wanted: Some(keys), wall: top - floor, depth: top - floor, ..Default::default() }) {
                 Ok(c) => c,
                 Err(e) if is_value_error(&e) => continue,
                 Err(e) => return Err(e),
@@ -3573,8 +3584,8 @@ impl MathematicalProgram {
             bottom
         };
         let region = profile_region(key(&p, "profile")?)?;
-        let tool = self.tool(op, MILL_TYPES, ToolArgs {
-            wanted: self._largest_wanted(wanted, MILL_TYPES)?,
+        let tool = self.tool(op, END_MILL_TYPES, ToolArgs {
+            wanted: self._largest_wanted(wanted, END_MILL_TYPES)?,
             maximum: opt_num(get(&p, "max_tool_diameter"))?,
             wall: top - floor,
             depth: top - floor,
@@ -3944,8 +3955,8 @@ impl MathematicalProgram {
             walls_all.push(ext_band_wall(prism, faces, sign)?);
         }
         let wall = pmax_iter(walls_all).unwrap_or(depth);
-        let tool = self.tool(op, MILL_TYPES, ToolArgs {
-            wanted: self._largest_wanted(wanted, MILL_TYPES)?,
+        let tool = self.tool(op, END_MILL_TYPES, ToolArgs {
+            wanted: self._largest_wanted(wanted, END_MILL_TYPES)?,
             wall,
             depth,
             ..Default::default()
@@ -4246,7 +4257,7 @@ impl MathematicalProgram {
         if sizes.is_empty() {
             let mut all = vec![];
             for row in this.records.values() {
-                if kind_in(&native_kind(key(row, "tool_type")?), MILL_TYPES) {
+                if kind_in(&native_kind(key(row, "tool_type")?), END_MILL_TYPES) {
                     all.push(float_or0(get(row, "diameter_mm"))?);
                 }
             }
@@ -4258,7 +4269,7 @@ impl MathematicalProgram {
             let mut extra = vec![];
             for k in wanted.unwrap() {
                 if let Some(row) = this.records.get(k) {
-                    if kind_in(&native_kind(key(row, "tool_type")?), MILL_TYPES) {
+                    if kind_in(&native_kind(key(row, "tool_type")?), END_MILL_TYPES) {
                         extra.push(float_or0(get(row, "diameter_mm"))?);
                     }
                 }
@@ -4276,7 +4287,7 @@ impl MathematicalProgram {
             }
             let mut keys = StrSet::new();
             for (k, row) in &this.records {
-                if kind_in(&native_kind(key(row, "tool_type")?), MILL_TYPES) && (float_or0(get(row, "diameter_mm"))? - diameter).abs() <= 0.01 {
+                if kind_in(&native_kind(key(row, "tool_type")?), END_MILL_TYPES) && (float_or0(get(row, "diameter_mm"))? - diameter).abs() <= 0.01 {
                     keys.insert(k.clone());
                 }
             }
@@ -4341,7 +4352,7 @@ impl MathematicalProgram {
             let mut band = 0.0;
             for b in sorted_desc_unique(walls.values().copied().collect()) {
                 band = b;
-                match this.tool(op, MILL_TYPES, ToolArgs { wanted: Some(keys.clone()), wall: b, depth, ..Default::default() }) {
+                match this.tool(op, END_MILL_TYPES, ToolArgs { wanted: Some(keys.clone()), wall: b, depth, ..Default::default() }) {
                     Ok(t) => {
                         small = Some(t);
                         break;
@@ -4472,7 +4483,7 @@ impl MathematicalProgram {
                 }
             }
         }
-        let tool = self.tool(op, MILL_TYPES, ToolArgs {
+        let tool = self.tool(op, END_MILL_TYPES, ToolArgs {
             wanted: wanted.cloned(),
             depth: top - py_float(key(&sections[0], "z_mm")?)?,
             ..Default::default()

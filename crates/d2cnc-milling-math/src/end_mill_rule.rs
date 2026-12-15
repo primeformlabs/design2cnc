@@ -25,13 +25,37 @@ pub fn reach(cutter: &Value) -> Option<f64> {
     pos_num(cutter.get("reach_mm")).or_else(|| flute(cutter))
 }
 
-/// The deepest wall that one cutter cuts: its flute length (a solid end mill), or its reach (an insert cutter).
+/// The deepest wall that one cutter cuts: its flute length (a solid straight-shank end mill),
+/// its relieved neck/reduced-shank reach when `neck_diameter_mm` or `shank_diameter_mm` is
+/// narrower than `diameter_mm - NECK_RELIEF_MM`, or its reach (an insert cutter).
 pub fn wall_reach(cutter: &Value) -> f64 {
     let cat = cutter.get("category").and_then(Value::as_str);
     if is_insert_kind(cat) {
         return reach(cutter).unwrap_or(0.0);
     }
-    flute(cutter).unwrap_or(0.0).min(reach(cutter).unwrap_or(0.0))
+    let reach_val = reach(cutter).unwrap_or(0.0);
+    let mut length = flute(cutter).unwrap_or(0.0).min(reach_val);
+    let diameter = pos_num(cutter.get("diameter_mm")).unwrap_or(0.0);
+    if diameter > 0.0 && reach_val > length + 1e-6 {
+        let narrow = diameter - NECK_RELIEF_MM + 1e-9;
+        if let (Some(n), Some(nl)) = (
+            pos_num(cutter.get("neck_diameter_mm")),
+            pos_num(cutter.get("neck_length_mm")),
+        ) {
+            if n <= narrow {
+                length = length.max(nl.min(reach_val));
+                if nl < reach_val - 1e-6 {
+                    return length;
+                }
+            }
+        }
+        if let Some(s) = pos_num(cutter.get("shank_diameter_mm")) {
+            if s <= narrow {
+                length = length.max(reach_val);
+            }
+        }
+    }
+    length
 }
 
 /// How deep the tool goes down a hole whose wall its own flutes cut (`milling_end_mill_rule.hole_reach`).

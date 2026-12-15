@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use sc_py::JsonMap;
 use serde_json::{json, Map, Value};
 
-/// Caller-supplied overrides for machine, controller, tooling, stock, and material.
+/// Caller-supplied overrides for machine, controller, tooling, stock, workholding, and material.
 #[derive(Clone, Debug, Default)]
 pub struct PresetOverrides<'a> {
     pub material_family: Option<&'a str>,
@@ -14,6 +14,10 @@ pub struct PresetOverrides<'a> {
     pub machine_profile: Option<&'a Value>,
     pub tools: Option<&'a [Value]>,
     pub stock_override: Option<&'a Value>,
+    pub stock_allowance_mm: Option<f64>,
+    pub workholding: Option<&'a Value>,
+    pub strict_owned_tools: bool,
+    pub optional_stop: bool,
     pub lathe_purpose: Option<&'a str>,
 }
 
@@ -29,39 +33,164 @@ pub struct MillingMachineSetup {
     pub material_family: String,
     pub material_grade: String,
     pub controller: String,
+    pub stock_override: Option<Value>,
+    pub stock_allowance_mm: Option<f64>,
+    pub strict_owned_tools: bool,
 }
 
 fn cutting_data_for_material(family: &str) -> Value {
+    // Note: `drill.vc_m_min` is plain-HSS base speed (`cutting_data_model::tool_speed` scales
+    // `hss_co` by 1.8x and `carbide` by 3.0x). Keeping HSS base prevents plain M2 HSS drills
+    // from burning up in SUS304 while still giving carbide drills full carbide surface speed.
     match family.to_ascii_lowercase().as_str() {
         "steel" | "mild_steel" | "mild steel" | "carbon_steel" | "carbon steel" => json!({
             "_group": "ST",
             "end_mill": { "vc_m_min": 110.0, "feed_per_tooth_ratio": 0.006 },
-            "drill": { "vc_m_min": 55.0, "feed_per_rev_ratio": 0.016 },
+            "drill": { "vc_m_min": 20.0, "feed_per_rev_ratio": 0.015 },
             "indexable": { "vc_m_min": 160.0, "fz_mm": 0.10 },
             "high_feed": { "vc_m_min": 140.0, "fz_mm": 0.25 }
         }),
         "stainless" | "stainless_steel" | "stainless steel" => json!({
             "_group": "SS",
-            "end_mill": { "vc_m_min": 80.0, "feed_per_tooth_ratio": 0.005 },
-            "drill": { "vc_m_min": 35.0, "feed_per_rev_ratio": 0.014 },
-            "indexable": { "vc_m_min": 110.0, "fz_mm": 0.08 },
+            "end_mill": { "vc_m_min": 75.0, "feed_per_tooth_ratio": 0.0045 },
+            "drill": { "vc_m_min": 7.5, "feed_per_rev_ratio": 0.012 },
+            "indexable": { "vc_m_min": 115.0, "fz_mm": 0.09 },
             "high_feed": { "vc_m_min": 100.0, "fz_mm": 0.20 }
         }),
         "brass" | "copper" => json!({
             "_group": "BR",
             "end_mill": { "vc_m_min": 220.0, "feed_per_tooth_ratio": 0.008 },
-            "drill": { "vc_m_min": 80.0, "feed_per_rev_ratio": 0.02 },
+            "drill": { "vc_m_min": 30.0, "feed_per_rev_ratio": 0.018 },
             "indexable": { "vc_m_min": 280.0, "fz_mm": 0.12 },
             "high_feed": { "vc_m_min": 250.0, "fz_mm": 0.30 }
         }),
         _ => json!({
             "_group": "AL",
             "end_mill": { "vc_m_min": 240.0, "feed_per_tooth_ratio": 0.008 },
-            "drill": { "vc_m_min": 90.0, "feed_per_rev_ratio": 0.02 },
+            "drill": { "vc_m_min": 35.0, "feed_per_rev_ratio": 0.020 },
             "indexable": { "vc_m_min": 350.0, "fz_mm": 0.12 },
             "high_feed": { "vc_m_min": 300.0, "fz_mm": 0.35 }
         }),
     }
+}
+
+/// Real physical tool crib proven on the internal Mitsubishi M80 VMC (MOCHA / plate fixtures).
+/// Strictly physical shop cutters: TABIKUT APMT1604 Ø63 face mill, coated-carbide Ø12/Ø8/Ø6 end mills,
+/// Ø10 120° spot drill, Ø10 90° chamfer mill, and Miranda M2 plain HSS twist drills (Ø6.5/Ø8.0/Ø9.0)
+/// explicitly tagged `tool_material: "hss"` so ClearNC enforces safe SUS304 cutting speeds.
+pub fn internal_shop_m80_milling_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "pocket": 1, "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1,
+            "assembly_id": "face_63",
+            "name": "63mm 5F Face Mill (TABIKUT APMT1604 R0.8)",
+            "category": "face_mill",
+            "diameter_mm": 63.0, "flutes": 5, "flute_length_mm": 10.0, "reach_mm": 45.0,
+            "shank_diameter_mm": 22.0, "holder_diameter_mm": 63.0,
+            "max_step_over_pct": 60.0, "center_cutting": false,
+            "tool_material": "indexable_carbide"
+        }),
+        json!({
+            "pocket": 2, "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2,
+            "assembly_id": "rough_12",
+            "name": "12mm 4F Coated Carbide Rougher (FL45)",
+            "category": "end_mill",
+            "diameter_mm": 12.0, "flutes": 4, "flute_length_mm": 45.0, "reach_mm": 45.0,
+            "shank_diameter_mm": 12.0, "holder_diameter_mm": 40.0,
+            "comp_mode": "wear", "center_cutting": true,
+            "tool_material": "coated_carbide"
+        }),
+        json!({
+            "pocket": 3, "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3,
+            "assembly_id": "drill_65",
+            "name": "6.5mm Miranda M2 Plain HSS Twist Drill (118deg)",
+            "category": "drill_bit",
+            "diameter_mm": 6.5, "flutes": 2, "flute_length_mm": 35.0, "reach_mm": 42.0,
+            "shank_diameter_mm": 6.5, "holder_diameter_mm": 36.0,
+            "angle_deg": 118.0, "depth_ref": "full_dia",
+            "tool_material": "hss"
+        }),
+        json!({
+            "pocket": 4, "tool_number": 4, "length_offset_number": 4, "diameter_offset_number": 4,
+            "assembly_id": "slot_8",
+            "name": "8mm 3F Coated Carbide End Mill (FL23)",
+            "category": "end_mill",
+            "diameter_mm": 8.0, "flutes": 3, "flute_length_mm": 23.0, "reach_mm": 26.0,
+            "shank_diameter_mm": 8.0, "holder_diameter_mm": 36.0,
+            "comp_mode": "wear", "center_cutting": true,
+            "tool_material": "coated_carbide"
+        }),
+        json!({
+            "pocket": 5, "tool_number": 5, "length_offset_number": 5, "diameter_offset_number": 5,
+            "assembly_id": "em_6",
+            "name": "6mm 3F Coated Carbide End Mill (FL22)",
+            "category": "end_mill",
+            "diameter_mm": 6.0, "flutes": 3, "flute_length_mm": 22.0, "reach_mm": 26.0,
+            "shank_diameter_mm": 6.0, "holder_diameter_mm": 32.0,
+            "comp_mode": "wear", "center_cutting": true,
+            "tool_material": "coated_carbide"
+        }),
+        json!({
+            "pocket": 6, "tool_number": 6, "length_offset_number": 6, "diameter_offset_number": 6,
+            "assembly_id": "spot_10",
+            "name": "10mm 120deg Coated Carbide Spot Drill",
+            "category": "spot_drill",
+            "diameter_mm": 10.0, "flutes": 2, "flute_length_mm": 18.0, "reach_mm": 30.0,
+            "shank_diameter_mm": 10.0, "holder_diameter_mm": 36.0,
+            "angle_deg": 120.0,
+            "tool_material": "coated_carbide"
+        }),
+        json!({
+            "pocket": 7, "tool_number": 7, "length_offset_number": 7, "diameter_offset_number": 7,
+            "assembly_id": "csk_10",
+            "name": "10mm 90deg Coated Carbide Chamfer Mill",
+            "category": "chamfer_mill",
+            "diameter_mm": 10.0, "flutes": 4, "flute_length_mm": 10.0, "reach_mm": 32.0,
+            "shank_diameter_mm": 10.0, "holder_diameter_mm": 36.0,
+            "angle_deg": 90.0, "tip_rad_mm": 0.0,
+            "tool_material": "coated_carbide"
+        }),
+        json!({
+            "pocket": 8, "tool_number": 8, "length_offset_number": 8, "diameter_offset_number": 8,
+            "assembly_id": "drill_90",
+            "name": "9.0mm Miranda M2 Plain HSS Twist Drill (118deg)",
+            "category": "drill_bit",
+            "diameter_mm": 9.0, "flutes": 2, "flute_length_mm": 35.0, "reach_mm": 45.0,
+            "shank_diameter_mm": 9.0, "holder_diameter_mm": 36.0,
+            "angle_deg": 118.0, "depth_ref": "full_dia",
+            "tool_material": "hss"
+        }),
+        json!({
+            "pocket": 9, "tool_number": 9, "length_offset_number": 9, "diameter_offset_number": 9,
+            "assembly_id": "rough_12_long",
+            "name": "12mm 4F Long-Reach Coated Carbide End Mill (Reach 65)",
+            "category": "end_mill",
+            "diameter_mm": 12.0, "flutes": 4, "flute_length_mm": 44.0, "reach_mm": 65.0,
+            "shank_diameter_mm": 12.0, "holder_diameter_mm": 40.0,
+            "comp_mode": "wear", "center_cutting": true,
+            "tool_material": "coated_carbide"
+        }),
+        json!({
+            "pocket": 10, "tool_number": 10, "length_offset_number": 10, "diameter_offset_number": 10,
+            "assembly_id": "drill_80",
+            "name": "8.0mm Miranda M2 Plain HSS Twist Drill (118deg)",
+            "category": "drill_bit",
+            "diameter_mm": 8.0, "flutes": 2, "flute_length_mm": 40.0, "reach_mm": 45.0,
+            "shank_diameter_mm": 8.0, "holder_diameter_mm": 36.0,
+            "angle_deg": 118.0, "depth_ref": "full_dia",
+            "tool_material": "hss"
+        }),
+        json!({
+            "pocket": 11, "tool_number": 11, "length_offset_number": 11, "diameter_offset_number": 11,
+            "assembly_id": "finish_6_long",
+            "name": "6mm 4F Long-Flute Coated Carbide End Mill (FL44)",
+            "category": "end_mill",
+            "diameter_mm": 6.0, "flutes": 4, "flute_length_mm": 44.0, "reach_mm": 44.0,
+            "shank_diameter_mm": 6.0, "holder_diameter_mm": 32.0,
+            "comp_mode": "wear", "center_cutting": true,
+            "tool_material": "coated_carbide"
+        }),
+    ]
 }
 
 fn default_milling_tools() -> Vec<Value> {
@@ -281,6 +410,32 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
 
         tool_dias.insert(tool_number, dia);
 
+        let shank_dia = raw
+            .get("shank_diameter_mm")
+            .or_else(|| raw.get("shank_dia_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+            .unwrap_or_else(|| dia.min(20.0));
+        let holder_dia = raw
+            .get("holder_diameter_mm")
+            .or_else(|| raw.get("holder_dia_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+            .unwrap_or_else(|| (shank_dia + 22.0).max(32.0));
+        let center_cutting = raw
+            .get("center_cutting")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| category != "face_mill");
+        let tool_material = raw
+            .get("tool_material")
+            .or_else(|| raw.get("material"))
+            .and_then(Value::as_str)
+            .unwrap_or(if category == "face_mill" {
+                "indexable_carbide"
+            } else {
+                "carbide"
+            });
+
         let mut entry = json!({
             "id": cutter_id,
             "assembly_id": asm_id,
@@ -295,7 +450,7 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
             "usable_length_mm": reach,
             "flutes": flutes,
             "num_flutes": flutes,
-            "tool_material": raw.get("tool_material").and_then(Value::as_str).unwrap_or("carbide"),
+            "tool_material": tool_material,
             "source": "owned",
             "owned": true,
             "pocket": pocket,
@@ -303,9 +458,9 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
             "length_offset_number": length_offset,
             "diameter_offset_number": diameter_offset,
             "measured_length_mm": reach + 35.0,
-            "shank_diameter_mm": dia.min(20.0),
-            "holder_diameter_mm": 42.0,
-            "center_cutting": true,
+            "shank_diameter_mm": shank_dia,
+            "holder_diameter_mm": holder_dia,
+            "center_cutting": center_cutting,
         });
         if let Some(p) = raw
             .get("pitch_mm")
@@ -314,6 +469,54 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         {
             entry["pitch_mm"] = json!(p);
             entry["thread_pitch_mm"] = json!(p);
+        }
+        if let Some(ang) = raw
+            .get("angle_deg")
+            .or_else(|| raw.get("tip_angle_deg"))
+            .or_else(|| raw.get("point_angle_deg"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            entry["angle_deg"] = json!(ang);
+            entry["tip_angle_deg"] = json!(ang);
+        }
+        if let Some(dr) = raw.get("depth_ref").and_then(Value::as_str) {
+            entry["depth_ref"] = json!(dr);
+        }
+        if let Some(cm) = raw.get("comp_mode").and_then(Value::as_str) {
+            entry["comp_mode"] = json!(cm);
+        }
+        if let Some(mso) = raw
+            .get("max_step_over_pct")
+            .or_else(|| raw.get("max_step_over"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            entry["max_step_over_pct"] = json!(mso);
+        }
+        if let Some(tr) = raw
+            .get("tip_rad_mm")
+            .or_else(|| raw.get("tip_radius_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v >= 0.0)
+        {
+            entry["tip_rad_mm"] = json!(tr);
+        }
+        if let Some(nd) = raw
+            .get("neck_diameter_mm")
+            .or_else(|| raw.get("neck_dia_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            entry["neck_diameter_mm"] = json!(nd);
+        }
+        if let Some(nl) = raw
+            .get("neck_length_mm")
+            .or_else(|| raw.get("neck_len_mm"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            entry["neck_length_mm"] = json!(nl);
         }
 
         snapshot_tools.push(entry.clone());
@@ -359,6 +562,20 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         .cloned()
         .unwrap_or_else(|| json!({ "x": 800.0, "y": 500.0, "z": 500.0 }));
 
+    let (placement, workholding) = build_milling_placement_and_workholding(overrides.workholding);
+    let mut safety = json!({
+        "optional_stop": overrides.optional_stop,
+    });
+    if let Some(wh) = overrides.workholding {
+        if let Some(mdz) = wh
+            .get("max_drill_tip_z_mm")
+            .or_else(|| wh.get("max_drill_tip_z"))
+            .and_then(Value::as_f64)
+        {
+            safety["max_drill_tip_z_mm"] = json!(mdz);
+        }
+    }
+
     let state = json!({
         "values": machine,
         "machine_values": machine,
@@ -366,6 +583,7 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         "material_grade": material_grade,
         "travels": travels,
         "mounts": Value::Object(mounts),
+        "safety": safety,
         "magazine": {
             "tools": mag_tools,
             "unload": [],
@@ -377,7 +595,8 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
             "reserved": [],
             "planned": []
         },
-        "placement": Value::Null,
+        "placement": placement,
+        "workholding": workholding,
         "parts": [
             {
                 "material_family": material_family,
@@ -401,7 +620,81 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         material_family,
         material_grade,
         controller,
+        stock_override: overrides.stock_override.cloned(),
+        stock_allowance_mm: overrides.stock_allowance_mm,
+        strict_owned_tools: overrides.strict_owned_tools,
     }
+}
+
+fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Value, Value) {
+    let Some(wh) = workholding.and_then(Value::as_object) else {
+        return (Value::Null, Value::Null);
+    };
+    // `state["placement"]` is consumed by `milling_release_programs::_post_part` as a full
+    // factory `milling_placement::placement_inputs` object (`layout`, `kit`, `values`).
+    // Only forward it there when the caller supplied a complete placement kit; otherwise store
+    // the simplified ClearNC workholding settings under `state["workholding"]` so `post_part`
+    // does not fail with `KeyError: 'kit'` while `clearnc_milling` still honors grip/parallels.
+    let full_placement = if wh.contains_key("kit") && wh.contains_key("layout") && wh.contains_key("values") {
+        Value::Object(wh.clone())
+    } else {
+        Value::Null
+    };
+    let wh_type = wh
+        .get("type")
+        .or_else(|| wh.get("method"))
+        .or_else(|| wh.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("hard_vise")
+        .to_ascii_lowercase();
+    let method = if wh_type.contains("clamp") || wh_type.contains("strap") {
+        "strap_clamps"
+    } else if wh_type.contains("fixture") {
+        "fixture"
+    } else {
+        "vise"
+    };
+    let soft_jaws = wh_type.contains("soft")
+        || wh.get("soft_jaws").and_then(Value::as_bool).unwrap_or(false);
+    let grip_mm = wh
+        .get("jaw_grip_height_mm")
+        .or_else(|| wh.get("grip_mm"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0);
+    let parallels_mm = wh
+        .get("parallels_height_mm")
+        .or_else(|| wh.get("parallels_mm"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v >= 0.0);
+    let jaw_width_mm = wh
+        .get("jaw_width_mm")
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(150.0);
+    let mut obj = Map::new();
+    obj.insert("method".to_string(), json!(method));
+    obj.insert("soft_jaws".to_string(), json!(soft_jaws));
+    if let Some(g) = grip_mm {
+        obj.insert("grip_mm".to_string(), json!(g));
+    }
+    if let Some(p) = parallels_mm {
+        obj.insert("parallels_mm".to_string(), json!(p));
+    }
+    if method == "vise" {
+        let mut vise = Map::new();
+        vise.insert("jaw_width_mm".to_string(), json!(jaw_width_mm));
+        if let Some(g) = grip_mm {
+            vise.insert("grip_mm".to_string(), json!(g));
+        }
+        obj.insert("vise".to_string(), Value::Object(vise));
+    }
+    if let Some(clamps) = wh.get("clamps").filter(|v| v.is_array()) {
+        obj.insert("clamps".to_string(), clamps.clone());
+    }
+    if let Some(cz) = wh.get("clamp_clearance_z_mm").and_then(Value::as_f64) {
+        obj.insert("clamp_clearance_z_mm".to_string(), json!(cz));
+    }
+    (full_placement, Value::Object(obj))
 }
 
 /// Build a canonical `d2o-lathe-engine` v1 request map from caller overrides.
@@ -538,9 +831,131 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
     if let Some(stock) = overrides.stock_override {
         req["stock"] = stock.clone();
     }
+    if let Some(wh) = overrides.workholding.and_then(Value::as_object) {
+        if let Some(chuck) = req.get_mut("machine").and_then(|m| m.get_mut("chuck")) {
+            if let Some(min_grip) = wh.get("min_grip_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) {
+                chuck["min_grip_length_mm"] = json!(min_grip);
+            }
+            if let Some(ct) = wh.get("chuck_type").and_then(Value::as_str) {
+                if ct == "soft_jaws" {
+                    chuck["jaw_sets"] = json!(["soft", "hard"]);
+                } else if ct == "hard_jaws" {
+                    chuck["jaw_sets"] = json!(["hard", "soft"]);
+                }
+            }
+            if let (Some(min_d), Some(max_d)) = (
+                wh.get("min_dia_mm").and_then(Value::as_f64).filter(|&v| v > 0.0),
+                wh.get("max_dia_mm").and_then(Value::as_f64).filter(|&v| v > 0.0),
+            ) {
+                chuck["grip_ranges"] = json!([
+                    { "kind": "hard", "min_diameter_mm": min_d, "max_diameter_mm": max_d },
+                    { "kind": "soft_s", "min_diameter_mm": min_d, "max_diameter_mm": (max_d * 0.5).max(min_d) },
+                    { "kind": "soft_l", "min_diameter_mm": (max_d * 0.3).max(min_d), "max_diameter_mm": max_d }
+                ]);
+            }
+        }
+        if let Some(ts) = req.get_mut("machine").and_then(|m| m.get_mut("tailstock")) {
+            if let Some(en) = wh.get("tailstock_enabled").and_then(Value::as_bool) {
+                ts["present"] = json!(en);
+            }
+            if let Some(ld) = wh.get("tailstock_min_ld_ratio").and_then(Value::as_f64).filter(|&v| v > 0.0) {
+                ts["max_slenderness_chuck_only"] = json!(ld);
+            }
+        }
+    }
+    if overrides.strict_owned_tools {
+        if let Some(opts) = req.get_mut("options") {
+            opts["procurable_tools"] = json!(false);
+        }
+    }
     if let Some(purpose) = overrides.lathe_purpose.map(str::trim).filter(|s| !s.is_empty()) {
         req["client_ref"] = json!({ "purpose": purpose });
     }
 
     req.as_object().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_shop_m80_crib_preserves_hss_and_holder_metadata() {
+        let shop_tools = internal_shop_m80_milling_tools();
+        assert_eq!(shop_tools.len(), 11);
+        let wh = json!({
+            "type": "hard_vise",
+            "parallels_height_mm": 32.0,
+            "jaw_grip_height_mm": 6.0,
+            "jaw_width_mm": 150.0
+        });
+        let stock = json!({
+            "shape": "block",
+            "x_mm": 120.0,
+            "y_mm": 80.0,
+            "z_mm": 25.0
+        });
+        let setup = build_milling_setup(&PresetOverrides {
+            material_family: Some("stainless"),
+            material_grade: Some("SS304"),
+            controller: Some("mitsubishi_m80"),
+            tools: Some(&shop_tools),
+            stock_override: Some(&stock),
+            stock_allowance_mm: Some(2.0),
+            workholding: Some(&wh),
+            strict_owned_tools: true,
+            optional_stop: true,
+            ..Default::default()
+        });
+        let drill65 = setup
+            .cutters
+            .iter()
+            .find(|c| c["assembly_id"] == "drill_65")
+            .expect("drill_65 present");
+        assert_eq!(drill65["tool_material"], "hss");
+        assert_eq!(drill65["shank_diameter_mm"], 6.5);
+        assert_eq!(drill65["holder_diameter_mm"], 36.0);
+        assert_eq!(drill65["angle_deg"], 118.0);
+        assert_eq!(drill65["depth_ref"], "full_dia");
+
+        let face63 = setup
+            .cutters
+            .iter()
+            .find(|c| c["assembly_id"] == "face_63")
+            .expect("face_63 present");
+        assert_eq!(face63["tool_material"], "indexable_carbide");
+        assert_eq!(face63["holder_diameter_mm"], 63.0);
+        assert_eq!(face63["max_step_over_pct"], 60.0);
+        assert_eq!(face63["center_cutting"], false);
+
+        assert!(setup.state["placement"].is_null());
+        assert_eq!(setup.state["workholding"]["method"], "vise");
+        assert_eq!(setup.state["workholding"]["grip_mm"], 6.0);
+        assert_eq!(setup.state["workholding"]["parallels_mm"], 32.0);
+        assert_eq!(setup.state["safety"]["optional_stop"], true);
+        assert!(setup.strict_owned_tools);
+        assert_eq!(setup.stock_override, Some(stock));
+    }
+
+    #[test]
+    fn lathe_request_wires_workholding_and_strict_owned_tools() {
+        let wh = json!({
+            "chuck_type": "soft_jaws",
+            "min_grip_mm": 18.0,
+            "min_dia_mm": 12.0,
+            "max_dia_mm": 180.0,
+            "tailstock_enabled": false,
+            "tailstock_min_ld_ratio": 3.0
+        });
+        let req = build_lathe_request(&PresetOverrides {
+            material_family: Some("stainless"),
+            material_grade: Some("SS304"),
+            workholding: Some(&wh),
+            strict_owned_tools: true,
+            ..Default::default()
+        });
+        assert_eq!(req["machine"]["chuck"]["min_grip_length_mm"], 18.0);
+        assert_eq!(req["machine"]["tailstock"]["present"], false);
+        assert_eq!(req["options"]["procurable_tools"], false);
+    }
 }
