@@ -1922,7 +1922,7 @@ fn lower_toolpath_to_op(
             && z_start > z_end + 0.01
             && total_cut_depth <= tool.flute_len_mm + 1e-3
         {
-            let max_sd = if is_work_hardening_alloy(ctx.material) {
+            let max_sd = if is_work_hardening_material(ctx.material) {
                 1.0
             } else {
                 2.5
