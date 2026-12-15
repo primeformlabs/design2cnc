@@ -7,7 +7,8 @@ use sc_py::{py_round, py_sorted_by_key, IndexMap, JsonMap, PyFloat, ScError, ScR
 use super::part_01::{
     _access_radius, _bar_floor, _bar_reaches, _drill_reaches, _mounting_limit, _point_size_change,
     _run_features, _select_blind_size_tool, _select_centre_tool, _select_through_size_tools,
-    _size_drill_entry_blocker, _spot_tools, _through_size_drill, _unreachable_step,
+    _size_drill_entry_blocker, _spot_tools, _straight_through_bore, _through_size_drill,
+    _unreachable_step,
     axial_profile_blockers, find_blind_bore_central_boss, flat_bottom_covers_walls,
     flat_bottom_features, internal_walls, overhang_ratio, select_central_boss_flat_tool,
     select_centre_flat_tool, select_entry_pilot_tool, select_flat_bottom_tool, spot_depth_mm,
@@ -1771,7 +1772,7 @@ fn _select_run_tools_with_context(
         })
         .filter_map(|f| opt_f64(f.get("radius_mm")).filter(|&r| r > 0.0))
         .reduce(f64::min);
-    let step_corner_list = if !bar_faced.is_empty() || !flat_steps.is_empty() {
+    let step_corner_list = {
         let mut corner_hole = dummy_hole.clone();
         if !bar_faced.is_empty() {
             corner_hole.insert(
@@ -1780,8 +1781,6 @@ fn _select_run_tools_with_context(
             );
         }
         step_corners(features, &corner_hole)
-    } else {
-        Vec::new()
     };
     if !step_corner_list.is_empty() || min_id_concave_arc_r.is_some() {
         let bar_nose = |bar: &JsonMap<String, Value>| -> f64 {
@@ -2855,6 +2854,219 @@ pub fn socket_back_zone(
         "reason".to_string(),
         Value::String("socket_under_bore".to_string()),
     );
+    Ok(Some(out))
+}
+
+/// Half-overlap past midpoint per side for a two-sided split straight through-bore (#2320).
+/// Setup 1 drills `depth/2 + 2.0 mm` full diameter; Setup 2 flips and drills `depth/2 + 2.0 mm`
+/// full diameter, giving a 4.0 mm full-diameter overlap across the midpoint so both cones clear
+/// cleanly with zero residual and zero single-side reach violation.
+const SPLIT_THROUGH_BORE_HALF_OVERLAP_MM: f64 = 2.0;
+
+/// Detect a straight standard-tolerance through-bore (`openings: [-1, 1]`) that exceeds
+/// single-side boring-bar and drill reach, when an exact-diameter drill can reach each half
+/// plus overlap from opposite ends across Setup 1 and Setup 2 (#2320).
+///
+/// Strictly refuses precision / high-precision (H7 reamed) through-bores and any bore that
+/// can already be machined in a single setup.
+pub fn deep_through_bore_back_zone(
+    features: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    tolerance_grade: &str,
+) -> ScResult<Option<JsonMap<String, Value>>> {
+    if tolerance_grade != "standard" {
+        return Ok(None);
+    }
+    let bores: Vec<JsonMap<String, Value>> = features
+        .iter()
+        .filter(|f| {
+            let mut ops = openings_vec(f);
+            ops.sort();
+            f.get("kind").and_then(Value::as_str) == Some("bore") && ops == [-1, 1]
+        })
+        .cloned()
+        .collect();
+    if bores.is_empty() || !_straight_through_bore(features, &bores) {
+        return Ok(None);
+    }
+    let diameter = req_f64(&bores[0], "diameter_min_mm")?;
+    let lo = bores
+        .iter()
+        .filter_map(|f| opt_f64(f.get("z0_mm")))
+        .reduce(f64::min)
+        .unwrap_or(0.0);
+    let hi = bores
+        .iter()
+        .filter_map(|f| opt_f64(f.get("z1_mm")))
+        .reduce(f64::max)
+        .unwrap_or(0.0);
+    let depth = hi - lo;
+    if diameter <= 0.0 || depth <= 2.0 * SPLIT_THROUGH_BORE_HALF_OVERLAP_MM + 4.0 {
+        return Ok(None);
+    }
+    let radius = diameter / 2.0;
+
+    let rows_list = tool_rows(machine)?;
+    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
+        .into_iter()
+        .filter_map(|r| {
+            let aid = r.get("assembly_id")?.as_str()?.to_string();
+            Some((aid, r))
+        })
+        .collect();
+
+    // If any compatible boring bar can reach the full depth in a single setup, do not split.
+    for bar in candidates_hook(config, machine, "bore", material)? {
+        let Some(min_b) = q_f64(&bar, "min_bore_mm") else {
+            continue;
+        };
+        if min_b > diameter + 1e-7 {
+            continue;
+        }
+        let aid = bar
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(row) = rows.get(aid) else {
+            continue;
+        };
+        if _mounting_limit(&bar, row, machine).is_some() {
+            continue;
+        }
+        let reach = q_f64(&bar, "reach_mm")
+            .or_else(|| q_f64(&bar, "max_depth_mm"))
+            .unwrap_or(0.0);
+        let max_d = q_f64(&bar, "max_depth_mm").unwrap_or(reach);
+        if reach.min(max_d) >= depth + 1e-6 {
+            return Ok(None);
+        }
+    }
+
+    let mut drills: Vec<JsonMap<String, Value>> = Vec::new();
+    for role in ["drill", "pilot_drill"] {
+        drills.extend(candidates_hook(config, machine, role, material)?);
+    }
+
+    // If any exact-diameter drill already reaches full single-side depth + breakthrough, do not split.
+    let single_entry = hi + HOLE_ENTRY_CLEARANCE_MM;
+    let single_end = lo - BREAK_THROUGH_MM;
+    let mut split_candidates: Vec<(JsonMap<String, Value>, f64, f64)> = Vec::new();
+    let mid = (hi + lo) / 2.0;
+    let z_cyl_1 = py_round(mid - SPLIT_THROUGH_BORE_HALF_OVERLAP_MM, 6);
+    let z_cyl_2 = py_round(mid + SPLIT_THROUGH_BORE_HALF_OVERLAP_MM, 6);
+
+    for tool in &drills {
+        let (Some(d), Some(angle)) = (
+            q_f64(tool, "drill_dia_mm"),
+            q_f64(tool, "point_angle_deg"),
+        ) else {
+            continue;
+        };
+        if (d - diameter).abs() >= 1e-7 || !(0.0 < angle && angle < 180.0) {
+            continue;
+        }
+        let aid = tool
+            .get("assembly_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(row) = rows.get(aid) else {
+            continue;
+        };
+        if val_is_truthy(row.get("tool_kind")) || _mounting_limit(tool, row, machine).is_some() {
+            continue;
+        }
+        let point_len = radius / (angle / 2.0).to_radians().tan();
+        let single_reach = single_entry - single_end + point_len;
+        if _drill_reaches(
+            tool,
+            row,
+            single_reach,
+            &["reach_mm", "max_depth_mm", "flute_length_mm"],
+        ) && pilot_fits_envelope(&bores, radius, single_end, angle)
+        {
+            return Ok(None);
+        }
+        let z_tip_1 = py_round(z_cyl_1 - point_len, 6);
+        let z_tip_2 = py_round(z_cyl_2 + point_len, 6);
+        // Ensure both split drill cones remain strictly inside the part span.
+        if z_tip_1 <= lo + 1.0 || z_tip_2 >= hi - 1.0 {
+            continue;
+        }
+        let half_reach = hi + HOLE_ENTRY_CLEARANCE_MM - z_tip_1;
+        if _drill_reaches(
+            tool,
+            row,
+            half_reach,
+            &["reach_mm", "max_depth_mm", "flute_length_mm"],
+        ) {
+            split_candidates.push((tool.clone(), angle, point_len));
+        }
+    }
+
+    if split_candidates.is_empty() {
+        return Ok(None);
+    }
+    if _spot_tools(config, machine, material, radius)?.is_empty() {
+        return Ok(None);
+    }
+
+    let (_, angle, point_len) = py_sorted_by_key(
+        split_candidates,
+        |item| {
+            let t = &item.0;
+            (
+                tier_rank(Some(t)),
+                PyFloat(purchase_cost(Some(t))),
+                val_is_truthy(t.get("procurement")),
+                PyFloat(q_f64(t, "max_depth_mm").unwrap_or(f64::INFINITY)),
+                t.get("assembly_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        },
+        false,
+    )
+    .into_iter()
+    .next()
+    .unwrap();
+
+    let z_tip_1 = py_round(z_cyl_1 - point_len, 6);
+    let z_tip_2 = py_round(z_cyl_2 + point_len, 6);
+    let outline = vec![(hi, radius), (z_cyl_1, radius), (lo, radius)];
+
+    let mut out = JsonMap::new();
+    out.insert("kind".to_string(), Value::String("through".to_string()));
+    out.insert(
+        "outline".to_string(),
+        Value::Array(
+            outline
+                .iter()
+                .map(|&(z, r)| Value::Array(vec![Value::from(z), Value::from(r)]))
+                .collect(),
+        ),
+    );
+    out.insert("index".to_string(), Value::from(1i64));
+    out.insert("throat_mm".to_string(), Value::from(0.0));
+    out.insert("z_mm".to_string(), Value::Array(vec![Value::from(lo), Value::from(z_cyl_1)]));
+    out.insert(
+        "feature_id".to_string(),
+        Value::String(feature_id_str(&bores[0])),
+    );
+    out.insert(
+        "reason".to_string(),
+        Value::String("split_through_bore".to_string()),
+    );
+    out.insert("split_lo_z_mm".to_string(), Value::from(lo));
+    out.insert("split_hi_z_mm".to_string(), Value::from(hi));
+    out.insert("split_radius_mm".to_string(), Value::from(radius));
+    out.insert("split_setup1_cyl_z_mm".to_string(), Value::from(z_cyl_1));
+    out.insert("split_setup1_tip_z_mm".to_string(), Value::from(z_tip_1));
+    out.insert("split_setup2_cyl_z_mm".to_string(), Value::from(z_cyl_2));
+    out.insert("split_setup2_tip_z_mm".to_string(), Value::from(z_tip_2));
+    out.insert("split_point_angle_deg".to_string(), Value::from(angle));
     Ok(Some(out))
 }
 
@@ -4219,6 +4431,25 @@ pub fn hole_operations(
                     .cloned()
                     .unwrap_or_else(|| Value::Array(Vec::new())),
             );
+            if feature.get("profile_kind").and_then(Value::as_str) != Some("arc")
+                && clearing_radius.is_none()
+            {
+                let [before_nbr, after_nbr] =
+                    _id_concave_neighbours(feature, features, !chain.is_empty() || axial_end_cl > 0.0);
+                if before_nbr.is_some() || after_nbr.is_some() {
+                    op.insert(
+                        "concave_neighbours_zr".to_string(),
+                        Value::Array(vec![
+                            before_nbr
+                                .map(|p| Value::Array(vec![Value::from(p[0]), Value::from(p[1])]))
+                                .unwrap_or(Value::Null),
+                            after_nbr
+                                .map(|p| Value::Array(vec![Value::from(p[0]), Value::from(p[1])]))
+                                .unwrap_or(Value::Null),
+                        ]),
+                    );
+                }
+            }
             if !chain.is_empty() {
                 let chain_vals: Vec<Value> = chain.into_iter().map(Value::String).collect();
                 op.insert(
@@ -4337,6 +4568,90 @@ pub fn hole_operations(
     Ok(operations)
 }
 
+/// Find adjacent internal (`side == "id"`) concave neighbours of `feature` (e.g. a bore-to-cone
+/// or cone-to-bore junction where material turns into the bore air, `right_turn` in directed
+/// `(Z, R)` order) so `plan_profile` intersects the two insert offset lines instead of letting the
+/// nose radius overshoot and clip the adjacent cone or cylinder (#2321).
+fn _id_concave_neighbours(
+    feature: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    skip_before: bool,
+) -> [Option<[f64; 2]>; 2] {
+    let points = points_zr(feature);
+    if points.len() < 2 {
+        return [None, None];
+    }
+    let right_turn = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> bool {
+        (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) < -1e-9
+    };
+    let tangent_point =
+        |other: &JsonMap<String, Value>, corner: (f64, f64), inner: (f64, f64)| -> Option<(f64, f64)> {
+            if other.get("curvature").and_then(Value::as_str) != Some("convex") {
+                return None;
+            }
+            let centre = other
+                .get("center_zr_mm")
+                .and_then(Value::as_array)
+                .and_then(|a| Some((opt_f64(a.first())?, opt_f64(a.get(1))?)))?;
+            let rz = corner.0 - centre.0;
+            let rr = corner.1 - centre.1;
+            let length = sc_py::py_hypot(rz, rr);
+            if length < 1e-9 {
+                return None;
+            }
+            let mut t = (-rr / length, rz / length);
+            if t.0 * (inner.0 - corner.0) + t.1 * (inner.1 - corner.1) < 0.0 {
+                t = (-t.0, -t.1);
+            }
+            Some((corner.0 + t.0, corner.1 + t.1))
+        };
+
+    let my_id = feature_id_str(feature);
+    let mut before: Option<[f64; 2]> = None;
+    let mut after: Option<[f64; 2]> = None;
+    for other in features {
+        let oid = feature_id_str(other);
+        if oid == my_id || !oid.starts_with("profile:") {
+            continue;
+        }
+        if other.get("side").and_then(Value::as_str) != Some("id")
+            || other.get("kind").and_then(Value::as_str) == Some("groove")
+        {
+            continue;
+        }
+        let q = points_zr(other);
+        if q.len() < 2 {
+            continue;
+        }
+        let is_arc = other.get("profile_kind").and_then(Value::as_str) == Some("arc");
+        if !skip_before && dist2(q[q.len() - 1], points[0]) < 1e-7 {
+            let far = if is_arc {
+                tangent_point(other, q[q.len() - 1], q[q.len() - 2])
+            } else {
+                Some(q[q.len() - 2])
+            };
+            if let Some(fp) = far {
+                if right_turn(fp, points[0], points[1]) {
+                    before = Some([fp.0, fp.1]);
+                }
+            }
+        }
+        if dist2(q[0], points[points.len() - 1]) < 1e-7 {
+            let far = if is_arc {
+                tangent_point(other, q[0], q[1])
+            } else {
+                Some(q[1])
+            };
+            if let Some(fp) = far {
+                if right_turn(points[points.len() - 2], points[points.len() - 1], fp) {
+                    after = Some([fp.0, fp.1]);
+                }
+            }
+        }
+    }
+    [before, after]
+}
+
 // py: lathe_cam/axial_holes.py::step_corners @ ed147e3277ff
 pub fn step_corners(
     features: &[JsonMap<String, Value>],
@@ -4413,6 +4728,59 @@ pub fn step_corners(
                     && (faced || (pts[1].1 - pts[0].1).abs() > 1e-7)
                 {
                     out.push((wall.clone(), f.clone(), pts[0]));
+                }
+            }
+        }
+        // Also collect internal concave bore-to-cone / cone-to-bore junctions (`right_turn`
+        // between two adjacent `side == "id"` line profiles, #2321) so `step_corner_specs`
+        // accounts for the boring bar's unavoidable nose-radius fillet in the concave corner.
+        let mut id_groove_edges: BTreeSet<String> = BTreeSet::new();
+        for f in &run_feats {
+            if f.get("kind").and_then(Value::as_str) == Some("groove")
+                && f.get("side").and_then(Value::as_str) == Some("id")
+            {
+                id_groove_edges.extend(source_edges_vec(f));
+            }
+        }
+        let id_lines: Vec<&JsonMap<String, Value>> = run_feats
+            .iter()
+            .filter(|f| {
+                let fid = feature_id_str(f);
+                let pts = points_zr(f);
+                fid.starts_with("profile:")
+                    && f.get("side").and_then(Value::as_str) == Some("id")
+                    && f.get("kind").and_then(Value::as_str) != Some("groove")
+                    && f.get("profile_kind").and_then(Value::as_str) != Some("arc")
+                    && pts.len() >= 2
+                    && pts.iter().all(|p| p.1 > 1e-7)
+                    && !source_edges_vec(f)
+                        .iter()
+                        .any(|e| id_groove_edges.contains(e))
+            })
+            .collect();
+        for &incoming in &id_lines {
+            let in_pts = points_zr(incoming);
+            let a = in_pts[in_pts.len() - 2];
+            let p = in_pts[in_pts.len() - 1];
+            for &outgoing in &id_lines {
+                if feature_id_str(incoming) == feature_id_str(outgoing) {
+                    continue;
+                }
+                let out_pts = points_zr(outgoing);
+                if dist2(p, out_pts[0]) > 1e-7 {
+                    continue;
+                }
+                let b = out_pts[1];
+                let cross = (p.0 - a.0) * (b.1 - p.1) - (p.1 - a.1) * (b.0 - p.0);
+                if cross < -1e-9 {
+                    let already = out.iter().any(|(i0, o0, pt)| {
+                        feature_id_str(i0) == feature_id_str(incoming)
+                            && feature_id_str(o0) == feature_id_str(outgoing)
+                            && dist2(*pt, p) <= 1e-7
+                    });
+                    if !already {
+                        out.push((incoming.clone(), outgoing.clone(), p));
+                    }
                 }
             }
         }

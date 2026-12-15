@@ -12,7 +12,7 @@ use d2cnc_classifier::solid_check::single_solid_blocker;
 use sc_occ::TopoDS::TopoDS_Shape;
 use sc_py::{py_json_dumps, py_round, py_sha256_hex, IndexMap, JsonMap, ScError, ScResult, Value};
 
-use crate::axial_holes::{socket_back_zone, TOLERANCE_GRADES};
+use crate::axial_holes::{deep_through_bore_back_zone, socket_back_zone, TOLERANCE_GRADES};
 use crate::boss_features::boss_blocker_values;
 use crate::cam_contracts::StockRef;
 use crate::cam_resources::{identity, ManufacturingResources, MotionPoint, ToolContract};
@@ -1841,6 +1841,14 @@ pub fn _run(
                 gen_tol,
             )? {
                 zones.push(sz);
+            } else if let Some(dz) = deep_through_bore_back_zone(
+                &features,
+                &config,
+                &machine,
+                &mat_val,
+                &tolerance_grade,
+            )? {
+                zones.push(dz);
             }
         }
         let outside = ss::outside_zones(&features, &modeled_qualified, Some(&request));

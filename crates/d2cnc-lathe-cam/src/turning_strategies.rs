@@ -595,10 +595,10 @@ pub fn plan_profile(
     }
     let (before_nbr, after_nbr) = opts.concave_neighbours_zr.unwrap_or((None, None));
     if (before_nbr.is_some() || after_nbr.is_some())
-        && (side != "od" || opts.conservative_open_ends)
+        && (!matches!(side, "od" | "id") || opts.conservative_open_ends)
     {
         return Err(ScError::ValueError(
-            "concave neighbour ends apply to OD contour passes only".to_string(),
+            "concave neighbour ends apply to OD or ID contour passes only".to_string(),
         ));
     }
     let ends: [Option<((f64, f64), f64)>; 2] = [

@@ -968,6 +968,19 @@ pub fn setup1_fill(zone: &JsonMap<String, Value>, inner_mm: f64) -> ScResult<Vec
             (back, inner),
         ]);
     }
+    if opt_str(zone.get("reason")) == Some("split_through_bore") {
+        let lo = val_f64(zone.get("split_lo_z_mm"), "split_lo_z_mm")?;
+        let z_cyl = val_f64(zone.get("split_setup1_cyl_z_mm"), "split_setup1_cyl_z_mm")?;
+        let z_tip = val_f64(zone.get("split_setup1_tip_z_mm"), "split_setup1_tip_z_mm")?;
+        let r = val_f64(zone.get("split_radius_mm"), "split_radius_mm")?;
+        return Ok(vec![
+            (z_tip, 0.0),
+            (z_cyl, r),
+            (z_cyl, r + OVERLAP_MM),
+            (lo, r + OVERLAP_MM),
+            (lo, 0.0),
+        ]);
+    }
     let outline = parse_points_zr(zone.get("outline"));
     let index = zone
         .get("index")
@@ -1001,6 +1014,19 @@ pub fn setup2_planning_fill(zone: &JsonMap<String, Value>) -> ScResult<Option<Ve
     }
     if opt_str(zone.get("reason")) == Some("socket_under_bore") {
         return Ok(Some(_socket_planning_fill(zone)?));
+    }
+    if opt_str(zone.get("reason")) == Some("split_through_bore") {
+        let hi = val_f64(zone.get("split_hi_z_mm"), "split_hi_z_mm")?;
+        let z_cyl = val_f64(zone.get("split_setup2_cyl_z_mm"), "split_setup2_cyl_z_mm")?;
+        let z_tip = val_f64(zone.get("split_setup2_tip_z_mm"), "split_setup2_tip_z_mm")?;
+        let r = val_f64(zone.get("split_radius_mm"), "split_radius_mm")?;
+        return Ok(Some(vec![
+            (z_tip, 0.0),
+            (z_cyl, r),
+            (z_cyl, r + OVERLAP_MM),
+            (hi, r + OVERLAP_MM),
+            (hi, 0.0),
+        ]));
     }
     let outline = parse_points_zr(zone.get("outline"));
     let index = zone
@@ -3919,6 +3945,173 @@ mod tests {
         assert_eq!(
             verdict, "verified",
             "PT-009005 relief_inner_knife failed: verdict={verdict}, blockers={blockers}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_issue_2320_draw_rod_split_through_bore_and_precision_guard() {
+        crate::init_runtime_hooks();
+        // #2320 PT-013105 draw_rod: 304 SS, Ø11.7 × 105.4 mm rod with Ø5.0 × 105.4 mm straight through bore
+        let section = vec![
+            (0.0, 2.5),
+            (0.0, 5.85),
+            (-105.4, 5.85),
+            (-105.4, 2.5),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt013105_draw_rod", &section);
+        let req = lathe_request_for_material("stainless_steel", "304", "M");
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-013105 draw_rod (standard) failed: verdict={verdict}, blockers={blockers}"
+        );
+        let setups = res.get("setups").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        assert_eq!(
+            setups, 2,
+            "PT-013105 draw_rod must split deep Ø5×105.4 through bore across Op1 + Op2, got {setups} setups"
+        );
+
+        // Guard: precision (H7 reamed) through-bore must NOT be silently split across two setups.
+        let mut prec_req = lathe_request_for_material("stainless_steel", "304", "M");
+        prec_req.insert(
+            "tolerance_grade".to_string(),
+            Value::String("precision".to_string()),
+        );
+        let prec_res = run_v1_job(&step_path, &prec_req, None, None, None, None);
+        let prec_verdict = prec_res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_ne!(
+            prec_verdict, "verified",
+            "H7 precision deep through-bore must NOT silently split into two-sided drilling"
+        );
+
+        // Guard: tiny deep bore (Ø1.5 × 80 mm) where no drill reaches half-depth + overlap
+        // must NOT split and must stay blocked.
+        let tiny_section = vec![
+            (0.0, 0.75),
+            (0.0, 5.0),
+            (-80.0, 5.0),
+            (-80.0, 0.75),
+        ];
+        let (_tiny_dir, tiny_step) = write_revolved_step("tiny_deep_through_bore", &tiny_section);
+        let tiny_res = run_v1_job(&tiny_step, &req, None, None, None, None);
+        let tiny_verdict = tiny_res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        assert_ne!(
+            tiny_verdict, "verified",
+            "Tiny Ø1.5×80 mm through-bore exceeding half-depth reach must NOT split"
+        );
+    }
+
+    #[test]
+    fn end_to_end_issue_2321_thread_guard_internal_bore_to_cone_junction() {
+        crate::init_runtime_hooks();
+        // #2321 PT-013120 thread_guard: 304 SS, Ø21.9 × 0.8 mm bore -> 0.5 mm 48° internal cone -> Ø21.455 bore
+        let section = vec![
+            (0.0, 10.95),
+            (0.0, 14.0),
+            (-16.0, 14.0),
+            (-16.0, 10.7275),
+            (-1.3, 10.7275),
+            (-0.8, 10.95),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt013120_thread_guard", &section);
+        let req = lathe_request_for_material("stainless_steel", "304", "M");
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-013120 thread_guard bore-to-48deg-cone failed: verdict={verdict}, blockers={blockers}"
+        );
+
+        // Also test stepped bore with Ø14 throat forcing bore_carbide_d10 (R0.4) to cut the exact
+        // Ø21.9 × 0.8 mm -> 0.5 mm 48° cone -> Ø21.455 junction without gouge.
+        let section_d10 = vec![
+            (0.0, 10.95),
+            (0.0, 14.0),
+            (-20.0, 14.0),
+            (-20.0, 7.0),
+            (-10.0, 7.0),
+            (-10.0, 10.7275),
+            (-1.3, 10.7275),
+            (-0.8, 10.95),
+        ];
+        let (_dir2, step_path2) = write_revolved_step("pt013120_thread_guard_d10", &section_d10);
+        let res2 = run_v1_job(&step_path2, &req, None, None, None, None);
+        let verdict2 = res2.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers2 = res2.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict2, "verified",
+            "PT-013120 thread_guard (d10 bar) failed: verdict={verdict2}, blockers={blockers2}"
+        );
+        let ops2 = res2.get("operations").map(|v| v.to_string()).unwrap_or_default();
+        assert!(
+            ops2.contains("bore_carbide_d10"),
+            "Expected bore_carbide_d10 on Ø14 throat variant, got: {ops2}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_issue_2322_partition_plug_pom_face_oring_groove() {
+        crate::init_runtime_hooks();
+        // #2322 PT-013166 partition_plug: POM-C, Ø55 flange with Ø31.9×3.3 mm spigot and
+        // 2.4257 × 1.2954 mm face O-ring groove on -Z at Ø41.0–45.8514 mm
+        let r_in = 20.5;
+        let r_out = 20.5 + 2.4257;
+        let depth = 1.2954;
+        let flange_back = -17.7;
+        let spigot_back = -21.0;
+        let section = vec![
+            (0.0, 0.0),
+            (0.0, 13.856),
+            (-8.0, 13.856),
+            (-8.0, 27.5),
+            (flange_back, 27.5),
+            (flange_back, r_out),
+            (flange_back + depth, r_out),
+            (flange_back + depth, r_in),
+            (flange_back, r_in),
+            (flange_back, 15.95),
+            (spigot_back, 15.95),
+            (spigot_back, 0.0),
+        ];
+        let (_dir, step_path) = write_revolved_step("pt013166_partition_plug", &section);
+        let mut req = lathe_request_for_material("plastic", "POM-C", "O");
+        if let Some(saws) = req
+            .get_mut("machines")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut("saws"))
+            .and_then(Value::as_array_mut)
+        {
+            if let Some(saw0) = saws.first_mut().and_then(Value::as_object_mut) {
+                if let Some(mats) = saw0.get_mut("materials").and_then(Value::as_array_mut) {
+                    mats.push(Value::String("plastic".to_string()));
+                }
+            }
+        }
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "PT-013166 partition_plug POM-C face O-ring groove failed: verdict={verdict}, blockers={blockers}"
+        );
+        let ops_str = res.get("operations").map(|v| v.to_string()).unwrap_or_default();
+        assert!(
+            ops_str.contains("groove_face_w2_d40_60"),
+            "Expected 2 mm procurable face groover groove_face_w2_d40_60 in operations, got: {ops_str}"
+        );
+
+        // Verify non-ferrous brass (C36000 / ISO N) also matches the 2 mm face groover.
+        let brass_row = crate::procurable_tools::catalogue_rows_ref()
+            .iter()
+            .find(|r| opt_str(r.get("assembly_id")) == Some("groove_face_w2_d40_60"))
+            .expect("groove_face_w2_d40_60 must exist in procurable_tools.json");
+        let brass_mat = serde_json::json!({"family": "non_ferrous", "grade": "C36000", "iso_group": "N"});
+        assert!(
+            crate::material_classes::materials_match(brass_row, &brass_mat),
+            "groove_face_w2_d40_60 must support non_ferrous brass/bronze"
         );
     }
 }

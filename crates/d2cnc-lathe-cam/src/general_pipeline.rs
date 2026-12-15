@@ -2812,10 +2812,35 @@ pub fn run_common_pipeline(
                             bore_points =
                                 bore_points.into_iter().map(|(z, _)| (z, radius)).collect();
                         }
+                        let bore_concave_neighbours = if task
+                            .get("bore_radius_mm")
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            None
+                        } else {
+                            task.get("concave_neighbours_zr")
+                                .and_then(Value::as_array)
+                                .filter(|a| a.len() == 2)
+                                .map(|a| {
+                                    let left = if end_clearance > 0.0 || a[0].is_null() {
+                                        None
+                                    } else {
+                                        pair_f64(Some(&a[0])).ok()
+                                    };
+                                    let right = if a[1].is_null() {
+                                        None
+                                    } else {
+                                        pair_f64(Some(&a[1])).ok()
+                                    };
+                                    (left, right)
+                                })
+                                .filter(|(l, r)| l.is_some() || r.is_some())
+                        };
                         let mut opts = PlanProfileOptions::default();
                         opts.frame_id = op_frame_id.to_string();
                         opts.finish_allowance_mm = leave;
                         opts.reverse_traversal = val_is_truthy(task.get("reverse_traversal"));
+                        opts.concave_neighbours_zr = bore_concave_neighbours;
                         stream = plan_profile(
                             &bore_points,
                             "id",

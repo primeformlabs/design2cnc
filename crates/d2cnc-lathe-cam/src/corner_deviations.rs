@@ -954,18 +954,33 @@ pub fn _validate_bore_corner_specs(
         };
         let wall_pts = pts_zr(wall_f, "points_zr");
         let leaving_pts = pts_zr(leaving_f, "points_zr");
-        let wall_max_r = wall_pts
-            .iter()
-            .map(|p| p.1)
-            .fold(f64::NEG_INFINITY, f64::max);
-        if wall_f.get("side").and_then(Value::as_str) != Some("radial_wall")
-            || leaving_f.get("side").and_then(Value::as_str) != Some("id")
-            || wall_pts.is_empty()
-            || leaving_pts.is_empty()
-            || wall_pts.iter().any(|p| (p.0 - point.0).abs() > 1e-7)
-            || (wall_max_r - point.1).abs() > 1e-7
-            || dist2(leaving_pts[0], point) > 1e-7
-        {
+        let wall_side = wall_f.get("side").and_then(Value::as_str);
+        let leaving_side = leaving_f.get("side").and_then(Value::as_str);
+        let valid_radial_step = wall_side == Some("radial_wall")
+            && leaving_side == Some("id")
+            && !wall_pts.is_empty()
+            && !leaving_pts.is_empty()
+            && wall_pts.iter().all(|p| (p.0 - point.0).abs() <= 1e-7)
+            && (wall_pts
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max)
+                - point.1)
+                .abs()
+                <= 1e-7
+            && dist2(leaving_pts[0], point) <= 1e-7;
+        let valid_id_concave = wall_side == Some("id")
+            && leaving_side == Some("id")
+            && wall_pts.len() >= 2
+            && leaving_pts.len() >= 2
+            && dist2(wall_pts[wall_pts.len() - 1], point) <= 1e-7
+            && dist2(leaving_pts[0], point) <= 1e-7
+            && {
+                let a = wall_pts[wall_pts.len() - 2];
+                let b = leaving_pts[1];
+                (point.0 - a.0) * (b.1 - point.1) - (point.1 - a.1) * (b.0 - point.0) < -1e-9
+            };
+        if !valid_radial_step && !valid_id_concave {
             return Err(ScError::ValueError(
                 "bore corner allowance needs a recovered step wall and the bore wall that leaves it"
                     .to_string(),
