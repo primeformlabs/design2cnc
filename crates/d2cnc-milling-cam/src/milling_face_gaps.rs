@@ -303,9 +303,39 @@ pub fn _boss(face: &Value) -> ScResult<Option<Boss>> {
     };
     let (first, second) = call_transverse(&axis)?;
     let o = as_list(origin);
+    let centre = (py_float(&o[axis_index(&first)?])?, py_float(&o[axis_index(&second)?])?);
+    // Reject partial outer cylindrical arcs (e.g. a curved cover rim like PT-012492 battery_cover,
+    // ~62°-111° of an R24 circle whose axis lies outside the cover). A cylindrical boss milled
+    // round its axis ("Mill round the ØD mm boss from its end") must wrap at least a full half-
+    // turn (>= 175° to allow 180° seam-split boss halves) and contain its axis in its bbox.
+    if let Some(span_deg) = _number(get(face, "angular_span_deg")) {
+        if span_deg < 175.0 {
+            return Ok(None);
+        }
+    }
+    if let Some(area) = _number(get(face, "area")).filter(|&a| a > 0.0) {
+        let min_boss_area = 175.0_f64.to_radians() * radius * (high - low) * 0.90;
+        if area < min_boss_area {
+            return Ok(None);
+        }
+    }
+    if let (Some(u_min), Some(u_max), Some(v_min), Some(v_max)) = (
+        _number(get(bbox, &format!("{first}_min"))),
+        _number(get(bbox, &format!("{first}_max"))),
+        _number(get(bbox, &format!("{second}_min"))),
+        _number(get(bbox, &format!("{second}_max"))),
+    ) {
+        if centre.0 < u_min - TOLERANCE_MM
+            || centre.0 > u_max + TOLERANCE_MM
+            || centre.1 < v_min - TOLERANCE_MM
+            || centre.1 > v_max + TOLERANCE_MM
+        {
+            return Ok(None);
+        }
+    }
     Ok(Some((
         axis.clone(),
-        (py_float(&o[axis_index(&first)?])?, py_float(&o[axis_index(&second)?])?),
+        centre,
         radius,
         low,
         high,
@@ -2068,5 +2098,51 @@ mod pt008767_side_profile_and_surface_tests {
         assert_eq!(steps_long[0]["params"]["tool"]["diameter_mm"], json!(10.0));
         assert_eq!(steps_long[0]["params"]["tool"]["corner_radius_mm"], json!(2.0));
         assert_eq!(steps_long[0]["params"]["face_selector"], json!(">X"));
+    }
+
+    #[test]
+    fn boss_rejects_partial_outer_arc_cover_rim_and_keeps_full_and_seam_split_bosses() {
+        // PT-012492 battery_cover: 39.6 x 24.7 x 10.4 mm cover with curved R24 (Ø48) outer rim
+        // spanning ~62° whose cylinder axis lies at (0, 0) outside the cover's Y bbox [20.5, 24.0].
+        let cover_arc = json!({
+            "id": "F1",
+            "type": "cylinder",
+            "axis": "z",
+            "material_side": "external",
+            "angular_span_deg": 62.0,
+            "area": 24.0 * 62.0_f64.to_radians() * 10.4,
+            "analytic_geometry": {"radius_mm": 24.0, "axis_origin_mm": [0.0, 0.0, 0.0]},
+            "bbox": {"x_min": -12.35, "x_max": 12.35, "y_min": 20.5, "y_max": 24.0, "z_min": 0.0, "z_max": 10.4},
+        });
+        assert!(
+            _boss(&cover_arc).unwrap().is_none(),
+            "partial outer cover arc must not be planned as a 360° Ø48 mm boss"
+        );
+
+        // Full 360° protruding cylindrical boss: axis (0, 0) centered in bbox, span 360°.
+        let full_boss = json!({
+            "id": "F2",
+            "type": "cylinder",
+            "axis": "x",
+            "material_side": "external",
+            "angular_span_deg": 360.0,
+            "area": 2.0 * std::f64::consts::PI * 7.0 * 10.0,
+            "analytic_geometry": {"radius_mm": 7.0, "axis_origin_mm": [55.0, 0.0, 10.0]},
+            "bbox": {"x_min": 50.0, "x_max": 60.0, "y_min": -7.0, "y_max": 7.0, "z_min": 3.0, "z_max": 17.0},
+        });
+        assert!(_boss(&full_boss).unwrap().is_some());
+
+        // Seam-split 180° half-boss: axis lies on bbox boundary, span 180°.
+        let seam_half_boss = json!({
+            "id": "F3",
+            "type": "cylinder",
+            "axis": "z",
+            "material_side": "external",
+            "angular_span_deg": 180.0,
+            "area": std::f64::consts::PI * 8.0 * 12.0,
+            "analytic_geometry": {"radius_mm": 8.0, "axis_origin_mm": [0.0, 0.0, 0.0]},
+            "bbox": {"x_min": -8.0, "x_max": 8.0, "y_min": 0.0, "y_max": 8.0, "z_min": 0.0, "z_max": 12.0},
+        });
+        assert!(_boss(&seam_half_boss).unwrap().is_some());
     }
 }
