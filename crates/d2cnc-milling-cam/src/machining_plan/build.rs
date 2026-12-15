@@ -1506,12 +1506,149 @@ impl MachiningGeometryPlanBuilder {
             })
         };
 
+        // Asymmetric two-sided fallback when symmetric 50/50 split fails because one side sits
+        // next to a step/boss (higher holder overhead) while the opposite face has clear reach.
+        // Computes per-side capacities `near_cap + far_cap >= length + overlap` and validates
+        // each side's cut depth through `hole_method`.
+        let asymmetric_two_sided_method = |diameter: f64,
+                                           near_len: Option<f64>,
+                                           near_reach_opt: Option<&OwnedReach>,
+                                           far_len: Option<f64>,
+                                           far_reach_opt: Option<&OwnedReach>|
+         -> ScResult<Option<(Value, Value)>> {
+            let (near_len, far_len, cutters) = match (near_len, far_len, milling_cutters) {
+                (Some(nl), Some(fl), Some(c)) if nl > 0.5 && fl > 0.5 => (nl, fl, c),
+                _ => return Ok(None),
+            };
+            let length = py_max2(near_len, far_len);
+            let total_needed = length + TWO_SIDED_OVERLAP_MM;
+            let nr_full = reach_of(near_reach_opt);
+            let fr_full = reach_of(far_reach_opt);
+
+            // Find the maximum feasible cut depth achievable from each face across owned/available tools,
+            // preferring owned tools first so catalogue tools never distort an owned-tool balanced split.
+            let max_cap_for_side = |items: &[&Value], side_len: f64, side_reach: Reach| -> f64 {
+                let mut best = 0.0_f64;
+                for cutter in items {
+                    let Some(cat) = crate::milling_hole_methods::canonical_category(cutter) else {
+                        continue;
+                    };
+                    let Some(cd) = _number(get(cutter, "diameter_mm")) else {
+                        continue;
+                    };
+                    let dia_ok = if cat == "drill_bit" {
+                        (cd - diameter).abs() <= crate::milling_hole_methods::DRILL_MATCH_MM
+                    } else if cat == "end_mill" {
+                        let tight_max = py_min2(
+                            diameter * crate::milling_hole_methods::INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
+                            diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+                        );
+                        cd > 0.0
+                            && (cd <= diameter * crate::milling_hole_methods::INTERPOLATION_MAX_TOOL_RATIO + 1e-9
+                                || cd <= tight_max + 1e-9)
+                    } else {
+                        false
+                    };
+                    if !dia_ok {
+                        continue;
+                    }
+                    let Some(flute) = crate::milling_hole_methods::cutter_flute(cutter) else {
+                        continue;
+                    };
+                    let reach_lim = _number(get(cutter, "reach_mm")).unwrap_or(flute);
+                    let full = side_reach.of(cutter).unwrap_or(side_len);
+                    let overhead = py_max2(full - side_len, 0.0);
+                    let cap = py_min2(flute, reach_lim - overhead);
+                    if cap > best {
+                        best = cap;
+                    }
+                }
+                best
+            };
+
+            let owned_refs: Vec<&Value> = cutters
+                .items
+                .iter()
+                .filter(|c| !crate::milling_catalogue::is_catalogue(c))
+                .collect();
+            let all_refs: Vec<&Value> = cutters.items.iter().collect();
+            let (mut near_cap, mut far_cap) = if !owned_refs.is_empty() {
+                (
+                    max_cap_for_side(&owned_refs, near_len, nr_full),
+                    max_cap_for_side(&owned_refs, far_len, fr_full),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            if near_cap < 1.0 || far_cap < 1.0 || near_cap + far_cap < total_needed - 1e-6 {
+                near_cap = max_cap_for_side(&all_refs, near_len, nr_full);
+                far_cap = max_cap_for_side(&all_refs, far_len, fr_full);
+            }
+            reach_failed()?;
+            if near_cap < 1.0 || far_cap < 1.0 || near_cap + far_cap < total_needed - 1e-6 {
+                return Ok(None);
+            }
+            let min_near = py_max2(1.0, total_needed - far_cap);
+            let max_near = py_min2(near_cap, length - 0.5);
+            if min_near > max_near + 1e-6 {
+                return Ok(None);
+            }
+            let near_cut = (total_needed * 0.5).clamp(min_near, max_near);
+            let far_cut = (total_needed - near_cut).clamp(1.0, py_min2(far_cap, length));
+            if near_cut + far_cut < total_needed - 1e-6 {
+                return Ok(None);
+            }
+
+            let eval_side = |cut_d: f64, side_len: f64, side_reach: Reach| -> ScResult<Option<Value>> {
+                let tip = crate::milling_hole_methods::floor_cone_mm(diameter, None);
+                let drill_d = py_min2(cut_d + tip, side_len);
+                let shorter_drill = py_max2(side_len - drill_d, 0.0);
+                let drill_reach_fn = move |c: &Value| -> Option<f64> {
+                    side_reach.of(c).map(|full| py_max2(full - shorter_drill, drill_d))
+                };
+                let found_drill = crate::milling_hole_methods::hole_method(
+                    diameter,
+                    Some(drill_d),
+                    cutters,
+                    Reach::Func(&drill_reach_fn),
+                    false,
+                )?;
+                reach_failed()?;
+                if get_str(&found_drill, "method") == Some(DRILL) {
+                    return Ok(Some(merged(&found_drill, vec![("half_mm", rnd(drill_d, 4))])));
+                }
+                let shorter_mill = py_max2(side_len - cut_d, 0.0);
+                let mill_reach_fn = move |c: &Value| -> Option<f64> {
+                    side_reach.of(c).map(|full| py_max2(full - shorter_mill, cut_d))
+                };
+                let found_mill = crate::milling_hole_methods::hole_method(
+                    diameter,
+                    Some(cut_d),
+                    cutters,
+                    Reach::Func(&mill_reach_fn),
+                    true,
+                )?;
+                reach_failed()?;
+                if get_str(&found_mill, "method") == Some(INTERPOLATION) {
+                    return Ok(Some(merged(&found_mill, vec![("half_mm", rnd(cut_d, 4))])));
+                }
+                Ok(None)
+            };
+
+            let near_res = eval_side(near_cut, near_len, nr_full)?;
+            let far_res = eval_side(far_cut, far_len, fr_full)?;
+            match (near_res, far_res) {
+                (Some(n), Some(f)) => Ok(Some((n, f))),
+                _ => Ok(None),
+            }
+        };
+
         let end_mills_for_reach: Vec<&Value> = milling_cutters
             .map(|c| {
                 c.items
                     .iter()
                     .filter(|item| {
-                        get_str(item, "category") == Some("end_mill")
+                        crate::milling_hole_methods::canonical_category(item) == Some("end_mill")
                             && _number(get(item, "diameter_mm")).map_or(false, |d| d > 0.0)
                     })
                     .collect()
@@ -1598,7 +1735,16 @@ impl MachiningGeometryPlanBuilder {
             if get_str(&found, "method") != Some(MISSING) {
                 return Ok(true);
             }
-            Ok(half_method(diameter, length, reach.as_ref())?.is_some())
+            if half_method(diameter, length, reach.as_ref())?.is_some() {
+                return Ok(true);
+            }
+            if let Ok(other) = _opposite_face(face) {
+                let far_reach = local_reach(hole, &other, span, diameter, None, req_planes.as_ref())?;
+                if asymmetric_two_sided_method(diameter, length, reach.as_ref(), length, far_reach.as_ref())?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
 
         let toleranced = crate::milling_setup_plan::toleranced_hole_keys(&geometry, &cfg, node_id, &keyed_holes)?;
@@ -1917,7 +2063,17 @@ impl MachiningGeometryPlanBuilder {
                     let near = half_method(diameter, length, reach.as_ref())?;
                     let (far_length, far_reach) = hole_cut(hole, &other, diameter, false)?;
                     let far = half_method(diameter, far_length, far_reach.as_ref())?;
-                    if let (Some(near), Some(far)) = (near, far) {
+                    let split_pair = match (near, far) {
+                        (Some(n), Some(f)) => Some((n, f)),
+                        _ => asymmetric_two_sided_method(
+                            diameter,
+                            length,
+                            reach.as_ref(),
+                            far_length.or(length),
+                            far_reach.as_ref(),
+                        )?,
+                    };
+                    if let Some((near, far)) = split_pair {
                         let mut two = JsonMap::new();
                         two.insert("face".into(), json!(other));
                         two.insert("method".into(), get(&far, "method").clone());
@@ -3642,13 +3798,20 @@ impl MachiningGeometryPlanBuilder {
                 }
             }
             if !unreachable_indices.is_empty() {
-                if is_plain_rect_envelope(&profile) {
+                let primary_envelope_unreachable = unreachable_indices.iter().any(|&(idx, _)| {
+                    let op = &operations[idx];
+                    !op.id.contains("_rest")
+                });
+                let plain_rect = is_plain_rect_envelope(&profile);
+                let mut max_clamped_primary_depth = 0.0_f64;
+                if plain_rect && primary_envelope_unreachable {
                     operations.retain(|op| op.operation_type != "finish_envelope");
                 } else {
                     // Tall non-rectangular part (e.g. L-bracket with R10 base corners): clamp each
                     // Z-axis `finish_envelope` pass to the deepest owned end mill's safe flute reach
                     // and ensure both >Z and <Z ends are profiled, then square the planar outer walls
-                    // from the side setups (>X/<X/>Y/<Y) to cover the middle height cleanly.
+                    // from the side setups (>X/<X/>Y/<Y) only if two-sided coverage still leaves a
+                    // middle band uncut.
                     let had_pos_z = operations.iter().any(|op| {
                         op.operation_type == "finish_envelope"
                             && get_str(&op.params, "face_selector").unwrap_or(">Z") == ">Z"
@@ -3666,7 +3829,10 @@ impl MachiningGeometryPlanBuilder {
                         let env = &mut operations[idx];
                         set(&mut env.params, "depth", num_f(safe_depth));
                         set(&mut env.params, "two_sided", json!(true));
-                        if template_for_opposite.is_none() {
+                        if !env.id.contains("_rest") {
+                            max_clamped_primary_depth = py_max2(max_clamped_primary_depth, safe_depth);
+                        }
+                        if template_for_opposite.is_none() && !env.id.contains("_rest") {
                             template_for_opposite = Some((env.clone(), safe_depth));
                         }
                     }
@@ -3706,35 +3872,39 @@ impl MachiningGeometryPlanBuilder {
                         }
                     }
                 }
-                for (seq, id, face, axis_key, label) in [
-                    (51, "op51_face_pos_x", ">X", "x", "Face +X outer side wall"),
-                    (52, "op52_face_neg_x", "<X", "x", "Face -X outer side wall"),
-                    (53, "op53_face_pos_y", ">Y", "y", "Face +Y outer side wall"),
-                    (54, "op54_face_neg_y", "<Y", "y", "Face -Y outer side wall"),
-                ] {
-                    let already_faced = operations.iter().any(|op| {
-                        op.operation_type == "face_mill"
-                            && get_str(&op.params, "face_selector") == Some(face)
-                    });
-                    let alw = extent_allowance(axis_key);
-                    if !already_faced && alw > 1e-6 {
-                        let mut op = MachiningPlanOperation::new(
-                            id,
-                            seq,
-                            "face_mill",
-                            label,
-                            "Square the tall outer wall by face milling from its side setup instead of exceeding end-mill flute reach from Z.",
-                            json!({
-                                "depth": num_f(alw),
-                                "face_selector": face,
-                                "side_square": true
-                            }),
-                        );
-                        op.confidence = stock_confidence.clone();
-                        op.preview_mode = "approximate".into();
-                        op.geometry_source = stock_source.clone();
-                        op.can_affect_final_shape = true;
-                        operations.push(op);
+                let needs_side_face_square = primary_envelope_unreachable
+                    && (plain_rect || max_clamped_primary_depth * 2.0 < dk(&dims, "height") - 0.5);
+                if needs_side_face_square {
+                    for (seq, id, face, axis_key, label) in [
+                        (51, "op51_face_pos_x", ">X", "x", "Face +X outer side wall"),
+                        (52, "op52_face_neg_x", "<X", "x", "Face -X outer side wall"),
+                        (53, "op53_face_pos_y", ">Y", "y", "Face +Y outer side wall"),
+                        (54, "op54_face_neg_y", "<Y", "y", "Face -Y outer side wall"),
+                    ] {
+                        let already_faced = operations.iter().any(|op| {
+                            op.operation_type == "face_mill"
+                                && get_str(&op.params, "face_selector") == Some(face)
+                        });
+                        let alw = extent_allowance(axis_key);
+                        if !already_faced && alw > 1e-6 {
+                            let mut op = MachiningPlanOperation::new(
+                                id,
+                                seq,
+                                "face_mill",
+                                label,
+                                "Square the tall outer wall by face milling from its side setup instead of exceeding end-mill flute reach from Z.",
+                                json!({
+                                    "depth": num_f(alw),
+                                    "face_selector": face,
+                                    "side_square": true
+                                }),
+                            );
+                            op.confidence = stock_confidence.clone();
+                            op.preview_mode = "approximate".into();
+                            op.geometry_source = stock_source.clone();
+                            op.can_affect_final_shape = true;
+                            operations.push(op);
+                        }
                     }
                 }
             }

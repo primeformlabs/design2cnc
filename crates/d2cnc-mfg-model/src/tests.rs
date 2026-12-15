@@ -529,3 +529,43 @@ fn test5_bent_sheet_bracket_concentric_bend_detection() {
     assert!((sheet.bends[0].angle_deg - 90.0).abs() < 1.0);
     assert!(!model.is_bvh_computed());
 }
+
+#[test]
+fn test6_milled_plate_extracts_pocket_through_cutout_and_outer_profile() {
+    // 12 mm milled plate (SheetWallGraph reports FlatCut because thickness <= 20 mm)
+    // with one blind rectangular pocket AND one non-circular rectangular through-cutout.
+    let mut plate = make_box([0.0, 0.0, 0.0], [120.0, 100.0, 12.0]).unwrap();
+    let pocket = make_box([15.0, 15.0, 8.0], [35.0, 30.0, 6.0]).unwrap();
+    plate = subtract_solid(plate, pocket);
+    let cutout = make_box([70.0, 25.0, -2.0], [30.0, 50.0, 16.0]).unwrap();
+    plate = subtract_solid(plate, cutout);
+
+    let model = MfgPartModel::from_body(&plate).expect("MfgPartModel::from_body failed");
+    let graph = model.feature_graph();
+    let pockets = graph
+        .features
+        .iter()
+        .filter(|f| matches!(f.kind, MfgFeatureKind::Pocket(_)))
+        .count();
+    let cutouts = graph
+        .features
+        .iter()
+        .filter(|f| matches!(f.kind, MfgFeatureKind::ThroughCutout(_)))
+        .count();
+    assert!(pockets >= 1, "expected blind pocket on 12mm milled plate");
+    assert!(cutouts >= 1, "expected rectangular through cutout on 12mm milled plate");
+
+    let bridge = model.clearnc_bridge();
+    assert!(
+        bridge.contours.iter().any(|c| c.kind == "pocket"),
+        "clearnc_bridge should emit pocket contour"
+    );
+    assert!(
+        bridge.contours.iter().any(|c| c.kind == "through_cutout"),
+        "clearnc_bridge should emit through_cutout contour"
+    );
+    assert!(
+        bridge.contours.iter().any(|c| c.kind == "outer_profile"),
+        "clearnc_bridge should emit outer_profile contour"
+    );
+}

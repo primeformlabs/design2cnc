@@ -363,12 +363,23 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| asm_id.clone());
-        let category = raw
+        let raw_category = raw
             .get("category")
             .or_else(|| raw.get("tool_type"))
             .and_then(Value::as_str)
-            .unwrap_or("end_mill")
-            .to_string();
+            .unwrap_or("end_mill");
+        let category = match raw_category.to_ascii_lowercase().as_str() {
+            "flat_endmill" | "flat_end_mill" | "endmill" | "square_end_mill" => "end_mill",
+            "drill" | "twist_drill" | "carbide_drill" | "hss_drill" => "drill_bit",
+            "bull_nose" | "bull_nose_end_mill" => "corner_radius_end_mill",
+            "ball_endmill" | "ball_nose" | "ball_nose_end_mill" => "ball_end_mill",
+            "chamfer" => "chamfer_mill",
+            "corner_round" => "corner_rounding_mill",
+            "face" | "shell_mill" => "face_mill",
+            "spot" => "spot_drill",
+            other => other,
+        }
+        .to_string();
         let dia = raw
             .get("diameter_mm")
             .and_then(Value::as_f64)
@@ -376,12 +387,18 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         let flute = raw
             .get("flute_length_mm")
             .or_else(|| raw.get("flute_mm"))
+            .or_else(|| raw.get("flute_len_mm"))
+            .or_else(|| raw.get("flute_len"))
+            .or_else(|| raw.get("length_of_cut_mm"))
             .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
             .unwrap_or((dia * 2.5).max(10.0));
         let reach = raw
             .get("reach_mm")
             .or_else(|| raw.get("usable_length_mm"))
+            .or_else(|| raw.get("reach"))
             .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
             .unwrap_or((flute + 15.0).max(30.0));
         let flutes = raw
             .get("flutes")
@@ -936,6 +953,48 @@ mod tests {
         assert_eq!(setup.state["safety"]["optional_stop"], true);
         assert!(setup.strict_owned_tools);
         assert_eq!(setup.stock_override, Some(stock));
+    }
+
+    #[test]
+    fn custom_tool_aliases_and_flute_len_keys_normalize_cleanly() {
+        let custom = vec![
+            json!({
+                "id": "em4",
+                "name": "4mm End Mill",
+                "tool_type": "flat_endmill",
+                "diameter_mm": 4.0,
+                "flute_len": 14.0,
+                "reach_mm": 22.0
+            }),
+            json!({
+                "id": "dr6",
+                "name": "6mm Drill",
+                "category": "twist_drill",
+                "diameter_mm": 6.0,
+                "length_of_cut_mm": 40.0,
+                "reach_mm": 55.0
+            }),
+        ];
+        let setup = build_milling_setup(&PresetOverrides {
+            tools: Some(&custom),
+            strict_owned_tools: true,
+            ..Default::default()
+        });
+        let em4 = setup
+            .cutters
+            .iter()
+            .find(|c| c["assembly_id"] == "em4")
+            .expect("em4 present");
+        assert_eq!(em4["category"], "end_mill");
+        assert_eq!(em4["flute_mm"], 14.0);
+        assert_eq!(em4["reach_mm"], 22.0);
+        let dr6 = setup
+            .cutters
+            .iter()
+            .find(|c| c["assembly_id"] == "dr6")
+            .expect("dr6 present");
+        assert_eq!(dr6["category"], "drill_bit");
+        assert_eq!(dr6["flute_mm"], 40.0);
     }
 
     #[test]

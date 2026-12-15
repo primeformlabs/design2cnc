@@ -541,12 +541,15 @@ impl FeatureGraph {
         }
 
         // 3. Pockets, Open Slots, Internal Corner Fillets, and Raised Bosses.
+        // Run unconditionally (including milled plates <= 20mm and uniform-wall brackets where
+        // SheetWallGraph reports FlatCut/BentSheet) because true flat sheet panels have no
+        // concave rising planar pocket walls and naturally produce 0 pockets.
         let mut pocket_fillet_faces: HashSet<FaceId> = HashSet::new();
         let mut pocket_floor_recess_loops: Vec<(FeatureId, Vec<FaceId>)> = Vec::new();
         let mut pocket_floor_faces: HashSet<FaceId> = HashSet::new();
         let mut boss_faces: HashSet<FaceId> = HashSet::new();
 
-        if !is_sheet_part {
+        {
             for f in &topo.faces {
                 if f.surface_class != SurfaceClass::Plane || wrench_flat_faces.contains(&f.id) {
                     continue;
@@ -1069,6 +1072,155 @@ impl FeatureGraph {
                         kind: FeatureRelationKind::Contains,
                     });
                 }
+            }
+        }
+
+        // 4b. Non-circular Through Cutouts (e.g. stadium/obround through-slots, rectangular
+        //     windows) from unclaimed inner HoleRecess loops piercing between opposing planes.
+        let mut claimed_non_panel: HashSet<FaceId> = HashSet::new();
+        for feat in &features {
+            if matches!(feat.kind, MfgFeatureKind::SheetPanel(_)) {
+                continue;
+            }
+            for &fid in &feat.face_ids {
+                claimed_non_panel.insert(fid);
+            }
+        }
+        let mut seen_cutout_wall_sets: HashSet<Vec<FaceId>> = HashSet::new();
+        let mut cutout_candidates: Vec<(MfgFeatureKind, Vec<FaceId>, Option<Vec3>, Option<FeatureId>)> =
+            Vec::new();
+        for f in &topo.faces {
+            if f.surface_class != SurfaceClass::Plane {
+                continue;
+            }
+            let fn_dir = f.outward_normal;
+            for lp in &f.loops {
+                if lp.is_outer || lp.role != LoopRole::HoleRecess {
+                    continue;
+                }
+                let mut wall_set: BTreeSet<FaceId> = BTreeSet::new();
+                let mut planar_walls = 0usize;
+                let mut has_claimed = false;
+                let mut min_r: Option<f64> = None;
+
+                for &af in &lp.adjacent_face_ids {
+                    if af == f.id {
+                        continue;
+                    }
+                    if claimed_non_panel.contains(&af) {
+                        has_claimed = true;
+                        break;
+                    }
+                    let wf = topo.face(af);
+                    match wf.surface_class {
+                        SurfaceClass::Plane if dot(wf.outward_normal, fn_dir).abs() < 0.08 => {
+                            wall_set.insert(af);
+                            planar_walls += 1;
+                        }
+                        SurfaceClass::Cylinder
+                            if wf.material_side == MaterialSide::Internal
+                                && wf
+                                    .analytic
+                                    .axis_or_normal
+                                    .is_some_and(|ax| dot(ax, fn_dir).abs() > 0.98) =>
+                        {
+                            wall_set.insert(af);
+                            if let Some(r) = wf.analytic.radius_mm {
+                                min_r = Some(min_r.map_or(r, |cur| cur.min(r)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if has_claimed || planar_walls == 0 || wall_set.len() < 2 {
+                    continue;
+                }
+
+                // Verify the cutout walls pierce through to an opposing planar face (not a blind recess).
+                let pierces_through = wall_set.iter().any(|&wid| {
+                    topo.face(wid).adjacent_faces.iter().any(|&adj_id| {
+                        if adj_id == f.id || wall_set.contains(&adj_id) {
+                            return false;
+                        }
+                        let opp = topo.face(adj_id);
+                        opp.surface_class == SurfaceClass::Plane
+                            && dot(opp.outward_normal, fn_dir) < -0.95
+                            && opp.loops.iter().any(|olp| {
+                                !olp.is_outer
+                                    && olp.adjacent_face_ids.iter().any(|w| wall_set.contains(w))
+                            })
+                    })
+                });
+                if !pierces_through {
+                    continue;
+                }
+
+                let wall_vec: Vec<FaceId> = wall_set.into_iter().collect();
+                if !seen_cutout_wall_sets.insert(wall_vec.clone()) {
+                    continue;
+                }
+
+                let mut ax_lo = f64::INFINITY;
+                let mut ax_hi = f64::NEG_INFINITY;
+                for &wid in &wall_vec {
+                    let [lo, hi] = project_bbox(&topo.face(wid).aabb_mm, fn_dir);
+                    ax_lo = ax_lo.min(lo);
+                    ax_hi = ax_hi.max(hi);
+                }
+                let depth_mm = (ax_hi - ax_lo).max(0.0);
+                if depth_mm < 0.4 {
+                    continue;
+                }
+
+                // Canonicalize axis direction (+Z bias, then +Y, then +X).
+                let axis_dir = if fn_dir[2].abs() > 0.5 {
+                    if fn_dir[2] >= 0.0 { fn_dir } else { neg(fn_dir) }
+                } else if fn_dir[1].abs() > 0.5 {
+                    if fn_dir[1] >= 0.0 { fn_dir } else { neg(fn_dir) }
+                } else if fn_dir[0] >= 0.0 {
+                    fn_dir
+                } else {
+                    neg(fn_dir)
+                };
+
+                for &wid in &wall_vec {
+                    claimed_non_panel.insert(wid);
+                }
+                cutout_candidates.push((
+                    MfgFeatureKind::ThroughCutout(CutoutFeature {
+                        wall_faces: wall_vec.clone(),
+                        depth_mm,
+                        axis_dir,
+                        min_corner_radius_mm: min_r,
+                    }),
+                    wall_vec,
+                    Some(axis_dir),
+                    sheet_panel_faces.get(&f.id).copied(),
+                ));
+            }
+        }
+        for (kind, face_ids, primary_axis, panel_feat_id) in cutout_candidates {
+            let count = label_counts.entry("CUTOUT").or_insert(0);
+            *count += 1;
+            let cid = FeatureId(features.len() as u32);
+            let label = format!("CUTOUT-{}", *count);
+            let (face_ids, edge_ids, aabb_mm, centroid_mm) = summarize_faces(&face_ids, topo);
+            features.push(MfgFeature {
+                id: cid,
+                label,
+                kind,
+                face_ids,
+                edge_ids,
+                aabb_mm,
+                centroid_mm,
+                primary_axis,
+            });
+            if let Some(pid) = panel_feat_id {
+                relations.push(FeatureRelation {
+                    from: pid,
+                    to: cid,
+                    kind: FeatureRelationKind::Contains,
+                });
             }
         }
 

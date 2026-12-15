@@ -48,6 +48,24 @@ pub const FLOOR_ALLOWANCE_MM: f64 = 0.2;
 pub const ASSUMED_DRILL_POINT_DEG: f64 = 118.0;
 pub const SHANK_CLEARANCE_MM: f64 = 1.0;
 
+/// Normalize cutter category aliases (e.g. `flat_endmill`, `flat_end_mill`, `drill`, `twist_drill`)
+/// into the canonical planning categories (`end_mill`, `drill_bit`, etc.).
+pub fn canonical_category(cutter: &Value) -> Option<&str> {
+    let raw = get_str(cutter, "category").or_else(|| get_str(cutter, "tool_type"))?;
+    for &(alias, canon) in ASSEMBLY_HOLE_CATEGORIES {
+        if raw.eq_ignore_ascii_case(alias) {
+            return Some(canon);
+        }
+    }
+    match raw {
+        "flat_end_mill" | "endmill" | "square_end_mill" => Some("end_mill"),
+        "twist_drill" | "carbide_drill" | "hss_drill" => Some("drill_bit"),
+        "bull_nose_end_mill" => Some("corner_radius_end_mill"),
+        "ball_nose" | "ball_nose_end_mill" => Some("ball_end_mill"),
+        other => Some(other),
+    }
+}
+
 /// The Python `reach` argument: a number (or None), or a function of the cutter.
 #[derive(Clone, Copy)]
 pub enum Reach<'a> {
@@ -321,7 +339,7 @@ pub fn hole_length(hole: &Value, axial_range: Option<&[Value]>) -> ScResult<Opti
 pub fn local_reach_region(cutter: &Value, hole_diameter: f64) -> f64 {
     let diameter = _number(get(cutter, "diameter_mm")).unwrap_or(0.0);
     let holder = py_max2(_number(get(cutter, "holder_diameter_mm")).unwrap_or_else(|| assumed_holder_diameter(diameter)), diameter) / 2.0;
-    if get_str(cutter, "category") == Some("end_mill") {
+    if canonical_category(cutter) == Some("end_mill") {
         return py_max2(hole_diameter / 2.0 - diameter / 2.0, 0.0) + holder + HOLDER_CLEARANCE_MM;
     }
     py_max2(hole_diameter / 2.0, holder) + HOLDER_CLEARANCE_MM
@@ -330,7 +348,12 @@ pub fn local_reach_region(cutter: &Value, hole_diameter: f64) -> f64 {
 // py: backend/app/services/milling_hole_methods.py::cutter_flute @ 1656ecafb321
 /// The material height that the flutes of a cutter record cut.
 pub fn cutter_flute(cutter: &Value) -> Option<f64> {
-    or_num(_number(get(cutter, "flute_mm")), _number(get(cutter, "reach_mm"))) // py-suspect-ok
+    let flute = _number(get(cutter, "flute_mm"))
+        .or_else(|| _number(get(cutter, "flute_length_mm")))
+        .or_else(|| _number(get(cutter, "flute_len_mm")))
+        .or_else(|| _number(get(cutter, "flute_len")))
+        .or_else(|| _number(get(cutter, "length_of_cut_mm")));
+    or_num(flute, _number(get(cutter, "reach_mm"))) // py-suspect-ok
 }
 
 // py: backend/app/services/milling_hole_methods.py::_reach_status @ 6580cbec7556
@@ -454,7 +477,7 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
         for (category, route) in order {
             let mut fitting = Vec::new();
             for cutter in market.iter().copied() {
-                if get_str(cutter, "category") != Some(category) {
+                if canonical_category(cutter) != Some(category) {
                     continue;
                 }
                 let d = diameter_of(cutter)?;
@@ -505,7 +528,7 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
     }
     let mut drills: Vec<&Value> = Vec::new();
     for cutter in cutters.items.iter().copied() {
-        if get_str(cutter, "category") == Some("drill_bit") && (diameter_of(cutter)? - diameter).abs() <= DRILL_MATCH_MM {
+        if canonical_category(cutter) == Some("drill_bit") && (diameter_of(cutter)? - diameter).abs() <= DRILL_MATCH_MM {
             drills.push(cutter);
         }
     }
@@ -522,7 +545,7 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
         diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
     );
     for cutter in cutters.items.iter().copied() {
-        if get_str(cutter, "category") == Some("end_mill") {
+        if canonical_category(cutter) == Some("end_mill") {
             let cd = diameter_of(cutter)?;
             if cd <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
                 mills.push(cutter);
@@ -676,8 +699,8 @@ pub fn cheaper_hole_method(
     use crate::milling_catalogue::{hole_cost, purchase_rule, tool_purchase_price, LOWEST_PRICE, WHEN_NEEDED};
     let context = cutters.context();
     let all = cutters.view();
-    let drills = all.with_items(cutters.items.iter().filter(|c| get_str(c, "category") == Some("drill_bit")).collect());
-    let mills = all.with_items(cutters.items.iter().filter(|c| get_str(c, "category") == Some("end_mill")).collect());
+    let drills = all.with_items(cutters.items.iter().filter(|c| canonical_category(c) == Some("drill_bit")).collect());
+    let mills = all.with_items(cutters.items.iter().filter(|c| canonical_category(c) == Some("end_mill")).collect());
     let drill = hole_method_view(diameter, length, &drills, reach, false)?;
     let mut drill = if get_str(&drill, "method") == Some(MISSING) { None } else { Some(drill) };
     if let Some(found_drill) = drill.clone() {
@@ -816,7 +839,7 @@ pub fn floor_method_view(diameter: f64, depth: Option<f64>, drill: Option<&Value
         .items
         .iter()
         .copied()
-        .filter(|c| get_str(c, "category") == Some("end_mill") && crate::milling_end_mill_rule::hole_floor_fits(c, diameter, depth))
+        .filter(|c| canonical_category(c) == Some("end_mill") && crate::milling_end_mill_rule::hole_floor_fits(c, diameter, depth))
         .map(|c| _in_hole(c, diameter))
         .collect();
     if mills.is_empty() {
