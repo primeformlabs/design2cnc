@@ -887,12 +887,20 @@ impl FeatureGraph {
                 continue;
             }
             // Must be a true bore (>= 250° combined span OR closed HoleRecess inner loop), not a stray corner fillet.
+            // Only treat a partial-span (< 250°) cylinder as a hole via HoleRecess when the
+            // recess loop is purely bounded by this cluster's cylindrical/conical faces — NOT
+            // a stadium/obround through-slot or rounded-corner cutout that also has planar walls.
             let touches_recess_loop = cl.cyl_faces.iter().any(|&cid| {
                 topo.face(cid).adjacent_faces.iter().any(|&af| {
-                    topo.face(af)
-                        .loops
-                        .iter()
-                        .any(|lp| lp.role == LoopRole::HoleRecess && lp.adjacent_face_ids.contains(&cid))
+                    topo.face(af).loops.iter().any(|lp| {
+                        lp.role == LoopRole::HoleRecess
+                            && lp.adjacent_face_ids.contains(&cid)
+                            && lp.adjacent_face_ids.iter().all(|adj| {
+                                *adj == af
+                                    || cl.cyl_faces.contains(adj)
+                                    || cl.cone_faces.contains(adj)
+                            })
+                    })
                 })
             });
             if cl.combined_span_deg < 250.0 && !touches_recess_loop {

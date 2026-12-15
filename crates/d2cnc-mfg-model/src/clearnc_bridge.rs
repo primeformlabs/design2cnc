@@ -359,6 +359,28 @@ fn extract_feature_contour(
             let approach = unit(p.opening_normal).unwrap_or([0.0, 0.0, 1.0]);
             let (origin, x_axis, y_axis) = local_frame(floor.centroid_mm, approach);
             let outer = extract_loop_2d(outer_loop, topo, origin, x_axis, y_axis, approach)?;
+            let mut own_faces: HashSet<u32> = HashSet::new();
+            for &fid in p
+                .floor_faces
+                .iter()
+                .chain(p.wall_faces.iter())
+                .chain(p.corner_fillet_faces.iter())
+                .chain(p.island_faces.iter())
+            {
+                own_faces.insert(fid.0);
+            }
+            if has_overhanging_roof(
+                &own_faces,
+                approach,
+                p.floor_level_mm,
+                origin,
+                x_axis,
+                y_axis,
+                &outer,
+                topo,
+            ) {
+                return None;
+            }
             let mut islands = Vec::new();
             for lp in &floor.loops {
                 if !lp.is_outer && matches!(lp.role, LoopRole::ProtrudingIsland) {
@@ -388,8 +410,25 @@ fn extract_feature_contour(
             let floor = topo.face(floor_id);
             let outer_loop = floor.loops.iter().find(|l| l.is_outer)?;
             let approach = unit(s.opening_normal).unwrap_or([0.0, 0.0, 1.0]);
+            let floor_level = dot(floor.centroid_mm, approach);
             let (origin, x_axis, y_axis) = local_frame(floor.centroid_mm, approach);
             let outer = extract_loop_2d(outer_loop, topo, origin, x_axis, y_axis, approach)?;
+            let mut own_faces: HashSet<u32> = HashSet::new();
+            for &fid in s.floor_faces.iter().chain(s.wall_faces.iter()) {
+                own_faces.insert(fid.0);
+            }
+            if has_overhanging_roof(
+                &own_faces,
+                approach,
+                floor_level,
+                origin,
+                x_axis,
+                y_axis,
+                &outer,
+                topo,
+            ) {
+                return None;
+            }
             Some(ClearncContour2D {
                 feature_id: feat.id.0,
                 kind: "open_slot".to_string(),
@@ -398,7 +437,7 @@ fn extract_feature_contour(
                 x_axis: round_vec3(x_axis),
                 y_axis: round_vec3(y_axis),
                 depth_mm: round3(s.depth_mm),
-                floor_z_mm: round3(dot(floor.centroid_mm, approach)),
+                floor_z_mm: round3(floor_level),
                 outer,
                 islands: Vec::new(),
                 min_corner_radius_mm: None,
@@ -427,9 +466,10 @@ fn extract_feature_contour(
         }
         MfgFeatureKind::ThroughCutout(c) => {
             let approach = unit(c.axis_dir).unwrap_or([0.0, 0.0, 1.0]);
-            // Find an opening planar loop on any adjacent face bounding this cutout's walls.
+            // Pick the opening planar loop on the +approach top-most adjacent face so
+            // `origin_mm` and `floor_z_mm = origin_z - depth_mm` are deterministic regardless of STEP order.
             let wall_set: HashSet<u32> = c.wall_faces.iter().map(|f| f.0).collect();
-            let mut candidate: Option<(&MfgFace, &MfgLoop)> = None;
+            let mut candidate: Option<(&MfgFace, &MfgLoop, f64)> = None;
             for face in &topo.faces {
                 if wall_set.contains(&face.id.0) {
                     continue;
@@ -437,6 +477,7 @@ fn extract_feature_contour(
                 if dot(face.outward_normal, approach).abs() < 0.99 {
                     continue;
                 }
+                let lvl = dot(face.centroid_mm, approach);
                 for lp in &face.loops {
                     if !lp.is_outer
                         && lp
@@ -444,15 +485,14 @@ fn extract_feature_contour(
                             .iter()
                             .any(|af| wall_set.contains(&af.0))
                     {
-                        candidate = Some((face, lp));
+                        if candidate.as_ref().is_none_or(|(_, _, best_lvl)| lvl > *best_lvl) {
+                            candidate = Some((face, lp, lvl));
+                        }
                         break;
                     }
                 }
-                if candidate.is_some() {
-                    break;
-                }
             }
-            let (face, lp) = candidate?;
+            let (face, lp, _) = candidate?;
             let (origin, x_axis, y_axis) = local_frame(lp.centroid_mm, approach);
             let outer = extract_loop_2d(lp, topo, origin, x_axis, y_axis, approach)?;
             Some(ClearncContour2D {
@@ -536,6 +576,25 @@ fn extract_outer_profile_contours(topo: &FaceAdjacencyGraph) -> Vec<ClearncConto
             }
         }
         let Some(face) = best_face else {
+            // Strictly-validated 1-hop chamfer-to-vertical-wall walk for plates whose top/bottom
+            // outer edges are chamfered or edge-rounded (leaving planar faces inset by chamfer width).
+            if let Some((origin, x_axis, y_axis, outer)) =
+                extract_chamfered_outer_profile(topo, axis, u_span, v_span)
+            {
+                out.push(ClearncContour2D {
+                    feature_id: 100_000 + axis_idx as u32,
+                    kind: "outer_profile".to_string(),
+                    approach_dir: round_vec3(axis),
+                    origin_mm: round_vec3(origin),
+                    x_axis: round_vec3(x_axis),
+                    y_axis: round_vec3(y_axis),
+                    depth_mm: round3(w_span),
+                    floor_z_mm: round3(part_min[w_idx]),
+                    outer,
+                    islands: Vec::new(),
+                    min_corner_radius_mm: None,
+                });
+            }
             continue;
         };
         let Some(outer_loop) = face.loops.iter().find(|l| l.is_outer) else {
@@ -563,6 +622,270 @@ fn extract_outer_profile_contours(topo: &FaceAdjacencyGraph) -> Vec<ClearncConto
         });
     }
     out
+}
+
+/// Returns `true` when any non-pocket downward-facing surface (e.g. a bridging boss or ceiling)
+/// sits strictly above `floor_level` along `approach` and overlaps the pocket's 2D XY envelope.
+#[allow(clippy::too_many_arguments)]
+fn has_overhanging_roof(
+    own_faces: &HashSet<u32>,
+    approach: [f64; 3],
+    floor_level: f64,
+    origin: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    outer: &[ClearncVertex2D],
+    topo: &FaceAdjacencyGraph,
+) -> bool {
+    if outer.is_empty() {
+        return false;
+    }
+    let (mut px_min, mut px_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut py_min, mut py_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in outer {
+        px_min = px_min.min(v.x);
+        px_max = px_max.max(v.x);
+        py_min = py_min.min(v.y);
+        py_max = py_max.max(v.y);
+    }
+    for face in &topo.faces {
+        if own_faces.contains(&face.id.0) {
+            continue;
+        }
+        // Only faces with a downward component (-approach) can form an overhanging ceiling/bridge.
+        if dot(face.outward_normal, approach) >= -0.05 {
+            continue;
+        }
+        // Check if any corner of `face.aabb_mm` sits strictly above `floor_level + 0.1`
+        // and project the AABB into the pocket's 2D (x_axis, y_axis) frame.
+        let mut fz_min = f64::INFINITY;
+        let mut fx_min = f64::INFINITY;
+        let mut fx_max = f64::NEG_INFINITY;
+        let mut fy_min = f64::INFINITY;
+        let mut fy_max = f64::NEG_INFINITY;
+        for xi in 0..2 {
+            let cx = if xi == 0 { face.aabb_mm.min[0] } else { face.aabb_mm.max[0] };
+            for yi in 0..2 {
+                let cy = if yi == 0 { face.aabb_mm.min[1] } else { face.aabb_mm.max[1] };
+                for zi in 0..2 {
+                    let cz = if zi == 0 { face.aabb_mm.min[2] } else { face.aabb_mm.max[2] };
+                    let p = [cx, cy, cz];
+                    fz_min = fz_min.min(dot(p, approach));
+                    let p2 = project_2d(p, origin, x_axis, y_axis);
+                    fx_min = fx_min.min(p2[0]);
+                    fx_max = fx_max.max(p2[0]);
+                    fy_min = fy_min.min(p2[1]);
+                    fy_max = fy_max.max(p2[1]);
+                }
+            }
+        }
+        if fz_min <= floor_level + 0.1 {
+            continue;
+        }
+        let overlap_x = fx_max.min(px_max) - fx_min.max(px_min);
+        let overlap_y = fy_max.min(py_max) - fy_min.max(py_min);
+        if overlap_x > 0.25 && overlap_y > 0.25 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly-validated 1-hop chamfer/edge-break walk to recover the exact true outer perimeter
+/// on plates whose top/bottom planar faces are inset by perimeter chamfers or corner rounds.
+/// Returns `None` on any broken ring, non-horizontal edge, or bounding-box mismatch (safe fallback).
+fn extract_chamfered_outer_profile(
+    topo: &FaceAdjacencyGraph,
+    axis: [f64; 3],
+    u_span: f64,
+    v_span: f64,
+) -> Option<([f64; 3], [f64; 3], [f64; 3], Vec<ClearncVertex2D>)> {
+    let is_vertical_wall = |f: &MfgFace| -> bool {
+        match f.surface_class {
+            SurfaceClass::Plane => dot(f.outward_normal, axis).abs() < 0.02,
+            SurfaceClass::Cylinder => f
+                .analytic
+                .axis_or_normal
+                .is_some_and(|ax| dot(ax, axis).abs() > 0.99),
+            _ => false,
+        }
+    };
+    let is_edge_break = |f: &MfgFace| -> bool {
+        match f.surface_class {
+            SurfaceClass::Plane => {
+                let d = dot(f.outward_normal, axis).abs();
+                d > 0.15 && d < 0.98
+            }
+            SurfaceClass::Cone | SurfaceClass::Torus | SurfaceClass::Cylinder => !is_vertical_wall(f),
+            _ => false,
+        }
+    };
+
+    // Candidate largest planar face perpendicular to `axis` with an outer loop.
+    let mut best_planar: Option<&MfgFace> = None;
+    for face in &topo.faces {
+        if face.surface_class != SurfaceClass::Plane {
+            continue;
+        }
+        if dot(face.outward_normal, axis).abs() < 0.99 {
+            continue;
+        }
+        if !face.loops.iter().any(|l| l.is_outer) {
+            continue;
+        }
+        if best_planar.is_none_or(|prev| face.area_mm2 > prev.area_mm2 + 1e-3) {
+            best_planar = Some(face);
+        }
+    }
+    let face = best_planar?;
+    let outer_loop = face.loops.iter().find(|l| l.is_outer)?;
+
+    let mut walked_ids: Vec<EdgeId> = Vec::new();
+    let mut seen_eids: HashSet<EdgeId> = HashSet::new();
+    for &eid in &outer_loop.edge_ids {
+        let e = topo.edge(eid);
+        if e.degenerated || e.length_mm <= 1e-6 {
+            continue;
+        }
+        let other_fid = e.incident_faces.iter().copied().find(|&fid| fid != face.id)?;
+        let neighbor = topo.face(other_fid);
+        let chosen_eid = if is_vertical_wall(neighbor) {
+            eid
+        } else if is_edge_break(neighbor) {
+            // Find the unique horizontal edge on `neighbor` shared with a vertical perimeter wall.
+            let mut found: Option<EdgeId> = None;
+            for &neid in &neighbor.incident_edges {
+                if neid == eid {
+                    continue;
+                }
+                let ne = topo.edge(neid);
+                if ne.degenerated || ne.length_mm <= 1e-6 {
+                    continue;
+                }
+                if dot(sub(ne.start, ne.end), axis).abs() > 0.05
+                    || dot(sub(ne.mid, ne.start), axis).abs() > 0.05
+                {
+                    continue;
+                }
+                let shares_wall = ne
+                    .incident_faces
+                    .iter()
+                    .copied()
+                    .any(|wfid| wfid != neighbor.id && is_vertical_wall(topo.face(wfid)));
+                if shares_wall {
+                    if found.is_some() {
+                        return None; // ambiguous multi-edge break
+                    }
+                    found = Some(neid);
+                }
+            }
+            found?
+        } else {
+            return None;
+        };
+        if seen_eids.insert(chosen_eid) {
+            walked_ids.push(chosen_eid);
+        }
+    }
+    if walked_ids.len() < 2 {
+        return None;
+    }
+
+    let (origin, x_axis, y_axis) = local_frame(face.centroid_mm, axis);
+    // Strictly chain walked edges with <= 0.05 mm closure on every joint and final wrap-around.
+    let mut remaining = walked_ids;
+    let first_id = remaining.remove(0);
+    let first_edge = topo.edge(first_id);
+    let first_start = project_2d(first_edge.start, origin, x_axis, y_axis);
+    let mut cur_end = project_2d(first_edge.end, origin, x_axis, y_axis);
+    let mut ordered: Vec<(&MfgEdge, bool)> = vec![(first_edge, false)];
+
+    while !remaining.is_empty() {
+        let mut best_idx = None;
+        let mut best_rev = false;
+        let mut best_dist = f64::INFINITY;
+        for (idx, &eid) in remaining.iter().enumerate() {
+            let e = topo.edge(eid);
+            let s2 = project_2d(e.start, origin, x_axis, y_axis);
+            let e2 = project_2d(e.end, origin, x_axis, y_axis);
+            let ds = dist2(cur_end, s2);
+            let de = dist2(cur_end, e2);
+            if ds < best_dist {
+                best_dist = ds;
+                best_idx = Some(idx);
+                best_rev = false;
+            }
+            if de < best_dist {
+                best_dist = de;
+                best_idx = Some(idx);
+                best_rev = true;
+            }
+        }
+        let idx = best_idx?;
+        if best_dist > 0.05 {
+            return None;
+        }
+        let eid = remaining.remove(idx);
+        let e = topo.edge(eid);
+        cur_end = if best_rev {
+            project_2d(e.start, origin, x_axis, y_axis)
+        } else {
+            project_2d(e.end, origin, x_axis, y_axis)
+        };
+        ordered.push((e, best_rev));
+    }
+    // Verify closing gap back to `first_start` is strictly <= 0.05 mm.
+    if dist2(cur_end, first_start) > 0.05 {
+        return None;
+    }
+
+    let mut verts = Vec::with_capacity(ordered.len());
+    let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (edge, reversed) in ordered {
+        let (p_start, p_end) = if reversed {
+            (edge.end, edge.start)
+        } else {
+            (edge.start, edge.end)
+        };
+        let s2 = project_2d(p_start, origin, x_axis, y_axis);
+        let e2 = project_2d(p_end, origin, x_axis, y_axis);
+        let m2 = project_2d(edge.mid, origin, x_axis, y_axis);
+        for pt in [s2, m2, e2] {
+            min_u = min_u.min(pt[0]);
+            max_u = max_u.max(pt[0]);
+            min_v = min_v.min(pt[1]);
+            max_v = max_v.max(pt[1]);
+        }
+        let bulge = if edge.curve_class == CurveClass::Circle {
+            compute_arc_bulge(s2, m2, e2, edge, origin, x_axis, y_axis, axis)
+        } else {
+            None
+        };
+        verts.push(ClearncVertex2D {
+            x: round4(s2[0]),
+            y: round4(s2[1]),
+            bulge,
+        });
+    }
+    if verts.len() < 2 {
+        return None;
+    }
+    if signed_area_2d(&verts) < 0.0 {
+        reverse_contour_with_bulges(&mut verts);
+    }
+
+    let cu = max_u - min_u;
+    let cv = max_v - min_v;
+    let matches_direct = (cu - u_span).abs() <= 0.25 && (cv - v_span).abs() <= 0.25;
+    let matches_swapped = (cu - v_span).abs() <= 0.25 && (cv - u_span).abs() <= 0.25;
+    if !(matches_direct || matches_swapped) {
+        return None;
+    }
+    if signed_area_2d(&verts).abs() <= face.area_mm2 + 1e-3 {
+        return None;
+    }
+    Some((origin, x_axis, y_axis, verts))
 }
 
 fn local_frame(origin: [f64; 3], approach: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {

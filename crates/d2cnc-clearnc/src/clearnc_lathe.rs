@@ -610,6 +610,7 @@ pub fn translate_lathe_result(
         let mut setup_od_profile = setup_od_profile;
         let mut setup_id_profile = setup_id_profile;
         split_monotonic_od_envelope_and_recesses(&mut setup_od_profile, &mut setup_ops, &tools);
+        split_monotonic_id_envelope_and_recesses(&mut setup_id_profile, &mut setup_ops, &tools);
         clamp_id_profile_for_central_boss_face_groove(&mut setup_id_profile, &setup_ops, &tools);
 
         let (z_min_mm, z_max_mm) = compute_setup_z_bounds(&setup_od_profile, &setup_id_profile);
@@ -2055,8 +2056,10 @@ fn split_monotonic_od_envelope_and_recesses(
         .map(|i| i + 1)
         .unwrap_or(ops.len());
 
+    let min_groove_width = groove_tool.width_mm.unwrap_or(2.0).max(0.5);
     let new_ops: Vec<ClearncLatheOp> = merged_recesses
         .into_iter()
+        .filter(|&(z_hi, z_lo, _)| (z_hi - z_lo) + 0.01 >= min_groove_width)
         .map(|(z_hi, z_lo, dia)| ClearncLatheOp::Groove {
             tool: groove_tool.key.clone(),
             side: "od".to_string(),
@@ -2070,7 +2073,169 @@ fn split_monotonic_od_envelope_and_recesses(
         })
         .collect();
 
-    ops.splice(insert_idx..insert_idx, new_ops);
+    if !new_ops.is_empty() {
+        ops.splice(insert_idx..insert_idx, new_ops);
+    }
+}
+
+/// Ensure right-hand ID boring profiles (`bore_rough` / `bore_finish`) stay monotonically
+/// non-increasing in diameter from front (`Z=0`) toward the chuck (`-Z`) so boring bars
+/// (`CCMT`/`DCMT` with 5° back clearance) never violate trailing-edge accessibility (`CNC-L15`).
+///
+/// Any internal oil grooves or recessed bore expansions behind a smaller bore are bridged in
+/// the boring envelope and handled by dedicated `id` `groove` operations (reusing existing ID
+/// grooves when already present, or inserting one only when an `id_groove` tool fits the width).
+fn split_monotonic_id_envelope_and_recesses(
+    id_profile: &mut Vec<ClearncProfileSegment>,
+    ops: &mut Vec<ClearncLatheOp>,
+    tools: &[ClearncLatheToolSpec],
+) {
+    let has_id_bore = ops.iter().any(|op| {
+        matches!(
+            op,
+            ClearncLatheOp::TurnProfile { op_kind, .. }
+                if op_kind == "bore_rough" || op_kind == "bore_finish"
+        )
+    });
+    if !has_id_bore || id_profile.is_empty() {
+        return;
+    }
+
+    let mut running_min_dia = f64::INFINITY;
+    let mut has_expansion = false;
+    let mut envelope: Vec<ClearncProfileSegment> = Vec::with_capacity(id_profile.len());
+    // (z_hi, z_lo, dia_bottom) for segments that expand wider than the monotonic ID bore envelope
+    let mut recessed: Vec<(f64, f64, f64)> = Vec::new();
+
+    for seg in id_profile.iter() {
+        let seg_max = seg.dia_from_mm.max(seg.dia_to_mm);
+        let seg_min = seg.dia_from_mm.min(seg.dia_to_mm);
+        if running_min_dia.is_finite() && seg_max > running_min_dia + 0.05 {
+            has_expansion = true;
+            let z_hi = seg.z_from_mm.max(seg.z_to_mm);
+            let z_lo = seg.z_from_mm.min(seg.z_to_mm);
+            if z_hi - z_lo > 0.05 {
+                recessed.push((z_hi, z_lo, seg_max));
+            }
+            let bridge_dia = round3(running_min_dia);
+            let can_merge = envelope.last().is_some_and(|prev| {
+                prev.radius_mm.is_none()
+                    && prev.chamfer_mm.is_none()
+                    && prev.thread.is_none()
+                    && (prev.dia_from_mm - prev.dia_to_mm).abs() <= 1e-3
+                    && (prev.dia_to_mm - bridge_dia).abs() <= 1e-3
+                    && (prev.z_to_mm - seg.z_from_mm).abs() <= 0.05
+            });
+            if can_merge {
+                if let Some(prev) = envelope.last_mut() {
+                    prev.z_to_mm = seg.z_to_mm;
+                }
+            } else {
+                envelope.push(ClearncProfileSegment {
+                    z_from_mm: seg.z_from_mm,
+                    z_to_mm: seg.z_to_mm,
+                    dia_from_mm: bridge_dia,
+                    dia_to_mm: bridge_dia,
+                    kind: "bore".to_string(),
+                    thread: None,
+                    radius_mm: None,
+                    arc_direction: None,
+                    chamfer_mm: None,
+                });
+            }
+        } else {
+            running_min_dia = running_min_dia.min(seg_min);
+            let can_merge = seg.radius_mm.is_none()
+                && seg.chamfer_mm.is_none()
+                && seg.thread.is_none()
+                && (seg.dia_from_mm - seg.dia_to_mm).abs() <= 1e-3
+                && envelope.last().is_some_and(|prev| {
+                    prev.radius_mm.is_none()
+                        && prev.chamfer_mm.is_none()
+                        && prev.thread.is_none()
+                        && (prev.dia_from_mm - prev.dia_to_mm).abs() <= 1e-3
+                        && (prev.dia_to_mm - seg.dia_from_mm).abs() <= 1e-3
+                        && (prev.z_to_mm - seg.z_from_mm).abs() <= 0.05
+                });
+            if can_merge {
+                if let Some(prev) = envelope.last_mut() {
+                    prev.z_to_mm = seg.z_to_mm;
+                }
+            } else {
+                envelope.push(seg.clone());
+            }
+        }
+    }
+
+    if !has_expansion {
+        return;
+    }
+
+    *id_profile = envelope;
+
+    let existing_id_grooves: Vec<(f64, f64, f64)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ClearncLatheOp::Groove {
+                side,
+                z_start,
+                z_end,
+                dia_bottom,
+                ..
+            } if side == "id" => Some((z_start.max(*z_end), z_start.min(*z_end), *dia_bottom)),
+            _ => None,
+        })
+        .collect();
+
+    let uncovered: Vec<(f64, f64, f64)> = recessed
+        .into_iter()
+        .filter(|&(z_hi, z_lo, dia)| {
+            !existing_id_grooves.iter().any(|&(g_hi, g_lo, g_dia)| {
+                z_hi <= g_hi + 0.2 && z_lo >= g_lo - 0.2 && g_dia >= dia - 0.15
+            })
+        })
+        .collect();
+
+    if uncovered.is_empty() {
+        return;
+    }
+
+    let Some(id_groove_tool) = tools.iter().find(|t| t.clearnc_type == "id_groove") else {
+        return;
+    };
+    let min_groove_width = id_groove_tool.width_mm.unwrap_or(2.0).max(0.5);
+
+    let insert_idx = ops
+        .iter()
+        .rposition(|op| {
+            matches!(
+                op,
+                ClearncLatheOp::TurnProfile { op_kind, .. }
+                    if op_kind == "bore_rough" || op_kind == "bore_finish"
+            )
+        })
+        .map(|i| i + 1)
+        .unwrap_or(ops.len());
+
+    let new_ops: Vec<ClearncLatheOp> = uncovered
+        .into_iter()
+        .filter(|&(z_hi, z_lo, _)| (z_hi - z_lo) + 0.01 >= min_groove_width)
+        .map(|(z_hi, z_lo, dia)| ClearncLatheOp::Groove {
+            tool: id_groove_tool.key.clone(),
+            side: "id".to_string(),
+            z_start: round3(z_hi),
+            z_end: round3(z_lo),
+            dia_bottom: round3(dia),
+            peck_mm: Some(1.5),
+            css_m_min: 115.0,
+            rpm: None,
+            feed_mm_rev: 0.085,
+        })
+        .collect();
+
+    if !new_ops.is_empty() {
+        ops.splice(insert_idx..insert_idx, new_ops);
+    }
 }
 
 /// When a blind bore has a raised central stop boss, the centerline flat-bottom drill stops at
