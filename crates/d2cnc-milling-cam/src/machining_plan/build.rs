@@ -732,11 +732,15 @@ impl MachiningGeometryPlanBuilder {
         if as_supplied_env.y_walls {
             set(&mut stock, "width", num_f(dk(&dims, "width")));
         }
-        // A half-open groove that no end mill on a circular path reaches from an end of its axis: no circular step.
+        // A half-open groove that no end mill reaches axially is dropped ONLY when it is also not
+        // reachable straight down from its open cardinal face with a ball-nose end mill (d2o#2321).
         let mut kept_grooves: Vec<Value> = vec![];
         for groove in std::mem::take(&mut cylindrical_grooves) {
             let open = crate::milling_setup_plan::groove_open_side(&groove)?.map_or(false, |s| !s.is_empty());
-            if !(open && crate::milling_setup_plan::groove_directions(&groove, &part_faces)?.is_none()) {
+            let open_approach = crate::milling_setup_plan::groove_open_approach(&groove, &part_faces, &dims)?;
+            if open_approach.is_some()
+                || !(open && crate::milling_setup_plan::groove_directions(&groove, &part_faces)?.is_none())
+            {
                 kept_grooves.push(groove);
             }
         }
@@ -1267,17 +1271,97 @@ impl MachiningGeometryPlanBuilder {
             }
             extra.push(req);
         }
-        for (groove_index, groove) in cylindrical_grooves.iter().enumerate() {
-            if let Some(side) = _side_face_coords(groove, &dims) {
-                // Only the ends that an end mill reaches past the rest of the part (d2o#1934), else both ends.
-                let directions = match crate::milling_setup_plan::groove_directions(groove, &part_faces)? {
-                    Some(d) if !d.is_empty() => d,
-                    _ => vec![side.0.clone(), _opposite_face(&side.0)?],
-                };
-                let id_value = or(get(groove, "id"), get(groove, "source_face_id"));
-                let id = if truthy(id_value) { py_str(id_value) } else { format!("semi-cylindrical-groove-{}", groove_index + 1) };
-                extra.push(json!({"id": id, "kind": "groove", "label": "Semi-cylindrical groove", "directions": directions}));
+        let best_ball_for_groove = |diameter: f64, required_depth: f64, cutters: &OwnedCutters| -> Option<Value> {
+            let mut candidates: Vec<&Value> = cutters
+                .items
+                .iter()
+                .filter(|c| {
+                    let cat = get_str(c, "category");
+                    let is_ball = cat == Some("ball_end_mill")
+                        || (cat == Some("end_mill")
+                            && get_str(c, "end_type")
+                                .map_or(false, |e| e.eq_ignore_ascii_case("ball")));
+                    if !is_ball {
+                        return false;
+                    }
+                    let Some(d) = _number(get(c, "diameter_mm")).filter(|d| *d > 0.0) else {
+                        return false;
+                    };
+                    if d > diameter + 1e-6 {
+                        return false;
+                    }
+                    let reach = or_num(_number(get(c, "reach_mm")), _number(get(c, "flute_mm")));
+                    reach.map_or(true, |r| r + crate::milling_end_mill_rule::TOLERANCE_MM >= required_depth)
+                })
+                .collect();
+            if candidates.is_empty() {
+                return None;
             }
+            candidates.sort_by(|a, b| {
+                let a_cat = crate::milling_catalogue::is_catalogue(a);
+                let b_cat = crate::milling_catalogue::is_catalogue(b);
+                let a_d = _number(get(a, "diameter_mm")).unwrap_or(0.0);
+                let b_d = _number(get(b, "diameter_mm")).unwrap_or(0.0);
+                let a_r = or_num(_number(get(a, "reach_mm")), _number(get(a, "flute_mm"))).unwrap_or(f64::INFINITY);
+                let b_r = or_num(_number(get(b, "reach_mm")), _number(get(b, "flute_mm"))).unwrap_or(f64::INFINITY);
+                a_cat
+                    .cmp(&b_cat)
+                    .then_with(|| PyFloat(-a_d).cmp(&PyFloat(-b_d)))
+                    .then_with(|| PyFloat(a_r).cmp(&PyFloat(b_r)))
+            });
+            Some(crate::milling_hole_methods::_tool(candidates[0]))
+        };
+        let mut groove_open_approaches: Vec<Option<(String, f64)>> = Vec::with_capacity(cylindrical_grooves.len());
+        for (groove_index, groove) in cylindrical_grooves.iter().enumerate() {
+            let open_approach = crate::milling_setup_plan::groove_open_approach(groove, &part_faces, &dims)?;
+            let diameter = or_num(_number(get(groove, "diameter")), Some(0.0)).unwrap();
+            let groove_length = _number(get(groove, "length")).unwrap_or(0.0);
+            let axial_dirs = if let Some(side) = _side_face_coords(groove, &dims) {
+                match crate::milling_setup_plan::groove_directions(groove, &part_faces)? {
+                    Some(d) if !d.is_empty() => Some(d),
+                    _ => Some(vec![side.0.clone(), _opposite_face(&side.0)?]),
+                }
+            } else {
+                None
+            };
+            let use_open_ball = match (&open_approach, milling_cutters) {
+                (Some((_, open_depth)), Some(cutters)) if diameter > 0.0 => {
+                    if best_ball_for_groove(diameter, *open_depth, cutters).is_some() {
+                        true
+                    } else if axial_dirs.is_none() {
+                        true
+                    } else {
+                        // Fall back to open-face ball milling when no axial tool reaches the groove length.
+                        let axial_len = if groove_length > 0.0 { Some(groove_length) } else { None };
+                        let found = crate::milling_hole_methods::hole_method(
+                            diameter,
+                            axial_len,
+                            cutters,
+                            Reach::Num(axial_len),
+                            true,
+                        )?;
+                        get_str(&found, "method") == Some(MISSING)
+                    }
+                }
+                (Some((_, open_depth)), None) => {
+                    axial_dirs.is_none() || (groove_length > 0.0 && *open_depth < groove_length - 1e-6)
+                }
+                _ => false,
+            };
+            let directions = if use_open_ball {
+                let (open_face, _) = open_approach.as_ref().unwrap();
+                groove_open_approaches.push(open_approach.clone());
+                vec![open_face.clone()]
+            } else if let Some(dirs) = axial_dirs {
+                groove_open_approaches.push(None);
+                dirs
+            } else {
+                groove_open_approaches.push(None);
+                continue;
+            };
+            let id_value = or(get(groove, "id"), get(groove, "source_face_id"));
+            let id = if truthy(id_value) { py_str(id_value) } else { format!("semi-cylindrical-groove-{}", groove_index + 1) };
+            extra.push(json!({"id": id, "kind": "groove", "label": "Semi-cylindrical groove", "directions": directions}));
         }
         for operation in slot_operations.iter().chain(&contour_operations).chain(&surface_operations).chain(&edge_operations) {
             let face = get(&operation.params, "face_selector");
@@ -1376,15 +1460,38 @@ impl MachiningGeometryPlanBuilder {
         };
 
         // py-fn: build.half_method
-        // Circular milling of a through hole from one of its two ends (d2o#1417). None when no end mill reaches it.
+        // Two-sided machining of a through hole from both ends when no single-sided tool reaches full depth
+        // (d2o#1417 circular interpolation, extended in d2o#2320 to also support two-sided drilling with clean
+        // overlap + drill-point clearance, e.g. PT-013105 Ø5.0 x 105.4 mm through bore).
         let half_method = |diameter: f64, length: Option<f64>, reach: Option<&OwnedReach>| -> ScResult<Option<Value>> {
             let (length, cutters) = match (length, milling_cutters) {
                 (Some(l), Some(c)) if l != 0.0 => (l, c),
                 _ => return Ok(None),
             };
             let half = length / 2.0 + TWO_SIDED_OVERLAP_MM;
-            let shorter = length - half;
             let full_reach = reach_of(reach);
+            // 1. Try exact-diameter two-sided drilling first (`mill_first = false`): each end drills
+            //    half + overlap + drill tip cone so full cylindrical diameters overlap cleanly at center.
+            let tip = crate::milling_hole_methods::floor_cone_mm(diameter, None);
+            let half_drill = py_min2(half + tip, length);
+            let shorter_drill = length - half_drill;
+            let half_reach_drill = move |cutter: &Value| -> Option<f64> {
+                let full = full_reach.of(cutter);
+                full.map(|full| py_max2(full - shorter_drill, half_drill))
+            };
+            let found_drill = crate::milling_hole_methods::hole_method(
+                diameter,
+                Some(half_drill),
+                cutters,
+                Reach::Func(&half_reach_drill),
+                false,
+            )?;
+            reach_failed()?;
+            if get_str(&found_drill, "method") == Some(DRILL) {
+                return Ok(Some(merged(&found_drill, vec![("half_mm", rnd(half_drill, 4))])));
+            }
+            // 2. Fallback: two-sided circular interpolation with an end mill (`mill_first = true`).
+            let shorter = length - half;
             // py-fn: build.half_method.half_reach
             let half_reach = move |cutter: &Value| -> Option<f64> {
                 let full = full_reach.of(cutter);
@@ -1813,6 +1920,7 @@ impl MachiningGeometryPlanBuilder {
                     if let (Some(near), Some(far)) = (near, far) {
                         let mut two = JsonMap::new();
                         two.insert("face".into(), json!(other));
+                        two.insert("method".into(), get(&far, "method").clone());
                         two.insert("tool".into(), get(&far, "tool").clone());
                         two.insert("half_mm".into(), item(&far, "half_mm")?.clone());
                         if truthy(get(&far, "cut")) {
@@ -2062,7 +2170,16 @@ impl MachiningGeometryPlanBuilder {
                 py_round(fitem(payload, "diameter")?, 3) + 0.0
             ))
         };
-        let mut through_lines: HashMap<String, (f64, String)> = HashMap::new();
+        let is_two_sided_through = |hole: &Value| -> bool {
+            hole_through(hole)
+                && hole_methods
+                    .get(&key_str(hole))
+                    .map_or(false, |m| truthy(get(m, "two_sided")))
+        };
+        // Winner per coaxial line: (depth, id, two_sided, axial_length).
+        // Prefer two-sided full-bore plans and longer actual axial cut lengths over shorter coaxial
+        // split segments so a 50 mm segment cannot absorb a 105.4 mm two-sided bore alphabetically (d2o#2320).
+        let mut through_lines: HashMap<String, (f64, String, bool, f64)> = HashMap::new();
         for hole in &hole_refs {
             if let Some(face) = hole_face(hole) {
                 if !hole_through(hole) {
@@ -2070,13 +2187,37 @@ impl MachiningGeometryPlanBuilder {
                 }
                 if let Some(payload) = drill_payload(hole, &face)?.filter(|p| truthy(p)) {
                     let line = line_key(&face, &payload)?;
-                    let candidate = (fitem(&payload, "depth")?, py_str(item(&payload, "id")?));
-                    let current = through_lines.get(&line).cloned().unwrap_or((-1.0, String::new()));
-                    let bigger = candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1);
+                    let two_sided = is_two_sided_through(hole);
+                    let axial_len = or_num(
+                        hole_cut(hole, &face, 0.0, false)?.0,
+                        _number(get(hole, "depth")),
+                    )
+                    .unwrap_or(0.0);
+                    let candidate = (fitem(&payload, "depth")?, py_str(item(&payload, "id")?), two_sided, axial_len);
+                    let current = through_lines
+                        .get(&line)
+                        .cloned()
+                        .unwrap_or((-1.0, String::new(), false, -1.0));
+                    let bigger = (candidate.2, PyFloat(candidate.3), PyFloat(candidate.0), &candidate.1)
+                        > (current.2, PyFloat(current.3), PyFloat(current.0), &current.1);
                     through_lines.insert(line, if bigger { candidate } else { current });
                 }
             }
         }
+        let hole_source_face_ids = |hole: &Value| -> Vec<String> {
+            let mut src: Vec<String> = Vec::new();
+            for s in as_list(get(hole, "source_face_ids")) {
+                let sid = py_str(s);
+                if !sid.is_empty() && !src.contains(&sid) {
+                    src.push(sid);
+                }
+            }
+            let fid = py_str(get(hole, "face_id"));
+            if !fid.is_empty() && !src.contains(&fid) {
+                src.push(fid);
+            }
+            src
+        };
         let mut through_absorbed: HashMap<String, Vec<String>> = HashMap::new();
         for hole in &hole_refs {
             if let Some(face) = hole_face(hole) {
@@ -2090,11 +2231,42 @@ impl MachiningGeometryPlanBuilder {
                             if !list.contains(&id) {
                                 list.push(id);
                             }
+                            for sfid in hole_source_face_ids(hole) {
+                                if !list.contains(&sfid) {
+                                    list.push(sfid);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+
+        let attach_hole_source_faces = |hole: &Value, id: &str, payload: &mut Value| {
+            let mut src: Vec<String> = as_list(get(payload, "source_face_ids"))
+                .iter()
+                .filter(|v| truthy(v))
+                .map(py_str)
+                .collect();
+            for sfid in hole_source_face_ids(hole) {
+                if !src.contains(&sfid) {
+                    src.push(sfid);
+                }
+            }
+            if let Some(absorbed) = through_absorbed.get(id) {
+                if !src.contains(&id.to_string()) {
+                    src.push(id.to_string());
+                }
+                for other in absorbed {
+                    if !src.contains(other) {
+                        src.push(other.clone());
+                    }
+                }
+            }
+            if !src.is_empty() {
+                set(payload, "source_face_ids", json!(src));
+            }
+        };
 
         // py-fn: build.drill_groups
         let drill_groups = |group_holes: &[&Value]| -> ScResult<Vec<(String, f64, Vec<Value>)>> {
@@ -2118,22 +2290,7 @@ impl MachiningGeometryPlanBuilder {
                         continue;
                     }
                 }
-                if let Some(absorbed) = through_absorbed.get(&id) {
-                    let mut src: Vec<String> = as_list(get(&payload, "source_face_ids"))
-                        .iter()
-                        .filter(|v| truthy(v))
-                        .map(py_str)
-                        .collect();
-                    if !src.contains(&id) {
-                        src.push(id.clone());
-                    }
-                    for other in absorbed {
-                        if !src.contains(other) {
-                            src.push(other.clone());
-                        }
-                    }
-                    set(&mut payload, "source_face_ids", json!(src));
-                }
+                attach_hole_source_faces(hole, &id, &mut payload);
                 let key = format!(
                     "{face}|{:?}|{:?}|{}",
                     py_round(fitem(&payload, "diameter")?, 3) + 0.0,
@@ -2149,6 +2306,9 @@ impl MachiningGeometryPlanBuilder {
         let mut non_thread_top_holes: Vec<&Value> = vec![];
         let mut thread_top_holes: Vec<&Value> = vec![];
         for hole in &top_holes {
+            if is_two_sided_through(hole) {
+                continue;
+            }
             let threaded = thread_keys.contains(&key_of_hole(&key_of, hole)?);
             if !threaded && !interpolated(hole) {
                 non_thread_top_holes.push(*hole);
@@ -2176,10 +2336,12 @@ impl MachiningGeometryPlanBuilder {
         };
 
         // One sequence number for each operation kind: the stable sort keeps the features of a kind in their order (#563).
+        let mut top_drill_group_count: usize = 0;
         for (group_index, (face, diameter, drill_features)) in drill_groups(&non_thread_top_holes)?.into_iter().enumerate() {
+            top_drill_group_count = group_index + 1;
             let count = drill_features.len();
             let mut op = MachiningPlanOperation::new(
-                format!("op20_drill_top_clearance_group_{:02}", group_index + 1),
+                format!("op20_drill_top_clearance_group_{:02}", top_drill_group_count),
                 21,
                 "drill",
                 format!("Drill {count} x D{} mm top-access hole{}", fmt_g(diameter), plural(count)),
@@ -2194,27 +2356,42 @@ impl MachiningGeometryPlanBuilder {
         }
 
         // py-fn: build.two_sided_groups
-        // A Z through hole that no cutter reaches from one face (d2o#1417): each face circular-mills half of it.
+        // A through hole that no cutter reaches from one face (d2o#1417, d2o#2320): each opposite face
+        // drills or circular-mills half of it with clean overlap.
         let two_sided_groups = |group_holes: &[&Value]| -> ScResult<Vec<(String, f64, Vec<Value>)>> {
             let mut groups: IndexMap<String, (String, f64, Vec<Value>)> = IndexMap::new();
             for hole in group_holes {
                 let key = key_of_hole(&key_of, hole)?;
                 let method = hole_methods.get(&key).ok_or_else(|| ScError::key_error(py_repr(&json!(key))))?;
                 let near_face = hole_face(hole).unwrap_or_default();
+                if let Some(near_payload) = drill_payload(hole, &near_face)?.filter(|p| truthy(p)) {
+                    let line = line_key(&near_face, &near_payload)?;
+                    let id = py_str(item(&near_payload, "id")?);
+                    let depth = fitem(&near_payload, "depth")?;
+                    if let Some(owner) = through_lines.get(&line) {
+                        if owner.1 != id && owner.0 + 0.5 >= depth {
+                            continue;
+                        }
+                    }
+                }
+                let near_method = get_str(method, "method").unwrap_or(INTERPOLATION).to_string();
                 let two = item(method, "two_sided")?;
+                let far_method = get_str(two, "method").unwrap_or(&near_method).to_string();
                 let sides = [
-                    (near_face, get(method, "tool").clone(), fitem(method, "half_mm")?, get(method, "cut").clone()),
-                    (py_str(item(two, "face")?), get(two, "tool").clone(), fitem(two, "half_mm")?, get(two, "cut").clone()),
+                    (near_face, near_method, get(method, "tool").clone(), fitem(method, "half_mm")?, get(method, "cut").clone()),
+                    (py_str(item(two, "face")?), far_method, get(two, "tool").clone(), fitem(two, "half_mm")?, get(two, "cut").clone()),
                 ];
-                for (face, tool, half, cut) in sides {
+                for (face, side_method, tool, half, cut) in sides {
                     let mut payload = match drill_payload(hole, &face)?.filter(|p| truthy(p)) {
                         Some(p) => p,
                         None => continue,
                     };
+                    let id = py_str(item(&payload, "id")?);
+                    attach_hole_source_faces(hole, &id, &mut payload);
                     let start = or_num(hole_far(hole, &face)?, Some(fitem(&payload, "depth")?)).unwrap()
                         - or_num(hole_cut(hole, &face, 0.0, false)?.0, Some(0.0)).unwrap();
                     set(&mut payload, "face_selector", json!(face));
-                    set(&mut payload, "method", json!(INTERPOLATION));
+                    set(&mut payload, "method", json!(side_method));
                     set(&mut payload, "tool", tool.clone());
                     set(&mut payload, "two_sided", json!(true));
                     set(&mut payload, "depth_from_face", json!(true));
@@ -2227,7 +2404,7 @@ impl MachiningGeometryPlanBuilder {
                         set(&mut payload, "cut", cut.clone());
                     }
                     let group = format!(
-                        "{face}|{:?}|{}|{}",
+                        "{face}|{side_method}|{:?}|{}|{}",
                         py_round(fitem(&payload, "diameter")?, 3) + 0.0,
                         py_repr(get(&payload, "depth")),
                         py_repr(get(&or_v(&tool, json!({})), "id"))
@@ -2239,6 +2416,48 @@ impl MachiningGeometryPlanBuilder {
             Ok(groups.into_values().collect())
         };
 
+        // Two-sided drilled Z through holes (d2o#2320, e.g. PT-013105 Ø5.0 x 105.4 mm through bore):
+        // emit half-depth drill operations from >Z and <Z setups with clean midpoint overlap.
+        let z_drill_halves: Vec<&Value> = hole_refs
+            .iter()
+            .copied()
+            .filter(|hole| str_in(&json!(hole_face(hole)), &[">Z", "<Z"]) && !interpolated(hole) && is_two_sided_through(hole))
+            .collect();
+        let mut bottom_drill_group_count: usize = 0;
+        for (face, diameter, drill_features) in two_sided_groups(&z_drill_halves)? {
+            let count = drill_features.len();
+            let (op_id, seq, label, desc) = if face == ">Z" {
+                top_drill_group_count += 1;
+                (
+                    format!("op20_drill_top_clearance_group_{:02}", top_drill_group_count),
+                    21,
+                    format!("Drill {count} x D{} mm top-access hole{} (half, from this face)", fmt_g(diameter), plural(count)),
+                    "Two-sided through-hole drilling from the top setup with clean midpoint overlap.",
+                )
+            } else {
+                bottom_drill_group_count += 1;
+                (
+                    format!("op22_drill_bottom_group_{:02}", bottom_drill_group_count),
+                    22,
+                    format!("Drill {count} x D{} mm hole{} from the bottom (half, from this face)", fmt_g(diameter), plural(count)),
+                    "Two-sided through-hole drilling from the bottom setup with clean midpoint overlap.",
+                )
+            };
+            let mut op = MachiningPlanOperation::new(
+                op_id,
+                seq,
+                "drill",
+                label,
+                desc,
+                json!({"holes": drill_features, "spot_drill": false, "face_selector": face}),
+            );
+            op.confidence = "exact".into();
+            op.feature_ids = drill_feature_ids(&drill_features);
+            op.preview_mode = "exact".into();
+            op.geometry_source = "hole_axis_center_diameter".into();
+            operations.push(op);
+        }
+
         // Holes without an owned drill of their size: circular interpolation with an owned end mill.
         let z_bores: Vec<&Value> = hole_refs
             .iter()
@@ -2248,9 +2467,7 @@ impl MachiningGeometryPlanBuilder {
         let z_halves: Vec<&Value> = z_bores
             .iter()
             .copied()
-            .filter(|hole| {
-                hole_methods.get(&key_str(hole)).map_or(false, |m| truthy(get(m, "two_sided"))) && hole_through(hole)
-            })
+            .filter(|hole| is_two_sided_through(hole))
             .collect();
         let single: Vec<&Value> =
             z_bores.iter().copied().filter(|hole| !z_halves.iter().any(|other| std::ptr::eq(*hole, *other))).collect();
@@ -2276,18 +2493,24 @@ impl MachiningGeometryPlanBuilder {
                 json!({"holes": bore_features, "face_selector": face, "method": INTERPOLATION, "tool": tool}),
             );
             op.confidence = "exact".into();
-            op.feature_ids = bore_features.iter().map(|feature| py_str(get(feature, "id"))).collect();
+            op.feature_ids = drill_feature_ids(&bore_features);
             op.preview_mode = "approximate".into();
             op.geometry_source = "hole_axis_center_diameter".into();
             operations.push(op);
         }
 
-        let bottom_holes: Vec<&Value> =
-            hole_refs.iter().copied().filter(|hole| hole_face(hole).as_deref() == Some("<Z") && !interpolated(hole)).collect();
-        for (group_index, (face, diameter, drill_features)) in drill_groups(&bottom_holes)?.into_iter().enumerate() {
+        let bottom_holes: Vec<&Value> = hole_refs
+            .iter()
+            .copied()
+            .filter(|hole| {
+                hole_face(hole).as_deref() == Some("<Z") && !interpolated(hole) && !is_two_sided_through(hole)
+            })
+            .collect();
+        for (face, diameter, drill_features) in drill_groups(&bottom_holes)? {
+            bottom_drill_group_count += 1;
             let count = drill_features.len();
             let mut op = MachiningPlanOperation::new(
-                format!("op22_drill_bottom_group_{:02}", group_index + 1),
+                format!("op22_drill_bottom_group_{:02}", bottom_drill_group_count),
                 22,
                 "drill",
                 format!("Drill {count} x D{} mm hole{} from the bottom", fmt_g(diameter), plural(count)),
@@ -2700,6 +2923,67 @@ impl MachiningGeometryPlanBuilder {
             };
             let (cx, cy) = placed(groove, &selector)?;
             let length = _number(get(groove, "length"));
+            if let Some((ref open_face, open_depth)) = groove_open_approaches.get(position).and_then(|o| o.as_ref()) {
+                if *open_face == selector {
+                    // Open semi-cylindrical groove approached straight down from its unobstructed open
+                    // cardinal face with a ball-nose end mill (d2o#2321, e.g. PT-013120 R1.2 vent grooves).
+                    let depth_with_allow = open_depth + side_allowance(&selector);
+                    let mut groove_tool = JsonMap::new();
+                    if let Some(cutters) = milling_cutters {
+                        if let Some(ball) = best_ball_for_groove(diameter, depth_with_allow, cutters) {
+                            groove_tool.insert("method".into(), json!("ball_end_mill"));
+                            groove_tool.insert("tool".into(), ball);
+                        } else {
+                            groove_tool.insert("method".into(), json!(MISSING));
+                            groove_tool.insert(
+                                "reason".into(),
+                                json!(format!(
+                                    "No Ø{} mm or smaller ball end mill that we have or can buy reaches the {} mm deep semi-cylindrical groove from {}.",
+                                    fmt_g(diameter),
+                                    fmt_g(py_round(depth_with_allow, 2)),
+                                    selector
+                                )),
+                            );
+                        }
+                    } else {
+                        groove_tool.insert("method".into(), json!("ball_end_mill"));
+                    }
+                    let groove_len = length.filter(|l| *l > 0.0).unwrap_or(diameter);
+                    let mut params = JsonMap::new();
+                    params.insert("diameter".into(), num_f(diameter));
+                    params.insert("depth".into(), num_f(py_round(py_max2(depth_with_allow, 0.1), 4)));
+                    params.insert("groove_length".into(), num_f(py_round(groove_len, 4)));
+                    params.insert("length".into(), num_f(py_round(groove_len, 4)));
+                    params.insert("cx".into(), num_f(cx));
+                    params.insert("cy".into(), num_f(cy));
+                    params.insert("through".into(), json!(false));
+                    params.insert("depth_from_face".into(), json!(true));
+                    params.insert("approach".into(), json!("open_face_ball_mill"));
+                    params.insert("face_selector".into(), json!(selector));
+                    params.insert("angular_span_deg".into(), opt_f(_number(get(groove, "angular_span_deg"))));
+                    params.insert(
+                        "source_face_ids".into(),
+                        or_v(get(groove, "source_face_ids"), json!([get(groove, "source_face_id")])),
+                    );
+                    for (k, v) in groove_tool {
+                        params.insert(k, v);
+                    }
+                    let mut op = MachiningPlanOperation::new(
+                        format!("op32_semi_cylindrical_groove_{groove_index:02}"),
+                        33,
+                        "semi_cylindrical_groove",
+                        format!("Ball-mill R{} mm semi-cylindrical groove", fmt_g(py_round(diameter / 2.0, 3))),
+                        format!("Ball-nose milling of an open semi-cylindrical groove straight down from {selector} setup."),
+                        Value::Object(params),
+                    );
+                    op.confidence = str_or(groove, "confidence", "inferred");
+                    op.feature_ids = vec![feature_id];
+                    op.preview_mode = "approximate".into();
+                    op.geometry_source = "grouped_cylindrical_brep_faces".into();
+                    operations.push(op);
+                    continue;
+                }
+            }
             let depth = if num_truthy(length) {
                 length.unwrap()
             } else {
@@ -2938,31 +3222,35 @@ impl MachiningGeometryPlanBuilder {
                 hole_face(hole).map_or(false, |f| is_side_face(&f)) && !side_bore_ids.contains(&hole_id(hole))
             })
             .collect();
-        for (group_index, (face, diameter, drill_features)) in drill_groups(&side_holes)?.into_iter().enumerate() {
+        let side_drill_halves: Vec<&Value> = side_holes
+            .iter()
+            .copied()
+            .filter(|hole| is_two_sided_through(hole))
+            .collect();
+        let single_side_holes: Vec<&Value> = side_holes
+            .iter()
+            .copied()
+            .filter(|hole| !side_drill_halves.iter().any(|other| std::ptr::eq(*hole, *other)))
+            .collect();
+        let mut side_groups = drill_groups(&single_side_holes)?;
+        side_groups.extend(two_sided_groups(&side_drill_halves)?);
+        for (group_index, (face, diameter, drill_features)) in side_groups.into_iter().enumerate() {
             let count = drill_features.len();
+            let half_text = if drill_features.iter().all(|feature| truthy(get(feature, "two_sided"))) {
+                " (half, from this end)"
+            } else {
+                ""
+            };
             let mut op = MachiningPlanOperation::new(
                 format!("op40_side_group_{:02}", group_index + 1),
                 41,
                 "side_drill",
-                format!("Machine {count} x D{} mm side-access feature{}", fmt_g(diameter), plural(count)),
+                format!("Machine {count} x D{} mm side-access feature{}{half_text}", fmt_g(diameter), plural(count)),
                 format!("Preview of side-access material removal on {face} setup."),
                 json!({"holes": drill_features, "spot_drill": false, "face_selector": face}),
             );
             op.confidence = "exact".into();
-            let mut fids: Vec<String> = Vec::new();
-            for feature in &drill_features {
-                let id = py_str(get(feature, "id"));
-                if !id.is_empty() && !fids.contains(&id) {
-                    fids.push(id);
-                }
-                for s in as_list(get(feature, "source_face_ids")) {
-                    let sid = py_str(s);
-                    if !sid.is_empty() && !fids.contains(&sid) {
-                        fids.push(sid);
-                    }
-                }
-            }
-            op.feature_ids = fids;
+            op.feature_ids = drill_feature_ids(&drill_features);
             op.preview_mode = "exact".into();
             op.geometry_source = "side_hole_axis_center_diameter".into();
             operations.push(op);

@@ -395,7 +395,32 @@ pub fn _plan_items(plan: &Value, milling_cutters: Option<CutterList<'_>>) -> ScR
                         entry = _merged(&entry, items.iter().map(|(k, v)| (k.as_str(), v.clone())).collect());
                     }
                 }
-                holes.insert(py_str(_item(item, "id")?), entry);
+                let key = py_str(_item(item, "id")?);
+                if let Some(prev) = holes.get(&key) {
+                    // Merge two-sided half-depth hole operations (d2o#2320): keep combined
+                    // `source_face_ids` and mark ready only when both halves are ready with tools.
+                    let prev_ok = truthy(get(prev, "ready"))
+                        && get_str(prev, "method") != Some("missing_tool")
+                        && truthy(get(prev, "tool"));
+                    let new_ok = truthy(get(&entry, "ready"))
+                        && get_str(&entry, "method") != Some("missing_tool")
+                        && truthy(get(&entry, "tool"));
+                    let mut merged_src: Vec<Value> = Vec::new();
+                    for src_val in [get(prev, "source_face_ids"), get(&entry, "source_face_ids")] {
+                        for fid in as_list(src_val) {
+                            if truthy(fid) && !merged_src.iter().any(|existing| py_eq(existing, fid)) {
+                                merged_src.push(fid.clone());
+                            }
+                        }
+                    }
+                    let mut combined = if !prev_ok { prev.clone() } else if !new_ok { entry } else { prev.clone() };
+                    if !merged_src.is_empty() {
+                        combined = _merged(&combined, vec![("source_face_ids", Value::Array(merged_src))]);
+                    }
+                    holes.insert(key, combined);
+                } else {
+                    holes.insert(key, entry);
+                }
             }
         } else if kind == "side_bore_finish" {
             for feature in as_list(get(operation, "feature_ids")) {
@@ -782,6 +807,78 @@ pub fn _cylinder_row(face: &Value, end_mills: &[&Value]) -> (&'static str, Value
     _cylinder_row_with_dims(face, &NONE, end_mills)
 }
 
+/// Evaluate transverse ball-nose milling for an open internal semi-cylindrical groove
+/// (`<= 190°` span, open normal to an unobstructed cardinal face via `groove_open_side`, d2o#2321).
+/// Returns `Some(("made" | "not_made", reason))` when the face is open normal to a cardinal face or
+/// credited by a ready open-face ball-milled `semi_cylindrical_groove` op and a ball end mill reaches it;
+/// returns `None` to fall back to axial evaluation when axial end milling should be checked.
+pub fn _open_groove_ball_row(
+    face: &Value,
+    dims: &Value,
+    all_part_faces: &[Value],
+    ball_end_mills: &[&Value],
+    ready_groove_op: Option<&Value>,
+) -> Option<(&'static str, Value)> {
+    if get_str(face, "material_side") != Some("internal") {
+        return None;
+    }
+    let radius = or_num(
+        _number(get(get(face, "analytic_geometry"), "radius_mm")),
+        Some(or_num(_number(get(face, "diameter")), Some(0.0)).unwrap() / 2.0),
+    )
+    .unwrap();
+    if radius <= 0.0 {
+        return None;
+    }
+    let open_approach = crate::milling_setup_plan::groove_open_approach(face, all_part_faces, dims)
+        .ok()
+        .flatten();
+    let op_is_ball = ready_groove_op.map_or(false, |op| {
+        let params = get(op, "params");
+        get_str(params, "approach") == Some("open_face_ball_mill")
+            || get_str(params, "method") == Some("ball_end_mill")
+            || get_str(get(params, "tool"), "category") == Some("ball_end_mill")
+    });
+    let required_reach = match (&open_approach, ready_groove_op) {
+        (Some((_, depth)), _) => *depth,
+        (None, Some(op)) if op_is_ball => {
+            _number(get(get(op, "params"), "depth")).unwrap_or(radius)
+        }
+        _ => return None,
+    };
+    // Collect candidate ball-nose cutters: from shop/catalogue `ball_end_mills`, plus the ready
+    // op's validated tool when `milling_cutters` was omitted.
+    let mut candidates: Vec<&Value> = ball_end_mills.to_vec();
+    if candidates.is_empty() {
+        if let Some(op) = ready_groove_op {
+            let tool = get(get(op, "params"), "tool");
+            if is_dict(tool) && _number(get(tool, "diameter_mm")).map_or(false, |d| d > 0.0) {
+                candidates.push(tool);
+            }
+        }
+    }
+    let fitting_balls: Vec<&Value> = candidates
+        .into_iter()
+        .filter(|ball| _number(get(ball, "diameter_mm")).map_or(false, |d| d / 2.0 <= radius + 1e-6))
+        .collect();
+    let any_reaches = fitting_balls.iter().any(|ball| {
+        let reach = crate::milling_end_mill_rule::reach(ball);
+        let flute = crate::milling_end_mill_rule::flute(ball);
+        match (reach, flute) {
+            (None, None) => true,
+            _ => {
+                let best_r = reach.or(flute).unwrap_or(0.0);
+                best_r + crate::milling_end_mill_rule::TOLERANCE_MM >= required_reach
+            }
+        }
+    });
+    if any_reaches {
+        Some(("made", Value::Null))
+    } else {
+        None
+    }
+}
+
 /// Evaluate a cardinal cylinder against both cutter radius (`d/2 <= R`) and axial reach along the cylinder axis.
 /// An internal fillet whose axial depth exceeds the reach of every available cutter with `d <= 2R` (e.g. an R2 mm
 /// fillet 70 mm deep when the longest Ø4 mm end mill reaches 25 mm) is flagged `"not_made"` instead of passing
@@ -796,6 +893,21 @@ pub fn _cylinder_row_with_dims(face: &Value, dims: &Value, end_mills: &[&Value])
         } else {
             ("not_made", json!("No end mill that we have or can buy."))
         };
+    }
+    let ball_mills: Vec<&Value> = end_mills
+        .iter()
+        .copied()
+        .filter(|cutter| {
+            let cat = get_str(cutter, "category");
+            cat == Some("ball_end_mill")
+                || (cat == Some("end_mill")
+                    && get_str(cutter, "end_type").map_or(false, |e| e.eq_ignore_ascii_case("ball")))
+        })
+        .collect();
+    if !ball_mills.is_empty() {
+        if let Some(res) = _open_groove_ball_row(face, dims, &[], &ball_mills, None) {
+            return res;
+        }
     }
     let radius = or_num(
         _number(get(get(face, "analytic_geometry"), "radius_mm")),
@@ -1038,6 +1150,29 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
         })
         .collect();
     let end_mills = _cutters(milling_cutters, "end_mill");
+    let ball_end_mills: Vec<&Value> = milling_cutters
+        .unwrap_or(&[])
+        .iter()
+        .filter(|cutter| {
+            let cat = get_str(cutter, "category");
+            let is_ball = cat == Some("ball_end_mill")
+                || (cat == Some("end_mill")
+                    && get_str(cutter, "end_type").map_or(false, |e| e.eq_ignore_ascii_case("ball")));
+            is_ball && or_num(_number(get(cutter, "diameter_mm")), Some(0.0)).unwrap() > 0.0
+        })
+        .collect();
+    let mut ready_groove_faces: IndexMap<String, &Value> = IndexMap::new();
+    for operation in operations {
+        if get_str(operation, "operation_type") == Some("semi_cylindrical_groove")
+            && get_str(operation, "status").unwrap_or("ready") == "ready"
+        {
+            for fid in as_list(get(get(operation, "params"), "source_face_ids")) {
+                if truthy(fid) {
+                    ready_groove_faces.entry(py_str(fid)).or_insert(operation);
+                }
+            }
+        }
+    }
     let (holes, countersinks) = _plan_items(plan, cutter_list)?;
     let coverage = get(plan, "coverage");
     let mut unreachable_holes: IndexMap<String, String> = IndexMap::new();
@@ -1391,7 +1526,16 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             status = s;
             reason = r;
         } else if kind == "cylinder" {
-            let (s, r) = _cylinder_row_with_dims(face, &dims, &end_mills);
+            let (s, r) = match _open_groove_ball_row(
+                face,
+                &dims,
+                all_part_faces,
+                &ball_end_mills,
+                ready_groove_faces.get(&face_id).copied(),
+            ) {
+                Some(res) => res,
+                None => _cylinder_row_with_dims(face, &dims, &end_mills),
+            };
             let (b, o, s, r) = _named_step(&face_id, "milling", s, r, &named_steps, &testable, strict, STOCK, Some(face));
             by = json!(b);
             operation = o;

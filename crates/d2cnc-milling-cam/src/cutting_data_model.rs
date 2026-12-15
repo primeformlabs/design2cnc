@@ -370,6 +370,66 @@ pub fn milling_hole_seconds(
         }
         return result(cutting_s, &found, 0.0, vec![], extra_assumed);
     }
+    if method.as_str() == Some("ball_end_mill") {
+        // Transverse ball-nose slotting of an open semi-cylindrical groove from its open face (d2o#2321).
+        let data = if is_dict(get(cutting, "end_mill")) { get(cutting, "end_mill") } else { &empty };
+        let mill = number(get(tool, "diameter_mm"), None);
+        let raw_flutes = number(get(tool, "flutes"), None).or_else(|| number(get(tool, "num_flutes"), None));
+        if _positive(data, "vc_m_min").is_none() || _positive(data, "feed_per_tooth_ratio").is_none() {
+            return Ok(json!({"seconds": null, "reason": "The material has no end mill cutting data."}));
+        }
+        let category = get(tool, "category");
+        let mut record = with(tool, "category", if truthy(category) { category.clone() } else { json!("ball_end_mill") });
+        let (flutes, flutes_assumed) = match raw_flutes {
+            Some(f) if f > 0.0 => (Some(f), false),
+            _ => {
+                record = with(&record, "flutes", json!(2));
+                (Some(2.0), true)
+            }
+        };
+        let found = milling_cutting_data::resolve(
+            Some(&record),
+            Some(cutting),
+            ResolveArgs { operation: "mill", machine, group, ..Default::default() },
+        )?;
+        let (mill, found) = match (mill, flutes, found) {
+            (Some(m), Some(f), Some(found)) if m != 0.0 && f != 0.0 => (m, found),
+            _ => {
+                return Ok(json!({"seconds": null, "reason": "The ball end mill has no recorded diameter or number of flutes."}))
+            }
+        };
+        let groove_len = number(get(hole, "groove_length"), None)
+            .or_else(|| number(get(hole, "length"), None))
+            .filter(|v| *v > 0.0)
+            .unwrap_or(diameter);
+        let levels = std::cmp::max(py_ceil(depth / py_max2(0.35 * mill, 0.2))?, 1);
+        let side_passes = if mill >= diameter - 1e-6 {
+            1
+        } else {
+            std::cmp::max(py_ceil((diameter - mill) / py_max2(0.25 * mill, 0.1))? + 1, 2)
+        };
+        let path = groove_len * levels as f64 * side_passes as f64;
+        let cutting_s = path / found.feed_mm_min * 60.0;
+        let volume = pi / 8.0 * diameter.powf(2.0) * groove_len;
+        let (least, assumed) = milling_cutting_data::power_seconds(volume, machine, group);
+        let mut extra_assumed: Vec<String> = Vec::new();
+        if flutes_assumed {
+            extra_assumed.push("flutes".into());
+        }
+        if least > cutting_s {
+            if assumed {
+                extra_assumed.push("spindle_power_kw".into());
+            }
+            return result(
+                least,
+                &found,
+                0.0,
+                vec![("passes", num_i(levels * side_passes)), ("power_limited", json!(true))],
+                extra_assumed,
+            );
+        }
+        return result(cutting_s, &found, 0.0, vec![("passes", num_i(levels * side_passes))], extra_assumed);
+    }
     Ok(json!({"seconds": null, "reason": "The hole has no milling method."}))
 }
 
@@ -413,33 +473,84 @@ pub fn tool_speed(speed: Option<f64>, kind: &str, tool: Option<&Value>) -> Optio
 
 // py: backend/app/services/cost_pricing.py::server_piece_box @ b4426d72ee59
 /// The piece's own box, measured by the server on its solid in the piece's own frame (powder_geometry node record
-/// of the current STEP); None when not measured. `geometry`: None is `Value::Null`; `node_id`: Python `str(node_id)`.
+/// or `part_sizes.parts[node_id]` of the current STEP); None when no per-node size exists.
+/// Allows non-zero `powder_geometry.nodes[node_id].bounding_box` for blank/stock sizing even when `exact == false`
+/// (exact volume/surface-area for powder coating stays strictly gated in `server_piece_volume`, d2o#2323).
+/// `geometry`: None is `Value::Null`; `node_id`: Python `str(node_id)`.
 pub fn server_piece_box(geometry: &Value, node_id: &str) -> Option<Value> {
     let geometry = if is_dict(geometry) { geometry } else { &NONE };
+    let step_sha = get(geometry, "step_sha256");
+    let has_sha = truthy(step_sha);
     let evidence = get(geometry, "powder_geometry");
     let evidence = if is_dict(evidence) { evidence } else { &NONE };
-    if !truthy(get(geometry, "step_sha256")) || !py_eq(get(evidence, "source_step_sha256"), get(geometry, "step_sha256")) {
-        return None;
-    }
-    let nodes = get(evidence, "nodes");
-    let record = get(if is_dict(nodes) { nodes } else { &NONE }, node_id);
-    let record = if is_dict(record) { record } else { &NONE };
-    let measured = get(record, "bounding_box");
-    let found = if *get(record, "exact") == Value::Bool(true) && is_dict(measured) { measured } else { &NONE };
-    let mut sides = JsonMap::new();
-    for key in ["width", "height", "depth"] {
-        // `number(box.get(key), 0) or 0`: a value of 0 stops the box below.
-        let value = number(get(found, key), Some(0.0)).unwrap_or(0.0);
-        if !(value.is_finite() && value > 0.0) {
-            return None;
+    if has_sha && py_eq(get(evidence, "source_step_sha256"), step_sha) {
+        let nodes = get(evidence, "nodes");
+        let record = get(if is_dict(nodes) { nodes } else { &NONE }, node_id);
+        let record = if is_dict(record) { record } else { &NONE };
+        let measured = get(record, "bounding_box");
+        if is_dict(measured) {
+            let mut sides = JsonMap::new();
+            let mut valid = true;
+            for key in ["width", "height", "depth"] {
+                // `number(box.get(key), 0) or 0`: a value of 0 stops the box below.
+                let value = number(get(measured, key), Some(0.0)).unwrap_or(0.0);
+                if !(value.is_finite() && value > 0.0) {
+                    valid = false;
+                    break;
+                }
+                sides.insert(key.into(), num_f(value));
+            }
+            if valid {
+                let frame = get(record, "stock_frame");
+                if is_dict(frame) {
+                    sides.insert("stock_frame".into(), frame.clone());
+                }
+                return Some(Value::Object(sides));
+            }
         }
-        sides.insert(key.into(), num_f(value));
     }
-    let frame = get(record, "stock_frame");
-    if is_dict(frame) {
-        sides.insert("stock_frame".into(), frame.clone());
+    let part_sizes = get(geometry, "part_sizes");
+    let part_sizes = if is_dict(part_sizes) { part_sizes } else { &NONE };
+    let size_sha = get(part_sizes, "source_sha256");
+    let sha_matches = if has_sha {
+        py_eq(size_sha, step_sha) || !truthy(size_sha)
+    } else {
+        !truthy(size_sha)
+    };
+    if sha_matches {
+        let parts = get(part_sizes, "parts");
+        let entry = get(if is_dict(parts) { parts } else { &NONE }, node_id);
+        if let Some(arr) = entry.as_array() {
+            if arr.len() == 3 {
+                let vals: Vec<f64> = arr
+                    .iter()
+                    .map(|v| number(v, Some(0.0)).unwrap_or(0.0))
+                    .collect();
+                if vals.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    return Some(json!({
+                        "width": num_f(vals[0]),
+                        "height": num_f(vals[1]),
+                        "depth": num_f(vals[2]),
+                    }));
+                }
+            }
+        } else if is_dict(entry) {
+            let mut sides = JsonMap::new();
+            let mut valid = true;
+            for key in ["width", "height", "depth"] {
+                let value = number(get(entry, key), Some(0.0)).unwrap_or(0.0);
+                if !(value.is_finite() && value > 0.0) {
+                    valid = false;
+                    break;
+                }
+                sides.insert(key.into(), num_f(value));
+            }
+            if valid {
+                return Some(Value::Object(sides));
+            }
+        }
     }
-    Some(Value::Object(sides))
+    None
 }
 
 // py: backend/app/services/cost_pricing.py::server_piece_volume @ a33195ca8e74
@@ -493,10 +604,12 @@ pub fn resolved_piece_bounding_box(
     piece_count: usize,
     process: &str,
 ) -> (Value, &'static str, Option<String>) {
+    let valid_box = |box_mm: &Value| {
+        ["width", "height", "depth"].iter().all(|side| number(get(box_mm, side), None).is_some_and(|v| v > 0.0))
+    };
+    let measured_box = measured_box.filter(|box_mm| valid_box(box_mm));
     if process == "cnc_milling" {
-        if let Some(box_mm) = machining_box.filter(|box_mm|
-            ["width", "height", "depth"].iter().all(|side| number(get(box_mm, side), None).is_some_and(|v| v > 0.0))
-        ) {
+        if let Some(box_mm) = machining_box.filter(|box_mm| valid_box(box_mm)) {
             return (box_mm.clone(), "part_machining_frame", None);
         }
         if let Some(box_mm) = measured_box {

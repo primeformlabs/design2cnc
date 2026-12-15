@@ -2275,11 +2275,25 @@ pub fn detect_edm_geometry(
             .get("bore")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let has_width = profile.get("width_mm").is_some_and(|v| !v.is_null());
+        let is_through = profile
+            .get("through")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let width_mm = profile.get("width_mm").and_then(|v| v.as_f64());
+        let min_corner_r = profile
+            .get("min_corner_radius_mm")
+            .and_then(|v| v.as_f64())
+            .filter(|r| r.is_finite() && *r > 1e-6);
+        let has_width = width_mm.is_some();
+        // A blind obround/rounded slot whose semicircular ends have radius ~= width/2 (d2o#2318,
+        // e.g. PT-013009 backing_bar 3.0 mm wide x 0.976 mm deep blind slot with R1.5 ends) is a
+        // millable blind slot, NOT an internal bore keyway.
+        let is_rounded_blind_slot = !is_through
+            && min_corner_r.is_some_and(|r| width_mm.is_some_and(|w| 2.0 * r >= w - 0.05));
         profile.insert("teeth".to_string(), Value::Bool(is_teeth));
         profile.insert(
             "keyway".to_string(),
-            Value::Bool(is_bore && has_width && !is_teeth),
+            Value::Bool(is_bore && has_width && !is_teeth && !is_rounded_blind_slot),
         );
     }
     let mut out = JsonMap::new();
@@ -3265,6 +3279,51 @@ pub fn _keyway_verdict(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
+        // A blind slot/bore profile with rounded corners (`min_corner_radius_mm > 0`, e.g.
+        // PT-013009 backing_bar 0.976 mm deep x 3.0 mm wide blind slot with R1.5 ends, d2o#2318)
+        // must be checked for end-mill machinability rather than unconditionally tagged
+        // `blind_keyway` -> Sinker EDM. Keep `blind_keyway` strictly for sharp-cornered or
+        // otherwise unmillable internal blind bore keyways.
+        let min_corner_r = profile
+            .get("min_corner_radius_mm")
+            .and_then(|v| v.as_f64())
+            .filter(|r| r.is_finite() && *r > 1e-6);
+        let open_along = profile
+            .get("open_along_axis")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if let Some(min_r) = min_corner_r {
+            if open_along {
+                if let Some(usable_tools) = usable {
+                    let mills: Vec<JsonMap<String, Value>> = usable_tools
+                        .iter()
+                        .filter(|c| c.get("category").and_then(|v| v.as_str()) == Some(END_MILL))
+                        .cloned()
+                        .collect();
+                    if profile.contains_key("approaches") {
+                        return _profile_verdict(profile, &mills);
+                    }
+                    let width = profile.get("width_mm").and_then(|v| v.as_f64());
+                    let depth = profile.get("depth_mm").and_then(|v| v.as_f64());
+                    let max_diam = match width {
+                        Some(w) if w > 0.0 => w.min(2.0 * min_r),
+                        _ => 2.0 * min_r,
+                    };
+                    if mills
+                        .iter()
+                        .any(|mill| cutter_diam(mill) <= max_diam + 1e-6 && _reaches(mill, depth))
+                    {
+                        return None;
+                    }
+                } else {
+                    return if profile.contains_key("approaches") {
+                        _certain_verdict(profile)
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
         let mut out = JsonMap::new();
         out.insert(
             "rule".to_string(),
@@ -5260,6 +5319,93 @@ mod edm_mould_tests {
         assert_eq!(
             verdict.get("rule").and_then(Value::as_str),
             Some("cavity_depth_beyond_ball_reach")
+        );
+    }
+
+    #[test]
+    fn pt013009_rounded_blind_slot_not_forced_to_blind_keyway_sinker_edm() {
+        // Reproduces d2o#2318 (PT-013009 backing_bar): 0.976 mm deep x 3.0 mm wide blind slot
+        // with R1.5 semicircular ends (`min_corner_radius_mm = 1.5`) must NOT be tagged
+        // `blind_keyway` -> Sinker EDM when owned end mills can mill it.
+        let mills: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "em-3", "category": "end_mill", "diameter_mm": 3.0, "reach_mm": 12.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "em-2", "category": "end_mill", "diameter_mm": 2.0, "reach_mm": 8.0
+            }))
+            .unwrap(),
+        ];
+        let rounded_slot: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "profile_id": "profile:1",
+            "bore": true,
+            "keyway": true,
+            "through": false,
+            "closed": true,
+            "open_along_axis": true,
+            "width_mm": 3.0,
+            "depth_mm": 0.976,
+            "min_corner_radius_mm": 1.5,
+            "approaches": [{"depth_mm": 0.976}],
+            "corners": [{"radius_mm": 1.5, "length_mm": 0.976}],
+            "face_ids": [8, 9, 10],
+        }))
+        .unwrap();
+        assert!(
+            _keyway_verdict(&rounded_slot, Some(&mills)).is_none(),
+            "millable R1.5 x 3.0 mm x 0.976 mm blind slot must NOT emit blind_keyway Sinker EDM"
+        );
+        assert!(
+            _keyway_verdict(&rounded_slot, None).is_none(),
+            "millable R1.5 blind slot without cutters must NOT emit certain blind_keyway Sinker EDM"
+        );
+
+        // Genuine sharp-cornered blind bore keyway (`min_corner_radius_mm = 0.0`) MUST stay `blind_keyway`.
+        let sharp_keyway: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "profile_id": "profile:2",
+            "bore": true,
+            "keyway": true,
+            "through": false,
+            "closed": true,
+            "open_along_axis": true,
+            "width_mm": 6.0,
+            "depth_mm": 12.0,
+            "min_corner_radius_mm": 0.0,
+            "approaches": [{"depth_mm": 12.0}],
+            "corners": [{"radius_mm": 0.0, "length_mm": 12.0}],
+            "face_ids": [1, 2, 3],
+        }))
+        .unwrap();
+        let sharp_v = _keyway_verdict(&sharp_keyway, Some(&mills))
+            .expect("sharp blind bore keyway must route to Sinker EDM");
+        assert_eq!(
+            sharp_v.get("rule").and_then(Value::as_str),
+            Some("blind_keyway")
+        );
+
+        // Under-tool-radius blind slot (R0.2 corners, smallest owned end mill Ø2.0 mm -> R1.0)
+        // must still emit an EDM verdict.
+        let tiny_corner_slot: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "profile_id": "profile:3",
+            "bore": true,
+            "keyway": true,
+            "through": false,
+            "closed": true,
+            "open_along_axis": true,
+            "width_mm": 3.0,
+            "depth_mm": 4.0,
+            "min_corner_radius_mm": 0.2,
+            "approaches": [{"depth_mm": 4.0}],
+            "corners": [{"radius_mm": 0.2, "length_mm": 4.0}],
+            "face_ids": [4, 5, 6],
+        }))
+        .unwrap();
+        let tiny_v = _keyway_verdict(&tiny_corner_slot, Some(&mills))
+            .expect("R0.2 blind slot below Ø2.0 end mill radius must emit EDM verdict");
+        assert_eq!(
+            tiny_v.get("rule").and_then(Value::as_str),
+            Some("corner_radius_below_tool")
         );
     }
 }

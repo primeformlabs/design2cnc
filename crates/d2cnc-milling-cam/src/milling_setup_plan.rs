@@ -1762,20 +1762,38 @@ pub fn groove_directions(groove: &Value, faces: &[Value]) -> ScResult<Option<Vec
 pub fn groove_open_side(groove: &Value) -> ScResult<Option<String>> {
     let cardinal = _cardinal_axis(get(groove, "axis"));
     let radius = or_num(
-        _number(get(groove, "radius")),
+        or_num(_number(get(groove, "radius")), _number(get(get(groove, "analytic_geometry"), "radius_mm"))),
         Some(or_num(_number(get(groove, "diameter")), Some(0.0)).unwrap() / 2.0),
     )
     .unwrap();
-    let (centre, box_) = (get(groove, "center"), get(groove, "bbox"));
+    let box_ = get(groove, "bbox");
     let Some(cardinal) = cardinal else { return Ok(None) };
-    if radius <= 0.0 || !_dict_or_empty(centre) || !_dict_or_empty(box_) {
+    if radius <= 0.0 || !_dict_or_empty(box_) {
         return Ok(None);
     }
+    let centre_dict = get(groove, "center");
+    let origin_arr = as_list(get(get(groove, "analytic_geometry"), "axis_origin_mm"));
+    let axis_coord = |name: &str| -> Option<f64> {
+        if _dict_or_empty(centre_dict) {
+            if let Some(v) = _number(get(centre_dict, name)) {
+                return Some(v);
+            }
+        }
+        if origin_arr.len() == 3 {
+            let idx = match name {
+                "x" => 0,
+                "y" => 1,
+                _ => 2,
+            };
+            return _number(&origin_arr[idx]);
+        }
+        None
+    };
     let mut found = Vec::new();
     let (a, b) = _transverse(cardinal.0)?;
     for name in [a, b] {
         let (middle, low, high) = (
-            _number(get(centre, name)),
+            axis_coord(name),
             _number(get(box_, &format!("{name}_min"))),
             _number(get(box_, &format!("{name}_max"))),
         );
@@ -1788,6 +1806,91 @@ pub fn groove_open_side(groove: &Value) -> ScResult<Option<String>> {
         }
     }
     Ok(if found.len() == 1 { Some(found.remove(0)) } else { None })
+}
+
+/// For an open semi-cylindrical groove (`angular_span_deg <= 190°`), returns `Some((open_face, depth_from_open_face))`
+/// when the open cardinal face returned by [`groove_open_side`] is unobstructed above the groove (d2o#2321,
+/// e.g. PT-013120 1.2 mm deep semicircular R1.2 vent grooves on the `+Z` end face milled straight down with a
+/// ball-nose end mill instead of sideways along the 23.1 mm flange).
+pub fn groove_open_approach(groove: &Value, faces: &[Value], dims: &Value) -> ScResult<Option<(String, f64)>> {
+    if let Some(span) = _number(get(groove, "angular_span_deg")) {
+        if span > 190.0 + 1e-6 {
+            return Ok(None);
+        }
+    }
+    let Some(open_face) = groove_open_side(groove)? else {
+        return Ok(None);
+    };
+    let Some(cyl_axis) = _cardinal_axis(get(groove, "axis")).map(|(a, _)| a) else {
+        return Ok(None);
+    };
+    let open_sign: i64 = if open_face.starts_with('>') { 1 } else { -1 };
+    let open_axis = match open_face.chars().nth(1).map(|c| c.to_ascii_lowercase()) {
+        Some('x') => "x",
+        Some('y') => "y",
+        Some('z') => "z",
+        _ => return Ok(None),
+    };
+    let box_ = get(groove, "bbox");
+    let (Some(o_min), Some(o_max)) = (
+        _number(get(box_, &format!("{open_axis}_min"))),
+        _number(get(box_, &format!("{open_axis}_max"))),
+    ) else {
+        return Ok(None);
+    };
+    let (mouth, bottom) = if open_sign > 0 { (o_max, o_min) } else { (o_min, o_max) };
+    let (u_axis, v_axis) = _transverse(open_axis)?;
+    let (Some(u_min), Some(u_max), Some(v_min), Some(v_max)) = (
+        _number(get(box_, &format!("{u_axis}_min"))),
+        _number(get(box_, &format!("{u_axis}_max"))),
+        _number(get(box_, &format!("{v_axis}_min"))),
+        _number(get(box_, &format!("{v_axis}_max"))),
+    ) else {
+        return Ok(None);
+    };
+    let u_mid = (u_min + u_max) / 2.0;
+    let v_mid = (v_min + v_max) / 2.0;
+    let mut points = Vec::with_capacity(5);
+    for k in 0..5 {
+        let t = 0.1 + 0.2 * k as f64;
+        if cyl_axis == u_axis {
+            points.push((u_min + (u_max - u_min) * t, v_mid));
+        } else {
+            points.push((u_mid, v_min + (v_max - v_min) * t));
+        }
+    }
+    let planes = _square_planes(faces);
+    if path_blocked(&planes, open_axis, open_sign, mouth, &points)? {
+        return Ok(None);
+    }
+    let groove_depth = (mouth - bottom).abs();
+    let part_end = _number(get(dims, &format!("{open_axis}_{}", if open_sign > 0 { "max" } else { "min" })));
+    let mut required_depth = groove_depth;
+    if let Some(part_end) = part_end {
+        let from_part_end = (part_end - bottom).abs();
+        let mouth_recess = (part_end - mouth).abs();
+        if mouth_recess <= POSITION_TOLERANCE_MM {
+            required_depth = from_part_end;
+        } else if !planes.is_empty() && is_dict(dims) && truthy(dims) {
+            let radius = or_num(
+                or_num(_number(get(groove, "radius")), _number(get(get(groove, "analytic_geometry"), "radius_mm"))),
+                Some(or_num(_number(get(groove, "diameter")), Some(0.0)).unwrap() / 2.0),
+            )
+            .unwrap_or(groove_depth);
+            let center_pt = json!({
+                u_axis: num_f(u_mid),
+                v_axis: num_f(v_mid),
+                open_axis: num_f(mouth),
+            });
+            let region = radius + 2.0;
+            let top = local_top_depth(&planes, &open_face, dims, &center_pt, region, None)?;
+            let top_depth = top.map_or(mouth_recess, |t| py_min2(t, mouth_recess));
+            required_depth = py_max2(from_part_end - top_depth, groove_depth);
+        } else {
+            required_depth = from_part_end;
+        }
+    }
+    Ok(Some((open_face, py_round(py_max2(required_depth, 0.05), 4))))
 }
 
 // py: backend/app/services/milling_setup_plan.py::_fallback_hole_directions @ 714e9594f5fa

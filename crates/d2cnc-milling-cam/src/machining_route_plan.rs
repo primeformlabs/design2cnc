@@ -1596,6 +1596,75 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     if sinker_disabled {
         features.retain(|f| get_str(f, "method") != Some("sinker_edm"));
     }
+    let has_classifier_sinker = features.iter().any(|f| get_str(f, "method") == Some("sinker_edm"));
+    let mut cached_part: Option<(Value, IndexMap<String, IndexSet<String>>, Dict)> = None;
+    if has_classifier_sinker {
+        let part = crate::machining_source_analysis::machining_geometry_for_node(geometry, node_id, Some(true))?;
+        let part = if truthy(&part) { part } else { json!({}) };
+        let regions = _regions(&part);
+        let named: Dict = if truthy(get(&part, "faces")) {
+            match crate::face_steps::milling_face_steps(&part, &plan.to_dict()) {
+                Ok(named) => named,
+                Err(error) => {
+                    eprintln!("EDM hand-over: the face steps of the plan failed: {error:?}");
+                    Dict::new()
+                }
+            }
+        } else {
+            Dict::new()
+        };
+        let mut ready_milling_faces: IndexSet<String> = IndexSet::new();
+        let mut unavailable_milling_faces: IndexSet<String> = IndexSet::new();
+        for operation in &plan.operations {
+            if _turning_step(operation) || operation.operation_type == "final_step_geometry" {
+                continue;
+            }
+            let mut op_faces = made_faces(operation, &regions, Some(&named));
+            for fid in &operation.feature_ids {
+                for prefix in ["pocket-", "slot-", "step-", "recess-"] {
+                    if let Some(rest) = fid.strip_prefix(prefix) {
+                        if let Some(face) = _face_name(rest) {
+                            op_faces.insert(face);
+                        }
+                    }
+                }
+            }
+            let is_ready_mill = operation.status == "ready"
+                && (operation.operation_type != "surface_finish"
+                    || truthy(get(&operation.params, "tool")));
+            if is_ready_mill {
+                ready_milling_faces.extend(op_faces);
+            } else {
+                unavailable_milling_faces.extend(op_faces);
+            }
+        }
+        // Do NOT hand off a classifier `sinker_edm` feature when all of its `face_ids` are already
+        // covered by ready CNC milling operations (d2o#2318, e.g. PT-013009 op17_structured_slot_01
+        // already milling F9/F10/F11). Keep corner/gap finishing (`corner_radius_below_tool`,
+        // `narrow_gap`) eligible because roughing pocket ops leave sharp corners/narrow gaps for EDM.
+        features.retain(|feat| {
+            if get_str(feat, "method") != Some("sinker_edm") {
+                return true;
+            }
+            let rule = get_str(get(feat, "binding_limit"), "rule").unwrap_or("");
+            if matches!(rule, "corner_radius_below_tool" | "narrow_gap") {
+                return true;
+            }
+            let fids: Vec<i64> = as_list(get(feat, "face_ids"))
+                .iter()
+                .filter_map(|face| face.as_i64().filter(|&n| n >= 0))
+                .collect();
+            if fids.is_empty() {
+                return true;
+            }
+            let all_covered_by_ready_milling = fids.iter().all(|fid| {
+                let name = format!("F{}", fid + 1);
+                ready_milling_faces.contains(&name) && !unavailable_milling_faces.contains(&name)
+            });
+            !all_covered_by_ready_milling
+        });
+        cached_part = Some((part, regions, named));
+    }
     let mut methods = crate::hooks::edm_face_methods(&features);
     let mut sinker_handoff_features: Vec<Value> = Vec::new();
     let mut sinker_burn_volume_mm3: f64 = 0.0;
@@ -1661,9 +1730,15 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
     if methods.is_empty() {
         return Ok(plan);
     }
-    let part = crate::machining_source_analysis::machining_geometry_for_node(geometry, node_id, Some(true))?;
-    let part = if truthy(&part) { part } else { json!({}) };
-    let regions = _regions(&part);
+    let (part, regions, cached_named) = match cached_part {
+        Some((part, regions, named)) => (part, regions, Some(named)),
+        None => {
+            let part = crate::machining_source_analysis::machining_geometry_for_node(geometry, node_id, Some(true))?;
+            let part = if truthy(&part) { part } else { json!({}) };
+            let regions = _regions(&part);
+            (part, regions, None)
+        }
+    };
     // A region with a face of a through wire feature: the wire cuts the whole region, also the faces that the feature
     // does not list (PT-004592: "Mill 120 flats"; PT-002409: the keyway pocket).
     for operation in &plan.operations {
@@ -1702,16 +1777,18 @@ pub fn edm_handover_plan(body: &Value, node_id: Option<&str>, cfg: &Value, plan:
         && crate::hooks::edm_is_outside_profile(&wire_faces.iter().cloned().collect(), &part);
     let is_ordered = get_str(&plan.coverage, "source") == Some("ordered_machining_route");
     // The step that makes each face, as the face check names it (the first step of the plan that names the face).
-    let named: Dict = if truthy(get(&part, "faces")) {
-        match crate::face_steps::milling_face_steps(&part, &plan.to_dict()) {
-            Ok(named) => named,
-            Err(error) => {
-                eprintln!("EDM hand-over: the face steps of the plan failed: {error:?}");
-                Dict::new()
+    let named: Dict = match cached_named {
+        Some(named) => named,
+        None if truthy(get(&part, "faces")) => {
+            match crate::face_steps::milling_face_steps(&part, &plan.to_dict()) {
+                Ok(named) => named,
+                Err(error) => {
+                    eprintln!("EDM hand-over: the face steps of the plan failed: {error:?}");
+                    Dict::new()
+                }
             }
         }
-    } else {
-        Dict::new()
+        None => Dict::new(),
     };
     let mut kept: Vec<Op> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
