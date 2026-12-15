@@ -622,12 +622,37 @@ pub fn translate_milling_program(
         let effective_placement = placement_opt
             .as_ref()
             .or_else(|| state.get("workholding").filter(|v| v.is_object()));
-        let workholding = adapt_milling_workholding(
+        let mut workholding = adapt_milling_workholding(
             &setup_posted,
             effective_placement,
             has_clamp_swap,
             idx,
         );
+        let (from_setup, flip_mode) = if is_soft_jaw_setup {
+            (None, None)
+        } else if let Some((ref_setup_1based, ref ref_axis, ref_rot)) = first_part_setup {
+            let norm_from = clearnc::motion::normalize_axis_label(ref_axis);
+            let norm_to = clearnc::motion::normalize_axis_label(&axis_label);
+            // ClearNC canonical cross-axis flips (`stand_right_up`, `stand_left_up`,
+            // `stand_front_up`, `stand_back_up`, `flip_front_to_back`) orient the stock
+            // strictly in `base_frame` (0° table turn). Keep `rotation_deg = 0` on cross-axis
+            // setups so lowered toolpaths never rotate 90° out of alignment with ClearNC's stock!
+            if norm_from != norm_to {
+                workholding.rotation_deg = 0;
+            }
+            (
+                Some(ref_setup_1based),
+                Some(derive_canonical_flip(
+                    ref_axis,
+                    &axis_label,
+                    ref_rot,
+                    workholding.rotation_deg,
+                )),
+            )
+        } else {
+            first_part_setup = Some((idx + 1, axis_label.clone(), workholding.rotation_deg));
+            (None, None)
+        };
         let base_frame = frame_of(setup_axis)
             .map_err(|e| ClearncMillingSchemaError(format!("frame_of failed: {e}")))?;
         let rot_val = Value::from(if is_soft_jaw_setup {
@@ -893,23 +918,6 @@ pub fn translate_milling_program(
 
         let safety = adapt_milling_safety(state, &workholding, max_z);
 
-        let (from_setup, flip_mode) = if is_soft_jaw_setup {
-            (None, None)
-        } else if let Some((ref_setup_1based, ref ref_axis, ref_rot)) = first_part_setup {
-            (
-                Some(ref_setup_1based),
-                Some(derive_canonical_flip(
-                    ref_axis,
-                    &axis_label,
-                    ref_rot,
-                    workholding.rotation_deg,
-                )),
-            )
-        } else {
-            first_part_setup = Some((idx + 1, axis_label.clone(), workholding.rotation_deg));
-            (None, None)
-        };
-
         setups.push(ClearncMillingSetup {
             index: idx,
             title: setup_title,
@@ -1038,6 +1046,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             }
             if let Some(sd) = t.shank_dia_mm.filter(|&v| v > 0.0) {
                 tb.field("shank_dia", expr::mm(sd));
+            }
+            if ctype != "thread_mill" {
+                if let Some(nd) = t.neck_dia_mm.filter(|&v| v > 0.0 && v < t.dia_mm - 0.05) {
+                    tb.field("neck_dia", expr::mm(nd));
+                }
             }
             if let Some(hd) = t.holder_dia_mm.filter(|&v| v > 0.0) {
                 tb.field("holder_dia", expr::mm(hd));

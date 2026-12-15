@@ -1362,7 +1362,14 @@ impl BrepFeatureExtractor {
                             {
                                 continue;
                             }
-                            if get_str(face, "material_side") == Some("internal") {
+                            let ftype = get_str(face, "type").unwrap_or("");
+                            let is_z_revolved = matches!(ftype, "cylinder" | "cone")
+                                && get_str(face, "axis_name") == Some("z");
+                            let is_partial_arc = get(face, "partial_cylinder").as_bool() == Some(true)
+                                || _number(get(face, "angular_span_deg")).is_some_and(|a| a < 270.0);
+                            if get_str(face, "material_side") == Some("internal")
+                                && !(is_z_revolved && is_partial_arc)
+                            {
                                 continue;
                             }
                             let fb = get(face, "bbox");
@@ -1386,8 +1393,48 @@ impl BrepFeatureExtractor {
                             if !protrudes {
                                 continue;
                             }
-                            if let Ok(rect) = shapely::box_(lx0, ly0, lx1, ly1, true) {
-                                extras.push(rect);
+                            // For protruding Z-axis cylinders/cones (e.g. R10 rounded outer corners
+                            // below a 1 mm perimeter chamfer), use the exact circular sector clipped
+                            // to the face's XY bbox so rounded corners keep their true radius
+                            // instead of getting squared off or clipped to the inset chamfer loop.
+                            let mut added_arc = false;
+                            if is_z_revolved {
+                                let center = get(face, "center");
+                                if let (Some(acx), Some(acy)) = (
+                                    _number(get(center, "x")),
+                                    _number(get(center, "y")),
+                                ) {
+                                    let lcx = acx - cx;
+                                    let lcy = acy - cy;
+                                    let analytic_r = _number(get(get(face, "analytic_geometry"), "radius_mm"))
+                                        .or_else(|| _number(get(face, "diameter")).map(|d| d * 0.5));
+                                    let bbox_r = (lx0 - lcx)
+                                        .abs()
+                                        .max((lx1 - lcx).abs())
+                                        .max((ly0 - lcy).abs())
+                                        .max((ly1 - lcy).abs());
+                                    let r = analytic_r.map_or(bbox_r, |ar| ar.max(bbox_r));
+                                    if r > 0.1 {
+                                        if let (Ok(pt), Ok(clip)) = (
+                                            Geometry::point(lcx, lcy),
+                                            shapely::box_(lx0 - 0.05, ly0 - 0.05, lx1 + 0.05, ly1 + 0.05, true),
+                                        ) {
+                                            if let Ok(disk) = pt.buffer(r, 32, Cap::Round, Join::Round, 5.0) {
+                                                if let Ok(sector) = disk.intersection(&clip) {
+                                                    if sector.area().unwrap_or(0.0) > 1e-6 {
+                                                        extras.push(sector);
+                                                        added_arc = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !added_arc {
+                                if let Ok(rect) = shapely::box_(lx0, ly0, lx1, ly1, true) {
+                                    extras.push(rect);
+                                }
                             }
                         }
                         if !extras.is_empty() {
