@@ -166,6 +166,7 @@ pub fn internal_shop_m80_milling_tools() -> Vec<Value> {
             "name": "12mm 4F Long-Reach Coated Carbide End Mill (Reach 65)",
             "category": "end_mill",
             "diameter_mm": 12.0, "flutes": 4, "flute_length_mm": 44.0, "reach_mm": 65.0,
+            "neck_diameter_mm": 11.4, "neck_length_mm": 65.0,
             "shank_diameter_mm": 12.0, "holder_diameter_mm": 40.0,
             "comp_mode": "wear", "center_cutting": true,
             "tool_material": "coated_carbide"
