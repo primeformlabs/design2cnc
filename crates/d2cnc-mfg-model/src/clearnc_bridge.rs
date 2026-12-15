@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::EdgeId;
 use crate::math::{cross, dot, orthonormal_basis, sub, unit};
 use crate::model::MfgPartModel;
-use crate::tier0::{CurveClass, FaceAdjacencyGraph, LoopRole, MfgEdge, MfgFace, MfgLoop};
+use crate::tier0::{CurveClass, FaceAdjacencyGraph, LoopRole, MfgEdge, MfgFace, MfgLoop, SurfaceClass};
 use crate::tier1::{
     FeatureGraph, FeaturePrototype, FeatureRelationKind, MfgFeature, MfgFeatureKind, PatternKind,
 };
@@ -141,6 +141,7 @@ impl ClearncMfgBridge {
             let proj = dot(c.origin_mm, c.approach_dir);
             c.floor_z_mm = match c.kind.as_str() {
                 "raised_boss" | "through_cutout" => round3(proj - c.depth_mm),
+                "outer_profile" => round3(c.floor_z_mm + dot(delta_mm, c.approach_dir)),
                 _ => round3(proj),
             };
         }
@@ -172,6 +173,7 @@ impl MfgPartModel {
                 contours.push(contour);
             }
         }
+        contours.extend(extract_outer_profile_contours(topo));
 
         ClearncMfgBridge {
             patterns,
@@ -469,6 +471,98 @@ fn extract_feature_contour(
         }
         _ => None,
     }
+}
+
+/// Extract exact B-Rep `"outer_profile"` contours (preserving circular arc corner radii) along
+/// each cardinal axis pair (`±Z`, `±X`, `±Y`) whenever a planar face's outer loop spans the full
+/// projected part silhouette (`>= 98%` of both perpendicular extents).
+fn extract_outer_profile_contours(topo: &FaceAdjacencyGraph) -> Vec<ClearncContour2D> {
+    if topo.faces.is_empty() {
+        return Vec::new();
+    }
+    let mut part_min = [f64::INFINITY; 3];
+    let mut part_max = [f64::NEG_INFINITY; 3];
+    for face in &topo.faces {
+        for k in 0..3 {
+            part_min[k] = part_min[k].min(face.aabb_mm.min[k]);
+            part_max[k] = part_max[k].max(face.aabb_mm.max[k]);
+        }
+    }
+    let part_ext = [
+        (part_max[0] - part_min[0]).max(0.0),
+        (part_max[1] - part_min[1]).max(0.0),
+        (part_max[2] - part_min[2]).max(0.0),
+    ];
+
+    let cardinal_axes: [([f64; 3], usize, usize, usize); 3] = [
+        ([0.0, 0.0, 1.0], 0, 1, 2),
+        ([1.0, 0.0, 0.0], 1, 2, 0),
+        ([0.0, 1.0, 0.0], 2, 0, 1),
+    ];
+    let mut out = Vec::new();
+    for (axis_idx, &(axis, u_idx, v_idx, w_idx)) in cardinal_axes.iter().enumerate() {
+        let u_span = part_ext[u_idx];
+        let v_span = part_ext[v_idx];
+        let w_span = part_ext[w_idx];
+        if u_span <= 1.0 || v_span <= 1.0 || w_span <= 0.4 {
+            continue;
+        }
+        let mut best_face: Option<&MfgFace> = None;
+        for face in &topo.faces {
+            if face.surface_class != SurfaceClass::Plane {
+                continue;
+            }
+            if dot(face.outward_normal, axis).abs() < 0.99 {
+                continue;
+            }
+            let fu = (face.aabb_mm.max[u_idx] - face.aabb_mm.min[u_idx]).max(0.0);
+            let fv = (face.aabb_mm.max[v_idx] - face.aabb_mm.min[v_idx]).max(0.0);
+            if fu + 0.25 < u_span || fv + 0.25 < v_span {
+                continue;
+            }
+            if !face.loops.iter().any(|l| l.is_outer) {
+                continue;
+            }
+            let replace = match best_face {
+                None => true,
+                Some(prev) => {
+                    face.area_mm2 > prev.area_mm2 + 1e-3
+                        || ((face.area_mm2 - prev.area_mm2).abs() <= 1e-3
+                            && dot(face.outward_normal, axis) > dot(prev.outward_normal, axis))
+                }
+            };
+            if replace {
+                best_face = Some(face);
+            }
+        }
+        let Some(face) = best_face else {
+            continue;
+        };
+        let Some(outer_loop) = face.loops.iter().find(|l| l.is_outer) else {
+            continue;
+        };
+        let (origin, x_axis, y_axis) = local_frame(face.centroid_mm, axis);
+        let Some(outer) = extract_loop_2d(outer_loop, topo, origin, x_axis, y_axis, axis) else {
+            continue;
+        };
+        if outer.len() < 2 {
+            continue;
+        }
+        out.push(ClearncContour2D {
+            feature_id: 100_000 + axis_idx as u32,
+            kind: "outer_profile".to_string(),
+            approach_dir: round_vec3(axis),
+            origin_mm: round_vec3(origin),
+            x_axis: round_vec3(x_axis),
+            y_axis: round_vec3(y_axis),
+            depth_mm: round3(w_span),
+            floor_z_mm: round3(part_min[w_idx]),
+            outer,
+            islands: Vec::new(),
+            min_corner_radius_mm: None,
+        });
+    }
+    out
 }
 
 fn local_frame(origin: [f64; 3], approach: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {

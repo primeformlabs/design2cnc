@@ -1247,6 +1247,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
 
             let is_stainless = is_stainless_material_name(&plan.material);
             let mut drilled_xy_max_dia: Vec<(f64, f64, f64)> = Vec::new();
+            let mut tagged_op1_outer = false;
+            let mut tagged_op1_drill = false;
 
             for (op_idx, op) in setup.operations.iter().enumerate() {
                 let n = op_idx + 1;
@@ -1451,6 +1453,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         } else {
                             "profile_outside"
                         };
+                        let tag_outer = setup.index == 0
+                            && side == "outside"
+                            && !tagged_op1_outer
+                            && plan.setups.len() > 1;
+                        if tag_outer {
+                            tagged_op1_outer = true;
+                        }
                         sb.step(format!("S{n} - Profile ({side})"), None, |st| {
                             st.op(op_name, |ob| {
                                 ob.tool(tool)
@@ -1461,6 +1470,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     .speed_rpm(*rpm as f64)
                                     .feed_mm_min(*feed_mm_min)
                                     .coolant("flood");
+                                if tag_outer {
+                                    ob.field("datum_tag", expr::str("op1_outer_profile"));
+                                }
                             });
                         });
                     }
@@ -1622,6 +1634,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             (*rpm as f64, *feed_mm_min, *peck_mm)
                         };
 
+                        let tag_drill = setup.index == 0
+                            && op_kind == "drill"
+                            && !tagged_op1_drill
+                            && plan.setups.len() > 1;
+                        if tag_drill {
+                            tagged_op1_drill = true;
+                        }
                         sb.step(format!("S{n} - {op_kind}"), None, |st| {
                             st.op(op_kind, |ob| {
                                 ob.tool(tool)
@@ -1631,6 +1650,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     .speed_rpm(eff_rpm)
                                     .feed_mm_min(eff_feed)
                                     .coolant("flood");
+                                if tag_drill {
+                                    ob.field("datum_tag", expr::str("op1_datum_holes"));
+                                }
                                 if op_kind == "drill" {
                                     let tool_uses_full_dia = tspec
                                         .and_then(|t| t.depth_ref.as_deref())
@@ -2306,19 +2328,12 @@ fn lower_toolpath_to_op(
             "outside"
         };
         let cut_depth = (z_start - z_end).abs();
-        let effective_jaw_top_z = ctx
-            .workholding
-            .vise
-            .as_ref()
-            .map(|v| v.jaw_grip_z_mm)
-            .or_else(|| {
-                ctx.workholding
-                    .clamps
-                    .is_empty()
-                    .then(|| -(ctx.stock_size_mm[2] - 5.0).max(5.0))
-            });
-        let vise_jaw_safe = if side == "outside" {
-            effective_jaw_top_z.is_none_or(|jtz| z_end > jtz + 0.5)
+        // Match `compute_safe_vise_jaw_top_z` (which lowers jaws to `min_outer_z - 2.0`,
+        // clamped at `-(stock_z - 3.0)`) so valid two-sided / full-depth outer profiles
+        // are not rejected prematurely against the raw un-adjusted `jaw_grip_z_mm`.
+        let vise_jaw_safe = if side == "outside" && ctx.workholding.clamps.is_empty() {
+            let min_achievable_jaw_z = -(ctx.stock_size_mm[2] - 3.0).max(1.0);
+            z_end >= min_achievable_jaw_z + 1.5
         } else {
             true
         };
@@ -2326,7 +2341,7 @@ fn lower_toolpath_to_op(
         let bridge_kinds: &[&str] = if side == "inside" {
             &["through_cutout"]
         } else {
-            &["raised_boss"]
+            &["raised_boss", "outer_profile"]
         };
         if cut_depth <= tool.flute_len_mm + 1e-3 && vise_jaw_safe && single_loop_per_level {
             if let Some((contour, _)) = match_mfg_bridge_contour(
@@ -2405,7 +2420,7 @@ fn match_mfg_bridge_contour(
         let dot_axis = c.approach_dir[0] * setup_axis[0]
             + c.approach_dir[1] * setup_axis[1]
             + c.approach_dir[2] * setup_axis[2];
-        let axis_ok = if c.kind == "through_cutout" {
+        let axis_ok = if matches!(c.kind.as_str(), "through_cutout" | "outer_profile") {
             dot_axis.abs() >= 0.99
         } else {
             dot_axis >= 0.99
@@ -2425,6 +2440,14 @@ fn match_mfg_bridge_contour(
         let origin_setup_z = origin_rot[2] - ctx.origin[2];
         let expected_floor_z = match c.kind.as_str() {
             "raised_boss" => origin_setup_z - c.depth_mm,
+            "outer_profile" => {
+                // Two-sided / clamped outer envelope passes stop inside the part's Z span.
+                if z_end >= -ctx.stock_size_mm[2] - 2.5 && z_end <= 2.5 {
+                    z_end
+                } else {
+                    origin_setup_z - c.depth_mm
+                }
+            }
             "through_cutout" => {
                 // Through cutout origin may be on top or bottom face depending on loop face;
                 // accept if either depth matches cut depth or floor aligns with z_end.
@@ -2499,6 +2522,12 @@ fn match_mfg_bridge_contour(
             let expected_mw = (cw - tool_dia_mm).max(0.0);
             let expected_mh = (ch - tool_dia_mm).max(0.0);
             if (mw - expected_mw).abs() > size_tol || (mh - expected_mh).abs() > size_tol {
+                continue;
+            }
+        } else if c.kind == "outer_profile" {
+            // Guard against matching a small sub-feature contour to the full part outer silhouette:
+            // outside envelope toolpaths wrap around the full perimeter (span >= contour + 0.4*D).
+            if mw < cw + tool_dia_mm * 0.4 - 2.0 || mh < ch + tool_dia_mm * 0.4 - 2.0 {
                 continue;
             }
         }
