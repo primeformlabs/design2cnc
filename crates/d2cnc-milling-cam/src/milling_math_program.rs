@@ -3082,22 +3082,85 @@ impl MathematicalProgram {
         for island in as_list(get(&p, "islands")) {
             region = rc(region.difference(&*profile_region(island)?)?);
         }
+        // Clip out overhanging solid geometry strictly above the pocket floor (e.g. a bridging
+        // boss spanning across a pocket) so 3-axis pocket clearing never gouges overhanging walls.
+        let mut overhang_clipped = false;
+        if !truthy(get(&p, "through")) {
+            let (u_ax, v_ax, axis_name, side_sign) = face_axes(&selector)?;
+            if let Ok(level) = self.level_frame() {
+                let (frame, faces) = (&level.0, &level.1);
+                let mut floor_face_opt: Option<&Value> = None;
+                for fid_val in as_list(get(op, "feature_ids")) {
+                    let fid = py_str(fid_val);
+                    if let Some(f) = faces.get(&fid) {
+                        if get_str(f, "type") == Some("plane") {
+                            floor_face_opt = Some(f);
+                            break;
+                        }
+                    }
+                }
+                if let Some(floor_face) = floor_face_opt {
+                    let axis_str = axis_name.to_string();
+                    if let Ok(tops) = crate::milling_step_document::_tops(floor_face, faces, &axis_str, side_sign) {
+                        let cu = frame.origin[ax(u_ax)];
+                        let cv = frame.origin[ax(v_ax)];
+                        let orig_area = region.area().unwrap_or(0.0);
+                        for (_, top_shape) in tops {
+                            if let Ok(shifted) = top_shape.translate(-cu, -cv) {
+                                if let Ok(diff) = region.difference(&shifted) {
+                                    region = rc(diff);
+                                }
+                            }
+                        }
+                        if region.area().unwrap_or(0.0) + EPS < orig_area {
+                            overhang_clipped = true;
+                        }
+                    }
+                }
+            }
+        }
+        if region.is_empty()? || region.area().unwrap_or(0.0) <= EPS {
+            return Ok(vec![]);
+        }
         // The narrow side as the review reads it (the step's length and width), else the box of the outline.
+        // When overhanging geometry split/clipped the pocket into smaller lobes, compute `narrow`
+        // from the actual clipped polygon components so tool selection fits the unobstructed lobes.
         let mut sizes: Vec<f64> = vec![];
-        for name in ["length", "width"] {
-            let value = get(&p, name);
-            if is_number_not_bool(value) {
-                let x = value.as_f64().unwrap();
-                if x > 0.0 {
-                    sizes.push(x);
+        if !overhang_clipped {
+            for name in ["length", "width"] {
+                let value = get(&p, name);
+                if is_number_not_bool(value) {
+                    let x = value.as_f64().unwrap();
+                    if x > 0.0 {
+                        sizes.push(x);
+                    }
                 }
             }
         }
         let narrow = match pmin_iter(sizes.iter().copied()) {
             Some(n) => n,
             None => {
-                let b = region.bounds()?;
-                pmin(b.2 - b.0, b.3 - b.1)
+                let mut best_span: Option<f64> = None;
+                for piece in polygons(&region)? {
+                    if piece.area().unwrap_or(0.0) <= EPS {
+                        continue;
+                    }
+                    let b = piece.bounds()?;
+                    let s = pmin(b.2 - b.0, b.3 - b.1);
+                    if s > EPS {
+                        best_span = Some(match best_span {
+                            Some(cur) => pmin(cur, s),
+                            None => s,
+                        });
+                    }
+                }
+                match best_span {
+                    Some(s) => s,
+                    None => {
+                        let b = region.bounds()?;
+                        pmin(b.2 - b.0, b.3 - b.1)
+                    }
+                }
             }
         };
         let limit = if truthy(get(&p, "max_tool_diameter")) { Some(py_float(key(&p, "max_tool_diameter")?)?) } else { None };
@@ -3704,9 +3767,19 @@ impl MathematicalProgram {
                 wanted.cloned()
             };
             // The plan's check gives the material height that the flutes cut and the depth below the highest material.
+            // Clamp against the actual programmed axial cut (`entry - floor` / `top - floor`) so a
+            // stale or underestimated `cut` record never approves an end mill whose shank would collide.
             let cut = if is_dict(get(&v, "cut")) { get(&v, "cut").clone() } else { json!({}) };
-            let flute_cut = if truthy(get(&cut, "flute_mm")) { number(key(&cut, "flute_mm")?, "hole flute cut", true)? } else { top - floor };
-            let reach_cut = if truthy(get(&cut, "reach_mm")) { number(key(&cut, "reach_mm")?, "hole reach", true)? } else { top - floor };
+            let actual_cut = pmax(entry - floor, 0.0);
+            let actual_reach = pmax(top - floor, 0.0);
+            let flute_cut = pmax(
+                if truthy(get(&cut, "flute_mm")) { number(key(&cut, "flute_mm")?, "hole flute cut", true)? } else { actual_cut },
+                actual_cut,
+            );
+            let reach_cut = pmax(
+                if truthy(get(&cut, "reach_mm")) { number(key(&cut, "reach_mm")?, "hole reach", true)? } else { actual_reach },
+                actual_reach,
+            );
             let kinds: &[&str] = if drill { &["drill", "spot_drill"] } else { &["flat_endmill", "end_mill", "reamer"] };
             let reaming = kind == "ream" || kind == "ream_hole";
             let mut tool = self.tool(op, kinds, ToolArgs {
@@ -3888,7 +3961,13 @@ impl MathematicalProgram {
                 ..Default::default()
             })?;
             let angle = number(
-                or(or(get(&tool.row, "tip_angle_deg"), get(&tool.cutter, "tip_angle_deg")), get(&tool.cutter, "point_angle_deg")),
+                or(
+                    or(
+                        or(get(&tool.row, "tip_angle_deg"), get(&tool.row, "angle_deg")),
+                        or(get(&tool.cutter, "tip_angle_deg"), get(&tool.cutter, "angle_deg")),
+                    ),
+                    or(get(&tool.cutter, "point_angle_deg"), &json!(90.0)),
+                ),
                 "chamfer angle",
                 true,
             )?;
@@ -4978,7 +5057,13 @@ impl MathematicalProgram {
             extra = json!({"radius_mm": fnum(radius), "tip_diameter_mm": fnum(2.0 * tip)});
         } else {
             let angle = number(
-                or(or(get(&row, "tip_angle_deg"), get(&tool.cutter, "tip_angle_deg")), get(&tool.cutter, "angle_deg")),
+                or(
+                    or(get(&row, "tip_angle_deg"), get(&row, "angle_deg")),
+                    or(
+                        or(get(&tool.cutter, "tip_angle_deg"), get(&tool.cutter, "angle_deg")),
+                        &json!(90.0),
+                    ),
+                ),
                 "chamfer angle",
                 true,
             )?;

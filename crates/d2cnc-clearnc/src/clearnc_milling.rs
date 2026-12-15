@@ -2450,10 +2450,14 @@ fn match_mfg_bridge_contour(
                 }
             }
             "through_cutout" => {
-                // Through cutout origin may be on top or bottom face depending on loop face;
-                // accept if either depth matches cut depth or floor aligns with z_end.
-                if (origin_setup_z - c.depth_mm - z_end).abs() <= 2.5
-                    || (origin_setup_z - z_end).abs() <= 2.5
+                // Through cutout origin may be on top or bottom face, and deep through-slots
+                // may be split two-sided (`_two_sided_pocket`) with `z_end` near the midplane.
+                let z_a = origin_setup_z;
+                let z_b = origin_setup_z - c.depth_mm;
+                let z_c = origin_setup_z + c.depth_mm;
+                let z_lo = z_a.min(z_b);
+                let z_hi = z_a.max(z_c).min(2.5);
+                if (z_end >= z_lo - 2.5 && z_end <= z_hi + 2.5)
                     || ((z_start - z_end).abs() - c.depth_mm).abs() <= 2.5
                 {
                     z_end

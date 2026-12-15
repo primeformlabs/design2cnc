@@ -1972,6 +1972,39 @@ impl MachiningGeometryPlanBuilder {
             }
         };
 
+        // Unfaced opposite-side stock allowance that a single-sided full-through hole must
+        // break through (so `hole_method` accounts for the real cut depth and splits two-sided
+        // instead of burying a short-flute end mill or exceeding drill max_depth).
+        let exit_allowance = |face: &str| -> f64 {
+            if blank_sized || stock_round {
+                return 0.0;
+            }
+            let opp = match face {
+                ">Z" => "<Z",
+                "<Z" => ">Z",
+                ">X" => "<X",
+                "<X" => ">X",
+                ">Y" => "<Y",
+                "<Y" => ">Y",
+                _ => return 0.0,
+            };
+            let opp_done_before = match (
+                setup_order.iter().position(|f| f == face),
+                setup_order.iter().position(|f| f == opp),
+            ) {
+                (Some(r), Some(orank)) => orank < r,
+                _ => false,
+            };
+            if opp_done_before {
+                return 0.0;
+            }
+            match face {
+                ">Z" => fitem(&datums, "bottom_cleanup_depth_mm").unwrap_or(0.0).max(0.0),
+                "<Z" => fitem(&datums, "top_cleanup_depth_mm").unwrap_or(0.0).max(0.0),
+                _ => side_allowance(opp),
+            }
+        };
+
         // py-fn: build.hole_cut
         // The hole material that the flutes cut, and the reach (a function of the cutter, else the far end from the
         // setup face). Python defaults: `diameter=0.0`, `flutes=False`.
@@ -2029,23 +2062,68 @@ impl MachiningGeometryPlanBuilder {
                 let length = hole_cut(hole, &face, diameter, false)?.0;
                 // The flutes cut the hole and the stock allowance still above it (d2o#2128).
                 let (flute_cut, reach) = hole_cut(hole, &face, diameter, true)?;
+                // Single-sided through-holes reaching the opposite stock face must also cut
+                // through any unfaced exit-side stock allowance (e.g. `bottom_cleanup_depth_mm`).
+                // Keep `length` and `reach` unshifted for two-sided splits (which stop at half depth).
+                let exit_alw = if hole_through(hole) {
+                    let face_extent = match face.as_str() {
+                        ">Z" | "<Z" => dk(&dims, "height"),
+                        ">X" | "<X" => dk(&dims, "length"),
+                        _ => dk(&dims, "width"),
+                    };
+                    let feat = plan_features.get(&key_str(hole));
+                    let reaches_far_stock = span_of(feat)
+                        .and_then(|s| {
+                            let ap = feat.map(|f| get(f, "approach_planes"));
+                            let (_, plane) = face_plane_with(&dims, &face, ap);
+                            near_far(s, plane).ok().map(|(_, far)| far >= face_extent - 0.5)
+                        })
+                        .unwrap_or(true);
+                    if reaches_far_stock {
+                        exit_allowance(&face)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let single_flute_cut = if exit_alw > 1e-6 {
+                    flute_cut.map(|l| l + exit_alw)
+                } else {
+                    flute_cut
+                };
+                let single_reach_override: Option<OwnedReach> = if exit_alw > 1e-6 {
+                    match &reach {
+                        Some(OwnedReach::Num(v)) => Some(OwnedReach::Num(v.map(|x| x + exit_alw))),
+                        Some(OwnedReach::Func(f)) => {
+                            let f_clone = Rc::clone(f);
+                            Some(OwnedReach::Func(Rc::new(move |c: &Value| {
+                                f_clone(c).map(|x| x + exit_alw)
+                            })))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let single_reach_ref = single_reach_override.as_ref().or(reach.as_ref());
                 // A drill of the hole size or circular milling, by the lower total cost (B6, `cheaper_hole_method`).
                 // Customer-marked tapped holes use the standard tap-drill diameter with a drill cone bottom.
                 let found = if intent_tapped_hole_keys.contains(key) {
                     crate::milling_hole_methods::tap_drill_hole_method(
                         diameter,
-                        flute_cut,
+                        single_flute_cut,
                         cutters,
-                        reach_of(reach.as_ref()),
+                        reach_of(single_reach_ref),
                         hole_through(hole),
                         get_str(&stock, "material"),
                     )?
                 } else {
                     crate::milling_hole_methods::cheaper_hole_method(
                         diameter,
-                        flute_cut,
+                        single_flute_cut,
                         cutters,
-                        reach_of(reach.as_ref()),
+                        reach_of(single_reach_ref),
                         floors.contains_key(key),
                         Some(&floor_mills),
                         hole_through(hole),

@@ -2052,6 +2052,28 @@ pub fn step_regions(
                     outline = rc(outline.difference(&rc(rc(Geometry::polygon(&points, &[])?).buffer(0.0, 16, Cap::Round, Join::Round, 5.0)?))?);
                 }
             }
+            // Subtract overhanging solid geometry strictly above the pocket floor so the stock
+            // ledger stays consistent with overhang-clipped 3-axis pocket toolpaths.
+            if !truthy(get(entry, "through")) {
+                for fid_val in as_list(get(row, "feature_ids")) {
+                    let fid = py_str(fid_val);
+                    if let Some(floor_face) = faces.get(&fid) {
+                        if get_str(floor_face, "type") == Some("plane") && _face_matches_axis(floor_face, axis) {
+                            if let Ok(tops) = _tops(floor_face, faces, axis, side) {
+                                for (_, top_shape) in tops {
+                                    if let Ok(diff) = outline.difference(&*top_shape) {
+                                        outline = rc(diff);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if outline.is_empty()? || outline.area().unwrap_or(0.0) <= EPS {
+                continue;
+            }
             let open: Vec<String> = as_list(get(entry, "open_sides"))
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
