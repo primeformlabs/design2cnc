@@ -43,6 +43,7 @@ pub struct PlanProfileOptions {
     pub semi_finish: bool,
     pub concave_neighbours_zr: Option<(Option<(f64, f64)>, Option<(f64, f64)>)>,
     pub exit_forward: bool,
+    pub accepted_concave_nose_radius_mm: Option<f64>,
 }
 
 impl Default for PlanProfileOptions {
@@ -63,6 +64,7 @@ impl Default for PlanProfileOptions {
             semi_finish: false,
             concave_neighbours_zr: None,
             exit_forward: false,
+            accepted_concave_nose_radius_mm: None,
         }
     }
 }
@@ -1222,18 +1224,19 @@ pub fn plan_arc_profile(
     {
         return Err(ScError::ValueError("invalid exact turning arc".to_string()));
     }
-    let c = (c_arr[0].as_f64().unwrap(), c_arr[1].as_f64().unwrap());
-    let radius = radius_val.unwrap().as_f64().unwrap();
+    let mut c = (c_arr[0].as_f64().unwrap(), c_arr[1].as_f64().unwrap());
+    let mut radius = radius_val.unwrap().as_f64().unwrap();
     let sweep = sweep_val.unwrap().as_f64().unwrap();
+    let mut points_buf: Vec<(f64, f64)> = points.to_vec();
     if !(1e-10 < sweep.abs() && sweep.abs() < 2.0 * PI - 1e-8) {
         return Err(ScError::ValueError("invalid exact turning arc".to_string()));
     }
-    if points.iter().any(|&p| (dist2(p, c) - radius).abs() > 1e-6) {
+    if points_buf.iter().any(|&p| (dist2(p, c) - radius).abs() > 1e-6) {
         return Err(ScError::ValueError(
             "profile arc radius mismatch".to_string(),
         ));
     }
-    let angles: Vec<f64> = points
+    let angles: Vec<f64> = points_buf
         .iter()
         .map(|p| (p.1 - c.1).atan2(p.0 - c.0))
         .collect();
@@ -1255,14 +1258,49 @@ pub fn plan_arc_profile(
                 "insert nose radius is invalid".to_string(),
             ));
         }
-        if sweep < 0.0 && nv.unwrap() > radius + 1e-9 {
-            let r_fmt = py_format("g", PyFormatValue::Float(radius))?;
-            let n_fmt = py_format("g", PyFormatValue::Float(nv.unwrap()))?;
-            return Err(ScError::ValueError(format!(
-                "Concave fillet radius {r_fmt} mm is smaller than insert nose radius {n_fmt} mm."
-            )));
+        let nose_r = nv.unwrap();
+        if sweep < 0.0 && nose_r > radius + 1e-9 {
+            let accepted = opts
+                .accepted_concave_nose_radius_mm
+                .is_some_and(|acc| finite_f64(acc) && acc >= nose_r - 1e-9);
+            if accepted {
+                // The engine has already accepted the larger standard insert nose radius for
+                // this concave fillet (with an `internal_corner_radius` deviation). Shift the
+                // arc centre outward along the angle bisector so the larger nose stays tangent
+                // to both adjacent boundary tangents without gouging either wall.
+                let eff_radius = offset_radius.max(nose_r);
+                let theta0 = angles[0];
+                let theta1 = theta0 + sweep;
+                let n0 = (-theta0.cos(), -theta0.sin());
+                let n1 = (-theta1.cos(), -theta1.sin());
+                let denom = 1.0 + n0.0 * n1.0 + n0.1 * n1.1;
+                if denom <= 1e-6 {
+                    let r_fmt = py_format("g", PyFormatValue::Float(radius))?;
+                    let n_fmt = py_format("g", PyFormatValue::Float(nose_r))?;
+                    return Err(ScError::ValueError(format!(
+                        "Concave fillet radius {r_fmt} mm is smaller than insert nose radius {n_fmt} mm."
+                    )));
+                }
+                let dr = eff_radius - radius;
+                c = (
+                    c.0 + dr * (n0.0 + n1.0) / denom,
+                    c.1 + dr * (n0.1 + n1.1) / denom,
+                );
+                radius = eff_radius;
+                points_buf = angles
+                    .iter()
+                    .map(|&a| (c.0 + radius * a.cos(), c.1 + radius * a.sin()))
+                    .collect();
+            } else {
+                let r_fmt = py_format("g", PyFormatValue::Float(radius))?;
+                let n_fmt = py_format("g", PyFormatValue::Float(nose_r))?;
+                return Err(ScError::ValueError(format!(
+                    "Concave fillet radius {r_fmt} mm is smaller than insert nose radius {n_fmt} mm."
+                )));
+            }
         }
     }
+    let points = points_buf.as_slice();
     if !finite_f64(opts.finish_allowance_mm) || opts.finish_allowance_mm < 0.0 {
         return Err(ScError::ValueError(
             "finish allowance must be finite and nonnegative".to_string(),
@@ -2354,6 +2392,128 @@ mod rising_shoulder_exit_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pt012506_r02_id_concave_bore_fillet_accepted_r04_plans_cleanly_without_gouge() {
+        // PT-012506 scenario: R0.2 concave ID bore fillet (wall at Z=-10, bore cylinder at R=10,
+        // centre=(-9.8, 9.8), r=0.2, sweep=-pi/2) with an R0.4 CCMT060204 boring bar.
+        let mut bar_row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "bore_ccmt06_d12",
+            "role": "bore",
+            "holder_sku": "S12M-SCLCR-06",
+            "insert_code": "CCMT060204",
+            "insert_grade": "carbide",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose",
+            "maximum_doc": 1.5
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&bar_row);
+        bar_row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        if let Some(core) = nom.get("rounded_insert_core_zr_mm").cloned() {
+            bar_row.insert("rounded_insert_core_zr_mm".to_string(), core);
+        }
+        bar_row.insert(
+            "reference_point".to_string(),
+            Value::String("nose_centre".to_string()),
+        );
+        let bar = adapt_tool(&bar_row, "test", "iso_nominal", None, None);
+
+        let c = (-9.8_f64, 9.8_f64);
+        let r = 0.2_f64;
+        // Start on wall at (-10.0, 9.8) (angle PI), sweep -PI/2 to (-9.8, 10.0) (angle PI/2).
+        let arc_pts = vec![
+            (c.0 - r, c.1),
+            (
+                c.0 + r * (3.0 * std::f64::consts::FRAC_PI_4).cos(),
+                c.1 + r * (3.0 * std::f64::consts::FRAC_PI_4).sin(),
+            ),
+            (c.0, c.1 + r),
+        ];
+        let arc_map: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "center_zr_mm": [c.0, c.1],
+            "radius_mm": r,
+            "sweep_rad": -std::f64::consts::FRAC_PI_2
+        }))
+        .unwrap();
+
+        // 1. Without accepted_concave_nose_radius_mm, strict check still fails closed.
+        let strict_opts = PlanProfileOptions {
+            arc: Some(arc_map.clone()),
+            reverse_traversal: true,
+            ..PlanProfileOptions::default()
+        };
+        let err = plan_profile(
+            &arc_pts,
+            "id",
+            &bar,
+            "op20",
+            "turning",
+            (2.0, 6.0),
+            6.0,
+            6.0,
+            0.5,
+            0.1,
+            1500.0,
+            &strict_opts,
+        )
+        .unwrap_err();
+        assert!(
+            err.message()
+                .contains("Concave fillet radius 0.2 mm is smaller than insert nose radius 0.4 mm."),
+            "expected strict concave fillet error, got: {}",
+            err.message()
+        );
+
+        // 2. With accepted_concave_nose_radius_mm = Some(0.4), plans cleanly at shifted centre
+        //    (-9.6, 9.6) without crossing Z=-10+0.4 or R=10-0.4 (zero gouge).
+        let accepted_opts = PlanProfileOptions {
+            arc: Some(arc_map),
+            reverse_traversal: true,
+            accepted_concave_nose_radius_mm: Some(0.4),
+            ..PlanProfileOptions::default()
+        };
+        let stream = plan_profile(
+            &arc_pts,
+            "id",
+            &bar,
+            "op20",
+            "turning",
+            (2.0, 6.0),
+            6.0,
+            6.0,
+            0.5,
+            0.1,
+            1500.0,
+            &accepted_opts,
+        )
+        .expect("accepted R0.4 nose radius on R0.2 ID bore fillet must plan cleanly");
+        let cut_pts: Vec<(f64, f64)> = stream
+            .events
+            .iter()
+            .filter(|e| e.kind == "linear")
+            .filter_map(|e| {
+                let end = e.end.as_ref()?;
+                Some((end.linear_mm["Z"]?, end.linear_mm["R"]?))
+            })
+            .collect();
+        assert!(
+            cut_pts
+                .iter()
+                .any(|&(z, rv)| (z - (-9.6)).abs() < 1e-6 && (rv - 9.6).abs() < 1e-6),
+            "expected shifted nose centre (-9.6, 9.6) in finish moves, got: {cut_pts:?}"
+        );
+        for &(z, rv) in &cut_pts {
+            assert!(
+                z >= -9.6 - 1e-6 && rv <= 9.6 + 1e-6,
+                "nose centre ({z}, {rv}) must not gouge Z=-10 wall or R=10 bore with R0.4 nose"
+            );
         }
     }
 }

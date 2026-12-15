@@ -2673,6 +2673,32 @@ pub fn run_common_pipeline(
                             .get("conservative_axial_limits_mm")
                             .filter(|v| !v.is_null())
                             .and_then(|v| pair_f64(Some(v)).ok());
+                        let accepted_concave_nose_radius_mm =
+                            opt_f64(task.get("accepted_concave_nose_radius_mm")).or_else(|| {
+                                let is_concave_arc = feature
+                                    .get("profile_kind")
+                                    .and_then(Value::as_str)
+                                    == Some("arc")
+                                    && opt_f64(feature.get("sweep_rad"))
+                                        .is_some_and(|s| s < 0.0);
+                                if !is_concave_arc {
+                                    return None;
+                                }
+                                let fid = feature.get("feature_id").and_then(Value::as_str)?;
+                                corner_specs.iter().find_map(|sp| {
+                                    let matches = sp
+                                        .get("concave_fillet_feature_id")
+                                        .and_then(Value::as_str)
+                                        == Some(fid)
+                                        || sp.get("feature_id").and_then(Value::as_str)
+                                            == Some(fid);
+                                    if matches {
+                                        opt_f64(sp.get("radius_mm"))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
                         let opts = PlanProfileOptions {
                             frame_id: op_frame_id.to_string(),
                             stock_axial_mm: axial,
@@ -2703,6 +2729,7 @@ pub fn run_common_pipeline(
                             semi_finish: val_is_truthy(task.get("semi_finish")),
                             concave_neighbours_zr: concave_neighbours,
                             exit_forward: val_is_truthy(task.get("exit_forward")),
+                            accepted_concave_nose_radius_mm,
                         };
                         stream = plan_profile(
                             &points,

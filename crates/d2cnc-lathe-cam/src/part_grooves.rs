@@ -36,7 +36,7 @@ use crate::tapping::tap_drill_apex;
 use crate::thread_spec::{normalize_side, parse_thread_spec, thread_form};
 use crate::tool_availability::tier_rank;
 use crate::turning_features::CENTRE_SEAT_TOL_MM;
-use crate::uploaded_turning::{_sharp_external_corners, groove_overhang};
+use crate::uploaded_turning::{_groove_owned, _sharp_external_corners, groove_overhang};
 
 pub const RELIEF_CAPABILITY: &str = "relief_groove_v1";
 pub const CENTRE_CAPABILITY: &str = "centre_hole_standard_v1";
@@ -792,6 +792,230 @@ pub fn _finisher_reaches(
     false
 }
 
+/// Pre-validate whether a DIN 509 Form E relief groove can physically be cut at the given
+/// `internal_corner_radius` deviation using the exact same geometric and tooling fit checks as
+/// `corner_relief_grooves` + `_groove`.
+pub fn relief_groove_availability(
+    deviation: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    blades: &[JsonMap<String, Value>],
+) -> (bool, Option<String>) {
+    let by_id: BTreeMap<&str, &JsonMap<String, Value>> = features
+        .iter()
+        .filter_map(|f| {
+            let id = f_id(f);
+            if id.is_empty() {
+                None
+            } else {
+                Some((id, f))
+            }
+        })
+        .collect();
+    let dev_fid = deviation
+        .get("feature_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let src_ids: Vec<&str> = deviation
+        .get("source_feature_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut ref_feats: Vec<&JsonMap<String, Value>> = Vec::new();
+    if let Some(&f) = by_id.get(dev_fid) {
+        ref_feats.push(f);
+    }
+    for id in &src_ids {
+        if let Some(&f) = by_id.get(id) {
+            if !ref_feats.iter().any(|r| std::ptr::eq(*r, f)) {
+                ref_feats.push(f);
+            }
+        }
+    }
+
+    // 1. Existing concave fillet arc (e.g., R0.2 ID bore fillet accepted at R0.4).
+    if let Some(arc_f) = ref_feats.iter().copied().find(|f| {
+        f.get("profile_kind").and_then(Value::as_str) == Some("arc")
+            && val_f64(f.get("sweep_rad")).is_some_and(|s| s < 0.0)
+    }) {
+        if arc_f.get("side").and_then(Value::as_str) == Some("id") {
+            return (
+                false,
+                Some("Relief grooves are not supported on existing small bore fillets.".to_string()),
+            );
+        }
+        return (
+            false,
+            Some("Relief grooves are not supported on existing concave fillets.".to_string()),
+        );
+    }
+
+    // 2. Internal bore corner.
+    if ref_feats
+        .iter()
+        .any(|f| f.get("side").and_then(Value::as_str) == Some("id"))
+    {
+        return (
+            false,
+            Some(
+                "Relief grooves are only supported on external cylinder-to-shoulder corners, not internal bore corners."
+                    .to_string(),
+            ),
+        );
+    }
+
+    // 3. Groove bottom corner.
+    let owned = _groove_owned(features);
+    if (!dev_fid.is_empty() && owned.contains(dev_fid))
+        || (!src_ids.is_empty() && src_ids.iter().all(|id| owned.contains(*id)))
+    {
+        return (
+            false,
+            Some("Relief grooves are not supported on groove bottom corners.".to_string()),
+        );
+    }
+
+    // 4. Locate matching sharp external corner in `_sharp_external_corners(features)`.
+    let sharp = _sharp_external_corners(features);
+    let cz = val_f64(deviation.get("corner_z_mm"));
+    let cd = val_f64(deviation.get("corner_diameter_mm"));
+    let matched = sharp
+        .iter()
+        .find(|(a, b, p)| {
+            let id_match = f_id(b) == dev_fid
+                || (src_ids.len() == 2
+                    && ((f_id(a) == src_ids[0] && f_id(b) == src_ids[1])
+                        || (f_id(a) == src_ids[1] && f_id(b) == src_ids[0])));
+            if !id_match {
+                return false;
+            }
+            let z_ok = cz.is_none_or(|z| (p.0 - z).abs() <= 1e-3);
+            let d_ok = cd.is_none_or(|d| (2.0 * p.1 - d).abs() <= 1e-3);
+            z_ok && d_ok
+        })
+        .or_else(|| sharp.iter().find(|(_a, b, _p)| f_id(b) == dev_fid));
+
+    let Some((a, b, point)) = matched else {
+        return (
+            false,
+            Some(
+                "Relief grooves are only supported on sharp external cylinder-to-shoulder corners."
+                    .to_string(),
+            ),
+        );
+    };
+
+    // 5. Must be between a flat external cylinder and a flat radial shoulder face.
+    let pair = [a, b];
+    let cylinder = pair.iter().copied().find(|f| {
+        f.get("side").and_then(Value::as_str) == Some("od")
+            && f.get("kind").and_then(Value::as_str) == Some("cylinder")
+            && _flat(f, 1)
+    });
+    let wall = pair
+        .iter()
+        .copied()
+        .find(|f| f.get("side").and_then(Value::as_str) == Some("radial_wall") && _flat(f, 0));
+    let (Some(cylinder), Some(_wall)) = (cylinder, wall) else {
+        return (
+            false,
+            Some(format!(
+                "The corner at Z{}, diameter {} mm is not between an external cylinder and a shoulder face; a relief groove is only possible there.",
+                fmt_g(py_round(point.0, 4)),
+                fmt_g(py_round(2.0 * point.1, 4)),
+            )),
+        );
+    };
+
+    // 6. Compatible external grooving blade must exist for DIN 509 Form E dimensions.
+    let diameter = 2.0 * point.1;
+    let din = din509_form_e(diameter);
+    let din_w = val_f64(din.get("width_mm")).unwrap_or(0.0);
+    let din_d = val_f64(din.get("depth_mm")).unwrap_or(0.0);
+    let Some(blade) = _blade_for(blades, din_w, din_d) else {
+        return (
+            false,
+            Some(format!(
+                "No external grooving blade can cut the {} x {} mm relief groove at diameter {} mm.",
+                fmt_g(py_round(din_w, 4)),
+                fmt_g(py_round(din_d, 4)),
+                fmt_g(py_round(diameter, 4)),
+            )),
+        );
+    };
+    let blade_w = val_f64(blade.get("groove_width_mm")).unwrap_or(0.0);
+    let width = din_w.max(blade_w);
+
+    // 7. Adjacent cylinder length must exceed the required relief groove width (exact `_groove` check).
+    let z_wall = point.0;
+    let other: Vec<f64> = pts_zr(cylinder)
+        .into_iter()
+        .map(|p| p.0)
+        .filter(|&pz| (pz - z_wall).abs() > 1e-7)
+        .collect();
+    let length = if let Some(&first) = other.first() {
+        (first - z_wall).abs()
+    } else {
+        0.0
+    };
+    if width >= length - 1e-6 {
+        return (
+            false,
+            Some(format!(
+                "The cylinder at diameter {} mm is {} mm long; a {} mm relief groove does not fit.",
+                fmt_g(py_round(diameter, 4)),
+                fmt_g(py_round(length, 4)),
+                fmt_g(py_round(width, 4)),
+            )),
+        );
+    }
+
+    (true, None)
+}
+
+/// Annotate every `internal_corner_radius` deviation in `deviations` with
+/// `relief_groove_available` (bool) and `relief_groove_unavailable_reason` (string | null).
+pub fn annotate_corner_relief_availability(
+    deviations: &mut [JsonMap<String, Value>],
+    features: &[JsonMap<String, Value>],
+    blades: &[JsonMap<String, Value>],
+) {
+    for dev in deviations.iter_mut() {
+        if dev.get("kind").and_then(Value::as_str) != Some("internal_corner_radius") {
+            continue;
+        }
+        let (avail, reason) = relief_groove_availability(dev, features, blades);
+        dev.insert("relief_groove_available".to_string(), Value::Bool(avail));
+        dev.insert(
+            "relief_groove_unavailable_reason".to_string(),
+            reason.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+}
+
+/// Annotate `internal_corner_radius` deviations inside a `Value::Array` slice.
+pub fn annotate_corner_relief_availability_values(
+    deviations: &mut [Value],
+    features: &[JsonMap<String, Value>],
+    blades: &[JsonMap<String, Value>],
+) {
+    for val in deviations.iter_mut() {
+        let Some(dev) = val.as_object_mut() else {
+            continue;
+        };
+        if dev.get("kind").and_then(Value::as_str) != Some("internal_corner_radius") {
+            continue;
+        }
+        let (avail, reason) = relief_groove_availability(dev, features, blades);
+        dev.insert("relief_groove_available".to_string(), Value::Bool(avail));
+        dev.insert(
+            "relief_groove_unavailable_reason".to_string(),
+            reason.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+}
+
 // py: lathe_cam/part_grooves.py::unmatched_relief_choices @ f5e3b1f9d977
 pub fn unmatched_relief_choices(
     features: &[JsonMap<String, Value>],
@@ -801,11 +1025,25 @@ pub fn unmatched_relief_choices(
         .into_iter()
         .map(|(_a, b, _p)| f_id(&b).to_string())
         .collect();
+    // Known ID / concave-fillet features are NOT stale/unknown IDs: let `corner_relief_grooves`
+    // report an explicit `relief_groove_not_possible` reason instead of an ambiguous
+    // `corner_choice_not_applied` warning.
+    let explicit_unsupported: BTreeSet<String> = features
+        .iter()
+        .filter(|f| {
+            f.get("side").and_then(Value::as_str) == Some("id")
+                || (f.get("profile_kind").and_then(Value::as_str) == Some("arc")
+                    && val_f64(f.get("sweep_rad")).is_some_and(|s| s < 0.0))
+        })
+        .map(|f| f_id(f).to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
     choices
         .iter()
         .filter(|c| {
             c.get("choice").and_then(Value::as_str) == Some("relief_groove")
                 && !corners.contains(f_id(c))
+                && !explicit_unsupported.contains(f_id(c))
         })
         .cloned()
         .collect()
@@ -832,6 +1070,27 @@ pub fn corner_relief_grooves(
     let mut grooves: Vec<JsonMap<String, Value>> = Vec::new();
     for feature_id in wanted {
         let Some((a, b, point)) = corners.get(&feature_id) else {
+            if let Some(feat) = features.iter().find(|f| f_id(f) == feature_id) {
+                let is_concave_arc = feat.get("profile_kind").and_then(Value::as_str) == Some("arc")
+                    && val_f64(feat.get("sweep_rad")).is_some_and(|s| s < 0.0);
+                let is_id = feat.get("side").and_then(Value::as_str) == Some("id");
+                if is_concave_arc || is_id {
+                    let msg = if is_concave_arc && is_id {
+                        "Relief grooves are not supported on existing small bore fillets."
+                    } else if is_concave_arc {
+                        "Relief grooves are not supported on existing concave fillets."
+                    } else {
+                        "Relief grooves are only supported on external cylinder-to-shoulder corners, not internal bore corners."
+                    };
+                    return Err(GrooveError::new(
+                        msg,
+                        Some("relief_groove_not_possible"),
+                        vec![feature_id],
+                        None,
+                        None,
+                    ));
+                }
+            }
             return Err(GrooveError::new(
                 format!("The corner {feature_id} is not a sharp inside corner of this part."),
                 Some("invalid_request"),
@@ -2211,8 +2470,13 @@ pub fn attach_corner_geometry(
                         .filter_map(Value::as_str)
                         .map(|fid| raw.get(fid).cloned().unwrap_or_else(|| fid.to_string()))
                         .collect();
-                    let (face_ids, edge_ids) =
-                        index.geometry_of(Some(&ids), Some("profile_corner_tool_unavailable"));
+                    let use_final =
+                        row.get("setup_id").and_then(Value::as_str) == Some("second_setup");
+                    let (face_ids, edge_ids) = index.geometry_of_row(
+                        Some(&ids),
+                        Some("profile_corner_tool_unavailable"),
+                        use_final,
+                    );
                     row.insert(
                         "face_ids".to_string(),
                         Value::Array(face_ids.into_iter().map(Value::from).collect()),
@@ -3042,5 +3306,175 @@ pub fn name_ring_changes(result: &mut JsonMap<String, Value>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod relief_availability_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map_from(v: Value) -> JsonMap<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn standard_od_blade_3mm() -> Vec<JsonMap<String, Value>> {
+        vec![map_from(json!({
+            "assembly_id": "groove_ext_3mm",
+            "role": "groove_external",
+            "groove_width_mm": 3.0,
+            "max_groove_depth_mm": 10.0,
+            "nose_radius_mm": 0.2,
+            "materials": ["steel", "stainless", "aluminium"]
+        }))]
+    }
+
+    #[test]
+    fn pt012494_short_od_cylinder_1p3mm_flags_relief_groove_unavailable_with_clear_reason() {
+        crate::init_runtime_hooks();
+        // PT-012494 scenario: Ø33 mm (R16.5) cylinder only 1.3 mm long meeting a shoulder wall.
+        let features = vec![
+            map_from(json!({
+                "feature_id": "profile:section:0:1",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "profile_kind": "line",
+                "side": "od",
+                "points_zr": [[0.0, 16.5], [-1.3, 16.5]]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:2",
+                "recognition": "recognized",
+                "kind": "face",
+                "profile_kind": "line",
+                "side": "radial_wall",
+                "points_zr": [[-1.3, 16.5], [-1.3, 22.0]]
+            })),
+        ];
+        let mut devs = vec![map_from(json!({
+            "feature_id": "profile:section:0:2",
+            "kind": "internal_corner_radius",
+            "radius_mm": 0.2,
+            "allowance_mm": 0.4,
+            "source_feature_ids": ["profile:section:0:1", "profile:section:0:2"],
+            "corner_z_mm": -1.3,
+            "corner_diameter_mm": 33.0
+        }))];
+        annotate_corner_relief_availability(&mut devs, &features, &standard_od_blade_3mm());
+        assert_eq!(devs[0].get("relief_groove_available"), Some(&Value::Bool(false)));
+        let reason = devs[0]
+            .get("relief_groove_unavailable_reason")
+            .and_then(Value::as_str)
+            .expect("expected plain-English reason");
+        assert_eq!(
+            reason,
+            "The cylinder at diameter 33 mm is 1.3 mm long; a 3 mm relief groove does not fit."
+        );
+    }
+
+    #[test]
+    fn genuine_long_od_shoulder_flags_relief_groove_available_true() {
+        crate::init_runtime_hooks();
+        let features = vec![
+            map_from(json!({
+                "feature_id": "profile:section:0:1",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "profile_kind": "line",
+                "side": "od",
+                "points_zr": [[0.0, 16.5], [-15.0, 16.5]]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:2",
+                "recognition": "recognized",
+                "kind": "face",
+                "profile_kind": "line",
+                "side": "radial_wall",
+                "points_zr": [[-15.0, 16.5], [-15.0, 22.0]]
+            })),
+        ];
+        let mut devs = vec![map_from(json!({
+            "feature_id": "profile:section:0:2",
+            "kind": "internal_corner_radius",
+            "radius_mm": 0.4,
+            "allowance_mm": 0.4,
+            "source_feature_ids": ["profile:section:0:1", "profile:section:0:2"],
+            "corner_z_mm": -15.0,
+            "corner_diameter_mm": 33.0
+        }))];
+        annotate_corner_relief_availability(&mut devs, &features, &standard_od_blade_3mm());
+        assert_eq!(devs[0].get("relief_groove_available"), Some(&Value::Bool(true)));
+        assert_eq!(
+            devs[0].get("relief_groove_unavailable_reason"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[test]
+    fn pt012506_r02_id_bore_fillet_flags_relief_groove_unavailable_and_rejects_relief_choice_cleanly() {
+        crate::init_runtime_hooks();
+        let features = vec![
+            map_from(json!({
+                "feature_id": "profile:section:0:10",
+                "recognition": "recognized",
+                "kind": "face",
+                "profile_kind": "line",
+                "side": "radial_wall",
+                "points_zr": [[-10.0, 5.0], [-10.0, 9.8]]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:11",
+                "recognition": "recognized",
+                "kind": "fillet",
+                "profile_kind": "arc",
+                "side": "id",
+                "center_zr_mm": [-9.8, 9.8],
+                "radius_mm": 0.2,
+                "sweep_rad": -std::f64::consts::FRAC_PI_2,
+                "points_zr": [[-10.0, 9.8], [-9.8, 10.0]]
+            })),
+            map_from(json!({
+                "feature_id": "profile:section:0:12",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "profile_kind": "line",
+                "side": "id",
+                "points_zr": [[-9.8, 10.0], [0.0, 10.0]]
+            })),
+        ];
+        let mut devs = vec![map_from(json!({
+            "feature_id": "profile:section:0:11",
+            "kind": "internal_corner_radius",
+            "radius_mm": 0.4,
+            "allowance_mm": 0.4,
+            "source_feature_ids": ["profile:section:0:10", "profile:section:0:11", "profile:section:0:12"],
+            "corner_z_mm": -10.0,
+            "corner_diameter_mm": 20.0
+        }))];
+        let blades = standard_od_blade_3mm();
+        annotate_corner_relief_availability(&mut devs, &features, &blades);
+        assert_eq!(devs[0].get("relief_groove_available"), Some(&Value::Bool(false)));
+        assert_eq!(
+            devs[0]
+                .get("relief_groove_unavailable_reason")
+                .and_then(Value::as_str),
+            Some("Relief grooves are not supported on existing small bore fillets.")
+        );
+
+        // Explicit relief_groove choice on this bore fillet is NOT treated as an ambiguous stale ID.
+        let choices = vec![map_from(json!({
+            "feature_id": "profile:section:0:11",
+            "choice": "relief_groove"
+        }))];
+        assert!(
+            unmatched_relief_choices(&features, &choices).is_empty(),
+            "known ID bore fillet must not be dropped ambiguously as corner_choice_not_applied"
+        );
+        let err = corner_relief_grooves(&features, &choices, &blades).unwrap_err();
+        assert_eq!(err.code, "relief_groove_not_possible");
+        assert_eq!(
+            err.message,
+            "Relief grooves are not supported on existing small bore fillets."
+        );
     }
 }

@@ -16,7 +16,9 @@ use crate::axial_holes::{socket_back_zone, TOLERANCE_GRADES};
 use crate::boss_features::boss_blocker_values;
 use crate::cam_contracts::StockRef;
 use crate::cam_resources::{identity, ManufacturingResources, MotionPoint, ToolContract};
-use crate::corner_deviations::{compare_corner_deviations, corner_options};
+use crate::corner_deviations::{
+    compare_corner_deviations, concave_fillet_corner_spec, corner_options, public_deviations,
+};
 use crate::cutting_data::iso_h_hardness;
 use crate::eccentric::{choose_method, disc_feature};
 use crate::fast_check::{fixture_hit, FastCheckError};
@@ -3037,268 +3039,56 @@ pub fn _run(
         }
     }
 
-    // When an OD concave arc fillet (e.g. R0.2 mm in Setup 2 where no partoff arc-blade exists)
-    // was assigned a finisher whose nose radius exceeds the fillet radius, upgrade that op to a
-    // compatible smaller-nose OD finisher from the real crib / enabled catalogue (e.g. VBMT160402
-    // R0.2 in the owned SVUBR holder) so exact arc profiling succeeds without violating the nose
-    // radius bound.
-    {
-        let mat_val = Value::String(material.clone());
-        let arc_fids: IndexMap<String, f64> = features
-            .iter()
-            .filter_map(|f| {
-                if f.get("side").and_then(Value::as_str) != Some("od")
-                    || f.get("profile_kind").and_then(Value::as_str) != Some("arc")
-                    || !val_f64(f.get("sweep_rad")).is_some_and(|s| s < 0.0)
-                {
-                    return None;
-                }
-                let fid = f.get("feature_id")?.as_str()?.to_string();
-                let r = val_f64(f.get("radius_mm"))?;
-                Some((fid, r))
-            })
-            .collect();
-        if !arc_fids.is_empty() {
-            // Also record OD features directly adjacent to each concave arc so that when a concave
-            // fillet requires a smaller-nose finisher (e.g. VBMT160402 R0.2), the adjacent chamfer /
-            // cylinder finishing pass uses the same smaller-nose finisher instead of clipping the
-            // R0.2 corner with an R0.4 nose.
-            let mut adj_arc_radius: IndexMap<String, f64> = IndexMap::new();
-            for f in &features {
-                let Some(fid) = f.get("feature_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if arc_fids.contains_key(fid)
-                    || !matches!(
-                        f.get("side").and_then(Value::as_str),
-                        Some("od" | "radial_wall")
-                    )
-                {
-                    continue;
-                }
-                let fpts = points_zr_of(f);
-                if fpts.is_empty() {
-                    continue;
-                }
-                let f_ends = [fpts[0], *fpts.last().unwrap()];
-                let mut min_adj_r: Option<f64> = None;
-                for other in &features {
-                    let Some(ofid) = other.get("feature_id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(&ar) = arc_fids.get(ofid) else {
-                        continue;
-                    };
-                    let opts_pts = points_zr_of(other);
-                    if opts_pts.is_empty() {
-                        continue;
-                    }
-                    let o_ends = [opts_pts[0], *opts_pts.last().unwrap()];
-                    let touches = f_ends.iter().any(|p| {
-                        o_ends
-                            .iter()
-                            .any(|q| (p.0 - q.0).hypot(p.1 - q.1) <= 1e-5)
-                    });
-                    if touches {
-                        min_adj_r = Some(min_adj_r.map_or(ar, |m| m.min(ar)));
-                    }
-                }
-                if let Some(ar) = min_adj_r {
-                    adj_arc_radius.insert(fid.to_string(), ar);
-                }
-            }
-            let cfg_tools = config.get("tools").and_then(Value::as_object);
-            let row_roles: IndexMap<String, String> = tool_rows(&machine)?
-                .into_iter()
-                .filter_map(|r| {
-                    Some((
-                        r.get("assembly_id")?.as_str()?.to_string(),
-                        r.get("role")?.as_str()?.to_string(),
-                    ))
-                })
-                .collect();
-            let mut candidates_cache: Option<Vec<JsonMap<String, Value>>> = None;
-            let mut added_tools: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
-            let mut missing_fillet: Option<(String, f64, f64)> = None;
-            if let Some(Value::Array(ops)) = planned.get_mut("operations") {
-                let mut keep: Vec<bool> = vec![true; ops.len()];
-                for (idx, op_val) in ops.iter_mut().enumerate() {
-                    let Some(op) = op_val.as_object_mut() else {
-                        continue;
-                    };
-                    if op.get("strategy").and_then(Value::as_str) != Some("profile") {
-                        continue;
-                    }
-                    let mut op_fids: Vec<&str> = Vec::new();
-                    if let Some(fid) = op.get("feature_id").and_then(Value::as_str) {
-                        op_fids.push(fid);
-                    }
-                    for list_key in ["feature_ids", "covered_feature_ids", "profile_feature_ids"] {
-                        if let Some(arr) = op.get(list_key).and_then(Value::as_array) {
-                            for v in arr {
-                                if let Some(s) = v.as_str() {
-                                    if !op_fids.contains(&s) {
-                                        op_fids.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if op_fids.is_empty() {
-                        continue;
-                    }
-                    let fid = op_fids[0];
-                    let is_arc_itself = op_fids.iter().any(|id| arc_fids.contains_key(*id));
-                    let fillet_r = op_fids
-                        .iter()
-                        .filter_map(|id| {
-                            arc_fids
-                                .get(*id)
-                                .copied()
-                                .or_else(|| adj_arc_radius.get(*id).copied())
-                        })
-                        .reduce(f64::min);
-                    let Some(fillet_r) = fillet_r else {
-                        continue;
-                    };
-                    let Some(cur_tid) = op.get("tool_id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    // Only upgrade od_finish tools on adjacent non-arc segments (keep roughing bars).
-                    if !is_arc_itself {
-                        let is_od_finish = row_roles.get(cur_tid).map(String::as_str)
-                            == Some("od_finish")
-                            || op.get("cutting_role").and_then(Value::as_str) == Some("od_finish")
-                            || op.get("operation_kind").and_then(Value::as_str) == Some("od_finish")
-                            || op.get("finish_only").and_then(Value::as_bool) == Some(true);
-                        if !is_od_finish {
-                            continue;
-                        }
-                    }
-                    let cur_nose = cfg_tools
-                        .and_then(|ct| ct.get(cur_tid))
-                        .and_then(Value::as_object)
-                        .and_then(|t| val_f64(_quantity(t, "nose_radius_mm").as_ref()))
-                        .unwrap_or(0.0);
-                    if cur_nose <= fillet_r + 1e-9 {
-                        continue;
-                    }
-                    if candidates_cache.is_none() {
-                        let mut cands = crate::uploaded_turning::_candidates(
-                            &config,
-                            &machine,
-                            "od_finish",
-                            &mat_val,
-                        )?;
-                        cands.sort_by_key(|t| {
-                            (
-                                crate::tool_availability::tier_rank(Some(t)),
-                                _quantity(t, "hand").and_then(|v| v.as_str().map(String::from))
-                                    == Some("left_hand".to_string()),
-                            )
-                        });
-                        candidates_cache = Some(cands);
-                    }
-                    let best = candidates_cache.as_ref().and_then(|cands| {
-                        cands.iter().find(|t| {
-                            val_f64(_quantity(t, "nose_radius_mm").as_ref())
-                                .is_some_and(|nr| nr > 0.0 && nr <= fillet_r + 1e-9)
-                        })
-                    });
-                    let Some(best_tool) = best else {
-                        if is_arc_itself {
-                            missing_fillet = Some((fid.to_string(), fillet_r, cur_nose));
-                            break;
-                        }
-                        continue;
-                    };
-                    let Some(best_aid) = best_tool.get("assembly_id").and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let best_nose =
-                        val_f64(_quantity(best_tool, "nose_radius_mm").as_ref()).unwrap_or(0.0);
-                    let margin = fillet_r - best_nose;
-                    let is_finish_only =
-                        op.get("finish_only").and_then(Value::as_bool) == Some(true);
-                    let cur_leave = val_f64(
-                        op.get("cutting")
-                            .and_then(|c| c.get("finish_allowance_mm"))
-                            .or_else(|| op.get("finish_allowance_mm")),
-                    )
-                    .unwrap_or(0.0);
-                    if is_arc_itself && !is_finish_only && cur_leave > 0.0 && margin <= 1e-9 {
-                        // Equal-radius nose finishes this concave arc at a stationary centre;
-                        // positive roughing allowance makes the cavity smaller than the nose.
-                        keep[idx] = false;
-                        continue;
-                    }
-                    if is_arc_itself && !is_finish_only && cur_leave >= margin && margin > 1e-9 {
-                        let new_leave = (margin / 2.0).min(cur_leave);
-                        if let Some(Value::Object(cut)) = op.get_mut("cutting") {
-                            cut.insert("finish_allowance_mm".to_string(), Value::from(new_leave));
-                        } else {
-                            op.insert("finish_allowance_mm".to_string(), Value::from(new_leave));
-                        }
-                    }
-                    op.insert("tool_id".to_string(), Value::String(best_aid.to_string()));
-                    added_tools.insert(best_aid.to_string(), best_tool.clone());
-                }
-                let mut i = 0;
-                ops.retain(|_| {
-                    let k = keep[i];
-                    i += 1;
-                    k
-                });
-            }
-            if let Some((fid, fillet_r, cur_nose)) = missing_fillet {
-                let mut vals = JsonMap::new();
-                vals.insert("required_nose_radius_mm".to_string(), Value::from(fillet_r));
-                vals.insert("available_min_nose_radius_mm".to_string(), Value::from(cur_nose));
-                _block(
-                    result,
-                    "profile_corner_tool_unavailable",
-                    Some(&format!(
-                        "Concave fillet radius {} mm is smaller than insert nose radius {} mm.",
-                        fmt_g(fillet_r),
-                        fmt_g(cur_nose),
-                    )),
-                    &[fid],
-                    Some("concave_fillet_nose_radius_unavailable"),
-                    Some(&Value::Object(vals)),
-                    Some("od_finish"),
-                )?;
-                if let Some(slot) = tolerance_out.as_deref_mut() {
-                    *slot = state;
-                }
-                if let Some((idx_slot, fid_slot, _)) = issue_geometry_out.as_mut() {
-                    **idx_slot = Some(owned_index);
-                    **fid_slot = feature_id_map_local;
-                }
-                return Ok(());
-            }
-            if !added_tools.is_empty() {
-                let existing: BTreeSet<String> = planned
-                    .get("selected_tools")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| {
-                        v.as_object()?
-                            .get("assembly_id")?
-                            .as_str()
-                            .map(String::from)
-                    })
-                    .collect();
-                if let Some(Value::Array(sel)) = planned.get_mut("selected_tools") {
-                    for (aid, tool) in added_tools {
-                        if !existing.contains(&aid) {
-                            sel.push(Value::Object(tool));
-                        }
-                    }
-                }
-            }
+    // When an OD or ID concave arc fillet (e.g. R0.2 mm OD fillet in Setup 2, or R0.2 mm ID bore
+    // fillet like PT-012506) was assigned a tool whose nose radius exceeds the fillet radius:
+    // 1. First try to upgrade to a compatible smaller-nose tool from the real crib / enabled
+    //    catalogue (`od_finish` for OD, `bore` for ID — e.g. VBMT160402 / CCMT060202 / CCGT060202).
+    // 2. If no smaller-nose tool is available/selected in the active pool, and the request permits
+    //    the larger insert nose radius (`!strict && cur_nose <= internal_corner_radius_max_mm`),
+    //    accept the larger standard insert nose radius cleanly: record a source-bound
+    //    `internal_corner_radius` deviation spec, mark the finishing op with
+    //    `accepted_concave_nose_radius_mm`, and drop any roughing pass on the arc so
+    //    `turning_strategies::plan_arc_profile` adapts the arc without crashing.
+    if let Some((fid, fillet_r, cur_nose, arc_side)) = upgrade_or_accept_concave_fillets(
+        &mut planned,
+        &features,
+        &config,
+        &machine,
+        &plan_material,
+        &options,
+    )? {
+        let mut vals = JsonMap::new();
+        vals.insert("required_nose_radius_mm".to_string(), Value::from(fillet_r));
+        vals.insert(
+            "available_min_nose_radius_mm".to_string(),
+            Value::from(cur_nose),
+        );
+        let role = if arc_side == "id" {
+            "bore"
+        } else {
+            "od_finish"
+        };
+        _block(
+            result,
+            "profile_corner_tool_unavailable",
+            Some(&format!(
+                "Concave fillet radius {} mm is smaller than insert nose radius {} mm.",
+                fmt_g(fillet_r),
+                fmt_g(cur_nose),
+            )),
+            &[fid],
+            Some("concave_fillet_nose_radius_unavailable"),
+            Some(&Value::Object(vals)),
+            Some(role),
+        )?;
+        if let Some(slot) = tolerance_out.as_deref_mut() {
+            *slot = state;
         }
+        if let Some((idx_slot, fid_slot, _)) = issue_geometry_out.as_mut() {
+            **idx_slot = Some(owned_index);
+            **fid_slot = feature_id_map_local;
+        }
+        return Ok(());
     }
 
     _face_holder_quality(result, &planned, &machine)?;
@@ -3306,6 +3096,15 @@ pub fn _run(
         for d in devs {
             push_json_array_item(result, "deviations", d.clone());
         }
+    }
+    if let Some(Value::Array(devs)) = result.get_mut("deviations") {
+        let m_rows = tool_rows(&machine)?;
+        let relief_blades = crate::part_grooves::groove_blades(&m_rows, &plan_material);
+        crate::part_grooves::annotate_corner_relief_availability_values(
+            devs,
+            &features,
+            &relief_blades,
+        );
     }
 
     if !part_grooves.is_empty() {
@@ -5962,6 +5761,35 @@ pub fn _run(
                         if let Some((_, _, ff_slot)) = issue_geometry_out.as_mut() {
                             **ff_slot = final_faces_local;
                         }
+                        if let Some(Value::Array(devs)) = result.get_mut("deviations") {
+                            let m_rows = tool_rows(&machine)?;
+                            let relief_blades =
+                                crate::part_grooves::groove_blades(&m_rows, &plan_material);
+                            for dv in devs.iter_mut() {
+                                if let Some(d) = dv.as_object_mut() {
+                                    if d.get("setup_id").and_then(Value::as_str)
+                                        == Some("second_setup")
+                                        && d.get("kind").and_then(Value::as_str)
+                                            == Some("internal_corner_radius")
+                                    {
+                                        let (avail, reason) =
+                                            crate::part_grooves::relief_groove_availability(
+                                                d,
+                                                &sp.final_features,
+                                                &relief_blades,
+                                            );
+                                        d.insert(
+                                            "relief_groove_available".to_string(),
+                                            Value::Bool(avail),
+                                        );
+                                        d.insert(
+                                            "relief_groove_unavailable_reason".to_string(),
+                                            reason.map(Value::String).unwrap_or(Value::Null),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         _append_setup_2_view(result, side, output_dir);
                         let has_blks = result
                             .get("blockers")
@@ -8050,6 +7878,29 @@ pub fn _run(
             if let Some((_, _, ff_slot)) = issue_geometry_out.as_mut() {
                 **ff_slot = final_faces_local;
             }
+            if let Some(Value::Array(devs)) = result.get_mut("deviations") {
+                let m_rows = tool_rows(&machine)?;
+                let relief_blades = crate::part_grooves::groove_blades(&m_rows, &plan_material);
+                for dv in devs.iter_mut() {
+                    if let Some(d) = dv.as_object_mut() {
+                        if d.get("setup_id").and_then(Value::as_str) == Some("second_setup")
+                            && d.get("kind").and_then(Value::as_str)
+                                == Some("internal_corner_radius")
+                        {
+                            let (avail, reason) = crate::part_grooves::relief_groove_availability(
+                                d,
+                                &sp.final_features,
+                                &relief_blades,
+                            );
+                            d.insert("relief_groove_available".to_string(), Value::Bool(avail));
+                            d.insert(
+                                "relief_groove_unavailable_reason".to_string(),
+                                reason.map(Value::String).unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+            }
             if !ok2 {
                 result.insert("verdict".to_string(), Value::String("blocked".to_string()));
                 if let Some(slot) = tolerance_out.as_deref_mut() {
@@ -8203,6 +8054,516 @@ pub(crate) fn build_off_axis_thread_nonturning_row(
     nt_row
 }
 
+/// Upgrade profile ops covering OD or ID concave arc fillets to a compatible smaller-nose tool
+/// (e.g. R0.2 VBMT160402 / CCMT060202 / CCGT060202) when available, or cleanly accept the larger
+/// standard insert nose radius (recording a source-bound `internal_corner_radius` deviation spec
+/// and marking the finish op with `accepted_concave_nose_radius_mm`) when no smaller insert is
+/// available and the request allows it (`!strict && cur_nose <= internal_corner_radius_max_mm`).
+///
+/// Returns `Ok(Some((feature_id, fillet_r, cur_nose, side)))` only when no smaller tool is
+/// available AND the larger nose radius cannot be accepted.
+pub(crate) fn upgrade_or_accept_concave_fillets(
+    planned: &mut JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    config: &JsonMap<String, Value>,
+    machine: &JsonMap<String, Value>,
+    material: &Value,
+    options: &JsonMap<String, Value>,
+) -> ScResult<Option<(String, f64, f64, String)>> {
+    let arc_fids: IndexMap<String, (f64, String)> = features
+        .iter()
+        .filter_map(|f| {
+            let side = f.get("side").and_then(Value::as_str)?;
+            if !matches!(side, "od" | "id")
+                || f.get("profile_kind").and_then(Value::as_str) != Some("arc")
+                || !val_f64(f.get("sweep_rad")).is_some_and(|s| s < 0.0)
+            {
+                return None;
+            }
+            let fid = f.get("feature_id")?.as_str()?.to_string();
+            let r = val_f64(f.get("radius_mm")).filter(|&r| r > 0.0)?;
+            Some((fid, (r, side.to_string())))
+        })
+        .collect();
+    if arc_fids.is_empty() {
+        return Ok(None);
+    }
+
+    let feat_by_id: IndexMap<String, &JsonMap<String, Value>> = features
+        .iter()
+        .filter_map(|f| Some((f.get("feature_id")?.as_str()?.to_string(), f)))
+        .collect();
+
+    // Record OD / ID features directly adjacent to each concave arc so that when a concave fillet
+    // upgrades to a smaller-nose finisher, the adjacent finishing pass uses the same insert.
+    let mut adj_arc_radius: IndexMap<String, (f64, String)> = IndexMap::new();
+    for f in features {
+        let Some(fid) = f.get("feature_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if arc_fids.contains_key(fid) {
+            continue;
+        }
+        let Some(fside) = f.get("side").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(fside, "od" | "id" | "radial_wall") {
+            continue;
+        }
+        let fpts = points_zr_of(f);
+        if fpts.is_empty() {
+            continue;
+        }
+        let f_ends = [fpts[0], *fpts.last().unwrap()];
+        let mut min_adj: Option<(f64, String)> = None;
+        for other in features {
+            let Some(ofid) = other.get("feature_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((ar, aside)) = arc_fids.get(ofid) else {
+                continue;
+            };
+            if fside != aside.as_str() && fside != "radial_wall" {
+                continue;
+            }
+            let opts_pts = points_zr_of(other);
+            if opts_pts.is_empty() {
+                continue;
+            }
+            let o_ends = [opts_pts[0], *opts_pts.last().unwrap()];
+            let touches = f_ends
+                .iter()
+                .any(|p| o_ends.iter().any(|q| (p.0 - q.0).hypot(p.1 - q.1) <= 1e-5));
+            if touches {
+                min_adj = match min_adj {
+                    Some((m, ms)) if m <= *ar => Some((m, ms)),
+                    _ => Some((*ar, aside.clone())),
+                };
+            }
+        }
+        if let Some(adj) = min_adj {
+            adj_arc_radius.insert(fid.to_string(), adj);
+        }
+    }
+
+    // Compute overall bore axial span for boring-bar reach verification when upgrading ID arcs.
+    let id_z_bounds = features
+        .iter()
+        .filter(|f| {
+            f.get("side").and_then(Value::as_str) == Some("id")
+                && f.get("kind").and_then(Value::as_str) != Some("groove")
+        })
+        .flat_map(points_zr_of)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.0), hi.max(p.0))
+        });
+    let bore_req_reach = if id_z_bounds.0.is_finite() && id_z_bounds.1.is_finite() {
+        (id_z_bounds.1 - id_z_bounds.0) + 2.0
+    } else {
+        0.0
+    };
+
+    let (allowance, strict) = corner_options(options)?;
+    let cfg_tools = config.get("tools").and_then(Value::as_object);
+    let m_rows = tool_rows(machine)?;
+    let rows_by_id: IndexMap<String, JsonMap<String, Value>> = m_rows
+        .iter()
+        .filter_map(|r| Some((r.get("assembly_id")?.as_str()?.to_string(), r.clone())))
+        .collect();
+    let mut od_candidates_cache: Option<Vec<JsonMap<String, Value>>> = None;
+    let mut id_candidates_cache: Option<Vec<JsonMap<String, Value>>> = None;
+    let mut added_tools: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    let mut accepted_specs: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
+    let mut missing_fillet: Option<(String, f64, f64, String)> = None;
+
+    if let Some(Value::Array(ops)) = planned.get_mut("operations") {
+        let mut keep: Vec<bool> = vec![true; ops.len()];
+        for (idx, op_val) in ops.iter_mut().enumerate() {
+            let Some(op) = op_val.as_object_mut() else {
+                continue;
+            };
+            if op.get("strategy").and_then(Value::as_str) != Some("profile") {
+                continue;
+            }
+            let mut op_fids: Vec<&str> = Vec::new();
+            if let Some(fid) = op.get("feature_id").and_then(Value::as_str) {
+                op_fids.push(fid);
+            }
+            for list_key in ["feature_ids", "covered_feature_ids", "profile_feature_ids"] {
+                if let Some(arr) = op.get(list_key).and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            if !op_fids.contains(&s) {
+                                op_fids.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            if op_fids.is_empty() {
+                continue;
+            }
+            let primary_arc = op_fids
+                .iter()
+                .find_map(|id| arc_fids.get(*id).map(|(r, s)| ((*id).to_string(), *r, s.clone())));
+            let is_arc_itself = primary_arc.is_some();
+            let target_info = op_fids
+                .iter()
+                .filter_map(|id| {
+                    arc_fids
+                        .get(*id)
+                        .cloned()
+                        .or_else(|| adj_arc_radius.get(*id).cloned())
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((fillet_r, arc_side)) = target_info else {
+                continue;
+            };
+            let fid = primary_arc
+                .as_ref()
+                .map(|(id, _, _)| id.clone())
+                .unwrap_or_else(|| op_fids[0].to_string());
+            let Some(cur_tid) = op
+                .get("tool_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            else {
+                continue;
+            };
+
+            // Only upgrade finish ops on adjacent non-arc segments (keep roughing bars).
+            if !is_arc_itself {
+                if arc_side == "id" {
+                    let is_id_finish =
+                        op.get("operation_kind").and_then(Value::as_str) == Some("id_finish");
+                    if !is_id_finish {
+                        continue;
+                    }
+                } else {
+                    let cur_role = rows_by_id
+                        .get(&cur_tid)
+                        .and_then(|r| r.get("role"))
+                        .and_then(Value::as_str);
+                    let is_od_finish = cur_role == Some("od_finish")
+                        || op.get("cutting_role").and_then(Value::as_str) == Some("od_finish")
+                        || op.get("operation_kind").and_then(Value::as_str) == Some("od_finish")
+                        || op.get("finish_only").and_then(Value::as_bool) == Some(true);
+                    if !is_od_finish {
+                        continue;
+                    }
+                }
+            }
+
+            let cur_tool_obj = cfg_tools.and_then(|ct| ct.get(&cur_tid)).and_then(Value::as_object);
+            let cur_nose = cur_tool_obj
+                .and_then(|t| val_f64(_quantity(t, "nose_radius_mm").as_ref()))
+                .or_else(|| {
+                    rows_by_id
+                        .get(&cur_tid)
+                        .and_then(|r| val_f64(r.get("nose_radius_mm")))
+                })
+                .unwrap_or(0.0);
+            if cur_nose <= fillet_r + 1e-9 {
+                continue;
+            }
+
+            let best: Option<JsonMap<String, Value>> = if arc_side == "id" {
+                if id_candidates_cache.is_none() {
+                    let mut cands =
+                        crate::uploaded_turning::_candidates(config, machine, "bore", material)?;
+                    cands.sort_by_key(|t| {
+                        let aid = t
+                            .get("assembly_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let shank = val_f64(_quantity(t, "shank_diameter_mm").as_ref()).unwrap_or(0.0);
+                        let nose = val_f64(_quantity(t, "nose_radius_mm").as_ref()).unwrap_or(0.0);
+                        (
+                            crate::tool_availability::tier_rank(Some(t)),
+                            aid.starts_with("bore_cat_"),
+                            sc_py::PyFloat(crate::tool_availability::purchase_cost(Some(t))),
+                            sc_py::PyFloat(-shank),
+                            sc_py::PyFloat(nose),
+                            aid,
+                        )
+                    });
+                    id_candidates_cache = Some(cands);
+                }
+                let entry_dia = val_f64(op.get("entry_diameter_mm"));
+                let cur_min_bore =
+                    cur_tool_obj.and_then(|t| val_f64(_quantity(t, "min_bore_mm").as_ref()));
+                let cur_shank =
+                    cur_tool_obj.and_then(|t| val_f64(_quantity(t, "shank_diameter_mm").as_ref()));
+                id_candidates_cache.as_ref().and_then(|cands| {
+                    cands
+                        .iter()
+                        .find(|t| {
+                            let Some(nr) = val_f64(_quantity(t, "nose_radius_mm").as_ref()) else {
+                                return false;
+                            };
+                            if !(nr > 0.0 && nr <= fillet_r + 1e-9) {
+                                return false;
+                            }
+                            let Some(aid) = t.get("assembly_id").and_then(Value::as_str) else {
+                                return false;
+                            };
+                            let Some(row) = rows_by_id.get(aid) else {
+                                return false;
+                            };
+                            let (Some(min_b), Some(reach), Some(shank)) = (
+                                val_f64(_quantity(t, "min_bore_mm").as_ref()),
+                                val_f64(_quantity(t, "reach_mm").as_ref()),
+                                val_f64(_quantity(t, "shank_diameter_mm").as_ref()),
+                            ) else {
+                                return false;
+                            };
+                            if let Some(edia) = entry_dia {
+                                if min_b > edia + 1e-8 || shank >= edia - 1e-8 {
+                                    return false;
+                                }
+                                let nom = crate::iso_tooling::nominal_tool_geometry(row);
+                                let poly: Vec<(f64, f64)> = nom
+                                    .get("cutting_polygon_zr_mm")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|p| {
+                                                let a = p.as_array()?;
+                                                Some((val_f64(a.first())?, val_f64(a.get(1))?))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if poly.is_empty() {
+                                    return false;
+                                }
+                                let r_entry = edia / 2.0;
+                                let max_r =
+                                    poly.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                                let centre = r_entry - max_r - 0.1;
+                                let max_abs = poly
+                                    .iter()
+                                    .map(|p| (centre + p.1).abs())
+                                    .fold(0.0_f64, f64::max);
+                                if max_abs >= r_entry {
+                                    return false;
+                                }
+                            } else {
+                                if cur_min_bore.is_some_and(|cmb| min_b > cmb + 1e-8)
+                                    || cur_shank.is_some_and(|cs| shank > cs + 1e-8)
+                                {
+                                    return false;
+                                }
+                            }
+                            if bore_req_reach > 0.0 {
+                                let max_overhang =
+                                    shank * crate::axial_holes::overhang_ratio(row);
+                                if reach < bore_req_reach - 1e-8
+                                    || max_overhang < bore_req_reach - 1e-8
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .cloned()
+                })
+            } else {
+                if od_candidates_cache.is_none() {
+                    let mut cands = crate::uploaded_turning::_candidates(
+                        config,
+                        machine,
+                        "od_finish",
+                        material,
+                    )?;
+                    cands.sort_by_key(|t| {
+                        (
+                            crate::tool_availability::tier_rank(Some(t)),
+                            _quantity(t, "hand").and_then(|v| v.as_str().map(String::from))
+                                == Some("left_hand".to_string()),
+                        )
+                    });
+                    od_candidates_cache = Some(cands);
+                }
+                od_candidates_cache.as_ref().and_then(|cands| {
+                    cands
+                        .iter()
+                        .find(|t| {
+                            val_f64(_quantity(t, "nose_radius_mm").as_ref())
+                                .is_some_and(|nr| nr > 0.0 && nr <= fillet_r + 1e-9)
+                        })
+                        .cloned()
+                })
+            };
+
+            let is_finish_only = op.get("finish_only").and_then(Value::as_bool) == Some(true);
+            let cur_leave = val_f64(
+                op.get("cutting")
+                    .and_then(|c| c.get("finish_allowance_mm"))
+                    .or_else(|| op.get("finish_allowance_mm")),
+            )
+            .unwrap_or(0.0);
+
+            let Some(best_tool) = best else {
+                if !is_arc_itself {
+                    continue;
+                }
+                // No smaller-nose tool is available in the active crib/catalogue. If the request
+                // allows the larger standard insert nose radius (`!strict && cur_nose <= allowance`),
+                // record a source-bound concave-fillet corner deviation and adapt the finish op
+                // cleanly instead of crashing `plan_arc_profile`.
+                let mut accepted = false;
+                if !strict && cur_nose <= allowance + 1e-9 {
+                    if let (Some(&arc_feat), Some(cur_row)) =
+                        (feat_by_id.get(&fid), rows_by_id.get(&cur_tid))
+                    {
+                        let nominal = crate::iso_tooling::nominal_tool_geometry(cur_row);
+                        let poly: Vec<(f64, f64)> = nominal
+                            .get("cutting_polygon_zr_mm")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| {
+                                        let a = p.as_array()?;
+                                        Some((val_f64(a.first())?, val_f64(a.get(1))?))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let excess = val_f64(nominal.get("polygon_excess_mm")).unwrap_or(0.0);
+                        if !poly.is_empty() {
+                            if let Ok(spec) = concave_fillet_corner_spec(
+                                arc_feat, features, &poly, cur_nose, allowance, &cur_tid, excess,
+                            ) {
+                                accepted = true;
+                                accepted_specs.entry(fid.clone()).or_insert(spec);
+                                if !is_finish_only && cur_leave > 0.0 {
+                                    keep[idx] = false;
+                                } else {
+                                    op.insert(
+                                        "accepted_concave_nose_radius_mm".to_string(),
+                                        Value::from(cur_nose),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if !accepted {
+                    missing_fillet = Some((fid, fillet_r, cur_nose, arc_side));
+                    break;
+                }
+                continue;
+            };
+
+            let Some(best_aid) = best_tool.get("assembly_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let best_nose =
+                val_f64(_quantity(&best_tool, "nose_radius_mm").as_ref()).unwrap_or(0.0);
+            let margin = fillet_r - best_nose;
+            if is_arc_itself && !is_finish_only && cur_leave > 0.0 && margin <= 1e-9 {
+                // Equal-radius nose finishes this concave arc at a stationary centre;
+                // positive roughing allowance makes the cavity smaller than the nose.
+                keep[idx] = false;
+                continue;
+            }
+            if is_arc_itself && !is_finish_only && cur_leave >= margin && margin > 1e-9 {
+                let new_leave = (margin / 2.0).min(cur_leave);
+                if let Some(Value::Object(cut)) = op.get_mut("cutting") {
+                    cut.insert("finish_allowance_mm".to_string(), Value::from(new_leave));
+                } else {
+                    op.insert("finish_allowance_mm".to_string(), Value::from(new_leave));
+                }
+            }
+            if let Some(Value::Object(cut)) = op.get_mut("cutting") {
+                if let Some(max_doc) = val_f64(_quantity(&best_tool, "maximum_doc").as_ref())
+                    .filter(|&v| v > 0.0)
+                {
+                    if let Some(step) = val_f64(cut.get("radial_step_mm")) {
+                        if step > max_doc {
+                            cut.insert("radial_step_mm".to_string(), Value::from(max_doc));
+                        }
+                    }
+                }
+                if let Some(max_feed) = val_f64(_quantity(&best_tool, "maximum_feed").as_ref())
+                    .filter(|&v| v > 0.0)
+                {
+                    if let Some(feed) = val_f64(cut.get("feed")) {
+                        if feed > max_feed {
+                            cut.insert("feed".to_string(), Value::from(max_feed));
+                        }
+                    }
+                }
+            }
+            op.insert("tool_id".to_string(), Value::String(best_aid.to_string()));
+            added_tools.insert(best_aid.to_string(), best_tool);
+        }
+        let mut i = 0;
+        ops.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
+    }
+
+    if missing_fillet.is_some() {
+        return Ok(missing_fillet);
+    }
+
+    if !added_tools.is_empty() {
+        let existing: BTreeSet<String> = planned
+            .get("selected_tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                v.as_object()?
+                    .get("assembly_id")?
+                    .as_str()
+                    .map(String::from)
+            })
+            .collect();
+        if let Some(Value::Array(sel)) = planned.get_mut("selected_tools") {
+            for (aid, tool) in added_tools {
+                if !existing.contains(&aid) {
+                    sel.push(Value::Object(tool));
+                }
+            }
+        }
+    }
+
+    if !accepted_specs.is_empty() {
+        let new_specs: Vec<JsonMap<String, Value>> = accepted_specs.into_values().collect();
+        let specs_arr = planned
+            .entry("corner_specs".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = specs_arr.as_array_mut() {
+            for sp in &new_specs {
+                arr.push(Value::Object(sp.clone()));
+            }
+        }
+        let mut pub_devs = public_deviations(&new_specs);
+        let relief_blades = crate::part_grooves::groove_blades(&m_rows, material);
+        crate::part_grooves::annotate_corner_relief_availability(
+            &mut pub_devs,
+            features,
+            &relief_blades,
+        );
+        let devs_arr = planned
+            .entry("deviations".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = devs_arr.as_array_mut() {
+            for d in pub_devs {
+                arr.push(Value::Object(d));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod off_axis_thread_tests {
     use super::*;
@@ -8259,6 +8620,280 @@ mod off_axis_thread_tests {
         assert_eq!(
             row.get("source_face_ids"),
             Some(&serde_json::json!([12, 13, 14]))
+        );
+    }
+
+    fn make_id_r02_bore_features() -> Vec<JsonMap<String, Value>> {
+        let c = (-9.8_f64, 15.8_f64); // Ø32 bore (R16) meeting floor wall at Z=-10 with R0.2 fillet
+        let r = 0.2_f64;
+        vec![
+            serde_json::from_value(serde_json::json!({
+                "feature_id": "profile:section:0:10",
+                "recognition": "recognized",
+                "kind": "face",
+                "profile_kind": "line",
+                "side": "radial_wall",
+                "points_zr": [[-10.0, 8.0], [-10.0, 15.8]]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "feature_id": "profile:section:0:11",
+                "recognition": "recognized",
+                "kind": "fillet",
+                "profile_kind": "arc",
+                "side": "id",
+                "center_zr_mm": [c.0, c.1],
+                "radius_mm": r,
+                "sweep_rad": -std::f64::consts::FRAC_PI_2,
+                "points_zr": [
+                    [-10.0, 15.8],
+                    [
+                        c.0 + r * (3.0 * std::f64::consts::FRAC_PI_4).cos(),
+                        c.1 + r * (3.0 * std::f64::consts::FRAC_PI_4).sin()
+                    ],
+                    [-9.8, 16.0]
+                ]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "feature_id": "profile:section:0:12",
+                "recognition": "recognized",
+                "kind": "cylinder",
+                "profile_kind": "line",
+                "side": "id",
+                "points_zr": [[-9.8, 16.0], [0.0, 16.0]]
+            }))
+            .unwrap(),
+        ]
+    }
+
+    fn make_planned_id_arc_ops(tool_id: &str) -> JsonMap<String, Value> {
+        serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "operations": [
+                {
+                    "setup_id": "turning",
+                    "feature_id": "profile:section:0:11",
+                    "strategy": "profile",
+                    "operation_kind": "id_rough",
+                    "tool_id": tool_id,
+                    "entry_diameter_mm": 20.0,
+                    "cutting": {
+                        "finish_allowance_mm": 0.25,
+                        "radial_step_mm": 1.0,
+                        "feed": 0.15
+                    }
+                },
+                {
+                    "setup_id": "turning",
+                    "feature_id": "profile:section:0:11",
+                    "strategy": "profile",
+                    "operation_kind": "id_finish",
+                    "tool_id": tool_id,
+                    "entry_diameter_mm": 20.0,
+                    "cutting": {
+                        "finish_allowance_mm": 0.0,
+                        "radial_step_mm": 1.0,
+                        "feed": 0.15
+                    }
+                }
+            ],
+            "selected_tools": [],
+            "corner_specs": [],
+            "deviations": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pt012506_id_r02_bore_fillet_upgrades_to_r02_boring_bar_when_available() {
+        crate::init_runtime_hooks();
+        let machine = crate::machine::load_machine(&crate::machine::default_machine_id()).unwrap();
+        let config = crate::uploaded_turning::development_configuration(Some(&machine)).unwrap();
+        let material = serde_json::json!({"grade": "316L", "iso_group": "M", "hardness_hb": 217.0});
+        let features = make_id_r02_bore_features();
+
+        // Pick an R0.4 boring bar from the machine pool as the initial op tool.
+        let r04_bar = crate::uploaded_turning::_candidates(&config, &machine, "bore", &material)
+            .unwrap()
+            .into_iter()
+            .find(|t| {
+                val_f64(_quantity(t, "nose_radius_mm").as_ref())
+                    .is_some_and(|nr| (nr - 0.4).abs() < 1e-6)
+                    && val_f64(_quantity(t, "min_bore_mm").as_ref()).is_some_and(|mb| mb <= 20.0)
+            })
+            .expect("expected at least one R0.4 boring bar candidate");
+        let r04_aid = r04_bar["assembly_id"].as_str().unwrap().to_string();
+
+        let mut planned = make_planned_id_arc_ops(&r04_aid);
+        let options: JsonMap<String, Value> =
+            serde_json::from_value(serde_json::json!({"internal_corner_radius_max_mm": 0.4}))
+                .unwrap();
+
+        let blocked = upgrade_or_accept_concave_fillets(
+            &mut planned,
+            &features,
+            &config,
+            &machine,
+            &material,
+            &options,
+        )
+        .unwrap();
+        assert!(
+            blocked.is_none(),
+            "R0.2 ID bore fillet must upgrade to R0.2 boring bar instead of blocking: {blocked:?}"
+        );
+
+        let ops = planned["operations"].as_array().unwrap();
+        assert_eq!(
+            ops.len(),
+            1,
+            "positive-allowance id_rough pass on R0.2 concave arc must be dropped when nose==0.2"
+        );
+        let fin_tid = ops[0]["tool_id"].as_str().unwrap();
+        assert_ne!(fin_tid, r04_aid, "expected upgrade away from R0.4 bar");
+        let fin_tool = config["tools"][fin_tid].as_object().unwrap();
+        let fin_nose = val_f64(_quantity(fin_tool, "nose_radius_mm").as_ref()).unwrap();
+        assert!(
+            (fin_nose - 0.2).abs() < 1e-6,
+            "upgraded boring bar must have R0.2 nose radius, got {fin_nose}"
+        );
+    }
+
+    #[test]
+    fn pt012506_id_r02_bore_fillet_accepts_r04_when_no_r02_bar_available_and_validates_spec() {
+        crate::init_runtime_hooks();
+        let full_machine =
+            crate::machine::load_machine(&crate::machine::default_machine_id()).unwrap();
+        let full_config =
+            crate::uploaded_turning::development_configuration(Some(&full_machine)).unwrap();
+        let material = serde_json::json!({"grade": "316L", "iso_group": "M", "hardness_hb": 217.0});
+
+        // Pick a real R0.4 boring bar that fits the Ø20 pilot bore, then restrict `tool_pool`
+        // to ONLY that R0.4 bar (simulating crib-only mode with no R0.2 boring insert).
+        let r04_bar =
+            crate::uploaded_turning::_candidates(&full_config, &full_machine, "bore", &material)
+                .unwrap()
+                .into_iter()
+                .find(|t| {
+                    val_f64(_quantity(t, "nose_radius_mm").as_ref())
+                        .is_some_and(|nr| (nr - 0.4).abs() < 1e-6)
+                        && val_f64(_quantity(t, "min_bore_mm").as_ref())
+                            .is_some_and(|mb| mb <= 20.0)
+                })
+                .expect("expected at least one R0.4 boring bar candidate");
+        let r04_aid = r04_bar["assembly_id"].as_str().unwrap().to_string();
+
+        let mut machine = full_machine.clone();
+        machine.insert(
+            "tool_pool".to_string(),
+            serde_json::json!({
+                "max_tier": 1,
+                "tiers": { r04_aid.clone(): 1 }
+            }),
+        );
+        let config = crate::uploaded_turning::development_configuration(Some(&machine)).unwrap();
+        let features = make_id_r02_bore_features();
+
+        // 1. With allowance 0.4 and strict=false: cleanly accepts R0.4 without blocking.
+        let mut planned = make_planned_id_arc_ops(&r04_aid);
+        let options: JsonMap<String, Value> =
+            serde_json::from_value(serde_json::json!({"internal_corner_radius_max_mm": 0.4}))
+                .unwrap();
+        let blocked = upgrade_or_accept_concave_fillets(
+            &mut planned,
+            &features,
+            &config,
+            &machine,
+            &material,
+            &options,
+        )
+        .unwrap();
+        assert!(
+            blocked.is_none(),
+            "R0.2 ID bore fillet must accept R0.4 when no R0.2 bar exists and allowance >= 0.4"
+        );
+        let ops = planned["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 1, "id_rough pass on R0.2 arc must be dropped");
+        assert_eq!(
+            ops[0]["accepted_concave_nose_radius_mm"],
+            serde_json::json!(0.4)
+        );
+
+        let specs: Vec<JsonMap<String, Value>> = planned["corner_specs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_object().unwrap().clone())
+            .collect();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0]["concave_fillet_feature_id"],
+            serde_json::json!("profile:section:0:11")
+        );
+
+        let devs = planned["deviations"].as_array().unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0]["kind"], serde_json::json!("internal_corner_radius"));
+        assert_eq!(devs[0]["radius_mm"], serde_json::json!(0.4));
+        assert_eq!(devs[0]["relief_groove_available"], serde_json::json!(false));
+        assert_eq!(
+            devs[0]["relief_groove_unavailable_reason"],
+            serde_json::json!("Relief grooves are not supported on existing small bore fillets.")
+        );
+
+        // Validate the emitted corner spec through `validate_corner_specs`.
+        let r04_row = tool_rows(&machine)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.get("assembly_id").and_then(Value::as_str) == Some(r04_aid.as_str()))
+            .expect("R0.4 tool row");
+        let mut tool_row_map = r04_row;
+        let nom = crate::iso_tooling::nominal_tool_geometry(&tool_row_map);
+        tool_row_map.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        tool_row_map.insert(
+            "reference_point".to_string(),
+            Value::String("nose_centre".to_string()),
+        );
+        let tc = crate::resource_adapters::adapt_tool(
+            &tool_row_map,
+            "test",
+            "iso_nominal",
+            None,
+            None,
+        );
+        let mut tools = IndexMap::new();
+        tools.insert(r04_aid.clone(), tc);
+        crate::corner_deviations::validate_corner_specs(&features, &specs, &tools, &options)
+            .expect("accepted concave fillet corner spec must pass validate_corner_specs");
+
+        // 2. With sharp_internal_corners_required=true: still blocks honestly with side "id".
+        let mut planned_strict = make_planned_id_arc_ops(&r04_aid);
+        let strict_options: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "internal_corner_radius_max_mm": 0.4,
+            "sharp_internal_corners_required": true
+        }))
+        .unwrap();
+        let strict_blocked = upgrade_or_accept_concave_fillets(
+            &mut planned_strict,
+            &features,
+            &config,
+            &machine,
+            &material,
+            &strict_options,
+        )
+        .unwrap();
+        assert_eq!(
+            strict_blocked,
+            Some((
+                "profile:section:0:11".to_string(),
+                0.2,
+                0.4,
+                "id".to_string()
+            ))
         );
     }
 }

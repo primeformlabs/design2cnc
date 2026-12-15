@@ -351,16 +351,87 @@ impl<'a> GeometryIndex<'a> {
         edges.into_iter().collect()
     }
 
-    // py: lathe_cam/issue_geometry.py::GeometryIndex.geometry_of @ e2d8bb432161
-    pub fn geometry_of(
+    /// Shared edges between feature groups that belong to an internal (concave) corner.
+    ///
+    /// Never emits an edge explicitly classified as `"convex"` (filleting a convex outside edge
+    /// removes material instead of leaving internal corner radius material). Prefers `"concave"`
+    /// edges when convexity is available, and narrows by circular radius when `corner_diameter_mm`
+    /// is provided and multiple candidate edges exist.
+    pub fn shared_concave_edges(
+        &self,
+        groups: &[Vec<i64>],
+        corner_diameter_mm: Option<f64>,
+    ) -> Vec<i64> {
+        let all = self.shared_edges(groups);
+        if all.is_empty() {
+            return all;
+        }
+        let non_convex: Vec<i64> = all
+            .into_iter()
+            .filter(|&eid| {
+                self.geometry
+                    .edge_features
+                    .get(eid as usize)
+                    .and_then(|ef| ef.convexity.as_deref())
+                    != Some("convex")
+            })
+            .collect();
+        let concave: Vec<i64> = non_convex
+            .iter()
+            .copied()
+            .filter(|&eid| {
+                self.geometry
+                    .edge_features
+                    .get(eid as usize)
+                    .and_then(|ef| ef.convexity.as_deref())
+                    == Some("concave")
+            })
+            .collect();
+        let mut candidates = if !concave.is_empty() {
+            concave
+        } else {
+            non_convex
+        };
+        if candidates.len() > 1 {
+            if let Some(dia) = corner_diameter_mm.filter(|d| d.is_finite() && *d > 0.0) {
+                let target_r = dia / 2.0;
+                let radius_matched: Vec<i64> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&eid| {
+                        self.geometry
+                            .edge_features
+                            .get(eid as usize)
+                            .is_some_and(|ef| {
+                                ef.curve_type == "circle"
+                                    && ef.radius.is_some_and(|r| (r - target_r).abs() <= 0.05)
+                            })
+                    })
+                    .collect();
+                if !radius_matched.is_empty() {
+                    candidates = radius_matched;
+                }
+            }
+        }
+        candidates
+    }
+
+    pub fn geometry_of_row(
         &self,
         feature_ids: Option<&[String]>,
         reason: Option<&str>,
+        use_final: bool,
     ) -> (Vec<i64>, Vec<i64>) {
         let groups: Vec<Vec<i64>> = feature_ids
             .unwrap_or(&[])
             .iter()
-            .map(|fid| self.faces_of(Some(fid.as_str())))
+            .map(|fid| {
+                if use_final {
+                    self._row_faces(Some(fid.as_str()))
+                } else {
+                    self.faces_of(Some(fid.as_str()))
+                }
+            })
             .collect();
         let mut face_set: BTreeSet<i64> = BTreeSet::new();
         for group in &groups {
@@ -376,6 +447,15 @@ impl<'a> GeometryIndex<'a> {
             Vec::new()
         };
         (faces, edges)
+    }
+
+    // py: lathe_cam/issue_geometry.py::GeometryIndex.geometry_of @ e2d8bb432161
+    pub fn geometry_of(
+        &self,
+        feature_ids: Option<&[String]>,
+        reason: Option<&str>,
+    ) -> (Vec<i64>, Vec<i64>) {
+        self.geometry_of_row(feature_ids, reason, false)
     }
 
     // py: lathe_cam/issue_geometry.py::GeometryIndex.attach @ e081830555fe
@@ -429,6 +509,10 @@ impl<'a> GeometryIndex<'a> {
                 };
                 if deviation.get("kind").and_then(Value::as_str) == Some("internal_corner_radius") {
                     // The corner line between the two features, as for a corner blocker.
+                    // Setup-2 deviations name features of the finished part (`final_faces`),
+                    // so resolve through `_row_faces` when `setup_id == "second_setup"`.
+                    let use_final =
+                        deviation.get("setup_id").and_then(Value::as_str) == Some("second_setup");
                     let src_fids: Vec<String> = deviation
                         .get("source_feature_ids")
                         .and_then(Value::as_array)
@@ -446,8 +530,27 @@ impl<'a> GeometryIndex<'a> {
                                 .map(|s| vec![s.to_string()])
                                 .unwrap_or_default()
                         });
-                    let (faces, edges) =
-                        self.geometry_of(Some(&src_fids), Some("profile_corner_tool_unavailable"));
+                    let groups: Vec<Vec<i64>> = src_fids
+                        .iter()
+                        .map(|fid| {
+                            if use_final {
+                                self._row_faces(Some(fid.as_str()))
+                            } else {
+                                self.faces_of(Some(fid.as_str()))
+                            }
+                        })
+                        .collect();
+                    let mut face_set: BTreeSet<i64> = BTreeSet::new();
+                    for group in &groups {
+                        for &face in group {
+                            face_set.insert(face);
+                        }
+                    }
+                    let faces: Vec<i64> = face_set.into_iter().collect();
+                    let non_empty: Vec<Vec<i64>> =
+                        groups.into_iter().filter(|g| !g.is_empty()).collect();
+                    let corner_dia = deviation.get("corner_diameter_mm").and_then(Value::as_f64);
+                    let edges = self.shared_concave_edges(&non_empty, corner_dia);
                     deviation.insert("face_ids".to_string(), to_val_arr(faces));
                     deviation.insert("edge_ids".to_string(), to_val_arr(edges));
                 } else if deviation
@@ -506,5 +609,106 @@ pub fn attach_empty(result: &mut JsonMap<String, Value>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dummy_edge(
+        index: i64,
+        face_ids: Vec<i64>,
+        convexity: Option<&str>,
+        radius: Option<f64>,
+    ) -> EdgeFeature {
+        EdgeFeature {
+            index,
+            curve_type: "circle".to_string(),
+            length: 50.0,
+            center: (0.0, 0.0, 0.0),
+            orientation: 0,
+            vertex_ids: Vec::new(),
+            face_ids,
+            radius,
+            body_ids: vec![0],
+            curve_origin: None,
+            curve_x_direction: None,
+            curve_y_direction: None,
+            parameter_range: None,
+            minor_radius: None,
+            convexity: convexity.map(ToString::to_string),
+            dihedral_deg: None,
+        }
+    }
+
+    #[test]
+    fn pt012494_attach_uses_final_faces_for_second_setup_and_excludes_convex_edges() {
+        let mut geom = StepGeometry::new(
+            std::path::PathBuf::from("nose_cap.step"),
+            "nose_cap.step".to_string(),
+        );
+        // Edges:
+        // 0: convex edge between setup-1 faces 1 and 6 (Ø33)
+        // 1: convex edge between finished faces 12 and 14 (Ø26)
+        // 2: concave edge between finished faces 12 and 14 (Ø26)
+        geom.edge_features = vec![
+            dummy_edge(0, vec![1, 6], Some("convex"), Some(16.5)),
+            dummy_edge(1, vec![12, 14], Some("convex"), Some(13.0)),
+            dummy_edge(2, vec![12, 14], Some("concave"), Some(13.0)),
+        ];
+        geom.face_edges.insert(1, vec![0]);
+        geom.face_edges.insert(6, vec![0]);
+        geom.face_edges.insert(12, vec![1, 2]);
+        geom.face_edges.insert(14, vec![1, 2]);
+
+        let mut idx = GeometryIndex::__init__(&geom);
+        // Setup-1 map has stale feature IDs pointing to faces [1] and [6].
+        idx.faces.insert("profile:section:0:1".to_string(), vec![1]);
+        idx.faces.insert("profile:section:0:2".to_string(), vec![6]);
+        // Finished-part map (`final_faces`) maps those same IDs to faces [12] and [14].
+        let mut ff = IndexMap::new();
+        ff.insert("profile:section:0:1".to_string(), vec![12]);
+        ff.insert("profile:section:0:2".to_string(), vec![14]);
+        idx.final_faces = Some(ff);
+
+        let mut result: JsonMap<String, Value> = serde_json::from_value(json!({
+            "blockers": [],
+            "warnings": [],
+            "features": [],
+            "uncovered_features": [],
+            "deviations": [
+                {
+                    "feature_id": "profile:section:0:2",
+                    "kind": "internal_corner_radius",
+                    "setup_id": "second_setup",
+                    "source_feature_ids": ["profile:section:0:1", "profile:section:0:2"],
+                    "corner_diameter_mm": 26.0,
+                    "radius_mm": 0.4,
+                    "allowance_mm": 0.4
+                },
+                {
+                    "feature_id": "profile:section:0:2",
+                    "kind": "internal_corner_radius",
+                    "source_feature_ids": ["profile:section:0:1", "profile:section:0:2"],
+                    "corner_diameter_mm": 33.0,
+                    "radius_mm": 0.2,
+                    "allowance_mm": 0.4
+                }
+            ]
+        }))
+        .unwrap();
+
+        idx.attach(&mut result);
+        let devs = result["deviations"].as_array().unwrap();
+
+        // Setup-2 deviation MUST resolve via `final_faces` -> faces [12, 14], concave edge [2] only.
+        assert_eq!(devs[0]["face_ids"], json!([12, 14]));
+        assert_eq!(devs[0]["edge_ids"], json!([2]));
+
+        // Setup-1 deviation whose only shared edge is convex MUST NOT emit convex edge [0].
+        assert_eq!(devs[1]["face_ids"], json!([1, 6]));
+        assert_eq!(devs[1]["edge_ids"], json!([]));
     }
 }

@@ -1758,10 +1758,20 @@ fn _select_run_tools_with_context(
     }
 
     // If the default (typically R0.4) boring bar cannot fit a shallow bore step corner
-    // (e.g. a 0.2225 mm radial step where an R0.4 nose exceeds the step height), upgrade to
-    // the highest-priority compatible smaller-nose boring bar (e.g. R0.2 CCMT060202) from
-    // the active tool pool that geometrically reaches every step corner cleanly.
-    if !bar_faced.is_empty() || !flat_steps.is_empty() {
+    // (e.g. a 0.2225 mm radial step where an R0.4 nose exceeds the step height) OR an ID concave
+    // bore fillet (e.g. R0.2 bore fillet on PT-012506), upgrade to the highest-priority compatible
+    // smaller-nose boring bar (e.g. R0.2 CCMT060202 / CCGT060202) from the active tool pool that
+    // geometrically reaches every step corner and fillet cleanly.
+    let min_id_concave_arc_r = features
+        .iter()
+        .filter(|f| {
+            f.get("side").and_then(Value::as_str) == Some("id")
+                && f.get("profile_kind").and_then(Value::as_str) == Some("arc")
+                && opt_f64(f.get("sweep_rad")).is_some_and(|s| s < 0.0)
+        })
+        .filter_map(|f| opt_f64(f.get("radius_mm")).filter(|&r| r > 0.0))
+        .reduce(f64::min);
+    let step_corner_list = if !bar_faced.is_empty() || !flat_steps.is_empty() {
         let mut corner_hole = dummy_hole.clone();
         if !bar_faced.is_empty() {
             corner_hole.insert(
@@ -1769,29 +1779,64 @@ fn _select_run_tools_with_context(
                 Value::Array(bar_faced.iter().cloned().map(Value::Object).collect()),
             );
         }
-        let corners = step_corners(features, &corner_hole);
-        if !corners.is_empty() {
-            let bar_fits_corners = |bar: &JsonMap<String, Value>| -> bool {
-                let Some(aid) = bar.get("assembly_id").and_then(Value::as_str) else {
-                    return false;
-                };
-                let Some(row) = rows.get(aid) else {
-                    return false;
-                };
-                let nominal = nominal_tool_geometry(row);
-                let poly =
-                    parse_poly_pairs(nominal.get("cutting_polygon_zr_mm")).unwrap_or_default();
-                let nose_r = opt_f64(nominal.get("nose_radius_mm")).unwrap_or(0.0);
-                let excess = opt_f64(nominal.get("polygon_excess_mm")).unwrap_or(0.0);
-                corner_specs_for_tool(&corners, &poly, nose_r, f64::INFINITY, aid, excess).is_ok()
-            };
-            if !bar_fits_corners(&chosen_bar) {
-                let all_sorted = py_sorted_by_key(all_fit_bars, &bar_sort_key, false);
-                if let Some(alt) = all_sorted.into_iter().find(|b| bar_fits_corners(b)) {
-                    chosen_bar = alt;
-                    bar_note = make_bar_note(&chosen_bar);
-                    selected.insert("bore".to_string(), chosen_bar.clone());
+        step_corners(features, &corner_hole)
+    } else {
+        Vec::new()
+    };
+    if !step_corner_list.is_empty() || min_id_concave_arc_r.is_some() {
+        let bar_nose = |bar: &JsonMap<String, Value>| -> f64 {
+            if let Some(aid) = bar.get("assembly_id").and_then(Value::as_str) {
+                if let Some(row) = rows.get(aid) {
+                    if let Some(nr) = opt_f64(nominal_tool_geometry(row).get("nose_radius_mm")) {
+                        return nr;
+                    }
                 }
+            }
+            q_f64(bar, "nose_radius_mm").unwrap_or(0.0)
+        };
+        let bar_fits_corners = |bar: &JsonMap<String, Value>| -> bool {
+            if step_corner_list.is_empty() {
+                return true;
+            }
+            let Some(aid) = bar.get("assembly_id").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(row) = rows.get(aid) else {
+                return false;
+            };
+            let nominal = nominal_tool_geometry(row);
+            let poly = parse_poly_pairs(nominal.get("cutting_polygon_zr_mm")).unwrap_or_default();
+            let nose_r = opt_f64(nominal.get("nose_radius_mm")).unwrap_or(0.0);
+            let excess = opt_f64(nominal.get("polygon_excess_mm")).unwrap_or(0.0);
+            corner_specs_for_tool(&step_corner_list, &poly, nose_r, f64::INFINITY, aid, excess)
+                .is_ok()
+        };
+        let bar_fits_arc = |bar: &JsonMap<String, Value>| -> bool {
+            match min_id_concave_arc_r {
+                Some(min_r) => {
+                    let nr = bar_nose(bar);
+                    nr > 0.0 && nr <= min_r + 1e-9
+                }
+                None => true,
+            }
+        };
+        let needs_corner_upgrade = !bar_fits_corners(&chosen_bar);
+        let needs_arc_upgrade = !bar_fits_arc(&chosen_bar);
+        if needs_corner_upgrade || needs_arc_upgrade {
+            let all_sorted = py_sorted_by_key(all_fit_bars, &bar_sort_key, false);
+            let best_both = all_sorted
+                .iter()
+                .find(|b| bar_fits_corners(b) && bar_fits_arc(b))
+                .cloned();
+            let fallback_corners = if best_both.is_none() && needs_corner_upgrade {
+                all_sorted.iter().find(|b| bar_fits_corners(b)).cloned()
+            } else {
+                None
+            };
+            if let Some(alt) = best_both.or(fallback_corners) {
+                chosen_bar = alt;
+                bar_note = make_bar_note(&chosen_bar);
+                selected.insert("bore".to_string(), chosen_bar.clone());
             }
         }
     }
@@ -4016,7 +4061,21 @@ pub fn hole_operations(
             target = min_entry;
             clearing_radius = Some(target);
         }
-        let leave = finish_allow_cfg.min((target - pilot).max(0.0) / 2.0);
+        let mut leave = finish_allow_cfg.min((target - pilot).max(0.0) / 2.0);
+        if feature.get("profile_kind").and_then(Value::as_str) == Some("arc")
+            && opt_f64(feature.get("sweep_rad")).is_some_and(|s| s < 0.0)
+        {
+            let arc_r = opt_f64(feature.get("radius_mm")).unwrap_or(0.0);
+            let bar_nose = q_f64(bar, "nose_radius_mm").unwrap_or(0.0);
+            if bar_nose > 0.0 {
+                let margin = arc_r - bar_nose;
+                if margin <= 1e-9 {
+                    leave = 0.0;
+                } else if leave >= margin {
+                    leave = (margin / 2.0).min(leave);
+                }
+            }
+        }
         let f_min_z = f_pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
         let f_max_z = f_pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let touches_wall = features.iter().any(|f| {

@@ -1776,6 +1776,8 @@ pub fn validate_result_v1(d_val: &Value) -> Vec<String> {
             "face_ids",
             "edge_ids",
             "setup_id",
+            "relief_groove_available",
+            "relief_groove_unavailable_reason",
         ];
         let mut valid = item_opt.is_some_and(|item| {
             req_keys.iter().all(|k| item.contains_key(*k))
@@ -1791,6 +1793,15 @@ pub fn validate_result_v1(d_val: &Value) -> Vec<String> {
                         arr.iter()
                             .all(|f| f.as_str().is_some_and(|s| feature_ids.contains(s)))
                     }),
+                }
+                && match item.get("relief_groove_available") {
+                    None => true,
+                    Some(v) => v.is_boolean(),
+                }
+                && match item.get("relief_groove_unavailable_reason") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => !s.is_empty(),
+                    _ => false,
                 }
         });
         if valid {

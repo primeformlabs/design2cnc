@@ -2243,6 +2243,8 @@ pub fn select_tools(
     }
 
     let mut devs = public_deviations(&corner_specs);
+    let relief_blades = crate::part_grooves::groove_blades(&all_rows, material);
+    crate::part_grooves::annotate_corner_relief_availability(&mut devs, features, &relief_blades);
     devs.extend(width_deviations);
     devs.extend(_size_deviations(hole.as_ref()));
 

@@ -580,6 +580,26 @@ pub fn validate_corner_specs(
         ));
     }
     let mut specs: Vec<JsonMap<String, Value>> = specs_in.to_vec();
+    let concave_fillets: Vec<JsonMap<String, Value>> = specs
+        .iter()
+        .filter(|s| {
+            s.get("concave_fillet_feature_id")
+                .and_then(Value::as_str)
+                .is_some_and(|f| !f.is_empty())
+        })
+        .cloned()
+        .collect();
+    if !concave_fillets.is_empty() {
+        _validate_concave_fillet_corner_specs(features, &concave_fillets, tools, allowance)?;
+        specs.retain(|s| {
+            !s.get("concave_fillet_feature_id")
+                .and_then(Value::as_str)
+                .is_some_and(|f| !f.is_empty())
+        });
+        if specs.is_empty() {
+            return Ok(());
+        }
+    }
     let grooves: Vec<JsonMap<String, Value>> = specs
         .iter()
         .filter(|s| {
@@ -1000,6 +1020,317 @@ pub fn _validate_bore_corner_specs(
         if identity(&given_val) != identity(&exp_val) {
             return Err(ScError::ValueError(
                 "bore corner allowance does not match the recovered source profile and tool"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Source-bound corner-radius allowance for an existing concave fillet arc whose radius is smaller
+// than the available standard insert nose radius (e.g., R0.2 ID/OD fillet cut with an R0.4 insert).
+#[allow(clippy::too_many_arguments)]
+pub fn concave_fillet_corner_spec(
+    arc: &JsonMap<String, Value>,
+    features: &[JsonMap<String, Value>],
+    polygon: &[(f64, f64)],
+    radius: f64,
+    allowance: f64,
+    tool_id: &str,
+    excess: f64,
+) -> ScResult<JsonMap<String, Value>> {
+    if radius > allowance + 1e-9 {
+        return Err(ScError::ValueError(
+            "insert nose radius exceeds the internal corner allowance".to_string(),
+        ));
+    }
+    if arc.get("profile_kind").and_then(Value::as_str) != Some("arc") {
+        return Err(ScError::ValueError(
+            "concave fillet corner spec requires an arc feature".to_string(),
+        ));
+    }
+    let arc_r = val_f64(arc.get("radius_mm"))
+        .filter(|&r| r > 0.0)
+        .ok_or_else(|| ScError::ValueError("invalid concave fillet arc radius".to_string()))?;
+    let sweep = val_f64(arc.get("sweep_rad"))
+        .filter(|&s| s < 0.0)
+        .ok_or_else(|| ScError::ValueError("concave fillet corner spec requires negative sweep".to_string()))?;
+    if radius <= arc_r + 1e-9 {
+        return Err(ScError::ValueError(
+            "insert nose radius already fits the concave fillet".to_string(),
+        ));
+    }
+    let c = pt2_from_val(arc.get("center_zr_mm"))
+        .ok_or_else(|| ScError::KeyError("center_zr_mm".to_string()))?;
+    let arc_pts = pts_zr(arc, "points_zr");
+    if arc_pts.len() < 2 {
+        return Err(ScError::ValueError(
+            "concave fillet arc missing endpoints".to_string(),
+        ));
+    }
+    let p0 = arc_pts[0];
+    let p1 = *arc_pts.last().unwrap();
+    let _ = sweep;
+    let normals: [(f64, f64); 2] = [
+        ((c.0 - p0.0) / arc_r, (c.1 - p0.1) / arc_r),
+        ((c.0 - p1.0) / arc_r, (c.1 - p1.1) / arc_r),
+    ];
+    let n = normals[0];
+    let m = normals[1];
+    let det = n.0 * m.1 - n.1 * m.0;
+    let dot = n.0 * m.0 + n.1 * m.1;
+    if det.abs() < 1e-9 || 1.0 + dot <= 1e-6 {
+        return Err(ScError::ValueError(
+            "concave fillet corner angle is unresolved".to_string(),
+        ));
+    }
+    let supports: [f64; 2] = [
+        -polygon
+            .iter()
+            .map(|q| n.0 * q.0 + n.1 * q.1)
+            .fold(f64::INFINITY, f64::min),
+        -polygon
+            .iter()
+            .map(|q| m.0 * q.0 + m.1 * q.1)
+            .fold(f64::INFINITY, f64::min),
+    ];
+    if supports
+        .iter()
+        .any(|&h| h > radius + 2.0 * excess + 1e-8 || h < radius - 2.0 * excess - 1e-8)
+    {
+        return Err(ScError::ValueError(
+            "standard insert body cannot reach the corner with its nose".to_string(),
+        ));
+    }
+    let c0 = n.0 * p0.0 + n.1 * p0.1;
+    let c1 = m.0 * p1.0 + m.1 * p1.1;
+    let point = ((c0 * m.1 - c1 * n.1) / det, (n.0 * c1 - m.0 * c0) / det);
+
+    let cs0 = n.0 * point.0 + n.1 * point.1 + supports[0];
+    let cs1 = m.0 * point.0 + m.1 * point.1 + supports[1];
+    let centre = ((cs0 * m.1 - cs1 * n.1) / det, (n.0 * cs1 - m.0 * cs0) / det);
+
+    let c_nom = n.0 * point.0 + n.1 * point.1 + radius;
+    let d_nom = m.0 * point.0 + m.1 * point.1 + radius;
+    let centre_nom = (
+        (c_nom * m.1 - d_nom * n.1) / det,
+        (n.0 * d_nom - m.0 * c_nom) / det,
+    );
+    let nom_feet = [
+        (centre_nom.0 - radius * n.0, centre_nom.1 - radius * n.1),
+        (centre_nom.0 - radius * m.0, centre_nom.1 - radius * m.1),
+    ];
+
+    let mut feet: Vec<(f64, f64)> = Vec::with_capacity(2);
+    for (normal, h) in normals.iter().zip(supports.iter()) {
+        let raw_contacts: Vec<(f64, f64)> = polygon
+            .iter()
+            .copied()
+            .filter(|q| (normal.0 * q.0 + normal.1 * q.1 + h).abs() < 1e-10)
+            .collect();
+        let nearest = raw_contacts
+            .iter()
+            .map(|q| sc_py::py_hypot(q.0, q.1))
+            .fold(f64::INFINITY, f64::min);
+        let contacts: Vec<(f64, f64)> = raw_contacts
+            .into_iter()
+            .filter(|q| sc_py::py_hypot(q.0, q.1) <= nearest + 1e-10)
+            .collect();
+        let len = contacts.len() as f64;
+        let contact = (
+            py_sum_f64(contacts.iter().map(|q| q.0), 0.0) / len,
+            py_sum_f64(contacts.iter().map(|q| q.1), 0.0) / len,
+        );
+        feet.push((centre.0 + contact.0, centre.1 + contact.1));
+    }
+
+    let arc_fid = req_str(arc, "feature_id")?;
+    let arc_side = arc.get("side").and_then(Value::as_str).unwrap_or("od");
+    let find_adj = |endpoint: (f64, f64)| -> Option<(&JsonMap<String, Value>, f64)> {
+        for f in features {
+            let fid = f.get("feature_id").and_then(Value::as_str).unwrap_or("");
+            if fid == arc_fid
+                || f.get("kind").and_then(Value::as_str) == Some("groove")
+                || f.get("recognition").and_then(Value::as_str) == Some("unsupported")
+            {
+                continue;
+            }
+            let fside = f.get("side").and_then(Value::as_str).unwrap_or("");
+            if fside != arc_side && fside != "radial_wall" {
+                continue;
+            }
+            let fpts = pts_zr(f, "points_zr");
+            if fpts.len() < 2 {
+                continue;
+            }
+            for w in fpts.windows(2) {
+                if dist2(w[0], endpoint) < 1e-5 {
+                    return Some((f, dist2(w[0], w[1])));
+                }
+                if dist2(w[1], endpoint) < 1e-5 {
+                    return Some((f, dist2(w[0], w[1])));
+                }
+            }
+        }
+        None
+    };
+
+    let adj0 = find_adj(p0);
+    let adj1 = find_adj(p1);
+    let discretization_slack =
+        (8.0 * radius * excess.max(0.0)).sqrt() + 4.0 * excess.max(0.0) / det.abs() + 1e-6;
+    for (idx, (endpoint, adj)) in [(p0, adj0), (p1, adj1)].into_iter().enumerate() {
+        if let Some((_, adj_len)) = adj {
+            let avail_len = dist2(point, endpoint) + adj_len;
+            let foot = feet[idx];
+            let foot_dist = dist2(foot, point);
+            if foot_dist > avail_len + 1e-8 {
+                let nom_foot = nom_feet[idx];
+                let nom_dist = dist2(nom_foot, point);
+                if nom_dist > avail_len + 1e-6 || dist2(foot, nom_foot) > discretization_slack {
+                    return Err(ScError::ValueError(
+                        "insert nose radius does not fit the adjacent profile segment".to_string(),
+                    ));
+                }
+                if foot_dist > 0.0 {
+                    let scale = avail_len / foot_dist;
+                    feet[idx] = (
+                        point.0 + (foot.0 - point.0) * scale,
+                        point.1 + (foot.1 - point.1) * scale,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut src_ids: Vec<String> = Vec::new();
+    if let Some((f, _)) = adj0 {
+        if let Some(id) = f.get("feature_id").and_then(Value::as_str) {
+            src_ids.push(id.to_string());
+        }
+    }
+    if !src_ids.iter().any(|s| s == arc_fid) {
+        src_ids.push(arc_fid.to_string());
+    }
+    if let Some((f, _)) = adj1 {
+        if let Some(id) = f.get("feature_id").and_then(Value::as_str) {
+            if !src_ids.iter().any(|s| s == id) {
+                src_ids.push(id.to_string());
+            }
+        }
+    }
+
+    let mut spec = JsonMap::new();
+    spec.insert("feature_id".to_string(), Value::String(arc_fid.to_string()));
+    spec.insert(
+        "kind".to_string(),
+        Value::String("internal_corner_radius".to_string()),
+    );
+    spec.insert("radius_mm".to_string(), Value::from(radius));
+    spec.insert("allowance_mm".to_string(), Value::from(allowance));
+    spec.insert("tool_id".to_string(), Value::String(tool_id.to_string()));
+    spec.insert(
+        "concave_fillet_feature_id".to_string(),
+        Value::String(arc_fid.to_string()),
+    );
+    spec.insert(
+        "source_feature_ids".to_string(),
+        Value::Array(src_ids.into_iter().map(Value::String).collect()),
+    );
+    spec.insert(
+        "points_zr".to_string(),
+        serde_json::json!([[p0.0, p0.1], [point.0, point.1], [p1.0, p1.1]]),
+    );
+    spec.insert(
+        "centre_zr".to_string(),
+        serde_json::json!([centre.0, centre.1]),
+    );
+    spec.insert(
+        "region_polygon_zr".to_string(),
+        serde_json::json!([
+            [point.0, point.1],
+            [feet[0].0, feet[0].1],
+            [centre.0, centre.1],
+            [feet[1].0, feet[1].1]
+        ]),
+    );
+    Ok(spec)
+}
+
+pub fn _validate_concave_fillet_corner_specs(
+    features: &[JsonMap<String, Value>],
+    specs: &[JsonMap<String, Value>],
+    tools: &IndexMap<String, ToolContract>,
+    allowance: f64,
+) -> ScResult<()> {
+    let mut by_id: HashMap<&str, &JsonMap<String, Value>> = HashMap::new();
+    for f in features {
+        if let Some(fid) = f.get("feature_id").and_then(Value::as_str) {
+            by_id.insert(fid, f);
+        }
+    }
+    for spec in specs {
+        let cfid = req_str(spec, "concave_fillet_feature_id")?;
+        let Some(&arc) = by_id.get(cfid) else {
+            return Err(ScError::ValueError(
+                "concave fillet corner allowance requires a recovered concave arc feature"
+                    .to_string(),
+            ));
+        };
+        let tid = req_str(spec, "tool_id")?;
+        let tool = tools
+            .get(tid)
+            .ok_or_else(|| ScError::KeyError(tid.to_string()))?;
+        let native = tool.source.restore()?;
+        let native_obj = native
+            .as_object()
+            .ok_or_else(|| ScError::TypeError("tool source must be object".to_string()))?;
+        let row = native_obj
+            .get("iso_assembly")
+            .and_then(Value::as_object)
+            .unwrap_or(native_obj);
+        let nominal = nominal_tool_geometry(row);
+        let poly_opt: Option<Vec<(f64, f64)>> = nominal
+            .get("cutting_polygon_zr_mm")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let a = p.as_array()?;
+                        Some((val_f64(a.first())?, val_f64(a.get(1))?))
+                    })
+                    .collect()
+            });
+        let arc_side = arc.get("side").and_then(Value::as_str).unwrap_or("");
+        let role_ok = match arc_side {
+            "id" => tool.role.as_deref() == Some("bore"),
+            "od" => matches!(
+                tool.role.as_deref(),
+                Some("od_finish" | "od_profile" | "od_rough")
+            ),
+            _ => false,
+        };
+        if !role_ok
+            || match poly_opt.as_ref() {
+                None => true,
+                Some(poly) => &cutting_polygon(tool)? != poly,
+            }
+        {
+            return Err(ScError::ValueError(
+                "concave fillet corner allowance requires an unchanged standard ISO insert"
+                    .to_string(),
+            ));
+        }
+        let polygon = poly_opt.unwrap();
+        let nose_radius = val_f64(nominal.get("nose_radius_mm")).unwrap_or(0.0);
+        let excess = val_f64(nominal.get("polygon_excess_mm")).unwrap_or(0.0);
+        let expected =
+            concave_fillet_corner_spec(arc, features, &polygon, nose_radius, allowance, tid, excess)?;
+        let given_val = Value::Array(vec![Value::Object(spec.clone())]);
+        let exp_val = Value::Array(vec![Value::Object(expected)]);
+        if identity(&given_val) != identity(&exp_val) {
+            return Err(ScError::ValueError(
+                "concave fillet corner allowance does not match the recovered source profile and tool"
                     .to_string(),
             ));
         }

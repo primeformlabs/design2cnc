@@ -180,6 +180,23 @@ pub fn plan_uploaded_turning(
         };
         issues.extend(spec_issues);
         let removed = public_deviations(&old_specs);
+        let removed_keys: BTreeSet<(Option<String>, Option<String>, Vec<String>)> = removed
+            .iter()
+            .map(|r| {
+                let sf: Vec<String> = r
+                    .get("source_feature_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
+                (
+                    r.get("feature_id").and_then(Value::as_str).map(ToString::to_string),
+                    r.get("kind").and_then(Value::as_str).map(ToString::to_string),
+                    sf,
+                )
+            })
+            .collect();
         let mut kept_specs: Vec<JsonMap<String, Value>> = existing_specs
             .into_iter()
             .filter(|s| {
@@ -199,10 +216,31 @@ pub fn plan_uploaded_turning(
             .into_iter()
             .flatten()
             .filter_map(Value::as_object)
-            .filter(|d| !removed.contains(d))
+            .filter(|d| {
+                let sf: Vec<String> = d
+                    .get("source_feature_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
+                let key = (
+                    d.get("feature_id").and_then(Value::as_str).map(ToString::to_string),
+                    d.get("kind").and_then(Value::as_str).map(ToString::to_string),
+                    sf,
+                );
+                !removed_keys.contains(&key)
+            })
             .cloned()
             .collect();
         devs.extend(public_deviations(&new_specs));
+        let all_rows = tool_rows_arc(machine)?;
+        let relief_blades = crate::part_grooves::groove_blades(&all_rows, material);
+        crate::part_grooves::annotate_corner_relief_availability(
+            &mut devs,
+            features,
+            &relief_blades,
+        );
         selection.insert(
             "deviations".to_string(),
             Value::Array(devs.into_iter().map(Value::Object).collect()),
