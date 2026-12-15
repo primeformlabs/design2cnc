@@ -916,6 +916,10 @@ pub fn translate_milling_program(
             clearnc_ops.push(op);
         }
 
+        // Batch consecutive identical-tool / identical-Z drilling operations in the same setup
+        // into a single multi-point `at: [(x1, y1), ...]` step (eliminating repetitive 1-hole steps).
+        let clearnc_ops = batch_drill_cycles(clearnc_ops);
+
         let safety = adapt_milling_safety(state, &workholding, max_z);
 
         setups.push(ClearncMillingSetup {
@@ -1023,11 +1027,19 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
     use clearnc::builder::{expr, ProgramBuilder, RawMove};
 
     let mut b = ProgramBuilder::new(&plan.program_name, "mill_3axis", &plan.material);
-    b.author("auto_cam").stock_block(
-        plan.stock_size_mm[0],
-        plan.stock_size_mm[1],
-        plan.stock_size_mm[2],
-    );
+    b.author("auto_cam")
+        .param("stock_x", expr::mm(plan.stock_size_mm[0]))
+        .param("stock_y", expr::mm(plan.stock_size_mm[1]))
+        .param("stock_h", expr::mm(plan.stock_size_mm[2]))
+        .stock_field("form", expr::ident("block"))
+        .stock_field(
+            "size",
+            expr::tuple(vec![
+                expr::ident("stock_x"),
+                expr::ident("stock_y"),
+                expr::ident("stock_h"),
+            ]),
+        );
 
     for t in &plan.tools {
         let ctype = if t.clearnc_type == "corner_rounding_mill" {
@@ -1145,43 +1157,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 // Keep jaw_top_z above the program's top-level stock bottom (`-plan.stock_size_mm[2]`)
                 // so auxiliary setups (e.g. taller soft-jaw blank machining) satisfy ClearNC v0.25.9 CNC-SIM06.
                 let min_valid_jaw_z = -(plan.stock_size_mm[2] - 3.0).max(1.0);
-                let mut jaw_top_z = if setup.is_soft_jaw_setup {
+                let jaw_top_z = if setup.is_soft_jaw_setup {
                     vise.jaw_grip_z_mm.max(min_valid_jaw_z)
                 } else {
-                    vise.jaw_grip_z_mm
+                    compute_safe_vise_jaw_top_z(setup, vise.jaw_grip_z_mm)
                 };
-                // Enforce >= 1.0 mm clearance between vise jaw top and the lowest outer-profile cut
-                // in this setup (while preserving >= 3.0 mm solid grip above the stock bottom) so
-                // grip-stock outer contours never graze `jaw_top_z` (CNC-SIM02).
-                if !setup.is_soft_jaw_setup {
-                    let min_outer_z = setup
-                        .operations
-                        .iter()
-                        .filter_map(|op| match op {
-                            ClearncMillingOp::PolygonProfile { side, z_end, .. }
-                                if side == "outside" =>
-                            {
-                                Some(*z_end)
-                            }
-                            ClearncMillingOp::SampledSurface { label, z_min, .. } => {
-                                let l = label.to_ascii_lowercase();
-                                if l.contains("profile_contour")
-                                    || l.contains("finish_envelope")
-                                    || l.contains("outside")
-                                {
-                                    Some(*z_min)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    if min_outer_z.is_finite() && jaw_top_z >= min_outer_z - 0.5 {
-                        let min_grip_z = -(setup.stock_size_mm[2] - 3.0).max(1.0);
-                        jaw_top_z = (min_outer_z - 1.0).max(min_grip_z);
-                    }
-                }
                 // In ClearNC, `parallels_top_z` is the Z coordinate of the top of the parallels
                 // (= `-setup.stock_size_mm[2]` on Setup 1 before opposite-face stock removal).
                 // On flipped setups (`from_setup.is_some()`), earlier setups may have faced off the
@@ -1217,7 +1197,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     .collect();
                 sb.workholding_strap_clamps(clamp_exprs);
             } else {
-                sb.workholding_vise(-(setup.stock_size_mm[2] - 5.0).max(5.0), None);
+                let default_jaw = -(setup.stock_size_mm[2] - 5.0).max(5.0);
+                let jaw_top_z = if setup.is_soft_jaw_setup {
+                    default_jaw
+                } else {
+                    compute_safe_vise_jaw_top_z(setup, default_jaw)
+                };
+                sb.workholding_vise(jaw_top_z, None);
             }
             if !setup.is_soft_jaw_setup {
                 if let Some(from_setup) = setup.from_setup {
@@ -1577,10 +1563,23 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     })
                                     .collect();
                                 if !unpiloted.is_empty() {
+                                    // Size the pilot depth using the pilot drill's own point cone
+                                    // rather than blindly over-plunging to the larger drill's cone
+                                    // depth (prevents false CNC-M04 bottom breakthrough on pilots).
+                                    let main_half_rad =
+                                        (tspec.and_then(|t| t.tip_angle_deg).unwrap_or(118.0) * 0.5)
+                                            .to_radians();
+                                    let pilot_half_rad =
+                                        (pilot.tip_angle_deg.unwrap_or(118.0) * 0.5).to_radians();
+                                    let main_cone = (t_dia * 0.5) / main_half_rad.tan().max(0.1);
+                                    let pilot_cone =
+                                        (pilot.dia_mm * 0.5) / pilot_half_rad.tan().max(0.1);
+                                    let pilot_depth =
+                                        round4((depth - (main_cone - pilot_cone).max(0.0)).max(1.0));
                                     let (p_rpm, p_feed, p_peck) = safe_stainless_hss_drill_params(
                                         pilot.dia_mm,
                                         pilot.tool_material.as_deref(),
-                                        depth,
+                                        pilot_depth,
                                         0.0,
                                         0.0,
                                         None,
@@ -1592,7 +1591,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                             ob.tool(&pilot.key)
                                                 .at_points(&unpiloted)
                                                 .z_top(*z_start)
-                                                .depth(depth)
+                                                .depth(pilot_depth)
                                                 .speed_rpm(p_rpm)
                                                 .feed_mm_min(p_feed)
                                                 .coolant("flood");
@@ -1909,16 +1908,29 @@ fn lower_toolpath_to_op(
         return make_sampled(op_type, moves);
     }
 
-    // Face milling: emit native `FaceMill` ONLY for full-stock facing whose actual D2O sweep
-    // matches ClearNC's parametric `face_mill` X/Y bounds and cutting length (within 8%); when
-    // D2O's calibrated raster uses tighter overhangs or fewer rows (e.g. narrow bars or 0.4*D
-    // stepovers), preserve D2O's exact moves via `SampledSurface` for exact cycle-time & span parity!
-    if op_lower == "face_mill" || op_lower == "face_milling" {
-        let step_over = extract_calibrated_step_over(tp, &moves, tool.dia_mm * 0.4);
-        if face_mill_matches_clearnc_sweep(&moves, ctx.stock_size_mm, tool.dia_mm, step_over) {
+    // Face milling: emit native ClearNC `face_mill` whenever the toolpath sweeps the full
+    // setup stock footprint (along X or Y) and uses a facing-capable cutter; preserve partial
+    // or stepped sub-region sweeps losslessly via `SampledSurface`.
+    if (op_lower == "face_mill" || op_lower == "face_milling")
+        && matches!(
+            tool.clearnc_type.as_str(),
+            "face_mill" | "flat_end_mill" | "bull_nose_end_mill"
+        )
+    {
+        let step_over = extract_calibrated_step_over(tp, &moves, tool.dia_mm * 0.55);
+        if face_mill_matches_clearnc_sweep(&moves, ctx.stock_size_mm, tool.dia_mm, step_over)
+            && z_start > z_end + 0.01
+            && total_cut_depth <= tool.flute_len_mm + 1e-3
+        {
+            let max_sd = if is_work_hardening_alloy(ctx.material) {
+                1.0
+            } else {
+                2.5
+            };
             let face_sd = explicit_step_down
                 .or(inferred_step_down)
-                .unwrap_or_else(|| total_cut_depth.min(2.5))
+                .unwrap_or_else(|| total_cut_depth.min(max_sd))
+                .min(max_sd)
                 .max(0.05);
             return ClearncMillingOp::FaceMill {
                 tool: tool.key.clone(),
@@ -2184,7 +2196,7 @@ fn lower_toolpath_to_op(
             if let Some((contour, islands)) = match_mfg_bridge_contour(
                 ctx,
                 &moves,
-                &["pocket", "open_slot"],
+                &["pocket", "open_slot", "through_cutout"],
                 tool.dia_mm,
                 z_start,
                 z_end,
@@ -3649,7 +3661,7 @@ fn face_mill_matches_clearnc_sweep(
     moves: &[ClearncSampledMove],
     stock_size_mm: [f64; 3],
     tool_dia_mm: f64,
-    step_over_mm: f64,
+    _step_over_mm: f64,
 ) -> bool {
     let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -3678,41 +3690,155 @@ fn face_mill_matches_clearnc_sweep(
 
     let (sx, sy) = (stock_size_mm[0], stock_size_mm[1]);
     let tdia = tool_dia_mm.max(1.0);
-    let expected_x_left = -sx * 0.5 - tdia * 0.6;
-    let expected_x_right = sx * 0.5 + tdia * 0.6;
-    let expected_y_start = -sy * 0.5 + tdia * 0.25;
-    let expected_y_end = sy * 0.5 - tdia * 0.25;
-    if expected_y_end < expected_y_start - 1e-3 {
+    // Narrow bars faced in a single center pass (where stock width < 0.75 * cutter diameter)
+    // keep D2O's exact 1-pass sweep via `SampledSurface` to preserve cycle-time parity.
+    if sx < tdia * 0.75 || sy < tdia * 0.75 || (y_max - y_min).min(x_max - x_min) < 1.0 {
         return false;
     }
+    let half_r = tdia * 0.5;
+    // Full-stock facing covers the entire stock top face (within cutter radius on the step axis
+    // and extending to/past the stock edges on the sweep axis, whether swept along X or Y).
+    let covers_x = x_min - half_r <= -sx * 0.5 + 1.5 && x_max + half_r >= sx * 0.5 - 1.5;
+    let covers_y = y_min - half_r <= -sy * 0.5 + 1.5 && y_max + half_r >= sy * 0.5 - 1.5;
+    let spans_full_x = x_min <= -sx * 0.5 + 0.5 && x_max >= sx * 0.5 - 0.5;
+    let spans_full_y = y_min <= -sy * 0.5 + 0.5 && y_max >= sy * 0.5 - 0.5;
+    covers_x && covers_y && (spans_full_x || spans_full_y)
+}
 
-    // X and Y bounds must align closely with ClearNC's sweep so axis spans & IoU match legacy.
-    if (x_min - expected_x_left).abs() > 2.5
-        || (x_max - expected_x_right).abs() > 2.5
-        || (y_min - expected_y_start).abs() > 2.5
-        || (y_max - expected_y_end).abs() > 2.5
-    {
-        return false;
+/// Compute a physically solid, collision-free vise `jaw_top_z` for a part setup.
+///
+/// Raises shallow default grips (e.g. 5mm on a 144mm tall block) up to ~35% of setup stock
+/// height (capped at 45mm) so tall multi-setup blocks never trigger CNC-SIM06 tipping warnings,
+/// while strictly keeping jaws >= 2.0mm below the deepest outer/perimeter cut in the setup.
+fn compute_safe_vise_jaw_top_z(setup: &ClearncMillingSetup, base_jaw_top_z: f64) -> f64 {
+    let stock_x = setup.stock_size_mm[0].max(1.0);
+    let stock_y = setup.stock_size_mm[1].max(1.0);
+    let stock_z = setup.stock_size_mm[2].max(1.0);
+    let half_x = stock_x * 0.5;
+    let half_y = stock_y * 0.5;
+
+    let min_outer_z = setup
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            ClearncMillingOp::PolygonProfile { side, z_end, .. } if side == "outside" => {
+                Some(*z_end)
+            }
+            ClearncMillingOp::SampledSurface {
+                label,
+                z_min,
+                moves,
+                ..
+            } => {
+                let l = label.to_ascii_lowercase();
+                let is_outer_label = l.contains("profile_contour")
+                    || l.contains("finish_envelope")
+                    || l.contains("outside")
+                    || l.contains("level_rough");
+                let reaches_edge = moves.iter().any(|m| {
+                    m.kind != "rapid"
+                        && m.kind != "dwell"
+                        && m.z < -0.5
+                        && (m.x.abs() >= half_x - 8.0 || m.y.abs() >= half_y - 8.0)
+                });
+                if is_outer_label || reaches_edge {
+                    Some(*z_min)
+                } else {
+                    None
+                }
+            }
+            ClearncMillingOp::PolygonPocket { z_end, contour, .. } => {
+                let touches_edge = contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
+                    x0 <= -half_x + 1.5
+                        || x1 >= half_x - 1.5
+                        || y0 <= -half_y + 1.5
+                        || y1 >= half_y - 1.5
+                });
+                touches_edge.then_some(*z_end)
+            }
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+
+    let min_grip_z = -(stock_z - 3.0).max(1.0);
+    let target_grip = (stock_z * 0.35).clamp(5.0, 45.0);
+    let target_jaw_z = -(stock_z - target_grip).max(4.0);
+    let mut jaw_top_z = base_jaw_top_z.max(target_jaw_z);
+    if min_outer_z.is_finite() {
+        let safe_below_cut = (min_outer_z - 2.0).min(-4.0);
+        jaw_top_z = jaw_top_z.min(safe_below_cut);
     }
+    round3(jaw_top_z.max(min_grip_z).min(-3.0))
+}
 
-    let z_levels = extract_cutting_z_levels(moves).len().max(1) as f64;
-    let pct = ((step_over_mm / tdia) * 100.0).clamp(10.0, 80.0);
-    let step_y = (tdia * pct / 100.0).max(1.0);
-    let mut y = expected_y_start;
-    let mut clearnc_len_per_level = 0.0_f64;
-    let pass_x = expected_x_right - expected_x_left;
-    loop {
-        clearnc_len_per_level += pass_x;
-        if y >= expected_y_end - 1e-6 {
-            break;
+/// Merge consecutive `DrillCycle` operations in the same setup that share identical tool,
+/// cycle kind, depth, spindle/feed, peck, pitch, dwell, and through settings into one
+/// multi-point `at: [(x1, y1), ...]` step.
+fn batch_drill_cycles(ops: Vec<ClearncMillingOp>) -> Vec<ClearncMillingOp> {
+    let mut out: Vec<ClearncMillingOp> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let can_merge = match (out.last(), &op) {
+            (
+                Some(ClearncMillingOp::DrillCycle {
+                    op_kind: k1,
+                    tool: t1,
+                    rpm: r1,
+                    feed_mm_min: f1,
+                    z_start: zs1,
+                    z_end: ze1,
+                    peck_mm: pk1,
+                    pitch_mm: pi1,
+                    dwell_s: dw1,
+                    through: th1,
+                    ..
+                }),
+                ClearncMillingOp::DrillCycle {
+                    op_kind: k2,
+                    tool: t2,
+                    rpm: r2,
+                    feed_mm_min: f2,
+                    z_start: zs2,
+                    z_end: ze2,
+                    peck_mm: pk2,
+                    pitch_mm: pi2,
+                    dwell_s: dw2,
+                    through: th2,
+                    ..
+                },
+            ) => {
+                k1 == k2
+                    && t1 == t2
+                    && r1 == r2
+                    && (f1 - f2).abs() < 1e-3
+                    && (zs1 - zs2).abs() < 1e-3
+                    && (ze1 - ze2).abs() < 1e-3
+                    && pk1 == pk2
+                    && pi1 == pi2
+                    && dw1 == dw2
+                    && th1 == th2
+            }
+            _ => false,
+        };
+        if can_merge {
+            if let (
+                Some(ClearncMillingOp::DrillCycle { points: dst, .. }),
+                ClearncMillingOp::DrillCycle { points: src, .. },
+            ) = (out.last_mut(), op)
+            {
+                for p in src {
+                    if !dst
+                        .iter()
+                        .any(|&e| (e[0] - p[0]).hypot(e[1] - p[1]) < 0.01)
+                    {
+                        dst.push(p);
+                    }
+                }
+            }
+        } else {
+            out.push(op);
         }
-        let next_y = (y + step_y).min(expected_y_end);
-        clearnc_len_per_level += (next_y - y).abs();
-        y = next_y;
     }
-    let expected_len = clearnc_len_per_level * z_levels;
-    let rel_diff = (expected_len - actual_xy_cut_len).abs() / actual_xy_cut_len.max(1.0);
-    rel_diff <= 0.08
+    out
 }
 
 /// Verify that all hole plunges in a toolpath reach the same final bottom Z (within 0.05mm)
@@ -6746,6 +6872,131 @@ mod tests {
         assert!(
             outcome.ok,
             "SS304 HSS auto-pilot compile failed: validation={} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay
+        );
+    }
+
+    #[test]
+    fn universal_native_face_mill_tall_jaw_grip_batched_drills_and_params_compile_clean() {
+        let program = json!({
+            "material": "SS304",
+            "stock_box": { "x_min": -62.0, "x_max": 62.0, "y_min": -47.0, "y_max": 47.0, "z_min": -144.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "face_mill",
+                    "toolpaths": [{
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 580.0,
+                        "feed_mm_min": 260.0,
+                        "tool": { "catalog_id": "FM-63", "tool_type": "face_mill", "diameter_mm": 63.0, "flutes": 5, "flute_length_mm": 10.0, "stickout_mm": 45.0 },
+                        "moves": [
+                            { "type": "rapid", "position": [-94.5, -22.0, 5.0] },
+                            { "type": "plunge", "position": [-94.5, -22.0, -2.0] },
+                            { "type": "feed", "position": [94.5, -22.0, -2.0] },
+                            { "type": "feed", "position": [94.5, 22.0, -2.0] },
+                            { "type": "feed", "position": [-94.5, 22.0, -2.0] },
+                            { "type": "retract", "position": [-94.5, 22.0, 5.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "drill",
+                    "toolpaths": [{
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 1200.0,
+                        "feed_mm_min": 120.0,
+                        "tool": { "catalog_id": "drill_90", "tool_type": "twist_drill", "diameter_mm": 9.0, "flutes": 2, "flute_length_mm": 50.0, "stickout_mm": 60.0 },
+                        "moves": [
+                            { "type": "rapid", "position": [-20.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [-20.0, 0.0, -24.704] },
+                            { "type": "retract", "position": [-20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "drill",
+                    "toolpaths": [{
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 1200.0,
+                        "feed_mm_min": 120.0,
+                        "tool": { "catalog_id": "drill_90", "tool_type": "twist_drill", "diameter_mm": 9.0, "flutes": 2, "flute_length_mm": 50.0, "stickout_mm": 60.0 },
+                        "moves": [
+                            { "type": "rapid", "position": [20.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [20.0, 0.0, -24.704] },
+                            { "type": "retract", "position": [20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "stainless",
+            "material_grade": "SS304",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "magazine": {
+                "mounts": {
+                    "FM-63": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                    "drill_65": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                    "drill_90": { "tool_number": 8, "length_offset_number": 8, "diameter_offset_number": 8 }
+                }
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            { "assembly_id": "drill_65", "tool_material": "hss", "diameter_mm": 6.5, "flute_length_mm": 45.0, "reach_mm": 55.0, "shank_diameter_mm": 6.5, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" },
+                            { "assembly_id": "drill_90", "tool_material": "hss", "diameter_mm": 9.0, "flute_length_mm": 50.0, "reach_mm": 60.0, "shank_diameter_mm": 9.0, "holder_diameter_mm": 36.0, "angle_deg": 118.0, "depth_ref": "full_dia" }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 124.0, "y": 94.0, "z": 144.0 },
+                "placement": { "method": "vise", "grip_mm": 5.0 }
+            }]
+        });
+        let plan = translate_milling_program(&program, "UNIVERSAL_PHASE1", &state, &posted, None)
+            .expect("translate universal phase 1");
+        assert!(
+            matches!(plan.setups[0].operations[0], ClearncMillingOp::FaceMill { .. }),
+            "full-stock face_mill must lower to native FaceMill, got {:?}",
+            plan.setups[0].operations[0]
+        );
+        assert_eq!(
+            plan.setups[0].operations.len(),
+            2,
+            "two consecutive identical-depth drill ops must batch into one DrillCycle"
+        );
+        if let ClearncMillingOp::DrillCycle { points, .. } = &plan.setups[0].operations[1] {
+            assert_eq!(points.len(), 2);
+        } else {
+            panic!("expected batched DrillCycle");
+        }
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("stock_x = 124mm"), "expected parametric stock header:\n{src}");
+        assert!(src.contains("face_mill {"), "expected native face_mill block:\n{src}");
+        assert!(src.contains("jaw_top_z: -99mm"), "expected tall 144mm block to raise vise grip to 45mm (-99mm):\n{src}");
+        assert!(src.contains("depth: 23.953"), "expected Ø6.5 pilot to use its own 1.953mm cone depth:\n{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "universal phase 1 compile failed: validation={} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.replay
         );
     }
