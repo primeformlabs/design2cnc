@@ -138,6 +138,30 @@ impl StepSession {
         &self.model
     }
 
+    /// Bounding-box center `[cx, cy, cz]` (mm) of the raw STEP B-Rep geometry before milling
+    /// centering (`p_centered = p_raw - c_raw`).
+    pub fn raw_part_center_mm(&self) -> Option<[f64; 3]> {
+        let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
+        if shape.IsNull() {
+            return None;
+        }
+        let mut bnd = sc_occ::Bnd::Bnd_Box::new();
+        sc_occ::BRepBndLib::brepbndlib::AddOptimal_with(&shape, &mut bnd, false, false).ok()?;
+        let (x_min, y_min, z_min, x_max, y_max, z_max) = bnd.Get().ok()?;
+        if [x_min, y_min, z_min, x_max, y_max, z_max]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            Some([
+                0.5 * (x_min + x_max),
+                0.5 * (y_min + y_max),
+                0.5 * (z_min + z_max),
+            ])
+        } else {
+            None
+        }
+    }
+
     pub fn step_bytes(&self) -> Option<&[u8]> {
         self.step_bytes.as_deref()
     }

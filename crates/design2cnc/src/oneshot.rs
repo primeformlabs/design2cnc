@@ -543,10 +543,22 @@ fn run_milling_oneshot(
         } else {
             ("raw_step", "raw_step_mm")
         };
+        // Milling `plan.op1_transform` maps part-centered coordinates `p_centered = p_raw - c_raw`
+        // into ClearNC Op 1 stock coordinates (`p_op1 = R * (p_raw - c_raw) + t`).
+        // Fold `-R * c_raw` into the translation column so raw STEP B-Rep vertices exported with
+        // non-zero CAD origins (e.g. corner at (0,0,0)) align 1:1 with Op 1 machined stock!
+        let aligned_op1_transform = plan.op1_transform.map(|mut m| {
+            if let Some(c) = session.raw_part_center_mm() {
+                for row in 0..3 {
+                    m[row][3] -= m[row][0] * c[0] + m[row][1] * c[1] + m[row][2] * c[2];
+                }
+            }
+            m
+        });
         Some(build_cad_mesh(
             session.mfg_model(),
             req.mesh_deflection_mm,
-            plan.op1_transform,
+            aligned_op1_transform,
             frame,
             conv,
         )?)
