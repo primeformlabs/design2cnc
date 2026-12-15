@@ -121,6 +121,7 @@ use crate::turning_features::{
 };
 #[cfg(feature = "full-3d-sim")]
 use crate::turning_solid_replay::{replay as solid_turn_replay, replay_axisymmetric as rz_replay};
+use crate::turning_arcs::{circular_nose_radius, rounded_insert_geometry};
 use crate::turning_strategies::{
     cutting_polygon, plan_drilling, plan_face_groove, plan_groove, plan_parting, plan_profile,
     PlanProfileOptions,
@@ -2652,7 +2653,7 @@ pub fn run_common_pipeline(
                                     .filter_map(|item| pair_f64(Some(item)).ok())
                                     .collect::<Vec<_>>()
                             });
-                        let concave_neighbours = task
+                        let mut concave_neighbours = task
                             .get("concave_neighbours_zr")
                             .and_then(Value::as_array)
                             .filter(|a| a.len() == 2)
@@ -2669,6 +2670,19 @@ pub fn run_common_pipeline(
                                 };
                                 (left, right)
                             });
+                        let conservative_open_ends =
+                            val_is_truthy(task.get("conservative_open_ends"));
+                        if feature.get("profile_kind").and_then(Value::as_str) != Some("arc") {
+                            apply_accepted_concave_fillet_ends(
+                                &mut points,
+                                &side,
+                                tool,
+                                &corner_specs,
+                                &features,
+                                conservative_open_ends,
+                                &mut concave_neighbours,
+                            )?;
+                        }
                         let cons_lim = task
                             .get("conservative_axial_limits_mm")
                             .filter(|v| !v.is_null())
@@ -2704,9 +2718,7 @@ pub fn run_common_pipeline(
                             stock_axial_mm: axial,
                             finish_allowance_mm: opt_f64(cutting.get("finish_allowance_mm"))
                                 .unwrap_or(0.0),
-                            conservative_open_ends: val_is_truthy(
-                                task.get("conservative_open_ends"),
-                            ),
+                            conservative_open_ends,
                             reverse_traversal: val_is_truthy(task.get("reverse_traversal")),
                             arc: if feature.get("profile_kind").and_then(Value::as_str)
                                 == Some("arc")
@@ -2758,7 +2770,8 @@ pub fn run_common_pipeline(
                                 "boring requires the radial stock start".to_string(),
                             ));
                         };
-                        let mut bore_points = points_zr(&feature);
+                        let raw_bore_points = points_zr(&feature);
+                        let mut bore_points = raw_bore_points.clone();
                         let end_clearance = match task.get("axial_end_clearance_mm") {
                             None | Some(Value::Null) => 0.0,
                             Some(v) => opt_f64(Some(v)).ok_or_else(|| {
@@ -2786,9 +2799,40 @@ pub fn run_common_pipeline(
                                     "boring end clearance consumes the cylinder".to_string(),
                                 ));
                             }
+                            let mut shifted_lo = lo + end_clearance;
+                            if task.get("bore_radius_mm").is_none_or(Value::is_null) {
+                                // Respect any accepted concave fillet at the low-Z end even when
+                                // `axial_end_clearance_mm` is smaller than the larger nose's tangent shift.
+                                for spec in &corner_specs {
+                                    if spec
+                                        .get("concave_fillet_feature_id")
+                                        .and_then(Value::as_str)
+                                        .is_none_or(str::is_empty)
+                                    {
+                                        continue;
+                                    }
+                                    let sp = points_zr(spec);
+                                    if sp.len() != 3 {
+                                        continue;
+                                    }
+                                    let p1 = sp[2];
+                                    if raw_bore_points.iter().any(|&p| dist2(p, p1) < 1e-5) {
+                                        if let Some(foot1) = spec
+                                            .get("region_polygon_zr")
+                                            .and_then(Value::as_array)
+                                            .and_then(|arr| arr.get(3))
+                                            .and_then(|v| pair_f64(Some(v)).ok())
+                                        {
+                                            if foot1.0 > shifted_lo && foot1.0 < hi - 1e-6 {
+                                                shifted_lo = foot1.0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             bore_points = bore_points
                                 .into_iter()
-                                .map(|(z, r)| (if z == lo { z + end_clearance } else { z }, r))
+                                .map(|(z, r)| (if z == lo { shifted_lo } else { z }, r))
                                 .collect();
                         }
                         if let Some(br_v) = task.get("bore_radius_mm").filter(|v| !v.is_null()) {
@@ -2812,7 +2856,7 @@ pub fn run_common_pipeline(
                             bore_points =
                                 bore_points.into_iter().map(|(z, _)| (z, radius)).collect();
                         }
-                        let bore_concave_neighbours = if task
+                        let mut bore_concave_neighbours = if task
                             .get("bore_radius_mm")
                             .is_some_and(|v| !v.is_null())
                         {
@@ -2836,6 +2880,19 @@ pub fn run_common_pipeline(
                                 })
                                 .filter(|(l, r)| l.is_some() || r.is_some())
                         };
+                        if task.get("bore_radius_mm").is_none_or(Value::is_null)
+                            && end_clearance == 0.0
+                        {
+                            apply_accepted_concave_fillet_ends(
+                                &mut bore_points,
+                                "id",
+                                tool,
+                                &corner_specs,
+                                &features,
+                                false,
+                                &mut bore_concave_neighbours,
+                            )?;
+                        }
                         let mut opts = PlanProfileOptions::default();
                         opts.frame_id = op_frame_id.to_string();
                         opts.finish_allowance_mm = leave;
@@ -4041,4 +4098,384 @@ fn py_maps_eq(a: &[JsonMap<String, Value>], b: &[JsonMap<String, Value>]) -> boo
         && a.iter()
             .zip(b.iter())
             .all(|(x, y)| py_json_eq(&Value::Object(x.clone()), &Value::Object(y.clone())))
+}
+
+/// Adjust endpoints of a non-arc profile or boring operation that meet a concave arc fillet
+/// accepted with a larger standard insert nose radius (`concave_fillet_feature_id` in
+/// `corner_specs`). Without this adjustment, the adjacent profile/wall pass runs all the way
+/// to the smaller modelled fillet's tangent point and gouges the opposite wall across the fillet.
+fn apply_accepted_concave_fillet_ends(
+    points: &mut [(f64, f64)],
+    side: &str,
+    tool: &ToolContract,
+    corner_specs: &[JsonMap<String, Value>],
+    features: &[JsonMap<String, Value>],
+    conservative_open_ends: bool,
+    concave_neighbours: &mut Option<(Option<(f64, f64)>, Option<(f64, f64)>)>,
+) -> ScResult<()> {
+    if points.len() < 2 || corner_specs.is_empty() {
+        return Ok(());
+    }
+    let unit = |a: (f64, f64), b: (f64, f64)| -> Option<(f64, f64)> {
+        let dz = b.0 - a.0;
+        let dr = b.1 - a.1;
+        let len = sc_py::py_hypot(dz, dr);
+        if len <= 1e-9 {
+            None
+        } else {
+            Some((dz / len, dr / len))
+        }
+    };
+    let last_idx = points.len() - 1;
+    let mut tool_min_cache: Option<(Option<f64>, Vec<(f64, f64)>, f64)> = None;
+    let mut tool_support = |normal: (f64, f64)| -> ScResult<f64> {
+        if tool_min_cache.is_none() {
+            let polygon = cutting_polygon(tool)?;
+            let circular_radius = circular_nose_radius(tool)?;
+            let rounded = rounded_insert_geometry(tool)?;
+            let support: Vec<(f64, f64)> = match &rounded {
+                Some((core, _)) => core.clone(),
+                None => polygon,
+            };
+            let offset_radius = rounded.as_ref().map(|(_, r)| *r).unwrap_or(0.0);
+            tool_min_cache = Some((circular_radius, support, offset_radius));
+        }
+        let (circular_radius, support, offset_radius) = tool_min_cache.as_ref().unwrap();
+        let min_val = if let Some(cr) = circular_radius {
+            -*cr
+        } else {
+            support
+                .iter()
+                .map(|p| normal.0 * p.0 + normal.1 * p.1)
+                .fold(f64::INFINITY, f64::min)
+                - *offset_radius
+        };
+        Ok(-min_val)
+    };
+
+    let (mut before_nbr, mut after_nbr) = concave_neighbours.unwrap_or((None, None));
+    let mut changed_nbr = false;
+
+    for spec in corner_specs {
+        let Some(cfid) = spec
+            .get("concave_fillet_feature_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let arc_side = features
+            .iter()
+            .find(|f| f.get("feature_id").and_then(Value::as_str) == Some(cfid))
+            .and_then(|f| f.get("side"))
+            .and_then(Value::as_str);
+        if side != "radial_wall" && arc_side.is_some_and(|s| s != side) {
+            continue;
+        }
+        let spec_pts = points_zr(spec);
+        if spec_pts.len() != 3 {
+            continue;
+        }
+        let (p0, corner, p1) = (spec_pts[0], spec_pts[1], spec_pts[2]);
+        let (Some(d0), Some(d1)) = (unit(p0, corner), unit(corner, p1)) else {
+            continue;
+        };
+        let region_pts: Vec<(f64, f64)> = spec
+            .get("region_polygon_zr")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| pair_f64(Some(p)).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let foot0 = region_pts.get(1).copied();
+        let foot1 = region_pts.get(3).copied();
+
+        if matches!(side, "od" | "id") {
+            if conservative_open_ends {
+                continue;
+            }
+            if before_nbr.is_none() && dist2(points[0], p1) < 1e-5 {
+                if let Some(seg0) = unit(points[0], points[1]) {
+                    if seg0.0 * d1.0 + seg0.1 * d1.1 > 1.0 - 1e-4 {
+                        points[0] = corner;
+                        before_nbr = Some(p0);
+                        changed_nbr = true;
+                    }
+                }
+            }
+            if after_nbr.is_none() && dist2(points[last_idx], p0) < 1e-5 {
+                if let Some(seg1) = unit(points[last_idx - 1], points[last_idx]) {
+                    if seg1.0 * d0.0 + seg1.1 * d0.1 > 1.0 - 1e-4 {
+                        points[last_idx] = corner;
+                        after_nbr = Some(p1);
+                        changed_nbr = true;
+                    }
+                }
+            }
+        } else if side == "radial_wall" {
+            // A standalone radial_wall pass does not support concave_neighbours_zr; shift its
+            // corner-adjacent radial endpoint to the tangent foot of the larger nose radius so
+            // the insert does not dip into the adjacent cylinder/cone across the concave fillet.
+            if dist2(points[0], p1) < 1e-5 {
+                if let Some(seg0) = unit(points[0], points[1]) {
+                    if seg0.0 * d1.0 + seg0.1 * d1.1 > 1.0 - 1e-4 && d1.1.abs() > 0.999 {
+                        let n_wall = (d1.1, -d1.0);
+                        let n_adj = (d0.1, -d0.0);
+                        if n_adj.1.abs() > 1e-9 {
+                            let h_wall = tool_support(n_wall)?;
+                            let h_adj = tool_support(n_adj)?;
+                            let r_tool =
+                                corner.1 + (h_adj - n_adj.0 * n_wall.0 * h_wall) / n_adj.1;
+                            let dir_r = d1.1.signum();
+                            let mut r_new = r_tool;
+                            if let Some(f1) = foot1 {
+                                if dir_r * (f1.1 - r_new) > 0.0 {
+                                    r_new = f1.1;
+                                }
+                            }
+                            if dir_r * (r_new - points[0].1) > 1e-9
+                                && dir_r * (points[1].1 - r_new) > 1e-6
+                            {
+                                points[0] = (points[0].0, r_new);
+                            }
+                        }
+                    }
+                }
+            }
+            if dist2(points[last_idx], p0) < 1e-5 {
+                if let Some(seg1) = unit(points[last_idx - 1], points[last_idx]) {
+                    if seg1.0 * d0.0 + seg1.1 * d0.1 > 1.0 - 1e-4 && d0.1.abs() > 0.999 {
+                        let n_wall = (d0.1, -d0.0);
+                        let n_adj = (d1.1, -d1.0);
+                        if n_adj.1.abs() > 1e-9 {
+                            let h_wall = tool_support(n_wall)?;
+                            let h_adj = tool_support(n_adj)?;
+                            let r_tool =
+                                corner.1 + (h_adj - n_adj.0 * n_wall.0 * h_wall) / n_adj.1;
+                            let dir_r = d0.1.signum();
+                            let mut r_new = r_tool;
+                            if let Some(f0) = foot0 {
+                                if dir_r * (r_new - f0.1) > 0.0 {
+                                    r_new = f0.1;
+                                }
+                            }
+                            if dir_r * (points[last_idx].1 - r_new) > 1e-9
+                                && dir_r * (r_new - points[last_idx - 1].1) > 1e-6
+                            {
+                                points[last_idx] = (points[last_idx].0, r_new);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if changed_nbr {
+        *concave_neighbours = Some((before_nbr, after_nbr));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod accepted_concave_fillet_end_tests {
+    use super::*;
+    use crate::iso_tooling::nominal_tool_geometry;
+    use crate::resource_adapters::adapt_tool;
+
+    fn vbmt_r04_tool() -> ToolContract {
+        let mut row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "od_finish_vbmt",
+            "role": "od_finish",
+            "holder_sku": "SVUBR-2525M-16",
+            "insert_code": "VBMT160404",
+            "insert_grade": "carbide",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose",
+            "maximum_doc": 1.0
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        if let Some(core) = nom.get("rounded_insert_core_zr_mm").cloned() {
+            row.insert("rounded_insert_core_zr_mm".to_string(), core);
+        }
+        row.insert(
+            "reference_point".to_string(),
+            Value::String("nose_centre".to_string()),
+        );
+        adapt_tool(&row, "test", "iso_nominal", None, None)
+    }
+
+    fn ccmt_r04_bore_tool() -> ToolContract {
+        let mut row: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "assembly_id": "bore_ccmt06_d12",
+            "role": "bore",
+            "holder_sku": "S12M-SCLCR-06",
+            "insert_code": "CCMT060204",
+            "insert_grade": "carbide",
+            "orientation": "right_hand",
+            "nose_radius_mm": 0.4,
+            "kind": "nose",
+            "maximum_doc": 1.5
+        }))
+        .unwrap();
+        let nom = nominal_tool_geometry(&row);
+        row.insert(
+            "cutting_polygon".to_string(),
+            nom.get("cutting_polygon_zr_mm").cloned().unwrap(),
+        );
+        if let Some(core) = nom.get("rounded_insert_core_zr_mm").cloned() {
+            row.insert("rounded_insert_core_zr_mm".to_string(), core);
+        }
+        row.insert(
+            "reference_point".to_string(),
+            Value::String("nose_centre".to_string()),
+        );
+        adapt_tool(&row, "test", "iso_nominal", None, None)
+    }
+
+    #[test]
+    fn od_back_taper_cylinder_and_shoulder_stop_at_accepted_r04_fillet_tangents() {
+        let tool = vbmt_r04_tool();
+        let s2 = std::f64::consts::SQRT_2;
+        let t2 = 0.2 * (s2 - 1.0); // 0.2 * tan(22.5 deg) = 0.082843
+        let p0_10 = (-6.0 + t2 / s2, 6.0 + t2 / s2);
+        let corner_10 = (-6.0, 6.0);
+        let p1_10 = (-6.0 - t2, 6.0);
+        let t4 = 0.4 * (s2 - 1.0); // 0.4 * tan(22.5 deg) = 0.165685
+        let foot0_10 = (-6.0 + t4 / s2, 6.0 + t4 / s2);
+        let foot1_10 = (-6.0 - t4, 6.0);
+
+        let p0_08 = (-44.8, 6.0);
+        let corner_08 = (-45.0, 6.0);
+        let p1_08 = (-45.0, 6.2);
+        let foot0_08 = (-44.6, 6.0);
+        let foot1_08 = (-45.0, 6.4);
+
+        let specs: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({
+                "concave_fillet_feature_id": "arc_10",
+                "points_zr": [[p0_10.0, p0_10.1], [corner_10.0, corner_10.1], [p1_10.0, p1_10.1]],
+                "region_polygon_zr": [[corner_10.0, corner_10.1], [foot0_10.0, foot0_10.1], [-6.0 - t4, 6.4], [foot1_10.0, foot1_10.1]],
+                "radius_mm": 0.4
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "concave_fillet_feature_id": "arc_08",
+                "points_zr": [[p0_08.0, p0_08.1], [corner_08.0, corner_08.1], [p1_08.0, p1_08.1]],
+                "region_polygon_zr": [[corner_08.0, corner_08.1], [foot0_08.0, foot0_08.1], [-44.6, 6.4], [foot1_08.0, foot1_08.1]],
+                "radius_mm": 0.4
+            }))
+            .unwrap(),
+        ];
+        let feats: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({"feature_id": "arc_10", "side": "od"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"feature_id": "arc_08", "side": "od"})).unwrap(),
+        ];
+
+        // 1. Back-taper contour ending at p0_10 extends to virtual sharp corner with after_nbr = p1_10.
+        let mut taper_pts = vec![(-3.0, 9.0), p0_10];
+        let mut taper_nbr = None;
+        apply_accepted_concave_fillet_ends(
+            &mut taper_pts,
+            "od",
+            &tool,
+            &specs,
+            &feats,
+            false,
+            &mut taper_nbr,
+        )
+        .unwrap();
+        assert!(dist2(taper_pts[1], corner_10) < 1e-9);
+        assert_eq!(taper_nbr, Some((None, Some(p1_10))));
+
+        // 2. Neck cylinder between both accepted fillets gets both before_nbr and after_nbr.
+        let mut cyl_pts = vec![p1_10, p0_08];
+        let mut cyl_nbr = None;
+        apply_accepted_concave_fillet_ends(
+            &mut cyl_pts,
+            "od",
+            &tool,
+            &specs,
+            &feats,
+            false,
+            &mut cyl_nbr,
+        )
+        .unwrap();
+        assert!(dist2(cyl_pts[0], corner_10) < 1e-9);
+        assert!(dist2(cyl_pts[1], corner_08) < 1e-9);
+        assert_eq!(cyl_nbr, Some((Some(p0_10), Some(p1_08))));
+
+        // 3. Radial shoulder starting at (-45.0, 6.2) shifts start radius to 6.4 mm.
+        let mut wall_pts = vec![p1_08, (-45.0, 15.0)];
+        let mut wall_nbr = None;
+        apply_accepted_concave_fillet_ends(
+            &mut wall_pts,
+            "radial_wall",
+            &tool,
+            &specs,
+            &feats,
+            false,
+            &mut wall_nbr,
+        )
+        .unwrap();
+        assert!((wall_pts[0].0 - (-45.0)).abs() < 1e-9);
+        assert!((wall_pts[0].1 - 6.4).abs() < 1e-6, "got {:?}", wall_pts[0]);
+        assert!(wall_nbr.is_none());
+    }
+
+    #[test]
+    fn id_bore_and_floor_stop_at_accepted_r04_fillet_tangents() {
+        let bar = ccmt_r04_bore_tool();
+        let specs: Vec<JsonMap<String, Value>> = vec![serde_json::from_value(serde_json::json!({
+            "concave_fillet_feature_id": "id_arc",
+            "points_zr": [[-10.0, 9.8], [-10.0, 10.0], [-9.8, 10.0]],
+            "region_polygon_zr": [[-10.0, 10.0], [-10.0, 9.6], [-9.6, 9.6], [-9.6, 10.0]],
+            "radius_mm": 0.4
+        }))
+        .unwrap()];
+        let feats: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({"feature_id": "id_arc", "side": "id"})).unwrap(),
+        ];
+
+        // 1. Bore cylinder starting at (-9.8, 10.0) extends to (-10.0, 10.0) with before_nbr = (-10.0, 9.8).
+        let mut bore_pts = vec![(-9.8, 10.0), (0.0, 10.0)];
+        let mut bore_nbr = None;
+        apply_accepted_concave_fillet_ends(
+            &mut bore_pts,
+            "id",
+            &bar,
+            &specs,
+            &feats,
+            false,
+            &mut bore_nbr,
+        )
+        .unwrap();
+        assert!(dist2(bore_pts[0], (-10.0, 10.0)) < 1e-9);
+        assert_eq!(bore_nbr, Some((Some((-10.0, 9.8)), None)));
+
+        // 2. Bore floor radial_wall ending at (-10.0, 9.8) shifts inward to (-10.0, 9.6).
+        let mut floor_pts = vec![(-10.0, 0.0), (-10.0, 9.8)];
+        let mut floor_nbr = None;
+        apply_accepted_concave_fillet_ends(
+            &mut floor_pts,
+            "radial_wall",
+            &bar,
+            &specs,
+            &feats,
+            false,
+            &mut floor_nbr,
+        )
+        .unwrap();
+        assert!((floor_pts[1].0 - (-10.0)).abs() < 1e-9);
+        assert!((floor_pts[1].1 - 9.6).abs() < 1e-6, "got {:?}", floor_pts[1]);
+        assert!(floor_nbr.is_none());
+    }
 }

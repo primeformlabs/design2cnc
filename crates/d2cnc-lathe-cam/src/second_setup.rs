@@ -4114,4 +4114,281 @@ mod tests {
             "groove_face_w2_d40_60 must support non_ferrous brass/bronze"
         );
     }
+
+    #[test]
+    fn end_to_end_issue_2325_accepted_r02_concave_fillet_adjacent_back_taper_and_shoulder() {
+        crate::init_runtime_hooks();
+        // Anonymized synthetic stepped turning shaft with a 45° back-taper -> R0.2 concave fillet
+        // -> Ø12 neck -> R0.2 concave shoulder fillet -> Ø30 collar -> front taper (modeled in Op2
+        // orientation with R0.2 concave fillets on the flipped side).
+        use sc_occ::gp::{gp_Ax1, gp_Dir, gp_Pnt};
+        use sc_occ::BRepBuilderAPI::{
+            BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire,
+        };
+        use sc_occ::BRepPrimAPI::BRepPrimAPI_MakeRevol;
+        use sc_occ::GC::GC_MakeArcOfCircle;
+
+        let pnt = |z: f64, r: f64| gp_Pnt::new(0.0, r, z);
+        let add_line = |wire: &mut BRepBuilderAPI_MakeWire, a: (f64, f64), b: (f64, f64)| {
+            let e = BRepBuilderAPI_MakeEdge::from_pnts(&pnt(a.0, a.1), &pnt(b.0, b.1))
+                .expect("make line edge")
+                .Edge()
+                .expect("edge");
+            wire.Add(&e).expect("add line edge");
+        };
+        let add_arc = |wire: &mut BRepBuilderAPI_MakeWire,
+                       a: (f64, f64),
+                       m: (f64, f64),
+                       b: (f64, f64)| {
+            let curve = GC_MakeArcOfCircle::from_3pnts(&pnt(a.0, a.1), &pnt(m.0, m.1), &pnt(b.0, b.1))
+                .expect("make arc curve")
+                .Value()
+                .expect("arc value");
+            let e = BRepBuilderAPI_MakeEdge::from_curve(&curve)
+                .expect("make arc edge")
+                .Edge()
+                .expect("edge");
+            wire.Add(&e).expect("add arc edge");
+        };
+
+        let s2 = std::f64::consts::SQRT_2;
+        let t2 = 0.2 * (s2 - 1.0); // 0.2 * tan(22.5°) = 0.082843
+        // Arc 1 (R0.4 concave fillet at Z=-55 between taper and Ø30 collar)
+        let taper_slope: f64 = 1.0 / (2.0 * 19.922);
+        let alpha = taper_slope.atan();
+        let r_collar_taper = 8.89;
+        let r_tip = r_collar_taper - 55.0 * taper_slope;
+        let c_taper_z = -54.6;
+        let c_taper_r = r_collar_taper + 0.4 * (1.0 - alpha.sin()) / alpha.cos();
+        let a1_start = (
+            c_taper_z - 0.4 * alpha.sin(),
+            c_taper_r - 0.4 * alpha.cos(),
+        );
+        let a1_end = (-55.0, c_taper_r);
+        let mid1_ang = ((-std::f64::consts::FRAC_PI_2 - alpha) + (-std::f64::consts::PI)) / 2.0;
+        let a1_mid = (
+            c_taper_z + 0.4 * mid1_ang.cos(),
+            c_taper_r + 0.4 * mid1_ang.sin(),
+        );
+
+        // Arc 2 (R0.2 concave shoulder fillet at Z=-67 between Ø30 collar and Ø12 neck)
+        let a2_start = (-67.0, 6.2);
+        let a2_end = (-67.2, 6.0);
+        let a2_mid = (
+            -67.2 + 0.2 * (std::f64::consts::FRAC_PI_4).cos(),
+            6.2 - 0.2 * (std::f64::consts::FRAC_PI_4).sin(),
+        );
+
+        // Arc 3 (R0.2 concave fillet at Z=-106 between Ø12 neck and 45° back-taper to Ø18 boss)
+        let c3 = (-106.0 + t2, 6.2);
+        let a3_start = (-106.0 + t2, 6.0);
+        let a3_end = (-106.0 - t2 / s2, 6.0 + t2 / s2);
+        let mid3_ang = (-std::f64::consts::FRAC_PI_2 - 3.0 * std::f64::consts::FRAC_PI_4) / 2.0;
+        let a3_mid = (c3.0 + 0.2 * mid3_ang.cos(), c3.1 + 0.2 * mid3_ang.sin());
+
+        let mut wire = BRepBuilderAPI_MakeWire::new();
+        add_line(&mut wire, (0.0, 0.0), (0.0, r_tip));
+        add_line(&mut wire, (0.0, r_tip), a1_start);
+        add_arc(&mut wire, a1_start, a1_mid, a1_end);
+        add_line(&mut wire, a1_end, (-55.0, 15.0));
+        add_line(&mut wire, (-55.0, 15.0), (-67.0, 15.0));
+        add_line(&mut wire, (-67.0, 15.0), a2_start);
+        add_arc(&mut wire, a2_start, a2_mid, a2_end);
+        add_line(&mut wire, a2_end, a3_start);
+        add_arc(&mut wire, a3_start, a3_mid, a3_end);
+        add_line(&mut wire, a3_end, (-109.0, 9.0));
+        add_line(&mut wire, (-109.0, 9.0), (-111.5, 9.0));
+        add_line(&mut wire, (-111.5, 9.0), (-112.0, 8.5));
+        add_line(&mut wire, (-112.0, 8.5), (-112.0, 0.0));
+        add_line(&mut wire, (-112.0, 0.0), (0.0, 0.0));
+
+        let face = BRepBuilderAPI_MakeFace::from_wire(&wire.Wire().expect("wire"), true)
+            .expect("make face")
+            .Face()
+            .expect("face");
+        let axis = gp_Ax1::new(
+            &gp_Pnt::new(0.0, 0.0, 0.0),
+            &gp_Dir::new(0.0, 0.0, 1.0).expect("dir"),
+        );
+        let shape = BRepPrimAPI_MakeRevol::new(&face, &axis, 2.0 * PI, false)
+            .expect("revolve synthetic back-taper shaft")
+            .Shape()
+            .expect("shape");
+
+        let dir = crate::v1_engine::temp_dir_guard("issue_2325_r02_concave_fillet")
+            .expect("temp_dir_guard");
+        let bytes = _step_bytes(&shape).expect("export STEP");
+        let step_path = dir.path().join("synthetic_back_taper_r02_fillet.step");
+        std::fs::write(&step_path, bytes).expect("write STEP");
+        let step_str = step_path.to_string_lossy().to_string();
+
+        // 1. Default (standard allowance, owned R0.4 VBMT160404 in Tier 1, no owned R0.2):
+        //    accepts R0.4 on both R0.2 concave fillets AND stops adjacent back-taper / neck /
+        //    shoulder passes cleanly at the shifted R0.4 tangents with zero collisions and zero
+        //    uncut volume.
+        let mut req = lathe_request_for_material("alloy_steel", "4140", "P");
+        req.insert(
+            "tooling".to_string(),
+            serde_json::json!({
+                "stations": [
+                    {
+                        "role": "od_rough",
+                        "tool_key": "od_rough_cnmg_steel",
+                        "assembly_id": "od_rough_cnmg_steel",
+                        "holder_iso": "MCBNR 2525",
+                        "insert_iso": "CNMG120408",
+                        "hand": "R",
+                        "nose_radius_mm": 0.8,
+                        "tip_direction": 3,
+                        "station": 1,
+                        "offset_number": 1
+                    },
+                    {
+                        "role": "od_finish",
+                        "tool_key": "od_finish_vbmt",
+                        "assembly_id": "od_finish_vbmt",
+                        "holder_iso": "SVUBR 2525-M16",
+                        "insert_iso": "VBMT160404",
+                        "hand": "R",
+                        "nose_radius_mm": 0.4,
+                        "tip_direction": 3,
+                        "station": 2,
+                        "offset_number": 2
+                    },
+                    {
+                        "role": "part_off",
+                        "tool_key": "partoff_mgmn",
+                        "assembly_id": "partoff_mgmn",
+                        "holder_iso": "AFQCR 2525",
+                        "insert_iso": "MGMN300",
+                        "hand": "R",
+                        "width_mm": 3.0,
+                        "nose_radius_mm": 0.2,
+                        "station": 3,
+                        "offset_number": 3
+                    }
+                ],
+                "spares": [
+                    {
+                        "role": "centre_drill",
+                        "tool_key": "centre_drill_a2",
+                        "assembly_id": "centre_drill_a2",
+                        "holder_iso": "A2X5 CENTRE DRILL",
+                        "insert_iso": "HSS-A2x5",
+                        "diameter_mm": 2.0,
+                        "shank_diameter_mm": 5.0
+                    }
+                ],
+                "not_available": []
+            }),
+        );
+        let opts = req
+            .entry("options".to_string())
+            .or_insert_with(|| Value::Object(JsonMap::new()))
+            .as_object_mut()
+            .unwrap();
+        opts.insert(
+            "tool_fallback".to_string(),
+            serde_json::json!({ "catalogue": true }),
+        );
+        opts.insert("standard_centre_holes".to_string(), Value::Bool(true));
+        opts.insert(
+            "sockets".to_string(),
+            serde_json::json!([
+                { "id": "LML-40-08", "taper": null, "bore_mm": 8, "outer_diameter_mm": 40 },
+                { "id": "OD40-MT4", "taper": "MT4", "bore_mm": null, "outer_diameter_mm": 40 }
+            ]),
+        );
+        opts.insert(
+            "turret".to_string(),
+            serde_json::json!({
+                "stations": 8,
+                "tool_side": "x_positive",
+                "insert_change_s": 120.0,
+                "external_shank_mm": [25.0, 25.0],
+                "max_boring_bar_od_mm": 40.0
+            }),
+        );
+        let res = run_v1_job(&step_str, &req, None, None, None, None);
+        let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let blockers = res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            verdict, "verified",
+            "Issue #2325 synthetic R0.2 concave fillet shaft failed: verdict={verdict}, blockers={blockers}"
+        );
+        assert_eq!(
+            res.get("tool_availability")
+                .and_then(|v| v.get("tier_used"))
+                .and_then(Value::as_i64),
+            Some(1),
+            "Default mode should verify in Tier 1 with owned R0.4 VBMT160404, tool_availability={:?}",
+            res.get("tool_availability")
+        );
+        let setups = res
+            .get("setups")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert_eq!(setups, 2, "Expected 2 setups (turning + second_setup), got {setups}");
+        let devs = res
+            .get("deviations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let icr_devs: Vec<&Value> = devs
+            .iter()
+            .filter(|d| d.get("kind").and_then(Value::as_str) == Some("internal_corner_radius"))
+            .collect();
+        assert_eq!(
+            icr_devs.len(),
+            2,
+            "Expected 2 accepted R0.4 internal_corner_radius deviations for the two R0.2 fillets, got: {devs:?}"
+        );
+        for d in &icr_devs {
+            assert_eq!(d.get("radius_mm").and_then(Value::as_f64), Some(0.4));
+        }
+
+        // 2. Strict internal corners: refuses R0.4 in Tier 1, escalates cleanly to Tier 3 R0.2
+        //    VBMT160402, and verifies with zero internal_corner_radius deviations.
+        let mut strict_req = req.clone();
+        strict_req
+            .entry("options".to_string())
+            .or_insert_with(|| Value::Object(JsonMap::new()))
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "sharp_internal_corners_required".to_string(),
+                Value::Bool(true),
+            );
+        let strict_res = run_v1_job(&step_str, &strict_req, None, None, None, None);
+        let strict_verdict = strict_res.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let strict_blockers = strict_res.get("blockers").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            strict_verdict, "verified",
+            "Strict mode should verify via Tier 3 R0.2 finisher: verdict={strict_verdict}, blockers={strict_blockers}"
+        );
+        assert_eq!(
+            strict_res
+                .get("tool_availability")
+                .and_then(|v| v.get("tier_used"))
+                .and_then(Value::as_i64),
+            Some(3),
+            "Strict mode should escalate to Tier 3 catalogue R0.2 finisher"
+        );
+        let strict_icr = strict_res
+            .get("deviations")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|d| {
+                        d.get("kind").and_then(Value::as_str) == Some("internal_corner_radius")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            strict_icr, 0,
+            "Strict mode with R0.2 finisher must emit zero internal_corner_radius deviations"
+        );
+    }
 }
