@@ -988,15 +988,29 @@ fn gt_enum_name(raw: Option<&str>) -> Option<&'static str> {
 
 // py: classifier/pmi.py::_read_xcaf @ 38339d0d10e4
 pub fn _read_xcaf(path: &Path, gdt: bool) -> Result<_XcafRead, String> {
+    _read_xcaf_with_bytes(path, None, gdt)
+}
+
+/// Pure-Rust STEP/XCAF topology & entity-ID reader backed by `solidcore-step` (`face_origin` +
+/// `edge_origin`). Reads directly from in-memory `data` when provided so virtual/in-memory STEP
+/// uploads resolve AP242 PMI onto exact B-Rep `face:<idx>` / `edge:<idx>` refs without disk I/O.
+pub fn _read_xcaf_with_bytes(
+    path: &Path,
+    data: Option<&[u8]>,
+    gdt: bool,
+) -> Result<_XcafRead, String> {
     let mut reader = STEPCAFControl_Reader::new();
     reader.SetGDTMode(gdt);
     reader.SetNameMode(false);
     reader.SetColorMode(false);
     reader.SetLayerMode(false);
     reader.SetPropsMode(false);
-    let read_status = reader
-        .ReadFile(&path.to_string_lossy())
-        .map_err(|e| e.to_string())?;
+    let read_status = match data.filter(|b| !b.is_empty()) {
+        Some(bytes) => reader.ReadBytes(bytes).map_err(|e| e.to_string())?,
+        None => reader
+            .ReadFile(&path.to_string_lossy())
+            .map_err(|e| e.to_string())?,
+    };
     if read_status != IFSelect_RetDone {
         return Err("STEPCAFControl_Reader could not read the file".to_string());
     }

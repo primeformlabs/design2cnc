@@ -88,16 +88,24 @@ pub fn _text_tolerance_range(step: &StepText, range_id: i64, item: &mut JsonMap<
     if types.iter().any(|t| t == "TOLERANCE_VALUE") && params.len() >= 2 {
         let lower = _measure(step, &params[0]);
         let upper = _measure(step, &params[1]);
-        if let Some(u) = upper.and_then(|m| m.get("value").and_then(Value::as_f64)) {
+        let upper_val = upper.and_then(|m| m.get("value").and_then(Value::as_f64));
+        if let Some(u) = upper_val {
             item.insert(
                 "upper_deviation".to_string(),
                 _rounded(Some(u)).map(Value::from).unwrap_or(Value::Null),
             );
         }
         if let Some(l) = lower.and_then(|m| m.get("value").and_then(Value::as_f64)) {
+            // Preserve signed positive lower bounds (e.g. +0.014 / +0.036 interference bands)
+            // while still flipping legacy unsigned symmetric bounds (e.g. TOLERANCE_VALUE(0.05, 0.05)).
+            let signed_l = if l > 0.0 && upper_val.is_some_and(|u| l < u - 1e-12) {
+                l
+            } else {
+                -l.abs()
+            };
             item.insert(
                 "lower_deviation".to_string(),
-                _rounded(Some(-l.abs()))
+                _rounded(Some(signed_l))
                     .map(Value::from)
                     .unwrap_or(Value::Null),
             );
@@ -821,12 +829,12 @@ pub fn read_pmi(path: &Path, data: Option<&[u8]>, semantic: bool) -> JsonMap<Str
     }
 
     let mut warnings: Vec<String> = Vec::new();
-    let xcaf: Option<_XcafRead> = match _read_xcaf(path, true) {
+    let xcaf: Option<_XcafRead> = match _read_xcaf_with_bytes(path, Some(data), true) {
         Ok(x) => Some(x),
         Err(exc) => {
             let msg = format!("xcaf_read_failed: {exc}");
             warnings.push(msg.chars().take(200).collect());
-            _read_xcaf(path, false).ok()
+            _read_xcaf_with_bytes(path, Some(data), false).ok()
         }
     };
 
@@ -1245,6 +1253,280 @@ pub fn _fill_from_text(
         row.insert(
             "filled_from_text".to_string(),
             serde_json::json!(all_filled.into_iter().collect::<Vec<_>>()),
+        );
+    }
+}
+
+#[cfg(test)]
+mod ap242_pmi_tests {
+    use super::*;
+    use sc_occ::BRepAlgoAPI::BRepAlgoAPI_Cut;
+    use sc_occ::BRepPrimAPI::BRepPrimAPI_MakeCylinder;
+    use sc_occ::gp::{gp_Ax2, gp_Dir, gp_Pnt};
+    use sc_occ::STEPControl::{STEPControl_AsIs, STEPControl_Writer};
+
+    #[test]
+    fn ap242_step_bytes_pmi_resolves_size_fits_and_edge_gtol_without_xcaf_error() {
+        // Build a real 3D housing (Ø180 x 43 mm) with a Ø100 blind bore + Ø4 dowel hole + Ø3 dowel hole,
+        // export to STEP, inject AP242 PMI (Ø100 -0.014/-0.036, Ø4 H7, Ø3 H7, plus edge straightness),
+        // and verify `read_pmi` resolves ALL tolerances from in-memory bytes onto exact 0-based
+        // `face:<idx>` / `edge:<idx>` targets with ZERO `xcaf_read_failed` / `pmi_unresolved` issues.
+        let dir_z = gp_Dir::new(0.0, 0.0, 1.0).unwrap();
+        let outer = BRepPrimAPI_MakeCylinder::new(
+            &gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, 0.0), &dir_z).unwrap(),
+            90.0,
+            43.0,
+        )
+        .unwrap()
+        .Shape()
+        .unwrap();
+        let bore_100 = BRepPrimAPI_MakeCylinder::new(
+            &gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, 6.0), &dir_z).unwrap(),
+            50.0,
+            40.0,
+        )
+        .unwrap()
+        .Shape()
+        .unwrap();
+        let hole_4 = BRepPrimAPI_MakeCylinder::new(
+            &gp_Ax2::new(&gp_Pnt::new(65.0, 0.0, -1.0), &dir_z).unwrap(),
+            2.0,
+            45.0,
+        )
+        .unwrap()
+        .Shape()
+        .unwrap();
+        let hole_3 = BRepPrimAPI_MakeCylinder::new(
+            &gp_Ax2::new(&gp_Pnt::new(-65.0, 0.0, -1.0), &dir_z).unwrap(),
+            1.5,
+            45.0,
+        )
+        .unwrap()
+        .Shape()
+        .unwrap();
+        let s1 = BRepAlgoAPI_Cut::new(&outer, &bore_100).unwrap().Shape().unwrap();
+        let s2 = BRepAlgoAPI_Cut::new(&s1, &hole_4).unwrap().Shape().unwrap();
+        let housing = BRepAlgoAPI_Cut::new(&s2, &hole_3).unwrap().Shape().unwrap();
+
+        let mut writer = STEPControl_Writer::new();
+        writer.Transfer(&housing, STEPControl_AsIs).unwrap();
+        let base_bytes = writer.write_to_bytes("housing_back.step").unwrap();
+        let base_text = String::from_utf8(base_bytes).unwrap();
+
+        // Parse base STEP entities to locate the exact ADVANCED_FACE #ids for R=50, R=2, R=1.5
+        // cylinders, the PRODUCT_DEFINITION_SHAPE #id, the SHAPE_REPRESENTATION #id, the length
+        // unit #id, and an EDGE_CURVE #id.
+        let step_base = StepText::__init__(base_text.as_bytes());
+        let mut cyl_radius_by_surf: std::collections::HashMap<i64, f64> =
+            std::collections::HashMap::new();
+        for (&eid, types) in &step_base.types {
+            if types.iter().any(|t| t == "CYLINDRICAL_SURFACE") {
+                let p = step_base.params(eid, Some("CYLINDRICAL_SURFACE"));
+                if let Some(r) = p.get(2).and_then(StepVal::as_f64) {
+                    cyl_radius_by_surf.insert(eid, r);
+                }
+            }
+        }
+        let mut face_100: Option<i64> = None;
+        let mut face_4: Option<i64> = None;
+        let mut face_3: Option<i64> = None;
+        let mut pds_id: Option<i64> = None;
+        let mut sr_id: Option<i64> = None;
+        let mut len_unit_id: Option<i64> = None;
+        let mut sample_edge_id: Option<i64> = None;
+        let mut max_id: i64 = 0;
+
+        for (&eid, types) in &step_base.types {
+            max_id = max_id.max(eid);
+            if types.iter().any(|t| t == "ADVANCED_FACE") {
+                let p = step_base.params(eid, Some("ADVANCED_FACE"));
+                if let Some(surf_id) = p.get(2).and_then(StepVal::as_ref_id) {
+                    if let Some(&r) = cyl_radius_by_surf.get(&surf_id) {
+                        if (r - 50.0).abs() < 0.05 && face_100.is_none() {
+                            face_100 = Some(eid);
+                        } else if (r - 2.0).abs() < 0.05 && face_4.is_none() {
+                            face_4 = Some(eid);
+                        } else if (r - 1.5).abs() < 0.05 && face_3.is_none() {
+                            face_3 = Some(eid);
+                        }
+                    }
+                }
+            } else if types.iter().any(|t| t == "PRODUCT_DEFINITION_SHAPE") && pds_id.is_none() {
+                pds_id = Some(eid);
+            } else if types
+                .iter()
+                .any(|t| t == "ADVANCED_BREP_SHAPE_REPRESENTATION" || t == "SHAPE_REPRESENTATION")
+                && sr_id.is_none()
+            {
+                sr_id = Some(eid);
+            } else if types.iter().any(|t| t == "LENGTH_UNIT") && len_unit_id.is_none() {
+                len_unit_id = Some(eid);
+            } else if types.iter().any(|t| t == "EDGE_CURVE") && sample_edge_id.is_none() {
+                sample_edge_id = Some(eid);
+            }
+        }
+        let face_100 = face_100.expect("Ø100 ADVANCED_FACE");
+        let face_4 = face_4.expect("Ø4 ADVANCED_FACE");
+        let face_3 = face_3.expect("Ø3 ADVANCED_FACE");
+        let pds_id = pds_id.expect("PRODUCT_DEFINITION_SHAPE");
+        let sr_id = sr_id.expect("SHAPE_REPRESENTATION");
+        let len_unit_id = len_unit_id.expect("LENGTH_UNIT");
+        let sample_edge_id = sample_edge_id.expect("EDGE_CURVE");
+
+        // Inject authentic AP242 PMI entities right before ENDSEC; of DATA;
+        let b = max_id + 100;
+        let pmi_block = format!(
+            "#{b0}=SHAPE_ASPECT('bore_100','',#{pds},.T.);\n\
+             #{b1}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{b0},#{sr},#{f100});\n\
+             #{b2}=DIMENSIONAL_SIZE(#{b0},'diameter');\n\
+             #{b3}=(LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(100.0),#{u})MEASURE_REPRESENTATION_ITEM()REPRESENTATION_ITEM('nominal'));\n\
+             #{b4}=SHAPE_DIMENSION_REPRESENTATION('',(#{b3}),$);\n\
+             #{b5}=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{b2},#{b4});\n\
+             #{b6}=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.036),#{u});\n\
+             #{b7}=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.014),#{u});\n\
+             #{b8}=TOLERANCE_VALUE(#{b6},#{b7});\n\
+             #{b9}=PLUS_MINUS_TOLERANCE(#{b8},#{b2});\n\
+             #{b10}=SHAPE_ASPECT('dowel_4','',#{pds},.T.);\n\
+             #{b11}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{b10},#{sr},#{f4});\n\
+             #{b12}=DIMENSIONAL_SIZE(#{b10},'diameter');\n\
+             #{b13}=(LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.0),#{u})MEASURE_REPRESENTATION_ITEM()REPRESENTATION_ITEM('nominal'));\n\
+             #{b14}=SHAPE_DIMENSION_REPRESENTATION('',(#{b13}),$);\n\
+             #{b15}=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{b12},#{b14});\n\
+             #{b16}=LIMITS_AND_FITS('H','hole','7','');\n\
+             #{b17}=PLUS_MINUS_TOLERANCE(#{b16},#{b12});\n\
+             #{b18}=SHAPE_ASPECT('dowel_3','',#{pds},.T.);\n\
+             #{b19}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{b18},#{sr},#{f3});\n\
+             #{b20}=DIMENSIONAL_SIZE(#{b18},'diameter');\n\
+             #{b21}=(LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(3.0),#{u})MEASURE_REPRESENTATION_ITEM()REPRESENTATION_ITEM('nominal'));\n\
+             #{b22}=SHAPE_DIMENSION_REPRESENTATION('',(#{b21}),$);\n\
+             #{b23}=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{b20},#{b22});\n\
+             #{b24}=LIMITS_AND_FITS('H','hole','7','');\n\
+             #{b25}=PLUS_MINUS_TOLERANCE(#{b24},#{b20});\n\
+             #{b26}=SHAPE_ASPECT('edge_straight','',#{pds},.T.);\n\
+             #{b27}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{b26},#{sr},#{edge});\n\
+             #{b28}=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.02),#{u});\n\
+             #{b29}=STRAIGHTNESS_TOLERANCE('','',#{b28},#{b26});\n",
+            b0 = b,
+            b1 = b + 1,
+            b2 = b + 2,
+            b3 = b + 3,
+            b4 = b + 4,
+            b5 = b + 5,
+            b6 = b + 6,
+            b7 = b + 7,
+            b8 = b + 8,
+            b9 = b + 9,
+            b10 = b + 10,
+            b11 = b + 11,
+            b12 = b + 12,
+            b13 = b + 13,
+            b14 = b + 14,
+            b15 = b + 15,
+            b16 = b + 16,
+            b17 = b + 17,
+            b18 = b + 18,
+            b19 = b + 19,
+            b20 = b + 20,
+            b21 = b + 21,
+            b22 = b + 22,
+            b23 = b + 23,
+            b24 = b + 24,
+            b25 = b + 25,
+            b26 = b + 26,
+            b27 = b + 27,
+            b28 = b + 28,
+            b29 = b + 29,
+            pds = pds_id,
+            sr = sr_id,
+            u = len_unit_id,
+            f100 = face_100,
+            f4 = face_4,
+            f3 = face_3,
+            edge = sample_edge_id,
+        );
+
+        let ap242_text = base_text
+            .replace(
+                "AUTOMOTIVE_DESIGN",
+                "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF",
+            )
+            .replace("ENDSEC;\nEND-ISO-10303-21;", &format!("{pmi_block}ENDSEC;\nEND-ISO-10303-21;"));
+        let ap242_bytes = ap242_text.into_bytes();
+
+        // 1. Read PMI from IN-MEMORY bytes with a virtual non-existent path (exact D2O upload path!).
+        let pmi = read_pmi(
+            Path::new("virtual_nonexistent_housing_back.step"),
+            Some(&ap242_bytes),
+            true,
+        );
+        assert_eq!(pmi.get("schema").and_then(Value::as_str), Some("AP242"));
+        let unresolved = pmi
+            .get("unresolved")
+            .and_then(Value::as_array)
+            .expect("unresolved array");
+        assert!(
+            unresolved.is_empty(),
+            "expected ZERO unresolved/xcaf_read_failed PMI items, got: {unresolved:?}"
+        );
+
+        let dims = pmi
+            .get("dimensions")
+            .and_then(Value::as_array)
+            .expect("dimensions array");
+        assert_eq!(dims.len(), 3, "expected all 3 AP242 size dimensions resolved: {dims:?}");
+
+        // Verify exact 0-based face:<idx> alignment against `load_step_geometry_from_bytes`!
+        let geom = crate::geometry_loader::load_step_geometry_from_bytes(
+            &ap242_bytes,
+            "housing_back.step",
+            None,
+        )
+        .expect("load ap242 geometry");
+        let face_by_idx: std::collections::HashMap<i64, &crate::models::FaceFeature> = geom
+            .face_features
+            .iter()
+            .map(|f| (f.index, f))
+            .collect();
+
+        let dim_100 = dims
+            .iter()
+            .find(|d| d.get("value").and_then(Value::as_f64) == Some(100.0))
+            .expect("Ø100 dimension");
+        assert_eq!(dim_100.get("upper_deviation").and_then(Value::as_f64), Some(-0.014));
+        assert_eq!(dim_100.get("lower_deviation").and_then(Value::as_f64), Some(-0.036));
+        let fid_100 = dim_100["face_ids"][0].as_i64().expect("Ø100 face_id");
+        assert_eq!(face_by_idx[&fid_100].surface_type, "cylinder");
+        assert!((face_by_idx[&fid_100].radius.unwrap() - 50.0).abs() < 0.05);
+
+        let dim_4 = dims
+            .iter()
+            .find(|d| d.get("value").and_then(Value::as_f64) == Some(4.0))
+            .expect("Ø4 H7 dimension");
+        assert_eq!(dim_4["fit"]["code"].as_str(), Some("H7"));
+        let fid_4 = dim_4["face_ids"][0].as_i64().expect("Ø4 face_id");
+        assert_eq!(face_by_idx[&fid_4].surface_type, "cylinder");
+        assert!((face_by_idx[&fid_4].radius.unwrap() - 2.0).abs() < 0.05);
+
+        let dim_3 = dims
+            .iter()
+            .find(|d| d.get("value").and_then(Value::as_f64) == Some(3.0))
+            .expect("Ø3 H7 dimension");
+        assert_eq!(dim_3["fit"]["code"].as_str(), Some("H7"));
+        let fid_3 = dim_3["face_ids"][0].as_i64().expect("Ø3 face_id");
+        assert_eq!(face_by_idx[&fid_3].surface_type, "cylinder");
+        assert!((face_by_idx[&fid_3].radius.unwrap() - 1.5).abs() < 0.05);
+
+        // Verify EDGE_CURVE straightness GD&T resolved to an exact 0-based `edge:<idx>`!
+        let gts = pmi
+            .get("geometric_tolerances")
+            .and_then(Value::as_array)
+            .expect("geometric_tolerances array");
+        assert_eq!(gts.len(), 1, "expected 1 resolved edge straightness GT: {gts:?}");
+        assert_eq!(gts[0].get("type").and_then(Value::as_str), Some("straightness"));
+        assert!(
+            !gts[0]["edge_ids"].as_array().unwrap().is_empty(),
+            "edge straightness must resolve onto exact edge_ids: {:?}",
+            gts[0]
         );
     }
 }

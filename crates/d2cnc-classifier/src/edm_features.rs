@@ -4109,6 +4109,104 @@ fn _undercut_depth_and_axis(
     (clamped, axis)
 }
 
+struct _WallToFloorTorusInfo {
+    external_shoulder: bool,
+    open_diam: f64,
+}
+
+/// Detect whether `face` is a horizontal wall-to-floor bottom corner torus fillet whose axis
+/// aligns with `open_axis` and that blends a vertical/coaxial wall to a perpendicular planar floor
+/// (e.g. an R0.2 bearing-seat floor corner fillet in an open Ø100 bore like `PT-012506` `F104`, or
+/// an external shoulder fillet like `F2`) rather than a curved annular mould trough (`PT-009014`).
+fn _wall_to_floor_torus_info(
+    face: &FaceFeature,
+    open_axis: (f64, f64, f64),
+    by_id: &IndexMap<i64, &FaceFeature>,
+    links: &IndexMap<i64, BTreeSet<i64>>,
+) -> Option<_WallToFloorTorusInfo> {
+    if face.surface_type != "torus" {
+        return None;
+    }
+    let minor_r = face.radius.filter(|&r| r > 0.0)?;
+    // `geometry_loader` stores `torus.MajorRadius()` in `face.angular_span` for torus faces.
+    let major_r = face.angular_span.filter(|&m| m >= 2.0 * minor_r)?;
+    let torus_axis = face.axis_direction.and_then(_unit)?;
+    if _dot(torus_axis, open_axis).abs() < 0.995 {
+        return None;
+    }
+    let neighbors = links.get(&face.index)?;
+    let mut has_perp_floor = false;
+    let mut has_axial_wall = false;
+    let mut external_shoulder = false;
+    let mut wall_diam: Option<f64> = None;
+
+    for nid in neighbors {
+        let Some(nf) = by_id.get(nid).copied() else {
+            continue;
+        };
+        match nf.surface_type.as_str() {
+            "plane" => {
+                if let Some(n) = nf.normal.and_then(_unit) {
+                    let dot = _dot(n, torus_axis).abs();
+                    if dot >= 0.995 {
+                        has_perp_floor = true;
+                    } else if dot <= 0.02 {
+                        has_axial_wall = true;
+                    }
+                }
+            }
+            "cylinder" | "cone" => {
+                if nf
+                    .axis_direction
+                    .and_then(_unit)
+                    .is_some_and(|d| _dot(d, torus_axis).abs() >= 0.995)
+                {
+                    has_axial_wall = true;
+                    if nf.surface_type == "cylinder" {
+                        if nf.concave == Some(false) {
+                            external_shoulder = true;
+                        } else if let Some(wr) = nf.radius.filter(|&r| r > 0.0) {
+                            let d = 2.0 * wr;
+                            wall_diam = Some(wall_diam.map_or(d, |prev| prev.max(d)));
+                        }
+                    }
+                }
+            }
+            "bspline" | "other" => {
+                if nf
+                    .extrusion_direction
+                    .and_then(_unit)
+                    .is_some_and(|d| _dot(d, torus_axis).abs() >= 0.995)
+                {
+                    has_axial_wall = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !has_perp_floor || !has_axial_wall {
+        return None;
+    }
+    let open_diam = wall_diam.unwrap_or_else(|| 2.0 * (major_r + minor_r));
+    Some(_WallToFloorTorusInfo {
+        external_shoulder,
+        open_diam,
+    })
+}
+
+fn cutter_corner_radius(c: &JsonMap<String, Value>) -> f64 {
+    if let Some(cr) = c.get("corner_radius_mm").and_then(|v| v.as_f64()) {
+        return cr.max(0.0);
+    }
+    let cat = c.get("category").and_then(|v| v.as_str()).unwrap_or("");
+    if cat == "ball_end_mill" {
+        cutter_diam(c) / 2.0
+    } else {
+        0.0
+    }
+}
+
 /// Detect blind narrow curved/toroidal mould cavities & covered blind undercuts that 3-axis
 /// ball/end mills cannot reach and that Sinker EDM finishes on electrically conductive materials.
 pub fn _mould_cavities(
@@ -4129,6 +4227,11 @@ pub fn _mould_cavities(
         (0.0, -1.0, 0.0),
     ];
 
+    let by_id: IndexMap<i64, &FaceFeature> = geometry
+        .face_features
+        .iter()
+        .map(|f| (f.index, f))
+        .collect();
     let mut links: IndexMap<i64, BTreeSet<i64>> = IndexMap::new();
     for &(a, b) in &geometry.face_adjacency {
         links.entry(a).or_default().insert(b);
@@ -4141,6 +4244,8 @@ pub fn _mould_cavities(
 
     let mut undercut_faces: BTreeSet<i64> = BTreeSet::new();
     let mut deep_fillet_faces: BTreeSet<i64> = BTreeSet::new();
+    let mut bottom_corner_fillet_faces: BTreeSet<i64> = BTreeSet::new();
+    let mut face_open_diam: IndexMap<i64, f64> = IndexMap::new();
     let mut face_depth: IndexMap<i64, (f64, (f64, f64, f64))> = IndexMap::new();
 
     for face in &geometry.face_features {
@@ -4244,6 +4349,20 @@ pub fn _mould_cavities(
                     (2.4 * (2.0 * r)).max(7.5)
                 };
                 if depth >= min_deep {
+                    if let Some(info) = _wall_to_floor_torus_info(face, axis, &by_id, &links) {
+                        // A horizontal wall-to-floor corner torus fillet on an external shoulder
+                        // or at the bottom of an open wide bore/pocket (e.g. R0.2 at the bottom of
+                        // an open Ø100 bearing bore) is machined by a flat/corner-radius end mill
+                        // or lathe insert, NOT Sinker EDM. Only narrow/ultra-deep bottom corners
+                        // stay for tool-corner-radius + reach evaluation.
+                        if info.external_shoulder
+                            || (info.open_diam >= 6.0 && depth <= 3.0 * info.open_diam)
+                        {
+                            continue;
+                        }
+                        bottom_corner_fillet_faces.insert(face.index);
+                        face_open_diam.insert(face.index, info.open_diam);
+                    }
                     deep_fillet_faces.insert(face.index);
                     face_depth.insert(face.index, (depth, axis));
                 }
@@ -4311,11 +4430,23 @@ pub fn _mould_cavities(
                     py_round(axis.2, 6)
                 ]),
             );
+            let is_bottom_corner_group =
+                !covered && fids.iter().all(|fid| bottom_corner_fillet_faces.contains(fid));
+            let group_open_diam = is_bottom_corner_group
+                .then(|| {
+                    fids.iter()
+                        .filter_map(|fid| face_open_diam.get(fid).copied())
+                        .reduce(f64::min)
+                })
+                .flatten();
             rec.insert("through".to_string(), Value::Bool(false));
             rec.insert("covered".to_string(), Value::Bool(covered));
+            if is_bottom_corner_group {
+                rec.insert("bottom_corner_fillet".to_string(), Value::Bool(true));
+            }
             rec.insert("depth_mm".to_string(), r_json(Some(depth), 4));
             rec.insert("min_concave_radius_mm".to_string(), r_json(min_r, 4));
-            rec.insert("width_mm".to_string(), Value::Null);
+            rec.insert("width_mm".to_string(), r_json(group_open_diam, 4));
             rec.insert("area_mm2".to_string(), r_json(Some(area), 3));
             rec.insert("burn_area_mm2".to_string(), r_json(Some(burn_area), 3));
             rec.insert("burn_volume_mm3".to_string(), r_json(Some(burn_volume), 3));
@@ -4392,6 +4523,67 @@ pub fn _mould_cavity_verdict(
             return Some(out);
         }
         return None;
+    }
+
+    // Check bottom-corner fillets against tool corner radius (`corner_radius_mm <= r`, including
+    // flat end mills with R0 and bull-nose/corner-radius end mills whose diameter fits the bore)
+    // rather than ball-nose `diameter / 2 <= r`.
+    let is_bottom_corner = cavity
+        .get("bottom_corner_fillet")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || cavity.get("kind").and_then(|v| v.as_str()) == Some("bottom_corner_fillet");
+    if is_bottom_corner {
+        let all_cutters: Vec<&JsonMap<String, Value>> = mills.iter().chain(balls.iter()).collect();
+        if let Some(r) = min_r.filter(|&r| r > 0.0) {
+            let fitting_radius: Vec<&JsonMap<String, Value>> = all_cutters
+                .iter()
+                .copied()
+                .filter(|c| {
+                    cutter_corner_radius(c) <= r + 1e-6
+                        && width.is_none_or(|w| w <= 0.0 || cutter_diam(c) <= w + 1e-6)
+                })
+                .collect();
+            if fitting_radius.is_empty() {
+                let smallest = py_min_by_key(all_cutters.iter().copied(), |c| {
+                    PyFloat(cutter_corner_radius(c))
+                });
+                let mut out = JsonMap::new();
+                out.insert(
+                    "rule".to_string(),
+                    Value::String("concave_radius_below_ball_tool".to_string()),
+                );
+                out.insert("value".to_string(), serde_json::json!(r));
+                out.insert(
+                    "limit".to_string(),
+                    r_json(smallest.map(cutter_corner_radius), 6),
+                );
+                out.insert("tool".to_string(), _tool(smallest));
+                return Some(out);
+            }
+            if let Some(d) = depth.filter(|&d| d > 0.0) {
+                if !fitting_radius.iter().any(|c| _reaches(c, Some(d))) {
+                    let longest = py_max_by_key(fitting_radius.iter().copied(), |c| {
+                        PyFloat(c.get("reach_mm").and_then(|v| v.as_f64()).unwrap_or(0.0))
+                    });
+                    let mut out = JsonMap::new();
+                    out.insert(
+                        "rule".to_string(),
+                        Value::String("cavity_depth_beyond_ball_reach".to_string()),
+                    );
+                    out.insert("value".to_string(), serde_json::json!(d));
+                    out.insert(
+                        "limit".to_string(),
+                        longest
+                            .and_then(|c| c.get("reach_mm").cloned())
+                            .unwrap_or(Value::Null),
+                    );
+                    out.insert("tool".to_string(), _tool(longest));
+                    return Some(out);
+                }
+            }
+            return None;
+        }
     }
 
     // Check overflow groove / narrow slot width against end mills & ball mills.
@@ -4926,6 +5118,130 @@ mod edm_mould_tests {
         assert!(
             cap_cavs.is_empty(),
             "Ø26 x 8 mm turned cap with coaxial internal O-ring groove must emit 0 Sinker EDM cavities, got: {cap_cavs:?}"
+        );
+    }
+
+    #[test]
+    fn open_bore_wall_to_floor_torus_fillet_not_routed_to_sinker_edm() {
+        // PT-012506 regression (#2317): Ø180 x 43 mm housing with an open Ø100 bore (37 mm deep)
+        // and an R0.2 horizontal wall-to-floor corner torus fillet (R_maj 49.8, R_min 0.2, z=36.8..37.0).
+        // Must NOT be routed to Sinker EDM (`_mould_cavities` empty, `_mould_cavity_verdict` passes
+        // flat/bull-nose end mills), while genuine deep narrow mould cavities still route to Sinker EDM.
+        use sc_occ::BRepBuilderAPI::{
+            BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire,
+        };
+        use sc_occ::BRepPrimAPI::BRepPrimAPI_MakeRevol;
+        use sc_occ::GC::GC_MakeArcOfCircle;
+        use sc_occ::gp::{gp_Ax1, gp_Dir, gp_Pnt};
+        use sc_occ::STEPControl::{STEPControl_AsIs, STEPControl_Writer};
+
+        // Revolve an XZ half-profile around world Z:
+        // Outer Ø180 (R=90), z in [0, 43]; open Ø100 blind bore from z=0 down to floor at z=37
+        // with an R0.2 concave wall-to-floor quarter-torus fillet (center at r=49.8, z=36.8).
+        let p0 = gp_Pnt::new(90.0, 0.0, 0.0);
+        let p1 = gp_Pnt::new(90.0, 0.0, 43.0);
+        let p2 = gp_Pnt::new(20.0, 0.0, 43.0);
+        let p3 = gp_Pnt::new(20.0, 0.0, 37.0);
+        let p4 = gp_Pnt::new(49.8, 0.0, 37.0);
+        let p_arc_mid = gp_Pnt::new(
+            49.8 + 0.2 * std::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+            36.8 + 0.2 * std::f64::consts::FRAC_1_SQRT_2,
+        );
+        let p5 = gp_Pnt::new(50.0, 0.0, 36.8);
+        let p6 = gp_Pnt::new(50.0, 0.0, 0.0);
+
+        let e0 = BRepBuilderAPI_MakeEdge::from_pnts(&p0, &p1).unwrap().Edge().unwrap();
+        let e1 = BRepBuilderAPI_MakeEdge::from_pnts(&p1, &p2).unwrap().Edge().unwrap();
+        let e2 = BRepBuilderAPI_MakeEdge::from_pnts(&p2, &p3).unwrap().Edge().unwrap();
+        let e3 = BRepBuilderAPI_MakeEdge::from_pnts(&p3, &p4).unwrap().Edge().unwrap();
+        let arc_curve = GC_MakeArcOfCircle::from_3pnts(&p4, &p_arc_mid, &p5)
+            .unwrap()
+            .Value()
+            .unwrap();
+        let e4 = BRepBuilderAPI_MakeEdge::from_curve(&arc_curve).unwrap().Edge().unwrap();
+        let e5 = BRepBuilderAPI_MakeEdge::from_pnts(&p5, &p6).unwrap().Edge().unwrap();
+        let e6 = BRepBuilderAPI_MakeEdge::from_pnts(&p6, &p0).unwrap().Edge().unwrap();
+
+        let mut wire_mk = BRepBuilderAPI_MakeWire::new();
+        for edge in [&e0, &e1, &e2, &e3, &e4, &e5, &e6] {
+            wire_mk.Add(edge).unwrap();
+        }
+        let wire = wire_mk.Wire().unwrap();
+        let profile_face = BRepBuilderAPI_MakeFace::from_wire(&wire, true).unwrap().Face().unwrap();
+        let axis = gp_Ax1::new(&gp_Pnt::new(0.0, 0.0, 0.0), &gp_Dir::new(0.0, 0.0, 1.0).unwrap());
+        let housing = BRepPrimAPI_MakeRevol::new(&profile_face, &axis, std::f64::consts::TAU, false)
+            .unwrap()
+            .Shape()
+            .unwrap();
+
+        let mut writer = STEPControl_Writer::new();
+        writer.Transfer(&housing, STEPControl_AsIs).unwrap();
+        let bytes = writer.write_to_bytes("pt012506_bore_fillet.step").unwrap();
+        let geom = crate::geometry_loader::load_step_geometry_from_bytes(
+            &bytes,
+            "pt012506_bore_fillet.step",
+            None,
+        )
+        .expect("load synthetic housing");
+        assert!(
+            geom.face_features
+                .iter()
+                .any(|f| f.surface_type == "torus" && f.radius.is_some_and(|r| (r - 0.2).abs() < 0.02)),
+            "synthetic housing must contain the R0.2 bore floor torus face"
+        );
+        let shape = _Shape::__init__(&geom);
+        let cavs = _mould_cavities(&geom, &shape);
+        assert!(
+            cavs.is_empty(),
+            "open Ø100 bore with R0.2 horizontal wall-to-floor torus fillet must emit 0 Sinker EDM cavities, got: {cavs:?}"
+        );
+
+        // Also verify `_mould_cavity_verdict` evaluates bottom-corner fillets against tool corner
+        // radius (`corner_radius_mm <= r`, incl. flat end mills with R0) + bore width + reach.
+        let shop_flat_mills: Vec<JsonMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "em-12", "category": "end_mill", "diameter_mm": 12.0, "corner_radius_mm": 0.0, "reach_mm": 45.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "em-3", "category": "end_mill", "diameter_mm": 3.0, "corner_radius_mm": 0.0, "reach_mm": 10.0
+            }))
+            .unwrap(),
+        ];
+        let wide_bottom_fillet: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "cavity_id": "mould_cavity:f104",
+            "kind": "deep_mould_cavity",
+            "bottom_corner_fillet": true,
+            "through": false,
+            "covered": false,
+            "depth_mm": 36.93,
+            "min_concave_radius_mm": 0.2,
+            "width_mm": 100.0,
+        }))
+        .unwrap();
+        assert!(
+            _mould_cavity_verdict(&wide_bottom_fillet, &shop_flat_mills, &[], true).is_none(),
+            "Ø12 flat end mill (corner R0 <= R0.2, reach 45 >= 36.93) must clear wide bottom corner fillet"
+        );
+
+        // Narrow deep Ø4 x 36.93 mm bottom corner: Ø12 won't fit Ø4, Ø3 reaches only 10 mm -> Sinker EDM!
+        let narrow_deep_fillet: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "cavity_id": "mould_cavity:narrow_bore",
+            "kind": "deep_mould_cavity",
+            "bottom_corner_fillet": true,
+            "through": false,
+            "covered": false,
+            "depth_mm": 36.93,
+            "min_concave_radius_mm": 0.2,
+            "width_mm": 4.0,
+        }))
+        .unwrap();
+        let verdict = _mould_cavity_verdict(&narrow_deep_fillet, &shop_flat_mills, &[], true)
+            .expect("narrow deep bottom corner beyond Ø3 reach must still route to Sinker EDM");
+        assert_eq!(
+            verdict.get("rule").and_then(Value::as_str),
+            Some("cavity_depth_beyond_ball_reach")
         );
     }
 }

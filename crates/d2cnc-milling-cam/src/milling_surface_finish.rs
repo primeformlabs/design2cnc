@@ -871,6 +871,7 @@ pub struct ExtrudedWallInfo {
 #[derive(Clone, Debug, Default)]
 pub struct FaceFacts {
     pub turned: bool,
+    pub wall_to_floor_fillet: bool,
     pub concave_radius_mm: Option<f64>,
     pub setups: IndexMap<String, SetupFacts>,
     pub area_mm2: f64,
@@ -960,6 +961,113 @@ pub fn surface_kinds(name: &str) -> Option<&'static str> {
 
 const EXTRUDED_RULED_MAX_MIN_CURVATURE: f64 = 1e-3;
 const EXTRUDED_MIN_HEIGHT_MM: f64 = 0.05;
+const WALL_TO_FLOOR_TORUS_MAX_MINOR_RADIUS_MM: f64 = 1.0;
+
+/// Detect whether a concave torus face is a small horizontal wall-to-floor bottom corner fillet
+/// coaxial with a cardinal setup axis (e.g. `PT-012506` `F2, F13, F79, F104` — R0.2 quarter-torus
+/// blending a vertical cylinder wall to a horizontal planar floor in an open bore/shoulder).
+///
+/// Strictly rejects:
+/// - 180° semicircular annular mould troughs (like `PT-009014` O-ring moulds, whose radial span is
+///   `~2 * minor_r` and whose sample normals point both radially inward AND outward).
+/// - Large sculpted/bull-nose fillets (`minor_r > 1.0 mm` or `major_r < 3.0 * minor_r`).
+/// - Non-cardinal / tilted tori or convex outer fillets.
+pub fn is_horizontal_wall_to_floor_torus_fillet(
+    torus_origin: Vec3,
+    torus_axis: Vec3,
+    major_r: f64,
+    minor_r: f64,
+    samples: &Samples,
+    face_box: Option<[f64; 6]>,
+) -> bool {
+    if !major_r.is_finite()
+        || !minor_r.is_finite()
+        || minor_r <= 0.0
+        || minor_r > WALL_TO_FLOOR_TORUS_MAX_MINOR_RADIUS_MM + 1e-6
+        || major_r < 3.0 * minor_r - 1e-6
+        || major_r + minor_r < 3.0 - 1e-6
+    {
+        return false;
+    }
+    if samples.points.len() < 3 || samples.normals.len() != samples.points.len() {
+        return false;
+    }
+    // Must be concave (bottom corner fillet, not a convex outer round).
+    let concave_count = samples.concave.iter().filter(|&&c| c > FLAT_CURVATURE).count();
+    if concave_count * 2 <= samples.concave.len() {
+        return false;
+    }
+    let axis_norm = norm3(&torus_axis);
+    if !axis_norm.is_finite() || axis_norm <= 1e-12 {
+        return false;
+    }
+    let axis = [
+        torus_axis[0] / axis_norm,
+        torus_axis[1] / axis_norm,
+        torus_axis[2] / axis_norm,
+    ];
+    let parallel_dot = crate::face_check::PARALLEL_DOT;
+    let Some(cardinal_idx) = (0..3).find(|&idx| axis[idx].abs() >= parallel_dot) else {
+        return false;
+    };
+
+    let max_quarter_span = 1.25 * minor_r + 0.05;
+    if let Some(bbox) = face_box {
+        let box_axial = (bbox[3 + cardinal_idx] - bbox[cardinal_idx]).abs();
+        if !box_axial.is_finite() || box_axial > max_quarter_span {
+            return false;
+        }
+    }
+
+    let mut axial_min = f64::INFINITY;
+    let mut axial_max = f64::NEG_INFINITY;
+    let mut rad_min = f64::INFINITY;
+    let mut rad_max = f64::NEG_INFINITY;
+    let mut min_rad_dot = f64::INFINITY;
+    let mut max_rad_dot = f64::NEG_INFINITY;
+    let mut min_ax_dot = f64::INFINITY;
+    let mut max_ax_dot = f64::NEG_INFINITY;
+
+    for (p, n) in samples.points.iter().zip(&samples.normals) {
+        let n_norm = norm3(n);
+        if !n_norm.is_finite() || n_norm <= 1e-12 {
+            return false;
+        }
+        let nu = [n[0] / n_norm, n[1] / n_norm, n[2] / n_norm];
+        let offset = sub3(p, &torus_origin);
+        let along = sc_np::np_dot(&offset, &axis);
+        let radial = [
+            offset[0] - along * axis[0],
+            offset[1] - along * axis[1],
+            offset[2] - along * axis[2],
+        ];
+        let r_dist = norm3(&radial);
+        if !r_dist.is_finite() || r_dist <= 1e-6 {
+            return false;
+        }
+        let r_unit = [radial[0] / r_dist, radial[1] / r_dist, radial[2] / r_dist];
+        let r_dot = sc_np::np_dot(&nu, &r_unit);
+        let a_dot = sc_np::np_dot(&nu, &axis);
+
+        axial_min = axial_min.min(along);
+        axial_max = axial_max.max(along);
+        rad_min = rad_min.min(r_dist);
+        rad_max = rad_max.max(r_dist);
+        min_rad_dot = min_rad_dot.min(r_dot);
+        max_rad_dot = max_rad_dot.max(r_dot);
+        min_ax_dot = min_ax_dot.min(a_dot);
+        max_ax_dot = max_ax_dot.max(a_dot);
+    }
+
+    if (axial_max - axial_min) > max_quarter_span || (rad_max - rad_min) > max_quarter_span {
+        return false;
+    }
+    // Quarter-torus fillet has strictly one-sided radial normals (all inward for an internal bore
+    // corner OR all outward for an external boss/shoulder corner) AND one-sided axial normals.
+    let radial_one_sided = max_rad_dot <= 0.05 || min_rad_dot >= -0.05;
+    let axial_one_sided = max_ax_dot <= 0.05 || min_ax_dot >= -0.05;
+    radial_one_sided && axial_one_sided
+}
 
 /// Pure core of [`vertical_extruded_wall`]: verifies that a non-analytic face is a strictly vertical
 /// linear extrusion or developable/ruled spline wall along a cardinal axis (`z`, `x`, or `y`).
@@ -1259,8 +1367,28 @@ pub fn surface_facts(
             found.concave_radius_mm = Some(py_float(get(&kind, "radius_mm"))?);
         }
         found.area_mm2 = record.area;
-        found.surface = kind.clone();
         let record_box = record.nodes.as_ref().filter(|n| !n.is_empty()).map(|n| _face_box(n));
+        let mut surface_kind_val = kind.clone();
+        if get_str(&kind, "kind") == Some("torus") {
+            if let (Ok((major, minor)), Ok((origin, axis))) =
+                (record.face.torus_radii(), record.face.torus_axis())
+            {
+                if is_horizontal_wall_to_floor_torus_fillet(
+                    origin,
+                    axis,
+                    major,
+                    minor,
+                    &samples,
+                    record_box,
+                ) {
+                    found.wall_to_floor_fillet = true;
+                    if let Value::Object(ref mut map) = surface_kind_val {
+                        map.insert("wall_to_floor_fillet".into(), json!(true));
+                    }
+                }
+            }
+        }
+        found.surface = surface_kind_val;
         let ext_dir = if get_str(&kind, "kind") == Some("extrusion") {
             record.face.extrusion_direction().ok().flatten()
         } else {
@@ -1843,7 +1971,7 @@ pub fn plan_faces(
     let mut chosen: Chosen = HashMap::new();
     let mut plans: IndexMap<String, Value> = IndexMap::new();
     for (face_id, item) in &facts {
-        if item.turned {
+        if item.turned || item.wall_to_floor_fillet {
             continue;
         }
         plans.insert(face_id.clone(), face_plan(item, &balls, material, Some(&mut chosen), context, None)?);
@@ -1899,7 +2027,11 @@ pub fn finish_operations(
     let mut made: IndexMap<(String, String), Group> = IndexMap::new();
     let mut missing: IndexMap<String, Vec<(String, Value)>> = IndexMap::new();
     for (face_id, plan) in plans {
-        let area = facts.get(face_id).ok_or_else(|| ScError::key_error(py_repr(&json!(face_id))))?.area_mm2;
+        let fact = facts.get(face_id).ok_or_else(|| ScError::key_error(py_repr(&json!(face_id))))?;
+        if fact.wall_to_floor_fillet {
+            continue;
+        }
+        let area = fact.area_mm2;
         let limit = get(plan, "limit");
         if truthy(limit) {
             missing.entry(py_str(&as_list(limit)[0])).or_default().push((face_id.clone(), limit.clone()));
@@ -2332,6 +2464,9 @@ pub fn sinker_edm_handoff_features_from_ops(
         }
         let op_type = get_str(op, "operation_type").unwrap_or("");
         let params = get(op, "params");
+        if get(params, "wall_to_floor_fillet") == &Value::Bool(true) {
+            continue;
+        }
         let explicit_eligible = get(params, "sinker_edm_eligible") == &Value::Bool(true);
         let note = get_str(op, "coverage_note")
             .or_else(|| get_str(op, "description"))
@@ -2790,6 +2925,7 @@ mod extruded_wall_tests {
             concave_radius_mm: r,
             concave: true,
             turned: false,
+            wall_to_floor_fillet: false,
             extruded_wall: None,
             surface: json!({"kind": "torus"}),
             triangles: vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 9.1]]],
@@ -2821,5 +2957,152 @@ mod extruded_wall_tests {
         assert!(sinker_edm_handoff_features_from_ops(&ops, Some("composite"), Some("FR-4")).is_empty());
         assert!(sinker_edm_handoff_features_from_ops(&ops, Some("plastic"), Some("PTFE")).is_empty());
         assert!(sinker_edm_handoff_features_from_ops(&ops, None, Some("FR-4")).is_empty());
+    }
+
+    #[test]
+    fn horizontal_wall_to_floor_torus_fillets_excluded_from_3d_surfacing_and_sinker_edm() {
+        // 1. PT-012506 F104: internal bore R0.2 horizontal wall-to-floor quarter-torus
+        //    (R_maj 49.8, R_min 0.2, z=33.8..34.0, inward + upward-opening normals).
+        let mut f104_pts = Vec::new();
+        let mut f104_norms = Vec::new();
+        for &theta_deg in &[0.0_f64, 90.0, 180.0, 270.0] {
+            let th = theta_deg.to_radians();
+            for &phi_deg in &[15.0_f64, 45.0, 75.0] {
+                let ph = phi_deg.to_radians();
+                let r = 49.8 + 0.2 * ph.cos();
+                let z = 33.8 + 0.2 * ph.sin();
+                f104_pts.push([r * th.cos(), r * th.sin(), z]);
+                // Concave inward & -Z facing normal (into open bore toward z=0)
+                f104_norms.push([-ph.cos() * th.cos(), -ph.cos() * th.sin(), -ph.sin()]);
+            }
+        }
+        let n_f104 = f104_pts.len();
+        let f104_samples = Samples {
+            points: f104_pts,
+            normals: f104_norms,
+            concave: vec![1.0 / 0.2; n_f104],
+            edge: vec![0.1; n_f104],
+            min_abs_curvature: vec![Some(1.0 / 50.0); n_f104],
+        };
+        assert!(
+            is_horizontal_wall_to_floor_torus_fillet(
+                [0.0, 0.0, 33.8],
+                [0.0, 0.0, 1.0],
+                49.8,
+                0.2,
+                &f104_samples,
+                Some([-50.0, -50.0, 33.8, 50.0, 50.0, 34.0]),
+            ),
+            "PT-012506 F104 internal bore R0.2 quarter-torus must be recognized as wall-to-floor fillet"
+        );
+
+        // 2. PT-012506 F2: external shoulder R0.2 horizontal wall-to-floor quarter-torus
+        //    (R_maj 77.65, R_min 0.2, outward + +Z facing normals).
+        let mut f2_pts = Vec::new();
+        let mut f2_norms = Vec::new();
+        for &theta_deg in &[0.0_f64, 120.0, 240.0] {
+            let th = theta_deg.to_radians();
+            for &phi_deg in &[15.0_f64, 45.0, 75.0] {
+                let ph = phi_deg.to_radians();
+                let r = 77.65 - 0.2 * ph.cos();
+                let z = 32.0 - 0.2 * ph.sin();
+                f2_pts.push([r * th.cos(), r * th.sin(), z]);
+                f2_norms.push([ph.cos() * th.cos(), ph.cos() * th.sin(), ph.sin()]);
+            }
+        }
+        let n_f2 = f2_pts.len();
+        let f2_samples = Samples {
+            points: f2_pts,
+            normals: f2_norms,
+            concave: vec![1.0 / 0.2; n_f2],
+            edge: vec![0.1; n_f2],
+            min_abs_curvature: vec![Some(1.0 / 77.65); n_f2],
+        };
+        assert!(
+            is_horizontal_wall_to_floor_torus_fillet(
+                [0.0, 0.0, 32.0],
+                [0.0, 0.0, 1.0],
+                77.65,
+                0.2,
+                &f2_samples,
+                Some([-77.65, -77.65, 31.8, 77.65, 77.65, 32.0]),
+            ),
+            "PT-012506 F2 external shoulder R0.2 quarter-torus must be recognized as wall-to-floor fillet"
+        );
+
+        // 3. PT-009014 elastomer mould: 180° semicircular annular O-ring trough
+        //    (R_maj 9.23, R_min 1.74, normals point BOTH radially inward and outward).
+        let mut mould_pts = Vec::new();
+        let mut mould_norms = Vec::new();
+        for &theta_deg in &[0.0_f64, 90.0, 180.0, 270.0] {
+            let th = theta_deg.to_radians();
+            for &phi_deg in &[20.0_f64, 90.0, 160.0] {
+                let ph = phi_deg.to_radians();
+                let r = 9.23 + 1.74 * ph.cos();
+                let z = -7.38 - 1.74 * ph.sin();
+                mould_pts.push([r * th.cos(), r * th.sin(), z]);
+                mould_norms.push([-ph.cos() * th.cos(), -ph.cos() * th.sin(), ph.sin()]);
+            }
+        }
+        let n_m = mould_pts.len();
+        let mould_samples = Samples {
+            points: mould_pts,
+            normals: mould_norms,
+            concave: vec![1.0 / 1.74; n_m],
+            edge: vec![0.5; n_m],
+            min_abs_curvature: vec![Some(1.0 / 9.23); n_m],
+        };
+        assert!(
+            !is_horizontal_wall_to_floor_torus_fillet(
+                [0.0, 0.0, -7.38],
+                [0.0, 0.0, 1.0],
+                9.23,
+                1.74,
+                &mould_samples,
+                None,
+            ),
+            "PT-009014 180-deg annular mould trough must NOT be excluded as a wall-to-floor fillet"
+        );
+
+        // 4. `finish_operations` + `sinker_edm_handoff_features_from_ops` skip wall-to-floor fillets
+        //    while keeping genuine deep mould cavities eligible for Sinker EDM.
+        let mut plans: IndexMap<String, Value> = IndexMap::new();
+        plans.insert("F104".into(), json!({"limit": ["concave", 0.2, 1.0]}));
+        plans.insert("F14".into(), json!({"limit": ["concave", 0.5, 2.0]}));
+        let mut facts: IndexMap<String, FaceFacts> = IndexMap::new();
+        facts.insert(
+            "F104".into(),
+            FaceFacts {
+                area_mm2: 98.0,
+                concave_radius_mm: Some(0.2),
+                concave: true,
+                turned: false,
+                wall_to_floor_fillet: true,
+                extruded_wall: None,
+                surface: json!({"kind": "torus", "major_radius_mm": 49.8, "minor_radius_mm": 0.2, "wall_to_floor_fillet": true}),
+                triangles: vec![],
+                setups: IndexMap::new(),
+            },
+        );
+        facts.insert(
+            "F14".into(),
+            FaceFacts {
+                area_mm2: 160.0,
+                concave_radius_mm: Some(0.5),
+                concave: true,
+                turned: false,
+                wall_to_floor_fillet: false,
+                extruded_wall: None,
+                surface: json!({"kind": "torus", "major_radius_mm": 9.23, "minor_radius_mm": 1.74}),
+                triangles: vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 9.1]]],
+                setups: IndexMap::new(),
+            },
+        );
+        let ops = finish_operations(&plans, &facts, &json!({}), None).expect("finish_operations");
+        assert_eq!(ops.len(), 1, "only genuine mould cavity F14 should emit op81: {ops:?}");
+        assert_eq!(ops[0]["feature_ids"], json!(["F14"]));
+        let handoff = sinker_edm_handoff_features_from_ops(&ops, Some("aluminum"), Some("6061"));
+        assert_eq!(handoff.len(), 1);
+        assert_eq!(handoff[0]["face_ids"], json!([13]), "only F14 (0-idx 13), never F104 (103)");
     }
 }

@@ -140,6 +140,13 @@ impl CqFace {
         #[cfg(not(feature = "solidcore"))]
         return Err(ScError::runtime_error("OCCT is not in this build: BRepAdaptor_Surface(face).Torus() radii"));
     }
+    /// `BRepAdaptor_Surface(face).Torus().Axis()`: (Location, Direction).
+    pub fn torus_axis(&self) -> ScResult<(Vec3, Vec3)> {
+        #[cfg(feature = "solidcore")]
+        return occt_impl::torus_axis(self);
+        #[cfg(not(feature = "solidcore"))]
+        return Err(ScError::runtime_error("OCCT is not in this build: BRepAdaptor_Surface(face).Torus().Axis()"));
+    }
     /// `face._geomAdaptor().Sphere()`: (centre, radius).
     pub fn geom_sphere(&self) -> ScResult<(Vec3, f64)> {
         #[cfg(feature = "solidcore")]
@@ -1112,6 +1119,12 @@ pub mod occt_impl {
     pub fn torus_radii(face: &CqFace) -> ScResult<(f64, f64)> {
         let torus = occ(occ(BRepAdaptor_Surface::new(wrapped(&face.wrapped)?))?.Torus())?;
         Ok((torus.MajorRadius(), torus.MinorRadius()))
+    }
+
+    pub fn torus_axis(face: &CqFace) -> ScResult<(Vec3, Vec3)> {
+        let torus = occ(occ(BRepAdaptor_Surface::new(wrapped(&face.wrapped)?))?.Torus())?;
+        let axis = torus.Axis();
+        Ok((pnt(&axis.Location()), dir(&axis.Direction())))
     }
 
     /// `face._geomAdaptor().Sphere()` (`BRep_Tool.Surface_s(face)`, the surface with the face location): the

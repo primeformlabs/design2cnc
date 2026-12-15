@@ -75,6 +75,7 @@ pub(crate) struct StepShapeMeta {
     pub(crate) item_id: u64,
     pub(crate) name: String,
     pub(crate) face_origin: Vec<u64>,
+    pub(crate) edge_origin: Vec<Option<u64>>,
     pub(crate) sheet: bool,
 }
 

@@ -1045,7 +1045,17 @@ impl MachiningGeometryPlanBuilder {
             }
             let mut replaced: IndexSet<i64> = IndexSet::new();
             let plan_keys: Vec<String> = surface_plans.keys().cloned().collect();
-            for face_id in plan_keys.iter().chain(turned_faces.iter()).chain(extruded_profile_faces.keys()) {
+            let wall_to_floor_fillet_keys: Vec<String> = surface_facts
+                .iter()
+                .filter(|(_, item)| item.wall_to_floor_fillet)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for face_id in plan_keys
+                .iter()
+                .chain(turned_faces.iter())
+                .chain(extruded_profile_faces.keys())
+                .chain(wall_to_floor_fillet_keys.iter())
+            {
                 if let Some(index) = shape_index.get(face_id) {
                     replaced.insert(*index as i64);
                 }

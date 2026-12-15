@@ -1745,7 +1745,7 @@ pub fn surface_steps(
     let mut chosen = Default::default();
     let mut plans: IndexMap<String, Value> = IndexMap::new();
     for (face_id, item) in facts.iter() {
-        if !item.turned {
+        if !item.turned && !item.wall_to_floor_fillet {
             plans.insert(face_id.clone(), face_plan(item, &balls, material, Some(&mut chosen), cutters_context, Some(prefer))?);
         }
     }

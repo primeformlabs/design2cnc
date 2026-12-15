@@ -1160,6 +1160,8 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
     let turned_faces = _str_set(get(coverage, "turned_faces"));
     // Strictly vertical 2D extruded/ruled spline outer-profile walls side-milled by finish_envelope.
     let extruded_faces = get(coverage, "extruded_profile_faces");
+    // Real analytic kinds of non-planar faces (including small horizontal wall-to-floor torus fillets).
+    let surface_kinds = get(coverage, "surface_kinds");
     // The faces of the EDM features that an EDM step of the route cuts after milling or turning (d2o#2192).
     let edm_faces = _str_set(get(coverage, "edm_faces"));
     // The method of each EDM face (wire or sinker EDM); a plan with no methods: wire EDM.
@@ -1402,6 +1404,30 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
             operation = o;
             status = s;
             reason = r;
+        } else if let Some(sk) = as_dict(surface_kinds)
+            .and_then(|map| map.get(&face_id))
+            .filter(|v| get(v, "wall_to_floor_fillet") == &json!(true))
+        {
+            // Small horizontal wall-to-floor torus fillet (e.g. R0.2 bore floor corner): formed by
+            // a flat or corner-radius end mill (corner_radius_mm <= minor_radius_mm), not 3D ball
+            // surfacing or Sinker EDM.
+            let minor_r = _number(get(sk, "minor_radius_mm")).unwrap_or(0.0);
+            let corner_fits = end_mills.is_empty()
+                || end_mills.iter().any(|mill| {
+                    let cr = _number(get(mill, "corner_radius_mm")).unwrap_or(0.0).max(0.0);
+                    cr <= minor_r + 1e-6
+                });
+            by = json!("milling");
+            if corner_fits {
+                status = "made";
+                reason = Value::Null;
+            } else {
+                status = "not_made";
+                reason = json!(format!(
+                    "No end mill corner radius fits the R{} mm wall-to-floor fillet.",
+                    sc_py::py_format("g", minor_r).unwrap_or_else(|_| minor_r.to_string())
+                ));
+            }
         } else {
             status = "not_made";
             reason = json!(format!(

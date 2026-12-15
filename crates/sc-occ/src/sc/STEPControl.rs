@@ -364,6 +364,7 @@ impl STEPControl_Reader {
                 item_id: solid.item,
                 name: solid.name.clone(),
                 face_origin: solid.face_origin.clone(),
+                edge_origin: solid.edge_origin.clone(),
                 sheet: solid.sheet,
             });
             let body = match Body::from_record(&solid.brep, true)
@@ -446,10 +447,74 @@ impl STEPControl_Reader {
                             orientation: ori,
                         };
                         shape_by_step_id.insert(step_face_id, face_shape.clone());
-                        entities.push((step_face_id as i32, Some(face_shape)));
+                        entities.push((step_face_id as i32, Some(face_shape.clone())));
+
+                        // If SolidCore recorded an ORIENTED_FACE origin, also register its
+                        // underlying ADVANCED_FACE so AP242 PMI referencing either entity resolves.
+                        let mut cur = step_face_id;
+                        for _ in 0..4 {
+                            let Some(ent) = exchange.get(cur) else {
+                                break;
+                            };
+                            if ent.name() == "ORIENTED_FACE" {
+                                if let Some(inner) = ent.params().get(2).and_then(|p| p.as_ref_id())
+                                {
+                                    cur = inner;
+                                    if !shape_by_step_id.contains_key(&cur) {
+                                        shape_by_step_id.insert(cur, face_shape.clone());
+                                        entities.push((cur as i32, Some(face_shape.clone())));
+                                    }
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
                     }
-                    // Map STEP EDGE_CURVE & VERTEX_POINT entities belonging to this face
-                    // into TransferBRep so edge/vertex PMI (e.g. straightness) resolves 1:1.
+                }
+                // Map STEP EDGE_CURVE entities directly from SolidCore's authoritative
+                // `edge_origin` table (handling split edges as a compound of B-Rep edges).
+                let mut edges_by_origin: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+                for (edge_idx, &opt_step_edge_id) in meta.edge_origin.iter().enumerate() {
+                    if let Some(step_edge_id) = opt_step_edge_id.filter(|&id| id > 0) {
+                        edges_by_origin
+                            .entry(step_edge_id)
+                            .or_default()
+                            .push(edge_idx);
+                    }
+                }
+                for (step_edge_id, edge_indices) in edges_by_origin {
+                    if shape_by_step_id.contains_key(&step_edge_id) {
+                        continue;
+                    }
+                    let edge_shape = if edge_indices.len() == 1 {
+                        TopoDS_Shape {
+                            kind: ShapeKind::Edge {
+                                body: Arc::clone(sb),
+                                edge_idx: edge_indices[0],
+                            },
+                            location: *loc,
+                            orientation: crate::sc::TopAbs::TopAbs_FORWARD,
+                        }
+                    } else {
+                        let parts: Vec<TopoDS_Shape> = edge_indices
+                            .iter()
+                            .map(|&edge_idx| TopoDS_Shape {
+                                kind: ShapeKind::Edge {
+                                    body: Arc::clone(sb),
+                                    edge_idx,
+                                },
+                                location: *loc,
+                                orientation: crate::sc::TopAbs::TopAbs_FORWARD,
+                            })
+                            .collect();
+                        TopoDS_Shape::from_compound(parts)
+                    };
+                    shape_by_step_id.insert(step_edge_id, edge_shape.clone());
+                    entities.push((step_edge_id as i32, Some(edge_shape)));
+                }
+                for (face_idx, &step_face_id) in meta.face_origin.iter().enumerate() {
+                    // Register VERTEX_POINT entities (and fallback EDGE_CURVE entities when
+                    // `edge_origin` is empty after seam completion) belonging to this face.
                     if step_face_id > 0 {
                         register_face_step_edges_and_vertices(
                             &exchange,
@@ -755,9 +820,10 @@ fn register_face_step_edges_and_vertices(
             continue;
         };
         for oe_ref in oe_list {
-            let Some(mut eid) = oe_ref.as_ref_id() else {
+            let Some(orig_oe_id) = oe_ref.as_ref_id() else {
                 continue;
             };
+            let mut eid = orig_oe_id;
             for _ in 0..4 {
                 let Some(e_ent) = ex.get(eid) else {
                     break;
@@ -769,9 +835,6 @@ fn register_face_step_edges_and_vertices(
                     }
                 }
                 break;
-            }
-            if shape_by_step_id.contains_key(&eid) {
-                continue;
             }
             let Some(ec) = ex.get(eid) else {
                 continue;
@@ -792,45 +855,79 @@ fn register_face_step_edges_and_vertices(
                 continue;
             };
 
+            let existing_edge_idx = shape_by_step_id.get(&eid).and_then(|sh| match &sh.kind {
+                ShapeKind::Edge { body, edge_idx } if Arc::ptr_eq(body, sb) => Some(*edge_idx),
+                _ => None,
+            });
+            if let Some(existing_shape) = shape_by_step_id.get(&eid).cloned() {
+                if orig_oe_id != eid && !shape_by_step_id.contains_key(&orig_oe_id) {
+                    shape_by_step_id.insert(orig_oe_id, existing_shape.clone());
+                    entities.push((orig_oe_id as i32, Some(existing_shape)));
+                }
+                if shape_by_step_id.contains_key(&v1_id) && shape_by_step_id.contains_key(&v2_id) {
+                    continue;
+                }
+            }
+
             let mut best_match: Option<(usize, bool, f64)> = None;
-            for &edge_idx in &face_edge_indices {
-                let Some(edge_rec) = sb.brep.edges.get(edge_idx) else {
-                    continue;
-                };
-                let (Some(va), Some(vb)) = (
-                    sb.brep.vertices.get(edge_rec.vertices[0] as usize),
-                    sb.brep.vertices.get(edge_rec.vertices[1] as usize),
-                ) else {
-                    continue;
-                };
-                let d_fwd = dist3(p1, va.point).max(dist3(p2, vb.point));
-                let d_rev = dist3(p1, vb.point).max(dist3(p2, va.point));
-                let (d, is_fwd) = if d_fwd <= d_rev {
-                    (d_fwd, true)
-                } else {
-                    (d_rev, false)
-                };
-                if d <= 1e-2 {
-                    let penalty = if used_edges.contains(&edge_idx) { 1e-3 } else { 0.0 };
-                    let score = d + penalty;
-                    if best_match.is_none_or(|(_, _, prev)| score < prev) {
-                        best_match = Some((edge_idx, is_fwd, score));
+            if let Some(edge_idx) = existing_edge_idx {
+                if let Some(edge_rec) = sb.brep.edges.get(edge_idx) {
+                    if let (Some(va), Some(vb)) = (
+                        sb.brep.vertices.get(edge_rec.vertices[0] as usize),
+                        sb.brep.vertices.get(edge_rec.vertices[1] as usize),
+                    ) {
+                        let d_fwd = dist3(p1, va.point).max(dist3(p2, vb.point));
+                        let d_rev = dist3(p1, vb.point).max(dist3(p2, va.point));
+                        let is_fwd = d_fwd <= d_rev;
+                        best_match = Some((edge_idx, is_fwd, d_fwd.min(d_rev)));
+                    }
+                }
+            } else if !shape_by_step_id.contains_key(&eid) {
+                for &edge_idx in &face_edge_indices {
+                    let Some(edge_rec) = sb.brep.edges.get(edge_idx) else {
+                        continue;
+                    };
+                    let (Some(va), Some(vb)) = (
+                        sb.brep.vertices.get(edge_rec.vertices[0] as usize),
+                        sb.brep.vertices.get(edge_rec.vertices[1] as usize),
+                    ) else {
+                        continue;
+                    };
+                    let d_fwd = dist3(p1, va.point).max(dist3(p2, vb.point));
+                    let d_rev = dist3(p1, vb.point).max(dist3(p2, va.point));
+                    let (d, is_fwd) = if d_fwd <= d_rev {
+                        (d_fwd, true)
+                    } else {
+                        (d_rev, false)
+                    };
+                    if d <= 1e-2 {
+                        let penalty = if used_edges.contains(&edge_idx) { 1e-3 } else { 0.0 };
+                        let score = d + penalty;
+                        if best_match.is_none_or(|(_, _, prev)| score < prev) {
+                            best_match = Some((edge_idx, is_fwd, score));
+                        }
                     }
                 }
             }
 
             if let Some((edge_idx, is_fwd, _)) = best_match {
                 used_edges.insert(edge_idx);
-                let edge_shape = TopoDS_Shape {
-                    kind: ShapeKind::Edge {
-                        body: Arc::clone(sb),
-                        edge_idx,
-                    },
-                    location: loc,
-                    orientation: crate::sc::TopAbs::TopAbs_FORWARD,
-                };
-                shape_by_step_id.insert(eid, edge_shape.clone());
-                entities.push((eid as i32, Some(edge_shape)));
+                if !shape_by_step_id.contains_key(&eid) {
+                    let edge_shape = TopoDS_Shape {
+                        kind: ShapeKind::Edge {
+                            body: Arc::clone(sb),
+                            edge_idx,
+                        },
+                        location: loc,
+                        orientation: crate::sc::TopAbs::TopAbs_FORWARD,
+                    };
+                    shape_by_step_id.insert(eid, edge_shape.clone());
+                    entities.push((eid as i32, Some(edge_shape.clone())));
+                    if orig_oe_id != eid && !shape_by_step_id.contains_key(&orig_oe_id) {
+                        shape_by_step_id.insert(orig_oe_id, edge_shape.clone());
+                        entities.push((orig_oe_id as i32, Some(edge_shape)));
+                    }
+                }
 
                 if let Some(edge_rec) = sb.brep.edges.get(edge_idx) {
                     let (vi1, vi2) = if is_fwd {
@@ -855,5 +952,99 @@ fn register_face_step_edges_and_vertices(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "solid-modeling"))]
+mod step_origin_tests {
+    use super::*;
+    use crate::sc::BRepAlgoAPI::BRepAlgoAPI_Cut;
+    use crate::sc::BRepPrimAPI::BRepPrimAPI_MakeCylinder;
+    use crate::sc::STEPCAFControl::STEPCAFControl_Reader;
+    use crate::sc::TDocStd::TDocStd_Document;
+    use crate::sc::TopAbs::TopAbs_ShapeEnum;
+    use crate::sc::TransferBRep::transferbrep;
+    use crate::sc::gp::{gp_Ax2, gp_Dir, gp_Pnt};
+
+    #[test]
+    fn stepcaf_read_bytes_maps_face_origin_and_edge_origin_entities() {
+        let dir_z = gp_Dir::new(0.0, 0.0, 1.0).unwrap();
+        let outer = BRepPrimAPI_MakeCylinder::new(&gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, 0.0), &dir_z).unwrap(), 50.0, 40.0)
+            .unwrap()
+            .Shape()
+            .unwrap();
+        let bore = BRepPrimAPI_MakeCylinder::new(&gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, 5.0), &dir_z).unwrap(), 25.0, 40.0)
+            .unwrap()
+            .Shape()
+            .unwrap();
+        let body = BRepAlgoAPI_Cut::new(&outer, &bore).unwrap().Shape().unwrap();
+        let mut writer = STEPControl_Writer::new();
+        writer.Transfer(&body, STEPControl_AsIs).unwrap();
+        let bytes = writer.write_to_bytes("origin_test.step").unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+
+        let mut face_ids = Vec::new();
+        let mut edge_ids = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('#') {
+                if let Some((num_s, rhs)) = rest.split_once('=') {
+                    if let Ok(id) = num_s.trim().parse::<i32>() {
+                        let rhs_t = rhs.trim();
+                        if rhs_t.starts_with("ADVANCED_FACE") {
+                            face_ids.push(id);
+                        } else if rhs_t.starts_with("EDGE_CURVE") {
+                            edge_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!face_ids.is_empty(), "exported STEP must contain ADVANCED_FACE entities");
+        assert!(!edge_ids.is_empty(), "exported STEP must contain EDGE_CURVE entities");
+
+        let mut reader = STEPCAFControl_Reader::new();
+        assert_eq!(reader.ReadBytes(&bytes).unwrap(), IFSelect_RetDone);
+        let mut doc = TDocStd_Document::new("XmlXCAF").unwrap();
+        assert!(reader.Transfer(&mut doc).unwrap());
+
+        let step_reader = reader.Reader();
+        let nb = transferbrep::ModelNbEntities(&step_reader);
+        let mut by_id = HashMap::new();
+        for n in 1..=nb {
+            let ident = transferbrep::EntityIdentLabel(&step_reader, n);
+            by_id.insert(ident, n);
+        }
+
+        for fid in &face_ids {
+            let num = *by_id
+                .get(fid)
+                .unwrap_or_else(|| panic!("ADVANCED_FACE #{fid} missing from TransferBRep table"));
+            let sh = transferbrep::ShapeResult(&step_reader, num)
+                .unwrap()
+                .expect("face shape");
+            assert_eq!(sh.ShapeType(), TopAbs_ShapeEnum::TopAbs_FACE);
+        }
+        let mut mapped_edges = 0usize;
+        for eid in &edge_ids {
+            if let Some(&num) = by_id.get(eid) {
+                if let Some(sh) = transferbrep::ShapeResult(&step_reader, num).unwrap() {
+                    assert!(
+                        matches!(
+                            sh.ShapeType(),
+                            TopAbs_ShapeEnum::TopAbs_EDGE | TopAbs_ShapeEnum::TopAbs_COMPOUND
+                        ),
+                        "EDGE_CURVE #{eid} must map to Edge or Compound of split Edges, got {:?}",
+                        sh.ShapeType()
+                    );
+                    mapped_edges += 1;
+                }
+            }
+        }
+        assert_eq!(
+            mapped_edges,
+            edge_ids.len(),
+            "every EDGE_CURVE must resolve via SolidCore edge_origin / fallback"
+        );
     }
 }
