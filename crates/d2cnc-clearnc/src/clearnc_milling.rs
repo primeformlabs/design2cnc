@@ -8135,17 +8135,28 @@ mod tests {
             points: vec![[20.0, 15.0], [-20.0, 15.0]],
         }];
         let wh = ClearncMillWorkholding {
-            vise: Some(ClearncViseSpec {
+            kind: "vise".into(),
+            vise: Some(crate::clearnc_adapter::ClearncViseSpec {
+                jaw_width_mm: 150.0,
+                jaw_height_mm: 40.0,
                 jaw_grip_z_mm: -12.0,
+                fixed_jaw_y_mm: 50.0,
+                movable_jaw_y_mm: -50.0,
                 parallels_mm: Some(32.0),
+                soft_jaws: false,
             }),
             clamps: Vec::new(),
+            has_clamp_swap: false,
             work_offset: "G54".into(),
             g52_shift_mm: None,
+            rotation_deg: 0,
             datum_lines: Vec::new(),
         };
         let safety = ClearncMillSafety {
             retract_z_mm: 50.0,
+            clearance_z_mm: 2.0,
+            max_spindle_rpm: 12000,
+            max_feed_mm_min: 5000.0,
             optional_stop: false,
             max_drill_tip_z_mm: None,
         };
