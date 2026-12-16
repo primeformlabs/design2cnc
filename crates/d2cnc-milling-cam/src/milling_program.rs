@@ -728,7 +728,7 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     let mut meta_out = JsonMap::new();
     for key in [
         "coordinate_system", "tool_axis", "engine", "engagement", "pass", "coolant",
-        "boundary", "open_sides", "z_top_point", "step_over_mm",
+        "boundary", "open_sides", "z_top_point", "step_over_mm", "edge_break", "side_corners",
     ] {
         if !get(&metadata, key).is_null() {
             meta_out.insert(key.into(), get(&metadata, key).clone());

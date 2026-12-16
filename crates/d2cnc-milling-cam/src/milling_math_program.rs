@@ -3045,6 +3045,19 @@ impl MathematicalProgram {
         let normal_origin = self.centre_of_axis(normal)?;
         let sign_f = sign as f64;
 
+        struct CornerRec {
+            cu: f64,
+            cv: f64,
+            radius: f64,
+            du: f64,
+            dv: f64,
+            top: f64,
+            floor: f64,
+            ax_lo: f64,
+            ax_hi: f64,
+        }
+        let mut corner_recs: Vec<CornerRec> = Vec::new();
+
         for corner in corners {
             let cu = number(get(corner, "cu"), "corner u", false)? - cu_origin;
             let cv = number(get(corner, "cv"), "corner v", false)? - cv_origin;
@@ -3055,13 +3068,26 @@ impl MathematicalProgram {
             if span.len() != 2 {
                 return Err(ScError::value_error("The side-corner contour needs a 2-element axial span."));
             }
-            let a0 = sign_f * (py_float(&span[0])? - normal_origin);
-            let a1 = sign_f * (py_float(&span[1])? - normal_origin);
+            let s0 = py_float(&span[0])?;
+            let s1 = py_float(&span[1])?;
+            let a0 = sign_f * (s0 - normal_origin);
+            let a1 = sign_f * (s1 - normal_origin);
             let top = pmax(a0, a1);
             let floor = pmin(a0, a1);
             if top - floor <= EPS {
                 continue;
             }
+            corner_recs.push(CornerRec {
+                cu,
+                cv,
+                radius,
+                du,
+                dv,
+                top,
+                floor,
+                ax_lo: pmin(s0, s1),
+                ax_hi: pmax(s0, s1),
+            });
             let spandrel_depth = radius * (2.0f64.sqrt() - 1.0);
             let radial_passes = std::cmp::max(1, py_ceil(spandrel_depth / pmax(stepover, 0.05) - 1e-9)?);
             let pass_ae = pmin(spandrel_depth / radial_passes as f64, tool.diameter()?);
@@ -3105,7 +3131,142 @@ impl MathematicalProgram {
             return Ok(vec![]);
         }
         path.set_engagement(pmax(max_ae, 0.05), pmax(max_ap, 0.05));
-        Ok(vec![path.finish()?])
+        let mut done = path.finish()?;
+        // Attach exact 3D corner-arc metadata so ClearNC lowers symmetric flange corner pairs
+        // directly to native `profile_outside` (rounded rect + partial `sides`) with zero raw moves.
+        if !corner_recs.is_empty() {
+            let u_s = u.to_string();
+            let v_s = v.to_string();
+            let n_s = normal.to_string();
+            let all_faces = as_list(get(&self.part, "faces"));
+            let mut connecting_wall_clear = false;
+            if corner_recs.len() == 2
+                && (corner_recs[0].radius - corner_recs[1].radius).abs() <= 0.05
+                && (corner_recs[0].top - corner_recs[1].top).abs() <= 0.05
+                && (corner_recs[0].floor - corner_recs[1].floor).abs() <= 0.05
+            {
+                let (c0, c1) = (&corner_recs[0], &corner_recs[1]);
+                let rad = c0.radius;
+                let ax_lo = pmin(c0.ax_lo, c1.ax_lo);
+                let ax_hi = pmax(c0.ax_hi, c1.ax_hi);
+                if (c0.cv - c1.cv).abs() <= 0.05
+                    && (c0.dv - c1.dv).abs() <= 0.05
+                    && (c0.du + c1.du).abs() <= 0.05
+                {
+                    // Pair shares a V wall (`v = cv + dv * r`) spanning `[u_min, u_max]`.
+                    let u_lo_p = pmin(c0.cu, c1.cu) + cu_origin - rad;
+                    let u_hi_p = pmax(c0.cu, c1.cu) + cu_origin + rad;
+                    let v_wall_p = c0.cv + c0.dv * rad + cv_origin;
+                    let mut obstructed = false;
+                    for face in all_faces {
+                        if !is_dict(face) {
+                            continue;
+                        }
+                        let fb = get(face, "bbox");
+                        let (Some(fa0), Some(fa1), Some(fu0), Some(fu1), Some(fv0), Some(fv1)) = (
+                            real_number(get(fb, &format!("{n_s}_min"))),
+                            real_number(get(fb, &format!("{n_s}_max"))),
+                            real_number(get(fb, &format!("{u_s}_min"))),
+                            real_number(get(fb, &format!("{u_s}_max"))),
+                            real_number(get(fb, &format!("{v_s}_min"))),
+                            real_number(get(fb, &format!("{v_s}_max"))),
+                        ) else {
+                            continue;
+                        };
+                        if fa1 <= ax_lo + 0.15 || fa0 >= ax_hi - 0.15 {
+                            continue;
+                        }
+                        if fu1 <= u_lo_p + 0.15 || fu0 >= u_hi_p - 0.15 {
+                            continue;
+                        }
+                        if (c0.dv > 0.0 && fv1 > v_wall_p + 0.15)
+                            || (c0.dv < 0.0 && fv0 < v_wall_p - 0.15)
+                        {
+                            obstructed = true;
+                            break;
+                        }
+                    }
+                    connecting_wall_clear = !obstructed;
+                } else if (c0.cu - c1.cu).abs() <= 0.05
+                    && (c0.du - c1.du).abs() <= 0.05
+                    && (c0.dv + c1.dv).abs() <= 0.05
+                {
+                    // Pair shares a U wall (`u = cu + du * r`) spanning `[v_min, v_max]`.
+                    let v_lo_p = pmin(c0.cv, c1.cv) + cv_origin - rad;
+                    let v_hi_p = pmax(c0.cv, c1.cv) + cv_origin + rad;
+                    let u_wall_p = c0.cu + c0.du * rad + cu_origin;
+                    let mut obstructed = false;
+                    for face in all_faces {
+                        if !is_dict(face) {
+                            continue;
+                        }
+                        let fb = get(face, "bbox");
+                        let (Some(fa0), Some(fa1), Some(fu0), Some(fu1), Some(fv0), Some(fv1)) = (
+                            real_number(get(fb, &format!("{n_s}_min"))),
+                            real_number(get(fb, &format!("{n_s}_max"))),
+                            real_number(get(fb, &format!("{u_s}_min"))),
+                            real_number(get(fb, &format!("{u_s}_max"))),
+                            real_number(get(fb, &format!("{v_s}_min"))),
+                            real_number(get(fb, &format!("{v_s}_max"))),
+                        ) else {
+                            continue;
+                        };
+                        if fa1 <= ax_lo + 0.15 || fa0 >= ax_hi - 0.15 {
+                            continue;
+                        }
+                        if fv1 <= v_lo_p + 0.15 || fv0 >= v_hi_p - 0.15 {
+                            continue;
+                        }
+                        if (c0.du > 0.0 && fu1 > u_wall_p + 0.15)
+                            || (c0.du < 0.0 && fu0 < u_wall_p - 0.15)
+                        {
+                            obstructed = true;
+                            break;
+                        }
+                    }
+                    connecting_wall_clear = !obstructed;
+                }
+            } else if corner_recs.len() == 4 {
+                connecting_wall_clear = true;
+            }
+            let corners_json: Vec<Value> = corner_recs
+                .iter()
+                .map(|c| {
+                    let center_w = path.world((c.cu, c.cv, c.top));
+                    let apex_w = path.world((c.cu + c.du * c.radius, c.cv + c.dv * c.radius, c.top));
+                    let floor_w = path.world((c.cu, c.cv, c.floor));
+                    json!({
+                        "center_pt": [fnum(center_w[0]), fnum(center_w[1]), fnum(center_w[2])],
+                        "apex_pt": [fnum(apex_w[0]), fnum(apex_w[1]), fnum(apex_w[2])],
+                        "floor_pt": [fnum(floor_w[0]), fnum(floor_w[1]), fnum(floor_w[2])],
+                        "radius_mm": fnum(py_round(c.radius, 4)),
+                    })
+                })
+                .collect();
+            let mut sc_meta = JsonMap::new();
+            sc_meta.insert("corners".into(), Value::Array(corners_json));
+            sc_meta.insert("connecting_wall_clear".into(), json!(connecting_wall_clear));
+            sc_meta.insert("step_over_mm".into(), fnum(py_round(stepover, 4)));
+            sc_meta.insert("step_down_mm".into(), fnum(py_round(step, 4)));
+            // Also record part bounding box corners in UV at `top` so rounded rect spans full flange cleanly.
+            let dims = get(&self.part, "dimensions");
+            if let (Some(u0), Some(u1), Some(v0), Some(v1)) = (
+                real_number(get(dims, &format!("{u_s}_min"))),
+                real_number(get(dims, &format!("{u_s}_max"))),
+                real_number(get(dims, &format!("{v_s}_min"))),
+                real_number(get(dims, &format!("{v_s}_max"))),
+            ) {
+                let top_ref = corner_recs[0].top;
+                let p_min = path.world((u0 - cu_origin, v0 - cv_origin, top_ref));
+                let p_max = path.world((u1 - cu_origin, v1 - cv_origin, top_ref));
+                sc_meta.insert("part_uv_min_pt".into(), json!([fnum(p_min[0]), fnum(p_min[1]), fnum(p_min[2])]));
+                sc_meta.insert("part_uv_max_pt".into(), json!([fnum(p_max[0]), fnum(p_max[1]), fnum(p_max[2])]));
+            }
+            if let Some(meta) = done.pointer_mut("/toolpath/metadata") {
+                set_key(meta, "side_corners", Value::Object(sc_meta));
+            }
+        }
+        Ok(vec![done])
     }
 
     /// 2.5D side-axis open-pocket clearing for extruded sloped planar walls (`approach == "side_profile"`),
@@ -5648,6 +5809,35 @@ impl MathematicalProgram {
                 }
             }
             _ => return Err(ScError::key_error("'tool'")),
+        }
+        // Preserve exact edge-break geometry (chamfer/round size, top face Z, tip offset, floor Z,
+        // closed-loop flag, pass count) on toolpath metadata so ClearNC lowers single-pass edge
+        // breaks cleanly onto native `edge_break` without losing Z face or tip-clearance fidelity.
+        let face_w = path.world((0.0, 0.0, plane));
+        let floor_w = path.world((0.0, 0.0, bottom));
+        if let Some(meta) = result.pointer_mut("/toolpath/metadata") {
+            let mut eb_meta = JsonMap::new();
+            eb_meta.insert("kind".into(), json!(if rounding { ROUND } else { "chamfer" }));
+            eb_meta.insert("side".into(), json!("outside"));
+            eb_meta.insert("size_mm".into(), fnum(py_round(size, 4)));
+            eb_meta.insert("closed".into(), json!(closed));
+            eb_meta.insert("pass_count".into(), json!(expanded.len()));
+            eb_meta.insert(
+                "z_face_point".into(),
+                json!([fnum(face_w[0]), fnum(face_w[1]), fnum(face_w[2])]),
+            );
+            eb_meta.insert(
+                "floor_z_point".into(),
+                json!([fnum(floor_w[0]), fnum(floor_w[1]), fnum(floor_w[2])]),
+            );
+            if expanded.len() == 1 {
+                eb_meta.insert("depth_mm".into(), fnum(py_round(expanded[0].0, 4)));
+                if !rounding {
+                    let tip_off = pmax(expanded[0].0 - size, 0.0);
+                    eb_meta.insert("tip_offset_mm".into(), fnum(py_round(tip_off, 4)));
+                }
+            }
+            set_key(meta, "edge_break", Value::Object(eb_meta));
         }
         Ok(vec![result])
     }
