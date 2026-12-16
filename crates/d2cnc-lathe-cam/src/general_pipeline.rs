@@ -2495,6 +2495,7 @@ pub fn run_common_pipeline(
                             }
                             points = vec![(front_z, points[0].1), (back, points[1].1)];
                         }
+                        let mut points_mutated = false;
                         if let Some(id_chain) = task
                             .get("id_chain_feature_ids")
                             .and_then(Value::as_array)
@@ -2567,12 +2568,33 @@ pub fn run_common_pipeline(
                                 }
                                 lead.extend_from_slice(&points[1..]);
                                 points = lead;
+                                points_mutated = true;
+                            }
+                        }
+                        if side == "radial_wall" {
+                            if let Some(s) = opt_f64(task.get("wall_start_radius_mm")) {
+                                if !points.is_empty()
+                                    && s >= 0.0
+                                    && s < points.last().unwrap().1 - 1e-7
+                                    && points.iter().all(|p| (p.0 - points[0].0).abs() <= 1e-9)
+                                {
+                                    let z0 = points[0].0;
+                                    let mut new_pts = vec![(z0, s)];
+                                    for p in points {
+                                        if p.1 > s + 1e-9 {
+                                            new_pts.push(p);
+                                        }
+                                    }
+                                    points = new_pts;
+                                    points_mutated = true;
+                                }
                             }
                         }
                         if let Some(pz_min) = opt_f64(task.get("profile_z_min_mm")) {
                             let cpoly = cutting_polygon(tool)?;
                             let min_cz = cpoly.iter().map(|p| p.0).reduce(f64::min).unwrap_or(0.0);
                             points = clip_profile_front(&points, pz_min - min_cz)?;
+                            points_mutated = true;
                         }
                         if points.is_empty()
                             || !matches!(side.as_str(), "od" | "id" | "radial_wall")
@@ -2720,8 +2742,9 @@ pub fn run_common_pipeline(
                                 .unwrap_or(0.0),
                             conservative_open_ends,
                             reverse_traversal: val_is_truthy(task.get("reverse_traversal")),
-                            arc: if feature.get("profile_kind").and_then(Value::as_str)
-                                == Some("arc")
+                            arc: if !points_mutated
+                                && feature.get("profile_kind").and_then(Value::as_str)
+                                    == Some("arc")
                             {
                                 Some(feature.clone())
                             } else {

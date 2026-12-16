@@ -1930,7 +1930,7 @@ pub fn tool_from_configuration(
     );
     payload.insert("physical_evidence".to_string(), Value::Bool(false));
 
-    if exact_rounding && role == "od_finish" {
+    if exact_rounding && matches!(role, "od_finish" | "bore") {
         if let Some(core) = nominal
             .get("rounded_insert_core_zr_mm")
             .filter(|v| !v.is_null())

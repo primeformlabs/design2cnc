@@ -4326,7 +4326,7 @@ pub fn hole_operations(
             let bar_nose = q_f64(bar, "nose_radius_mm").unwrap_or(0.0);
             if bar_nose > 0.0 {
                 let margin = arc_r - bar_nose;
-                if margin <= 1e-9 {
+                if margin <= finish_allow_cfg + 1e-9 {
                     leave = 0.0;
                 } else if leave >= margin {
                     leave = (margin / 2.0).min(leave);
@@ -4364,6 +4364,7 @@ pub fn hole_operations(
                 axial_end_cl = axial_end_cl.max(safe_stop_z - f_min_z);
             }
         }
+        let is_arc = feature.get("profile_kind").and_then(Value::as_str) == Some("arc");
         let is_cyl = feature.get("kind").and_then(Value::as_str) == Some("cylinder")
             || (feature.get("kind").and_then(Value::as_str) == Some("bore")
                 && (opt_f64(feature.get("diameter_max_mm")).unwrap_or(0.0)
@@ -4379,7 +4380,7 @@ pub fn hole_operations(
                 continue;
             }
             let mut chain: Vec<String> = Vec::new();
-            if !is_cyl {
+            if !is_cyl && !is_arc {
                 if let Some(fsteps) = hole.get("flat_steps").and_then(Value::as_array) {
                     for s_val in fsteps {
                         if let Some(s) = s_val.as_object() {
@@ -4396,6 +4397,7 @@ pub fn hole_operations(
                 }
             }
             let mut floor_start: Option<f64> = None;
+            let mut arc_bar_walls: Vec<(String, f64, Option<f64>)> = Vec::new();
             if let Some(bfw) = hole.get("bar_faced_walls").and_then(Value::as_array) {
                 for w_val in bfw {
                     let Some(w) = w_val.as_object() else {
@@ -4421,12 +4423,65 @@ pub fn hole_operations(
                         })
                         .unwrap_or(0.0);
                     if kind == "id_finish" || inner <= pilot + 1e-7 {
-                        chain.push(wid.to_string());
-                        if (inner - pilot).abs() > 1e-7 {
-                            floor_start = Some((pilot - 0.1).max(0.0));
+                        let wall_fs = if (inner - pilot).abs() > 1e-7 {
+                            Some((pilot - 0.1).max(0.0))
+                        } else {
+                            None
+                        };
+                        if is_arc {
+                            // Never chain a radial wall onto an exact arc feature (d2o#2332):
+                            // emit the bar-faced step wall as its own prior profile op instead.
+                            arc_bar_walls.push((wid.to_string(), wz, wall_fs));
+                        } else {
+                            chain.push(wid.to_string());
+                            if wall_fs.is_some() {
+                                floor_start = wall_fs;
+                            }
                         }
                     }
                 }
+            }
+            for (wid, wz, wall_fs) in arc_bar_walls {
+                let mut wc = cutting_eff.clone();
+                wc.insert("finish_allowance_mm".to_string(), Value::from(0.0));
+                wc.insert(
+                    "axial_finish_allowance_mm".to_string(),
+                    Value::from(allowance),
+                );
+                let mut wop = JsonMap::new();
+                wop.insert("setup_id".to_string(), Value::String("turning".to_string()));
+                wop.insert("feature_id".to_string(), Value::String(wid));
+                wop.insert("strategy".to_string(), Value::String("profile".to_string()));
+                wop.insert(
+                    "operation_kind".to_string(),
+                    Value::String(kind.to_string()),
+                );
+                wop.insert(
+                    "tool_id".to_string(),
+                    bar.get("assembly_id").cloned().unwrap_or(Value::Null),
+                );
+                wop.insert("tool_code".to_string(), Value::from(104));
+                wop.insert("entry_diameter_mm".to_string(), Value::from(2.0 * pilot));
+                wop.insert(
+                    "initial_position_zr".to_string(),
+                    Value::Array(vec![Value::from(initial_z), Value::from(clearance)]),
+                );
+                wop.insert("clearance_radius_mm".to_string(), Value::from(clearance));
+                wop.insert(
+                    "start_axial_mm".to_string(),
+                    Value::from(f_max_z.max(wz + 0.5)),
+                );
+                if let Some(fs) = wall_fs {
+                    wop.insert("wall_start_radius_mm".to_string(), Value::from(fs));
+                }
+                wop.insert("cutting".to_string(), Value::Object(wc));
+                wop.insert(
+                    "notes".to_string(),
+                    hole.get("notes")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new())),
+                );
+                operations.push(wop);
             }
             let mut c = cutting_eff.clone();
             c.insert("finish_allowance_mm".to_string(), Value::from(allowance));
@@ -4768,6 +4823,7 @@ pub fn step_corners(
                 let pts = points_zr(f);
                 if f.get("side").and_then(Value::as_str) == Some("id")
                     && f.get("kind").and_then(Value::as_str) != Some("groove")
+                    && f.get("profile_kind").and_then(Value::as_str) != Some("arc")
                     && pts.len() >= 2
                     && dist2(pts[0], point) <= 1e-7
                     && (faced || (pts[1].1 - pts[0].1).abs() > 1e-7)

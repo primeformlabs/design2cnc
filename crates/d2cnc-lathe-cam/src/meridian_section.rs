@@ -1285,6 +1285,50 @@ pub fn _join(mut pieces: Vec<Piece>, mesh_bound: Option<f64>) -> (Vec<Vec<Piece>
     for (i, piece) in pieces.iter_mut().enumerate() {
         piece.a = node_point[node_of[2 * i]];
         piece.b = node_point[node_of[2 * i + 1]];
+        if piece.kind == "arc" {
+            if let (Some(c0), Some(r0), Some(sweep0)) = (piece.center, piece.radius, piece.sweep) {
+                if (dist2(piece.a, c0) - r0).abs() > 1e-9 || (dist2(piece.b, c0) - r0).abs() > 1e-9
+                {
+                    let dz = piece.b.0 - piece.a.0;
+                    let dr = piece.b.1 - piece.a.1;
+                    let chord = sc_py::py_hypot(dz, dr);
+                    if chord > 1e-9 && r0 > 0.0 {
+                        let mid = (
+                            (piece.a.0 + piece.b.0) * 0.5,
+                            (piece.a.1 + piece.b.1) * 0.5,
+                        );
+                        let (c_new, r_new) = if r0 >= chord * 0.5 {
+                            let h = (r0 * r0 - 0.25 * chord * chord).max(0.0).sqrt();
+                            let n = (-dr / chord, dz / chord);
+                            let c1 = (mid.0 + h * n.0, mid.1 + h * n.1);
+                            let c2 = (mid.0 - h * n.0, mid.1 - h * n.1);
+                            let best = if dist2(c1, c0) <= dist2(c2, c0) { c1 } else { c2 };
+                            (best, r0)
+                        } else if chord * 0.5 - r0 <= 1e-4 {
+                            (mid, chord * 0.5)
+                        } else {
+                            (c0, r0)
+                        };
+                        if dist2(c_new, c0) <= 5e-3 {
+                            let a0 = (piece.a.1 - c_new.1).atan2(piece.a.0 - c_new.0);
+                            let a1 = (piece.b.1 - c_new.1).atan2(piece.b.0 - c_new.0);
+                            let tau = 2.0 * std::f64::consts::PI;
+                            let mut sw = if sweep0 > 0.0 {
+                                (a1 - a0).rem_euclid(tau)
+                            } else {
+                                -((a0 - a1).rem_euclid(tau))
+                            };
+                            if sw.abs() < 1e-10 {
+                                sw = sweep0;
+                            }
+                            piece.center = Some(c_new);
+                            piece.radius = Some(r_new);
+                            piece.sweep = Some(sw);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(ref mut pts) = piece.points {
             if !pts.is_empty() {
                 pts[0] = piece.a;
