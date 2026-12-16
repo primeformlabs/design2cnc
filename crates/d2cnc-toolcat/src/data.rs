@@ -3085,6 +3085,7 @@ pub fn end_mills() -> ScResult<Vec<Value>> {
     }
     for d in [1_i64, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20] {
         let df = d as f64;
+        let shank = _shank(df);
         let code = format!("Ball nose 2F R{}", fmt_g_f64(df / 2.0));
         let mut opts = RowOptions::new(
             "carbide",
@@ -3103,13 +3104,49 @@ pub fn end_mills() -> ScResult<Vec<Value>> {
                 ("corner_radius_mm", Value::from(df / 2.0)),
                 ("length_of_cut_mm", Value::from(py_round(1.5 * df, 1))),
                 ("reach_mm", Value::from(2 * d)),
-                ("shank_diameter_mm", Value::from(_shank(df))),
+                ("shank_diameter_mm", Value::from(shank)),
                 ("overall_length_mm", Value::from((4 * d + 40).max(50))),
                 ("centre_cutting", Value::Bool(true)),
                 ("max_hardness_hrc", Value::from(55_i64)),
             ]),
             opts,
         )?);
+        if (2..=12).contains(&d) {
+            for (neck_reach, factor) in [(4_i64, 1.8_f64), (6, 2.4)] {
+                let code = format!(
+                    "Long-neck ball nose 2F R{} reach {neck_reach}D",
+                    fmt_g_f64(df / 2.0)
+                );
+                let mut opts = RowOptions::new(
+                    "carbide",
+                    &["P", "M", "K", "N", "H"],
+                    Some(factor * 30.0 * df.max(2.0).powf(1.6)),
+                    Some(&code),
+                );
+                opts.coating = Some("AlTiN");
+                rows.push(row(
+                    "ball_end_mill",
+                    &format!("long-neck-{d}-{neck_reach}d"),
+                    &["mill_profile"],
+                    pmap(vec![
+                        ("diameter_mm", Value::from(d)),
+                        ("flutes", Value::from(2_i64)),
+                        ("corner_radius_mm", Value::from(df / 2.0)),
+                        ("length_of_cut_mm", Value::from(py_round(1.5 * df, 1))),
+                        ("reach_mm", Value::from(neck_reach * d)),
+                        ("neck_diameter_mm", Value::from(py_round(0.92 * df, 2))),
+                        ("shank_diameter_mm", Value::from(shank.max(4))),
+                        (
+                            "overall_length_mm",
+                            Value::from(py_round0((neck_reach as f64) * df + 50.0)?),
+                        ),
+                        ("centre_cutting", Value::Bool(true)),
+                        ("max_hardness_hrc", Value::from(60_i64)),
+                    ]),
+                    opts,
+                )?);
+            }
+        }
     }
     for d in [4_i64, 6, 8, 10, 12, 16, 20] {
         let df = d as f64;

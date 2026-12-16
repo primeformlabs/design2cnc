@@ -1702,7 +1702,9 @@ pub fn surface_steps(
     material: &Value,
     prefer: &IndexSet<String>,
 ) -> ScResult<Vec<Value>> {
-    use crate::milling_surface_finish::{_holder_radius, ball_cutters, face_plan, finish_operations, surface_facts};
+    use crate::milling_surface_finish::{
+        _holder_radius, _shank_radius, ball_cutters, face_plan, finish_operations, surface_facts_with_shanks,
+    };
     // Flat cardinal planes (e.g. vertical wall F11 on PT-008767) are NEVER 3D ball-end-mill surfaces.
     let faces: Vec<Value> = items_if_list(get(part, "faces"))
         .iter()
@@ -1731,6 +1733,7 @@ pub fn surface_steps(
     }
     radii.sort_by(|a, b| PyFloat(*a).cmp(&PyFloat(*b)));
     let mut holders: Vec<(f64, f64)> = vec![];
+    let mut shanks: Vec<(f64, f64)> = vec![];
     for radius in &radii {
         let mut mine = vec![];
         for cutter in &balls {
@@ -1739,8 +1742,9 @@ pub fn surface_steps(
             }
         }
         holders.push((*radius, _holder_radius(&mine, *radius)));
+        shanks.push((*radius, _shank_radius(&mine, *radius)));
     }
-    let facts = surface_facts(&shape, &faces, &holders, rotation, Some(&source), None)?;
+    let facts = surface_facts_with_shanks(&shape, &faces, &holders, Some(&shanks), rotation, Some(&source), None)?;
     let facts = &facts.faces;
     let mut chosen = Default::default();
     let mut plans: IndexMap<String, Value> = IndexMap::new();
