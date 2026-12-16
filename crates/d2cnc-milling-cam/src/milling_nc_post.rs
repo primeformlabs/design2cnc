@@ -623,12 +623,20 @@ pub fn post_setup(setup: &NcSetup, args: &PostArgs) -> ScResult<Value> {
             } else if kind == "arc" {
                 let center = get(m, "arc_center");
                 let ok = matches!(center, Value::Array(a) if a.len() >= 2);
-                if axis[2] == 0 || !ok {
+                let has_3d_center = matches!(center, Value::Array(a) if a.len() >= 3);
+                if !ok || (axis[2] == 0 && !has_3d_center) {
                     return Err(post_error("arc:not_in_setup_plane"));
                 }
                 let c = as_list(center);
-                let cz = if c.len() > 2 { c[2].clone() } else { index_of(key(m, "position")?, 2)?.clone() };
+                let cz = if has_3d_center { c[2].clone() } else { index_of(key(m, "position")?, 2)?.clone() };
                 let centre = local(&json!([c[0].clone(), c[1].clone(), cz]))?;
+                let at = position.ok_or_else(none_subscript)?;
+                if axis[2] == 0 {
+                    let dz_center = (centre[2] - point[2]).abs().min((centre[2] - at[2]).abs());
+                    if dz_center > 0.05 {
+                        return Err(post_error("arc:not_in_setup_plane"));
+                    }
+                }
                 let direction = get(m, "arc_direction");
                 let mut clockwise = (if truthy(direction) { py_str(direction) } else { "ccw".to_string() }).to_lowercase() == "cw";
                 if flip_arcs {
@@ -643,7 +651,6 @@ pub fn post_setup(setup: &NcSetup, args: &PostArgs) -> ScResult<Value> {
                 };
                 let word = if Some(rate) != feed { format!(" F{}", _number(rate)?) } else { String::new() };
                 feed = Some(rate);
-                let at = position.ok_or_else(none_subscript)?;
                 lines.push(format!(
                     "{} {} I{} J{}{word}",
                     if clockwise { "G02" } else { "G03" },
