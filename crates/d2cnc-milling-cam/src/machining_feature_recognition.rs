@@ -262,7 +262,7 @@ impl MachiningFeatureRecognizer {
         let mut holes: Vec<Value> = as_list(key_of(&hole_classification, "holes")?).to_vec();
         #[cfg(feature = "solidcore")]
         let (through_csk_holes, through_csk_items, through_csk_faces) =
-            self._through_countersinks(shape, as_list(or_empty(get(&brep_features, "faces"))), &holes)?;
+            self._through_countersinks(shape, bbox, as_list(or_empty(get(&brep_features, "faces"))), &holes)?;
         #[cfg(not(feature = "solidcore"))]
         let (through_csk_holes, through_csk_items, through_csk_faces): (Vec<Value>, Vec<Value>, IndexSet<String>) =
             (Vec::new(), Vec::new(), IndexSet::new());
@@ -328,17 +328,51 @@ impl MachiningFeatureRecognizer {
                             planar_regions.push(self._planar_region_payload(face_index, &normal, &face_bbox, props.Mass())?);
                         }
                     } else if surface_type == GeomAbs_SurfaceType::GeomAbs_Cone {
-                        if through_csk_faces.contains(&format!("F{face_index}")) {
+                        let fid = format!("F{face_index}");
+                        if through_csk_faces.contains(&fid) {
                             return Ok(());
                         }
+                        let brep_face = as_list(or_empty(get(&brep_features, "faces")))
+                            .iter()
+                            .find(|f| is_dict(f) && get(f, "id").as_str() == Some(fid.as_str()));
+                        // External cones (outer OD chamfers, protruding revolved cavity slopes) are never hole countersinks.
+                        if brep_face.and_then(|f| get(f, "material_side").as_str()) == Some("external") {
+                            return Ok(());
+                        }
+                        let cone_analytic = brep_face.map(|f| get(f, "analytic_geometry")).unwrap_or(&NONE);
+                        let inc_angle = _number(get(cone_analytic, "included_angle_deg"));
+                        if let Some(ang) = inc_angle {
+                            if !(45.0..=150.0).contains(&ang) {
+                                return Ok(());
+                            }
+                        }
+                        let minor_d = _number(get(cone_analytic, "minor_diameter_mm"))
+                            .or_else(|| _number(get(cone_analytic, "minor_radius_mm")).map(|r| r * 2.0));
                         let cone = adaptor.Cone().map_err(occ_error)?;
                         let direction = cone.Axis().Direction();
                         let axis = json!({"x": fv(direction.X()), "y": fv(direction.Y()), "z": fv(direction.Z())});
                         let location = cone.Location();
                         let center = json!({"x": fv(location.X()), "y": fv(location.Y()), "z": fv(location.Z())});
-                        let linked = self._nearest_aligned_hole(&center, &axis, &holes, 3.0);
-                        if let Some(cone_feature) = self._conical_feature_payload(face_index, &center, &axis, &face_bbox, linked.as_ref())? {
-                            countersinks.push(cone_feature);
+                        let linked = self._nearest_aligned_hole(&center, &axis, &holes, 3.0).filter(|h| {
+                            let Some(hd) = _number(get(h, "diameter")).filter(|d| *d > 0.0) else {
+                                return true;
+                            };
+                            minor_d.map_or(true, |md| md <= hd + 1.0 && md >= hd - 1.0)
+                        });
+                        // Only emit cones linked to a matching hole (full-depth through-countersinks without
+                        // a cylindrical barrel were already captured by `_through_countersinks` above).
+                        if linked.is_some() {
+                            if let Some(mut cone_feature) =
+                                self._conical_feature_payload(face_index, &center, &axis, &face_bbox, linked.as_ref())?
+                            {
+                                if let Some(ang) = inc_angle {
+                                    cone_feature["angle"] = fv(py_round(ang, 2));
+                                }
+                                if let Some(open_s) = brep_face.and_then(|f| get(f, "open_side").as_str()) {
+                                    cone_feature["open_side"] = json!(open_s);
+                                }
+                                countersinks.push(cone_feature);
+                            }
                         }
                     }
                     Ok(())
@@ -533,6 +567,7 @@ impl MachiningFeatureRecognizer {
     pub fn _through_countersinks(
         &self,
         shape: &OccShape,
+        part_bbox: &Value,
         faces: &[Value],
         existing_holes: &[Value],
     ) -> ScResult<(Vec<Value>, Vec<Value>, IndexSet<String>)> {
@@ -579,8 +614,12 @@ impl MachiningFeatureRecognizer {
             let (Some(a0), Some(a1)) = (_number(&axial[0]), _number(&axial[1])) else { continue };
             let (z_lo, z_hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
             let depth = z_hi - z_lo;
-            // Strict geometric filters: real through-hole minor bore, clear taper, standard countersink angle band.
-            if minor_d < 0.5 || major_d <= minor_d + 0.2 || depth < 0.1 || !(50.0..=130.0).contains(&angle_deg) {
+            // Strict geometric filters: real through-hole minor bore, clear taper, standard countersink angle band
+            // (60°, 82°, 90°, 100°, 120° within ±3° — rejects revolved 3D cavity frustums like 73.74°).
+            let standard_csk_angle = [60.0_f64, 82.0, 90.0, 100.0, 120.0]
+                .iter()
+                .any(|&std_a| (angle_deg - std_a).abs() <= 3.0);
+            if minor_d < 0.5 || major_d <= minor_d + 0.2 || depth < 0.1 || !standard_csk_angle {
                 continue;
             }
             let origin = as_list(get(analytic, "axis_origin_mm"));
@@ -660,9 +699,10 @@ impl MachiningFeatureRecognizer {
 
         let mut clf = BRepClass3d_SolidClassifier::new(shape)
             .map_err(|e| ScError::RuntimeError(format!("{e:?}")))?;
-        let mut is_air = |pt: [f64; 3]| -> bool {
-            clf.Perform(&gp_Pnt::new(pt[0], pt[1], pt[2]), 1e-4).is_ok()
-                && clf.State() == TopAbs_State::TopAbs_OUT
+        let mut classify_pt = |pt: [f64; 3]| -> Option<TopAbs_State> {
+            clf.Perform(&gp_Pnt::new(pt[0], pt[1], pt[2]), 1e-4)
+                .ok()
+                .map(|()| clf.State())
         };
 
         let mut synthetic_holes: Vec<Value> = Vec::new();
@@ -689,13 +729,50 @@ impl MachiningFeatureRecognizer {
                 p[rep.axis_idx] = axial;
                 p
             };
-            // Verify the cone is genuinely open to air at the midpoint AND just beyond both ends (not a blind conical pocket).
+            // Verify the cone is genuinely open to air at the midpoint AND just beyond both ends,
+            // AND that its narrow minor-bore exit is genuinely open through to the outside of the
+            // solid (not a blind revolved cavity frustum sitting in front of a solid plate wall, d2o#2327).
             let eps = py_min2(0.15, depth * 0.25).max(0.02);
             let p_mid = make_pt(0.5 * (z_lo + z_hi));
             let p_lo = make_pt(z_lo - eps);
             let p_hi = make_pt(z_hi + eps);
-            if !(is_air(p_mid) && is_air(p_lo) && is_air(p_hi)) {
+            if !(classify_pt(p_mid) == Some(TopAbs_State::TopAbs_OUT)
+                && classify_pt(p_lo) == Some(TopAbs_State::TopAbs_OUT)
+                && classify_pt(p_hi) == Some(TopAbs_State::TopAbs_OUT))
+            {
                 continue;
+            }
+            let z_narrow = if rep.open_sign > 0.0 { z_lo } else { z_hi };
+            let exit_sign = -rep.open_sign;
+            let axis_key = ["x", "y", "z"][rep.axis_idx];
+            let part_exit = if exit_sign > 0.0 {
+                _number(get(part_bbox, &format!("{axis_key}_max"))).unwrap_or(z_narrow + 1.0)
+            } else {
+                _number(get(part_bbox, &format!("{axis_key}_min"))).unwrap_or(z_narrow - 1.0)
+            };
+            let exit_span = (part_exit - z_narrow) * exit_sign;
+            if exit_span > eps {
+                let probe_r = 0.55 * (minor_d * 0.5);
+                let mut blocked_by_solid = false;
+                for step in 1..=5 {
+                    let frac = step as f64 / 5.0;
+                    let z_probe = z_narrow + exit_sign * (eps + (exit_span - eps) * frac);
+                    for &(dx, dy) in &[(0.0, 0.0), (probe_r, 0.0), (-probe_r, 0.0), (0.0, probe_r), (0.0, -probe_r)] {
+                        let mut pt = make_pt(z_probe);
+                        pt[other[0]] += dx;
+                        pt[other[1]] += dy;
+                        if classify_pt(pt) == Some(TopAbs_State::TopAbs_IN) {
+                            blocked_by_solid = true;
+                            break;
+                        }
+                    }
+                    if blocked_by_solid {
+                        break;
+                    }
+                }
+                if blocked_by_solid {
+                    continue;
+                }
             }
 
             let mut face_ids: Vec<String> = group.iter().map(|c| c.face_id.clone()).collect();

@@ -554,7 +554,7 @@ pub fn recognize_holes(
         let axis = f.axis_direction.unwrap_or((0.0, 0.0, 0.0));
         let origin = f.axis_origin.unwrap_or((0.0, 0.0, 0.0));
         let radius = f.radius.unwrap_or(0.0);
-        let ids: BTreeSet<i64> = group.iter().map(|g| g.index).collect();
+        let mut ids: BTreeSet<i64> = group.iter().map(|g| g.index).collect();
         let axial = _dot(axis, spindle_axis).abs() > 1.0 - 1e-8;
         let mut depths: Vec<f64> = Vec::new();
         for g in &group {
@@ -568,6 +568,66 @@ pub fn recognize_holes(
             let b_in = ids.contains(&b);
             if a_in != b_in {
                 neighbours.insert(if a_in { b } else { a });
+            }
+        }
+        // Include closing blind-hole bottom floors (flat end disc or coaxial drill-point cone)
+        // in the hole's `source_face_ids` so radial blind-hole floors skipped by
+        // `is_hole_floor_or_counterbore_seat` are never left unclaimed (d2o#2329).
+        if depths.len() >= 2 {
+            let lo = depths.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = depths.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut closing_caps: Vec<i64> = Vec::new();
+            for &nid in &neighbours {
+                let Some(nb) = faces_by_id.get(&nid) else {
+                    continue;
+                };
+                let is_cap = match nb.surface_type.as_str() {
+                    "plane" => {
+                        let parallel = nb
+                            .oriented_normal
+                            .is_some_and(|n| _dot(n, axis).abs() > 1.0 - 1e-6);
+                        let t = _dot(_sub(nb.center, origin), axis);
+                        let at_end = (t - lo).abs() <= 1e-3 || (t - hi).abs() <= 1e-3;
+                        let verts = face_vertices(geometry, nb.index);
+                        parallel
+                            && at_end
+                            && !verts.is_empty()
+                            && verts
+                                .iter()
+                                .all(|&p| _line_offset(origin, axis, p) <= radius + 1e-2)
+                    }
+                    "cone" if nb.orientation == 1 => {
+                        let coaxial_cone = nb
+                            .axis_direction
+                            .is_some_and(|d| _dot(d, axis).abs() > 1.0 - 1e-6)
+                            && nb
+                                .axis_origin
+                                .is_some_and(|o| _line_offset(origin, axis, o) < 1e-4);
+                        let verts = face_vertices(geometry, nb.index);
+                        coaxial_cone
+                            && !verts.is_empty()
+                            && verts
+                                .iter()
+                                .all(|&p| _line_offset(origin, axis, p) <= radius + 1e-2)
+                    }
+                    _ => false,
+                };
+                if is_cap {
+                    closing_caps.push(nid);
+                }
+            }
+            if !closing_caps.is_empty() {
+                for cap in &closing_caps {
+                    ids.insert(*cap);
+                    neighbours.remove(cap);
+                }
+                for &(a, b) in &geometry.face_adjacency {
+                    let a_in = ids.contains(&a);
+                    let b_in = ids.contains(&b);
+                    if a_in != b_in {
+                        neighbours.insert(if a_in { b } else { a });
+                    }
+                }
             }
         }
         let axial_range = if depths.is_empty() {
@@ -1073,6 +1133,74 @@ pub fn recognize_flats_slots_pockets(
             }
             for &b in &blends {
                 source.insert(b);
+            }
+            // Annular milled pockets / face O-ring grooves on a side flat contain an inner
+            // raised island whose convex curved walls (and connecting planar walls) rise
+            // strictly from the pocket floor up to (never above) the outer pocket rim.
+            // Claim those strictly-recessed island walls so the pocket handoff is complete
+            // without ever swallowing proud radial bosses (d2o#2329).
+            let outer_max_h = walls
+                .iter()
+                .map(|n| n.index)
+                .chain(blends.iter().copied())
+                .flat_map(|fid| face_vertices(geometry, fid))
+                .map(|p| _dot(f_normal, _sub(p, f.center)))
+                .fold(0.0_f64, f64::max);
+            if outer_max_h > 1e-6 {
+                let within_rim = |fid: i64| -> bool {
+                    let verts = face_vertices(geometry, fid);
+                    !verts.is_empty()
+                        && verts
+                            .iter()
+                            .all(|&p| _dot(f_normal, _sub(p, f.center)) <= outer_max_h + 1e-4)
+                };
+                let mut island_curved: BTreeSet<i64> = BTreeSet::new();
+                for &fid in &neighbour_ids {
+                    if source.contains(&fid) || excluded.contains(&fid) {
+                        continue;
+                    }
+                    let n = faces[&fid];
+                    if n.surface_type != "plane"
+                        && n.orientation == 0
+                        && !coaxial(n)
+                        && n.axis_direction
+                            .is_some_and(|ax| _dot(ax, f_normal).abs() > 1.0 - 1e-6)
+                        && rises_from_floor(fid, f)
+                        && within_rim(fid)
+                    {
+                        island_curved.insert(fid);
+                    }
+                }
+                if !island_curved.is_empty() {
+                    for &cid in &island_curved {
+                        source.insert(cid);
+                    }
+                    // Also claim straight planar island walls rising from the floor and
+                    // adjacent to the convex curved island walls (e.g. stadium O-ring gland).
+                    let mut island_adj: BTreeSet<i64> = BTreeSet::new();
+                    for &cid in &island_curved {
+                        if let Some(adj) = adjacent.get(&cid) {
+                            island_adj.extend(adj.iter().copied());
+                        }
+                    }
+                    for &fid in &neighbour_ids {
+                        if source.contains(&fid)
+                            || excluded.contains(&fid)
+                            || !island_adj.contains(&fid)
+                        {
+                            continue;
+                        }
+                        let n = faces[&fid];
+                        if n.surface_type == "plane"
+                            && n.oriented_normal
+                                .is_some_and(|nn| _dot(nn, f_normal).abs() < 1e-6)
+                            && rises_from_floor(fid, f)
+                            && within_rim(fid)
+                        {
+                            source.insert(fid);
+                        }
+                    }
+                }
             }
         } else {
             for &sh in &shoulders {

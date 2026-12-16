@@ -25,7 +25,7 @@ use crate::shared::prelude::*;
 
 pub const SMALL_CNC_HOLE_REVIEW_MM: f64 = 0.5;
 pub const CNC_STOCK_ALLOWANCE_MM: f64 = 2.0;
-pub const PLAN_VERSION: &str = "machining-geometry-plan-v33";
+pub const PLAN_VERSION: &str = "machining-geometry-plan-v34";
 pub const PROFILE_OVERLAP_MM: f64 = 0.5;
 pub const TWO_SIDED_OVERLAP_MM: f64 = 0.5;
 pub const TURNED_AXIS_KEY: &str = "turned_axis";
@@ -3360,7 +3360,44 @@ pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes:
                 _ => continue,
             };
             let (cx, cy) = placed(linked, &face)?;
-            let angle = or_num(_number(or(get(countersink, "angle"), get(cfg, "countersink_angle"))), Some(90.0)).unwrap();
+            let (face_angle, face_minor_d, face_external) = {
+                let mut fids: Vec<String> = as_list(get(countersink, "face_ids"))
+                    .iter()
+                    .filter(|v| truthy(v))
+                    .map(py_str)
+                    .collect();
+                if fids.is_empty() {
+                    if let Some(fid) = get_str(countersink, "face_id").filter(|s| !s.is_empty()) {
+                        fids.push(fid.to_string());
+                    } else if let Some(fnum) = crate::face_check::_face_number(get(countersink, "id")) {
+                        fids.push(fnum);
+                    }
+                }
+                let pfaces = as_list(or(get(get(geometry, "machining_features"), "faces"), get(geometry, "faces")));
+                let matched = fids.iter().find_map(|fid| {
+                    pfaces
+                        .iter()
+                        .find(|pf| is_dict(pf) && py_str(get(pf, "id")) == *fid)
+                });
+                let ang = matched.and_then(|pf| _number(get(get(pf, "analytic_geometry"), "included_angle_deg")));
+                let md = matched.and_then(|pf| {
+                    let ag = get(pf, "analytic_geometry");
+                    _number(get(ag, "minor_diameter_mm"))
+                        .or_else(|| _number(get(ag, "minor_radius_mm")).map(|r| r * 2.0))
+                });
+                let ext = matched.and_then(|pf| get_str(pf, "material_side")) == Some("external");
+                (ang, md, ext)
+            };
+            if face_external || face_minor_d.is_some_and(|md| md > hole_diameter + 1.0) {
+                continue;
+            }
+            let angle = or_num(
+                _number(get(countersink, "angle"))
+                    .or(face_angle)
+                    .or_else(|| _number(get(cfg, "countersink_angle"))),
+                Some(90.0),
+            )
+            .unwrap();
             let key = key_of_hole(key_of, linked)?;
             let id = if truthy(get(countersink, "id")) { py_str(get(countersink, "id")) } else { format!("countersink-{key}") };
             let cone_depth = if 0.0 < angle && angle < 180.0 {

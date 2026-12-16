@@ -8,7 +8,7 @@ use crate::sc::Geom::Geom_Surface;
 use crate::sc::GeomAPI::project_point_on_geom_surface;
 use crate::sc::TopoDS::{FaceTriangulation, ShapeBody, TopoDS_Shape};
 use solidcore::eval::CurveEval;
-use solidcore_record::brep::{Brep, Curve, Loop};
+use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 use solidcore_tess::MeshTolerance;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -68,7 +68,27 @@ pub(crate) fn build_face_uv_nodes(
     let Some(f) = brep.faces.get(face_idx) else {
         return Vec::new();
     };
-    let surf = Geom_Surface::from_record(f.surface.clone(), f.domain, None);
+    // Match `BRepAdaptor_Surface::new_with_restriction`: analytic surfaces evaluate via OCCT's
+    // analytic formulas on `f.surface`, whereas procedural/NURBS surfaces (`PlacedRevolution`,
+    // `Spline`, `RationalSpline`, `Blend`, `Sweep`) evaluate on `f.nurbs` (when present) over
+    // `f.domain`. Projecting mesh nodes onto the same parameterization prevents UV/normal drift
+    // (d2o#2331: `PlacedRevolution` in radians vs 4-span `RationalSpline` NURBS over [0, 4]).
+    let is_analytic = matches!(
+        f.surface,
+        Surface::Plane { .. }
+            | Surface::PlaneThrough { .. }
+            | Surface::Cylinder { .. }
+            | Surface::Cone { .. }
+            | Surface::Sphere { .. }
+            | Surface::BallPatch { .. }
+            | Surface::Torus { .. }
+    );
+    let proj_surface = if is_analytic {
+        f.surface.clone()
+    } else {
+        f.nurbs.clone().unwrap_or_else(|| f.surface.clone())
+    };
+    let surf = Geom_Surface::from_record(proj_surface, f.domain, None);
     let mut uvs = Vec::with_capacity(nodes.len());
     for &np in nodes {
         if let Some((u, v, _, _)) = project_point_on_geom_surface(np, &surf) {

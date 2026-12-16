@@ -531,6 +531,9 @@ impl MachiningGeometryPlanBuilder {
                 all_holes.push(promoted);
             }
         }
+        // Absorb residual partial-cylinder lobes left past a cross-hole intersection (e.g. L-vent
+        // drills meeting at 90°, d2o#2327) even when `geometry_data.holes` came from a prior parse.
+        crate::sheet_feature_classification::absorb_coaxial_cross_hole_stubs(&mut all_holes, &part_faces);
         // An internal cylinder that encloses a coaxial solid external island cylinder (e.g. an open-top
         // annular O-ring groove like PT-010079 F13 around island F24 with annular floor F22) is a milled
         // groove/level, never a drillable hole: drop it from `all_holes` ONLY when `level_rough` will
@@ -976,6 +979,53 @@ impl MachiningGeometryPlanBuilder {
                 .collect();
             excluded.extend(crate::milling_edge_breaks::edge_break_faces(&kept_groups));
             excluded.extend(side_corner_face_ids.iter().cloned());
+            // Conical frustums on a hole axis whose angle/diameter has no matching chamfer mill
+            // fall back to 3D ball-nose surface finishing when a ball end mill can reach them
+            // cleanly (d2o#2327); drill-point cones are never diverted.
+            let mut csk_fallback: IndexSet<String> = IndexSet::new();
+            let csk_part_probe = json!({"faces": faces_value, "holes": all_holes});
+            for pf in &part_faces {
+                if !is_dict(pf)
+                    || get_str(pf, "type") != Some("cone")
+                    || get_str(pf, "material_side") == Some("external")
+                {
+                    continue;
+                }
+                let fid = py_str(get(pf, "id"));
+                if fid.is_empty() || excluded.contains(&fid) {
+                    continue;
+                }
+                let (matched_hole, role) = crate::face_check::_hole_cone(pf, &csk_part_probe, &json!({}))?;
+                if role != Some("entry") {
+                    continue;
+                }
+                let Some(hole) = matched_hole else { continue };
+                let hole_d = _number(get(hole, "diameter")).unwrap_or(0.0);
+                let ca = get(pf, "analytic_geometry");
+                let major_d = _number(get(ca, "major_diameter_mm")).unwrap_or_else(|| {
+                    let b = get(pf, "bbox");
+                    let axis = crate::face_check::_cardinal(get(pf, "axis"));
+                    ["x", "y", "z"]
+                        .iter()
+                        .filter(|k| Some(**k) != axis)
+                        .map(|k| {
+                            _number(get(b, &format!("{k}_max"))).unwrap_or(0.0)
+                                - _number(get(b, &format!("{k}_min"))).unwrap_or(0.0)
+                        })
+                        .fold(0.0_f64, py_max2)
+                });
+                let angle_deg = _number(get(ca, "included_angle_deg"))
+                    .or_else(|| _number(get(pf, "angle")))
+                    .unwrap_or(90.0);
+                let probe = json!([{
+                    "diameter": num_f(hole_d),
+                    "countersink_diameter": num_f(major_d),
+                    "countersink_angle": num_f(angle_deg),
+                }]);
+                if crate::milling_catalogue::countersink_cutter(&probe, Some(&cutters.items), None)?.is_none() {
+                    csk_fallback.insert(fid);
+                }
+            }
             let plan_part = json!({"faces": faces_value, "holes": all_holes, "bounding_box": bbox});
             let loader = || crate::milling_surface_extraction::registered_part_shape(&geometry, storage_root, node_id);
             let kept_shape_indexes: std::collections::HashSet<usize> = surface_operations
@@ -986,8 +1036,10 @@ impl MachiningGeometryPlanBuilder {
                 .collect();
             // Milling after turning (d2o#1707, #2218): the faces of revolution about the turning axis are turned.
             let revolution = _revolution_in_frame(get(&raw_geometry, TURNED_AXIS_KEY), get(&geometry, "machining_frame"));
+            let mut forced_set: std::collections::HashSet<String> = fallback.values().flatten().cloned().collect();
+            forced_set.extend(csk_fallback.iter().cloned());
             let forced: Option<std::collections::HashSet<String>> =
-                if fallback.is_empty() { None } else { Some(fallback.values().flatten().cloned().collect()) };
+                if forced_set.is_empty() { None } else { Some(forced_set) };
             let (plans, facts, shape_index) = crate::milling_surface_finish::plan_faces(
                 &plan_part,
                 &loader,
@@ -1013,6 +1065,11 @@ impl MachiningGeometryPlanBuilder {
                     for face_id in face_ids {
                         surface_plans.shift_remove(face_id);
                     }
+                }
+            }
+            for face_id in &csk_fallback {
+                if surface_plans.get(face_id).map_or(true, |plan| truthy(get(plan, "limit"))) {
+                    surface_plans.shift_remove(face_id);
                 }
             }
             turned_faces = surface_facts.iter().filter(|(_, item)| item.turned).map(|(k, _)| k.clone()).collect();

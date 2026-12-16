@@ -233,86 +233,99 @@ fn project_general_surface(p: [f64; 3], surface: &Geom_Surface) -> Option<(f64, 
         Some(trsf.map_or(raw, |t| t.apply_point(raw)))
     };
 
-    // Coarse 9x9 grid seed
-    let n = 8usize;
-    let mut best_u = 0.5 * (u0 + u1);
-    let mut best_v = 0.5 * (v0 + v1);
-    let mut best_q = eval_pt(best_u, best_v)?;
-    let mut best_d2 = {
-        let d = v3_sub(best_q, p);
-        v3_dot(d, d)
-    };
-    for i in 0..=n {
-        let u = u0 + (u1 - u0) * (i as f64 / n as f64);
-        for j in 0..=n {
-            let v = v0 + (v1 - v0) * (j as f64 / n as f64);
-            if let Some(q) = eval_pt(u, v) {
-                let d = v3_sub(q, p);
-                let d2 = v3_dot(d, d);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_u = u;
-                    best_v = v;
-                    best_q = q;
-                }
-            }
-        }
-    }
-
-    // Damped Gauss-Newton refinement
     let (umin, umax) = (u0.min(u1), u0.max(u1));
     let (vmin, vmax) = (v0.min(v1), v0.max(v1));
-    for _ in 0..24 {
-        let Some((q_raw, du_raw, dv_raw)) = eval.derivs(best_u, best_v) else {
-            break;
+
+    let refine = |seed_n: usize| -> Option<(f64, f64, [f64; 3], f64)> {
+        let mut best_u = 0.5 * (u0 + u1);
+        let mut best_v = 0.5 * (v0 + v1);
+        let mut best_q = eval_pt(best_u, best_v)?;
+        let mut best_d2 = {
+            let d = v3_sub(best_q, p);
+            v3_dot(d, d)
         };
-        let q = trsf.map_or([q_raw.x, q_raw.y, q_raw.z], |t| {
-            t.apply_point([q_raw.x, q_raw.y, q_raw.z])
-        });
-        let du = trsf.map_or([du_raw.x, du_raw.y, du_raw.z], |t| {
-            t.apply_vec([du_raw.x, du_raw.y, du_raw.z])
-        });
-        let dv = trsf.map_or([dv_raw.x, dv_raw.y, dv_raw.z], |t| {
-            t.apply_vec([dv_raw.x, dv_raw.y, dv_raw.z])
-        });
-        let r = v3_sub(q, p);
-        let a = v3_dot(du, du) + 1e-14;
-        let b = v3_dot(du, dv);
-        let c = v3_dot(dv, dv) + 1e-14;
-        let det = a * c - b * b;
-        if det.abs() < 1e-24 {
-            break;
-        }
-        let rhs_u = -v3_dot(r, du);
-        let rhs_v = -v3_dot(r, dv);
-        let step_u = (c * rhs_u - b * rhs_v) / det;
-        let step_v = (-b * rhs_u + a * rhs_v) / det;
-        if step_u.abs() < 1e-11 && step_v.abs() < 1e-11 {
-            break;
-        }
-        let mut improved = false;
-        let mut alpha = 1.0;
-        for _ in 0..8 {
-            let nu = (best_u + alpha * step_u).clamp(umin, umax);
-            let nv = (best_v + alpha * step_v).clamp(vmin, vmax);
-            if let Some(nq) = eval_pt(nu, nv) {
-                let nd = v3_sub(nq, p);
-                let nd2 = v3_dot(nd, nd);
-                if nd2 < best_d2 {
-                    best_u = nu;
-                    best_v = nv;
-                    best_q = nq;
-                    best_d2 = nd2;
-                    improved = true;
-                    break;
+        for i in 0..=seed_n {
+            let u = u0 + (u1 - u0) * (i as f64 / seed_n as f64);
+            for j in 0..=seed_n {
+                let v = v0 + (v1 - v0) * (j as f64 / seed_n as f64);
+                if let Some(q) = eval_pt(u, v) {
+                    let d = v3_sub(q, p);
+                    let d2 = v3_dot(d, d);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_u = u;
+                        best_v = v;
+                        best_q = q;
+                    }
                 }
             }
-            alpha *= 0.5;
         }
-        if !improved {
-            break;
+
+        // Damped Gauss-Newton refinement
+        for _ in 0..24 {
+            let Some((q_raw, du_raw, dv_raw)) = eval.derivs(best_u, best_v) else {
+                break;
+            };
+            let q = trsf.map_or([q_raw.x, q_raw.y, q_raw.z], |t| {
+                t.apply_point([q_raw.x, q_raw.y, q_raw.z])
+            });
+            let du = trsf.map_or([du_raw.x, du_raw.y, du_raw.z], |t| {
+                t.apply_vec([du_raw.x, du_raw.y, du_raw.z])
+            });
+            let dv = trsf.map_or([dv_raw.x, dv_raw.y, dv_raw.z], |t| {
+                t.apply_vec([dv_raw.x, dv_raw.y, dv_raw.z])
+            });
+            let r = v3_sub(q, p);
+            let a = v3_dot(du, du) + 1e-14;
+            let b = v3_dot(du, dv);
+            let c = v3_dot(dv, dv) + 1e-14;
+            let det = a * c - b * b;
+            if det.abs() < 1e-24 {
+                break;
+            }
+            let rhs_u = -v3_dot(r, du);
+            let rhs_v = -v3_dot(r, dv);
+            let step_u = (c * rhs_u - b * rhs_v) / det;
+            let step_v = (-b * rhs_u + a * rhs_v) / det;
+            if step_u.abs() < 1e-11 && step_v.abs() < 1e-11 {
+                break;
+            }
+            let mut improved = false;
+            let mut alpha = 1.0;
+            for _ in 0..8 {
+                let nu = (best_u + alpha * step_u).clamp(umin, umax);
+                let nv = (best_v + alpha * step_v).clamp(vmin, vmax);
+                if let Some(nq) = eval_pt(nu, nv) {
+                    let nd = v3_sub(nq, p);
+                    let nd2 = v3_dot(nd, nd);
+                    if nd2 < best_d2 {
+                        best_u = nu;
+                        best_v = nv;
+                        best_q = nq;
+                        best_d2 = nd2;
+                        improved = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !improved {
+                break;
+            }
+        }
+        Some((best_u, best_v, best_q, best_d2))
+    };
+
+    let mut best = refine(8)?;
+    // If the coarse 9x9 seed landed in a local minimum (e.g. a wavy revolved diaphragm spline),
+    // retry with a denser 25x25 seed grid so mesh UV projection stays exact.
+    if best.3 > 1e-6 {
+        if let Some(finer) = refine(24) {
+            if finer.3 < best.3 {
+                best = finer;
+            }
         }
     }
 
-    Some((best_u, best_v, best_q, best_d2.sqrt()))
+    Some((best.0, best.1, best.2, best.3.sqrt()))
 }

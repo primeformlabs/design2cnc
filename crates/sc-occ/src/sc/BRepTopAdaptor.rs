@@ -10,7 +10,6 @@ use crate::sc::Geom2d::eval_curve2;
 use crate::sc::TopAbs::{TopAbs_IN, TopAbs_ON, TopAbs_OUT, TopAbs_State};
 use crate::sc::TopoDS::{ShapeBody, ShapeKind, TopoDS_Face};
 use solidcore_record::brep::Loop;
-use std::f64::consts::TAU;
 use std::sync::Arc;
 
 pub struct BRepTopAdaptor_FClass2d {
@@ -18,8 +17,8 @@ pub struct BRepTopAdaptor_FClass2d {
     adaptor: BRepAdaptor_Surface,
     inv_trsf: Option<gp_Trsf>,
     bounds: (f64, f64, f64, f64),
-    is_u_periodic: bool,
-    is_v_periodic: bool,
+    u_period: Option<f64>,
+    v_period: Option<f64>,
     loops_2d: Vec<Vec<[f64; 2]>>,
     tol: f64,
 }
@@ -33,8 +32,8 @@ impl BRepTopAdaptor_FClass2d {
         };
         let adaptor = BRepAdaptor_Surface::new(face)?;
         let bounds = adaptor.Bounds();
-        let is_u_periodic = adaptor.IsUPeriodic();
-        let is_v_periodic = adaptor.IsVPeriodic();
+        let u_period = adaptor.UPeriod().ok();
+        let v_period = adaptor.VPeriod().ok();
         let inv_trsf = if face.location.IsIdentity() {
             None
         } else {
@@ -89,8 +88,8 @@ impl BRepTopAdaptor_FClass2d {
             adaptor,
             inv_trsf,
             bounds,
-            is_u_periodic,
-            is_v_periodic,
+            u_period,
+            v_period,
             loops_2d,
             tol,
         })
@@ -110,11 +109,15 @@ impl BRepTopAdaptor_FClass2d {
         let uv_tol = self.tol.max(1e-12);
 
         if recadre {
-            if self.is_u_periodic && u_bounded {
-                u = recenter_periodic(u, 0.5 * (umin + umax), TAU);
+            if let Some(p) = self.u_period {
+                if u_bounded {
+                    u = recenter_periodic(u, 0.5 * (umin + umax), p);
+                }
             }
-            if self.is_v_periodic && v_bounded {
-                v = recenter_periodic(v, 0.5 * (vmin + vmax), TAU);
+            if let Some(p) = self.v_period {
+                if v_bounded {
+                    v = recenter_periodic(v, 0.5 * (vmin + vmax), p);
+                }
             }
         } else {
             // Respect exact 2D UV rectangle bounds when `recadre == false` so stepping outside
@@ -182,10 +185,10 @@ impl BRepTopAdaptor_FClass2d {
                 // explicit seam edge at `u = umin` / `u = umax`; report TopAbs_ON on the seam
                 // boundary when `!recadre` to match OCCT seam classification.
                 if !recadre {
-                    let on_u_seam = self.is_u_periodic
+                    let on_u_seam = self.u_period.is_some()
                         && u_bounded
                         && ((u - umin).abs() <= uv_tol || (u - umax).abs() <= uv_tol);
-                    let on_v_seam = self.is_v_periodic
+                    let on_v_seam = self.v_period.is_some()
                         && v_bounded
                         && ((v - vmin).abs() <= uv_tol || (v - vmax).abs() <= uv_tol);
                     if on_u_seam || on_v_seam {
