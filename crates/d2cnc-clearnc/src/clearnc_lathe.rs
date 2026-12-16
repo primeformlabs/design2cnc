@@ -539,6 +539,16 @@ pub fn translate_lathe_result(
         // rather than colliding with Op 1's G54 datum when result_v1 omits work_offset
         // (unless this setup explicitly uses `workpiece: remaining_stock` with auto Z-shift).
         let is_remaining_stock = wh.workpiece.as_deref() == Some("remaining_stock");
+        if idx > 0 && is_remaining_stock && pre_bore_mm.is_some_and(|v| v > 0.0) {
+            wh.workpiece = Some("stock".to_string());
+            if wh.pause.as_deref().is_some_and(|p| p != "m00") {
+                wh.pause = Some("m00".to_string());
+            }
+            plan_warnings.push(format!(
+                "Setup '{}' requested workpiece: remaining_stock on tubular/pre-bored stock; lowered to workpiece: stock (pause: m00) to avoid ClearNC op2_stock_clip overflow on infinite tube bore depth.",
+                wh.setup_id
+            ));
+        }
         if idx > 0 && !is_remaining_stock && wh.work_offset.eq_ignore_ascii_case("G54") {
             wh.work_offset = format!("G{}", 54 + idx.min(5));
         }
@@ -8327,6 +8337,81 @@ mod tests {
             "operations": [{ "op_id": "op1", "setup_id": "turning", "kind": "od_rough", "tool_key": "t1" }]
         });
         assert!(translate_lathe_result(&sawn_bad, &json!({}), "BAD_PLATE").is_err());
+
+        // 4. Defensive guard: `form: tube` + `workpiece: remaining_stock` must safely downgrade
+        //    to `workpiece: stock` with a plan warning and compile cleanly without panicking in
+        //    ClearNC `op2_stock_clip`.
+        let tube_bar_pull = json!({
+            "stock": {
+                "form": "tube",
+                "diameter_mm": 50.0,
+                "inner_diameter_mm": 24.0,
+                "length_mm": 120.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 25.0,
+                "outside": [{ "z_from_mm": 0.0, "z_to_mm": -25.0, "diameter_mm": 44.0, "diameter_to_mm": 44.0, "kind": "turn" }],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "partoff_3mm", "station": 3, "offset_number": 3, "values": { "blade_width_mm": 3.0, "max_depth_mm": 20.0 } }
+            ],
+            "setups": [
+                {
+                    "setup_id": "op1_tube",
+                    "work_offset": "G54",
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 50.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 },
+                    "operation_ids": ["op1", "op2", "op3"]
+                },
+                {
+                    "setup_id": "op2_tube_pull",
+                    "work_offset": "G54",
+                    "workholding": {
+                        "type": "3_jaw_chuck",
+                        "jaws": "hard",
+                        "workpiece": "remaining_stock",
+                        "pause": "m01",
+                        "z_shift": "auto",
+                        "grip_diameter_mm": 50.0,
+                        "grip_length_mm": 22.0,
+                        "stick_out_mm": 55.0
+                    },
+                    "operation_ids": ["op4", "op5"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "op1_tube", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "op1_tube", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "op1_tube", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 110.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -25.0, "to_dia_mm": 22.0 },
+                { "op_id": "op4", "setup_id": "op2_tube_pull", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op5", "setup_id": "op2_tube_pull", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 }
+            ]
+        });
+        let tbp_plan = translate_lathe_result(&tube_bar_pull, &json!({ "material": { "grade": "EN8" } }), "TUBE_PULL_SAFE")
+            .expect("translate tube + remaining_stock safely");
+        assert!(
+            tbp_plan.warnings.iter().any(|w| w.contains("remaining_stock") && w.contains("workpiece: stock")),
+            "expected tube+remaining_stock warning, got: {:?}",
+            tbp_plan.warnings
+        );
+        let tbp_src = render_lathe_clearnc(&tbp_plan);
+        assert!(tbp_src.contains("workpiece: stock"), "{tbp_src}");
+        assert!(tbp_src.contains("pause: m00"), "{tbp_src}");
+        let tbp_pockets: HashMap<String, usize> = tbp_plan.tooling_map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let tbp_opts = clearnc::CompileOptions {
+            controller: Some(tbp_plan.controller.clone()),
+            tooling_map: Some(clearnc::tooling_map_from_pockets(&tbp_pockets)),
+            ..Default::default()
+        };
+        let tbp_compiled = clearnc::compile_program_with_config(&tbp_src, &tbp_opts);
+        assert!(
+            tbp_compiled.ok && tbp_compiled.validation.error_count() == 0,
+            "tube + remaining_stock guard compile failed: validation={:?}\nsrc=\n{tbp_src}",
+            tbp_compiled.validation
+        );
     }
 
     #[test]
