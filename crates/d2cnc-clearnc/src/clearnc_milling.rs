@@ -2205,6 +2205,20 @@ fn lower_toolpath_to_op(
                     let mut max_y = f64::NEG_INFINITY;
                     for m in &moves {
                         if m.kind != "rapid" && m.kind != "dwell" && m.z <= z_start + 0.05 {
+                            if matches!(m.kind.as_str(), "arc_ccw" | "arc_cw") {
+                                if let (Some(ii), Some(jj)) = (m.i, m.j) {
+                                    let r = ii.hypot(jj);
+                                    if r > 1e-4 {
+                                        let ax = m.x + ii;
+                                        let ay = m.y + jj;
+                                        min_x = min_x.min(ax - r);
+                                        max_x = max_x.max(ax + r);
+                                        min_y = min_y.min(ay - r);
+                                        max_y = max_y.max(ay + r);
+                                        continue;
+                                    }
+                                }
+                            }
                             min_x = min_x.min(m.x);
                             max_x = max_x.max(m.x);
                             min_y = min_y.min(m.y);
