@@ -17,7 +17,11 @@ pub mod wasm_abi;
 
 use thiserror::Error;
 
-pub use clearnc::{CompiledGcode, LathePostOptions};
+pub use clearnc::{
+    normalize_gcode_crlf, sanitize_controller_filename, AutoDefaultsAudit, CertificationReport,
+    CompiledGcode, LathePostOptions, Mill3PostOptions, MultiToolPlanSummary, PreFlightSetupCard,
+    ProcessHealthReport, ThreadCycleMode, ToolSetupOptions,
+};
 pub use d2cnc_classifier::models::{ClassificationResult, ProcessFamily};
 pub use d2cnc_clearnc::clearnc_adapter::ClearncToolOffset;
 #[cfg(feature = "clearnc-compile")]
@@ -26,8 +30,8 @@ pub use d2cnc_clearnc::clearnc_lathe::{render_lathe_clearnc, LatheClearncPlan};
 pub use d2cnc_clearnc::clearnc_milling::{render_milling_clearnc, MillingClearncPlan};
 #[cfg(feature = "clearnc-compile")]
 pub use d2cnc_clearnc::clearnc_pipeline::{
-    ordered_compiled_setup_nc, simulate_clearnc_source, validate_clearnc_source,
-    ClearncCompileOutcome,
+    compile_clearnc_source_with_config, controller_export_filename, ordered_compiled_setup_nc,
+    simulate_clearnc_source, validate_clearnc_source, ClearncCompileConfig, ClearncCompileOutcome,
 };
 #[cfg(feature = "clearnc-compile")]
 pub use d2cnc_clearnc::clearnc_verify::{ClearncGcodeVerifySummary, ClearncReplaySummary};

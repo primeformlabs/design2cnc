@@ -11,8 +11,9 @@ use std::process::{Command, ExitCode};
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use design2cnc::{
-    build_milling_setup, internal_shop_m80_milling_tools, step_to_nc, PresetOverrides,
-    ProcessOverride, StepToNcRequest,
+    build_milling_setup, controller_export_filename, internal_shop_m80_milling_tools,
+    normalize_gcode_crlf, step_to_nc, PresetOverrides, ProcessOverride, StepToNcRequest,
+    ThreadCycleMode,
 };
 use serde_json::{json, Value};
 
@@ -50,6 +51,23 @@ enum ShopCribArg {
     Default,
     /// Physical Mitsubishi M80 VMC shop crib (11 proven cutters incl. Miranda M2 HSS drills)
     M80,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ThreadCycleArg {
+    G92,
+    G76TwoLine,
+    G76OneLine,
+}
+
+impl From<ThreadCycleArg> for ThreadCycleMode {
+    fn from(value: ThreadCycleArg) -> Self {
+        match value {
+            ThreadCycleArg::G92 => ThreadCycleMode::G92,
+            ThreadCycleArg::G76TwoLine => ThreadCycleMode::G76TwoLine,
+            ThreadCycleArg::G76OneLine => ThreadCycleMode::G76OneLine,
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -112,6 +130,78 @@ struct CompileArgs {
     #[arg(long)]
     optional_stop: bool,
 
+    /// First-article proving mode (enables M01 between tools, safe restart blocks, and DTG checkpoints).
+    #[arg(long)]
+    prove: bool,
+
+    /// Emit deterministic self-contained N-numbered safe-restart blocks at tool/stage boundaries.
+    #[arg(long)]
+    safe_restart: bool,
+
+    /// Pre-stage next tool (`T<next>`) right after `T<cur> M06` for ATC double-arm changers.
+    #[arg(long)]
+    prestage_next_tool: bool,
+
+    /// Emit dedicated soft-jaw pocket sub-programs (`setup_N_soft_jaws`) when a setup uses soft jaws.
+    #[arg(long)]
+    soft_jaw_subprograms: bool,
+
+    /// Multi-stage export filter: compile ONLY the specified stage (name or 1-based index).
+    #[arg(long)]
+    only_stage: Option<String>,
+
+    /// Multi-stage resume filter: skip earlier stages and resume from the specified stage.
+    #[arg(long)]
+    resume_from_stage: Option<String>,
+
+    /// Generate companion one-time tool touch-off NC program (`tool_setup_gcode`) for all used tools.
+    #[arg(long)]
+    tool_setup: bool,
+
+    /// Write companion tool touch-off NC program to this path (implies `--tool-setup`).
+    #[arg(long)]
+    out_setup_nc: Option<PathBuf>,
+
+    /// Print the ClearNC Pre-Flight Operator Setup Card summary.
+    #[arg(long)]
+    setup_card: bool,
+
+    /// Print the ClearNC Process Health & physics gauge summary.
+    #[arg(long)]
+    health: bool,
+
+    /// Run ClearNC formal safety certification (`clearnc::certify_program`).
+    #[arg(long)]
+    certify: bool,
+
+    /// Enable ClearNC tool-change ordering optimization across operations.
+    #[arg(long)]
+    optimize_tool_changes: bool,
+
+    /// Datum pickup mode (`auto`, `manual`, `guided_macro`, `probe`).
+    #[arg(long)]
+    pickup_mode: Option<String>,
+
+    /// Indicate machine has an active spindle/turret touch probe (`has_probe = true`).
+    #[arg(long)]
+    has_probe: bool,
+
+    /// Lathe threading G-code cycle override (`g92`, `g76-two-line`, `g76-one-line`).
+    #[arg(long, value_enum)]
+    thread_cycle: Option<ThreadCycleArg>,
+
+    /// Emit `G28 U0.` / `G28 W0.` before lathe tool changes and program end.
+    #[arg(long)]
+    use_g28_home: bool,
+
+    /// Lathe tailstock quill engage M-code override (default `M21`).
+    #[arg(long)]
+    tailstock_engage_code: Option<String>,
+
+    /// Lathe tailstock quill retract M-code override (default `M22`).
+    #[arg(long)]
+    tailstock_retract_code: Option<String>,
+
     /// Fast lathe meridian verification mode (`client_ref.purpose = "quote"`).
     #[arg(long)]
     fast_lathe: bool,
@@ -128,7 +218,7 @@ struct CompileArgs {
     #[arg(long)]
     out_clearnc: Option<PathBuf>,
 
-    /// Write compiled G-code NC output to this path.
+    /// Write compiled G-code NC output to this file path (or controller-sanitized files if a directory).
     #[arg(long)]
     out_nc: Option<PathBuf>,
 
@@ -431,6 +521,75 @@ fn run_compile(args: CompileArgs) -> ExitCode {
     if args.optional_stop {
         req.optional_stop = Some(true);
     }
+    if args.prove
+        || args.safe_restart
+        || args.prestage_next_tool
+        || args.soft_jaw_subprograms
+        || args.only_stage.is_some()
+        || args.resume_from_stage.is_some()
+        || args.optional_stop
+    {
+        let mut mp = req.mill3_post.clone().unwrap_or_default();
+        if args.prove {
+            mp.prove_mode = true;
+        }
+        if args.safe_restart {
+            mp.safe_restart_blocks = true;
+        }
+        if args.optional_stop {
+            mp.optional_stop_on_tool_change = true;
+        }
+        if args.prestage_next_tool {
+            mp.prestage_next_tool = true;
+        }
+        if args.soft_jaw_subprograms {
+            mp.emit_soft_jaw_subprograms = true;
+        }
+        if let Some(ref stage) = args.only_stage {
+            mp.only_stage = Some(stage.clone());
+        }
+        if let Some(ref stage) = args.resume_from_stage {
+            mp.resume_from_stage = Some(stage.clone());
+        }
+        req.mill3_post = Some(mp);
+    }
+    if args.thread_cycle.is_some()
+        || args.use_g28_home
+        || args.tailstock_engage_code.is_some()
+        || args.tailstock_retract_code.is_some()
+    {
+        let mut lp = req.lathe_post.clone().unwrap_or_default();
+        if let Some(tc) = args.thread_cycle {
+            lp.thread_cycle = Some(tc.into());
+        }
+        if args.use_g28_home {
+            lp.use_g28_home = true;
+        }
+        if let Some(ref code) = args.tailstock_engage_code {
+            lp.tailstock_engage_code = code.clone();
+        }
+        if let Some(ref code) = args.tailstock_retract_code {
+            lp.tailstock_retract_code = code.clone();
+        }
+        req.lathe_post = Some(lp);
+    }
+    if args.tool_setup || args.out_setup_nc.is_some() {
+        let mut ts = req.tool_setup.clone().unwrap_or_default();
+        ts.include_all_tools = true;
+        req.tool_setup = Some(ts);
+    }
+    if args.certify {
+        req.certify = true;
+    }
+    if args.optimize_tool_changes {
+        req.optimize_tool_changes = Some(true);
+    }
+    if let Some(ref pm) = args.pickup_mode {
+        req.pickup_mode = Some(pm.clone());
+    }
+    if args.has_probe {
+        req.has_probe = Some(true);
+    }
     if args.fast_lathe {
         req.lathe_purpose = Some("quote".to_string());
     }
@@ -443,6 +602,7 @@ fn run_compile(args: CompileArgs) -> ExitCode {
 
     match step_to_nc(&step_bytes, &req) {
         Ok(res) => {
+            let is_lathe = res.process_family == "lathe";
             if let Some(ref path) = args.out_clearnc {
                 if let Err(e) = fs::write(path, res.clearnc_source.as_bytes()) {
                     eprintln!("error: failed to write {}: {e}", path.display());
@@ -450,18 +610,68 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                 }
             }
             if let Some(ref path) = args.out_nc {
-                let nc_text = if res.setups_nc.len() == 1 {
-                    res.setups_nc[0].1.clone()
+                if path.is_dir() {
+                    for (idx, (setup_name, nc)) in res.setups_nc.iter().enumerate() {
+                        let suffix = if res.setups_nc.len() > 1 {
+                            Some(setup_name.as_str())
+                        } else {
+                            None
+                        };
+                        let fname = controller_export_filename(
+                            &res.part_name,
+                            Some(&res.controller),
+                            suffix,
+                            is_lathe,
+                        );
+                        let target = path.join(fname);
+                        let payload = normalize_gcode_crlf(nc);
+                        if let Err(e) = fs::write(&target, payload.as_bytes()) {
+                            eprintln!(
+                                "error: failed to write setup {} to {}: {e}",
+                                idx + 1,
+                                target.display()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
                 } else {
-                    res.setups_nc
-                        .iter()
-                        .map(|(name, nc)| format!("(=== {name} ===)\n{nc}"))
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                };
-                if let Err(e) = fs::write(path, nc_text.as_bytes()) {
-                    eprintln!("error: failed to write {}: {e}", path.display());
-                    return ExitCode::FAILURE;
+                    let nc_text = if res.setups_nc.len() == 1 {
+                        normalize_gcode_crlf(&res.setups_nc[0].1)
+                    } else {
+                        let combined = res
+                            .setups_nc
+                            .iter()
+                            .map(|(name, nc)| format!("(=== {name} ===)\n{nc}"))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        normalize_gcode_crlf(&combined)
+                    };
+                    if let Err(e) = fs::write(path, nc_text.as_bytes()) {
+                        eprintln!("error: failed to write {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if let Some(ref path) = args.out_setup_nc {
+                if let Some(ref ts_nc) = res.tool_setup_gcode {
+                    let target = if path.is_dir() {
+                        let fname = controller_export_filename(
+                            &res.part_name,
+                            Some(&res.controller),
+                            Some("TOOL_SETUP"),
+                            is_lathe,
+                        );
+                        path.join(fname)
+                    } else {
+                        path.clone()
+                    };
+                    let payload = normalize_gcode_crlf(ts_nc);
+                    if let Err(e) = fs::write(&target, payload.as_bytes()) {
+                        eprintln!("error: failed to write {}: {e}", target.display());
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    eprintln!("warning: no tool_setup_gcode emitted for this program");
                 }
             }
             if args.studio {
@@ -472,6 +682,13 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                     eprintln!("Open in ClearNC Studio:\n{url}");
                 }
             }
+            let print_summary_mode = args.out_json.is_some()
+                || args.out_clearnc.is_some()
+                || args.out_nc.is_some()
+                || args.out_setup_nc.is_some()
+                || args.setup_card
+                || args.health
+                || args.studio;
             match serde_json::to_string_pretty(&res) {
                 Ok(json_out) => {
                     if let Some(ref path) = args.out_json {
@@ -479,8 +696,10 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                             eprintln!("error: failed to write {}: {e}", path.display());
                             return ExitCode::FAILURE;
                         }
+                    }
+                    if print_summary_mode {
                         println!(
-                            "ok={} process={} controller={} material={} setups={} clearnc_lines={} nc_bytes={} cycle_s={:.1}",
+                            "ok={} process={} controller={} material={} setups={} clearnc_lines={} nc_bytes={} cycle_s={:.1} errors={} warnings={}",
                             res.ok,
                             res.process_family,
                             res.controller,
@@ -489,24 +708,33 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                             res.clearnc_source.lines().count(),
                             res.setups_nc.iter().map(|(_, s)| s.len()).sum::<usize>(),
                             res.estimated_cycle_seconds.unwrap_or(0.0),
+                            res.error_count,
+                            res.warning_count,
                         );
-                        if !res.ok && !res.errors.is_empty() {
-                            for err in &res.errors {
-                                eprintln!("diagnostic error: {err}");
+                        if let Some(ref cert) = res.certification {
+                            println!(
+                                "certification: ok={} status={} engine={} invariants={} failures={}",
+                                cert.ok,
+                                cert.status,
+                                cert.engine,
+                                cert.invariants_verified.len(),
+                                cert.failures.len(),
+                            );
+                        }
+                        if args.health {
+                            if let Some(ref health) = res.process_health {
+                                if let Ok(s) = serde_json::to_string_pretty(health) {
+                                    println!("--- PROCESS HEALTH ---\n{s}");
+                                }
                             }
                         }
-                    } else if args.out_clearnc.is_some() || args.out_nc.is_some() || args.studio {
-                        println!(
-                            "ok={} process={} controller={} material={} setups={} clearnc_lines={} nc_bytes={} cycle_s={:.1}",
-                            res.ok,
-                            res.process_family,
-                            res.controller,
-                            res.material,
-                            res.setups_nc.len(),
-                            res.clearnc_source.lines().count(),
-                            res.setups_nc.iter().map(|(_, s)| s.len()).sum::<usize>(),
-                            res.estimated_cycle_seconds.unwrap_or(0.0),
-                        );
+                        if args.setup_card {
+                            if let Some(ref card) = res.setup_card {
+                                if let Ok(s) = serde_json::to_string_pretty(card) {
+                                    println!("--- PRE-FLIGHT SETUP CARD ---\n{s}");
+                                }
+                            }
+                        }
                         if !res.ok && !res.errors.is_empty() {
                             for err in &res.errors {
                                 eprintln!("diagnostic error: {err}");
