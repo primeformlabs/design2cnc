@@ -451,11 +451,21 @@ pub fn axial_handoff_operations(handoffs: &[Value], analysis: &Value, axis: &str
                 found.push(face);
             }
         }
+        let is_boss_recess = get_str(handoff, "kind") == Some("bore_boss_recess");
         let mut on: Vec<&Value> = Vec::new();
         for face in found {
             let middle = or(get(or(get(face, "analytic_geometry"), &NONE), "center"), get(face, "center"));
             if on_axis(&merged(face, vec![("center", middle.clone())]), axis, centre) {
                 on.push(face);
+            } else if is_boss_recess && get_str(face, "type") == Some("plane") {
+                // Keep the coaxial annular floor plane of a `bore_boss_recess` handoff (d2o#2328)
+                // so its outward normal determines the open bore approach direction and all floor/boss
+                // faces are covered by the milling op.
+                let n = or(get(face, "outward_normal"), get(face, "normal"));
+                let n_along = crate::face_check::_number(get(n, axis)).unwrap_or(0.0).abs();
+                if n_along >= 0.98 {
+                    on.push(face);
+                }
             }
         }
         let found = on;
@@ -470,6 +480,37 @@ pub fn axial_handoff_operations(handoffs: &[Value], analysis: &Value, axis: &str
             Some(format!("<{upper}"))
         } else if (stop - high).abs() <= 0.05 {
             Some(format!(">{upper}"))
+        } else if is_boss_recess {
+            // An annular recess around a central boss sits at the bottom of a turned bore rather than
+            // flush at the part end face. Determine the open bore end from the annular floor plane's
+            // outward normal along `axis`, falling back to matching `bore_depth_mm` against the two ends.
+            let mut floor_sel: Option<String> = None;
+            for face in &found {
+                if get_str(face, "type") == Some("plane") {
+                    let n = or(get(face, "outward_normal"), get(face, "normal"));
+                    if let Some(comp) = crate::face_check::_number(get(n, axis)) {
+                        if comp >= 0.98 {
+                            floor_sel = Some(format!(">{upper}"));
+                            break;
+                        } else if comp <= -0.98 {
+                            floor_sel = Some(format!("<{upper}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            floor_sel.or_else(|| {
+                let bore_depth = crate::face_check::_number(get(handoff, "bore_depth_mm"))?;
+                let d_high = (high - start).abs();
+                let d_low = (stop - low).abs();
+                if (d_high - bore_depth).abs() <= (d_low - bore_depth).abs() && (d_high - bore_depth).abs() <= 1.0 {
+                    Some(format!(">{upper}"))
+                } else if (d_low - bore_depth).abs() <= 1.0 {
+                    Some(format!("<{upper}"))
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -556,6 +597,122 @@ pub fn axial_handoff_operations(handoffs: &[Value], analysis: &Value, axis: &str
                 "axial_cone",
                 format!("Mill the Ø{} to Ø{} mm cone, {} mm deep", fmt_g(2.0 * large), fmt_g(2.0 * small), fmt_g(length)),
                 "Contour the cone on the turning axis level by level from the end of the part: the lathe has no tool for it.",
+                merged(&base, extra),
+            );
+            operations.push(op_fields(
+                operation,
+                if ready { "ready" } else { "unavailable" },
+                "exact",
+                ids,
+                if ready { "formula" } else { "unavailable" },
+                "lathe_handoff",
+                note,
+            ));
+            continue;
+        }
+        if is_boss_recess {
+            // Annular recess around a central bore boss handed off by turning (d2o#2328):
+            // the milling cutter must fit inside the radial annular gap `(D_outer - D_inner) / 2`,
+            // cut the boss wall height (`length`), and reach the full bore floor depth (`depth`).
+            let large_d = crate::face_check::_number(get(handoff, "large_diameter_mm"))
+                .filter(|v| *v > 0.0)
+                .unwrap_or(2.0 * large);
+            let small_d = crate::face_check::_number(get(handoff, "small_diameter_mm"))
+                .filter(|v| *v > 0.0)
+                .unwrap_or(2.0 * small);
+            let annular_width = ((large_d - small_d) / 2.0).max(0.0);
+            let boss_wall = crate::face_check::_number(get(handoff, "depth_mm"))
+                .filter(|v| *v > 0.0)
+                .unwrap_or(length)
+                .max(length);
+            let fitting: Vec<Value> = if selector.is_some() && annular_width > 0.1 {
+                mills
+                    .items
+                    .iter()
+                    .filter(|m| crate::milling_end_mill_rule::fits(m, boss_wall, Some(depth), Some(annular_width)))
+                    .cloned()
+                    .collect()
+            } else {
+                vec![]
+            };
+            // Prefer an end mill <= 85% of the annular gap for clean circular/helical pocketing;
+            // fall back to full annular width when only an exact-width slot cutter reaches.
+            let clearance_fit: Vec<Value> = fitting
+                .iter()
+                .filter(|m| crate::face_check::_number(get(m, "diameter_mm")).unwrap_or(f64::INFINITY) <= annular_width * 0.85 + 1e-6)
+                .cloned()
+                .collect();
+            let pool = if !clearance_fit.is_empty() { clearance_fit } else { fitting };
+            let chosen_tool: Option<Value> = if pool.is_empty() {
+                None
+            } else {
+                match crate::milling_catalogue::best_cutter(&pool, None, py_max2(depth, 0.001), None, true, 1.0, None)? {
+                    Some(t) => Some(t),
+                    None => {
+                        let mut sorted = pool;
+                        sorted.sort_by(|a, b| {
+                            let ao = get_str(a, "source") == Some("catalogue");
+                            let bo = get_str(b, "source") == Some("catalogue");
+                            let ad = crate::face_check::_number(get(a, "diameter_mm")).unwrap_or(0.0);
+                            let bd = crate::face_check::_number(get(b, "diameter_mm")).unwrap_or(0.0);
+                            ao.cmp(&bo).then_with(|| PyFloat(bd).cmp(&PyFloat(ad)))
+                        });
+                        sorted.into_iter().next()
+                    }
+                }
+            };
+            let ready = selector.is_some() && chosen_tool.is_some();
+            let r_outer = large_d / 2.0;
+            let r_inner = small_d / 2.0;
+            let volume = std::f64::consts::PI * (r_outer * r_outer - r_inner * r_inner).max(0.0) * boss_wall;
+            let outline = 2.0 * std::f64::consts::PI * (r_outer + r_inner);
+            let mut extra = vec![
+                ("gap_step", json!(true)),
+                ("approach", json!("bore_boss_recess")),
+                ("large_diameter_mm", json!(py_round(large_d, 4))),
+                ("small_diameter_mm", json!(py_round(small_d, 4))),
+                ("annular_width_mm", json!(py_round(annular_width, 4))),
+                ("span", json!([py_round(start, 4), py_round(stop, 4)])),
+                ("volume_mm3", json!(py_round(py_max2(volume, 1.0), 3))),
+                ("outline_mm", json!(py_round(py_max2(outline, 1.0), 4))),
+                (
+                    "regions",
+                    json!([{
+                        "box": [
+                            py_round(-r_outer, 3),
+                            py_round(r_outer, 3),
+                            py_round(-r_outer, 3),
+                            py_round(r_outer, 3),
+                        ],
+                        "depth_mm": py_round(depth, 3),
+                    }]),
+                ),
+            ];
+            if let Some(tool) = chosen_tool.as_ref().filter(|t| truthy(t)) {
+                extra.push(("tool", crate::milling_hole_methods::_tool(tool)));
+            }
+            let note = if ready {
+                Value::Null
+            } else if selector.is_some() {
+                json!(format!(
+                    "No end mill of Ø{} mm or less that we have or can buy reaches {} mm into the bore boss recess.",
+                    fmt_g(py_round(annular_width, 2)),
+                    fmt_g(py_round(depth, 1)),
+                ))
+            } else {
+                json!("The bore boss recess opens at no end of the part.")
+            };
+            let operation = Op::new(
+                format!("op46_axial_boss_recess_{:02}", number),
+                sequence,
+                "turned_profile",
+                format!(
+                    "Mill the Ø{} to Ø{} mm annular recess around the Ø{} mm bore boss",
+                    fmt_g(py_round(small_d, 2)),
+                    fmt_g(py_round(large_d, 2)),
+                    fmt_g(py_round(small_d, 2)),
+                ),
+                "Pocket the annular recess around the central bore boss from the open bore end: the lathe has no tool for it.",
                 merged(&base, extra),
             );
             operations.push(op_fields(

@@ -966,13 +966,60 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
     // (e.g. a 2 mm edge chamfer on a stepped plate/jaw/flange rim) so `level_rough` clears the
     // open air above the chamfer instead of leaving a phantom perimeter wall in the stock ledger.
     let mut edge_extensions: Vec<Shape> = vec![];
+    // Horizontal concave internal floor fillets bordering `outer` at `floor` (e.g. R1.2 mm fillets
+    // running along both bottom edges of a narrow 5 mm or 20 mm longitudinal channel, d2o#2333).
+    // Above the fillet top (`[floor + r, entry]` for outward > 0), the full channel width is open
+    // air and must be cleared by `level_rough` so narrow channels do not collapse under cutter
+    // erosion, while `[floor, floor + r]` stays at the true flat floor width and `op57_bull_nose_fillet`
+    // clears the bottom fillet cusps.
+    let mut floor_fillet_extensions: Vec<(f64, Shape)> = vec![];
     let near_outer = rc(outer.buffer(WALL_TOUCH_MM, 16, Cap::Round, Join::Round, 5.0)?);
     let part_bounds = _part_rect(frame, axis)?;
+    let entry = frame.entry(axis, side)?;
     for other in faces.faces.values() {
         if std::ptr::eq(other, face) {
             continue;
         }
         let kind = str_or_empty(get(other, "type"));
+        let ob = or(get(other, "bbox"), &NONE);
+        let (Some(o_lo), Some(o_hi)) = (_number(get(ob, &format!("{axis}_min"))), _number(get(ob, &format!("{axis}_max")))) else {
+            continue;
+        };
+        if kind == "cylinder" && get_str(other, "material_side") == Some("internal") {
+            let cyl_axis = crate::face_check::_cardinal(get(other, "axis"));
+            let r = _number(get(get(other, "analytic_geometry"), "radius_mm"))
+                .or_else(|| _number(get(other, "diameter")).map(|d| d / 2.0))
+                .unwrap_or(0.0);
+            if cyl_axis.is_some_and(|ca| ca != axis) && r > 0.05 {
+                let c_axis = _number(get(get(other, "center"), axis));
+                let mid_axis = (o_lo + o_hi) / 2.0;
+                let sits_on_floor_upward = if outward > 0 {
+                    o_lo >= floor - WALL_TOUCH_MM
+                        && o_lo <= floor + SIMPLIFY_MM
+                        && o_hi > floor + EPS
+                        && o_hi <= floor + r * 1.25 + SIMPLIFY_MM
+                        && o_hi < entry - EPS
+                        && c_axis.map_or(true, |c| c >= o_hi - 0.15 && c > mid_axis)
+                } else {
+                    o_hi <= floor + WALL_TOUCH_MM
+                        && o_hi >= floor - SIMPLIFY_MM
+                        && o_lo < floor - EPS
+                        && o_lo >= floor - r * 1.25 - SIMPLIFY_MM
+                        && o_lo > entry + EPS
+                        && c_axis.map_or(true, |c| c <= o_lo + 0.15 && c < mid_axis)
+                };
+                if sits_on_floor_upward {
+                    if let Some(foot) = _loops_polygon(&json!({"bbox": ob}), axis)? {
+                        let clipped = rc(foot.intersection(&part_bounds)?);
+                        if clipped.area()? > EPS && clipped.intersects(&near_outer)? {
+                            let fillet_top = if outward > 0 { o_hi } else { o_lo };
+                            floor_fillet_extensions.push((fillet_top, clipped));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         if kind == "plane" {
             // Skip flat planes perpendicular to `axis` (|n_axis| >= 0.999) and vertical walls (|n_axis| < WALL_NORMAL).
             // Keep sloped edge-break / chamfer planes (WALL_NORMAL <= |n_axis| < 0.999) sitting strictly below `floor`.
@@ -983,10 +1030,6 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
                 _ => continue,
             }
         }
-        let ob = or(get(other, "bbox"), &NONE);
-        let (Some(o_lo), Some(o_hi)) = (_number(get(ob, &format!("{axis}_min"))), _number(get(ob, &format!("{axis}_max")))) else {
-            continue;
-        };
         let strictly_below = if outward > 0 {
             o_hi <= floor + SIMPLIFY_MM && o_hi >= floor - WALL_TOUCH_MM && o_lo < floor - EPS
         } else {
@@ -1009,10 +1052,55 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
     }
     let mut tops = _tops(face, faces, axis, outward)?;
     tops.extend(_sloped_tops(face, faces, axis, outward)?);
-    let entry = frame.entry(axis, side)?;
+    // Any higher plane or overhang ceiling covering a horizontal floor-fillet extension must still
+    // be subtracted from the upper `[fillet_top, entry]` slice so overhung fillets are never cleared.
+    if !floor_fillet_extensions.is_empty() {
+        let ext_union = geo::unary_union(
+            &floor_fillet_extensions.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
+        )?;
+        let index = _axis_faces(faces, axis)?;
+        for position in geo::box_query(&index.tree, ext_union.bounds()?) {
+            let (other_key, _, outline) = &index.across[position];
+            let other = &faces.faces[other_key];
+            if std::ptr::eq(other, face) {
+                continue;
+            }
+            let Some(mut height) = _near_level(other, axis, outward)
+                .filter(|h| (*h - floor) * outward as f64 > EPS)
+            else {
+                continue;
+            };
+            if _ceiling(other, axis, outward) {
+                height = f64::INFINITY * outward as f64;
+            }
+            if rc(outline.intersection(&ext_union)?).area()? > EPS {
+                tops.push((height, outline.clone()));
+            }
+        }
+        for position in geo::box_query(&index.sloped_tree, ext_union.bounds()?) {
+            let (other_key, outline) = &index.sloped[position];
+            let other = &faces.faces[other_key];
+            let Some(height) = _near_level(other, axis, outward)
+                .filter(|h| !std::ptr::eq(other, face) && (*h - floor) * outward as f64 > EPS)
+            else {
+                continue;
+            };
+            if rc(outline.intersection(&ext_union)?).area()? > EPS {
+                tops.push((height, outline.clone()));
+            }
+        }
+    }
     let (low, high) = (pmin(floor, entry), pmax(floor, entry));
     let edges = sorted_unique(
-        [low, high].into_iter().chain(tops.iter().map(|(h, _)| *h).filter(|h| low + EPS < *h && *h < high - EPS)),
+        [low, high]
+            .into_iter()
+            .chain(tops.iter().map(|(h, _)| *h).filter(|h| low + EPS < *h && *h < high - EPS))
+            .chain(
+                floor_fillet_extensions
+                    .iter()
+                    .map(|(h, _)| *h)
+                    .filter(|h| low + EPS < *h && *h < high - EPS),
+            ),
     );
     let face_id = {
         let text = str_or_empty(get(face, "id"));
@@ -1025,13 +1113,31 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
     let mut prisms = vec![];
     for pair in edges.windows(2) {
         let (a, b) = (pair[0], pair[1]);
+        let near = if outward > 0 { a } else { b };
         let far = if outward > 0 { b } else { a };
+        let mut band_outer = outer.clone();
+        if !floor_fillet_extensions.is_empty() {
+            let active_ext: Vec<Shape> = floor_fillet_extensions
+                .iter()
+                .filter(|(ft, _)| (near - *ft) * outward as f64 >= -EPS)
+                .map(|(_, shape)| shape.clone())
+                .collect();
+            if !active_ext.is_empty() {
+                let mut all_shapes = vec![band_outer];
+                all_shapes.extend(active_ext);
+                band_outer = geo::unary_union(&all_shapes)?;
+            }
+        }
         let covering: Vec<Shape> = tops
             .iter()
             .filter(|(height, _)| (height - far) * outward as f64 >= -EPS)
             .map(|(_, outline)| outline.clone())
             .collect();
-        let shape = if covering.is_empty() { outer.clone() } else { rc(outer.difference(&*geo::unary_union(&covering)?)?) };
+        let shape = if covering.is_empty() {
+            band_outer
+        } else {
+            rc(band_outer.difference(&*geo::unary_union(&covering)?)?)
+        };
         if shape.area()? > EPS {
             prisms.push(Prism::__init__(axis, shape, a, b, false, face_id.clone()));
         }
@@ -2235,6 +2341,35 @@ pub fn step_regions(
                 }
                 if !prisms.is_empty() {
                     whole = prisms;
+                    rule = Some("turned_profile");
+                }
+            }
+        } else if get_str(params, "approach") == Some("bore_boss_recess") {
+            let along = {
+                let a = get(params, "axis");
+                if truthy(a) {
+                    py_str(a).to_lowercase()
+                } else {
+                    axis.to_string()
+                }
+            };
+            let span = as_list(get(params, "span"));
+            let outer_r = or_f(_number(get(params, "large_diameter_mm")), 0.0) / 2.0;
+            let inner_r = or_f(_number(get(params, "small_diameter_mm")), 0.0) / 2.0;
+            let centre = or(get(params, "centre"), &NONE);
+            if span.len() == 2 && outer_r > inner_r + EPS && in_plane(&along) {
+                let (u, v) = plane(&along)?;
+                let cu = or_f(_number(get(centre, u)), 0.0);
+                let cv = or_f(_number(get(centre, v)), 0.0);
+                let outer_disc = rc(rc(Geometry::point(cu, cv)?).buffer(outer_r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?);
+                let ring = if inner_r > EPS {
+                    let inner_disc = rc(rc(Geometry::point(cu, cv)?).buffer(inner_r, CIRCLE_SEGMENTS, Cap::Round, Join::Round, 5.0)?);
+                    rc(outer_disc.difference(&inner_disc)?)
+                } else {
+                    outer_disc
+                };
+                if ring.area()? > EPS {
+                    whole = vec![Prism::__init__(&along, ring, py_float(&span[0])?, py_float(&span[1])?, false, None)];
                     rule = Some("turned_profile");
                 }
             }

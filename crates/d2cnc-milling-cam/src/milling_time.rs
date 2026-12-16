@@ -1100,7 +1100,7 @@ fn formula_program_inner(
             let planned_is_form = planned_tool
                 .as_ref()
                 .and_then(|t| get_str(t, "category"))
-                == Some("corner_radius_end_mill");
+                .is_some_and(|cat| cat == "corner_radius_end_mill" || cat == "ball_end_mill");
             let chosen = if let Some(ref tool) = planned_tool {
                 if let Some(secs) = shaping(&mut rough, tool)? {
                     Some((tool.clone(), secs))
