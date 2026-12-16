@@ -3795,6 +3795,7 @@ impl MathematicalProgram {
             let (x, y) = (number(&get_or(&v, "cx", json!(0)), "hole X", false)?, number(&get_or(&v, "cy", json!(0)), "hole Y", false)?);
             let mut hole_bottom = floor;
             let mut band = 0.0;
+            let mut is_finish_bore = false;
             if drill {
                 let angle = number(&get_or(&tool.row, "tip_angle_deg", json!(118)), "drill point angle", true)?;
                 if angle >= 180.0 {
@@ -3838,6 +3839,7 @@ impl MathematicalProgram {
                     let wall = self.finish_wall(op, diameter, &tool)?;
                     let (step, rings): (f64, Vec<f64>);
                     if let Some(wall) = wall {
+                        is_finish_bore = true;
                         let (t, s) = self.finish_pass(&tool, wall)?;
                         tool = t;
                         let (s, _) = self.lightened(s, None)?;
@@ -3865,6 +3867,20 @@ impl MathematicalProgram {
             let native = path.finish()?;
             results.push(native);
             let native_index = results.len() - 1;
+            if !drill && !reaming {
+                if let Some(toolpath) = results[native_index].get_mut("toolpath") {
+                    set_key(
+                        toolpath,
+                        "bore_meta",
+                        json!({
+                            "diameter_mm": diameter,
+                            "through": through,
+                            "flat_bottom": !through && !truthy(get(&v, "drill_point")),
+                            "finish_only": is_finish_bore,
+                        }),
+                    );
+                }
+            }
             if drill {
                 if let Some(planned) = &floor_tool {
                     let floor_path = self.hole_floor(op, &selector, x, y, diameter, hole_bottom, band, planned, &allowed, reach_cut, flute_cut)?;

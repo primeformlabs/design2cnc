@@ -159,6 +159,23 @@ pub enum ClearncMillingOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         through: Option<bool>,
     },
+    /// Native ClearNC helical circular interpolation bore (`bore { dia, pilot_dia, ... }`),
+    /// optionally preceded by an auto-selected shop `spot_drill` + pilot `drill`.
+    HelicalBore {
+        tool: String,
+        rpm: u32,
+        feed_mm_min: f64,
+        bore_dia_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pilot_dia_mm: Option<f64>,
+        z_start: f64,
+        z_end: f64,
+        step_down_mm: f64,
+        through: bool,
+        flat_bottom: bool,
+        finish_only: bool,
+        points: Vec<[f64; 2]>,
+    },
     EdgeBreak {
         tool: String,
         rpm: u32,
@@ -450,10 +467,6 @@ pub fn translate_milling_program(
         .iter()
         .enumerate()
         .map(|(i, t)| (t.catalog_id.clone(), i))
-        .collect();
-    let tooling_map: BTreeMap<String, usize> = tool_offsets
-        .iter()
-        .map(|(k, off)| (k.clone(), off.tool_number))
         .collect();
 
     let posted_setups = posted
@@ -913,14 +926,54 @@ pub fn translate_milling_program(
                 }
             }
 
+            // Hard reach guard for 3D sampled surface ops (e.g. `surface_semi_finish`,
+            // `surface_finish`, `level_rough`, `ball_end_mill`): ClearNC enforces `CNC-M05`
+            // (`total_immersion = (0 - z_bottom).max(cut_depth) <= tool.reach_mm`) and
+            // `CNC-SIM03` holder collision. Never emit a 3D surface pass whose immersion
+            // exceeds the tool's physical reach from setup Z=0.
+            let skip_out_of_reach_surface = match &op {
+                ClearncMillingOp::SampledSurface {
+                    label,
+                    z_min: s_z_min,
+                    z_max: s_z_max,
+                    ..
+                } => {
+                    let lbl = label.to_ascii_lowercase();
+                    let is_3d_surface = lbl.contains("surface_finish")
+                        || lbl.contains("surface_semi_finish")
+                        || lbl.contains("level_rough")
+                        || lbl.contains("loft")
+                        || tool_spec.clearnc_type == "ball_end_mill";
+                    let total_immersion = (0.0 - *s_z_min).max((*s_z_max - *s_z_min).abs());
+                    is_3d_surface && tool_spec.reach_mm > 0.0 && total_immersion > tool_spec.reach_mm + 1e-3
+                }
+                _ => false,
+            };
+            if skip_out_of_reach_surface {
+                continue;
+            }
+
             clearnc_ops.push(op);
         }
 
-        // Batch consecutive identical-tool / identical-Z drilling operations in the same setup
-        // into a single multi-point `at: [(x1, y1), ...]` step (eliminating repetitive 1-hole steps).
+        // Batch consecutive identical-tool / identical-Z drilling and helical-bore operations in
+        // the same setup into a single multi-point `at: [(x1, y1), ...]` step.
         let clearnc_ops = batch_drill_cycles(clearnc_ops);
 
         let safety = adapt_milling_safety(state, &workholding, max_z);
+
+        // Insert shop-floor pilot drills (`spot_drill` -> `drill`) before helical bores and narrow
+        // closed slots whenever a safe owned drill exists in the tool crib.
+        let clearnc_ops = insert_pilot_drills_for_setup(
+            clearnc_ops,
+            &mut tools,
+            &mut tool_offsets,
+            state,
+            &material,
+            &workholding,
+            setup_stock,
+            &safety,
+        );
 
         setups.push(ClearncMillingSetup {
             index: idx,
@@ -946,6 +999,11 @@ pub fn translate_milling_program(
             }
         }
     }
+
+    let tooling_map: BTreeMap<String, usize> = tool_offsets
+        .iter()
+        .map(|(k, off)| (k.clone(), off.tool_number))
+        .collect();
 
     let pattern_hints = mfg_bridge
         .map(describe_pattern_hints)
@@ -1680,6 +1738,64 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             for &(px, py) in &pts {
                                 drilled_xy_max_dia.push((px, py, t_dia));
                             }
+                        } else if op_kind == "spot_drill" {
+                            for &(px, py) in &pts {
+                                drilled_xy_max_dia.push((px, py, 2.0));
+                            }
+                        }
+                    }
+                    ClearncMillingOp::HelicalBore {
+                        tool,
+                        rpm,
+                        feed_mm_min,
+                        bore_dia_mm,
+                        pilot_dia_mm,
+                        z_start,
+                        z_end,
+                        step_down_mm,
+                        finish_only,
+                        points,
+                        ..
+                    } => {
+                        let pts: Vec<(f64, f64)> = points.iter().map(|&[x, y]| (x, y)).collect();
+                        let tspec = plan.tools.iter().find(|t| t.key == *tool);
+                        let t_dia = tspec.map(|t| t.dia_mm).unwrap_or(6.0);
+                        let tag_bore = setup.index == 0
+                            && !tagged_op1_drill
+                            && plan.setups.len() > 1;
+                        if tag_bore {
+                            tagged_op1_drill = true;
+                        }
+                        let dia_s = fmt_metric_dim(*bore_dia_mm);
+                        sb.step(format!("S{n} - Bore (Ø{dia_s}mm)"), None, |st| {
+                            st.op("bore", |ob| {
+                                ob.tool(tool)
+                                    .at_points(&pts)
+                                    .field("dia", expr::mm(*bore_dia_mm))
+                                    .z_top(*z_start)
+                                    .z_bottom(*z_end)
+                                    .step_down(*step_down_mm)
+                                    .speed_rpm(*rpm as f64)
+                                    .feed_mm_min(*feed_mm_min)
+                                    .coolant("flood");
+                                if let Some(pd) =
+                                    pilot_dia_mm.filter(|&d| d > 0.0 && d < *bore_dia_mm - 0.05)
+                                {
+                                    ob.field("pilot_dia", expr::mm(pd));
+                                }
+                                let radial_room = (*bore_dia_mm - t_dia) * 0.5;
+                                if !*finish_only && radial_room >= 0.40 {
+                                    let lw = (radial_room * 0.25).clamp(0.10, 0.15);
+                                    ob.field("leave_wall", expr::mm(round3(lw)));
+                                    ob.field("finish_pass", expr::bool(true));
+                                }
+                                if tag_bore {
+                                    ob.field("datum_tag", expr::str("op1_datum_holes"));
+                                }
+                            });
+                        });
+                        for &(px, py) in &pts {
+                            drilled_xy_max_dia.push((px, py, *bore_dia_mm));
                         }
                     }
                     ClearncMillingOp::EdgeBreak {
@@ -1949,15 +2065,38 @@ fn lower_toolpath_to_op(
             } else {
                 2.5
             };
-            let face_sd = explicit_step_down
+            let raw_face_sd = explicit_step_down
                 .or(inferred_step_down)
                 .unwrap_or_else(|| total_cut_depth.min(max_sd))
                 .min(max_sd)
                 .max(0.05);
+            // Even Z-level division (MOCHA Lesson #8): eliminate thin bottom sliver passes,
+            // and keep stainless indexable face mills >= 0.40 mm DOC (Lesson #7) when depth allows.
+            let levels = (total_cut_depth / raw_face_sd).ceil().max(1.0);
+            let mut face_sd = (total_cut_depth / levels).min(max_sd).max(0.05);
+            if is_work_hardening_material(ctx.material)
+                && tool.clearnc_type == "face_mill"
+                && total_cut_depth >= 0.40
+                && face_sd < 0.40
+            {
+                let ss_levels = (total_cut_depth / 0.40).floor().max(1.0);
+                face_sd = (total_cut_depth / ss_levels).min(max_sd);
+            }
+            // Enforce minimum carbide edge-hone chip load in stainless (Lesson #7: >= 0.08 mm/tooth).
+            let mut face_feed = feed;
+            if is_work_hardening_material(ctx.material)
+                && tool.clearnc_type == "face_mill"
+                && rpm > 0
+            {
+                let min_ss_feed = (rpm as f64) * (tool.flutes.max(1) as f64) * 0.08;
+                if face_feed < min_ss_feed {
+                    face_feed = round3(min_ss_feed);
+                }
+            }
             return ClearncMillingOp::FaceMill {
                 tool: tool.key.clone(),
                 rpm,
-                feed_mm_min: feed,
+                feed_mm_min: face_feed,
                 z_start: round4(z_start),
                 z_end: round4(z_end),
                 step_down_mm: round3(face_sd),
@@ -2037,9 +2176,91 @@ fn lower_toolpath_to_op(
             "drill"
         };
 
-        // Helical/circular interpolation (e.g. flat end mill boring concentric rings) has XY cutting
-        // displacement — preserve exact moves via `SampledSurface`!
+        // Helical/circular interpolation with verified `bore_meta`: lower to native ClearNC
+        // `HelicalBore` so ClearNC compiles clean `bore { dia, pilot_dia, leave_wall, finish_pass }`
+        // with full `CNC-GC06` gouge verification and auto pilot-drill core removal.
+        // Raw synthetic helical bore toolpaths without `bore_meta` stay lossless via `SampledSurface`.
         let has_xy_cutting = moves_have_xy_cutting(&moves);
+        if op_kind == "bore"
+            && has_xy_cutting
+            && matches!(
+                tool.clearnc_type.as_str(),
+                "flat_end_mill" | "bull_nose_end_mill"
+            )
+        {
+            if let Some(meta) = tp.get("bore_meta").and_then(Value::as_object) {
+                if let Some(bore_dia) = meta.get("diameter_mm").and_then(num_f64) {
+                    let through = meta.get("through").and_then(Value::as_bool).unwrap_or(false);
+                    let flat_bottom = meta
+                        .get("flat_bottom")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(!through);
+                    let finish_only = meta
+                        .get("finish_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut min_x = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for m in &moves {
+                        if m.kind != "rapid" && m.kind != "dwell" && m.z <= z_start + 0.05 {
+                            min_x = min_x.min(m.x);
+                            max_x = max_x.max(m.x);
+                            min_y = min_y.min(m.y);
+                            max_y = max_y.max(m.y);
+                        }
+                    }
+                    let span_x = max_x - min_x;
+                    let span_y = max_y - min_y;
+                    if min_x.is_finite()
+                        && bore_dia > tool.dia_mm + 0.05
+                        && (span_x - span_y).abs() <= 0.35
+                        && ((span_x + tool.dia_mm) - bore_dia).abs() <= 0.6
+                    {
+                        let cx = round4((min_x + max_x) * 0.5);
+                        let cy = round4((min_y + max_y) * 0.5);
+                        let hole_z_start = resolve_hole_z_start(tp, &moves, z_end, ctx);
+                        let cut_depth = (hole_z_start - z_end).abs().max(0.1);
+                        // Even Z-level division (no thin bottom sliver pass) within safe axial window.
+                        let max_sd = (tool.dia_mm
+                            * if is_work_hardening_material(ctx.material) {
+                                0.22
+                            } else {
+                                0.35
+                            })
+                        .clamp(0.6, 2.5);
+                        let levels = (cut_depth / max_sd).ceil().max(1.0);
+                        let bore_sd = round3((cut_depth / levels).max(0.1));
+
+                        let key = hole_xy_key(cx, cy);
+                        feature_state
+                            .drilled_holes
+                            .entry(key)
+                            .and_modify(|(d, dep)| {
+                                *d = d.max(bore_dia);
+                                *dep = dep.max(cut_depth);
+                            })
+                            .or_insert((bore_dia, cut_depth));
+
+                        return ClearncMillingOp::HelicalBore {
+                            tool: tool.key.clone(),
+                            rpm,
+                            feed_mm_min: feed,
+                            bore_dia_mm: round3(bore_dia),
+                            pilot_dia_mm: None,
+                            z_start: round4(hole_z_start),
+                            z_end: round4(z_end),
+                            step_down_mm: bore_sd,
+                            through,
+                            flat_bottom,
+                            finish_only,
+                            points: vec![[cx, cy]],
+                        };
+                    }
+                }
+            }
+        }
         if (!has_xy_cutting || op_kind == "tap") && all_holes_same_depth(&moves) {
             let points = extract_drill_xy_points(&moves);
             if !points.is_empty() {
@@ -2285,6 +2506,27 @@ fn lower_toolpath_to_op(
                     }
                 }
 
+                let is_adaptive_pocket = strategy
+                    .as_deref()
+                    .is_some_and(|s| matches!(s, "adaptive" | "hem" | "trochoidal"));
+                // ClearNC evaluates non-adaptive closed pockets at 100% full-width slotting on
+                // their opening pass; cap `step_down_mm` by Euler-Bernoulli cantilever deflection
+                // (<= 44 um) and divide Z levels evenly (zero thin bottom sliver passes).
+                let eff_ae = if is_adaptive_pocket {
+                    step_over
+                } else {
+                    tool.dia_mm.max(step_over)
+                };
+                let safe_sd = deflection_safe_even_step_down_mm(
+                    total_cut_depth,
+                    step_down_mm,
+                    tool,
+                    eff_ae,
+                    rpm,
+                    feed,
+                    ctx.material,
+                    is_adaptive_pocket,
+                );
                 return ClearncMillingOp::PolygonPocket {
                     tool: tool.key.clone(),
                     rpm,
@@ -2292,7 +2534,7 @@ fn lower_toolpath_to_op(
                     plunge_feed_mm_min: round3(plunge_feed_mm_min),
                     z_start: round4(z_start),
                     z_end: round4(z_end),
-                    step_down_mm: round3(step_down_mm),
+                    step_down_mm: round3(safe_sd),
                     step_over_mm: round3(step_over),
                     contour,
                     islands,
@@ -2354,6 +2596,17 @@ fn lower_toolpath_to_op(
                 z_end,
                 false,
             ) {
+                let profile_ae = (tool.dia_mm * 0.15).clamp(0.3, 1.5);
+                let safe_sd = deflection_safe_even_step_down_mm(
+                    cut_depth,
+                    step_down_mm,
+                    tool,
+                    profile_ae,
+                    rpm,
+                    feed,
+                    ctx.material,
+                    false,
+                );
                 return ClearncMillingOp::PolygonProfile {
                     tool: tool.key.clone(),
                     rpm,
@@ -2361,7 +2614,7 @@ fn lower_toolpath_to_op(
                     plunge_feed_mm_min: round3(plunge_feed_mm_min),
                     z_start: round4(z_start),
                     z_end: round4(z_end),
-                    step_down_mm: round3(step_down_mm),
+                    step_down_mm: round3(safe_sd),
                     side: side.to_string(),
                     contour,
                 };
@@ -3266,6 +3519,82 @@ fn derive_canonical_flip(
 
 /// True for work-hardening alloys (`SS`/`Ti`/`Inconel`) where 2D Adaptive Clearing with constant
 /// engagement, floor micro-lift, and radial chip thinning prevents tool rub and work-hardening.
+fn material_specific_cutting_force_kc(material: &str) -> f64 {
+    let m = material.trim().to_ascii_lowercase();
+    if is_stainless_material_name(material) {
+        2450.0
+    } else if m.contains("ti") || m.contains("inconel") {
+        1950.0
+    } else if m.contains("al")
+        || m.contains("6061")
+        || m.contains("7075")
+        || m.contains("5052")
+        || m.contains("2024")
+    {
+        850.0
+    } else {
+        2100.0
+    }
+}
+
+/// Cap axial `step_down_mm` (`ap`) using ClearNC's Euler-Bernoulli solid-endmill cantilever
+/// deflection model (`delta = F_r * L^3 / (3 * E * I) <= 44 um`) so generated pockets and
+/// profiles avoid Process Health `Risk` (> 50 um) warnings, then divide `total_depth` into
+/// equal Z-levels so no wasted thin bottom sliver pass is emitted (MOCHA Lessons #8 & #9).
+#[allow(clippy::too_many_arguments)]
+fn deflection_safe_even_step_down_mm(
+    total_depth: f64,
+    raw_step_down: f64,
+    tool: &ClearncMillToolSpec,
+    ae_mm: f64,
+    rpm: u32,
+    feed_mm_min: f64,
+    material: &str,
+    is_adaptive: bool,
+) -> f64 {
+    let depth = total_depth.max(0.05);
+    let mut max_ap = raw_step_down.clamp(0.15, depth);
+
+    let is_solid_em = matches!(
+        tool.clearnc_type.as_str(),
+        "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill"
+    );
+    if is_solid_em && rpm > 0 && feed_mm_min > 1.0 && tool.dia_mm > 0.5 {
+        let dia = tool.dia_mm;
+        let stickout = tool.reach_mm.max(tool.flute_len_mm).max(dia * 2.0);
+        let vc = (std::f64::consts::PI * dia * rpm as f64) / 1000.0;
+        if vc > 0.5 {
+            let kc = material_specific_cutting_force_kc(material);
+            let is_hss = tool
+                .tool_material
+                .as_deref()
+                .is_some_and(|m| m.starts_with("hss"));
+            let e_mpa = if is_hss { 210_000.0 } else { 580_000.0 };
+            let d_eff = 0.80 * dia;
+            let inertia = (std::f64::consts::PI * d_eff.powi(4) / 64.0).max(1e-6);
+            let radial_ratio = if is_adaptive { 0.45 } else { 0.65 };
+            let l_eff = if is_adaptive {
+                (stickout - 0.5 * max_ap).max(stickout * 0.60)
+            } else {
+                stickout
+            };
+            let cutting_force_n = (kc * max_ap * ae_mm.max(0.1) * feed_mm_min) / (1000.0 * vc);
+            let radial_force_n = radial_ratio * cutting_force_n;
+            let deflection_um =
+                ((radial_force_n * l_eff.powi(3)) / (3.0 * e_mpa * inertia)) * 1000.0;
+            // Stay cleanly below ClearNC's 50 um Risk threshold.
+            const TARGET_MAX_UM: f64 = 42.0;
+            if deflection_um > TARGET_MAX_UM {
+                max_ap = (max_ap * (TARGET_MAX_UM / deflection_um)).max(0.25);
+            }
+        }
+    }
+
+    // Divide total depth into equal Z-levels so no thin bottom sliver pass is wasted.
+    let levels = (depth / max_ap).ceil().max(1.0);
+    (depth / levels).min(depth).max(0.05)
+}
+
 fn is_work_hardening_material(material: &str) -> bool {
     let m = material.trim().to_ascii_lowercase();
     m.contains("stainless")
@@ -3814,7 +4143,14 @@ fn compute_safe_vise_jaw_top_z(setup: &ClearncMillingSetup, base_jaw_top_z: f64)
         .fold(f64::INFINITY, f64::min);
 
     let min_grip_z = -(stock_z - 3.0).max(1.0);
-    let target_grip = (stock_z * 0.35).clamp(5.0, 45.0);
+    // On flipped setups (`from_setup.is_some()`) of tall parts (e.g. L-brackets with prior deep
+    // notches), keep vise jaw engagement height conservative (`<= 24mm`) so jaws grip the solid
+    // uncut base rather than overhanging a deep prior notch (`CNC-SIM06` < 30% contact).
+    let target_grip = if setup.from_setup.is_some() && stock_z > 65.0 {
+        (stock_z * 0.22).clamp(10.0, 24.0)
+    } else {
+        (stock_z * 0.35).clamp(5.0, 45.0)
+    };
     let target_jaw_z = -(stock_z - target_grip).max(4.0);
     let mut jaw_top_z = base_jaw_top_z.max(target_jaw_z);
     if min_outer_z.is_finite() {
@@ -3824,9 +4160,8 @@ fn compute_safe_vise_jaw_top_z(setup: &ClearncMillingSetup, base_jaw_top_z: f64)
     round3(jaw_top_z.max(min_grip_z).min(-3.0))
 }
 
-/// Merge consecutive `DrillCycle` operations in the same setup that share identical tool,
-/// cycle kind, depth, spindle/feed, peck, pitch, dwell, and through settings into one
-/// multi-point `at: [(x1, y1), ...]` step.
+/// Merge consecutive `DrillCycle` or `HelicalBore` operations in the same setup that share
+/// identical tool, geometry, depth, and cutting parameters into one multi-point `at: [(x1, y1), ...]` step.
 fn batch_drill_cycles(ops: Vec<ClearncMillingOp>) -> Vec<ClearncMillingOp> {
     let mut out: Vec<ClearncMillingOp> = Vec::with_capacity(ops.len());
     for op in ops {
@@ -3870,25 +4205,698 @@ fn batch_drill_cycles(ops: Vec<ClearncMillingOp>) -> Vec<ClearncMillingOp> {
                     && dw1 == dw2
                     && th1 == th2
             }
+            (
+                Some(ClearncMillingOp::HelicalBore {
+                    tool: t1,
+                    rpm: r1,
+                    feed_mm_min: f1,
+                    bore_dia_mm: d1,
+                    pilot_dia_mm: pd1,
+                    z_start: zs1,
+                    z_end: ze1,
+                    step_down_mm: sd1,
+                    through: th1,
+                    flat_bottom: fb1,
+                    finish_only: fo1,
+                    ..
+                }),
+                ClearncMillingOp::HelicalBore {
+                    tool: t2,
+                    rpm: r2,
+                    feed_mm_min: f2,
+                    bore_dia_mm: d2,
+                    pilot_dia_mm: pd2,
+                    z_start: zs2,
+                    z_end: ze2,
+                    step_down_mm: sd2,
+                    through: th2,
+                    flat_bottom: fb2,
+                    finish_only: fo2,
+                    ..
+                },
+            ) => {
+                t1 == t2
+                    && r1 == r2
+                    && (f1 - f2).abs() < 1e-3
+                    && (d1 - d2).abs() < 1e-2
+                    && pd1 == pd2
+                    && (zs1 - zs2).abs() < 1e-3
+                    && (ze1 - ze2).abs() < 1e-3
+                    && (sd1 - sd2).abs() < 1e-3
+                    && th1 == th2
+                    && fb1 == fb2
+                    && fo1 == fo2
+            }
             _ => false,
         };
         if can_merge {
-            if let (
-                Some(ClearncMillingOp::DrillCycle { points: dst, .. }),
-                ClearncMillingOp::DrillCycle { points: src, .. },
-            ) = (out.last_mut(), op)
-            {
-                for p in src {
-                    if !dst
-                        .iter()
-                        .any(|&e| (e[0] - p[0]).hypot(e[1] - p[1]) < 0.01)
-                    {
-                        dst.push(p);
+            match (out.last_mut(), op) {
+                (
+                    Some(ClearncMillingOp::DrillCycle { points: dst, .. }),
+                    ClearncMillingOp::DrillCycle { points: src, .. },
+                )
+                | (
+                    Some(ClearncMillingOp::HelicalBore { points: dst, .. }),
+                    ClearncMillingOp::HelicalBore { points: src, .. },
+                ) => {
+                    for p in src {
+                        if !dst
+                            .iter()
+                            .any(|&e| (e[0] - p[0]).hypot(e[1] - p[1]) < 0.01)
+                        {
+                            dst.push(p);
+                        }
                     }
                 }
+                _ => {}
             }
         } else {
             out.push(op);
+        }
+    }
+    out
+}
+
+fn collect_state_tool_catalog(state: &Value) -> Vec<&Value> {
+    let mut catalog: Vec<&Value> = Vec::new();
+    if let Some(arr) = state.get("plan_cutters").and_then(Value::as_array) {
+        catalog.extend(arr.iter());
+    }
+    if let Some(parts) = state.get("parts").and_then(Value::as_array) {
+        for p in parts {
+            if let Some(arr) = p
+                .get("values")
+                .and_then(|v| v.get("snapshot"))
+                .and_then(|s| s.get("tools"))
+                .and_then(Value::as_array)
+            {
+                catalog.extend(arr.iter());
+            }
+        }
+    }
+    catalog
+}
+
+fn build_spec_from_catalog_record(
+    rec: &Value,
+    clearnc_type: &str,
+    tools: &[ClearncMillToolSpec],
+) -> Option<ClearncMillToolSpec> {
+    let dia = rec.get("diameter_mm").and_then(num_f64).filter(|&d| d > 0.0)?;
+    let tnum = rec
+        .get("tool_number")
+        .or_else(|| rec.get("pocket"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            tools
+                .iter()
+                .map(|t| t.offset.tool_number)
+                .max()
+                .unwrap_or(0)
+                + 1
+        });
+    let h_off = rec
+        .get("length_offset_number")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(tnum);
+    let d_off = rec
+        .get("diameter_offset_number")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(tnum);
+    let pocket = rec
+        .get("pocket")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .or(Some(tnum));
+    let catalog_id = rec
+        .get("assembly_id")
+        .or_else(|| rec.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or(clearnc_type)
+        .to_string();
+    let dia_tag = format!("{dia:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', "p");
+    let key = format!("t{tnum:02}_{clearnc_type}_{dia_tag}");
+    let default_flute = if clearnc_type == "spot_drill" {
+        15.0
+    } else {
+        (dia * 4.5).max(30.0)
+    };
+    let flute_len = rec
+        .get("flute_length_mm")
+        .or_else(|| rec.get("flute_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(default_flute);
+    let reach = rec
+        .get("reach_mm")
+        .or_else(|| rec.get("usable_length_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v >= flute_len)
+        .unwrap_or(flute_len + 10.0);
+    let flutes = rec
+        .get("flutes")
+        .or_else(|| rec.get("num_flutes"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 12) as u32)
+        .unwrap_or(2);
+    let tool_material = rec
+        .get("tool_material")
+        .or_else(|| rec.get("material"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let shank_dia = rec
+        .get("shank_diameter_mm")
+        .or_else(|| rec.get("shank_dia_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0);
+    let holder_dia = rec
+        .get("holder_diameter_mm")
+        .or_else(|| rec.get("holder_dia_mm"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0);
+    let default_angle = if clearnc_type == "spot_drill" { 120.0 } else { 118.0 };
+    let tip_angle = rec
+        .get("angle_deg")
+        .or_else(|| rec.get("tip_angle_deg"))
+        .and_then(num_f64)
+        .filter(|&v| v > 0.0 && v < 180.0)
+        .or(Some(default_angle));
+    let depth_ref = rec
+        .get("depth_ref")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let offset = ClearncToolOffset {
+        tool_number: tnum,
+        length_offset: h_off,
+        diameter_offset: d_off,
+        pocket,
+    };
+    Some(ClearncMillToolSpec {
+        key: key.clone(),
+        catalog_id,
+        label: rec
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&key)
+            .to_string(),
+        clearnc_type: clearnc_type.to_string(),
+        dia_mm: dia,
+        flutes,
+        flute_len_mm: flute_len,
+        reach_mm: reach,
+        corner_rad_mm: None,
+        tip_angle_deg: tip_angle,
+        pitch_mm: None,
+        teeth: None,
+        neck_dia_mm: None,
+        comp_mode: None,
+        tool_material,
+        shank_dia_mm: shank_dia,
+        holder_dia_mm: holder_dia,
+        tip_rad_mm: None,
+        depth_ref,
+        max_step_over_pct: None,
+        center_cutting: true,
+        offset,
+    })
+}
+
+fn ensure_tool_registered(
+    spec: ClearncMillToolSpec,
+    tools: &mut Vec<ClearncMillToolSpec>,
+    tool_offsets: &mut BTreeMap<String, ClearncToolOffset>,
+) -> String {
+    if let Some(existing) = tools
+        .iter()
+        .find(|t| t.key == spec.key || (!spec.catalog_id.is_empty() && t.catalog_id == spec.catalog_id))
+    {
+        return existing.key.clone();
+    }
+    let key = spec.key.clone();
+    let offset = spec.offset.clone();
+    tools.push(spec);
+    tool_offsets.insert(key.clone(), offset);
+    key
+}
+
+fn pilot_drill_cutting_params(
+    dia_mm: f64,
+    tool_material: Option<&str>,
+    material: &str,
+    depth_mm: f64,
+) -> (u32, f64, Option<f64>) {
+    let d = dia_mm.max(1.0);
+    let m_low = material.trim().to_ascii_lowercase();
+    let is_stainless = is_stainless_material_name(material);
+    let is_aluminum = m_low.contains("al")
+        || m_low.contains("6061")
+        || m_low.contains("7075")
+        || m_low.contains("5052")
+        || m_low.contains("2024");
+    let is_carbide = tool_material.is_some_and(|tm| tm.contains("carbide"));
+    if is_stainless && !is_carbide {
+        let (r, f, pk) = safe_stainless_hss_drill_params(d, tool_material, depth_mm, 0.0, 0.0, None);
+        return (r.round() as u32, f, pk);
+    }
+    let (vc, f_rev) = if is_stainless {
+        (42.0_f64, (0.012 * d).clamp(0.07, 0.12))
+    } else if is_aluminum {
+        (
+            if is_carbide { 95.0 } else { 35.0 },
+            (0.015 * d).clamp(0.08, 0.20),
+        )
+    } else {
+        (
+            if is_carbide { 60.0 } else { 20.0 },
+            (0.012 * d).clamp(0.07, 0.16),
+        )
+    };
+    let rpm = ((1000.0 * vc) / (std::f64::consts::PI * d))
+        .clamp(250.0, 6500.0)
+        .round();
+    let feed = round3((rpm * f_rev).max(20.0));
+    let peck_mult = if is_aluminum { 2.0 } else { 1.5 };
+    let peck = if depth_mm > d * peck_mult {
+        let q = (d * if is_aluminum { 0.70 } else { 0.45 }).clamp(1.5, 4.0);
+        Some(round3(q))
+    } else {
+        None
+    };
+    (rpm as u32, feed, peck)
+}
+
+fn spot_drill_cutting_params(dia_mm: f64, material: &str) -> (u32, f64) {
+    let d = dia_mm.max(2.0);
+    let vc = if is_stainless_material_name(material) {
+        30.0
+    } else if material.to_ascii_lowercase().contains("al") {
+        80.0
+    } else {
+        50.0
+    };
+    let rpm = ((1000.0 * vc) / (std::f64::consts::PI * d))
+        .clamp(800.0, 4500.0)
+        .round();
+    let feed = round3((rpm * 0.08).clamp(60.0, 350.0));
+    (rpm as u32, feed)
+}
+
+fn point_in_polygon_2d(px: f64, py: f64, poly: &[ClearncVertex2D]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = poly[i].x;
+        let yi = poly[i].y;
+        let xj = poly[j].x;
+        let yj = poly[j].y;
+        let intersects = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Insert `spot_drill` -> pilot `drill` steps before helical bores (`HelicalBore`) and narrow
+/// closed slots (`PolygonPocket` where `tool_dia > 0.70 * slot_width`) whenever a safe owned
+/// twist drill exists in the program tools or `state` shop crib.
+///
+/// Safety invariants:
+/// - Blind flat-bottom holes/slots stop drill tip `>= 0.20mm` ABOVE `z_end` (`cone_h` subtracted)
+///   so the drill point never gouges the flat bottom while the flat endmill finishes the bottom flat.
+/// - Through holes clamp drill tip strictly above `max_drill_tip_z` (vise parallel safety).
+/// - Drill depth strictly fits within `flute_len_mm` and `reach_mm` (never triggers `CNC-M05`).
+#[allow(clippy::too_many_arguments)]
+fn insert_pilot_drills_for_setup(
+    ops: Vec<ClearncMillingOp>,
+    tools: &mut Vec<ClearncMillToolSpec>,
+    tool_offsets: &mut BTreeMap<String, ClearncToolOffset>,
+    state: &Value,
+    material: &str,
+    workholding: &ClearncMillWorkholding,
+    setup_stock: [f64; 3],
+    safety: &ClearncMillSafety,
+) -> Vec<ClearncMillingOp> {
+    let effective_max_drill_tip_z = safety.max_drill_tip_z_mm.or_else(|| {
+        workholding
+            .vise
+            .as_ref()
+            .and_then(|v| v.parallels_mm)
+            .filter(|&p| p >= 8.0)
+            .map(|p| round3(-(setup_stock[2] + (p - 5.0).max(4.0))))
+    });
+
+    // Build candidate list of owned twist drills & spot drill from already-declared tools + state crib.
+    let catalog = collect_state_tool_catalog(state);
+    let mut candidate_drills: Vec<ClearncMillToolSpec> = tools
+        .iter()
+        .filter(|t| t.clearnc_type == "twist_drill")
+        .cloned()
+        .collect();
+    for rec in &catalog {
+        let cat = rec
+            .get("category")
+            .or_else(|| rec.get("tool_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_twist = (cat == "drill_bit" || cat == "twist_drill" || cat == "drill" || cat == "carbide_drill" || cat == "hss_drill")
+            && !cat.contains("spot")
+            && !cat.contains("center")
+            && !cat.contains("u_drill");
+        if !is_twist {
+            continue;
+        }
+        if let Some(spec) = build_spec_from_catalog_record(rec, "twist_drill", tools) {
+            if !candidate_drills
+                .iter()
+                .any(|d| d.key == spec.key || (d.dia_mm - spec.dia_mm).abs() < 0.05)
+            {
+                candidate_drills.push(spec);
+            }
+        }
+    }
+    // Largest diameter first so we remove maximum core volume in one pass.
+    candidate_drills.sort_by(|a, b| {
+        b.dia_mm
+            .partial_cmp(&a.dia_mm)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let spot_spec: Option<ClearncMillToolSpec> = tools
+        .iter()
+        .find(|t| t.clearnc_type == "spot_drill")
+        .cloned()
+        .or_else(|| {
+            catalog.iter().copied().find_map(|rec| {
+                let cat = rec
+                    .get("category")
+                    .or_else(|| rec.get("tool_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if cat.contains("spot") {
+                    build_spec_from_catalog_record(rec, "spot_drill", tools)
+                } else {
+                    None
+                }
+            })
+        });
+
+    let mut drilled_xy: Vec<(f64, f64, f64)> = Vec::new();
+    let mut spotted_xy: Vec<(f64, f64)> = Vec::new();
+    let mut out: Vec<ClearncMillingOp> = Vec::with_capacity(ops.len() + 4);
+
+    let pick_pilot_drill = |min_dia: f64,
+                            max_dia: f64,
+                            z_start: f64,
+                            z_end: f64,
+                            flat_bottom: bool|
+     -> Option<(ClearncMillToolSpec, f64)> {
+        if max_dia < min_dia || (z_start - z_end).abs() < 5.0 {
+            return None;
+        }
+        for cand in &candidate_drills {
+            let d = cand.dia_mm;
+            if d < min_dia - 1e-6 || d > max_dia + 1e-6 {
+                continue;
+            }
+            let half_rad = (cand.tip_angle_deg.unwrap_or(118.0) * 0.5).to_radians();
+            let cone_h = (d * 0.5) / half_rad.tan().max(0.1);
+            let tip_z = if flat_bottom {
+                // Stop drill tip strictly 0.20mm above the flat bottom; flat endmill cleans cone flat.
+                z_end + 0.20
+            } else {
+                let desired = z_end - cone_h - 0.50;
+                match effective_max_drill_tip_z {
+                    Some(max_tip) => desired.max(max_tip + 0.50),
+                    None => desired,
+                }
+            };
+            let tip_depth = z_start - tip_z;
+            if flat_bottom {
+                // Require at least 2.0mm of full-diameter cylindrical pilot above the cone.
+                if tip_depth - cone_h < 2.0 {
+                    continue;
+                }
+            } else if tip_depth < 4.0 {
+                continue;
+            }
+            let total_immersion = (0.0 - tip_z).max(tip_depth);
+            if tip_depth > cand.flute_len_mm - 0.2 || total_immersion > cand.reach_mm - 0.2 {
+                continue;
+            }
+            return Some((cand.clone(), round4(tip_depth)));
+        }
+        None
+    };
+
+    for op in ops {
+        match op {
+            ClearncMillingOp::DrillCycle {
+                ref op_kind,
+                ref tool,
+                ref points,
+                ..
+            } => {
+                if op_kind == "spot_drill" {
+                    for &[x, y] in points {
+                        spotted_xy.push((x, y));
+                    }
+                } else if op_kind == "drill" {
+                    let tdia = tools
+                        .iter()
+                        .find(|t| t.key == *tool)
+                        .map(|t| t.dia_mm)
+                        .unwrap_or(0.0);
+                    for &[x, y] in points {
+                        drilled_xy.push((x, y, tdia));
+                    }
+                }
+                out.push(op);
+            }
+            ClearncMillingOp::HelicalBore {
+                tool,
+                rpm,
+                feed_mm_min,
+                bore_dia_mm,
+                mut pilot_dia_mm,
+                z_start,
+                z_end,
+                step_down_mm,
+                through,
+                flat_bottom,
+                finish_only,
+                points,
+            } => {
+                if !finish_only && pilot_dia_mm.is_none() && !points.is_empty() {
+                    let unpiloted: Vec<[f64; 2]> = points
+                        .iter()
+                        .copied()
+                        .filter(|&[x, y]| {
+                            !drilled_xy.iter().any(|&(dx, dy, dd)| {
+                                (dx - x).hypot(dy - y) < 0.25 && dd >= bore_dia_mm * 0.40
+                            })
+                        })
+                        .collect();
+                    let min_pilot = (bore_dia_mm * 0.45).max(3.0);
+                    let max_pilot = bore_dia_mm - 0.50;
+                    if !unpiloted.is_empty() {
+                        if let Some((pilot_spec, tip_depth)) =
+                            pick_pilot_drill(min_pilot, max_pilot, z_start, z_end, flat_bottom)
+                        {
+                            let d_pilot = pilot_spec.dia_mm;
+                            if let Some(sp) = &spot_spec {
+                                let unspotted: Vec<[f64; 2]> = unpiloted
+                                    .iter()
+                                    .copied()
+                                    .filter(|&[x, y]| {
+                                        !spotted_xy
+                                            .iter()
+                                            .any(|&(sx, sy)| (sx - x).hypot(sy - y) < 0.25)
+                                    })
+                                    .collect();
+                                if !unspotted.is_empty() {
+                                    let spot_key =
+                                        ensure_tool_registered(sp.clone(), tools, tool_offsets);
+                                    let spot_half =
+                                        (sp.tip_angle_deg.unwrap_or(120.0) * 0.5).to_radians();
+                                    let spot_d = ((d_pilot * 0.42) / spot_half.tan().max(0.2))
+                                        .clamp(0.8, 2.2);
+                                    let (s_rpm, s_feed) =
+                                        spot_drill_cutting_params(sp.dia_mm, material);
+                                    for &[x, y] in &unspotted {
+                                        spotted_xy.push((x, y));
+                                    }
+                                    out.push(ClearncMillingOp::DrillCycle {
+                                        op_kind: "spot_drill".to_string(),
+                                        tool: spot_key,
+                                        rpm: s_rpm,
+                                        feed_mm_min: s_feed,
+                                        z_start,
+                                        z_end: round4(z_start - spot_d),
+                                        peck_mm: None,
+                                        pitch_mm: None,
+                                        points: unspotted,
+                                        dwell_s: None,
+                                        through: None,
+                                    });
+                                }
+                            }
+                            let pilot_key =
+                                ensure_tool_registered(pilot_spec.clone(), tools, tool_offsets);
+                            let (p_rpm, p_feed, p_peck) = pilot_drill_cutting_params(
+                                d_pilot,
+                                pilot_spec.tool_material.as_deref(),
+                                material,
+                                tip_depth,
+                            );
+                            for &[x, y] in &unpiloted {
+                                drilled_xy.push((x, y, d_pilot));
+                            }
+                            out.push(ClearncMillingOp::DrillCycle {
+                                op_kind: "drill".to_string(),
+                                tool: pilot_key,
+                                rpm: p_rpm,
+                                feed_mm_min: p_feed,
+                                z_start,
+                                z_end: round4(z_start - tip_depth),
+                                peck_mm: p_peck,
+                                pitch_mm: None,
+                                points: unpiloted,
+                                dwell_s: None,
+                                through: None,
+                            });
+                            pilot_dia_mm = Some(d_pilot);
+                        }
+                    }
+                }
+                for &[x, y] in &points {
+                    drilled_xy.push((x, y, bore_dia_mm));
+                }
+                out.push(ClearncMillingOp::HelicalBore {
+                    tool,
+                    rpm,
+                    feed_mm_min,
+                    bore_dia_mm,
+                    pilot_dia_mm,
+                    z_start,
+                    z_end,
+                    step_down_mm,
+                    through,
+                    flat_bottom,
+                    finish_only,
+                    points,
+                });
+            }
+            ClearncMillingOp::PolygonPocket {
+                ref tool,
+                z_start,
+                z_end,
+                ref contour,
+                ref islands,
+                ..
+            } if islands.is_empty() && (z_start - z_end).abs() >= 5.0 && contour.len() >= 3 => {
+                // Narrow closed slot entry pilot (MOCHA Lesson #4): when cutter diameter exceeds
+                // 70% of slot width, pre-drill an open-air entry pilot at the slot center.
+                let tdia = tools
+                    .iter()
+                    .find(|t| t.key == *tool)
+                    .map(|t| t.dia_mm)
+                    .unwrap_or(0.0);
+                if tdia > 0.0 {
+                    if let Some((x0, x1, y0, y1)) = contour_bounds_xy(contour) {
+                        let w = x1 - x0;
+                        let h = y1 - y0;
+                        let min_span = w.min(h);
+                        let max_span = w.max(h);
+                        let cx = round4((x0 + x1) * 0.5);
+                        let cy = round4((y0 + y1) * 0.5);
+                        let already_piloted = drilled_xy.iter().any(|&(dx, dy, dd)| {
+                            (dx - cx).hypot(dy - cy) < 0.35 && dd >= tdia * 0.80
+                        });
+                        if !already_piloted
+                            && tdia > 0.70 * min_span
+                            && max_span >= min_span * 1.15
+                            && point_in_polygon_2d(cx, cy, contour)
+                        {
+                            let min_pilot = tdia * 0.85;
+                            let max_pilot = min_span - 0.50;
+                            // Treat pocket bottom as flat so drill cone never gouges below z_end.
+                            if let Some((pilot_spec, tip_depth)) =
+                                pick_pilot_drill(min_pilot, max_pilot, z_start, z_end, true)
+                            {
+                                let d_pilot = pilot_spec.dia_mm;
+                                if let Some(sp) = &spot_spec {
+                                    if !spotted_xy
+                                        .iter()
+                                        .any(|&(sx, sy)| (sx - cx).hypot(sy - cy) < 0.25)
+                                    {
+                                        let spot_key =
+                                            ensure_tool_registered(sp.clone(), tools, tool_offsets);
+                                        let spot_half =
+                                            (sp.tip_angle_deg.unwrap_or(120.0) * 0.5).to_radians();
+                                        let spot_d = ((d_pilot * 0.42) / spot_half.tan().max(0.2))
+                                            .clamp(0.8, 2.2);
+                                        let (s_rpm, s_feed) =
+                                            spot_drill_cutting_params(sp.dia_mm, material);
+                                        spotted_xy.push((cx, cy));
+                                        out.push(ClearncMillingOp::DrillCycle {
+                                            op_kind: "spot_drill".to_string(),
+                                            tool: spot_key,
+                                            rpm: s_rpm,
+                                            feed_mm_min: s_feed,
+                                            z_start,
+                                            z_end: round4(z_start - spot_d),
+                                            peck_mm: None,
+                                            pitch_mm: None,
+                                            points: vec![[cx, cy]],
+                                            dwell_s: None,
+                                            through: None,
+                                        });
+                                    }
+                                }
+                                let pilot_key =
+                                    ensure_tool_registered(pilot_spec.clone(), tools, tool_offsets);
+                                let (p_rpm, p_feed, p_peck) = pilot_drill_cutting_params(
+                                    d_pilot,
+                                    pilot_spec.tool_material.as_deref(),
+                                    material,
+                                    tip_depth,
+                                );
+                                drilled_xy.push((cx, cy, d_pilot));
+                                out.push(ClearncMillingOp::DrillCycle {
+                                    op_kind: "drill".to_string(),
+                                    tool: pilot_key,
+                                    rpm: p_rpm,
+                                    feed_mm_min: p_feed,
+                                    z_start,
+                                    z_end: round4(z_start - tip_depth),
+                                    peck_mm: p_peck,
+                                    pitch_mm: None,
+                                    points: vec![[cx, cy]],
+                                    dwell_s: None,
+                                    through: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                out.push(op);
+            }
+            other => out.push(other),
         }
     }
     out
@@ -7051,6 +8059,179 @@ mod tests {
             outcome.ok,
             "universal phase 1 compile failed: validation={} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.replay
+        );
+    }
+
+    #[test]
+    fn phase4_helical_bore_emits_pilot_drill_and_blind_flat_bottom_guard() {
+        let mut tools = vec![ClearncMillToolSpec {
+            key: "t04_flat_end_mill_6".into(),
+            catalog_id: "EM-6".into(),
+            label: "6mm End Mill".into(),
+            clearnc_type: "flat_end_mill".into(),
+            dia_mm: 6.0,
+            flutes: 3,
+            flute_len_mm: 20.0,
+            reach_mm: 40.0,
+            corner_rad_mm: None,
+            tip_angle_deg: None,
+            pitch_mm: None,
+            teeth: None,
+            neck_dia_mm: None,
+            comp_mode: Some("wear".into()),
+            tool_material: Some("carbide".into()),
+            shank_dia_mm: Some(6.0),
+            holder_dia_mm: Some(32.0),
+            tip_rad_mm: None,
+            depth_ref: None,
+            max_step_over_pct: None,
+            center_cutting: true,
+            offset: ClearncToolOffset {
+                tool_number: 4,
+                length_offset: 4,
+                diameter_offset: 4,
+                pocket: Some(4),
+            },
+        }];
+        let mut offsets = BTreeMap::new();
+        offsets.insert("t04_flat_end_mill_6".into(), tools[0].offset.clone());
+        let state = json!({
+            "plan_cutters": [
+                {
+                    "assembly_id": "SD-8",
+                    "name": "8mm 90deg Spot Drill",
+                    "category": "spot_drill",
+                    "diameter_mm": 8.0,
+                    "angle_deg": 90.0,
+                    "flute_length_mm": 18.0,
+                    "reach_mm": 42.0,
+                    "tool_number": 8
+                },
+                {
+                    "assembly_id": "DR-6.8",
+                    "name": "6.8mm Carbide Drill",
+                    "category": "drill_bit",
+                    "diameter_mm": 6.8,
+                    "angle_deg": 118.0,
+                    "flute_length_mm": 42.0,
+                    "reach_mm": 60.0,
+                    "tool_material": "carbide",
+                    "tool_number": 10
+                }
+            ]
+        });
+        let ops = vec![ClearncMillingOp::HelicalBore {
+            tool: "t04_flat_end_mill_6".into(),
+            rpm: 6000,
+            feed_mm_min: 600.0,
+            bore_dia_mm: 10.0,
+            pilot_dia_mm: None,
+            z_start: 0.0,
+            z_end: -10.0,
+            step_down_mm: 2.0,
+            through: false,
+            flat_bottom: true,
+            finish_only: false,
+            points: vec![[20.0, 15.0], [-20.0, 15.0]],
+        }];
+        let wh = ClearncMillWorkholding {
+            vise: Some(ClearncViseSpec {
+                jaw_grip_z_mm: -12.0,
+                parallels_mm: Some(32.0),
+            }),
+            clamps: Vec::new(),
+            work_offset: "G54".into(),
+            g52_shift_mm: None,
+            datum_lines: Vec::new(),
+        };
+        let safety = ClearncMillSafety {
+            retract_z_mm: 50.0,
+            optional_stop: false,
+            max_drill_tip_z_mm: None,
+        };
+        let out = insert_pilot_drills_for_setup(
+            ops,
+            &mut tools,
+            &mut offsets,
+            &state,
+            "AL6061-T6",
+            &wh,
+            [120.0, 100.0, 20.0],
+            &safety,
+        );
+        assert_eq!(out.len(), 3, "expected spot_drill -> pilot drill -> bore");
+        match &out[0] {
+            ClearncMillingOp::DrillCycle { op_kind, points, .. } => {
+                assert_eq!(op_kind, "spot_drill");
+                assert_eq!(points.len(), 2);
+            }
+            other => panic!("expected spot_drill, got {other:?}"),
+        }
+        match &out[1] {
+            ClearncMillingOp::DrillCycle { op_kind, z_end, .. } => {
+                assert_eq!(op_kind, "drill");
+                assert!(
+                    *z_end >= -9.80 - 1e-4,
+                    "blind flat-bottom pilot tip ({z_end}) must stop >= 0.20mm above floor (-10.0)"
+                );
+            }
+            other => panic!("expected pilot drill, got {other:?}"),
+        }
+        match &out[2] {
+            ClearncMillingOp::HelicalBore { pilot_dia_mm, .. } => {
+                assert_eq!(*pilot_dia_mm, Some(6.8));
+            }
+            other => panic!("expected HelicalBore with pilot_dia=6.8, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase4_deflection_safe_even_z_caps_high_ld_endmill_without_sliver() {
+        let long_6mm = ClearncMillToolSpec {
+            key: "t04_flat_end_mill_6".into(),
+            catalog_id: "EM-6".into(),
+            label: "6mm End Mill".into(),
+            clearnc_type: "flat_end_mill".into(),
+            dia_mm: 6.0,
+            flutes: 3,
+            flute_len_mm: 20.0,
+            reach_mm: 40.0,
+            corner_rad_mm: None,
+            tip_angle_deg: None,
+            pitch_mm: None,
+            teeth: None,
+            neck_dia_mm: None,
+            comp_mode: Some("wear".into()),
+            tool_material: Some("carbide".into()),
+            shank_dia_mm: Some(6.0),
+            holder_dia_mm: Some(32.0),
+            tip_rad_mm: None,
+            depth_ref: None,
+            max_step_over_pct: None,
+            center_cutting: true,
+            offset: ClearncToolOffset {
+                tool_number: 4,
+                length_offset: 4,
+                diameter_offset: 4,
+                pocket: Some(4),
+            },
+        };
+        // Previously 193 um Risk at ap=3.0mm slotting in AL6061-T6; must cap cleanly & divide 12mm evenly.
+        let sd = deflection_safe_even_step_down_mm(
+            12.0,
+            3.0,
+            &long_6mm,
+            6.0,
+            8000,
+            1200.0,
+            "AL6061-T6",
+            false,
+        );
+        assert!(sd < 1.5, "high L/D 6mm slotting step_down must be derated, got {sd}");
+        let passes = 12.0 / sd;
+        assert!(
+            (passes - passes.round()).abs() < 1e-3,
+            "step_down ({sd}) must divide 12.0mm evenly (passes={passes})"
         );
     }
 }

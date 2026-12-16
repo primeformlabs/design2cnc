@@ -605,6 +605,7 @@ pub struct _HeightMap {
     pub heights: Grid,
     pub cell: f64,
     pub coarse: Grid,
+    pub top_z: f64,
     _filtered: RefCell<HashMap<((i64, i64), bool), Rc<Grid>>>,
 }
 
@@ -615,9 +616,14 @@ impl _HeightMap {
         let rows = heights.rows.div_ceil(block) * block;
         let cols = heights.cols.div_ceil(block) * block;
         let mut padded = Grid::full(rows, cols, f64::NEG_INFINITY);
+        let mut top_z = f64::NEG_INFINITY;
         for r in 0..heights.rows {
             for c in 0..heights.cols {
-                padded.data[r * cols + c] = heights.at(r, c);
+                let h = heights.at(r, c);
+                padded.data[r * cols + c] = h;
+                if h.is_finite() && h > top_z {
+                    top_z = h;
+                }
             }
         }
         let mut coarse = Grid::full(rows / block, cols / block, f64::NEG_INFINITY);
@@ -627,7 +633,7 @@ impl _HeightMap {
                 coarse.data[slot] = np_max2(coarse.data[slot], padded.at(r, c));
             }
         }
-        _HeightMap { axes, origin, heights, cell, coarse, _filtered: RefCell::new(HashMap::new()) }
+        _HeightMap { axes, origin, heights, cell, coarse, top_z, _filtered: RefCell::new(HashMap::new()) }
     }
 
     // py: backend/app/services/milling_surface_finish.py::_HeightMap._window @ 6603b265ef7c
@@ -927,8 +933,22 @@ pub fn _facts(
             let reached: Vec<bool> = (0..blocked.len()).map(|i| facing[i] && (!blocked[i] || corner[i])).collect();
             let holder_radius = holders.iter().find(|(r, _)| *r == radius).map(|(_, h)| *h).unwrap_or(f64::NAN);
             let holder = heights.highest(&plane, holder_radius + HOLDER_CLEARANCE_MM, true);
-            let needed: Vec<f64> =
-                holder.iter().zip(&centres).map(|(h, c)| np_max2(*h, c[2]) - (c[2] - radius)).collect();
+            // Include the setup's global part/stock top (`heights.top_z`) so tall stepped/L-bracket
+            // parts never under-report reach on a low leg lying far below the setup's stock top
+            // (prevents CNC-M05 / CNC-SIM03 holder collisions when plunging past un-roughed stock).
+            let needed: Vec<f64> = holder
+                .iter()
+                .zip(&centres)
+                .map(|(h, c)| {
+                    let local_top = np_max2(*h, c[2]);
+                    let effective_top = if heights.top_z.is_finite() {
+                        np_max2(local_top, heights.top_z)
+                    } else {
+                        local_top
+                    };
+                    effective_top - (c[2] - radius)
+                })
+                .collect();
             let picked: Vec<f64> = (0..reached.len()).filter(|i| reached[*i]).map(|i| needed[i]).collect();
             rows.push(RadiusRow {
                 radius_mm: radius,

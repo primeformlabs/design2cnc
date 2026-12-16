@@ -561,6 +561,26 @@ fn run_milling_oneshot(
             }
         }
     }
+    // Surface incomplete or zero-face finished-part verification (primeformlabs/design2cnc#1)
+    // so an unverified milling plan never silently appears clean.
+    if let Some(fpc) = planned.program.get("finished_part_check") {
+        let fpc_status = fpc.get("status").and_then(Value::as_str).unwrap_or("");
+        let checked_faces = fpc
+            .get("checked_faces")
+            .or_else(|| fpc.get("faces"))
+            .and_then(Value::as_u64);
+        if fpc_status == "not_checked" {
+            let reason = fpc
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("finished-part geometry check was skipped");
+            warnings.push(format!("Finished-part check not_checked: {reason}"));
+        } else if fpc_status == "fail" {
+            warnings.push("Finished-part check reported uncut or mismatched faces.".to_string());
+        } else if checked_faces == Some(0) {
+            warnings.push("Finished-part check verified 0 faces.".to_string());
+        }
+    }
 
     let cad_mesh = if req.include_cad_mesh {
         let (frame, conv) = if plan.op1_transform.is_some() {
