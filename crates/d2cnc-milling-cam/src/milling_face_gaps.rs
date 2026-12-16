@@ -1121,13 +1121,15 @@ pub fn side_extruded_steps(
     Ok(operations)
 }
 
-/// Plan bull-nose (`corner_radius_end_mill`) floor-to-wall internal fillet and corner-blend operations
-/// (`operation_type: "turned_profile"`, `approach: "side_profile"`, `bull_nose_fillet: true`, `gap_step: true`).
+/// Plan bull-nose (`corner_radius_end_mill`) and ball-nose (`ball_end_mill`) floor-to-wall internal
+/// fillet and corner-blend operations (`operation_type: "turned_profile"`, `approach: "side_profile"`,
+/// `bull_nose_fillet: true`, `gap_step: true`).
 ///
-/// For any unmade internal cylindrical fillet whose axis lies parallel to a floor plane (e.g. a long `R2 mm`
-/// gusset-to-flange fillet that is 70–120 mm along its cylinder axis, unreachable axially by a Ø4 mm end mill,
-/// yet only 40 mm deep perpendicular to the gusset floor from `±Y`), checks real perpendicular approach access,
-/// opposing-wall clearance, exact `corner_radius_mm` match, and real tool `reach_mm`.
+/// For any unmade internal cylindrical fillet whose axis lies parallel to a floor plane (e.g. a long
+/// `R1.2 mm` open step fillet 25–40 mm along its axis yet only 12–15 mm deep from the open face, or
+/// an `R2 mm` gusset-to-flange fillet), checks real perpendicular approach access, opposing-wall
+/// clearance, exact or multi-pass cusp-swept corner/ball radius (`0.05 < cr <= r + 0.1`), and real
+/// tool `reach_mm`.
 ///
 /// Also detects adjacent floor-to-wall corner-blend torus patches (`freeform` / `torus` faces connecting two
 /// orthogonal floor fillets around an internal wall-to-wall corner cylinder of radius `R_wall`) and strictly
@@ -1144,23 +1146,38 @@ pub fn bull_nose_fillet_steps(
     let Some(cutters) = cutters else {
         return Ok(vec![]);
     };
-    let bull_mills: Vec<Value> = cutters
-        .iter()
-        .filter(|c| {
-            if !is_dict(c) {
-                return false;
+    let effective_fillet_radius = |c: &Value| -> Option<(f64, bool)> {
+        if !is_dict(c) {
+            return None;
+        }
+        let cat = get_str(c, "category").unwrap_or("");
+        let d = _number(get(c, "diameter_mm")).unwrap_or(0.0);
+        if d <= 0.1 {
+            return None;
+        }
+        if cat == "ball_end_mill" {
+            let cr = _number(get(c, "corner_radius_mm"))
+                .filter(|v| *v > 0.05)
+                .unwrap_or(d / 2.0);
+            if cr > 0.05 {
+                return Some((cr, true));
             }
-            let cat = get_str(c, "category").unwrap_or("");
-            let cr = _number(get(c, "corner_radius_mm")).unwrap_or(0.0);
-            let d = _number(get(c, "diameter_mm")).unwrap_or(0.0);
-            (cat == "corner_radius_end_mill" || (cat == "end_mill" && cr > 0.05))
-                && d > 0.0
-                && cr > 0.05
-                && 2.0 * cr < d - 1e-6
-        })
-        .cloned()
+            return None;
+        }
+        let cr = _number(get(c, "corner_radius_mm")).unwrap_or(0.0);
+        if (cat == "corner_radius_end_mill" || (cat == "end_mill" && cr > 0.05))
+            && cr > 0.05
+            && 2.0 * cr < d - 1e-6
+        {
+            return Some((cr, false));
+        }
+        None
+    };
+    let fillet_mills: Vec<(Value, f64, bool)> = cutters
+        .iter()
+        .filter_map(|c| effective_fillet_radius(c).map(|(cr, is_ball)| (c.clone(), cr, is_ball)))
         .collect();
-    if bull_mills.is_empty() || candidate_face_ids.is_empty() {
+    if fillet_mills.is_empty() || candidate_face_ids.is_empty() {
         return Ok(vec![]);
     }
 
@@ -1285,24 +1302,9 @@ pub fn bull_nose_fillet_steps(
                 continue;
             }
 
-            // Check unobstructed approach along `(ax_app, app_sign)` into open air beside the fillet.
-            let (u_name, v_name) = call_transverse(ax_app)?;
-            let sample_cyl = (cyl_min + cyl_max) / 2.0;
-            let sample_wall = wall_coord + wall_sign * (r + 0.5);
-            let sample_u = if u_name == ax_cyl { sample_cyl } else { sample_wall };
-            let sample_v = if v_name == ax_cyl { sample_cyl } else { sample_wall };
-            let blocked = crate::milling_setup_plan::path_blocked(
-                &square_plane_refs,
-                ax_app,
-                app_sign as i64,
-                floor_coord + (app_sign as f64) * (r + 0.5),
-                &[(sample_u, sample_v)],
-            )?;
-            if blocked {
-                continue;
-            }
-
-            // Check lateral clearance to any opposing wall facing back toward the fillet.
+            // Compute lateral clearance to any opposing wall facing back toward the fillet BEFORE
+            // sampling for vertical obstructions so narrow channels (e.g. 4–5 mm wide) clamp their
+            // probe point safely inside the open channel instead of stepping into the opposing wall.
             let app_span = (pmin(floor_coord, entry_coord), pmax(floor_coord, entry_coord));
             let mut clear_width = f64::INFINITY;
             for p in &square_planes {
@@ -1326,13 +1328,40 @@ pub fn bull_nose_fillet_steps(
                 }
             }
 
+            // Check unobstructed straight-down approach along `(ax_app, app_sign)` both directly above
+            // the fillet arc and in the open air beside the fillet (clamped to `clear_width / 2.0`).
+            let (u_name, v_name) = call_transverse(ax_app)?;
+            let sample_cyl = (cyl_min + cyl_max) / 2.0;
+            let sample_offset = pmin(r + 0.5, clear_width / 2.0);
+            let mut sample_pts: Vec<(f64, f64)> = Vec::with_capacity(2);
+            let push_sample = |pts: &mut Vec<(f64, f64)>, wall_pos: f64| {
+                let su = if u_name == ax_cyl { sample_cyl } else { wall_pos };
+                let sv = if v_name == ax_cyl { sample_cyl } else { wall_pos };
+                pts.push((su, sv));
+            };
+            push_sample(&mut sample_pts, wall_coord + wall_sign * sample_offset);
+            let arc_offset = pmin(r * 0.5, clear_width / 2.0);
+            if arc_offset > 0.1 && (arc_offset - sample_offset).abs() > 0.05 {
+                push_sample(&mut sample_pts, wall_coord + wall_sign * arc_offset);
+            }
+            let blocked = crate::milling_setup_plan::path_blocked(
+                &square_plane_refs,
+                ax_app,
+                app_sign as i64,
+                floor_coord + (app_sign as f64) * 0.1,
+                &sample_pts,
+            )?;
+            if blocked {
+                continue;
+            }
+
             let selector = format!("{}{}", if app_sign > 0 { ">" } else { "<" }, ax_app.to_uppercase());
-            // Check whether ANY bull-nose cutter matches this radius & reach (we still keep the
-            // best approach for corner-blend diagnostics even if only some radii reach).
-            let any_tool = bull_mills.iter().any(|m| {
-                let cr = _number(get(m, "corner_radius_mm")).unwrap_or(0.0);
+            // Check whether ANY bull-nose or ball-nose cutter matches this radius (`0.05 < cr <= r + 0.1`),
+            // opposing-wall clearance (`d <= clear_width + 0.05`), and real flute/reach (`fits`).
+            let any_tool = fillet_mills.iter().any(|(m, cr, _)| {
                 let d = _number(get(m, "diameter_mm")).unwrap_or(0.0);
-                (cr - r).abs() <= 0.1
+                *cr > 0.05
+                    && *cr <= r + 0.1
                     && d <= clear_width + 0.05
                     && crate::milling_end_mill_rule::fits(m, 0.0, Some(depth_mm), None)
             });
@@ -1504,26 +1533,15 @@ pub fn bull_nose_fillet_steps(
     let mut operations: Vec<Value> = Vec::new();
     let mut op_counter: usize = 0;
 
-    let pick_bull_nose = |r_fillet: f64, depth_mm: f64, max_diam: f64| -> ScResult<Option<Value>> {
-        let fitting: Vec<Value> = bull_mills
-            .iter()
-            .filter(|m| {
-                let cr = _number(get(m, "corner_radius_mm")).unwrap_or(0.0);
-                let d = _number(get(m, "diameter_mm")).unwrap_or(0.0);
-                (cr - r_fillet).abs() <= 0.1
-                    && d <= max_diam + 0.05
-                    && crate::milling_end_mill_rule::fits(m, 0.0, Some(depth_mm), None)
-            })
-            .cloned()
-            .collect();
-        if fitting.is_empty() {
+    let choose_from_tier = |tier: Vec<Value>, depth_mm: f64| -> ScResult<Option<Value>> {
+        if tier.is_empty() {
             return Ok(None);
         }
-        if let Some(best) = call_best_cutter(&fitting, material, pmax(depth_mm, 0.001))? {
+        if let Some(best) = call_best_cutter(&tier, material, pmax(depth_mm, 0.001))? {
             return Ok(Some(best));
         }
         // Fallback: prefer owned, then largest rigid diameter that fits.
-        let mut sorted = fitting;
+        let mut sorted = tier;
         sorted.sort_by(|a, b| {
             let ao = get_str(a, "source") == Some("catalogue");
             let bo = get_str(b, "source") == Some("catalogue");
@@ -1532,6 +1550,173 @@ pub fn bull_nose_fillet_steps(
             ao.cmp(&bo).then_with(|| PyFloat(bd).cmp(&PyFloat(ad)))
         });
         Ok(sorted.into_iter().next())
+    };
+
+    // 4-tier fillet cutter selection:
+    // 1. Exact bull-nose (`|cr - r| <= 0.1`) — single-pass rigid form cut.
+    // 2. Exact ball-nose (`|d/2 - r| <= 0.1`) — single-pass exact radius cut.
+    // 3. Multi-pass bull-nose (`0.05 < cr < r - 0.1`) — largest available `cr <= r` tier first
+    //    (fewest cusp passes, e.g. Ø6/Ø8/Ø10 R1.0 for R1.2 open steps, Ø4 R0.5 long for 5 mm channels).
+    // 4. Multi-pass ball-nose (`0.05 < d/2 < r - 0.1`) — largest available `d` tier first
+    //    (e.g. Ø2 4D/6D long-neck ball nose for ultra-narrow channels or non-ferrous material groups).
+    let pick_fillet_cutter = |r_fillet: f64, depth_mm: f64, max_diam: f64| -> ScResult<Option<(Value, f64, bool)>> {
+        let fitting: Vec<&(Value, f64, bool)> = fillet_mills
+            .iter()
+            .filter(|(m, cr, _)| {
+                let d = _number(get(m, "diameter_mm")).unwrap_or(0.0);
+                *cr > 0.05
+                    && *cr <= r_fillet + 0.1
+                    && d <= max_diam + 0.05
+                    && crate::milling_end_mill_rule::fits(m, 0.0, Some(depth_mm), None)
+            })
+            .collect();
+        if fitting.is_empty() {
+            return Ok(None);
+        }
+        // Tier 1: Exact bull-nose match.
+        let exact_bull: Vec<Value> = fitting
+            .iter()
+            .filter(|(_, cr, is_ball)| !*is_ball && (*cr - r_fillet).abs() <= 0.1)
+            .map(|(m, _, _)| m.clone())
+            .collect();
+        if let Some(best) = choose_from_tier(exact_bull, depth_mm)? {
+            let cr = effective_fillet_radius(&best).map(|(c, _)| c).unwrap_or(r_fillet);
+            return Ok(Some((best, cr, false)));
+        }
+        // Tier 2: Exact ball-nose match.
+        let exact_ball: Vec<Value> = fitting
+            .iter()
+            .filter(|(_, cr, is_ball)| *is_ball && (*cr - r_fillet).abs() <= 0.1)
+            .map(|(m, _, _)| m.clone())
+            .collect();
+        if let Some(best) = choose_from_tier(exact_ball, depth_mm)? {
+            let cr = effective_fillet_radius(&best).map(|(c, _)| c).unwrap_or(r_fillet);
+            return Ok(Some((best, cr, true)));
+        }
+        // Tier 3: Multi-pass bull-nose (prefer largest `cr <= r` tier first).
+        let multi_bull: Vec<&(Value, f64, bool)> = fitting
+            .iter()
+            .copied()
+            .filter(|(_, _, is_ball)| !*is_ball)
+            .collect();
+        if !multi_bull.is_empty() {
+            let max_cr = multi_bull.iter().map(|(_, cr, _)| *cr).fold(0.0_f64, pmax);
+            let best_cr_tier: Vec<Value> = multi_bull
+                .iter()
+                .filter(|(_, cr, _)| (max_cr - *cr).abs() <= 0.01)
+                .map(|(m, _, _)| m.clone())
+                .collect();
+            if let Some(best) = choose_from_tier(best_cr_tier, depth_mm)? {
+                let cr = effective_fillet_radius(&best).map(|(c, _)| c).unwrap_or(max_cr);
+                return Ok(Some((best, cr, false)));
+            }
+        }
+        // Tier 4: Multi-pass ball-nose (prefer largest `cr = d/2 <= r` tier first).
+        let multi_ball: Vec<&(Value, f64, bool)> = fitting
+            .iter()
+            .copied()
+            .filter(|(_, _, is_ball)| *is_ball)
+            .collect();
+        if !multi_ball.is_empty() {
+            let max_cr = multi_ball.iter().map(|(_, cr, _)| *cr).fold(0.0_f64, pmax);
+            let best_cr_tier: Vec<Value> = multi_ball
+                .iter()
+                .filter(|(_, cr, _)| (max_cr - *cr).abs() <= 0.01)
+                .map(|(m, _, _)| m.clone())
+                .collect();
+            if let Some(best) = choose_from_tier(best_cr_tier, depth_mm)? {
+                let cr = effective_fillet_radius(&best).map(|(c, _)| c).unwrap_or(max_cr);
+                return Ok(Some((best, cr, true)));
+            }
+        }
+        Ok(None)
+    };
+
+    // Cusp-height pass count over a 90° concave fillet arc of radius `r_fillet` swept by a cutter
+    // of corner/ball radius `cr` (target cusp `h_cusp <= 0.01 mm`: `h ≈ r*(r - cr)/(8*cr) * dtheta^2`).
+    let fillet_pass_count = |r_fillet: f64, cr: f64| -> i64 {
+        if cr >= r_fillet - 0.1 || cr <= 1e-6 {
+            return 1;
+        }
+        let h_cusp = 0.01_f64;
+        let dr = (r_fillet - cr).max(1e-6);
+        let d_theta = (8.0 * h_cusp * cr / (r_fillet * dr)).sqrt();
+        if d_theta <= 1e-6 {
+            return 64;
+        }
+        ((std::f64::consts::FRAC_PI_2 / d_theta).ceil() as i64).clamp(2, 64)
+    };
+
+    let build_fillet_op = |op_counter: usize,
+                           gkey: &GroupKey,
+                           r_fillet: f64,
+                           r_txt: &str,
+                           max_depth: f64,
+                           feature_ids: Vec<String>,
+                           total_outline: f64,
+                           total_vol: f64,
+                           tool: &Value,
+                           tool_cr: f64,
+                           is_ball: bool|
+     -> ScResult<Value> {
+        let tool_d = _number(get(tool, "diameter_mm")).unwrap_or(0.0);
+        let d_txt = sc_py::py_format("g", py_round(tool_d, 2))?;
+        let cr_txt = sc_py::py_format("g", py_round(tool_cr, 2))?;
+        let plural = if feature_ids.len() == 1 { "" } else { "s" };
+        let n_passes = fillet_pass_count(r_fillet, tool_cr);
+        let scaled_outline = total_outline * (n_passes as f64);
+        let label = if is_ball {
+            format!("Cut the R{r_txt} mm floor fillet{plural} with the Ø{d_txt} mm ball end mill")
+        } else {
+            format!("Cut the R{r_txt} mm floor fillet{plural} with the Ø{d_txt} mm R{cr_txt} mm corner-radius end mill")
+        };
+        let description = if n_passes > 1 {
+            if is_ball {
+                format!(
+                    "Multi-pass cusp-controlled ({n_passes} passes) floor-to-wall internal fillet sweep with a ball end mill."
+                )
+            } else {
+                format!(
+                    "Multi-pass cusp-controlled ({n_passes} passes) floor-to-wall internal fillet sweep with a corner-radius (bull-nose) end mill."
+                )
+            }
+        } else if is_ball {
+            "Sweep the floor-to-wall internal fillet with a matching ball end mill.".to_string()
+        } else {
+            "Sweep the floor-to-wall internal fillet with a matching corner-radius (bull-nose) end mill.".to_string()
+        };
+        let mut params = json!({
+            "gap_step": true,
+            "approach": "side_profile",
+            "bull_nose_fillet": true,
+            "axis": gkey.app_axis,
+            "face_selector": gkey.selector,
+            "depth": num_f(py_round(max_depth, 4)),
+            "max_depth": num_f(py_round(max_depth, 4)),
+            "length": num_f(py_round(r_fillet, 4)),
+            "corner_radius_mm": num_f(py_round(r_fillet, 4)),
+            "tool_corner_radius_mm": num_f(py_round(tool_cr, 4)),
+            "fillet_passes": n_passes,
+            "outline_mm": num_f(py_round(pmax(scaled_outline, 1.0), 4)),
+            "volume_mm3": num_f(py_round(pmax(total_vol, 1.0), 3)),
+            "tool": call_hole_tool(tool),
+            "faces": feature_ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+        });
+        let regions = surface_regions(&params, &face_values, stock, dims)?;
+        params["regions"] = Value::Array(regions);
+        Ok(plan_operation(
+            &format!("op57_bull_nose_fillet_{:02}", op_counter),
+            57,
+            "turned_profile",
+            &label,
+            &description,
+            "exact",
+            feature_ids.into_iter().map(Value::String).collect(),
+            params,
+            "ready",
+            "formula",
+            "bull_nose_fillet_formula",
+        ))
     };
 
     for (gkey, fillets) in groups {
@@ -1549,8 +1734,8 @@ pub fn bull_nose_fillet_steps(
 
         let r_txt = sc_py::py_format("g", py_round(r_fillet, 2))?;
 
-        // First try a single bull-nose that cuts BOTH the straight fillets and any attached corner blends.
-        if let Some(tool) = pick_bull_nose(r_fillet, max_depth, combined_max_d)? {
+        // First try a single bull-nose/ball-nose that cuts BOTH the straight fillets and any attached corner blends.
+        if let Some((tool, tool_cr, is_ball)) = pick_fillet_cutter(r_fillet, max_depth, combined_max_d)? {
             op_counter += 1;
             let mut feature_ids: Vec<String> = fillets.iter().map(|f| f.face_id.clone()).collect();
             let mut total_outline: f64 = fillets.iter().map(|f| f.span_mm).sum();
@@ -1562,86 +1747,44 @@ pub fn bull_nose_fillet_steps(
             }
             feature_ids.sort();
             feature_ids.dedup();
-            let tool_d = _number(get(&tool, "diameter_mm")).unwrap_or(0.0);
-            let d_txt = sc_py::py_format("g", py_round(tool_d, 2))?;
-            let plural = if feature_ids.len() == 1 { "" } else { "s" };
-            let label = format!("Cut the R{r_txt} mm floor fillet{plural} with the Ø{d_txt} mm R{r_txt} mm corner-radius end mill");
-            let mut params = json!({
-                "gap_step": true,
-                "approach": "side_profile",
-                "bull_nose_fillet": true,
-                "axis": gkey.app_axis,
-                "face_selector": gkey.selector,
-                "depth": num_f(py_round(max_depth, 4)),
-                "max_depth": num_f(py_round(max_depth, 4)),
-                "length": num_f(py_round(r_fillet, 4)),
-                "corner_radius_mm": num_f(py_round(r_fillet, 4)),
-                "outline_mm": num_f(py_round(pmax(total_outline, 1.0), 4)),
-                "volume_mm3": num_f(py_round(pmax(total_vol, 1.0), 3)),
-                "tool": call_hole_tool(&tool),
-                "faces": feature_ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
-            });
-            let regions = surface_regions(&params, &face_values, stock, dims)?;
-            params["regions"] = Value::Array(regions);
-            operations.push(plan_operation(
-                &format!("op57_bull_nose_fillet_{:02}", op_counter),
-                57,
-                "turned_profile",
-                &label,
-                "Sweep the floor-to-wall internal fillet with a matching corner-radius (bull-nose) end mill.",
-                "exact",
-                feature_ids.into_iter().map(Value::String).collect(),
-                params,
-                "ready",
-                "formula",
-                "bull_nose_fillet_formula",
-            ));
+            operations.push(build_fillet_op(
+                op_counter,
+                &gkey,
+                r_fillet,
+                &r_txt,
+                max_depth,
+                feature_ids,
+                total_outline,
+                total_vol,
+                &tool,
+                tool_cr,
+                is_ball,
+            )?);
             continue;
         }
 
-        // Otherwise, cut the straight fillets if a wider bull-nose reaches them, and emit an honest
+        // Otherwise, cut the straight fillets if a wider bull-nose/ball-nose reaches them, and emit an honest
         // unavailable corner-blend op explaining the exact diameter & reach constraint.
-        if let Some(tool) = pick_bull_nose(r_fillet, max_depth, min_clear)? {
+        if let Some((tool, tool_cr, is_ball)) = pick_fillet_cutter(r_fillet, max_depth, min_clear)? {
             op_counter += 1;
             let mut feature_ids: Vec<String> = fillets.iter().map(|f| f.face_id.clone()).collect();
             feature_ids.sort();
             feature_ids.dedup();
             let total_outline: f64 = fillets.iter().map(|f| f.span_mm).sum();
             let total_vol: f64 = fillets.iter().map(|f| f.volume_mm3).sum();
-            let tool_d = _number(get(&tool, "diameter_mm")).unwrap_or(0.0);
-            let d_txt = sc_py::py_format("g", py_round(tool_d, 2))?;
-            let plural = if feature_ids.len() == 1 { "" } else { "s" };
-            let label = format!("Cut the R{r_txt} mm floor fillet{plural} with the Ø{d_txt} mm R{r_txt} mm corner-radius end mill");
-            let mut params = json!({
-                "gap_step": true,
-                "approach": "side_profile",
-                "bull_nose_fillet": true,
-                "axis": gkey.app_axis,
-                "face_selector": gkey.selector,
-                "depth": num_f(py_round(max_depth, 4)),
-                "max_depth": num_f(py_round(max_depth, 4)),
-                "length": num_f(py_round(r_fillet, 4)),
-                "corner_radius_mm": num_f(py_round(r_fillet, 4)),
-                "outline_mm": num_f(py_round(pmax(total_outline, 1.0), 4)),
-                "volume_mm3": num_f(py_round(pmax(total_vol, 1.0), 3)),
-                "tool": call_hole_tool(&tool),
-                "faces": feature_ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
-            });
-            let regions = surface_regions(&params, &face_values, stock, dims)?;
-            params["regions"] = Value::Array(regions);
-            operations.push(plan_operation(
-                &format!("op57_bull_nose_fillet_{:02}", op_counter),
-                57,
-                "turned_profile",
-                &label,
-                "Sweep the floor-to-wall internal fillet with a matching corner-radius (bull-nose) end mill.",
-                "exact",
-                feature_ids.into_iter().map(Value::String).collect(),
-                params,
-                "ready",
-                "formula",
-                "bull_nose_fillet_formula",
-            ));
+            operations.push(build_fillet_op(
+                op_counter,
+                &gkey,
+                r_fillet,
+                &r_txt,
+                max_depth,
+                feature_ids,
+                total_outline,
+                total_vol,
+                &tool,
+                tool_cr,
+                is_ball,
+            )?);
         }
 
         if !blends.is_empty() {

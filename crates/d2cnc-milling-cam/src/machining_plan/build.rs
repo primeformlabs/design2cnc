@@ -339,7 +339,7 @@ impl MachiningGeometryPlanBuilder {
                 set(&mut geometry, feature_key, value);
             }
         }
-        let geometry = geometry;
+        let mut geometry = geometry;
         let mf = &machining_features;
 
         let mut stock = _stock_dimensions(body, &geometry, &cfg, &dims);
@@ -691,6 +691,90 @@ impl MachiningGeometryPlanBuilder {
             });
             !has_reachable_annular_floor
         });
+        // Stale/cached `through_countersink` hole records whose conical face has a non-standard angle
+        // or diameter with no matching chamfer mill (e.g. a 73.7° revolved cavity frustum like
+        // PT-013367 F13, d2o#2327) must NOT stay as fake holes/countersinks — drop them here so
+        // their cone faces flow cleanly into 3D ball-nose surface finishing instead of emitting an
+        // orphan unavailable `op25_countersinks` op.
+        if let Some(cutters) = milling_cutters {
+            let mut dropped_csk_faces: IndexSet<String> = IndexSet::new();
+            let mut retained_holes: Vec<Value> = Vec::with_capacity(all_holes.len());
+            for hole in all_holes {
+                if get_str(&hole, "source") != Some("through_countersink") {
+                    retained_holes.push(hole);
+                    continue;
+                }
+                let mut fids: Vec<String> = as_list(get(&hole, "source_face_ids"))
+                    .iter()
+                    .filter(|v| truthy(v))
+                    .map(py_str)
+                    .collect();
+                if fids.is_empty() {
+                    if let Some(fid) = get_str(&hole, "face_id").filter(|s| !s.is_empty()) {
+                        fids.push(fid.to_string());
+                    }
+                }
+                let matched_cone = fids.iter().find_map(|fid| {
+                    part_faces
+                        .iter()
+                        .find(|pf| is_dict(pf) && py_str(get(pf, "id")) == *fid && get_str(pf, "type") == Some("cone"))
+                });
+                let unchamferable = if let Some(pf) = matched_cone {
+                    let ag = get(pf, "analytic_geometry");
+                    let minor_d = _number(get(ag, "minor_diameter_mm"))
+                        .or_else(|| _number(get(&hole, "diameter")))
+                        .unwrap_or(0.0);
+                    let major_d = _number(get(ag, "major_diameter_mm")).unwrap_or(minor_d);
+                    let angle_deg = _number(get(ag, "included_angle_deg"))
+                        .or_else(|| _number(get(pf, "angle")))
+                        .unwrap_or(90.0);
+                    if minor_d > 0.0 && major_d > minor_d {
+                        let probe = json!([{
+                            "diameter": num_f(minor_d),
+                            "countersink_diameter": num_f(major_d),
+                            "countersink_angle": num_f(angle_deg),
+                        }]);
+                        crate::milling_catalogue::countersink_cutter(&probe, Some(&cutters.items), None)?.is_none()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if unchamferable {
+                    for fid in fids {
+                        dropped_csk_faces.insert(fid);
+                    }
+                } else {
+                    retained_holes.push(hole);
+                }
+            }
+            all_holes = retained_holes;
+            if !dropped_csk_faces.is_empty() {
+                let kept: Vec<Value> = items_if_list(get(&geometry, "countersinks"))
+                    .iter()
+                    .filter(|csk| {
+                        let mut fids: Vec<String> = as_list(get(csk, "face_ids"))
+                            .iter()
+                            .filter(|v| truthy(v))
+                            .map(py_str)
+                            .collect();
+                        if fids.is_empty() {
+                            if let Some(fid) = get_str(csk, "face_id").filter(|s| !s.is_empty()) {
+                                fids.push(fid.to_string());
+                            } else if let Some(fnum) = crate::face_check::_face_number(get(csk, "id")) {
+                                fids.push(fnum);
+                            }
+                        }
+                        let linked_dropped = get_str(csk, "linked_hole_id")
+                            .is_some_and(|hid| dropped_csk_faces.contains(hid));
+                        !linked_dropped && (fids.is_empty() || !fids.iter().any(|f| dropped_csk_faces.contains(f)))
+                    })
+                    .cloned()
+                    .collect();
+                set(&mut geometry, "countersinks", Value::Array(kept));
+            }
+        }
         let candidate_holes: Vec<Value> = all_holes
             .iter()
             .filter(|hole| {
@@ -2995,6 +3079,9 @@ impl MachiningGeometryPlanBuilder {
                 grouped
             };
             for (items, tool) in batches {
+                if items.is_empty() {
+                    continue;
+                }
                 let exact = items.iter().all(|item| get_str(item, "confidence") == Some("exact"));
                 let mut params = json!({"countersinks": items, "face_selector": face});
                 if let Some(tool) = tool {

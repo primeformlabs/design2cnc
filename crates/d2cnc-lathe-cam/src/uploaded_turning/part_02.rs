@@ -726,6 +726,48 @@ pub fn apply_cutting_data(
     Ok(())
 }
 
+/// Check whether a rounded insert's cutting core angularly reaches every normal along an arc
+/// (independent of nose-radius fit or adjacent-wall clearance).
+fn _arc_core_reaches(
+    feature: &JsonMap<String, Value>,
+    nominal: &JsonMap<String, Value>,
+) -> ScResult<bool> {
+    let Some(core) = poly_from_val(nominal.get("rounded_insert_core_zr_mm")) else {
+        return Ok(false);
+    };
+    let center = feature
+        .get("center_zr_mm")
+        .and_then(Value::as_array)
+        .and_then(|a| Some((val_f64(a.first())?, val_f64(a.get(1))?)))
+        .ok_or_else(|| ScError::KeyError("center_zr_mm".to_string()))?;
+    let pts = pts_zr(feature);
+    let first = pts[0];
+    let start = (first.1 - center.1).atan2(first.0 - center.0);
+    let sweep = val_f64(feature.get("sweep_rad"))
+        .ok_or_else(|| ScError::KeyError("sweep_rad".to_string()))?;
+    let sign = if sweep > 0.0 { 1.0 } else { -1.0 };
+    let mut extrema: Vec<f64> = Vec::with_capacity(core.len() * 2);
+    for &(z, r) in &core {
+        let a = r.atan2(z);
+        extrema.push(a);
+        extrema.push(a + PI);
+    }
+    for t in angle_splits(start, sweep, &extrema)? {
+        let normal = (
+            sign * (start + sweep * t).cos(),
+            sign * (start + sweep * t).sin(),
+        );
+        let min_dot = core
+            .iter()
+            .map(|&(z, r)| normal.0 * z + normal.1 * r)
+            .fold(f64::INFINITY, f64::min);
+        if min_dot < -1e-9 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // py: lathe_cam/uploaded_turning.py::_arc_finisher_fits @ 951ebc6b60c5
 pub fn _arc_finisher_fits(
     feature: &JsonMap<String, Value>,
@@ -755,9 +797,10 @@ pub fn _arc_finisher_fits(
     let feat_r = val_f64(feature.get("radius_mm"))
         .ok_or_else(|| ScError::KeyError("radius_mm".to_string()))?;
     let radius = feat_r + sign * nose;
-    if radius < -1e-9 || (sweep < 0.0 && radius <= 1e-9) {
+    if radius < -1e-9 {
         return Ok(false);
     }
+    let radius = radius.max(0.0);
     let mut extrema: Vec<f64> = Vec::with_capacity(core.len() * 2);
     for &(z, r) in &core {
         let a = r.atan2(z);
@@ -826,7 +869,7 @@ pub fn _arc_finisher_fits(
                 let q = at(angle);
                 let t = (((q.0 - a.0) * dz + (q.1 - a.1) * dr) / length2).clamp(0.0, 1.0);
                 let nearest = (a.0 + t * dz, a.1 + t * dr);
-                if dist2(q, nearest) < nose - 1e-7 {
+                if dist2(q, nearest) < nose - 1e-5 {
                     return Ok(false);
                 }
             }
@@ -1181,6 +1224,14 @@ pub fn _external_passes(
         if rough_mode && val_f64(feature.get("sweep_rad")).is_some_and(|s| s > 0.0) {
             return Ok(true);
         }
+        if val_f64(feature.get("sweep_rad")).is_some_and(|s| s < 0.0) {
+            // Never hijack front-facing concave shoulder fillets onto the part-off blade when
+            // `od_finish` is too big (`feat_r < nose`): leave them on `od_finish` so
+            // `upgrade_or_accept_concave_fillets` can upgrade to R0.2 or cleanly accept R0.4
+            // (d2o#2332). Only fall back to the blade if the insert core cannot angularly reach
+            // the arc (e.g. back-facing concave necks behind spheres).
+            return Ok(!_arc_core_reaches(feature, &nominal)?);
+        }
         Ok(!_arc_finisher_fits(feature, features, &nominal)?)
     }
 
@@ -1202,7 +1253,11 @@ pub fn _external_passes(
                 0.0
             };
             let fr = val_f64(feature.get("radius_mm")).unwrap_or(0.0);
-            return Ok(leave.min((fr - nose) / 2.0));
+            let margin = fr - nose;
+            if margin <= leave + 1e-9 {
+                return Ok(0.0);
+            }
+            return Ok(leave.min(margin / 2.0));
         }
         Ok(leave)
     };
@@ -1500,6 +1555,15 @@ pub fn _external_passes(
                     roughed = true;
                 }
             }
+            let is_concave_arc = f.get("profile_kind").and_then(Value::as_str) == Some("arc")
+                && val_f64(f.get("sweep_rad")).is_some_and(|s| s < 0.0);
+            let eff_leave = arc_leave(f, local_finish)?;
+            if is_concave_arc && eff_leave <= 1e-9 {
+                // Skip separate chordal arc roughing when `margin = feat_r - nose <= leave`
+                // (d2o#2332): adjacent rough/cleanup passes clear bulk stock and the exact
+                // finish pass cuts the concave fillet cleanly without tiny chordal offsets.
+                continue;
+            }
             let mut ccut = task
                 .get("cutting")
                 .and_then(Value::as_object)
@@ -1545,10 +1609,7 @@ pub fn _external_passes(
                 Value::String(local_finish.to_string()),
             );
             cleanup_task.insert("start_radius_mm".to_string(), Value::from(stock_top));
-            ccut.insert(
-                "finish_allowance_mm".to_string(),
-                Value::from(arc_leave(f, local_finish)?),
-            );
+            ccut.insert("finish_allowance_mm".to_string(), Value::from(eff_leave));
             cleanup_task.insert("cutting".to_string(), Value::Object(ccut));
             let local_tool_cfg = config_tools
                 .get(local_finish)
@@ -1588,13 +1649,25 @@ pub fn _external_passes(
                 );
             }
             let endpoint = fpts[fpts.len() - 1];
-            if features.iter().any(|other| {
+            let ends_at_wall = features.iter().any(|other| {
                 let op = pts_zr(other);
                 other.get("side").and_then(Value::as_str) == Some("radial_wall")
                     && !op.is_empty()
                     && dist2(endpoint, op[0]) < 1e-7
                     && op[op.len() - 1].1 > endpoint.1 + 1e-9
-            }) {
+            });
+            let ends_at_rising_concave_arc = f.get("side").and_then(Value::as_str) == Some("od")
+                && fpts.len() == 2
+                && fpts[0].0 > fpts[1].0 + leave + 0.5
+                && features.iter().any(|other| {
+                    let op = pts_zr(other);
+                    other.get("profile_kind").and_then(Value::as_str) == Some("arc")
+                        && val_f64(other.get("sweep_rad")).is_some_and(|s| s < 0.0)
+                        && !op.is_empty()
+                        && dist2(endpoint, op[0]) < 1e-7
+                        && op[op.len() - 1].1 > endpoint.1 + 1e-9
+                });
+            if ends_at_wall || ends_at_rising_concave_arc {
                 cleanup_task.insert("end_wall_stock_leave_mm".to_string(), Value::from(leave));
             }
             let neighbours = _concave_neighbours(f, features, true, true);

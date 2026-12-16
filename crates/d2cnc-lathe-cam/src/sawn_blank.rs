@@ -15,6 +15,10 @@ use crate::second_setup::{soft_jaws, GRIP_SAFETY, POCKET_HEIGHT_SHARE, SOFT_JAW_
 // Setup 2 of a slice stops this far in front of its jaw face (step-classifier#318): the edge of a 93° insert goes
 // 0.4 mm behind its tip. An engineering value, not a machine limit.
 pub const JAW_CLEARANCE_MM: f64 = 1.0;
+// Over-turn distance behind part_min_mm into sacrificial Setup-2 waste stock when Setup 1 jaws
+// leave open air behind the part (d2o#2334). Exceeds the largest standard insert nose radius
+// (0.8 mm) so the bar-stub corner fillet sits entirely in waste stock faced off in Setup 2.
+pub const BACK_OVERTURN_MM: f64 = 1.5;
 
 pub const CAPABILITY: &str = "sawn_blank_v1";
 pub const BAR_PART_OFF: &str = "bar_part_off";
@@ -904,10 +908,31 @@ pub fn slice_layout(
     };
     let fill_end = jaw_end.max(part_min + OVERLAP_MM);
     let outside = _radius_band(features, part_min, part_min + OVERLAP_MM, "od");
+    let back_od_radius = if !outside.is_empty() && band_radius.is_none() {
+        let at_min = _radius_band(features, part_min, part_min, "od");
+        if !at_min.is_empty() {
+            Some(at_min.into_iter().fold(f64::INFINITY, f64::min))
+        } else {
+            Some(outside.iter().copied().fold(f64::INFINITY, f64::min))
+        }
+    } else {
+        None
+    };
     let back_radius = if !outside.is_empty() && band_radius.is_none() {
         outside.into_iter().fold(f64::INFINITY, f64::min) - OVERLAP_MM
     } else {
         bar_radius
+    };
+    let back_step_z = if let Some(r_od) = back_od_radius {
+        let min_step_z = jaw_end + JAW_CLEARANCE_MM;
+        let desired = (part_min - BACK_OVERTURN_MM).max(min_step_z);
+        if r_od < bar_radius - TOL && desired < part_min - OVERLAP_MM {
+            Some(desired)
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let mut layout = JsonMap::new();
@@ -926,6 +951,14 @@ pub fn slice_layout(
     );
     layout.insert("fill_end_mm".to_string(), Value::from(fill_end));
     layout.insert("back_radius_mm".to_string(), Value::from(back_radius));
+    layout.insert(
+        "back_od_radius_mm".to_string(),
+        back_od_radius.map(Value::from).unwrap_or(Value::Null),
+    );
+    layout.insert(
+        "back_step_z_mm".to_string(),
+        back_step_z.map(Value::from).unwrap_or(Value::Null),
+    );
     Ok(layout)
 }
 
@@ -1054,6 +1087,21 @@ pub fn setup1_fill(layout: &JsonMap<String, Value>) -> ScResult<Vec<(f64, f64)>>
             (z_j, r_bar),
             (z_s, r_bar),
         ])
+    } else if let (Some(z_step), Some(r_od)) = (
+        opt_f64(layout.get("back_step_z_mm")),
+        opt_f64(layout.get("back_od_radius_mm")),
+    ) {
+        let z_0 = val_f64(layout.get("part_min_mm"), "part_min_mm")?;
+        let r_b = val_f64(layout.get("back_radius_mm"), "back_radius_mm")?;
+        Ok(vec![
+            (z_s, r_in),
+            (z_p, r_in),
+            (z_p, r_b),
+            (z_0, r_od),
+            (z_step, r_od),
+            (z_step, r_bar),
+            (z_s, r_bar),
+        ])
     } else {
         let z_b = val_f64(layout.get("part_min_mm"), "part_min_mm")?;
         let r_b = val_f64(layout.get("back_radius_mm"), "back_radius_mm")?;
@@ -1070,9 +1118,6 @@ pub fn setup1_fill(layout: &JsonMap<String, Value>) -> ScResult<Vec<(f64, f64)>>
 
 // py: lathe_cam/sawn_blank.py::jaw_corner @ 99e7b23d0bb8
 pub fn jaw_corner(spec: &JsonMap<String, Value>, layout: &JsonMap<String, Value>) -> bool {
-    if layout.get("band_radius_mm").is_none_or(Value::is_null) {
-        return false;
-    }
     let Some(corner) = spec.get("points_zr").and_then(Value::as_array) else {
         return false;
     };
@@ -1082,26 +1127,48 @@ pub fn jaw_corner(spec: &JsonMap<String, Value>, layout: &JsonMap<String, Value>
     let Some(z1) = corner[1].as_array().and_then(|p| opt_f64(p.first())) else {
         return false;
     };
-    let Some(jaw_end) = opt_f64(layout.get("jaw_end_mm")) else {
+    if !layout.get("band_radius_mm").is_none_or(Value::is_null) {
+        let Some(jaw_end) = opt_f64(layout.get("jaw_end_mm")) else {
+            return false;
+        };
+        return (z1 - jaw_end).abs() <= TOL;
+    }
+    let Some(back_step_z) = opt_f64(layout.get("back_step_z_mm")) else {
         return false;
     };
-    (z1 - jaw_end).abs() <= TOL
+    let Some(part_min) = opt_f64(layout.get("part_min_mm")) else {
+        return false;
+    };
+    let Some(radius) = opt_f64(spec.get("radius_mm")) else {
+        return false;
+    };
+    (z1 - back_step_z).abs() <= TOL && part_min - back_step_z >= radius + TOL
 }
 
 // py: lathe_cam/sawn_blank.py::jaw_deviation @ 0de069ba5853
 pub fn jaw_deviation(row: &JsonMap<String, Value>, layout: &JsonMap<String, Value>) -> bool {
-    if row.get("kind").and_then(Value::as_str) != Some("internal_corner_radius")
-        || layout.get("band_radius_mm").is_none_or(Value::is_null)
-    {
+    if row.get("kind").and_then(Value::as_str) != Some("internal_corner_radius") {
         return false;
     }
     let Some(z) = opt_f64(row.get("corner_z_mm")) else {
         return false;
     };
-    let Some(jaw_end) = opt_f64(layout.get("jaw_end_mm")) else {
+    if !layout.get("band_radius_mm").is_none_or(Value::is_null) {
+        let Some(jaw_end) = opt_f64(layout.get("jaw_end_mm")) else {
+            return false;
+        };
+        return (z - jaw_end).abs() <= 1e-4;
+    }
+    let Some(back_step_z) = opt_f64(layout.get("back_step_z_mm")) else {
         return false;
     };
-    (z - jaw_end).abs() <= 1e-4
+    let Some(part_min) = opt_f64(layout.get("part_min_mm")) else {
+        return false;
+    };
+    let Some(radius) = opt_f64(row.get("radius_mm")) else {
+        return false;
+    };
+    (z - back_step_z).abs() <= 1e-4 && part_min - back_step_z >= radius + TOL
 }
 
 // py: lathe_cam/sawn_blank.py::on_fill @ 32ce68b7d5be

@@ -261,7 +261,7 @@ fn run_full_milling_plan(
 
 #[test]
 fn issue_2327_intersecting_cross_drill_l_vent_stubs_absorbed_into_side_drill_zero_sinker_edm() {
-    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v34");
+    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v35");
 
     // Build an anonymized Ø56 × 14 mm round plate with a Ø2 mm axial blind vent hole (z = 0..8)
     // intersecting a Ø2 mm radial side vent hole at @Z-135 (direction (+1/√2, +1/√2, 0), z = 7)

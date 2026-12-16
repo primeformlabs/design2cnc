@@ -1341,6 +1341,7 @@ pub fn plan_arc_profile(
         0.5_f64.min(radius / 4.0)
     };
     let mut matching_nose = false;
+    let mut skip_tiny_concave_rough = false;
     if offset_radius != 0.0 && sweep < 0.0 {
         let margin = radius - offset_radius;
         matching_nose = margin <= 1e-9;
@@ -1351,7 +1352,11 @@ pub fn plan_arc_profile(
             ));
         }
         if !matching_nose && opts.finish_allowance_mm == 0.0 {
-            leave = leave.min(margin / 2.0);
+            if margin <= 0.25 + 1e-9 {
+                skip_tiny_concave_rough = true;
+            } else {
+                leave = leave.min(margin / 2.0);
+            }
         }
     }
     let mut rough_radius = radius + if sweep > 0.0 { leave } else { -leave };
@@ -1373,7 +1378,10 @@ pub fn plan_arc_profile(
             )
         })
         .collect();
-    let rough = if matching_nose || (opts.finish_only && opts.finish_stock_allowance_mm.is_some()) {
+    let rough = if matching_nose
+        || skip_tiny_concave_rough
+        || (opts.finish_only && opts.finish_stock_allowance_mm.is_some())
+    {
         // An equal-radius nose finishes this arc at a stationary centre. Any
         // positive normal roughing leave would make its cavity too small.
         // A declared finish-only pass starts from the preceding roughing leave.
@@ -1538,20 +1546,93 @@ pub fn plan_arc_profile(
             ));
         }
         moves.push(("linear".to_string(), final_paths[0].0, None));
+        let arc_3dec_drift_exceeds = |a: (f64, f64),
+                                      b: (f64, f64),
+                                      pc: (f64, f64),
+                                      is_cw: bool,
+                                      max_drift: f64|
+         -> bool {
+            let seg_r = dist2(a, pc);
+            let r_dr =
+                sc_py::py_round(2.0 * b.1, 3) / 2.0 - sc_py::py_round(2.0 * a.1, 3) / 2.0;
+            let r_dz = sc_py::py_round(b.0, 3) - sc_py::py_round(a.0, 3);
+            let r_chord = sc_py::py_hypot(r_dr, r_dz);
+            let r_rad = sc_py::py_round(seg_r, 3).abs();
+            if r_rad <= 0.0 || r_chord <= 0.0 || r_chord > 2.0 * r_rad + 1e-9 {
+                return true;
+            }
+            let h = (r_rad * r_rad - r_chord * r_chord / 4.0).max(0.0).sqrt();
+            let s = if is_cw { -1.0 } else { 1.0 };
+            let posted_cz = sc_py::py_round(a.0, 3) + r_dz / 2.0 - s * r_dr / r_chord * h;
+            let posted_cr =
+                sc_py::py_round(2.0 * a.1, 3) / 2.0 + r_dr / 2.0 + s * r_dz / r_chord * h;
+            sc_py::py_hypot(posted_cz - pc.0, posted_cr - pc.1) > max_drift
+        };
         let mut last = final_paths[0].0;
         for (a, b, path_center) in final_paths {
             if dist2(a, last) > 1e-9 {
                 moves.push(("linear".to_string(), a, None));
             }
             if dist2(a, b) > 1e-9 {
-                let mut offset_map = IndexMap::new();
-                offset_map.insert("Z".to_string(), Some(path_center.0 - a.0));
-                offset_map.insert("R".to_string(), Some(path_center.1 - a.1));
-                moves.push((kind.to_string(), b, Some(offset_map)));
+                let seg_r = dist2(a, path_center);
+                let is_cw = kind == "arc_cw";
+                if sweep < 0.0
+                    && seg_r > 1e-9
+                    && (seg_r <= 0.055
+                        || arc_3dec_drift_exceeds(a, b, path_center, is_cw, 0.0007))
+                {
+                    // Micro-radius concave arcs (`0 < path_radius <= 0.055 mm` or where 3-decimal
+                    // G02/G03 R-word rounding drifts the centre > 0.0007 mm) are linearized with
+                    // chord sagitta < 0.0002 mm. Because concave arc chords stay strictly on the
+                    // air side of the circular path, this never gouges the part (d2o#2332).
+                    let ang_a = (a.1 - path_center.1).atan2(a.0 - path_center.0);
+                    let ang_b = (b.1 - path_center.1).atan2(b.0 - path_center.0);
+                    let tau = 2.0 * PI;
+                    let seg_sweep = if is_cw {
+                        -((ang_a - ang_b).rem_euclid(tau))
+                    } else {
+                        (ang_b - ang_a).rem_euclid(tau)
+                    };
+                    let target_err = 0.0002_f64;
+                    let max_step = 2.0 * (1.0 - (target_err / seg_r).min(0.5)).acos();
+                    let n = ((seg_sweep.abs() / max_step).ceil() as usize).clamp(4, 16);
+                    for k in 1..n {
+                        let theta = ang_a + seg_sweep * (k as f64) / (n as f64);
+                        moves.push((
+                            "linear".to_string(),
+                            (
+                                path_center.0 + seg_r * theta.cos(),
+                                path_center.1 + seg_r * theta.sin(),
+                            ),
+                            None,
+                        ));
+                    }
+                    moves.push(("linear".to_string(), b, None));
+                } else {
+                    let mut offset_map = IndexMap::new();
+                    offset_map.insert("Z".to_string(), Some(path_center.0 - a.0));
+                    offset_map.insert("R".to_string(), Some(path_center.1 - a.1));
+                    moves.push((kind.to_string(), b, Some(offset_map)));
+                }
             }
             last = b;
         }
-        moves.push(("linear".to_string(), (last.0, clearance_radius), None));
+        let rising_od_shoulder = side == "od"
+            && sweep < 0.0
+            && !opts.reverse_traversal
+            && points[0].0 > points[points.len() - 1].0 + 1e-6
+            && points[points.len() - 1].1 > points[0].1 + 1e-6;
+        if rising_od_shoulder {
+            let dz = 0.05_f64.min(0.5 * (points[0].0 - points[points.len() - 1].0));
+            let pull_z = last.0 + dz;
+            let pull_r = (last.1 + dz).min(clearance_radius);
+            moves.push(("linear".to_string(), (pull_z, pull_r), None));
+            if (clearance_radius - pull_r).abs() > 1e-9 {
+                moves.push(("linear".to_string(), (pull_z, clearance_radius), None));
+            }
+        } else {
+            moves.push(("linear".to_string(), (last.0, clearance_radius), None));
+        }
     }
     push_safe_rapid_exit(&mut moves, side, clearance_radius, initial);
     let finish = _stream(
