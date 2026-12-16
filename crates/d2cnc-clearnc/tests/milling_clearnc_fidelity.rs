@@ -407,6 +407,12 @@ fn datum_stock_top_datum_plan_op2_pickup_blind_tap_and_rotation_fidelity() {
     let src = render_milling_clearnc(&plan);
     assert!(src.contains("z_zero: stock_top"), "{src}");
     assert!(src.contains("corner: front_left"), "{src}");
+    // Verify `datum.corner` is NOT overridden by `x_zero: stock_center` on Setup 1
+    let setup1_section = src.split("setup \"Setup 2").next().unwrap_or(&src);
+    assert!(
+        !setup1_section.contains("x_zero: stock_center"),
+        "datum.corner must not be overridden by x_zero: stock_center:\n{setup1_section}"
+    );
     assert!(src.contains("through: false"), "{src}");
     assert!(src.contains("flip: \"flip_left_to_right\""), "{src}");
     assert!(src.contains("xy_from_datum: \"op1_datum_holes\""), "{src}");
@@ -509,6 +515,7 @@ fn native_ops_replace_sampled_surface_and_compile_in_clearnc() {
                 "params": {
                     "leave_wall_mm": 0.25,
                     "leave_floor_mm": 0.15,
+                    "open_sides": ["+x", "-y"],
                     "tools": ["BN-12", "EM-6"],
                     "optimize": "balanced",
                     "finish": true
@@ -755,6 +762,7 @@ fn native_ops_replace_sampled_surface_and_compile_in_clearnc() {
     assert!(src.contains("corner_rad: 1mm"), "{src}");
     assert!(src.contains("face_mill"), "{src}");
     assert!(src.contains("plunge_feed: 320 mm/min"), "{src}");
+    assert!(src.contains("open_sides: [\"+x\", \"-y\"]"), "{src}");
     assert!(src.contains("leave_wall: 0.25mm"), "{src}");
     assert!(src.contains("leave_floor: 0.15mm"), "{src}");
     assert!(src.contains("rest_pocket"), "{src}");

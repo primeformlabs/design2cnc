@@ -1558,6 +1558,44 @@ fn point_list_signature(pts: &[[f64; 2]]) -> Vec<(i64, i64)> {
         .collect()
 }
 
+fn parse_open_sides_param(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    } else if let Some(arr) = val.as_array() {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(","));
+        }
+    }
+    None
+}
+
+fn emit_open_sides_field(ob: &mut clearnc::builder::OpBuilder, os: &str) {
+    use clearnc::builder::expr;
+    let trimmed = os.trim();
+    if matches!(trimmed, "auto" | "none") {
+        ob.field("open_sides", expr::ident(trimmed));
+    } else {
+        let items: Vec<_> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expr::str)
+            .collect();
+        if !items.is_empty() {
+            ob.field("open_sides", expr::list(items));
+        }
+    }
+}
+
 /// Build a typed ClearNC v2 [`clearnc::ProgramAst`] from a validated [`MillingClearncPlan`]
 /// using `clearnc::ProgramBuilder` (zero fragile string concatenation!).
 pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramAst {
@@ -1724,9 +1762,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             }
         }
 
-        // Count multi-point hole-pattern occurrences in this setup so shared multi-hole sets
-        // (or CAD pattern_groups) get clean named `points` blocks without disturbing 1-hole ops.
-        let mut pts_freq: HashMap<Vec<(i64, i64)>, (usize, Vec<[f64; 2]>)> = HashMap::new();
+        // Count multi-point hole-pattern occurrences in this setup using BTreeMap for 100%
+        // deterministic `s{N}_pts_{K}` block numbering across runs.
+        let mut pts_freq: BTreeMap<Vec<(i64, i64)>, (usize, Vec<[f64; 2]>)> = BTreeMap::new();
         for op in &setup.operations {
             let pts_opt = match op {
                 ClearncMillingOp::DrillCycle { points, .. }
@@ -2026,12 +2064,17 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 }
             }
 
-            // 2. Datum block (real z_zero, corner, structured milling_datum_plan, Op 2+ datum consumption)
+            // 2. Datum block (real z_zero, corner, structured milling_datum_plan, Op 2+ datum consumption).
+            //    When `corner` is set, omit `x_zero: stock_center, y_zero: stock_center` so ClearNC's
+            //    `datum_frame` honors the corner origin instead of overriding it back to stock_center.
             let z_zero_str = setup.z_zero.as_deref().unwrap_or("finished_top_face");
-            sb.datum_mill("stock_center", "stock_center", z_zero_str)
-                .datum_work_offset(&setup.workholding.work_offset);
             if let Some(ref corner) = setup.datum_corner {
-                sb.datum_field("corner", expr::ident(corner));
+                sb.datum_field("corner", expr::ident(corner))
+                    .datum_field("z_zero", expr::ident(z_zero_str))
+                    .datum_work_offset(&setup.workholding.work_offset);
+            } else {
+                sb.datum_mill("stock_center", "stock_center", z_zero_str)
+                    .datum_work_offset(&setup.workholding.work_offset);
             }
             if let Some([gx, gy, gz]) = setup.workholding.g52_shift_mm {
                 sb.datum_g52_shift(gx, gy, gz);
@@ -2316,11 +2359,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.field("strategy", expr::ident(strat));
                                 }
                                 if let Some(os) = open_sides.as_deref() {
-                                    if matches!(os, "auto" | "none") {
-                                        ob.field("open_sides", expr::ident(os));
-                                    } else {
-                                        ob.field("open_sides", expr::list(vec![expr::str(os)]));
-                                    }
+                                    emit_open_sides_field(ob, os);
                                 }
                                 if let Some(lw) = leave_wall_mm.filter(|&v| v > 0.0) {
                                     ob.field("leave_wall", expr::mm(round3(lw)));
@@ -3092,7 +3131,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 }
                                 if clearnc_op_supports_field("level_rough", "open_sides") {
                                     if let Some(os) = open_sides.as_deref() {
-                                        ob.field("open_sides", expr::ident(os));
+                                        emit_open_sides_field(ob, os);
                                     }
                                 }
                                 maybe_attach_stage(ob, current_stage);
@@ -3592,8 +3631,7 @@ fn lower_toolpath_to_ops(
                 .map(|s| s.trim().to_ascii_lowercase());
             let open_sides = params
                 .and_then(|p| p.get("open_sides"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase());
+                .and_then(parse_open_sides_param);
             return vec![ClearncMillingOp::LevelRough {
                 tool: tool.key.clone(),
                 tools,
@@ -4161,12 +4199,11 @@ fn lower_toolpath_to_ops(
                     chip_thinning = None;
                 }
 
-                // Detect open sides (explicit or touching stock edge -> `open_sides: auto`)
+                // Detect open sides (explicit string/array or touching stock edge -> `open_sides: auto`)
                 let explicit_open_sides = tp
                     .get("op_params")
                     .and_then(|p| p.get("open_sides"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase());
+                    .and_then(parse_open_sides_param);
                 let open_sides = explicit_open_sides.or_else(|| {
                     let half_sx = ctx.stock_size_mm[0] * 0.5;
                     let half_sy = ctx.stock_size_mm[1] * 0.5;
