@@ -5,6 +5,7 @@
 //! closed-source `d2o-step-to-nc` native CLI & WebAssembly facade.
 
 pub mod clearnc_adapter;
+pub mod clearnc_compact;
 pub mod clearnc_geom_verify;
 pub mod clearnc_lathe;
 pub mod clearnc_milling;
