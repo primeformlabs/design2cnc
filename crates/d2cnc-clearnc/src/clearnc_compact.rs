@@ -2494,6 +2494,7 @@ fn match_contour_mirror_group(
 /// and 2-way `[x]` / `[y]` mirror groups.
 fn find_mirror_groups_in_bucket(
     ops: &[ClearncMillingOp],
+    op_stages: &[usize],
     bucket: &[(usize, CompactContourShape)],
     rest_pocket_refs_by_legacy: &HashMap<String, Vec<usize>>,
     setup_index: usize,
@@ -2506,19 +2507,50 @@ fn find_mirror_groups_in_bucket(
         format!("s{}_op{}_pocket", setup_index + 1, op_idx + 1)
     };
 
-    // Check that if any op in `cand_ops` is referenced by a `RestPocket`, then EVERY op in
-    // `cand_ops` has a matching `RestPocket` (preventing partial-group RestPocket mismatch).
-    let rest_pocket_compatible = |cand_ops: &[usize]| -> bool {
-        let ref_counts: Vec<usize> = cand_ops
-            .iter()
-            .map(|&oi| {
-                rest_pocket_refs_by_legacy
-                    .get(&legacy_pocket_name(oi))
-                    .map_or(0, Vec::len)
-            })
-            .collect();
-        ref_counts.iter().all(|&c| c == 0)
-            || ref_counts.iter().all(|&c| c == ref_counts[0])
+    // Strict RestPocket compatibility gate:
+    // Either ZERO ops in `cand_ops` are referenced by any `RestPocket`, OR EVERY op in `cand_ops`
+    // has EXACTLY ONE referencing `RestPocket`, all of those `RestPocket`s satisfy
+    // `rest_pockets_same_params(...)` (same stage, empty islands, identical tool/Z/feed/coolant),
+    // and they have no intervening conflicting operations between them.
+    // Otherwise leave the pockets un-mirrored so each `RestPocket` keeps its individual boundary!
+    let rest_pocket_compatible = |cand_ops: &[usize], cand_shapes: &[CompactContourShape]| -> bool {
+        let mut rest_ops: Vec<usize> = Vec::with_capacity(cand_ops.len());
+        let mut any_ref = false;
+        let mut all_exactly_one = true;
+        for &oi in cand_ops {
+            match rest_pocket_refs_by_legacy.get(&legacy_pocket_name(oi)) {
+                None => {
+                    all_exactly_one = false;
+                }
+                Some(v) if v.is_empty() => {
+                    all_exactly_one = false;
+                }
+                Some(v) if v.len() == 1 => {
+                    any_ref = true;
+                    rest_ops.push(v[0]);
+                }
+                Some(_) => {
+                    any_ref = true;
+                    all_exactly_one = false;
+                }
+            }
+        }
+        if !any_ref {
+            return true;
+        }
+        if !all_exactly_one || rest_ops.len() != cand_ops.len() {
+            return false;
+        }
+        rest_ops.sort_unstable();
+        rest_ops.dedup();
+        if rest_ops.len() != cand_ops.len() {
+            return false;
+        }
+        let first_r = rest_ops[0];
+        let all_identical = rest_ops[1..].iter().all(|&ri| {
+            rest_pockets_same_params(&ops[first_r], &ops[ri], op_stages[first_r], op_stages[ri])
+        });
+        all_identical && group_has_no_intervening_conflict(ops, &rest_ops, cand_shapes)
     };
 
     // Pass 1: 4-way [x, y] quads
@@ -2557,7 +2589,7 @@ fn find_mirror_groups_in_bucket(
             let cand_ops: Vec<usize> = quad_locals.iter().map(|&l| bucket[l].0).collect();
             let cand_shapes: Vec<CompactContourShape> =
                 quad_locals.iter().map(|&l| bucket[l].1.clone()).collect();
-            if rest_pocket_compatible(&cand_ops)
+            if rest_pocket_compatible(&cand_ops, &cand_shapes)
                 && match_contour_mirror_group(&seed_shape, MirrorAxes::XY, &cand_shapes)
                 && group_has_no_intervening_conflict(ops, &cand_ops, &cand_shapes)
             {
@@ -2603,7 +2635,7 @@ fn find_mirror_groups_in_bucket(
                 let mut cand_ops = vec![bucket[i].0, bucket[j].0];
                 cand_ops.sort_unstable();
                 let cand_shapes = vec![bucket[i].1.clone(), bucket[j].1.clone()];
-                if rest_pocket_compatible(&cand_ops)
+                if rest_pocket_compatible(&cand_ops, &cand_shapes)
                     && match_contour_mirror_group(&seed_shape, axes, &cand_shapes)
                     && group_has_no_intervening_conflict(ops, &cand_ops, &cand_shapes)
                 {
@@ -3069,6 +3101,7 @@ pub fn plan_milling_compaction(plan: &MillingClearncPlan) -> CompactMillingLayou
             // 1. Detect 4-way [x, y] and 2-way [x] / [y] origin mirror groups
             let mirror_groups = find_mirror_groups_in_bucket(
                 &setup.operations,
+                &op_stages,
                 &bucket,
                 &rest_refs_by_legacy,
                 setup.index,

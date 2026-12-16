@@ -995,3 +995,152 @@ fn multi_instance_grid_and_bolt_circle_pockets_emit_macro_and_apply() {
     assert_eq!(exp_bc.setups[0].steps[0].ops.len(), 6);
     assert_compiles_cleanly(&bc_plan, &bc_src, "bolt_circle pockets");
 }
+
+#[test]
+fn mirrored_pockets_with_rest_pockets_collapse_when_identical_and_stay_separate_when_mismatched() {
+    let tools = vec![
+        make_tool(1, "t01_em_12", "flat_end_mill", 12.0, 24.0, 40.0),
+        make_tool(2, "t02_em_6", "flat_end_mill", 6.0, 18.0, 32.0),
+    ];
+
+    let mk_pocket = |cx: f64| ClearncMillingOp::PolygonPocket {
+        tool: "t01_em_12".into(),
+        tools: None,
+        tools_auto: false,
+        optimize: None,
+        finish: None,
+        rpm: 7000,
+        feed_mm_min: 1500.0,
+        plunge_feed_mm_min: 400.0,
+        z_start: 0.0,
+        z_end: -8.0,
+        step_down_mm: 4.0,
+        step_over_mm: 5.4,
+        contour: rect_ccw(cx, 0.0, 32.0, 28.0),
+        islands: Vec::new(),
+        strategy: None,
+        open_sides: None,
+        leave_wall_mm: Some(0.25),
+        leave_floor_mm: None,
+        micro_lift_mm: None,
+        max_engagement_pct: None,
+        chip_thinning: None,
+        coolant: "flood".into(),
+    };
+
+    let mk_rest = |boundary: &str, z_end: f64, feed: f64| ClearncMillingOp::RestPocket {
+        tool: "t02_em_6".into(),
+        from_tool: "t01_em_12".into(),
+        prev_tool_dia_mm: Some(12.0),
+        boundary_contour: boundary.into(),
+        island_contours: Vec::new(),
+        rpm: 9000,
+        feed_mm_min: feed,
+        z_start: 0.0,
+        z_end,
+        step_down_mm: 4.0,
+        step_over_mm: 2.4,
+        leave_wall_mm: Some(0.25),
+        coolant: "flood".into(),
+    };
+
+    // Case A: 2 X-symmetric pockets with IDENTICAL RestPockets -> BOTH collapse to 1 mirrored contour + 1 pocket + 1 rest_pocket
+    let setup_match = ClearncMillingSetup {
+        index: 0,
+        title: "Op 1 - Matching Rest".to_string(),
+        tool_axis_name: "+Z".to_string(),
+        stock_size_mm: [140.0, 80.0, 22.0],
+        workholding: vise_workholding(140.0, 80.0, 22.0, "G54"),
+        safety: default_safety(),
+        operations: vec![
+            mk_pocket(32.0),
+            mk_pocket(-32.0),
+            mk_rest("s1_op1_pocket", -8.0, 1200.0),
+            mk_rest("s1_op2_pocket", -8.0, 1200.0),
+        ],
+        is_soft_jaw_setup: false,
+        from_setup: None,
+        flip_mode: None,
+        z_zero: None,
+        datum_corner: None,
+    };
+    let plan_match = make_base_plan("REST_MATCH", [140.0, 80.0, 22.0], tools.clone(), vec![setup_match]);
+    let ast_match = build_milling_clearnc_ast(&plan_match);
+    assert_eq!(ast_match.contours.len(), 1, "matching pair collapses to 1 mirrored contour");
+    assert_eq!(ast_match.setups[0].steps.len(), 2, "1 pocket + 1 rest_pocket");
+    let src_match = render_milling_clearnc(&plan_match);
+    assert!(src_match.contains("(mirror: [x])"), "{src_match}");
+    let parsed_m = clearnc::parse(&src_match).expect("parse match");
+    let mut rep_m = clearnc::ValidationReport::default();
+    let exp_m = clearnc::expander::expand_program(&parsed_m, &mut rep_m);
+    assert!(rep_m.diagnostics.is_empty(), "{:?}", rep_m.diagnostics);
+    let total_m: usize = exp_m.setups[0].steps.iter().map(|s| s.ops.len()).sum();
+    assert_eq!(total_m, 4, "must expand to exact 2 pockets + 2 rest_pockets");
+    assert_compiles_cleanly(&plan_match, &src_match, "matching mirrored rest_pocket");
+
+    // Case B: 2 X-symmetric pockets with MISMATCHED RestPockets (different z_end) -> MUST NOT mirror-collapse!
+    let setup_mismatch = ClearncMillingSetup {
+        index: 0,
+        title: "Op 1 - Mismatched Rest".to_string(),
+        tool_axis_name: "+Z".to_string(),
+        stock_size_mm: [140.0, 80.0, 22.0],
+        workholding: vise_workholding(140.0, 80.0, 22.0, "G54"),
+        safety: default_safety(),
+        operations: vec![
+            mk_pocket(32.0),
+            mk_pocket(-32.0),
+            mk_rest("s1_op1_pocket", -8.0, 1200.0),
+            mk_rest("s1_op2_pocket", -4.0, 1200.0), // different z_end!
+        ],
+        is_soft_jaw_setup: false,
+        from_setup: None,
+        flip_mode: None,
+        z_zero: None,
+        datum_corner: None,
+    };
+    let plan_mismatch = make_base_plan("REST_MISMATCH", [140.0, 80.0, 22.0], tools.clone(), vec![setup_mismatch]);
+    let ast_mismatch = build_milling_clearnc_ast(&plan_mismatch);
+    assert_eq!(ast_mismatch.contours.len(), 2, "mismatched rest_pockets must keep 2 individual contours!");
+    assert_eq!(ast_mismatch.setups[0].steps.len(), 4, "must NOT double-expand mismatched rest_pockets!");
+    let src_mismatch = render_milling_clearnc(&plan_mismatch);
+    assert!(!src_mismatch.contains("mirror:"), "must not mirror contour when rest_pockets differ:\n{src_mismatch}");
+    let parsed_mm = clearnc::parse(&src_mismatch).expect("parse mismatch");
+    let mut rep_mm = clearnc::ValidationReport::default();
+    let exp_mm = clearnc::expander::expand_program(&parsed_mm, &mut rep_mm);
+    assert!(rep_mm.diagnostics.is_empty(), "{:?}", rep_mm.diagnostics);
+    let total_mm: usize = exp_mm.setups[0].steps.iter().map(|s| s.ops.len()).sum();
+    assert_eq!(total_mm, 4, "must expand to exact 2 pockets + 2 individual rest_pockets (no 2x duplication!)");
+    assert_compiles_cleanly(&plan_mismatch, &src_mismatch, "mismatched rest_pocket");
+
+    // Case C: 2 X-symmetric pockets with 2 RestPockets EACH ([2, 2]) -> MUST NOT mirror-collapse!
+    let setup_multi_rest = ClearncMillingSetup {
+        index: 0,
+        title: "Op 1 - Multi Rest Per Pocket".to_string(),
+        tool_axis_name: "+Z".to_string(),
+        stock_size_mm: [140.0, 80.0, 22.0],
+        workholding: vise_workholding(140.0, 80.0, 22.0, "G54"),
+        safety: default_safety(),
+        operations: vec![
+            mk_pocket(32.0),
+            mk_pocket(-32.0),
+            mk_rest("s1_op1_pocket", -4.0, 1200.0),
+            mk_rest("s1_op1_pocket", -8.0, 1000.0),
+            mk_rest("s1_op2_pocket", -4.0, 1200.0),
+            mk_rest("s1_op2_pocket", -8.0, 1000.0),
+        ],
+        is_soft_jaw_setup: false,
+        from_setup: None,
+        flip_mode: None,
+        z_zero: None,
+        datum_corner: None,
+    };
+    let plan_multi = make_base_plan("REST_MULTI", [140.0, 80.0, 22.0], tools, vec![setup_multi_rest]);
+    let src_multi = render_milling_clearnc(&plan_multi);
+    assert!(!src_multi.contains("mirror:"), "multi-rest-per-pocket must not mirror-collapse:\n{src_multi}");
+    let parsed_mu = clearnc::parse(&src_multi).expect("parse multi");
+    let mut rep_mu = clearnc::ValidationReport::default();
+    let exp_mu = clearnc::expander::expand_program(&parsed_mu, &mut rep_mu);
+    assert!(rep_mu.diagnostics.is_empty(), "{:?}", rep_mu.diagnostics);
+    let total_mu: usize = exp_mu.setups[0].steps.iter().map(|s| s.ops.len()).sum();
+    assert_eq!(total_mu, 6, "must expand to exact 2 pockets + 4 rest_pockets");
+}
