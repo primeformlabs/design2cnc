@@ -11,9 +11,111 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use clearnc::{GcodeVerificationReport, Severity};
+use clearnc::{
+    audit_gcode_controller_compliance, resolve_machine, ControllerDialect, GcodeVerificationReport,
+    Severity,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Resolve a ClearNC [`ControllerDialect`] from a machine/controller ID string across all 55
+/// built-in ClearNC machine profiles, with conservative name-based fallback for custom IDs.
+pub fn resolve_controller_dialect(controller: Option<&str>, is_lathe: bool) -> ControllerDialect {
+    if let Some(ctrl) = controller.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(profile) = resolve_machine(ctrl) {
+            return profile.dialect;
+        }
+        let lower = ctrl.to_ascii_lowercase();
+        if lower.contains("siemens")
+            || lower.contains("sinumerik")
+            || lower.contains("828d")
+            || lower.contains("840d")
+            || lower.contains("808d")
+            || lower.contains("heidenhain")
+        {
+            return ControllerDialect::Siemens840d;
+        }
+        if lower.contains("okuma") || lower.contains("osp") {
+            return ControllerDialect::OkumaOsp;
+        }
+        if lower.contains("haas") {
+            return ControllerDialect::HaasNgc;
+        }
+        if lower.contains("mazak") {
+            return ControllerDialect::MazakEia;
+        }
+        if lower.contains("brother") || lower.contains("speedio") {
+            return ControllerDialect::BrotherSpeedio;
+        }
+        if lower.contains("syntec") {
+            return if is_lathe {
+                ControllerDialect::SyntecTurn
+            } else {
+                ControllerDialect::SyntecMill
+            };
+        }
+        if lower.contains("fanuc")
+            || lower.contains("doosan")
+            || lower.contains("dn_solutions")
+            || lower.contains("jyoti")
+            || lower.contains("dmg")
+            || lower.contains("makino")
+            || lower.contains("robodrill")
+        {
+            return ControllerDialect::FanucIso;
+        }
+    }
+    if is_lathe {
+        ControllerDialect::SyntecTurn
+    } else {
+        ControllerDialect::MitsubishiM80
+    }
+}
+
+/// Returns `true` when `controller` identifies a Heidenhain TNC controller.
+pub fn is_heidenhain_controller(controller: Option<&str>) -> bool {
+    controller
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|c| c.contains("heidenhain") || c.contains("tnc"))
+}
+
+/// Returns `true` when D2O's legacy Mitsubishi M80 / Fanuc ISO milling NC replay interpreter
+/// (`d2cnc_milling_cam::milling_nc_post::replay`) is compatible with `controller`.
+///
+/// Non-ISO / dialect-specific controllers (Siemens SINUMERIK, Okuma OSP, Haas NGC, Brother
+/// Speedio, Heidenhain TNC) rely on ClearNC's independent dialect-aware `gcode_verify` +
+/// `CNC-GC12` hardware-compliance audit instead of the M80-specific legacy interpreter.
+pub fn supports_legacy_milling_replay(controller: Option<&str>) -> bool {
+    if is_heidenhain_controller(controller) {
+        return false;
+    }
+    matches!(
+        resolve_controller_dialect(controller, false),
+        ControllerDialect::MitsubishiM80
+            | ControllerDialect::FanucIso
+            | ControllerDialect::MazakEia
+            | ControllerDialect::SyntecMill
+    )
+}
+
+/// Returns `true` when D2O's legacy Syntec 22TA / Fanuc ISO lathe NC interpreter
+/// (`d2cnc_lathe_cam::nc_interpreter::parse_program`) is compatible with `controller`.
+///
+/// Non-ISO / dialect-specific lathe controllers (Siemens 828D/840D, Okuma OSP, Haas NGC,
+/// Heidenhain) rely on ClearNC's independent dialect-aware `gcode_verify` + `CNC-GC12`
+/// hardware-compliance audit.
+pub fn supports_legacy_lathe_interpreter(controller: Option<&str>) -> bool {
+    if is_heidenhain_controller(controller) {
+        return false;
+    }
+    matches!(
+        resolve_controller_dialect(controller, true),
+        ControllerDialect::SyntecTurn
+            | ControllerDialect::FanucIso
+            | ControllerDialect::MazakEia
+            | ControllerDialect::MitsubishiM80
+    )
+}
 
 /// Compact summary of ClearNC's post-G-code modal/equivalence/crash verifier (`gcode_verify`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -135,10 +237,27 @@ pub struct ClearncReplaySummary {
 }
 
 /// Run D2O's authoritative `d2cnc_milling_cam::milling_nc_post::replay` verifier on every
-/// compiled 3-axis VMC setup NC file.
+/// compiled 3-axis VMC setup NC file (defaults to Mitsubishi M80 / ISO dialect).
 pub fn verify_milling_nc_setups(setups_nc: &BTreeMap<String, String>) -> ClearncReplaySummary {
+    verify_milling_nc_setups_for_controller(setups_nc, None)
+}
+
+/// Dialect-aware verification for 3-axis VMC setup NC files across all 55 ClearNC controllers.
+///
+/// - Compatible ISO dialects (`mitsubishi_m80`, `fanuc_iso`, `mazak_eia`, `syntec_mill`): runs
+///   D2O's authoritative `d2cnc_milling_cam::milling_nc_post::replay` verifier AND checks `CNC-GC12`
+///   controller compliance.
+/// - Non-ISO / dialect-specific controllers (Siemens SINUMERIK, Okuma OSP, Haas NGC, Brother
+///   Speedio, Heidenhain TNC): skips the M80-specific legacy replay and enforces `CNC-GC12`
+///   hardware compliance alongside ClearNC's independent dialect-aware `gcode_verify`.
+pub fn verify_milling_nc_setups_for_controller(
+    setups_nc: &BTreeMap<String, String>,
+    controller: Option<&str>,
+) -> ClearncReplaySummary {
     let mut setups = BTreeMap::new();
     let mut all_problems = Vec::new();
+    let use_legacy = supports_legacy_milling_replay(controller);
+    let dialect = resolve_controller_dialect(controller, false);
 
     if setups_nc.is_empty() {
         all_problems.push("milling_replay:no_nc_setups_emitted".to_string());
@@ -149,9 +268,11 @@ pub fn verify_milling_nc_setups(setups_nc: &BTreeMap<String, String>) -> Clearnc
         let mut move_count = None;
         let mut cutting_seconds = None;
 
-        if !nc_text.is_ascii() {
+        if nc_text.trim().is_empty() {
+            setup_problems.push("milling_replay:empty_program".to_string());
+        } else if !nc_text.is_ascii() {
             setup_problems.push("nc_non_ascii_characters".to_string());
-        } else {
+        } else if use_legacy {
             match d2cnc_milling_cam::milling_nc_post::replay(nc_text) {
                 Ok(replayed) => {
                     if let Some(probs) = replayed.get("problems").and_then(Value::as_array) {
@@ -174,6 +295,21 @@ pub fn verify_milling_nc_setups(setups_nc: &BTreeMap<String, String>) -> Clearnc
                     setup_problems.push(format!("replay_error: {err}"));
                 }
             }
+        } else {
+            // Non-ISO / dialect-specific controllers: enforce CNC-GC12 hardware compliance
+            // (ClearNC's independent dialect-aware `gcode_verify` runs in parallel in the pipeline).
+            let compliance_issues = audit_gcode_controller_compliance(nc_text, dialect);
+            for iss in compliance_issues {
+                setup_problems.push(format!("CNC-GC12 L{}: {}", iss.line, iss.message));
+            }
+            let non_empty_lines = nc_text
+                .lines()
+                .filter(|l| !l.trim().is_empty() && l.trim() != "%")
+                .count();
+            if non_empty_lines == 0 {
+                setup_problems.push("milling_replay:zero_executable_blocks".to_string());
+            }
+            move_count = Some(non_empty_lines);
         }
 
         for p in &setup_problems {
@@ -193,31 +329,60 @@ pub fn verify_milling_nc_setups(setups_nc: &BTreeMap<String, String>) -> Clearnc
 
     ClearncReplaySummary {
         ok: all_problems.is_empty() && !setups.is_empty(),
-        verifier: "d2o_milling_nc_post_replay".to_string(),
+        verifier: if use_legacy {
+            "d2o_milling_nc_post_replay".to_string()
+        } else {
+            "clearnc_gcode_verify_dialect".to_string()
+        },
         problems: all_problems,
         setups,
     }
 }
 
-/// Run D2O's authoritative `d2cnc_lathe_cam::nc_interpreter::parse_program` + structural
-/// lathe safety checks on a compiled Syntec 22TA / Fanuc lathe NC program.
+/// Dialect-aware verification for CNC lathe NC programs across all 12 ClearNC lathe controllers.
+///
+/// - Compatible ISO turning dialects (`syntec_turn`, `fanuc_iso`, `mazak_eia`): runs D2O's
+///   authoritative `d2cnc_lathe_cam::nc_interpreter::parse_program` + structural turning safety
+///   invariants (G50 before G96 CSS, valid turret call, M05 spindle stop, M30/M02 program end).
+/// - Non-ISO / dialect-specific turning controllers (Siemens 828D/840D, Okuma OSP, Haas NGC,
+///   Heidenhain): skips the Syntec/Fanuc-only interpreter and enforces `CNC-GC12` hardware
+///   compliance alongside ClearNC's independent dialect-aware `gcode_verify`.
 pub fn verify_lathe_nc(nc_text: &str, controller: &str) -> ClearncReplaySummary {
     let mut problems = Vec::new();
     let mut block_count = None;
     let mut move_count = None;
+    let use_legacy = supports_legacy_lathe_interpreter(Some(controller));
+    let dialect = resolve_controller_dialect(Some(controller), true);
 
     if nc_text.trim().is_empty() {
         problems.push("lathe_replay:empty_program".to_string());
     } else if !nc_text.is_ascii() {
         problems.push("lathe_replay:non_ascii_characters".to_string());
+    } else if !use_legacy {
+        // Non-ISO / dialect-specific lathe controllers (Siemens, Okuma, Haas, Heidenhain):
+        // enforce CNC-GC12 hardware compliance and rely on ClearNC's dialect-aware `gcode_verify`.
+        let compliance_issues = audit_gcode_controller_compliance(nc_text, dialect);
+        for iss in compliance_issues {
+            problems.push(format!("CNC-GC12 L{}: {}", iss.line, iss.message));
+        }
+        let non_empty_lines = nc_text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && l.trim() != "%")
+            .count();
+        block_count = Some(non_empty_lines);
+        if non_empty_lines == 0 {
+            problems.push("lathe_replay:zero_executable_blocks".to_string());
+        }
     } else {
         // Select dialect for `d2cnc_lathe_cam::nc_interpreter::parse_program`.
-        let dialect = if controller.eq_ignore_ascii_case("syntec_22ta") {
+        let nc_dialect = if dialect == ControllerDialect::SyntecTurn
+            || controller.eq_ignore_ascii_case("syntec_22ta")
+        {
             Some("syntec_22ta_lathe")
         } else {
             None
         };
-        match d2cnc_lathe_cam::nc_interpreter::parse_program(nc_text, dialect) {
+        match d2cnc_lathe_cam::nc_interpreter::parse_program(nc_text, nc_dialect) {
             Ok(parsed) => {
                 block_count = Some(parsed.blocks.len());
                 let motion_blocks = parsed
@@ -299,7 +464,11 @@ pub fn verify_lathe_nc(nc_text: &str, controller: &str) -> ClearncReplaySummary 
 
     ClearncReplaySummary {
         ok,
-        verifier: "d2o_lathe_nc_interpreter".to_string(),
+        verifier: if use_legacy {
+            "d2o_lathe_nc_interpreter".to_string()
+        } else {
+            "clearnc_gcode_verify_dialect".to_string()
+        },
         problems,
         setups,
     }
@@ -538,5 +707,72 @@ M30
             "%\nO5001\nG21 G18 G54\nG71 U1. R1.\nG92 X20. Z-10. F1.5\nM133\nM30\n%",
         );
         assert_eq!(disallowed, vec!["G71", "G92", "M133"]);
+    }
+
+    #[test]
+    fn dialect_aware_verification_handles_siemens_okuma_haas_heidenhain_and_cnc_gc12() {
+        // Siemens 828D lathe NC uses ';' comments, LIMS=, and T="NAME" D1 (not Fanuc G50/T0101)
+        let siemens_lathe = "\
+; SIEMENS 828D TURNING PROGRAM
+G71 G18 G40 G95
+G54
+LIMS=2500
+T=\"OD_TURN\" D1
+G96 S180 M03
+G00 X32.0 Z2.0
+G01 X20.0 Z-20.0 F0.2
+M05
+M30";
+        let s_res = verify_lathe_nc(siemens_lathe, "siemens_828d_lathe");
+        assert!(s_res.ok, "valid Siemens lathe NC should pass: {:?}", s_res.problems);
+        assert_eq!(s_res.verifier, "clearnc_gcode_verify_dialect");
+
+        // Siemens NC with ISO parens comment violates CNC-GC12
+        let bad_siemens = "(ISO COMMENT ON SIEMENS)\nG71 G18 G54\nM30";
+        let bad_s = verify_lathe_nc(bad_siemens, "siemens_828d_lathe");
+        assert!(!bad_s.ok);
+        assert!(
+            bad_s.problems.iter().any(|p| p.contains("CNC-GC12")),
+            "expected CNC-GC12 violation: {:?}",
+            bad_s.problems
+        );
+
+        // Okuma OSP lathe & Haas NGC lathe pass dialect-aware verification
+        let okuma_lathe = "$PART.MIN%\nG18 G40\nG50 S2500\nT010101\nG96 S180 M03\nG00 X32.0 Z2.0\nM05\nM02";
+        let o_res = verify_lathe_nc(okuma_lathe, "okuma_lb3000_ex2");
+        assert!(o_res.ok, "valid Okuma lathe NC should pass: {:?}", o_res.problems);
+        assert_eq!(o_res.verifier, "clearnc_gcode_verify_dialect");
+
+        // Haas NGC milling uses G53 G00 Z0. (not G91 G28 Z0.) and passes dialect-aware check
+        let mut haas_map = BTreeMap::new();
+        haas_map.insert(
+            "Setup 1".to_string(),
+            "%\nO1001 (HAAS VF2)\nG21 G17 G40 G49 G80 G90\nG54\nT01 M06\nS6000 M03\nG00 G43 H01 Z50.0\nG01 Z-2.0 F400.0\nG53 G00 Z0.\nM05\nM30\n%".to_string(),
+        );
+        let h_res = verify_milling_nc_setups_for_controller(&haas_map, Some("haas_vf2"));
+        assert!(h_res.ok, "valid Haas NGC milling NC should pass: {:?}", h_res.problems);
+        assert_eq!(h_res.verifier, "clearnc_gcode_verify_dialect");
+
+        // Heidenhain milling uses ';' comments and passes dialect-aware check
+        let mut heid_map = BTreeMap::new();
+        heid_map.insert(
+            "Setup 1".to_string(),
+            "; HEIDENHAIN TNC\nBEGIN PGM PART MM\nL Z+0 R0 FMAX M91\nEND PGM PART MM".to_string(),
+        );
+        let hd_res = verify_milling_nc_setups_for_controller(&heid_map, Some("heidenhain_tnc640"));
+        assert!(hd_res.ok, "valid Heidenhain NC should pass: {:?}", hd_res.problems);
+        assert_eq!(hd_res.verifier, "clearnc_gcode_verify_dialect");
+
+        // Legacy ISO controllers still use authoritative D2O replay
+        assert!(supports_legacy_milling_replay(Some("mitsubishi_m80")));
+        assert!(supports_legacy_milling_replay(Some("fanuc_mill")));
+        assert!(!supports_legacy_milling_replay(Some("siemens_840d_mill")));
+        assert!(!supports_legacy_milling_replay(Some("haas_vf2")));
+        assert!(!supports_legacy_milling_replay(Some("okuma_mb5000h")));
+        assert!(supports_legacy_lathe_interpreter(Some("syntec_22ta")));
+        assert!(supports_legacy_lathe_interpreter(Some("dn_solutions_lynx2100")));
+        assert!(!supports_legacy_lathe_interpreter(Some("siemens_828d_lathe")));
+        assert!(!supports_legacy_lathe_interpreter(Some("haas_st20")));
+        assert!(!supports_legacy_lathe_interpreter(Some("okuma_lb3000_ex2")));
     }
 }

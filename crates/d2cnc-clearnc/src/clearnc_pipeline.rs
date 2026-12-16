@@ -14,8 +14,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use clearnc::{
-    compile_program_with_config, simulate_source_full, tooling_map_from_pockets, validate_source,
-    CompileOptions, CompiledGcode, LathePostOptions, Mill3PostOptions, ToolSlot, ToolingMap,
+    certify_program, compile_program_with_config_and_pickup, normalize_gcode_crlf,
+    sanitize_controller_filename, simulate_source_full, tooling_map_from_pockets, validate_source,
+    AutoDefaultsAudit, CertificationReport, CertifyExecOptions, CertifyRequest, CompileOptions,
+    CompiledGcode, GcodeOverride, LathePostOptions, Mill3PostOptions, MultiToolPlanSummary,
+    PreFlightSetupCard, ProcessHealthReport, ToolSetupOptions, ToolSlot, ToolingMap,
 };
 use crate::clearnc_adapter::ClearncToolOffset;
 use serde::{Deserialize, Serialize};
@@ -26,11 +29,12 @@ use crate::clearnc_geom_verify::{
     ClearncGeomVerifyReport, FindingSeverity, GeomVerifyTolerances, LatheGeomVerifyInput,
     LatheTargetSegment, MillingGeomVerifyInput,
 };
-use crate::clearnc_lathe::LatheClearncPlan;
+use crate::clearnc_lathe::{ClearncProfileSegment, LatheClearncPlan};
 use crate::clearnc_milling::MillingClearncPlan;
 use crate::clearnc_verify::{
-    summarize_gcode_verification, verify_lathe_nc, verify_milling_nc_setups,
-    ClearncGcodeVerifySummary, ClearncReplaySummary, ClearncSetupReplay,
+    resolve_controller_dialect, summarize_gcode_verification, verify_lathe_nc,
+    verify_milling_nc_setups_for_controller, ClearncGcodeVerifySummary, ClearncReplaySummary,
+    ClearncSetupReplay,
 };
 
 pub const MILLING_REPLAY_VERIFIER: &str = "d2o_milling_nc_post_replay";
@@ -360,6 +364,65 @@ pub fn simulate_clearnc_source(
     })
 }
 
+/// Full ClearNC v0.27.1 compile + verification configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClearncCompileConfig {
+    #[serde(default)]
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub tooling_map: Option<HashMap<String, usize>>,
+    #[serde(default)]
+    pub tool_offsets: Option<BTreeMap<String, ClearncToolOffset>>,
+    #[serde(default)]
+    pub program_number: Option<u32>,
+    #[serde(default)]
+    pub optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub mill3_post: Mill3PostOptions,
+    #[serde(default)]
+    pub lathe_post: LathePostOptions,
+    #[serde(default)]
+    pub tool_setup: ToolSetupOptions,
+    #[serde(default)]
+    pub has_probe: Option<bool>,
+    #[serde(default)]
+    pub pickup_mode: Option<String>,
+    /// When `true`, also run ClearNC's formal safety certifier (`clearnc::certify_program`).
+    #[serde(default)]
+    pub certify: bool,
+    /// When `true`, normalize emitted NC strings to CNC-standard CRLF (`\r\n`) endings via
+    /// `clearnc::normalize_gcode_crlf`.
+    #[serde(default)]
+    pub normalize_crlf: bool,
+}
+
+/// Format a controller-safe NC export filename using ClearNC v0.27.1's hardware limits
+/// (`sanitize_controller_filename`).
+pub fn controller_export_filename(
+    raw_name: &str,
+    controller: Option<&str>,
+    setup_suffix: Option<&str>,
+    is_lathe: bool,
+) -> String {
+    let trimmed = raw_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = if lower.ends_with(".step") && trimmed.len() > 5 {
+        &trimmed[..trimmed.len() - 5]
+    } else if lower.ends_with(".stp") && trimmed.len() > 4 {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let dialect = resolve_controller_dialect(controller, is_lathe);
+    let ext = controller
+        .and_then(clearnc::resolve_machine)
+        .map(|m| m.file_extension().to_string())
+        .unwrap_or_else(|| dialect.file_extension().to_string());
+    sanitize_controller_filename(stripped, dialect, setup_suffix, &ext)
+}
+
 /// Result of compiling ClearNC source + running D2O's authoritative independent safety verifier.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClearncCompileOutcome {
@@ -374,16 +437,34 @@ pub struct ClearncCompileOutcome {
     pub optimization: Option<Value>,
     pub tool_changes_saved: Option<usize>,
     pub gcode: Option<CompiledGcode>,
+    /// Optional companion one-time tool touch-off NC program (`ToolSetupOptions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_setup_gcode: Option<String>,
     pub source_map: Option<Value>,
     pub replay: Option<ClearncReplaySummary>,
     pub gcode_verification: Option<ClearncGcodeVerifySummary>,
     pub simulation: Option<Value>,
+    /// Shop-floor process health & physics gauge report (`ClearNC v0.20+`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_health: Option<ProcessHealthReport>,
+    /// Pre-flight shop-floor operator setup card (`ClearNC v0.21+`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_card: Option<PreFlightSetupCard>,
+    /// Auto-defaults audit comparing explicit vs ClearNC-derived cutting parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_defaults_audit: Option<AutoDefaultsAudit>,
+    /// Multi-tool auto-dispatch / rest-machining plan summaries (`ClearNC v0.27.0+`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_tool_plans: Vec<MultiToolPlanSummary>,
     /// Auto-derived cutting parameters surfaced from ClearNC v0.19+ (`compiled.auto_derived_ops`).
     #[serde(default)]
     pub auto_derived_ops: Vec<Value>,
     /// Per-setup referencing plans surfaced from ClearNC v0.19+ (`simulation.setups[].referencing`).
     #[serde(default)]
     pub referencing_plans: Vec<Value>,
+    /// Optional formal safety certification report (`clearnc::certify_program`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certification: Option<CertificationReport>,
 }
 
 impl ClearncCompileOutcome {
@@ -395,24 +476,36 @@ impl ClearncCompileOutcome {
             "controller": self.controller,
             "estimated_cycle_seconds": self.estimated_cycle_seconds,
             "validation": self.validation,
+            "error_count": self.error_count,
+            "warning_count": self.warning_count,
             "optimization": self.optimization,
+            "tool_changes_saved": self.tool_changes_saved,
             "gcode": self.gcode,
+            "tool_setup_gcode": self.tool_setup_gcode,
             "source_map": self.source_map,
             "replay": self.replay,
             "gcode_verification": self.gcode_verification,
             "simulation": self.simulation,
+            "process_health": self.process_health,
+            "setup_card": self.setup_card,
+            "auto_defaults_audit": self.auto_defaults_audit,
+            "multi_tool_plans": self.multi_tool_plans,
             "auto_derived_ops": self.auto_derived_ops,
             "referencing_plans": self.referencing_plans,
+            "certification": self.certification,
         })
     }
 
-    /// Combine compiled NC text into a single downloadable ASCII payload for artifact promotion.
+    /// Combine compiled NC text into a single downloadable ASCII payload for artifact promotion,
+    /// normalized to CNC-standard CRLF line endings.
     pub fn primary_nc_bytes(&self) -> Option<Vec<u8>> {
         match self.gcode.as_ref()? {
-            CompiledGcode::Single(s) => Some(s.as_bytes().to_vec()),
+            CompiledGcode::Single(s) => Some(normalize_gcode_crlf(s).into_bytes()),
             CompiledGcode::Setups(map) => {
                 if map.len() == 1 {
-                    map.values().next().map(|s| s.as_bytes().to_vec())
+                    map.values()
+                        .next()
+                        .map(|s| normalize_gcode_crlf(s).into_bytes())
                 } else {
                     let mut combined = String::new();
                     for (name, nc) in map {
@@ -422,7 +515,7 @@ impl ClearncCompileOutcome {
                             combined.push('\n');
                         }
                     }
-                    Some(combined.into_bytes())
+                    Some(normalize_gcode_crlf(&combined).into_bytes())
                 }
             }
         }
@@ -466,57 +559,111 @@ pub fn compile_clearnc_source_with_lathe_options(
     resolution: Option<&str>,
     lathe_post: LathePostOptions,
 ) -> ClearncCompileOutcome {
-    // Build decoupled v2 ToolingMap (T / H / D registers), preferring explicit `tool_offsets`.
-    let resolved_tmap: Option<ToolingMap> = if let Some(offs) = tool_offsets.filter(|m| !m.is_empty()) {
-        let mut map = HashMap::with_capacity(offs.len());
-        for (k, v) in offs {
-            map.insert(
-                k.clone(),
-                ToolSlot::new(v.tool_number, Some(v.length_offset), Some(v.diameter_offset)),
-            );
-        }
-        Some(map)
-    } else {
-        tooling_map.map(tooling_map_from_pockets)
-    };
-
-    let options = CompileOptions {
-        controller: controller.map(str::to_string),
-        tooling_map: resolved_tmap,
-        program_number,
-        optimize_tool_changes,
-        resolution: resolution.map(str::to_string),
-        mill3_post: Mill3PostOptions {
-            flip_arcs_on_neg_z: false,
+    compile_clearnc_source_with_config(
+        source,
+        &ClearncCompileConfig {
+            controller: controller.map(str::to_string),
+            tooling_map: tooling_map.cloned(),
+            tool_offsets: tool_offsets.cloned(),
+            program_number,
+            optimize_tool_changes,
+            resolution: resolution.map(str::to_string),
+            mill3_post: Mill3PostOptions {
+                flip_arcs_on_neg_z: false,
+                ..Default::default()
+            },
+            lathe_post,
             ..Default::default()
         },
-        lathe_post,
-        ..Default::default()
+    )
+}
+
+/// Compile ClearNC source with full v0.27.1 [`ClearncCompileConfig`] (milling & lathe post
+/// options, companion tool-setup program, probe/pickup mode, formal certification, CRLF
+/// sanitization) and dialect-aware independent verification across all 55 controllers.
+pub fn compile_clearnc_source_with_config(
+    source: &str,
+    cfg: &ClearncCompileConfig,
+) -> ClearncCompileOutcome {
+    // Build decoupled v2 ToolingMap (T / H / D registers), preferring explicit `tool_offsets`.
+    let resolved_tmap: Option<ToolingMap> =
+        if let Some(offs) = cfg.tool_offsets.as_ref().filter(|m| !m.is_empty()) {
+            let mut map = HashMap::with_capacity(offs.len());
+            for (k, v) in offs {
+                map.insert(
+                    k.clone(),
+                    ToolSlot::new(v.tool_number, Some(v.length_offset), Some(v.diameter_offset)),
+                );
+            }
+            Some(map)
+        } else {
+            cfg.tooling_map.as_ref().map(tooling_map_from_pockets)
+        };
+
+    let options = CompileOptions {
+        controller: cfg.controller.clone(),
+        tooling_map: resolved_tmap.clone(),
+        program_number: cfg.program_number,
+        optimize_tool_changes: cfg.optimize_tool_changes,
+        resolution: cfg.resolution.clone(),
+        mill3_post: cfg.mill3_post.clone(),
+        lathe_post: cfg.lathe_post.clone(),
+        tool_setup: cfg.tool_setup.clone(),
     };
 
-    let compiled = compile_program_with_config(source, &options);
+    let mut compiled = compile_program_with_config_and_pickup(
+        source,
+        &options,
+        cfg.has_probe,
+        cfg.pickup_mode.as_deref(),
+    );
+
+    if cfg.normalize_crlf {
+        if let Some(gc) = compiled.gcode.as_mut() {
+            match gc {
+                CompiledGcode::Single(s) => *s = normalize_gcode_crlf(s),
+                CompiledGcode::Setups(map) => {
+                    for v in map.values_mut() {
+                        *v = normalize_gcode_crlf(v);
+                    }
+                }
+            }
+        }
+        if let Some(ts) = compiled.tool_setup_gcode.as_mut() {
+            *ts = normalize_gcode_crlf(ts);
+        }
+    }
+
+    let effective_ctrl = compiled
+        .controller
+        .as_deref()
+        .or(cfg.controller.as_deref());
 
     let replay: Option<ClearncReplaySummary> = match (&compiled.gcode, compiled.flavor.as_deref()) {
-        (Some(CompiledGcode::Setups(map)), Some("mill_3axis")) => Some(verify_milling_nc_setups(map)),
+        (Some(CompiledGcode::Setups(map)), Some("mill_3axis")) => {
+            Some(verify_milling_nc_setups_for_controller(map, effective_ctrl))
+        }
         (Some(CompiledGcode::Single(nc)), Some("mill_3axis")) => {
             let mut map = BTreeMap::new();
             map.insert("Setup 1".to_string(), nc.clone());
-            Some(verify_milling_nc_setups(&map))
+            Some(verify_milling_nc_setups_for_controller(&map, effective_ctrl))
         }
         (Some(CompiledGcode::Single(nc)), Some("lathe")) => Some(verify_lathe_nc(
             nc,
-            compiled.controller.as_deref().unwrap_or("syntec_22ta"),
+            effective_ctrl.unwrap_or("syntec_22ta"),
         )),
         (Some(CompiledGcode::Setups(map)), Some("lathe")) => {
-            let ctrl = compiled.controller.as_deref().unwrap_or("syntec_22ta");
+            let ctrl = effective_ctrl.unwrap_or("syntec_22ta");
             let ordered = ordered_compiled_setup_nc(&CompiledGcode::Setups(map.clone()));
             let mut all_problems: Vec<String> = Vec::new();
             let mut setups: BTreeMap<String, ClearncSetupReplay> = BTreeMap::new();
+            let mut verifier_name = LATHE_REPLAY_VERIFIER.to_string();
             if ordered.is_empty() {
                 all_problems.push("lathe_replay:no_nc_setups_emitted".to_string());
             }
             for (setup_name, nc_text) in ordered {
                 let single = verify_lathe_nc(&nc_text, ctrl);
+                verifier_name = single.verifier.clone();
                 for p in &single.problems {
                     all_problems.push(format!("{setup_name}: {p}"));
                 }
@@ -531,7 +678,7 @@ pub fn compile_clearnc_source_with_lathe_options(
             }
             Some(ClearncReplaySummary {
                 ok: all_problems.is_empty() && !setups.is_empty(),
-                verifier: LATHE_REPLAY_VERIFIER.to_string(),
+                verifier: verifier_name,
                 problems: all_problems,
                 setups,
             })
@@ -539,7 +686,7 @@ pub fn compile_clearnc_source_with_lathe_options(
         _ => {
             let verifier = default_replay_verifier(
                 compiled.flavor.as_deref(),
-                compiled.controller.as_deref().or(controller),
+                effective_ctrl,
             );
             Some(ClearncReplaySummary {
                 ok: false,
@@ -553,6 +700,32 @@ pub fn compile_clearnc_source_with_lathe_options(
         }
     };
 
+    let certification = if cfg.certify {
+        let gcode_override = compiled.gcode.as_ref().map(|gc| match gc {
+            CompiledGcode::Single(s) => GcodeOverride::Single(s.clone()),
+            CompiledGcode::Setups(m) => GcodeOverride::Setups(m.clone()),
+        });
+        Some(certify_program(
+            &CertifyRequest {
+                source: source.to_string(),
+                controller: compiled.controller.clone().or_else(|| cfg.controller.clone()),
+                tooling_map: cfg.tooling_map.clone(),
+                tool_offsets: resolved_tmap,
+                program_number: cfg.program_number,
+                optimize_tool_changes: cfg.optimize_tool_changes,
+                resolution: cfg.resolution.clone(),
+                mill3_post: Some(options.mill3_post),
+                lathe_post: Some(options.lathe_post),
+                has_probe: cfg.has_probe,
+                pickup_mode: cfg.pickup_mode.clone(),
+                gcode_override,
+            },
+            &CertifyExecOptions::default(),
+        ))
+    } else {
+        None
+    };
+
     let gcode_verification = compiled
         .gcode_verification
         .as_ref()
@@ -560,6 +733,7 @@ pub fn compile_clearnc_source_with_lathe_options(
     let sim_ok = compiled.simulation.as_ref().is_none_or(|s| s.ok);
     let replay_ok = replay.as_ref().is_some_and(|r| r.ok);
     let gcode_verify_ok = gcode_verification.as_ref().is_none_or(|g| g.ok);
+    let cert_ok = certification.as_ref().is_none_or(|c| c.ok);
     let error_count = compiled.validation.error_count();
     let warning_count = compiled.validation.warning_count();
     let tool_changes_saved = compiled
@@ -592,7 +766,7 @@ pub fn compile_clearnc_source_with_lathe_options(
         .unwrap_or_default();
 
     ClearncCompileOutcome {
-        ok: compiled.ok && sim_ok && replay_ok && gcode_verify_ok,
+        ok: compiled.ok && sim_ok && replay_ok && gcode_verify_ok && cert_ok,
         program_name: compiled.program_name,
         flavor: compiled.flavor,
         controller: compiled.controller,
@@ -606,6 +780,7 @@ pub fn compile_clearnc_source_with_lathe_options(
             .and_then(|o| serde_json::to_value(o).ok()),
         tool_changes_saved,
         gcode: compiled.gcode,
+        tool_setup_gcode: compiled.tool_setup_gcode,
         source_map: compiled
             .source_map
             .as_ref()
@@ -616,8 +791,13 @@ pub fn compile_clearnc_source_with_lathe_options(
             .simulation
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok()),
+        process_health: compiled.process_health,
+        setup_card: compiled.setup_card,
+        auto_defaults_audit: compiled.auto_defaults_audit,
+        multi_tool_plans: compiled.multi_tool_plans,
         auto_derived_ops,
         referencing_plans,
+        certification,
     }
 }
 
@@ -744,55 +924,217 @@ pub fn extract_milling_target_bounds(program: &Value) -> Option<AxisBounds3D> {
     }
 }
 
+/// Convert typed [`ClearncProfileSegment`]s into [`LatheTargetSegment`]s for geometric verification.
+pub fn lathe_target_segments_from_profile(
+    profile: &[ClearncProfileSegment],
+) -> Vec<LatheTargetSegment> {
+    profile
+        .iter()
+        .map(|seg| {
+            let kind_lower = seg.kind.to_ascii_lowercase();
+            let is_curved = seg.radius_mm.is_some()
+                || kind_lower.contains("arc")
+                || kind_lower.contains("fillet")
+                || kind_lower.contains("torus")
+                || kind_lower.contains("sphere");
+            LatheTargetSegment {
+                z_from_mm: seg.z_from_mm,
+                z_to_mm: seg.z_to_mm,
+                dia_from_mm: seg.dia_from_mm,
+                dia_to_mm: seg.dia_to_mm,
+                kind: seg.kind.clone(),
+                is_curved,
+            }
+        })
+        .collect()
+}
+
 pub fn extract_lathe_target_segments(result: &Value, key: &str) -> Vec<LatheTargetSegment> {
     let mut out = Vec::new();
-    let Some(arr) = result
+    if let Some(arr) = result
         .get("section_profile")
         .and_then(|sp| sp.get(key))
         .and_then(Value::as_array)
-    else {
+    {
+        for seg in arr {
+            let Some(z0) = seg.get("z_from_mm").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some(z1) = seg.get("z_to_mm").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some(d0) = seg
+                .get("diameter_mm")
+                .or_else(|| seg.get("dia_from_mm"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let d1 = seg
+                .get("diameter_to_mm")
+                .or_else(|| seg.get("dia_to_mm"))
+                .and_then(Value::as_f64)
+                .unwrap_or(d0);
+            let kind = seg
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("cylinder")
+                .to_string();
+            let kind_lower = kind.to_ascii_lowercase();
+            let is_curved = seg.get("radius_mm").and_then(Value::as_f64).is_some()
+                || kind_lower.contains("arc")
+                || kind_lower.contains("fillet")
+                || kind_lower.contains("torus")
+                || kind_lower.contains("sphere");
+            out.push(LatheTargetSegment {
+                z_from_mm: z0,
+                z_to_mm: z1,
+                dia_from_mm: d0,
+                dia_to_mm: d1,
+                kind,
+                is_curved,
+            });
+        }
+    }
+
+    if !out.is_empty() {
         return out;
-    };
-    for seg in arr {
-        let Some(z0) = seg.get("z_from_mm").and_then(Value::as_f64) else {
-            continue;
-        };
-        let Some(z1) = seg.get("z_to_mm").and_then(Value::as_f64) else {
-            continue;
-        };
-        let Some(d0) = seg
-            .get("diameter_mm")
-            .or_else(|| seg.get("dia_from_mm"))
-            .and_then(Value::as_f64)
-        else {
-            continue;
-        };
-        let d1 = seg
-            .get("diameter_to_mm")
-            .or_else(|| seg.get("dia_to_mm"))
-            .and_then(Value::as_f64)
-            .unwrap_or(d0);
-        let kind = seg
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("cylinder")
-            .to_string();
-        let kind_lower = kind.to_ascii_lowercase();
-        let is_curved = seg.get("radius_mm").and_then(Value::as_f64).is_some()
-            || kind_lower.contains("arc")
-            || kind_lower.contains("fillet")
-            || kind_lower.contains("torus")
-            || kind_lower.contains("sphere");
-        out.push(LatheTargetSegment {
-            z_from_mm: z0,
-            z_to_mm: z1,
-            dia_from_mm: d0,
-            dia_to_mm: d1,
-            kind,
-            is_curved,
-        });
+    }
+
+    // Fallback: reconstruct target meridian segments from `result["features"][]` when
+    // `result["section_profile"]` is absent (e.g. compact/quote payloads).
+    let want_inside = key.eq_ignore_ascii_case("inside") || key.eq_ignore_ascii_case("id");
+    if let Some(features) = result.get("features").and_then(Value::as_array) {
+        for feat in features {
+            let side = feat
+                .get("side")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_inside = matches!(side.as_str(), "inside" | "internal" | "id" | "bore");
+            let is_outside = matches!(side.as_str(), "outside" | "external" | "od");
+            if (want_inside && !is_inside) || (!want_inside && !is_outside) {
+                continue;
+            }
+            let Some(z0) = feat
+                .get("z_start_mm")
+                .or_else(|| feat.get("z_from_mm"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let Some(z1) = feat
+                .get("z_end_mm")
+                .or_else(|| feat.get("z_to_mm"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let Some(d0) = feat
+                .get("diameter_mm")
+                .or_else(|| feat.get("dia_from_mm"))
+                .or_else(|| feat.get("start_diameter_mm"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let d1 = feat
+                .get("diameter_to_mm")
+                .or_else(|| feat.get("dia_to_mm"))
+                .or_else(|| feat.get("end_diameter_mm"))
+                .and_then(Value::as_f64)
+                .unwrap_or(d0);
+            let kind = feat
+                .get("kind")
+                .or_else(|| feat.get("profile_kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("cylinder")
+                .to_string();
+            let kind_lower = kind.to_ascii_lowercase();
+            let is_curved = feat.get("radius_mm").and_then(Value::as_f64).is_some()
+                || kind_lower.contains("arc")
+                || kind_lower.contains("fillet")
+                || kind_lower.contains("torus")
+                || kind_lower.contains("sphere");
+            out.push(LatheTargetSegment {
+                z_from_mm: z0,
+                z_to_mm: z1,
+                dia_from_mm: d0,
+                dia_to_mm: d1,
+                kind,
+                is_curved,
+            });
+        }
     }
     out
+}
+
+/// Extract lathe target meridian segments from `result`, falling back cleanly to the translated
+/// [`LatheClearncPlan`]'s `outside_profile`/`inside_profile` (or Op 1 setup profile) when
+/// `result["section_profile"]` is absent.
+pub fn extract_lathe_target_segments_with_plan(
+    result: &Value,
+    plan: &LatheClearncPlan,
+    key: &str,
+) -> Vec<LatheTargetSegment> {
+    let from_result = extract_lathe_target_segments(result, key);
+    if !from_result.is_empty() {
+        return from_result;
+    }
+    let want_inside = key.eq_ignore_ascii_case("inside") || key.eq_ignore_ascii_case("id");
+    let primary = if want_inside {
+        &plan.inside_profile
+    } else {
+        &plan.outside_profile
+    };
+    if !primary.is_empty() {
+        return lathe_target_segments_from_profile(primary);
+    }
+    if let Some(first_setup) = plan.setups.first() {
+        let setup_prof = if want_inside {
+            &first_setup.inside_profile
+        } else {
+            &first_setup.outside_profile
+        };
+        if !setup_prof.is_empty() {
+            return lathe_target_segments_from_profile(setup_prof);
+        }
+    }
+    Vec::new()
+}
+
+/// Build turret-station -> tool-role map from a translated [`LatheClearncPlan`].
+pub fn build_lathe_tool_roles_by_station(plan: &LatheClearncPlan) -> BTreeMap<usize, String> {
+    let mut roles = BTreeMap::new();
+    for t in &plan.tools {
+        if let Some(&station) = plan.tooling_map.get(&t.key) {
+            roles.insert(station, t.role.clone());
+        }
+    }
+    roles
+}
+
+/// Build turret-station -> insert nose radius map across all turning/boring tip directions
+/// (`1, 2, 3, 4, 8`: OD RH/LH/neutral + ID boring bars), not only tip direction 3.
+pub fn build_lathe_tool_nose_radii_by_station(plan: &LatheClearncPlan) -> BTreeMap<usize, f64> {
+    let mut nose_radii = BTreeMap::new();
+    for t in &plan.tools {
+        if let Some(&station) = plan.tooling_map.get(&t.key) {
+            let is_turning_or_boring =
+                matches!(t.clearnc_type.as_str(), "od_turn" | "id_bore");
+            if !is_turning_or_boring {
+                continue;
+            }
+            let default_tip = if t.clearnc_type == "id_bore" { 2 } else { 3 };
+            let tip = t.tip_orientation.unwrap_or(default_tip);
+            if matches!(tip, 1 | 2 | 3 | 4 | 8) {
+                if let Some(nr) = t.nose_radius_mm.filter(|&r| r.is_finite() && r > 0.0) {
+                    nose_radii.insert(station, nr);
+                }
+            }
+        }
+    }
+    nose_radii
 }
 
 /// Evaluate ALL Stage 4 safety gates for Milling Primary Mode.
@@ -1153,24 +1495,10 @@ pub fn evaluate_lathe_primary_gates(
                 .map(|(_, nc)| nc.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let mut tool_roles_by_station = BTreeMap::new();
-            let mut tool_nose_radii_by_station = BTreeMap::new();
-            for t in &plan.tools {
-                if let Some(&station) = plan.tooling_map.get(&t.key) {
-                    tool_roles_by_station.insert(station, t.role.clone());
-                    let is_rh = t
-                        .hand
-                        .as_deref()
-                        .is_none_or(|h| h.eq_ignore_ascii_case("right"));
-                    if t.clearnc_type == "od_turn" && is_rh && t.tip_orientation.unwrap_or(3) == 3 {
-                        if let Some(nr) = t.nose_radius_mm.filter(|&r| r > 0.0) {
-                            tool_nose_radii_by_station.insert(station, nr);
-                        }
-                    }
-                }
-            }
-            let target_outside = extract_lathe_target_segments(result, "outside");
-            let target_inside = extract_lathe_target_segments(result, "inside");
+            let tool_roles_by_station = build_lathe_tool_roles_by_station(plan);
+            let tool_nose_radii_by_station = build_lathe_tool_nose_radii_by_station(plan);
+            let target_outside = extract_lathe_target_segments_with_plan(result, plan, "outside");
+            let target_inside = extract_lathe_target_segments_with_plan(result, plan, "inside");
             let geom_rep = verify_lathe_parity_and_geometry(
                 &LatheGeomVerifyInput {
                     legacy_nc,
@@ -1357,5 +1685,202 @@ setup "Op 1 - Main" {
             serde_json::from_value(legacy_json).expect("deserialize legacy outcome without new keys");
         assert!(roundtrip.auto_derived_ops.is_empty());
         assert!(roundtrip.referencing_plans.is_empty());
+    }
+
+    #[test]
+    fn v027_surfaces_shop_floor_outputs_certify_crlf_and_non_iso_dialects() {
+        let mill_src = r#"clearnc v1
+program "SHOP_FLOOR_V027_TEST" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "AL6061-T6"
+  author:   auto_cam
+}
+stock {
+  form: block
+  size: (80mm, 60mm, 20mm)
+}
+tools {
+  tool t1 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 45mm, center_cutting: true }
+}
+setup "Op 1 - Top" (axis: +Z) {
+  workholding {
+    type:      vise
+    jaw_top_z: -15mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      finished_top_face
+  }
+  safety {
+    retract_z:   30mm
+    clearance_z: 2mm
+  }
+  step "Face Top" {
+    face_mill {
+      tool:   t1
+      from_z: 0.5mm
+      to_z:   0mm
+    }
+  }
+}
+"#;
+        let mut mill3_post = Mill3PostOptions::default();
+        mill3_post.prove_mode = true;
+        mill3_post.safe_restart_blocks = true;
+        mill3_post.optional_stop_on_tool_change = true;
+        mill3_post.prestage_next_tool = true;
+
+        let outcome = compile_clearnc_source_with_config(
+            mill_src,
+            &ClearncCompileConfig {
+                controller: Some("mitsubishi_m80".to_string()),
+                mill3_post,
+                tool_setup: ToolSetupOptions {
+                    include_all_tools: true,
+                    ..Default::default()
+                },
+                certify: true,
+                normalize_crlf: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            outcome.ok,
+            "v0.27.1 compile failed: validation={}\nreplay={:?}\ngv={:?}\ncert={:?}",
+            outcome.validation, outcome.replay, outcome.gcode_verification, outcome.certification
+        );
+        assert!(outcome.process_health.is_some(), "expected process_health");
+        assert!(outcome.setup_card.is_some(), "expected setup_card");
+        assert!(outcome.auto_defaults_audit.is_some(), "expected auto_defaults_audit");
+        assert!(
+            outcome.tool_setup_gcode.as_ref().is_some_and(|s| s.contains("\r\n")),
+            "expected CRLF-normalized tool_setup_gcode"
+        );
+        let cert = outcome.certification.as_ref().expect("expected certification report");
+        assert!(cert.ok, "expected certification ok: {:?}", cert.failures);
+        let primary_nc = String::from_utf8(outcome.primary_nc_bytes().expect("primary nc")).unwrap();
+        assert!(primary_nc.contains("\r\n"), "expected CRLF in primary_nc_bytes");
+
+        // Non-ISO controllers (Haas NGC, Siemens 828D, Okuma OSP) compile cleanly via ClearNC
+        // gcode_verify + dialect-aware verification without tripping M80-only legacy replay.
+        for ctrl in ["haas_vf2ss", "siemens_828d_mill", "okuma_genos_m560v"] {
+            let non_iso = compile_clearnc_source_with_config(
+                mill_src,
+                &ClearncCompileConfig {
+                    controller: Some(ctrl.to_string()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                non_iso.ok,
+                "{ctrl} compile should pass: validation={} replay={:?} gv={:?}",
+                non_iso.validation, non_iso.replay, non_iso.gcode_verification
+            );
+            assert_eq!(
+                non_iso.replay.as_ref().map(|r| r.verifier.as_str()),
+                Some("clearnc_gcode_verify_dialect"),
+                "{ctrl} should use dialect-aware verifier"
+            );
+        }
+
+        // Controller-sanitized filenames follow hardware limits (.MPF / .MIN / .NC)
+        assert_eq!(
+            controller_export_filename("123-part name.step", Some("siemens_840d_mill"), Some("op1"), false),
+            "P_123_PART_NAME_OP1.MPF"
+        );
+        assert_eq!(
+            controller_export_filename("99_shaft", Some("okuma_lb3000_ex2"), None, true),
+            "P99SHAFT.MIN"
+        );
+        assert!(controller_export_filename("bracket", Some("mitsubishi_m80"), Some("s1"), false).ends_with(".NC"));
+    }
+
+    #[test]
+    fn lathe_target_segments_fallback_and_multi_tip_nose_radii() {
+        use crate::clearnc_adapter::ClearncLatheToolSpec;
+
+        let make_tool = |key: &str,
+                         clearnc_type: &str,
+                         role: &str,
+                         station: usize,
+                         nr: f64,
+                         tip: u8,
+                         hand: &str|
+         -> ClearncLatheToolSpec {
+            serde_json::from_value(json!({
+                "key": key,
+                "assembly_id": key,
+                "role": role,
+                "clearnc_type": clearnc_type,
+                "station": station,
+                "offset_number": station,
+                "nose_radius_mm": nr,
+                "tip_orientation": tip,
+                "hand": hand,
+            }))
+            .expect("deserialize ClearncLatheToolSpec")
+        };
+
+        let plan: LatheClearncPlan = serde_json::from_value(json!({
+            "program_name": "TEST",
+            "material": "EN8",
+            "controller": "syntec_22ta",
+            "stock_form": "round_bar",
+            "bar_dia_mm": 50.0,
+            "bar_length_mm": 80.0,
+            "stick_out_mm": 60.0,
+            "part_length_mm": 40.0,
+            "outside_profile": [{
+                "z_from_mm": 0.0,
+                "z_to_mm": -40.0,
+                "dia_from_mm": 40.0,
+                "dia_to_mm": 40.0,
+                "kind": "cylinder"
+            }],
+            "inside_profile": [{
+                "z_from_mm": 0.0,
+                "z_to_mm": -20.0,
+                "dia_from_mm": 16.0,
+                "dia_to_mm": 16.0,
+                "kind": "bore"
+            }],
+            "tools": [
+                make_tool("t1_od_rh", "od_turn", "od_rough", 1, 0.8, 3, "right"),
+                make_tool("t2_od_lh", "od_turn", "od_finish_lh", 2, 0.4, 4, "left"),
+                make_tool("t3_od_neutral", "od_turn", "od_finish", 3, 0.4, 8, "neutral"),
+                make_tool("t4_id_rh", "id_bore", "id_bore", 4, 0.4, 2, "right"),
+                make_tool("t5_id_lh", "id_bore", "id_bore_back", 5, 0.2, 1, "left"),
+            ],
+            "tooling_map": {
+                "t1_od_rh": 1,
+                "t2_od_lh": 2,
+                "t3_od_neutral": 3,
+                "t4_id_rh": 4,
+                "t5_id_lh": 5
+            },
+            "tool_offsets": {},
+            "setups": []
+        }))
+        .expect("deserialize LatheClearncPlan");
+
+        // Fallback when `result["section_profile"]` is absent
+        let empty_result = json!({});
+        let od_segs = extract_lathe_target_segments_with_plan(&empty_result, &plan, "outside");
+        let id_segs = extract_lathe_target_segments_with_plan(&empty_result, &plan, "inside");
+        assert_eq!(od_segs.len(), 1);
+        assert_eq!(od_segs[0].dia_from_mm, 40.0);
+        assert_eq!(id_segs.len(), 1);
+        assert_eq!(id_segs[0].dia_from_mm, 16.0);
+
+        // Tip directions 1, 2, 3, 4, 8 all included in nose radii map
+        let radii = build_lathe_tool_nose_radii_by_station(&plan);
+        assert_eq!(radii.get(&1), Some(&0.8));
+        assert_eq!(radii.get(&2), Some(&0.4));
+        assert_eq!(radii.get(&3), Some(&0.4));
+        assert_eq!(radii.get(&4), Some(&0.4));
+        assert_eq!(radii.get(&5), Some(&0.2));
     }
 }

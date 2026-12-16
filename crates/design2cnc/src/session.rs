@@ -11,17 +11,19 @@ use std::rc::Rc;
 use std::sync::{Arc, Once};
 
 #[cfg(feature = "clearnc-compile")]
-use clearnc::LathePostOptions;
+use clearnc::{LathePostOptions, Mill3PostOptions, ToolSetupOptions};
 use d2cnc_classifier::models::ClassificationResult;
+use d2cnc_classifier::pmi::{has_pmi_tokens, read_pmi};
 #[cfg(feature = "clearnc-compile")]
 use d2cnc_clearnc::clearnc_adapter::ClearncToolOffset;
 use d2cnc_clearnc::clearnc_lathe::{translate_lathe_result, LatheClearncPlan};
 use d2cnc_clearnc::clearnc_milling::{translate_milling_program, MillingClearncPlan};
 #[cfg(feature = "clearnc-compile")]
 use d2cnc_clearnc::clearnc_pipeline::{
-    compile_clearnc_source_with_lathe_options, ClearncCompileOutcome,
+    compile_clearnc_source_with_config, ClearncCompileConfig, ClearncCompileOutcome,
 };
 use d2cnc_mfg_model::{ClearncMfgBridge, MfgPartModel};
+use d2cnc_milling_cam::feature_intents::parse_metric_thread_spec;
 use d2cnc_milling_cam::machining_feature_recognition::MachiningFeatureRecognizer;
 use d2cnc_milling_cam::machining_target::SnapshotRead;
 use d2cnc_milling_cam::mfg_model_bridge::mfg_model_from_step_bytes;
@@ -54,6 +56,9 @@ pub struct MillingPlanConfig {
     pub setup: MillingMachineSetup,
     pub part_check: bool,
     pub run_post_part: bool,
+    /// Optional explicit/PMI thread specifications to preserve into `MachiningFeatureRecognizer`
+    /// alongside any threads automatically extracted from STEP PMI annotations.
+    pub threads: Vec<Value>,
 }
 
 impl MillingPlanConfig {
@@ -62,6 +67,7 @@ impl MillingPlanConfig {
             setup,
             part_check: false,
             run_post_part: true,
+            threads: Vec::new(),
         }
     }
 }
@@ -85,7 +91,13 @@ pub struct CompileAndVerifyOptions {
     pub program_number: Option<u32>,
     pub optimize_tool_changes: Option<bool>,
     pub resolution: Option<String>,
+    pub mill3_post: Mill3PostOptions,
     pub lathe_post: LathePostOptions,
+    pub tool_setup: ToolSetupOptions,
+    pub has_probe: Option<bool>,
+    pub pickup_mode: Option<String>,
+    pub certify: bool,
+    pub normalize_crlf: bool,
 }
 
 /// Reusable, zero-copy STEP manufacturing session backed by Layer 2 [`MfgPartModel`].
@@ -205,6 +217,16 @@ impl StepSession {
 
     /// Stage 3a: Run in-memory CNC lathe planning (`v1_engine::run_v1_job_with_mfg_model`).
     pub fn plan_lathe(&self, request: &JsonMap<String, Value>) -> Result<Value> {
+        self.plan_lathe_with_output_dir(request, None)
+    }
+
+    /// Stage 3a: Run CNC lathe planning, optionally writing reference legacy NC artifacts into
+    /// `output_dir` (used by `include_geom_verify` for apples-to-apples lathe parity checking).
+    pub fn plan_lathe_with_output_dir(
+        &self,
+        request: &JsonMap<String, Value>,
+        output_dir: Option<&std::path::Path>,
+    ) -> Result<Value> {
         d2cnc_lathe_cam::init_runtime_hooks();
         let map = d2cnc_lathe_cam::v1_engine::run_v1_job_with_mfg_model(
             Arc::clone(&self.model),
@@ -212,7 +234,7 @@ impl StepSession {
             Some(self.source_sha256.clone()),
             request,
             None,
-            None,
+            output_dir,
             None,
             None,
         );
@@ -226,6 +248,7 @@ impl StepSession {
             &cfg.setup.material_family,
             &cfg.setup.material_grade,
             cfg.setup.stock_override.as_ref(),
+            &cfg.threads,
         )?;
         let body_bbox = geom_data.get("bounding_box").cloned().unwrap_or(json!({}));
         let body = json!({
@@ -353,6 +376,7 @@ impl StepSession {
         material_family: &str,
         material_grade: &str,
         stock_override: Option<&Value>,
+        extra_threads: &[Value],
     ) -> Result<Value> {
         let shape = TopoDS_Shape::from_solidcore_brep(Arc::clone(self.model.brep()));
         if shape.IsNull() {
@@ -426,11 +450,17 @@ impl StepSession {
             }
         }
 
+        let detected_threads = self.extract_pmi_threads(&raw_holes, extra_threads);
+
         let mf = MachiningFeatureRecognizer
-            .recognize_from_shape(&shape, &bbox, &raw_holes, Some(&[]))
+            .recognize_from_shape(&shape, &bbox, &raw_holes, Some(&detected_threads))
             .map_err(|e| StepToNcError::MillingPlan(format!("MachiningFeatureRecognizer: {e}")))?;
 
         let get_or = |k: &str, d: Value| mf.get(k).cloned().filter(|v| !v.is_null()).unwrap_or(d);
+        let merged_threads = match mf.get("threads").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => Value::Array(arr.clone()),
+            _ => Value::Array(detected_threads),
+        };
 
         let mut body_node_cfg = json!({
             "process": "cnc_milling",
@@ -482,7 +512,7 @@ impl StepSession {
             "holes": get_or("holes", json!([])),
             "excluded_hole_candidates": get_or("excluded_hole_candidates", json!([])),
             "hole_classification": get_or("hole_classification", json!({})),
-            "threads": [],
+            "threads": merged_threads,
             "machining_features": mf,
             "countersinks": get_or("countersinks", json!([])),
             "counterbores": get_or("counterbores", json!([])),
@@ -501,6 +531,105 @@ impl StepSession {
                 "__body__": body_node_cfg
             }
         }))
+    }
+
+    /// Extract any metric thread callouts present in STEP AP242/AP214 PMI annotations linked to
+    /// cylindrical holes, merged with any caller-supplied explicit thread metadata.
+    fn extract_pmi_threads(&self, raw_holes: &[Value], extra_threads: &[Value]) -> Vec<Value> {
+        let mut threads: Vec<Value> = extra_threads
+            .iter()
+            .filter(|v| v.is_object())
+            .cloned()
+            .collect();
+        let mut linked_seen: HashSet<String> = threads
+            .iter()
+            .filter_map(|t| {
+                t.get("linked_hole_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+
+        let Some(bytes) = self.step_bytes.as_deref() else {
+            return threads;
+        };
+        let (has_sem, has_gfx) = has_pmi_tokens(bytes);
+        if !has_sem && !has_gfx {
+            return threads;
+        }
+
+        let holes_by_face: std::collections::HashMap<String, &Value> = raw_holes
+            .iter()
+            .filter_map(|h| {
+                let fid = h.get("face_id").and_then(Value::as_str)?;
+                Some((fid.to_string(), h))
+            })
+            .collect();
+
+        let pmi = read_pmi(std::path::Path::new(&self.label), Some(bytes), true);
+        let mut candidates: Vec<&Value> = Vec::new();
+        for key in ["dimensions", "geometric_tolerances", "unresolved"] {
+            if let Some(arr) = pmi.get(key).and_then(Value::as_array) {
+                candidates.extend(arr.iter());
+            }
+        }
+
+        for item in candidates {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let text_candidates = [
+                obj.get("designation").and_then(Value::as_str),
+                obj.get("thread_size").and_then(Value::as_str),
+                obj.get("name").and_then(Value::as_str),
+                obj.get("label").and_then(Value::as_str),
+                obj.get("text").and_then(Value::as_str),
+                obj.get("description").and_then(Value::as_str),
+            ];
+            let parsed_spec = text_candidates.into_iter().flatten().find_map(|raw| {
+                raw.split(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '_' | '-')
+                })
+                .filter(|tok| !tok.is_empty())
+                .find_map(|tok| parse_metric_thread_spec(tok, None))
+                .or_else(|| parse_metric_thread_spec(raw, None))
+            });
+            let Some((designation, major_mm, pitch_mm, tap_drill_mm)) = parsed_spec else {
+                continue;
+            };
+
+            let face_ids: Vec<i64> = obj
+                .get("face_ids")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+
+            for fid0 in face_ids {
+                let face_name = format!("F{}", fid0 + 1);
+                let Some(hole) = holes_by_face.get(&face_name) else {
+                    continue;
+                };
+                if !linked_seen.insert(face_name.clone()) {
+                    continue;
+                }
+                let hole_depth = hole.get("depth").cloned().unwrap_or(Value::Null);
+                threads.push(json!({
+                    "id": format!("pmi-thread-{face_name}"),
+                    "linked_hole_id": face_name,
+                    "thread_size": designation,
+                    "size": designation,
+                    "pitch": pitch_mm,
+                    "diameter": major_mm,
+                    "drill_diameter": tap_drill_mm,
+                    "depth": hole_depth,
+                    "thread_type": "internal",
+                    "confirmed": true,
+                    "source": "step_pmi",
+                }));
+            }
+        }
+
+        threads
     }
 }
 
@@ -552,14 +681,64 @@ pub fn translate_milling_to_clearnc(
 /// Stage 5: Compile ClearNC source via embedded `clearnc` + run independent D2O safety replay.
 #[cfg(feature = "clearnc-compile")]
 pub fn compile_and_verify(source: &str, opts: &CompileAndVerifyOptions) -> ClearncCompileOutcome {
-    compile_clearnc_source_with_lathe_options(
+    compile_clearnc_source_with_config(
         source,
-        opts.controller.as_deref(),
-        opts.tooling_map.as_ref(),
-        opts.tool_offsets.as_ref(),
-        opts.program_number,
-        opts.optimize_tool_changes,
-        opts.resolution.as_deref(),
-        opts.lathe_post.clone(),
+        &ClearncCompileConfig {
+            controller: opts.controller.clone(),
+            tooling_map: opts.tooling_map.clone(),
+            tool_offsets: opts.tool_offsets.clone(),
+            program_number: opts.program_number,
+            optimize_tool_changes: opts.optimize_tool_changes,
+            resolution: opts.resolution.clone(),
+            mill3_post: opts.mill3_post.clone(),
+            lathe_post: opts.lathe_post.clone(),
+            tool_setup: opts.tool_setup.clone(),
+            has_probe: opts.has_probe,
+            pickup_mode: opts.pickup_mode.clone(),
+            certify: opts.certify,
+            normalize_crlf: opts.normalize_crlf,
+        },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn session_preserves_explicit_threads_in_milling_geometry_data() {
+        let step_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/step/hard_jaw_pocket_plate.step");
+        let step_bytes = std::fs::read(&step_path).expect("read hard_jaw_pocket_plate.step");
+        let session =
+            StepSession::from_step_bytes(&step_bytes, None, Some("plate")).expect("session");
+
+        let explicit_thread = json!({
+            "id": "pmi-m6-1",
+            "linked_hole_id": "F1",
+            "thread_size": "M6",
+            "size": "M6",
+            "pitch": 1.0,
+            "diameter": 6.0,
+            "drill_diameter": 5.0,
+            "thread_type": "internal",
+            "confirmed": true,
+            "source": "step_pmi"
+        });
+        let geom = session
+            .extract_milling_geometry_data("aluminum", "AL6061-T6", None, &[explicit_thread])
+            .expect("extract_milling_geometry_data");
+
+        let threads = geom
+            .get("threads")
+            .and_then(Value::as_array)
+            .expect("threads array");
+        assert!(
+            threads
+                .iter()
+                .any(|t| t.get("thread_size").and_then(Value::as_str) == Some("M6")),
+            "expected preserved M6 thread in geometry_data.threads: {threads:?}"
+        );
+    }
 }

@@ -689,7 +689,7 @@ fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Valu
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
         .unwrap_or(150.0);
-    let mut obj = Map::new();
+    let mut obj = wh.clone();
     obj.insert("method".to_string(), json!(method));
     obj.insert("soft_jaws".to_string(), json!(soft_jaws));
     if let Some(g) = grip_mm {
@@ -698,9 +698,22 @@ fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Valu
     if let Some(p) = parallels_mm {
         obj.insert("parallels_mm".to_string(), json!(p));
     }
-    if method == "vise" {
-        let mut vise = Map::new();
-        vise.insert("jaw_width_mm".to_string(), json!(jaw_width_mm));
+    if method == "vise" || obj.get("vise").is_some_and(Value::is_object) {
+        let mut vise = obj
+            .get("vise")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        vise.entry("jaw_width_mm".to_string())
+            .or_insert_with(|| json!(jaw_width_mm));
+        if let Some(jh) = wh
+            .get("jaw_height_mm")
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+        {
+            vise.entry("jaw_height_mm".to_string())
+                .or_insert_with(|| json!(jh));
+        }
         if let Some(g) = grip_mm {
             vise.insert("grip_mm".to_string(), json!(g));
         }
@@ -843,7 +856,83 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
     }
     if let Some(tools) = overrides.tools {
         if !tools.is_empty() {
+            // Keep top-level `tools` for legacy callers AND align with `tooling.turret`
+            // (consumed by `clearnc_adapter::adapt_lathe_tooling`) as well as
+            // `tooling.stations` / `tooling.spares` / `tooling.inventory.tools` (consumed by
+            // `d2cnc_lathe_cam::v1_engine`).
             req["tools"] = Value::Array(tools.to_vec());
+
+            let max_turret_stations = req
+                .get("machine")
+                .and_then(|m| m.get("turret"))
+                .and_then(|t| t.get("stations"))
+                .and_then(Value::as_i64)
+                .filter(|&n| n > 0)
+                .unwrap_or(12);
+
+            let mut turret_entries: Vec<Value> = Vec::with_capacity(tools.len());
+            let mut station_entries: Vec<Value> = Vec::new();
+            let mut spare_entries: Vec<Value> = Vec::new();
+            let mut inventory_tools: Vec<Value> = Vec::new();
+            let mut seen_stations = std::collections::HashSet::new();
+            let mut stations_valid = true;
+
+            for item in tools {
+                let mut normalized = item.clone();
+                if let Some(obj) = normalized.as_object_mut() {
+                    let station_opt = obj
+                        .get("station")
+                        .or_else(|| obj.get("turret_station"))
+                        .or_else(|| obj.get("pocket"))
+                        .or_else(|| obj.get("tool_number"))
+                        .and_then(Value::as_i64)
+                        .filter(|&s| s > 0);
+                    if let Some(st) = station_opt {
+                        obj.entry("station".to_string()).or_insert_with(|| json!(st));
+                        if st <= max_turret_stations && seen_stations.insert(st) {
+                            if obj.get("assembly_id").and_then(Value::as_str).is_some()
+                                || obj.get("tool_key").and_then(Value::as_str).is_some()
+                            {
+                                station_entries.push(Value::Object(obj.clone()));
+                            }
+                        } else {
+                            stations_valid = false;
+                        }
+                    } else if obj.get("item_id").and_then(Value::as_str).is_some()
+                        && obj.get("quantity").and_then(Value::as_i64).is_some()
+                    {
+                        inventory_tools.push(Value::Object(obj.clone()));
+                    } else if obj.get("assembly_id").and_then(Value::as_str).is_some()
+                        || obj.get("tool_key").and_then(Value::as_str).is_some()
+                    {
+                        spare_entries.push(Value::Object(obj.clone()));
+                    }
+                }
+                turret_entries.push(normalized);
+            }
+
+            let mut tooling_obj = req
+                .get("tooling")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            tooling_obj.insert("turret".to_string(), Value::Array(turret_entries));
+            if stations_valid && !station_entries.is_empty() {
+                tooling_obj.insert("stations".to_string(), Value::Array(station_entries));
+            }
+            if !spare_entries.is_empty() {
+                tooling_obj.insert("spares".to_string(), Value::Array(spare_entries));
+            }
+            if !inventory_tools.is_empty() {
+                let mut inv = tooling_obj
+                    .get("inventory")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                inv.insert("tools".to_string(), Value::Array(inventory_tools));
+                tooling_obj.insert("inventory".to_string(), Value::Object(inv));
+            }
+            req["tooling"] = Value::Object(tooling_obj);
         }
     }
     if let Some(stock) = overrides.stock_override {
@@ -1017,5 +1106,51 @@ mod tests {
         assert_eq!(req["machine"]["chuck"]["min_grip_length_mm"], 18.0);
         assert_eq!(req["machine"]["tailstock"]["present"], false);
         assert_eq!(req["options"]["procurable_tools"], false);
+    }
+
+    #[test]
+    fn lathe_request_aligns_tool_overrides_with_tooling_turret_and_stations() {
+        let tools = vec![
+            json!({ "station": 1, "assembly_id": "OD-CNMG-12", "tool_key": "od_rough" }),
+            json!({ "turret_station": 4, "assembly_id": "ID-S16Q", "tool_key": "id_bore" }),
+            json!({ "assembly_id": "SPARE-GRV", "tool_key": "od_groove" }),
+        ];
+        let req = build_lathe_request(&PresetOverrides {
+            tools: Some(&tools),
+            ..Default::default()
+        });
+        assert_eq!(req["tools"].as_array().map(Vec::len), Some(3));
+        let turret = req["tooling"]["turret"].as_array().expect("tooling.turret");
+        assert_eq!(turret.len(), 3);
+        assert_eq!(turret[1]["station"], 4);
+        let stations = req["tooling"]["stations"].as_array().expect("tooling.stations");
+        assert_eq!(stations.len(), 2);
+        let spares = req["tooling"]["spares"].as_array().expect("tooling.spares");
+        assert_eq!(spares.len(), 1);
+    }
+
+    #[test]
+    fn milling_preset_preserves_simplified_workholding_extra_fields() {
+        let wh = json!({
+            "type": "hard_vise",
+            "jaw_grip_height_mm": 8.0,
+            "parallels_height_mm": 25.0,
+            "jaw_height_mm": 45.0,
+            "supports": [{ "x": -30.0, "y": 0.0, "z_top": -20.0 }],
+            "studs": [{ "x": 40.0, "y": 20.0, "dia": 10.0 }],
+            "stages": [{ "name": "Stage 1A" }]
+        });
+        let setup = build_milling_setup(&PresetOverrides {
+            workholding: Some(&wh),
+            ..Default::default()
+        });
+        let stored = &setup.state["workholding"];
+        assert_eq!(stored["method"], "vise");
+        assert_eq!(stored["grip_mm"], 8.0);
+        assert_eq!(stored["parallels_mm"], 25.0);
+        assert_eq!(stored["vise"]["jaw_height_mm"], 45.0);
+        assert_eq!(stored["supports"].as_array().map(Vec::len), Some(1));
+        assert_eq!(stored["studs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(stored["stages"].as_array().map(Vec::len), Some(1));
     }
 }

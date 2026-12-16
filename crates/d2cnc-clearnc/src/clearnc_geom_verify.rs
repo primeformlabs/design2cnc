@@ -347,8 +347,9 @@ pub struct LatheGeomVerifyInput {
     pub expected_setup_count: usize,
     /// Tool roles keyed by turret station number (e.g. `1 -> "od_rough"`, `7 -> "id_bore"`).
     pub tool_roles_by_station: BTreeMap<usize, String>,
-    /// Right-hand OD (`tip_direction = 3`) insert nose radii in mm keyed by turret station number,
-    /// used to simulate the physical circular nose envelope for `G40` imaginary-tip turning paths.
+    /// Insert nose radii in mm keyed by turret station number (tip directions 1, 2, 3, 4, 8 —
+    /// OD RH/LH/neutral turning inserts + ID boring bars), used to simulate the physical circular
+    /// nose envelope for `G40` imaginary-tip turning/boring paths.
     pub tool_nose_radii_by_station: BTreeMap<usize, f64>,
     pub target_outside_profile: Vec<LatheTargetSegment>,
     pub target_inside_profile: Vec<LatheTargetSegment>,
@@ -935,16 +936,20 @@ pub fn verify_milling_parity_and_geometry(
         let clr = &clearnc_setups[i];
         let setup_lbl = format!("setup_{}", i + 1);
 
-        // Axis span deltas
+        // Axis span deltas (clamp cutting z_max to the stock-top band <= 2.0mm so air-approach
+        // retract heights like `prove_mode` DTG checkpoints at Z=2mm vs legacy plunges from Z=25mm
+        // do not trigger false mismatches, while keeping cutting floor `z_min` and XY strictly exact).
         match (&leg.cut_bounds, &clr.cut_bounds) {
             (Some(lb), Some(cb)) => {
+                let lb_z_top = lb.z_max.min(2.0);
+                let cb_z_top = cb.z_max.min(2.0);
                 let deltas = [
                     (lb.x_min - cb.x_min).abs(),
                     (lb.x_max - cb.x_max).abs(),
                     (lb.y_min - cb.y_min).abs(),
                     (lb.y_max - cb.y_max).abs(),
                     (lb.z_min - cb.z_min).abs(),
-                    (lb.z_max - cb.z_max).abs(),
+                    (lb_z_top - cb_z_top).abs(),
                 ];
                 let dmax = deltas.into_iter().fold(0.0_f64, f64::max);
                 max_axis_span_delta_mm = max_axis_span_delta_mm.max(dmax);
@@ -956,8 +961,8 @@ pub fn verify_milling_parity_and_geometry(
                         message: format!(
                             "{setup_lbl}: cutting axis span differs by {:.3} mm (legacy X[{:.2},{:.2}] Y[{:.2},{:.2}] Z[{:.2},{:.2}] vs clearnc X[{:.2},{:.2}] Y[{:.2},{:.2}] Z[{:.2},{:.2}])",
                             dmax,
-                            lb.x_min, lb.x_max, lb.y_min, lb.y_max, lb.z_min, lb.z_max,
-                            cb.x_min, cb.x_max, cb.y_min, cb.y_max, cb.z_min, cb.z_max,
+                            lb.x_min, lb.x_max, lb.y_min, lb.y_max, lb.z_min, lb_z_top,
+                            cb.x_min, cb.x_max, cb.y_min, cb.y_max, cb.z_min, cb_z_top,
                         ),
                     });
                 }
@@ -1200,15 +1205,24 @@ pub fn extract_lathe_nc_metrics(
     bar_dia_mm: f64,
     tool_roles_by_station: &BTreeMap<usize, String>,
 ) -> LatheNcMetrics {
-    let dialect = if controller.eq_ignore_ascii_case("syntec_22ta") {
-        Some("syntec_22ta_lathe")
+    let (parse_ok, parse_error) = if crate::clearnc_verify::supports_legacy_lathe_interpreter(Some(controller)) {
+        let dialect = if crate::clearnc_verify::resolve_controller_dialect(Some(controller), true)
+            == clearnc::ControllerDialect::SyntecTurn
+            || controller.eq_ignore_ascii_case("syntec_22ta")
+        {
+            Some("syntec_22ta_lathe")
+        } else {
+            None
+        };
+        match d2cnc_lathe_cam::nc_interpreter::parse_program(nc_text, dialect) {
+            Ok(p) if !p.blocks.is_empty() => (true, None),
+            Ok(_) => (false, Some("zero executable blocks".to_string())),
+            Err(e) => (false, Some(e.to_string())),
+        }
+    } else if nc_text.trim().is_empty() {
+        (false, Some("empty program".to_string()))
     } else {
-        None
-    };
-    let (parse_ok, parse_error) = match d2cnc_lathe_cam::nc_interpreter::parse_program(nc_text, dialect) {
-        Ok(p) if !p.blocks.is_empty() => (true, None),
-        Ok(_) => (false, Some("zero executable blocks".to_string())),
-        Err(e) => (false, Some(e.to_string())),
+        (true, None)
     };
 
     let mut cur_dia = bar_dia_mm + 20.0;
@@ -2700,11 +2714,10 @@ fn carve_lathe_bins(
             vec![(z0, r0_raw), (z1, r1_raw)]
         };
 
-        // For right-hand OD (`tip_direction = 3`) turning stations with a known insert nose
-        // radius, simulate the physical circular nose envelope (center = `(z_tip + nr, r_tip + nr)`)
-        // so G40 nose-compensated corner-roll arcs (`G03 R<nr>`) carve the true machined part
-        // without false imaginary-tip gouges while strictly catching genuine OD overcuts.
-        let od_nose_r = if !seg.is_id && !seg.is_groove {
+        // For turning/boring stations with a known insert nose radius, simulate the physical
+        // circular nose envelope so G40 nose-compensated corner-roll arcs carve the true machined
+        // part without false imaginary-tip gouges while strictly catching genuine overcuts.
+        let nose_r = if !seg.is_groove {
             seg.station
                 .and_then(|st| station_nose_radii.get(&st).copied())
                 .filter(|&nr| nr.is_finite() && nr > 1e-4)
@@ -2715,8 +2728,12 @@ fn carve_lathe_bins(
         for win in pts.windows(2) {
             let (za, ra_raw) = win[0];
             let (zb, rb_raw) = win[1];
-            if let Some(nr) = od_nose_r {
-                carve_od_segment_with_nose(od_rad, z_lo, z_hi, dz, bar_rad, za, ra_raw, zb, rb_raw, nr);
+            if let Some(nr) = nose_r {
+                if seg.is_id {
+                    carve_id_segment_with_nose(id_rad, z_lo, z_hi, dz, bar_rad, za, ra_raw, zb, rb_raw, nr);
+                } else {
+                    carve_od_segment_with_nose(od_rad, z_lo, z_hi, dz, bar_rad, za, ra_raw, zb, rb_raw, nr);
+                }
                 continue;
             }
             let zlo_seg = za.min(zb);
@@ -2897,6 +2914,78 @@ fn carve_od_segment_with_nose(
         let clamped = r_min.clamp(0.0, bar_rad);
         if clamped < od_rad[b] {
             od_rad[b] = clamped;
+        }
+    }
+}
+
+/// Carve ID radial heightmap bins using the exact closed-form upper envelope of a circular
+/// boring-bar (`tip_direction = 2`) insert nose of radius `nr` moving along imaginary-tip
+/// segment `(za, ra) -> (zb, rb)`.
+#[allow(clippy::too_many_arguments)]
+fn carve_id_segment_with_nose(
+    id_rad: &mut [f64],
+    z_lo: f64,
+    z_hi: f64,
+    dz: f64,
+    bar_rad: f64,
+    za: f64,
+    ra: f64,
+    zb: f64,
+    rb: f64,
+    nr: f64,
+) {
+    let n = id_rad.len();
+    let z_c0 = za + nr;
+    let r_c0 = ra - nr;
+    let z_c1 = zb + nr;
+    let r_c1 = rb - nr;
+
+    let zlo_cov = z_c0.min(z_c1) - nr;
+    let zhi_cov = z_c0.max(z_c1) + nr;
+    if zhi_cov <= z_lo + 1e-4 || zlo_cov >= z_hi - 1e-4 {
+        return;
+    }
+    let b0_raw = ((zlo_cov.max(z_lo) - z_lo) / dz).floor() as isize;
+    let b1_raw = ((zhi_cov.min(z_hi) - z_lo) / dz).ceil() as isize;
+    if b1_raw < 0 || b0_raw >= n as isize {
+        return;
+    }
+    let b0 = b0_raw.clamp(0, n as isize - 1) as usize;
+    let b1 = b1_raw.clamp(0, n as isize - 1) as usize;
+
+    let dz_s = z_c1 - z_c0;
+    let dr_s = r_c1 - r_c0;
+    let nr2 = nr * nr;
+
+    for b in b0..=b1 {
+        let zc = z_lo + (b as f64 + 0.5) * dz;
+        if zc < zlo_cov || zc > zhi_cov {
+            continue;
+        }
+        let r_max = if dz_s.abs() <= 1e-9 {
+            let du = (zc - z_c0).abs();
+            if du > nr {
+                continue;
+            }
+            r_c0.max(r_c1) + (nr2 - du * du).max(0.0).sqrt()
+        } else {
+            let u0 = z_c0 - zc;
+            let u1 = z_c1 - zc;
+            let u_lo = u0.min(u1).max(-nr);
+            let u_hi = u0.max(u1).min(nr);
+            if u_lo > u_hi {
+                continue;
+            }
+            let slope = dr_s / dz_s;
+            let u_star = nr * slope / (1.0 + slope * slope).sqrt();
+            let u_opt = u_star.clamp(u_lo, u_hi);
+            let t = ((zc + u_opt - z_c0) / dz_s).clamp(0.0, 1.0);
+            let r_center = r_c0 + t * dr_s;
+            r_center + (nr2 - u_opt * u_opt).max(0.0).sqrt()
+        };
+        let clamped = r_max.clamp(0.0, bar_rad);
+        if clamped > id_rad[b] {
+            id_rad[b] = clamped;
         }
     }
 }
