@@ -28,8 +28,9 @@ mod tests;
 
 pub use cache::{MfgModelCache, MfgModelCacheStats, MfgModelSummary, RelationCountsSummary};
 pub use clearnc_bridge::{
-    reverse_contour_with_bulges, ClearncContour2D, ClearncMfgBridge, ClearncPatternGroup,
-    ClearncPrecedenceEdge, ClearncTransformHint, ClearncVertex2D,
+    reverse_contour_with_bulges, ClearncContour2D, ClearncEdgeBreak2D, ClearncMfgBridge,
+    ClearncPatternGroup, ClearncPrecedenceEdge, ClearncSlot2D, ClearncTransformHint,
+    ClearncUndercut2D, ClearncVertex2D,
 };
 pub use error::{MfgModelError, Result};
 pub use ids::{AxisFamilyId, EdgeId, FaceId, FeatureId, PrototypeId, VertexId};

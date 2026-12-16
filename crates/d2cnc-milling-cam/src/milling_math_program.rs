@@ -1088,9 +1088,10 @@ impl Tool {
     // py: backend/app/services/milling_math_program.py::Tool.native @ 8ed3de3a10c6
     pub fn native(&self) -> ScResult<Value> {
         let r = &self.row;
+        let c = &self.cutter;
         let assembly_id = key(r, "assembly_id")?.clone();
         let label = {
-            let a = or(get(r, "name"), get(&self.cutter, "name"));
+            let a = or(get(r, "name"), get(c, "name"));
             if truthy(a) {
                 a.clone()
             } else {
@@ -1098,23 +1099,78 @@ impl Tool {
             }
         };
         let components = {
-            let c = get(r, "components");
-            if truthy(c) {
-                c.clone()
+            let comp = get(r, "components");
+            if truthy(comp) {
+                comp.clone()
             } else {
                 json!([])
             }
         };
-        Ok(json!({
-            "catalog_id": assembly_id.clone(),
-            "tool_type": self.kind()?,
-            "diameter_mm": fnum(self.diameter()?),
-            "corner_radius_mm": get_or(r, "corner_radius_mm", json!(0)),
-            "flute_length_mm": fnum(self.depth()?),
-            "num_flutes": get(r, "num_flutes").clone(),
-            "stickout_mm": get(r, "stickout_mm").clone(),
-            "label": label,
-            "assembly": {
+        let first_non_null = |keys: &[&str]| -> Option<Value> {
+            for &k in keys {
+                let v = get(r, k);
+                if !v.is_null() {
+                    return Some(v.clone());
+                }
+            }
+            for &k in keys {
+                let v = get(c, k);
+                if !v.is_null() {
+                    return Some(v.clone());
+                }
+            }
+            None
+        };
+        let mut out = JsonMap::new();
+        out.insert("catalog_id".into(), assembly_id.clone());
+        out.insert("tool_type".into(), self.kind()?);
+        out.insert("diameter_mm".into(), fnum(self.diameter()?));
+        out.insert(
+            "corner_radius_mm".into(),
+            first_non_null(&["corner_radius_mm", "radius_mm"]).unwrap_or_else(|| json!(0)),
+        );
+        out.insert("flute_length_mm".into(), fnum(self.depth()?));
+        out.insert(
+            "num_flutes".into(),
+            first_non_null(&["num_flutes", "flutes"]).unwrap_or(Value::Null),
+        );
+        out.insert("stickout_mm".into(), get(r, "stickout_mm").clone());
+        out.insert("label".into(), label);
+        for (dst, srcs) in [
+            ("category", &["category"][..]),
+            ("tool_material", &["tool_material", "material"][..]),
+            ("material", &["material", "tool_material"][..]),
+            ("holder_diameter_mm", &["holder_diameter_mm", "holder_dia_mm"][..]),
+            ("shank_diameter_mm", &["shank_diameter_mm", "shank_dia_mm", "shank_mm"][..]),
+            ("neck_diameter_mm", &["neck_diameter_mm", "neck_dia_mm", "neck_dia"][..]),
+            ("neck_dia_mm", &["neck_dia_mm", "neck_diameter_mm", "neck_dia"][..]),
+            ("tip_angle_deg", &["tip_angle_deg", "angle_deg", "point_angle_deg"][..]),
+            ("angle_deg", &["angle_deg", "tip_angle_deg", "point_angle_deg"][..]),
+            ("depth_ref", &["depth_ref"][..]),
+            ("max_step_over_pct", &["max_step_over_pct", "max_step_over"][..]),
+            ("tip_rad_mm", &["tip_rad_mm", "tip_radius_mm"][..]),
+            ("tip_diameter_mm", &["tip_diameter_mm"][..]),
+            ("center_cutting", &["center_cutting"][..]),
+            ("coolant_type", &["coolant_type"][..]),
+            ("reach_mm", &["reach_mm", "stickout_mm"][..]),
+            ("cutting_length_mm", &["cutting_length_mm"][..]),
+            ("pitch_mm", &["pitch_mm", "thread_pitch_mm"][..]),
+            ("teeth", &["teeth"][..]),
+            ("single_tooth", &["single_tooth"][..]),
+            ("comp_mode", &["comp_mode"][..]),
+        ] {
+            if let Some(v) = first_non_null(srcs) {
+                out.insert(dst.into(), v);
+            }
+        }
+        if !out.contains_key("tip_rad_mm") {
+            if let Some(td) = out.get("tip_diameter_mm").and_then(Value::as_f64).filter(|&d| d > 0.0) {
+                out.insert("tip_rad_mm".into(), fnum(td * 0.5));
+            }
+        }
+        out.insert(
+            "assembly".into(),
+            json!({
                 "assembly_id": assembly_id,
                 "owned": get_or(r, "owned", json!(true)),
                 "source": get_or(r, "source", json!("owned")),
@@ -1123,8 +1179,9 @@ impl Tool {
                 "holder_diameter_mm": get(r, "holder_diameter_mm").clone(),
                 "holder_length_mm": get(r, "holder_length_mm").clone(),
                 "components": components,
-            },
-        }))
+            }),
+        );
+        Ok(Value::Object(out))
     }
 }
 
@@ -3896,7 +3953,13 @@ impl MathematicalProgram {
                     }
                 }
             }
-            let native = path.finish()?;
+            let mut native = path.finish()?;
+            if let Some(toolpath) = native.get_mut("toolpath") {
+                set_key(toolpath, "through", json!(through));
+                if !get(&v, "coolant").is_null() {
+                    set_key(toolpath, "coolant", get(&v, "coolant").clone());
+                }
+            }
             results.push(native);
             let native_index = results.len() - 1;
             if drill {

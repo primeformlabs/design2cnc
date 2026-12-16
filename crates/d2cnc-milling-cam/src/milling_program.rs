@@ -684,11 +684,36 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
         tool_out.insert(key.into(), get(&tool, key).clone());
     }
     for key in [
-        "teeth", "single_tooth", "pitch_mm", "neck_dia_mm", "comp_mode", "shank_diameter_mm", "reach_mm",
-        "cutting_length_mm",
+        "category", "tool_material", "material", "holder_diameter_mm", "shank_diameter_mm", "shank_dia_mm",
+        "neck_diameter_mm", "neck_dia_mm", "angle_deg", "tip_angle_deg", "point_angle_deg", "depth_ref",
+        "max_step_over_pct", "tip_rad_mm", "tip_radius_mm", "tip_diameter_mm", "radius_mm", "center_cutting",
+        "coolant_type", "reach_mm", "cutting_length_mm", "teeth", "single_tooth", "pitch_mm", "comp_mode",
     ] {
         if !get(&tool, key).is_null() {
             tool_out.insert(key.into(), get(&tool, key).clone());
+        }
+    }
+    // Backfill top-level `holder_diameter_mm` from `tool.assembly.holder_diameter_mm` when absent.
+    if !tool_out.contains_key("holder_diameter_mm") {
+        let asm_hd = get(or_empty(get(&tool, "assembly")), "holder_diameter_mm");
+        if !asm_hd.is_null() {
+            tool_out.insert("holder_diameter_mm".into(), asm_hd.clone());
+        }
+    }
+    // Normalize `neck_diameter_mm` <-> `neck_dia_mm` aliases so downstream reads either key cleanly.
+    if !tool_out.contains_key("neck_diameter_mm") {
+        if let Some(v) = tool_out.get("neck_dia_mm").cloned() {
+            tool_out.insert("neck_diameter_mm".into(), v);
+        }
+    } else if !tool_out.contains_key("neck_dia_mm") {
+        if let Some(v) = tool_out.get("neck_diameter_mm").cloned() {
+            tool_out.insert("neck_dia_mm".into(), v);
+        }
+    }
+    // Normalize `tip_rad_mm` from `tip_diameter_mm / 2` when only tip diameter is present.
+    if !tool_out.contains_key("tip_rad_mm") {
+        if let Some(td) = tool_out.get("tip_diameter_mm").and_then(Value::as_f64).filter(|&d| d > 0.0) {
+            tool_out.insert("tip_rad_mm".into(), num_f(td * 0.5));
         }
     }
     let mut out = JsonMap::new();
@@ -699,11 +724,24 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     out.insert("face_selector".into(), get(native, "face_selector").clone());
     out.insert("coordinate_system".into(), get(&metadata, "coordinate_system").clone());
     out.insert("tool_axis".into(), get(&metadata, "tool_axis").clone());
+    // Preserve structured `metadata` (engagement ap_mm/ae_mm, pass, coolant) instead of stripping it.
+    let mut meta_out = JsonMap::new();
+    for key in ["coordinate_system", "tool_axis", "engine", "engagement", "pass", "coolant"] {
+        if !get(&metadata, key).is_null() {
+            meta_out.insert(key.into(), get(&metadata, key).clone());
+        }
+    }
+    if !meta_out.is_empty() {
+        out.insert("metadata".into(), Value::Object(meta_out));
+    }
     out.insert("tool".into(), Value::Object(tool_out));
     out.insert("spindle_rpm".into(), get(toolpath, "spindle_rpm").clone());
     out.insert("feed_mm_min".into(), get(toolpath, "feed_mm_min").clone());
     if truthy(get(toolpath, "pilot_hole_id")) {
         out.insert("pilot_hole_id".into(), get(toolpath, "pilot_hole_id").clone());
+    }
+    if !get(toolpath, "through").is_null() {
+        out.insert("through".into(), get(toolpath, "through").clone());
     }
     if truthy(get(toolpath, "tapping")) {
         out.insert("tapping".into(), get(toolpath, "tapping").clone());
@@ -711,7 +749,12 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     if truthy(get(toolpath, "thread_milling")) {
         out.insert("thread_milling".into(), get(toolpath, "thread_milling").clone());
     }
-    out.insert("coolant".into(), get(toolpath, "coolant").clone());
+    let coolant = if !get(toolpath, "coolant").is_null() {
+        get(toolpath, "coolant").clone()
+    } else {
+        get(&metadata, "coolant").clone()
+    };
+    out.insert("coolant".into(), coolant);
     out.insert("moves".into(), Value::Array(or_list(get(toolpath, "moves"))));
     // The engine's own statement about the material and the collisions of this path.
     out.insert("target_comparison".into(), get(&metadata, "operation_target_comparison").clone());
@@ -992,7 +1035,13 @@ pub fn build_program(body: &Value, node_id: Option<&str>, mut args: BuildProgram
         let mut record = JsonMap::new();
         record.insert("id".into(), get(&operation, "id").clone());
         record.insert("label".into(), get(&operation, "label").clone());
+        if truthy(get(&operation, "operation_type")) {
+            record.insert("operation_type".into(), get(&operation, "operation_type").clone());
+        }
         record.insert("setup_rank".into(), get(&params, "setup_rank").clone());
+        if is_dict(get(&operation, "params")) {
+            record.insert("params".into(), get(&operation, "params").clone());
+        }
         if get(&operation, "status") != &json!("ready") {
             let mut failed = record.clone();
             failed.insert("status".into(), json!("failed"));
@@ -1241,6 +1290,17 @@ pub fn build_program(body: &Value, node_id: Option<&str>, mut args: BuildProgram
                 let seconds = toolpath_seconds(&toolpath, rapid)?;
                 if (keep_toolpaths || !risks.is_empty()) && truthy(get(&toolpath, "moves")) {
                     let mut path = _kept_toolpath(native, &toolpath);
+                    let param_coolant = get(&params, "coolant");
+                    if !param_coolant.is_null()
+                        && matches!(get(&path, "coolant"), Value::Null | Value::Bool(true))
+                    {
+                        insert(&mut path, "coolant", param_coolant.clone());
+                    }
+                    if get(&path, "through").is_null() {
+                        if let Value::Bool(through) = get(&params, "through") {
+                            insert(&mut path, "through", json!(*through));
+                        }
+                    }
                     insert(&mut path, "cutting_seconds", num_f(py_round(seconds.cutting_seconds, 3)));
                     kept.push(path);
                 }

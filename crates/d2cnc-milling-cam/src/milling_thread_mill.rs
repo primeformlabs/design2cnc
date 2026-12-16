@@ -1027,6 +1027,7 @@ pub fn thread_mill_path(
         }
 
         let spec = format!("M{}x{}", fmt_g(diameter), fmt_g(pitch));
+        let through_exit = crate::milling_tapping::thread_is_open_exit(thread);
         let mut tm_meta = json!({
             "hole_id": item(thread, "hole_id")?.clone(),
             "spec": spec,
@@ -1044,6 +1045,7 @@ pub fn thread_mill_path(
             "major_dia_mm": num_f(diameter),
             "comp_mode": comp_mode,
             "vc_m_min": num_f(vc),
+            "through": through_exit,
         });
         let mut assumed_all: Vec<Value> = as_list(get(&values, "assumed")).to_vec();
         assumed_all.extend(cut_assumed.into_iter().map(Value::String));
@@ -1053,6 +1055,7 @@ pub fn thread_mill_path(
 
         match as_dict_mut(&mut native).and_then(|m| m.get_mut("toolpath")) {
             Some(Value::Object(toolpath)) => {
+                toolpath.insert("through".into(), json!(through_exit));
                 toolpath.insert("thread_milling".into(), tm_meta);
             }
             _ => return Err(ScError::key_error("'toolpath'")),
