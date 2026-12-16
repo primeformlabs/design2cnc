@@ -711,6 +711,9 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     if truthy(get(toolpath, "thread_milling")) {
         out.insert("thread_milling".into(), get(toolpath, "thread_milling").clone());
     }
+    if truthy(get(toolpath, "bore_meta")) {
+        out.insert("bore_meta".into(), get(toolpath, "bore_meta").clone());
+    }
     out.insert("coolant".into(), get(toolpath, "coolant").clone());
     out.insert("moves".into(), Value::Array(or_list(get(toolpath, "moves"))));
     // The engine's own statement about the material and the collisions of this path.

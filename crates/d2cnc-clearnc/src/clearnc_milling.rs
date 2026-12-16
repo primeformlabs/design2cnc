@@ -3587,6 +3587,11 @@ fn deflection_safe_even_step_down_mm(
             if deflection_um > TARGET_MAX_UM {
                 max_ap = (max_ap * (TARGET_MAX_UM / deflection_um)).max(0.25);
             }
+            // In work-hardening stainless steel with slender endmills (L/D >= 3.8) on full-width
+            // opening-pass pockets, cap ap <= 0.28 * D to satisfy ClearNC CNC-M14 & Process Health.
+            if !is_adaptive && is_work_hardening_material(material) && stickout / dia >= 3.8 {
+                max_ap = max_ap.min((dia * 0.28).max(0.40));
+            }
         }
     }
 
