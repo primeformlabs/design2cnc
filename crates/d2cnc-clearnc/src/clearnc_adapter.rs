@@ -200,8 +200,9 @@ pub struct ClearncLatheToolSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_key: Option<String>,
     pub role: String,
-    /// ClearNC lathe tool type (`od_turn`, `id_bore`, `od_groove`, `id_groove`, `part_off`,
-    /// `od_thread`, `id_thread`, `center_drill`, `twist_drill`, `reamer`, `tap`, `knurl`).
+    /// ClearNC lathe tool type (`od_turn`, `id_bore`, `od_groove`, `id_groove`, `face_groove`,
+    /// `part_off`, `od_thread`, `id_thread`, `center_drill`, `spot_drill`, `twist_drill`,
+    /// `u_drill`, `reamer`, `tap`, `rigid_tap`, `bar_stop`, `touch_probe`, `knurl`).
     pub clearnc_type: String,
     pub station: usize,
     pub offset_number: usize,
@@ -217,6 +218,10 @@ pub struct ClearncLatheToolSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shank_dia_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pilot_len_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_deg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_bore_mm: Option<f64>,
@@ -228,6 +233,45 @@ pub struct ClearncLatheToolSpec {
     pub pitch_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand: Option<String>,
+    /// ISO 1832 turning/boring insert designation (e.g. `CNMG120408`, `VNMG160404`, `DCMT11T304`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_iso: Option<String>,
+    /// ISO 5608 toolholder designation (e.g. `PCLNR2020K12`, `MVJNR2525M16`, `S16Q-SCLCR09`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_iso: Option<String>,
+    /// Turning holder leading cutting-edge approach angle Kr (degrees, 15..=165).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approach_deg: Option<f64>,
+    /// ClearNC tool cutting substrate (`hss`, `hss_co`, `carbide`, `coated_carbide`, `indexable`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_material: Option<String>,
+    /// ClearNC coolant delivery capability (`through_spindle`, `tsc`, `external`, `flood`, `mql`, `air`, `dry`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coolant_type: Option<String>,
+    /// Grooving/part-off blade touch-off reference edge (`front_edge`, `back_edge`, `center`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_edge: Option<String>,
+    /// Turning toolholder mounting orientation (`inverted`, `upright`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounting: Option<String>,
+    /// Turning nose compensation mode (`cam`, `controller`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp_mode: Option<String>,
+    /// Non-cutting threading insert nose offset ahead of tip toward -Z (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_offset_mm: Option<f64>,
+    /// Whether turning insert is a wiper geometry rated for higher finishing feeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiper: Option<bool>,
+    /// Optional drill depth reference (`full_dia` or `tip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_ref: Option<String>,
+    /// Whether tap tool is explicitly rigid-tapped (`Some(true)`) vs floating tension-compression (`Some(false)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_tap: Option<bool>,
+    /// Optional tapping holder kind (`rigid`, `floating`, `tension_compression`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tapping_holder: Option<String>,
 }
 
 /// Typed CNC lathe setup workholding mapped from `result_v1["setups"][i]`.
@@ -243,6 +287,26 @@ pub struct ClearncLatheWorkholding {
     pub tailstock_engaged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailstock_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_mode: Option<String>,
+    #[serde(default)]
+    pub tailstock_pre_centered: bool,
+    #[serde(default)]
+    pub steady_rest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workpiece: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flipped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_zero: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_shift: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_allowance_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grip_surface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -878,6 +942,7 @@ pub fn adapt_lathe_tooling(
 
     let mut specs = Vec::with_capacity(tools_arr.len());
     let mut offsets = BTreeMap::new();
+    let mut used_station_offsets: HashSet<(usize, usize)> = HashSet::new();
     let mut next_station = 1usize;
 
     for tool in tools_arr {
@@ -904,10 +969,98 @@ pub fn adapt_lathe_tooling(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let role = resolve_lathe_tool_role(obj, aux, op_kinds, &assembly_id, tool_key.as_deref());
-        let clearnc_type = map_lathe_tool_type(&role);
+        let vals = obj.get("values").and_then(Value::as_object);
+        let aux_vals = aux.and_then(|a| a.get("values")).and_then(Value::as_object);
 
-        let station = first_pos_u64(&[
+        let raw_insert_iso = first_nonempty_str(&[
+            obj.get("insert_iso"),
+            obj.get("insert"),
+            vals.and_then(|v| v.get("insert_iso")),
+            vals.and_then(|v| v.get("insert")),
+            aux.and_then(|a| a.get("insert_iso")),
+            aux.and_then(|a| a.get("insert")),
+            aux_vals.and_then(|v| v.get("insert_iso")),
+            aux_vals.and_then(|v| v.get("insert")),
+        ])
+        .map(str::to_string);
+        let holder_iso = first_nonempty_str(&[
+            obj.get("holder_iso"),
+            obj.get("holder_sku"),
+            obj.get("holder"),
+            vals.and_then(|v| v.get("holder_iso")),
+            vals.and_then(|v| v.get("holder_sku")),
+            aux.and_then(|a| a.get("holder_iso")),
+            aux.and_then(|a| a.get("holder_sku")),
+            aux_vals.and_then(|v| v.get("holder_iso")),
+        ])
+        .map(str::to_string);
+
+        let role = resolve_lathe_tool_role(obj, aux, op_kinds, &assembly_id, tool_key.as_deref());
+        let mut clearnc_type = map_lathe_tool_type(&role);
+
+        // Upgrade drill / bore tools backed by indexable U-drill assemblies (`WC*-*D-UDRILL`,
+        // `family == "udrill"`, `u_drill`, `indexable_drill`) to ClearNC's native `u_drill`.
+        if matches!(clearnc_type.as_str(), "twist_drill" | "id_bore")
+            && is_lathe_udrill_spec(
+                obj,
+                aux,
+                &assembly_id,
+                tool_key.as_deref(),
+                holder_iso.as_deref(),
+                raw_insert_iso.as_deref(),
+            )
+        {
+            clearnc_type = "u_drill".to_string();
+        }
+        // Preserve `spot_drill` distinct from DIN 333 `center_drill` even when invoked by a
+        // `center_drill` op in `d2o-lathe-engine`.
+        if clearnc_type == "center_drill" {
+            let is_spot = [tool_key.as_deref(), Some(assembly_id.as_str())]
+                .into_iter()
+                .flatten()
+                .any(|s| {
+                    let l = s.to_ascii_lowercase();
+                    l.contains("spot_drill") || l.contains("spotdrill")
+                });
+            if is_spot {
+                clearnc_type = "spot_drill".to_string();
+            }
+        }
+
+        let rigid_tap = first_bool(&[
+            obj.get("rigid_tap"),
+            vals.and_then(|v| v.get("rigid_tap")),
+            aux.and_then(|a| a.get("rigid_tap")),
+            aux_vals.and_then(|v| v.get("rigid_tap")),
+        ])
+        .or_else(|| {
+            if clearnc_type == "rigid_tap" {
+                Some(true)
+            } else if first_bool(&[
+                obj.get("floating_holder"),
+                vals.and_then(|v| v.get("floating_holder")),
+                aux.and_then(|a| a.get("floating_holder")),
+            ]) == Some(true)
+            {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let tapping_holder = first_nonempty_str(&[
+            obj.get("tapping_holder"),
+            obj.get("holder_type"),
+            vals.and_then(|v| v.get("tapping_holder")),
+            vals.and_then(|v| v.get("holder_type")),
+            aux.and_then(|a| a.get("tapping_holder")),
+            aux.and_then(|a| a.get("holder_type")),
+        ])
+        .map(|s| s.to_ascii_lowercase());
+        if clearnc_type == "tap" && rigid_tap == Some(true) {
+            clearnc_type = "rigid_tap".to_string();
+        }
+
+        let mut station = first_pos_u64(&[
             obj.get("turret_station"),
             obj.get("station"),
             obj.get("suggested_free_station"),
@@ -928,16 +1081,25 @@ pub fn adapt_lathe_tooling(
             next_station += 1;
             s
         });
-        let offset_number = first_pos_u64(&[
+        let mut offset_number = first_pos_u64(&[
             obj.get("offset_number"),
             obj.get("wear_offset"),
             aux.and_then(|a| a.get("offset_number")),
         ])
         .map(|n| n as usize)
         .unwrap_or(station);
-
-        let vals = obj.get("values").and_then(Value::as_object);
-        let aux_vals = aux.and_then(|a| a.get("values")).and_then(Value::as_object);
+        if !used_station_offsets.insert((station, offset_number)) {
+            while used_stations.contains(&next_station)
+                || used_station_offsets.contains(&(next_station, next_station))
+            {
+                next_station += 1;
+            }
+            station = next_station;
+            offset_number = station;
+            used_stations.insert(station);
+            used_station_offsets.insert((station, offset_number));
+            next_station += 1;
+        }
 
         let nose_radius_mm = first_pos_num(&[
             obj.get("nose_radius_mm"),
@@ -986,7 +1148,20 @@ pub fn adapt_lathe_tooling(
             aux.and_then(|a| a.get("drill_dia_mm")),
             aux.and_then(|a| a.get("thread_diameter_mm")),
             aux_vals.and_then(|v| v.get("diameter_mm")),
-        ]);
+        ])
+        .or_else(|| {
+            if clearnc_type == "u_drill" {
+                parse_udrill_dia_and_ld(
+                    &assembly_id,
+                    tool_key.as_deref(),
+                    holder_iso.as_deref(),
+                    raw_insert_iso.as_deref(),
+                )
+                .map(|(d, _)| d)
+            } else {
+                None
+            }
+        });
         let shank_dia_mm = first_pos_num(&[
             obj.get("body_dia_mm"),
             obj.get("actual_shank_mm"),
@@ -1006,6 +1181,33 @@ pub fn adapt_lathe_tooling(
             aux_vals.and_then(|v| v.get("actual_shank_mm")),
             aux_vals.and_then(|v| v.get("shank_dia_mm")),
         ]);
+        let body_dia_mm = if clearnc_type == "center_drill" {
+            let candidate = first_pos_num(&[
+                obj.get("body_dia_mm"),
+                obj.get("body_diameter_mm"),
+                vals.and_then(|v| v.get("body_dia_mm")),
+                vals.and_then(|v| v.get("body_diameter_mm")),
+                aux.and_then(|a| a.get("body_dia_mm")),
+                aux.and_then(|a| a.get("body_diameter_mm")),
+            ])
+            .or(shank_dia_mm);
+            candidate.filter(|&bd| dia_mm.map_or(true, |d| bd > d + 1e-4))
+        } else {
+            None
+        };
+        let pilot_len_mm = if clearnc_type == "center_drill" {
+            first_pos_num(&[
+                obj.get("pilot_len_mm"),
+                obj.get("pilot_length_mm"),
+                vals.and_then(|v| v.get("pilot_len_mm")),
+                vals.and_then(|v| v.get("pilot_length_mm")),
+                aux.and_then(|a| a.get("pilot_len_mm")),
+                aux.and_then(|a| a.get("pilot_length_mm")),
+                aux_vals.and_then(|v| v.get("pilot_len_mm")),
+            ])
+        } else {
+            None
+        };
         let angle_deg = first_pos_num(&[
             obj.get("countersink_angle_deg"),
             obj.get("point_angle_deg"),
@@ -1053,7 +1255,20 @@ pub fn adapt_lathe_tooling(
             aux.and_then(|a| a.get("flute_length_mm")),
             aux_vals.and_then(|v| v.get("max_depth_mm")),
             aux_vals.and_then(|v| v.get("max_groove_depth_mm")),
-        ]);
+        ])
+        .or_else(|| {
+            if clearnc_type == "u_drill" {
+                parse_udrill_dia_and_ld(
+                    &assembly_id,
+                    tool_key.as_deref(),
+                    holder_iso.as_deref(),
+                    raw_insert_iso.as_deref(),
+                )
+                .map(|(d, ld)| round3(d * ld))
+            } else {
+                None
+            }
+        });
         let pitch_mm = first_pos_num(&[
             obj.get("pitch_mm"),
             obj.get("thread_pitch_mm"),
@@ -1068,7 +1283,182 @@ pub fn adapt_lathe_tooling(
             aux.and_then(|a| a.get("hand")),
             aux_vals.and_then(|v| v.get("hand")),
         ])
-        .and_then(normalize_lathe_hand);
+        .and_then(normalize_lathe_hand)
+        .or_else(|| {
+            if matches!(clearnc_type.as_str(), "od_turn" | "id_bore") {
+                holder_iso
+                    .as_deref()
+                    .and_then(|h| derive_hand_from_holder_iso(h, clearnc_type == "id_bore"))
+            } else {
+                None
+            }
+        });
+        let tip_orientation = match (clearnc_type.as_str(), hand.as_deref(), tip_orientation) {
+            ("od_turn", Some("left"), None | Some(3)) => Some(4),
+            ("id_bore", Some("left"), None | Some(2)) => Some(1),
+            (_, _, other) => other,
+        };
+
+        let insert_iso = if matches!(clearnc_type.as_str(), "od_turn" | "id_bore") {
+            raw_insert_iso
+                .as_deref()
+                .and_then(normalize_iso_turning_insert)
+        } else {
+            None
+        };
+        let approach_deg = if matches!(clearnc_type.as_str(), "od_turn" | "id_bore") {
+            first_pos_num(&[
+                obj.get("approach_deg"),
+                obj.get("approach_angle_deg"),
+                obj.get("entering_angle_deg"),
+                obj.get("kr_deg"),
+                vals.and_then(|v| v.get("approach_deg")),
+                vals.and_then(|v| v.get("approach_angle_deg")),
+                vals.and_then(|v| v.get("entering_angle_deg")),
+                aux.and_then(|a| a.get("approach_deg")),
+                aux.and_then(|a| a.get("approach_angle_deg")),
+                aux.and_then(|a| a.get("entering_angle_deg")),
+                aux_vals.and_then(|v| v.get("approach_deg")),
+            ])
+            .or_else(|| {
+                holder_iso
+                    .as_deref()
+                    .and_then(|h| derive_approach_deg_from_holder_iso(h, clearnc_type == "id_bore"))
+            })
+            .filter(|&deg| (15.0..=165.0).contains(&deg))
+            .map(round3)
+        } else {
+            None
+        };
+        let tool_material = first_nonempty_str(&[
+            obj.get("tool_material"),
+            obj.get("substrate"),
+            obj.get("material"),
+            vals.and_then(|v| v.get("tool_material")),
+            vals.and_then(|v| v.get("substrate")),
+            vals.and_then(|v| v.get("material")),
+            aux.and_then(|a| a.get("tool_material")),
+            aux.and_then(|a| a.get("substrate")),
+            aux.and_then(|a| a.get("material")),
+            aux_vals.and_then(|v| v.get("tool_material")),
+            aux_vals.and_then(|v| v.get("material")),
+        ])
+        .and_then(normalize_lathe_tool_material)
+        .or_else(|| {
+            infer_lathe_tool_material(
+                &clearnc_type,
+                &assembly_id,
+                tool_key.as_deref(),
+                insert_iso.as_deref(),
+            )
+        });
+        let coolant_type = first_nonempty_str(&[
+            obj.get("coolant_type"),
+            obj.get("coolant_delivery"),
+            vals.and_then(|v| v.get("coolant_type")),
+            vals.and_then(|v| v.get("coolant_delivery")),
+            aux.and_then(|a| a.get("coolant_type")),
+            aux.and_then(|a| a.get("coolant_delivery")),
+            aux_vals.and_then(|v| v.get("coolant_type")),
+        ])
+        .and_then(normalize_lathe_coolant_type)
+        .or_else(|| {
+            if first_bool(&[
+                obj.get("through_coolant"),
+                obj.get("tsc"),
+                vals.and_then(|v| v.get("through_coolant")),
+                aux.and_then(|a| a.get("through_coolant")),
+            ]) == Some(true)
+            {
+                Some("through_spindle".to_string())
+            } else if clearnc_type == "id_bore"
+                && holder_iso.as_deref().is_some_and(holder_iso_has_internal_coolant)
+            {
+                Some("through_spindle".to_string())
+            } else {
+                None
+            }
+        });
+        let ref_edge = if matches!(
+            clearnc_type.as_str(),
+            "part_off" | "od_groove" | "id_groove" | "face_groove"
+        ) {
+            first_nonempty_str(&[
+                obj.get("ref_edge"),
+                obj.get("reference_edge"),
+                vals.and_then(|v| v.get("ref_edge")),
+                vals.and_then(|v| v.get("reference_edge")),
+                aux.and_then(|a| a.get("ref_edge")),
+                aux.and_then(|a| a.get("reference_edge")),
+                aux_vals.and_then(|v| v.get("ref_edge")),
+            ])
+            .and_then(normalize_lathe_ref_edge)
+        } else {
+            None
+        };
+        let mounting = first_nonempty_str(&[
+            obj.get("mounting"),
+            obj.get("tool_mounting"),
+            vals.and_then(|v| v.get("mounting")),
+            aux.and_then(|a| a.get("mounting")),
+            aux_vals.and_then(|v| v.get("mounting")),
+        ])
+        .and_then(normalize_lathe_mounting);
+        let comp_mode = if matches!(clearnc_type.as_str(), "od_turn" | "id_bore") {
+            first_nonempty_str(&[
+                obj.get("comp_mode"),
+                vals.and_then(|v| v.get("comp_mode")),
+                aux.and_then(|a| a.get("comp_mode")),
+                aux_vals.and_then(|v| v.get("comp_mode")),
+            ])
+            .and_then(normalize_lathe_comp_mode)
+        } else {
+            None
+        };
+        let tip_offset_mm = if matches!(clearnc_type.as_str(), "od_thread" | "id_thread") {
+            first_pos_num(&[
+                obj.get("tip_offset_mm"),
+                obj.get("tip_offset"),
+                obj.get("lead_offset_mm"),
+                vals.and_then(|v| v.get("tip_offset_mm")),
+                vals.and_then(|v| v.get("tip_offset")),
+                aux.and_then(|a| a.get("tip_offset_mm")),
+                aux.and_then(|a| a.get("tip_offset")),
+                aux_vals.and_then(|v| v.get("tip_offset_mm")),
+            ])
+            .map(round3)
+        } else {
+            None
+        };
+        let wiper = first_bool(&[
+            obj.get("wiper"),
+            vals.and_then(|v| v.get("wiper")),
+            aux.and_then(|a| a.get("wiper")),
+            aux_vals.and_then(|v| v.get("wiper")),
+        ])
+        .or_else(|| {
+            if matches!(clearnc_type.as_str(), "od_turn" | "id_bore")
+                && insert_iso.as_deref().is_some_and(insert_iso_is_wiper)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let depth_ref = if matches!(
+            clearnc_type.as_str(),
+            "twist_drill" | "u_drill" | "center_drill" | "spot_drill"
+        ) {
+            first_nonempty_str(&[
+                obj.get("depth_ref"),
+                vals.and_then(|v| v.get("depth_ref")),
+                aux.and_then(|a| a.get("depth_ref")),
+                aux_vals.and_then(|v| v.get("depth_ref")),
+            ])
+            .and_then(normalize_lathe_depth_ref)
+        } else {
+            None
+        };
 
         let base_key = format!("t{:02}_{}", station, sanitize_ident(&clearnc_type));
         let mut key = base_key.clone();
@@ -1100,12 +1490,27 @@ pub fn adapt_lathe_tooling(
             width_mm,
             dia_mm,
             shank_dia_mm,
+            body_dia_mm,
+            pilot_len_mm,
             angle_deg,
             min_bore_mm,
             max_reach_mm,
             max_depth_mm,
             pitch_mm,
             hand,
+            insert_iso,
+            holder_iso,
+            approach_deg,
+            tool_material,
+            coolant_type,
+            ref_edge,
+            mounting,
+            comp_mode,
+            tip_offset_mm,
+            wiper,
+            depth_ref,
+            rigid_tap,
+            tapping_holder,
         });
     }
 
@@ -1192,8 +1597,19 @@ pub fn adapt_lathe_workholding(
             .filter(|&v| v > 0.0)
             .ok_or_else(|| format!("lathe setup '{setup_id}' missing positive stick_out_mm"))?;
 
+        let stock_is_hex = result
+            .get("stock")
+            .and_then(|s| s.get("form"))
+            .and_then(Value::as_str)
+            .is_some_and(|f| f.eq_ignore_ascii_case("hex_bar"))
+            || result
+                .get("stock")
+                .and_then(|s| num_opt(s.get("across_flats_mm")))
+                .is_some_and(|v| v > 0.0);
+
         let chuck_raw = wh
             .get("type")
+            .or_else(|| wh.get("chuck"))
             .and_then(Value::as_str)
             .unwrap_or("hard_3jaw")
             .to_ascii_lowercase();
@@ -1208,9 +1624,30 @@ pub fn adapt_lathe_workholding(
             .unwrap_or("")
             .to_ascii_lowercase();
         let has_soft_jaws_obj = wh.get("soft_jaws").is_some_and(|v| !v.is_null());
+        let grip_surface = wh
+            .get("grip_surface")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-        let chuck_type = if chuck_raw.contains("collet") {
+        let chuck_type = if chuck_raw.contains("collet_hex")
+            || (chuck_raw.contains("collet")
+                && (chuck_raw.contains("hex")
+                    || stock_is_hex
+                    || grip_surface
+                        .as_deref()
+                        .is_some_and(|gs| gs.to_ascii_lowercase().contains("hex"))))
+        {
+            "collet_hex".to_string()
+        } else if chuck_raw.contains("collet") {
             "collet".to_string()
+        } else if chuck_raw.contains("4jaw") || chuck_raw.contains("4_jaw") || chuck_raw.contains("four_jaw") {
+            "4jaw".to_string()
+        } else if chuck_raw.contains("faceplate") {
+            "faceplate".to_string()
+        } else if chuck_raw.contains("between_centers") || chuck_raw.contains("between_centres") {
+            "between_centers".to_string()
         } else if chuck_raw.contains("soft")
             || jaws_raw.contains("soft")
             || jaw_kind_raw.contains("soft")
@@ -1223,6 +1660,7 @@ pub fn adapt_lathe_workholding(
 
         let work_offset = setup
             .get("work_offset")
+            .or_else(|| setup.get("datum").and_then(|d| d.get("work_offset")))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(if idx == 0 { "G54" } else { "G55" })
@@ -1237,15 +1675,85 @@ pub fn adapt_lathe_workholding(
             .unwrap_or(false)
             || tailstock_ops_by_setup.contains(&setup_id);
         let tailstock_z_mm = tailstock
-            .and_then(|t| num_opt(t.get("contact_z_mm")).or_else(|| num_opt(t.get("z_mm"))))
+            .and_then(|t| num_opt(t.get("contact_z_mm")).or_else(|| num_opt(t.get("z_mm"))).or_else(|| num_opt(t.get("center_z_mm"))))
             .or_else(|| if tailstock_engaged && has_centre_hole { Some(0.0) } else { None });
+        let tailstock_mode = tailstock
+            .and_then(|t| t.get("mode").and_then(Value::as_str))
+            .or_else(|| wh.get("tailstock_mode").and_then(Value::as_str))
+            .and_then(normalize_lathe_tailstock_op_mode);
+        let tailstock_pre_centered = first_bool(&[
+            wh.get("tailstock_pre_centered"),
+            setup.get("tailstock_pre_centered"),
+            tailstock.and_then(|t| t.get("pre_centered")),
+        ])
+        .unwrap_or(false);
+        let steady_rest = wh
+            .get("steady_rest")
+            .or_else(|| setup.get("steady_rest"))
+            .and_then(|sr| {
+                sr.as_bool()
+                    .or_else(|| sr.get("engaged").and_then(Value::as_bool))
+                    .or_else(|| sr.get("used").and_then(Value::as_bool))
+                    .or_else(|| sr.get("present").and_then(Value::as_bool))
+            })
+            .unwrap_or(false);
+        let workpiece = first_nonempty_str(&[
+            wh.get("workpiece"),
+            setup.get("workpiece"),
+        ])
+        .and_then(normalize_lathe_workpiece_mode)
+        .or_else(|| {
+            if idx > 0
+                && first_bool(&[
+                    wh.get("bar_pull"),
+                    setup.get("bar_pull"),
+                    wh.get("bar_feed"),
+                    setup.get("bar_feed"),
+                ]) == Some(true)
+            {
+                Some("remaining_stock".to_string())
+            } else {
+                None
+            }
+        });
+        let flipped = first_bool(&[wh.get("flipped"), setup.get("flipped")]).or_else(|| {
+            first_nonempty_str(&[wh.get("flip"), setup.get("flip")]).map(|f| {
+                !matches!(
+                    f.trim().to_ascii_lowercase().as_str(),
+                    "none" | "same" | "keep" | "false" | "same_way" | ""
+                )
+            })
+        });
+        let pause = first_nonempty_str(&[wh.get("pause"), setup.get("pause")])
+            .and_then(normalize_lathe_setup_pause);
+        let datum_obj = setup.get("datum").and_then(Value::as_object);
+        let part_length_mm = first_pos_num(&[
+            wh.get("part_length_mm"),
+            wh.get("part_length"),
+            setup.get("part_length_mm"),
+            datum_obj.and_then(|d| d.get("part_length_mm")),
+            datum_obj.and_then(|d| d.get("part_length")),
+        ]);
+        let z_zero = first_nonempty_str(&[
+            datum_obj.and_then(|d| d.get("z_zero")),
+            setup.get("z_zero"),
+            wh.get("z_zero"),
+        ])
+        .and_then(normalize_lathe_z_zero);
+        let z_shift = first_nonempty_str(&[
+            datum_obj.and_then(|d| d.get("z_shift")),
+            setup.get("z_shift"),
+            wh.get("z_shift"),
+        ])
+        .and_then(normalize_lathe_z_shift);
+        let face_allowance_mm = first_pos_num(&[
+            setup.get("face_allowance_mm"),
+            setup_stock.and_then(|s| s.get("face_allowance_mm")),
+            datum_obj.and_then(|d| d.get("face_allowance_mm")),
+            datum_obj.and_then(|d| d.get("face_allowance")),
+            wh.get("face_allowance_mm"),
+        ]);
         let jaw_face_z_mm = num_opt(wh.get("jaw_face_z_mm")).unwrap_or(-stick_out_mm);
-        let grip_surface = wh
-            .get("grip_surface")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
 
         out.push(ClearncLatheWorkholding {
             setup_id,
@@ -1257,6 +1765,16 @@ pub fn adapt_lathe_workholding(
             work_offset,
             tailstock_engaged,
             tailstock_z_mm: tailstock_z_mm.map(round3),
+            tailstock_mode,
+            tailstock_pre_centered,
+            steady_rest,
+            workpiece,
+            flipped,
+            pause,
+            part_length_mm: part_length_mm.map(round3),
+            z_zero,
+            z_shift,
+            face_allowance_mm: face_allowance_mm.map(round3),
             grip_surface,
             setup_stock_length_mm: setup_stock_length_mm.map(round3),
             setup_stock_dia_mm: setup_stock_dia_mm.map(round3),
@@ -2119,7 +2637,16 @@ fn resolve_lathe_tool_role(
             ) {
                 return "od_groove".to_string();
             }
-            if matches!(k.as_str(), "center_drill" | "centre_drill" | "spot_drill") {
+            if matches!(k.as_str(), "bar_stop" | "bar_pull" | "stock_stop") {
+                return "bar_stop".to_string();
+            }
+            if matches!(k.as_str(), "locate_datum" | "datum_pickup" | "z_probe") {
+                return "touch_probe".to_string();
+            }
+            if matches!(k.as_str(), "spot_drill") {
+                return "spot_drill".to_string();
+            }
+            if matches!(k.as_str(), "center_drill" | "centre_drill") {
                 return "center_drill".to_string();
             }
             if k == "tap" {
@@ -2167,14 +2694,29 @@ fn resolve_lathe_tool_role(
         if lower.contains("groove") || lower.contains("grv") {
             return "od_groove".to_string();
         }
-        if lower.contains("centre_drill") || lower.contains("center_drill") || lower.contains("spot_drill") {
+        if lower.contains("bar_stop") || lower.contains("barstop") || lower.contains("stock_stop") {
+            return "bar_stop".to_string();
+        }
+        if lower.contains("touch_probe") || lower.contains("probe") {
+            return "touch_probe".to_string();
+        }
+        if lower.contains("spot_drill") || lower.contains("spotdrill") {
+            return "spot_drill".to_string();
+        }
+        if lower.contains("centre_drill") || lower.contains("center_drill") {
             return "center_drill".to_string();
+        }
+        if lower.contains("rigid_tap") {
+            return "rigid_tap".to_string();
         }
         if lower.starts_with("tap_") || lower.contains("_tap_") || lower.ends_with("_tap") {
             return "tap".to_string();
         }
         if lower.contains("ream") {
             return "ream".to_string();
+        }
+        if lower.contains("udrill") || lower.contains("u_drill") || lower.contains("indexable_drill") {
+            return "u_drill".to_string();
         }
         if lower.contains("drill") {
             return "drill".to_string();
@@ -2231,6 +2773,361 @@ fn normalize_lathe_hand(raw: &str) -> Option<String> {
         "n" | "neutral" => Some("neutral".to_string()),
         "" => None,
         other => Some(other.to_string()),
+    }
+}
+
+fn first_bool(candidates: &[Option<&Value>]) -> Option<bool> {
+    candidates.iter().find_map(|c| {
+        let v = (*c)?;
+        v.as_bool().or_else(|| {
+            v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" => Some(true),
+                "false" | "no" | "0" => Some(false),
+                _ => None,
+            })
+        })
+    })
+}
+
+fn is_lathe_udrill_spec(
+    obj: &serde_json::Map<String, Value>,
+    aux: Option<&serde_json::Map<String, Value>>,
+    assembly_id: &str,
+    tool_key: Option<&str>,
+    holder_iso: Option<&str>,
+    insert_iso: Option<&str>,
+) -> bool {
+    let vals = obj.get("values").and_then(Value::as_object);
+    let aux_vals = aux.and_then(|a| a.get("values")).and_then(Value::as_object);
+    for candidate in [
+        obj.get("family").and_then(Value::as_str),
+        obj.get("tool_type").and_then(Value::as_str),
+        obj.get("category").and_then(Value::as_str),
+        vals.and_then(|v| v.get("family")).and_then(Value::as_str),
+        aux.and_then(|a| a.get("family")).and_then(Value::as_str),
+        aux.and_then(|a| a.get("tool_type")).and_then(Value::as_str),
+        aux_vals.and_then(|v| v.get("family")).and_then(Value::as_str),
+        Some(assembly_id),
+        tool_key,
+        holder_iso,
+        insert_iso,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let u = candidate.trim().to_ascii_uppercase();
+        if u.contains("UDRILL")
+            || u.contains("U_DRILL")
+            || u.contains("U-DRILL")
+            || u.contains("INDEXABLE_DRILL")
+            || u.contains("INDEXABLE-DRILL")
+            || (u.starts_with("WC") && u.contains("D-"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse `(dia_mm, ld_ratio)` from `WC<dia>-<ld>D-UDRILL` or similar U-drill codes.
+fn parse_udrill_dia_and_ld(
+    assembly_id: &str,
+    tool_key: Option<&str>,
+    holder_iso: Option<&str>,
+    insert_iso: Option<&str>,
+) -> Option<(f64, f64)> {
+    for cand in [holder_iso, tool_key, Some(assembly_id), insert_iso]
+        .into_iter()
+        .flatten()
+    {
+        let u = cand.trim().to_ascii_uppercase();
+        if let Some(rest) = u.strip_prefix("WC") {
+            let mut parts = rest.split('-');
+            let dia_str = parts.next()?;
+            let ld_part = parts.next()?;
+            let dia: f64 = dia_str.parse().ok()?;
+            let ld_str = ld_part.strip_suffix('D')?;
+            let ld: f64 = ld_str.parse().ok()?;
+            if dia > 0.0 && ld > 0.0 {
+                return Some((dia, ld));
+            }
+        }
+    }
+    None
+}
+
+/// Validate and normalize an ISO 1832 turning/boring insert code for ClearNC (`IsoInsertSpec`).
+fn normalize_iso_turning_insert(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace(' ', "").to_ascii_uppercase();
+    if cleaned.len() < 7 {
+        return None;
+    }
+    if clearnc::turning_geom::IsoInsertSpec::parse(&cleaned).is_ok() {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Extract the 5-letter ISO 5608 turning holder prefix `[clamp][shape][style][clearance][hand]`
+/// from an external holder (`PCLNR2020K12`, `MVJNR 2525 M16`) or internal boring bar
+/// (`S16Q-SCLCR09`, `A20R-SDUCR11`, `S12M-SDQCR07`, `SCLCR12D16`).
+fn extract_iso_holder_five_letters(raw: &str, is_id: bool) -> Option<[char; 5]> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = compact.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    // Check direct 5-letter external/short-bar prefix (e.g. PCLNR2020K12, MVJNR2525M16, SCLCR12D16).
+    let is_valid_5 = |slice: &[u8]| -> bool {
+        if slice.len() != 5 || !slice.iter().all(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        matches!(slice[0], b'C' | b'D' | b'M' | b'P' | b'S' | b'T' | b'W')
+            && matches!(slice[1], b'C' | b'D' | b'E' | b'H' | b'K' | b'L' | b'M' | b'O' | b'P' | b'R' | b'S' | b'T' | b'V' | b'W')
+            && matches!(slice[4], b'R' | b'L' | b'N')
+    };
+    if is_id {
+        // Internal boring bar format: [bar_type 1 char][dia 2 digits][optional len 1 char][5-letter ISO][size 2 digits]
+        for start in [4usize, 3usize, 0usize] {
+            if bytes.len() >= start + 5 && is_valid_5(&bytes[start..start + 5]) {
+                return Some([
+                    bytes[start] as char,
+                    bytes[start + 1] as char,
+                    bytes[start + 2] as char,
+                    bytes[start + 3] as char,
+                    bytes[start + 4] as char,
+                ]);
+            }
+        }
+    } else if is_valid_5(&bytes[0..5]) {
+        return Some([
+            bytes[0] as char,
+            bytes[1] as char,
+            bytes[2] as char,
+            bytes[3] as char,
+            bytes[4] as char,
+        ]);
+    }
+    None
+}
+
+/// Derive ISO 5608 cutting-edge approach (entering) angle Kr (degrees) from `holder_iso`.
+fn derive_approach_deg_from_holder_iso(holder_iso: &str, is_id: bool) -> Option<f64> {
+    let letters = extract_iso_holder_five_letters(holder_iso, is_id)?;
+    let style = letters[2];
+    if is_id {
+        match style {
+            'F' => Some(90.0),
+            'K' => Some(75.0),
+            'L' => Some(95.0),
+            'P' => Some(117.5),
+            'Q' => Some(107.5),
+            'S' => Some(45.0),
+            'U' => Some(93.0),
+            'W' => Some(60.0),
+            'Y' => Some(85.0),
+            _ => None,
+        }
+    } else {
+        match style {
+            'A' | 'C' | 'F' | 'G' => Some(90.0),
+            'B' | 'K' | 'R' => Some(75.0),
+            'D' | 'S' => Some(45.0),
+            'E' | 'T' | 'W' => Some(60.0),
+            'H' => Some(107.5),
+            'J' | 'U' => Some(93.0),
+            'L' => Some(95.0),
+            'M' => Some(50.0),
+            'N' => Some(63.0),
+            'V' => Some(72.5),
+            'Y' => Some(85.0),
+            _ => None,
+        }
+    }
+}
+
+fn derive_hand_from_holder_iso(holder_iso: &str, is_id: bool) -> Option<String> {
+    let letters = extract_iso_holder_five_letters(holder_iso, is_id)?;
+    match letters[4] {
+        'R' => Some("right".to_string()),
+        'L' => Some("left".to_string()),
+        'N' => Some("neutral".to_string()),
+        _ => None,
+    }
+}
+
+fn holder_iso_has_internal_coolant(holder_iso: &str) -> bool {
+    let compact: String = holder_iso
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = compact.as_bytes();
+    bytes.len() >= 8
+        && matches!(bytes[0], b'A' | b'D' | b'E' | b'G' | b'J')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+}
+
+fn insert_iso_is_wiper(insert_iso: &str) -> bool {
+    let u = insert_iso.trim().to_ascii_uppercase();
+    if let Some((_, suffix)) = u.split_once('-') {
+        if suffix.starts_with('W') || suffix.contains("WIPER") {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_lathe_tool_material(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "hss" | "m2" | "hss_m2" => Some("hss".to_string()),
+        "hss_oxide" | "black_oxide" => Some("hss_oxide".to_string()),
+        "hss_co" | "hssco" | "hss_e" | "hsse" | "cobalt" | "m35" | "m42" => Some("hss_co".to_string()),
+        "coated_carbide" | "tialn" | "altin" | "tin" | "cvd" | "pvd" => Some("coated_carbide".to_string()),
+        "carbide" | "solid_carbide" | "hm" | "vhm" => Some("carbide".to_string()),
+        "indexable" | "indexable_carbide" => Some("indexable".to_string()),
+        "cbn" | "pcbn" => Some("cbn".to_string()),
+        "ceramic" => Some("ceramic".to_string()),
+        "pcd" | "diamond" => Some("pcd".to_string()),
+        _ => None,
+    }
+}
+
+fn infer_lathe_tool_material(
+    clearnc_type: &str,
+    assembly_id: &str,
+    tool_key: Option<&str>,
+    insert_iso: Option<&str>,
+) -> Option<String> {
+    for cand in [tool_key, Some(assembly_id)].into_iter().flatten() {
+        let lower = cand.to_ascii_lowercase();
+        if lower.contains("hssco") || lower.contains("hss_co") || lower.contains("hss-co") || lower.contains("hsse") || lower.contains("cobalt") {
+            return Some("hss_co".to_string());
+        }
+        if lower.contains("hss") || lower.contains("din338") || lower.contains("din333") {
+            return Some("hss".to_string());
+        }
+        if lower.contains("cbn") {
+            return Some("cbn".to_string());
+        }
+        if lower.contains("pcd") {
+            return Some("pcd".to_string());
+        }
+        if lower.contains("ceramic") {
+            return Some("ceramic".to_string());
+        }
+        if lower.contains("carbide") || lower.contains("_sc_") || lower.contains("solid_carbide") {
+            return Some("carbide".to_string());
+        }
+    }
+    if clearnc_type == "u_drill" || insert_iso.is_some() {
+        return Some("indexable".to_string());
+    }
+    None
+}
+
+fn normalize_lathe_coolant_type(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "tsc" | "through_spindle" | "through_tool" | "internal" | "hpc" | "through_coolant" => {
+            Some("through_spindle".to_string())
+        }
+        "external" => Some("external".to_string()),
+        "flood" => Some("flood".to_string()),
+        "mql" | "mist" => Some("mql".to_string()),
+        "air" | "air_blast" => Some("air".to_string()),
+        "dry" | "off" | "none" => Some("dry".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_ref_edge(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "front" | "front_edge" | "right" | "right_edge" | "leading" => Some("front_edge".to_string()),
+        "back" | "back_edge" | "left" | "left_edge" | "trailing" => Some("back_edge".to_string()),
+        "center" | "centre" | "middle" => Some("center".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_mounting(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "inverted" | "upside_down" | "rake_down" => Some("inverted".to_string()),
+        "upright" | "right_side_up" | "rake_up" => Some("upright".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_comp_mode(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "cam" | "computer" | "toolpath" | "g40" => Some("cam".to_string()),
+        "controller" | "control" | "in_control" | "crc" | "tnrc" | "g41" | "g42" => {
+            Some("controller".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn normalize_lathe_depth_ref(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "full_dia" | "full_diameter" | "full" | "shoulder" => Some("full_dia".to_string()),
+        "tip" | "point" | "drill_tip" => Some("tip".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_tailstock_op_mode(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "auto" | "programmable" | "hydraulic" | "servo" | "programmable_hydraulic" | "programmable_servo" => {
+            Some("auto".to_string())
+        }
+        "manual" | "manual_operator" | "m00" => Some("manual".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_workpiece_mode(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "parted" | "flipped" | "rechuck" => Some("parted".to_string()),
+        "remaining_stock" | "remaining_bar" | "bar_pull" | "bar_feed" => {
+            Some("remaining_stock".to_string())
+        }
+        "stock" | "raw_stock" | "fresh_stock" => Some("stock".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_setup_pause(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "m00" | "stop" | "mandatory" => Some("m00".to_string()),
+        "m01" | "optional_stop" | "optional" => Some("m01".to_string()),
+        "none" | "continuous" | "off" | "no_stop" => Some("none".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_z_zero(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "finished_front_face" | "front_face" => Some("finished_front_face".to_string()),
+        "op2_back_face" => Some("op2_back_face".to_string()),
+        "raw_front_face" => Some("raw_front_face".to_string()),
+        "jaw_stop" => Some("jaw_stop".to_string()),
+        "back_face" => Some("back_face".to_string()),
+        "chuck_face" => Some("chuck_face".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_lathe_z_shift(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "auto" => Some("auto".to_string()),
+        "manual" => Some("manual".to_string()),
+        _ => None,
     }
 }
 
@@ -2413,7 +3310,11 @@ fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
 
 fn map_lathe_tool_type(role: &str) -> String {
     let r = role.to_ascii_lowercase();
-    if r.contains("part") || r.contains("cutoff") {
+    if r.contains("bar_stop") || r.contains("barstop") || r.contains("stock_stop") {
+        "bar_stop".to_string()
+    } else if r.contains("touch_probe") || r.contains("probe") {
+        "touch_probe".to_string()
+    } else if r.contains("part") || r.contains("cutoff") {
         "part_off".to_string()
     } else if r.contains("thread") && (r.contains("id") || r.contains("internal")) {
         "id_thread".to_string()
@@ -2425,12 +3326,18 @@ fn map_lathe_tool_type(role: &str) -> String {
         "id_groove".to_string()
     } else if r.contains("groove") {
         "od_groove".to_string()
-    } else if r.contains("center") || r.contains("centre") || r.contains("spot") {
+    } else if r.contains("spot") {
+        "spot_drill".to_string()
+    } else if r.contains("center") || r.contains("centre") {
         "center_drill".to_string()
+    } else if r.contains("rigid_tap") {
+        "rigid_tap".to_string()
     } else if r.contains("tap") {
         "tap".to_string()
     } else if r.contains("ream") {
         "reamer".to_string()
+    } else if r.contains("udrill") || r.contains("u_drill") || r.contains("u-drill") || r.contains("indexable_drill") {
+        "u_drill".to_string()
     } else if r.contains("drill") {
         "twist_drill".to_string()
     } else if r.contains("knurl") {
@@ -2758,6 +3665,179 @@ mod tests {
         assert_eq!(whs[1].chuck_type, "soft_3jaw");
         assert_eq!(whs[1].grip_surface.as_deref(), Some("hex_bar_corners"));
         assert_eq!(whs[1].setup_stock_length_mm, Some(65.0));
+    }
+
+    #[test]
+    fn adapts_lathe_iso_insert_holder_physics_udrill_spot_rigid_tap_and_extended_workholding() {
+        let result = json!({
+            "tools": [
+                {
+                    "tool_key": "od_cnmg_wiper",
+                    "assembly_id": "ASM-CNMG-01",
+                    "station": 1,
+                    "offset_number": 11,
+                    "insert_iso": "CNMG120408-WM",
+                    "holder_iso": "PCLNR2020K12",
+                    "nose_radius_mm": 0.8,
+                    "tip_direction": 3,
+                    "mounting": "upright",
+                    "comp_mode": "controller"
+                },
+                {
+                    "tool_key": "id_bore_tsc",
+                    "assembly_id": "ASM-BORE-02",
+                    "station": 2,
+                    "offset_number": 2,
+                    "insert_iso": "DCMT11T304",
+                    "holder_iso": "A20R-SDUCR11",
+                    "nose_radius_mm": 0.4,
+                    "tip_direction": 2,
+                    "values": { "min_bore_diameter_mm": 22.0, "max_overhang_mm": 80.0 }
+                },
+                {
+                    "tool_key": "udrill_wc25_3d",
+                    "assembly_id": "WC25-3D-UDRILL",
+                    "station": 3,
+                    "offset_number": 3,
+                    "holder_iso": "WC25-3D-UDRILL",
+                    "values": { "point_angle_deg": 180.0 }
+                },
+                {
+                    "tool_key": "centre_drill_a2",
+                    "assembly_id": "CD-A2",
+                    "station": 4,
+                    "offset_number": 4,
+                    "values": { "diameter_mm": 2.0, "body_dia_mm": 5.0, "pilot_len_mm": 2.5, "angle_deg": 60.0 }
+                },
+                {
+                    "tool_key": "spot_drill_90_d6",
+                    "assembly_id": "SPOT-90",
+                    "station": 5,
+                    "offset_number": 5,
+                    "values": { "diameter_mm": 6.0, "angle_deg": 90.0 }
+                },
+                {
+                    "tool_key": "tap_m10_rigid",
+                    "assembly_id": "TAP-M10",
+                    "station": 6,
+                    "offset_number": 6,
+                    "rigid_tap": true,
+                    "values": { "diameter_mm": 10.0, "pitch_mm": 1.5 }
+                },
+                {
+                    "tool_key": "partoff_3mm",
+                    "assembly_id": "PO-07",
+                    "station": 7,
+                    "offset_number": 7,
+                    "ref_edge": "back_edge",
+                    "values": { "blade_width_mm": 3.0, "max_depth_mm": 25.0 }
+                },
+                {
+                    "tool_key": "od_thr_60",
+                    "assembly_id": "THR-08",
+                    "station": 8,
+                    "offset_number": 8,
+                    "tip_offset_mm": 1.25
+                },
+                {
+                    "tool_key": "bar_stop_turret",
+                    "assembly_id": "STOP-09",
+                    "station": 9,
+                    "offset_number": 9
+                }
+            ],
+            "setups": [
+                {
+                    "setup_id": "op1",
+                    "work_offset": "G54",
+                    "tailstock": { "engaged": true, "mode": "manual", "pre_centered": true },
+                    "workholding": {
+                        "type": "collet_hex",
+                        "steady_rest": true,
+                        "grip_diameter_mm": 30.0,
+                        "grip_length_mm": 20.0,
+                        "stick_out_mm": 90.0,
+                        "part_length_mm": 60.0,
+                        "face_allowance_mm": 1.5
+                    }
+                },
+                {
+                    "setup_id": "op2",
+                    "work_offset": "G54",
+                    "tailstock": false,
+                    "workholding": {
+                        "type": "collet_hex",
+                        "workpiece": "remaining_stock",
+                        "flipped": false,
+                        "pause": "m01",
+                        "z_zero": "finished_front_face",
+                        "z_shift": "auto",
+                        "grip_diameter_mm": 30.0,
+                        "grip_length_mm": 20.0,
+                        "stick_out_mm": 90.0
+                    }
+                }
+            ]
+        });
+
+        let (tools, offsets) = adapt_lathe_tooling(&result, &json!({})).expect("lathe tools");
+        assert_eq!(tools.len(), 9);
+        let t1 = &tools[0];
+        assert_eq!(t1.insert_iso.as_deref(), Some("CNMG120408-WM"));
+        assert_eq!(t1.approach_deg, Some(95.0));
+        assert_eq!(t1.hand.as_deref(), Some("right"));
+        assert_eq!(t1.tool_material.as_deref(), Some("indexable"));
+        assert_eq!(t1.mounting.as_deref(), Some("upright"));
+        assert_eq!(t1.comp_mode.as_deref(), Some("controller"));
+        assert_eq!(t1.wiper, Some(true));
+        assert_eq!(offsets[&t1.key].length_offset, 11);
+
+        let t2 = &tools[1];
+        assert_eq!(t2.clearnc_type, "id_bore");
+        assert_eq!(t2.insert_iso.as_deref(), Some("DCMT11T304"));
+        assert_eq!(t2.approach_deg, Some(93.0));
+        assert_eq!(t2.coolant_type.as_deref(), Some("through_spindle"));
+
+        let t3 = &tools[2];
+        assert_eq!(t3.clearnc_type, "u_drill");
+        assert_eq!(t3.dia_mm, Some(25.0));
+        assert_eq!(t3.max_depth_mm, Some(75.0));
+        assert_eq!(t3.angle_deg, Some(180.0));
+
+        let t4 = &tools[3];
+        assert_eq!(t4.clearnc_type, "center_drill");
+        assert_eq!(t4.body_dia_mm, Some(5.0));
+        assert_eq!(t4.pilot_len_mm, Some(2.5));
+
+        let t5 = &tools[4];
+        assert_eq!(t5.clearnc_type, "spot_drill");
+
+        let t6 = &tools[5];
+        assert_eq!(t6.clearnc_type, "rigid_tap");
+        assert_eq!(t6.rigid_tap, Some(true));
+
+        let t7 = &tools[6];
+        assert_eq!(t7.ref_edge.as_deref(), Some("back_edge"));
+
+        let t8 = &tools[7];
+        assert_eq!(t8.tip_offset_mm, Some(1.25));
+
+        let t9 = &tools[8];
+        assert_eq!(t9.clearnc_type, "bar_stop");
+
+        let whs = adapt_lathe_workholding(&result, &json!({})).expect("lathe wh");
+        assert_eq!(whs.len(), 2);
+        assert_eq!(whs[0].chuck_type, "collet_hex");
+        assert!(whs[0].steady_rest);
+        assert!(whs[0].tailstock_pre_centered);
+        assert_eq!(whs[0].tailstock_mode.as_deref(), Some("manual"));
+        assert_eq!(whs[0].part_length_mm, Some(60.0));
+        assert_eq!(whs[0].face_allowance_mm, Some(1.5));
+
+        assert_eq!(whs[1].workpiece.as_deref(), Some("remaining_stock"));
+        assert_eq!(whs[1].flipped, Some(false));
+        assert_eq!(whs[1].pause.as_deref(), Some("m01"));
+        assert_eq!(whs[1].z_shift.as_deref(), Some("auto"));
     }
 
     #[test]

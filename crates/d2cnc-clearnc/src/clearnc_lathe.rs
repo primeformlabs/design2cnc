@@ -59,6 +59,37 @@ pub struct ClearncProfileSegment {
     /// Optional explicit corner chamfer width at segment end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chamfer_mm: Option<f64>,
+    /// Optional explicit inline corner fillet radius at segment end (`line ... fillet rad R`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fillet_mm: Option<f64>,
+}
+
+/// Optional machine kinematics & spindle/turret configuration emitted in ClearNC `machine { ... }`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClearncLatheMachineConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_mounting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headstock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chuck_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_power_kw: Option<f64>,
+}
+
+impl ClearncLatheMachineConfig {
+    pub fn is_empty(&self) -> bool {
+        self.turret.is_none()
+            && self.tool_mounting.is_none()
+            && self.headstock.is_none()
+            && self.tailstock.is_none()
+            && self.chuck_dia_mm.is_none()
+            && self.spindle_power_kw.is_none()
+    }
 }
 
 /// One typed lathe operation lowered explicitly from `result_v1["operations"][]`.
@@ -69,23 +100,35 @@ pub enum ClearncLatheOp {
         tool: String,
         z_start: f64,
         z_end: f64,
-        doc_mm: f64,
-        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_m_min: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rpm: Option<u32>,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     TurnProfile {
         op_kind: String, // "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
         tool: String,
         profile_name: String,
-        doc_mm: f64,
-        allowance_mm: f64,
-        axial_allowance_mm: f64,
-        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowance_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axial_allowance_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_m_min: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rpm: Option<u32>,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     Groove {
         tool: String,
@@ -95,10 +138,16 @@ pub enum ClearncLatheOp {
         dia_bottom: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peck_mm: Option<f64>,
-        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_chamfer_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_m_min: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rpm: Option<u32>,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     FaceGroove {
         tool: String,
@@ -109,10 +158,14 @@ pub enum ClearncLatheOp {
         width_mm: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peck_mm: Option<f64>,
-        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_m_min: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rpm: Option<u32>,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     Thread {
         tool: String,
@@ -123,9 +176,18 @@ pub enum ClearncLatheOp {
         minor_dia_mm: f64,
         z_start: f64,
         z_end: f64,
-        rpm: u32,
-        cycle: String, // "g76" | "g92"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rpm: Option<u32>,
+        cycle: String, // "g76" | "g76_one_line" | "g92"
         hand: String,  // "right"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        infeed: Option<String>, // "flank_29deg" | "radial" | "alternating"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        infeed_angle_deg: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taper_mm: Option<f64>,
         first_pass_mm: f64,
         min_pass_mm: f64,
         spring_passes: u32,
@@ -133,15 +195,28 @@ pub enum ClearncLatheOp {
         finish_allowance_mm: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_in_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     AxialHole {
         op_kind: String, // "center_drill" | "drill" | "ream" | "tap"
         tool: String,
         z_start: f64,
         z_end: f64,
-        rpm: u32,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rpm: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         peck_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth_ref: Option<String>, // "full_dia" | "tip"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        through: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rigid_tap: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     Chamfer {
         tool: String,
@@ -150,25 +225,72 @@ pub enum ClearncLatheOp {
         z_start: f64,
         dia_end: f64,
         z_end: f64,
-        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_m_min: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rpm: Option<u32>,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     PartOff {
         tool: String,
         z_cut: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_dia_mm: Option<f64>,
-        css_m_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        back_chamfer_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slow_feed_below_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_m_min: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rpm: Option<u32>,
-        feed_mm_rev: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_rev: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coolant: Option<String>,
     },
     Tailstock {
         action: String, // "engage" | "retract"
         #[serde(default, skip_serializing_if = "Option::is_none")]
         center_z: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>, // "auto" | "manual"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_centered: Option<bool>,
+    },
+    BarStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        z_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dia_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed_mm_min: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_note: Option<String>,
+    },
+    LocateDatum {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_offset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<String>, // "front_face" | "shoulder"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_z_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_dia_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tol_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manual_method: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manual_note: Option<String>,
     },
 }
 
@@ -187,9 +309,13 @@ pub struct ClearncLatheSetup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od_profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_rough_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside_profile: Vec<ClearncProfileSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rough_outside_profile: Vec<ClearncProfileSegment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inside_profile: Vec<ClearncProfileSegment>,
     pub z_min_mm: f64,
@@ -202,7 +328,11 @@ pub struct ClearncLatheSetup {
 pub struct LatheClearncPlan {
     pub program_name: String,
     pub material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardness_hb: Option<f64>,
     pub controller: String,
+    #[serde(default, skip_serializing_if = "ClearncLatheMachineConfig::is_empty")]
+    pub machine: ClearncLatheMachineConfig,
     pub stock_form: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub across_flats_mm: Option<f64>,
@@ -223,6 +353,9 @@ pub struct LatheClearncPlan {
     /// spindle axis = Z, finished front face at Z = 0, part extending into -Z).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op1_transform: Option<[[f64; 4]; 3]>,
+    /// Honest translation notices/warnings (e.g. G32 floating-holder tap lowered to G84 rigid tap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Translate live D2O `d2o-lathe-engine::result_v1` + `request` into a validated [`LatheClearncPlan`].
@@ -240,28 +373,59 @@ pub fn translate_lathe_result(
 
     let raw_form = stock
         .get("form")
+        .or_else(|| stock.get("route"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("round_bar")
         .to_ascii_lowercase();
     let across_flats_mm = num_opt(stock.get("across_flats_mm")).filter(|&v| v > 0.0);
+    let pre_bore_mm = num_opt(stock.get("pre_bore_mm"))
+        .or_else(|| num_opt(stock.get("inner_diameter_mm")))
+        .or_else(|| num_opt(stock.get("id_mm")))
+        .filter(|&d| d > 0.0);
+    let declared_od = num_opt(stock.get("diameter_mm"))
+        .or_else(|| num_opt(stock.get("od_mm")))
+        .or_else(|| num_opt(stock.get("bar_diameter_mm")))
+        .or_else(|| num_opt(stock.get("blank_diameter_mm")))
+        .filter(|&d| d > 0.0);
+
     let stock_form = if raw_form == "hex_bar" || across_flats_mm.is_some() {
         "hex_bar".to_string()
-    } else if raw_form == "round_bar" || raw_form == "bar" || raw_form == "tube" {
+    } else if matches!(raw_form.as_str(), "tube" | "hollow_bar" | "pipe") {
+        if pre_bore_mm.is_some() {
+            "tube".to_string()
+        } else {
+            "round_bar".to_string()
+        }
+    } else if matches!(raw_form.as_str(), "round_bar" | "bar" | "cylinder") {
         "round_bar".to_string()
+    } else if matches!(
+        raw_form.as_str(),
+        "sawn_blank" | "sawn_slice" | "bar_part_off" | "saw_blank" | "plate_blank" | "plate_disc" | "flame_cut_disc" | "round_blank"
+    ) {
+        // Sawn slices and round flame-cut / trepanned plate discs with a positive outer diameter
+        // are physically chucked cylindrical (or tubular) blanks on a 2-axis lathe.
+        if declared_od.is_some() {
+            if pre_bore_mm.is_some() {
+                "tube".to_string()
+            } else {
+                "round_bar".to_string()
+            }
+        } else {
+            return Err(ClearncLatheSchemaError(format!(
+                "stock form '{raw_form}' is missing positive outer diameter_mm and cannot be represented as round lathe stock"
+            )));
+        }
     } else {
         return Err(ClearncLatheSchemaError(format!(
-            "unsupported lathe stock form '{raw_form}' (only round_bar and hex_bar are supported)"
+            "unsupported lathe stock form '{raw_form}' (expected round_bar, hex_bar, tube, or round sawn_blank/plate_blank)"
         )));
     };
 
     let bar_dia_mm = if stock_form == "hex_bar" {
         let circumscribed_from_af = across_flats_mm.map(|af| af * 2.0 / 3.0_f64.sqrt());
-        let declared_dia = num_opt(stock.get("diameter_mm"))
-            .or_else(|| num_opt(stock.get("bar_diameter_mm")))
-            .filter(|&d| d > 0.0);
-        match (declared_dia, circumscribed_from_af) {
+        match (declared_od, circumscribed_from_af) {
             (Some(d), Some(c)) => d.max(c),
             (Some(d), None) => d,
             (None, Some(c)) => c,
@@ -272,23 +436,24 @@ pub fn translate_lathe_result(
             }
         }
     } else {
-        num_opt(stock.get("diameter_mm"))
-            .or_else(|| num_opt(stock.get("bar_diameter_mm")))
-            .filter(|&d| d > 0.0)
-            .ok_or_else(|| {
-                ClearncLatheSchemaError("result_v1.stock missing positive diameter_mm".to_string())
-            })?
+        declared_od.ok_or_else(|| {
+            ClearncLatheSchemaError("result_v1.stock missing positive diameter_mm".to_string())
+        })?
     };
 
     let bar_length_mm = num_opt(stock.get("length_mm"))
         .or_else(|| num_opt(stock.get("blank_length_mm")))
+        .or_else(|| num_opt(stock.get("thickness_mm")))
         .filter(|&l| l > 0.0)
         .ok_or_else(|| {
             ClearncLatheSchemaError("result_v1.stock missing positive length_mm".to_string())
         })?;
-    let pre_bore_mm = num_opt(stock.get("pre_bore_mm"))
-        .or_else(|| num_opt(stock.get("inner_diameter_mm")))
-        .filter(|&d| d > 0.0);
+    let pre_bore_mm = pre_bore_mm.filter(|&id| id < bar_dia_mm);
+    let stock_form = if stock_form == "tube" && pre_bore_mm.is_none() {
+        "round_bar".to_string()
+    } else {
+        stock_form
+    };
     let face_allowance_mm = num_opt(stock.get("face_allowance_mm")).filter(|&v| v > 0.0);
 
     // Real meridian section profile (outside required; inside optional for solid shafts).
@@ -366,11 +531,25 @@ pub fn translate_lathe_result(
 
     let setup_count = workholdings.len();
     let mut setups = Vec::with_capacity(setup_count);
+    let mut plan_warnings: Vec<String> = Vec::new();
+    let machine_cfg = extract_lathe_machine_config(request, result);
 
     for (idx, mut wh) in workholdings.into_iter().enumerate() {
         // Multi-setup flipped Op 2+ must use a distinct work coordinate offset (G55+)
-        // rather than colliding with Op 1's G54 datum when result_v1 omits work_offset.
-        if idx > 0 && wh.work_offset.eq_ignore_ascii_case("G54") {
+        // rather than colliding with Op 1's G54 datum when result_v1 omits work_offset
+        // (unless this setup explicitly uses `workpiece: remaining_stock` with auto Z-shift).
+        let is_remaining_stock = wh.workpiece.as_deref() == Some("remaining_stock");
+        if idx > 0 && is_remaining_stock && pre_bore_mm.is_some_and(|v| v > 0.0) {
+            wh.workpiece = Some("stock".to_string());
+            if wh.pause.as_deref().is_some_and(|p| p != "m00") {
+                wh.pause = Some("m00".to_string());
+            }
+            plan_warnings.push(format!(
+                "Setup '{}' requested workpiece: remaining_stock on tubular/pre-bored stock; lowered to workpiece: stock (pause: m00) to avoid ClearNC op2_stock_clip overflow on infinite tube bore depth.",
+                wh.setup_id
+            ));
+        }
+        if idx > 0 && !is_remaining_stock && wh.work_offset.eq_ignore_ascii_case("G54") {
             wh.work_offset = format!("G{}", 54 + idx.min(5));
         }
         let raw_setup = raw_setups.get(idx);
@@ -408,7 +587,13 @@ pub fn translate_lathe_result(
             )));
         }
 
-        let is_flipped = idx > 0;
+        let is_flipped = wh.flipped.unwrap_or_else(|| {
+            if is_remaining_stock {
+                false
+            } else {
+                idx > 0
+            }
+        });
         let setup_op_ids: HashSet<String> = setup_raw_ops
             .iter()
             .filter_map(|op| op.get("op_id").and_then(Value::as_str).map(str::to_string))
@@ -492,11 +677,12 @@ pub fn translate_lathe_result(
                 .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "engage" | "retract"))
         });
 
+        let setup_face_alw = wh.face_allowance_mm.or(face_allowance_mm);
         let op_ctx = SetupOpContext {
             is_flipped,
             part_length_mm,
             jaw_face_z_mm: wh.jaw_face_z_mm,
-            face_allowance_mm,
+            face_allowance_mm: setup_face_alw,
             centre_hole_depth_mm,
             od_profile_name: od_profile_name.as_deref(),
             id_profile_name: id_profile_name.as_deref(),
@@ -529,6 +715,8 @@ pub fn translate_lathe_result(
                                 setup_ops.push(ClearncLatheOp::Tailstock {
                                     action: "engage".to_string(),
                                     center_z: explicit_center_z,
+                                    mode: wh.tailstock_mode.clone(),
+                                    pre_centered: wh.tailstock_pre_centered.then_some(true),
                                 });
                             }
                         }
@@ -538,6 +726,8 @@ pub fn translate_lathe_result(
                                 setup_ops.push(ClearncLatheOp::Tailstock {
                                     action: "retract".to_string(),
                                     center_z: None,
+                                    mode: wh.tailstock_mode.clone(),
+                                    pre_centered: None,
                                 });
                             }
                         }
@@ -557,6 +747,7 @@ pub fn translate_lathe_result(
                 &tool_by_role,
                 &tools,
                 &op_ctx,
+                &mut plan_warnings,
             )?;
 
             // When explicit `tailstock_before` markers are absent but setup requests tailstock,
@@ -574,6 +765,8 @@ pub fn translate_lathe_result(
                     setup_ops.push(ClearncLatheOp::Tailstock {
                         action: "engage".to_string(),
                         center_z: explicit_center_z,
+                        mode: wh.tailstock_mode.clone(),
+                        pre_centered: wh.tailstock_pre_centered.then_some(true),
                     });
                 } else if tailstock_active
                     && matches!(
@@ -587,6 +780,8 @@ pub fn translate_lathe_result(
                     setup_ops.push(ClearncLatheOp::Tailstock {
                         action: "retract".to_string(),
                         center_z: None,
+                        mode: wh.tailstock_mode.clone(),
+                        pre_centered: None,
                     });
                 }
             }
@@ -598,6 +793,8 @@ pub fn translate_lathe_result(
             setup_ops.push(ClearncLatheOp::Tailstock {
                 action: "retract".to_string(),
                 center_z: None,
+                mode: wh.tailstock_mode.clone(),
+                pre_centered: None,
             });
         }
 
@@ -609,15 +806,61 @@ pub fn translate_lathe_result(
         let mut setup_ops = coalesce_redundant_profile_ops(setup_ops, &tools);
         let mut setup_od_profile = setup_od_profile;
         let mut setup_id_profile = setup_id_profile;
-        split_monotonic_od_envelope_and_recesses(&mut setup_od_profile, &mut setup_ops, &tools);
-        split_monotonic_id_envelope_and_recesses(&mut setup_id_profile, &mut setup_ops, &tools);
+        let setup_has_face = setup_ops
+            .iter()
+            .any(|op| matches!(op, ClearncLatheOp::Face { .. }));
+        let od_start_dia_for_setup = if let Some(pb) = pre_bore_mm.filter(|&v| v > 0.0) {
+            if setup_has_face {
+                setup_od_profile
+                    .first()
+                    .map(|s| s.dia_from_mm.max(pb))
+                    .unwrap_or(pb)
+            } else {
+                pb
+            }
+        } else {
+            setup_od_profile.first().map(|s| s.dia_from_mm).unwrap_or(0.0)
+        };
+        split_unreachable_od_undercuts_only(
+            &mut setup_od_profile,
+            &mut setup_ops,
+            &tools,
+            od_start_dia_for_setup,
+            &machine_cfg,
+        );
+        split_unreachable_id_undercuts_only(
+            &mut setup_id_profile,
+            &mut setup_ops,
+            &tools,
+            &machine_cfg,
+        );
         clamp_id_profile_for_central_boss_face_groove(&mut setup_id_profile, &setup_ops, &tools);
+        prune_incompatible_secondary_finishers(
+            &mut setup_ops,
+            &setup_od_profile,
+            &setup_id_profile,
+            &tools,
+            od_start_dia_for_setup,
+            &machine_cfg,
+            &mut plan_warnings,
+        );
+        let (od_rough_profile_name, rough_outside_profile) =
+            build_ramped_od_rough_profile_if_needed(
+                &setup_od_profile,
+                od_profile_name.as_deref(),
+                &mut setup_ops,
+                &tools,
+            );
 
         let (z_min_mm, z_max_mm) = compute_setup_z_bounds(&setup_od_profile, &setup_id_profile);
         let setup_title = if idx == 0 {
             format!("Op 1 - {} (Main)", wh.setup_id)
-        } else {
+        } else if is_remaining_stock {
+            format!("Op {} - {} (Bar Pull)", idx + 1, wh.setup_id)
+        } else if is_flipped {
             format!("Op {} - {} (Flip)", idx + 1, wh.setup_id)
+        } else {
+            format!("Op {} - {} (Rechuck)", idx + 1, wh.setup_id)
         };
 
         setups.push(ClearncLatheSetup {
@@ -630,8 +873,10 @@ pub fn translate_lathe_result(
             safe_index_z_mm: safe_index_z,
             max_spindle_rpm: max_rpm,
             od_profile_name,
+            od_rough_profile_name,
             id_profile_name,
             outside_profile: setup_od_profile,
+            rough_outside_profile,
             inside_profile: setup_id_profile,
             z_min_mm,
             z_max_mm,
@@ -653,6 +898,8 @@ pub fn translate_lathe_result(
             | ClearncLatheOp::AxialHole { tool, .. }
             | ClearncLatheOp::Chamfer { tool, .. }
             | ClearncLatheOp::PartOff { tool, .. } => Some(tool.clone()),
+            ClearncLatheOp::BarStop { tool, .. } => tool.clone(),
+            ClearncLatheOp::LocateDatum { probe_tool, .. } => probe_tool.clone(),
             ClearncLatheOp::Tailstock { .. } => None,
         })
         .collect();
@@ -673,12 +920,15 @@ pub fn translate_lathe_result(
     let stick_out_mm = setups[0].workholding.stick_out_mm;
     let controller = detect_lathe_controller(request);
     let material = extract_lathe_material(request, result);
+    let hardness_hb = extract_lathe_hardness_hb(request, result);
     let op1_transform = extract_lathe_op1_transform(result, features_ctx.part_front_z);
 
     Ok(LatheClearncPlan {
         program_name: sanitize_title(title),
         material,
+        hardness_hb,
         controller,
+        machine: machine_cfg,
         stock_form,
         across_flats_mm: across_flats_mm.map(round3),
         pre_bore_mm: pre_bore_mm.map(round3),
@@ -693,7 +943,25 @@ pub fn translate_lathe_result(
         tool_offsets,
         setups,
         op1_transform,
+        warnings: plan_warnings,
     })
+}
+
+fn clearnc_lathe_op_allows_key(op_kind: &str, key: &str) -> bool {
+    static OP_KEYS: std::sync::OnceLock<HashMap<String, HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let map = OP_KEYS.get_or_init(|| {
+        let schema = clearnc::schema::build_schema();
+        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+        for op in &schema.operations {
+            let entry = out.entry(op.name.to_string()).or_default();
+            for p in &op.params {
+                entry.insert(p.name.to_string());
+            }
+        }
+        out
+    });
+    map.get(op_kind).is_some_and(|ks| ks.contains(key))
 }
 
 fn extract_lathe_op1_transform(result: &Value, part_front_z: f64) -> Option<[[f64; 4]; 3]> {
@@ -737,6 +1005,9 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
 
     let mut b = ProgramBuilder::new(&plan.program_name, "lathe", &plan.material);
     b.author("auto_cam");
+    if let Some(hb) = plan.hardness_hb.filter(|&v| v > 0.0) {
+        b.hardness_hb(round3(hb));
+    }
     if plan.stock_form == "hex_bar" {
         if let Some(af) = plan.across_flats_mm.filter(|&v| v > 0.0) {
             b.stock_hex_bar(af, plan.stick_out_mm);
@@ -746,12 +1017,50 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
         } else {
             b.stock_round_bar(plan.bar_dia_mm, plan.stick_out_mm, plan.pre_bore_mm);
         }
+    } else if plan.stock_form == "tube" {
+        if let Some(id) = plan.pre_bore_mm.filter(|&v| v > 0.0 && v < plan.bar_dia_mm) {
+            b.stock_field("form", expr::ident("tube"));
+            b.stock_field("od", expr::mm(plan.bar_dia_mm));
+            b.stock_field("id", expr::mm(id));
+            b.stock_field("length", expr::mm(plan.bar_length_mm));
+            b.stock_field("stick_out", expr::mm(plan.stick_out_mm));
+            b.stock_field("pre_bore", expr::mm(id));
+        } else {
+            b.stock_round_bar(plan.bar_dia_mm, plan.stick_out_mm, plan.pre_bore_mm);
+        }
     } else {
         b.stock_round_bar(plan.bar_dia_mm, plan.stick_out_mm, plan.pre_bore_mm);
     }
 
     for t in &plan.tools {
         b.tool(&t.key, &t.clearnc_type, |tb| {
+            tb.field("station", expr::count(t.station as f64));
+            if t.offset_number != t.station {
+                tb.field("offset", expr::count(t.offset_number as f64));
+            }
+            if matches!(t.clearnc_type.as_str(), "od_turn" | "id_bore") {
+                if let Some(ins) = &t.insert_iso {
+                    tb.insert(ins);
+                }
+                if let Some(kr) = t.approach_deg.filter(|&v| (15.0..=165.0).contains(&v)) {
+                    tb.field("approach", expr::deg(round3(kr)));
+                }
+                if let Some(cm) = &t.comp_mode {
+                    tb.field("comp_mode", expr::ident(cm));
+                }
+                if t.wiper == Some(true) {
+                    tb.field("wiper", expr::bool(true));
+                }
+            }
+            if let Some(mat) = &t.tool_material {
+                tb.field("material", expr::ident(mat));
+            }
+            if let Some(ct) = &t.coolant_type {
+                tb.field("coolant_type", expr::ident(ct));
+            }
+            if let Some(m) = &t.mounting {
+                tb.field("mounting", expr::ident(m));
+            }
             if let Some(nr) = t.nose_radius_mm {
                 tb.nose_rad(nr);
             }
@@ -771,6 +1080,14 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                     tb.max_depth(md);
                 }
             }
+            if matches!(
+                t.clearnc_type.as_str(),
+                "od_groove" | "id_groove" | "face_groove" | "part_off"
+            ) {
+                if let Some(re) = &t.ref_edge {
+                    tb.field("ref_edge", expr::ident(re));
+                }
+            }
             if let Some(d) = t.dia_mm {
                 tb.dia(d);
                 if let Some(md) = t.max_depth_mm.or(t.max_reach_mm) {
@@ -779,12 +1096,28 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
             }
             if t.clearnc_type == "twist_drill" {
                 if let Some(ang) = t.angle_deg.filter(|&v| (60.0..=180.0).contains(&v)) {
-                    // ClearNC CNC-U03 enforces 10deg..=179deg (and treats >=175deg as flat-bottom
-                    // in 3D CSG); map 180deg flat-bottom drills to 179deg.
+                    // Solid twist_drill CNC-U03 enforces 10deg..=179deg (u_drill natively has 180deg flat bottom).
                     tb.field("angle", expr::deg(round3(ang.min(179.0))));
                 }
             }
+            if matches!(
+                t.clearnc_type.as_str(),
+                "twist_drill" | "u_drill" | "center_drill" | "spot_drill"
+            ) {
+                if let Some(dr) = &t.depth_ref {
+                    tb.field("depth_ref", expr::ident(dr));
+                }
+            }
             if t.clearnc_type == "center_drill" {
+                if let Some(bd) = t
+                    .body_dia_mm
+                    .filter(|&v| t.dia_mm.map_or(v > 0.0, |d| v > d + 1e-4))
+                {
+                    tb.field("body_dia", expr::mm(round3(bd)));
+                }
+                if let Some(pl) = t.pilot_len_mm.filter(|&v| v > 0.0) {
+                    tb.field("pilot_len", expr::mm(round3(pl)));
+                }
                 if let Some(sd) = t.shank_dia_mm.filter(|&v| v > 0.0) {
                     tb.field("shank_dia", expr::mm(round3(sd)));
                 }
@@ -792,7 +1125,15 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                     tb.field("angle", expr::deg(round3(ang)));
                 }
             }
-            if t.clearnc_type == "tap" {
+            if t.clearnc_type == "spot_drill" {
+                if let Some(sd) = t.shank_dia_mm.filter(|&v| v > 0.0) {
+                    tb.field("shank_dia", expr::mm(round3(sd)));
+                }
+                if let Some(ang) = t.angle_deg.filter(|&v| v > 0.0 && v < 180.0) {
+                    tb.field("angle", expr::deg(round3(ang)));
+                }
+            }
+            if matches!(t.clearnc_type.as_str(), "tap" | "rigid_tap") {
                 if let (Some(d), Some(p)) = (
                     t.dia_mm.filter(|&v| v > 0.0),
                     t.pitch_mm.filter(|&v| v > 0.0),
@@ -819,13 +1160,37 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
             }
             if matches!(t.clearnc_type.as_str(), "od_thread" | "id_thread") {
                 tb.field("form", expr::str("ISO_60"));
+                if let Some(to) = t.tip_offset_mm.filter(|&v| v >= 0.0) {
+                    tb.field("tip_offset", expr::mm(round3(to)));
+                }
             }
         });
     }
 
-    // Emit isolated setup-scoped OD & ID profiles with exact linear + arc segments.
+    // Emit isolated setup-scoped OD & ID profiles with exact linear + arc + chamfer/fillet segments.
     let single_setup = plan.setups.len() == 1;
     for setup in &plan.setups {
+        let setup_has_face = setup
+            .operations
+            .iter()
+            .any(|op| matches!(op, ClearncLatheOp::Face { .. }));
+        let od_start_dia = if let Some(pb) = plan.pre_bore_mm.filter(|&v| v > 0.0) {
+            if setup_has_face {
+                setup
+                    .outside_profile
+                    .first()
+                    .map(|s| s.dia_from_mm.max(pb))
+                    .unwrap_or(pb)
+            } else {
+                pb
+            }
+        } else {
+            setup
+                .outside_profile
+                .first()
+                .map(|s| s.dia_from_mm)
+                .unwrap_or(0.0)
+        };
         let uses_od = single_setup
             || setup.operations.iter().any(|op| {
                 matches!(
@@ -837,8 +1202,18 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
         if uses_od {
             if let Some(name) = &setup.od_profile_name {
                 if !setup.outside_profile.is_empty() {
-                    emit_clearnc_profile(&mut b, name, "od", &setup.outside_profile);
+                    emit_clearnc_profile(&mut b, name, "od", &setup.outside_profile, od_start_dia);
                 }
+            }
+        }
+        if let Some(rname) = &setup.od_rough_profile_name {
+            if !setup.rough_outside_profile.is_empty() {
+                let r_start = setup
+                    .rough_outside_profile
+                    .first()
+                    .map(|s| s.dia_from_mm)
+                    .unwrap_or(od_start_dia);
+                emit_clearnc_profile(&mut b, rname, "od", &setup.rough_outside_profile, r_start);
             }
         }
 
@@ -853,7 +1228,7 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
         if uses_id {
             if let Some(name) = &setup.id_profile_name {
                 if !setup.inside_profile.is_empty() {
-                    emit_clearnc_profile(&mut b, name, "id", &setup.inside_profile);
+                    emit_clearnc_profile(&mut b, name, "id", &setup.inside_profile, 0.0);
                 }
             }
         }
@@ -861,6 +1236,18 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
 
     for setup in &plan.setups {
         let wh = &setup.workholding;
+        let z_zero_str = wh.z_zero.as_deref().unwrap_or(if !setup.flipped {
+            "finished_front_face"
+        } else {
+            "op2_back_face"
+        });
+        let is_back_datum = matches!(z_zero_str, "jaw_stop" | "back_face" | "chuck_face");
+        let setup_front_z = if is_back_datum {
+            wh.part_length_mm.unwrap_or(plan.part_length_mm)
+        } else {
+            0.0
+        };
+
         b.setup(&setup.title, None, |sb| {
             let chuck_kind = if wh.chuck_type == "soft_3jaw" {
                 "soft_jaws"
@@ -868,20 +1255,32 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                 wh.chuck_type.as_str()
             };
             sb.workholding_chuck(chuck_kind, wh.grip_length_mm, wh.jaw_face_z_mm, false, None);
-            if setup.flipped {
-                if setup.index > 0 {
-                    sb.workholding_field("from_setup", expr::count(setup.index as f64));
-                }
-                sb.workholding_field("workpiece", expr::ident("parted"));
-                sb.workholding_field("flipped", expr::bool(true));
+            if wh.steady_rest {
+                sb.workholding_field("steady_rest", expr::bool(true));
             }
-            sb.datum_lathe(if !setup.flipped {
-                "finished_front_face"
-            } else {
-                "op2_back_face"
-            })
-            .datum_work_offset(&wh.work_offset)
-            .safety_lathe(
+            if wh.tailstock_pre_centered {
+                sb.workholding_field("tailstock_pre_centered", expr::bool(true));
+            }
+            if let Some(pl) = wh.part_length_mm.filter(|&v| v > 0.0) {
+                sb.workholding_field("part_length", expr::mm(round3(pl)));
+            }
+            if setup.index > 0 {
+                let wp_mode = wh.workpiece.as_deref().unwrap_or("parted");
+                sb.workholding_field("from_setup", expr::count(setup.index as f64));
+                sb.workholding_field("workpiece", expr::ident(wp_mode));
+                if wp_mode != "remaining_stock" || wh.flipped.is_some() {
+                    sb.workholding_field("flipped", expr::bool(setup.flipped));
+                }
+                if let Some(pause) = &wh.pause {
+                    sb.workholding_field("pause", expr::ident(pause));
+                }
+            }
+            sb.datum_lathe(z_zero_str)
+                .datum_work_offset(&wh.work_offset);
+            if let Some(zs) = &wh.z_shift {
+                sb.datum_field("z_shift", expr::ident(zs));
+            }
+            sb.safety_lathe(
                 setup.safe_index_dia_mm,
                 setup.safe_index_z_mm,
                 2.0,
@@ -893,7 +1292,12 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
             for (step_idx, op) in setup.operations.iter().enumerate() {
                 let n = step_idx + 1;
                 match op {
-                    ClearncLatheOp::Tailstock { action, center_z } => {
+                    ClearncLatheOp::Tailstock {
+                        action,
+                        center_z,
+                        mode,
+                        pre_centered,
+                    } => {
                         let label = if action == "engage" {
                             format!("S{n} - Engage Tailstock")
                         } else {
@@ -905,8 +1309,89 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                                 if let Some(cz) = center_z {
                                     ob.field("center_z", expr::mm(*cz));
                                 }
-                                if action == "engage" && !center_drilled_in_setup {
-                                    ob.field("pre_centered", expr::bool(true));
+                                if let Some(m) = mode {
+                                    ob.field("mode", expr::ident(m));
+                                }
+                                if action == "engage" {
+                                    let is_pre = pre_centered
+                                        .unwrap_or(wh.tailstock_pre_centered || !center_drilled_in_setup);
+                                    if is_pre {
+                                        ob.field("pre_centered", expr::bool(true));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    ClearncLatheOp::BarStop {
+                        tool,
+                        z_mm,
+                        dia_mm,
+                        feed_mm_min,
+                        pause_note,
+                    } => {
+                        sb.step(format!("S{n} - Bar Stop"), None, |st| {
+                            st.op("bar_stop", |ob| {
+                                if let Some(t) = tool {
+                                    ob.tool(t);
+                                }
+                                ob.field("z", expr::mm(*z_mm));
+                                if let Some(d) = dia_mm {
+                                    ob.field("dia", expr::dia(*d));
+                                }
+                                if let Some(f) = feed_mm_min {
+                                    ob.field("feed", expr::mm_min(*f));
+                                }
+                                if let Some(note) = pause_note {
+                                    ob.field("pause_note", expr::str(note));
+                                }
+                            });
+                        });
+                    }
+                    ClearncLatheOp::LocateDatum {
+                        work_offset,
+                        feature,
+                        expected_z_mm,
+                        at_dia_mm,
+                        tol_mm,
+                        method,
+                        probe_tool,
+                        manual_method,
+                        manual_note,
+                    } => {
+                        sb.step(format!("S{n} - Locate Datum"), None, |st| {
+                            st.op("locate_datum", |ob| {
+                                if let Some(wo) = work_offset {
+                                    ob.field("work_offset", expr::str(wo));
+                                }
+                                if let Some(m) = method {
+                                    if clearnc_lathe_op_allows_key("locate_datum", "method") {
+                                        ob.field("method", expr::ident(m));
+                                    }
+                                }
+                                if let Some(pt) = probe_tool {
+                                    ob.field("probe_tool", expr::ident(pt));
+                                }
+                                if let Some(mm_str) = manual_method {
+                                    ob.field("manual_method", expr::ident(mm_str));
+                                }
+                                if let Some(mn) = manual_note {
+                                    ob.field("manual_note", expr::str(mn));
+                                }
+                                if feature.is_some() || expected_z_mm.is_some() || at_dia_mm.is_some() {
+                                    let feat_name = feature.as_deref().unwrap_or("front_face");
+                                    let mut kw = Vec::new();
+                                    if let Some(ez) = expected_z_mm {
+                                        kw.push(("expected_z".into(), expr::mm(*ez)));
+                                    }
+                                    if let Some(ad) = at_dia_mm {
+                                        kw.push(("at_dia".into(), expr::dia(*ad)));
+                                    }
+                                    if let Some(tl) = tol_mm {
+                                        kw.push(("tol".into(), expr::mm(*tl)));
+                                    }
+                                    ob.field("z", expr::call(feat_name, vec![], kw));
+                                } else if let Some(tl) = tol_mm {
+                                    ob.field("tol", expr::mm(*tl));
                                 }
                             });
                         });
@@ -919,16 +1404,23 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         css_m_min,
                         rpm,
                         feed_mm_rev,
+                        coolant,
                     } => {
                         sb.step(format!("S{n} - Face"), None, |st| {
                             st.op("face", |ob| {
                                 ob.tool(tool)
                                     .field("from_z", expr::mm(*z_start))
-                                    .field("to_z", expr::mm(*z_end))
-                                    .field("doc", expr::mm(*doc_mm))
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .coolant("flood");
+                                    .field("to_z", expr::mm(*z_end));
+                                if let Some(doc) = doc_mm {
+                                    ob.field("doc", expr::mm(*doc));
+                                }
                                 apply_speed(ob, *css_m_min, *rpm);
+                                if let Some(f) = feed_mm_rev {
+                                    ob.feed_mm_rev(*f);
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
+                                }
                             });
                         });
                     }
@@ -942,18 +1434,28 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         css_m_min,
                         rpm,
                         feed_mm_rev,
+                        coolant,
                     } => {
                         sb.step(format!("S{n} - {op_kind}"), None, |st| {
                             st.op(op_kind, |ob| {
-                                ob.tool(tool)
-                                    .profile(profile_name)
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .coolant("flood");
+                                ob.tool(tool).profile(profile_name);
                                 apply_speed(ob, *css_m_min, *rpm);
+                                if let Some(f) = feed_mm_rev {
+                                    ob.feed_mm_rev(*f);
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
+                                }
                                 if op_kind.ends_with("rough") {
-                                    ob.field("doc", expr::mm(*doc_mm))
-                                        .field("leave_dia", expr::mm(*allowance_mm))
-                                        .field("leave_z", expr::mm(*axial_allowance_mm));
+                                    if let Some(doc) = doc_mm {
+                                        ob.field("doc", expr::mm(*doc));
+                                    }
+                                    if let Some(alw) = allowance_mm {
+                                        ob.field("leave_dia", expr::mm(*alw));
+                                    }
+                                    if let Some(ax_alw) = axial_allowance_mm {
+                                        ob.field("leave_z", expr::mm(*ax_alw));
+                                    }
                                 }
                             });
                         });
@@ -965,9 +1467,11 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         z_end,
                         dia_bottom,
                         peck_mm,
+                        edge_chamfer_mm,
                         css_m_min,
                         rpm,
                         feed_mm_rev,
+                        coolant,
                     } => {
                         let width = (*z_start - *z_end).abs().max(0.5);
                         sb.step(format!("S{n} - Groove ({side})"), None, |st| {
@@ -976,13 +1480,20 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                                     .field("side", expr::ident(side))
                                     .field("z_start", expr::mm(*z_start))
                                     .field("width", expr::mm(width))
-                                    .field("to_dia", expr::dia(*dia_bottom))
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .coolant("flood");
+                                    .field("to_dia", expr::dia(*dia_bottom));
                                 if let Some(p) = peck_mm {
                                     ob.field("peck", expr::mm(*p));
                                 }
+                                if let Some(ec) = edge_chamfer_mm.filter(|&v| v > 0.0) {
+                                    ob.field("edge_chamfer", expr::mm(round3(ec)));
+                                }
                                 apply_speed(ob, *css_m_min, *rpm);
+                                if let Some(f) = feed_mm_rev {
+                                    ob.feed_mm_rev(*f);
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
+                                }
                             });
                         });
                     }
@@ -996,6 +1507,7 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         css_m_min,
                         rpm,
                         feed_mm_rev,
+                        coolant,
                         ..
                     } => {
                         sb.step(format!("S{n} - Face Groove"), None, |st| {
@@ -1006,13 +1518,17 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                                     .field("z_start", expr::mm(*z_face))
                                     .field("z_end", expr::mm(*z_end))
                                     .field("width", expr::mm(*width_mm))
-                                    .field("to_dia", expr::dia(*outer_dia))
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .coolant("flood");
+                                    .field("to_dia", expr::dia(*outer_dia));
                                 if let Some(p) = peck_mm {
                                     ob.field("peck", expr::mm(*p));
                                 }
                                 apply_speed(ob, *css_m_min, *rpm);
+                                if let Some(f) = feed_mm_rev {
+                                    ob.feed_mm_rev(*f);
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
+                                }
                             });
                         });
                     }
@@ -1024,31 +1540,52 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         z_end,
                         rpm,
                         cycle,
+                        infeed,
+                        infeed_angle_deg,
+                        class,
+                        taper_mm,
                         first_pass_mm,
                         min_pass_mm,
                         spring_passes,
                         chamfer_tenths,
                         finish_allowance_mm,
                         run_in_mm,
+                        coolant,
                         ..
                     } => {
                         sb.step(format!("S{n} - Thread {designation}"), None, |st| {
                             st.op("thread", |ob| {
                                 ob.tool(tool)
                                     .field("side", expr::ident(side))
-                                    .field("spec", expr::str(designation))
-                                    .field("cycle", expr::ident(cycle))
+                                    .field("spec", expr::str(designation));
+                                if let Some(cls) = class {
+                                    ob.field("class", expr::str(cls));
+                                }
+                                ob.field("cycle", expr::ident(cycle))
                                     .field("z_start", expr::mm(*z_start))
-                                    .field("z_end", expr::mm(*z_end))
-                                    .field("first_pass", expr::mm(*first_pass_mm))
+                                    .field("z_end", expr::mm(*z_end));
+                                if let Some(inf) = infeed {
+                                    ob.field("infeed", expr::ident(inf));
+                                }
+                                if let Some(ang) = infeed_angle_deg {
+                                    ob.field("infeed_angle", expr::deg(round3(*ang)));
+                                }
+                                if let Some(tap) = taper_mm.filter(|v| v.abs() > 1e-6) {
+                                    ob.field("taper", expr::mm(round3(tap)));
+                                }
+                                ob.field("first_pass", expr::mm(*first_pass_mm))
                                     .field("min_pass", expr::mm(*min_pass_mm))
                                     .field("spring_passes", expr::count(f64::from(*spring_passes)))
                                     .field("chamfer", expr::count(f64::from(*chamfer_tenths)))
-                                    .field("finish_allowance", expr::mm(*finish_allowance_mm))
-                                    .speed_rpm(f64::from(*rpm))
-                                    .coolant("flood");
+                                    .field("finish_allowance", expr::mm(*finish_allowance_mm));
+                                if let Some(r) = rpm {
+                                    ob.speed_rpm(f64::from(*r));
+                                }
                                 if let Some(ri) = run_in_mm {
                                     ob.field("run_in", expr::mm(*ri));
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
                                 }
                             });
                         });
@@ -1061,20 +1598,49 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         rpm,
                         feed_mm_rev,
                         peck_mm,
+                        depth_ref,
+                        through,
+                        coolant,
+                        ..
                     } => {
                         if op_kind == "center_drill" {
                             center_drilled_in_setup = true;
                         }
-                        let depth = (*z_start - *z_end).abs().max(0.5);
+                        // ClearNC lathe compiler always computes `z_bottom = front_z - depth`.
+                        // For recessed holes starting at `z_start < front_z`, measure full depth
+                        // from `setup_front_z` to `z_end` so the tool reaches exact target `z_end`
+                        // without short-drilling!
+                        let depth_from_front = (setup_front_z - *z_end).abs();
+                        let cut_span = (*z_start - *z_end).abs();
+                        let depth = if *z_start < setup_front_z - 1e-4 && *z_end < *z_start {
+                            round3(depth_from_front.max(0.5))
+                        } else if *z_end < setup_front_z - 1e-4 {
+                            round3(depth_from_front.max(0.5))
+                        } else {
+                            round3(cut_span.max(0.5))
+                        };
                         sb.step(format!("S{n} - {op_kind}"), None, |st| {
                             st.op(op_kind, |ob| {
-                                ob.tool(tool)
-                                    .depth(depth)
-                                    .speed_rpm(f64::from(*rpm))
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .coolant("flood");
+                                ob.tool(tool).depth(depth);
+                                if op_kind == "drill" {
+                                    if let Some(dr) = depth_ref {
+                                        ob.field("depth_ref", expr::ident(dr));
+                                    }
+                                }
+                                if op_kind == "tap" && *through == Some(true) {
+                                    ob.field("through", expr::bool(true));
+                                }
+                                if let Some(r) = rpm {
+                                    ob.speed_rpm(f64::from(*r));
+                                }
+                                if let Some(f) = feed_mm_rev {
+                                    ob.feed_mm_rev(*f);
+                                }
                                 if let Some(peck) = peck_mm {
                                     ob.peck(*peck);
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
                                 }
                             });
                         });
@@ -1089,159 +1655,207 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                         css_m_min,
                         rpm,
                         feed_mm_rev,
+                        coolant,
                     } => {
-                        let approach_dia = if side == "id" {
-                            (*dia_start - 2.0).max(0.5)
+                        let dz = *z_start - *z_end;
+                        let dr = if side == "id" {
+                            (*dia_start - *dia_end) * 0.5
                         } else {
-                            dia_start.max(*dia_end) + 2.0
+                            (*dia_end - *dia_start) * 0.5
                         };
-                        let safe_od_dia = round3(plan.bar_dia_mm.max(approach_dia) + 4.0);
-                        let moves = if side == "id" {
-                            let clear_z = round3((*z_start).max(0.0) + 2.0);
-                            vec![
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(clear_z))],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(*z_start))],
-                                ),
-                                expr::call(
-                                    "line",
-                                    vec![],
-                                    vec![
-                                        ("dia".into(), expr::dia(*dia_start)),
-                                        ("z".into(), expr::mm(*z_start)),
-                                        ("feed".into(), expr::mm_rev(*feed_mm_rev)),
-                                    ],
-                                ),
-                                expr::call(
-                                    "line",
-                                    vec![],
-                                    vec![
-                                        ("dia".into(), expr::dia(*dia_end)),
-                                        ("z".into(), expr::mm(*z_end)),
-                                        ("feed".into(), expr::mm_rev(*feed_mm_rev)),
-                                    ],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(*z_end))],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(clear_z))],
-                                ),
-                            ]
-                        } else if *z_start >= -0.05 {
-                            let approach_z = round3(*z_start + 1.5);
-                            vec![
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(approach_z))],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(*dia_start)), ("z".into(), expr::mm(approach_z))],
-                                ),
-                                expr::call(
-                                    "line",
-                                    vec![],
-                                    vec![
-                                        ("dia".into(), expr::dia(*dia_start)),
-                                        ("z".into(), expr::mm(*z_start)),
-                                        ("feed".into(), expr::mm_rev(*feed_mm_rev)),
-                                    ],
-                                ),
-                                expr::call(
-                                    "line",
-                                    vec![],
-                                    vec![
-                                        ("dia".into(), expr::dia(*dia_end)),
-                                        ("z".into(), expr::mm(*z_end)),
-                                        ("feed".into(), expr::mm_rev(*feed_mm_rev)),
-                                    ],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(approach_z))],
-                                ),
-                            ]
-                        } else {
-                            // Recessed OD shoulder/thread chamfer: travel axially outside the full bar OD
-                            // first so same-tool transitions from deeper Z never diagonally clip larger steps.
-                            vec![
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(*z_start))],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(*z_start))],
-                                ),
-                                expr::call(
-                                    "line",
-                                    vec![],
-                                    vec![
-                                        ("dia".into(), expr::dia(*dia_start)),
-                                        ("z".into(), expr::mm(*z_start)),
-                                        ("feed".into(), expr::mm_rev(*feed_mm_rev)),
-                                    ],
-                                ),
-                                expr::call(
-                                    "line",
-                                    vec![],
-                                    vec![
-                                        ("dia".into(), expr::dia(*dia_end)),
-                                        ("z".into(), expr::mm(*z_end)),
-                                        ("feed".into(), expr::mm_rev(*feed_mm_rev)),
-                                    ],
-                                ),
-                                expr::call(
-                                    "rapid",
-                                    vec![],
-                                    vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(*z_end))],
-                                ),
-                            ]
-                        };
-                        sb.step(format!("S{n} - Chamfer ({side})"), None, |st| {
-                            st.op("raw_toolpath", |ob| {
-                                ob.tool(tool)
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .field("moves", expr::list(moves))
-                                    .coolant("flood");
-                                apply_speed(ob, *css_m_min, *rpm);
+                        let is_equal_45 = dz > 0.05 && dr > 0.05 && (dr - dz).abs() <= 0.05;
+                        if is_equal_45 {
+                            // Emit ClearNC's native `corner_break` for equal-leg 45-degree chamfers.
+                            let size = round3(0.5 * (dz + dr));
+                            sb.step(format!("S{n} - Chamfer ({side})"), None, |st| {
+                                st.op("corner_break", |ob| {
+                                    ob.tool(tool)
+                                        .field("side", expr::ident(side))
+                                        .field("at_dia", expr::dia(*dia_end))
+                                        .field("at_z", expr::mm(*z_start))
+                                        .field("kind", expr::ident("chamfer"))
+                                        .field("size", expr::mm(size));
+                                    apply_speed(ob, *css_m_min, *rpm);
+                                    if let Some(f) = feed_mm_rev {
+                                        ob.feed_mm_rev(*f);
+                                    }
+                                    if let Some(c) = coolant {
+                                        ob.coolant(c);
+                                    }
+                                });
                             });
-                        });
+                        } else {
+                            // Keep exact `raw_toolpath` moves for non-45° bevels.
+                            let raw_feed = feed_mm_rev.unwrap_or(0.12);
+                            let approach_dia = if side == "id" {
+                                (*dia_start - 2.0).max(0.5)
+                            } else {
+                                dia_start.max(*dia_end) + 2.0
+                            };
+                            let safe_od_dia = round3(plan.bar_dia_mm.max(approach_dia) + 4.0);
+                            let moves = if side == "id" {
+                                let clear_z = round3((*z_start).max(0.0) + 2.0);
+                                vec![
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(clear_z))],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(*z_start))],
+                                    ),
+                                    expr::call(
+                                        "line",
+                                        vec![],
+                                        vec![
+                                            ("dia".into(), expr::dia(*dia_start)),
+                                            ("z".into(), expr::mm(*z_start)),
+                                            ("feed".into(), expr::mm_rev(raw_feed)),
+                                        ],
+                                    ),
+                                    expr::call(
+                                        "line",
+                                        vec![],
+                                        vec![
+                                            ("dia".into(), expr::dia(*dia_end)),
+                                            ("z".into(), expr::mm(*z_end)),
+                                            ("feed".into(), expr::mm_rev(raw_feed)),
+                                        ],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(*z_end))],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(clear_z))],
+                                    ),
+                                ]
+                            } else if *z_start >= -0.05 {
+                                let approach_z = round3(*z_start + 1.5);
+                                vec![
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(approach_z))],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(*dia_start)), ("z".into(), expr::mm(approach_z))],
+                                    ),
+                                    expr::call(
+                                        "line",
+                                        vec![],
+                                        vec![
+                                            ("dia".into(), expr::dia(*dia_start)),
+                                            ("z".into(), expr::mm(*z_start)),
+                                            ("feed".into(), expr::mm_rev(raw_feed)),
+                                        ],
+                                    ),
+                                    expr::call(
+                                        "line",
+                                        vec![],
+                                        vec![
+                                            ("dia".into(), expr::dia(*dia_end)),
+                                            ("z".into(), expr::mm(*z_end)),
+                                            ("feed".into(), expr::mm_rev(raw_feed)),
+                                        ],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(approach_z))],
+                                    ),
+                                ]
+                            } else {
+                                // Recessed OD shoulder/thread bevel: travel axially outside the full bar OD
+                                // first so same-tool transitions from deeper Z never diagonally clip larger steps.
+                                vec![
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(*z_start))],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(round3(approach_dia))), ("z".into(), expr::mm(*z_start))],
+                                    ),
+                                    expr::call(
+                                        "line",
+                                        vec![],
+                                        vec![
+                                            ("dia".into(), expr::dia(*dia_start)),
+                                            ("z".into(), expr::mm(*z_start)),
+                                            ("feed".into(), expr::mm_rev(raw_feed)),
+                                        ],
+                                    ),
+                                    expr::call(
+                                        "line",
+                                        vec![],
+                                        vec![
+                                            ("dia".into(), expr::dia(*dia_end)),
+                                            ("z".into(), expr::mm(*z_end)),
+                                            ("feed".into(), expr::mm_rev(raw_feed)),
+                                        ],
+                                    ),
+                                    expr::call(
+                                        "rapid",
+                                        vec![],
+                                        vec![("dia".into(), expr::dia(safe_od_dia)), ("z".into(), expr::mm(*z_end))],
+                                    ),
+                                ]
+                            };
+                            sb.step(format!("S{n} - Chamfer ({side})"), None, |st| {
+                                st.op("raw_toolpath", |ob| {
+                                    ob.tool(tool)
+                                        .feed_mm_rev(raw_feed)
+                                        .field("moves", expr::list(moves));
+                                    if let Some(r) = rpm {
+                                        ob.speed_rpm(f64::from(*r));
+                                    } else {
+                                        ob.speed_css(css_m_min.unwrap_or(160.0));
+                                    }
+                                    ob.coolant(coolant.as_deref().unwrap_or("flood"));
+                                });
+                            });
+                        }
                     }
                     ClearncLatheOp::PartOff {
                         tool,
                         z_cut,
                         to_dia_mm,
+                        back_chamfer_mm,
+                        slow_feed_below_mm,
                         css_m_min,
                         rpm,
                         feed_mm_rev,
+                        coolant,
                     } => {
                         sb.step(format!("S{n} - Part Off"), None, |st| {
                             st.op("part_off", |ob| {
-                                ob.tool(tool)
-                                    .field("at_z", expr::mm(*z_cut))
-                                    .feed_mm_rev(*feed_mm_rev)
-                                    .coolant("flood");
+                                ob.tool(tool).field("at_z", expr::mm(*z_cut));
                                 if let Some(td) = to_dia_mm {
                                     ob.field("to_dia", expr::dia(*td));
                                 }
+                                if let Some(bc) = back_chamfer_mm.filter(|&v| v > 0.0) {
+                                    ob.field("back_chamfer", expr::mm(round3(bc)));
+                                }
+                                if let Some(sfb) = slow_feed_below_mm.filter(|&v| v > 0.0) {
+                                    ob.field("slow_feed_below", expr::dia(round3(sfb)));
+                                }
                                 apply_speed(ob, *css_m_min, *rpm);
+                                if let Some(f) = feed_mm_rev {
+                                    ob.feed_mm_rev(*f);
+                                }
+                                if let Some(c) = coolant {
+                                    ob.coolant(c);
+                                }
                             });
                         });
                     }
@@ -1250,7 +1864,26 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
         });
     }
 
-    b.build()
+    let mut ast = b.build();
+    if let Some(t) = &plan.machine.turret {
+        ast.machine.push(("turret".into(), expr::ident(t)));
+    }
+    if let Some(tm) = &plan.machine.tool_mounting {
+        ast.machine.push(("tool_mounting".into(), expr::ident(tm)));
+    }
+    if let Some(hs) = &plan.machine.headstock {
+        ast.machine.push(("headstock".into(), expr::ident(hs)));
+    }
+    if let Some(ts) = &plan.machine.tailstock {
+        ast.machine.push(("tailstock".into(), expr::ident(ts)));
+    }
+    if let Some(cd) = plan.machine.chuck_dia_mm.filter(|&v| v > 0.0) {
+        ast.machine.push(("chuck_dia".into(), expr::mm(round3(cd))));
+    }
+    if let Some(kw) = plan.machine.spindle_power_kw.filter(|&v| v > 0.0) {
+        ast.machine.push(("spindle_power_kw".into(), expr::count(round3(kw))));
+    }
+    ast
 }
 
 /// Render a validated [`LatheClearncPlan`] into canonical ClearNC v2 `.cnc` source text
@@ -1260,11 +1893,11 @@ pub fn render_lathe_clearnc(plan: &LatheClearncPlan) -> String {
     clearnc::format_program(&ast)
 }
 
-fn apply_speed(ob: &mut clearnc::builder::OpBuilder, css_m_min: f64, rpm: Option<u32>) {
+fn apply_speed(ob: &mut clearnc::builder::OpBuilder, css_m_min: Option<f64>, rpm: Option<u32>) {
     if let Some(r) = rpm {
         ob.speed_rpm(f64::from(r));
-    } else {
-        ob.speed_css(css_m_min);
+    } else if let Some(css) = css_m_min {
+        ob.speed_css(css);
     }
 }
 
@@ -1273,11 +1906,16 @@ fn emit_clearnc_profile(
     name: &str,
     side: &str,
     segments: &[ClearncProfileSegment],
+    od_start_dia: f64,
 ) {
     b.profile(name, side, |pb| {
         let mut last: Option<(f64, f64)> = None;
         if let Some(first) = segments.first() {
-            let start_dia = if side == "od" { 0.0 } else { first.dia_from_mm };
+            let start_dia = if side == "od" {
+                od_start_dia.max(0.0).min(first.dia_from_mm)
+            } else {
+                first.dia_from_mm
+            };
             pb.start(start_dia, first.z_from_mm);
             last = Some((start_dia, first.z_from_mm));
         }
@@ -1297,6 +1935,8 @@ fn emit_clearnc_profile(
                     pb.arc(p_end.0, p_end.1, rad, dir);
                 } else if let Some(ch) = seg.chamfer_mm {
                     pb.line_chamfer(p_end.0, p_end.1, ch);
+                } else if let Some(fl) = seg.fillet_mm {
+                    pb.line_fillet(p_end.0, p_end.1, fl);
                 } else {
                     pb.line(p_end.0, p_end.1);
                 }
@@ -1370,6 +2010,9 @@ fn parse_section_segments(
             .and_then(Value::as_str)
             .map(str::to_string);
         let chamfer_mm = num_opt(obj.get("chamfer_mm")).filter(|&v| v > 0.0);
+        let fillet_mm = num_opt(obj.get("fillet_mm"))
+            .or_else(|| num_opt(obj.get("corner_fillet_mm")))
+            .filter(|&v| v > 0.0);
 
         if is_non_circular_curve_kind(&kind_lower)
             || profile_kind
@@ -1432,6 +2075,7 @@ fn parse_section_segments(
                 radius_mm: None,
                 arc_direction: None,
                 chamfer_mm: chamfer_mm.map(round3),
+                fillet_mm: fillet_mm.map(round3),
             });
         }
     }
@@ -1555,6 +2199,7 @@ fn resolve_arc_segments(
                     radius_mm: Some(round3(radius)),
                     arc_direction: Some(dir.to_string()),
                     chamfer_mm: None,
+                    fillet_mm: None,
                 },
                 ClearncProfileSegment {
                     z_from_mm: round3(mz),
@@ -1566,6 +2211,7 @@ fn resolve_arc_segments(
                     radius_mm: Some(round3(radius)),
                     arc_direction: Some(dir.to_string()),
                     chamfer_mm: None,
+                    fillet_mm: None,
                 },
             ]);
         }
@@ -1580,6 +2226,7 @@ fn resolve_arc_segments(
             radius_mm: Some(round3(radius)),
             arc_direction: Some(dir.to_string()),
             chamfer_mm: None,
+            fillet_mm: None,
         }]);
     }
 
@@ -1611,6 +2258,7 @@ fn resolve_arc_segments(
         radius_mm: Some(round3(radius)),
         arc_direction: Some(dir.to_string()),
         chamfer_mm: None,
+        fillet_mm: None,
     }])
 }
 
@@ -1875,18 +2523,454 @@ impl FeatureContext {
     }
 }
 
-/// Ensure right-hand OD turning profiles (`turn_rough` / `turn_finish`) stay monotonically
-/// non-decreasing in diameter from front (`Z=0`) toward the chuck (`-Z`) so standard right-hand
-/// turning inserts (`CNMG`/`DNMG`) never violate insert trailing-clearance accessibility (`CNC-L15`).
+/// When a setup has multiple full-profile finishers with different hands (e.g. a primary RH
+/// `SVUBR` finisher and a secondary LH `SVJBL` tool emitted for a small corner feature), drop any
+/// opposite-hand finisher that physically clashes (`CNC-L15`) against the full profile whenever
+/// another assigned finisher with known insert/holder geometry clears 100% of the profile cleanly.
+fn prune_incompatible_secondary_finishers(
+    ops: &mut Vec<ClearncLatheOp>,
+    od_profile: &[ClearncProfileSegment],
+    id_profile: &[ClearncProfileSegment],
+    tools: &[ClearncLatheToolSpec],
+    od_start_dia: f64,
+    machine_cfg: &ClearncLatheMachineConfig,
+    warnings: &mut Vec<String>,
+) {
+    use clearnc::turning_geom::{
+        check_turning_profile_accessibility_with_relief, effective_cutting_hand,
+        ClearedReliefZone, HeadstockSide, LiveWorkpieceContext, ToolMounting, TurningHand,
+        TurningToolEnvelope, TurretPosition,
+    };
+
+    let headstock = machine_cfg
+        .headstock
+        .as_deref()
+        .and_then(|s| HeadstockSide::parse(s).ok())
+        .unwrap_or(HeadstockSide::Left);
+    let turret = machine_cfg
+        .turret
+        .as_deref()
+        .and_then(|s| TurretPosition::parse(s).ok())
+        .unwrap_or(TurretPosition::RearSlant);
+    let default_mounting = machine_cfg
+        .tool_mounting
+        .as_deref()
+        .and_then(|s| ToolMounting::parse(s).ok())
+        .unwrap_or(ToolMounting::Inverted);
+
+    for (finish_kind, side, profile) in [
+        ("turn_finish", "od", od_profile),
+        ("bore_finish", "id", id_profile),
+    ] {
+        let is_id = side == "id";
+        let finish_indices: Vec<(usize, String)> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match op {
+                ClearncLatheOp::TurnProfile { op_kind, tool, .. } if op_kind == finish_kind => {
+                    Some((i, tool.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if finish_indices.len() < 2 || profile.is_empty() {
+            continue;
+        }
+        let any_has_geom = finish_indices.iter().any(|(_, tk)| {
+            tools
+                .iter()
+                .find(|t| t.key == *tk)
+                .is_some_and(|t| t.insert_iso.is_some() || t.approach_deg.is_some())
+        });
+        if !any_has_geom {
+            continue;
+        }
+
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(profile.len() * 2 + 1);
+        if let Some(first) = profile.first() {
+            let start_d = if is_id {
+                first.dia_from_mm
+            } else {
+                od_start_dia.max(0.0).min(first.dia_from_mm)
+            };
+            pts.push((start_d * 0.5, first.z_from_mm));
+        }
+        for seg in profile {
+            let p0 = (seg.dia_from_mm * 0.5, seg.z_from_mm);
+            let p1 = (seg.dia_to_mm * 0.5, seg.z_to_mm);
+            if pts.last().map_or(true, |&(r, z)| (r - p0.0).abs() > 1e-4 || (z - p0.1).abs() > 1e-4) {
+                pts.push(p0);
+            }
+            if pts.last().map_or(true, |&(r, z)| (r - p1.0).abs() > 1e-4 || (z - p1.1).abs() > 1e-4) {
+                pts.push(p1);
+            }
+        }
+        if pts.len() < 2 {
+            continue;
+        }
+        let relief_zones: Vec<ClearedReliefZone> = ops
+            .iter()
+            .filter_map(|op| match op {
+                ClearncLatheOp::Groove {
+                    side: gs,
+                    z_start,
+                    z_end,
+                    dia_bottom,
+                    ..
+                } if gs == side => Some(ClearedReliefZone {
+                    z_lo: z_start.min(*z_end),
+                    z_hi: z_start.max(*z_end),
+                    rad_mm: *dia_bottom * 0.5,
+                    is_id,
+                }),
+                _ => None,
+            })
+            .collect();
+        let live_ctx = LiveWorkpieceContext {
+            prior_profile_pts: &[],
+            bar_front_z: 0.0,
+            stock_rad: None,
+            relief_zones: &relief_zones,
+        };
+
+        let mut clear_idxs: Vec<usize> = Vec::new();
+        let mut clashing_idxs: Vec<(usize, String)> = Vec::new();
+        for &(op_idx, ref tk) in &finish_indices {
+            let Some(spec) = tools.iter().find(|t| t.key == *tk) else {
+                continue;
+            };
+            let physical_hand = spec
+                .hand
+                .as_deref()
+                .and_then(|h| TurningHand::parse(h).ok())
+                .unwrap_or(TurningHand::Right);
+            let mounting = spec
+                .mounting
+                .as_deref()
+                .and_then(|m| ToolMounting::parse(m).ok())
+                .unwrap_or(default_mounting);
+            let eff_hand = effective_cutting_hand(physical_hand, turret, mounting);
+            let Ok(env) = TurningToolEnvelope::from_tool_params(
+                spec.insert_iso.as_deref(),
+                Some(eff_hand.as_str()),
+                spec.approach_deg,
+                spec.nose_radius_mm.unwrap_or(0.0),
+                is_id,
+            ) else {
+                continue;
+            };
+            let violations = check_turning_profile_accessibility_with_relief(
+                &pts, side, &env, headstock, &live_ctx,
+            );
+            if violations.is_empty() {
+                clear_idxs.push(op_idx);
+            } else {
+                clashing_idxs.push((op_idx, tk.clone()));
+            }
+        }
+        if !clear_idxs.is_empty() && !clashing_idxs.is_empty() {
+            let drop_set: HashSet<usize> = clashing_idxs.iter().map(|(i, _)| *i).collect();
+            for (_, tk) in &clashing_idxs {
+                warnings.push(format!(
+                    "Dropped secondary full-profile {finish_kind} pass with '{tk}' because it clashes with the full {side} profile while the primary finisher clears it cleanly."
+                ));
+            }
+            let mut idx = 0usize;
+            ops.retain(|_| {
+                let keep = !drop_set.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+    }
+}
+
+/// When `turn_rough` uses a low-approach roughing holder (e.g. `MCBNR-2525` at `approach: 75deg`)
+/// on a stepped OD profile with 90-deg rising shoulders AND a `turn_finish` pass in the same setup
+/// uses a `>= 90deg` holder (e.g. `SVUBR`/`PCLNR`) that will square the finished shoulders, build
+/// a dedicated `{od_profile}_rough` profile that replaces steep rising shoulders with safe
+/// `(approach - 3°)` roughing ramps leaving extra stock in the corner (never gouging the part).
+fn build_ramped_od_rough_profile_if_needed(
+    od_profile: &[ClearncProfileSegment],
+    od_profile_name: Option<&str>,
+    ops: &mut [ClearncLatheOp],
+    tools: &[ClearncLatheToolSpec],
+) -> (Option<String>, Vec<ClearncProfileSegment>) {
+    let Some(base_name) = od_profile_name else {
+        return (None, Vec::new());
+    };
+    if od_profile.len() < 2 {
+        return (None, Vec::new());
+    }
+    let min_rough_approach = ops
+        .iter()
+        .filter_map(|op| match op {
+            ClearncLatheOp::TurnProfile {
+                op_kind,
+                tool,
+                profile_name,
+                ..
+            } if op_kind == "turn_rough" && profile_name == base_name => {
+                tools.iter().find(|t| t.key == *tool)?.approach_deg
+            }
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    if !(min_rough_approach.is_finite() && min_rough_approach < 89.0) {
+        return (None, Vec::new());
+    }
+    let has_90deg_finisher = ops.iter().any(|op| match op {
+        ClearncLatheOp::TurnProfile {
+            op_kind,
+            tool,
+            profile_name,
+            ..
+        } if op_kind == "turn_finish" && profile_name == base_name => tools
+            .iter()
+            .find(|t| t.key == *tool)
+            .is_some_and(|t| t.approach_deg.unwrap_or(95.0) >= 90.0),
+        _ => false,
+    });
+    if !has_90deg_finisher {
+        return (None, Vec::new());
+    }
+
+    let safe_slope_deg = (min_rough_approach - 3.0).clamp(30.0, 88.0);
+    let tan_slope = safe_slope_deg.to_radians().tan();
+    let mut ramped: Vec<ClearncProfileSegment> = Vec::with_capacity(od_profile.len() + 4);
+    let mut changed = false;
+
+    for seg in od_profile {
+        if let Some(prev) = ramped.last_mut() {
+            let dr = (seg.dia_from_mm - prev.dia_to_mm) * 0.5;
+            let dz_gap = (prev.z_to_mm - seg.z_from_mm).abs();
+            if dr > 0.05 && dz_gap <= 0.05 {
+                let ramp_dz = dr / tan_slope;
+                let prev_span = (prev.z_from_mm - prev.z_to_mm).abs();
+                let z_shoulder = prev.z_to_mm;
+                let d_low = prev.dia_to_mm;
+                let d_high = seg.dia_from_mm;
+                if prev.radius_mm.is_none() && prev_span > ramp_dz + 0.1 {
+                    let z_ramp_start = round3(z_shoulder + ramp_dz);
+                    prev.z_to_mm = z_ramp_start;
+                    prev.chamfer_mm = None;
+                    prev.fillet_mm = None;
+                    ramped.push(ClearncProfileSegment {
+                        z_from_mm: z_ramp_start,
+                        z_to_mm: z_shoulder,
+                        dia_from_mm: d_low,
+                        dia_to_mm: d_high,
+                        kind: "turn".to_string(),
+                        thread: None,
+                        radius_mm: None,
+                        arc_direction: None,
+                        chamfer_mm: None,
+                        fillet_mm: None,
+                    });
+                    changed = true;
+                }
+            }
+        }
+        let seg_dr = (seg.dia_to_mm - seg.dia_from_mm) * 0.5;
+        let seg_dz = (seg.z_from_mm - seg.z_to_mm).abs();
+        if seg.radius_mm.is_none()
+            && seg_dr > 0.05
+            && seg_dr.atan2(seg_dz.max(1e-6)).to_degrees() > min_rough_approach - 1.5
+        {
+            let needed_dz = seg_dr / tan_slope;
+            let extra_dz = needed_dz - seg_dz;
+            if extra_dz > 0.02 {
+                if let Some(prev) = ramped.last_mut() {
+                    let prev_span = (prev.z_from_mm - prev.z_to_mm).abs();
+                    if prev.radius_mm.is_none()
+                        && (prev.z_to_mm - seg.z_from_mm).abs() <= 0.05
+                        && prev_span > extra_dz + 0.1
+                    {
+                        let z_new = round3(seg.z_from_mm + extra_dz);
+                        prev.z_to_mm = z_new;
+                        let mut s = seg.clone();
+                        s.z_from_mm = z_new;
+                        ramped.push(s);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        ramped.push(seg.clone());
+    }
+
+    if !changed {
+        return (None, Vec::new());
+    }
+    let rough_name = format!("{base_name}_rough");
+    for op in ops.iter_mut() {
+        if let ClearncLatheOp::TurnProfile {
+            op_kind,
+            profile_name,
+            ..
+        } = op
+        {
+            if op_kind == "turn_rough" && profile_name == base_name {
+                *profile_name = rough_name.clone();
+            }
+        }
+    }
+    (Some(rough_name), ramped)
+}
+
+/// Check whether every turning/boring op assigned to `profile` can physically clear the entire
+/// profile using ClearNC's native `TurningToolEnvelope` + `CNC-L15` accessibility checker
+/// (including any pre-cleared groove relief zones).
+fn profile_accessible_natively_by_assigned_tools(
+    profile: &[ClearncProfileSegment],
+    side: &str,
+    ops: &[ClearncLatheOp],
+    tools: &[ClearncLatheToolSpec],
+    od_start_dia: f64,
+    machine_cfg: &ClearncLatheMachineConfig,
+) -> (bool, f64) {
+    use clearnc::turning_geom::{
+        check_turning_profile_accessibility_with_relief, effective_cutting_hand,
+        ClearedReliefZone, HeadstockSide, LiveWorkpieceContext, ToolMounting, TurningHand,
+        TurningToolEnvelope, TurretPosition,
+    };
+
+    let is_id = side == "id";
+    let headstock = machine_cfg
+        .headstock
+        .as_deref()
+        .and_then(|s| HeadstockSide::parse(s).ok())
+        .unwrap_or(HeadstockSide::Left);
+    let turret = machine_cfg
+        .turret
+        .as_deref()
+        .and_then(|s| TurretPosition::parse(s).ok())
+        .unwrap_or(TurretPosition::RearSlant);
+    let default_mounting = machine_cfg
+        .tool_mounting
+        .as_deref()
+        .and_then(|s| ToolMounting::parse(s).ok())
+        .unwrap_or(ToolMounting::Inverted);
+
+    // Build `(rad_mm, z_mm)` polyline matching `emit_clearnc_profile`.
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(profile.len() * 2 + 1);
+    if let Some(first) = profile.first() {
+        let start_d = if is_id {
+            first.dia_from_mm
+        } else {
+            od_start_dia.max(0.0).min(first.dia_from_mm)
+        };
+        pts.push((start_d * 0.5, first.z_from_mm));
+    }
+    for seg in profile {
+        let p0 = (seg.dia_from_mm * 0.5, seg.z_from_mm);
+        let p1 = (seg.dia_to_mm * 0.5, seg.z_to_mm);
+        if pts.last().map_or(true, |&(r, z)| (r - p0.0).abs() > 1e-4 || (z - p0.1).abs() > 1e-4) {
+            pts.push(p0);
+        }
+        if pts.last().map_or(true, |&(r, z)| (r - p1.0).abs() > 1e-4 || (z - p1.1).abs() > 1e-4) {
+            pts.push(p1);
+        }
+    }
+    if pts.len() < 2 {
+        return (true, 90.0);
+    }
+
+    let relief_zones: Vec<ClearedReliefZone> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ClearncLatheOp::Groove {
+                side: gs,
+                z_start,
+                z_end,
+                dia_bottom,
+                ..
+            } if gs == side => Some(ClearedReliefZone {
+                z_lo: z_start.min(*z_end),
+                z_hi: z_start.max(*z_end),
+                rad_mm: *dia_bottom * 0.5,
+                is_id: side == "id",
+            }),
+            _ => None,
+        })
+        .collect();
+    let live_ctx = LiveWorkpieceContext {
+        prior_profile_pts: &[],
+        bar_front_z: 0.0,
+        stock_rad: None,
+        relief_zones: &relief_zones,
+    };
+
+    let mut min_trailing_deg = f64::INFINITY;
+    let mut all_clear = true;
+    for op in ops {
+        let ClearncLatheOp::TurnProfile { op_kind, tool, .. } = op else {
+            continue;
+        };
+        let matches_side = if is_id {
+            op_kind == "bore_rough" || op_kind == "bore_finish"
+        } else {
+            op_kind == "turn_rough" || op_kind == "turn_finish"
+        };
+        if !matches_side {
+            continue;
+        }
+        let Some(spec) = tools.iter().find(|t| t.key == *tool) else {
+            continue;
+        };
+        if spec.clearnc_type == "u_drill" {
+            continue;
+        }
+        let physical_hand = spec
+            .hand
+            .as_deref()
+            .and_then(|h| TurningHand::parse(h).ok())
+            .unwrap_or(TurningHand::Right);
+        let mounting = spec
+            .mounting
+            .as_deref()
+            .and_then(|m| ToolMounting::parse(m).ok())
+            .unwrap_or(default_mounting);
+        let eff_hand = effective_cutting_hand(physical_hand, turret, mounting);
+        let Ok(env) = TurningToolEnvelope::from_tool_params(
+            spec.insert_iso.as_deref(),
+            Some(eff_hand.as_str()),
+            spec.approach_deg,
+            spec.nose_radius_mm.unwrap_or(0.0),
+            is_id,
+        ) else {
+            continue;
+        };
+        min_trailing_deg = min_trailing_deg.min(env.trailing_clearance_deg);
+        let violations = check_turning_profile_accessibility_with_relief(
+            &pts,
+            side,
+            &env,
+            headstock,
+            &live_ctx,
+        );
+        if !violations.is_empty() {
+            all_clear = false;
+        }
+    }
+
+    (all_clear, if min_trailing_deg.is_finite() { min_trailing_deg } else { 5.0 })
+}
+
+/// Preserve accessible non-monotonic OD profiles natively for ClearNC (`TurningToolEnvelope` +
+/// multi-interval scanline roughing + LH/neutral/VNMG finishing), and ONLY bridge physically
+/// unreachable OD undercuts/grooves when an assigned turning tool fails `CNC-L15` accessibility.
 ///
-/// Any recessed diameter steps or grooves behind a larger OD collar/flange are bridged in the
-/// turning envelope and machined by dedicated OD `groove` operations (reusing existing grooves
-/// when already present, or inserting a multi-step OD recess groove when an uncovered back-step
-/// exists and an OD grooving/parting tool is available).
-fn split_monotonic_od_envelope_and_recesses(
+/// When a fallback recess groove op must be synthesized for an uncovered unreachable undercut,
+/// speed/feed are inherited from existing OD grooves or left `None` so ClearNC's material-aware
+/// `auto_params` computes alloy-appropriate values (zero hardcoded steel cutting fallbacks).
+fn split_unreachable_od_undercuts_only(
     od_profile: &mut Vec<ClearncProfileSegment>,
     ops: &mut Vec<ClearncLatheOp>,
     tools: &[ClearncLatheToolSpec],
+    od_start_dia: f64,
+    machine_cfg: &ClearncLatheMachineConfig,
 ) {
     let has_od_turn = ops.iter().any(|op| {
         matches!(
@@ -1899,17 +2983,52 @@ fn split_monotonic_od_envelope_and_recesses(
         return;
     }
 
+    // If ClearNC's own `TurningToolEnvelope` confirms every assigned OD turning tool clears the
+    // profile natively (e.g. 35° VNMG / 55° DNMG on an accessible back-taper, or neutral/LH tool),
+    // do NOT flatten or bridge anything!
+    let (natively_accessible, min_trailing_deg) = profile_accessible_natively_by_assigned_tools(
+        od_profile,
+        "od",
+        ops,
+        tools,
+        od_start_dia,
+        machine_cfg,
+    );
+    if natively_accessible {
+        return;
+    }
+
     let mut running_max_dia = 0.0_f64;
-    let mut has_drop = false;
+    let mut prev_dia = od_start_dia;
+    let mut has_bridged = false;
     let mut envelope: Vec<ClearncProfileSegment> = Vec::with_capacity(od_profile.len());
-    // (z_hi, z_lo, dia_bottom) for segments that dip below the monotonic OD envelope
+    // (z_hi, z_lo, dia_bottom) for segments that dip below the reachable OD envelope
     let mut recessed: Vec<(f64, f64, f64)> = Vec::new();
 
     for seg in od_profile.iter() {
         let seg_max = seg.dia_from_mm.max(seg.dia_to_mm);
         let seg_min = seg.dia_from_mm.min(seg.dia_to_mm);
-        if seg_min + 0.05 < running_max_dia {
-            has_drop = true;
+        let vertical_drop_at_entry = seg.dia_from_mm + 0.05 < prev_dia;
+        let dz = (seg.z_from_mm - seg.z_to_mm).abs();
+        let dr_drop = (seg.dia_from_mm - seg.dia_to_mm) * 0.5;
+        let taper_slope_deg = if dr_drop > 0.02 && dz > 1e-4 {
+            (dr_drop / dz).atan().to_degrees()
+        } else {
+            0.0
+        };
+        let is_accessible_back_taper = !vertical_drop_at_entry
+            && seg.kind != "groove"
+            && dr_drop > 0.02
+            && taper_slope_deg + 1.0 <= min_trailing_deg
+            && (seg.dia_from_mm - running_max_dia).abs() <= 0.05;
+
+        if is_accessible_back_taper {
+            // Back-taper within insert trailing clearance: keep exact geometry natively!
+            running_max_dia = seg.dia_to_mm;
+            prev_dia = seg.dia_to_mm;
+            envelope.push(seg.clone());
+        } else if seg_min + 0.05 < running_max_dia {
+            has_bridged = true;
             let z_hi = seg.z_from_mm.max(seg.z_to_mm);
             let z_lo = seg.z_from_mm.min(seg.z_to_mm);
             if z_hi - z_lo > 0.05 {
@@ -1919,6 +3038,7 @@ fn split_monotonic_od_envelope_and_recesses(
             let can_merge = envelope.last().is_some_and(|prev| {
                 prev.radius_mm.is_none()
                     && prev.chamfer_mm.is_none()
+                    && prev.fillet_mm.is_none()
                     && prev.thread.is_none()
                     && (prev.dia_from_mm - prev.dia_to_mm).abs() <= 1e-3
                     && (prev.dia_to_mm - bridge_dia).abs() <= 1e-3
@@ -1939,17 +3059,22 @@ fn split_monotonic_od_envelope_and_recesses(
                     radius_mm: None,
                     arc_direction: None,
                     chamfer_mm: None,
+                    fillet_mm: None,
                 });
             }
+            prev_dia = bridge_dia;
         } else {
             running_max_dia = running_max_dia.max(seg_max);
+            prev_dia = seg.dia_to_mm;
             let can_merge = seg.radius_mm.is_none()
                 && seg.chamfer_mm.is_none()
+                && seg.fillet_mm.is_none()
                 && seg.thread.is_none()
                 && (seg.dia_from_mm - seg.dia_to_mm).abs() <= 1e-3
                 && envelope.last().is_some_and(|prev| {
                     prev.radius_mm.is_none()
                         && prev.chamfer_mm.is_none()
+                        && prev.fillet_mm.is_none()
                         && prev.thread.is_none()
                         && (prev.dia_from_mm - prev.dia_to_mm).abs() <= 1e-3
                         && (prev.dia_to_mm - seg.dia_from_mm).abs() <= 1e-3
@@ -1965,7 +3090,7 @@ fn split_monotonic_od_envelope_and_recesses(
         }
     }
 
-    if !has_drop {
+    if !has_bridged {
         return;
     }
 
@@ -2030,7 +3155,9 @@ fn split_monotonic_od_envelope_and_recesses(
         return;
     };
 
-    let (css, feed, peck) = ops
+    // Inherit cutting data from an existing OD groove if present, otherwise omit so ClearNC's
+    // material-aware `auto_params` computes alloy-appropriate values (no hardcoded 115 m/min!).
+    let (css, feed, peck, coolant) = ops
         .iter()
         .find_map(|op| match op {
             ClearncLatheOp::Groove {
@@ -2038,11 +3165,12 @@ fn split_monotonic_od_envelope_and_recesses(
                 css_m_min,
                 feed_mm_rev,
                 peck_mm,
+                coolant,
                 ..
-            } if side == "od" => Some((*css_m_min, *feed_mm_rev, *peck_mm)),
+            } if side == "od" => Some((*css_m_min, *feed_mm_rev, *peck_mm, coolant.clone())),
             _ => None,
         })
-        .unwrap_or((115.0, 0.085, Some(1.5)));
+        .unwrap_or((None, None, None, None));
 
     let insert_idx = ops
         .iter()
@@ -2067,9 +3195,11 @@ fn split_monotonic_od_envelope_and_recesses(
             z_end: round3(z_lo),
             dia_bottom: round3(dia),
             peck_mm: peck,
+            edge_chamfer_mm: None,
             css_m_min: css,
             rpm: None,
             feed_mm_rev: feed,
+            coolant: coolant.clone(),
         })
         .collect();
 
@@ -2078,17 +3208,14 @@ fn split_monotonic_od_envelope_and_recesses(
     }
 }
 
-/// Ensure right-hand ID boring profiles (`bore_rough` / `bore_finish`) stay monotonically
-/// non-increasing in diameter from front (`Z=0`) toward the chuck (`-Z`) so boring bars
-/// (`CCMT`/`DCMT` with 5° back clearance) never violate trailing-edge accessibility (`CNC-L15`).
-///
-/// Any internal oil grooves or recessed bore expansions behind a smaller bore are bridged in
-/// the boring envelope and handled by dedicated `id` `groove` operations (reusing existing ID
-/// grooves when already present, or inserting one only when an `id_groove` tool fits the width).
-fn split_monotonic_id_envelope_and_recesses(
+/// Preserve accessible non-monotonic ID boring profiles natively for ClearNC (`TurningToolEnvelope`),
+/// and ONLY bridge physically unreachable ID bore expansions/grooves when an assigned boring bar
+/// fails `CNC-L15` accessibility.
+fn split_unreachable_id_undercuts_only(
     id_profile: &mut Vec<ClearncProfileSegment>,
     ops: &mut Vec<ClearncLatheOp>,
     tools: &[ClearncLatheToolSpec],
+    machine_cfg: &ClearncLatheMachineConfig,
 ) {
     let has_id_bore = ops.iter().any(|op| {
         matches!(
@@ -2101,17 +3228,43 @@ fn split_monotonic_id_envelope_and_recesses(
         return;
     }
 
+    let (natively_accessible, min_trailing_deg) =
+        profile_accessible_natively_by_assigned_tools(id_profile, "id", ops, tools, 0.0, machine_cfg);
+    if natively_accessible {
+        return;
+    }
+
     let mut running_min_dia = f64::INFINITY;
-    let mut has_expansion = false;
+    let mut prev_dia = id_profile[0].dia_from_mm;
+    let mut has_bridged = false;
     let mut envelope: Vec<ClearncProfileSegment> = Vec::with_capacity(id_profile.len());
-    // (z_hi, z_lo, dia_bottom) for segments that expand wider than the monotonic ID bore envelope
+    // (z_hi, z_lo, dia_bottom) for segments that expand wider than the reachable ID bore envelope
     let mut recessed: Vec<(f64, f64, f64)> = Vec::new();
 
     for seg in id_profile.iter() {
         let seg_max = seg.dia_from_mm.max(seg.dia_to_mm);
         let seg_min = seg.dia_from_mm.min(seg.dia_to_mm);
-        if running_min_dia.is_finite() && seg_max > running_min_dia + 0.05 {
-            has_expansion = true;
+        let vertical_expand_at_entry = seg.dia_from_mm > prev_dia + 0.05;
+        let dz = (seg.z_from_mm - seg.z_to_mm).abs();
+        let dr_expand = (seg.dia_to_mm - seg.dia_from_mm) * 0.5;
+        let taper_slope_deg = if dr_expand > 0.02 && dz > 1e-4 {
+            (dr_expand / dz).atan().to_degrees()
+        } else {
+            0.0
+        };
+        let is_accessible_back_taper = !vertical_expand_at_entry
+            && seg.kind != "groove"
+            && dr_expand > 0.02
+            && taper_slope_deg + 1.0 <= min_trailing_deg
+            && running_min_dia.is_finite()
+            && (seg.dia_from_mm - running_min_dia).abs() <= 0.05;
+
+        if is_accessible_back_taper {
+            running_min_dia = seg.dia_to_mm;
+            prev_dia = seg.dia_to_mm;
+            envelope.push(seg.clone());
+        } else if running_min_dia.is_finite() && seg_max > running_min_dia + 0.05 {
+            has_bridged = true;
             let z_hi = seg.z_from_mm.max(seg.z_to_mm);
             let z_lo = seg.z_from_mm.min(seg.z_to_mm);
             if z_hi - z_lo > 0.05 {
@@ -2121,6 +3274,7 @@ fn split_monotonic_id_envelope_and_recesses(
             let can_merge = envelope.last().is_some_and(|prev| {
                 prev.radius_mm.is_none()
                     && prev.chamfer_mm.is_none()
+                    && prev.fillet_mm.is_none()
                     && prev.thread.is_none()
                     && (prev.dia_from_mm - prev.dia_to_mm).abs() <= 1e-3
                     && (prev.dia_to_mm - bridge_dia).abs() <= 1e-3
@@ -2141,17 +3295,22 @@ fn split_monotonic_id_envelope_and_recesses(
                     radius_mm: None,
                     arc_direction: None,
                     chamfer_mm: None,
+                    fillet_mm: None,
                 });
             }
+            prev_dia = bridge_dia;
         } else {
             running_min_dia = running_min_dia.min(seg_min);
+            prev_dia = seg.dia_to_mm;
             let can_merge = seg.radius_mm.is_none()
                 && seg.chamfer_mm.is_none()
+                && seg.fillet_mm.is_none()
                 && seg.thread.is_none()
                 && (seg.dia_from_mm - seg.dia_to_mm).abs() <= 1e-3
                 && envelope.last().is_some_and(|prev| {
                     prev.radius_mm.is_none()
                         && prev.chamfer_mm.is_none()
+                        && prev.fillet_mm.is_none()
                         && prev.thread.is_none()
                         && (prev.dia_from_mm - prev.dia_to_mm).abs() <= 1e-3
                         && (prev.dia_to_mm - seg.dia_from_mm).abs() <= 1e-3
@@ -2167,7 +3326,7 @@ fn split_monotonic_id_envelope_and_recesses(
         }
     }
 
-    if !has_expansion {
+    if !has_bridged {
         return;
     }
 
@@ -2205,6 +3364,21 @@ fn split_monotonic_id_envelope_and_recesses(
     };
     let min_groove_width = id_groove_tool.width_mm.unwrap_or(2.0).max(0.5);
 
+    let (css, feed, peck, coolant) = ops
+        .iter()
+        .find_map(|op| match op {
+            ClearncLatheOp::Groove {
+                side,
+                css_m_min,
+                feed_mm_rev,
+                peck_mm,
+                coolant,
+                ..
+            } if side == "id" => Some((*css_m_min, *feed_mm_rev, *peck_mm, coolant.clone())),
+            _ => None,
+        })
+        .unwrap_or((None, None, None, None));
+
     let insert_idx = ops
         .iter()
         .rposition(|op| {
@@ -2226,10 +3400,12 @@ fn split_monotonic_id_envelope_and_recesses(
             z_start: round3(z_hi),
             z_end: round3(z_lo),
             dia_bottom: round3(dia),
-            peck_mm: Some(1.5),
-            css_m_min: 115.0,
+            peck_mm: peck,
+            edge_chamfer_mm: None,
+            css_m_min: css,
             rpm: None,
-            feed_mm_rev: 0.085,
+            feed_mm_rev: feed,
+            coolant: coolant.clone(),
         })
         .collect();
 
@@ -2640,6 +3816,7 @@ fn derive_profiles_from_features(
                 radius_mm: None,
                 arc_direction: None,
                 chamfer_mm: None,
+                fillet_mm: None,
             };
             if side == "od" {
                 od_grooves.push(seg);
@@ -2696,6 +3873,7 @@ fn derive_profiles_from_features(
                 radius_mm: None,
                 arc_direction: None,
                 chamfer_mm: None,
+                fillet_mm: None,
             };
             if side == "od" {
                 od_primary.push(seg);
@@ -2725,6 +3903,7 @@ fn derive_profiles_from_features(
                 radius_mm: None,
                 arc_direction: None,
                 chamfer_mm: None,
+                fillet_mm: None,
             });
         } else {
             let d_hi_opt = feat.diameter_from_mm.or(feat.diameter_max_mm).or(feat.diameter_mm);
@@ -2748,6 +3927,7 @@ fn derive_profiles_from_features(
                 radius_mm: None,
                 arc_direction: None,
                 chamfer_mm: None,
+                fillet_mm: None,
             });
         }
     }
@@ -3327,6 +4507,7 @@ fn flip_profile_segments(
                 radius_mm: s.radius_mm,
                 arc_direction: s.arc_direction.clone(),
                 chamfer_mm: s.chamfer_mm,
+                fillet_mm: s.fillet_mm,
             }
         })
         .collect();
@@ -3374,6 +4555,7 @@ fn clip_profile_segments(
         clipped.dia_to_mm = round3(d_lo);
         if (clipped_lo - seg_lo).abs() > GEOM_TOL {
             clipped.chamfer_mm = None;
+            clipped.fillet_mm = None;
         }
         out.push(clipped);
     }
@@ -3567,13 +4749,13 @@ fn scalar_or_range_mid(v: Option<&Value>) -> Option<f64> {
 
 fn finish_tool_hand_key(tool: Option<&ClearncLatheToolSpec>) -> String {
     if let Some(t) = tool {
-        if let Some(ori) = t.tip_orientation {
-            return format!("tip{ori}");
-        }
         if let Some(ref h) = t.hand {
             if !h.is_empty() {
                 return format!("hand:{h}");
             }
+        }
+        if let Some(ori) = t.tip_orientation {
+            return format!("tip{ori}");
         }
     }
     "default".to_string()
@@ -3641,7 +4823,7 @@ fn coalesce_redundant_profile_ops(
                             doc_mm: prev_doc, ..
                         } = &out[idx]
                         {
-                            if doc_mm > *prev_doc + 1e-6 {
+                            if doc_mm.unwrap_or(0.0) > prev_doc.unwrap_or(0.0) + 1e-6 {
                                 out[idx] = op;
                             }
                         }
@@ -3695,7 +4877,7 @@ fn coalesce_redundant_profile_ops(
                         doc_mm: prev_doc, ..
                     } = &out[idx]
                     {
-                        if doc_mm > *prev_doc + 1e-6 {
+                        if doc_mm.unwrap_or(0.0) > prev_doc.unwrap_or(0.0) + 1e-6 {
                             out[idx] = op;
                         }
                     }
@@ -3710,6 +4892,82 @@ fn coalesce_redundant_profile_ops(
     out
 }
 
+fn normalize_op_coolant(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "flood" | "emulsion" | "external" => Some("flood"),
+        "through_spindle" | "thru_spindle" | "tsc" | "hpc" | "high_pressure" | "internal"
+        | "through_tool" => Some("through_spindle"),
+        "mist" | "mql" => Some("mist"),
+        "air" | "air_blast" => Some("air"),
+        "off" | "none" | "dry" => Some("off"),
+        _ => None,
+    }
+}
+
+fn extract_op_coolant(
+    op: &Value,
+    tool: &ClearncLatheToolSpec,
+    has_explicit_cutting: bool,
+) -> Option<String> {
+    let explicit = op
+        .get("coolant")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            op.get("cutting")
+                .and_then(|c| c.get("coolant"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            op.get("cutting_data")
+                .and_then(|c| c.get("coolant"))
+                .and_then(Value::as_str)
+        })
+        .and_then(normalize_op_coolant);
+    if let Some(c) = explicit {
+        return Some(c.to_string());
+    }
+    if tool.clearnc_type == "u_drill" {
+        return Some(
+            tool.coolant_type
+                .as_deref()
+                .and_then(normalize_op_coolant)
+                .unwrap_or("through_spindle")
+                .to_string(),
+        );
+    }
+    if let Some(tc) = tool
+        .coolant_type
+        .as_deref()
+        .and_then(normalize_op_coolant)
+        .filter(|&c| c != "flood")
+    {
+        return Some(tc.to_string());
+    }
+    if has_explicit_cutting {
+        Some("flood".to_string())
+    } else {
+        None
+    }
+}
+
+fn drill_point_cone_height(tool: &ClearncLatheToolSpec) -> f64 {
+    let dia = tool.dia_mm.unwrap_or(0.0);
+    if dia <= 0.0 {
+        return 0.0;
+    }
+    let angle = tool.angle_deg.unwrap_or_else(|| {
+        if tool.clearnc_type == "u_drill" {
+            180.0
+        } else {
+            118.0
+        }
+    });
+    if angle >= 179.0 || angle <= 1.0 {
+        return 0.0;
+    }
+    (dia * 0.5) / (angle * 0.5).to_radians().tan()
+}
+
 fn lower_lathe_op(
     op: &Value,
     next_op: Option<&Value>,
@@ -3717,6 +4975,7 @@ fn lower_lathe_op(
     tool_by_role: &HashMap<String, &ClearncLatheToolSpec>,
     all_tools: &[ClearncLatheToolSpec],
     ctx: &SetupOpContext<'_>,
+    warnings: &mut Vec<String>,
 ) -> Result<ClearncLatheOp, ClearncLatheSchemaError> {
     let kind_raw = op
         .get("kind")
@@ -3759,17 +5018,18 @@ fn lower_lathe_op(
             } else {
                 (z_end, z_start)
             };
-            let doc_mm = cut
-                .doc_mm
-                .unwrap_or_else(|| (zs - ze).abs().clamp(0.5, 1.5));
+            let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                && cut.feed_mm_rev.is_some()
+                && cut.doc_mm.is_some();
             Ok(ClearncLatheOp::Face {
                 tool: tool.key.clone(),
                 z_start: round3(zs),
                 z_end: round3(ze),
-                doc_mm: round3(doc_mm),
-                css_m_min: round3(cut.css_m_min.unwrap_or(180.0)),
+                doc_mm: cut.doc_mm.map(round3),
+                css_m_min: cut.css_m_min.map(round3),
                 rpm: rpm_opt_for_turn,
-                feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.18)),
+                feed_mm_rev: cut.feed_mm_rev.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
@@ -3783,42 +5043,57 @@ fn lower_lathe_op(
             let tool = resolve_lathe_tool(op, &["od_turn"], tool_by_id, tool_by_role, all_tools)?;
             let is_finish = matches!(k.as_str(), "od_finish" | "od_profile" | "turn_finish");
             let op_kind = if is_finish { "turn_finish" } else { "turn_rough" };
-            let allowance = cut
-                .allowance_dia_mm
-                .unwrap_or(if is_finish { 0.0 } else { 0.3 });
-            let axial_allowance = cut
-                .axial_allowance_mm
-                .unwrap_or_else(|| (allowance * 0.5).max(0.05));
-            let doc_mm = cut.doc_mm.unwrap_or(if is_finish { 0.3 } else { 1.5 });
+            let allowance = if is_finish {
+                Some(0.0)
+            } else {
+                cut.allowance_dia_mm.map(round3)
+            };
+            let axial_allowance = if is_finish {
+                Some(0.0)
+            } else {
+                cut.axial_allowance_mm
+                    .or_else(|| {
+                        cut.allowance_dia_mm.map(|a| {
+                            if a <= 1e-6 {
+                                0.0
+                            } else {
+                                (a * 0.5).max(0.05)
+                            }
+                        })
+                    })
+                    .map(round3)
+            };
+            let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                && cut.feed_mm_rev.is_some()
+                && (is_finish || cut.doc_mm.is_some());
             Ok(ClearncLatheOp::TurnProfile {
                 op_kind: op_kind.to_string(),
                 tool: tool.key.clone(),
                 profile_name: profile_name.to_string(),
-                doc_mm: round3(doc_mm),
-                allowance_mm: round3(allowance),
-                axial_allowance_mm: round3(axial_allowance),
-                css_m_min: round3(cut.css_m_min.unwrap_or(180.0)),
+                doc_mm: cut.doc_mm.map(round3),
+                allowance_mm: allowance,
+                axial_allowance_mm: axial_allowance,
+                css_m_min: cut.css_m_min.map(round3),
                 rpm: rpm_opt_for_turn,
-                feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(if is_finish { 0.12 } else { 0.22 })),
+                feed_mm_rev: cut.feed_mm_rev.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
-        // --- 3. ID Boring Rough / Finish (or centerline flat-bottom drill / reamer finishing) ---
+        // --- 3. ID Boring Rough / Finish (incl. native U-drill eccentric boring or centerline drill/ream) ---
         "id_rough" | "bore" | "bore_rough" | "id_finish" | "id_profile" | "bore_finish" => {
             let tool = resolve_lathe_tool(
                 op,
-                &["id_bore", "twist_drill", "reamer"],
+                &["id_bore", "u_drill", "twist_drill", "reamer"],
                 tool_by_id,
                 tool_by_role,
                 all_tools,
             )?;
-            // When legacy D2O assigns a centerline drill/reamer (e.g. `flat_bottom_drill_d9`)
-            // to an `id_finish` op, lower it as an axial centerline plunge (`AxialHole`, G97)
-            // rather than an off-center `bore_finish` turning pass (which would crash a drill).
-            if matches!(
+            let is_centerline_only = matches!(
                 tool.clearnc_type.as_str(),
                 "twist_drill" | "center_drill" | "reamer"
-            ) {
+            ) || (tool.clearnc_type == "u_drill" && ctx.id_profile_name.is_none());
+            if is_centerline_only {
                 let op_kind = if tool.clearnc_type == "reamer" {
                     "ream"
                 } else {
@@ -3853,7 +5128,7 @@ fn lower_lathe_op(
                         ))
                     })?;
                 let depth = (z_start - z_end).abs();
-                let peck = if op_kind == "drill" {
+                let peck = if op_kind == "drill" && tool.clearnc_type != "u_drill" {
                     cut.peck_mm.or_else(|| {
                         let threshold = tool.dia_mm.map(|d| d * 3.0).unwrap_or(12.0);
                         if depth > threshold {
@@ -3862,17 +5137,28 @@ fn lower_lathe_op(
                             None
                         }
                     })
+                } else if op_kind == "drill" {
+                    cut.peck_mm
                 } else {
                     None
                 };
+                let has_explicit = cut.rpm.is_some() && cut.feed_mm_rev.is_some();
                 return Ok(ClearncLatheOp::AxialHole {
                     op_kind: op_kind.to_string(),
                     tool: tool.key.clone(),
                     z_start: round3(z_start),
                     z_end: round3(z_end),
-                    rpm: cut.rpm.unwrap_or(900),
-                    feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.12)),
+                    rpm: cut.rpm,
+                    feed_mm_rev: cut.feed_mm_rev.map(round3),
                     peck_mm: peck.map(round3),
+                    depth_ref: op
+                        .get("depth_ref")
+                        .and_then(Value::as_str)
+                        .map(str::to_ascii_lowercase)
+                        .or_else(|| tool.depth_ref.clone()),
+                    through: None,
+                    rigid_tap: None,
+                    coolant: extract_op_coolant(op, tool, has_explicit),
                 });
             }
             let Some(profile_name) = ctx.id_profile_name else {
@@ -3882,23 +5168,40 @@ fn lower_lathe_op(
             };
             let is_finish = matches!(k.as_str(), "id_finish" | "id_profile" | "bore_finish");
             let op_kind = if is_finish { "bore_finish" } else { "bore_rough" };
-            let allowance = cut
-                .allowance_dia_mm
-                .unwrap_or(if is_finish { 0.0 } else { 0.25 });
-            let axial_allowance = cut
-                .axial_allowance_mm
-                .unwrap_or_else(|| (allowance * 0.5).max(0.05));
-            let doc_mm = cut.doc_mm.unwrap_or(if is_finish { 0.25 } else { 1.0 });
+            let allowance = if is_finish {
+                Some(0.0)
+            } else {
+                cut.allowance_dia_mm.map(round3)
+            };
+            let axial_allowance = if is_finish {
+                Some(0.0)
+            } else {
+                cut.axial_allowance_mm
+                    .or_else(|| {
+                        cut.allowance_dia_mm.map(|a| {
+                            if a <= 1e-6 {
+                                0.0
+                            } else {
+                                (a * 0.5).max(0.05)
+                            }
+                        })
+                    })
+                    .map(round3)
+            };
+            let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                && cut.feed_mm_rev.is_some()
+                && (is_finish || cut.doc_mm.is_some());
             Ok(ClearncLatheOp::TurnProfile {
                 op_kind: op_kind.to_string(),
                 tool: tool.key.clone(),
                 profile_name: profile_name.to_string(),
-                doc_mm: round3(doc_mm),
-                allowance_mm: round3(allowance),
-                axial_allowance_mm: round3(axial_allowance),
-                css_m_min: round3(cut.css_m_min.unwrap_or(150.0)),
+                doc_mm: cut.doc_mm.map(round3),
+                allowance_mm: allowance,
+                axial_allowance_mm: axial_allowance,
+                css_m_min: cut.css_m_min.map(round3),
                 rpm: rpm_opt_for_turn,
-                feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(if is_finish { 0.1 } else { 0.16 })),
+                feed_mm_rev: cut.feed_mm_rev.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
@@ -3963,6 +5266,8 @@ fn lower_lathe_op(
                         "face groove geometry invalid: z_face={z_face}, z_end={z_end}, inner_dia={inner_dia}, outer_dia={outer_dia}, width={width_mm}"
                     )));
                 }
+                let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                    && cut.feed_mm_rev.is_some();
                 return Ok(ClearncLatheOp::FaceGroove {
                     tool: tool.key.clone(),
                     z_face: round3(z_face),
@@ -3971,9 +5276,10 @@ fn lower_lathe_op(
                     inner_dia: round3(inner_dia),
                     width_mm: round3(width_mm),
                     peck_mm: cut.peck_mm.or(cut.doc_mm).map(round3),
-                    css_m_min: round3(cut.css_m_min.unwrap_or(90.0)),
+                    css_m_min: cut.css_m_min.map(round3),
                     rpm: rpm_opt_for_turn,
-                    feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.08)),
+                    feed_mm_rev: cut.feed_mm_rev.map(round3),
+                    coolant: extract_op_coolant(op, tool, has_explicit),
                 });
             }
             let side = if matches!(k.as_str(), "groove_id" | "id_groove") {
@@ -3982,13 +5288,12 @@ fn lower_lathe_op(
                 "od"
             };
             let expected_types: &[&str] = if side == "id" {
-                &["id_groove", "od_groove"]
+                &["id_groove"]
             } else {
                 &["od_groove", "part_off"]
             };
             let tool = resolve_lathe_tool(op, expected_types, tool_by_id, tool_by_role, all_tools)?;
 
-            // Resolve groove bounds from op -> covered feature -> setup section_profile groove segment.
             let covered_groove = covered_feats
                 .iter()
                 .find(|f| f.kind == "groove" || f.kind.contains("relief") || f.kind == "undercut")
@@ -4043,8 +5348,6 @@ fn lower_lathe_op(
                 .or_else(|| num_opt(op.get("diameter_mm")))
                 .or_else(|| covered_groove.and_then(|f| f.diameter_mm))
                 .or_else(|| {
-                    // Live `d2o-lathe-engine` emits `recess:*` with `diameter_mm: null` alongside a
-                    // covered `profile:*` cylinder row carrying the exact groove floor diameter.
                     covered_feats
                         .iter()
                         .filter(|f| {
@@ -4061,7 +5364,6 @@ fn lower_lathe_op(
                 })
                 .or_else(|| matching_profile_seg.map(|s| s.dia_from_mm.min(s.dia_to_mm)))
                 .or_else(|| {
-                    // Fallback via `depth_mm` relative to neighboring OD/ID segment in profile.
                     let depth = covered_groove.and_then(|f| f.depth_mm).filter(|&d| d > 0.0)?;
                     let adj_dia = profile_slice
                         .iter()
@@ -4083,6 +5385,14 @@ fn lower_lathe_op(
                     )
                 })?;
 
+            let edge_chamfer_mm = num_opt(op.get("edge_chamfer_mm"))
+                .or_else(|| num_opt(op.get("edge_chamfer")))
+                .or_else(|| num_opt(op.get("chamfer_mm")))
+                .filter(|&v| v > 0.0)
+                .map(round3);
+            let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                && cut.feed_mm_rev.is_some();
+
             Ok(ClearncLatheOp::Groove {
                 tool: tool.key.clone(),
                 side: side.to_string(),
@@ -4090,13 +5400,15 @@ fn lower_lathe_op(
                 z_end: round3(z_end),
                 dia_bottom: round3(dia_bottom),
                 peck_mm: cut.peck_mm.or(cut.doc_mm).map(round3),
-                css_m_min: round3(cut.css_m_min.unwrap_or(110.0)),
+                edge_chamfer_mm,
+                css_m_min: cut.css_m_min.map(round3),
                 rpm: rpm_opt_for_turn,
-                feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.08)),
+                feed_mm_rev: cut.feed_mm_rev.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
-        // --- 6. Single-Point Threading (G76 / G92) ---
+        // --- 6. Single-Point Threading (G76 / G76 one-line / G92) ---
         "thread" | "thread_od" | "od_thread" | "thread_id" | "id_thread" => {
             let th = op.get("thread").unwrap_or(op);
             let form = th
@@ -4178,8 +5490,6 @@ fn lower_lathe_op(
                 .filter(|&d| d > 0.0)
                 .unwrap_or_else(|| (major_dia - 1.22687 * pitch_mm).max(0.5));
 
-            // Support BOTH direct `z_start_mm`/`z_end_mm` AND real `result_v1` `z_to_mm`/`z_from_mm`
-            // (where `v1_engine/part_06.rs:4501-4502` stores `z_from_mm = ze` and `z_to_mm = zs`).
             let (raw_zs, raw_ze) = if let Some(ze) = num_opt(th.get("z_end_mm")).or_else(|| num_opt(op.get("z_end_mm"))) {
                 let zs = num_opt(th.get("z_start_mm"))
                     .or_else(|| num_opt(op.get("z_start_mm")))
@@ -4228,6 +5538,57 @@ fn lower_lathe_op(
                 .unwrap_or(0.05);
             let run_in_mm = num_opt(th.get("run_in_mm")).filter(|&v| v > 0.0);
 
+            let cycle = match th
+                .get("cycle")
+                .or_else(|| op.get("cycle"))
+                .and_then(Value::as_str)
+                .unwrap_or("g76")
+                .trim()
+                .to_ascii_lowercase()
+                .replace('-', "_")
+                .as_str()
+            {
+                "g76_one_line" | "g76_single" | "g76_1line" | "one_line" => {
+                    "g76_one_line".to_string()
+                }
+                "g92" => "g92".to_string(),
+                _ => "g76".to_string(),
+            };
+            let infeed = match th
+                .get("infeed")
+                .or_else(|| op.get("infeed"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+                .as_deref()
+            {
+                Some("radial" | "plunge" | "straight") => Some("radial".to_string()),
+                Some("alternating" | "alternate" | "staggered" | "alternating_flank") => {
+                    Some("alternating".to_string())
+                }
+                Some("flank_29deg" | "flank" | "modified_flank" | "compound_flank" | "29deg" | "29_5deg")
+                | None => Some("flank_29deg".to_string()),
+                Some(_) => Some("flank_29deg".to_string()),
+            };
+            let infeed_angle_deg = num_opt(th.get("infeed_angle_deg"))
+                .or_else(|| num_opt(th.get("infeed_angle")))
+                .or_else(|| num_opt(op.get("infeed_angle_deg")))
+                .filter(|&a| (0.0..=80.0).contains(&a))
+                .map(round3);
+            let class = th
+                .get("class")
+                .or_else(|| th.get("tolerance_class"))
+                .or_else(|| op.get("thread_class"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let taper_mm = num_opt(th.get("taper_mm"))
+                .or_else(|| num_opt(th.get("taper")))
+                .or_else(|| num_opt(op.get("taper_mm")))
+                .filter(|v| v.abs() > 1e-6)
+                .map(round3);
+            let has_explicit = cut.rpm.is_some();
+
             Ok(ClearncLatheOp::Thread {
                 tool: tool.key.clone(),
                 side,
@@ -4237,32 +5598,42 @@ fn lower_lathe_op(
                 minor_dia_mm: round3(minor_dia),
                 z_start: round3(z_start),
                 z_end: round3(z_end),
-                rpm: cut.rpm.unwrap_or(800),
-                cycle: "g76".to_string(),
+                rpm: cut.rpm,
+                cycle,
                 hand,
+                infeed,
+                infeed_angle_deg,
+                class,
+                taper_mm,
                 first_pass_mm: round3(first_pass_mm),
                 min_pass_mm: round3(min_pass_mm),
                 spring_passes,
                 chamfer_tenths,
                 finish_allowance_mm: round3(finish_allowance_mm),
                 run_in_mm: run_in_mm.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
-        // --- 7. Centerline Axial Holemaking (Center Drill / Drill / Ream / Tap) ---
+        // --- 7. Centerline Axial Holemaking (Center/Spot Drill / Drill / U-Drill / Ream / Tap) ---
         "center_drill"
         | "centre_drill"
         | "spot_drill"
         | "drill"
         | "pilot_drill"
         | "flat_bottom_drill"
+        | "u_drill"
+        | "udrill"
         | "ream"
         | "tap" => {
             let (op_kind, expected_types): (&str, &[&str]) = match k.as_str() {
-                "center_drill" | "centre_drill" | "spot_drill" => ("center_drill", &["center_drill"]),
+                "center_drill" | "centre_drill" | "spot_drill" => {
+                    ("center_drill", &["center_drill", "spot_drill"])
+                }
                 "ream" => ("ream", &["reamer"]),
-                "tap" => ("tap", &["tap"]),
-                _ => ("drill", &["twist_drill"]),
+                "tap" => ("tap", &["rigid_tap", "tap"]),
+                "u_drill" | "udrill" => ("drill", &["u_drill", "twist_drill"]),
+                _ => ("drill", &["twist_drill", "u_drill"]),
             };
             let tool = resolve_lathe_tool(op, expected_types, tool_by_id, tool_by_role, all_tools)?;
             let tapping_obj = op.get("tapping").and_then(Value::as_object);
@@ -4276,9 +5647,18 @@ fn lower_lathe_op(
                 .or_else(|| tapping_obj.and_then(|t| num_opt(t.get("z_end_mm"))))
                 .or_else(|| {
                     tapping_obj
-                        .and_then(|t| num_opt(t.get("depth_mm")).or_else(|| num_opt(t.get("thread_depth_mm"))))
+                        .and_then(|t| {
+                            num_opt(t.get("depth_mm")).or_else(|| num_opt(t.get("thread_depth_mm")))
+                        })
                         .map(|d| z_start - d.abs())
                 });
+
+            let mut inferred_through = op
+                .get("through")
+                .and_then(Value::as_bool)
+                .or_else(|| tapping_obj.and_then(|t| t.get("through").and_then(Value::as_bool)))
+                .unwrap_or(false);
+            let mut use_full_dia_depth_ref = false;
 
             let z_end = explicit_z_end
                 .or_else(|| {
@@ -4289,12 +5669,8 @@ fn lower_lathe_op(
                     }
                 })
                 .or_else(|| {
-                    // Derive from covered bore/centre_hole features in `result_v1["features"][]`.
-                    // For `center_drill` / `spot_drill`, ONLY match `centre_hole` features so a
-                    // spot-drill op listed in a deep through-bore's `covered_by` never plunges
-                    // the center drill to full through-bore depth!
                     let mut deepest: Option<f64> = None;
-                    let mut is_through_bore = false;
+                    let mut is_through_bore = inferred_through;
                     for f in &covered_feats {
                         if op_kind == "center_drill"
                             && !matches!(f.kind.as_str(), "centre_hole" | "center_hole")
@@ -4320,29 +5696,25 @@ fn lower_lathe_op(
                             });
                         }
                     }
-                    // For a through-bore drilled prior to boring/part-off, add the 118-deg drill
-                    // point cone height `(D/2)/tan(59Â°) â‰ˆ 0.3004*D` plus 1.0mm exit clearance (at
-                    // least 2.0mm) so the full drill diameter breaks cleanly through the back face,
-                    // while clamping safely ahead of chuck jaws (`jaw_face_z_mm + JAW_MARGIN_MM`)
-                    // and `tool.max_depth_mm`.
+                    inferred_through = is_through_bore;
+                    // For a through-bore drilled prior to boring/part-off, use ClearNC's native
+                    // `depth_ref: full_dia` with 1.0mm exit clearance past the back face instead
+                    // of manually adding hardcoded 118-deg cone math, while clamping safely ahead
+                    // of chuck jaws and `tool.max_depth_mm` (accounting for ClearNC's point-cone
+                    // extension for this tool's actual point angle).
                     if op_kind == "drill" && is_through_bore {
                         if let Some(d) = deepest {
-                            let point_cone = tool
-                                .dia_mm
-                                .filter(|&dia| dia > 0.0)
-                                .map(|dia| (dia * 0.5) / 59.0_f64.to_radians().tan())
-                                .unwrap_or(0.0);
-                            let breakthrough = (point_cone + 1.0).max(2.0);
-                            let mut bt = d - breakthrough;
-                            // Never advance drill tip within jaw safety margin of chuck jaws
-                            let jaw_lim = ctx.jaw_face_z_mm + JAW_MARGIN_MM + 0.1;
-                            if jaw_lim < d {
-                                bt = bt.max(jaw_lim);
+                            use_full_dia_depth_ref = true;
+                            let point_cone = drill_point_cone_height(tool);
+                            let mut bt = d - 1.0;
+                            let raw_jaw_tip_lim = ctx.jaw_face_z_mm + JAW_MARGIN_MM + 0.1;
+                            if raw_jaw_tip_lim < z_start - 1.0 {
+                                bt = bt.max(raw_jaw_tip_lim + point_cone);
                             }
                             let max_ok = tool
                                 .max_depth_mm
                                 .filter(|&m| m > 1.0)
-                                .map(|m| z_start - (m - 0.5).max(1.0));
+                                .map(|m| z_start - (m - point_cone - 0.5).max(1.0));
                             deepest = Some(match max_ok {
                                 Some(lim) => bt.max(lim),
                                 None => bt,
@@ -4352,7 +5724,6 @@ fn lower_lathe_op(
                     deepest
                 })
                 .or_else(|| {
-                    // Derive from setup-scoped `section_profile.inside`
                     let matching = ctx.setup_id_profile.iter().filter(|s| {
                         if op_kind == "center_drill" {
                             s.kind == "centre"
@@ -4368,13 +5739,12 @@ fn lower_lathe_op(
                         let is_60deg = tool
                             .angle_deg
                             .is_some_and(|a| (a - 60.0).abs() <= 2.0)
-                            || tool.shank_dia_mm.is_some_and(|sd| sd > dia + 0.5);
+                            || tool.body_dia_mm.or(tool.shank_dia_mm).is_some_and(|sd| sd > dia + 0.5);
                         let spot = if is_60deg {
-                            // Form a true 60-deg DIN 333 live-center bearing seat past the pilot
-                            // length, bounded by the shank body diameter and any subsequent bore.
-                            let pilot_len = (dia * 1.15).max(1.5);
+                            let pilot_len = tool.pilot_len_mm.unwrap_or_else(|| (dia * 1.15).max(1.5));
+                            let body = tool.body_dia_mm.or(tool.shank_dia_mm);
                             let mut target_cs = (dia * 2.125).min(
-                                tool.shank_dia_mm.map(|s| s * 0.88).unwrap_or(dia * 2.125),
+                                body.map(|s| s * 0.88).unwrap_or(dia * 2.125),
                             );
                             if let Some(min_bore) = ctx
                                 .setup_id_profile
@@ -4413,8 +5783,15 @@ fn lower_lathe_op(
                     ))
                 })?;
 
+            if !inferred_through && op_kind == "tap" {
+                inferred_through = covered_feats
+                    .iter()
+                    .any(|f| f.topology.as_deref() == Some("through"));
+            }
+
             let depth = (z_start - z_end).abs();
-            let peck = if op_kind == "drill" {
+            // Never auto-insert peck on U-drills (respects ClearNC CNC-L17 `udrill_peck_discouraged`).
+            let peck = if op_kind == "drill" && tool.clearnc_type != "u_drill" {
                 cut.peck_mm.or_else(|| {
                     let threshold = tool.dia_mm.map(|d| d * 3.0).unwrap_or(12.0);
                     if depth > threshold {
@@ -4423,12 +5800,14 @@ fn lower_lathe_op(
                         None
                     }
                 })
+            } else if op_kind == "drill" {
+                cut.peck_mm
             } else {
                 None
             };
 
-            let feed = if op_kind == "tap" {
-                num_opt(op.get("pitch_mm"))
+            let feed_opt = if op_kind == "tap" {
+                let pitch = num_opt(op.get("pitch_mm"))
                     .or_else(|| tapping_obj.and_then(|t| num_opt(t.get("pitch_mm"))))
                     .or(tool.pitch_mm)
                     .or(cut.feed_mm_rev)
@@ -4436,9 +5815,68 @@ fn lower_lathe_op(
                         ClearncLatheSchemaError(
                             "tap operation missing pitch_mm / feed_mm_rev".to_string(),
                         )
-                    })?
+                    })?;
+                Some(round3(pitch))
             } else {
-                cut.feed_mm_rev.unwrap_or(if op_kind == "center_drill" { 0.08 } else { 0.14 })
+                cut.feed_mm_rev.map(round3)
+            };
+
+            let depth_ref = if op_kind == "drill" {
+                op.get("depth_ref")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "tip" | "full_dia"))
+                    .or_else(|| tool.depth_ref.clone())
+                    .or_else(|| use_full_dia_depth_ref.then(|| "full_dia".to_string()))
+            } else {
+                None
+            };
+
+            let rigid_tap = if op_kind == "tap" {
+                let tap_cycle = tapping_obj
+                    .and_then(|t| t.get("cycle"))
+                    .or_else(|| op.get("cycle"))
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                let holder = tapping_obj
+                    .and_then(|t| t.get("holder").or_else(|| t.get("tapping_holder")))
+                    .or_else(|| op.get("tapping_holder"))
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .or_else(|| tool.tapping_holder.as_deref().map(str::to_ascii_lowercase));
+                let explicit_rigid = op
+                    .get("rigid_tap")
+                    .and_then(Value::as_bool)
+                    .or_else(|| tapping_obj.and_then(|t| t.get("rigid_tap").and_then(Value::as_bool)))
+                    .or(tool.rigid_tap);
+                let is_floating = explicit_rigid == Some(false)
+                    || tap_cycle.as_deref() == Some("g32")
+                    || holder.as_deref().is_some_and(|h| {
+                        h.contains("floating") || h.contains("tension") || h.contains("compression")
+                    });
+                let is_rigid = if is_floating {
+                    false
+                } else {
+                    explicit_rigid.unwrap_or(
+                        tool.clearnc_type == "rigid_tap" || tap_cycle.as_deref() == Some("g84"),
+                    )
+                };
+                if is_floating {
+                    warnings.push(format!(
+                        "Tap op '{}' ('{}') planned with G32/floating tension-compression holder; ClearNC emits synchronized rigid tapping (G84/CYCLE84) — verify rigid tapping support or use a rigid collet holder.",
+                        if op_id.is_empty() { "tap" } else { op_id },
+                        tool.key
+                    ));
+                }
+                Some(is_rigid)
+            } else {
+                None
+            };
+
+            let has_explicit = if op_kind == "tap" {
+                cut.rpm.is_some()
+            } else {
+                cut.rpm.is_some() && feed_opt.is_some()
             };
 
             Ok(ClearncLatheOp::AxialHole {
@@ -4446,9 +5884,13 @@ fn lower_lathe_op(
                 tool: tool.key.clone(),
                 z_start: round3(z_start),
                 z_end: round3(z_end),
-                rpm: cut.rpm.unwrap_or(if op_kind == "tap" { 400 } else { 900 }),
-                feed_mm_rev: round3(feed),
+                rpm: cut.rpm,
+                feed_mm_rev: feed_opt,
                 peck_mm: peck.map(round3),
+                depth_ref,
+                through: (op_kind == "tap").then_some(inferred_through),
+                rigid_tap,
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
@@ -4470,9 +5912,9 @@ fn lower_lathe_op(
             };
             let tool = resolve_lathe_tool(op, expected_types, tool_by_id, tool_by_role, all_tools)?;
 
-            // Resolve chamfer endpoints from: (1) explicit op fields, (2) covered feature,
-            // (3) immediately following thread op (matches `production_threads.rs` `[prep, chamfer, thread]`).
             let geom = resolve_chamfer_geometry(op, next_op, &covered_feats, side, ctx)?;
+            let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                && cut.feed_mm_rev.is_some();
             Ok(ClearncLatheOp::Chamfer {
                 tool: tool.key.clone(),
                 side: geom.side,
@@ -4480,9 +5922,10 @@ fn lower_lathe_op(
                 z_start: round3(geom.z_start),
                 dia_end: round3(geom.dia_end),
                 z_end: round3(geom.z_end),
-                css_m_min: round3(cut.css_m_min.unwrap_or(180.0)),
+                css_m_min: cut.css_m_min.map(round3),
                 rpm: rpm_opt_for_turn,
-                feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.12)),
+                feed_mm_rev: cut.feed_mm_rev.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
@@ -4508,17 +5951,121 @@ fn lower_lathe_op(
                     ClearncLatheSchemaError("part_off operation missing z_cut_mm/z_end_mm".to_string())
                 })?;
             let to_dia_mm = num_opt(op.get("to_dia_mm")).filter(|&d| d >= 0.0);
+            let back_chamfer_mm = num_opt(op.get("back_chamfer_mm"))
+                .or_else(|| num_opt(op.get("back_chamfer")))
+                .filter(|&v| v > 0.0);
+            let slow_feed_below_mm = num_opt(op.get("slow_feed_below_mm"))
+                .or_else(|| num_opt(op.get("slow_feed_below")))
+                .filter(|&v| v > 0.0);
+            let has_explicit = (cut.css_m_min.is_some() || rpm_opt_for_turn.is_some())
+                && cut.feed_mm_rev.is_some();
             Ok(ClearncLatheOp::PartOff {
                 tool: tool.key.clone(),
                 z_cut: round3(z_cut),
                 to_dia_mm: to_dia_mm.map(round3),
-                css_m_min: round3(cut.css_m_min.unwrap_or(110.0)),
+                back_chamfer_mm: back_chamfer_mm.map(round3),
+                slow_feed_below_mm: slow_feed_below_mm.map(round3),
+                css_m_min: cut.css_m_min.map(round3),
                 rpm: rpm_opt_for_turn,
-                feed_mm_rev: round3(cut.feed_mm_rev.unwrap_or(0.07)),
+                feed_mm_rev: cut.feed_mm_rev.map(round3),
+                coolant: extract_op_coolant(op, tool, has_explicit),
             })
         }
 
-        // --- 10. Explicitly Unsupported Lathe / Live-Tooling / Forming Operations ---
+        // --- 10. Bar Stop / Stock Stop & Datum Pickup ---
+        "bar_stop" | "bar_pull" | "stock_stop" => {
+            let tool = resolve_lathe_tool(op, &["bar_stop"], tool_by_id, tool_by_role, all_tools)
+                .ok()
+                .map(|t| t.key.clone());
+            let z_mm = num_opt(op.get("z_mm"))
+                .or_else(|| num_opt(op.get("z_stop_mm")))
+                .or_else(|| num_opt(op.get("z")))
+                .unwrap_or(0.0);
+            let dia_mm = num_opt(op.get("dia_mm"))
+                .or_else(|| num_opt(op.get("diameter_mm")))
+                .or_else(|| num_opt(op.get("dia")));
+            let feed_mm_min = num_opt(op.get("feed_mm_min"))
+                .or_else(|| num_opt(op.get("feed")))
+                .filter(|&v| v > 0.0);
+            let pause_note = op
+                .get("pause_note")
+                .or_else(|| op.get("note"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Ok(ClearncLatheOp::BarStop {
+                tool,
+                z_mm: round3(z_mm),
+                dia_mm: dia_mm.map(round3),
+                feed_mm_min: feed_mm_min.map(round3),
+                pause_note,
+            })
+        }
+
+        "locate_datum" | "datum_pickup" | "z_probe" => {
+            let probe_tool = if op.get("probe_tool").is_some()
+                || op.get("tool_key").is_some()
+                || op.get("tool_assembly_id").is_some()
+            {
+                resolve_lathe_tool(op, &["touch_probe"], tool_by_id, tool_by_role, all_tools)
+                    .ok()
+                    .map(|t| t.key.clone())
+                    .or_else(|| {
+                        op.get("probe_tool")
+                            .and_then(Value::as_str)
+                            .and_then(|k| tool_by_id.get(k).map(|t| t.key.clone()))
+                    })
+            } else {
+                all_tools
+                    .iter()
+                    .find(|t| t.clearnc_type == "touch_probe")
+                    .map(|t| t.key.clone())
+            };
+            Ok(ClearncLatheOp::LocateDatum {
+                work_offset: op
+                    .get("work_offset")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                method: op
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                probe_tool,
+                feature: op
+                    .get("feature")
+                    .or_else(|| op.get("z_feature"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                expected_z_mm: num_opt(op.get("expected_z_mm")).or_else(|| num_opt(op.get("z_mm"))).map(round3),
+                at_dia_mm: num_opt(op.get("at_dia_mm")).or_else(|| num_opt(op.get("diameter_mm"))).map(round3),
+                tol_mm: num_opt(op.get("tol_mm"))
+                    .or_else(|| num_opt(op.get("tolerance_mm")))
+                    .filter(|&v| v > 0.0)
+                    .map(round3),
+                manual_method: op
+                    .get("manual_method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                manual_note: op
+                    .get("manual_note")
+                    .or_else(|| op.get("note"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            })
+        }
+
+        // --- 11. Explicitly Unsupported Lathe / Live-Tooling / Forming Operations ---
         "form_knurl" | "knurl" => Err(ClearncLatheSchemaError(format!(
             "operation kind '{kind_raw}' (form knurling) is not supported by ClearNC lathe compiler"
         ))),
@@ -4761,29 +6308,230 @@ fn extract_lathe_material(request: &Value, result: &Value) -> String {
     normalize_clearnc_material(family.as_deref(), grade.as_deref())
 }
 
+fn extract_lathe_hardness_hb(request: &Value, result: &Value) -> Option<f64> {
+    let sources = [
+        request.get("material"),
+        request.get("options").and_then(|o| o.get("part_configuration")).and_then(|c| c.get("material")),
+        result.get("material"),
+        Some(request),
+        Some(result),
+    ];
+    for src in sources.into_iter().flatten() {
+        if let Some(hb) = num_opt(src.get("hardness_hb"))
+            .or_else(|| num_opt(src.get("brinell_hb")))
+            .or_else(|| num_opt(src.get("hb")))
+            .filter(|&v| v > 10.0 && v < 1000.0)
+        {
+            return Some(round3(hb));
+        }
+    }
+    None
+}
+
+fn extract_lathe_machine_config(request: &Value, result: &Value) -> ClearncLatheMachineConfig {
+    let m = request
+        .get("machine")
+        .or_else(|| result.get("machine"));
+    let Some(m) = m else {
+        return ClearncLatheMachineConfig::default();
+    };
+
+    let turret = m
+        .get("turret")
+        .and_then(|t| {
+            t.as_str()
+                .or_else(|| t.get("position").and_then(Value::as_str))
+                .or_else(|| t.get("layout").and_then(Value::as_str))
+        })
+        .or_else(|| m.get("turret_position").and_then(Value::as_str))
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "rear" | "rear_slant" | "slant_bed" | "slant" => Some("rear".to_string()),
+            "front" | "front_flat" | "flat_bed" | "flat" => Some("front".to_string()),
+            "gang" | "gang_tool" | "gang_slide" => Some("gang".to_string()),
+            _ => None,
+        });
+
+    let tool_mounting = m
+        .get("tool_mounting")
+        .or_else(|| m.get("default_tool_mounting"))
+        .or_else(|| m.get("turret").and_then(|t| t.get("tool_mounting")))
+        .and_then(Value::as_str)
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "inverted" | "upside_down" | "down" => Some("inverted".to_string()),
+            "upright" | "right_side_up" | "up" => Some("upright".to_string()),
+            _ => None,
+        });
+
+    let headstock = m
+        .get("headstock")
+        .or_else(|| m.get("headstock_side"))
+        .and_then(Value::as_str)
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => Some("left".to_string()),
+            "right" | "r" => Some("right".to_string()),
+            _ => None,
+        });
+
+    let tailstock = m
+        .get("tailstock_mode")
+        .and_then(Value::as_str)
+        .or_else(|| m.get("tailstock").and_then(Value::as_str))
+        .or_else(|| {
+            m.get("tailstock")
+                .and_then(|t| t.get("mode").and_then(Value::as_str))
+        })
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "manual" | "manual_quill" => Some("manual".to_string()),
+            "programmable" | "programmable_quill" | "hydraulic" | "m_code" => {
+                Some("programmable".to_string())
+            }
+            "servo" | "nc_axis" | "nc" => Some("servo".to_string()),
+            "none" | "absent" => Some("none".to_string()),
+            _ => None,
+        })
+        .or_else(|| {
+            if m.get("tailstock")
+                .and_then(|t| t.get("present"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                Some("none".to_string())
+            } else {
+                None
+            }
+        });
+
+    let chuck_dia_mm = num_opt(m.get("chuck_dia_mm"))
+        .or_else(|| num_opt(m.get("chuck_dia")))
+        .or_else(|| {
+            m.get("chuck").and_then(|c| {
+                num_opt(c.get("diameter_mm"))
+                    .or_else(|| num_opt(c.get("chuck_dia_mm")))
+                    .or_else(|| num_opt(c.get("outer_diameter_mm")))
+            })
+        })
+        .filter(|&d| d > 20.0)
+        .map(round3);
+
+    let spindle_power_kw = num_opt(m.get("spindle_power_kw"))
+        .or_else(|| num_opt(m.get("power_kw")))
+        .or_else(|| {
+            m.get("spindle").and_then(|s| {
+                num_opt(s.get("power_kw"))
+                    .or_else(|| num_opt(s.get("spindle_power_kw")))
+                    .or_else(|| num_opt(s.get("rated_power_kw")))
+                    .or_else(|| num_opt(s.get("continuous_kw")))
+            })
+        })
+        .filter(|&kw| kw > 0.5)
+        .map(round3);
+
+    ClearncLatheMachineConfig {
+        turret,
+        tool_mounting,
+        headstock,
+        tailstock,
+        chuck_dia_mm,
+        spindle_power_kw,
+    }
+}
+
+/// Detect the canonical ClearNC lathe machine profile across all 12 supported profiles
+/// spanning all 5 dialects (Syntec, Fanuc ISO, Haas NGC, Siemens 828D/840D, Okuma OSP).
 fn detect_lathe_controller(request: &Value) -> String {
     let Some(machine) = request.get("machine") else {
         return "syntec_22ta".to_string();
     };
     let ctrl = machine.get("controller");
-    let raw = ctrl
-        .and_then(Value::as_str)
-        .or_else(|| {
-            ctrl.and_then(|c| {
-                c.get("post_id")
-                    .or_else(|| c.get("vendor"))
-                    .or_else(|| c.get("model"))
-                    .and_then(Value::as_str)
-            })
-        })
-        .or_else(|| machine.get("nc_dialect").and_then(Value::as_str))
-        .unwrap_or("syntec_22ta")
-        .to_ascii_lowercase();
-    if raw.contains("fanuc") {
-        "fanuc_lathe".to_string()
-    } else {
-        "syntec_22ta".to_string()
+    let mut parts: Vec<String> = Vec::new();
+    for cand in [
+        ctrl.and_then(|c| c.get("post_id")).and_then(Value::as_str),
+        ctrl.and_then(Value::as_str),
+        machine.get("clearnc_profile").and_then(Value::as_str),
+        machine.get("profile").and_then(Value::as_str),
+        machine.get("id").and_then(Value::as_str),
+        machine.get("model").and_then(Value::as_str),
+        machine.get("name").and_then(Value::as_str),
+        ctrl.and_then(|c| c.get("vendor")).and_then(Value::as_str),
+        ctrl.and_then(|c| c.get("model")).and_then(Value::as_str),
+        machine.get("nc_dialect").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let s = cand.trim().to_ascii_lowercase();
+        if !s.is_empty() {
+            parts.push(s);
+        }
     }
+    if parts.is_empty() {
+        return "syntec_22ta".to_string();
+    }
+
+    // 1. Exact canonical ClearNC lathe profile ID match first.
+    const CANONICAL_PROFILES: &[&str] = &[
+        "syntec_22ta",
+        "fanuc_lathe",
+        "dn_solutions_lynx2100",
+        "dn_solutions_puma2600_2",
+        "dmg_mori_nlx2500_700",
+        "dmg_mori_nlx2500_siemens",
+        "jyoti_dx200",
+        "jyoti_dx200_siemens",
+        "haas_st20",
+        "haas_st25",
+        "siemens_828d_lathe",
+        "okuma_lb3000_ex2",
+    ];
+    for p in &parts {
+        let norm = p.replace('-', "_");
+        if let Some(&exact) = CANONICAL_PROFILES.iter().find(|&&id| id == norm) {
+            return exact.to_string();
+        }
+    }
+
+    // 2. Combined vendor/model/dialect matching across all 12 profiles and 5 dialects.
+    let hay = parts.join(" ");
+    let wants_siemens = hay.contains("siemens")
+        || hay.contains("sinumerik")
+        || hay.contains("828d")
+        || hay.contains("840d")
+        || hay.contains("celos");
+
+    if hay.contains("nlx2500") || hay.contains("nlx 2500") || hay.contains("nlx_2500") || hay.contains("dmg") {
+        if wants_siemens {
+            return "dmg_mori_nlx2500_siemens".to_string();
+        }
+        return "dmg_mori_nlx2500_700".to_string();
+    }
+    if hay.contains("jyoti") || hay.contains("dx200") || hay.contains("dx-200") || hay.contains("dx_200") {
+        if wants_siemens {
+            return "jyoti_dx200_siemens".to_string();
+        }
+        return "jyoti_dx200".to_string();
+    }
+    if hay.contains("puma") || hay.contains("2600") {
+        return "dn_solutions_puma2600_2".to_string();
+    }
+    if hay.contains("lynx") || hay.contains("2100") || hay.contains("doosan") || hay.contains("dn_solutions") || hay.contains("dn solutions") {
+        return "dn_solutions_lynx2100".to_string();
+    }
+    if hay.contains("st25") || hay.contains("st-25") || hay.contains("st_25") {
+        return "haas_st25".to_string();
+    }
+    if hay.contains("st20") || hay.contains("st-20") || hay.contains("st_20") || hay.contains("haas") {
+        return "haas_st20".to_string();
+    }
+    if hay.contains("okuma") || hay.contains("lb3000") || hay.contains("lb-3000") || hay.contains("osp") {
+        return "okuma_lb3000_ex2".to_string();
+    }
+    if wants_siemens {
+        return "siemens_828d_lathe".to_string();
+    }
+    if hay.contains("fanuc") {
+        return "fanuc_lathe".to_string();
+    }
+    "syntec_22ta".to_string()
 }
 
 fn parse_zr_pair(v: Option<&Value>) -> Option<(f64, f64)> {
@@ -4948,7 +6696,7 @@ mod tests {
                 _ => None,
             })
             .expect("groove op");
-        assert_eq!(grv, (135.0, 0.09, -18.0, -22.0, 20.0));
+        assert_eq!(grv, (Some(135.0), Some(0.09), -18.0, -22.0, 20.0));
 
         // Real radial finish_allowance_mm=0.2 -> diametral allowance=0.4
         let rough = s1
@@ -4960,7 +6708,7 @@ mod tests {
                 _ => None,
             })
             .expect("od rough");
-        assert_eq!(rough, (0.4, 2.0, 215.0, 0.26));
+        assert_eq!(rough, (Some(0.4), Some(2.0), Some(215.0), Some(0.26)));
 
         // Real drill rpm=1150, feed=0.18, peck=6.0 (NOT clamped to 0.15 or hardcoded 5.0!)
         let drl = s2
@@ -4972,7 +6720,7 @@ mod tests {
                 _ => None,
             })
             .expect("drill op");
-        assert_eq!(drl, (1150, 0.18, Some(6.0), -20.0));
+        assert_eq!(drl, (Some(1150), Some(0.18), Some(6.0), -20.0));
 
         // Render, parse, validate, compile, and simulate cleanly in ClearNC v2.
         let src = render_lathe_clearnc(&plan);
@@ -5222,7 +6970,7 @@ mod tests {
                 _ => None,
             })
             .expect("part_off op");
-        assert_eq!(part_off, (-35.0, 145.0, 0.09));
+        assert_eq!(part_off, (-35.0, Some(145.0), Some(0.09)));
 
         let src = render_lathe_clearnc(&plan);
         assert!(src.contains("form: hex_bar"), "{src}");
@@ -5837,12 +7585,12 @@ mod tests {
         assert!(src.contains("line dia 22mm, z -16mm"), "dropped shoulder corner (dia 22, z -16):\n{src}");
         assert!(src.contains("line dia 30mm, z -16mm"), "missing shoulder top (dia 30, z -16):\n{src}");
         assert!(src.contains("angle: 60deg"), "missing 60deg angle on center_drill:\n{src}");
+        assert!(src.contains("body_dia: 5mm"), "missing body_dia on center_drill:\n{src}");
         assert!(src.contains("shank_dia: 5mm"), "missing shank_dia on center_drill:\n{src}");
-        assert!(!src.contains("body_dia:"), "body_dia is rejected by ClearNC v0.15:\n{src}");
         assert!(src.contains("depth: 4.449mm"), "missing exact center_drill depth:\n{src}");
         // Redundant post-retract 90-deg spot drill must be deduplicated and its unused tool pruned.
         assert_eq!(src.matches("\n    center_drill {").count(), 1, "expected single center_drill op:\n{src}");
-        assert!(!src.contains("t08_center_drill"), "unused spot drill tool should be pruned:\n{src}");
+        assert!(!src.contains("t08_spot_drill") && !src.contains("t08_center_drill"), "unused spot drill tool should be pruned:\n{src}");
     }
 
     #[test]
@@ -6258,6 +8006,653 @@ mod tests {
             "expected ClearNC v0.19.1 cleared-ID-bore certification to pass, got status={} failures={:?}",
             cert.status,
             cert.failures
+        );
+    }
+
+    #[test]
+    fn forwards_iso_insert_holder_physics_udrill_eccentric_bore_and_machine_kinematics() {
+        let result = json!({
+            "stock": {
+                "form": "round_bar",
+                "diameter_mm": 50.0,
+                "length_mm": 90.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 40.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -40.0, "diameter_mm": 44.0, "diameter_to_mm": 44.0, "kind": "turn" }
+                ],
+                "inside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -28.0, "diameter_mm": 27.0, "diameter_to_mm": 27.0, "kind": "bore" }
+                ]
+            },
+            "tools": [
+                {
+                    "tool_key": "od_cnmg",
+                    "station": 1,
+                    "offset_number": 11,
+                    "insert_iso": "CNMG120408-WM",
+                    "holder_iso": "PCLNR2020K12",
+                    "nose_radius_mm": 0.8,
+                    "tip_direction": 3,
+                    "comp_mode": "controller"
+                },
+                {
+                    "tool_key": "udrill_25",
+                    "assembly_id": "WC25-3D-UDRILL",
+                    "station": 2,
+                    "offset_number": 2,
+                    "holder_iso": "WC25-3D-UDRILL",
+                    "coolant_type": "through_spindle",
+                    "values": { "diameter_mm": 25.0, "max_depth_mm": 75.0, "point_angle_deg": 180.0 }
+                },
+                {
+                    "tool_key": "partoff_3mm",
+                    "station": 5,
+                    "offset_number": 5,
+                    "ref_edge": "back_edge",
+                    "values": { "blade_width_mm": 3.0, "max_depth_mm": 26.0 }
+                }
+            ],
+            "setups": [
+                {
+                    "setup_id": "turning",
+                    "work_offset": "G54",
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 50.0, "grip_length_mm": 22.0, "stick_out_mm": 60.0 }
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 2.0, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "turning", "kind": "u_drill", "tool_key": "udrill_25", "spindle": { "mode": "rpm", "rpm": 1400 }, "feed_mm_rev": 0.12, "depth_mm": 32.0 },
+                { "op_id": "op4", "setup_id": "turning", "kind": "bore_rough", "tool_key": "udrill_25", "spindle": { "mode": "css", "vc_m_min": 150.0, "max_rpm": 2200 }, "feed_mm_rev": 0.12, "doc_mm": 1.0, "finish_allowance_mm": 0.0 },
+                { "op_id": "op5", "setup_id": "turning", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 110.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -40.0 }
+            ]
+        });
+        let request = json!({
+            "machine": {
+                "controller": { "post_id": "fanuc_lathe" },
+                "turret": "rear",
+                "tool_mounting": "upright",
+                "headstock": "left",
+                "tailstock": "programmable",
+                "chuck_dia_mm": 210.0,
+                "spindle": { "max_rpm": 3000, "power_kw": 15.0 }
+            },
+            "material": { "grade": "EN8", "hardness_hb": 185.0 }
+        });
+
+        let plan = translate_lathe_result(&result, &request, "UDRILL_KINEMATICS")
+            .expect("translate U-drill + machine kinematics");
+        assert_eq!(plan.hardness_hb, Some(185.0));
+        assert_eq!(plan.machine.turret.as_deref(), Some("rear"));
+        assert_eq!(plan.machine.tool_mounting.as_deref(), Some("upright"));
+        assert_eq!(plan.machine.spindle_power_kw, Some(15.0));
+
+        let src = render_lathe_clearnc(&plan);
+        assert!(src.contains("material: \"EN8\" (185 HB)"), "{src}");
+        assert!(src.contains("turret: rear"), "{src}");
+        assert!(src.contains("tool_mounting: upright"), "{src}");
+        assert!(src.contains("headstock: left"), "{src}");
+        assert!(src.contains("tailstock: programmable"), "{src}");
+        assert!(src.contains("chuck_dia: 210mm"), "{src}");
+        assert!(src.contains("spindle_power_kw: 15"), "{src}");
+        assert!(src.contains("insert: \"CNMG120408-WM\""), "{src}");
+        assert!(src.contains("approach: 95deg"), "{src}");
+        assert!(src.contains("wiper: true"), "{src}");
+        assert!(src.contains("comp_mode: controller"), "{src}");
+        assert!(src.contains("station: 1"), "{src}");
+        assert!(src.contains("offset: 11"), "{src}");
+        assert!(src.contains("type: u_drill"), "{src}");
+        assert!(!src.contains("angle: 179deg"), "U-drill must NOT emit obsolete 179deg clamp:\n{src}");
+        assert!(src.contains("ref_edge: back_edge"), "{src}");
+        assert!(src.contains("bore_rough {"), "U-drill eccentric boring must emit bore_rough:\n{src}");
+        assert!(!src.contains("peck:"), "U-drill must NOT auto-insert peck:\n{src}");
+
+        let pockets: HashMap<String, usize> = plan
+            .tooling_map
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let opts = clearnc::CompileOptions {
+            controller: Some(plan.controller.clone()),
+            tooling_map: Some(clearnc::tooling_map_from_pockets(&pockets)),
+            ..Default::default()
+        };
+        let compiled = clearnc::compile_program_with_config(&src, &opts);
+        assert!(
+            compiled.ok && compiled.validation.error_count() == 0,
+            "U-drill + upright kinematics compile failed: validation={:?}\nsim={:?}\nsrc=\n{src}",
+            compiled.validation, compiled.simulation
+        );
+        let gcode = match &compiled.gcode {
+            Some(clearnc::CompiledGcode::Single(s)) => s.as_str(),
+            _ => "",
+        };
+        // Upright right-hand turning tool on rear-slant turret requires M04 CCW spindle rotation!
+        assert!(gcode.contains("M04"), "expected M04 spindle direction for upright rear-slant tool:\n{gcode}");
+    }
+
+    #[test]
+    fn emits_native_tube_stock_sawn_blank_collet_hex_bar_stop_remaining_stock_rechuck_and_locate_datum() {
+        // 1. Native `form: tube` + tubular OD profile start diameter + collet_hex + steady_rest +
+        //    same-way rechucking (`flipped: false`, `pause: m01`, `part_length`).
+        let tube_result = json!({
+            "stock": {
+                "form": "tube",
+                "diameter_mm": 50.0,
+                "inner_diameter_mm": 24.0,
+                "length_mm": 120.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 30.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -30.0, "diameter_mm": 44.0, "diameter_to_mm": 44.0, "kind": "turn" }
+                ],
+                "inside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -30.0, "diameter_mm": 28.0, "diameter_to_mm": 28.0, "kind": "bore" }
+                ]
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "id_bore_20", "station": 2, "offset_number": 2, "insert_iso": "CCMT060204", "holder_iso": "S16Q-SCLCR09", "nose_radius_mm": 0.4, "tip_direction": 2, "values": { "min_bore_diameter_mm": 20.0, "max_overhang_mm": 45.0 } },
+                { "tool_key": "partoff_3mm", "station": 3, "offset_number": 3, "values": { "blade_width_mm": 3.0, "max_depth_mm": 20.0 } }
+            ],
+            "setups": [
+                {
+                    "setup_id": "op1_tube",
+                    "work_offset": "G54",
+                    "workholding": {
+                        "type": "collet_hex",
+                        "steady_rest": true,
+                        "grip_diameter_mm": 50.0,
+                        "grip_length_mm": 22.0,
+                        "stick_out_mm": 55.0,
+                        "part_length_mm": 30.0
+                    },
+                    "operation_ids": ["op1", "op2", "op3", "op4"]
+                },
+                {
+                    "setup_id": "op2_rechuck",
+                    "work_offset": "G55",
+                    "workholding": {
+                        "type": "collet_hex",
+                        "workpiece": "parted",
+                        "flipped": false,
+                        "pause": "m00",
+                        "grip_diameter_mm": 44.0,
+                        "grip_length_mm": 12.0,
+                        "stick_out_mm": 18.0
+                    },
+                    "operation_ids": ["op5", "op6"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "op1_tube", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "op1_tube", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "op1_tube", "kind": "id_finish", "tool_key": "id_bore_20", "spindle": { "mode": "css", "vc_m_min": 160.0, "max_rpm": 2500 }, "feed_mm_rev": 0.1, "doc_mm": 0.2 },
+                { "op_id": "op4", "setup_id": "op1_tube", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 110.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -30.0, "to_dia_mm": 22.0 },
+                { "op_id": "op5", "setup_id": "op2_rechuck", "kind": "face", "tool_key": "od_cnmg", "z_start_mm": 0.5, "z_end_mm": 0.0, "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.18, "doc_mm": 0.5 },
+                { "op_id": "op6", "setup_id": "op2_rechuck", "kind": "od_finish", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 220.0, "max_rpm": 2500 }, "feed_mm_rev": 0.1, "doc_mm": 0.2 }
+            ]
+        });
+
+        let tube_plan = translate_lathe_result(&tube_result, &json!({ "material": { "grade": "EN8" } }), "TUBE_RECHUCK")
+            .expect("translate tube + same-way rechuck");
+        assert_eq!(tube_plan.stock_form, "tube");
+        assert!(!tube_plan.setups[1].flipped);
+
+        let tube_src = render_lathe_clearnc(&tube_plan);
+        assert!(tube_src.contains("form: tube"), "{tube_src}");
+        assert!(tube_src.contains("od: 50mm"), "{tube_src}");
+        assert!(tube_src.contains("id: 24mm"), "{tube_src}");
+        assert!(tube_src.contains("length: 120mm"), "{tube_src}");
+        assert!(!tube_src.contains("start dia 0mm"), "tubular OD profile must not start at dia 0mm:\n{tube_src}");
+        assert!(tube_src.contains("chuck: collet_hex"), "{tube_src}");
+        assert!(tube_src.contains("steady_rest: true"), "{tube_src}");
+        assert!(tube_src.contains("part_length: 30mm"), "{tube_src}");
+        assert!(tube_src.contains("flipped: false"), "{tube_src}");
+        assert!(tube_src.contains("pause: m00"), "{tube_src}");
+
+        let tube_pockets: HashMap<String, usize> = tube_plan
+            .tooling_map
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let tube_opts = clearnc::CompileOptions {
+            controller: Some(tube_plan.controller.clone()),
+            tooling_map: Some(clearnc::tooling_map_from_pockets(&tube_pockets)),
+            ..Default::default()
+        };
+        let tube_compiled = clearnc::compile_program_with_config(&tube_src, &tube_opts);
+        assert!(
+            tube_compiled.ok && tube_compiled.validation.error_count() == 0,
+            "tube + collet_hex + flipped:false compile failed: validation={:?}\nsrc=\n{tube_src}",
+            tube_compiled.validation
+        );
+
+        // 2. Round-bar multi-part bar-pull (`bar_stop`, `workpiece: remaining_stock`, `z_shift: auto`,
+        //    `locate_datum`, `tailstock_pre_centered`, `tailstock.mode: manual`).
+        let bar_pull = json!({
+            "stock": { "form": "round_bar", "diameter_mm": 40.0, "length_mm": 120.0, "grip_mm": 22.0, "face_allowance_mm": 1.0 },
+            "section_profile": {
+                "length_mm": 25.0,
+                "outside": [{ "z_from_mm": 0.0, "z_to_mm": -25.0, "diameter_mm": 34.0, "diameter_to_mm": 34.0, "kind": "turn" }],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "partoff_3mm", "station": 3, "offset_number": 3, "values": { "blade_width_mm": 3.0, "max_depth_mm": 22.0 } },
+                { "tool_key": "bar_stop", "station": 4, "offset_number": 4 }
+            ],
+            "setups": [
+                {
+                    "setup_id": "op1_part1",
+                    "work_offset": "G54",
+                    "tailstock": { "engaged": true, "mode": "manual", "pre_centered": true },
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 40.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 },
+                    "operation_ids": ["op1", "op2", "op3", "op4"]
+                },
+                {
+                    "setup_id": "op2_bar_pull",
+                    "work_offset": "G54",
+                    "workholding": {
+                        "type": "3_jaw_chuck",
+                        "jaws": "hard",
+                        "workpiece": "remaining_stock",
+                        "pause": "m01",
+                        "z_zero": "finished_front_face",
+                        "z_shift": "auto",
+                        "grip_diameter_mm": 40.0,
+                        "grip_length_mm": 22.0,
+                        "stick_out_mm": 55.0
+                    },
+                    "operation_ids": ["op5", "op6", "op7"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "op1_part1", "kind": "bar_stop", "tool_key": "bar_stop", "z_mm": 1.0, "dia_mm": 24.0, "feed_mm_min": 250.0, "pause_note": "Pull bar to stop" },
+                { "op_id": "op2", "setup_id": "op1_part1", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op3", "setup_id": "op1_part1", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 },
+                { "op_id": "op4", "setup_id": "op1_part1", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 110.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -25.0 },
+                { "op_id": "op5", "setup_id": "op2_bar_pull", "kind": "locate_datum", "work_offset": "G54", "method": "manual", "feature": "front_face", "expected_z_mm": 0.0, "manual_method": "touch_face" },
+                { "op_id": "op6", "setup_id": "op2_bar_pull", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op7", "setup_id": "op2_bar_pull", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 }
+            ]
+        });
+        let bp_plan = translate_lathe_result(&bar_pull, &json!({ "material": { "grade": "EN8" } }), "BAR_PULL_MULTI")
+            .expect("translate bar pull");
+        let bp_src = render_lathe_clearnc(&bp_plan);
+        assert!(bp_src.contains("tailstock_pre_centered: true"), "{bp_src}");
+        assert!(bp_src.contains("mode: manual"), "{bp_src}");
+        assert!(bp_src.contains("workpiece: remaining_stock"), "{bp_src}");
+        assert!(bp_src.contains("z_shift: auto"), "{bp_src}");
+        assert!(bp_src.contains("bar_stop {"), "{bp_src}");
+        assert!(bp_src.contains("locate_datum {"), "{bp_src}");
+        let bp_pockets: HashMap<String, usize> = bp_plan
+            .tooling_map
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let bp_opts = clearnc::CompileOptions {
+            controller: Some(bp_plan.controller.clone()),
+            tooling_map: Some(clearnc::tooling_map_from_pockets(&bp_pockets)),
+            ..Default::default()
+        };
+        let bp_compiled = clearnc::compile_program_with_config(&bp_src, &bp_opts);
+        assert!(
+            bp_compiled.ok && bp_compiled.validation.error_count() == 0,
+            "bar_pull compile failed: validation={:?}\nsrc=\n{bp_src}",
+            bp_compiled.validation
+        );
+
+        // 3. Round `sawn_blank` and `plate_blank` with positive diameter_mm succeed cleanly,
+        //    while non-round blank without diameter_mm is explicitly rejected.
+        let sawn_ok = json!({
+            "stock": { "form": "plate_blank", "diameter_mm": 60.0, "thickness_mm": 25.0, "grip_mm": 10.0 },
+            "section_profile": {
+                "length_mm": 12.0,
+                "outside": [{ "z_from_mm": 0.0, "z_to_mm": -12.0, "diameter_mm": 54.0, "diameter_to_mm": 54.0, "kind": "turn" }],
+                "inside": []
+            },
+            "tools": [{ "tool_key": "t1", "station": 1, "nose_radius_mm": 0.8, "tip_direction": 3 }],
+            "setups": [{ "setup_id": "turning", "workholding": { "type": "3_jaw_chuck", "grip_diameter_mm": 60.0, "grip_length_mm": 10.0, "stick_out_mm": 15.0 } }],
+            "operations": [{ "op_id": "op1", "setup_id": "turning", "kind": "od_rough", "tool_key": "t1" }]
+        });
+        let sawn_plan = translate_lathe_result(&sawn_ok, &json!({}), "ROUND_DISC")
+            .expect("round plate_blank must translate cleanly");
+        assert_eq!(sawn_plan.stock_form, "round_bar");
+        assert_eq!(sawn_plan.bar_dia_mm, 60.0);
+        assert_eq!(sawn_plan.bar_length_mm, 25.0);
+
+        let sawn_bad = json!({
+            "stock": { "form": "plate_blank", "thickness_mm": 25.0 },
+            "section_profile": { "outside": [{ "z_from_mm": 0.0, "z_to_mm": -10.0, "diameter_mm": 40.0 }], "inside": [] },
+            "tools": [{ "tool_key": "t1", "station": 1 }],
+            "setups": [{ "setup_id": "turning", "workholding": { "type": "3_jaw_chuck", "grip_diameter_mm": 40.0, "grip_length_mm": 10.0, "stick_out_mm": 15.0 } }],
+            "operations": [{ "op_id": "op1", "setup_id": "turning", "kind": "od_rough", "tool_key": "t1" }]
+        });
+        assert!(translate_lathe_result(&sawn_bad, &json!({}), "BAD_PLATE").is_err());
+
+        // 4. Defensive guard: `form: tube` + `workpiece: remaining_stock` must safely downgrade
+        //    to `workpiece: stock` with a plan warning and compile cleanly without panicking in
+        //    ClearNC `op2_stock_clip`.
+        let tube_bar_pull = json!({
+            "stock": {
+                "form": "tube",
+                "diameter_mm": 50.0,
+                "inner_diameter_mm": 24.0,
+                "length_mm": 120.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 25.0,
+                "outside": [{ "z_from_mm": 0.0, "z_to_mm": -25.0, "diameter_mm": 44.0, "diameter_to_mm": 44.0, "kind": "turn" }],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "partoff_3mm", "station": 3, "offset_number": 3, "values": { "blade_width_mm": 3.0, "max_depth_mm": 20.0 } }
+            ],
+            "setups": [
+                {
+                    "setup_id": "op1_tube",
+                    "work_offset": "G54",
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 50.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 },
+                    "operation_ids": ["op1", "op2", "op3"]
+                },
+                {
+                    "setup_id": "op2_tube_pull",
+                    "work_offset": "G54",
+                    "workholding": {
+                        "type": "3_jaw_chuck",
+                        "jaws": "hard",
+                        "workpiece": "remaining_stock",
+                        "pause": "m01",
+                        "z_shift": "auto",
+                        "grip_diameter_mm": 50.0,
+                        "grip_length_mm": 22.0,
+                        "stick_out_mm": 55.0
+                    },
+                    "operation_ids": ["op4", "op5"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "op1_tube", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "op1_tube", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "op1_tube", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 110.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -25.0, "to_dia_mm": 22.0 },
+                { "op_id": "op4", "setup_id": "op2_tube_pull", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op5", "setup_id": "op2_tube_pull", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 }
+            ]
+        });
+        let tbp_plan = translate_lathe_result(&tube_bar_pull, &json!({ "material": { "grade": "EN8" } }), "TUBE_PULL_SAFE")
+            .expect("translate tube + remaining_stock safely");
+        assert!(
+            tbp_plan.warnings.iter().any(|w| w.contains("remaining_stock") && w.contains("workpiece: stock")),
+            "expected tube+remaining_stock warning, got: {:?}",
+            tbp_plan.warnings
+        );
+        let tbp_src = render_lathe_clearnc(&tbp_plan);
+        assert!(tbp_src.contains("workpiece: stock"), "{tbp_src}");
+        assert!(tbp_src.contains("pause: m00"), "{tbp_src}");
+        let tbp_pockets: HashMap<String, usize> = tbp_plan.tooling_map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let tbp_opts = clearnc::CompileOptions {
+            controller: Some(tbp_plan.controller.clone()),
+            tooling_map: Some(clearnc::tooling_map_from_pockets(&tbp_pockets)),
+            ..Default::default()
+        };
+        let tbp_compiled = clearnc::compile_program_with_config(&tbp_src, &tbp_opts);
+        assert!(
+            tbp_compiled.ok && tbp_compiled.validation.error_count() == 0,
+            "tube + remaining_stock guard compile failed: validation={:?}\nsrc=\n{tbp_src}",
+            tbp_compiled.validation
+        );
+    }
+
+    #[test]
+    fn detects_all_12_lathe_controller_profiles_and_compiles_all_5_dialects() {
+        let cases = [
+            (json!({ "machine": { "controller": "syntec_22ta" } }), "syntec_22ta"),
+            (json!({ "machine": { "controller": "fanuc_lathe" } }), "fanuc_lathe"),
+            (json!({ "machine": { "controller": { "post_id": "dn_solutions_lynx2100" } } }), "dn_solutions_lynx2100"),
+            (json!({ "machine": { "model": "DN Solutions Puma 2600" } }), "dn_solutions_puma2600_2"),
+            (json!({ "machine": { "model": "DMG MORI NLX 2500/700", "controller": "Fanuc 31i" } }), "dmg_mori_nlx2500_700"),
+            (json!({ "machine": { "model": "DMG MORI NLX 2500", "controller": "Siemens 840D CELOS" } }), "dmg_mori_nlx2500_siemens"),
+            (json!({ "machine": { "model": "Jyoti DX200", "controller": "Fanuc 0i-TF" } }), "jyoti_dx200"),
+            (json!({ "machine": { "model": "Jyoti DX200", "controller": "Siemens 828D" } }), "jyoti_dx200_siemens"),
+            (json!({ "machine": { "model": "Haas ST-20" } }), "haas_st20"),
+            (json!({ "machine": { "model": "Haas ST-25" } }), "haas_st25"),
+            (json!({ "machine": { "controller": "Sinumerik 828D" } }), "siemens_828d_lathe"),
+            (json!({ "machine": { "model": "Okuma LB3000 EX II", "controller": "OSP-P300L" } }), "okuma_lb3000_ex2"),
+        ];
+        for (req, expected) in cases {
+            assert_eq!(detect_lathe_controller(&req), expected, "req={req}");
+        }
+
+        // Compile a real turned shaft across all 5 ClearNC lathe controller dialects!
+        let sample = json!({
+            "stock": { "form": "round_bar", "diameter_mm": 32.0, "length_mm": 75.0, "grip_mm": 20.0, "face_allowance_mm": 1.0 },
+            "section_profile": {
+                "length_mm": 35.0,
+                "outside": [{ "z_from_mm": 0.0, "z_to_mm": -35.0, "diameter_mm": 28.0, "diameter_to_mm": 28.0, "kind": "turn" }],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.8, "tip_direction": 3 }
+            ],
+            "setups": [{ "setup_id": "turning", "workholding": { "type": "3_jaw_chuck", "grip_diameter_mm": 32.0, "grip_length_mm": 20.0, "stick_out_mm": 50.0 } }],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 }
+            ]
+        });
+        for ctrl in ["syntec_22ta", "fanuc_lathe", "haas_st20", "siemens_828d_lathe", "okuma_lb3000_ex2"] {
+            let req = json!({ "machine": { "controller": ctrl }, "material": { "grade": "EN8" } });
+            let plan = translate_lathe_result(&sample, &req, "DIALECT_SHAFT").expect("translate");
+            assert_eq!(plan.controller, ctrl);
+            let src = render_lathe_clearnc(&plan);
+            let pockets: HashMap<String, usize> = plan
+                .tooling_map
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            let opts = clearnc::CompileOptions {
+                controller: Some(ctrl.to_string()),
+                tooling_map: Some(clearnc::tooling_map_from_pockets(&pockets)),
+                ..Default::default()
+            };
+            let compiled = clearnc::compile_program_with_config(&src, &opts);
+            assert!(
+                compiled.ok && compiled.validation.error_count() == 0,
+                "controller '{ctrl}' compile failed: validation={:?}\nsrc=\n{src}",
+                compiled.validation
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_recessed_axial_hole_depth_through_full_dia_threading_coolant_chamfer_groove_partoff_and_tap_warning() {
+        let result = json!({
+            "stock": { "form": "round_bar", "diameter_mm": 40.0, "length_mm": 90.0, "grip_mm": 22.0, "face_allowance_mm": 1.0 },
+            "section_profile": {
+                "length_mm": 45.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -18.0, "diameter_mm": 24.0, "diameter_to_mm": 24.0, "kind": "thread", "thread": "M24x1.5" },
+                    { "z_from_mm": -18.0, "z_to_mm": -22.0, "diameter_mm": 20.0, "diameter_to_mm": 20.0, "kind": "groove" },
+                    { "z_from_mm": -22.0, "z_to_mm": -45.0, "diameter_mm": 36.0, "diameter_to_mm": 36.0, "kind": "turn", "fillet_mm": 1.0 }
+                ],
+                "inside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -12.0, "diameter_mm": 14.0, "diameter_to_mm": 14.0, "kind": "bore" },
+                    { "z_from_mm": -12.0, "z_to_mm": -32.0, "diameter_mm": 6.8, "diameter_to_mm": 6.8, "kind": "drill" }
+                ]
+            },
+            "features": [
+                { "feature_id": "bore:thru", "kind": "bore", "side": "id", "topology": "through", "diameter_mm": 6.8, "z_from_mm": 0.0, "z_to_mm": 45.0, "covered_by": ["op_thru_drill", "op_tap"] }
+            ],
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.4, "tip_direction": 3 },
+                { "tool_key": "od_grv_3mm", "station": 2, "offset_number": 2, "values": { "blade_width_mm": 3.0 } },
+                { "tool_key": "od_thr_60", "station": 3, "offset_number": 3, "tip_direction": 3 },
+                { "tool_key": "drill_6p8", "station": 4, "offset_number": 4, "values": { "diameter_mm": 6.8, "max_depth_mm": 65.0 } },
+                { "tool_key": "tap_m8", "station": 5, "offset_number": 5, "values": { "diameter_mm": 8.0, "pitch_mm": 1.25 } },
+                { "tool_key": "partoff_3mm", "station": 6, "offset_number": 6, "values": { "blade_width_mm": 3.0, "max_depth_mm": 22.0 } }
+            ],
+            "setups": [{ "setup_id": "turning", "workholding": { "type": "3_jaw_chuck", "grip_diameter_mm": 40.0, "grip_length_mm": 22.0, "stick_out_mm": 65.0 } }],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_cnmg", "coolant": "mist", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_cnmg", "coolant": "flood", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "turning", "kind": "chamfer", "tool_key": "od_cnmg", "coolant": "air", "dia_start_mm": 21.0, "z_start_mm": 0.0, "dia_end_mm": 24.0, "z_end_mm": -1.5, "spindle": { "mode": "css", "vc_m_min": 200.0 }, "feed_mm_rev": 0.1 },
+                { "op_id": "op4", "setup_id": "turning", "kind": "chamfer", "tool_key": "od_cnmg", "coolant": "off", "dia_start_mm": 21.0, "z_start_mm": 0.0, "dia_end_mm": 24.0, "z_end_mm": -3.0, "spindle": { "mode": "css", "vc_m_min": 200.0 }, "feed_mm_rev": 0.1 },
+                { "op_id": "op5", "setup_id": "turning", "kind": "groove_od", "tool_key": "od_grv_3mm", "z_start_mm": -18.0, "z_end_mm": -22.0, "bottom_diameter_mm": 20.0, "edge_chamfer_mm": 0.3, "spindle": { "mode": "css", "vc_m_min": 120.0 }, "feed_mm_rev": 0.08 },
+                { "op_id": "op6", "setup_id": "turning", "kind": "thread_od", "tool_key": "od_thr_60", "spindle": { "mode": "rpm", "rpm": 700 }, "pitch_mm": 1.5, "thread": { "designation": "M24x1.5", "form": "metric", "pitch_mm": 1.5, "major_diameter_mm": 24.0, "minor_diameter_mm": 22.16, "z_start_mm": 0.0, "z_end_mm": -18.0, "cycle": "g76_one_line", "infeed": "alternating", "infeed_angle_deg": 60.0, "class": "6g", "taper_mm": 0.2 } },
+                { "op_id": "op_recess_drill", "setup_id": "turning", "kind": "drill", "tool_key": "drill_6p8", "coolant": "through_spindle", "z_start_mm": -12.0, "z_end_mm": -32.0, "spindle": { "mode": "rpm", "rpm": 1200 }, "feed_mm_rev": 0.14 },
+                { "op_id": "op_thru_drill", "setup_id": "turning", "kind": "drill", "tool_key": "drill_6p8", "spindle": { "mode": "rpm", "rpm": 1200 }, "feed_mm_rev": 0.14 },
+                { "op_id": "op_tap", "setup_id": "turning", "kind": "tap", "tool_key": "tap_m8", "spindle": { "mode": "rpm", "rpm": 350 }, "pitch_mm": 1.25, "tapping": { "depth_mm": 14.0, "pitch_mm": 1.25, "cycle": "g32", "holder": "floating_tension_compression" } },
+                { "op_id": "op_partoff", "setup_id": "turning", "kind": "part_off", "tool_key": "partoff_3mm", "z_cut_mm": -45.0, "back_chamfer_mm": 0.5, "slow_feed_below_mm": 14.0, "spindle": { "mode": "css", "vc_m_min": 110.0 }, "feed_mm_rev": 0.07 }
+            ]
+        });
+
+        let plan = translate_lathe_result(&result, &json!({ "material": { "grade": "EN8" } }), "OP_FIDELITY")
+            .expect("translate op fidelity");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("G32") && w.contains("G84")),
+            "expected honest G32->G84 tapping warning, got: {:?}",
+            plan.warnings
+        );
+
+        let src = render_lathe_clearnc(&plan);
+        assert!(src.contains("fillet rad 1mm"), "expected line_fillet in profile:\n{src}");
+        assert!(src.contains("coolant: mist"), "{src}");
+        assert!(src.contains("coolant: air"), "{src}");
+        assert!(src.contains("coolant: off"), "{src}");
+        assert!(src.contains("coolant: through_spindle"), "{src}");
+        assert!(src.contains("corner_break {"), "equal-leg 45deg chamfer must emit native corner_break:\n{src}");
+        assert!(src.contains("raw_toolpath {"), "non-45deg bevel must keep exact raw_toolpath:\n{src}");
+        assert!(src.contains("edge_chamfer: 0.3mm"), "{src}");
+        assert!(src.contains("cycle: g76_one_line"), "{src}");
+        assert!(src.contains("infeed: alternating"), "{src}");
+        assert!(src.contains("infeed_angle: 60deg"), "{src}");
+        assert!(src.contains("class: \"6g\""), "{src}");
+        assert!(src.contains("taper: 0.2mm"), "{src}");
+        assert!(src.contains("depth: 32mm"), "recessed drill z_start=-12..z_end=-32 must reach Z=-32 (depth 32mm from front face!):\n{src}");
+        assert!(src.contains("depth_ref: full_dia"), "through drill must use ClearNC native depth_ref: full_dia:\n{src}");
+        assert!(src.contains("through: true"), "through tap must emit through: true:\n{src}");
+        assert!(src.contains("back_chamfer: 0.5mm"), "{src}");
+        assert!(src.contains("slow_feed_below: dia 14mm"), "{src}");
+
+        let pockets: HashMap<String, usize> = plan
+            .tooling_map
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let opts = clearnc::CompileOptions {
+            controller: Some("fanuc_lathe".to_string()),
+            tooling_map: Some(clearnc::tooling_map_from_pockets(&pockets)),
+            ..Default::default()
+        };
+        let compiled = clearnc::compile_program_with_config(&src, &opts);
+        assert!(
+            compiled.ok && compiled.validation.error_count() == 0,
+            "op fidelity compile failed: validation={:?}\nsrc=\n{src}",
+            compiled.validation
+        );
+        let gcode = match &compiled.gcode {
+            Some(clearnc::CompiledGcode::Single(s)) => s.as_str(),
+            _ => "",
+        };
+        assert!(gcode.contains("Z-32."), "recessed drill must reach Z-32. in G-code:\n{gcode}");
+    }
+
+    #[test]
+    fn preserves_accessible_non_monotonic_back_taper_natively_and_delegates_omitted_cutting_to_auto_params() {
+        // 1. Accessible 18.4-deg OD back-taper (`Ø30 -> Ø22` over `12mm`) with `VNMG160404`
+        //    (`approach: 93deg`, 52-deg trailing clearance) MUST be preserved natively on `od_main`
+        //    (NOT flattened into a monotonic bridge!), AND omitted cutting params must be left to
+        //    ClearNC `auto_params` (yielding slower speeds in Ti-6Al-4V than AL6061-T6).
+        let back_taper = json!({
+            "stock": { "form": "round_bar", "diameter_mm": 36.0, "length_mm": 80.0, "grip_mm": 22.0, "face_allowance_mm": 1.0 },
+            "section_profile": {
+                "length_mm": 40.0,
+                "outside": [
+                    { "z_from_mm": 0.0, "z_to_mm": -10.0, "diameter_mm": 30.0, "diameter_to_mm": 30.0, "kind": "turn" },
+                    { "z_from_mm": -10.0, "z_to_mm": -22.0, "diameter_mm": 30.0, "diameter_to_mm": 22.0, "kind": "turn" },
+                    { "z_from_mm": -22.0, "z_to_mm": -40.0, "diameter_mm": 22.0, "diameter_to_mm": 22.0, "kind": "turn" }
+                ],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_vnmg", "station": 1, "offset_number": 1, "insert_iso": "VNMG160404", "holder_iso": "MVJNR2525M16", "nose_radius_mm": 0.4, "tip_direction": 3 }
+            ],
+            "setups": [{ "setup_id": "turning", "workholding": { "type": "3_jaw_chuck", "grip_diameter_mm": 36.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 } }],
+            "operations": [
+                { "op_id": "op1", "setup_id": "turning", "kind": "face", "tool_key": "od_vnmg" },
+                { "op_id": "op2", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_vnmg" },
+                { "op_id": "op3", "setup_id": "turning", "kind": "od_finish", "tool_key": "od_vnmg" }
+            ]
+        });
+
+        let ti_plan = translate_lathe_result(&back_taper, &json!({ "material": { "grade": "Ti-6Al-4V" } }), "TI_BACK_TAPER")
+            .expect("translate Ti back taper");
+        // Back taper must NOT be flattened into Ø30 bridge or split into synthetic groove!
+        assert!(
+            ti_plan.setups[0].outside_profile.iter().any(|s| (s.dia_to_mm - 22.0).abs() < 0.05),
+            "accessible VNMG back-taper should be preserved natively: {:?}",
+            ti_plan.setups[0].outside_profile
+        );
+        assert!(
+            !ti_plan.setups[0].operations.iter().any(|o| matches!(o, ClearncLatheOp::Groove { .. })),
+            "accessible VNMG back-taper should NOT synthesize a rectangular groove"
+        );
+        let ti_src = render_lathe_clearnc(&ti_plan);
+        assert!(!ti_src.contains("speed: 180 m/min"), "must not emit hardcoded steel fallback speed:\n{ti_src}");
+        assert!(!ti_src.contains("feed: 0.22 mm/rev"), "must not emit hardcoded steel fallback feed:\n{ti_src}");
+
+        let ti_compiled = compile_clearnc_source(&ti_src, Some("syntec_22ta"), None, Some(&ti_plan.tool_offsets), None, Some(false), Some("standard"));
+        assert!(
+            ti_compiled.ok && ti_compiled.error_count == 0,
+            "Ti back-taper auto_params compile failed: validation={}\nsim={:?}\nsrc=\n{ti_src}",
+            ti_compiled.validation, ti_compiled.simulation
+        );
+
+        let al_plan = translate_lathe_result(&back_taper, &json!({ "material": { "grade": "AL6061-T6" } }), "AL_BACK_TAPER")
+            .expect("translate Al back taper");
+        let al_src = render_lathe_clearnc(&al_plan);
+        let al_compiled = compile_clearnc_source(&al_src, Some("syntec_22ta"), None, Some(&al_plan.tool_offsets), None, Some(false), Some("standard"));
+        assert!(
+            al_compiled.ok && al_compiled.error_count == 0,
+            "Al back-taper auto_params compile failed: validation={}\nsrc=\n{al_src}",
+            al_compiled.validation
+        );
+
+        // Extract first G96 S-word from Ti vs Al G-code to verify ClearNC auto_params adapted to alloy!
+        let extract_first_g96_s = |out: &crate::clearnc_pipeline::ClearncCompileOutcome| -> Option<f64> {
+            let g = match out.gcode.as_ref()? {
+                clearnc::CompiledGcode::Single(s) => s.as_str(),
+                _ => return None,
+            };
+            for line in g.lines() {
+                if line.contains("G96") {
+                    for tok in line.split_whitespace() {
+                        if let Some(s) = tok.strip_prefix('S') {
+                            if let Ok(v) = s.parse::<f64>() {
+                                return Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let ti_vc = extract_first_g96_s(&ti_compiled).expect("Ti G96 S");
+        let al_vc = extract_first_g96_s(&al_compiled).expect("Al G96 S");
+        assert!(
+            ti_vc < al_vc * 0.5,
+            "expected Titanium auto_params Vc ({ti_vc}) << Aluminum Vc ({al_vc})"
         );
     }
 }
