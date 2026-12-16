@@ -61,6 +61,16 @@ pub struct ClearncMillToolSpec {
     pub depth_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_step_over_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coolant_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pilot_len_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_feed_mm_min: Option<f64>,
     pub center_cutting: bool,
     pub offset: ClearncToolOffset,
 }
@@ -76,6 +86,55 @@ pub struct ClearncClampSpec {
     pub z_top_mm: f64,
     /// 1 = initial clamping, 2 = post-M00 swap clamping.
     pub clamping_stage: u8,
+    /// Optional protruding threaded stud / flange nut top Z (above Z0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stud_z_top_mm: Option<f64>,
+    /// Optional distance from part-bite tip back to stud center (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stud_offset_mm: Option<f64>,
+    /// Optional outer diameter of protruding stud + flange nut/washer (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stud_dia_mm: Option<f64>,
+}
+
+/// One locating dowel pin for `dowel_subplate` workholding mapped from `milling_placement.dowels`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClearncDowelPinSpec {
+    pub name: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub dia_mm: f64,
+    pub height_mm: f64,
+}
+
+/// One 3D under-part support block (parallel, riser, or machinist jack) beneath the workpiece.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClearncUnderSupportSpec {
+    /// `"parallel"`, `"riser"`, or `"support"`.
+    pub kind: String,
+    pub name: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub sx_mm: f64,
+    pub sy_mm: f64,
+    pub z_top_mm: f64,
+    pub height_mm: f64,
+}
+
+/// Typed soft-jaw pocket specification mapped from `milling_placement.soft_jaws`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClearncSoftJawSpec {
+    /// `"rect"`, `"circle"`, or custom contour name when cleanly representable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pocket_shape: Option<String>,
+    pub pocket_depth_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pocket_size_mm: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_jaw_tool: Option<String>,
+    /// Optional explicit 2D pocket outline vertices in setup-local XY.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contour_pts: Vec<[f64; 2]>,
 }
 
 /// Vise workholding geometry mapped from D2O `milling_placement`.
@@ -94,12 +153,19 @@ pub struct ClearncViseSpec {
 /// Complete setup workholding + datum + G52 shift contract for one 3-axis VMC setup.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClearncMillWorkholding {
-    /// `"vise"`, `"strap_clamps"`, `"soft_jaws"`, or `"fixture"`.
+    /// `"vise"`, `"soft_jaws"`, `"strap_clamps"`, `"toe_clamps"`, `"dowel_subplate"`,
+    /// `"angle_plate"`, or `"fixture_plate"`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vise: Option<ClearncViseSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clamps: Vec<ClearncClampSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dowel_pins: Vec<ClearncDowelPinSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub under_supports: Vec<ClearncUnderSupportSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_jaw_spec: Option<ClearncSoftJawSpec>,
     pub has_clamp_swap: bool,
     pub work_offset: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +173,9 @@ pub struct ClearncMillWorkholding {
     pub rotation_deg: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datum_lines: Vec<String>,
+    /// Optional structured `milling_datum_plan` setup entry (`posted["setups"][i]["datum"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_plan: Option<Value>,
 }
 
 /// Safety envelope for one 3-axis VMC setup.
@@ -371,13 +440,61 @@ pub fn adapt_milling_tooling(
                 snap_tool.and_then(|s| s.get("max_step_over")),
             ])
             .map(|p| p.clamp(5.0, 100.0));
+            let coolant_type = first_nonempty_str(&[
+                tool.get("coolant_type"),
+                snap_tool.and_then(|s| s.get("coolant_type")),
+            ])
+            .and_then(normalize_mill_coolant_type);
+            let cut_width_mm = first_pos_num(&[
+                tool.get("cut_width_mm"),
+                tool.get("cut_width"),
+                tool.get("thickness_mm"),
+                snap_tool.and_then(|s| s.get("cut_width_mm")),
+                snap_tool.and_then(|s| s.get("thickness_mm")),
+            ]);
+            let body_dia_mm = first_pos_num(&[
+                tool.get("body_dia_mm"),
+                tool.get("body_diameter_mm"),
+                snap_tool.and_then(|s| s.get("body_dia_mm")),
+                snap_tool.and_then(|s| s.get("body_diameter_mm")),
+            ]);
+            let pilot_len_mm = first_pos_num(&[
+                tool.get("pilot_len_mm"),
+                tool.get("pilot_length_mm"),
+                snap_tool.and_then(|s| s.get("pilot_len_mm")),
+                snap_tool.and_then(|s| s.get("pilot_length_mm")),
+            ]);
+            let max_feed_mm_min = first_pos_num(&[
+                tool.get("max_feed_mm_min"),
+                tool.get("max_feed"),
+                snap_tool.and_then(|s| s.get("max_feed_mm_min")),
+                snap_tool.and_then(|s| s.get("max_feed")),
+            ]);
             let center_cutting = tool
                 .get("center_cutting")
                 .and_then(Value::as_bool)
                 .or_else(|| snap_tool.and_then(|s| s.get("center_cutting")).and_then(Value::as_bool))
                 .unwrap_or_else(|| {
-                    !matches!(clearnc_type.as_str(), "face_mill" | "bore_head" | "boring_head")
+                    !matches!(
+                        clearnc_type.as_str(),
+                        "face_mill" | "bore_head" | "boring_head" | "t_slot_cutter" | "keyseat_cutter"
+                    )
                 });
+            // Promote flat_end_mill with explicit corner_radius_mm into bull_nose_end_mill
+            // when category/label hints bull-nose or corner-radius cutter.
+            let clearnc_type = if clearnc_type == "flat_end_mill"
+                && corner_rad_mm.is_some_and(|r| r > 0.05 && r < dia_mm * 0.45)
+                && (category.to_ascii_lowercase().contains("bull")
+                    || category.to_ascii_lowercase().contains("torus")
+                    || category.to_ascii_lowercase().contains("corner_rad")
+                    || label.to_ascii_lowercase().contains("bull")
+                    || label.to_ascii_lowercase().contains("torus")
+                    || label.to_ascii_lowercase().contains("corner rad"))
+            {
+                "bull_nose_end_mill".to_string()
+            } else {
+                clearnc_type
+            };
 
             let offset = if let Some(m) = mounts_by_asm.get(&catalog_id) {
                 m.clone()
@@ -420,6 +537,11 @@ pub fn adapt_milling_tooling(
                     tip_rad_mm,
                     depth_ref,
                     max_step_over_pct,
+                    coolant_type,
+                    cut_width_mm,
+                    body_dia_mm,
+                    pilot_len_mm,
+                    max_feed_mm_min,
                     center_cutting,
                     offset,
                 },
@@ -443,6 +565,11 @@ pub fn adapt_milling_tooling(
 
 /// Extract setup workholding, G52 shift, table rotation, clamp-swap presence, and datum lines
 /// from a live D2O posted setup record (`posted["setups"][i]`) and `state`.
+///
+/// Parses BOTH the live `milling_placement` schema (`"holding"`, `"clampings"`, `"dowels"`,
+/// `"angle_plates"`, `"angle_clamps"`, `"edge_clamps"`, `"sub_plate"`, `"soft_jaws"`,
+/// `"view.solids"`, `"parallels"`/`"risers"`/`"supports"`) AND legacy simplified `placement`
+/// records (`"method"`, `"clamps"`, `"first_clamps"`, `"second_clamps"`, `"vise"`).
 pub fn adapt_milling_workholding(
     setup_posted: &Value,
     placement_opt: Option<&Value>,
@@ -451,6 +578,7 @@ pub fn adapt_milling_workholding(
 ) -> ClearncMillWorkholding {
     let work_offset = setup_posted
         .get("work_offset")
+        .or_else(|| setup_posted.get("datum").and_then(|d| d.get("work_offset")))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -461,6 +589,12 @@ pub fn adapt_milling_workholding(
         .and_then(Value::as_i64)
         .or_else(|| {
             placement_opt
+                .and_then(|p| p.get("rotation_deg"))
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| {
+            setup_posted
+                .get("placement")
                 .and_then(|p| p.get("rotation_deg"))
                 .and_then(Value::as_i64)
         })
@@ -479,46 +613,119 @@ pub fn adapt_milling_workholding(
         })
         .unwrap_or_default();
 
-    let is_soft_jaws = setup_posted.get("jaw_pocket").is_some_and(|v| !v.is_null());
-    let placement = placement_opt.or_else(|| setup_posted.get("placement"));
+    let datum_plan = setup_posted
+        .get("datum")
+        .or_else(|| setup_posted.get("datum_plan"))
+        .filter(|v| v.is_object())
+        .cloned();
+
+    let is_jaw_pocket_setup = setup_posted.get("jaw_pocket").is_some_and(|v| !v.is_null());
+    let placement = placement_opt
+        .filter(|v| v.is_object())
+        .or_else(|| setup_posted.get("placement").filter(|v| v.is_object()));
+
+    let stock = setup_posted.get("stock_size_mm");
+    let sx = stock.and_then(|s| num_opt(s.get("x"))).unwrap_or(100.0);
+    let sy = stock.and_then(|s| num_opt(s.get("y"))).unwrap_or(80.0);
+    let sz = stock.and_then(|s| num_opt(s.get("z"))).unwrap_or(25.0);
 
     let mut clamps = Vec::new();
+    let mut dowel_pins = Vec::new();
+    let mut under_supports = Vec::new();
+    let mut soft_jaw_spec = None;
     let mut vise = None;
-    let mut kind = if is_soft_jaws {
-        "soft_jaws".to_string()
+    let mut kind = if is_jaw_pocket_setup {
+        "vise".to_string()
     } else {
         "vise".to_string()
     };
 
     if let Some(p) = placement.and_then(Value::as_object) {
-        let method = p
-            .get("method")
+        let raw_holding = p
+            .get("holding")
+            .or_else(|| p.get("method"))
             .or_else(|| p.get("kind"))
             .and_then(Value::as_str)
-            .unwrap_or("");
-        if method.contains("clamp") || method.contains("strap") || p.get("clamps").is_some() {
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        let has_live_clampings = p
+            .get("clampings")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|st| st.as_array().is_some_and(|a| !a.is_empty())));
+        let has_legacy_clamps = p.get("clamps").is_some()
+            || p.get("first_clamps").is_some()
+            || p.get("second_clamps").is_some();
+        let placement_soft_jaws = raw_holding == "soft_jaws"
+            || p.get("soft_jaws").and_then(Value::as_bool) == Some(true)
+            || p.get("soft_jaws").is_some_and(Value::is_object);
+
+        if raw_holding == "sub_plate" || raw_holding == "dowel_subplate" || p.get("dowels").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+            kind = "dowel_subplate".to_string();
+            extract_dowel_subplate_from_placement(p, sz, &mut dowel_pins, &mut under_supports);
+        } else if raw_holding == "angle_plate" || p.get("angle_plates").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+            kind = "angle_plate".to_string();
+            extract_angle_plate_from_placement(p, sz, &mut clamps);
+        } else if raw_holding == "edge_clamps" || raw_holding == "toe_clamps" {
+            kind = "toe_clamps".to_string();
+            extract_edge_clamps_from_placement(p, sz, &mut clamps);
+        } else if raw_holding == "clamps"
+            || raw_holding.contains("strap")
+            || raw_holding.contains("clamp")
+            || has_live_clampings
+            || has_legacy_clamps
+        {
             kind = "strap_clamps".to_string();
             extract_clamps_from_placement(p, &mut clamps);
-        } else if method.contains("fixture") {
-            kind = "fixture".to_string();
+        } else if raw_holding == "soft_jaws" || (placement_soft_jaws && !is_jaw_pocket_setup) {
+            kind = "soft_jaws".to_string();
+        } else if raw_holding.contains("fixture") {
+            kind = "fixture_plate".to_string();
+            extract_clamps_from_placement(p, &mut clamps);
         }
 
-        if kind == "vise" || kind == "soft_jaws" || p.get("vise").is_some() {
-            let v = p.get("vise").and_then(Value::as_object);
-            let stock = setup_posted.get("stock_size_mm");
-            let sx = stock.and_then(|s| num_opt(s.get("x"))).unwrap_or(100.0);
-            let sy = stock.and_then(|s| num_opt(s.get("y"))).unwrap_or(80.0);
-            let sz = stock.and_then(|s| num_opt(s.get("z"))).unwrap_or(25.0);
+        // Extract any 3D under-part supports (parallels, risers, jacks) across all holding kinds.
+        extract_under_supports_from_placement(p, sx, sy, sz, &mut under_supports);
+
+        // Extract soft-jaw pocket geometry when holding is `soft_jaws` (on the part setup, not the jaw-cutting setup).
+        if kind == "soft_jaws" {
+            soft_jaw_spec = extract_soft_jaw_spec_from_placement(p, setup_posted, sx, sy, sz);
+        }
+
+        if kind == "vise" || kind == "soft_jaws" || (p.get("vise").is_some() && clamps.is_empty() && kind != "dowel_subplate" && kind != "angle_plate" && kind != "fixture_plate") {
+            let v = p
+                .get("vise")
+                .and_then(Value::as_object)
+                .or_else(|| {
+                    p.get("view")
+                        .and_then(|vw| vw.get("vise"))
+                        .and_then(Value::as_object)
+                });
             let jaw_width = v
-                .and_then(|o| num_opt(o.get("jaw_width_mm")))
+                .and_then(|o| num_opt(o.get("jaw_width_mm")).or_else(|| num_opt(o.get("jaw_width"))))
                 .unwrap_or(150.0);
             let jaw_height = v
-                .and_then(|o| num_opt(o.get("jaw_height_mm")))
+                .and_then(|o| num_opt(o.get("jaw_height_mm")).or_else(|| num_opt(o.get("jaw_height"))))
                 .unwrap_or(40.0);
             let grip = num_opt(p.get("grip_mm"))
+                .or_else(|| {
+                    soft_jaw_spec
+                        .as_ref()
+                        .map(|sj| sj.pocket_depth_mm)
+                        .filter(|&d| d > 0.0)
+                })
+                .or_else(|| {
+                    p.get("holding_force")
+                        .and_then(|hf| num_opt(hf.get("grip_mm")))
+                })
                 .or_else(|| v.and_then(|o| num_opt(o.get("grip_mm"))))
                 .unwrap_or_else(|| (sz * 0.25).clamp(3.0, 10.0));
-            let parallels = num_opt(p.get("parallels_mm"));
+            let parallels = num_opt(p.get("parallels_mm")).or_else(|| {
+                p.get("station")
+                    .and_then(|st| st.get("parallels"))
+                    .and_then(|par| num_opt(par.get("height_mm")))
+            });
             vise = Some(ClearncViseSpec {
                 jaw_width_mm: jaw_width.max(sx * 0.5),
                 jaw_height_mm: jaw_height,
@@ -526,21 +733,29 @@ pub fn adapt_milling_workholding(
                 fixed_jaw_y_mm: sy * 0.5,
                 movable_jaw_y_mm: -sy * 0.5,
                 parallels_mm: parallels,
-                soft_jaws: is_soft_jaws
-                    || p.get("soft_jaws").and_then(Value::as_bool).unwrap_or(false),
+                soft_jaws: kind == "soft_jaws" || is_jaw_pocket_setup || placement_soft_jaws,
             });
         }
+    } else if is_jaw_pocket_setup {
+        kind = "vise".to_string();
     }
+
+    let has_two_stages = clamps.iter().any(|c| c.clamping_stage <= 1)
+        && clamps.iter().any(|c| c.clamping_stage >= 2);
 
     ClearncMillWorkholding {
         kind,
         vise,
         clamps,
-        has_clamp_swap,
+        dowel_pins,
+        under_supports,
+        soft_jaw_spec,
+        has_clamp_swap: has_clamp_swap || has_two_stages,
         work_offset,
         g52_shift_mm,
         rotation_deg,
         datum_lines,
+        datum_plan,
     }
 }
 
@@ -553,21 +768,53 @@ pub fn adapt_milling_safety(
     let max_clamp_top = workholding
         .clamps
         .iter()
-        .map(|c| c.z_top_mm)
+        .map(|c| c.stud_z_top_mm.unwrap_or(c.z_top_mm).max(c.z_top_mm))
         .fold(0.0_f64, f64::max);
-    let clearance_z = (max_clamp_top + 10.0).max(max_z_mm + 5.0).max(15.0);
-    let retract_z = (clearance_z + 10.0).max(25.0);
+    let safety_cfg = state.get("safety").and_then(Value::as_object);
     let machine_vals = state.get("values").or_else(|| state.get("machine"));
+
+    let explicit_clearance = safety_cfg
+        .and_then(|s| num_opt(s.get("clearance_z_mm")).or_else(|| num_opt(s.get("clearance_z"))))
+        .or_else(|| {
+            machine_vals.and_then(|v| {
+                num_opt(v.get("clearance_z_mm")).or_else(|| num_opt(v.get("clearance_z")))
+            })
+        })
+        .filter(|&z| z > 0.1);
+    let explicit_retract = safety_cfg
+        .and_then(|s| num_opt(s.get("retract_z_mm")).or_else(|| num_opt(s.get("retract_z"))))
+        .or_else(|| {
+            machine_vals.and_then(|v| {
+                num_opt(v.get("retract_z_mm")).or_else(|| num_opt(v.get("retract_z")))
+            })
+        })
+        .filter(|&z| z > 1.0);
+
+    let min_safe_retract = (max_clamp_top + 10.0).max(max_z_mm + 5.0).max(25.0);
+    let retract_z = explicit_retract
+        .map(|r| r.max(max_clamp_top + 5.0))
+        .unwrap_or(min_safe_retract);
+    let clearance_z = explicit_clearance
+        .unwrap_or_else(|| if max_z_mm >= 4.5 { 5.0 } else { 2.0 })
+        .min((retract_z - 1.0).max(1.0))
+        .max(1.0);
+
     let max_rpm = machine_vals
-        .and_then(|v| num_opt(v.get("max_spindle_rpm")).or_else(|| num_opt(v.get("spindle_max_rpm"))))
+        .and_then(|v| {
+            num_opt(v.get("max_spindle_rpm"))
+                .or_else(|| num_opt(v.get("spindle_max_rpm")))
+                .or_else(|| num_opt(v.get("maximum_spindle_speed_rpm")))
+        })
         .map(|r| r.round() as u32)
         .filter(|&r| r > 0)
         .unwrap_or(10_000);
     let max_feed = machine_vals
-        .and_then(|v| num_opt(v.get("max_feed_mm_min")))
+        .and_then(|v| {
+            num_opt(v.get("max_feed_mm_min"))
+                .or_else(|| num_opt(v.get("max_cutting_feed_mm_min")))
+        })
         .filter(|&f| f > 0.0)
         .unwrap_or(5000.0);
-    let safety_cfg = state.get("safety").and_then(Value::as_object);
     let optional_stop = safety_cfg
         .and_then(|s| s.get("optional_stop"))
         .and_then(Value::as_bool)
@@ -1108,44 +1355,583 @@ fn extract_g52_shift(setup_posted: &Value) -> Option<[f64; 3]> {
     Some([round3(x), round3(y), round3(z)])
 }
 
+fn placement_center_xy(placement: &serde_json::Map<String, Value>) -> (f64, f64) {
+    if let Some(arr) = placement.get("center_mm").and_then(Value::as_array) {
+        if arr.len() >= 2 {
+            let cx = num_opt(arr.first()).unwrap_or(0.0);
+            let cy = num_opt(arr.get(1)).unwrap_or(0.0);
+            return (cx, cy);
+        }
+    }
+    (0.0, 0.0)
+}
+
 fn extract_clamps_from_placement(
     placement: &serde_json::Map<String, Value>,
     out: &mut Vec<ClearncClampSpec>,
 ) {
-    let sources: Vec<(u8, Option<&Value>)> = vec![
-        (1, placement.get("clamps")),
-        (1, placement.get("first_clamps")),
-        (2, placement.get("second_clamps")),
-    ];
-    for (stage, val) in sources {
-        let Some(arr) = val.and_then(Value::as_array) else {
-            continue;
-        };
-        for (i, c) in arr.iter().enumerate() {
-            let name = c
+    let view = placement.get("view").and_then(Value::as_object);
+    let hardware = view
+        .and_then(|v| v.get("hardware"))
+        .and_then(Value::as_object);
+    let default_strap_w = num_opt(placement.get("strap_width_mm"))
+        .or_else(|| view.and_then(|v| num_opt(v.get("strap_width_mm"))))
+        .unwrap_or(30.0);
+    let strap_thick = num_opt(placement.get("strap_thickness_mm"))
+        .or_else(|| hardware.and_then(|h| num_opt(h.get("strap_thickness_mm"))))
+        .unwrap_or(18.0);
+    let nut_h = hardware
+        .and_then(|h| num_opt(h.get("nut_height_mm")))
+        .unwrap_or(12.0);
+    let stud_proj = hardware
+        .and_then(|h| num_opt(h.get("stud_projection_mm")))
+        .unwrap_or(15.0);
+    let washer_dia = num_opt(placement.get("stud_dia_mm"))
+        .or_else(|| hardware.and_then(|h| num_opt(h.get("washer_diameter_mm"))))
+        .or_else(|| hardware.and_then(|h| num_opt(h.get("stud_diameter_mm"))))
+        .unwrap_or(22.0);
+    let default_stud_z_top = num_opt(placement.get("stud_height_mm"))
+        .or_else(|| num_opt(placement.get("stud_z_top_mm")))
+        .map(round3)
+        .unwrap_or_else(|| round3(strap_thick + nut_h + stud_proj));
+
+    // 1. Live `milling_placement` schema: `clampings: [[Clamp], ...]` (1 or 2 stages)
+    //    with `pad_mm` (`[px, py]` point OR `[x0, x1, y0, y1]` box) and `stud_mm` in table
+    //    coordinates (subtract `center_mm`).
+    if let Some(stages_arr) = placement.get("clampings").and_then(Value::as_array) {
+        let (cx, cy) = placement_center_xy(placement);
+        for (stage_idx, stage_val) in stages_arr.iter().enumerate() {
+            let Some(stage_clamps) = stage_val.as_array() else {
+                continue;
+            };
+            let stage_num = ((stage_idx + 1).min(255)) as u8;
+            for (ci, c) in stage_clamps.iter().enumerate() {
+                let pad = c.get("pad_mm").and_then(Value::as_array);
+                let stud = c.get("stud_mm").and_then(Value::as_array);
+                if let (Some(p_arr), Some(s_arr)) = (pad, stud) {
+                    if p_arr.len() >= 2 && s_arr.len() >= 2 {
+                        let sx = num_opt(s_arr.first()).unwrap_or(0.0) - cx;
+                        let sy = num_opt(s_arr.get(1)).unwrap_or(0.0) - cy;
+                        let (x_min, x_max, y_min, y_max, stud_offset) = if p_arr.len() >= 4 {
+                            // 4-element pad box `[x0, x1, y0, y1]` in table coordinates
+                            let x0 = num_opt(p_arr.first()).unwrap_or(0.0) - cx;
+                            let x1 = num_opt(p_arr.get(1)).unwrap_or(0.0) - cx;
+                            let y0 = num_opt(p_arr.get(2)).unwrap_or(0.0) - cy;
+                            let y1 = num_opt(p_arr.get(3)).unwrap_or(0.0) - cy;
+                            let px = 0.5 * (x0 + x1);
+                            let py = 0.5 * (y0 + y1);
+                            let so = (sx - px).hypot(sy - py).max(0.0);
+                            (x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1), so)
+                        } else {
+                            // Live 2-element pad point `[px, py]` + stud point `[sx, sy]`
+                            let px = num_opt(p_arr.first()).unwrap_or(0.0) - cx;
+                            let py = num_opt(p_arr.get(1)).unwrap_or(0.0) - cy;
+                            let hx = 2.0 * sx - px;
+                            let hy = 2.0 * sy - py;
+                            let strap_w = c
+                                .get("strap")
+                                .and_then(|s| num_opt(s.get("width_mm")))
+                                .unwrap_or(default_strap_w)
+                                .max(10.0);
+                            let half_w = strap_w * 0.5;
+                            let so = ((sx - px).hypot(sy - py) + half_w).max(half_w);
+                            (
+                                px.min(hx) - half_w,
+                                px.max(hx) + half_w,
+                                py.min(hy) - half_w,
+                                py.max(hy) + half_w,
+                                so,
+                            )
+                        };
+                        let edge = c.get("edge").and_then(Value::as_str).unwrap_or("clamp");
+                        let name = c
+                            .get("name")
+                            .or_else(|| c.get("label"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("clamp_s{stage_num}_{}_{}", sanitize_ident(edge), ci + 1));
+                        out.push(ClearncClampSpec {
+                            name,
+                            x_min_mm: round3(x_min),
+                            x_max_mm: round3(x_max),
+                            y_min_mm: round3(y_min),
+                            y_max_mm: round3(y_max),
+                            z_top_mm: round3(strap_thick),
+                            clamping_stage: stage_num,
+                            stud_z_top_mm: Some(default_stud_z_top),
+                            stud_offset_mm: Some(round3(stud_offset)),
+                            stud_dia_mm: Some(round3(washer_dia)),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to `view.solids` (already in setup-local workpiece-centered coordinates)
+    //    if `clampings` wasn't populated directly.
+    if out.is_empty() {
+        if let Some(solids) = view.and_then(|v| v.get("solids")).and_then(Value::as_array) {
+            let mut stud_tops_by_stage_label: HashMap<(u8, String), (f64, f64)> = HashMap::new();
+            for s in solids {
+                let skind = s.get("kind").and_then(Value::as_str).unwrap_or("");
+                if matches!(skind, "stud" | "nut") {
+                    if let Some(bx) = s.get("box").and_then(Value::as_array).filter(|b| b.len() >= 6) {
+                        let stg = s.get("clamping").and_then(Value::as_u64).unwrap_or(1).clamp(1, 255) as u8;
+                        let lbl = s.get("label").and_then(Value::as_str).unwrap_or("").to_string();
+                        let z1 = num_opt(bx.get(5)).unwrap_or(default_stud_z_top);
+                        let dia = (num_opt(bx.get(1)).unwrap_or(0.0) - num_opt(bx.get(0)).unwrap_or(0.0)).abs();
+                        stud_tops_by_stage_label
+                            .entry((stg, lbl))
+                            .and_modify(|(zt, d)| {
+                                *zt = zt.max(z1);
+                                *d = d.max(dia);
+                            })
+                            .or_insert((z1, dia));
+                    }
+                }
+            }
+            for (si, s) in solids.iter().enumerate() {
+                let skind = s.get("kind").and_then(Value::as_str).unwrap_or("");
+                if !matches!(skind, "strap" | "edge_clamp" | "angle_clamp") {
+                    continue;
+                }
+                let Some(bx) = s.get("box").and_then(Value::as_array).filter(|b| b.len() >= 6) else {
+                    continue;
+                };
+                let stg = s.get("clamping").and_then(Value::as_u64).unwrap_or(1).clamp(1, 255) as u8;
+                let lbl = s.get("label").and_then(Value::as_str).unwrap_or("").to_string();
+                let stud_info = stud_tops_by_stage_label.get(&(stg, lbl.clone())).copied();
+                let name = if lbl.is_empty() {
+                    format!("{skind}_s{stg}_{}", si + 1)
+                } else {
+                    format!("s{stg}_{}_{}", sanitize_ident(&lbl), si + 1)
+                };
+                out.push(ClearncClampSpec {
+                    name,
+                    x_min_mm: round3(num_opt(bx.first()).unwrap_or(-10.0)),
+                    x_max_mm: round3(num_opt(bx.get(1)).unwrap_or(10.0)),
+                    y_min_mm: round3(num_opt(bx.get(2)).unwrap_or(-10.0)),
+                    y_max_mm: round3(num_opt(bx.get(3)).unwrap_or(10.0)),
+                    z_top_mm: round3(num_opt(bx.get(5)).unwrap_or(strap_thick)),
+                    clamping_stage: stg,
+                    stud_z_top_mm: stud_info.map(|(zt, _)| round3(zt)),
+                    stud_offset_mm: None,
+                    stud_dia_mm: stud_info.filter(|(_, d)| *d > 1.0).map(|(_, d)| round3(d)),
+                });
+            }
+        }
+    }
+
+    // 3. Legacy simplified schema: `clamps` / `first_clamps` / `second_clamps`.
+    if out.is_empty() {
+        let sources: Vec<(u8, Option<&Value>)> = vec![
+            (1, placement.get("clamps")),
+            (1, placement.get("first_clamps")),
+            (2, placement.get("second_clamps")),
+        ];
+        for (stage, val) in sources {
+            let Some(arr) = val.and_then(Value::as_array) else {
+                continue;
+            };
+            for (i, c) in arr.iter().enumerate() {
+                let name = c
+                    .get("name")
+                    .or_else(|| c.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("clamp_s{stage}_{}", i + 1));
+                let x_min = num_opt(c.get("x_min_mm")).or_else(|| num_opt(c.get("x_min"))).unwrap_or(-10.0);
+                let x_max = num_opt(c.get("x_max_mm")).or_else(|| num_opt(c.get("x_max"))).unwrap_or(10.0);
+                let y_min = num_opt(c.get("y_min_mm")).or_else(|| num_opt(c.get("y_min"))).unwrap_or(-10.0);
+                let y_max = num_opt(c.get("y_max_mm")).or_else(|| num_opt(c.get("y_max"))).unwrap_or(10.0);
+                let z_top = num_opt(c.get("z_top_mm"))
+                    .or_else(|| num_opt(c.get("height_mm")))
+                    .unwrap_or(18.0);
+                let stud_z_top = num_opt(c.get("stud_z_top_mm")).or_else(|| num_opt(c.get("stud_z_top")));
+                let stud_offset = num_opt(c.get("stud_offset_mm")).or_else(|| num_opt(c.get("stud_offset")));
+                let stud_dia = num_opt(c.get("stud_dia_mm")).or_else(|| num_opt(c.get("stud_dia")));
+                out.push(ClearncClampSpec {
+                    name,
+                    x_min_mm: round3(x_min),
+                    x_max_mm: round3(x_max),
+                    y_min_mm: round3(y_min),
+                    y_max_mm: round3(y_max),
+                    z_top_mm: round3(z_top),
+                    clamping_stage: stage,
+                    stud_z_top_mm: stud_z_top.map(round3),
+                    stud_offset_mm: stud_offset.map(round3),
+                    stud_dia_mm: stud_dia.map(round3),
+                });
+            }
+        }
+    }
+}
+
+fn extract_edge_clamps_from_placement(
+    placement: &serde_json::Map<String, Value>,
+    stock_z: f64,
+    out: &mut Vec<ClearncClampSpec>,
+) {
+    let (cx, cy) = placement_center_xy(placement);
+    let view = placement.get("view").and_then(Value::as_object);
+    let edge_h = num_opt(placement.get("edge_height_mm"))
+        .or_else(|| view.and_then(|v| num_opt(v.get("edge_height_mm"))))
+        .unwrap_or((stock_z * 0.6).clamp(5.0, 25.0));
+    let z_top = round3((-stock_z + edge_h).max(-stock_z + 2.0));
+    let items = placement
+        .get("edge_clamps")
+        .or_else(|| view.and_then(|v| v.get("edge_clamps")))
+        .and_then(Value::as_array);
+    if let Some(arr) = items {
+        for (i, item) in arr.iter().enumerate() {
+            if let Some(bx) = item.get("box_mm").and_then(Value::as_array).filter(|b| b.len() >= 4) {
+                let kind_s = item.get("kind").and_then(Value::as_str).unwrap_or("edge_clamp");
+                let edge_s = item.get("edge").and_then(Value::as_str).unwrap_or("");
+                let name = format!("{}_{}_{}", sanitize_ident(kind_s), sanitize_ident(edge_s), i + 1);
+                out.push(ClearncClampSpec {
+                    name,
+                    x_min_mm: round3(num_opt(bx.first()).unwrap_or(0.0) - cx),
+                    x_max_mm: round3(num_opt(bx.get(1)).unwrap_or(0.0) - cx),
+                    y_min_mm: round3(num_opt(bx.get(2)).unwrap_or(0.0) - cy),
+                    y_max_mm: round3(num_opt(bx.get(3)).unwrap_or(0.0) - cy),
+                    z_top_mm: z_top,
+                    clamping_stage: 1,
+                    stud_z_top_mm: None,
+                    stud_offset_mm: None,
+                    stud_dia_mm: None,
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        extract_clamps_from_placement(placement, out);
+    }
+}
+
+fn extract_dowel_subplate_from_placement(
+    placement: &serde_json::Map<String, Value>,
+    stock_z: f64,
+    pins_out: &mut Vec<ClearncDowelPinSpec>,
+    supports_out: &mut Vec<ClearncUnderSupportSpec>,
+) {
+    let (cx, cy) = placement_center_xy(placement);
+    let view = placement.get("view").and_then(Value::as_object);
+    let dowels = placement
+        .get("dowels")
+        .or_else(|| view.and_then(|v| v.get("dowels")))
+        .and_then(Value::as_array);
+    if let Some(arr) = dowels {
+        for (i, d) in arr.iter().enumerate() {
+            let (px, py) = if let Some(c) = d.get("center_mm").and_then(Value::as_array).filter(|a| a.len() >= 2) {
+                (num_opt(c.first()).unwrap_or(0.0) - cx, num_opt(c.get(1)).unwrap_or(0.0) - cy)
+            } else {
+                (
+                    num_opt(d.get("x_mm")).or_else(|| num_opt(d.get("x"))).unwrap_or(0.0),
+                    num_opt(d.get("y_mm")).or_else(|| num_opt(d.get("y"))).unwrap_or(0.0),
+                )
+            };
+            let dia = num_opt(d.get("diameter_mm"))
+                .or_else(|| num_opt(d.get("dia_mm")))
+                .filter(|&v| v > 0.0)
+                .unwrap_or(6.0);
+            let height = num_opt(d.get("height_mm"))
+                .filter(|&v| v > 0.0)
+                .unwrap_or_else(|| (stock_z * 0.5).clamp(6.0, 14.0));
+            let name = d
                 .get("name")
-                .or_else(|| c.get("id"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("clamp_s{stage}_{}", i + 1));
-            let x_min = num_opt(c.get("x_min_mm")).or_else(|| num_opt(c.get("x_min"))).unwrap_or(-10.0);
-            let x_max = num_opt(c.get("x_max_mm")).or_else(|| num_opt(c.get("x_max"))).unwrap_or(10.0);
-            let y_min = num_opt(c.get("y_min_mm")).or_else(|| num_opt(c.get("y_min"))).unwrap_or(-10.0);
-            let y_max = num_opt(c.get("y_max_mm")).or_else(|| num_opt(c.get("y_max"))).unwrap_or(10.0);
-            let z_top = num_opt(c.get("z_top_mm"))
-                .or_else(|| num_opt(c.get("height_mm")))
-                .unwrap_or(18.0);
-            out.push(ClearncClampSpec {
+                .unwrap_or_else(|| format!("dowel_{}", i + 1));
+            pins_out.push(ClearncDowelPinSpec {
                 name,
-                x_min_mm: round3(x_min),
-                x_max_mm: round3(x_max),
-                y_min_mm: round3(y_min),
-                y_max_mm: round3(y_max),
-                z_top_mm: round3(z_top),
-                clamping_stage: stage,
+                x_mm: round3(px),
+                y_mm: round3(py),
+                dia_mm: round3(dia),
+                height_mm: round3(height),
             });
         }
     }
+    if let Some(sp) = placement
+        .get("sub_plate")
+        .or_else(|| view.and_then(|v| v.get("sub_plate")))
+        .and_then(Value::as_object)
+    {
+        if let Some(bx) = sp.get("box_mm").and_then(Value::as_array).filter(|b| b.len() >= 4) {
+            let x0 = num_opt(bx.first()).unwrap_or(0.0) - cx;
+            let x1 = num_opt(bx.get(1)).unwrap_or(0.0) - cx;
+            let y0 = num_opt(bx.get(2)).unwrap_or(0.0) - cy;
+            let y1 = num_opt(bx.get(3)).unwrap_or(0.0) - cy;
+            let sx = (x1 - x0).abs();
+            let sy = (y1 - y0).abs();
+            if sx > 1.0 && sy > 1.0 {
+                let thick = num_opt(sp.get("thickness_mm")).filter(|&v| v > 0.0).unwrap_or(25.0);
+                let spoil = num_opt(sp.get("spoil_mm")).unwrap_or(0.0).max(0.0);
+                supports_out.push(ClearncUnderSupportSpec {
+                    kind: "riser".to_string(),
+                    name: "sub_plate".to_string(),
+                    x_mm: round3(0.5 * (x0 + x1)),
+                    y_mm: round3(0.5 * (y0 + y1)),
+                    sx_mm: round3(sx),
+                    sy_mm: round3(sy),
+                    z_top_mm: round3(-stock_z - spoil),
+                    height_mm: round3(thick),
+                });
+            }
+        }
+    }
+}
+
+fn extract_angle_plate_from_placement(
+    placement: &serde_json::Map<String, Value>,
+    stock_z: f64,
+    clamps_out: &mut Vec<ClearncClampSpec>,
+) {
+    let (cx, cy) = placement_center_xy(placement);
+    let view = placement.get("view").and_then(Value::as_object);
+    if let Some(arr) = placement
+        .get("angle_clamps")
+        .or_else(|| view.and_then(|v| v.get("angle_clamps")))
+        .and_then(Value::as_array)
+    {
+        for (i, cl) in arr.iter().enumerate() {
+            if let Some(bx) = cl.get("box_mm").and_then(Value::as_array).filter(|b| b.len() >= 4) {
+                let z_top = cl
+                    .get("z_mm")
+                    .and_then(Value::as_array)
+                    .and_then(|z| num_opt(z.get(1)))
+                    .map(|z1| -stock_z + z1)
+                    .unwrap_or(15.0);
+                clamps_out.push(ClearncClampSpec {
+                    name: format!("angle_clamp_{}", i + 1),
+                    x_min_mm: round3(num_opt(bx.first()).unwrap_or(0.0) - cx),
+                    x_max_mm: round3(num_opt(bx.get(1)).unwrap_or(0.0) - cx),
+                    y_min_mm: round3(num_opt(bx.get(2)).unwrap_or(0.0) - cy),
+                    y_max_mm: round3(num_opt(bx.get(3)).unwrap_or(0.0) - cy),
+                    z_top_mm: round3(z_top),
+                    clamping_stage: 1,
+                    stud_z_top_mm: None,
+                    stud_offset_mm: None,
+                    stud_dia_mm: None,
+                });
+            }
+        }
+    }
+    if let Some(arr) = placement
+        .get("angle_plates")
+        .or_else(|| view.and_then(|v| v.get("angle_plates")))
+        .and_then(Value::as_array)
+    {
+        for (i, pl) in arr.iter().enumerate() {
+            if let Some(bx) = pl.get("box_mm").and_then(Value::as_array).filter(|b| b.len() >= 4) {
+                let h = num_opt(pl.get("height_mm")).unwrap_or(stock_z);
+                let z_top = round3(-stock_z + h);
+                clamps_out.push(ClearncClampSpec {
+                    name: format!("angle_plate_{}", i + 1),
+                    x_min_mm: round3(num_opt(bx.first()).unwrap_or(0.0) - cx),
+                    x_max_mm: round3(num_opt(bx.get(1)).unwrap_or(0.0) - cx),
+                    y_min_mm: round3(num_opt(bx.get(2)).unwrap_or(0.0) - cy),
+                    y_max_mm: round3(num_opt(bx.get(3)).unwrap_or(0.0) - cy),
+                    z_top_mm: z_top,
+                    clamping_stage: 1,
+                    stud_z_top_mm: None,
+                    stud_offset_mm: None,
+                    stud_dia_mm: None,
+                });
+            }
+        }
+    }
+}
+
+fn extract_under_supports_from_placement(
+    placement: &serde_json::Map<String, Value>,
+    stock_x: f64,
+    stock_y: f64,
+    stock_z: f64,
+    out: &mut Vec<ClearncUnderSupportSpec>,
+) {
+    let parse_list = |kind: &str, arr: &[Value], out: &mut Vec<ClearncUnderSupportSpec>| {
+        for (i, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else { continue };
+            let (cx, cy) = if let Some(c) = obj.get("center_mm").or_else(|| obj.get("center")).and_then(Value::as_array).filter(|a| a.len() >= 2) {
+                (num_opt(c.first()).unwrap_or(0.0), num_opt(c.get(1)).unwrap_or(0.0))
+            } else if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+                num_opt(obj.get("x_min_mm")),
+                num_opt(obj.get("x_max_mm")),
+                num_opt(obj.get("y_min_mm")),
+                num_opt(obj.get("y_max_mm")),
+            ) {
+                (0.5 * (x0 + x1), 0.5 * (y0 + y1))
+            } else {
+                (
+                    num_opt(obj.get("x_mm")).or_else(|| num_opt(obj.get("x"))).unwrap_or(0.0),
+                    num_opt(obj.get("y_mm")).or_else(|| num_opt(obj.get("y"))).unwrap_or(0.0),
+                )
+            };
+            let (sx, sy) = if let Some(sz) = obj.get("size_mm").or_else(|| obj.get("size")).and_then(Value::as_array).filter(|a| a.len() >= 2) {
+                (num_opt(sz.first()).unwrap_or(0.0), num_opt(sz.get(1)).unwrap_or(0.0))
+            } else if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+                num_opt(obj.get("x_min_mm")),
+                num_opt(obj.get("x_max_mm")),
+                num_opt(obj.get("y_min_mm")),
+                num_opt(obj.get("y_max_mm")),
+            ) {
+                ((x1 - x0).abs(), (y1 - y0).abs())
+            } else {
+                (
+                    num_opt(obj.get("width_mm")).or_else(|| num_opt(obj.get("width"))).unwrap_or(0.0),
+                    num_opt(obj.get("length_mm")).or_else(|| num_opt(obj.get("length"))).unwrap_or(0.0),
+                )
+            };
+            if sx <= 0.5 || sy <= 0.5 {
+                continue;
+            }
+            let z_top = num_opt(obj.get("z_top_mm"))
+                .or_else(|| num_opt(obj.get("z_top")))
+                .unwrap_or(-stock_z);
+            let height = num_opt(obj.get("height_mm"))
+                .or_else(|| num_opt(obj.get("height")))
+                .filter(|&v| v > 0.5)
+                .unwrap_or(25.0);
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{kind}_{}", i + 1));
+            out.push(ClearncUnderSupportSpec {
+                kind: kind.to_string(),
+                name,
+                x_mm: round3(cx),
+                y_mm: round3(cy),
+                sx_mm: round3(sx),
+                sy_mm: round3(sy),
+                z_top_mm: round3(z_top),
+                height_mm: round3(height),
+            });
+        }
+    };
+
+    for (key, kind) in [("parallels", "parallel"), ("risers", "riser"), ("supports", "support")] {
+        if let Some(arr) = placement.get(key).and_then(Value::as_array) {
+            parse_list(kind, arr, out);
+        }
+    }
+
+    // When a strap-clamp placement specifies scalar `parallels_mm` (riser lift from `z_stack`),
+    // synthesize a pair of matched 3D parallel bars under the outer Y edges of the workpiece so
+    // ClearNC enforces breakthrough & clamping-over-air checks (`CNC-M23` / `CNC-M24`) cleanly.
+    let holding = placement.get("holding").and_then(Value::as_str).unwrap_or("");
+    if out.is_empty() && matches!(holding, "clamps" | "strap_clamps" | "fixture" | "fixture_plate") {
+        if let Some(par_h) = num_opt(placement.get("parallels_mm")).filter(|&h| h >= 5.0) {
+            let bar_w = (stock_y * 0.18).clamp(10.0, 25.0);
+            let bar_len = (stock_x * 0.90).max(20.0);
+            let y_off = (stock_y * 0.5 - bar_w * 0.5).max(bar_w);
+            out.push(ClearncUnderSupportSpec {
+                kind: "parallel".to_string(),
+                name: "parallel_front".to_string(),
+                x_mm: 0.0,
+                y_mm: round3(-y_off),
+                sx_mm: round3(bar_len),
+                sy_mm: round3(bar_w),
+                z_top_mm: round3(-stock_z),
+                height_mm: round3(par_h),
+            });
+            out.push(ClearncUnderSupportSpec {
+                kind: "parallel".to_string(),
+                name: "parallel_rear".to_string(),
+                x_mm: 0.0,
+                y_mm: round3(y_off),
+                sx_mm: round3(bar_len),
+                sy_mm: round3(bar_w),
+                z_top_mm: round3(-stock_z),
+                height_mm: round3(par_h),
+            });
+        }
+    }
+}
+
+fn extract_soft_jaw_spec_from_placement(
+    placement: &serde_json::Map<String, Value>,
+    setup_posted: &Value,
+    stock_x: f64,
+    stock_y: f64,
+    stock_z: f64,
+) -> Option<ClearncSoftJawSpec> {
+    let sj_obj = placement
+        .get("soft_jaws")
+        .and_then(Value::as_object)
+        .or_else(|| {
+            placement
+                .get("view")
+                .and_then(|v| v.get("soft_jaws"))
+                .and_then(Value::as_object)
+        });
+    let pocket_plan = sj_obj.and_then(|s| s.get("pocket")).and_then(Value::as_object);
+    let depth = sj_obj
+        .and_then(|s| num_opt(s.get("pocket_depth_mm")))
+        .or_else(|| pocket_plan.and_then(|pp| num_opt(pp.get("depth_mm"))))
+        .or_else(|| {
+            setup_posted
+                .get("jaw_pocket")
+                .and_then(|jp| num_opt(jp.get("depth_mm")))
+        })
+        .or_else(|| num_opt(placement.get("grip_mm")))
+        .filter(|&d| d > 0.5)
+        .unwrap_or_else(|| (stock_z * 0.25).clamp(3.0, 10.0));
+
+    let pocket_size = sj_obj
+        .and_then(|s| s.get("pocket_mm").or_else(|| s.get("pocket_size_mm")))
+        .or_else(|| pocket_plan.and_then(|pp| pp.get("pocket_size_mm")))
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 2)
+        .and_then(|a| Some([num_opt(a.first())?, num_opt(a.get(1))?]))
+        .filter(|&[w, h]| w > 1.0 && h > 1.0);
+
+    let mut contour_pts = Vec::new();
+    if let Some(arr) = pocket_plan.and_then(|pp| pp.get("outline_mm")).and_then(Value::as_array) {
+        let (ox, oy) = pocket_plan
+            .and_then(|pp| pp.get("offset_mm"))
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .map(|a| (num_opt(a.first()).unwrap_or(0.0), num_opt(a.get(1)).unwrap_or(0.0)))
+            .unwrap_or((0.0, 0.0));
+        for p in arr {
+            if let Some(xy) = p.as_array().filter(|a| a.len() >= 2) {
+                if let (Some(x), Some(y)) = (num_opt(xy.first()), num_opt(xy.get(1))) {
+                    contour_pts.push([round3(x + ox), round3(y + oy)]);
+                }
+            }
+        }
+    }
+
+    let explicit_shape = sj_obj
+        .and_then(|s| s.get("pocket_shape"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let pocket_shape = explicit_shape.or_else(|| {
+        if contour_pts.len() >= 3 && contour_pts.len() != 4 {
+            Some("custom".to_string())
+        } else if pocket_size.is_some() || (stock_x > 1.0 && stock_y > 1.0) {
+            Some("rect".to_string())
+        } else {
+            None
+        }
+    });
+
+    let soft_jaw_tool = pocket_plan
+        .and_then(|pp| pp.get("tool"))
+        .and_then(|t| t.get("catalog_id").or_else(|| t.get("assembly_id")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    Some(ClearncSoftJawSpec {
+        pocket_shape,
+        pocket_depth_mm: round3(depth),
+        pocket_size_mm: pocket_size,
+        soft_jaw_tool,
+        contour_pts,
+    })
 }
 
 fn extract_lathe_turret_stations(request: &Value) -> HashMap<String, usize> {
@@ -1480,6 +2266,19 @@ fn normalize_mill_depth_ref(raw: &str) -> Option<String> {
     }
 }
 
+fn normalize_mill_coolant_type(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "tsc" | "through_spindle" | "through_tool" | "internal" => {
+            Some("through_spindle".to_string())
+        }
+        "flood" | "external" => Some("flood".to_string()),
+        "mist" | "mql" => Some("mist".to_string()),
+        "air" | "air_blast" => Some("air".to_string()),
+        "dry" | "off" | "none" => Some("dry".to_string()),
+        _ => None,
+    }
+}
+
 fn extract_snapshot_tools_by_id<'a>(
     state: &'a Value,
 ) -> HashMap<String, &'a serde_json::Map<String, Value>> {
@@ -1506,6 +2305,7 @@ fn extract_snapshot_tools_by_id<'a>(
     }
 
     let mut map: HashMap<String, &'a serde_json::Map<String, Value>> = HashMap::new();
+    collect_from(&mut map, state.get("plan_cutters").and_then(Value::as_array));
     collect_from(
         &mut map,
         state
@@ -1524,6 +2324,13 @@ fn extract_snapshot_tools_by_id<'a>(
             );
         }
     }
+    collect_from(
+        &mut map,
+        state
+            .get("store")
+            .and_then(|s| s.get("cutters"))
+            .and_then(Value::as_array),
+    );
     map
 }
 
@@ -1531,24 +2338,63 @@ fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {
     let cat = category.to_ascii_lowercase();
     let op = op_type.to_ascii_lowercase();
     let lbl = label.to_ascii_lowercase();
-    if cat.contains("thread_mill")
+    if cat.contains("touch_probe") || cat == "probe" || lbl.contains("touch probe") || lbl.contains("touch_probe") {
+        "touch_probe".to_string()
+    } else if cat.contains("thread_mill")
         || cat.contains("threadmill")
         || op.contains("thread_mill")
         || lbl.contains("thread mill")
         || lbl.contains("thread_mill")
     {
         "thread_mill".to_string()
+    } else if cat.contains("t_slot")
+        || cat.contains("tslot")
+        || cat.contains("keyseat")
+        || op.contains("t_slot")
+        || lbl.contains("t-slot")
+        || lbl.contains("t_slot")
+        || lbl.contains("keyseat")
+    {
+        "t_slot_cutter".to_string()
+    } else if cat.contains("engrav") || op.contains("engrav") || lbl.contains("engrav") {
+        "engraver".to_string()
+    } else if cat.contains("u_drill")
+        || cat.contains("udrill")
+        || cat.contains("indexable_drill")
+        || lbl.contains("u-drill")
+        || lbl.contains("u_drill")
+        || lbl.contains("udrill")
+        || lbl.contains("indexable drill")
+    {
+        "u_drill".to_string()
+    } else if cat.contains("bull_nose")
+        || cat.contains("bullnose")
+        || cat.contains("corner_radius_end_mill")
+        || cat.contains("torus")
+        || lbl.contains("bull nose")
+        || lbl.contains("bullnose")
+        || lbl.contains("bull_nose")
+    {
+        "bull_nose_end_mill".to_string()
     } else if cat.contains("ball") || lbl.contains("ball") || op.contains("surface_finish") {
         "ball_end_mill".to_string()
-    } else if cat.contains("face") {
+    } else if cat.contains("face") || cat.contains("shell_mill") || cat.contains("fly_cutter") {
         "face_mill".to_string()
+    } else if cat.contains("center_drill")
+        || cat.contains("centre_drill")
+        || op.contains("center_drill")
+        || op.contains("centre_drill")
+        || lbl.contains("center drill")
+        || lbl.contains("centre drill")
+    {
+        "center_drill".to_string()
     } else if cat.contains("spot") || op.contains("spot") {
         "spot_drill".to_string()
     } else if cat.contains("tap") || op.contains("tap") {
         "tap".to_string()
     } else if cat.contains("ream") || op.contains("ream") {
         "reamer".to_string()
-    } else if cat.contains("chamfer") || lbl.contains("chamfer") {
+    } else if cat.contains("chamfer") || lbl.contains("chamfer") || cat.contains("countersink") {
         "chamfer_mill".to_string()
     } else if cat.contains("corner_round") || lbl.contains("corner round") {
         "corner_rounding_mill".to_string()
@@ -1599,9 +2445,10 @@ fn map_lathe_tool_type(role: &str) -> String {
 fn default_flutes(tool_type: &str) -> u32 {
     match tool_type {
         "face_mill" => 5,
+        "t_slot_cutter" | "keyseat_cutter" | "reamer" => 6,
         "thread_mill" => 3,
-        "twist_drill" | "spot_drill" | "ball_end_mill" => 2,
-        "reamer" => 6,
+        "twist_drill" | "spot_drill" | "center_drill" | "u_drill" | "ball_end_mill" => 2,
+        "engraver" | "touch_probe" => 1,
         _ => 4,
     }
 }
@@ -2038,5 +2885,155 @@ mod tests {
         let safety = adapt_milling_safety(&state, &wh, 0.0);
         assert!(safety.optional_stop);
         assert_eq!(safety.max_drill_tip_z_mm, Some(-24.5));
+    }
+
+    #[test]
+    fn adapts_live_milling_placement_two_stage_clampings_soft_jaws_subplate_angle_fixture() {
+        // 1. Live 2-stage strap clamps with pad_mm, stud_mm, center_mm, parallels_mm
+        let setup_clamps = json!({
+            "work_offset": "G54",
+            "stock_size_mm": { "x": 200.0, "y": 120.0, "z": 25.0 }
+        });
+        let placement_2stage = json!({
+            "holding": "clamps",
+            "center_mm": [100.0, 60.0],
+            "parallels_mm": 20.0,
+            "strap_thickness_mm": 16.0,
+            "stud_height_mm": 45.0,
+            "stud_dia_mm": 20.0,
+            "clampings": [
+                [
+                    {
+                        "label": "left_s1",
+                        "edge": "-x",
+                        "pad_mm": [0.0, 18.0, 40.0, 80.0],
+                        "stud_mm": [-20.0, 60.0]
+                    },
+                    {
+                        "label": "right_s1",
+                        "edge": "+x",
+                        "pad_mm": [182.0, 200.0, 40.0, 80.0],
+                        "stud_mm": [220.0, 60.0]
+                    }
+                ],
+                [
+                    {
+                        "label": "front_s2",
+                        "edge": "-y",
+                        "pad_mm": [80.0, 120.0, 0.0, 18.0],
+                        "stud_mm": [100.0, -20.0]
+                    },
+                    {
+                        "label": "rear_s2",
+                        "edge": "+y",
+                        "pad_mm": [80.0, 120.0, 102.0, 120.0],
+                        "stud_mm": [100.0, 140.0]
+                    }
+                ]
+            ]
+        });
+        let wh_2s = adapt_milling_workholding(&setup_clamps, Some(&placement_2stage), true, 0);
+        assert_eq!(wh_2s.kind, "strap_clamps");
+        assert_eq!(wh_2s.clamps.len(), 4);
+        assert_eq!(wh_2s.clamps.iter().filter(|c| c.clamping_stage == 1).count(), 2);
+        assert_eq!(wh_2s.clamps.iter().filter(|c| c.clamping_stage == 2).count(), 2);
+        assert!((wh_2s.clamps[0].x_min_mm - (-100.0)).abs() < 0.01);
+        assert_eq!(wh_2s.clamps[0].stud_z_top_mm, Some(45.0));
+        assert_eq!(wh_2s.clamps[0].stud_dia_mm, Some(20.0));
+        assert!(wh_2s.clamps[0].stud_offset_mm.is_some());
+        assert!(!wh_2s.under_supports.is_empty());
+        assert_eq!(wh_2s.under_supports[0].kind, "parallel");
+
+        // Safety retract_z must clear protruding stud_z_top_mm (45.0 + 10.0 = 55.0)
+        // and honor explicit setup.safety.clearance_z_mm
+        let state_safety = json!({
+            "safety": { "clearance_z_mm": 3.5 },
+            "values": { "max_spindle_rpm": 12000 }
+        });
+        let safety = adapt_milling_safety(&state_safety, &wh_2s, 10.0);
+        assert!(safety.retract_z_mm >= 55.0, "got {}", safety.retract_z_mm);
+        assert!((safety.clearance_z_mm - 3.5).abs() < 1e-6);
+
+        // 2. Native soft_jaws (NOT downgraded to vise!)
+        let placement_sj = json!({
+            "holding": "soft_jaws",
+            "grip_mm": 6.0,
+            "soft_jaws": {
+                "pocket_depth_mm": 5.5,
+                "pocket_shape": "rect",
+                "pocket_size_mm": [80.0, 50.0]
+            }
+        });
+        let wh_sj = adapt_milling_workholding(&setup_clamps, Some(&placement_sj), false, 1);
+        assert_eq!(wh_sj.kind, "soft_jaws");
+        let sj = wh_sj.soft_jaw_spec.as_ref().expect("soft_jaw_spec");
+        assert!((sj.pocket_depth_mm - 5.5).abs() < 1e-3);
+        assert_eq!(sj.pocket_size_mm, Some([80.0, 50.0]));
+
+        // 3. Dowel subplate
+        let placement_sp = json!({
+            "holding": "sub_plate",
+            "center_mm": [50.0, 40.0],
+            "dowels": [
+                { "name": "pin_a", "center_mm": [20.0, 40.0], "diameter_mm": 8.0, "height_mm": 12.0 },
+                { "name": "pin_b", "center_mm": [80.0, 40.0], "diameter_mm": 8.0, "height_mm": 12.0 }
+            ],
+            "sub_plate": { "box_mm": [0.0, 100.0, 0.0, 80.0], "thickness_mm": 25.0 }
+        });
+        let wh_sp = adapt_milling_workholding(&setup_clamps, Some(&placement_sp), false, 0);
+        assert_eq!(wh_sp.kind, "dowel_subplate");
+        assert_eq!(wh_sp.dowel_pins.len(), 2);
+        assert!((wh_sp.dowel_pins[0].x_mm - (-30.0)).abs() < 0.01);
+        assert!(wh_sp.under_supports.iter().any(|s| s.kind == "riser" && s.name == "sub_plate"));
+
+        // 4. Angle plate & fixture plate
+        let wh_ap = adapt_milling_workholding(&setup_clamps, Some(&json!({ "holding": "angle_plate" })), false, 0);
+        assert_eq!(wh_ap.kind, "angle_plate");
+        let wh_fp = adapt_milling_workholding(&setup_clamps, Some(&json!({ "holding": "fixture" })), false, 0);
+        assert_eq!(wh_fp.kind, "fixture_plate");
+    }
+
+    #[test]
+    fn maps_extended_milling_tool_types_and_coolant_metadata() {
+        let program = json!({
+            "operations": [
+                {
+                    "operation_type": "pocket",
+                    "toolpaths": [
+                        {
+                            "tool": { "catalog_id": "BN-10", "tool_type": "bull_nose_end_mill", "diameter_mm": 10.0, "corner_radius_mm": 1.0, "flute_length_mm": 22.0, "reach_mm": 40.0, "coolant_type": "tsc" }
+                        },
+                        {
+                            "tool": { "catalog_id": "UD-20", "tool_type": "u_drill", "diameter_mm": 20.0, "flute_length_mm": 60.0, "reach_mm": 70.0, "coolant_type": "through_spindle" }
+                        },
+                        {
+                            "tool": { "catalog_id": "TS-18", "tool_type": "t_slot_cutter", "diameter_mm": 18.0, "cut_width_mm": 6.0, "neck_dia_mm": 8.0, "flute_length_mm": 6.0, "reach_mm": 35.0 }
+                        },
+                        {
+                            "tool": { "catalog_id": "ENG-1", "tool_type": "engraver", "diameter_mm": 3.0, "tip_angle_deg": 60.0, "flute_length_mm": 8.0, "reach_mm": 25.0 }
+                        },
+                        {
+                            "tool": { "catalog_id": "CD-3", "tool_type": "center_drill", "diameter_mm": 3.15, "body_dia_mm": 8.0, "pilot_len_mm": 3.5, "flute_length_mm": 10.0, "reach_mm": 30.0 }
+                        },
+                        {
+                            "tool": { "catalog_id": "PRB-6", "tool_type": "touch_probe", "diameter_mm": 6.0, "reach_mm": 50.0 }
+                        }
+                    ]
+                }
+            ]
+        });
+        let (tools, _) = adapt_milling_tooling(&program, &json!({}), &json!({})).expect("adapt extended tools");
+        assert_eq!(tools.len(), 6);
+        assert_eq!(tools[0].clearnc_type, "bull_nose_end_mill");
+        assert_eq!(tools[0].corner_rad_mm, Some(1.0));
+        assert_eq!(tools[0].coolant_type.as_deref(), Some("through_spindle"));
+        assert_eq!(tools[1].clearnc_type, "u_drill");
+        assert_eq!(tools[2].clearnc_type, "t_slot_cutter");
+        assert_eq!(tools[2].cut_width_mm, Some(6.0));
+        assert_eq!(tools[3].clearnc_type, "engraver");
+        assert_eq!(tools[4].clearnc_type, "center_drill");
+        assert_eq!(tools[4].body_dia_mm, Some(8.0));
+        assert_eq!(tools[4].pilot_len_mm, Some(3.5));
+        assert_eq!(tools[5].clearnc_type, "touch_probe");
     }
 }
