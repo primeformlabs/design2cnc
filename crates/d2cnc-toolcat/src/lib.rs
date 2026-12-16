@@ -183,3 +183,79 @@ pub fn select(machines: Option<&str>, families_filter: Option<&[String]>) -> Val
     out.insert("rows".to_string(), Value::Array(rows));
     Value::Object(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ball_end_mill_catalog_includes_standard_and_long_neck_4d_6d() {
+        let rows = data::all_rows().expect("all_rows");
+        let balls: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r.get("family").and_then(Value::as_str) == Some("ball_end_mill"))
+            .collect();
+
+        // 11 standard 2D stub rows (D1..D20) + 8 diameters (D2..D12) * 2 long-neck reaches (4D, 6D) = 27
+        assert_eq!(balls.len(), 27, "expected 11 standard + 16 long-neck ball end mills");
+
+        for d in [1_i64, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20] {
+            let std_id = format!("ball_end_mill:2f-{d}");
+            let std_row = balls
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(std_id.as_str()))
+                .unwrap_or_else(|| panic!("missing standard row {std_id}"));
+            let sp = &std_row["params"];
+            assert_eq!(sp["diameter_mm"].as_i64(), Some(d));
+            assert_eq!(sp["reach_mm"].as_i64(), Some(2 * d));
+            assert!(
+                std_row["material_groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|g| g.as_str() == Some("N")),
+                "{std_id} must support non-ferrous ISO group N (aluminum)"
+            );
+        }
+
+        for d in [2_i64, 3, 4, 5, 6, 8, 10, 12] {
+            let std_price = balls
+                .iter()
+                .find(|r| r["id"] == format!("ball_end_mill:2f-{d}"))
+                .unwrap()["price_inr"]
+                .as_f64()
+                .unwrap();
+            let mut prev_price = std_price;
+            for mult in [4_i64, 6] {
+                let id = format!("ball_end_mill:long-neck-{d}-{mult}d");
+                let row = balls
+                    .iter()
+                    .find(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    .unwrap_or_else(|| panic!("missing long-neck row {id}"));
+                let p = &row["params"];
+                assert_eq!(p["diameter_mm"].as_i64(), Some(d));
+                assert_eq!(p["flutes"].as_i64(), Some(2));
+                assert_eq!(p["reach_mm"].as_i64(), Some(mult * d));
+                assert_eq!(p["overall_length_mm"].as_i64(), Some(mult * d + 50));
+                assert!(
+                    p["neck_diameter_mm"].as_f64().unwrap() < d as f64,
+                    "{id} must have a relieved neck smaller than diameter"
+                );
+                assert!(
+                    row["material_groups"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|g| g.as_str() == Some("N")),
+                    "{id} must include ISO group N for aluminium mould cavities"
+                );
+                let price = row["price_inr"].as_f64().unwrap();
+                assert!(
+                    price > prev_price,
+                    "{id} price ({price}) must exceed shorter reach price ({prev_price})"
+                );
+                prev_price = price;
+            }
+        }
+    }
+}

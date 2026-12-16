@@ -30,6 +30,7 @@ pub const CLEAR_MM: f64 = 0.05;
 pub const FACING: f64 = -1e-3;
 pub const FLAT_CURVATURE: f64 = 1e-4;
 pub const HOLDER_CLEARANCE_MM: f64 = 2.0;
+pub const SHANK_CLEARANCE_MM: f64 = 0.5;
 pub const SCALLOP_MM: f64 = 0.0125;
 pub const MESH_SHARE: f64 = 0.25;
 pub const MESH_ANGLE: f64 = 0.35;
@@ -82,6 +83,23 @@ fn or_num(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         Some(x) if x != 0.0 => Some(x),
         _ => b,
     }
+}
+
+/// Unwrap periodic parameter `val` to the closest periodic image of `anchor` modulo `period`,
+/// preventing triangle UV centroids across a `0 / 2π` seam from jumping to the opposite side.
+pub fn unwrap_periodic(val: f64, anchor: f64, period: Option<f64>) -> f64 {
+    let Some(p) = period.filter(|p| p.is_finite() && *p > 0.0) else {
+        return val;
+    };
+    let half = 0.5 * p;
+    let mut d = val - anchor;
+    while d > half {
+        d -= p;
+    }
+    while d < -half {
+        d += p;
+    }
+    anchor + d
 }
 
 /// `np.unique(np.linspace(0, count - 1, min(count, limit)).round().astype(int))`.
@@ -190,6 +208,57 @@ pub fn _holder_radius(cutters: &[Value], radius: f64) -> f64 {
     diameters.iter().copied().fold(diameters[0], py_max2) / 2.0
 }
 
+/// Conservative shank radius for a ball end mill of cutting radius `radius` (matches DIN 6527
+/// stepped shanks: Ø4 shank for D < 4, Ø6 shank for 4 <= D <= 6, straight shank D for D > 6).
+pub fn assumed_shank_radius(radius: f64) -> f64 {
+    let d = 2.0 * radius;
+    let shank_d = if d < 4.0 {
+        4.0
+    } else if d <= 6.0 {
+        6.0
+    } else {
+        d
+    };
+    py_max2(shank_d / 2.0, radius)
+}
+
+/// Largest shank radius among the ball cutters at `radius`, falling back to [`assumed_shank_radius`].
+pub fn _shank_radius(cutters: &[Value], radius: f64) -> f64 {
+    let radii: Vec<f64> = cutters
+        .iter()
+        .map(|cutter| match _number(get(cutter, "shank_diameter_mm")) {
+            Some(x) if x > 0.0 => py_max2(x / 2.0, radius),
+            _ => assumed_shank_radius(radius),
+        })
+        .collect();
+    let radii = if radii.is_empty() { vec![assumed_shank_radius(radius)] } else { radii };
+    radii.iter().copied().fold(radii[0], py_max2)
+}
+
+/// Local flute / relieved-neck reach of a ball end mill (`reach_mm`, falling back to `flute_mm`).
+pub fn cutter_reach_mm(cutter: &Value) -> f64 {
+    or_num(or_num(_number(get(cutter, "reach_mm")), _number(get(cutter, "flute_mm"))), Some(0.0)).unwrap_or(0.0)
+}
+
+/// Allowable holder-to-tip stickout of a ball end mill: explicit `stickout_mm` / `projection_mm`,
+/// else `overall_length_mm` minus standard ER collet grip, else `cutter_reach_mm(cutter)`.
+pub fn cutter_stickout_mm(cutter: &Value) -> f64 {
+    if let Some(stickout) = or_num(_number(get(cutter, "stickout_mm")), _number(get(cutter, "projection_mm"))) {
+        return stickout;
+    }
+    if let Some(oal) = _number(get(cutter, "overall_length_mm")) {
+        let grip = crate::milling_job_tooling::ASSUMED_GRIP_MM
+            .iter()
+            .find(|(k, _)| *k == crate::milling_job_tooling::ER_HOLDER)
+            .map(|(_, v)| *v)
+            .unwrap_or(30.0);
+        if oal > grip {
+            return oal - grip;
+        }
+    }
+    cutter_reach_mm(cutter)
+}
+
 /// One face record of `_Mesh` (the Python dict `{"face", "area", "triangulation", "location", "nodes", ...}`).
 #[derive(Clone)]
 pub struct MeshFace {
@@ -201,6 +270,10 @@ pub struct MeshFace {
     pub has_uv: bool,
     /// The UV node of each node (when `has_uv`).
     pub uv_nodes: Vec<[f64; 2]>,
+    /// Periodic surface parameter periods `(UPeriod, VPeriod)` when periodic, so triangle UV
+    /// centroids unwrap cleanly across `0 / 2π` seams without jumping to the opposite side.
+    pub u_period: Option<f64>,
+    pub v_period: Option<f64>,
     /// `None` when the face has no triangulation (the Python record has no "nodes").
     pub nodes: Option<Vec<Vec3>>,
     pub boundary: Vec<usize>,
@@ -277,12 +350,21 @@ mod occt_mesh {
             let triangulation = occ(BRep_Tool::Triangulation(item, &mut location))?;
             let mut props = GProp_GProps::new();
             occ(brepgprop::SurfaceProperties(item, &mut props))?;
+            let (u_period, v_period) = match occ(BRepAdaptor_Surface::new(item)) {
+                Ok(adaptor) => (
+                    if adaptor.IsUPeriodic() { adaptor.UPeriod().ok().filter(|p| p.is_finite() && *p > 0.0) } else { None },
+                    if adaptor.IsVPeriodic() { adaptor.VPeriod().ok().filter(|p| p.is_finite() && *p > 0.0) } else { None },
+                ),
+                Err(_) => (None, None),
+            };
             let mut record = MeshFace {
                 face: face.clone(),
                 area: props.Mass(),
                 triangulated: triangulation.is_some(),
                 has_uv: false,
                 uv_nodes: vec![],
+                u_period,
+                v_period,
                 nodes: None,
                 boundary: vec![],
                 triangles: None,
@@ -397,8 +479,14 @@ impl _Mesh {
             chosen.iter().map(|&index| (record.uv_nodes[index], Some(nodes[index]))).collect();
         for &index in &inner {
             let corners: Vec<[f64; 2]> = triangles[index].iter().map(|&node| record.uv_nodes[node]).collect();
-            let su = ((0.0 + corners[0][0]) + corners[1][0]) + corners[2][0];
-            let sv = ((0.0 + corners[0][1]) + corners[1][1]) + corners[2][1];
+            let u0 = corners[0][0];
+            let v0 = corners[0][1];
+            let u1 = unwrap_periodic(corners[1][0], u0, record.u_period);
+            let v1 = unwrap_periodic(corners[1][1], v0, record.v_period);
+            let u2 = unwrap_periodic(corners[2][0], u0, record.u_period);
+            let v2 = unwrap_periodic(corners[2][1], v0, record.v_period);
+            let su = ((0.0 + u0) + u1) + u2;
+            let sv = ((0.0 + v0) + v1) + v2;
             params.push(([su / 3.0, sv / 3.0], None));
         }
         let (mut points, mut outward, mut concave, mut min_abs_curvature) =
@@ -605,7 +693,6 @@ pub struct _HeightMap {
     pub heights: Grid,
     pub cell: f64,
     pub coarse: Grid,
-    pub top_z: f64,
     _filtered: RefCell<HashMap<((i64, i64), bool), Rc<Grid>>>,
 }
 
@@ -616,14 +703,9 @@ impl _HeightMap {
         let rows = heights.rows.div_ceil(block) * block;
         let cols = heights.cols.div_ceil(block) * block;
         let mut padded = Grid::full(rows, cols, f64::NEG_INFINITY);
-        let mut top_z = f64::NEG_INFINITY;
         for r in 0..heights.rows {
             for c in 0..heights.cols {
-                let h = heights.at(r, c);
-                padded.data[r * cols + c] = h;
-                if h.is_finite() && h > top_z {
-                    top_z = h;
-                }
+                padded.data[r * cols + c] = heights.at(r, c);
             }
         }
         let mut coarse = Grid::full(rows / block, cols / block, f64::NEG_INFINITY);
@@ -633,7 +715,7 @@ impl _HeightMap {
                 coarse.data[slot] = np_max2(coarse.data[slot], padded.at(r, c));
             }
         }
-        _HeightMap { axes, origin, heights, cell, coarse, top_z, _filtered: RefCell::new(HashMap::new()) }
+        _HeightMap { axes, origin, heights, cell, coarse, _filtered: RefCell::new(HashMap::new()) }
     }
 
     // py: backend/app/services/milling_surface_finish.py::_HeightMap._window @ 6603b265ef7c
@@ -678,6 +760,34 @@ impl _HeightMap {
         let mut values = vec![f64::NEG_INFINITY; centres.len()];
         for half in shapes {
             let grid = self._window(half, coarse);
+            for (i, (b0, b1)) in base.iter().enumerate() {
+                let (i0, i1) = (b0 + half.0, b1 + half.1);
+                if i0 >= 0 && i1 >= 0 && (i0 as usize) < grid.rows && (i1 as usize) < grid.cols {
+                    values[i] = np_max2(values[i], grid.at(i0 as usize, i1 as usize));
+                }
+            }
+        }
+        values
+    }
+
+    /// Conservative fine-grid maximum height within Euclidean distance `<= radius` of each centre.
+    /// Uses 3 covering rectangles (an octagon superset of the circle) on `self.heights` at full
+    /// `self.cell` resolution so every adjacent cavity/wall within the cutter/shank footprint is
+    /// detected without `coarse`-block (4×cell) smearing.
+    pub fn highest_footprint(&self, centres: &[[f64; 2]], radius: f64) -> Vec<f64> {
+        let cell = self.cell;
+        let r = py_max2(radius, 0.0);
+        let full = (r / cell).ceil() as i64;
+        let mid = (r * 0.9239 / cell).ceil() as i64;
+        let narrow = (r * 0.3827 / cell).ceil() as i64;
+        let shapes: [(i64, i64); 3] = [(mid, mid), (full, narrow), (narrow, full)];
+        let base: Vec<(i64, i64)> = centres
+            .iter()
+            .map(|c| (((c[0] - self.origin[0]) / cell).floor() as i64, ((c[1] - self.origin[1]) / cell).floor() as i64))
+            .collect();
+        let mut values = vec![f64::NEG_INFINITY; centres.len()];
+        for half in shapes {
+            let grid = self._window(half, false);
             for (i, (b0, b1)) in base.iter().enumerate() {
                 let (i0, i1) = (b0 + half.0, b1 + half.1);
                 if i0 >= 0 && i1 >= 0 && (i0 as usize) < grid.rows && (i1 as usize) < grid.cols {
@@ -848,7 +958,10 @@ pub fn match_faces(mesh: &_Mesh, faces: &[Value]) -> ScResult<IndexMap<String, u
 pub struct RadiusRow {
     pub radius_mm: f64,
     pub reached: Vec<bool>,
+    /// Local flute/neck reach required within the cutter/shank footprint around the face.
     pub reach_mm: Option<f64>,
+    /// Total holder-to-tip clearance stickout required within `holder_radius + HOLDER_CLEARANCE_MM`.
+    pub stickout_mm: Option<f64>,
     pub blocked: i64,
 }
 
@@ -895,6 +1008,20 @@ pub fn _facts(
     holders: &[(f64, f64)],
     cell: f64,
 ) -> FaceFacts {
+    _facts_with_shanks(samples, maps, radii, holders, None, cell)
+}
+
+/// Like [`_facts`], allowing callers to pass per-ball-radius shank radii `(radius_mm, shank_radius_mm)`
+/// to separate local flute/neck cavity reach (`RadiusRow::reach_mm`) from distant holder-clearance
+/// stickout (`RadiusRow::stickout_mm`).
+pub fn _facts_with_shanks(
+    samples: &Samples,
+    maps: &IndexMap<String, _HeightMap>,
+    radii: &[f64],
+    holders: &[(f64, f64)],
+    shanks: Option<&[(f64, f64)]>,
+    cell: f64,
+) -> FaceFacts {
     let concave = &samples.concave;
     let top_concave = concave.iter().copied().fold(concave[0], np_max2);
     let limit = if top_concave > FLAT_CURVATURE { 1.0 / top_concave } else { f64::INFINITY };
@@ -931,28 +1058,40 @@ pub fn _facts(
             let corner: Vec<bool> =
                 (0..blocked.len()).map(|i| blocked[i] && (edge[i] <= radius + cell) && open).collect();
             let reached: Vec<bool> = (0..blocked.len()).map(|i| facing[i] && (!blocked[i] || corner[i])).collect();
+
+            // 1. Local cavity/wall reach within the cutter/shank footprint (checked against `cutter.reach_mm`).
+            let shank_radius = shanks
+                .and_then(|list| list.iter().find(|(r, _)| *r == radius).map(|(_, s)| *s))
+                .unwrap_or_else(|| assumed_shank_radius(radius));
+            let local_top = heights.highest_footprint(&plane, shank_radius + SHANK_CLEARANCE_MM);
+            let local_needed: Vec<f64> =
+                local_top.iter().zip(&centres).map(|(h, c)| np_max2(*h, c[2]) - (c[2] - radius)).collect();
+            let local_picked: Vec<f64> = (0..reached.len()).filter(|i| reached[*i]).map(|i| local_needed[i]).collect();
+
+            // 2. Total holder clearance stickout within `holder_radius + HOLDER_CLEARANCE_MM` (checked against `cutter_stickout_mm`).
             let holder_radius = holders.iter().find(|(r, _)| *r == radius).map(|(_, h)| *h).unwrap_or(f64::NAN);
             let holder = heights.highest(&plane, holder_radius + HOLDER_CLEARANCE_MM, true);
-            // Include the setup's global part/stock top (`heights.top_z`) so tall stepped/L-bracket
-            // parts never under-report reach on a low leg lying far below the setup's stock top
-            // (prevents CNC-M05 / CNC-SIM03 holder collisions when plunging past un-roughed stock).
-            let needed: Vec<f64> = holder
+            let holder_needed: Vec<f64> = holder
                 .iter()
+                .zip(&local_needed)
                 .zip(&centres)
-                .map(|(h, c)| {
-                    let local_top = np_max2(*h, c[2]);
-                    let effective_top = if heights.top_z.is_finite() {
-                        np_max2(local_top, heights.top_z)
-                    } else {
-                        local_top
-                    };
-                    effective_top - (c[2] - radius)
-                })
+                .map(|((h, loc), c)| np_max2(np_max2(*h, c[2]) - (c[2] - radius), *loc))
                 .collect();
-            let picked: Vec<f64> = (0..reached.len()).filter(|i| reached[*i]).map(|i| needed[i]).collect();
+            let holder_picked: Vec<f64> =
+                (0..reached.len()).filter(|i| reached[*i]).map(|i| holder_needed[i]).collect();
+
             rows.push(RadiusRow {
                 radius_mm: radius,
-                reach_mm: if picked.is_empty() { None } else { Some(picked.iter().copied().fold(picked[0], np_max2)) },
+                reach_mm: if local_picked.is_empty() {
+                    None
+                } else {
+                    Some(local_picked.iter().copied().fold(local_picked[0], np_max2))
+                },
+                stickout_mm: if holder_picked.is_empty() {
+                    None
+                } else {
+                    Some(holder_picked.iter().copied().fold(holder_picked[0], np_max2))
+                },
                 blocked: (0..reached.len()).filter(|i| facing[*i] && blocked[*i] && !corner[*i]).count() as i64,
                 reached,
             });
@@ -1284,6 +1423,20 @@ pub fn surface_facts(
     source_key: Option<&str>,
     revolution: Option<&Value>,
 ) -> ScResult<Arc<SurfaceFactsResult>> {
+    surface_facts_with_shanks(shape, faces, radii_holders, None, rotation, source_key, revolution)
+}
+
+/// Like [`surface_facts`], accepting optional per-ball-radius shank radii `(radius_mm, shank_radius_mm)`
+/// for local flute/neck reach checks separate from holder-clearance stickout.
+pub fn surface_facts_with_shanks(
+    shape: &CqShape,
+    faces: &[Value],
+    radii_holders: &[(f64, f64)],
+    radii_shanks: Option<&[(f64, f64)]>,
+    rotation: Option<&Value>,
+    source_key: Option<&str>,
+    revolution: Option<&Value>,
+) -> ScResult<Arc<SurfaceFactsResult>> {
     let started = sc_py::MonotonicTimer::now();
     let source = match source_key {
         Some(key) if !key.is_empty() => py_repr(&json!(key)),
@@ -1293,6 +1446,8 @@ pub fn surface_facts(
     ids.sort();
     let mut holders: Vec<(f64, f64)> = radii_holders.to_vec();
     holders.sort_by(|a, b| PyFloat(a.0).cmp(&PyFloat(b.0)).then(PyFloat(a.1).cmp(&PyFloat(b.1))));
+    let mut shanks_sorted: Vec<(f64, f64)> = radii_shanks.unwrap_or(&[]).to_vec();
+    shanks_sorted.sort_by(|a, b| PyFloat(a.0).cmp(&PyFloat(b.0)).then(PyFloat(a.1).cmp(&PyFloat(b.1))));
     let empty = json!({});
     let mut items: Vec<(String, Value)> = as_dict(revolution.unwrap_or(&empty))
         .map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -1303,10 +1458,11 @@ pub fn surface_facts(
         items.iter().map(|(k, v)| format!("({}, {})", py_repr(&json!(k)), py_repr(v))).collect::<Vec<_>>().join(", ")
     );
     let key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         source,
         ids.join("\u{0}"),
         holders.iter().map(|(r, h)| format!("{}:{}", py_float_repr(*r), py_float_repr(*h))).collect::<Vec<_>>().join(","),
+        shanks_sorted.iter().map(|(r, s)| format!("{}:{}", py_float_repr(*r), py_float_repr(*s))).collect::<Vec<_>>().join(","),
         revolution_repr
     );
     {
@@ -1380,7 +1536,7 @@ pub fn surface_facts(
             }
         }
         let record = &mesh.faces[index];
-        let mut found = _facts(&samples, &maps, &radii, radii_holders, mesh.cell);
+        let mut found = _facts_with_shanks(&samples, &maps, &radii, radii_holders, radii_shanks, mesh.cell);
         if get(&kind, "kind") == &json!("sphere") && found.concave_radius_mm.is_some() && truthy(get(&kind, "radius_mm"))
         {
             // A concave sphere has one radius: the exact one, not the least of the sampled curvatures.
@@ -1455,12 +1611,29 @@ pub fn _choose(
     material: &Value,
     chosen: Option<&mut Chosen>,
 ) -> ScResult<Option<Value>> {
+    _choose_with_stickout(cutters, radius, reach, reach, material, chosen)
+}
+
+/// Choose the best ball end mill of `radius` that satisfies BOTH:
+/// - local flute/neck cavity reach (`cutter_reach_mm(cutter) >= reach`), AND
+/// - total holder-to-tip clearance stickout (`cutter_stickout_mm(cutter) >= stickout`).
+pub fn _choose_with_stickout(
+    cutters: &[Value],
+    radius: f64,
+    reach: f64,
+    stickout: f64,
+    material: &Value,
+    chosen: Option<&mut Chosen>,
+) -> ScResult<Option<Value>> {
     let mut fitting: Vec<Value> = Vec::new();
     for cutter in cutters {
         let diameter = py_float(get(cutter, "diameter_mm"))?;
-        let length = or_num(or_num(_number(get(cutter, "reach_mm")), _number(get(cutter, "flute_mm"))), Some(0.0))
-            .unwrap_or(0.0);
-        if (diameter / 2.0 - radius).abs() <= 1e-6 && length >= reach - 1e-6 {
+        let flute_reach = cutter_reach_mm(cutter);
+        let max_stickout = cutter_stickout_mm(cutter);
+        if (diameter / 2.0 - radius).abs() <= 1e-6
+            && flute_reach >= reach - 1e-6
+            && max_stickout >= stickout - 1e-6
+        {
             fitting.push(cutter.clone());
         }
     }
@@ -1546,6 +1719,18 @@ pub fn _cheapest(
     found: SetupChoice,
     reach: f64,
     material: &Value,
+    chosen: Option<&mut Chosen>,
+    context: Option<&Value>,
+) -> ScResult<SetupChoice> {
+    _cheapest_with_stickout(cutters, found, reach, reach, material, chosen, context)
+}
+
+pub fn _cheapest_with_stickout(
+    cutters: &[Value],
+    found: SetupChoice,
+    reach: f64,
+    stickout: f64,
+    material: &Value,
     mut chosen: Option<&mut Chosen>,
     context: Option<&Value>,
 ) -> ScResult<SetupChoice> {
@@ -1560,7 +1745,7 @@ pub fn _cheapest(
     smaller.sort_by(|a, b| PyFloat(*b).cmp(&PyFloat(*a)));
     let mut options: Vec<(f64, Value)> = vec![(radius, tool)];
     for other in smaller {
-        if let Some(choice) = _choose(cutters, other, reach, material, chosen.as_deref_mut())? {
+        if let Some(choice) = _choose_with_stickout(cutters, other, reach, stickout, material, chosen.as_deref_mut())? {
             options.push((other, choice));
         }
     }
@@ -1604,11 +1789,14 @@ pub fn face_plan(
                 continue;
             }
             let reach = row.reach_mm.unwrap();
-            let tool = _choose(cutters, row.radius_mm, reach, material, chosen.as_deref_mut())?;
+            let stickout = row.stickout_mm.unwrap_or(reach);
+            let tool = _choose_with_stickout(cutters, row.radius_mm, reach, stickout, material, chosen.as_deref_mut())?;
             let tool = match tool {
                 Some(tool) => tool,
                 None => {
-                    short.push((row.reached.iter().all(|x| *x), reach));
+                    let local_ok = _choose_with_stickout(cutters, row.radius_mm, reach, reach, material, None)?.is_some();
+                    let failed_depth = if local_ok { stickout } else { reach };
+                    short.push((row.reached.iter().all(|x| *x), failed_depth));
                     continue;
                 }
             };
@@ -1623,7 +1811,8 @@ pub fn face_plan(
             }
             if covers.iter().all(|x| *x) {
                 let current = best[selector].clone();
-                let cheapest = _cheapest(cutters, current, reach, material, chosen.as_deref_mut(), context)?;
+                let cheapest =
+                    _cheapest_with_stickout(cutters, current, reach, stickout, material, chosen.as_deref_mut(), context)?;
                 best.insert(selector.clone(), cheapest);
                 reach_of.insert(selector.clone(), reach);
                 break;
@@ -1969,6 +2158,7 @@ pub fn plan_faces(
     }
     radii.sort_by(|a, b| PyFloat(*a).cmp(&PyFloat(*b)));
     let mut holders: Vec<(f64, f64)> = Vec::new();
+    let mut shanks: Vec<(f64, f64)> = Vec::new();
     for &radius in &radii {
         let mut same = Vec::new();
         for cutter in &balls {
@@ -1977,8 +2167,9 @@ pub fn plan_faces(
             }
         }
         holders.push((radius, _holder_radius(&same, radius)));
+        shanks.push((radius, _shank_radius(&same, radius)));
     }
-    let found = surface_facts(&shape, &candidates, &holders, rotation, Some(&source), revolution)?;
+    let found = surface_facts_with_shanks(&shape, &candidates, &holders, Some(&shanks), rotation, Some(&source), revolution)?;
     let facts: IndexMap<String, FaceFacts> = found
         .faces
         .iter()
