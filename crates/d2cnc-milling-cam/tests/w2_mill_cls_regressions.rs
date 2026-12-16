@@ -21,6 +21,7 @@ use d2cnc_milling_cam::machining_plan::{
 };
 use d2cnc_milling_cam::machining_route_plan::edm_handover_plan;
 use d2cnc_milling_cam::milling_hole_methods::OwnedCutters;
+use d2cnc_milling_cam::milling_math_program::MathematicalProgram;
 use d2cnc_milling_cam::milling_setup_plan::{groove_open_approach, groove_open_side};
 use d2cnc_milling_cam::milling_surface_extraction::CqShape;
 use d2cnc_milling_cam::milling_surface_finish::{
@@ -107,8 +108,8 @@ fn body_with_analysis(id: &str, family: &str, grade: &str, analysis: Value) -> V
 }
 
 #[test]
-fn plan_version_bumped_to_v32() {
-    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v32");
+fn plan_version_bumped_to_v33() {
+    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v33");
 }
 
 #[test]
@@ -992,5 +993,379 @@ fn issue_2323_per_node_bbox_fallback_for_stock_sizing_preserves_exact_volume_gat
     assert!(
         missing_review.as_deref().is_some_and(|r| r.contains("its own size is not measured")),
         "missing/stale per-node size must preserve assembly size_unknown review: {missing_review:?}"
+    );
+}
+
+fn issue_2326_cutting_and_machine() -> (Value, Value, Value) {
+    let cutting = json!({
+        "end_mill": {
+            "vc_m_min": 140.0,
+            "feed_per_tooth_ratio": 0.006,
+            "helix_pitch_ratio": 0.08,
+            "ap_ratio": 0.5,
+            "ae_ratio": 0.4,
+            "carbide_multiplier": 1.0
+        }
+    });
+    let machine = json!({
+        "id": "vmc-1",
+        "maximum_spindle_speed_rpm": 10000.0,
+        "max_cutting_feed_mm_min": 5000.0,
+        "spindle_power_kw": 7.5
+    });
+    let snapshot_tool = json!({
+        "assembly_id": "asm-em-6",
+        "cutter_tool_item_id": "em-6",
+        "source": "owned",
+        "owned": true,
+        "tool_type": "flat_endmill",
+        "name": "Ø6.0 Carbide End Mill",
+        "diameter_mm": 6.0,
+        "flute_length_mm": 18.0,
+        "reach_mm": 25.0,
+        "stickout_mm": 25.0,
+        "shank_diameter_mm": 6.0,
+        "num_flutes": 4,
+        "holder_diameter_mm": 32.0,
+        "holder_length_mm": 60.0,
+        "tool_material": "carbide",
+        "eligible_for_current_material": true,
+        "interface_qualified_machines": [{"machine_id": "vmc-1"}]
+    });
+    (cutting, machine, snapshot_tool)
+}
+
+/// #2326 (PT-013466 `ST-10 sizing_ring_moving`): Ø6.6 mm side bores circular-milled with an owned
+/// Ø6.0 mm end mill must NOT emit an invalid `op35_side_bore_rough_*` (rough Ø5.808 mm < cutter Ø6.0 mm).
+/// Instead emit single-pass `op36_side_bore_finish_*` without `rough_diameter`, passing both
+/// `milling_hole_seconds` and `MathematicalProgram` from solid with zero refusals.
+#[test]
+fn issue_2326_pt013466_tight_side_bore_skips_oversized_rough_pass() {
+    ensure_test_hooks();
+
+    let dims = json!({
+        "x_min": -30.0, "x_max": 30.0,
+        "y_min": -25.0, "y_max": 25.0,
+        "z_min": -15.0, "z_max": 15.0,
+        "width": 60.0, "depth": 50.0, "height": 30.0
+    });
+    let f24 = json!({
+        "id": "F24",
+        "type": "cylinder",
+        "material_side": "internal",
+        "diameter": 6.6,
+        "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "center": {"x": -25.25, "y": -10.0, "z": 0.0},
+        "bbox": {"x_min": -30.0, "x_max": -20.5, "y_min": -13.3, "y_max": -6.7, "z_min": -3.3, "z_max": 3.3},
+        "analytic_geometry": {
+            "radius_mm": 3.3,
+            "axis_origin_mm": [-30.0, -10.0, 0.0],
+            "axis_direction": [1.0, 0.0, 0.0],
+            "axial_range_mm": [-30.0, -20.5]
+        }
+    });
+    let f28 = json!({
+        "id": "F28",
+        "type": "cylinder",
+        "material_side": "internal",
+        "diameter": 6.6,
+        "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "center": {"x": -24.25, "y": 10.0, "z": 0.0},
+        "bbox": {"x_min": -30.0, "x_max": -18.5, "y_min": 6.7, "y_max": 13.3, "z_min": -3.3, "z_max": 3.3},
+        "analytic_geometry": {
+            "radius_mm": 3.3,
+            "axis_origin_mm": [-30.0, 10.0, 0.0],
+            "axis_direction": [1.0, 0.0, 0.0],
+            "axial_range_mm": [-30.0, -18.5]
+        }
+    });
+    let part = json!({
+        "bounding_box": dims,
+        "faces": [f24.clone(), f28.clone()],
+        "holes": [
+            {
+                "id": "F24",
+                "diameter": 6.6,
+                "depth": 9.5,
+                "through": false,
+                "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+                "center": {"x": -25.25, "y": -10.0, "z": 0.0},
+                "bbox": f24["bbox"]
+            },
+            {
+                "id": "F28",
+                "diameter": 6.6,
+                "depth": 11.5,
+                "through": false,
+                "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+                "center": {"x": -24.25, "y": 10.0, "z": 0.0},
+                "bbox": f28["bbox"]
+            }
+        ]
+    });
+
+    let cutters = OwnedCutters::__init__(
+        vec![json!({
+            "id": "em-6",
+            "assembly_id": "asm-em-6",
+            "category": "end_mill",
+            "name": "Ø6.0 Carbide End Mill",
+            "diameter_mm": 6.0,
+            "flute_mm": 18.0,
+            "reach_mm": 25.0,
+            "flutes": 4,
+            "tool_material": "carbide",
+            "source": "owned"
+        })],
+        None,
+        None,
+    );
+
+    let body = body_with_analysis("pt013466", "steel", "EN8", part.clone());
+    let plan = MachiningGeometryPlanBuilder
+        .build(&body, None, Some(&cutters), "")
+        .expect("build PT-013466 plan");
+
+    let rough_ops: Vec<&MachiningPlanOperation> = plan
+        .operations
+        .iter()
+        .filter(|op| op.operation_type == "side_bore_rough")
+        .collect();
+    assert!(
+        rough_ops.is_empty(),
+        "Ø6.0 mm cutter cannot rough Ø5.808 mm bore; must skip op35_side_bore_rough: {rough_ops:?}"
+    );
+
+    let finish_ops: Vec<&MachiningPlanOperation> = plan
+        .operations
+        .iter()
+        .filter(|op| op.operation_type == "side_bore_finish")
+        .collect();
+    assert_eq!(finish_ops.len(), 2, "must emit 2 single-pass op36_side_bore_finish ops");
+
+    let (cutting, machine, snapshot_tool) = issue_2326_cutting_and_machine();
+    for op in &finish_ops {
+        assert_eq!(op.params["diameter"], json!(6.6));
+        assert_eq!(op.params["method"], json!("circular_interpolation"));
+        assert_eq!(op.params["tool"]["diameter_mm"], json!(6.0));
+        assert!(
+            op.params.get("rough_diameter").is_none(),
+            "single-pass side_bore_finish must omit rough_diameter: {:?}",
+            op.params
+        );
+        let timed = milling_hole_seconds(&op.params, Some(&cutting), &json!({}), Some(&machine), Some("steel"))
+            .expect("milling_hole_seconds");
+        assert!(
+            timed["seconds"].as_f64().is_some_and(|s| s > 0.0),
+            "single-pass side_bore_finish must price cleanly: {timed}"
+        );
+        assert!(timed["reason"].is_null(), "unexpected refusal reason: {timed}");
+    }
+
+    let plan_dict = plan.to_dict();
+    let snapshot = json!({"selected_machine_id": "vmc-1", "tools": [snapshot_tool]});
+    let mut program = MathematicalProgram::__init__(
+        &plan_dict,
+        part.clone(),
+        &snapshot,
+        &cutters.items,
+        &machine,
+        &cutting,
+    )
+    .expect("MathematicalProgram::__init__");
+    for op_val in plan_dict["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["operation_type"] == json!("side_bore_finish"))
+    {
+        let native = program.hole(op_val, None).expect("MathematicalProgram::hole must succeed");
+        assert_eq!(native.len(), 1);
+        let tp = &native[0]["toolpath"];
+        let moves = tp["moves"].as_array().expect("moves array");
+        let feed_moves = moves.iter().filter(|m| m["type"] == json!("feed")).count();
+        assert!(feed_moves > 10, "single-pass bore must emit circular feed moves, got {feed_moves}");
+        assert!(
+            tp["feed_mm_min"].as_f64().is_some_and(|f| f > 0.0),
+            "single-pass bore must have positive feed rate: {tp}"
+        );
+        assert!(
+            tp["spindle_rpm"].as_f64().is_some_and(|r| r > 0.0),
+            "single-pass bore must have positive spindle RPM: {tp}"
+        );
+        // Verify full-solid cutting (not thin-wall finish pass): finish_wall = None and engagement matches R0.30 orbit.
+        let wall = program
+            .finish_wall(op_val, 6.6, &program.tool(op_val, &["flat_endmill", "end_mill"], Default::default()).unwrap())
+            .expect("finish_wall");
+        assert!(wall.is_none(), "single-pass side_bore_finish must return finish_wall = None");
+        let ae = tp["metadata"]["engagement"]["ae_mm"].as_f64().unwrap_or(0.0);
+        assert!((ae - 0.3).abs() < 1e-3, "expected radial engagement 0.30 mm, got {ae}");
+    }
+
+    let report = face_check(&part, &plan_dict, Some(&cutters), None).expect("face_check");
+    assert_eq!(report["status"], json!("made"), "both Ø6.6 side bores must be made: {report}");
+}
+
+/// #2326 guard: a larger Ø12.0 mm side bore circular-milled with a Ø6.0 mm end mill
+/// (`rough_diameter = 10.56 mm`, diametral clearance = 4.56 mm >= 0.35 mm) must STILL emit
+/// both `op35_side_bore_rough_01` and `op36_side_bore_finish_01` (with `rough_diameter = 10.56`).
+#[test]
+fn issue_2326_larger_side_bore_keeps_rough_and_finish_passes() {
+    ensure_test_hooks();
+
+    let dims = json!({
+        "x_min": -30.0, "x_max": 30.0,
+        "y_min": -25.0, "y_max": 25.0,
+        "z_min": -15.0, "z_max": 15.0,
+        "width": 60.0, "depth": 50.0, "height": 30.0
+    });
+    let f10 = json!({
+        "id": "F10",
+        "type": "cylinder",
+        "material_side": "internal",
+        "diameter": 12.0,
+        "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "center": {"x": -24.0, "y": 0.0, "z": 0.0},
+        "bbox": {"x_min": -30.0, "x_max": -18.0, "y_min": -6.0, "y_max": 6.0, "z_min": -6.0, "z_max": 6.0},
+        "analytic_geometry": {
+            "radius_mm": 6.0,
+            "axis_origin_mm": [-30.0, 0.0, 0.0],
+            "axis_direction": [1.0, 0.0, 0.0],
+            "axial_range_mm": [-30.0, -18.0]
+        }
+    });
+    let part = json!({
+        "bounding_box": dims,
+        "faces": [f10.clone()],
+        "holes": [{
+            "id": "F10",
+            "diameter": 12.0,
+            "depth": 12.0,
+            "through": false,
+            "axis": {"x": 1.0, "y": 0.0, "z": 0.0},
+            "center": {"x": -24.0, "y": 0.0, "z": 0.0},
+            "bbox": f10["bbox"]
+        }]
+    });
+
+    let cutters = OwnedCutters::__init__(
+        vec![json!({
+            "id": "em-6",
+            "assembly_id": "asm-em-6",
+            "category": "end_mill",
+            "name": "Ø6.0 Carbide End Mill",
+            "diameter_mm": 6.0,
+            "flute_mm": 18.0,
+            "reach_mm": 25.0,
+            "flutes": 4,
+            "tool_material": "carbide",
+            "source": "owned"
+        })],
+        None,
+        None,
+    );
+
+    let body = body_with_analysis("side-bore-12mm", "steel", "EN8", part.clone());
+    let plan = MachiningGeometryPlanBuilder
+        .build(&body, None, Some(&cutters), "")
+        .expect("build 12mm side bore plan");
+
+    let rough_ops: Vec<&MachiningPlanOperation> = plan
+        .operations
+        .iter()
+        .filter(|op| op.operation_type == "side_bore_rough")
+        .collect();
+    let finish_ops: Vec<&MachiningPlanOperation> = plan
+        .operations
+        .iter()
+        .filter(|op| op.operation_type == "side_bore_finish")
+        .collect();
+    assert_eq!(rough_ops.len(), 1, "Ø12.0 mm bore with Ø6.0 mm cutter must keep op35_side_bore_rough");
+    assert_eq!(finish_ops.len(), 1, "Ø12.0 mm bore with Ø6.0 mm cutter must keep op36_side_bore_finish");
+    assert!((rough_ops[0].params["diameter"].as_f64().unwrap() - 10.56).abs() < 1e-6);
+    assert!((finish_ops[0].params["diameter"].as_f64().unwrap() - 12.0).abs() < 1e-6);
+    assert!((finish_ops[0].params["rough_diameter"].as_f64().unwrap() - 10.56).abs() < 1e-6);
+
+    let (cutting, machine, snapshot_tool) = issue_2326_cutting_and_machine();
+    for op in [rough_ops[0], finish_ops[0]] {
+        let timed = milling_hole_seconds(&op.params, Some(&cutting), &json!({}), Some(&machine), Some("steel"))
+            .expect("milling_hole_seconds");
+        assert!(timed["seconds"].as_f64().is_some_and(|s| s > 0.0), "op {} failed: {timed}", op.id);
+    }
+
+    let plan_dict = plan.to_dict();
+    let snapshot = json!({"selected_machine_id": "vmc-1", "tools": [snapshot_tool]});
+    let mut program = MathematicalProgram::__init__(
+        &plan_dict,
+        part,
+        &snapshot,
+        &cutters.items,
+        &machine,
+        &cutting,
+    )
+    .expect("MathematicalProgram::__init__");
+    for op_val in plan_dict["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o["operation_type"].as_str(), Some("side_bore_rough" | "side_bore_finish")))
+    {
+        let native = program.hole(op_val, None).expect("MathematicalProgram::hole");
+        assert_eq!(native.len(), 1);
+        if op_val["operation_type"] == json!("side_bore_finish") {
+            let wall = program
+                .finish_wall(op_val, 12.0, &program.tool(op_val, &["flat_endmill", "end_mill"], Default::default()).unwrap())
+                .expect("finish_wall");
+            assert!(
+                wall.is_some_and(|w| (w - 0.72).abs() < 1e-6),
+                "two-pass side_bore_finish must keep 0.72 mm finish wall, got {wall:?}"
+            );
+        }
+    }
+}
+
+/// #2326 diagnostic clarity: `cutting_data_model::milling_hole_seconds` must report an oversized
+/// end mill (`m >= diameter`) with a distinct message instead of blaming missing diameter/flutes.
+#[test]
+fn issue_2326_cutting_data_model_reports_oversized_end_mill_clearly() {
+    let (cutting, machine, _) = issue_2326_cutting_and_machine();
+    let oversized = milling_hole_seconds(
+        &json!({
+            "method": "circular_interpolation",
+            "diameter": 5.808,
+            "depth": 9.5,
+            "through": false,
+            "tool": {"diameter_mm": 6.0, "flutes": 4, "tool_material": "carbide"}
+        }),
+        Some(&cutting),
+        &json!({}),
+        Some(&machine),
+        Some("steel"),
+    )
+    .expect("milling_hole_seconds oversized");
+    assert!(oversized["seconds"].is_null());
+    assert_eq!(
+        oversized["reason"],
+        json!("The end mill diameter is not smaller than the hole diameter.")
+    );
+
+    let missing_flutes = milling_hole_seconds(
+        &json!({
+            "method": "circular_interpolation",
+            "diameter": 12.0,
+            "depth": 9.5,
+            "through": false,
+            "tool": {"diameter_mm": 6.0, "tool_material": "carbide"}
+        }),
+        Some(&cutting),
+        &json!({}),
+        Some(&machine),
+        Some("steel"),
+    )
+    .expect("milling_hole_seconds missing flutes");
+    assert!(missing_flutes["seconds"].is_null());
+    assert_eq!(
+        missing_flutes["reason"],
+        json!("The end mill has no recorded diameter or number of flutes.")
     );
 }

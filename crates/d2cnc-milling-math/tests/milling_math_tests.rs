@@ -516,6 +516,20 @@ fn hole_methods_floor_and_hole_seconds() {
     assert!(hs_circ["passes"].as_i64().unwrap() >= 1);
     assert!(hs_circ["turns"].as_i64().unwrap() >= 2);
 
+    // Oversized end mill (mill >= diameter) must return distinct refusal reason (d2o#2326).
+    let hs_oversized = milling_hole_seconds(
+        &json!({"method": "circular_interpolation", "diameter": 5.808, "depth": 9.5, "through": false, "tool": {"diameter_mm": 6.0, "flutes": 4, "tool_material": "carbide"}}),
+        Some(&std_cutting()),
+        &json!({}),
+        Some(&std_mill()),
+        Some("CN-ST"),
+    );
+    assert!(hs_oversized["seconds"].is_null());
+    assert_eq!(
+        hs_oversized["reason"],
+        json!("The end mill diameter is not smaller than the hole diameter.")
+    );
+
     let hs_cs = milling_hole_seconds(
         &json!({"method": "countersink", "diameter": 16.0, "depth": 3.0, "hole_diameter": 10.0, "tool": {"diameter_mm": 20.0, "flutes": 3, "tip_angle_deg": 90.0}}),
         Some(&std_cutting()),

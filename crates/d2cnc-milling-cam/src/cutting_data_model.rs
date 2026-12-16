@@ -290,9 +290,16 @@ pub fn milling_hole_seconds(
             return Ok(json!({"seconds": null, "reason": "The material has no end mill cutting data."}));
         }
         let pitch_ratio = pitch_ratio.unwrap();
-        let (mill, found) = match (mill, flutes, found) {
-            (Some(m), Some(f), Some(found)) if m != 0.0 && m < diameter && f != 0.0 => (m, found),
+        let mill = match (mill, flutes) {
+            (Some(m), Some(f)) if m > 0.0 && f > 0.0 => m,
             _ => return Ok(json!({"seconds": null, "reason": "The end mill has no recorded diameter or number of flutes."})),
+        };
+        if mill >= diameter {
+            return Ok(json!({"seconds": null, "reason": "The end mill diameter is not smaller than the hole diameter."}));
+        }
+        let found = match found {
+            Some(found) => found,
+            None => return Ok(json!({"seconds": null, "reason": "The end mill has no recorded diameter or number of flutes."})),
         };
         let length = depth + if truthy(get(hole, "through")) { DRILL_POINT_RATIO * mill } else { 0.0 };
         let turns = py_ceil(length / (pitch_ratio * mill))? + 1;

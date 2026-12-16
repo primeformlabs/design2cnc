@@ -2487,7 +2487,7 @@ impl MathematicalProgram {
     }
 
     // py: backend/app/services/milling_math_program.py::MathematicalProgram.finish_wall @ 4f1761443bd0
-    pub fn finish_wall(&self, op: &Value, diameter: f64, tool: &Tool) -> ScResult<Option<f64>> {
+    pub fn finish_wall(&self, op: &Value, diameter: f64, _tool: &Tool) -> ScResult<Option<f64>> {
         if op_type(op) != "side_bore_finish" {
             return Ok(None);
         }
@@ -2500,7 +2500,41 @@ impl MathematicalProgram {
                 Err(e) => return Err(e),
             }
         } else {
-            ext_side_bore_rough_diameter(diameter)?
+            // Single-pass `side_bore_finish` (d2o#2326) omits `rough_diameter` when no preceding
+            // `side_bore_rough` was emitted (e.g. tight-clearance cutter that doesn't fit inside the
+            // 88% rough bore). Only infer a rough diameter for legacy pre-d2o#2145 plans that
+            // actually contain a matching `side_bore_rough` operation; otherwise cut full bore from solid.
+            let op_selector = selector_of(&p, "face_selector", ">Z");
+            let op_fids: Vec<String> = as_list(get(op, "feature_ids")).iter().map(py_str).collect();
+            let op_cx = py_float(get(&p, "cx")).ok();
+            let op_cy = py_float(get(&p, "cy")).ok();
+            let matching_rough = as_list(get(&self.plan, "operations")).iter().find(|cand| {
+                if op_type(cand) != "side_bore_rough" {
+                    return false;
+                }
+                let cp = params_or_empty(cand);
+                if selector_of(&cp, "face_selector", ">Z") != op_selector {
+                    return false;
+                }
+                if !op_fids.is_empty() {
+                    let cand_fids: Vec<String> = as_list(get(cand, "feature_ids")).iter().map(py_str).collect();
+                    if cand_fids.iter().any(|f| op_fids.contains(f)) {
+                        return true;
+                    }
+                }
+                match (op_cx, op_cy, py_float(get(&cp, "cx")).ok(), py_float(get(&cp, "cy")).ok()) {
+                    (Some(x1), Some(y1), Some(x2), Some(y2)) => (x1 - x2).abs() <= 0.05 && (y1 - y2).abs() <= 0.05,
+                    _ => false,
+                }
+            });
+            let Some(rough_op) = matching_rough else {
+                return Ok(None);
+            };
+            let rp = params_or_empty(rough_op);
+            match py_float(get(&rp, "diameter")) {
+                Ok(r) if r > EPS => r,
+                _ => ext_side_bore_rough_diameter(diameter)?,
+            }
         };
         let wall = (diameter - rough) / 2.0;
         Ok(if wall > EPS && rough > EPS { Some(wall) } else { None })

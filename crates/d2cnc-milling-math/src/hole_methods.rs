@@ -561,12 +561,18 @@ pub fn milling_hole_seconds(
             if !has_vc || !has_fpt || pitch_ratio.is_none() {
                 return json!({"seconds": null, "reason": "The material has no end mill cutting data."});
             }
-            let (Some(mill), Some(flutes), Some(found)) = (mill, flutes, found) else {
+            let (Some(mill), Some(flutes)) = (mill, flutes) else {
                 return json!({"seconds": null, "reason": "The end mill has no recorded diameter or number of flutes."});
             };
-            if mill <= 0.0 || mill >= diameter || flutes <= 0.0 {
+            if mill <= 0.0 || flutes <= 0.0 {
                 return json!({"seconds": null, "reason": "The end mill has no recorded diameter or number of flutes."});
             }
+            if mill >= diameter {
+                return json!({"seconds": null, "reason": "The end mill diameter is not smaller than the hole diameter."});
+            }
+            let Some(found) = found else {
+                return json!({"seconds": null, "reason": "The end mill has no recorded diameter or number of flutes."});
+            };
             let through = hole
                 .get("through")
                 .and_then(Value::as_bool)

@@ -3397,34 +3397,54 @@ impl MachiningGeometryPlanBuilder {
             }
             for (selector, bore_tool, depth, cx, cy, suffix) in sides {
                 let half_text = if bore_tool.get("two_sided").map_or(false, truthy) { " (half, from this end)" } else { "" };
-                let mut rough_params = JsonMap::new();
-                rough_params.insert("diameter".into(), num_f(rough_diameter));
-                rough_params.insert("released_diameter".into(), num_f(diameter));
-                rough_params.insert("depth".into(), num_f(depth));
-                rough_params.insert("cx".into(), num_f(cx));
-                rough_params.insert("cy".into(), num_f(cy));
-                rough_params.insert("through".into(), through.clone());
-                rough_params.insert("face_selector".into(), json!(selector));
-                for (k, v) in &bore_tool {
-                    rough_params.insert(k.clone(), v.clone());
+                let tool_dia = bore_tool
+                    .get("tool")
+                    .and_then(|t| _number(get(t, "diameter_mm")))
+                    .filter(|&d| d > 0.0);
+                // Only emit a separate roughing bore when the selected end mill fits inside `rough_diameter`
+                // with at least the minimum helical interpolation diametral clearance (d2o#2326).
+                // Otherwise skip `op35_side_bore_rough_*` and circular-mill the final bore directly in a
+                // single pass via `op36_side_bore_finish_*` without `rough_diameter`.
+                let emit_rough = match tool_dia {
+                    Some(td) => {
+                        td <= rough_diameter
+                            - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM
+                            + 1e-9
+                    }
+                    None => true,
+                };
+                if emit_rough {
+                    let mut rough_params = JsonMap::new();
+                    rough_params.insert("diameter".into(), num_f(rough_diameter));
+                    rough_params.insert("released_diameter".into(), num_f(diameter));
+                    rough_params.insert("depth".into(), num_f(depth));
+                    rough_params.insert("cx".into(), num_f(cx));
+                    rough_params.insert("cy".into(), num_f(cy));
+                    rough_params.insert("through".into(), through.clone());
+                    rough_params.insert("face_selector".into(), json!(selector));
+                    for (k, v) in &bore_tool {
+                        rough_params.insert(k.clone(), v.clone());
+                    }
+                    let mut op = MachiningPlanOperation::new(
+                        format!("op35_side_bore_rough_{bore_index:02}{suffix}"),
+                        36,
+                        "side_bore_rough",
+                        format!("Circular-mill D{} mm side bore{half_text}", fmt_g(rough_diameter)),
+                        format!("Circular-mill the side bore on {selector} setup while leaving stock for the final diameter."),
+                        Value::Object(rough_params),
+                    );
+                    op.confidence = "exact".into();
+                    op.feature_ids = vec![feature_id.clone()];
+                    op.preview_mode = "approximate".into();
+                    op.geometry_source = "side_bore_axis_center_diameter".into();
+                    operations.push(op);
                 }
-                let mut op = MachiningPlanOperation::new(
-                    format!("op35_side_bore_rough_{bore_index:02}{suffix}"),
-                    36,
-                    "side_bore_rough",
-                    format!("Circular-mill D{} mm side bore{half_text}", fmt_g(rough_diameter)),
-                    format!("Circular-mill the side bore on {selector} setup while leaving stock for the final diameter."),
-                    Value::Object(rough_params),
-                );
-                op.confidence = "exact".into();
-                op.feature_ids = vec![feature_id.clone()];
-                op.preview_mode = "approximate".into();
-                op.geometry_source = "side_bore_axis_center_diameter".into();
-                operations.push(op);
                 let mut finish_params = JsonMap::new();
                 finish_params.insert("diameter".into(), num_f(diameter));
-                // The rough bore before it (d2o#2145): the finish cuts only the wall between them.
-                finish_params.insert("rough_diameter".into(), num_f(rough_diameter));
+                if emit_rough {
+                    // The rough bore before it (d2o#2145): the finish cuts only the wall between them.
+                    finish_params.insert("rough_diameter".into(), num_f(rough_diameter));
+                }
                 finish_params.insert("depth".into(), num_f(depth));
                 finish_params.insert("cx".into(), num_f(cx));
                 finish_params.insert("cy".into(), num_f(cy));
