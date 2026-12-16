@@ -760,9 +760,47 @@ pub fn _axial_handoffs(
         };
         let r_lo = small_d / 2.0;
         let r_hi = large_d / 2.0;
+        let kind = record
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("entry_bore");
+        let is_boss_recess = kind == "bore_boss_recess";
+        let z_floor = if record.get("end").and_then(|v| v.as_str()) == Some("back") {
+            z1
+        } else {
+            z0
+        };
         let mut faces: Vec<i64> = Vec::new();
         for face in &geometry.face_features {
-            if !matches!(face.surface_type.as_str(), "cone" | "cylinder") {
+            if is_boss_recess && face.surface_type == "plane" {
+                let Some(normal) = face.oriented_normal.or(face.normal) else {
+                    continue;
+                };
+                if normal.2.abs() < 1.0 - 1e-6 || (face.center.2 - z_floor).abs() > 1e-4 {
+                    continue;
+                }
+                let verts = crate::milling_features::face_vertices(geometry, face.index);
+                if verts.is_empty() {
+                    continue;
+                }
+                let max_r = verts
+                    .iter()
+                    .map(|p| sc_py::py_hypot(p.0, p.1))
+                    .fold(0.0_f64, f64::max);
+                let min_r = verts
+                    .iter()
+                    .map(|p| sc_py::py_hypot(p.0, p.1))
+                    .fold(f64::INFINITY, f64::min);
+                if max_r <= r_hi + 1e-3 && max_r > r_lo + 1e-3 && min_r >= r_lo - 1e-3 {
+                    faces.push(face.index);
+                }
+                continue;
+            }
+            if is_boss_recess {
+                if !matches!(face.surface_type.as_str(), "cone" | "cylinder" | "torus") {
+                    continue;
+                }
+            } else if !matches!(face.surface_type.as_str(), "cone" | "cylinder") {
                 continue;
             }
             let (Some(origin), Some(direction)) = (face.axis_origin, face.axis_direction) else {
@@ -774,15 +812,26 @@ pub fn _axial_handoffs(
                 continue;
             }
             let z = face.center.2;
-            if !(z0 - 1e-6 <= z && z <= z1 + 1e-6) {
+            let z_tol = if is_boss_recess { 1e-4 } else { 1e-6 };
+            if !(z0 - z_tol <= z && z <= z1 + z_tol) {
                 continue;
             }
             let radius = face.radius.unwrap_or(f64::NAN);
-            if face.surface_type == "cylinder" && !(r_lo + 1e-6 < radius && radius <= r_hi + 1e-6) {
-                continue;
-            }
-            if face.surface_type == "cone" && !(r_lo - 1e-6 <= radius && radius <= r_hi + 1e-6) {
-                continue;
+            if is_boss_recess {
+                if !(radius <= r_hi + 1e-4) {
+                    continue;
+                }
+            } else {
+                if face.surface_type == "cylinder"
+                    && !(r_lo + 1e-6 < radius && radius <= r_hi + 1e-6)
+                {
+                    continue;
+                }
+                if face.surface_type == "cone"
+                    && !(r_lo - 1e-6 <= radius && radius <= r_hi + 1e-6)
+                {
+                    continue;
+                }
             }
             faces.push(face.index);
         }
@@ -834,6 +883,7 @@ pub fn _axial_handoffs(
             "large_diameter_mm",
             "small_diameter_mm",
             "depth_mm",
+            "bore_depth_mm",
             "cone_included_angle_deg",
             "end",
         ] {
@@ -926,32 +976,46 @@ pub fn _fill_axial_handoffs(
             / 2.0;
         let axis = gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, z0), &dir_z)
             .map_err(|e| ScError::RuntimeError(e.to_string()))?;
-        let outer = if row.get("kind").and_then(|v| v.as_str()) == Some("entry_cone") {
-            BRepPrimAPI_MakeCone::new(&axis, small, large, z1 - z0)
+        let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let fuse_opt = if kind == "bore_boss_recess" {
+            // Fill the annular pocket around the closed central boss flush with the bore wall
+            // up to the boss top so turning bores a clean flat-bottom hole to `z_boss` and
+            // milling pockets the remaining annular recess around the boss (d2o#2328).
+            let plug = BRepPrimAPI_MakeCylinder::new(&axis, large, z1 - z0)
                 .and_then(|mut c| c.Shape())
-                .map_err(|e| ScError::RuntimeError(e.to_string()))?
-        } else {
-            BRepPrimAPI_MakeCylinder::new(&axis, large, z1 - z0)
-                .and_then(|mut c| c.Shape())
-                .map_err(|e| ScError::RuntimeError(e.to_string()))?
-        };
-        let hole_axis = gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, z0 - 1.0), &dir_z)
-            .map_err(|e| ScError::RuntimeError(e.to_string()))?;
-        let hole = BRepPrimAPI_MakeCylinder::new(&hole_axis, small, z1 - z0 + 2.0)
-            .and_then(|mut c| c.Shape())
-            .map_err(|e| ScError::RuntimeError(e.to_string()))?;
-        let cut = BRepAlgoAPI_Cut::new(&outer, &hole)
-            .map_err(|e| ScError::RuntimeError(e.to_string()))?;
-        let fuse_opt = if cut.IsDone() {
-            let cut_shape = cut
-                .Shape()
                 .map_err(|e| ScError::RuntimeError(e.to_string()))?;
             Some(
-                BRepAlgoAPI_Fuse::new(&shape, &cut_shape)
+                BRepAlgoAPI_Fuse::new(&shape, &plug)
                     .map_err(|e| ScError::RuntimeError(e.to_string()))?,
             )
         } else {
-            None
+            let outer = if kind == "entry_cone" {
+                BRepPrimAPI_MakeCone::new(&axis, small, large, z1 - z0)
+                    .and_then(|mut c| c.Shape())
+                    .map_err(|e| ScError::RuntimeError(e.to_string()))?
+            } else {
+                BRepPrimAPI_MakeCylinder::new(&axis, large, z1 - z0)
+                    .and_then(|mut c| c.Shape())
+                    .map_err(|e| ScError::RuntimeError(e.to_string()))?
+            };
+            let hole_axis = gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, z0 - 1.0), &dir_z)
+                .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+            let hole = BRepPrimAPI_MakeCylinder::new(&hole_axis, small, z1 - z0 + 2.0)
+                .and_then(|mut c| c.Shape())
+                .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+            let cut = BRepAlgoAPI_Cut::new(&outer, &hole)
+                .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+            if cut.IsDone() {
+                let cut_shape = cut
+                    .Shape()
+                    .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+                Some(
+                    BRepAlgoAPI_Fuse::new(&shape, &cut_shape)
+                        .map_err(|e| ScError::RuntimeError(e.to_string()))?,
+                )
+            } else {
+                None
+            }
         };
         let fuse = match fuse_opt {
             Some(f) if f.IsDone() => f,
@@ -1502,12 +1566,32 @@ pub fn _turning_target_3d(
     }
 
     if final_shape.is_none() {
-        for rem in &attempts {
-            let (sh, pend) = heal(rem)?;
-            pending = pend;
-            if pending.is_empty() {
-                final_shape = sh;
-                break;
+        // Never invoke 3D `BRepAlgoAPI_Defeaturing` (which can hang >180s on SolidCore HANG-52)
+        // when unclaimed non-turned faces exist outside `removed_set` (plus knurls and hex flats):
+        // removing only `removed_set` cannot resolve them, so report `nonturned_face_unclaimed`
+        // immediately instead of timing out (d2o#2329).
+        let mut claimed: BTreeSet<i64> = removed_set.clone();
+        for k in recognize_knurls(geometry, 1e-4) {
+            for fid in i64_list_from_value(k.get("source_face_ids")) {
+                claimed.insert(fid);
+            }
+        }
+        if let Ok(hex) = crate::hex_stock::source_hex_stock(geometry) {
+            for fid in i64_list_from_value(hex.get("flat_face_ids")) {
+                claimed.insert(fid);
+            }
+        }
+        let has_unclaimed_nonturned = by_id
+            .iter()
+            .any(|(fid, face)| !_turned_face(face) && !claimed.contains(fid));
+        if !has_unclaimed_nonturned {
+            for rem in &attempts {
+                let (sh, pend) = heal(rem)?;
+                pending = pend;
+                if pending.is_empty() {
+                    final_shape = sh;
+                    break;
+                }
             }
         }
     }

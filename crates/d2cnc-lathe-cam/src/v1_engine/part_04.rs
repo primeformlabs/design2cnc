@@ -2173,6 +2173,7 @@ pub fn _run_second_setup(
     corner_residuals: &[Vec<Edge>],
     reference_regions: Option<&JsonMap<String, Value>>,
     as_made_loops: Option<&[Vec<Edge>]>,
+    handoff: &[JsonMap<String, Value>],
     final_faces_out: &mut Option<IndexMap<String, Vec<i64>>>,
 ) -> Result<bool, V1ControlError> {
     let found = split
@@ -2347,12 +2348,30 @@ pub fn _run_second_setup(
     if let Some(rsha) = result.get("request_sha256") {
         sub.insert("request_sha256".to_string(), rsha.clone());
     }
+    let flipped_in_handoff: Vec<JsonMap<String, Value>> = handoff
+        .iter()
+        .map(|ho| {
+            let mut flipped = ho.clone();
+            if let (Some(z0), Some(z1)) = (val_f64(ho.get("z0_mm")), val_f64(ho.get("z1_mm"))) {
+                let pts = ss::flip_points(&[(z0, 0.0), (z1, 0.0)], length);
+                flipped.insert("z0_mm".to_string(), Value::from(pts[0].0.min(pts[1].0)));
+                flipped.insert("z1_mm".to_string(), Value::from(pts[0].0.max(pts[1].0)));
+            }
+            let next_end = match ho.get("end").and_then(|v| v.as_str()) {
+                Some("front") => "back",
+                Some("back") => "front",
+                other => other.unwrap_or("back"),
+            };
+            flipped.insert("end".to_string(), Value::String(next_end.to_string()));
+            flipped
+        })
+        .collect();
     let mut sub_side = RunSideState::default();
     let mut sub_opts = RunOptions {
         max_tier,
         cache: Some(cache),
         second: Some(&mut second),
-        handoff: Vec::new(),
+        handoff: flipped_in_handoff,
         reverse: false,
         jaw_clearance: 0.0,
         deadline: None,
@@ -2495,6 +2514,44 @@ pub fn _run_second_setup(
         .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
         .unwrap_or_default();
     _add_warnings(result, &sub_warns);
+
+    for ho in &sub_side.handoffs {
+        let mut flipped = ho.clone();
+        if let (Some(z0), Some(z1)) = (val_f64(ho.get("z0_mm")), val_f64(ho.get("z1_mm"))) {
+            let pts = ss::flip_points(&[(z0, 0.0), (z1, 0.0)], length);
+            let fz0 = pts[0].0.min(pts[1].0);
+            let fz1 = pts[0].0.max(pts[1].0);
+            flipped.insert("z0_mm".to_string(), Value::from(fz0));
+            flipped.insert("z1_mm".to_string(), Value::from(fz1));
+        }
+        let next_end = match ho.get("end").and_then(|v| v.as_str()) {
+            Some("front") => "back",
+            Some("back") => "front",
+            other => other.unwrap_or("back"),
+        };
+        flipped.insert("end".to_string(), Value::String(next_end.to_string()));
+        if let Some(arr) = ho.get("feature_ids").and_then(|v| v.as_array()) {
+            let mut mapped_fids: Vec<String> = Vec::new();
+            for f in arr {
+                if let Some(fid) = f.as_str() {
+                    if let Some(targets) = sub_ids.get(fid).filter(|v| !v.is_empty()) {
+                        for t in targets {
+                            if !mapped_fids.contains(t) {
+                                mapped_fids.push(t.clone());
+                            }
+                        }
+                    } else if !mapped_fids.iter().any(|s| s == fid) {
+                        mapped_fids.push(fid.to_string());
+                    }
+                }
+            }
+            flipped.insert(
+                "feature_ids".to_string(),
+                Value::Array(mapped_fids.into_iter().map(Value::String).collect()),
+            );
+        }
+        side.handoffs.push(flipped);
+    }
 
     if !own.is_empty() && !sub_has_ops {
         for key in ["operations", "programs", "setups", "tools"] {

@@ -464,13 +464,18 @@ pub fn _hands_off(result: &JsonMap<String, Value>, request: &JsonMap<String, Val
                 .collect()
         })
         .unwrap_or_default();
-    codes
-        .iter()
-        .any(|(_, reason)| *reason == Some("entry_bore_tool_unavailable"))
-        && codes.iter().all(|(code, reason)| {
-            *code == Some("milling_handoff_pending")
-                || *reason == Some("entry_bore_tool_unavailable")
-        })
+    codes.iter().any(|(_, reason)| {
+        matches!(
+            *reason,
+            Some("entry_bore_tool_unavailable" | "face_groove_tool_unavailable")
+        )
+    }) && codes.iter().all(|(code, reason)| {
+        *code == Some("milling_handoff_pending")
+            || matches!(
+                *reason,
+                Some("entry_bore_tool_unavailable" | "face_groove_tool_unavailable")
+            )
+    })
 }
 
 // py: lathe_cam/v1_engine.py::_run_tiers @ 5b0a27d0769f
@@ -1172,7 +1177,13 @@ fn _run_v1_job_inner(
             }
             let handoff = std::mem::take(&mut side.handoffs);
             if !handoff.is_empty() && _hands_off(&out, request) {
-                let (retry, mut retry_side) = run_one(jaw_clearance, &handoff, prog, prov)?;
+                let (mut retry, mut retry_side) = run_one(jaw_clearance, &handoff, prog, prov)?;
+                if let Some(clearance) = retry_side.jaw_restart_mm.take() {
+                    let (retry2, mut retry_side2) = run_one(clearance, &handoff, prog, prov)?;
+                    retry_side2.jaw_restart_mm = None;
+                    retry = retry2;
+                    retry_side = retry_side2;
+                }
                 retry_side.handoffs.clear();
                 let has_no_lathe_tool = retry
                     .get("uncovered_features")

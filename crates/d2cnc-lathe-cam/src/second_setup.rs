@@ -930,7 +930,9 @@ pub fn outside_planned_ids(
         let mut inside = max_z > edge + TOL || blind.iter().any(|s| shares_surface(&points, s));
         if include_edge_wall
             && opt_str(feature.get("side")) == Some("radial_wall")
+            && points.len() >= 2
             && points.iter().all(|p| (p.0 - edge).abs() < TOL)
+            && points.last().unwrap().1 > points[0].1 + TOL
         {
             inside = true;
         }

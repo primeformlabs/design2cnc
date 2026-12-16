@@ -785,6 +785,7 @@ pub fn init_runtime_hooks() {
                         &[],
                         None,
                         None,
+                        &[],
                         &mut final_faces,
                     )
                 } else {
@@ -803,6 +804,7 @@ pub fn init_runtime_hooks() {
                         &[],
                         None,
                         None,
+                        &[],
                         &mut final_faces,
                     )
                 };

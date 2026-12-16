@@ -115,6 +115,56 @@ use super::{
     V1ControlError, COMPENSATION, ENGINE_VERSION, PATH_REFERENCE,
 };
 
+/// Drop synthetic `internal_corner_radius` deviations at the temporary flat-bottom corner created
+/// when a `bore_boss_recess` annular pocket is plugged for lathe roughing and handed off to VMC
+/// milling (d2o#2328): milling cuts away that temporary plug material down to the annular floor,
+/// so no finished-part corner exists at `(z_plug_top, large_diameter_mm)`.
+fn _drop_bore_boss_handoff_corner_deviations(result: &mut JsonMap<String, Value>) {
+    let plugs: Vec<(f64, f64)> = result
+        .get("uncovered_features")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_object())
+                .filter(|o| o.get("kind").and_then(|k| k.as_str()) == Some("bore_boss_recess"))
+                .filter_map(|o| {
+                    let z0 = val_f64(o.get("z_from_mm"))?;
+                    let z1 = val_f64(o.get("z_to_mm"))?;
+                    let large_d = val_f64(o.get("large_diameter_mm"))?;
+                    let z_top = if o.get("end").and_then(|e| e.as_str()) == Some("back") {
+                        z0.min(z1)
+                    } else {
+                        z0.max(z1)
+                    };
+                    Some((z_top, large_d))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if plugs.is_empty() {
+        return;
+    }
+    if let Some(Value::Array(devs)) = result.get_mut("deviations") {
+        devs.retain(|dv| {
+            let Some(d) = dv.as_object() else {
+                return true;
+            };
+            if d.get("kind").and_then(|v| v.as_str()) != Some("internal_corner_radius") {
+                return true;
+            }
+            let (Some(cz), Some(cd)) = (
+                val_f64(d.get("corner_z_mm")),
+                val_f64(d.get("corner_diameter_mm")),
+            ) else {
+                return true;
+            };
+            !plugs
+                .iter()
+                .any(|&(zt, ld)| (cz - zt).abs() <= 1e-3 && (cd - ld).abs() <= 1e-2)
+        });
+    }
+}
+
 fn only_milling_handoff_blockers(result: &JsonMap<String, Value>) -> bool {
     result
         .get("blockers")
@@ -1260,7 +1310,7 @@ pub fn _run(
         .and_then(|v| v.as_str())
         .unwrap_or("turning")
         .to_string();
-    if !handoff.is_empty() && opts.second.is_none() && family == "turn_mill" {
+    if !handoff.is_empty() && family == "turn_mill" {
         let entries = _axial_handoffs(&original_geometry, &handoff, &request);
         if !entries.is_empty() {
             let targets = if geometry.source_sha256 != original_geometry.source_sha256 {
@@ -1268,9 +1318,11 @@ pub fn _run(
             } else {
                 entries.clone()
             };
-            for e in &entries {
-                owned_index.face_features_rows.push(e.clone());
-                push_json_array_item(result, "features", Value::Object(_feature_row(e)));
+            if opts.second.is_none() {
+                for e in &entries {
+                    owned_index.face_features_rows.push(e.clone());
+                    push_json_array_item(result, "features", Value::Object(_feature_row(e)));
+                }
             }
             nonturning.extend(entries);
             target_nonturning.extend(targets);
@@ -5764,6 +5816,7 @@ pub fn _run(
                             &[],
                             None,
                             loops1.as_deref(),
+                            &opts.handoff,
                             &mut final_faces_local,
                         )?;
                         if let Some((_, _, ff_slot)) = issue_geometry_out.as_mut() {
@@ -5829,6 +5882,7 @@ pub fn _run(
                         _setup_checks_without_setup_2(result, sp);
                     }
                 }
+                _drop_bore_boss_handoff_corner_deviations(result);
                 if opts.second.is_none()
                     && result
                         .get("setups")
@@ -7881,6 +7935,7 @@ pub fn _run(
                 &residuals,
                 Some(&sec1_dict),
                 Some(&[]),
+                &opts.handoff,
                 &mut final_faces_local,
             )?;
             if let Some((_, _, ff_slot)) = issue_geometry_out.as_mut() {
@@ -7940,6 +7995,7 @@ pub fn _run(
         }
     }
 
+    _drop_bore_boss_handoff_corner_deviations(result);
     if opts.second.is_none()
         && result
             .get("setups")

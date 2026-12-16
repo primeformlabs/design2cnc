@@ -707,12 +707,16 @@ fn _select_run_tools_with_context(
     if let Some(ref boss) = central_boss {
         // 1. Select a face-grooving tool that reaches the annular floor from `boss.z_open`
         //    without colliding with either the outer bore wall or the raised central boss.
+        //    Keep `bore_depth = |z_open - z_floor|` for lathe blade-reach clearance so a short
+        //    holder shank never collides with the upper bore wall, while measuring the annular
+        //    recess depth itself from the boss top (`boss_height = |z_boss - z_floor|`).
         let context_feats = all_features.unwrap_or(features);
-        let pocket_depth = boss.z_open - boss.z_floor;
+        let bore_depth = (boss.z_open - boss.z_floor).abs();
+        let boss_height = (boss.z_boss - boss.z_floor).abs();
         let mut pocket = JsonMap::new();
         pocket.insert("r_in_mm".to_string(), Value::from(boss.r_boss_base));
         pocket.insert("r_out_mm".to_string(), Value::from(boss.r_floor_outer));
-        pocket.insert("depth_mm".to_string(), Value::from(pocket_depth));
+        pocket.insert("depth_mm".to_string(), Value::from(bore_depth));
         pocket.insert("z0_mm".to_string(), Value::from(boss.z_floor));
         pocket.insert("z1_mm".to_string(), Value::from(boss.z_open));
 
@@ -775,9 +779,48 @@ fn _select_run_tools_with_context(
                 "outer_diameter_mm".to_string(),
                 Value::from(2.0 * boss.r_floor_outer),
             );
-            vals.insert("depth_mm".to_string(), Value::from(pocket_depth));
+            vals.insert("depth_mm".to_string(), Value::from(boss_height));
+            vals.insert("bore_depth_mm".to_string(), Value::from(bore_depth));
             vals.insert("boss_top_z_mm".to_string(), Value::from(boss.z_boss));
             vals.insert("floor_z_mm".to_string(), Value::from(boss.z_floor));
+            let (hz0, hz1) = if boss.z_floor <= boss.z_boss {
+                (boss.z_floor, boss.z_boss)
+            } else {
+                (boss.z_boss, boss.z_floor)
+            };
+            let mut handoff = JsonMap::new();
+            handoff.insert(
+                "kind".to_string(),
+                Value::String("bore_boss_recess".to_string()),
+            );
+            handoff.insert("z0_mm".to_string(), Value::from(hz0));
+            handoff.insert("z1_mm".to_string(), Value::from(hz1));
+            handoff.insert(
+                "large_diameter_mm".to_string(),
+                Value::from(2.0 * boss.r_floor_outer),
+            );
+            handoff.insert(
+                "small_diameter_mm".to_string(),
+                Value::from(2.0 * boss.r_boss_base),
+            );
+            handoff.insert("depth_mm".to_string(), Value::from(py_round(boss_height, 6)));
+            handoff.insert(
+                "bore_depth_mm".to_string(),
+                Value::from(py_round(bore_depth, 6)),
+            );
+            handoff.insert(
+                "end".to_string(),
+                Value::String(if boss.back { "back" } else { "front" }.to_string()),
+            );
+            handoff.insert(
+                "feature_ids".to_string(),
+                Value::Array(
+                    boss.all_feature_ids()
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
             let mut b = JsonMap::new();
             b.insert(
                 "code".to_string(),
@@ -791,6 +834,7 @@ fn _select_run_tools_with_context(
                 "tool_role".to_string(),
                 Value::String("groove_face".to_string()),
             );
+            b.insert("handoff".to_string(), Value::Object(handoff));
             b.insert(
                 "feature_ids".to_string(),
                 Value::Array(
@@ -803,10 +847,11 @@ fn _select_run_tools_with_context(
             b.insert(
                 "message".to_string(),
                 Value::String(format!(
-                    "The annular bore recess from \u{00d8}{} to \u{00d8}{} mm, {} mm deep, needs a face grooving tool that fits it.",
+                    "The annular bore recess from \u{00d8}{} to \u{00d8}{} mm ({} mm deep from the boss top, {} mm from the bore opening) needs a face grooving tool that fits it.",
                     fmt_g(2.0 * boss.r_boss_base),
                     fmt_g(2.0 * boss.r_floor_outer),
-                    fmt_g(pocket_depth),
+                    fmt_g(boss_height),
+                    fmt_g(bore_depth),
                 )),
             );
             b.insert("values".to_string(), Value::Object(vals));
