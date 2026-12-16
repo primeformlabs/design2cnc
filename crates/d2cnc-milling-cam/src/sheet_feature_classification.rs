@@ -143,6 +143,302 @@ fn axial_range(item: &Value) -> ScResult<Vec<f64>> {
     Ok(py_sorted_by_key(values, |v| PyFloat(*v), false))
 }
 
+/// Extract `(radius_mm, axis_origin_mm, unit_axis_dir, (t_lo, t_hi))` along `unit_axis_dir`
+/// relative to `axis_origin_mm` for an internal B-Rep cylinder face.
+fn internal_cylinder_axis_span(face: &Value) -> Option<(f64, [f64; 3], [f64; 3], (f64, f64))> {
+    if !is_dict(face)
+        || get_str(face, "type") != Some("cylinder")
+        || get_str(face, "material_side") != Some("internal")
+    {
+        return None;
+    }
+    let ag = get(face, "analytic_geometry");
+    let radius = _number(get(ag, "radius_mm"))
+        .or_else(|| _number(get(face, "diameter")).map(|d| d * 0.5))
+        .filter(|r| r.is_finite() && *r > 0.0)?;
+    let dir_v = floats_of(ag, "axis_direction")?;
+    let orig_v = floats_of(ag, "axis_origin_mm")?;
+    if dir_v.len() != 3 || orig_v.len() != 3 {
+        return None;
+    }
+    let dlen = (dir_v[0] * dir_v[0] + dir_v[1] * dir_v[1] + dir_v[2] * dir_v[2]).sqrt();
+    if !dlen.is_finite() || dlen <= 1e-9 {
+        return None;
+    }
+    let dir = [dir_v[0] / dlen, dir_v[1] / dlen, dir_v[2] / dlen];
+    let orig = [orig_v[0], orig_v[1], orig_v[2]];
+
+    let span = if let Some(vr) = floats_of(ag, "v_range_mm").filter(|v| v.len() == 2) {
+        if vr[0].is_finite() && vr[1].is_finite() {
+            Some((vr[0].min(vr[1]), vr[0].max(vr[1])))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        let ar = floats_of(ag, "axial_range_mm").filter(|v| v.len() == 2)?;
+        if !ar[0].is_finite() || !ar[1].is_finite() {
+            return None;
+        }
+        let cardinal_idx = (0..3).find(|&i| dir[i].abs() >= 0.999)?;
+        let sign = dir[cardinal_idx].signum();
+        let t0 = (ar[0] - orig[cardinal_idx]) * sign;
+        let t1 = (ar[1] - orig[cardinal_idx]) * sign;
+        Some((t0.min(t1), t0.max(t1)))
+    })
+    .or_else(|| {
+        let bbox = get(face, "bbox");
+        let xs = [_number(get(bbox, "x_min"))?, _number(get(bbox, "x_max"))?];
+        let ys = [_number(get(bbox, "y_min"))?, _number(get(bbox, "y_max"))?];
+        let zs = [_number(get(bbox, "z_min"))?, _number(get(bbox, "z_max"))?];
+        let mut t_lo = f64::INFINITY;
+        let mut t_hi = f64::NEG_INFINITY;
+        for &x in &xs {
+            for &y in &ys {
+                for &z in &zs {
+                    let t = (x - orig[0]) * dir[0] + (y - orig[1]) * dir[1] + (z - orig[2]) * dir[2];
+                    t_lo = t_lo.min(t);
+                    t_hi = t_hi.max(t);
+                }
+            }
+        }
+        (t_lo.is_finite() && t_hi.is_finite()).then_some((t_lo, t_hi))
+    })?;
+
+    Some((radius, orig, dir, span))
+}
+
+/// Absorb tiny residual partial-cylinder lobes left past a cross-hole intersection (e.g. a Ø2 mm
+/// radial L-vent drill intersecting a Ø2 mm axial vent hole, d2o#2327) into the parent drilled
+/// hole's `source_face_ids`.
+///
+/// Only absorbs a partial internal cylinder face `F` (`angular_span_deg < 330°`) when:
+/// 1. `F` is coaxial with an accepted hole `H` (same radius ±0.02 mm, same axis line ±0.02 mm),
+/// 2. `F` is axially contiguous with `H` (or separated across a short cross-hole gap), AND
+/// 3. Another non-parallel accepted hole `H2` physically intersects `H`'s axis at the junction
+///    (so genuine open milled semi-cylindrical grooves are never swallowed).
+pub fn absorb_coaxial_cross_hole_stubs(holes: &mut [Value], faces: &[Value]) {
+    if holes.len() < 2 || faces.is_empty() {
+        return;
+    }
+    let mut face_by_id: IndexMap<String, &Value> = IndexMap::new();
+    for face in faces {
+        if is_dict(face) && truthy(get(face, "id")) {
+            face_by_id.insert(py_str(get(face, "id")), face);
+        }
+    }
+
+    struct HoleGeom {
+        hole_idx: usize,
+        radius: f64,
+        origin: [f64; 3],
+        axis: [f64; 3],
+        t_lo: f64,
+        t_hi: f64,
+    }
+
+    let mut owned_fids: IndexSet<String> = IndexSet::new();
+    let mut hole_geoms: Vec<HoleGeom> = Vec::new();
+    for (hole_idx, hole) in holes.iter().enumerate() {
+        if !is_dict(hole) {
+            continue;
+        }
+        let mut fids: Vec<String> = Vec::new();
+        for s in as_list(get(hole, "source_face_ids")) {
+            let sid = py_str(s);
+            if !sid.is_empty() && !fids.contains(&sid) {
+                fids.push(sid);
+            }
+        }
+        let fid = py_str(or(get(hole, "face_id"), get(hole, "id")));
+        if !fid.is_empty() && !fids.contains(&fid) {
+            fids.push(fid);
+        }
+        for s in &fids {
+            owned_fids.insert(s.clone());
+        }
+        let mut base: Option<HoleGeom> = None;
+        for s in &fids {
+            let Some(face) = face_by_id.get(s).copied() else {
+                continue;
+            };
+            let Some((r, orig, axis, (lo, hi))) = internal_cylinder_axis_span(face) else {
+                continue;
+            };
+            match &mut base {
+                None => {
+                    base = Some(HoleGeom {
+                        hole_idx,
+                        radius: r,
+                        origin: orig,
+                        axis,
+                        t_lo: lo,
+                        t_hi: hi,
+                    });
+                }
+                Some(hg) => {
+                    let dot = axis[0] * hg.axis[0] + axis[1] * hg.axis[1] + axis[2] * hg.axis[2];
+                    if dot.abs() >= 0.999 {
+                        let shift = (orig[0] - hg.origin[0]) * hg.axis[0]
+                            + (orig[1] - hg.origin[1]) * hg.axis[1]
+                            + (orig[2] - hg.origin[2]) * hg.axis[2];
+                        let (plo, phi) = if dot >= 0.0 {
+                            (shift + lo, shift + hi)
+                        } else {
+                            (shift - hi, shift - lo)
+                        };
+                        hg.t_lo = hg.t_lo.min(plo);
+                        hg.t_hi = hg.t_hi.max(phi);
+                    }
+                }
+            }
+        }
+        if let Some(hg) = base {
+            hole_geoms.push(hg);
+        }
+    }
+
+    if hole_geoms.len() < 2 {
+        return;
+    }
+
+    let mut additions: IndexMap<usize, Vec<String>> = IndexMap::new();
+    for face in faces {
+        if !is_dict(face)
+            || get_str(face, "type") != Some("cylinder")
+            || get_str(face, "material_side") != Some("internal")
+        {
+            continue;
+        }
+        let fid = py_str(get(face, "id"));
+        if fid.is_empty() || owned_fids.contains(&fid) {
+            continue;
+        }
+        let is_partial = get(face, "partial_cylinder") == &Value::Bool(true)
+            || _number(get(face, "angular_span_deg")).is_some_and(|s| s < FULL_CYLINDER_MIN_SPAN_DEG);
+        if !is_partial {
+            continue;
+        }
+        let Some((f_rad, f_orig, f_axis, (f_lo_local, f_hi_local))) =
+            internal_cylinder_axis_span(face)
+        else {
+            continue;
+        };
+
+        let mut matched_idx: Option<usize> = None;
+        for hg in &hole_geoms {
+            if (f_rad - hg.radius).abs() > 0.02 {
+                continue;
+            }
+            let dot = f_axis[0] * hg.axis[0] + f_axis[1] * hg.axis[1] + f_axis[2] * hg.axis[2];
+            if dot.abs() < 0.999 {
+                continue;
+            }
+            let diff = [
+                f_orig[0] - hg.origin[0],
+                f_orig[1] - hg.origin[1],
+                f_orig[2] - hg.origin[2],
+            ];
+            let shift = diff[0] * hg.axis[0] + diff[1] * hg.axis[1] + diff[2] * hg.axis[2];
+            let off_sq = (diff[0] - shift * hg.axis[0]).powi(2)
+                + (diff[1] - shift * hg.axis[1]).powi(2)
+                + (diff[2] - shift * hg.axis[2]).powi(2);
+            if off_sq > 0.02 * 0.02 {
+                continue;
+            }
+            let (f_lo, f_hi) = if dot >= 0.0 {
+                (shift + f_lo_local, shift + f_hi_local)
+            } else {
+                (shift - f_hi_local, shift - f_lo_local)
+            };
+            let gap = (f_lo - hg.t_hi).max(hg.t_lo - f_hi).max(0.0);
+            let stub_len = (f_hi - f_lo).max(0.0);
+            let contiguous = gap <= 0.05 && stub_len <= (4.0 * hg.radius).max(2.0);
+            let cross_gap = gap <= 3.0 * hg.radius && stub_len <= (4.0 * hg.radius).max(2.0);
+            if !contiguous && !cross_gap {
+                continue;
+            }
+
+            // Confirm another non-parallel accepted hole intersects `hg`'s axis right at this junction.
+            let t_near_h = if f_lo >= hg.t_hi {
+                hg.t_hi
+            } else if f_hi <= hg.t_lo {
+                hg.t_lo
+            } else {
+                0.5 * (f_lo + f_hi)
+            };
+            let t_probes = [f_lo, f_hi, 0.5 * (f_lo + f_hi), t_near_h];
+            let has_cross_hole = hole_geoms.iter().any(|other| {
+                if other.hole_idx == hg.hole_idx {
+                    return false;
+                }
+                let odot = other.axis[0] * hg.axis[0]
+                    + other.axis[1] * hg.axis[1]
+                    + other.axis[2] * hg.axis[2];
+                if odot.abs() >= 0.9 {
+                    return false;
+                }
+                let radial_tol = hg.radius + other.radius + 0.15;
+                let axial_tol = hg.radius + 0.15;
+                t_probes.iter().any(|&tp| {
+                    let pt = [
+                        hg.origin[0] + tp * hg.axis[0],
+                        hg.origin[1] + tp * hg.axis[1],
+                        hg.origin[2] + tp * hg.axis[2],
+                    ];
+                    let rel = [
+                        pt[0] - other.origin[0],
+                        pt[1] - other.origin[1],
+                        pt[2] - other.origin[2],
+                    ];
+                    let along = rel[0] * other.axis[0]
+                        + rel[1] * other.axis[1]
+                        + rel[2] * other.axis[2];
+                    if along < other.t_lo - axial_tol || along > other.t_hi + axial_tol {
+                        return false;
+                    }
+                    let perp_sq = (rel[0] - along * other.axis[0]).powi(2)
+                        + (rel[1] - along * other.axis[1]).powi(2)
+                        + (rel[2] - along * other.axis[2]).powi(2);
+                    perp_sq <= radial_tol * radial_tol
+                })
+            });
+            if has_cross_hole {
+                matched_idx = Some(hg.hole_idx);
+                break;
+            }
+        }
+
+        if let Some(hidx) = matched_idx {
+            owned_fids.insert(fid.clone());
+            additions.entry(hidx).or_default().push(fid);
+        }
+    }
+
+    for (hidx, extra_fids) in additions {
+        let hole = &mut holes[hidx];
+        let mut src: Vec<String> = as_list(get(hole, "source_face_ids"))
+            .iter()
+            .filter(|v| truthy(v))
+            .map(py_str)
+            .collect();
+        let primary = py_str(or(get(hole, "face_id"), get(hole, "id")));
+        if !primary.is_empty() && !src.contains(&primary) {
+            src.insert(0, primary);
+        }
+        for fid in extra_fids {
+            if !src.contains(&fid) {
+                src.push(fid);
+            }
+        }
+        if let Some(map) = hole.as_object_mut() {
+            map.insert("source_face_ids".into(), json!(src));
+        }
+    }
+}
+
 // py: backend/app/services/sheet_feature_classification.py::classify_cylindrical_hole_candidates @ 8d8559c61533
 /// Separate closed cylindrical cut features from bends and edge rounds.
 ///
@@ -278,6 +574,8 @@ pub fn classify_cylindrical_hole_candidates(holes: &[Value], faces: &[Value]) ->
             unverified.push(classified);
         }
     }
+
+    absorb_coaxial_cross_hole_stubs(&mut accepted, faces);
 
     let raw_candidate_count = holes.iter().filter(|item| is_dict(item)).count();
     Ok(json!({

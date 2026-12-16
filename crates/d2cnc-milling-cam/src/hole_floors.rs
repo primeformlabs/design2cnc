@@ -194,18 +194,22 @@ pub fn hole_floor_faces(faces: &[Value], hole: &Value) -> Vec<String> {
             Some(c) if ends.iter().any(|end| (c - end).abs() <= TOLERANCE_MM) => c,
             _ => continue,
         };
-        let mut fits = true;
-        for key in &across {
-            let low = _number(get(bbox, &format!("{key}_min")));
-            let high = _number(get(bbox, &format!("{key}_max")));
-            let middle = _number(get(centre, key));
-            match (low, high, middle) {
-                (Some(low), Some(high), Some(middle))
-                    if !((high - low) - diameter).abs().gt(&TOLERANCE_MM)
-                        && !((low + high) / 2.0 - middle).abs().gt(&TOLERANCE_MM) => {}
-                _ => {
-                    fits = false;
-                    break;
+        let radius = diameter / 2.0;
+        let max_area = std::f64::consts::PI * radius * radius * 1.05;
+        let mut fits = _number(get(face, "area")).map_or(true, |area| area <= max_area);
+        if fits {
+            for key in &across {
+                let low = _number(get(bbox, &format!("{key}_min")));
+                let high = _number(get(bbox, &format!("{key}_max")));
+                let middle = _number(get(centre, key));
+                match (low, high, middle) {
+                    (Some(low), Some(high), Some(middle))
+                        if low >= middle - radius - TOLERANCE_MM
+                            && high <= middle + radius + TOLERANCE_MM => {}
+                    _ => {
+                        fits = false;
+                        break;
+                    }
                 }
             }
         }

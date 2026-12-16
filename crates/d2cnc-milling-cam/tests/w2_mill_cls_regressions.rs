@@ -108,8 +108,8 @@ fn body_with_analysis(id: &str, family: &str, grade: &str, analysis: Value) -> V
 }
 
 #[test]
-fn plan_version_bumped_to_v33() {
-    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v33");
+fn plan_version_bumped_to_v34() {
+    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v34");
 }
 
 #[test]

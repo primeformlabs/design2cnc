@@ -19,7 +19,8 @@ use serde_json::Value;
 // py-diff: rc82 fixes #2312 non-cardinal angled hole axial span / approach plane calculation (v_range_mm + v15 self-heal).
 // py-diff: rc83 fixes PT-011907 coaxial thread-to-hole disambiguation (diameter + axial span) and open-bore cross-hole tapping.
 // py-diff: rc85 fixes d2o#2326 tight-clearance side bore skipping oversized op35_side_bore_rough and splits oversized end mill diagnostic.
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-16.rc85";
+// py-diff: rc86 fixes d2o#2327 (cross-drill stub absorption, cavity cone 3D ball-nose routing) & d2o#2331 (revolved B-spline UV/period alignment).
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-16.rc86";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

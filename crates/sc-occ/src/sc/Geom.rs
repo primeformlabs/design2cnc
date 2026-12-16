@@ -176,6 +176,51 @@ impl Geom_Curve {
     pub fn LastParameter(&self) -> f64 {
         self.interval[1]
     }
+
+    /// Construct a clamped/general non-rational B-spline curve from poles, distinct knots,
+    /// knot multiplicities, and polynomial degree (matching `Geom_BSplineCurve(Poles, Knots, Mults, Degree)`).
+    pub fn from_bspline(
+        poles: &[gp_Pnt],
+        knots: &[f64],
+        mults: &[i32],
+        degree: i32,
+    ) -> OccResult<Self> {
+        if degree < 1 || poles.len() < (degree as usize) + 1 || knots.len() != mults.len() {
+            return Err(OccError::Runtime(
+                "Geom_Curve::from_bspline: invalid degree/poles/knots".into(),
+            ));
+        }
+        let mut flat_knots = Vec::new();
+        for (&k, &m) in knots.iter().zip(mults.iter()) {
+            if m <= 0 {
+                return Err(OccError::Runtime(
+                    "Geom_Curve::from_bspline: non-positive knot multiplicity".into(),
+                ));
+            }
+            for _ in 0..m {
+                flat_knots.push(k);
+            }
+        }
+        if flat_knots.len() != poles.len() + (degree as usize) + 1 {
+            return Err(OccError::Runtime(format!(
+                "Geom_Curve::from_bspline: knot count {} != poles {} + degree {} + 1",
+                flat_knots.len(),
+                poles.len(),
+                degree
+            )));
+        }
+        let u0 = flat_knots[degree as usize];
+        let u1 = flat_knots[poles.len()];
+        let points: Vec<[f64; 3]> = poles.iter().map(gp_Pnt::as_array).collect();
+        Ok(Self::from_record(
+            Curve::Spline {
+                knots: flat_knots,
+                points,
+            },
+            [u0, u1],
+            None,
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -314,7 +314,37 @@ fn _hole_cone_in<'a>(face: &Value, holes: &'a [Value], part_faces: &[Value]) -> 
             _ => false,
         };
         let point_kind = width <= diameter + CENTRE_TOLERANCE_MM || (inside && width <= diameter + CENTRE_TOLERANCE_MM);
-        return Ok((Some(hole), Some(if point_kind { "point" } else { "entry" })));
+        if point_kind {
+            return Ok((Some(hole), Some("point")));
+        }
+        // An entry chamfer/countersink must be an internal cone whose minor diameter matches the
+        // hole bore, whose angle lies in the chamfer/countersink band, and which sits at an end
+        // of the hole cylinder — not a wide coaxial revolved cavity frustum (d2o#2327).
+        if get_str(face, "material_side") == Some("external") {
+            continue;
+        }
+        let cone_analytic = get(face, "analytic_geometry");
+        if let Some(minor_d) = _number(get(cone_analytic, "minor_diameter_mm"))
+            .or_else(|| _number(get(cone_analytic, "minor_radius_mm")).map(|r| r * 2.0))
+        {
+            if minor_d > diameter + 1.0 {
+                continue;
+            }
+        }
+        if let Some(inc_deg) = _number(get(cone_analytic, "included_angle_deg"))
+            .or_else(|| _number(get(face, "angle")))
+            .filter(|a| *a > 0.0)
+        {
+            if !(45.0..=150.0).contains(&inc_deg) {
+                continue;
+            }
+        }
+        if let (Some(c_lo), Some(c_hi)) = (cone_low, cone_high) {
+            if c_hi < low - 0.5 || c_lo > high + 0.5 {
+                continue;
+            }
+        }
+        return Ok((Some(hole), Some("entry")));
     }
     Ok((None, None))
 }

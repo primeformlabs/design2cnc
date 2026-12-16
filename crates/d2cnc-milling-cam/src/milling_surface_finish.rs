@@ -28,6 +28,7 @@ pub const GRID_CELLS: f64 = 800.0;
 pub const REACH_BLOCK: usize = 4;
 pub const CLEAR_MM: f64 = 0.05;
 pub const FACING: f64 = -1e-3;
+pub const BOUNDARY_VERTICAL_FACING: f64 = -0.10;
 pub const FLAT_CURVATURE: f64 = 1e-4;
 pub const HOLDER_CLEARANCE_MM: f64 = 2.0;
 pub const SHANK_CLEARANCE_MM: f64 = 0.5;
@@ -1033,10 +1034,17 @@ pub fn _facts_with_shanks(
     for (selector, heights) in maps {
         let axes = &heights.axes;
         // `normals @ axes[2]`: an (n, 3) @ (3,) product, one `sc_np::np_dot` for each row (`Array2::matvec`).
-        let facing: Vec<bool> = normals.iter().map(|n| sc_np::np_dot(n, &axes[2]) >= FACING).collect();
+        let dots: Vec<f64> = normals.iter().map(|n| sc_np::np_dot(n, &axes[2])).collect();
+        let facing: Vec<bool> = dots.iter().map(|&d| d >= FACING).collect();
         if !facing.iter().any(|x| *x) {
             continue;
         }
+        // Boundary-only samples with a slight near-vertical tangent tilt (e.g. a few-micron cubic
+        // B-spline endpoint dip on an open revolved mould groove, d2o#2331) can be contacted by the
+        // ball equator when no material overhangs the boundary point by more than `CLEAR_MM`.
+        let boundary_vertical: Vec<bool> = (0..dots.len())
+            .map(|i| !facing[i] && dots[i] >= BOUNDARY_VERTICAL_FACING && edge[i] <= cell)
+            .collect();
         let mut rows = Vec::new();
         for &radius in radii {
             if radius > limit * (1.0 + 1e-3) + 1e-6 {
@@ -1045,8 +1053,25 @@ pub fn _facts_with_shanks(
             let centres: Vec<Vec3> = points
                 .iter()
                 .zip(normals)
-                .map(|(p, n)| {
-                    let q = [p[0] + radius * n[0], p[1] + radius * n[1], p[2] + radius * n[2]];
+                .enumerate()
+                .map(|(i, (p, n))| {
+                    let eff_n = if boundary_vertical[i] {
+                        let d = dots[i];
+                        let h = [
+                            n[0] - d * axes[2][0],
+                            n[1] - d * axes[2][1],
+                            n[2] - d * axes[2][2],
+                        ];
+                        let hlen = norm3(&h);
+                        if hlen > 1e-9 {
+                            [h[0] / hlen, h[1] / hlen, h[2] / hlen]
+                        } else {
+                            *n
+                        }
+                    } else {
+                        *n
+                    };
+                    let q = [p[0] + radius * eff_n[0], p[1] + radius * eff_n[1], p[2] + radius * eff_n[2]];
                     // A row of `(points + radius * normals) @ axes.T` (`sc_np::Array2::matvec`).
                     crate::milling_ball_path::mat_vec(axes, &q)
                 })
@@ -1057,7 +1082,9 @@ pub fn _facts_with_shanks(
             let open = facing.iter().zip(&blocked).any(|(f, b)| *f && !*b);
             let corner: Vec<bool> =
                 (0..blocked.len()).map(|i| blocked[i] && (edge[i] <= radius + cell) && open).collect();
-            let reached: Vec<bool> = (0..blocked.len()).map(|i| facing[i] && (!blocked[i] || corner[i])).collect();
+            let reached: Vec<bool> = (0..blocked.len())
+                .map(|i| (facing[i] && (!blocked[i] || corner[i])) || (boundary_vertical[i] && !blocked[i] && open))
+                .collect();
 
             // 1. Local cavity/wall reach within the cutter/shank footprint (checked against `cutter.reach_mm`).
             let shank_radius = shanks

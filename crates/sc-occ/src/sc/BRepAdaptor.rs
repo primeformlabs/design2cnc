@@ -309,10 +309,82 @@ fn compute_analytic_uv_bounds(
     }
 }
 
+/// Detect closed periodic parameter spans on analytic and procedural/NURBS surfaces.
+/// Analytic revolutions (`Cylinder`, `Cone`, `Sphere`, `Torus`) always have period `TAU`;
+/// closed NURBS / `PlacedRevolution` surfaces (e.g. SolidCore's 4-span rational circle over
+/// `[0, 4]`) have period `u1 - u0` (or `v1 - v0`) when opposite boundary curves coincide in 3D.
+fn detect_uv_periods(
+    analytic: &AnalyticSurf,
+    bounds: (f64, f64, f64, f64),
+) -> (Option<f64>, Option<f64>) {
+    match analytic {
+        AnalyticSurf::Cylinder(_) | AnalyticSurf::Cone(_) | AnalyticSurf::Sphere(_) => {
+            (Some(TAU), None)
+        }
+        AnalyticSurf::Torus(_) => (Some(TAU), Some(TAU)),
+        AnalyticSurf::Plane(_) => (None, None),
+        AnalyticSurf::Revolution { .. } | AnalyticSurf::BSpline(_, _) | AnalyticSurf::Other(_, _) => {
+            let (u0, u1, v0, v1) = bounds;
+            let du = (u1 - u0).abs();
+            let dv = (v1 - v0).abs();
+            if !u0.is_finite()
+                || !u1.is_finite()
+                || !v0.is_finite()
+                || !v1.is_finite()
+                || du <= 1e-6
+                || du >= 1e50
+                || dv <= 1e-6
+                || dv >= 1e50
+            {
+                return (None, None);
+            }
+            let dist = |a: [f64; 3], b: [f64; 3]| -> f64 {
+                let d = v3_sub(a, b);
+                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+            };
+            let check_u = || -> Option<f64> {
+                let mut any_nontrivial = false;
+                for &f in &[0.25_f64, 0.5, 0.75] {
+                    let v = v0 + (v1 - v0) * f;
+                    let (p0, _, _) = analytic.eval_d1(u0, v).ok()?;
+                    let (p1, _, _) = analytic.eval_d1(u1, v).ok()?;
+                    let (pm, _, _) = analytic.eval_d1(0.5 * (u0 + u1), v).ok()?;
+                    if dist(p0, p1) > 1e-3 {
+                        return None;
+                    }
+                    if dist(p0, pm) > 1e-2 {
+                        any_nontrivial = true;
+                    }
+                }
+                any_nontrivial.then_some(du)
+            };
+            let check_v = || -> Option<f64> {
+                let mut any_nontrivial = false;
+                for &f in &[0.25_f64, 0.5, 0.75] {
+                    let u = u0 + (u1 - u0) * f;
+                    let (p0, _, _) = analytic.eval_d1(u, v0).ok()?;
+                    let (p1, _, _) = analytic.eval_d1(u, v1).ok()?;
+                    let (pm, _, _) = analytic.eval_d1(u, 0.5 * (v0 + v1)).ok()?;
+                    if dist(p0, p1) > 1e-3 {
+                        return None;
+                    }
+                    if dist(p0, pm) > 1e-2 {
+                        any_nontrivial = true;
+                    }
+                }
+                any_nontrivial.then_some(dv)
+            };
+            (check_u(), check_v())
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BRepAdaptor_Surface {
     analytic: AnalyticSurf,
     bounds: (f64, f64, f64, f64),
+    u_period: Option<f64>,
+    v_period: Option<f64>,
     param_surface: Surface,
     trsf: Option<gp_Trsf>,
 }
@@ -407,9 +479,12 @@ impl BRepAdaptor_Surface {
         };
 
         let bounds = compute_analytic_uv_bounds(&analytic, &param_surface, domain, trsf.as_ref());
+        let (u_period, v_period) = detect_uv_periods(&analytic, bounds);
         Ok(Self {
             analytic,
             bounds,
+            u_period,
+            v_period,
             param_surface,
             trsf,
         })
@@ -521,37 +596,48 @@ impl BRepAdaptor_Surface {
     }
 
     pub fn IsUPeriodic(&self) -> bool {
-        matches!(
-            self.analytic,
-            AnalyticSurf::Cylinder(_)
-                | AnalyticSurf::Cone(_)
-                | AnalyticSurf::Sphere(_)
-                | AnalyticSurf::Torus(_)
-        )
+        self.u_period.is_some()
     }
 
     pub fn UPeriod(&self) -> OccResult<f64> {
-        if self.IsUPeriodic() {
-            Ok(TAU)
-        } else {
-            Err(OccError::Runtime("BRepAdaptor_Surface::UPeriod: not U-periodic".into()))
-        }
+        self.u_period
+            .ok_or_else(|| OccError::Runtime("BRepAdaptor_Surface::UPeriod: not U-periodic".into()))
     }
 
     pub fn IsVPeriodic(&self) -> bool {
-        matches!(self.analytic, AnalyticSurf::Torus(_))
+        self.v_period.is_some()
     }
 
     pub fn VPeriod(&self) -> OccResult<f64> {
-        if self.IsVPeriodic() {
-            Ok(TAU)
-        } else {
-            Err(OccError::Runtime("BRepAdaptor_Surface::VPeriod: not V-periodic".into()))
+        self.v_period
+            .ok_or_else(|| OccError::Runtime("BRepAdaptor_Surface::VPeriod: not V-periodic".into()))
+    }
+
+    #[inline]
+    fn wrap_periodic_param(&self, u: f64, v: f64) -> (f64, f64) {
+        if !matches!(
+            self.analytic,
+            AnalyticSurf::Revolution { .. } | AnalyticSurf::BSpline(_, _) | AnalyticSurf::Other(_, _)
+        ) {
+            return (u, v);
         }
+        let (u0, u1, v0, v1) = self.bounds;
+        let (umin, umax) = (u0.min(u1), u0.max(u1));
+        let (vmin, vmax) = (v0.min(v1), v0.max(v1));
+        let wu = match self.u_period {
+            Some(p) if p > 0.0 && (u < umin || u > umax) => umin + (u - umin).rem_euclid(p),
+            _ => u,
+        };
+        let wv = match self.v_period {
+            Some(p) if p > 0.0 && (v < vmin || v > vmax) => vmin + (v - vmin).rem_euclid(p),
+            _ => v,
+        };
+        (wu, wv)
     }
 
     pub fn Value(&self, u: f64, v: f64) -> OccResult<gp_Pnt> {
-        let (p, _, _) = self.analytic.eval_d1(u, v)?;
+        let (wu, wv) = self.wrap_periodic_param(u, v);
+        let (p, _, _) = self.analytic.eval_d1(wu, wv)?;
         Ok(gp_Pnt::from_array(p))
     }
 
@@ -563,7 +649,8 @@ impl BRepAdaptor_Surface {
         d1u: &mut gp_Vec,
         d1v: &mut gp_Vec,
     ) -> OccResult<()> {
-        let (pt, du, dv) = self.analytic.eval_d1(u, v)?;
+        let (wu, wv) = self.wrap_periodic_param(u, v);
+        let (pt, du, dv) = self.analytic.eval_d1(wu, wv)?;
         *p = gp_Pnt::from_array(pt);
         *d1u = gp_Vec::from_array(du);
         *d1v = gp_Vec::from_array(dv);
