@@ -253,6 +253,14 @@ fn default_milling_tools() -> Vec<Value> {
             if let Some(p) = d.pitch {
                 v["pitch_mm"] = json!(p);
             }
+            // Long-reach starter end mills (`reach > flute`) carry standard relieved necks
+            // (0.6–0.8 mm diametral clearance) so their declared reach is usable on deep walls
+            // without shank rubbing (`CNC-M05` / `CNC-SIM03`), matching `internal_shop_m80_milling_tools`.
+            if d.category == "end_mill" && d.reach > d.flute + 1.0 && d.dia >= 10.0 {
+                let relief = if d.dia >= 16.0 { 0.8 } else { 0.6 };
+                v["neck_diameter_mm"] = json!((d.dia - relief).max(1.0));
+                v["neck_length_mm"] = json!(d.reach);
+            }
             v
         })
         .collect()

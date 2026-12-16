@@ -3976,11 +3976,19 @@ impl MachiningGeometryPlanBuilder {
                             && get_str(&op.params, "face_selector") == Some("<Z")
                     });
                     let top_alw = fitem(&datums, "top_cleanup_depth_mm").unwrap_or(0.0).max(0.0);
+                    let part_height = dk(&dims, "height");
                     let mut template_for_opposite: Option<(MachiningPlanOperation, f64)> = None;
                     for &(idx, deepest) in &unreachable_indices {
                         // Leave top facing allowance + 2.0 mm holder clearance above the stock top
                         // so total immersion stays strictly within the owned tool's reach (CNC-M05).
-                        let safe_depth = py_max2(1.0, py_round(deepest - top_alw - 2.0, 3));
+                        // When side setups will square the full height (`deepest * 2 < height`),
+                        // also keep the clamped perimeter pass shallow enough that the flipped `<Z`
+                        // setup retains solid vise-jaw grip (`CNC-SIM06`).
+                        let mut safe_depth = py_max2(1.0, py_round(deepest - top_alw - 2.0, 3));
+                        if safe_depth * 2.0 < part_height - 0.5 {
+                            let jaw_safe_cap = py_max2(16.0, py_min2(18.0, py_round(part_height * 0.12, 3)));
+                            safe_depth = py_min2(safe_depth, jaw_safe_cap);
+                        }
                         let env = &mut operations[idx];
                         set(&mut env.params, "depth", num_f(safe_depth));
                         set(&mut env.params, "two_sided", json!(true));
@@ -3989,6 +3997,24 @@ impl MachiningGeometryPlanBuilder {
                         }
                         if template_for_opposite.is_none() && !env.id.contains("_rest") {
                             template_for_opposite = Some((env.clone(), safe_depth));
+                        }
+                    }
+                    // When `>Z` was clamped on a tall part and `<Z` already existed with a shallow
+                    // grip-stock remainder, extend `<Z` up to the same jaw-safe depth so base-flange
+                    // outer corner radii (e.g. 15 mm L-bracket base with R10 corners) finish cleanly.
+                    if let Some((_, safe_depth)) = &template_for_opposite {
+                        if had_pos_z && had_neg_z && *safe_depth * 2.0 < part_height - 0.5 {
+                            for op in operations.iter_mut() {
+                                if op.operation_type == "finish_envelope"
+                                    && !op.id.contains("_rest")
+                                    && get_str(&op.params, "face_selector") == Some("<Z")
+                                {
+                                    let cur = _number(get(&op.params, "depth")).unwrap_or(0.0);
+                                    if cur < *safe_depth - 0.5 {
+                                        set(&mut op.params, "depth", num_f(*safe_depth));
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some((tmpl, safe_depth)) = template_for_opposite {
@@ -4031,10 +4057,10 @@ impl MachiningGeometryPlanBuilder {
                     && (plain_rect || max_clamped_primary_depth * 2.0 < dk(&dims, "height") - 0.5);
                 if needs_side_face_square {
                     for (seq, id, face, axis_key, label) in [
-                        (51, "op51_face_pos_x", ">X", "x", "Face +X outer side wall"),
-                        (52, "op52_face_neg_x", "<X", "x", "Face -X outer side wall"),
-                        (53, "op53_face_pos_y", ">Y", "y", "Face +Y outer side wall"),
-                        (54, "op54_face_neg_y", "<Y", "y", "Face -Y outer side wall"),
+                        (11, "op51_face_pos_x", ">X", "x", "Face +X outer side wall"),
+                        (11, "op52_face_neg_x", "<X", "x", "Face -X outer side wall"),
+                        (11, "op53_face_pos_y", ">Y", "y", "Face +Y outer side wall"),
+                        (11, "op54_face_neg_y", "<Y", "y", "Face -Y outer side wall"),
                     ] {
                         let already_faced = operations.iter().any(|op| {
                             op.operation_type == "face_mill"

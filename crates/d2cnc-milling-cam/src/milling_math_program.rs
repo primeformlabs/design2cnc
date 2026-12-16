@@ -3070,21 +3070,33 @@ impl MathematicalProgram {
             if !z_levels.is_empty() {
                 max_ap = pmax(max_ap, (top - floor) / z_levels.len() as f64);
             }
+            let ccw_uv = (du * dv) > 0.0;
+            // `milling_nc_post`, `milling_program_check`, and `clearnc_milling` flip `<Z`
+            // automatically and interpret side-axis (`±X`, `±Y`) `arc_direction` in setup-local
+            // XY (`FRAMES`). `<X` and `>Y` have Jacobian det -1 from `(u, v)` to setup XY.
+            let flip_side = (normal == 'x' && sign < 0) || (normal == 'y' && sign > 0);
+            let arc_dir = if ccw_uv ^ flip_side { "ccw" } else { "cw" };
             let mut previous = top;
             for z in z_levels {
                 path.level_top = Some(previous);
                 for pass_idx in 1..=radial_passes {
                     let extra = spandrel_depth * (radial_passes - pass_idx) as f64 / radial_passes as f64;
                     let r_pass = radius + r + extra;
-                    let segs = resolution(r_pass)? as usize;
-                    let mut pts: Vec<Pt> = Vec::with_capacity(segs + 3);
-                    pts.push((cu + du * (r_pass + lead), cv));
-                    for i in 0..=segs {
-                        let angle = std::f64::consts::FRAC_PI_2 * (i as f64) / (segs as f64);
-                        pts.push((cu + du * r_pass * angle.cos(), cv + dv * r_pass * angle.sin()));
+                    let lead_in = (cu + du * (r_pass + lead), cv);
+                    let arc_start = (cu + du * r_pass, cv);
+                    let arc_end = (cu, cv + dv * r_pass);
+                    let lead_out = (cu, cv + dv * (r_pass + lead));
+                    if let Some(last) = path.moves.last() {
+                        let l = path.local(get(last, "position"));
+                        let safe = path.safe;
+                        path.r#move("retract", (l.0, l.1, safe), None, None, None)?;
                     }
-                    pts.push((cu, cv + dv * (r_pass + lead)));
-                    path.chain(&pts, z, false, None, None)?;
+                    let safe = path.safe;
+                    path.r#move("rapid", (lead_in.0, lead_in.1, safe), None, None, None)?;
+                    path.r#move("plunge", (lead_in.0, lead_in.1, z), None, None, None)?;
+                    path.r#move("feed", (arc_start.0, arc_start.1, z), None, None, None)?;
+                    path.r#move("arc", (arc_end.0, arc_end.1, z), None, Some((cu, cv, z)), Some(arc_dir))?;
+                    path.r#move("feed", (lead_out.0, lead_out.1, z), None, None, None)?;
                 }
                 previous = z;
             }
@@ -3094,6 +3106,323 @@ impl MathematicalProgram {
         }
         path.set_engagement(pmax(max_ae, 0.05), pmax(max_ap, 0.05));
         Ok(vec![path.finish()?])
+    }
+
+    /// 2.5D side-axis open-pocket clearing for extruded sloped planar walls (`approach == "side_profile"`),
+    /// e.g. a 57° L-bracket gusset hypotenuse whose normal is perpendicular to `±X` (`nx ≈ 0`).
+    /// Clips the stock rectangle in `(u, v)` to the air side of the sloped plane and its bounding
+    /// walls, verifies zero gouging against other part faces, emits calibrated raster moves, and
+    /// attaches the exact 3D waste boundary + `open_sides: "auto"` for native ClearNC `level_rough`.
+    pub fn side_extruded_profile(&mut self, op: &Value, wanted: Option<&StrSet>) -> ScResult<Vec<Value>> {
+        let p = params_or_empty(op);
+        let selector = selector_of(&p, "face_selector", "");
+        let (u, v, normal, sign) = face_axes(&selector)?;
+        let (stock_2d, stock_top_local, _) = self.bounds(&selector)?;
+        let (su0_c, sv0_c, su1_c, sv1_c) = stock_2d.bounds()?;
+        let cu = self.centre_of_axis(u)?;
+        let cv = self.centre_of_axis(v)?;
+        let along = self.centre_of_axis(normal)?;
+        let sign_f = sign as f64;
+        let two_sided = truthy(get(&p, "two_sided"));
+
+        let mut target_ids: StrSet = StrSet::new();
+        for item in as_list(get(&p, "faces")) {
+            if is_dict(item) && truthy(get(item, "id")) {
+                target_ids.insert(py_str(get(item, "id")));
+            }
+        }
+        if target_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let all_faces: Vec<Value> = as_list(get(&self.part, "faces")).to_vec();
+        let u_s = u.to_string();
+        let v_s = v.to_string();
+        let n_s = normal.to_string();
+        let u_idx = ax(u);
+        let v_idx = ax(v);
+
+        let mut sloped_targets: Vec<&Value> = Vec::new();
+        for f in &all_faces {
+            if !is_dict(f) || !target_ids.contains(&py_str(get(f, "id"))) {
+                continue;
+            }
+            if get(f, "type") != &json!("plane") {
+                continue;
+            }
+            let norm = or(get(f, "outward_normal"), get(f, "normal"));
+            let (Some(nn), Some(nu), Some(nv)) = (
+                real_number(get(norm, &n_s)),
+                real_number(get(norm, &u_s)),
+                real_number(get(norm, &v_s)),
+            ) else {
+                continue;
+            };
+            let nlen = (nn * nn + nu * nu + nv * nv).sqrt();
+            if nlen <= 1e-9 {
+                continue;
+            }
+            let (nn, nu, nv) = (nn / nlen, nu / nlen, nv / nlen);
+            // Strictly 2D-extruded sloped plane along `normal`: |n_normal| <= 0.02 and oblique in (u, v).
+            if nn.abs() <= 0.02 && nu.abs() > 0.05 && nv.abs() > 0.05 {
+                sloped_targets.push(f);
+            }
+        }
+        if sloped_targets.is_empty() {
+            // Non-planar side-profile gap ops (e.g. cylindrical root fillets) remain analytical-only.
+            return Ok(vec![]);
+        }
+
+        let clip_halfplane = |poly: Vec<Pt>, a: f64, b: f64, c: f64| -> Vec<Pt> {
+            if poly.len() < 3 {
+                return vec![];
+            }
+            let mut out = Vec::with_capacity(poly.len() + 1);
+            let n = poly.len();
+            for i in 0..n {
+                let p0 = poly[i];
+                let p1 = poly[(i + 1) % n];
+                let d0 = a * p0.0 + b * p0.1 + c;
+                let d1 = a * p1.0 + b * p1.1 + c;
+                let in0 = d0 >= -1e-6;
+                let in1 = d1 >= -1e-6;
+                if in0 {
+                    out.push(p0);
+                }
+                if in0 != in1 {
+                    let denom = d0 - d1;
+                    if denom.abs() > 1e-12 {
+                        let t = (d0 / denom).clamp(0.0, 1.0);
+                        out.push((p0.0 + t * (p1.0 - p0.0), p0.1 + t * (p1.1 - p0.1)));
+                    }
+                }
+            }
+            out
+        };
+
+        let mut results: Vec<Value> = Vec::new();
+        let plan_stock = get(&self.plan, "stock");
+        let stock_dim = |ch: char| -> Option<f64> {
+            let k = match ch {
+                'x' => "length",
+                'y' => "width",
+                _ => "height",
+            };
+            real_number(get(plan_stock, k))
+        };
+        let raw_half_u = stock_dim(u).map(|d| d * 0.5).unwrap_or(0.5 * (su1_c - su0_c));
+        let raw_half_v = stock_dim(v).map(|d| d * 0.5).unwrap_or(0.5 * (sv1_c - sv0_c));
+        let stock_u_lo = (-raw_half_u).min(su0_c) + cu;
+        let stock_u_hi = raw_half_u.max(su1_c) + cu;
+        let stock_v_lo = (-raw_half_v).min(sv0_c) + cv;
+        let stock_v_hi = raw_half_v.max(sv1_c) + cv;
+        let stock_entry_cad = along + sign_f * stock_top_local;
+
+        for face in sloped_targets {
+            let fbox = get(face, "bbox");
+            let (Some(ax_min), Some(ax_max), Some(fu_min), Some(fu_max), Some(fv_min), Some(fv_max)) = (
+                real_number(get(fbox, &format!("{n_s}_min"))),
+                real_number(get(fbox, &format!("{n_s}_max"))),
+                real_number(get(fbox, &format!("{u_s}_min"))),
+                real_number(get(fbox, &format!("{u_s}_max"))),
+                real_number(get(fbox, &format!("{v_s}_min"))),
+                real_number(get(fbox, &format!("{v_s}_max"))),
+            ) else {
+                continue;
+            };
+            let norm = or(get(face, "outward_normal"), get(face, "normal"));
+            let (nu_r, nv_r) = (
+                real_number(get(norm, &u_s)).unwrap_or(0.0),
+                real_number(get(norm, &v_s)).unwrap_or(0.0),
+            );
+            let n2_len = nu_r.hypot(nv_r);
+            if n2_len <= 1e-9 {
+                continue;
+            }
+            let (nu, nv) = (nu_r / n2_len, nv_r / n2_len);
+
+            // Pick a reference point lying exactly on the flat sloped plane from its B-Rep loop vertices.
+            let mut sum_u = 0.0_f64;
+            let mut sum_v = 0.0_f64;
+            let mut cnt = 0usize;
+            for lp in as_list(get(face, "loops")) {
+                for pt in as_list(get(lp, "points_3d")) {
+                    let arr = as_list(pt);
+                    if arr.len() >= 3 {
+                        if let (Some(pu), Some(pv)) = (real_number(&arr[u_idx]), real_number(&arr[v_idx])) {
+                            sum_u += pu;
+                            sum_v += pv;
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            let (u0, v0) = if cnt > 0 {
+                (sum_u / cnt as f64, sum_v / cnt as f64)
+            } else {
+                let ctr = get(face, "center");
+                (
+                    real_number(get(ctr, &u_s)).unwrap_or(0.5 * (fu_min + fu_max)),
+                    real_number(get(ctr, &v_s)).unwrap_or(0.5 * (fv_min + fv_max)),
+                )
+            };
+
+            let target_floor_cad = if two_sided {
+                0.5 * (ax_min + ax_max)
+            } else if sign > 0 {
+                ax_min
+            } else {
+                ax_max
+            };
+            let floor_local = sign_f * (target_floor_cad - along);
+            let top_local = stock_top_local;
+            if top_local - floor_local <= EPS {
+                continue;
+            }
+
+            // Clip raw stock rectangle in (u, v) to the air side of the sloped wall + its bounding walls.
+            let mut poly = vec![
+                (stock_u_lo, stock_v_lo),
+                (stock_u_hi, stock_v_lo),
+                (stock_u_hi, stock_v_hi),
+                (stock_u_lo, stock_v_hi),
+            ];
+            if nu > 0.01 {
+                poly = clip_halfplane(poly, 1.0, 0.0, -fu_min);
+            } else if nu < -0.01 {
+                poly = clip_halfplane(poly, -1.0, 0.0, fu_max);
+            }
+            if nv > 0.01 {
+                poly = clip_halfplane(poly, 0.0, 1.0, -fv_min);
+            } else if nv < -0.01 {
+                poly = clip_halfplane(poly, 0.0, -1.0, fv_max);
+            }
+            poly = clip_halfplane(poly, nu, nv, -(nu * u0 + nv * v0));
+            if poly.len() < 3 {
+                continue;
+            }
+
+            // Convert clipped waste polygon to centered (u, v) coordinates and validate non-empty area.
+            let centered_pts: Vec<Pt> = poly.iter().map(|&(pu, pv)| (pu - cu, pv - cv)).collect();
+            let mut ring_pts = centered_pts.clone();
+            ring_pts.push(centered_pts[0]);
+            let waste_geom = rc(Geometry::polygon(&ring_pts, &[])?);
+            if waste_geom.is_empty()? || waste_geom.area()? <= 1.0 {
+                continue;
+            }
+
+            // Gouge-safety check: ensure no solid part face intrudes strictly into `waste_geom`
+            // within the axial cut span `(min_ax, max_ax)`.
+            let span_lo = pmin(target_floor_cad, stock_entry_cad) + 0.15;
+            let span_hi = pmax(target_floor_cad, stock_entry_cad) - 0.15;
+            let inset_waste = offset(&waste_geom, -0.25)?;
+            let mut gouges = false;
+            if !inset_waste.is_empty()? {
+                let fid = py_str(get(face, "id"));
+                for other in &all_faces {
+                    if !is_dict(other) || py_str(get(other, "id")) == fid {
+                        continue;
+                    }
+                    let ob = get(other, "bbox");
+                    let (Some(oa0), Some(oa1), Some(ou0), Some(ou1), Some(ov0), Some(ov1)) = (
+                        real_number(get(ob, &format!("{n_s}_min"))),
+                        real_number(get(ob, &format!("{n_s}_max"))),
+                        real_number(get(ob, &format!("{u_s}_min"))),
+                        real_number(get(ob, &format!("{u_s}_max"))),
+                        real_number(get(ob, &format!("{v_s}_min"))),
+                        real_number(get(ob, &format!("{v_s}_max"))),
+                    ) else {
+                        continue;
+                    };
+                    if oa1 <= span_lo || oa0 >= span_hi {
+                        continue;
+                    }
+                    let obox = rc(shapely::box_(ou0 - cu, ov0 - cv, ou1 - cu, ov1 - cv, true)?);
+                    if !obox.is_empty()? && obox.intersection(&inset_waste)?.area()? > 1.0 {
+                        // Ignore planar walls that lie purely along the boundary of the sloped face
+                        // (e.g. an end face whose bbox overlaps the sloped diagonal in XY).
+                        if get(other, "type") == &json!("plane") {
+                            let on = or(get(other, "outward_normal"), get(other, "normal"));
+                            let on_n = real_number(get(on, &n_s)).unwrap_or(0.0);
+                            if on_n.abs() > 0.98 {
+                                // Check actual 2D loop polygon of this plane (not its AABB!) against `inset_waste`.
+                                let mut loop_pts: Vec<Pt> = Vec::new();
+                                if let Some(lp) = as_list(get(other, "loops")).first() {
+                                    for pt in as_list(get(lp, "points_3d")) {
+                                        let arr = as_list(pt);
+                                        if arr.len() >= 3 {
+                                            if let (Some(pu), Some(pv)) = (real_number(&arr[u_idx]), real_number(&arr[v_idx])) {
+                                                loop_pts.push((pu - cu, pv - cv));
+                                            }
+                                        }
+                                    }
+                                }
+                                if loop_pts.len() >= 3 {
+                                    loop_pts.push(loop_pts[0]);
+                                    if let Ok(opoly) = Geometry::polygon(&loop_pts, &[]) {
+                                        if opoly.intersection(&inset_waste)?.area()? <= 0.5 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        gouges = true;
+                        break;
+                    }
+                }
+            }
+            if gouges {
+                continue;
+            }
+
+            let cut_depth = top_local - floor_local;
+            let wall_h = real_number(get(&p, "length")).unwrap_or(cut_depth);
+            let tool = self.tool(op, END_MILL_TYPES, ToolArgs {
+                wanted: self._largest_wanted(wanted, END_MILL_TYPES)?,
+                wall: wall_h,
+                depth: cut_depth,
+                ..Default::default()
+            })?;
+            let (tool, step, stepover) = self.roughing(&tool, &p, false)?;
+            let r = tool.radius()?;
+            // Allow the cutter center to extend freely outside the open stock edges (`+u`/`+v` air).
+            let outside_stock = rc(offset(&stock_2d, r * 2.0 + 4.0)?.difference(&stock_2d)?);
+            let room = rc(waste_geom.union(&outside_stock)?);
+            let allowed = offset(&room, -r - CHORD_MM)?;
+            let centre_region = rc(allowed.intersection(&*offset(&waste_geom, r)?)?);
+            if centre_region.is_empty()? || centre_region.area()? <= EPS {
+                continue;
+            }
+
+            let mut path = self.path("level_rough", &selector, &tool)?;
+            path.set_engagement(pmin(stepover, tool.diameter()?), pmin(step, cut_depth));
+            let mut previous = top_local;
+            for z in levels(top_local, floor_local, step)? {
+                path.level_top = Some(previous);
+                self.raster(&mut path, &centre_region, z, stepover, None)?;
+                previous = z;
+            }
+            if path.moves.is_empty() {
+                continue;
+            }
+            let mut done = path.finish()?;
+            let bpts: Vec<Value> = centered_pts
+                .iter()
+                .map(|&(pu, pv)| {
+                    let w = path.world((pu, pv, floor_local));
+                    json!([fnum(w[0]), fnum(w[1]), fnum(w[2])])
+                })
+                .collect();
+            let top_w = path.world((0.0, 0.0, top_local));
+            if let Some(meta) = done.pointer_mut("/toolpath/metadata") {
+                set_key(meta, "boundary", Value::Array(bpts));
+                set_key(meta, "z_top_point", json!([fnum(top_w[0]), fnum(top_w[1]), fnum(top_w[2])]));
+                set_key(meta, "step_over_mm", fnum(py_round(stepover, 4)));
+                set_key(meta, "open_sides", json!("auto"));
+            }
+            results.push(done);
+        }
+        Ok(results)
     }
 
     // py: backend/app/services/milling_math_program.py::MathematicalProgram.assume_made @ c6557de0b392
@@ -4422,7 +4751,73 @@ impl MathematicalProgram {
             left = found.1;
             partial = found.2;
         }
-        let mut results = if !path.moves.is_empty() { vec![path.finish()?] } else { vec![] };
+        let mut results = if !path.moves.is_empty() {
+            let mut done = path.finish()?;
+            // Attach exact uniform-profile waste polygon boundary + open-side hint so ClearNC lowers
+            // uniform-cross-section step roughing (even when `_split_at_levels` sliced it axially at
+            // unrelated feature heights) directly to native `level_rough` instead of `sampled_surface`.
+            let uniform_2d_shape = !whole.is_empty() && left.is_empty() && {
+                let ref_shape = &whole[0].shape;
+                let ref_area = ref_shape.area().unwrap_or(0.0);
+                ref_area > EPS
+                    && whole.iter().skip(1).all(|b| {
+                        let a = b.shape.area().unwrap_or(0.0);
+                        (a - ref_area).abs() <= 0.5
+                            && ref_shape
+                                .symmetric_difference(&b.shape)
+                                .and_then(|d| d.area())
+                                .unwrap_or(f64::INFINITY)
+                                <= 0.5
+                    })
+            };
+            if uniform_2d_shape {
+                let prism = &whole[0];
+                if let Ok(polys) = polygons(&prism.shape) {
+                    if polys.len() == 1 && interiors(&polys[0]).map_or(false, |h| h.is_empty()) {
+                        if let Ok(mut coords) = polys[0].exterior_coords() {
+                            if coords.len() >= 2 {
+                                let first = coords[0];
+                                let last = *coords.last().unwrap();
+                                if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-4 {
+                                    coords.pop();
+                                }
+                            }
+                            if coords.len() >= 3 && coords.len() <= 128 {
+                                let fl = whole.iter().map(prism_floor).fold(f64::INFINITY, f64::min);
+                                let tp_z = whole.iter().map(prism_top).fold(f64::NEG_INFINITY, f64::max);
+                                let bpts: Vec<Value> = coords
+                                    .iter()
+                                    .map(|&(pu, pv)| {
+                                        let w = path.world((pu - cu, pv - cv, fl));
+                                        json!([fnum(w[0]), fnum(w[1]), fnum(w[2])])
+                                    })
+                                    .collect();
+                                let top_w = path.world((0.0, 0.0, tp_z));
+                                let touches_stock = coords.iter().any(|&(pu, pv)| {
+                                    let su = pu - cu;
+                                    let sv = pv - cv;
+                                    su <= this.low[ax(u)] + 0.5
+                                        || su >= this.high[ax(u)] - 0.5
+                                        || sv <= this.low[ax(v)] + 0.5
+                                        || sv >= this.high[ax(v)] - 0.5
+                                });
+                                if let Some(meta) = done.pointer_mut("/toolpath/metadata") {
+                                    set_key(meta, "boundary", Value::Array(bpts));
+                                    set_key(meta, "z_top_point", json!([fnum(top_w[0]), fnum(top_w[1]), fnum(top_w[2])]));
+                                    set_key(meta, "step_over_mm", fnum(py_round(stepover, 4)));
+                                    if touches_stock {
+                                        set_key(meta, "open_sides", json!("auto"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            vec![done]
+        } else {
+            vec![]
+        };
         // Bands the planned cutter cannot enter at all (``left``) and bands where it only nibbled an open mouth (``partial``,
         // #2243): the rest pass end mills of the step (``rest_tools``, largest first) rough them.
         let rest_tools = get(&p, "rest_tools");
@@ -5449,13 +5844,49 @@ impl MathematicalProgram {
             }
         }
         let mut deepest_all = vec![];
+        let mut max_stock_immersion = 0.0_f64;
         for (piece, tops) in semi_pieces.iter().zip(semi_tops.iter()) {
             if let Some(tops) = tops {
                 if tops.iter().any(|t| t.is_finite()) {
                     let values: Vec<f64> = piece.iter().zip(tops.iter()).map(|(q, t)| np_minimum(t - (q[2] - radius), depth)).collect();
                     deepest_all.push(np_max(&values));
+                    for (q, t) in piece.iter().zip(tops.iter()) {
+                        if t.is_finite() {
+                            max_stock_immersion = pmax(max_stock_immersion, t - (q[2] - radius));
+                        }
+                    }
                 }
             }
+        }
+        if !finish_pieces.is_empty() {
+            let fin_uv: Vec<Pt> = finish_pieces.iter().flat_map(|piece| piece.iter().map(|q| (q[0], q[1]))).collect();
+            if let Some(fin_tops) = self.material_top(&selector, &fin_uv)? {
+                let mut at = 0usize;
+                for piece in &finish_pieces {
+                    for (q, t) in piece.iter().zip(fin_tops[at..at + piece.len()].iter()) {
+                        if t.is_finite() {
+                            max_stock_immersion = pmax(max_stock_immersion, t - (q[2] - radius));
+                        }
+                    }
+                    at += piece.len();
+                }
+            }
+        }
+        // Remaining-stock ball-mill reach safety gate: never plunge a ball end mill deeper below
+        // remaining uncut stock than its physical reach/stickout (prevents CNC-M05 / CNC-SIM03
+        // tool-holder crashes when bulk stock above a sloped/3D face was not roughed away).
+        let ball_flute_depth = tool.depth().unwrap_or(0.0);
+        let ball_reach_limit = real_number(get(&tool.row, "stickout_mm"))
+            .or_else(|| real_number(get(&tool.row, "reach_mm")))
+            .or_else(|| real_number(get(&tool.cutter, "stickout_mm")))
+            .or_else(|| real_number(get(&tool.cutter, "reach_mm")))
+            .unwrap_or(ball_flute_depth)
+            .max(ball_flute_depth);
+        if ball_reach_limit > 0.0 && max_stock_immersion > ball_reach_limit + 0.5 {
+            return Err(ScError::value_error(format!(
+                "The 3D surface requires {:.1} mm of immersion below remaining uncut stock, exceeding the ball end mill's {:.1} mm reach.",
+                max_stock_immersion, ball_reach_limit
+            )));
         }
         let deepest = pmax_iter(deepest_all).unwrap_or(depth);
         let semi_ap = pmax(pmin(deepest, depth), stock);
@@ -5692,8 +6123,7 @@ impl MathematicalProgram {
                 return self.side_corner_profile(op, wanted);
             }
             if matches!(approach, Value::String(s) if s == "side_profile") {
-                // 2D side-profile gap operation timed analytically by `milling_time.rs` (PT-008767).
-                return Ok(vec![]);
+                return self.side_extruded_profile(op, wanted);
             }
             if !matches!(approach, Value::String(s) if s == "end") {
                 return Err(ScError::value_error("A turned profile needs an end setup in the milling plan."));

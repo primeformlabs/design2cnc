@@ -705,9 +705,12 @@ pub fn _wall_made(face: &Value, planes: &[&Value], dims: &Value, end_mills: &[&V
     for other in axes {
         let (low_, high_) = (_number(get(box_, &format!("{other}_min"))), _number(get(box_, &format!("{other}_max"))));
         let (Some(low_), Some(high_)) = (low_, high_) else { continue };
-        if high_ - low_ > flute + CENTRE_TOLERANCE_MM {
+        let span = high_ - low_;
+        if span > 2.0 * flute + CENTRE_TOLERANCE_MM {
             continue;
         }
+        let mut open_pos = false;
+        let mut open_neg = false;
         for sign in [1i64, -1i64] {
             let edge = if sign > 0 { high_ } else { low_ };
             let wall_depth =
@@ -715,13 +718,37 @@ pub fn _wall_made(face: &Value, planes: &[&Value], dims: &Value, end_mills: &[&V
             if !_wall_open(face, other, sign, edge, planes)? {
                 continue;
             }
-            if wall_depth + (high_ - low_) <= reach + CENTRE_TOLERANCE_MM {
-                return Ok(true);
+            if sign > 0 {
+                open_pos = true;
+            } else {
+                open_neg = true;
             }
-            for mill in end_mills {
-                if _local_wall_fits(face, planes, dims, mill, other, sign, wall_depth + (high_ - low_), high_ - low_)? {
+            if span <= flute + CENTRE_TOLERANCE_MM {
+                if wall_depth + span <= reach + CENTRE_TOLERANCE_MM {
                     return Ok(true);
                 }
+                for mill in end_mills {
+                    if _local_wall_fits(face, planes, dims, mill, other, sign, wall_depth + span, span)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        // Two-sided open extruded wall (e.g. a centered sloped gusset plane accessible from both
+        // `+X` and `-X` down to its midplane within owned end-mill reach, matching `side_extruded_steps`).
+        if open_pos && open_neg {
+            let half_h = span * 0.5;
+            let mid = (low_ + high_) * 0.5;
+            let depth_pos = _dim(dims, &format!("{other}_max"))? - mid;
+            let depth_neg = mid - _dim(dims, &format!("{other}_min"))?;
+            let max_half_depth = py_max2(depth_pos, depth_neg);
+            if half_h <= flute + CENTRE_TOLERANCE_MM
+                && max_half_depth <= reach + CENTRE_TOLERANCE_MM
+                && end_mills
+                    .iter()
+                    .any(|m| crate::milling_end_mill_rule::fits(m, half_h, Some(max_half_depth), None))
+            {
+                return Ok(true);
             }
         }
     }

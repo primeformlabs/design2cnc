@@ -3477,12 +3477,18 @@ fn lower_toolpath_to_ops(
     let explicit_step_down = extract_explicit_step_down(tp);
     let inferred_step_down = infer_step_down_from_z_levels(&z_levels);
 
-    // Honor explicit op_params.z_top/z_start when provided; otherwise infer exact top Z of cut so
-    // step-down pass count matches D2O's calibrated passes 1:1.
+    // Honor explicit op_params.z_top/z_start or metadata.z_top_point (3D part coords) when
+    // provided; otherwise infer exact top Z of cut so step-down pass count matches D2O 1:1.
     let explicit_z_start = tp
         .get("op_params")
         .and_then(|p| p.get("z_top").or_else(|| p.get("z_start")))
-        .and_then(num_f64);
+        .and_then(num_f64)
+        .or_else(|| {
+            tp.get("metadata")
+                .and_then(|m| m.get("z_top_point"))
+                .and_then(|pt| rotate_value(ctx.frame, pt).ok())
+                .map(|rot| round4(rot[2] - ctx.origin[2]))
+        });
     let z_start = explicit_z_start
         .unwrap_or_else(|| {
             if let Some(&first_cut_z) = z_levels.first() {
@@ -3585,8 +3591,10 @@ fn lower_toolpath_to_ops(
     // 3. Native `level_rough` when structured roughing params / boundary are present
     if op_lower == "level_rough" || op_lower == "z_level_rough" {
         let params = tp.get("op_params");
+        let meta = tp.get("metadata");
         let explicit_boundary = params
             .and_then(|p| p.get("boundary").or_else(|| p.get("contour")))
+            .or_else(|| meta.and_then(|m| m.get("boundary").or_else(|| m.get("contour"))))
             .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin));
         let explicit_leave = params
             .and_then(|p| {
@@ -3623,7 +3631,12 @@ fn lower_toolpath_to_ops(
             let (boundary, islands) = matched
                 .map(|(b, i)| (Some(b), i))
                 .unwrap_or((None, Vec::new()));
-            let step_over = extract_calibrated_step_over(tp, &moves, tool.dia_mm * 0.45);
+            let meta_step_over = meta
+                .and_then(|m| m.get("step_over_mm"))
+                .and_then(num_f64)
+                .filter(|&v| v > 0.05 && v <= tool.dia_mm * 0.9);
+            let step_over = meta_step_over
+                .unwrap_or_else(|| extract_calibrated_step_over(tp, &moves, tool.dia_mm * 0.45));
             let (tools, tools_auto, optimize, finish) = resolve_multi_tool_hook(tp, ctx);
             let strategy = params
                 .and_then(|p| p.get("strategy"))
@@ -3631,7 +3644,43 @@ fn lower_toolpath_to_ops(
                 .map(|s| s.trim().to_ascii_lowercase());
             let open_sides = params
                 .and_then(|p| p.get("open_sides"))
+                .or_else(|| meta.and_then(|m| m.get("open_sides")))
                 .and_then(parse_open_sides_param);
+            // When an open-sided single-band `level_rough` has an explicit CAD waste boundary
+            // (e.g. ±X open L-bracket / sloped-gusset cavity) and `level_rough` does not support
+            // `open_sides` in the linked ClearNC schema, lower to native `pocket` (`open_sides`)
+            // so ClearNC enters cleanly from open stock edges and leaves zero corner slivers.
+            if explicit_leave.is_none()
+                && open_sides.is_some()
+                && !clearnc_op_supports_field("level_rough", "open_sides")
+            {
+                if let Some(contour) = boundary {
+                    return vec![ClearncMillingOp::PolygonPocket {
+                        tool: tool.key.clone(),
+                        tools,
+                        tools_auto,
+                        optimize,
+                        finish,
+                        rpm,
+                        feed_mm_min: feed,
+                        plunge_feed_mm_min: round3(plunge_feed_mm_min),
+                        z_start: round4(z_start),
+                        z_end: round4(z_end),
+                        step_down_mm: round3(step_down_mm),
+                        step_over_mm: round3(step_over),
+                        contour,
+                        islands,
+                        strategy,
+                        open_sides,
+                        leave_wall_mm: None,
+                        leave_floor_mm: None,
+                        micro_lift_mm: None,
+                        max_engagement_pct: None,
+                        chip_thinning: None,
+                        coolant,
+                    }];
+                }
+            }
             return vec![ClearncMillingOp::LevelRough {
                 tool: tool.key.clone(),
                 tools,
@@ -4569,10 +4618,32 @@ fn match_mfg_bridge_contour(
             (tool_dia_mm * 0.75 + 2.0, (tool_dia_mm * 2.0).max(5.0))
         };
 
-        if mx_min < cx_min - contain_tol
-            || mx_max > cx_max + contain_tol
-            || my_min < cy_min - contain_tol
-            || my_max > cy_max + contain_tol
+        let (allow_x_min, allow_x_max, allow_y_min, allow_y_max) =
+            if c.kind == "outer_profile" && !require_tool_fit {
+                // Multi-ring outside envelope roughing (`finish_envelope`) steps radially inward
+                // from outside the stock perimeter (`R + k * stepover`), so allow outer rings up
+                // to the stock exterior plus cutter diameter margin while keeping the full-span
+                // sub-feature guard below.
+                let outer_pad = tool_dia_mm * 1.5 + 2.0;
+                (
+                    (cx_min - contain_tol).min(-half_sx - outer_pad),
+                    (cx_max + contain_tol).max(half_sx + outer_pad),
+                    (cy_min - contain_tol).min(-half_sy - outer_pad),
+                    (cy_max + contain_tol).max(half_sy + outer_pad),
+                )
+            } else {
+                (
+                    cx_min - contain_tol,
+                    cx_max + contain_tol,
+                    cy_min - contain_tol,
+                    cy_max + contain_tol,
+                )
+            };
+
+        if mx_min < allow_x_min
+            || mx_max > allow_x_max
+            || my_min < allow_y_min
+            || my_max > allow_y_max
         {
             continue;
         }
@@ -10886,6 +10957,217 @@ mod tests {
         assert!(
             outcome.ok,
             "universal phase 1 compile failed: validation={} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay
+        );
+    }
+
+    #[test]
+    fn multi_ring_outer_profile_and_open_sided_level_rough_lower_to_native_ops() {
+        use d2cnc_mfg_model::{ClearncContour2D, ClearncMfgBridge, ClearncVertex2D};
+
+        // 120 x 140 x 40 mm part centered at origin inside 124 x 144 x 44 mm stock.
+        let bridge = ClearncMfgBridge {
+            contours: vec![ClearncContour2D {
+                feature_id: 1,
+                kind: "outer_profile".into(),
+                approach_dir: [0.0, 0.0, 1.0],
+                origin_mm: [0.0, 0.0, 20.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+                floor_z_mm: -20.0,
+                depth_mm: 40.0,
+                outer: vec![
+                    ClearncVertex2D { x: -60.0, y: -70.0, bulge: None },
+                    ClearncVertex2D { x: 60.0, y: -70.0, bulge: None },
+                    ClearncVertex2D { x: 60.0, y: 70.0, bulge: None },
+                    ClearncVertex2D { x: -60.0, y: 70.0, bulge: None },
+                ],
+                islands: vec![],
+                min_corner_radius_mm: None,
+            }],
+            ..Default::default()
+        };
+
+        // Toolpath 1 (Fix A): multi-ring `finish_envelope` with Ø16mm endmill where outer roughing ring
+        // sits at ±(60 + 8 + 6.4) = ±74.4mm (14.4mm > old contain_tol 0.75*16 + 2 = 14.0mm).
+        // Toolpath 2 (Fix A guard): partial corner arc spanning only 1 corner (must NOT match outer_profile).
+        // Toolpath 3 (Fix C2): open-sided `level_rough` on +X with metadata.boundary + open_sides: "auto".
+        let program = json!({
+            "material": "6061-T6",
+            "stock_box": { "x_min": -62.0, "x_max": 62.0, "y_min": -72.0, "y_max": 72.0, "z_min": -22.0, "z_max": 22.0 },
+            "operations": [
+                {
+                    "operation_type": "finish_envelope",
+                    "toolpaths": [{
+                        "operation_type": "finish_envelope",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 6000.0,
+                        "feed_mm_min": 1800.0,
+                        "tool": {
+                            "catalog_id": "EM-16",
+                            "tool_type": "end_mill",
+                            "diameter_mm": 16.0,
+                            "flutes": 3,
+                            "flute_length_mm": 40.0,
+                            "reach_mm": 65.0,
+                            "neck_diameter_mm": 15.2,
+                            "neck_length_mm": 65.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [-74.4, -84.4, 27.0] },
+                            { "type": "plunge", "position": [-74.4, -84.4, 4.0] },
+                            { "type": "feed", "position": [74.4, -84.4, 4.0] },
+                            { "type": "feed", "position": [74.4, 84.4, 4.0] },
+                            { "type": "feed", "position": [-74.4, 84.4, 4.0] },
+                            { "type": "feed", "position": [-74.4, -84.4, 4.0] },
+                            { "type": "feed", "position": [-68.0, -78.0, 4.0] },
+                            { "type": "feed", "position": [68.0, -78.0, 4.0] },
+                            { "type": "feed", "position": [68.0, 78.0, 4.0] },
+                            { "type": "feed", "position": [-68.0, 78.0, 4.0] },
+                            { "type": "feed", "position": [-68.0, -78.0, 4.0] },
+                            { "type": "retract", "position": [-68.0, -78.0, 27.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "profile_contour",
+                    "toolpaths": [{
+                        "operation_type": "profile_contour",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 6000.0,
+                        "feed_mm_min": 1200.0,
+                        "tool": {
+                            "catalog_id": "EM-16",
+                            "tool_type": "end_mill",
+                            "diameter_mm": 16.0,
+                            "flutes": 3,
+                            "flute_length_mm": 40.0,
+                            "reach_mm": 65.0,
+                            "neck_diameter_mm": 15.2,
+                            "neck_length_mm": 65.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [72.0, 50.0, 27.0] },
+                            { "type": "plunge", "position": [72.0, 50.0, 10.0] },
+                            { "type": "feed", "position": [68.0, 50.0, 10.0] },
+                            { "type": "arc", "position": [50.0, 68.0, 10.0], "arc_center": [50.0, 50.0, 10.0], "arc_direction": "ccw" },
+                            { "type": "feed", "position": [50.0, 72.0, 10.0] },
+                            { "type": "retract", "position": [50.0, 72.0, 27.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "level_rough",
+                    "toolpaths": [{
+                        "operation_type": "level_rough",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [1, 0, 0],
+                        "spindle_rpm": 6000.0,
+                        "feed_mm_min": 1800.0,
+                        "tool": {
+                            "catalog_id": "EM-16",
+                            "tool_type": "end_mill",
+                            "diameter_mm": 16.0,
+                            "flutes": 3,
+                            "flute_length_mm": 40.0,
+                            "reach_mm": 65.0,
+                            "neck_diameter_mm": 15.2,
+                            "neck_length_mm": 65.0
+                        },
+                        "metadata": {
+                            "boundary": [
+                                [20.0, 0.0, -22.0],
+                                [20.0, 72.0, -22.0],
+                                [20.0, 72.0, 22.0],
+                                [20.0, 30.0, 22.0]
+                            ],
+                            "open_sides": "auto",
+                            "z_top_point": [60.0, 0.0, 0.0],
+                            "step_over_mm": 8.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [67.0, 40.0, 0.0] },
+                            { "type": "plunge", "position": [20.0, 40.0, 0.0] },
+                            { "type": "feed", "position": [20.0, 60.0, 10.0] },
+                            { "type": "retract", "position": [67.0, 60.0, 10.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "aluminum",
+            "material_grade": "6061-T6",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "magazine": {
+                "mounts": {
+                    "EM-16": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 }
+                }
+            }
+        });
+        let posted = json!({
+            "setups": [
+                {
+                    "work_offset": "G54",
+                    "tool_axis_name": "+Z",
+                    "stock_size_mm": { "x": 124.0, "y": 144.0, "z": 44.0 },
+                    "placement": { "method": "vise", "grip_mm": 12.0 }
+                },
+                {
+                    "work_offset": "G55",
+                    "tool_axis_name": "+X",
+                    "stock_size_mm": { "x": 144.0, "y": 44.0, "z": 124.0 },
+                    "placement": { "method": "vise", "grip_mm": 20.0 }
+                }
+            ]
+        });
+
+        let plan = translate_milling_program(&program, "MOCHA_FIX_A_C2", &state, &posted, Some(&bridge))
+            .expect("translate multi-ring + open-sided level_rough");
+
+        // Setup 0 (+Z): op 0 must lower to native PolygonProfile (outside), op 1 must stay SampledSurface with an arc.
+        assert!(
+            matches!(&plan.setups[0].operations[0], ClearncMillingOp::PolygonProfile { side, .. } if side == "outside"),
+            "multi-ring finish_envelope must lower to native outside PolygonProfile, got {:?}",
+            plan.setups[0].operations[0]
+        );
+        match &plan.setups[0].operations[1] {
+            ClearncMillingOp::SampledSurface { moves, .. } => {
+                assert!(
+                    moves.iter().any(|m| m.kind == "arc_ccw" || m.kind == "arc_cw"),
+                    "partial corner arc must preserve exact arc moves, got {moves:?}"
+                );
+            }
+            other => panic!("partial corner contour must stay SampledSurface (not hijack outer_profile), got {other:?}"),
+        }
+
+        // Setup 1 (+X): open-sided level_rough with explicit boundary must lower to native PolygonPocket (open_sides: auto).
+        assert!(
+            matches!(
+                &plan.setups[1].operations[0],
+                ClearncMillingOp::PolygonPocket { open_sides: Some(os), .. } if os == "auto"
+            ),
+            "open-sided level_rough with explicit boundary must lower to native PolygonPocket(open_sides=auto), got {:?}",
+            plan.setups[1].operations[0]
+        );
+
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("profile_outside {"), "expected native profile_outside:\n{src}");
+        assert!(src.contains("open_sides: auto"), "expected open_sides: auto:\n{src}");
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(false),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "Fix A / C2 ClearNC compile failed: validation={} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.replay
         );
     }
