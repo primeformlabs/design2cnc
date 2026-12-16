@@ -3057,9 +3057,10 @@ fn inspect_clearnc_simulation(
     (ok && collisions.is_empty(), collisions.len())
 }
 
-/// Detect whether a ClearNC milling program uses v0.19 cycle-time optimizations (`adaptive`
-/// clearing, `rest_pocket` RestStock2D air-cut elimination, or helical `thread_mill`) by
-/// inspecting ClearNC simulation metadata and compiled G-code step/tool comments.
+/// Detect whether a ClearNC milling program uses native v0.19–v0.27.1 cycle-time optimizations
+/// (`adaptive`/HEM clearing, `rest_pocket` RestStock2D air-cut elimination, helical `thread_mill`,
+/// or native helical-ramp/HEM `profile_outside`/`profile_inside`/`pocket`/`slot`/`level_rough`/`circle_mill`)
+/// by inspecting ClearNC simulation metadata and compiled G-code step/tool comments.
 fn milling_uses_v019_cycle_optimization(input: &MillingGeomVerifyInput) -> bool {
     let text_has_marker = |s: &str| {
         let lower = s.to_ascii_lowercase();
@@ -3076,7 +3077,17 @@ fn milling_uses_v019_cycle_optimization(input: &MillingGeomVerifyInput) -> bool 
                 if let Some(segments) = setup.get("segments").and_then(Value::as_array) {
                     for seg in segments {
                         if let Some(op_kind) = seg.get("op_kind").and_then(Value::as_str) {
-                            if matches!(op_kind, "rest_pocket" | "thread_mill") {
+                            if matches!(
+                                op_kind,
+                                "rest_pocket"
+                                    | "thread_mill"
+                                    | "profile_outside"
+                                    | "profile_inside"
+                                    | "pocket"
+                                    | "slot"
+                                    | "level_rough"
+                                    | "circle_mill"
+                            ) {
                                 return true;
                             }
                         }

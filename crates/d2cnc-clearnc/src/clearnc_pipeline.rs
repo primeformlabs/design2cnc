@@ -465,9 +465,31 @@ pub struct ClearncCompileOutcome {
     /// Optional formal safety certification report (`clearnc::certify_program`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certification: Option<CertificationReport>,
+    /// Shop-floor / translation warnings surfaced from CAM translators (e.g., G32/G84 tapping
+    /// alignment, tubular bar-pull guard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ClearncCompileOutcome {
+    /// Attach CAM translator warnings (e.g., `LatheClearncPlan.warnings`) without losing ClearNC
+    /// validation warnings, deduplicating identical notices and updating `warning_count`.
+    pub fn extend_warnings<I, S>(&mut self, extra: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut added = 0usize;
+        for w in extra {
+            let s = w.into();
+            if !s.trim().is_empty() && !self.warnings.contains(&s) {
+                self.warnings.push(s);
+                added += 1;
+            }
+        }
+        self.warning_count += added;
+    }
+
     pub fn to_api_json(&self) -> Value {
         json!({
             "ok": self.ok,
@@ -493,6 +515,7 @@ impl ClearncCompileOutcome {
             "auto_derived_ops": self.auto_derived_ops,
             "referencing_plans": self.referencing_plans,
             "certification": self.certification,
+            "warnings": self.warnings,
         })
     }
 
@@ -798,7 +821,36 @@ pub fn compile_clearnc_source_with_config(
         auto_derived_ops,
         referencing_plans,
         certification,
+        warnings: Vec::new(),
     }
+}
+
+/// Render and compile a translated [`LatheClearncPlan`] with full [`ClearncCompileConfig`],
+/// automatically propagating `plan.warnings` (e.g., G32/G84 tapping alignment, tubular bar-pull
+/// guard) onto the returned [`ClearncCompileOutcome`].
+pub fn compile_lathe_plan_with_config(
+    plan: &LatheClearncPlan,
+    cfg: &ClearncCompileConfig,
+) -> ClearncCompileOutcome {
+    let source = crate::clearnc_lathe::render_lathe_clearnc(plan);
+    let mut resolved_cfg = cfg.clone();
+    if resolved_cfg.controller.is_none() {
+        resolved_cfg.controller = Some(plan.controller.clone());
+    }
+    if resolved_cfg.tooling_map.is_none() && !plan.tooling_map.is_empty() {
+        resolved_cfg.tooling_map = Some(
+            plan.tooling_map
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+        );
+    }
+    if resolved_cfg.tool_offsets.is_none() && !plan.tool_offsets.is_empty() {
+        resolved_cfg.tool_offsets = Some(plan.tool_offsets.clone());
+    }
+    let mut outcome = compile_clearnc_source_with_config(&source, &resolved_cfg);
+    outcome.extend_warnings(plan.warnings.iter().cloned());
+    outcome
 }
 
 fn strip_nc_line_comments(line: &str) -> String {
@@ -1882,5 +1934,103 @@ setup "Op 1 - Top" (axis: +Z) {
         assert_eq!(radii.get(&3), Some(&0.4));
         assert_eq!(radii.get(&4), Some(&0.4));
         assert_eq!(radii.get(&5), Some(&0.2));
+    }
+
+    #[test]
+    fn lathe_plan_warnings_propagate_into_compile_outcome_and_api_json() {
+        let tube_bar_pull = json!({
+            "material": { "family": "steel", "grade": "EN8" },
+            "controller": "syntec_22ta",
+            "stock": {
+                "form": "tube",
+                "diameter_mm": 50.0,
+                "pre_bore_mm": 24.0,
+                "length_mm": 90.0,
+                "stick_out_mm": 55.0,
+                "grip_mm": 22.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "length_mm": 25.0,
+                "outside": [{ "z_from_mm": 0.0, "z_to_mm": -25.0, "diameter_mm": 44.0, "diameter_to_mm": 44.0, "kind": "turn" }],
+                "inside": []
+            },
+            "tools": [
+                { "tool_key": "od_cnmg", "station": 1, "offset_number": 1, "insert_iso": "CNMG120408", "holder_iso": "PCLNR2020K12", "nose_radius_mm": 0.8, "tip_direction": 3 },
+                { "tool_key": "partoff_3mm", "station": 3, "offset_number": 3, "values": { "blade_width_mm": 3.0, "max_depth_mm": 20.0 } }
+            ],
+            "setups": [
+                {
+                    "setup_id": "op1_tube",
+                    "work_offset": "G54",
+                    "workholding": { "type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 50.0, "grip_length_mm": 22.0, "stick_out_mm": 55.0 },
+                    "operation_ids": ["op1", "op2", "op3"]
+                },
+                {
+                    "setup_id": "op2_tube_pull",
+                    "work_offset": "G54",
+                    "workholding": {
+                        "type": "3_jaw_chuck",
+                        "jaws": "hard",
+                        "workpiece": "remaining_stock",
+                        "pause": "m01",
+                        "z_shift": "auto",
+                        "grip_diameter_mm": 50.0,
+                        "grip_length_mm": 22.0,
+                        "stick_out_mm": 55.0
+                    },
+                    "operation_ids": ["op4", "op5"]
+                }
+            ],
+            "operations": [
+                { "op_id": "op1", "setup_id": "op1_tube", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op2", "setup_id": "op1_tube", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 },
+                { "op_id": "op3", "setup_id": "op1_tube", "kind": "part_off", "tool_key": "partoff_3mm", "spindle": { "mode": "css", "vc_m_min": 110.0, "max_rpm": 2000 }, "feed_mm_rev": 0.08, "z_cut_mm": -25.0, "to_dia_mm": 22.0 },
+                { "op_id": "op4", "setup_id": "op2_tube_pull", "kind": "face", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.2, "doc_mm": 1.0 },
+                { "op_id": "op5", "setup_id": "op2_tube_pull", "kind": "od_rough", "tool_key": "od_cnmg", "spindle": { "mode": "css", "vc_m_min": 200.0, "max_rpm": 2500 }, "feed_mm_rev": 0.22, "doc_mm": 1.5, "finish_allowance_mm": 0.0 }
+            ]
+        });
+
+        let mut plan = crate::clearnc_lathe::translate_lathe_result(
+            &tube_bar_pull,
+            &json!({ "material": { "grade": "EN8" } }),
+            "WARN_PROP_TEST",
+        )
+        .expect("translate tube bar-pull plan");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("remaining_stock")),
+            "expected tubular bar-pull guard warning in plan.warnings: {:?}",
+            plan.warnings
+        );
+        // Also test deduplication when identical notice appears twice
+        let first_warn = plan.warnings[0].clone();
+        plan.warnings.push(first_warn);
+
+        let outcome = compile_lathe_plan_with_config(
+            &plan,
+            &ClearncCompileConfig {
+                certify: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            outcome.ok,
+            "lathe plan warning propagation compile failed: validation={} replay={:?} cert={:?}",
+            outcome.validation, outcome.replay, outcome.certification
+        );
+        assert_eq!(
+            outcome.warnings.len(),
+            1,
+            "expected deduplicated tubular bar-pull warning in outcome.warnings: {:?}",
+            outcome.warnings
+        );
+        assert!(outcome.warnings[0].contains("remaining_stock"));
+        assert!(outcome.warning_count >= 1);
+        let api = outcome.to_api_json();
+        assert_eq!(
+            api.get("warnings").and_then(Value::as_array).map(Vec::len),
+            Some(1)
+        );
+        assert!(outcome.certification.as_ref().is_some_and(|c| c.ok));
     }
 }

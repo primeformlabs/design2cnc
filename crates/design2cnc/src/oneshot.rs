@@ -544,6 +544,7 @@ fn run_lathe_oneshot(
         .unwrap_or_else(|| plan.controller.clone());
 
     let mut warnings = Vec::new();
+    warnings.extend(plan.warnings.iter().cloned());
     if only_milling_handoff {
         warnings.push("Secondary milling handoff features exist beyond turning stage".to_string());
     }
@@ -599,7 +600,7 @@ fn run_lathe_oneshot(
             source_map: None,
             validation: Value::Null,
             error_count: 0,
-            warning_count: 0,
+            warning_count: warnings.len(),
             optimization: None,
             tool_changes_saved: None,
             gcode_verification: None,
@@ -633,7 +634,7 @@ fn run_lathe_oneshot(
         lathe_post.split_setups = true;
     }
 
-    let outcome = compile_and_verify(
+    let mut outcome = compile_and_verify(
         &clearnc_source,
         &CompileAndVerifyOptions {
             controller: Some(controller.clone()),
@@ -655,6 +656,7 @@ fn run_lathe_oneshot(
             normalize_crlf: req.normalize_crlf,
         },
     );
+    outcome.extend_warnings(plan.warnings.iter().cloned());
 
     let setups_nc = outcome
         .gcode
@@ -902,7 +904,7 @@ fn run_milling_oneshot(
             source_map: None,
             validation: Value::Null,
             error_count: 0,
-            warning_count: 0,
+            warning_count: warnings.len(),
             optimization: None,
             tool_changes_saved: None,
             gcode_verification: None,

@@ -3919,16 +3919,18 @@ fn lower_toolpath_to_ops(
         if !has_xy_cutting || op_kind == "tap" {
             let depth_groups = group_holes_by_depth(&moves);
             if !depth_groups.is_empty() {
-                // Check pilot existence (same-setup OR cross-setup through-hole pilot)
-                let has_pilot = |x: f64, y: f64| -> bool {
+                // ClearNC v0.27.1 `CNC-M02` (`mill_hole_sequence`) enforces per-setup drilled pilots
+                // for `ream`/`bore`; cross-setup through-holes are carried natively on `countersink`
+                // (`hole_dia:`) and `circle_mill` (`pilot_dia:`), while cross-setup `ream`/`bore`
+                // stays lossless `SampledSurface` so ClearNC compilation never fails `CNC-M02`.
+                let has_same_setup_pilot = |x: f64, y: f64| -> bool {
                     let key = hole_xy_key(x, y);
                     feature_state.drilled_holes.contains_key(&key)
-                        || feature_state.cross_setup_pilots.contains_key(&key)
                 };
                 if matches!(op_kind, "ream" | "bore") {
                     let all_have_pilot = depth_groups
                         .iter()
-                        .all(|(_, pts)| pts.iter().all(|&[x, y]| has_pilot(x, y)));
+                        .all(|(_, pts)| pts.iter().all(|&[x, y]| has_same_setup_pilot(x, y)));
                     if !all_have_pilot {
                         return make_sampled(op_type, moves);
                     }
@@ -4050,15 +4052,16 @@ fn lower_toolpath_to_ops(
         return make_sampled(op_type, moves);
     }
 
-    // 8. Edge break (single-pass chamfer on verified contour -> native ClearNC `edge_break`;
-    //    multi-pass stepped chamfers, corner-round mills, or unmatched contours -> lossless `SampledSurface`).
+    // 8. Edge break (single-pass chamfer/round on verified CAD edge_break or contour -> native ClearNC `edge_break`;
+    //    multi-pass stepped chamfers or unmatched contours -> lossless `SampledSurface`).
     if op_lower.contains("edge_break")
         || op_lower.contains("chamfer")
         || op_lower.contains("corner_round")
     {
-        if !op_lower.contains("corner_round")
-            && matches!(tool.clearnc_type.as_str(), "chamfer_mill" | "spot_drill")
-            && z_levels.len() <= 1
+        if matches!(
+            tool.clearnc_type.as_str(),
+            "chamfer_mill" | "spot_drill" | "corner_rounding_mill"
+        ) && z_levels.len() <= 1
         {
             if let Some(eb_op) = try_lower_edge_break(
                 tp,
@@ -4070,6 +4073,7 @@ fn lower_toolpath_to_ops(
                 &moves,
                 ctx,
                 &coolant,
+                op_lower.contains("corner_round"),
             ) {
                 return vec![eb_op];
             }
@@ -6164,8 +6168,426 @@ fn try_lower_circle_mill(
     })
 }
 
+/// Transform a local 2D polyline/ring defined relative to `(origin_mm, x_axis, y_axis)` in part 3D
+/// coordinates into Setup Local XY, flipping arc bulges whenever the 2D projection Jacobian is negative.
+fn transform_local_verts_to_setup(
+    verts: &[ClearncVertex2D],
+    origin_mm: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    frame: &Frame3,
+    setup_origin: [f64; 3],
+    ensure_ccw_closed: bool,
+) -> Vec<ClearncVertex2D> {
+    let rx = rotate(frame, x_axis);
+    let ry = rotate(frame, y_axis);
+    let det2 = rx[0] * ry[1] - rx[1] * ry[0];
+    let flip_bulge = det2 < 0.0;
+    let mut out: Vec<ClearncVertex2D> = verts
+        .iter()
+        .map(|v| {
+            let p_part = [
+                origin_mm[0] + v.x * x_axis[0] + v.y * y_axis[0],
+                origin_mm[1] + v.x * x_axis[1] + v.y * y_axis[1],
+                origin_mm[2] + v.x * x_axis[2] + v.y * y_axis[2],
+            ];
+            let p_rot = rotate(frame, p_part);
+            ClearncVertex2D {
+                x: round4(p_rot[0] - setup_origin[0]),
+                y: round4(p_rot[1] - setup_origin[1]),
+                bulge: v.bulge.map(|b| if flip_bulge { -b } else { b }),
+            }
+        })
+        .collect();
+    if ensure_ccw_closed && out.len() >= 2 && signed_area_vertices(&out) < 0.0 {
+        reverse_contour_with_bulges(&mut out);
+    }
+    out
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+struct MatchedBridgeEdgeBreak {
+    side: String,
+    size_mm: f64,
+    z_face_mm: f64,
+    floor_z_mm: Option<f64>,
+    contour: Vec<ClearncVertex2D>,
+}
+
+/// Match a CAD-extracted [`ClearncEdgeBreak2D`] from `ctx.mfg_bridge.edge_breaks` against this
+/// setup's approach axis, cutting Z elevation, and XY move envelope.
+fn match_mfg_bridge_edge_break(
+    ctx: &SetupLoweringCtx<'_>,
+    moves: &[ClearncSampledMove],
+    tool: &ClearncMillToolSpec,
+    z_start: f64,
+    z_end: f64,
+    explicit_side: Option<&str>,
+    explicit_size: Option<f64>,
+    is_corner_round_op: bool,
+) -> Option<MatchedBridgeEdgeBreak> {
+    let bridge = ctx.mfg_bridge?;
+    if bridge.edge_breaks.is_empty() {
+        return None;
+    }
+    let cutting: Vec<&ClearncSampledMove> = moves
+        .iter()
+        .filter(|m| m.kind != "rapid" && m.kind != "dwell")
+        .collect();
+    if cutting.is_empty() {
+        return None;
+    }
+    let (mut mx_min, mut mx_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut my_min, mut my_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for m in &cutting {
+        mx_min = mx_min.min(m.x);
+        mx_max = mx_max.max(m.x);
+        my_min = my_min.min(m.y);
+        my_max = my_max.max(m.y);
+    }
+    let mcx = 0.5 * (mx_min + mx_max);
+    let mcy = 0.5 * (my_min + my_max);
+    let setup_axis = [ctx.axis[0] as f64, ctx.axis[1] as f64, ctx.axis[2] as f64];
+
+    let mut best: Option<(f64, MatchedBridgeEdgeBreak)> = None;
+    for eb in &bridge.edge_breaks {
+        if !eb.closed || eb.contour.len() < 2 {
+            continue;
+        }
+        if is_corner_round_op && eb.break_kind != "round" {
+            continue;
+        }
+        if !is_corner_round_op && eb.break_kind == "round" && tool.clearnc_type != "corner_rounding_mill" {
+            continue;
+        }
+        if dot3(eb.approach_dir, setup_axis) < 0.99 {
+            continue;
+        }
+        if let Some(req_side) = explicit_side {
+            if !eb.side.eq_ignore_ascii_case(req_side) {
+                continue;
+            }
+        }
+        let eff_size = explicit_size.unwrap_or(eb.size_mm);
+        if eff_size <= 0.05 || eff_size > tool.dia_mm * 0.45 {
+            continue;
+        }
+        if let Some(es) = explicit_size {
+            if (es - eb.size_mm).abs() > (eb.size_mm * 0.5).max(0.75) {
+                continue;
+            }
+        }
+
+        let origin_rot = rotate(ctx.frame, eb.origin_mm);
+        let origin_proj = dot3(eb.origin_mm, eb.approach_dir);
+        let z_face_setup = round4(origin_rot[2] - ctx.origin[2] + (eb.z_face_mm - origin_proj));
+        let floor_z_setup = eb
+            .floor_z_mm
+            .map(|fz| round4(z_face_setup + (fz - eb.z_face_mm)));
+
+        // Cutting Z lies on or below `z_face_setup` within chamfer depth + tip immersion tolerance.
+        let max_imm = eff_size + tool.dia_mm * 0.65 + 2.5;
+        if z_end > z_face_setup + 1.0 || z_end < z_face_setup - max_imm {
+            if (z_start - z_face_setup).abs() > 2.5 {
+                continue;
+            }
+        }
+
+        let contour = transform_local_verts_to_setup(
+            &eb.contour,
+            eb.origin_mm,
+            eb.x_axis,
+            eb.y_axis,
+            ctx.frame,
+            ctx.origin,
+            true,
+        );
+        if contour.len() < 2 || (contour.len() == 2 && contour.iter().all(|v| v.bulge.is_none())) {
+            continue;
+        }
+        let Some((cx_min, cx_max, cy_min, cy_max)) = contour_bounds_xy(&contour) else {
+            continue;
+        };
+        let cw = cx_max - cx_min;
+        let ch = cy_max - cy_min;
+        if cw <= 0.1 || ch <= 0.1 {
+            continue;
+        }
+        let ccx = 0.5 * (cx_min + cx_max);
+        let ccy = 0.5 * (cy_min + cy_max);
+        let centroid_dist = (ccx - mcx).hypot(ccy - mcy);
+        let max_centroid_dist = (cw.max(ch) * 0.35).max(tool.dia_mm + 2.0);
+        if centroid_dist > max_centroid_dist {
+            continue;
+        }
+        let contain_tol = tool.dia_mm * 0.75 + 2.5;
+        if mx_min < cx_min - contain_tol
+            || mx_max > cx_max + contain_tol
+            || my_min < cy_min - contain_tol
+            || my_max > cy_max + contain_tol
+        {
+            continue;
+        }
+        let score = centroid_dist + (z_face_setup - z_start.max(z_end)).abs();
+        if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+            let side = if eb.side.eq_ignore_ascii_case("inside") {
+                "inside".to_string()
+            } else {
+                "outside".to_string()
+            };
+            best = Some((
+                score,
+                MatchedBridgeEdgeBreak {
+                    side,
+                    size_mm: round3(eff_size),
+                    z_face_mm: z_face_setup,
+                    floor_z_mm: floor_z_setup,
+                    contour,
+                },
+            ));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+struct MatchedBridgeSlot {
+    width_mm: f64,
+    centerline: Vec<ClearncVertex2D>,
+    open_ends: u8,
+}
+
+/// Match a CAD-extracted [`ClearncSlot2D`] from `ctx.mfg_bridge.slots` against this setup's
+/// approach axis, cutting Z floor, tool width, and XY move envelope.
+fn match_mfg_bridge_slot(
+    ctx: &SetupLoweringCtx<'_>,
+    moves: &[ClearncSampledMove],
+    tool_dia_mm: f64,
+    z_start: f64,
+    z_end: f64,
+) -> Option<MatchedBridgeSlot> {
+    let bridge = ctx.mfg_bridge?;
+    if bridge.slots.is_empty() {
+        return None;
+    }
+    let cutting: Vec<&ClearncSampledMove> = moves
+        .iter()
+        .filter(|m| m.kind != "rapid" && m.kind != "dwell")
+        .collect();
+    if cutting.is_empty() {
+        return None;
+    }
+    let (mut mx_min, mut mx_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut my_min, mut my_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for m in &cutting {
+        mx_min = mx_min.min(m.x);
+        mx_max = mx_max.max(m.x);
+        my_min = my_min.min(m.y);
+        my_max = my_max.max(m.y);
+    }
+    let mcx = 0.5 * (mx_min + mx_max);
+    let mcy = 0.5 * (my_min + my_max);
+    let setup_axis = [ctx.axis[0] as f64, ctx.axis[1] as f64, ctx.axis[2] as f64];
+
+    let mut best: Option<(f64, MatchedBridgeSlot)> = None;
+    for s in &bridge.slots {
+        if s.centerline.len() < 2 || s.width_mm < tool_dia_mm - 0.05 {
+            continue;
+        }
+        let dot_axis = dot3(s.approach_dir, setup_axis);
+        let axis_ok = if s.is_through {
+            dot_axis.abs() >= 0.99
+        } else {
+            dot_axis >= 0.99
+        };
+        if !axis_ok {
+            continue;
+        }
+
+        let origin_rot = rotate(ctx.frame, s.origin_mm);
+        let origin_setup_z = origin_rot[2] - ctx.origin[2];
+        let origin_proj = dot3(s.origin_mm, s.approach_dir);
+        let sign = if dot_axis >= 0.0 { 1.0 } else { -1.0 };
+        let floor_setup_z = origin_setup_z + (s.floor_z_mm - origin_proj) * sign;
+        let z_ok = if s.is_through {
+            let z_lo = origin_setup_z.min(floor_setup_z).min(origin_setup_z - s.depth_mm);
+            let z_hi = origin_setup_z.max(floor_setup_z).max(origin_setup_z + s.depth_mm).min(2.5);
+            (z_end >= z_lo - 2.5 && z_end <= z_hi + 2.5)
+                || ((z_start - z_end).abs() - s.depth_mm).abs() <= 2.5
+        } else {
+            (floor_setup_z - z_end).abs() <= 2.5
+        };
+        if !z_ok {
+            continue;
+        }
+
+        let cl = transform_local_verts_to_setup(
+            &s.centerline,
+            s.origin_mm,
+            s.x_axis,
+            s.y_axis,
+            ctx.frame,
+            ctx.origin,
+            false,
+        );
+        if cl.len() < 2 {
+            continue;
+        }
+        let mut sx_min = f64::INFINITY;
+        let mut sx_max = f64::NEG_INFINITY;
+        let mut sy_min = f64::INFINITY;
+        let mut sy_max = f64::NEG_INFINITY;
+        for v in &cl {
+            sx_min = sx_min.min(v.x);
+            sx_max = sx_max.max(v.x);
+            sy_min = sy_min.min(v.y);
+            sy_max = sy_max.max(v.y);
+        }
+        let scx = 0.5 * (sx_min + sx_max);
+        let scy = 0.5 * (sy_min + sy_max);
+        let centroid_dist = (scx - mcx).hypot(scy - mcy);
+        let max_centroid_dist = (s.length_mm * 0.45).max(tool_dia_mm + 2.0);
+        if centroid_dist > max_centroid_dist {
+            continue;
+        }
+        let pad = s.width_mm * 0.5 + tool_dia_mm * 0.75 + 2.5;
+        if mx_min < sx_min - pad
+            || mx_max > sx_max + pad
+            || my_min < sy_min - pad
+            || my_max > sy_max + pad
+        {
+            continue;
+        }
+        let score = centroid_dist + (floor_setup_z - z_end).abs();
+        if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+            best = Some((
+                score,
+                MatchedBridgeSlot {
+                    width_mm: round3(s.width_mm),
+                    centerline: cl,
+                    open_ends: s.open_ends,
+                },
+            ));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+struct MatchedBridgeUndercut {
+    from_xy: [f64; 2],
+    to_xy: [f64; 2],
+    z_top_mm: f64,
+    z_bottom_mm: f64,
+    slot_width_mm: f64,
+    neck_width_mm: Option<f64>,
+    entry: String,
+}
+
+/// Match a CAD-extracted [`ClearncUndercut2D`] from `ctx.mfg_bridge.undercuts` against this
+/// setup's approach axis, floor Z, cutter diameter, and XY move envelope.
+fn match_mfg_bridge_undercut(
+    ctx: &SetupLoweringCtx<'_>,
+    moves: &[ClearncSampledMove],
+    tool: &ClearncMillToolSpec,
+    z_end: f64,
+) -> Option<MatchedBridgeUndercut> {
+    let bridge = ctx.mfg_bridge?;
+    if bridge.undercuts.is_empty() {
+        return None;
+    }
+    let cutting: Vec<&ClearncSampledMove> = moves
+        .iter()
+        .filter(|m| m.kind != "rapid" && m.kind != "dwell")
+        .collect();
+    if cutting.is_empty() {
+        return None;
+    }
+    let (mut mx_min, mut mx_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut my_min, mut my_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for m in &cutting {
+        mx_min = mx_min.min(m.x);
+        mx_max = mx_max.max(m.x);
+        my_min = my_min.min(m.y);
+        my_max = my_max.max(m.y);
+    }
+    let mcx = 0.5 * (mx_min + mx_max);
+    let mcy = 0.5 * (my_min + my_max);
+    let setup_axis = [ctx.axis[0] as f64, ctx.axis[1] as f64, ctx.axis[2] as f64];
+
+    let mut best: Option<(f64, MatchedBridgeUndercut)> = None;
+    for uc in &bridge.undercuts {
+        if dot3(uc.approach_dir, setup_axis) < 0.99 {
+            continue;
+        }
+        if uc.slot_width_mm < tool.dia_mm - 0.05 {
+            continue;
+        }
+        let origin_rot = rotate(ctx.frame, uc.origin_mm);
+        let origin_setup_z = origin_rot[2] - ctx.origin[2];
+        let origin_proj = dot3(uc.origin_mm, uc.approach_dir);
+        let z_bottom_setup = round4(origin_setup_z + (uc.z_bottom_mm - origin_proj));
+        let z_top_setup = round4(origin_setup_z + (uc.z_top_mm - origin_proj));
+        if (z_bottom_setup - z_end).abs() > 2.5 {
+            continue;
+        }
+        let map_pt = |xy: [f64; 2]| -> [f64; 2] {
+            let p_part = [
+                uc.origin_mm[0] + xy[0] * uc.x_axis[0] + xy[1] * uc.y_axis[0],
+                uc.origin_mm[1] + xy[0] * uc.x_axis[1] + xy[1] * uc.y_axis[1],
+                uc.origin_mm[2] + xy[0] * uc.x_axis[2] + xy[1] * uc.y_axis[2],
+            ];
+            let p_rot = rotate(ctx.frame, p_part);
+            [round4(p_rot[0] - ctx.origin[0]), round4(p_rot[1] - ctx.origin[1])]
+        };
+        let from_xy = map_pt(uc.from_xy);
+        let to_xy = map_pt(uc.to_xy);
+        let seg_len = (to_xy[0] - from_xy[0]).hypot(to_xy[1] - from_xy[1]);
+        if seg_len < 0.5 {
+            continue;
+        }
+        let ux_min = from_xy[0].min(to_xy[0]);
+        let ux_max = from_xy[0].max(to_xy[0]);
+        let uy_min = from_xy[1].min(to_xy[1]);
+        let uy_max = from_xy[1].max(to_xy[1]);
+        let ucx = 0.5 * (ux_min + ux_max);
+        let ucy = 0.5 * (uy_min + uy_max);
+        let centroid_dist = (ucx - mcx).hypot(ucy - mcy);
+        let max_centroid_dist = (seg_len * 0.45).max(tool.dia_mm + 4.0);
+        if centroid_dist > max_centroid_dist {
+            continue;
+        }
+        let pad = uc.slot_width_mm * 0.5 + tool.dia_mm + 4.0;
+        if mx_min < ux_min - pad
+            || mx_max > ux_max + pad
+            || my_min < uy_min - pad
+            || my_max > uy_max + pad
+        {
+            continue;
+        }
+        let score = centroid_dist + (z_bottom_setup - z_end).abs();
+        if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+            best = Some((
+                score,
+                MatchedBridgeUndercut {
+                    from_xy,
+                    to_xy,
+                    z_top_mm: z_top_setup,
+                    z_bottom_mm: z_bottom_setup,
+                    slot_width_mm: round3(uc.slot_width_mm),
+                    neck_width_mm: uc.neck_width_mm.map(round3),
+                    entry: uc.entry.clone(),
+                },
+            ));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
 /// Lower single-pass edge-break / chamfer operations onto native ClearNC `edge_break`
-/// ONLY when a verified contour matches (preventing centerline double-offset or loss of stepped passes).
+/// ONLY when a verified CAD `ClearncEdgeBreak2D`, explicit contour, or verified bridge contour
+/// matches (preventing centerline double-offset or loss of stepped passes).
 #[allow(clippy::too_many_arguments)]
 fn try_lower_edge_break(
     tp: &Value,
@@ -6177,51 +6599,84 @@ fn try_lower_edge_break(
     moves: &[ClearncSampledMove],
     ctx: &SetupLoweringCtx<'_>,
     coolant: &str,
+    is_corner_round_op: bool,
 ) -> Option<ClearncMillingOp> {
-    let params = tp.get("op_params")?;
-    let size_mm = params
-        .get("size_mm")
-        .or_else(|| params.get("size"))
-        .or_else(|| params.get("chamfer_mm"))
-        .or_else(|| params.get("chamfer_size_mm"))
+    let params = tp.get("op_params");
+    let explicit_size = params
+        .and_then(|p| {
+            p.get("size_mm")
+                .or_else(|| p.get("size"))
+                .or_else(|| p.get("chamfer_mm"))
+                .or_else(|| p.get("chamfer_size_mm"))
+        })
         .and_then(num_f64)
-        .filter(|&s| s > 0.05 && s <= tool.dia_mm * 0.45)?;
-    let side = params
-        .get("side")
+        .filter(|&s| s > 0.05 && s <= tool.dia_mm * 0.45);
+    let explicit_side = params
+        .and_then(|p| p.get("side"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .map(|s| if s == "inside" { "inside" } else { "outside" })
-        .unwrap_or("outside");
-    let z_face = params
-        .get("z_face")
-        .or_else(|| params.get("z_top"))
-        .and_then(num_f64)
-        .unwrap_or_else(|| z_start.max(0.0));
-    let floor_z_mm = params
-        .get("floor_z")
-        .or_else(|| params.get("floor_z_mm"))
+        .map(|s| if s == "inside" { "inside" } else { "outside" });
+    let explicit_z_face = params
+        .and_then(|p| p.get("z_face").or_else(|| p.get("z_top")))
+        .and_then(num_f64);
+    let explicit_floor_z = params
+        .and_then(|p| p.get("floor_z").or_else(|| p.get("floor_z_mm")))
         .and_then(num_f64)
         .map(round4);
     let tip_offset_mm = params
-        .get("tip_offset")
-        .or_else(|| params.get("tip_offset_mm"))
+        .and_then(|p| p.get("tip_offset").or_else(|| p.get("tip_offset_mm")))
         .and_then(num_f64)
         .filter(|&v| v >= 0.0)
         .map(round3);
 
-    let contour = params
-        .get("contour")
-        .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin))
-        .or_else(|| {
-            let kinds: &[&str] = if side == "inside" {
-                &["pocket", "through_cutout", "open_slot"]
-            } else {
-                &["outer_profile", "raised_boss"]
-            };
-            match_mfg_bridge_contour(ctx, moves, kinds, tool.dia_mm, z_face, z_end, false)
-                .map(|(c, _)| c)
-        })?;
-    if contour.len() < 3 {
+    // 1. Prefer CAD-extracted `ClearncEdgeBreak2D` from `mfg_bridge.edge_breaks` when no explicit
+    //    contour override is supplied (carries exact B-Rep edge chain, size, side, z_face, floor_z).
+    let explicit_contour = params
+        .and_then(|p| p.get("contour"))
+        .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin));
+    if explicit_contour.is_none() {
+        if let Some(matched) = match_mfg_bridge_edge_break(
+            ctx,
+            moves,
+            tool,
+            z_start,
+            z_end,
+            explicit_side,
+            explicit_size,
+            is_corner_round_op,
+        ) {
+            return Some(ClearncMillingOp::EdgeBreak {
+                tool: tool.key.clone(),
+                rpm,
+                feed_mm_min: feed,
+                side: explicit_side.map(str::to_string).unwrap_or(matched.side),
+                z_top: round4(explicit_z_face.unwrap_or(matched.z_face_mm)),
+                size_mm: round3(explicit_size.unwrap_or(matched.size_mm)),
+                floor_z_mm: explicit_floor_z.or(matched.floor_z_mm),
+                tip_offset_mm,
+                contour: matched.contour,
+                coolant: coolant.to_string(),
+            });
+        }
+    }
+
+    // 2. Fallback to explicit `op_params` contour or verified `mfg_bridge.contours` (chamfers only).
+    if is_corner_round_op {
+        return None;
+    }
+    let size_mm = explicit_size?;
+    let side = explicit_side.unwrap_or("outside");
+    let z_face = explicit_z_face.unwrap_or_else(|| z_start.max(0.0));
+    let contour = explicit_contour.or_else(|| {
+        let kinds: &[&str] = if side == "inside" {
+            &["pocket", "through_cutout", "open_slot"]
+        } else {
+            &["outer_profile", "raised_boss"]
+        };
+        match_mfg_bridge_contour(ctx, moves, kinds, tool.dia_mm, z_face, z_end, false)
+            .map(|(c, _)| c)
+    })?;
+    if contour.len() < 2 || (contour.len() == 2 && contour.iter().all(|v| v.bulge.is_none())) {
         return None;
     }
 
@@ -6232,15 +6687,15 @@ fn try_lower_edge_break(
         side: side.to_string(),
         z_top: round4(z_face),
         size_mm: round3(size_mm),
-        floor_z_mm,
+        floor_z_mm: explicit_floor_z,
         tip_offset_mm,
         contour,
         coolant: coolant.to_string(),
     })
 }
 
-/// Lower exact-width straight or contoured slots to native ClearNC `slot` instead of failing
-/// `PolygonPocket` (`CNC-M10`) into `SampledSurface`.
+/// Lower exact-width straight or contoured slots (and CAD-extracted `ClearncSlot2D` slots) to
+/// native ClearNC `slot` instead of failing `PolygonPocket` (`CNC-M10`) into `SampledSurface`.
 #[allow(clippy::too_many_arguments)]
 fn try_lower_slot(
     tp: &Value,
@@ -6266,10 +6721,15 @@ fn try_lower_slot(
         .and_then(num_f64)
         .filter(|&w| w >= tool.dia_mm - 0.05);
 
+    // Check CAD-extracted `mfg_bridge.slots` first so exact-width (or dedicated CAD) slots lower
+    // cleanly with exact B-Rep centerline + width.
+    let matched_bridge_slot = match_mfg_bridge_slot(ctx, moves, tool.dia_mm, z_start, z_end);
+    let effective_width = width_mm.or_else(|| matched_bridge_slot.as_ref().map(|s| s.width_mm));
+
     // If an explicit wider pocket contour (> tool.dia + 0.25mm) matches in mfg_bridge, let
-    // PolygonPocket handle it unless width_mm explicitly declares an exact-width slot.
-    let explicit_exact_width = width_mm.is_some_and(|w| w <= tool.dia_mm + 0.25);
-    if !explicit_exact_width {
+    // PolygonPocket handle it with full adaptive/multi-pass clearing unless exact-width slot.
+    let is_exact_width = effective_width.is_some_and(|w| w <= tool.dia_mm + 0.25);
+    if !is_exact_width {
         if match_mfg_bridge_contour(
             ctx,
             moves,
@@ -6285,16 +6745,17 @@ fn try_lower_slot(
         }
     }
 
-    // Check explicit contour on op_params
+    let explicit_entry = params
+        .and_then(|p| p.get("entry"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    // 1. Explicit contour on op_params
     if let Some(contour) = params
         .and_then(|p| p.get("contour"))
         .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin))
     {
         if contour.len() >= 2 {
-            let entry = params
-                .and_then(|p| p.get("entry"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase());
             return Some(ClearncMillingOp::Slot {
                 tool: tool.key.clone(),
                 rpm,
@@ -6305,14 +6766,65 @@ fn try_lower_slot(
                 start_xy: None,
                 end_xy: None,
                 contour: Some(contour),
-                width_mm: width_mm.map(round3),
+                width_mm: effective_width.map(round3),
+                entry: explicit_entry,
+                coolant: coolant.to_string(),
+            });
+        }
+    }
+
+    // 2. CAD-extracted `ClearncSlot2D` from `mfg_bridge.slots`
+    if let Some(bs) = matched_bridge_slot {
+        let entry = explicit_entry.clone().or_else(|| {
+            if !tool.center_cutting || bs.open_ends == 0 {
+                Some("ramp".to_string())
+            } else {
+                None
+            }
+        });
+        let is_straight_two_pt = bs.centerline.len() == 2
+            && bs
+                .centerline
+                .iter()
+                .all(|v| v.bulge.is_none_or(|b| b.abs() <= 1e-6));
+        if is_straight_two_pt {
+            let p0 = &bs.centerline[0];
+            let p1 = &bs.centerline[1];
+            if (p1.x - p0.x).hypot(p1.y - p0.y) >= 0.5 {
+                return Some(ClearncMillingOp::Slot {
+                    tool: tool.key.clone(),
+                    rpm,
+                    feed_mm_min: feed,
+                    z_start: round4(z_start),
+                    z_end: round4(z_end),
+                    step_down_mm: round3(step_down_mm),
+                    start_xy: Some([p0.x, p0.y]),
+                    end_xy: Some([p1.x, p1.y]),
+                    contour: None,
+                    width_mm: Some(round3(effective_width.unwrap_or(bs.width_mm))),
+                    entry,
+                    coolant: coolant.to_string(),
+                });
+            }
+        } else if bs.centerline.len() >= 2 {
+            return Some(ClearncMillingOp::Slot {
+                tool: tool.key.clone(),
+                rpm,
+                feed_mm_min: feed,
+                z_start: round4(z_start),
+                z_end: round4(z_end),
+                step_down_mm: round3(step_down_mm),
+                start_xy: None,
+                end_xy: None,
+                contour: Some(bs.centerline),
+                width_mm: Some(round3(effective_width.unwrap_or(bs.width_mm))),
                 entry,
                 coolant: coolant.to_string(),
             });
         }
     }
 
-    // Check if cutting XY segments form a straight centerline slot (collinear along one segment).
+    // 3. Fallback: detect straight centerline slot directly from collinear cutting XY segments.
     let mut xy_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for win in moves.windows(2) {
         let (a, b) = (&win[0], &win[1]);
@@ -6358,11 +6870,7 @@ fn try_lower_slot(
     }
     let start_xy = [round4(p0[0] + ux * t_min), round4(p0[1] + uy * t_min)];
     let end_xy = [round4(p0[0] + ux * t_max), round4(p0[1] + uy * t_max)];
-    let entry = params
-        .and_then(|p| p.get("entry"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .or_else(|| (!tool.center_cutting).then(|| "ramp".to_string()));
+    let entry = explicit_entry.or_else(|| (!tool.center_cutting).then(|| "ramp".to_string()));
 
     Some(ClearncMillingOp::Slot {
         tool: tool.key.clone(),
@@ -6380,7 +6888,8 @@ fn try_lower_slot(
     })
 }
 
-/// Lower native ClearNC `t_slot` when upstream supplies a T-slot / keyseat operation.
+/// Lower native ClearNC `t_slot` when upstream supplies a T-slot / keyseat operation OR when
+/// `ctx.mfg_bridge.undercuts` provides an exact CAD-extracted [`ClearncUndercut2D`].
 #[allow(clippy::too_many_arguments)]
 fn try_lower_t_slot(
     tp: &Value,
@@ -6396,7 +6905,12 @@ fn try_lower_t_slot(
     if !matches!(tool.clearnc_type.as_str(), "t_slot_cutter" | "keyseat_cutter") {
         return None;
     }
-    let params = tp.get("op_params")?;
+    let params = tp.get("op_params");
+    let matched_uc = match_mfg_bridge_undercut(ctx, moves, tool, z_end);
+    if params.is_none() && matched_uc.is_none() {
+        return None;
+    }
+
     let parse_xy = |val: &Value| -> Option<[f64; 2]> {
         let arr = val.as_array()?;
         if arr.len() >= 3 {
@@ -6409,60 +6923,71 @@ fn try_lower_t_slot(
         }
     };
     let (from_xy, to_xy) = match (
-        params.get("from").and_then(parse_xy),
-        params.get("to").and_then(parse_xy),
+        params.and_then(|p| p.get("from")).and_then(parse_xy),
+        params.and_then(|p| p.get("to")).and_then(parse_xy),
     ) {
         (Some(f), Some(t)) => (f, t),
         _ => {
-            // Infer from cutting endpoints
-            let cutting: Vec<&ClearncSampledMove> = moves
-                .iter()
-                .filter(|m| m.kind == "linear" && (m.z - z_end).abs() < 0.2)
-                .collect();
-            if cutting.len() < 2 {
-                return None;
+            if let Some(ref uc) = matched_uc {
+                (uc.from_xy, uc.to_xy)
+            } else {
+                // Infer from cutting endpoints
+                let cutting: Vec<&ClearncSampledMove> = moves
+                    .iter()
+                    .filter(|m| m.kind == "linear" && (m.z - z_end).abs() < 0.2)
+                    .collect();
+                if cutting.len() < 2 {
+                    return None;
+                }
+                let f = cutting.first()?;
+                let l = cutting.last()?;
+                ([round4(f.x), round4(f.y)], [round4(l.x), round4(l.y)])
             }
-            let f = cutting.first()?;
-            let l = cutting.last()?;
-            ([round4(f.x), round4(f.y)], [round4(l.x), round4(l.y)])
         }
     };
     if (to_xy[0] - from_xy[0]).hypot(to_xy[1] - from_xy[1]) < 0.5 {
         return None;
     }
     let slot_width_mm = params
-        .get("slot_width_mm")
-        .or_else(|| params.get("slot_width"))
+        .and_then(|p| p.get("slot_width_mm").or_else(|| p.get("slot_width")))
         .and_then(num_f64)
         .filter(|&w| w >= tool.dia_mm - 0.05)
+        .or_else(|| matched_uc.as_ref().map(|uc| uc.slot_width_mm))
         .unwrap_or(tool.dia_mm);
     let neck_width_mm = params
-        .get("neck_width_mm")
-        .or_else(|| params.get("neck_width"))
+        .and_then(|p| p.get("neck_width_mm").or_else(|| p.get("neck_width")))
         .and_then(num_f64)
         .filter(|&w| w > 0.5)
+        .or_else(|| matched_uc.as_ref().and_then(|uc| uc.neck_width_mm))
         .unwrap_or_else(|| {
             tool.neck_dia_mm
                 .map(|nd| nd + 1.0)
                 .unwrap_or((tool.dia_mm * 0.6).max(3.0))
         });
     let entry = params
-        .get("entry")
+        .and_then(|p| p.get("entry"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| matches!(s.as_str(), "open_edge" | "pre_bore"))
+        .or_else(|| matched_uc.as_ref().map(|uc| uc.entry.clone()))
         .unwrap_or_else(|| "open_edge".to_string());
-    let entry_at = params.get("entry_at").and_then(parse_xy);
+    let entry_at = params.and_then(|p| p.get("entry_at")).and_then(parse_xy);
     let entry_dia_mm = params
-        .get("entry_dia_mm")
-        .or_else(|| params.get("entry_dia"))
+        .and_then(|p| p.get("entry_dia_mm").or_else(|| p.get("entry_dia")))
         .and_then(num_f64)
         .filter(|&v| v > 0.0);
     let step_over_mm = params
-        .get("step_over_mm")
-        .or_else(|| params.get("step_over"))
+        .and_then(|p| p.get("step_over_mm").or_else(|| p.get("step_over")))
         .and_then(num_f64)
         .filter(|&v| v > 0.0);
+    let z_top = matched_uc
+        .as_ref()
+        .map(|uc| uc.z_top_mm)
+        .unwrap_or_else(|| round4(z_start));
+    let z_bottom = matched_uc
+        .as_ref()
+        .map(|uc| uc.z_bottom_mm)
+        .unwrap_or_else(|| round4(z_end));
 
     Some(ClearncMillingOp::TSlot {
         tool: tool.key.clone(),
@@ -6470,8 +6995,8 @@ fn try_lower_t_slot(
         feed_mm_min: feed,
         from_xy,
         to_xy,
-        z_top: round4(z_start),
-        z_bottom: round4(z_end),
+        z_top: round4(z_top),
+        z_bottom: round4(z_bottom),
         slot_width_mm: round3(slot_width_mm),
         neck_width_mm: round3(neck_width_mm),
         entry,
@@ -6697,7 +7222,6 @@ fn try_lower_thread_mill(
                 .drilled_holes
                 .get(&key)
                 .copied()
-                .or_else(|| feature_state.cross_setup_pilots.get(&key).copied())
                 .or_else(|| feature_state.circular_pockets.get(&key).copied())?;
             if pilot_dia <= tool.dia_mm + 0.05 {
                 return None;
@@ -7890,6 +8414,7 @@ mod tests {
                 islands: vec![rect_verts(5.0, 4.0)],
                 min_corner_radius_mm: Some(5.0),
             }],
+            ..Default::default()
         };
 
         let program = json!({
@@ -8601,6 +9126,7 @@ mod tests {
                 islands: Vec::new(),
                 min_corner_radius_mm: Some(15.0),
             }],
+            ..Default::default()
         };
 
         let program = json!({
@@ -8710,6 +9236,7 @@ mod tests {
                     min_corner_radius_mm: None,
                 },
             ],
+            ..Default::default()
         };
 
         let program = json!({
@@ -8880,6 +9407,7 @@ mod tests {
                     min_corner_radius_mm: None,
                 },
             ],
+            ..Default::default()
         };
 
         // Single-pass boss contour + multi-ring finish_envelope (must stay SampledSurface)
@@ -9093,6 +9621,7 @@ mod tests {
                 islands: Vec::new(),
                 min_corner_radius_mm: Some(15.0),
             }],
+            ..Default::default()
         };
 
         let program = json!({
@@ -9540,6 +10069,7 @@ mod tests {
                 islands: Vec::new(),
                 min_corner_radius_mm: None,
             }],
+            ..Default::default()
         };
         let closed_prog = json!({
             "material": "SS304",
@@ -9645,6 +10175,7 @@ mod tests {
                 islands: Vec::new(),
                 min_corner_radius_mm: None,
             }],
+            ..Default::default()
         };
         let open_prog = json!({
             "material": "AL6061-T6",
@@ -9718,6 +10249,7 @@ mod tests {
                 islands: Vec::new(),
                 min_corner_radius_mm: None,
             }],
+            ..Default::default()
         };
         let program = json!({
             "material": "AL6061-T6",

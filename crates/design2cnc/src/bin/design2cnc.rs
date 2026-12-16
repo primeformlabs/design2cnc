@@ -735,6 +735,11 @@ fn run_compile(args: CompileArgs) -> ExitCode {
                                 }
                             }
                         }
+                        if !res.warnings.is_empty() {
+                            for warn in &res.warnings {
+                                eprintln!("warning: {warn}");
+                            }
+                        }
                         if !res.ok && !res.errors.is_empty() {
                             for err in &res.errors {
                                 eprintln!("diagnostic error: {err}");

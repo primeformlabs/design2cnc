@@ -30,7 +30,8 @@ use d2cnc_clearnc::clearnc_milling::{
 };
 use d2cnc_clearnc::clearnc_pipeline::compile_clearnc_source;
 use d2cnc_mfg_model::{
-    ClearncContour2D, ClearncMfgBridge, ClearncPatternGroup, ClearncTransformHint, ClearncVertex2D,
+    ClearncContour2D, ClearncEdgeBreak2D, ClearncMfgBridge, ClearncPatternGroup, ClearncSlot2D,
+    ClearncTransformHint, ClearncUndercut2D, ClearncVertex2D,
 };
 use serde_json::json;
 
@@ -482,6 +483,7 @@ fn native_ops_replace_sampled_surface_and_compile_in_clearnc() {
                 min_corner_radius_mm: Some(2.0),
             },
         ],
+        ..Default::default()
     };
 
     let program = json!({
@@ -1021,6 +1023,7 @@ fn relieved_neck_reach_and_cross_setup_pilot_tracking_lower_natively() {
             islands: Vec::new(),
             min_corner_radius_mm: Some(3.0),
         }],
+        ..Default::default()
     };
     let program = json!({
         "material": "AL6061-T6",
@@ -1063,6 +1066,24 @@ fn relieved_neck_reach_and_cross_setup_pilot_tracking_lower_natively() {
                 }]
             },
             {
+                "operation_type": "circle_mill",
+                "setup_rank": 2,
+                "params": { "dia_mm": 12.0, "step_down_mm": 2.0 },
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, -1],
+                    "spindle_rpm": 6000.0,
+                    "feed_mm_min": 500.0,
+                    "tool": { "catalog_id": "EM-6", "tool_type": "flat_end_mill", "diameter_mm": 6.0, "flutes": 3, "flute_length_mm": 18.0, "reach_mm": 35.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [30.0, 0.0, -25.0] },
+                        { "type": "plunge", "position": [30.0, 0.0, -12.0] },
+                        { "type": "feed", "position": [33.0, 0.0, -12.0] },
+                        { "type": "retract", "position": [30.0, 0.0, -25.0] }
+                    ]
+                }]
+            },
+            {
                 "operation_type": "ream",
                 "setup_rank": 2,
                 "toolpaths": [{
@@ -1085,7 +1106,8 @@ fn relieved_neck_reach_and_cross_setup_pilot_tracking_lower_natively() {
             "mounts": {
                 "EM-10-RN": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
                 "DR-7P8": { "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 },
-                "RM-8": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 }
+                "RM-8": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                "EM-6": { "tool_number": 4, "length_offset_number": 4, "diameter_offset_number": 4 }
             }
         },
         "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 }
@@ -1098,7 +1120,7 @@ fn relieved_neck_reach_and_cross_setup_pilot_tracking_lower_natively() {
     });
 
     let plan = translate_milling_program(&program, "RN_AND_XPILOT", &state, &posted, Some(&bridge))
-        .expect("translate relieved neck + cross-setup ream");
+        .expect("translate relieved neck + cross-setup circle_mill & ream");
     // Relieved-neck pocket (18mm deep > 12mm flute_len, <= 32mm reach) lowers natively with clamped step_down!
     match &plan.setups[0].operations[0] {
         ClearncMillingOp::PolygonPocket { step_down_mm, .. } => {
@@ -1106,16 +1128,442 @@ fn relieved_neck_reach_and_cross_setup_pilot_tracking_lower_natively() {
         }
         other => panic!("expected native PolygonPocket for relieved-neck cutter, got {other:?}"),
     }
-    // Cross-setup ream recognizes Op 1 through-hole pilot and lowers natively to DrillCycle("ream")!
+    // Cross-setup circle_mill recognizes Op 1 Ø7.8mm through-hole pilot natively (`pilot_dia: 7.8mm`)!
     assert!(
         matches!(
             &plan.setups[1].operations[0],
-            ClearncMillingOp::DrillCycle { op_kind, .. } if op_kind == "ream"
+            ClearncMillingOp::CircleMill { pilot_dia_mm: Some(pd), .. } if (*pd - 7.8).abs() < 1e-3
         ),
-        "expected Op 2 ream to recognize Op 1 through-hole pilot, got {:?}",
+        "expected Op 2 circle_mill to carry Op 1 cross-setup pilot_dia=7.8mm, got {:?}",
         plan.setups[1].operations[0]
+    );
+    // Cross-setup ream without same-setup drill stays lossless SampledSurface (avoids ClearNC CNC-M02)!
+    assert!(
+        matches!(&plan.setups[1].operations[1], ClearncMillingOp::SampledSurface { .. }),
+        "expected cross-setup ream to stay SampledSurface to avoid CNC-M02, got {:?}",
+        plan.setups[1].operations[1]
     );
     let src = render_milling_clearnc(&plan);
     assert!(src.contains("neck_dia: 8.5mm"), "{src}");
-    assert!(src.contains("ream {"), "{src}");
+    assert!(src.contains("pilot_dia: 7.8mm"), "{src}");
+
+    // Verify relieved-neck deep pocket compiles cleanly in ClearNC v0.27.1 with ZERO CNC-SIM03 errors!
+    let outcome = compile_clearnc_source(
+        &src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(&plan.tool_offsets),
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(
+        outcome.ok,
+        "relieved-neck deep pocket failed in ClearNC v0.27.1: validation={}\nreplay={:?}\ngv={:?}\nsrc=\n{src}",
+        outcome.validation, outcome.replay, outcome.gcode_verification
+    );
+    let sim_json = outcome.simulation.as_ref().expect("expected simulation");
+    assert_eq!(sim_json.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+    assert!(
+        !outcome.validation.to_string().contains("CNC-SIM03"),
+        "relieved neck_dia should avoid CNC-SIM03 shank collision: {}",
+        outcome.validation
+    );
+}
+
+#[test]
+fn bridge_slots_edge_breaks_and_undercuts_lower_to_native_clearnc_ops_and_compile() {
+    let bridge = ClearncMfgBridge {
+        slots: vec![ClearncSlot2D {
+            feature_id: 101,
+            kind: "open_slot".to_string(),
+            approach_dir: [0.0, 0.0, 1.0],
+            origin_mm: [0.0, -24.0, -5.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            width_mm: 6.0,
+            length_mm: 40.0,
+            depth_mm: 5.0,
+            floor_z_mm: -5.0,
+            centerline: vec![
+                ClearncVertex2D { x: -20.0, y: 0.0, bulge: None },
+                ClearncVertex2D { x: 20.0, y: 0.0, bulge: None },
+            ],
+            is_through: false,
+            open_ends: 1,
+        }],
+        edge_breaks: vec![ClearncEdgeBreak2D {
+            feature_id: Some(102),
+            break_kind: "chamfer".to_string(),
+            side: "outside".to_string(),
+            approach_dir: [0.0, 0.0, 1.0],
+            origin_mm: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            size_mm: 0.8,
+            z_face_mm: 0.0,
+            floor_z_mm: Some(-10.0),
+            closed: true,
+            contour: rect_verts(44.0, 34.0),
+        }],
+        undercuts: vec![ClearncUndercut2D {
+            feature_id: Some(103),
+            kind: "t_slot".to_string(),
+            approach_dir: [0.0, 0.0, 1.0],
+            origin_mm: [0.0, 22.0, -10.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            from_xy: [-50.0, 0.0],
+            to_xy: [50.0, 0.0],
+            z_top_mm: 0.0,
+            roof_z_mm: -5.0,
+            z_bottom_mm: -10.0,
+            slot_width_mm: 16.0,
+            neck_width_mm: Some(9.5),
+            entry: "open_edge".to_string(),
+        }],
+        ..Default::default()
+    };
+
+    // Note: NO explicit op_params for slot/edge_break/t_slot — geometry comes purely from ClearncMfgBridge!
+    let program = json!({
+        "material": "AL6061-T6",
+        "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -20.0, "z_max": 0.0 },
+        "operations": [
+            // Pre-mill throat slot above the T-slot at Y=+22
+            {
+                "operation_type": "slot_mill",
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 7000.0,
+                    "feed_mm_min": 800.0,
+                    "tool": { "catalog_id": "EM-8", "tool_type": "flat_end_mill", "diameter_mm": 8.0, "flutes": 3, "flute_length_mm": 20.0, "reach_mm": 35.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-52.0, 22.0, 5.0] },
+                        { "type": "plunge", "position": [-52.0, 22.0, -10.0] },
+                        { "type": "feed", "position": [52.0, 22.0, -10.0] },
+                        { "type": "retract", "position": [52.0, 22.0, 5.0] }
+                    ]
+                }]
+            },
+            // Bridge ClearncSlot2D at Y=-24 (6mm exact-width slot)
+            {
+                "operation_type": "slot_mill",
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 8000.0,
+                    "feed_mm_min": 750.0,
+                    "tool": { "catalog_id": "EM-6", "tool_type": "flat_end_mill", "diameter_mm": 6.0, "flutes": 3, "flute_length_mm": 18.0, "reach_mm": 32.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-20.0, -24.0, 5.0] },
+                        { "type": "plunge", "position": [-20.0, -24.0, -5.0] },
+                        { "type": "feed", "position": [20.0, -24.0, -5.0] },
+                        { "type": "retract", "position": [20.0, -24.0, 5.0] }
+                    ]
+                }]
+            },
+            // Bridge ClearncUndercut2D at Y=+22 (16mm T-slot, 9.5mm neck, open_edge)
+            {
+                "operation_type": "t_slot",
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 1400.0,
+                    "feed_mm_min": 200.0,
+                    "tool": { "catalog_id": "TS-16", "tool_type": "t_slot_cutter", "diameter_mm": 16.0, "cut_width_mm": 5.0, "neck_dia_mm": 7.5, "flutes": 6, "flute_length_mm": 5.0, "reach_mm": 30.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-55.0, 22.0, 5.0] },
+                        { "type": "plunge", "position": [-55.0, 22.0, -10.0] },
+                        { "type": "feed", "position": [55.0, 22.0, -10.0] },
+                        { "type": "retract", "position": [55.0, 22.0, 5.0] }
+                    ]
+                }]
+            },
+            // Bridge ClearncEdgeBreak2D (0.8mm outside chamfer at Z=0 with floor_z=-10)
+            {
+                "operation_type": "edge_break",
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 8000.0,
+                    "feed_mm_min": 1000.0,
+                    "tool": { "catalog_id": "CM-10", "tool_type": "chamfer_mill", "diameter_mm": 10.0, "angle_deg": 90.0, "flutes": 4, "flute_length_mm": 10.0, "reach_mm": 30.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-44.0, -34.0, 5.0] },
+                        { "type": "plunge", "position": [-44.0, -34.0, -1.3] },
+                        { "type": "feed", "position": [44.0, -34.0, -1.3] },
+                        { "type": "feed", "position": [44.0, 34.0, -1.3] },
+                        { "type": "feed", "position": [-44.0, 34.0, -1.3] },
+                        { "type": "feed", "position": [-44.0, -34.0, -1.3] },
+                        { "type": "retract", "position": [-44.0, -34.0, 5.0] }
+                    ]
+                }]
+            }
+        ]
+    });
+    let state = json!({
+        "magazine": {
+            "mounts": {
+                "EM-8": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                "EM-6": { "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 },
+                "TS-16": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                "CM-10": { "tool_number": 4, "length_offset_number": 4, "diameter_offset_number": 4 }
+            }
+        },
+        "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 }
+    });
+    let posted = json!({
+        "setups": [{
+            "work_offset": "G54",
+            "tool_axis_name": "+Z",
+            "stock_size_mm": { "x": 100.0, "y": 80.0, "z": 20.0 },
+            "placement": { "method": "vise", "grip_mm": 6.0 }
+        }]
+    });
+
+    let plan = translate_milling_program(&program, "BRIDGE_WIRING_E2E", &state, &posted, Some(&bridge))
+        .expect("translate bridge slots/edge_breaks/undercuts");
+
+    let ops = &plan.setups[0].operations;
+    assert!(
+        matches!(&ops[1], ClearncMillingOp::Slot { width_mm: Some(w), .. } if (*w - 6.0).abs() < 1e-3),
+        "expected bridge ClearncSlot2D -> native Slot(width=6mm), got {:?}",
+        ops[1]
+    );
+    assert!(
+        matches!(
+            &ops[2],
+            ClearncMillingOp::TSlot { slot_width_mm, neck_width_mm, entry, .. }
+                if (*slot_width_mm - 16.0).abs() < 1e-3
+                    && (*neck_width_mm - 9.5).abs() < 1e-3
+                    && entry == "open_edge"
+        ),
+        "expected bridge ClearncUndercut2D -> native TSlot, got {:?}",
+        ops[2]
+    );
+    assert!(
+        matches!(
+            &ops[3],
+            ClearncMillingOp::EdgeBreak { size_mm, floor_z_mm, side, .. }
+                if (*size_mm - 0.8).abs() < 1e-3
+                    && *floor_z_mm == Some(-10.0)
+                    && side == "outside"
+        ),
+        "expected bridge ClearncEdgeBreak2D -> native EdgeBreak(size=0.8, floor_z=-10), got {:?}",
+        ops[3]
+    );
+
+    let src = render_milling_clearnc(&plan);
+    assert!(src.contains("slot {"), "{src}");
+    assert!(src.contains("width: 6mm"), "{src}");
+    assert!(src.contains("t_slot {"), "{src}");
+    assert!(src.contains("slot_width: 16mm"), "{src}");
+    assert!(src.contains("neck_width: 9.5mm"), "{src}");
+    assert!(src.contains("edge_break {"), "{src}");
+    assert!(src.contains("floor_z: -10mm"), "{src}");
+
+    let outcome = compile_clearnc_source(
+        &src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(&plan.tool_offsets),
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(
+        outcome.ok,
+        "bridge slot/t_slot/edge_break failed to compile: validation={}\nreplay={:?}\ngv={:?}\nsrc=\n{src}",
+        outcome.validation, outcome.replay, outcome.gcode_verification
+    );
+}
+
+#[test]
+fn v027_schema_gated_features_activate_end_to_end_and_certify() {
+    use d2cnc_clearnc::clearnc_pipeline::{compile_clearnc_source_with_config, ClearncCompileConfig};
+
+    let bridge = ClearncMfgBridge {
+        contours: vec![
+            ClearncContour2D {
+                feature_id: 1,
+                kind: "outer_profile".to_string(),
+                approach_dir: [0.0, 0.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+                depth_mm: 8.0,
+                floor_z_mm: -8.0,
+                outer: rect_verts(42.0, 32.0),
+                islands: Vec::new(),
+                min_corner_radius_mm: Some(3.0),
+            },
+            ClearncContour2D {
+                feature_id: 2,
+                kind: "pocket".to_string(),
+                approach_dir: [0.0, 0.0, 1.0],
+                origin_mm: [0.0, 0.0, -8.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+                depth_mm: 8.0,
+                floor_z_mm: -8.0,
+                outer: rect_verts(24.0, 18.0),
+                islands: Vec::new(),
+                min_corner_radius_mm: Some(3.5),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let program = json!({
+        "material": "AL6061-T6",
+        "clearnc_multi_tool": true,
+        "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -20.0, "z_max": 0.0 },
+        "operations": [
+            // 1. profile_outside with step_over -> activates v0.27.1 `strategy: auto` HEM + multi-tool `tools`/`optimize`/`finish`
+            {
+                "operation_type": "profile_contour",
+                "setup_rank": 1,
+                "params": {
+                    "side": "outside",
+                    "step_over_mm": 1.5,
+                    "tools": ["EM-12", "EM-6"],
+                    "optimize": "balanced",
+                    "finish": true
+                },
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 7000.0,
+                    "feed_mm_min": 1400.0,
+                    "tool": { "catalog_id": "EM-12", "tool_type": "flat_end_mill", "diameter_mm": 12.0, "flutes": 3, "flute_length_mm": 24.0, "reach_mm": 40.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-48.0, -38.0, 5.0] },
+                        { "type": "plunge", "position": [-48.0, -38.0, -8.0] },
+                        { "type": "feed", "position": [48.0, -38.0, -8.0] },
+                        { "type": "feed", "position": [48.0, 38.0, -8.0] },
+                        { "type": "feed", "position": [-48.0, 38.0, -8.0] },
+                        { "type": "feed", "position": [-48.0, -38.0, -8.0] },
+                        { "type": "retract", "position": [-48.0, -38.0, 5.0] }
+                    ]
+                }]
+            },
+            // 2. pocket with multi-tool pool -> activates v0.27.1 `tools: [...]`, `optimize`, `finish: true`
+            {
+                "operation_type": "pocket",
+                "setup_rank": 1,
+                "params": {
+                    "tools": ["EM-12", "EM-6"],
+                    "optimize": "fastest",
+                    "finish": true
+                },
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 8000.0,
+                    "feed_mm_min": 1500.0,
+                    "tool": { "catalog_id": "EM-12", "tool_type": "flat_end_mill", "diameter_mm": 12.0, "flutes": 3, "flute_length_mm": 24.0, "reach_mm": 40.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-18.0, -12.0, 5.0] },
+                        { "type": "plunge", "position": [-18.0, -12.0, -8.0] },
+                        { "type": "feed", "position": [18.0, -12.0, -8.0] },
+                        { "type": "feed", "position": [18.0, 12.0, -8.0] },
+                        { "type": "feed", "position": [-18.0, 12.0, -8.0] },
+                        { "type": "feed", "position": [-18.0, -12.0, -8.0] },
+                        { "type": "retract", "position": [-18.0, -12.0, 5.0] }
+                    ]
+                }]
+            },
+            // 3. Secondary finishing tool declared in program so multi-tool pool resolves both cutters
+            {
+                "operation_type": "face_mill",
+                "setup_rank": 2,
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, -1],
+                    "spindle_rpm": 9000.0,
+                    "feed_mm_min": 1100.0,
+                    "tool": { "catalog_id": "EM-6", "tool_type": "flat_end_mill", "diameter_mm": 6.0, "flutes": 4, "flute_length_mm": 18.0, "reach_mm": 35.0 },
+                    "moves": [
+                        { "type": "rapid", "position": [-45.0, -35.0, -25.0] },
+                        { "type": "plunge", "position": [-45.0, -35.0, -19.5] },
+                        { "type": "feed", "position": [45.0, -35.0, -19.5] },
+                        { "type": "retract", "position": [45.0, -35.0, -25.0] }
+                    ]
+                }]
+            }
+        ]
+    });
+    let state = json!({
+        "magazine": {
+            "mounts": {
+                "EM-12": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                "EM-6": { "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 }
+            }
+        },
+        "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 }
+    });
+    let posted = json!({
+        "setups": [
+            {
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 100.0, "y": 80.0, "z": 20.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 }
+            },
+            {
+                "work_offset": "G55",
+                "tool_axis_name": "-Z",
+                "stock_size_mm": { "x": 100.0, "y": 80.0, "z": 20.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 },
+                "datum_plan": {
+                    "references": {
+                        "xy": { "method": "edge_finder" },
+                        "z": { "method": "parallels", "surface": { "state": "machined" } }
+                    }
+                }
+            }
+        ]
+    });
+
+    let plan = translate_milling_program(&program, "V027_ACTIVATION", &state, &posted, Some(&bridge))
+        .expect("translate v0.27.1 schema-gated program");
+    let src = render_milling_clearnc(&plan);
+
+    // Confirm EVERY v0.27.1 schema-gated field actually activated in rendered ClearNC source!
+    assert!(src.contains("profile_outside {"), "{src}");
+    assert!(src.contains("strategy: auto"), "expected profile_outside strategy: auto:\n{src}");
+    assert!(src.contains("tools: [t01_flat_end_mill_12, t02_flat_end_mill_6]"), "expected multi-tool pool:\n{src}");
+    assert!(src.contains("optimize: balanced"), "expected optimize: balanced:\n{src}");
+    assert!(src.contains("optimize: fastest"), "expected optimize: fastest:\n{src}");
+    assert!(src.contains("finish: true"), "expected finish: true:\n{src}");
+    assert!(src.contains("datum_pickup {"), "expected Op 2 datum_pickup:\n{src}");
+    assert!(src.contains("method: manual"), "expected v0.26+/v0.27.1 datum_pickup.method:\n{src}");
+
+    // Compile + formally certify (`certify: true` audits CNC-GC12 hardware compliance too!)
+    let outcome = compile_clearnc_source_with_config(
+        &src,
+        &ClearncCompileConfig {
+            controller: Some("mitsubishi_m80".to_string()),
+            tool_offsets: Some(plan.tool_offsets.clone()),
+            certify: true,
+            normalize_crlf: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        outcome.ok,
+        "v0.27.1 schema-gated compile/certify failed: validation={}\nreplay={:?}\ngv={:?}\ncert={:?}\nsrc=\n{src}",
+        outcome.validation, outcome.replay, outcome.gcode_verification, outcome.certification
+    );
+    assert!(
+        !outcome.multi_tool_plans.is_empty(),
+        "expected ClearNC v0.27.1 multi_tool_plans to be populated!"
+    );
+    assert!(
+        outcome.certification.as_ref().is_some_and(|c| c.ok),
+        "expected formal CNC-GC12 certification ok: {:?}",
+        outcome.certification
+    );
 }
