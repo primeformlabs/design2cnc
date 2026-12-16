@@ -995,7 +995,7 @@ pub fn tap_path(
         let mut tapping = json!({
             "hole_id": item(&thread, "hole_id")?.clone(), "pitch_mm": pitch, "peck_mm": opt(peck), "pilot_mm": pilot_d,
             "entry_mm": entry, "exit_mm": entry - hole_depth, "lead_mm": lead,
-            "vc_m_min": speed, "tap_type": tap_type,
+            "vc_m_min": speed, "tap_type": tap_type, "through": through_exit,
         });
         if !assumed.is_empty() {
             // The values that the tap and the CNC milling row do not record (d2o#2056).
@@ -1003,6 +1003,7 @@ pub fn tap_path(
         }
         match as_dict_mut(&mut native).and_then(|m| m.get_mut("toolpath")) {
             Some(Value::Object(toolpath)) => {
+                toolpath.insert("through".into(), json!(through_exit));
                 toolpath.insert("tapping".into(), tapping);
             }
             _ => return Err(ScError::key_error("'toolpath'")),

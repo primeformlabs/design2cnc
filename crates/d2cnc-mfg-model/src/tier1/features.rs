@@ -550,61 +550,109 @@ impl FeatureGraph {
         let mut boss_faces: HashSet<FaceId> = HashSet::new();
 
         {
+            let mut visited_coplanar: HashSet<FaceId> = HashSet::new();
             for f in &topo.faces {
-                if f.surface_class != SurfaceClass::Plane || wrench_flat_faces.contains(&f.id) {
+                if f.surface_class != SurfaceClass::Plane
+                    || wrench_flat_faces.contains(&f.id)
+                    || visited_coplanar.contains(&f.id)
+                {
                     continue;
                 }
-                let Some(outer) = f.loops.iter().find(|l| l.is_outer) else {
-                    continue;
-                };
-                if outer.edge_ids.is_empty() {
+                if !f.loops.iter().any(|l| l.is_outer && !l.edge_ids.is_empty()) {
                     continue;
                 }
 
                 let floor_n = f.outward_normal;
                 let floor_level = dot(f.centroid_mm, floor_n);
 
+                // Group connected coplanar planar faces (e.g. STEP/boolean split pocket floors)
+                // across shared boundary edges so multi-face floors are recognized as one feature.
+                let mut group: Vec<FaceId> = vec![f.id];
+                let mut group_set: HashSet<FaceId> = HashSet::from([f.id]);
+                visited_coplanar.insert(f.id);
+                let mut head = 0usize;
+                while head < group.len() {
+                    let cur_id = group[head];
+                    head += 1;
+                    let cur = topo.face(cur_id);
+                    for &adj_id in &cur.adjacent_faces {
+                        if group_set.contains(&adj_id)
+                            || visited_coplanar.contains(&adj_id)
+                            || wrench_flat_faces.contains(&adj_id)
+                        {
+                            continue;
+                        }
+                        let adj = topo.face(adj_id);
+                        if adj.surface_class != SurfaceClass::Plane {
+                            continue;
+                        }
+                        if dot(adj.outward_normal, floor_n) > 0.999
+                            && (dot(adj.centroid_mm, floor_n) - floor_level).abs() < 0.05
+                        {
+                            visited_coplanar.insert(adj_id);
+                            group_set.insert(adj_id);
+                            group.push(adj_id);
+                        }
+                    }
+                }
+                group.sort_unstable();
+
                 let mut rising_walls: BTreeSet<FaceId> = BTreeSet::new();
                 let mut corner_fillets: BTreeSet<FaceId> = BTreeSet::new();
                 let mut rising_len = 0.0;
                 let mut total_len = 0.0;
+                let mut floor_area_mm2 = 0.0;
 
-                for &eid in &outer.edge_ids {
-                    let e = topo.edge(eid);
-                    if e.degenerated {
-                        continue;
-                    }
-                    total_len += e.length_mm;
-                    let Some(&adj_id) = e.incident_faces.iter().find(|&&af| af != f.id) else {
+                for &gfid in &group {
+                    let gf = topo.face(gfid);
+                    floor_area_mm2 += gf.area_mm2;
+                    let Some(outer) = gf.loops.iter().find(|l| l.is_outer) else {
                         continue;
                     };
-                    let adj = topo.face(adj_id);
-                    let [lo, hi] = project_bbox(&adj.aabb_mm, floor_n);
-                    let rises_above = (hi - floor_level) > 0.3 && (floor_level - lo) < 0.25;
-                    if !rises_above {
-                        continue;
-                    }
-                    let is_wall = match adj.surface_class {
-                        SurfaceClass::Plane => {
-                            dot(adj.outward_normal, floor_n).abs() < 0.08
-                                && e.convexity_band == ConvexityBand::Concave
+                    for &eid in &outer.edge_ids {
+                        let e = topo.edge(eid);
+                        if e.degenerated {
+                            continue;
                         }
-                        SurfaceClass::Cylinder => {
-                            adj.material_side == MaterialSide::Internal
-                                && adj
-                                    .analytic
-                                    .axis_or_normal
-                                    .is_some_and(|ax| dot(ax, floor_n).abs() > 0.98)
-                                && adj.analytic.angular_span_deg.unwrap_or(360.0) <= 210.0
-                                && e.convexity_band == ConvexityBand::Concave
+                        // Skip internal seam edges shared between two coplanar faces of the same floor.
+                        if e.incident_faces.len() >= 2
+                            && e.incident_faces.iter().all(|af| group_set.contains(af))
+                        {
+                            continue;
                         }
-                        _ => false,
-                    };
-                    if is_wall {
-                        rising_len += e.length_mm;
-                        rising_walls.insert(adj_id);
-                        if adj.surface_class == SurfaceClass::Cylinder {
-                            corner_fillets.insert(adj_id);
+                        total_len += e.length_mm;
+                        let Some(&adj_id) = e.incident_faces.iter().find(|&&af| !group_set.contains(&af))
+                        else {
+                            continue;
+                        };
+                        let adj = topo.face(adj_id);
+                        let [lo, hi] = project_bbox(&adj.aabb_mm, floor_n);
+                        let rises_above = (hi - floor_level) > 0.3 && (floor_level - lo) < 0.25;
+                        if !rises_above {
+                            continue;
+                        }
+                        let is_wall = match adj.surface_class {
+                            SurfaceClass::Plane => {
+                                dot(adj.outward_normal, floor_n).abs() < 0.08
+                                    && e.convexity_band == ConvexityBand::Concave
+                            }
+                            SurfaceClass::Cylinder => {
+                                adj.material_side == MaterialSide::Internal
+                                    && adj
+                                        .analytic
+                                        .axis_or_normal
+                                        .is_some_and(|ax| dot(ax, floor_n).abs() > 0.98)
+                                    && adj.analytic.angular_span_deg.unwrap_or(360.0) <= 210.0
+                                    && e.convexity_band == ConvexityBand::Concave
+                            }
+                            _ => false,
+                        };
+                        if is_wall {
+                            rising_len += e.length_mm;
+                            rising_walls.insert(adj_id);
+                            if adj.surface_class == SurfaceClass::Cylinder {
+                                corner_fillets.insert(adj_id);
+                            }
                         }
                     }
                 }
@@ -638,39 +686,44 @@ impl FeatureGraph {
                     continue;
                 }
 
-                pocket_floor_faces.insert(f.id);
+                for &gfid in &group {
+                    pocket_floor_faces.insert(gfid);
+                }
 
-                // Collect islands from inner loops pre-tagged `ProtrudingIsland`.
+                // Collect islands from inner loops pre-tagged `ProtrudingIsland` across all coplanar floor faces.
                 let mut island_faces: Vec<FaceId> = Vec::new();
                 let mut island_groups: Vec<(Vec<FaceId>, Vec<FaceId>, f64)> = Vec::new();
                 let mut recess_adj: Vec<FaceId> = Vec::new();
 
-                for lp in &f.loops {
-                    if lp.is_outer {
-                        continue;
-                    }
-                    match lp.role {
-                        LoopRole::ProtrudingIsland => {
-                            let (walls, tops, h) =
-                                collect_boss_faces(f.id, floor_n, floor_level, &lp.adjacent_face_ids, topo);
-                            for &wf in &walls {
-                                island_faces.push(wf);
-                            }
-                            for &tf in &tops {
-                                island_faces.push(tf);
-                            }
-                            island_groups.push((walls, tops, h));
+                for &gfid in &group {
+                    let gf = topo.face(gfid);
+                    for lp in &gf.loops {
+                        if lp.is_outer {
+                            continue;
                         }
-                        LoopRole::HoleRecess => {
-                            recess_adj.extend(lp.adjacent_face_ids.iter().copied());
+                        match lp.role {
+                            LoopRole::ProtrudingIsland => {
+                                let (walls, tops, h) =
+                                    collect_boss_faces(gf.id, floor_n, floor_level, &lp.adjacent_face_ids, topo);
+                                for &wf in &walls {
+                                    island_faces.push(wf);
+                                }
+                                for &tf in &tops {
+                                    island_faces.push(tf);
+                                }
+                                island_groups.push((walls, tops, h));
+                            }
+                            LoopRole::HoleRecess => {
+                                recess_adj.extend(lp.adjacent_face_ids.iter().copied());
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
 
                 let wall_vec: Vec<FaceId> = rising_walls.iter().copied().collect();
                 let fillet_vec: Vec<FaceId> = corner_fillets.iter().copied().collect();
-                let mut all_pocket_faces = vec![f.id];
+                let mut all_pocket_faces = group.clone();
                 all_pocket_faces.extend(&wall_vec);
                 all_pocket_faces.extend(&island_faces);
 
@@ -683,12 +736,12 @@ impl FeatureGraph {
                     push_feature(
                         "POCKET",
                         MfgFeatureKind::Pocket(PocketFeature {
-                            floor_faces: vec![f.id],
+                            floor_faces: group,
                             wall_faces: wall_vec,
                             corner_fillet_faces: fillet_vec.clone(),
                             island_faces: island_faces.clone(),
                             depth_mm,
-                            floor_area_mm2: f.area_mm2,
+                            floor_area_mm2,
                             min_corner_radius_mm,
                             opening_normal: floor_n,
                             floor_level_mm: floor_level,
@@ -700,7 +753,7 @@ impl FeatureGraph {
                     push_feature(
                         "SLOT",
                         MfgFeatureKind::OpenSlot(SlotFeature {
-                            floor_faces: vec![f.id],
+                            floor_faces: group,
                             wall_faces: wall_vec,
                             depth_mm,
                             opening_normal: floor_n,
