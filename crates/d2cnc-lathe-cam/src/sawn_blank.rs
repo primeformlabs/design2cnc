@@ -19,6 +19,14 @@ pub const JAW_CLEARANCE_MM: f64 = 1.0;
 // leave open air behind the part (d2o#2334). Exceeds the largest standard insert nose radius
 // (0.8 mm) so the bar-stub corner fillet sits entirely in waste stock faced off in Setup 2.
 pub const BACK_OVERTURN_MM: f64 = 1.5;
+// Minimum Side-1 facing clean-up allowance above saw cut accuracy + HAZ (and minimum total Side-1
+// allowance when the nominal Side-1 allowance allows it) when shifting a thin part forward inside
+// a sawn slice to preserve Setup-1 jaw clearance and OD over-turn (d2o#2334).
+pub const MIN_SIDE_1_FACE_MM: f64 = 0.5;
+pub const MIN_SIDE_1_TOTAL_MM: f64 = 1.0;
+// Extra axial margin past `corner_mm` for Setup-1 OD over-turn into sacrificial Setup-2 waste
+// stock so roughing axial leave + insert nose radius stay strictly behind `part_min_mm`.
+pub const OVERTURN_MARGIN_MM: f64 = 0.5;
 
 pub const CAPABILITY: &str = "sawn_blank_v1";
 pub const BAR_PART_OFF: &str = "bar_part_off";
@@ -642,10 +650,33 @@ pub fn slice_plan(
     corner_mm: f64,
 ) -> ScResult<JsonMap<String, Value>> {
     let length = part_z.1 - part_z.0;
-    let side_1 = face_stock(saw, face_mm)?;
+    let mut side_1 = face_stock(saw, face_mm)?;
     let mut side_2 = side_1.max(2.0 * grip_mm + corner_mm + JAW_CLEARANCE_MM - length);
     let min_slice = val_f64(saw.get("min_slice_mm"), "min_slice_mm")?;
     side_2 += 0.0_f64.max(min_slice - (length + side_1 + side_2));
+    // When `side_2 >= grip_mm - OVERLAP_MM`, Setup-1 chuck jaws sit behind `part_min_mm`
+    // (`band_radius_mm` is `None` in `slice_layout`), so Setup 1 turns the full part OD and must
+    // over-turn past `part_min_mm` into sacrificial Setup-2 waste stock while preserving full
+    // `JAW_CLEARANCE_MM` in front of the jaws (d2o#2334). First shift excess Side-1 facing stock
+    // onto Side 2 (keeping `slice_length` identical); only grow `slice_length` if Side 1 has
+    // already reached its safe minimum clean-up allowance.
+    if side_2 + TOL >= grip_mm - OVERLAP_MM {
+        let required_overturn = if corner_mm > TOL {
+            (corner_mm + OVERTURN_MARGIN_MM).min(BACK_OVERTURN_MM)
+        } else {
+            0.0
+        };
+        let min_side_2 = grip_mm + JAW_CLEARANCE_MM + required_overturn;
+        let deficit = min_side_2 - side_2;
+        if deficit > TOL {
+            let min_side_1 = face_stock(saw, face_mm.min(MIN_SIDE_1_FACE_MM))?
+                .max(MIN_SIDE_1_TOTAL_MM)
+                .min(side_1);
+            let shift = (side_1 - min_side_1).max(0.0).min(deficit);
+            side_1 -= shift;
+            side_2 += deficit;
+        }
+    }
     let slice_length = length + side_1 + side_2;
     let kerf = val_f64(saw.get("kerf_mm"), "kerf_mm")?;
 

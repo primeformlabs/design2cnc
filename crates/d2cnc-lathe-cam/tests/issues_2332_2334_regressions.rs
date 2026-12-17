@@ -384,6 +384,234 @@ fn issue_2334_flat_washers_sawn_slice_zero_corner_deviations() {
     }
 }
 
+/// Issue #2334 edge case: Thin flat 4-face washers (`Ø37 × Ø13 × 4.0 mm` and `4.5 mm`) on a
+/// `10 mm` sawn slice where nominal `face_allowance_side_1_mm = 2.5` leaves `< JAW_CLEARANCE_MM +
+/// nose_radius` behind `part_min_mm` must shift excess Side-1 facing stock onto Side 2 (and grow
+/// `slice_length_mm` only when Side 1 hits its minimum clean-up allowance) so Setup 1 keeps full
+/// `JAW_CLEARANCE_MM` + OD over-turn and emits zero `internal_corner_radius` deviations.
+#[test]
+fn issue_2334_tight_sawn_slice_washers_shift_side1_and_preserve_jaw_clearance() {
+    d2cnc_lathe_cam::init_runtime_hooks();
+
+    let with_inventory_drill_13 = |mut req: JsonMap<String, Value>| {
+        if let Some(tooling) = req.get_mut("tooling").and_then(Value::as_object_mut) {
+            tooling.insert(
+                "inventory".to_string(),
+                serde_json::json!({
+                    "tools": [
+                        {
+                            "item_id": "drill-13", "category": "drill_bit", "quantity": 1,
+                            "specs": {
+                                "diameter_mm": 13.0, "shank_diameter_mm": 13.0,
+                                "shank": "Straight", "length_class": "Jobber",
+                                "tool_material": "HSS", "length_of_cut_mm": 101.0,
+                                "max_depth_mm": 101.0, "overall_length_mm": 151.0,
+                                "point_angle_deg": 118.0
+                            }
+                        },
+                        {
+                            "item_id": "spot-6", "category": "spot_drill", "quantity": 1,
+                            "specs": {
+                                "diameter_mm": 6.0, "shank_diameter_mm": 6.0,
+                                "shank": "Straight", "tool_material": "Carbide",
+                                "length_of_cut_mm": 12.0, "max_depth_mm": 12.0,
+                                "overall_length_mm": 50.0, "point_angle_deg": 90.0
+                            }
+                        }
+                    ],
+                    "holders": [
+                        {
+                            "item_id": "chuck-1", "category": "drill_chuck",
+                            "iso_code": "DRILL CHUCK 1-13 JT6", "quantity": 1,
+                            "specs": { "taper": "JT6", "clamping_range_mm": [1.0, 13.0] }
+                        },
+                        {
+                            "item_id": "arbor-1", "category": "arbor",
+                            "iso_code": "MT4-JT6", "quantity": 1,
+                            "specs": { "taper": "MT4-JT6" }
+                        },
+                        {
+                            "item_id": "socket-mt4", "category": "socket",
+                            "iso_code": "OD40-MT4", "quantity": 1,
+                            "specs": { "taper": "MT4" }
+                        }
+                    ]
+                }),
+            );
+        }
+        if let Some(stock) = req.get_mut("stock").and_then(Value::as_object_mut) {
+            stock.insert("radial_allowance_mm".to_string(), Value::from(2.0));
+            stock.insert("face_allowance_mm".to_string(), Value::from(2.0));
+        }
+        req
+    };
+
+    // (a) Ø37 × Ø13 × 4.0 mm flat washer with R0.4 VBGT tooling (exact `grip = 2.55` dead zone:
+    //     old `side_1 = 2.5, side_2 = 3.5` left only 0.95 mm < JAW_CLEARANCE_MM behind part_min).
+    {
+        let (_dir, step_path) =
+            write_revolved_profile("issue_2334_4mm_r04_tight", &washer_segs(18.5, 6.5, 4.0));
+        let mut req = with_inventory_drill_13(with_catalogue_fallback(
+            without_partoff(lathe_request("aluminum", "6082", "N")),
+            false,
+        ));
+        if let Some(tooling) = req.get_mut("tooling").and_then(Value::as_object_mut) {
+            tooling.insert("stations".to_string(), Value::Array(Vec::new()));
+            if let Some(na) = tooling.get_mut("not_available").and_then(Value::as_array_mut) {
+                na.push(serde_json::json!({
+                    "role": "od_rough",
+                    "tool_key": "od_profile_vbgt_polished_svubr",
+                    "assembly_id": "od_profile_vbgt_polished_svubr",
+                    "holder_iso": "SVUBR-2525M-16", "insert_iso": "VBGT160404-AR",
+                    "hand": "R", "nose_radius_mm": 0.4, "tip_direction": 3
+                }));
+                na.push(serde_json::json!({
+                    "role": "od_finish",
+                    "tool_key": "od_finish_vbgt_polished_svubr",
+                    "assembly_id": "od_finish_vbgt_polished_svubr",
+                    "holder_iso": "SVUBR-2525M-16", "insert_iso": "VBGT160404-AR",
+                    "hand": "R", "nose_radius_mm": 0.4, "tip_direction": 3
+                }));
+            }
+        }
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        assert_verified_no_corner_deviations("issue_2334_4mm_r04_tight", &res);
+        assert!(
+            res.get("verification")
+                .and_then(|v| v.get("findings"))
+                .is_none_or(Value::is_null),
+            "expected no verification findings"
+        );
+        let stock = res.get("stock").and_then(Value::as_object).expect("stock");
+        assert_eq!(stock.get("blank").and_then(Value::as_str), Some("sawn_slice"));
+        let slice = stock.get("slice_length_mm").and_then(Value::as_f64).unwrap();
+        let s1 = stock.get("face_allowance_side_1_mm").and_then(Value::as_f64).unwrap();
+        let s2 = stock.get("face_allowance_side_2_mm").and_then(Value::as_f64).unwrap();
+        let grip = stock.get("grip_mm").and_then(Value::as_f64).unwrap();
+        assert!((slice - 10.0).abs() < 1e-6, "slice should stay 10.0 mm, got {slice}");
+        assert!(s1 >= 1.0 - 1e-6 && s1 < 2.5, "side_1 should shift down cleanly, got {s1}");
+        assert!(
+            s2 - grip >= d2cnc_lathe_cam::sawn_blank::JAW_CLEARANCE_MM + 0.4,
+            "Setup 1 must retain full JAW_CLEARANCE_MM + overturn behind part_min: s2={s2}, grip={grip}"
+        );
+    }
+
+    // (b) Ø37 × Ø13 × 4.0 mm SS304 + EN8 shop-only (R0.8 rough + R0.4 finish, `grip = 2.35`)
+    //     on a 10.0 mm sawn slice.
+    for (label, mat_class, grade, iso, cat) in [
+        ("issue_2334_4mm_ss304_slice", "stainless", "304", "M", true),
+        ("issue_2334_4mm_en8_r08_r04_slice", "steel", "EN8", "P", false),
+    ] {
+        let (_dir, step_path) = write_revolved_profile(label, &washer_segs(18.5, 6.5, 4.0));
+        let req = with_inventory_drill_13(with_catalogue_fallback(
+            without_partoff(lathe_request(mat_class, grade, iso)),
+            cat,
+        ));
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        assert_verified_no_corner_deviations(label, &res);
+        let stock = res.get("stock").and_then(Value::as_object).expect("stock");
+        assert_eq!(stock.get("blank").and_then(Value::as_str), Some("sawn_slice"));
+        let slice = stock.get("slice_length_mm").and_then(Value::as_f64).unwrap();
+        let s2 = stock.get("face_allowance_side_2_mm").and_then(Value::as_f64).unwrap();
+        let grip = stock.get("grip_mm").and_then(Value::as_f64).unwrap();
+        assert!((slice - 10.0).abs() < 1e-6, "{label}: expected 10.0 mm slice, got {slice}");
+        assert!(
+            s2 - grip >= d2cnc_lathe_cam::sawn_blank::JAW_CLEARANCE_MM + 0.8,
+            "{label}: Setup 1 must retain full JAW_CLEARANCE_MM + overturn: s2={s2}, grip={grip}"
+        );
+    }
+
+    // (c) Ø37 × Ø13 × 4.5 mm flat washer: shifting Side 1 to minimum 1.0 mm still leaves a 0.2 mm
+    //     deficit on a 10.0 mm slice, so `slice_length_mm` grows cleanly to 10.2 mm.
+    {
+        let (_dir, step_path) =
+            write_revolved_profile("issue_2334_4p5mm_slice_bump", &washer_segs(18.5, 6.5, 4.5));
+        let mut req = with_inventory_drill_13(with_catalogue_fallback(
+            without_partoff(lathe_request("aluminum", "6082", "N")),
+            false,
+        ));
+        if let Some(tooling) = req.get_mut("tooling").and_then(Value::as_object_mut) {
+            tooling.insert("stations".to_string(), Value::Array(Vec::new()));
+            if let Some(na) = tooling.get_mut("not_available").and_then(Value::as_array_mut) {
+                na.push(serde_json::json!({
+                    "role": "od_rough",
+                    "tool_key": "od_profile_vbgt_polished_svubr",
+                    "assembly_id": "od_profile_vbgt_polished_svubr",
+                    "holder_iso": "SVUBR-2525M-16", "insert_iso": "VBGT160404-AR",
+                    "hand": "R", "nose_radius_mm": 0.4, "tip_direction": 3
+                }));
+                na.push(serde_json::json!({
+                    "role": "od_finish",
+                    "tool_key": "od_finish_vbgt_polished_svubr",
+                    "assembly_id": "od_finish_vbgt_polished_svubr",
+                    "holder_iso": "SVUBR-2525M-16", "insert_iso": "VBGT160404-AR",
+                    "hand": "R", "nose_radius_mm": 0.4, "tip_direction": 3
+                }));
+            }
+        }
+        let res = run_v1_job(&step_path, &req, None, None, None, None);
+        assert_verified_no_corner_deviations("issue_2334_4p5mm_slice_bump", &res);
+        let stock = res.get("stock").and_then(Value::as_object).expect("stock");
+        let slice = stock.get("slice_length_mm").and_then(Value::as_f64).unwrap();
+        let s1 = stock.get("face_allowance_side_1_mm").and_then(Value::as_f64).unwrap();
+        let s2 = stock.get("face_allowance_side_2_mm").and_then(Value::as_f64).unwrap();
+        let grip = stock.get("grip_mm").and_then(Value::as_f64).unwrap();
+        assert!((s1 - 1.0).abs() < 1e-6, "side_1 should clamp at 1.0 mm, got {s1}");
+        assert!(slice > 10.0, "slice_length_mm should grow past 10.0 mm, got {slice}");
+        assert!(
+            s2 - grip >= d2cnc_lathe_cam::sawn_blank::JAW_CLEARANCE_MM + 0.4,
+            "Setup 1 must retain full JAW_CLEARANCE_MM + overturn: s2={s2}, grip={grip}"
+        );
+    }
+}
+
+/// Issue #2334 unit check: `sawn_blank::slice_plan` shifts Side 1 onto Side 2 inside a fixed
+/// `min_slice_mm` when possible, grows the slice when Side 1 hits its floor, preserves gas-cutter
+/// HAZ + accuracy floor, and leaves the `band_radius` regime untouched.
+#[test]
+fn issue_2334_slice_plan_sizing_invariants() {
+    use d2cnc_lathe_cam::sawn_blank::{slice_plan, JAW_CLEARANCE_MM};
+
+    let saw: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+        "cut_accuracy_mm": 0.5,
+        "heat_affected_mm": 0.0,
+        "min_slice_mm": 10.0,
+        "kerf_mm": 2.0
+    }))
+    .unwrap();
+
+    // 1. 4.0 mm washer, grip=2.55, corner=0.4: shifts 0.95 mm from Side 1 -> Side 2, slice stays 10.0.
+    let p1 = slice_plan((-4.0, 0.0), 2.0, 2.55, &saw, 0.4).unwrap();
+    assert!((p1["face_allowance_side_1_mm"].as_f64().unwrap() - 1.55).abs() < 1e-9);
+    assert!((p1["face_allowance_side_2_mm"].as_f64().unwrap() - 4.45).abs() < 1e-9);
+    assert!((p1["slice_length_mm"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    assert!(p1["face_allowance_side_2_mm"].as_f64().unwrap() - 2.55 >= JAW_CLEARANCE_MM + 0.9 - 1e-9);
+
+    // 2. 4.5 mm washer, grip=2.80, corner=0.4: Side 1 hits 1.0 floor, slice grows cleanly to 10.2.
+    let p2 = slice_plan((-4.5, 0.0), 2.0, 2.80, &saw, 0.4).unwrap();
+    assert!((p2["face_allowance_side_1_mm"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((p2["face_allowance_side_2_mm"].as_f64().unwrap() - 4.70).abs() < 1e-9);
+    assert!((p2["slice_length_mm"].as_f64().unwrap() - 10.20).abs() < 1e-9);
+
+    // 3. Gas cutter with HAZ=1.5 + cut_accuracy=1.5: Side 1 never drops below 3.5 mm.
+    let gas: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+        "cut_accuracy_mm": 1.5,
+        "heat_affected_mm": 1.5,
+        "min_slice_mm": 10.0,
+        "kerf_mm": 3.0
+    }))
+    .unwrap();
+    let p3 = slice_plan((-4.0, 0.0), 2.0, 4.0, &gas, 0.4).unwrap();
+    assert!(p3["face_allowance_side_1_mm"].as_f64().unwrap() >= 3.5 - 1e-9);
+    assert!(p3["face_allowance_side_2_mm"].as_f64().unwrap() - 4.0 >= JAW_CLEARANCE_MM + 0.9 - 1e-9);
+
+    // 4. Band-radius regime (6.0 mm part, grip=3.55 > side_2=2.5): untouched.
+    let p4 = slice_plan((-6.0, 0.0), 2.0, 3.55, &saw, 0.4).unwrap();
+    assert!((p4["face_allowance_side_1_mm"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+    assert!((p4["face_allowance_side_2_mm"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+    assert!((p4["slice_length_mm"].as_f64().unwrap() - 11.0).abs() < 1e-9);
+}
+
 /// Issue #2334 negative control: A stepped washer on `sawn_slice` with a REAL sharp 90° internal
 /// shoulder corner on a finished part face MUST STILL report `internal_corner_radius` at that real
 /// corner, while NOT reporting any spurious deviation at `part_min_mm`.
