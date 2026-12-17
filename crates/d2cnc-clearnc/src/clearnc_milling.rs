@@ -25,7 +25,7 @@
 //!   multi-ring outside roughing, helical end-mill bores, stepped chamfers, soft-jaw pockets, and
 //!   3D surfaces), D2O's exact calibrated moves & arcs are preserved losslessly via `SampledSurface`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use d2cnc_mfg_model::{
     reverse_contour_with_bulges, ClearncContour2D, ClearncMfgBridge, ClearncPatternGroup,
@@ -506,7 +506,7 @@ struct PartDrilledHole {
 }
 
 /// Per-setup mutable feature tracking shared across operations in the same setup.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SetupFeatureState {
     /// Pre-drilled hole XY key -> `(drill_dia_mm, drill_depth_mm)`.
     drilled_holes: HashMap<(i64, i64), (f64, f64)>,
@@ -1009,9 +1009,18 @@ pub fn translate_milling_program(
             .filter(|c| c.clamping_stage <= 1)
             .map(|c| c.name.clone())
             .collect();
+        let has_two_stage_clamps = workholding.clamps.iter().any(|c| c.clamping_stage <= 1)
+            && workholding.clamps.iter().any(|c| c.clamping_stage >= 2);
+        let first_swap_idx = toolpaths
+            .iter()
+            .position(|tp| tp.get("clamp_change").and_then(Value::as_bool) == Some(true));
+        let mut consumed_stage2_tps: HashSet<usize> = HashSet::new();
         let mut swap_count = 0usize;
 
-        for tp in &toolpaths {
+        for (tp_idx, tp) in toolpaths.iter().enumerate() {
+            if consumed_stage2_tps.contains(&tp_idx) {
+                continue;
+            }
             if tp.get("clamp_change").and_then(Value::as_bool) == Some(true) {
                 swap_count += 1;
                 let msg = tp
@@ -1082,127 +1091,100 @@ pub fn translate_milling_program(
                     ))
                 })?;
 
-            let mut parsed_moves = Vec::with_capacity(moves_arr.len());
-            let mut z_min = f64::INFINITY;
-            let mut z_max = f64::NEG_INFINITY;
-            let mut prev_xy: Option<[f64; 2]> = None;
-            for m in moves_arr {
-                let raw_mtype = m.get("type").and_then(Value::as_str).unwrap_or("linear");
-                let mtype_lower = raw_mtype.to_ascii_lowercase();
-                if mtype_lower == "dwell" {
-                    parsed_moves.push(ParsedMove {
-                        mv: ClearncSampledMove {
-                            kind: "dwell".to_string(),
-                            x: 0.0,
-                            y: 0.0,
-                            z: 0.0,
-                            feed_mm_min: None,
-                            i: None,
-                            j: None,
-                            dwell_s: m
-                                .get("dwell_seconds")
-                                .or_else(|| m.get("seconds"))
-                                .or_else(|| m.get("dwell_s"))
-                                .and_then(num_f64),
-                        },
-                        is_plunge: false,
-                    });
-                    continue;
-                }
-                let pos = m.get("position").ok_or_else(|| {
-                    ClearncMillingSchemaError(format!(
-                        "setup {idx} toolpath ('{op_type}') move missing 'position'"
-                    ))
-                })?;
-                let turned = rotate_value(&frame, pos).map_err(|e| {
-                    ClearncMillingSchemaError(format!("rotate_value failed on move position: {e}"))
-                })?;
-                let lx = round4(turned[0] - origin[0]);
-                let ly = round4(turned[1] - origin[1]);
-                let lz = round4(turned[2] - origin[2]);
-                if lz < z_min {
-                    z_min = lz;
-                }
-                if lz > z_max {
-                    z_max = lz;
-                }
-                if lz > max_z {
-                    max_z = lz;
-                }
-                let kind = match mtype_lower.as_str() {
-                    "rapid" | "retract" | "g0" | "g00" => "rapid",
-                    "arc_cw" | "cw" | "g2" | "g02" => "arc_cw",
-                    "arc_ccw" | "ccw" | "g3" | "g03" => "arc_ccw",
-                    "arc" => match m
-                        .get("arc_direction")
-                        .or_else(|| m.get("direction"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("cw" | "g2" | "g02") => "arc_cw",
-                        Some("ccw" | "g3" | "g03") => "arc_ccw",
-                        _ => "linear",
-                    },
-                    _ => "linear",
-                };
-                // Plan arcs are named looking down part +Z. A -Z setup looks from the other side,
-                // so the same arc has the opposite sense in setup-local XY. ClearNC must not flip
-                // again (`flip_arcs_on_neg_z: false`): its own contour arcs are already local.
-                let kind = match kind {
-                    "arc_cw" if setup_axis == [0, 0, -1] => "arc_ccw",
-                    "arc_ccw" if setup_axis == [0, 0, -1] => "arc_cw",
-                    other => other,
-                };
-                let (mut arc_i, mut arc_j) = (
-                    m.get("i").and_then(num_f64).map(round4),
-                    m.get("j").and_then(num_f64).map(round4),
-                );
-                if (kind == "arc_cw" || kind == "arc_ccw") && (arc_i.is_none() || arc_j.is_none())
+            let (parsed_moves, z_min, z_max, tp_max_z) =
+                parse_toolpath_moves(idx, op_type, moves_arr, &frame, origin, setup_axis)?;
+            if tp_max_z > max_z {
+                max_z = tp_max_z;
+            }
+
+            let next_op_idx = clearnc_ops.len();
+            // When `milling_clamp_order::split_setup` splits a continuous area/contour operation
+            // (face_mill, profile_outside, edge_break, pocket, slot) into Stage 1 + Stage 2
+            // pieces across `clamp_change`, try coalescing the split pair so it lowers cleanly
+            // to ONE native ClearNC op (which ClearNC's multi-stage engine splits natively with
+            // zero `raw_toolpath`/`sampled_surface` regressions and zero clamp collisions).
+            let mut coalesced_ops: Option<Vec<ClearncMillingOp>> = None;
+            if has_two_stage_clamps {
+                if let (Some(swap_i), Some(fam)) = (first_swap_idx, two_stage_coalesce_family(op_type))
                 {
-                    if let (Some(center), Some(prev)) =
-                        (m.get("arc_center").or_else(|| m.get("center")), prev_xy)
-                    {
-                        if let Some(center_3d) = center_value_3d(center, pos) {
-                            if let Ok(ct) = rotate_value(&frame, &center_3d) {
-                                let cx = round4(ct[0] - origin[0]);
-                                let cy = round4(ct[1] - origin[1]);
-                                arc_i = Some(round4(cx - prev[0]));
-                                arc_j = Some(round4(cy - prev[1]));
+                    if tp_idx < swap_i {
+                        if let Some((j, parsed2, z_min2, z_max2, tp2_max_z)) =
+                            find_matching_stage2_split_toolpath(
+                                idx,
+                                tp_idx,
+                                swap_i,
+                                fam,
+                                tp,
+                                catalog_id,
+                                rpm,
+                                feed,
+                                z_min,
+                                z_max,
+                                &toolpaths,
+                                &consumed_stage2_tps,
+                                &frame,
+                                origin,
+                                setup_axis,
+                            )
+                        {
+                            let mut combined_moves =
+                                Vec::with_capacity(parsed_moves.len() + parsed2.len());
+                            combined_moves.extend(parsed_moves.iter().cloned());
+                            combined_moves.extend(parsed2);
+                            let mut trial_state = feature_state.clone();
+                            let trial_ops = lower_toolpath_to_ops(
+                                op_type,
+                                tp,
+                                tool_spec,
+                                rpm,
+                                feed,
+                                z_min.min(z_min2),
+                                z_max.max(z_max2),
+                                combined_moves,
+                                &ctx,
+                                next_op_idx,
+                                &mut trial_state,
+                            );
+                            let all_native_splittable = !trial_ops.is_empty()
+                                && trial_ops.iter().all(|o| {
+                                    matches!(
+                                        o,
+                                        ClearncMillingOp::FaceMill { .. }
+                                            | ClearncMillingOp::PolygonProfile { .. }
+                                            | ClearncMillingOp::EdgeBreak { .. }
+                                            | ClearncMillingOp::PolygonPocket { .. }
+                                            | ClearncMillingOp::Slot { .. }
+                                    )
+                                });
+                            if all_native_splittable {
+                                consumed_stage2_tps.insert(j);
+                                feature_state = trial_state;
+                                if tp2_max_z > max_z {
+                                    max_z = tp2_max_z;
+                                }
+                                coalesced_ops = Some(trial_ops);
                             }
                         }
                     }
                 }
-                prev_xy = Some([lx, ly]);
-                parsed_moves.push(ParsedMove {
-                    mv: ClearncSampledMove {
-                        kind: kind.to_string(),
-                        x: lx,
-                        y: ly,
-                        z: lz,
-                        feed_mm_min: m.get("feed_mm_min").and_then(num_f64),
-                        i: arc_i,
-                        j: arc_j,
-                        dwell_s: None,
-                    },
-                    is_plunge: mtype_lower == "plunge",
-                });
             }
 
-            let next_op_idx = clearnc_ops.len();
-            let lowered_ops = lower_toolpath_to_ops(
-                op_type,
-                tp,
-                tool_spec,
-                rpm,
-                feed,
-                z_min,
-                z_max,
-                parsed_moves,
-                &ctx,
-                next_op_idx,
-                &mut feature_state,
-            );
+            let lowered_ops = match coalesced_ops {
+                Some(ops) => ops,
+                None => lower_toolpath_to_ops(
+                    op_type,
+                    tp,
+                    tool_spec,
+                    rpm,
+                    feed,
+                    z_min,
+                    z_max,
+                    parsed_moves,
+                    &ctx,
+                    next_op_idx,
+                    &mut feature_state,
+                ),
+            };
 
             for op in lowered_ops {
                 // Propagate real D2O `tp["tapping"]["pitch_mm"]` onto the tool spec so ClearNC always
@@ -1262,6 +1244,16 @@ pub fn translate_milling_program(
         // into a single multi-point `at: [(x1, y1), ...]` step (eliminating repetitive 1-hole steps).
         let clearnc_ops = batch_drill_cycles(clearnc_ops);
 
+        // Trim any under-part parallels (both explicit `milling_placement` and synthesized
+        // `auto_parallel_*`) around breakthrough drills/bores so through-hole tools (including
+        // drill tip cones) never collide with a parallel (`CNC-SIM02`).
+        refine_parallels_for_breakthrough_ops(
+            &mut workholding.under_supports,
+            &clearnc_ops,
+            &tools,
+            setup_stock,
+        );
+
         let safety = adapt_milling_safety(state, &workholding, max_z);
         let (z_zero, datum_corner) = resolve_setup_z_zero_and_corner(
             &workholding,
@@ -1319,6 +1311,375 @@ pub fn translate_milling_program(
         pattern_groups,
         op1_transform,
     })
+}
+
+fn parse_toolpath_moves(
+    setup_idx: usize,
+    op_type: &str,
+    moves_arr: &[Value],
+    frame: &Frame3,
+    origin: [f64; 3],
+    setup_axis: [i64; 3],
+) -> Result<(Vec<ParsedMove>, f64, f64, f64), ClearncMillingSchemaError> {
+    let mut parsed_moves = Vec::with_capacity(moves_arr.len());
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut prev_xy: Option<[f64; 2]> = None;
+    for m in moves_arr {
+        let raw_mtype = m.get("type").and_then(Value::as_str).unwrap_or("linear");
+        let mtype_lower = raw_mtype.to_ascii_lowercase();
+        if mtype_lower == "dwell" {
+            parsed_moves.push(ParsedMove {
+                mv: ClearncSampledMove {
+                    kind: "dwell".to_string(),
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    feed_mm_min: None,
+                    i: None,
+                    j: None,
+                    dwell_s: m
+                        .get("dwell_seconds")
+                        .or_else(|| m.get("seconds"))
+                        .or_else(|| m.get("dwell_s"))
+                        .and_then(num_f64),
+                },
+                is_plunge: false,
+            });
+            continue;
+        }
+        let pos = m.get("position").ok_or_else(|| {
+            ClearncMillingSchemaError(format!(
+                "setup {setup_idx} toolpath ('{op_type}') move missing 'position'"
+            ))
+        })?;
+        let turned = rotate_value(frame, pos).map_err(|e| {
+            ClearncMillingSchemaError(format!("rotate_value failed on move position: {e}"))
+        })?;
+        let lx = round4(turned[0] - origin[0]);
+        let ly = round4(turned[1] - origin[1]);
+        let lz = round4(turned[2] - origin[2]);
+        if lz < z_min {
+            z_min = lz;
+        }
+        if lz > z_max {
+            z_max = lz;
+        }
+        if lz > max_z {
+            max_z = lz;
+        }
+        let kind = match mtype_lower.as_str() {
+            "rapid" | "retract" | "g0" | "g00" => "rapid",
+            "arc_cw" | "cw" | "g2" | "g02" => "arc_cw",
+            "arc_ccw" | "ccw" | "g3" | "g03" => "arc_ccw",
+            "arc" => match m
+                .get("arc_direction")
+                .or_else(|| m.get("direction"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("cw" | "g2" | "g02") => "arc_cw",
+                Some("ccw" | "g3" | "g03") => "arc_ccw",
+                _ => "linear",
+            },
+            _ => "linear",
+        };
+        // Plan arcs are named looking down part +Z. A -Z setup looks from the other side,
+        // so the same arc has the opposite sense in setup-local XY. ClearNC must not flip
+        // again (`flip_arcs_on_neg_z: false`): its own contour arcs are already local.
+        let kind = match kind {
+            "arc_cw" if setup_axis == [0, 0, -1] => "arc_ccw",
+            "arc_ccw" if setup_axis == [0, 0, -1] => "arc_cw",
+            other => other,
+        };
+        let (mut arc_i, mut arc_j) = (
+            m.get("i").and_then(num_f64).map(round4),
+            m.get("j").and_then(num_f64).map(round4),
+        );
+        if (kind == "arc_cw" || kind == "arc_ccw") && (arc_i.is_none() || arc_j.is_none()) {
+            if let (Some(center), Some(prev)) =
+                (m.get("arc_center").or_else(|| m.get("center")), prev_xy)
+            {
+                if let Some(center_3d) = center_value_3d(center, pos) {
+                    if let Ok(ct) = rotate_value(frame, &center_3d) {
+                        let cx = round4(ct[0] - origin[0]);
+                        let cy = round4(ct[1] - origin[1]);
+                        arc_i = Some(round4(cx - prev[0]));
+                        arc_j = Some(round4(cy - prev[1]));
+                    }
+                }
+            }
+        }
+        prev_xy = Some([lx, ly]);
+        parsed_moves.push(ParsedMove {
+            mv: ClearncSampledMove {
+                kind: kind.to_string(),
+                x: lx,
+                y: ly,
+                z: lz,
+                feed_mm_min: m.get("feed_mm_min").and_then(num_f64),
+                i: arc_i,
+                j: arc_j,
+                dwell_s: None,
+            },
+            is_plunge: mtype_lower == "plunge",
+        });
+    }
+    Ok((parsed_moves, z_min, z_max, max_z))
+}
+
+fn two_stage_coalesce_family(op_type: &str) -> Option<&'static str> {
+    let lower = op_type.trim().to_ascii_lowercase();
+    if lower.contains("face") || lower == "deck" {
+        Some("face_mill")
+    } else if lower.contains("edge_break") || lower.contains("chamfer") || lower.contains("deburr") {
+        Some("edge_break")
+    } else if lower.contains("profile")
+        || lower.contains("contour")
+        || lower.contains("perimeter")
+        || lower.contains("finish_envelope")
+    {
+        Some("profile")
+    } else if lower.contains("slot") {
+        Some("slot")
+    } else if lower.contains("pocket") || lower.contains("adaptive") {
+        Some("pocket")
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_matching_stage2_split_toolpath(
+    setup_idx: usize,
+    _tp_idx: usize,
+    swap_idx: usize,
+    fam: &str,
+    tp1: &Value,
+    catalog_id: &str,
+    rpm1: u32,
+    feed1: f64,
+    z_min1: f64,
+    z_max1: f64,
+    toolpaths: &[Value],
+    consumed: &HashSet<usize>,
+    frame: &Frame3,
+    origin: [f64; 3],
+    setup_axis: [i64; 3],
+) -> Option<(usize, Vec<ParsedMove>, f64, f64, f64)> {
+    let id1 = tp1
+        .get("feature_id")
+        .or_else(|| tp1.get("operation_id"))
+        .and_then(Value::as_str);
+    for (j, tp2) in toolpaths.iter().enumerate().skip(swap_idx + 1) {
+        if consumed.contains(&j) {
+            continue;
+        }
+        if tp2.get("clamp_change").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let op_type2 = tp2
+            .get("operation_type")
+            .or_else(|| tp2.get("operation"))
+            .and_then(Value::as_str)
+            .unwrap_or("pocket");
+        if two_stage_coalesce_family(op_type2) != Some(fam) {
+            continue;
+        }
+        let cat2 = tp2
+            .get("tool")
+            .and_then(|t| t.get("catalog_id").or_else(|| t.get("assembly_id")))
+            .and_then(Value::as_str)?;
+        if cat2 != catalog_id {
+            continue;
+        }
+        let rpm2 = tp2.get("spindle_rpm").and_then(num_f64)?.round() as u32;
+        let feed2 = tp2.get("feed_mm_min").and_then(num_f64)?;
+        if rpm1 != rpm2 || (feed1 - feed2).abs() > 1.0 {
+            continue;
+        }
+        let id2 = tp2
+            .get("feature_id")
+            .or_else(|| tp2.get("operation_id"))
+            .and_then(Value::as_str);
+        if let (Some(a), Some(b)) = (id1, id2) {
+            if a != b {
+                continue;
+            }
+        }
+        let moves2 = tp2.get("moves").and_then(Value::as_array)?;
+        if moves2.is_empty() {
+            continue;
+        }
+        let Ok((parsed2, z_min2, z_max2, max_z2)) =
+            parse_toolpath_moves(setup_idx, op_type2, moves2, frame, origin, setup_axis)
+        else {
+            continue;
+        };
+        if (z_min1 - z_min2).abs() <= 0.6 && (z_max1 - z_max2).abs() <= 2.5 {
+            return Some((j, parsed2, z_min2, z_max2, max_z2));
+        }
+    }
+    None
+}
+
+/// Split under-part parallel bars (both explicit `milling_placement` parallels and synthesized
+/// `auto_parallel_*` bars) around any breakthrough hole/bore whose cutter tip reaches the
+/// parallel top (`z_tip <= sup.z_top_mm + 0.5mm`), preventing `CNC-SIM02` tool-into-parallel
+/// collisions across both Op 1 and Op 2+.
+fn refine_parallels_for_breakthrough_ops(
+    supports: &mut Vec<crate::clearnc_adapter::ClearncUnderSupportSpec>,
+    ops: &[ClearncMillingOp],
+    tools: &[ClearncMillToolSpec],
+    stock_size_mm: [f64; 3],
+) {
+    if !supports.iter().any(|s| s.kind == "parallel") {
+        return;
+    }
+    let min_par_z_top = supports
+        .iter()
+        .filter(|s| s.kind == "parallel")
+        .map(|s| s.z_top_mm)
+        .fold(-stock_size_mm[2], f64::max);
+
+    // Collect `(x, y, clearance_radius, effective_tip_z)` for every drilling/boring/tapping op
+    // whose cutter tip reaches near or below the highest parallel top.
+    let mut thru_holes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for op in ops {
+        match op {
+            ClearncMillingOp::DrillCycle {
+                op_kind,
+                tool,
+                z_end,
+                points,
+                ..
+            } if matches!(op_kind.as_str(), "drill" | "ream" | "tap" | "countersink") => {
+                let tspec = tools.iter().find(|t| t.key == *tool);
+                let dia = tspec.map(|t| t.dia_mm).unwrap_or(8.0);
+                let tip_cone = if op_kind == "drill" {
+                    let half_rad =
+                        (tspec.and_then(|t| t.tip_angle_deg).unwrap_or(118.0) * 0.5).to_radians();
+                    (dia * 0.5) / half_rad.tan().max(0.2)
+                } else {
+                    0.0
+                };
+                let tip_z = *z_end - tip_cone;
+                if tip_z <= min_par_z_top + 0.5 {
+                    let r = dia * 0.5 + 1.5;
+                    for &[x, y] in points {
+                        thru_holes.push((x, y, r, tip_z));
+                    }
+                }
+            }
+            ClearncMillingOp::CircleMill {
+                dia_mm,
+                z_end,
+                points,
+                ..
+            } if *z_end <= min_par_z_top + 0.5 => {
+                let r = dia_mm * 0.5 + 1.5;
+                for &[x, y] in points {
+                    thru_holes.push((x, y, r, *z_end));
+                }
+            }
+            _ => {}
+        }
+    }
+    if thru_holes.is_empty() {
+        return;
+    }
+
+    let mut refined = Vec::with_capacity(supports.len() + 4);
+    for sup in supports.drain(..) {
+        if sup.kind != "parallel" {
+            refined.push(sup);
+            continue;
+        }
+        let x0 = sup.x_mm - sup.sx_mm * 0.5;
+        let x1 = sup.x_mm + sup.sx_mm * 0.5;
+        let y0 = sup.y_mm - sup.sy_mm * 0.5;
+        let y1 = sup.y_mm + sup.sy_mm * 0.5;
+        let hits: Vec<(f64, f64, f64)> = thru_holes
+            .iter()
+            .copied()
+            .filter(|&(hx, hy, hr, tip_z)| {
+                tip_z <= sup.z_top_mm + 0.5
+                    && hx + hr > x0
+                    && hx - hr < x1
+                    && hy + hr > y0
+                    && hy - hr < y1
+            })
+            .map(|(hx, hy, hr, _)| (hx, hy, hr))
+            .collect();
+        if hits.is_empty() {
+            refined.push(sup);
+            continue;
+        }
+        if sup.sx_mm >= sup.sy_mm {
+            // Split along X into clean segments avoiding every hole exclusion interval
+            let mut intervals = vec![(x0, x1)];
+            for &(hx, _, hr) in &hits {
+                let cut_a = hx - hr;
+                let cut_b = hx + hr;
+                let mut next = Vec::new();
+                for (a, b) in intervals {
+                    if cut_b <= a || cut_a >= b {
+                        next.push((a, b));
+                    } else {
+                        if cut_a - a >= 10.0 {
+                            next.push((a, cut_a));
+                        }
+                        if b - cut_b >= 10.0 {
+                            next.push((cut_b, b));
+                        }
+                    }
+                }
+                intervals = next;
+            }
+            for (seg_i, (a, b)) in intervals.into_iter().enumerate() {
+                let mut seg = sup.clone();
+                if seg_i > 0 {
+                    seg.name = format!("{}_{}", sup.name, seg_i + 1);
+                }
+                seg.x_mm = round3(0.5 * (a + b));
+                seg.sx_mm = round3(b - a);
+                refined.push(seg);
+            }
+        } else {
+            // Split along Y into clean segments avoiding every hole exclusion interval
+            let mut intervals = vec![(y0, y1)];
+            for &(_, hy, hr) in &hits {
+                let cut_a = hy - hr;
+                let cut_b = hy + hr;
+                let mut next = Vec::new();
+                for (a, b) in intervals {
+                    if cut_b <= a || cut_a >= b {
+                        next.push((a, b));
+                    } else {
+                        if cut_a - a >= 10.0 {
+                            next.push((a, cut_a));
+                        }
+                        if b - cut_b >= 10.0 {
+                            next.push((cut_b, b));
+                        }
+                    }
+                }
+                intervals = next;
+            }
+            for (seg_i, (a, b)) in intervals.into_iter().enumerate() {
+                let mut seg = sup.clone();
+                if seg_i > 0 {
+                    seg.name = format!("{}_{}", sup.name, seg_i + 1);
+                }
+                seg.y_mm = round3(0.5 * (a + b));
+                seg.sy_mm = round3(b - a);
+                refined.push(seg);
+            }
+        }
+    }
+    *supports = refined;
 }
 
 fn is_stainless_material_name(mat: &str) -> bool {
@@ -1626,10 +1987,1287 @@ fn emit_open_sides_field(ob: &mut clearnc::builder::OpBuilder, os: &str) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Op1HoleCandidate {
+    op_idx: usize,
+    pt_idx: usize,
+    op1_xy: [f64; 2],
+    dia_mm: f64,
+    is_bore: bool,
+}
+
+#[derive(Clone, Debug)]
+enum LocateSeedSpec {
+    KnownRough,
+    OperatorSeed { feature: String, note: String },
+    CoarseOuterThenFine { w: f64, h: f64 },
+}
+
+#[derive(Clone, Debug)]
+enum LocateXySpec {
+    TwoHoles {
+        datum_a: String,
+        datum_b: String,
+        dia_a: f64,
+        dia_b: f64,
+    },
+    Bore {
+        datum: String,
+        dia: f64,
+    },
+    RectWeb {
+        datum: String,
+        w: f64,
+        h: f64,
+    },
+    DowelPins,
+    SoftJawPocket,
+}
+
+#[derive(Clone, Debug)]
+enum LocateRotSpec {
+    TwoBores { datum_a: String, datum_b: String },
+    EdgeTwoPoint { datum: String, span: f64 },
+    FixedJaw { datum: Option<String> },
+    DowelPins,
+    SoftJawPocket,
+}
+
+#[derive(Clone, Debug)]
+enum LocateZSpec {
+    Parallels { part_thickness: f64 },
+    FreshFacedTop { z: f64 },
+}
+
+#[derive(Clone, Debug)]
+struct LocateDatumSpec {
+    xy_from_datum: Option<String>,
+    seed: LocateSeedSpec,
+    xy: LocateXySpec,
+    rotation: LocateRotSpec,
+    z: LocateZSpec,
+    manual_method: String,
+    manual_note: String,
+}
+
+#[derive(Clone, Debug)]
+enum Op2DatumPlan {
+    LocateDatum(LocateDatumSpec),
+    LegacyDatumPickup {
+        from_datum: String,
+        feature_type: &'static str,
+        manual_method: String,
+        manual_note: String,
+    },
+}
+
+impl Op2DatumPlan {
+    fn xy_from_datum(&self) -> Option<&str> {
+        match self {
+            Self::LocateDatum(spec) => spec.xy_from_datum.as_deref(),
+            Self::LegacyDatumPickup { from_datum, .. } => Some(from_datum.as_str()),
+        }
+    }
+}
+
+struct DatumReferencingPlan<'a> {
+    plan: std::borrow::Cow<'a, MillingClearncPlan>,
+    op1_tags: HashMap<usize, String>,
+    op2_plans: HashMap<usize, Op2DatumPlan>,
+}
+
+fn flip_xy_for_mode(xy: [f64; 2], flip_mode: Option<&str>) -> [f64; 2] {
+    match flip_mode.unwrap_or("180deg_about_x").trim() {
+        "180deg_about_y" => [-xy[0], xy[1]],
+        "180deg_about_z" => [-xy[0], -xy[1]],
+        "180deg_about_x" => [xy[0], -xy[1]],
+        _ => [xy[0], -xy[1]],
+    }
+}
+
+fn point_clear_of_clamps(xy: [f64; 2], margin: f64, clamps: &[&ClearncClampSpec]) -> bool {
+    !clamps.iter().any(|c| {
+        xy[0] + margin >= c.x_min_mm
+            && xy[0] - margin <= c.x_max_mm
+            && xy[1] + margin >= c.y_min_mm
+            && xy[1] - margin <= c.y_max_mm
+    })
+}
+
+fn bbox_overlaps_clamps(
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    margin: f64,
+    clamps: &[&ClearncClampSpec],
+) -> bool {
+    clamps.iter().any(|c| {
+        x1 + margin >= c.x_min_mm
+            && x0 - margin <= c.x_max_mm
+            && y1 + margin >= c.y_min_mm
+            && y0 - margin <= c.y_max_mm
+    })
+}
+
+/// True when a native splittable operation overlaps any clamp active in the current stage.
+/// Returning `true` causes `build_milling_clearnc_ast` to omit `stages: [...]` so ClearNC v0.27.1
+/// `distribute_multistage_program` automatically splits/routes the operation across stages with
+/// zero clamp collisions and full coverage.
+fn op_overlaps_stage_clamps(
+    op: &ClearncMillingOp,
+    tool_dia: f64,
+    active_clamps: &[&ClearncClampSpec],
+    stock_size_mm: [f64; 3],
+) -> bool {
+    if active_clamps.is_empty() {
+        return false;
+    }
+    let margin = tool_dia * 0.5 + 2.0;
+    match op {
+        ClearncMillingOp::FaceMill { boundary, .. } => {
+            if let Some(verts) = boundary {
+                if let Some((x0, x1, y0, y1)) = contour_bounds_xy(verts) {
+                    return bbox_overlaps_clamps(x0, x1, y0, y1, margin, active_clamps);
+                }
+            }
+            let hx = stock_size_mm[0] * 0.5;
+            let hy = stock_size_mm[1] * 0.5;
+            bbox_overlaps_clamps(-hx, hx, -hy, hy, margin, active_clamps)
+        }
+        ClearncMillingOp::PolygonProfile { contour, .. }
+        | ClearncMillingOp::EdgeBreak { contour, .. }
+        | ClearncMillingOp::PolygonPocket { contour, .. } => {
+            contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
+                bbox_overlaps_clamps(x0, x1, y0, y1, margin, active_clamps)
+            })
+        }
+        ClearncMillingOp::Slot {
+            start_xy,
+            end_xy,
+            contour,
+            width_mm,
+            ..
+        } => {
+            let slot_margin = width_mm.unwrap_or(tool_dia) * 0.5 + 2.0;
+            if let (Some(p0), Some(p1)) = (*start_xy, *end_xy) {
+                bbox_overlaps_clamps(
+                    p0[0].min(p1[0]),
+                    p0[0].max(p1[0]),
+                    p0[1].min(p1[1]),
+                    p0[1].max(p1[1]),
+                    slot_margin,
+                    active_clamps,
+                )
+            } else if let Some(verts) = contour {
+                contour_bounds_xy(verts).is_some_and(|(x0, x1, y0, y1)| {
+                    bbox_overlaps_clamps(x0, x1, y0, y1, slot_margin, active_clamps)
+                })
+            } else {
+                false
+            }
+        }
+        ClearncMillingOp::DrillCycle { points, .. }
+        | ClearncMillingOp::ThreadMill { points, .. } => points
+            .iter()
+            .any(|&pt| !point_clear_of_clamps(pt, margin, active_clamps)),
+        ClearncMillingOp::CircleMill { points, dia_mm, .. } => {
+            let r_margin = dia_mm * 0.5 + 2.0;
+            points
+                .iter()
+                .any(|&pt| !point_clear_of_clamps(pt, r_margin, active_clamps))
+        }
+        _ => false,
+    }
+}
+
+fn collect_op1_through_holes(
+    op1: &ClearncMillingSetup,
+    tools: &[ClearncMillToolSpec],
+) -> Vec<Op1HoleCandidate> {
+    let stock_z = op1.stock_size_mm[2];
+    let mut raw: Vec<Op1HoleCandidate> = Vec::new();
+    for (op_idx, op) in op1.operations.iter().enumerate() {
+        match op {
+            ClearncMillingOp::DrillCycle {
+                op_kind,
+                tool,
+                z_end,
+                points,
+                ..
+            } if op_kind == "drill" && *z_end <= -stock_z + 1.0 => {
+                let dia_mm = tools
+                    .iter()
+                    .find(|t| t.key == *tool)
+                    .map(|t| t.dia_mm)
+                    .unwrap_or(8.0);
+                for (pt_idx, &pt) in points.iter().enumerate() {
+                    raw.push(Op1HoleCandidate {
+                        op_idx,
+                        pt_idx,
+                        op1_xy: pt,
+                        dia_mm,
+                        is_bore: false,
+                    });
+                }
+            }
+            ClearncMillingOp::CircleMill {
+                op_kind,
+                dia_mm,
+                z_end,
+                points,
+                ..
+            } if matches!(op_kind.as_str(), "circle_mill" | "bore") && *z_end <= -stock_z + 1.0 => {
+                for (pt_idx, &pt) in points.iter().enumerate() {
+                    raw.push(Op1HoleCandidate {
+                        op_idx,
+                        pt_idx,
+                        op1_xy: pt,
+                        dia_mm: *dia_mm,
+                        is_bore: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    // Deduplicate concentric features (prefer finished CircleMill/bore over rough drill, then larger dia)
+    let mut dedup: Vec<Op1HoleCandidate> = Vec::new();
+    for cand in raw {
+        if let Some(existing) = dedup.iter_mut().find(|e| {
+            (e.op1_xy[0] - cand.op1_xy[0]).hypot(e.op1_xy[1] - cand.op1_xy[1]) <= 0.5
+        }) {
+            let better = (cand.is_bore && !existing.is_bore)
+                || (cand.is_bore == existing.is_bore && cand.dia_mm > existing.dia_mm + 0.05);
+            if better {
+                *existing = cand;
+            }
+        } else {
+            dedup.push(cand);
+        }
+    }
+    dedup
+}
+
+fn select_two_holes_for_op2(
+    op1_holes: &[Op1HoleCandidate],
+    flip_mode: Option<&str>,
+    op2_stage1_clamps: &[&ClearncClampSpec],
+    common_features: Option<&Value>,
+) -> Option<(Op1HoleCandidate, Op1HoleCandidate, f64)> {
+    // 1. Honor explicit `datum.common_features.two_holes` from `milling_datum_plan` when matched.
+    if let Some(th) = common_features
+        .and_then(|cf| cf.get("two_holes"))
+        .and_then(Value::as_object)
+    {
+        let match_cf_hole = |obj: &Value| -> Option<&Op1HoleCandidate> {
+            let tx = obj.get("x_mm").and_then(num_f64)?;
+            let ty = obj.get("y_mm").and_then(num_f64)?;
+            op1_holes
+                .iter()
+                .filter_map(|h| {
+                    let fxy = flip_xy_for_mode(h.op1_xy, flip_mode);
+                    let d = (fxy[0] - tx).hypot(fxy[1] - ty);
+                    (d <= 1.5 && point_clear_of_clamps(fxy, h.dia_mm * 0.5 + 2.0, op2_stage1_clamps))
+                        .then_some((d, h))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, h)| h)
+        };
+        if let (Some(a_obj), Some(b_obj)) = (th.get("a"), th.get("b")) {
+            if let (Some(ha), Some(hb)) = (match_cf_hole(a_obj), match_cf_hole(b_obj)) {
+                let fa = flip_xy_for_mode(ha.op1_xy, flip_mode);
+                let fb = flip_xy_for_mode(hb.op1_xy, flip_mode);
+                let span = (fb[0] - fa[0]).hypot(fb[1] - fa[1]);
+                if span >= 10.0 {
+                    return Some((ha.clone(), hb.clone(), span));
+                }
+            }
+        }
+    }
+
+    // 2. General-purpose widest-spaced pair among Op 1 through-holes/bores clear of Op 2 Stage 1 clamps.
+    let accessible: Vec<(&Op1HoleCandidate, [f64; 2])> = op1_holes
+        .iter()
+        .filter_map(|h| {
+            let fxy = flip_xy_for_mode(h.op1_xy, flip_mode);
+            point_clear_of_clamps(fxy, h.dia_mm * 0.5 + 2.5, op2_stage1_clamps)
+                .then_some((h, fxy))
+        })
+        .collect();
+    if accessible.len() < 2 {
+        return None;
+    }
+
+    let mut best: Option<(&Op1HoleCandidate, &Op1HoleCandidate, f64, f64)> = None;
+    for i in 0..accessible.len() {
+        for j in (i + 1)..accessible.len() {
+            let (ha, pa) = accessible[i];
+            let (hb, pb) = accessible[j];
+            let span = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+            if span < 10.0 {
+                continue;
+            }
+            // Score prioritizes span, with small tie-break bonus for finished bores & larger diameter
+            let bore_bonus = (if ha.is_bore { 1.0 } else { 0.0 } + if hb.is_bore { 1.0 } else { 0.0 }) * 0.02;
+            let dia_bonus = ((ha.dia_mm + hb.dia_mm) * 0.001).min(0.03);
+            let score = span * (1.0 + bore_bonus + dia_bonus);
+            if best.map_or(true, |(_, _, _, best_s)| score > best_s + 1e-6) {
+                // Canonical order: smaller X (then smaller Y) first for deterministic setup cards
+                let (first, second) = if pa[0] < pb[0] - 0.1 || ((pa[0] - pb[0]).abs() <= 0.1 && pa[1] <= pb[1]) {
+                    (ha, hb)
+                } else {
+                    (hb, ha)
+                };
+                best = Some((first, second, span, score));
+            }
+        }
+    }
+    best.map(|(a, b, span, _)| (a.clone(), b.clone(), span))
+}
+
+fn select_single_hole_for_op2(
+    op1_holes: &[Op1HoleCandidate],
+    flip_mode: Option<&str>,
+    op2_stage1_clamps: &[&ClearncClampSpec],
+) -> Option<Op1HoleCandidate> {
+    op1_holes
+        .iter()
+        .filter(|h| {
+            let fxy = flip_xy_for_mode(h.op1_xy, flip_mode);
+            point_clear_of_clamps(fxy, h.dia_mm * 0.5 + 2.5, op2_stage1_clamps)
+        })
+        .max_by(|a, b| {
+            a.is_bore
+                .cmp(&b.is_bore)
+                .then_with(|| a.dia_mm.total_cmp(&b.dia_mm))
+        })
+        .cloned()
+}
+
+fn resolve_locate_z_spec(
+    setup: &ClearncMillingSetup,
+    common_features: Option<&Value>,
+) -> LocateZSpec {
+    let z_ref_kind = common_features
+        .and_then(|cf| cf.get("z_reference"))
+        .and_then(|zr| zr.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let z_ref_support = common_features
+        .and_then(|cf| cf.get("z_reference"))
+        .and_then(|zr| zr.get("support"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_parallels = !setup.workholding.under_supports.is_empty()
+        || setup
+            .workholding
+            .vise
+            .as_ref()
+            .and_then(|v| v.parallels_mm)
+            .is_some_and(|h| h >= 5.0);
+    if has_parallels
+        && (z_ref_kind == "machined_bottom_face"
+            || z_ref_support == "parallels"
+            || (z_ref_kind.is_empty()
+                && matches!(
+                    setup.workholding.kind.as_str(),
+                    "strap_clamps" | "toe_clamps" | "fixture_plate"
+                )))
+    {
+        LocateZSpec::Parallels {
+            part_thickness: round3(setup.stock_size_mm[2]),
+        }
+    } else {
+        LocateZSpec::FreshFacedTop { z: 0.0 }
+    }
+}
+
+/// Split specific datum-reference points out of multi-point Op 1 `DrillCycle`/`CircleMill` ops
+/// into 1-point ops right in place so ClearNC publishes each datum hole's exact XY under its own
+/// `datum_tag` (`"D_HOLE_A"`, `"D_HOLE_B"`, `"D_BORE_1"`). Returns the exact op index of each tag.
+fn split_op1_datum_holes(
+    ops: &mut Vec<ClearncMillingOp>,
+    requests: &[(usize, usize, String)], // (orig_op_idx, pt_idx, tag_name)
+) -> (Vec<usize>, HashMap<String, usize>) {
+    // Map original op index -> first new op index (for remapping outer profile tag etc.)
+    let mut orig_to_new_first: Vec<usize> = vec![0; ops.len()];
+    let mut tag_to_new_op: HashMap<String, usize> = HashMap::new();
+    let mut by_orig_op: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+    for (oi, pi, tag) in requests {
+        by_orig_op.entry(*oi).or_default().push((*pi, tag.clone()));
+    }
+
+    let old_ops = std::mem::take(ops);
+    let mut new_ops = Vec::with_capacity(old_ops.len() + requests.len());
+    for (oi, op) in old_ops.into_iter().enumerate() {
+        orig_to_new_first[oi] = new_ops.len();
+        let Some(mut splits) = by_orig_op.remove(&oi) else {
+            new_ops.push(op);
+            continue;
+        };
+        splits.sort_by_key(|(pi, _)| *pi);
+        let split_pt_set: HashSet<usize> = splits.iter().map(|(pi, _)| *pi).collect();
+        match op {
+            ClearncMillingOp::DrillCycle {
+                op_kind,
+                tool,
+                rpm,
+                feed_mm_min,
+                z_start,
+                z_end,
+                peck_mm,
+                peck_mode,
+                points,
+                dwell_s,
+                pitch_mm,
+                through,
+                dia_mm,
+                hole_dia_mm,
+                tip_offset_mm,
+                passes,
+                order,
+                coolant,
+            } if points.len() > 1 => {
+                for (pi, tag) in &splits {
+                    if let Some(&pt) = points.get(*pi) {
+                        let new_idx = new_ops.len();
+                        tag_to_new_op.insert(tag.clone(), new_idx);
+                        new_ops.push(ClearncMillingOp::DrillCycle {
+                            op_kind: op_kind.clone(),
+                            tool: tool.clone(),
+                            rpm,
+                            feed_mm_min,
+                            z_start,
+                            z_end,
+                            peck_mm,
+                            peck_mode: peck_mode.clone(),
+                            points: vec![pt],
+                            dwell_s,
+                            pitch_mm,
+                            through,
+                            dia_mm,
+                            hole_dia_mm,
+                            tip_offset_mm,
+                            passes,
+                            order: None,
+                            coolant: coolant.clone(),
+                        });
+                    }
+                }
+                let rem_pts: Vec<[f64; 2]> = points
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(pi, _)| !split_pt_set.contains(pi))
+                    .map(|(_, pt)| pt)
+                    .collect();
+                if !rem_pts.is_empty() {
+                    new_ops.push(ClearncMillingOp::DrillCycle {
+                        op_kind,
+                        tool,
+                        rpm,
+                        feed_mm_min,
+                        z_start,
+                        z_end,
+                        peck_mm,
+                        peck_mode,
+                        points: rem_pts,
+                        dwell_s,
+                        pitch_mm,
+                        through,
+                        dia_mm,
+                        hole_dia_mm,
+                        tip_offset_mm,
+                        passes,
+                        order,
+                        coolant,
+                    });
+                }
+            }
+            ClearncMillingOp::CircleMill {
+                op_kind,
+                tool,
+                rpm,
+                feed_mm_min,
+                dia_mm,
+                z_start,
+                z_end,
+                step_down_mm,
+                pilot_dia_mm,
+                leave_wall_mm,
+                finish_pass,
+                points,
+                order,
+                coolant,
+            } if points.len() > 1 => {
+                for (pi, tag) in &splits {
+                    if let Some(&pt) = points.get(*pi) {
+                        let new_idx = new_ops.len();
+                        tag_to_new_op.insert(tag.clone(), new_idx);
+                        new_ops.push(ClearncMillingOp::CircleMill {
+                            op_kind: op_kind.clone(),
+                            tool: tool.clone(),
+                            rpm,
+                            feed_mm_min,
+                            dia_mm,
+                            z_start,
+                            z_end,
+                            step_down_mm,
+                            pilot_dia_mm,
+                            leave_wall_mm,
+                            finish_pass,
+                            points: vec![pt],
+                            order: None,
+                            coolant: coolant.clone(),
+                        });
+                    }
+                }
+                let rem_pts: Vec<[f64; 2]> = points
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(pi, _)| !split_pt_set.contains(pi))
+                    .map(|(_, pt)| pt)
+                    .collect();
+                if !rem_pts.is_empty() {
+                    new_ops.push(ClearncMillingOp::CircleMill {
+                        op_kind,
+                        tool,
+                        rpm,
+                        feed_mm_min,
+                        dia_mm,
+                        z_start,
+                        z_end,
+                        step_down_mm,
+                        pilot_dia_mm,
+                        leave_wall_mm,
+                        finish_pass,
+                        points: rem_pts,
+                        order,
+                        coolant,
+                    });
+                }
+            }
+            other => {
+                let new_idx = new_ops.len();
+                for (_, tag) in &splits {
+                    tag_to_new_op.insert(tag.clone(), new_idx);
+                }
+                new_ops.push(other);
+            }
+        }
+    }
+    *ops = new_ops;
+    (orig_to_new_first, tag_to_new_op)
+}
+
+/// Build the complete Op 1 -> Op 2+ 6-DOF referencing plan (datum tags + `locate_datum` specs),
+/// consuming `datum.common_features` from `milling_datum_plan` AND direct Op 1 geometry.
+fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingPlan<'a> {
+    if plan.setups.len() <= 1 {
+        return DatumReferencingPlan {
+            plan: std::borrow::Cow::Borrowed(plan),
+            op1_tags: HashMap::new(),
+            op2_plans: HashMap::new(),
+        };
+    }
+
+    let Some(op1_pos) = plan.setups.iter().position(|s| !s.is_soft_jaw_setup) else {
+        return DatumReferencingPlan {
+            plan: std::borrow::Cow::Borrowed(plan),
+            op1_tags: HashMap::new(),
+            op2_plans: HashMap::new(),
+        };
+    };
+    let op1 = &plan.setups[op1_pos];
+    let op1_1based = op1.index + 1;
+    let op1_stock_z = op1.stock_size_mm[2];
+
+    // Inspect Op 1 face allowance, outer profile (exact ClearNC cumulative wall depth & bounds),
+    // and first drill op (legacy fallback).
+    let op1_removed_top_alw = op1
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            ClearncMillingOp::FaceMill { z_start, z_end, .. } => Some((*z_start - *z_end).max(0.0)),
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    let op1_finished_top_z = if op1.z_zero.as_deref() == Some("stock_top") {
+        -op1_removed_top_alw
+    } else {
+        0.0
+    };
+    let op1_remaining_billet_h = (op1_stock_z - op1_removed_top_alw).max(0.5);
+    let op1_is_clamped = matches!(
+        op1.workholding.kind.as_str(),
+        "strap_clamps" | "toe_clamps" | "fixture_plate"
+    ) && op1.workholding.vise.is_none();
+
+    let mut op1_outer_info: Option<(usize, f64, f64, f64)> = None;
+    let mut op1_first_drill_idx: Option<usize> = None;
+    for (oi, op) in op1.operations.iter().enumerate() {
+        match op {
+            ClearncMillingOp::PolygonProfile {
+                side,
+                z_start,
+                z_end,
+                contour,
+                ..
+            } if side == "outside" => {
+                let depth = (op1_finished_top_z - *z_end).max((*z_start - *z_end).abs());
+                let (w, h) = contour_bounds_xy(contour)
+                    .map(|(x0, x1, y0, y1)| ((x1 - x0).abs(), (y1 - y0).abs()))
+                    .unwrap_or((op1.stock_size_mm[0], op1.stock_size_mm[1]));
+                if op1_outer_info.map_or(true, |(_, best_d, _, _)| depth > best_d) {
+                    op1_outer_info = Some((oi, depth, w, h));
+                }
+            }
+            ClearncMillingOp::DrillCycle { op_kind, .. }
+                if op_kind == "drill" && op1_first_drill_idx.is_none() =>
+            {
+                op1_first_drill_idx = Some(oi);
+            }
+            _ => {}
+        }
+    }
+    let op1_has_overhang_tab = op1_outer_info
+        .map(|(_, d, _, _)| d < op1_remaining_billet_h - 0.1)
+        .unwrap_or(false);
+    let op1_through_holes = collect_op1_through_holes(op1, &plan.tools);
+
+    // Collect requested Op 1 datum-hole splits (deduplicated by (op_idx, pt_idx))
+    // and optional full-depth Op 1 clamped perimeter extension (`(op_idx, target_z_end)`).
+    let mut hole_splits: Vec<(usize, usize, String)> = Vec::new();
+    let mut op1_outer_z_extend: Option<(usize, f64)> = None;
+    let mut op2_plans: HashMap<usize, Op2DatumPlan> = HashMap::new();
+    let mut need_legacy_drill_tag = false;
+    let mut tag_counter_pairs = 0usize;
+    let mut tag_counter_single = 0usize;
+
+    let mut register_hole_tag = |cand: &Op1HoleCandidate, preferred: String| -> String {
+        if let Some((_, _, existing)) = hole_splits
+            .iter()
+            .find(|(oi, pi, _)| *oi == cand.op_idx && *pi == cand.pt_idx)
+        {
+            return existing.clone();
+        }
+        hole_splits.push((cand.op_idx, cand.pt_idx, preferred.clone()));
+        preferred
+    };
+
+    for setup in &plan.setups {
+        if setup.is_soft_jaw_setup || setup.from_setup != Some(op1_1based) {
+            continue;
+        }
+        let wh_kind = setup.workholding.kind.as_str();
+        let is_non_vise = matches!(
+            wh_kind,
+            "strap_clamps" | "toe_clamps" | "fixture_plate" | "angle_plate" | "dowel_subplate"
+        );
+        let dp_opt = setup.workholding.datum_plan.as_ref();
+        let cf_opt = dp_opt
+            .and_then(|dp| dp.get("common_features"))
+            .filter(|v| v.is_object());
+        let cf_recommended = cf_opt
+            .and_then(|cf| cf.get("recommended_strategy"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let cf_needs_rot = cf_opt
+            .and_then(|cf| cf.get("needs_rotation_lock"))
+            .and_then(Value::as_bool)
+            .unwrap_or(is_non_vise);
+
+        let stage1_clamps: Vec<&ClearncClampSpec> = {
+            let s1: Vec<&ClearncClampSpec> = setup
+                .workholding
+                .clamps
+                .iter()
+                .filter(|c| c.clamping_stage <= 1)
+                .collect();
+            if s1.is_empty() {
+                setup.workholding.clamps.iter().collect()
+            } else {
+                s1
+            }
+        };
+
+        let pair_opt = select_two_holes_for_op2(
+            &op1_through_holes,
+            setup.flip_mode.as_deref(),
+            &stage1_clamps,
+            cf_opt,
+        );
+        let single_opt = select_single_hole_for_op2(
+            &op1_through_holes,
+            setup.flip_mode.as_deref(),
+            &stage1_clamps,
+        );
+        let z_spec = resolve_locate_z_spec(setup, cf_opt);
+        let z_note = match z_spec {
+            LocateZSpec::Parallels { part_thickness } => {
+                format!("Z0 from parallels + {:.2}mm part thickness", part_thickness)
+            }
+            LocateZSpec::FreshFacedTop { .. } => "Z0 on top face".to_string(),
+        };
+
+        // 1. Dowel subplate (pins lock XY + rotation)
+        if wh_kind == "dowel_subplate" && setup.workholding.dowel_pins.len() >= 2 {
+            op2_plans.insert(
+                setup.index,
+                Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                    xy_from_datum: None,
+                    seed: LocateSeedSpec::KnownRough,
+                    xy: LocateXySpec::DowelPins,
+                    rotation: LocateRotSpec::DowelPins,
+                    z: z_spec,
+                    manual_method: "zero_point_fixture".to_string(),
+                    manual_note: format!(
+                        "Seat workpiece flush on subplate dowel pins (XY + Z-rotation locked); {z_note}"
+                    ),
+                }),
+            );
+            continue;
+        }
+
+        // 2. Soft jaws (pocket locks XY + rotation, unless common_features requests two_holes)
+        if wh_kind == "soft_jaws"
+            && !(cf_recommended.as_deref() == Some("two_holes") && pair_opt.is_some())
+        {
+            op2_plans.insert(
+                setup.index,
+                Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                    xy_from_datum: None,
+                    seed: LocateSeedSpec::KnownRough,
+                    xy: LocateXySpec::SoftJawPocket,
+                    rotation: LocateRotSpec::SoftJawPocket,
+                    z: z_spec,
+                    manual_method: "soft_jaw_pocket".to_string(),
+                    manual_note: format!(
+                        "Seat workpiece flush in machined soft-jaw pocket (XY + Z-rotation locked); {z_note}"
+                    ),
+                }),
+            );
+            continue;
+        }
+
+        // 3. Two-hole / two-bore 6-DOF alignment (primary for flipped clamped plates & multi-hole Op 2+)
+        let use_two_holes = if pair_opt.is_some() {
+            if is_non_vise || cf_needs_rot || cf_recommended.as_deref() == Some("two_holes") {
+                true
+            } else if cf_opt.is_some() {
+                op1_has_overhang_tab || op1_outer_info.is_none()
+            } else {
+                // Direct 2+ through-hole multi-setup without legacy single-hole vise datum_plan
+                true
+            }
+        } else {
+            false
+        };
+
+        if use_two_holes {
+            if let Some((ha, hb, span)) = pair_opt {
+                tag_counter_pairs += 1;
+                let (pref_a, pref_b) = if tag_counter_pairs == 1 {
+                    ("D_HOLE_A".to_string(), "D_HOLE_B".to_string())
+                } else {
+                    (
+                        format!("D_HOLE_A_{tag_counter_pairs}"),
+                        format!("D_HOLE_B_{tag_counter_pairs}"),
+                    )
+                };
+                let tag_a = register_hole_tag(&ha, pref_a);
+                let tag_b = register_hole_tag(&hb, pref_b);
+                let seed = if is_non_vise {
+                    LocateSeedSpec::OperatorSeed {
+                        feature: tag_a.clone(),
+                        note: format!(
+                            "Jog roughly over Op 1 datum hole {tag_a} (D{:.1}mm) before 6-DOF pickup",
+                            ha.dia_mm
+                        ),
+                    }
+                } else {
+                    LocateSeedSpec::KnownRough
+                };
+                op2_plans.insert(
+                    setup.index,
+                    Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                        xy_from_datum: Some(tag_a.clone()),
+                        seed,
+                        xy: LocateXySpec::TwoHoles {
+                            datum_a: tag_a.clone(),
+                            datum_b: tag_b.clone(),
+                            dia_a: ha.dia_mm,
+                            dia_b: hb.dia_mm,
+                        },
+                        rotation: LocateRotSpec::TwoBores {
+                            datum_a: tag_a.clone(),
+                            datum_b: tag_b.clone(),
+                        },
+                        z: z_spec,
+                        manual_method: "coaxial_indicator".to_string(),
+                        manual_note: format!(
+                            "6-DOF align via Op 1 through-holes {tag_a} (D{:.1}mm) & {tag_b} (D{:.1}mm), span {:.2}mm; {z_note}",
+                            ha.dia_mm, hb.dia_mm, span
+                        ),
+                    }),
+                );
+                continue;
+            }
+        }
+
+        // 4. Non-vise single-bore + outer-edge 2-point tram (locks all 6 DOF for CNC-M14)
+        if is_non_vise {
+            if let (Some(h), Some((_, _, w, _))) = (single_opt.as_ref(), op1_outer_info) {
+                tag_counter_single += 1;
+                let pref = if tag_counter_single == 1 {
+                    "D_BORE_1".to_string()
+                } else {
+                    format!("D_BORE_{tag_counter_single}")
+                };
+                let tag = register_hole_tag(h, pref);
+                let span = (w * 0.65).clamp(20.0, (setup.stock_size_mm[0] * 0.8).max(20.0));
+                op2_plans.insert(
+                    setup.index,
+                    Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                        xy_from_datum: Some(tag.clone()),
+                        seed: LocateSeedSpec::OperatorSeed {
+                            feature: tag.clone(),
+                            note: format!("Jog roughly over Op 1 datum bore {tag} (D{:.1}mm)", h.dia_mm),
+                        },
+                        xy: LocateXySpec::Bore {
+                            datum: tag.clone(),
+                            dia: h.dia_mm,
+                        },
+                        rotation: LocateRotSpec::EdgeTwoPoint {
+                            datum: "op1_outer_profile".to_string(),
+                            span,
+                        },
+                        z: z_spec,
+                        manual_method: "coaxial_indicator".to_string(),
+                        manual_note: format!(
+                            "6-DOF align via Op 1 bore {tag} (D{:.1}mm) + 2-point outer wall tram; {z_note}",
+                            h.dia_mm
+                        ),
+                    }),
+                );
+                continue;
+            }
+            if let Some((outer_oi, _, w, h)) = op1_outer_info {
+                // When Op 1 is held in strap/toe/fixture clamps on inset parallels (NO vise jaws
+                // around the perimeter!) and Op 1's outer profile left a partial-depth carrier tab
+                // while Op 2 has no full-breakthrough through-holes, extend Op 1's outer profile
+                // to full billet depth (`op1_finished_top_z - (remaining_billet_h - 0.05)`) if the
+                // cutter has sufficient flute length and clears parallels top (`CNC-M13`/`SIM02` safe).
+                let can_use_outer_web = if !op1_has_overhang_tab {
+                    true
+                } else if op1_is_clamped {
+                    if let ClearncMillingOp::PolygonProfile {
+                        tool,
+                        z_start,
+                        z_end,
+                        sides,
+                        ..
+                    } = &op1.operations[outer_oi]
+                    {
+                        let target_z_end =
+                            round3(op1_finished_top_z - (op1_remaining_billet_h - 0.05));
+                        let needed_flute = (*z_start - target_z_end).abs();
+                        let tool_ok = plan.tools.iter().find(|t| t.key == *tool).is_some_and(|t| {
+                            t.flute_len_mm + 0.1 >= needed_flute && t.reach_mm >= needed_flute
+                        });
+                        let clears_supports = op1
+                            .workholding
+                            .under_supports
+                            .iter()
+                            .all(|s| target_z_end >= s.z_top_mm + 0.02);
+                        if sides.is_none() && *z_end > target_z_end && tool_ok && clears_supports {
+                            op1_outer_z_extend = Some((outer_oi, target_z_end));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if can_use_outer_web {
+                    let span = (w * 0.65).clamp(20.0, (setup.stock_size_mm[0] * 0.8).max(20.0));
+                    op2_plans.insert(
+                        setup.index,
+                        Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                            xy_from_datum: Some("op1_outer_profile".to_string()),
+                            seed: LocateSeedSpec::CoarseOuterThenFine { w, h },
+                            xy: LocateXySpec::RectWeb {
+                                datum: "op1_outer_profile".to_string(),
+                                w,
+                                h,
+                            },
+                            rotation: LocateRotSpec::EdgeTwoPoint {
+                                datum: "op1_outer_profile".to_string(),
+                                span,
+                            },
+                            z: z_spec,
+                            manual_method: "edge_finder".to_string(),
+                            manual_note: format!(
+                                "6-DOF align via Op 1 machined outer web ({w:.1}x{h:.1}mm) + 2-point wall tram; {z_note}"
+                            ),
+                        }),
+                    );
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        // 5. Vise setup with explicit `common_features` (from `milling_datum_plan`)
+        if cf_opt.is_some() {
+            if let Some((_, _, w, h)) = op1_outer_info {
+                if !op1_has_overhang_tab {
+                    op2_plans.insert(
+                        setup.index,
+                        Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                            xy_from_datum: Some("op1_outer_profile".to_string()),
+                            seed: LocateSeedSpec::KnownRough,
+                            xy: LocateXySpec::RectWeb {
+                                datum: "op1_outer_profile".to_string(),
+                                w,
+                                h,
+                            },
+                            rotation: LocateRotSpec::FixedJaw {
+                                datum: Some("op1_outer_profile".to_string()),
+                            },
+                            z: z_spec,
+                            manual_method: "edge_finder".to_string(),
+                            manual_note: format!(
+                                "Locate Op 2 vise datum on Op 1 machined walls ({w:.1}x{h:.1}mm) against fixed jaw; {z_note}"
+                            ),
+                        }),
+                    );
+                    continue;
+                }
+            }
+            if let Some(h) = single_opt {
+                tag_counter_single += 1;
+                let pref = if tag_counter_single == 1 {
+                    "D_BORE_1".to_string()
+                } else {
+                    format!("D_BORE_{tag_counter_single}")
+                };
+                let tag = register_hole_tag(&h, pref);
+                let rot = if op1_has_overhang_tab {
+                    let span = (setup.stock_size_mm[0] * 0.6).max(20.0);
+                    LocateRotSpec::EdgeTwoPoint {
+                        datum: "op1_outer_profile".to_string(),
+                        span,
+                    }
+                } else {
+                    LocateRotSpec::FixedJaw {
+                        datum: op1_outer_info.map(|_| "op1_outer_profile".to_string()),
+                    }
+                };
+                op2_plans.insert(
+                    setup.index,
+                    Op2DatumPlan::LocateDatum(LocateDatumSpec {
+                        xy_from_datum: Some(tag.clone()),
+                        seed: LocateSeedSpec::KnownRough,
+                        xy: LocateXySpec::Bore {
+                            datum: tag.clone(),
+                            dia: h.dia_mm,
+                        },
+                        rotation: rot,
+                        z: z_spec,
+                        manual_method: "coaxial_indicator".to_string(),
+                        manual_note: format!(
+                            "Locate Op 2 vise datum via Op 1 bore {tag} (D{:.1}mm); {z_note}",
+                            h.dia_mm
+                        ),
+                    }),
+                );
+                continue;
+            }
+        }
+
+        // 6. Legacy vise setup without `common_features` and without a 2-hole pair:
+        //    preserve backward-compatible `datum_pickup` when `datum_plan` is supplied.
+        if let Some(dp) = dp_opt {
+            let prefers_outer = dp
+                .get("references")
+                .and_then(Value::as_object)
+                .is_some_and(|refs| {
+                    ["x", "y"].iter().any(|ax| {
+                        refs.get(*ax)
+                            .and_then(|e| e.get("method"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| {
+                                matches!(
+                                    m,
+                                    "touch_fixed_jaw"
+                                        | "centre_on_walls"
+                                        | "soft_jaw_pocket"
+                                        | "touch_face"
+                                )
+                            })
+                    })
+                });
+            let chosen_tag = if prefers_outer && op1_outer_info.is_some() {
+                Some(("op1_outer_profile", "web"))
+            } else if op1_first_drill_idx.is_some() {
+                need_legacy_drill_tag = true;
+                Some(("op1_datum_holes", "bore"))
+            } else if op1_outer_info.is_some() {
+                Some(("op1_outer_profile", "web"))
+            } else {
+                None
+            };
+            if let Some((tag, ftype)) = chosen_tag {
+                let (manual_method, manual_note) = extract_datum_plan_pickup_meta(dp);
+                op2_plans.insert(
+                    setup.index,
+                    Op2DatumPlan::LegacyDatumPickup {
+                        from_datum: tag.to_string(),
+                        feature_type: ftype,
+                        manual_method,
+                        manual_note,
+                    },
+                );
+            }
+        }
+    }
+
+    // Apply any Op 1 datum-hole splits and/or clamped full-depth perimeter wall extension,
+    // and assemble the final `op1_tags` index map.
+    let mut op1_tags: HashMap<usize, String> = HashMap::new();
+    let final_plan = if hole_splits.is_empty() && op1_outer_z_extend.is_none() {
+        if let Some((oi, _, _, _)) = op1_outer_info {
+            op1_tags.insert(oi, "op1_outer_profile".to_string());
+        }
+        if need_legacy_drill_tag {
+            if let Some(di) = op1_first_drill_idx {
+                op1_tags.insert(di, "op1_datum_holes".to_string());
+            }
+        }
+        std::borrow::Cow::Borrowed(plan)
+    } else {
+        let mut owned = plan.clone();
+        if let Some((ext_oi, target_z_end)) = op1_outer_z_extend {
+            if let Some(ClearncMillingOp::PolygonProfile { z_end, .. }) =
+                owned.setups[op1_pos].operations.get_mut(ext_oi)
+            {
+                *z_end = target_z_end;
+            }
+        }
+        if hole_splits.is_empty() {
+            if let Some((oi, _, _, _)) = op1_outer_info {
+                op1_tags.insert(oi, "op1_outer_profile".to_string());
+            }
+            if need_legacy_drill_tag {
+                if let Some(di) = op1_first_drill_idx {
+                    op1_tags.insert(di, "op1_datum_holes".to_string());
+                }
+            }
+        } else {
+            let (orig_to_new, tag_to_new_op) =
+                split_op1_datum_holes(&mut owned.setups[op1_pos].operations, &hole_splits);
+            for (tag, new_oi) in tag_to_new_op {
+                op1_tags.insert(new_oi, tag);
+            }
+            if let Some((oi, _, _, _)) = op1_outer_info {
+                if let Some(&new_oi) = orig_to_new.get(oi) {
+                    op1_tags
+                        .entry(new_oi)
+                        .or_insert_with(|| "op1_outer_profile".to_string());
+                }
+            }
+            if need_legacy_drill_tag {
+                if let Some(di) = op1_first_drill_idx {
+                    if let Some(&new_di) = orig_to_new.get(di) {
+                        op1_tags
+                            .entry(new_di)
+                            .or_insert_with(|| "op1_datum_holes".to_string());
+                    }
+                }
+            }
+        }
+        std::borrow::Cow::Owned(owned)
+    };
+
+    DatumReferencingPlan {
+        plan: final_plan,
+        op1_tags,
+        op2_plans,
+    }
+}
+
+fn emit_op2_datum_step(
+    sb: &mut clearnc::builder::SetupBuilder,
+    plan_ref: &Op2DatumPlan,
+    work_offset: &str,
+    touch_probe_key: Option<&str>,
+) {
+    use clearnc::builder::expr;
+    match plan_ref {
+        Op2DatumPlan::LocateDatum(spec) => {
+            sb.step("S0 - Locate Datum (6-DOF)", Some("strict"), |st| {
+                st.op("locate_datum", |ob| {
+                    ob.field("work_offset", expr::str(work_offset));
+                    let seed_expr = match &spec.seed {
+                        LocateSeedSpec::KnownRough => expr::ident("known_rough"),
+                        LocateSeedSpec::OperatorSeed { feature, note } => expr::call(
+                            "operator_seed",
+                            vec![],
+                            vec![
+                                ("feature".to_string(), expr::str(feature)),
+                                ("note".to_string(), expr::str(note)),
+                            ],
+                        ),
+                        LocateSeedSpec::CoarseOuterThenFine { w, h } => expr::call(
+                            "coarse_outer_then_fine",
+                            vec![],
+                            vec![
+                                ("w".to_string(), expr::mm(round3(*w))),
+                                ("h".to_string(), expr::mm(round3(*h))),
+                            ],
+                        ),
+                    };
+                    ob.field("seed", seed_expr);
+
+                    let xy_expr = match &spec.xy {
+                        LocateXySpec::TwoHoles {
+                            datum_a,
+                            datum_b,
+                            dia_a,
+                            dia_b,
+                        } => expr::call(
+                            "two_holes",
+                            vec![],
+                            vec![
+                                ("datum_a".to_string(), expr::str(datum_a)),
+                                ("datum_b".to_string(), expr::str(datum_b)),
+                                ("origin".to_string(), expr::ident("midpoint")),
+                                ("dia_a".to_string(), expr::mm(round3(*dia_a))),
+                                ("dia_b".to_string(), expr::mm(round3(*dia_b))),
+                                ("tol".to_string(), expr::mm(0.05)),
+                            ],
+                        ),
+                        LocateXySpec::Bore { datum, dia } => expr::call(
+                            "bore",
+                            vec![],
+                            vec![
+                                ("datum".to_string(), expr::str(datum)),
+                                ("dia".to_string(), expr::mm(round3(*dia))),
+                                ("tol".to_string(), expr::mm(0.05)),
+                            ],
+                        ),
+                        LocateXySpec::RectWeb { datum, w, h } => expr::call(
+                            "rect_web",
+                            vec![],
+                            vec![
+                                ("datum".to_string(), expr::str(datum)),
+                                ("w".to_string(), expr::mm(round3(*w))),
+                                ("h".to_string(), expr::mm(round3(*h))),
+                                ("tol".to_string(), expr::mm(0.1)),
+                            ],
+                        ),
+                        LocateXySpec::DowelPins => expr::ident("dowel_pins"),
+                        LocateXySpec::SoftJawPocket => expr::ident("soft_jaw_pocket"),
+                    };
+                    ob.field("xy", xy_expr);
+
+                    let rot_expr = match &spec.rotation {
+                        LocateRotSpec::TwoBores { datum_a, datum_b } => expr::call(
+                            "two_bores",
+                            vec![],
+                            vec![
+                                ("datum_a".to_string(), expr::str(datum_a)),
+                                ("datum_b".to_string(), expr::str(datum_b)),
+                            ],
+                        ),
+                        LocateRotSpec::EdgeTwoPoint { datum, span } => expr::call(
+                            "edge_two_point",
+                            vec![],
+                            vec![
+                                ("datum".to_string(), expr::str(datum)),
+                                ("span".to_string(), expr::mm(round3(*span))),
+                            ],
+                        ),
+                        LocateRotSpec::FixedJaw { datum } => {
+                            if let Some(d) = datum {
+                                expr::call(
+                                    "fixed_jaw",
+                                    vec![],
+                                    vec![("datum".to_string(), expr::str(d))],
+                                )
+                            } else {
+                                expr::ident("fixed_jaw")
+                            }
+                        }
+                        LocateRotSpec::DowelPins => expr::ident("dowel_pins"),
+                        LocateRotSpec::SoftJawPocket => expr::ident("soft_jaw_pocket"),
+                    };
+                    ob.field("rotation", rot_expr);
+
+                    let z_expr = match &spec.z {
+                        LocateZSpec::Parallels { part_thickness } => expr::call(
+                            "parallels",
+                            vec![],
+                            vec![("height".to_string(), expr::mm(round3(*part_thickness)))],
+                        ),
+                        LocateZSpec::FreshFacedTop { z } => expr::call(
+                            "fresh_faced_top",
+                            vec![],
+                            vec![("z".to_string(), expr::mm(round3(*z)))],
+                        ),
+                    };
+                    ob.field("z", z_expr);
+
+                    if clearnc_op_supports_field("locate_datum", "method") {
+                        ob.field("method", expr::ident("auto"));
+                    }
+                    if let Some(probe_key) = touch_probe_key {
+                        ob.field("probe_tool", expr::ident(probe_key));
+                    }
+                    ob.field("manual_method", expr::str(&spec.manual_method))
+                        .field("manual_note", expr::str(&spec.manual_note));
+                });
+            });
+        }
+        Op2DatumPlan::LegacyDatumPickup {
+            from_datum,
+            feature_type,
+            manual_method,
+            manual_note,
+        } => {
+            sb.step("S0 - Datum Pickup", Some("strict"), |st| {
+                st.op("datum_pickup", |ob| {
+                    ob.field("work_offset", expr::str(work_offset))
+                        .field("from_datum", expr::str(from_datum))
+                        .field("feature_type", expr::ident(*feature_type))
+                        .field("manual_method", expr::str(manual_method))
+                        .field("manual_note", expr::str(manual_note));
+                    if let Some(probe_key) = touch_probe_key {
+                        ob.field("probe_tool", expr::ident(probe_key));
+                    } else if clearnc_op_supports_field("datum_pickup", "method") {
+                        ob.field("method", expr::ident("manual"));
+                    }
+                });
+            });
+        }
+    }
+}
+
 /// Build a typed ClearNC v2 [`clearnc::ProgramAst`] from a validated [`MillingClearncPlan`]
 /// using `clearnc::ProgramBuilder` (zero fragile string concatenation!).
 pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramAst {
     use clearnc::builder::{expr, ProgramBuilder, RawMove};
+
+    // Plan Op 1 -> Op 2+ 6-DOF common-feature referencing (`datum_tag` + `locate_datum`)
+    // BEFORE compaction so any split 1-point datum holes (`D_HOLE_A`, `D_HOLE_B`) keep exact
+    // 1-to-1 operation indices and are never absorbed by mirror/point compaction.
+    let datum_ref_plan = plan_datum_referencing(plan);
+    let plan: &MillingClearncPlan = datum_ref_plan.plan.as_ref();
 
     let mut b = ProgramBuilder::new(&plan.program_name, "mill_3axis", &plan.material);
     b.author("auto_cam");
@@ -1812,8 +3450,6 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
         .iter()
         .find(|t| t.clearnc_type == "touch_probe")
         .map(|t| t.key.clone());
-    let mut op1_published_outer = false;
-    let mut op1_published_holes = false;
 
     for (setup_pos, setup) in plan.setups.iter().enumerate() {
         let setup_compact = &compact.setups[setup_pos];
@@ -2020,43 +3656,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             }
 
             // Consume Op 1's published datum_tag on Op 2+ setups when available
-            let consumed_op1_tag: Option<&'static str> =
-                if !setup.is_soft_jaw_setup && setup.from_setup.is_some() {
-                    let prefers_outer = setup
-                        .workholding
-                        .datum_plan
-                        .as_ref()
-                        .and_then(|dp| dp.get("references"))
-                        .and_then(Value::as_object)
-                        .is_some_and(|refs| {
-                            ["x", "y"].iter().any(|ax| {
-                                refs.get(*ax)
-                                    .and_then(|e| e.get("method"))
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|m| {
-                                        matches!(
-                                            m,
-                                            "touch_fixed_jaw"
-                                                | "centre_on_walls"
-                                                | "soft_jaw_pocket"
-                                                | "touch_face"
-                                        )
-                                    })
-                            })
-                        });
-                    if prefers_outer && op1_published_outer {
-                        Some("op1_outer_profile")
-                    } else if op1_published_holes {
-                        Some("op1_datum_holes")
-                    } else if op1_published_outer {
-                        Some("op1_outer_profile")
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            if let Some(tag) = consumed_op1_tag {
+            let op2_datum_plan = datum_ref_plan.op2_plans.get(&setup.index);
+            if let Some(tag) = op2_datum_plan.and_then(Op2DatumPlan::xy_from_datum) {
                 sb.datum_field("xy_from_datum", expr::str(tag));
             }
 
@@ -2098,41 +3699,41 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 sb.safety_field("max_drill_tip_z", expr::mm(max_tip_z));
             }
 
-            // Emit Op 2+ `datum_pickup` step before cutting operations when a structured
-            // `milling_datum_plan` is supplied and Op 1 published a matching `datum_tag`.
-            if let (Some(tag), Some(ref dp)) = (consumed_op1_tag, &setup.workholding.datum_plan) {
+            // Emit Op 2+ 6-DOF `locate_datum` (or legacy `datum_pickup`) step before cutting ops.
+            if let Some(plan_ref) = op2_datum_plan {
                 if !setup.operations.is_empty() {
-                    let (manual_method, manual_note) = extract_datum_plan_pickup_meta(dp);
-                    let feature_type = if tag == "op1_datum_holes" {
-                        "bore"
-                    } else {
-                        "web"
-                    };
-                    sb.step("S0 - Datum Pickup", Some("strict"), |st| {
-                        st.op("datum_pickup", |ob| {
-                            ob.field("work_offset", expr::str(&setup.workholding.work_offset))
-                                .field("from_datum", expr::str(tag))
-                                .field("feature_type", expr::ident(feature_type))
-                                .field("manual_method", expr::str(&manual_method))
-                                .field("manual_note", expr::str(&manual_note));
-                            if let Some(ref probe_key) = touch_probe_key {
-                                ob.field("probe_tool", expr::ident(probe_key));
-                            } else if clearnc_op_supports_field("datum_pickup", "method") {
-                                ob.field("method", expr::ident("manual"));
-                            }
-                        });
-                    });
+                    emit_op2_datum_step(
+                        sb,
+                        plan_ref,
+                        &setup.workholding.work_offset,
+                        touch_probe_key.as_deref(),
+                    );
                 }
             }
 
             let is_stainless = is_stainless_material_name(&plan.material);
             let mut drilled_xy_max_dia: Vec<(f64, f64, f64)> = Vec::new();
-            let mut tagged_op1_outer = false;
-            let mut tagged_op1_drill = false;
+            let mut tagged_op1_pocket = false;
             let mut current_stage = 1usize;
 
             let maybe_attach_stage = |ob: &mut clearnc::builder::OpBuilder, stg: usize| {
                 if use_multi_stage {
+                    ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
+                }
+            };
+            let maybe_attach_stage_for_op = |ob: &mut clearnc::builder::OpBuilder,
+                                             stg: usize,
+                                             op_ref: &ClearncMillingOp,
+                                             tool_dia: f64| {
+                if !use_multi_stage {
+                    return;
+                }
+                let active_clamps = if stg <= 1 {
+                    &stage1_clamps
+                } else {
+                    &stage2_clamps
+                };
+                if !op_overlaps_stage_clamps(op_ref, tool_dia, active_clamps, setup.stock_size_mm) {
                     ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
                 }
             };
@@ -2243,7 +3844,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 ob.speed_rpm(*rpm as f64)
                                     .feed_mm_min(*feed_mm_min);
                                 emit_coolant(ob, coolant);
-                                maybe_attach_stage(ob, current_stage);
+                                maybe_attach_stage_for_op(ob, current_stage, op, dia);
                             });
                         });
                     }
@@ -2362,7 +3963,18 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     inames.iter().map(String::as_str).collect();
                                 ob.islands(&refs);
                             }
-                            maybe_attach_stage(ob, current_stage);
+                            if setup.index == first_part_setup_idx
+                                && plan.setups.len() > 1
+                                && !tagged_op1_pocket
+                                && matches!(
+                                    action,
+                                    crate::clearnc_compact::CompactOpAction::EmitNormal { .. }
+                                )
+                            {
+                                tagged_op1_pocket = true;
+                                ob.field("datum_tag", expr::str("D_POCKET_1"));
+                            }
+                            maybe_attach_stage_for_op(ob, current_stage, op, dia);
                         };
                         if let crate::clearnc_compact::CompactOpAction::EmitPatternApply {
                             macro_name,
@@ -2497,7 +4109,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 if let Some(cm) = comp_mode.as_deref() {
                                     ob.field("comp_mode", expr::ident(cm));
                                 }
-                                maybe_attach_stage(ob, current_stage);
+                                let tm_dia = plan
+                                    .tools
+                                    .iter()
+                                    .find(|t| t.key == *tool)
+                                    .map(|t| t.dia_mm)
+                                    .unwrap_or(10.0);
+                                maybe_attach_stage_for_op(ob, current_stage, op, tm_dia);
                             });
                         });
                     }
@@ -2540,14 +4158,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         };
                         let tspec = plan.tools.iter().find(|t| t.key == *tool);
                         let dia = tspec.map(|t| t.dia_mm).unwrap_or(10.0);
-                        let tag_outer = setup.index == first_part_setup_idx
-                            && side == "outside"
-                            && !tagged_op1_outer
-                            && plan.setups.len() > 1;
-                        if tag_outer {
-                            tagged_op1_outer = true;
-                            op1_published_outer = true;
-                        }
+                        let op_datum_tag: Option<&str> = if setup.index == first_part_setup_idx {
+                            datum_ref_plan.op1_tags.get(&op_idx).map(String::as_str)
+                        } else {
+                            None
+                        };
                         let supports_multi_tool = clearnc_op_supports_field(op_name, "tools");
                         let supports_strategy = clearnc_op_supports_field(op_name, "strategy");
                         let fill_profile_op = |ob: &mut clearnc::builder::OpBuilder| {
@@ -2606,10 +4221,10 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             ob.speed_rpm(*rpm as f64)
                                 .feed_mm_min(*feed_mm_min);
                             emit_coolant(ob, coolant);
-                            if tag_outer {
-                                ob.field("datum_tag", expr::str("op1_outer_profile"));
+                            if let Some(dtag) = op_datum_tag {
+                                ob.field("datum_tag", expr::str(dtag));
                             }
-                            maybe_attach_stage(ob, current_stage);
+                            maybe_attach_stage_for_op(ob, current_stage, op, dia);
                         };
                         if let crate::clearnc_compact::CompactOpAction::EmitPatternApply {
                             macro_name,
@@ -2686,7 +4301,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 ob.speed_rpm(*rpm as f64)
                                     .feed_mm_min(*feed_mm_min);
                                 emit_coolant(ob, coolant);
-                                maybe_attach_stage(ob, current_stage);
+                                let slot_dia = plan
+                                    .tools
+                                    .iter()
+                                    .find(|t| t.key == *tool)
+                                    .map(|t| t.dia_mm)
+                                    .unwrap_or(10.0);
+                                maybe_attach_stage_for_op(ob, current_stage, op, slot_dia);
                             });
                         });
                     }
@@ -2853,14 +4474,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             (*rpm as f64, *feed_mm_min, *peck_mm)
                         };
 
-                        let tag_drill = setup.index == first_part_setup_idx
-                            && op_kind == "drill"
-                            && !tagged_op1_drill
-                            && plan.setups.len() > 1;
-                        if tag_drill {
-                            tagged_op1_drill = true;
-                            op1_published_holes = true;
-                        }
+                        let op_datum_tag: Option<&str> = if setup.index == first_part_setup_idx {
+                            datum_ref_plan.op1_tags.get(&op_idx).map(String::as_str)
+                        } else {
+                            None
+                        };
                         // ClearNC `mill_3axis` uses `spot_drill` for center_drill tools
                         let emit_op_kind = if op_kind == "center_drill" {
                             "spot_drill"
@@ -2898,8 +4516,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 } else if points.len() >= 2 {
                                     ob.field("order", expr::ident("auto"));
                                 }
-                                if tag_drill {
-                                    ob.field("datum_tag", expr::str("op1_datum_holes"));
+                                if let Some(dtag) = op_datum_tag {
+                                    ob.field("datum_tag", expr::str(dtag));
                                 }
                                 if emit_op_kind == "drill" {
                                     let tool_uses_full_dia = tspec
@@ -2920,7 +4538,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         ob.field("through", expr::bool(is_through));
                                     }
                                 }
-                                maybe_attach_stage(ob, current_stage);
+                                maybe_attach_stage_for_op(ob, current_stage, op, t_dia);
                             });
                             if let Some(dw) = dwell_s.filter(|&d| d > 0.0) {
                                 st.op("dwell", |ob| {
@@ -2956,6 +4574,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         } else {
                             "circle_mill"
                         };
+                        let op_datum_tag: Option<&str> = if setup.index == first_part_setup_idx {
+                            datum_ref_plan.op1_tags.get(&op_idx).map(String::as_str)
+                        } else {
+                            None
+                        };
                         sb.step(format!("S{n} - Circle Mill (D{dia_mm:.1})"), None, |st| {
                             st.op(emit_kind, |ob| {
                                 ob.tool(tool);
@@ -2981,7 +4604,10 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 } else if points.len() >= 2 {
                                     ob.field("order", expr::ident("auto"));
                                 }
-                                maybe_attach_stage(ob, current_stage);
+                                if let Some(dtag) = op_datum_tag {
+                                    ob.field("datum_tag", expr::str(dtag));
+                                }
+                                maybe_attach_stage_for_op(ob, current_stage, op, *dia_mm);
                             });
                         });
                     }
@@ -3023,7 +4649,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             ob.speed_rpm(*rpm as f64)
                                 .feed_mm_min(*feed_mm_min);
                             emit_coolant(ob, coolant);
-                            maybe_attach_stage(ob, current_stage);
+                            let eb_dia = plan
+                                .tools
+                                .iter()
+                                .find(|t| t.key == *tool)
+                                .map(|t| t.dia_mm)
+                                .unwrap_or(10.0);
+                            maybe_attach_stage_for_op(ob, current_stage, op, eb_dia);
                         };
                         if let crate::clearnc_compact::CompactOpAction::EmitPatternApply {
                             macro_name,
