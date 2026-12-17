@@ -159,6 +159,7 @@ fn make_base_plan(
         pattern_hints: Vec::new(),
         pattern_groups: Vec::new(),
         op1_transform: None,
+        delegate_cutting_params: false,
     }
 }
 
@@ -1101,9 +1102,17 @@ fn mirrored_pockets_with_rest_pockets_collapse_when_identical_and_stay_separate_
     let plan_mismatch = make_base_plan("REST_MISMATCH", [140.0, 80.0, 22.0], tools.clone(), vec![setup_mismatch]);
     let ast_mismatch = build_milling_clearnc_ast(&plan_mismatch);
     assert_eq!(ast_mismatch.contours.len(), 2, "mismatched rest_pockets must keep 2 individual contours!");
-    assert_eq!(ast_mismatch.setups[0].steps.len(), 4, "must NOT double-expand mismatched rest_pockets!");
+    assert_eq!(
+        ast_mismatch.setups[0].steps.len(),
+        3,
+        "2 identical pockets coalesce into 1 multi-contour list while 2 mismatched rest_pockets stay separate!"
+    );
     let src_mismatch = render_milling_clearnc(&plan_mismatch);
     assert!(!src_mismatch.contains("mirror:"), "must not mirror contour when rest_pockets differ:\n{src_mismatch}");
+    assert!(
+        src_mismatch.contains("boundary: [pocket_1, pocket_2]"),
+        "expected native multi-contour list on unmirrored pockets:\n{src_mismatch}"
+    );
     let parsed_mm = clearnc::parse(&src_mismatch).expect("parse mismatch");
     let mut rep_mm = clearnc::ValidationReport::default();
     let exp_mm = clearnc::expander::expand_program(&parsed_mm, &mut rep_mm);
@@ -1143,4 +1152,109 @@ fn mirrored_pockets_with_rest_pockets_collapse_when_identical_and_stay_separate_
     assert!(rep_mu.diagnostics.is_empty(), "{:?}", rep_mu.diagnostics);
     let total_mu: usize = exp_mu.setups[0].steps.iter().map(|s| s.ops.len()).sum();
     assert_eq!(total_mu, 6, "must expand to exact 2 pockets + 4 rest_pockets");
+}
+
+#[test]
+fn non_mirrored_identical_pockets_profiles_and_edge_breaks_coalesce_to_native_multi_contour_lists() {
+    let tools = vec![
+        make_tool(1, "em10", "flat_end_mill", 10.0, 22.0, 35.0),
+        make_tool(2, "ch10", "chamfer_mill", 10.0, 12.0, 35.0),
+    ];
+    // Asymmetric (non-mirrored) pockets + bosses + edge breaks with identical params in Setup 1.
+    let mk_pocket = |cx: f64, cy: f64, w: f64, h: f64| ClearncMillingOp::PolygonPocket {
+        tool: "em10".to_string(),
+        tools: None,
+        tools_auto: false,
+        optimize: None,
+        finish: None,
+        rpm: 8000,
+        feed_mm_min: 1200.0,
+        plunge_feed_mm_min: 300.0,
+        z_start: 0.0,
+        z_end: -8.0,
+        step_down_mm: 2.0,
+        step_over_mm: 4.5,
+        contour: rect_ccw(cx, cy, w, h),
+        islands: Vec::new(),
+        strategy: None,
+        open_sides: None,
+        leave_wall_mm: None,
+        leave_floor_mm: None,
+        micro_lift_mm: None,
+        max_engagement_pct: None,
+        chip_thinning: None,
+        coolant: "flood".to_string(),
+    };
+    let mk_boss = |cx: f64, cy: f64, w: f64, h: f64| ClearncMillingOp::PolygonProfile {
+        tool: "em10".to_string(),
+        tools: None,
+        tools_auto: false,
+        optimize: None,
+        finish: None,
+        rpm: 8000,
+        feed_mm_min: 1200.0,
+        plunge_feed_mm_min: 300.0,
+        z_start: 0.0,
+        z_end: -5.0,
+        step_down_mm: 2.5,
+        step_over_mm: None,
+        leave_wall_mm: None,
+        sides: None,
+        strategy: None,
+        prev_tool: None,
+        prev_tool_dia_mm: None,
+        side: "outside".to_string(),
+        contour: rect_ccw(cx, cy, w, h),
+        coolant: "flood".to_string(),
+    };
+    let mk_eb = |cx: f64, cy: f64, w: f64, h: f64| ClearncMillingOp::EdgeBreak {
+        tool: "ch10".to_string(),
+        rpm: 8000,
+        feed_mm_min: 1000.0,
+        side: "inside".to_string(),
+        z_top: 0.0,
+        size_mm: 0.5,
+        floor_z_mm: Some(-8.0),
+        tip_offset_mm: Some(0.5),
+        contour: rect_ccw(cx, cy, w, h),
+        coolant: "flood".to_string(),
+    };
+
+    let setup = ClearncMillingSetup {
+        index: 0,
+        title: "Op 1 - Multi Contour Coalesce".to_string(),
+        tool_axis_name: "+Z".to_string(),
+        stock_size_mm: [180.0, 100.0, 22.0],
+        workholding: vise_workholding(180.0, 100.0, 22.0, "G54"),
+        safety: default_safety(),
+        operations: vec![
+            // Two asymmetric pockets (cannot mirror or grid)
+            mk_pocket(-55.0, -10.0, 28.0, 24.0),
+            mk_pocket(20.0, 12.0, 34.0, 22.0),
+            // Two asymmetric edge breaks on those pockets
+            mk_eb(-55.0, -10.0, 28.0, 24.0),
+            mk_eb(20.0, 12.0, 34.0, 22.0),
+            // Two asymmetric sibling bosses (profile_outside multi-contour -> sibling-boss keep-out!)
+            mk_boss(-40.0, 25.0, 24.0, 18.0),
+            mk_boss(52.0, -18.0, 26.0, 20.0),
+        ],
+        is_soft_jaw_setup: false,
+        from_setup: None,
+        flip_mode: None,
+        z_zero: None,
+        datum_corner: None,
+    };
+
+    let plan = make_base_plan("MULTI_CONTOUR_V0275", [180.0, 100.0, 22.0], tools, vec![setup]);
+    let ast = build_milling_clearnc_ast(&plan);
+    assert_eq!(
+        ast.setups[0].steps.len(),
+        3,
+        "6 ops (2 pockets + 2 edge_breaks + 2 bosses) must coalesce into 3 native multi-contour ops!"
+    );
+    let src = render_milling_clearnc(&plan);
+    assert!(src.contains("boundary: [pocket_1, pocket_2]"), "expected multi-contour pocket boundary list:\n{src}");
+    assert!(src.contains("contour: [pocket_1, pocket_2]"), "expected multi-contour edge_break contour list:\n{src}");
+    assert!(src.contains("contour: [outer_profile, outer_profile_2]"), "expected multi-contour profile_outside list:\n{src}");
+    assert_compiles_cleanly(&plan, &src, "native multi-contour list coalescing");
 }

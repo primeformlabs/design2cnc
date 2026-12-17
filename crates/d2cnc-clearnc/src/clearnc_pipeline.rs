@@ -1996,15 +1996,16 @@ setup "Op 1 - Top" (axis: +Z) {
             &json!({ "material": { "grade": "EN8" } }),
             "WARN_PROP_TEST",
         )
-        .expect("translate tube bar-pull plan");
+        .expect("translate native tube bar-pull plan");
         assert!(
-            plan.warnings.iter().any(|w| w.contains("remaining_stock")),
-            "expected tubular bar-pull guard warning in plan.warnings: {:?}",
+            plan.warnings.is_empty(),
+            "native tube + remaining_stock on ClearNC v0.27.5 must emit zero warnings: {:?}",
             plan.warnings
         );
-        // Also test deduplication when identical notice appears twice
-        let first_warn = plan.warnings[0].clone();
-        plan.warnings.push(first_warn);
+        // Verify plan.warnings propagation & deduplication into CompileOutcome and API JSON.
+        let sample_warn = "Floating-holder G32 tap lowered to rigid G84 tap cycle".to_string();
+        plan.warnings.push(sample_warn.clone());
+        plan.warnings.push(sample_warn.clone());
 
         let outcome = compile_lathe_plan_with_config(
             &plan,
@@ -2021,10 +2022,10 @@ setup "Op 1 - Top" (axis: +Z) {
         assert_eq!(
             outcome.warnings.len(),
             1,
-            "expected deduplicated tubular bar-pull warning in outcome.warnings: {:?}",
+            "expected deduplicated warning in outcome.warnings: {:?}",
             outcome.warnings
         );
-        assert!(outcome.warnings[0].contains("remaining_stock"));
+        assert!(outcome.warnings[0].contains("G32"));
         assert!(outcome.warning_count >= 1);
         let api = outcome.to_api_json();
         assert_eq!(

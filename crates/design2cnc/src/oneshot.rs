@@ -857,6 +857,10 @@ fn run_milling_oneshot(
             }
         }
     }
+    warnings.extend(collect_finished_part_check_warnings(
+        &planned.program,
+        &planned.posted,
+    ));
 
     let cad_mesh = if req.include_cad_mesh {
         let (frame, conv) = if plan.op1_transform.is_some() {
@@ -1063,6 +1067,77 @@ fn run_milling_oneshot(
     }
 }
 
+/// Inspect milling's finished-part geometric verification (`finished_part_check` /
+/// `program_check.stock_vs_step` / `posted.checks.stock_vs_step`) and surface clear,
+/// actionable warnings whenever it reports `not_checked`, `fail`, or `0 faces` checked.
+pub(crate) fn collect_finished_part_check_warnings(program: &Value, posted: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let check = program
+        .get("finished_part_check")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            program
+                .get("program_check")
+                .and_then(|pc| pc.get("stock_vs_step"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| {
+            posted
+                .get("checks")
+                .and_then(|c| c.get("stock_vs_step"))
+                .filter(|v| v.is_object())
+        });
+    let Some(check_obj) = check else {
+        return warnings;
+    };
+
+    let result_str = check_obj
+        .get("result")
+        .or_else(|| check_obj.get("status"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let reason = check_obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match result_str.as_str() {
+        "not_checked" => {
+            let detail = reason.unwrap_or("finished-part geometric comparison did not run");
+            warnings.push(format!(
+                "Finished-part check was not_checked: {detail}. Verify stock alignment, toolpaths, and ClearNC simulation before cutting."
+            ));
+        }
+        "fail" | "failed" => {
+            let detail = reason.unwrap_or("finished-part geometric comparison detected gouge or uncut material");
+            warnings.push(format!(
+                "Finished-part check failed: {detail}. Inspect toolpaths and simulated geometry before running on machine."
+            ));
+        }
+        _ => {}
+    }
+
+    let faces_checked = check_obj
+        .get("faces")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            check_obj
+                .get("left")
+                .and_then(|l| l.get("faces"))
+                .and_then(Value::as_u64)
+        });
+    if faces_checked == Some(0) && result_str != "not_checked" {
+        warnings.push(
+            "Finished-part check inspected 0 faces (no machined STEP faces matched the program record); verify finished geometry with ClearNC simulation."
+                .to_string(),
+        );
+    }
+
+    warnings
+}
+
 /// Evaluate raw STEP bytes + UTF-8 JSON [`StepToNcRequest`] into UTF-8 JSON [`StepToNcResult`].
 pub fn eval_step_to_nc_bytes(step_bytes: &[u8], req_json: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let req: StepToNcRequest = if req_json.is_empty() {
@@ -1197,6 +1272,128 @@ mod tests {
             res.certification.as_ref().is_some_and(|c| c.ok),
             "expected certification ok: {:?}",
             res.certification
+        );
+    }
+
+    #[test]
+    fn finished_part_check_warnings_surface_not_checked_fail_and_zero_faces() {
+        // 1. not_checked via program_check.stock_vs_step
+        let w_nc = collect_finished_part_check_warnings(
+            &json!({
+                "program_check": {
+                    "stock_vs_step": {
+                        "result": "not_checked",
+                        "reason": "The part solid is not inside the stock of the milling plan."
+                    }
+                }
+            }),
+            &json!({}),
+        );
+        assert_eq!(w_nc.len(), 1, "expected 1 warning for not_checked: {w_nc:?}");
+        assert!(w_nc[0].contains("not_checked") && w_nc[0].contains("not inside the stock"));
+
+        // 2. fail via finished_part_check
+        let w_fail = collect_finished_part_check_warnings(
+            &json!({
+                "finished_part_check": {
+                    "result": "fail",
+                    "reason": "Material stays on face F12 (42 points more than 0.2 mm from a cut)."
+                }
+            }),
+            &json!({}),
+        );
+        assert_eq!(w_fail.len(), 1, "expected 1 warning for fail: {w_fail:?}");
+        assert!(w_fail[0].contains("failed") && w_fail[0].contains("face F12"));
+
+        // 3. pass with 0 faces checked via posted.checks.stock_vs_step
+        let w_zero = collect_finished_part_check_warnings(
+            &json!({}),
+            &json!({
+                "checks": {
+                    "stock_vs_step": {
+                        "result": "pass",
+                        "left": { "faces": 0, "points": 0 }
+                    }
+                }
+            }),
+        );
+        assert_eq!(w_zero.len(), 1, "expected 1 warning for 0 faces: {w_zero:?}");
+        assert!(w_zero[0].contains("0 faces"));
+
+        // 4. Clean pass with >0 faces produces zero warnings
+        let w_ok = collect_finished_part_check_warnings(
+            &json!({
+                "program_check": {
+                    "stock_vs_step": {
+                        "result": "pass",
+                        "left": { "faces": 18, "points": 0 }
+                    }
+                }
+            }),
+            &json!({}),
+        );
+        assert!(w_ok.is_empty(), "expected zero warnings on clean pass: {w_ok:?}");
+    }
+
+    #[test]
+    fn oneshot_lathe_accepts_clearnc_studio_11_station_starter_turret() {
+        // Reproduces ClearNC Studio's Metric CNC Lathe Starter Turret (`tool_number: 1..11`)
+        // which previously failed with `invalid_request: CAM turret station numbers must be unique
+        // integers within the machine turret range` when `machine.turret.stations` defaulted to 8.
+        let studio_starter_turret = vec![
+            json!({ "tool_number": 1,  "assembly_id": "OD-CNMG",  "name": "OD Rough CNMG 120408", "type": "od_turn", "nose_rad": 0.8 }),
+            json!({ "tool_number": 2,  "assembly_id": "OD-DNMG",  "name": "OD Finish DNMG 110404", "type": "od_turn", "nose_rad": 0.4 }),
+            json!({ "tool_number": 3,  "assembly_id": "OD-VNMG",  "name": "OD Profile VNMG 160404", "type": "od_turn", "nose_rad": 0.4 }),
+            json!({ "tool_number": 4,  "assembly_id": "ID-CCMT",  "name": "ID Boring Bar S16Q-SCLCR09", "type": "id_bore", "nose_rad": 0.4 }),
+            json!({ "tool_number": 5,  "assembly_id": "GROOVE-3", "name": "OD Groove 3mm", "type": "od_groove", "blade_width_mm": 3.0 }),
+            json!({ "tool_number": 6,  "assembly_id": "THR-EXT",  "name": "OD Thread 60deg", "type": "od_thread" }),
+            json!({ "tool_number": 7,  "assembly_id": "CD-3",     "name": "Center Drill #3", "type": "center_drill", "dia_mm": 3.15 }),
+            json!({ "tool_number": 8,  "assembly_id": "DR-10",    "name": "Twist Drill 10mm", "type": "twist_drill", "dia_mm": 10.0 }),
+            json!({ "tool_number": 9,  "assembly_id": "TAP-M10",  "name": "Rigid Tap M10x1.5", "type": "tap", "dia_mm": 10.0 }),
+            json!({ "tool_number": 10, "assembly_id": "PART-3",   "name": "Part-Off Blade 3mm", "type": "part_off", "blade_width_mm": 3.0 }),
+            json!({ "tool_number": 11, "assembly_id": "UDR-16",   "name": "Indexable U-Drill 16mm", "type": "u_drill", "dia_mm": 16.0 }),
+        ];
+
+        // 1. Verify `build_lathe_request` explicitly sets `machine.turret.stations >= 12`.
+        let req_map = build_lathe_request(&PresetOverrides {
+            material_family: Some("steel"),
+            material_grade: Some("EN8"),
+            controller: Some("syntec_22ta"),
+            tools: Some(&studio_starter_turret),
+            ..Default::default()
+        });
+        let turret_stations = req_map
+            .get("machine")
+            .and_then(|m| m.get("turret"))
+            .and_then(|t| t.get("stations"))
+            .and_then(Value::as_i64);
+        assert!(
+            turret_stations.is_some_and(|n| n >= 12),
+            "expected machine.turret.stations >= 12, got {turret_stations:?}"
+        );
+
+        // 2. Verify full `step_to_nc` succeeds cleanly with zero errors on `stepped_shaft_20_14.step`.
+        let step_bytes = std::fs::read(examples_dir().join("stepped_shaft_20_14.step"))
+            .expect("read stepped_shaft_20_14.step");
+        let res = step_to_nc(
+            &step_bytes,
+            &StepToNcRequest {
+                part_name: Some("studio_starter_turret_shaft".into()),
+                material_family: Some("steel".into()),
+                material_grade: Some("EN8".into()),
+                controller: Some("syntec_22ta".into()),
+                tools: Some(studio_starter_turret),
+                strict_owned_tools: false,
+                lathe_purpose: Some("quote".into()),
+                ..Default::default()
+            },
+        )
+        .expect("lathe oneshot with Studio 11-station starter turret");
+        assert!(
+            res.ok && res.errors.is_empty(),
+            "expected Studio 11-station starter turret to succeed with 0 errors, got ok={} errors={:?}",
+            res.ok,
+            res.errors
         );
     }
 }

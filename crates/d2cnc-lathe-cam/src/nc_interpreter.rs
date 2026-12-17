@@ -1221,6 +1221,15 @@ pub fn execute_program(
             }
             continue;
         }
+        if syntec && gs.contains(&52.0) {
+            // Local coordinate system shift (`G52 Z<shift>` / `G52 Z0`, e.g. multi-part bar-pull `z_shift: auto`).
+            if w.keys().any(|k| !matches!(k.as_str(), "N" | "G" | "X" | "Z")) {
+                return Err(ScError::ValueError(
+                    "G52 local shift allows only X/Z coordinate words".to_string(),
+                ));
+            }
+            continue;
+        }
         if w.contains_key("S") {
             rpm = one(w, "S", None);
             speed_value = rpm;

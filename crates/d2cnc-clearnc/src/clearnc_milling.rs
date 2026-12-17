@@ -69,6 +69,10 @@ fn default_coolant_flood() -> String {
     "flood".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// One typed operation lowered from a real D2O milling toolpath.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -204,6 +208,12 @@ pub enum ClearncMillingOp {
     },
     Slot {
         tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<String>>,
+        #[serde(default)]
+        tools_auto: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        optimize: Option<String>,
         rpm: u32,
         feed_mm_min: f64,
         z_start: f64,
@@ -219,6 +229,10 @@ pub enum ClearncMillingOp {
         width_mm: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_drill_tip_z_mm: Option<f64>,
+        #[serde(default)]
+        is_closed_slot: bool,
         #[serde(default = "default_coolant_flood")]
         coolant: String,
     },
@@ -258,6 +272,16 @@ pub enum ClearncMillingOp {
         /// `"circle_mill"` or `"bore"`.
         op_kind: String,
         tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<String>>,
+        #[serde(default)]
+        tools_auto: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        optimize: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_drill_tip_z_mm: Option<f64>,
         rpm: u32,
         feed_mm_min: f64,
         dia_mm: f64,
@@ -442,6 +466,11 @@ pub struct MillingClearncPlan {
     /// datum space (`p_op1 = R * p_part + t`, rows `[r0, r1, r2, t]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op1_transform: Option<[[f64; 4]; 3]>,
+    /// When `true` (default), omit planner-default `speed`, `feed`, `step_down`, and `step_over`
+    /// on native milling ops so ClearNC v0.27.5 `auto_params` acts as the single source of truth
+    /// for deflection-coupled cutting physics and even Z-levels.
+    #[serde(default = "default_true")]
+    pub delegate_cutting_params: bool,
 }
 
 enum SetupInput {
@@ -691,10 +720,6 @@ pub fn translate_milling_program(
         .iter()
         .enumerate()
         .map(|(i, t)| (t.catalog_id.clone(), i))
-        .collect();
-    let tooling_map: BTreeMap<String, usize> = tool_offsets
-        .iter()
-        .map(|(k, off)| (k.clone(), off.tool_number))
         .collect();
 
     let posted_setups = posted
@@ -1289,6 +1314,26 @@ pub fn translate_milling_program(
         }
     }
 
+    // Enrich helical bores (#83) and narrow closed slots (#84) with matching owned pilot/spot
+    // drills from `state`'s shop crib so ClearNC v0.27.5's `multi_tool_planner` automatically
+    // dispatches drill-then-enlarge and open-air slot entry pilots.
+    enrich_bores_and_slots_with_crib_drills(&mut setups, &mut tools, &mut tool_offsets, state);
+    let tooling_map: BTreeMap<String, usize> = tool_offsets
+        .iter()
+        .map(|(k, off)| (k.clone(), off.tool_number))
+        .collect();
+
+    let preserve_cutting_params = program
+        .get("preserve_cutting_params")
+        .or_else(|| state.get("values").and_then(|v| v.get("preserve_cutting_params")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delegate_cutting_params = program
+        .get("delegate_cutting_params")
+        .or_else(|| state.get("values").and_then(|v| v.get("delegate_cutting_params")))
+        .and_then(Value::as_bool)
+        .unwrap_or(!preserve_cutting_params);
+
     let pattern_hints = mfg_bridge
         .map(describe_pattern_hints)
         .unwrap_or_default();
@@ -1310,6 +1355,7 @@ pub fn translate_milling_program(
         pattern_hints,
         pattern_groups,
         op1_transform,
+        delegate_cutting_params,
     })
 }
 
@@ -2487,6 +2533,11 @@ fn split_op1_datum_holes(
             ClearncMillingOp::CircleMill {
                 op_kind,
                 tool,
+                tools,
+                tools_auto,
+                optimize,
+                finish,
+                max_drill_tip_z_mm,
                 rpm,
                 feed_mm_min,
                 dia_mm,
@@ -2507,6 +2558,11 @@ fn split_op1_datum_holes(
                         new_ops.push(ClearncMillingOp::CircleMill {
                             op_kind: op_kind.clone(),
                             tool: tool.clone(),
+                            tools: tools.clone(),
+                            tools_auto,
+                            optimize: optimize.clone(),
+                            finish,
+                            max_drill_tip_z_mm,
                             rpm,
                             feed_mm_min,
                             dia_mm,
@@ -2532,6 +2588,11 @@ fn split_op1_datum_holes(
                     new_ops.push(ClearncMillingOp::CircleMill {
                         op_kind,
                         tool,
+                        tools,
+                        tools_auto,
+                        optimize,
+                        finish,
+                        max_drill_tip_z_mm,
                         rpm,
                         feed_mm_min,
                         dia_mm,
@@ -3712,6 +3773,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             }
 
             let is_stainless = is_stainless_material_name(&plan.material);
+            let delegate = plan.delegate_cutting_params;
             let mut drilled_xy_max_dia: Vec<(f64, f64, f64)> = Vec::new();
             let mut tagged_op1_pocket = false;
             let mut current_stage = 1usize;
@@ -3835,14 +3897,16 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.boundary(cn);
                                 }
                                 ob.field("from_z", expr::mm(*z_start))
-                                    .field("to_z", expr::mm(*z_end))
-                                    .step_down(*step_down_mm)
-                                    .step_over_pct(pct);
+                                    .field("to_z", expr::mm(*z_end));
+                                if !delegate {
+                                    ob.step_down(*step_down_mm).step_over_pct(pct);
+                                }
                                 if let Some(strat) = strategy.as_deref() {
                                     ob.field("strategy", expr::ident(strat));
                                 }
-                                ob.speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                if !delegate {
+                                    ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 maybe_attach_stage_for_op(ob, current_stage, op, dia);
                             });
@@ -3871,11 +3935,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         coolant,
                         ..
                     } => {
-                        let (cname, inames) = match action {
+                        let (cname, multi_cnames, inames) = match action {
                             crate::clearnc_compact::CompactOpAction::EmitNormal {
                                 contour_name,
                                 island_names,
-                            } => (contour_name.clone().unwrap_or_default(), island_names.clone()),
+                            } => (contour_name.clone().unwrap_or_default(), Vec::new(), island_names.clone()),
                             crate::clearnc_compact::CompactOpAction::EmitMirrored {
                                 contour_name,
                                 ..
@@ -3883,7 +3947,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             | crate::clearnc_compact::CompactOpAction::EmitPatternApply {
                                 contour_name,
                                 ..
-                            } => (contour_name.clone(), Vec::new()),
+                            } => (contour_name.clone(), Vec::new(), Vec::new()),
+                            crate::clearnc_compact::CompactOpAction::EmitMultiContour {
+                                contour_names,
+                                ..
+                            } => (String::new(), contour_names.clone(), Vec::new()),
                             crate::clearnc_compact::CompactOpAction::Absorbed => unreachable!(),
                         };
                         let tspec = plan.tools.iter().find(|t| t.key == *tool);
@@ -3899,6 +3967,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             format!("S{n} - Pocket")
                         };
                         let supports_multi_tool = clearnc_op_supports_field("pocket", "tools");
+                        let is_mt_op = supports_multi_tool
+                            && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
                         let fill_pocket_op = |ob: &mut clearnc::builder::OpBuilder| {
                             if supports_multi_tool && *tools_auto {
                                 ob.field("tools", expr::ident("auto"));
@@ -3923,13 +3993,19 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.field("finish", expr::bool(fin));
                                 }
                             }
-                            ob.boundary(&cname)
-                                .z_top(*z_start)
-                                .z_bottom(*z_end)
-                                .step_down(*step_down_mm)
-                                .step_over_pct(pct)
-                                .speed_rpm(*rpm as f64)
-                                .feed_mm_min(*feed_mm_min);
+                            if multi_cnames.len() >= 2 {
+                                let c_exprs = multi_cnames.iter().map(expr::ident).collect();
+                                ob.field("boundary", expr::list(c_exprs));
+                            } else {
+                                ob.boundary(&cname);
+                            }
+                            ob.z_top(*z_start).z_bottom(*z_end);
+                            if !delegate && !is_mt_op {
+                                ob.step_down(*step_down_mm)
+                                    .step_over_pct(pct)
+                                    .speed_rpm(*rpm as f64)
+                                    .feed_mm_min(*feed_mm_min);
+                            }
                             emit_coolant(ob, coolant);
                             if *plunge_feed_mm_min > 0.0 {
                                 ob.field("plunge_feed", expr::mm_min(*plunge_feed_mm_min));
@@ -4051,12 +4127,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 if let Some(pd) = prev_tool_dia_mm.filter(|&v| v > dia + 0.05) {
                                     ob.field("prev_tool_dia", expr::mm(round3(pd)));
                                 }
-                                ob.z_top(*z_start)
-                                    .z_bottom(*z_end)
-                                    .step_down(*step_down_mm)
-                                    .step_over_pct(pct)
-                                    .speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                ob.z_top(*z_start).z_bottom(*z_end);
+                                if !delegate {
+                                    ob.step_down(*step_down_mm)
+                                        .step_over_pct(pct)
+                                        .speed_rpm(*rpm as f64)
+                                        .feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 if let Some(lw) = leave_wall_mm.filter(|&v| v >= 0.0) {
                                     ob.field("leave_wall", expr::mm(lw));
@@ -4093,9 +4170,10 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     .depth(*depth_mm)
                                     .field("side", expr::ident(side))
                                     .field("hand", expr::ident(hand))
-                                    .field("direction", expr::ident(direction))
-                                    .speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                    .field("direction", expr::ident(direction));
+                                if !delegate {
+                                    ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 if points.len() >= 2 {
                                     ob.field("order", expr::ident("auto"));
@@ -4140,15 +4218,19 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         coolant,
                         ..
                     } => {
-                        let cname = match action {
+                        let (cname, multi_cnames) = match action {
                             crate::clearnc_compact::CompactOpAction::EmitNormal { contour_name, .. } => {
-                                contour_name.clone().unwrap_or_default()
+                                (contour_name.clone().unwrap_or_default(), Vec::new())
                             }
                             crate::clearnc_compact::CompactOpAction::EmitMirrored { contour_name, .. }
                             | crate::clearnc_compact::CompactOpAction::EmitPatternApply {
                                 contour_name,
                                 ..
-                            } => contour_name.clone(),
+                            } => (contour_name.clone(), Vec::new()),
+                            crate::clearnc_compact::CompactOpAction::EmitMultiContour {
+                                contour_names,
+                                ..
+                            } => (String::new(), contour_names.clone()),
                             crate::clearnc_compact::CompactOpAction::Absorbed => unreachable!(),
                         };
                         let op_name = if side == "inside" {
@@ -4165,6 +4247,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         };
                         let supports_multi_tool = clearnc_op_supports_field(op_name, "tools");
                         let supports_strategy = clearnc_op_supports_field(op_name, "strategy");
+                        let is_mt_op = supports_multi_tool
+                            && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
                         let fill_profile_op = |ob: &mut clearnc::builder::OpBuilder| {
                             if supports_multi_tool && *tools_auto {
                                 ob.field("tools", expr::ident("auto"));
@@ -4189,13 +4273,19 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.field("finish", expr::bool(fin));
                                 }
                             }
-                            ob.contour(&cname)
-                                .z_top(*z_start)
-                                .z_bottom(*z_end)
-                                .step_down(*step_down_mm);
-                            if let Some(so_mm) = step_over_mm.filter(|&v| v > 0.05) {
-                                let pct = round3(((so_mm / dia.max(1.0)) * 100.0).clamp(5.0, 90.0));
-                                ob.step_over_pct(pct);
+                            if multi_cnames.len() >= 2 {
+                                let c_exprs = multi_cnames.iter().map(expr::ident).collect();
+                                ob.field("contour", expr::list(c_exprs));
+                            } else {
+                                ob.contour(&cname);
+                            }
+                            ob.z_top(*z_start).z_bottom(*z_end);
+                            if !delegate && !is_mt_op {
+                                ob.step_down(*step_down_mm);
+                                if let Some(so_mm) = step_over_mm.filter(|&v| v > 0.05) {
+                                    let pct = round3(((so_mm / dia.max(1.0)) * 100.0).clamp(5.0, 90.0));
+                                    ob.step_over_pct(pct);
+                                }
                             }
                             if let Some(lw) = leave_wall_mm.filter(|&v| v > 0.0) {
                                 ob.field("leave_wall", expr::mm(round3(lw)));
@@ -4218,8 +4308,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.field("strategy", expr::ident(strat));
                                 }
                             }
-                            ob.speed_rpm(*rpm as f64)
-                                .feed_mm_min(*feed_mm_min);
+                            if !delegate && !is_mt_op {
+                                ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                            }
                             emit_coolant(ob, coolant);
                             if let Some(dtag) = op_datum_tag {
                                 ob.field("datum_tag", expr::str(dtag));
@@ -4252,6 +4343,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     }
                     ClearncMillingOp::Slot {
                         tool,
+                        tools,
+                        tools_auto,
+                        optimize,
                         rpm,
                         feed_mm_min,
                         z_start,
@@ -4262,7 +4356,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         contour,
                         width_mm,
                         entry,
+                        max_drill_tip_z_mm,
                         coolant,
+                        ..
                     } => {
                         let cname_opt = contour.as_ref().and_then(|_| match action {
                             crate::clearnc_compact::CompactOpAction::EmitNormal { contour_name, .. } => {
@@ -4273,22 +4369,51 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             }
                             _ => None,
                         });
+                        let supports_multi_tool = clearnc_op_supports_field("slot", "tools");
+                        let is_mt_op = supports_multi_tool
+                            && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
                         sb.step(format!("S{n} - Slot"), None, |st| {
                             st.op("slot", |ob| {
-                                ob.tool(tool);
+                                if supports_multi_tool && *tools_auto {
+                                    ob.field("tools", expr::ident("auto"));
+                                } else if supports_multi_tool
+                                    && tools.as_ref().is_some_and(|ts| ts.len() >= 2)
+                                {
+                                    let t_exprs = tools
+                                        .as_ref()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|k| expr::ident(k))
+                                        .collect();
+                                    ob.field("tools", expr::list(t_exprs));
+                                } else {
+                                    ob.tool(tool);
+                                }
+                                if supports_multi_tool {
+                                    if let Some(opt) = optimize.as_deref() {
+                                        ob.field("optimize", expr::ident(opt));
+                                    }
+                                }
                                 if let (Some(p0), Some(p1)) = (*start_xy, *end_xy) {
                                     ob.field("path", expr::line_path((p0[0], p0[1]), (p1[0], p1[1])));
                                 } else if let Some(ref cn) = cname_opt {
                                     ob.contour(cn);
                                 }
-                                ob.z_top(*z_start)
-                                    .z_bottom(*z_end)
-                                    .step_down(*step_down_mm);
+                                ob.z_top(*z_start).z_bottom(*z_end);
+                                if !delegate && !is_mt_op {
+                                    ob.step_down(*step_down_mm);
+                                }
                                 if let Some(w) = width_mm.filter(|&v| v > 0.0) {
                                     ob.field("width", expr::mm(round3(w)));
                                 }
+                                if let Some(mdz) = max_drill_tip_z_mm.filter(|v| v.is_finite()) {
+                                    ob.field("max_drill_tip_z", expr::mm(round3(mdz)));
+                                }
                                 if let Some(ent) = entry.as_deref() {
                                     match ent {
+                                        "auto" => {
+                                            ob.field("entry", expr::ident("auto"));
+                                        }
                                         "plunge" => {
                                             ob.field("entry", expr::ident("plunge"));
                                         }
@@ -4298,8 +4423,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         _ => {}
                                     }
                                 }
-                                ob.speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                if !delegate && !is_mt_op {
+                                    ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 let slot_dia = plan
                                     .tools
@@ -4389,9 +4515,10 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                             ob.tool(&spot.key)
                                                 .at_points(&unspotted)
                                                 .z_top(*z_start)
-                                                .depth(spot_depth)
-                                                .speed_rpm(1100.0)
-                                                .feed_mm_min(110.0);
+                                                .depth(spot_depth);
+                                            if !delegate {
+                                                ob.speed_rpm(1100.0).feed_mm_min(110.0);
+                                            }
                                             emit_coolant(ob, coolant);
                                             maybe_attach_stage(ob, current_stage);
                                         });
@@ -4439,15 +4566,18 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         ob.tool(&pilot.key)
                                             .at_points(&unpiloted)
                                             .z_top(*z_start)
-                                            .depth(pilot_depth)
-                                            .speed_rpm(p_rpm)
-                                            .feed_mm_min(p_feed);
+                                            .depth(pilot_depth);
+                                        if !delegate {
+                                            ob.speed_rpm(p_rpm).feed_mm_min(p_feed);
+                                        }
                                         emit_coolant(ob, coolant);
                                         if pilot_full_dia {
                                             ob.field("depth_ref", expr::ident("tip"));
                                         }
-                                        if let Some(pk) = p_peck {
-                                            ob.peck(pk);
+                                        if !delegate {
+                                            if let Some(pk) = p_peck {
+                                                ob.peck(pk);
+                                            }
                                         }
                                         maybe_attach_stage(ob, current_stage);
                                     });
@@ -4508,8 +4638,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 } else {
                                     ob.depth(depth);
                                 }
-                                ob.speed_rpm(eff_rpm)
-                                    .feed_mm_min(eff_feed);
+                                if !delegate {
+                                    ob.speed_rpm(eff_rpm).feed_mm_min(eff_feed);
+                                }
                                 emit_coolant(ob, coolant);
                                 if let Some(ord) = order.as_deref() {
                                     ob.field("order", expr::ident(ord));
@@ -4526,10 +4657,12 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     if tool_uses_full_dia {
                                         ob.field("depth_ref", expr::ident("tip"));
                                     }
-                                    if let Some(peck) = eff_peck.filter(|&p| p > 0.0) {
-                                        ob.peck(peck);
-                                        if let Some(pm) = peck_mode.as_deref() {
-                                            ob.field("peck_mode", expr::ident(pm));
+                                    if !delegate || peck_mode.is_some() {
+                                        if let Some(peck) = eff_peck.filter(|&p| p > 0.0) {
+                                            ob.peck(peck);
+                                            if let Some(pm) = peck_mode.as_deref() {
+                                                ob.field("peck_mode", expr::ident(pm));
+                                            }
                                         }
                                     }
                                 }
@@ -4556,6 +4689,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     ClearncMillingOp::CircleMill {
                         op_kind,
                         tool,
+                        tools,
+                        tools_auto,
+                        optimize,
+                        finish,
+                        max_drill_tip_z_mm,
                         rpm,
                         feed_mm_min,
                         dia_mm,
@@ -4579,16 +4717,46 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         } else {
                             None
                         };
+                        let supports_multi_tool = clearnc_op_supports_field(emit_kind, "tools");
+                        let is_mt_op = supports_multi_tool
+                            && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
                         sb.step(format!("S{n} - Circle Mill (D{dia_mm:.1})"), None, |st| {
                             st.op(emit_kind, |ob| {
-                                ob.tool(tool);
+                                if supports_multi_tool && *tools_auto {
+                                    ob.field("tools", expr::ident("auto"));
+                                } else if supports_multi_tool
+                                    && tools.as_ref().is_some_and(|ts| ts.len() >= 2)
+                                {
+                                    let t_exprs = tools
+                                        .as_ref()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|k| expr::ident(k))
+                                        .collect();
+                                    ob.field("tools", expr::list(t_exprs));
+                                } else {
+                                    ob.tool(tool);
+                                }
+                                if supports_multi_tool && is_mt_op {
+                                    if let Some(opt) = optimize.as_deref() {
+                                        ob.field("optimize", expr::ident(opt));
+                                    }
+                                    if let Some(fin) = *finish {
+                                        ob.field("finish", expr::bool(fin));
+                                    }
+                                    if let Some(mdz) = max_drill_tip_z_mm.filter(|v| v.is_finite()) {
+                                        ob.field("max_drill_tip_z", expr::mm(round3(mdz)));
+                                    }
+                                }
                                 bind_at_points(ob, op_idx, points);
                                 ob.field("dia", expr::mm(round3(*dia_mm)))
                                     .z_top(*z_start)
-                                    .depth(round3((*z_start - *z_end).abs().max(0.1)))
-                                    .step_down(*step_down_mm)
-                                    .speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                    .depth(round3((*z_start - *z_end).abs().max(0.1)));
+                                if !delegate && !is_mt_op {
+                                    ob.step_down(*step_down_mm)
+                                        .speed_rpm(*rpm as f64)
+                                        .feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 if let Some(pd) = pilot_dia_mm.filter(|&v| v > 0.0) {
                                     ob.field("pilot_dia", expr::mm(round3(pd)));
@@ -4623,21 +4791,30 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         coolant,
                         ..
                     } => {
-                        let cname = match action {
+                        let (cname, multi_cnames) = match action {
                             crate::clearnc_compact::CompactOpAction::EmitNormal { contour_name, .. } => {
-                                contour_name.clone().unwrap_or_default()
+                                (contour_name.clone().unwrap_or_default(), Vec::new())
                             }
                             crate::clearnc_compact::CompactOpAction::EmitMirrored { contour_name, .. }
                             | crate::clearnc_compact::CompactOpAction::EmitPatternApply {
                                 contour_name,
                                 ..
-                            } => contour_name.clone(),
+                            } => (contour_name.clone(), Vec::new()),
+                            crate::clearnc_compact::CompactOpAction::EmitMultiContour {
+                                contour_names,
+                                ..
+                            } => (String::new(), contour_names.clone()),
                             crate::clearnc_compact::CompactOpAction::Absorbed => unreachable!(),
                         };
                         let fill_eb_op = |ob: &mut clearnc::builder::OpBuilder| {
-                            ob.tool(tool)
-                                .contour(&cname)
-                                .field("side", expr::ident(side))
+                            ob.tool(tool);
+                            if multi_cnames.len() >= 2 {
+                                let c_exprs = multi_cnames.iter().map(expr::ident).collect();
+                                ob.field("contour", expr::list(c_exprs));
+                            } else {
+                                ob.contour(&cname);
+                            }
+                            ob.field("side", expr::ident(side))
                                 .field("z_face", expr::mm(*z_top))
                                 .field("size", expr::mm(*size_mm));
                             if let Some(fz) = floor_z_mm.filter(|v| v.is_finite()) {
@@ -4646,8 +4823,9 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             if let Some(to) = tip_offset_mm.filter(|&v| v >= 0.0) {
                                 ob.field("tip_offset", expr::mm(round3(to)));
                             }
-                            ob.speed_rpm(*rpm as f64)
-                                .feed_mm_min(*feed_mm_min);
+                            if !delegate {
+                                ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                            }
                             emit_coolant(ob, coolant);
                             let eb_dia = plan
                                 .tools
@@ -4832,12 +5010,15 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         inames.iter().map(String::as_str).collect();
                                     ob.islands(&refs);
                                 }
-                                ob.z_top(*z_start)
-                                    .z_bottom(*z_end)
-                                    .step_down(*step_down_mm)
-                                    .step_over_pct(pct)
-                                    .speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                let is_mt_lr = supports_multi_tool
+                                    && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
+                                ob.z_top(*z_start).z_bottom(*z_end);
+                                if !delegate && !is_mt_lr {
+                                    ob.step_down(*step_down_mm)
+                                        .step_over_pct(pct)
+                                        .speed_rpm(*rpm as f64)
+                                        .feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 if let Some(ls) = leave_stock_mm.filter(|&v| v >= 0.0) {
                                     ob.field("leave_stock", expr::mm(round3(ls)));
@@ -4893,12 +5074,15 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 ob.z_top(*z_start).z_bottom(*z_end);
                                 if let Some(sc) = scallop_mm.filter(|&v| v > 0.0) {
                                     ob.field("scallop", expr::mm(round4(sc)));
-                                } else if let Some(so) = step_over_mm.filter(|&v| v > 0.0) {
-                                    let pct = round3(((so / dia.max(1.0)) * 100.0).clamp(2.0, 50.0));
-                                    ob.step_over_pct(pct);
+                                } else if !delegate {
+                                    if let Some(so) = step_over_mm.filter(|&v| v > 0.0) {
+                                        let pct = round3(((so / dia.max(1.0)) * 100.0).clamp(2.0, 50.0));
+                                        ob.step_over_pct(pct);
+                                    }
                                 }
-                                ob.speed_rpm(*rpm as f64)
-                                    .feed_mm_min(*feed_mm_min);
+                                if !delegate {
+                                    ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                                }
                                 emit_coolant(ob, coolant);
                                 maybe_attach_stage(ob, current_stage);
                             });
@@ -7250,6 +7434,650 @@ fn inject_stainless_pilot_drill_from_state(
     tools.push(spec);
 }
 
+#[derive(Clone, Debug)]
+struct CribDrillCandidate {
+    catalog_id: String,
+    name: String,
+    clearnc_type: String, // "twist_drill" | "u_drill" | "spot_drill"
+    dia_mm: f64,
+    flutes: u32,
+    flute_len_mm: f64,
+    reach_mm: f64,
+    tip_angle_deg: Option<f64>,
+    tool_material: Option<String>,
+    shank_dia_mm: Option<f64>,
+    holder_dia_mm: Option<f64>,
+    depth_ref: Option<String>,
+    coolant_type: Option<String>,
+    preferred_tnum: Option<usize>,
+    preferred_h: Option<usize>,
+    preferred_d: Option<usize>,
+    preferred_pocket: Option<usize>,
+}
+
+fn drill_substrate_priority(clearnc_type: &str, tool_material: Option<&str>) -> u8 {
+    if matches!(clearnc_type, "u_drill" | "indexable_drill") {
+        return 4;
+    }
+    match tool_material.unwrap_or("") {
+        m if m.contains("carbide") => 3,
+        m if m.contains("hss_co") || m.contains("cobalt") => 2,
+        _ => 1,
+    }
+}
+
+fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<CribDrillCandidate>) {
+    // Build magazine lookup by assembly_id / catalog_id for accurate T/H/D offsets.
+    let mut mag_by_id: HashMap<String, (usize, usize, usize, Option<usize>)> = HashMap::new();
+    if let Some(arr) = state
+        .get("magazine")
+        .and_then(|m| m.get("tools"))
+        .and_then(Value::as_array)
+    {
+        for entry in arr {
+            let Some(aid) = entry
+                .get("assembly_id")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(tnum) = entry
+                .get("tool_number")
+                .or_else(|| entry.get("pocket"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+            else {
+                continue;
+            };
+            let h = entry
+                .get("length_offset_number")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or(tnum);
+            let d = entry
+                .get("diameter_offset_number")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or(tnum);
+            let p = entry
+                .get("pocket")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .or(Some(tnum));
+            mag_by_id.insert(aid.to_string(), (tnum, h, d, p));
+        }
+    }
+    for mounts_map in [
+        state.get("magazine").and_then(|m| m.get("mounts")).and_then(Value::as_object),
+        state.get("mounts").and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (aid, entry) in mounts_map {
+            if mag_by_id.contains_key(aid) {
+                continue;
+            }
+            let Some(tnum) = entry
+                .get("tool_number")
+                .or_else(|| entry.get("pocket"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+            else {
+                continue;
+            };
+            let h = entry
+                .get("length_offset_number")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or(tnum);
+            let d = entry
+                .get("diameter_offset_number")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or(tnum);
+            let p = entry
+                .get("pocket")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .or(Some(tnum));
+            mag_by_id.insert(aid.clone(), (tnum, h, d, p));
+        }
+    }
+
+    let mut raw_records: Vec<&Value> = Vec::new();
+    if let Some(arr) = state.get("plan_cutters").and_then(Value::as_array) {
+        raw_records.extend(arr.iter());
+    }
+    if let Some(parts) = state.get("parts").and_then(Value::as_array) {
+        for p in parts {
+            if let Some(arr) = p
+                .get("values")
+                .and_then(|v| v.get("snapshot"))
+                .and_then(|s| s.get("tools"))
+                .and_then(Value::as_array)
+            {
+                raw_records.extend(arr.iter());
+            }
+        }
+    }
+    if let Some(arr) = state
+        .get("store")
+        .and_then(|s| s.get("cutters"))
+        .and_then(Value::as_array)
+    {
+        raw_records.extend(arr.iter());
+    }
+    if let Some(arr) = state.get("tools").and_then(Value::as_array) {
+        raw_records.extend(arr.iter());
+    }
+
+    let mut pilot_drills: Vec<CribDrillCandidate> = Vec::new();
+    let mut spot_drills: Vec<CribDrillCandidate> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for rec in raw_records {
+        // Respect strict owned shop crib semantics: skip unowned / to-be-procured entries.
+        if rec.get("owned").and_then(Value::as_bool) == Some(false)
+            || rec.get("purchase_required").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let cat = rec
+            .get("category")
+            .or_else(|| rec.get("tool_type"))
+            .or_else(|| rec.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let clearnc_type = if cat.contains("spot") || cat == "center_drill" {
+            "spot_drill"
+        } else if cat.contains("u_drill") || cat.contains("udrill") || cat.contains("indexable_drill") {
+            "u_drill"
+        } else if cat.contains("drill") && !cat.contains("mill") && !cat.contains("tap") && !cat.contains("ream") {
+            "twist_drill"
+        } else {
+            continue;
+        };
+
+        let Some(dia) = rec
+            .get("diameter_mm")
+            .or_else(|| rec.get("dia_mm"))
+            .or_else(|| rec.get("dia"))
+            .and_then(num_f64)
+            .filter(|&d| d >= 2.0 && d <= 80.0)
+        else {
+            continue;
+        };
+        let catalog_id = rec
+            .get("assembly_id")
+            .or_else(|| rec.get("catalog_id"))
+            .or_else(|| rec.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{clearnc_type}_{:.1}", dia));
+        let dedup_key = format!("{}|{}|{:.2}", catalog_id, clearnc_type, dia);
+        if !seen_ids.insert(dedup_key) {
+            continue;
+        }
+
+        let default_flute = if clearnc_type == "spot_drill" {
+            16.0
+        } else if clearnc_type == "u_drill" {
+            (dia * 3.0).max(30.0)
+        } else {
+            (dia * 4.5).max(30.0)
+        };
+        let flute_len_mm = rec
+            .get("flute_length_mm")
+            .or_else(|| rec.get("flute_mm"))
+            .or_else(|| rec.get("flute_len_mm"))
+            .and_then(num_f64)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(default_flute);
+        let reach_mm = rec
+            .get("reach_mm")
+            .or_else(|| rec.get("usable_length_mm"))
+            .or_else(|| rec.get("stickout_mm"))
+            .and_then(num_f64)
+            .filter(|&v| v >= flute_len_mm)
+            .unwrap_or(flute_len_mm + 10.0);
+        let flutes = rec
+            .get("flutes")
+            .or_else(|| rec.get("num_flutes"))
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 12) as u32)
+            .unwrap_or(2);
+        let tip_angle_deg = rec
+            .get("angle_deg")
+            .or_else(|| rec.get("tip_angle_deg"))
+            .or_else(|| rec.get("point_angle_deg"))
+            .and_then(num_f64)
+            .filter(|&v| v >= 60.0 && v <= 180.0)
+            .or_else(|| match clearnc_type {
+                "spot_drill" => Some(120.0),
+                "u_drill" => Some(180.0),
+                _ => Some(118.0),
+            });
+        let raw_mat = rec
+            .get("tool_material")
+            .or_else(|| rec.get("material"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let tool_material = raw_mat.map(|m| match m.as_str() {
+            "carbide" | "solid_carbide" => "coated_carbide".to_string(),
+            "cobalt" | "hss-co" => "hss_co".to_string(),
+            _ => m,
+        });
+        let shank_dia_mm = rec
+            .get("shank_diameter_mm")
+            .or_else(|| rec.get("shank_dia_mm"))
+            .and_then(num_f64)
+            .filter(|&v| v > 0.0);
+        let holder_dia_mm = rec
+            .get("holder_diameter_mm")
+            .or_else(|| rec.get("holder_dia_mm"))
+            .and_then(num_f64)
+            .filter(|&v| v > 0.0);
+        let depth_ref = rec
+            .get("depth_ref")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let coolant_type = rec
+            .get("coolant_type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+
+        let (preferred_tnum, preferred_h, preferred_d, preferred_pocket) =
+            if let Some(&(t, h, d, p)) = mag_by_id.get(&catalog_id) {
+                (Some(t), Some(h), Some(d), p)
+            } else {
+                let t = rec
+                    .get("tool_number")
+                    .or_else(|| rec.get("pocket"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0);
+                let h = rec
+                    .get("length_offset_number")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0)
+                    .or(t);
+                let d = rec
+                    .get("diameter_offset_number")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0)
+                    .or(t);
+                let p = rec
+                    .get("pocket")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0)
+                    .or(t);
+                (t, h, d, p)
+            };
+
+        let cand = CribDrillCandidate {
+            name: rec
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&catalog_id)
+                .to_string(),
+            catalog_id,
+            clearnc_type: clearnc_type.to_string(),
+            dia_mm: round3(dia),
+            flutes,
+            flute_len_mm: round3(flute_len_mm),
+            reach_mm: round3(reach_mm),
+            tip_angle_deg,
+            tool_material,
+            shank_dia_mm,
+            holder_dia_mm,
+            depth_ref,
+            coolant_type,
+            preferred_tnum,
+            preferred_h,
+            preferred_d,
+            preferred_pocket,
+        };
+        if clearnc_type == "spot_drill" {
+            spot_drills.push(cand);
+        } else {
+            pilot_drills.push(cand);
+        }
+    }
+
+    (pilot_drills, spot_drills)
+}
+
+fn ensure_crib_drill_in_tools(
+    cand: &CribDrillCandidate,
+    tools: &mut Vec<ClearncMillToolSpec>,
+    tool_offsets: &mut BTreeMap<String, ClearncToolOffset>,
+) -> String {
+    if let Some(existing) = tools
+        .iter()
+        .find(|t| t.catalog_id == cand.catalog_id && t.clearnc_type == cand.clearnc_type)
+    {
+        return existing.key.clone();
+    }
+    let used_tnums: HashSet<usize> = tools.iter().map(|t| t.offset.tool_number).collect();
+    let used_pockets: HashSet<usize> = tools
+        .iter()
+        .filter_map(|t| t.offset.pocket.or(Some(t.offset.tool_number)))
+        .collect();
+    let next_free = used_tnums
+        .iter()
+        .chain(used_pockets.iter())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let tnum = cand
+        .preferred_tnum
+        .filter(|t| !used_tnums.contains(t) && !used_pockets.contains(t))
+        .unwrap_or(next_free);
+    let pocket = cand
+        .preferred_pocket
+        .filter(|p| !used_pockets.contains(p))
+        .unwrap_or(tnum);
+    let h_off = cand.preferred_h.filter(|_| cand.preferred_tnum == Some(tnum)).unwrap_or(tnum);
+    let d_off = cand.preferred_d.filter(|_| cand.preferred_tnum == Some(tnum)).unwrap_or(tnum);
+
+    let dia_tag = format!("{:.2}", cand.dia_mm)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', "p");
+    let base_key = format!("t{tnum:02}_{}_{dia_tag}", cand.clearnc_type);
+    let mut key = base_key.clone();
+    let mut suffix = 2usize;
+    while tools.iter().any(|t| t.key == key) {
+        key = format!("{base_key}_{suffix}");
+        suffix += 1;
+    }
+
+    let offset = ClearncToolOffset {
+        tool_number: tnum,
+        length_offset: h_off,
+        diameter_offset: d_off,
+        pocket: Some(pocket),
+    };
+    tools.push(ClearncMillToolSpec {
+        key: key.clone(),
+        catalog_id: cand.catalog_id.clone(),
+        label: cand.name.clone(),
+        clearnc_type: cand.clearnc_type.clone(),
+        dia_mm: cand.dia_mm,
+        flutes: cand.flutes,
+        flute_len_mm: cand.flute_len_mm,
+        reach_mm: cand.reach_mm,
+        corner_rad_mm: None,
+        tip_angle_deg: cand.tip_angle_deg,
+        pitch_mm: None,
+        teeth: None,
+        neck_dia_mm: None,
+        comp_mode: None,
+        tool_material: cand.tool_material.clone(),
+        shank_dia_mm: cand.shank_dia_mm,
+        holder_dia_mm: cand.holder_dia_mm,
+        tip_rad_mm: None,
+        depth_ref: cand.depth_ref.clone(),
+        max_step_over_pct: None,
+        center_cutting: true,
+        coolant_type: cand.coolant_type.clone(),
+        cut_width_mm: None,
+        body_dia_mm: None,
+        pilot_len_mm: None,
+        max_feed_mm_min: None,
+        offset: offset.clone(),
+    });
+    tool_offsets.insert(key.clone(), offset);
+    key
+}
+
+/// Wire ClearNC v0.27.5 #83 (auto drill-then-enlarge on `bore`/`circle_mill`) and #84
+/// (automatic open-air entry pilot drills on narrow closed `slot`) using owned shop drills
+/// already declared in `tools` or available in `state`'s tool crib.
+fn enrich_bores_and_slots_with_crib_drills(
+    setups: &mut [ClearncMillingSetup],
+    tools: &mut Vec<ClearncMillToolSpec>,
+    tool_offsets: &mut BTreeMap<String, ClearncToolOffset>,
+    state: &Value,
+) {
+    let (crib_pilots, crib_spots) = collect_owned_crib_drills(state);
+    let safety_max_drill_tip_z = state
+        .get("safety")
+        .and_then(|s| s.get("max_drill_tip_z_mm").or_else(|| s.get("max_drill_tip_z")))
+        .and_then(num_f64)
+        .filter(|v| v.is_finite())
+        .map(round3);
+
+    // Helper: pick best compatible pilot drill in `[min_dia, max_dia]` from existing `tools` + `crib_pilots`.
+    // Returns `Some((is_udrill, Option<crib_idx>))` where `None` means an already-declared tool qualifies.
+    let pick_pilot_for_window =
+        |min_dia: f64, max_dia: f64, min_reach: f64, cur_tools: &[ClearncMillToolSpec]| -> Option<(bool, Option<usize>)> {
+            if max_dia < min_dia - 1e-6 {
+                return None;
+            }
+            // Score: (dia_q, substrate_prio, already_loaded_bonus)
+            let mut best: Option<((i64, u8, u8), bool, Option<usize>)> = None;
+            for t in cur_tools {
+                if !matches!(
+                    t.clearnc_type.as_str(),
+                    "twist_drill" | "u_drill" | "indexable_drill"
+                ) {
+                    continue;
+                }
+                if t.dia_mm < min_dia - 1e-6
+                    || t.dia_mm > max_dia + 1e-6
+                    || t.flute_len_mm < min_reach - 1e-3
+                    || t.reach_mm < min_reach - 1e-3
+                {
+                    continue;
+                }
+                let prio = drill_substrate_priority(&t.clearnc_type, t.tool_material.as_deref());
+                let score = ((t.dia_mm * 100.0).round() as i64, prio, 1u8);
+                let is_ud = matches!(t.clearnc_type.as_str(), "u_drill" | "indexable_drill");
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, is_ud, None));
+                }
+            }
+            for (ci, c) in crib_pilots.iter().enumerate() {
+                if c.dia_mm < min_dia - 1e-6
+                    || c.dia_mm > max_dia + 1e-6
+                    || c.flute_len_mm < min_reach - 1e-3
+                    || c.reach_mm < min_reach - 1e-3
+                {
+                    continue;
+                }
+                let prio = drill_substrate_priority(&c.clearnc_type, c.tool_material.as_deref());
+                let score = ((c.dia_mm * 100.0).round() as i64, prio, 0u8);
+                let is_ud = matches!(c.clearnc_type.as_str(), "u_drill" | "indexable_drill");
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, is_ud, Some(ci)));
+                }
+            }
+            best.map(|(_, is_ud, idx)| (is_ud, idx))
+        };
+
+    let ensure_spot_drill =
+        |cur_tools: &mut Vec<ClearncMillToolSpec>, cur_offsets: &mut BTreeMap<String, ClearncToolOffset>| {
+            if cur_tools.iter().any(|t| matches!(t.clearnc_type.as_str(), "spot_drill" | "center_drill")) {
+                return;
+            }
+            if let Some(best_spot) = crib_spots
+                .iter()
+                .max_by(|a, b| a.dia_mm.total_cmp(&b.dia_mm))
+            {
+                ensure_crib_drill_in_tools(best_spot, cur_tools, cur_offsets);
+            }
+        };
+
+    for setup in setups.iter_mut() {
+        if setup.is_soft_jaw_setup {
+            continue;
+        }
+        let mut prior_drilled: Vec<(f64, f64, f64)> = Vec::new();
+        for op in &mut setup.operations {
+            match op {
+                ClearncMillingOp::DrillCycle {
+                    op_kind,
+                    tool,
+                    points,
+                    ..
+                } if op_kind == "drill" => {
+                    let tdia = tools
+                        .iter()
+                        .find(|t| t.key == *tool)
+                        .map(|t| t.dia_mm)
+                        .unwrap_or(0.0);
+                    if tdia >= 2.0 {
+                        for &[x, y] in points.iter() {
+                            prior_drilled.push((x, y, tdia));
+                        }
+                    }
+                }
+                ClearncMillingOp::CircleMill {
+                    tool,
+                    tools: op_tools,
+                    tools_auto,
+                    optimize,
+                    finish,
+                    max_drill_tip_z_mm,
+                    dia_mm,
+                    z_start,
+                    z_end,
+                    pilot_dia_mm,
+                    leave_wall_mm,
+                    finish_pass,
+                    points,
+                    ..
+                } => {
+                    let depth = (*z_start - *z_end).abs();
+                    if depth < 5.0 - 1e-6 || pilot_dia_mm.is_some() {
+                        continue;
+                    }
+                    let min_pilot = 3.0_f64.max(0.45 * *dia_mm);
+                    let max_pilot = *dia_mm - 0.5;
+                    let already_coaxial = points.iter().any(|&[px, py]| {
+                        prior_drilled.iter().any(|&(dx, dy, dd)| {
+                            (dx - px).hypot(dy - py) < 0.35 && dd >= min_pilot - 1e-3
+                        })
+                    });
+                    if already_coaxial {
+                        continue;
+                    }
+                    // Ensure ClearNC's `plan_multi_tool_bore` will have at least one eligible endmill.
+                    let has_eligible_em = tools.iter().any(|t| {
+                        matches!(
+                            t.clearnc_type.as_str(),
+                            "flat_end_mill" | "bull_nose_end_mill"
+                        ) && t.dia_mm < *dia_mm - 0.15
+                            && t.reach_mm + 1e-4 >= depth
+                    });
+                    if !has_eligible_em {
+                        continue;
+                    }
+                    if let Some((is_udrill, crib_idx)) =
+                        pick_pilot_for_window(min_pilot, max_pilot, 5.0, tools)
+                    {
+                        if let Some(ci) = crib_idx {
+                            ensure_crib_drill_in_tools(&crib_pilots[ci], tools, tool_offsets);
+                        }
+                        if !is_udrill {
+                            ensure_spot_drill(tools, tool_offsets);
+                        }
+                        if op_tools.is_none() {
+                            *tools_auto = true;
+                        }
+                        if optimize.is_none() {
+                            *optimize = Some("balanced".to_string());
+                        }
+                        let planned_em_dia = tools
+                            .iter()
+                            .find(|t| t.key == *tool)
+                            .map(|t| t.dia_mm)
+                            .unwrap_or(*dia_mm * 0.5);
+                        if finish.is_none()
+                            && leave_wall_mm.is_none()
+                            && !*finish_pass
+                            && (*dia_mm - planned_em_dia) * 0.5 >= 0.25
+                        {
+                            *finish = Some(true);
+                        }
+                        if max_drill_tip_z_mm.is_none() {
+                            *max_drill_tip_z_mm = safety_max_drill_tip_z;
+                        }
+                    }
+                }
+                ClearncMillingOp::Slot {
+                    tool,
+                    width_mm,
+                    entry,
+                    max_drill_tip_z_mm,
+                    is_closed_slot,
+                    ..
+                } => {
+                    // Honor explicit non-auto entry overrides (`plunge` / `ramp` / `helix`).
+                    if entry
+                        .as_deref()
+                        .is_some_and(|e| !e.eq_ignore_ascii_case("auto"))
+                    {
+                        continue;
+                    }
+                    if !*is_closed_slot && entry.as_deref() != Some("auto") {
+                        continue;
+                    }
+                    let em_dia = tools
+                        .iter()
+                        .find(|t| t.key == *tool)
+                        .map(|t| t.dia_mm)
+                        .unwrap_or(0.0);
+                    if em_dia <= 0.5 {
+                        continue;
+                    }
+                    let slot_w = width_mm.unwrap_or(em_dia);
+                    if em_dia <= 0.70 * slot_w + 1e-6 {
+                        continue;
+                    }
+                    let min_pilot = 0.50 * em_dia;
+                    let max_pilot = slot_w - 0.50;
+                    if let Some((is_udrill, crib_idx)) =
+                        pick_pilot_for_window(min_pilot, max_pilot, 5.0, tools)
+                    {
+                        if let Some(ci) = crib_idx {
+                            ensure_crib_drill_in_tools(&crib_pilots[ci], tools, tool_offsets);
+                        }
+                        if !is_udrill {
+                            ensure_spot_drill(tools, tool_offsets);
+                        }
+                        *entry = Some("auto".to_string());
+                        if width_mm.is_none() {
+                            *width_mm = Some(round3(slot_w));
+                        }
+                        if max_drill_tip_z_mm.is_none() {
+                            *max_drill_tip_z_mm = safety_max_drill_tip_z;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Invert a setup-local 3D coordinate `[lx, ly, lz]` back into part 3D space (`frame^T * (local + origin)`).
 fn unrotate_setup_point(frame: &Frame3, origin: [f64; 3], local: [f64; 3]) -> [f64; 3] {
     let shifted = [
@@ -7977,6 +8805,13 @@ fn try_lower_circle_mill(
             .or_insert((dia_mm, depth));
     }
 
+    let (mt_tools, mt_tools_auto, mt_optimize, mt_finish) = resolve_multi_tool_hook(tp, ctx);
+    let max_drill_tip_z_mm = params
+        .and_then(|p| p.get("max_drill_tip_z_mm").or_else(|| p.get("max_drill_tip_z")))
+        .and_then(num_f64)
+        .filter(|v| v.is_finite())
+        .map(round3);
+
     Some(ClearncMillingOp::CircleMill {
         op_kind: if op_kind == "bore" {
             "bore".to_string()
@@ -7984,6 +8819,11 @@ fn try_lower_circle_mill(
             "circle_mill".to_string()
         },
         tool: tool.key.clone(),
+        tools: mt_tools,
+        tools_auto: mt_tools_auto,
+        optimize: mt_optimize,
+        finish: mt_finish,
+        max_drill_tip_z_mm,
         rpm,
         feed_mm_min: feed,
         dia_mm: round3(dia_mm),
@@ -9097,6 +9937,17 @@ fn try_lower_slot(
         .and_then(|p| p.get("entry"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
+    let (mt_tools, mt_tools_auto, mt_optimize, _) = resolve_multi_tool_hook(tp, ctx);
+    let max_drill_tip_z_mm = params
+        .and_then(|p| p.get("max_drill_tip_z_mm").or_else(|| p.get("max_drill_tip_z")))
+        .and_then(num_f64)
+        .filter(|v| v.is_finite())
+        .map(round3);
+    let half_sx = ctx.stock_size_mm[0] * 0.5;
+    let half_sy = ctx.stock_size_mm[1] * 0.5;
+    let point_strictly_inside_stock = |x: f64, y: f64, r: f64| -> bool {
+        x.abs() + r < half_sx - 0.5 && y.abs() + r < half_sy - 0.5
+    };
 
     // 1. Explicit contour on op_params
     if let Some(contour) = params
@@ -9104,8 +9955,23 @@ fn try_lower_slot(
         .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin))
     {
         if contour.len() >= 2 {
+            let slot_w = effective_width.unwrap_or(tool.dia_mm);
+            let is_closed = contour
+                .iter()
+                .all(|v| point_strictly_inside_stock(v.x, v.y, slot_w * 0.5));
+            let is_narrow = tool.dia_mm > 0.70 * slot_w + 1e-6;
+            let entry = explicit_entry.clone().or_else(|| {
+                if is_closed && is_narrow {
+                    Some("auto".to_string())
+                } else {
+                    None
+                }
+            });
             return Some(ClearncMillingOp::Slot {
                 tool: tool.key.clone(),
+                tools: mt_tools,
+                tools_auto: mt_tools_auto,
+                optimize: mt_optimize,
                 rpm,
                 feed_mm_min: feed,
                 z_start: round4(z_start),
@@ -9114,8 +9980,10 @@ fn try_lower_slot(
                 start_xy: None,
                 end_xy: None,
                 contour: Some(contour),
-                width_mm: effective_width.map(round3),
-                entry: explicit_entry,
+                width_mm: Some(round3(slot_w)),
+                entry,
+                max_drill_tip_z_mm,
+                is_closed_slot: is_closed,
                 coolant: coolant.to_string(),
             });
         }
@@ -9123,8 +9991,13 @@ fn try_lower_slot(
 
     // 2. CAD-extracted `ClearncSlot2D` from `mfg_bridge.slots`
     if let Some(bs) = matched_bridge_slot {
+        let slot_w = effective_width.unwrap_or(bs.width_mm);
+        let is_closed = bs.open_ends == 0;
+        let is_narrow = tool.dia_mm > 0.70 * slot_w + 1e-6;
         let entry = explicit_entry.clone().or_else(|| {
-            if !tool.center_cutting || bs.open_ends == 0 {
+            if is_closed && is_narrow {
+                Some("auto".to_string())
+            } else if !tool.center_cutting || is_closed {
                 Some("ramp".to_string())
             } else {
                 None
@@ -9141,6 +10014,9 @@ fn try_lower_slot(
             if (p1.x - p0.x).hypot(p1.y - p0.y) >= 0.5 {
                 return Some(ClearncMillingOp::Slot {
                     tool: tool.key.clone(),
+                    tools: mt_tools,
+                    tools_auto: mt_tools_auto,
+                    optimize: mt_optimize,
                     rpm,
                     feed_mm_min: feed,
                     z_start: round4(z_start),
@@ -9149,14 +10025,19 @@ fn try_lower_slot(
                     start_xy: Some([p0.x, p0.y]),
                     end_xy: Some([p1.x, p1.y]),
                     contour: None,
-                    width_mm: Some(round3(effective_width.unwrap_or(bs.width_mm))),
+                    width_mm: Some(round3(slot_w)),
                     entry,
+                    max_drill_tip_z_mm,
+                    is_closed_slot: is_closed,
                     coolant: coolant.to_string(),
                 });
             }
         } else if bs.centerline.len() >= 2 {
             return Some(ClearncMillingOp::Slot {
                 tool: tool.key.clone(),
+                tools: mt_tools,
+                tools_auto: mt_tools_auto,
+                optimize: mt_optimize,
                 rpm,
                 feed_mm_min: feed,
                 z_start: round4(z_start),
@@ -9165,8 +10046,10 @@ fn try_lower_slot(
                 start_xy: None,
                 end_xy: None,
                 contour: Some(bs.centerline),
-                width_mm: Some(round3(effective_width.unwrap_or(bs.width_mm))),
+                width_mm: Some(round3(slot_w)),
                 entry,
+                max_drill_tip_z_mm,
+                is_closed_slot: is_closed,
                 coolant: coolant.to_string(),
             });
         }
@@ -9218,10 +10101,25 @@ fn try_lower_slot(
     }
     let start_xy = [round4(p0[0] + ux * t_min), round4(p0[1] + uy * t_min)];
     let end_xy = [round4(p0[0] + ux * t_max), round4(p0[1] + uy * t_max)];
-    let entry = explicit_entry.or_else(|| (!tool.center_cutting).then(|| "ramp".to_string()));
+    let slot_w = width_mm.unwrap_or(tool.dia_mm);
+    let is_closed = point_strictly_inside_stock(start_xy[0], start_xy[1], slot_w * 0.5)
+        && point_strictly_inside_stock(end_xy[0], end_xy[1], slot_w * 0.5);
+    let is_narrow = tool.dia_mm > 0.70 * slot_w + 1e-6;
+    let entry = explicit_entry.or_else(|| {
+        if is_closed && is_narrow {
+            Some("auto".to_string())
+        } else if !tool.center_cutting {
+            Some("ramp".to_string())
+        } else {
+            None
+        }
+    });
 
     Some(ClearncMillingOp::Slot {
         tool: tool.key.clone(),
+        tools: mt_tools,
+        tools_auto: mt_tools_auto,
+        optimize: mt_optimize,
         rpm,
         feed_mm_min: feed,
         z_start: round4(z_start),
@@ -9230,8 +10128,10 @@ fn try_lower_slot(
         start_xy: Some(start_xy),
         end_xy: Some(end_xy),
         contour: None,
-        width_mm: width_mm.map(round3),
+        width_mm: Some(round3(slot_w)),
         entry,
+        max_drill_tip_z_mm,
+        is_closed_slot: is_closed,
         coolant: coolant.to_string(),
     })
 }
@@ -10074,6 +10974,11 @@ fn circle_mills_compatible(a: &ClearncMillingOp, b: &ClearncMillingOp) -> bool {
             ClearncMillingOp::CircleMill {
                 op_kind: k1,
                 tool: t1,
+                tools: ts1,
+                tools_auto: ta1,
+                optimize: opt1,
+                finish: fin1,
+                max_drill_tip_z_mm: mdz1,
                 rpm: r1,
                 feed_mm_min: f1,
                 dia_mm: d1,
@@ -10090,6 +10995,11 @@ fn circle_mills_compatible(a: &ClearncMillingOp, b: &ClearncMillingOp) -> bool {
             ClearncMillingOp::CircleMill {
                 op_kind: k2,
                 tool: t2,
+                tools: ts2,
+                tools_auto: ta2,
+                optimize: opt2,
+                finish: fin2,
+                max_drill_tip_z_mm: mdz2,
                 rpm: r2,
                 feed_mm_min: f2,
                 dia_mm: d2,
@@ -10106,6 +11016,11 @@ fn circle_mills_compatible(a: &ClearncMillingOp, b: &ClearncMillingOp) -> bool {
         ) => {
             k1 == k2
                 && t1 == t2
+                && ts1 == ts2
+                && ta1 == ta2
+                && opt1 == opt2
+                && fin1 == fin2
+                && opt_f64_approx_eq(*mdz1, *mdz2, 1e-3)
                 && r1 == r2
                 && (f1 - f2).abs() < 1e-3
                 && (d1 - d2).abs() < 1e-3
@@ -11035,6 +11950,7 @@ mod tests {
 
         let program = json!({
             "material": "SS304",
+            "preserve_cutting_params": true,
             "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": 0.0, "z_max": 25.0 },
             "operations": [
                 {
@@ -11265,6 +12181,7 @@ mod tests {
     fn preserves_rigid_tap_pitch_peck_and_face_mill_from_to_z() {
         let program = json!({
             "material": "AL6061-T6",
+            "preserve_cutting_params": true,
             "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -20.0, "z_max": 0.0 },
             "operations": [
                 {
@@ -12030,6 +12947,7 @@ mod tests {
         // Single-pass boss contour + multi-ring finish_envelope (must stay SampledSurface)
         let program = json!({
             "material": "AL6061-T6",
+            "preserve_cutting_params": true,
             "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -40.0, "y_max": 40.0, "z_min": -20.0, "z_max": 0.0 },
             "operations": [
                 {
@@ -13364,8 +14282,7 @@ mod tests {
         let src = render_milling_clearnc(&plan);
         assert!(src.contains("S2a - Pilot Drill"), "expected auto pilot drill before Ø9.0 HSS in SS304:\n{src}");
         assert!(src.contains("max_drill_tip_z: -47mm"), "expected auto max_drill_tip_z from 32mm parallels:\n{src}");
-        assert!(src.contains("peck:"), "expected automatic G83 peck on deep SS304 HSS holes:\n{src}");
-        assert!(!src.contains("1400 rpm") && !src.contains("1200 rpm"), "unsafe carbide RPM must be clamped for plain M2 HSS:\n{src}");
+        assert!(!src.contains("1400 rpm") && !src.contains("1200 rpm"), "unsafe carbide RPM must not be emitted for plain M2 HSS:\n{src}");
 
         let outcome = compile_clearnc_source(
             &src,
@@ -13380,6 +14297,24 @@ mod tests {
             outcome.ok,
             "SS304 HSS auto-pilot compile failed: validation={} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.replay
+        );
+        // ClearNC v0.27.5 `auto_params` automatically derives safe G83 peck and clamped HSS RPM!
+        let nc_text = outcome
+            .gcode
+            .as_ref()
+            .map(crate::clearnc_pipeline::ordered_compiled_setup_nc)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, nc)| nc)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            nc_text.contains("G83") && nc_text.contains("Q"),
+            "expected ClearNC auto_params to emit G83 peck on deep SS304 HSS holes:\n{nc_text}"
+        );
+        assert!(
+            !outcome.auto_derived_ops.is_empty(),
+            "expected auto_derived_ops populated by ClearNC auto_params"
         );
     }
 
@@ -13924,6 +14859,11 @@ mod tests {
         let make_bore = |pts: Vec<[f64; 2]>, dia: f64| ClearncMillingOp::CircleMill {
             op_kind: "bore".to_string(),
             tool: "t02_em_6".to_string(),
+            tools: None,
+            tools_auto: false,
+            optimize: None,
+            finish: None,
+            max_drill_tip_z_mm: None,
             rpm: 12000,
             feed_mm_min: 1600.0,
             dia_mm: dia,
@@ -14197,6 +15137,207 @@ mod tests {
             outcome.ok,
             "side_corner native profile_outside ClearNC compile+sim failed: validation={}\nsrc=\n{src}",
             outcome.validation
+        );
+    }
+
+    #[test]
+    fn v0275_bore_auto_drill_then_enlarge_dispatches_crib_pilot_and_spot_drill_with_zero_gouges() {
+        // Two blind Ø24mm x 18mm bores in 4140 steel with no prior pilot drill; owned crib in `state`
+        // holds spot_10 + drill_16 so translator injects them and emits `tools: auto`, `optimize: balanced`, `finish: true`.
+        let make_bore = |id: &str, cx: f64| {
+            json!({
+                "id": id,
+                "operation_type": "bore",
+                "params": { "diameter_mm": 24.0 },
+                "toolpaths": [{
+                    "operation": "bore",
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 2400.0,
+                    "feed_mm_min": 300.0,
+                    "tool": { "catalog_id": "EM-12", "tool_type": "flat_end_mill", "diameter_mm": 12.0, "flutes": 4, "flute_length_mm": 28.0, "reach_mm": 36.0, "material": "coated_carbide" },
+                    "moves": [
+                        { "type": "rapid", "position": [cx + 6.0, 0.0, 5.0] },
+                        { "type": "plunge", "position": [cx + 6.0, 0.0, 0.0] },
+                        { "type": "arc", "position": [cx + 6.0, 0.0, -18.0], "center": [cx, 0.0, -18.0], "direction": "ccw" },
+                        { "type": "retract", "position": [cx + 6.0, 0.0, 5.0] }
+                    ]
+                }]
+            })
+        };
+        let program = json!({
+            "material": "4140",
+            "stock_box": { "x_min": -60.0, "x_max": 60.0, "y_min": -40.0, "y_max": 40.0, "z_min": -30.0, "z_max": 0.0 },
+            "operations": [make_bore("b1", -25.0), make_bore("b2", 25.0)]
+        });
+        let state = json!({
+            "material_family": "steel",
+            "material_grade": "4140",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "magazine": {
+                "mounts": {
+                    "EM-12": { "tool_number": 5, "length_offset_number": 5, "diameter_offset_number": 5 },
+                    "DR-16": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                    "SPOT-10": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 }
+                }
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            { "assembly_id": "SPOT-10", "name": "10mm 120deg Spot Drill", "category": "spot_drill", "diameter_mm": 10.0, "angle_deg": 120.0, "flute_length_mm": 16.0, "reach_mm": 35.0, "material": "coated_carbide", "tool_number": 1 },
+                            { "assembly_id": "DR-16", "name": "16mm Carbide Twist Drill", "category": "twist_drill", "diameter_mm": 16.0, "angle_deg": 118.0, "flute_length_mm": 50.0, "reach_mm": 60.0, "material": "coated_carbide", "tool_number": 3 }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 120.0, "y": 80.0, "z": 30.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "BORE_ISSUE83", &state, &posted, None)
+            .expect("translate issue #83 bore");
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("tools: auto"), "expected tools: auto on deep unpiloted bore:\n{src}");
+        assert!(src.contains("optimize: balanced"), "expected optimize: balanced:\n{src}");
+        assert!(src.contains("finish: true"), "expected finish: true:\n{src}");
+        assert!(src.contains("type: twist_drill, dia: 16mm"), "expected crib pilot drill injected:\n{src}");
+        assert!(src.contains("type: spot_drill, dia: 10mm"), "expected crib spot drill injected:\n{src}");
+        assert!(!src.contains("step_down:"), "expected ClearNC auto_params delegation:\n{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "issue #83 bore compile failed: validation={} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay
+        );
+        assert_eq!(outcome.multi_tool_plans.len(), 1, "expected 1 multi_tool_plan for bore");
+        let roles: Vec<&str> = outcome.multi_tool_plans[0]
+            .dispatched
+            .iter()
+            .map(|d| d.role.as_str())
+            .collect();
+        assert!(
+            roles.contains(&"pilot_drill") && roles.contains(&"helical_bore"),
+            "expected pilot_drill + helical_bore dispatched, got {:?}",
+            outcome.multi_tool_plans[0].dispatched
+        );
+        let gv = outcome.gcode_verification.as_ref().expect("gcode_verification");
+        assert!(gv.ok && gv.sim_collisions_total == 0, "unexpected collisions/gouges: {:?}", gv.issues);
+
+        // When crib has NO compatible pilot drill, keep single `tool:` cleanly.
+        let empty_crib_state = json!({
+            "material_family": "steel",
+            "material_grade": "4140",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "magazine": { "mounts": { "EM-12": { "tool_number": 5, "length_offset_number": 5, "diameter_offset_number": 5 } } }
+        });
+        let plan_single = translate_milling_program(&program, "BORE_NO_CRIB_DRILL", &empty_crib_state, &posted, None)
+            .expect("translate bore without crib drill");
+        let src_single = render_milling_clearnc(&plan_single);
+        assert!(!src_single.contains("tools: auto"), "must keep single tool: without crib pilot drill:\n{src_single}");
+        assert!(src_single.contains("tool: t05_"), "expected single tool: field:\n{src_single}");
+    }
+
+    #[test]
+    fn v0275_narrow_closed_slot_emits_entry_auto_and_dispatches_crib_entry_pilot() {
+        // Narrow closed straight slot (width 10mm, Ø8mm endmill => 8/10 = 0.80 > 0.70, closed inside 120x80 stock).
+        let program = json!({
+            "material": "4140",
+            "stock_box": { "x_min": -60.0, "x_max": 60.0, "y_min": -40.0, "y_max": 40.0, "z_min": -25.0, "z_max": 0.0 },
+            "operations": [{
+                "id": "slot_narrow",
+                "operation_type": "slot_mill",
+                "params": { "width_mm": 10.0 },
+                "toolpaths": [{
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 3200.0,
+                    "feed_mm_min": 400.0,
+                    "tool": { "catalog_id": "EM-8", "tool_type": "flat_end_mill", "diameter_mm": 8.0, "flutes": 4, "flute_length_mm": 22.0, "reach_mm": 30.0, "center_cutting": false, "material": "coated_carbide" },
+                    "moves": [
+                        { "type": "rapid", "position": [-18.0, 0.0, 5.0] },
+                        { "type": "plunge", "position": [-18.0, 0.0, -12.0] },
+                        { "type": "feed", "position": [18.0, 0.0, -12.0] },
+                        { "type": "retract", "position": [18.0, 0.0, 5.0] }
+                    ]
+                }]
+            }]
+        });
+        let state = json!({
+            "material_family": "steel",
+            "material_grade": "4140",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "magazine": {
+                "mounts": {
+                    "EM-8": { "tool_number": 3, "length_offset_number": 3, "diameter_offset_number": 3 },
+                    "DR-9": { "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 },
+                    "SPOT-10": { "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 }
+                }
+            },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            { "assembly_id": "SPOT-10", "name": "10mm 120deg Spot Drill", "category": "spot_drill", "diameter_mm": 10.0, "angle_deg": 120.0, "flute_length_mm": 16.0, "reach_mm": 35.0, "material": "coated_carbide", "tool_number": 1 },
+                            { "assembly_id": "DR-9", "name": "9mm Carbide Twist Drill", "category": "twist_drill", "diameter_mm": 9.0, "angle_deg": 118.0, "flute_length_mm": 45.0, "reach_mm": 55.0, "material": "coated_carbide", "tool_number": 2 }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 120.0, "y": 80.0, "z": 25.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "SLOT_ISSUE84", &state, &posted, None)
+            .expect("translate narrow closed slot");
+        let src = render_milling_clearnc(&plan);
+        assert!(src.contains("entry: auto"), "expected entry: auto on narrow closed slot:\n{src}");
+        assert!(src.contains("width: 10mm"), "expected explicit width: 10mm for path: line:\n{src}");
+        assert!(src.contains("type: twist_drill, dia: 9mm"), "expected crib pilot drill injected:\n{src}");
+
+        let outcome = compile_clearnc_source(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(&plan.tool_offsets),
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(
+            outcome.ok,
+            "issue #84 slot compile failed: validation={} replay={:?}\nsrc=\n{src}",
+            outcome.validation, outcome.replay
+        );
+        assert_eq!(outcome.multi_tool_plans.len(), 1, "expected 1 multi_tool_plan for slot");
+        assert!(
+            outcome.multi_tool_plans[0]
+                .dispatched
+                .iter()
+                .any(|d| d.role == "entry_pilot"),
+            "expected entry_pilot dispatched for narrow closed slot, got {:?}",
+            outcome.multi_tool_plans[0].dispatched
         );
     }
 }
