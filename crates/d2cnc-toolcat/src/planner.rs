@@ -1093,7 +1093,34 @@ fn value_as_py_str(v: Option<&Value>) -> String {
 
 // py: tool_catalogue/planner.py::twist_drill_rows @ 0d0d6672ad1a
 pub fn twist_drill_rows(existing: &[Value]) -> Vec<Value> {
-    let have = _have(existing, &["drill", "pilot_drill"]);
+    let have_with_angle: BTreeSet<(String, String, i64, u64)> = existing
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.get("role").and_then(Value::as_str),
+                Some("drill" | "pilot_drill")
+            )
+        })
+        .map(|r| {
+            let std_s = r
+                .get("standard")
+                .and_then(Value::as_str)
+                .unwrap_or("None")
+                .to_string();
+            let sub_s = r
+                .get("substrate")
+                .and_then(Value::as_str)
+                .map(|s| s.to_lowercase())
+                .unwrap_or_else(|| "none".to_string());
+            let ang = r
+                .get("point_angle_deg")
+                .and_then(Value::as_f64)
+                .map(|v| v.round() as i64)
+                .unwrap_or(0);
+            let d = r.get("drill_dia_mm").and_then(Value::as_f64).unwrap_or(0.0);
+            (std_s, sub_s, ang, fkey3(d))
+        })
+        .collect();
     let mut rows = Vec::new();
     for drill in _rows("twist_drill") {
         let Some(p) = drill.get("params") else {
@@ -1118,14 +1145,21 @@ pub fn twist_drill_rows(existing: &[Value]) -> Vec<Value> {
         let substrate = v_str(&drill, "tool_material");
         let d_val = p.get("diameter_mm").cloned().unwrap_or(Value::Null);
         let d_key = fkey3(d_val.as_f64().unwrap_or(0.0));
+        let point_ang = p
+            .get("point_angle_deg")
+            .and_then(Value::as_f64)
+            .map(|v| v.round() as i64)
+            .unwrap_or(0);
         let Some(sock_map) = socket else {
             continue;
         };
-        if have.contains(&(std_code.to_string(), substrate.to_lowercase(), d_key)) {
+        if have_with_angle.contains(&(std_code.to_string(), substrate.to_lowercase(), point_ang, d_key)) {
             continue;
         }
         let ratio = if std_code == "DIN6537" {
             format!("_{}", v_str(p, "length_class").to_lowercase())
+        } else if std_code == "DIN338" && substrate.eq_ignore_ascii_case("HSS-Co") && point_ang == 118 {
+            "_118".to_string()
         } else {
             String::new()
         };

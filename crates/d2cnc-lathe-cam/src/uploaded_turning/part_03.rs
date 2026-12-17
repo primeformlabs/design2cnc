@@ -1751,12 +1751,23 @@ pub fn tool_from_configuration(
             "ir_reference".to_string(),
             Value::String("tap_tip".to_string()),
         );
+        let target_class = crate::material_classes::resolve_material(material)
+            .ok()
+            .map(|mc| mc.name);
         let mut mats: Vec<Value> = row
             .get("materials")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|m| *m == material)
+            .filter(|m| {
+                *m == material
+                    || target_class.as_ref().is_some_and(|tc| {
+                        m.as_str().is_some_and(|s| {
+                            crate::material_classes::row_material_classes(&[s.to_string()])
+                                .contains(tc)
+                        })
+                    })
+            })
             .cloned()
             .collect();
         if let Some(suit) = _quantity(tool, "material_suitability") {
@@ -1764,7 +1775,19 @@ pub fn tool_from_configuration(
                 Value::Array(a) => a,
                 other => vec![other],
             };
-            mats.retain(|m| allowed.contains(m));
+            let allowed_strs: Vec<String> = allowed
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+            let allowed_classes = crate::material_classes::row_material_classes(&allowed_strs);
+            mats.retain(|m| {
+                allowed.contains(m)
+                    || m.as_str().is_some_and(|s| {
+                        crate::material_classes::row_material_classes(&[s.to_string()])
+                            .iter()
+                            .any(|c| allowed_classes.contains(c))
+                    })
+            });
         }
         payload.insert("materials".to_string(), Value::Array(mats));
         for name in ["reach_mm", "max_depth_mm"] {

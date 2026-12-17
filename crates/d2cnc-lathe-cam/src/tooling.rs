@@ -106,9 +106,21 @@ pub fn evaluate_tool_requirements(
     }
     if let Some(material) = requirements.get("material").filter(|v| value_is_truthy(v)) {
         let mat_known = known(Some(&tool.materials));
+        let target_class = crate::material_classes::resolve_material(material)
+            .ok()
+            .map(|mc| mc.name);
         let mat_ok = mat_known
             && match &tool.materials.value {
-                Value::Array(arr) => arr.contains(material),
+                Value::Array(arr) => {
+                    arr.contains(material)
+                        || target_class.as_ref().is_some_and(|tc| {
+                            let decls: Vec<String> = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(ToString::to_string))
+                                .collect();
+                            crate::material_classes::row_material_classes(&decls).contains(tc)
+                        })
+                }
                 Value::String(s) => material.as_str().is_some_and(|m| s.contains(m)),
                 _ => false,
             };

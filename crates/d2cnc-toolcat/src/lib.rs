@@ -258,4 +258,42 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn din338_hss_co_118_twist_drill_catalog_supports_stainless() {
+        let rows = data::all_rows().expect("all_rows");
+        let row = rows
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some("twist_drill:din338-hss-co-118-6-3"))
+            .expect("missing DIN 338 HSS-Co 118-deg 6.3 mm drill");
+        assert_eq!(row["family"].as_str(), Some("twist_drill"));
+        assert_eq!(row["params"]["point_angle_deg"].as_i64(), Some(118));
+        assert_eq!(row["params"]["diameter_mm"].as_f64(), Some(6.3));
+        assert!(
+            row["material_groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g.as_str() == Some("M")),
+            "DIN 338 HSS-Co 118-deg drill must support ISO M stainless"
+        );
+        // Ensure planner emits the lathe-cam assembly row with stainless support.
+        let planner_rows = planner::twist_drill_rows(&[]);
+        let planned = planner_rows
+            .iter()
+            .find(|r| {
+                r.get("assembly_id").and_then(Value::as_str)
+                    == Some("drill_cat_din338_hss-co_118_6p3")
+            })
+            .expect("missing planned drill_cat_din338_hss-co_118_6p3 row");
+        assert_eq!(planned["point_angle_deg"].as_i64(), Some(118));
+        assert!(
+            planned["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m.as_str() == Some("stainless")),
+            "planned DIN 338 HSS-Co 118-deg drill must support stainless"
+        );
+    }
 }

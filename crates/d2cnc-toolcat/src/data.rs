@@ -2025,9 +2025,12 @@ pub fn twist_drills() -> ScResult<Vec<Value>> {
     for PyFloat(d) in sizes_338 {
         let (oal, flute) = _table(DIN338, d);
         let dg = fmt_g_f64(d);
-        for material in ["HSS", "HSS-Co"] {
-            let point = if material == "HSS" { 118_i64 } else { 135 };
-            let code = format!("DIN338 {material} {dg}");
+        for (material, point, id_suffix, code_suffix) in [
+            ("HSS", 118_i64, "", ""),
+            ("HSS-Co", 135_i64, "", ""),
+            ("HSS-Co", 118_i64, "-118", " 118"),
+        ] {
+            let code = format!("DIN338 {material}{code_suffix} {dg}");
             let mgs: &[&str] = if material == "HSS-Co" {
                 &["P", "M", "K", "N"]
             } else {
@@ -2043,7 +2046,7 @@ pub fn twist_drills() -> ScResult<Vec<Value>> {
             };
             rows.push(row(
                 "twist_drill",
-                &format!("din338-{material}-{dg}"),
+                &format!("din338-{material}{id_suffix}-{dg}"),
                 &["drill", "pilot_drill"],
                 pmap(vec![
                     ("diameter_mm", Value::from(d)),

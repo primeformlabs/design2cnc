@@ -969,11 +969,7 @@ pub fn mesh_inside(
     };
     let cross2 = |u: [f64; 2], w: [f64; 2]| -> f64 { u[0] * w[1] - u[1] * w[0] };
 
-    let mut hulls: Vec<[[f64; 2]; 5]> = Vec::with_capacity(tris.len());
-    for &[i0, i1, i2] in tris {
-        let v0 = verts[i0];
-        let v1 = verts[i1];
-        let v2 = verts[i2];
+    let tri_hull = |v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]| -> [[f64; 2]; 5] {
         let p0 = [v0[0], v0[1]];
         let p1 = [v1[0], v1[1]];
         let p2 = [v2[0], v2[1]];
@@ -996,13 +992,13 @@ pub fn mesh_inside(
         let span = zc - za;
         if span <= 1e-12 {
             let top = ra.max(rb).max(rc);
-            hulls.push([[za, rmin], [za, rmin], [za, top], [za, top], [za, top]]);
+            [[za, rmin], [za, rmin], [za, top], [za, top], [za, top]]
         } else {
             let line = ra + (rc - ra) * (zb - za) / span;
             let mid_r = rb.max(line);
-            hulls.push([[za, rmin], [zc, rmin], [zc, rc], [zb, mid_r], [za, ra]]);
+            [[za, rmin], [zc, rmin], [zc, rc], [zb, mid_r], [za, ra]]
         }
-    }
+    };
 
     let k = SCALE;
     let mut outline: Vec<Vec<[i64; 2]>> = Vec::new();
@@ -1057,11 +1053,71 @@ pub fn mesh_inside(
                 .collect()
         })
         .collect();
-    if _convex_inside(&hulls, &region) {
-        Some(margin_factor * d)
-    } else {
-        None
+
+    let mut reg_a: Vec<[f64; 2]> = Vec::new();
+    let mut reg_b: Vec<[f64; 2]> = Vec::new();
+    for path in &region {
+        let n = path.len();
+        for i in 0..n {
+            reg_a.push(path[i]);
+            reg_b.push(path[(i + 1) % n]);
+        }
     }
+
+    // Fast path: check all coarse triangle hulls first; only if a triangle's coarse [za, rmin]..[zc, rmin]
+    // box pokes outside `region` (e.g., on an internal tapered cone whose rmin is attained at only one Z
+    // end — d2o#2339), exact-partition that triangle via midpoint subdivision so containment remains
+    // 100% conservative without false rejections.
+    let mid = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
+    };
+    let mut stack: Vec<([f64; 3], [f64; 3], [f64; 3], u8)> = Vec::new();
+    for &[i0, i1, i2] in tris {
+        let v0 = verts[i0];
+        let v1 = verts[i1];
+        let v2 = verts[i2];
+        let h = tri_hull(v0, v1, v2);
+        if _convex_inside(&[h], &region) {
+            continue;
+        }
+        // Fail fast if any actual vertex of the triangle is outside `region`.
+        let vpts = [
+            [v0[2], sc_np::np_hypot_scalar(v0[0], v0[1])],
+            [v1[2], sc_np::np_hypot_scalar(v1[0], v1[1])],
+            [v2[2], sc_np::np_hypot_scalar(v2[0], v2[1])],
+        ];
+        if !_points_inside(&vpts, &reg_a, &reg_b) {
+            return None;
+        }
+        stack.push((v0, v1, v2, 0));
+    }
+    const MAX_SUBDIV_DEPTH: u8 = 7;
+    while let Some((v0, v1, v2, depth)) = stack.pop() {
+        let h = tri_hull(v0, v1, v2);
+        if _convex_inside(&[h], &region) {
+            continue;
+        }
+        if depth >= MAX_SUBDIV_DEPTH {
+            return None;
+        }
+        let m01 = mid(v0, v1);
+        let m12 = mid(v1, v2);
+        let m02 = mid(v0, v2);
+        let mpts = [
+            [m01[2], sc_np::np_hypot_scalar(m01[0], m01[1])],
+            [m12[2], sc_np::np_hypot_scalar(m12[0], m12[1])],
+            [m02[2], sc_np::np_hypot_scalar(m02[0], m02[1])],
+        ];
+        if !_points_inside(&mpts, &reg_a, &reg_b) {
+            return None;
+        }
+        let next = depth + 1;
+        stack.push((v0, m01, m02, next));
+        stack.push((m01, v1, m12, next));
+        stack.push((m02, m12, v2, next));
+        stack.push((m01, m12, m02, next));
+    }
+    Some(margin_factor * d)
 }
 
 // py: lathe_cam/section_target.py::_points_inside @ 6c193754c8b6
@@ -1300,6 +1356,135 @@ pub fn _bridge(e: &Edge, f: &Edge) -> Option<Edge> {
     }
 }
 
+/// Bridge a 2-leg turned corner clipped by a milled feature or cross-hole (d2o#2339):
+/// - forward ray of line `e` intersecting backward ray of line `f` at a valid corner `v` (`R >= 0`),
+/// - or a non-axis line pointing to/from the axis (`R = 0`) paired with an endpoint on `R = 0`
+///   linked along the canonical `+Z` axis direction.
+fn _bridge_corner(e: &Edge, f: &Edge) -> Option<[Edge; 2]> {
+    if e.kind != "line" || f.kind != "line" {
+        return None;
+    }
+    let p = e.b;
+    let q = f.a;
+    let de = (e.b.0 - e.a.0, e.b.1 - e.a.1);
+    let df = (f.b.0 - f.a.0, f.b.1 - f.a.1);
+    let ne = sc_py::py_hypot(de.0, de.1);
+    let nf = sc_py::py_hypot(df.0, df.1);
+    if ne <= 1e-12 || nf <= 1e-12 {
+        return None;
+    }
+    // Case A: forward ray of `e` meets backward ray of `f` at corner `v`.
+    let det = de.0 * df.1 - de.1 * df.0;
+    if det.abs() > 1e-9 * ne * nf {
+        let g = (q.0 - p.0, q.1 - p.1);
+        let t = (g.0 * df.1 - g.1 * df.0) / det;
+        let s = (de.0 * g.1 - de.1 * g.0) / det;
+        if t > 1e-9 && s > 1e-9 {
+            let mut v = (p.0 + t * de.0, p.1 + t * de.1);
+            if v.1 >= -1e-7 {
+                if v.1.abs() <= 1e-7 {
+                    v.1 = 0.0;
+                }
+                if dist2(p, v) > 1e-9 && dist2(v, q) > 1e-9 {
+                    let leg1 = Edge {
+                        kind: "line".to_string(),
+                        a: p,
+                        b: v,
+                        c: None,
+                        radius: None,
+                        sweep: None,
+                        face_ids: if e.axis { Vec::new() } else { e.face_ids.clone() },
+                        axis: e.axis || (p.1.abs() <= 1e-9 && v.1.abs() <= 1e-9),
+                    };
+                    let leg2 = Edge {
+                        kind: "line".to_string(),
+                        a: v,
+                        b: q,
+                        c: None,
+                        radius: None,
+                        sweep: None,
+                        face_ids: if f.axis { Vec::new() } else { f.face_ids.clone() },
+                        axis: f.axis || (v.1.abs() <= 1e-9 && q.1.abs() <= 1e-9),
+                    };
+                    return Some([leg1, leg2]);
+                }
+            }
+        }
+    }
+    // Case B: `e` descends to the axis (`R = 0`) and `f` starts on the axis ahead in `+Z`.
+    if q.1.abs() <= 1e-9 && p.1 > 1e-9 && !e.axis && de.1 < -1e-9 * ne {
+        let t = -p.1 / de.1;
+        let v = (p.0 + t * de.0, 0.0);
+        if t > 1e-9 && q.0 > v.0 + 1e-9 && dist2(p, v) > 1e-9 {
+            return Some([
+                Edge {
+                    kind: "line".to_string(),
+                    a: p,
+                    b: v,
+                    c: None,
+                    radius: None,
+                    sweep: None,
+                    face_ids: e.face_ids.clone(),
+                    axis: false,
+                },
+                Edge {
+                    kind: "line".to_string(),
+                    a: v,
+                    b: q,
+                    c: None,
+                    radius: None,
+                    sweep: None,
+                    face_ids: Vec::new(),
+                    axis: true,
+                },
+            ]);
+        }
+    }
+    // Case C: `e` ends on the axis (`R = 0`) and `f` ascends from the axis ahead in `+Z`.
+    if p.1.abs() <= 1e-9 && q.1 > 1e-9 && !f.axis && df.1 > 1e-9 * nf {
+        let s = q.1 / df.1;
+        let v = (q.0 - s * df.0, 0.0);
+        if s > 1e-9 && v.0 > p.0 + 1e-9 && dist2(v, q) > 1e-9 {
+            return Some([
+                Edge {
+                    kind: "line".to_string(),
+                    a: p,
+                    b: v,
+                    c: None,
+                    radius: None,
+                    sweep: None,
+                    face_ids: Vec::new(),
+                    axis: true,
+                },
+                Edge {
+                    kind: "line".to_string(),
+                    a: v,
+                    b: q,
+                    c: None,
+                    radius: None,
+                    sweep: None,
+                    face_ids: f.face_ids.clone(),
+                    axis: false,
+                },
+            ]);
+        }
+    }
+    None
+}
+
+fn _reverse_section_edge(e: &Edge) -> Edge {
+    Edge {
+        kind: e.kind.clone(),
+        a: e.b,
+        b: e.a,
+        c: e.c,
+        radius: e.radius,
+        sweep: e.sweep.map(|s| -s),
+        face_ids: e.face_ids.clone(),
+        axis: e.axis,
+    }
+}
+
 // py: lathe_cam/section_target.py::_record_edge @ 969f1bc65859
 pub fn _record_edge(record: &JsonMap<String, Value>) -> Edge {
     let points = edge_points_zr(record);
@@ -1342,15 +1527,25 @@ pub fn _record_edge(record: &JsonMap<String, Value>) -> Edge {
 
 // py: lathe_cam/section_target.py::heal_section @ 28c48772fd59
 pub fn heal_section(model: &SectionModel, avoid: &BTreeSet<i64>) -> ScResult<Vec<Vec<Edge>>> {
+    let has_open_wire = model
+        .issues
+        .iter()
+        .any(|iss| iss.get("code").and_then(Value::as_str) == Some("section_wire_not_closed"));
     let mut kept: Vec<Edge> = Vec::new();
     for lp in &model.loops {
         let Some(edges) = lp.get("edges").and_then(Value::as_array) else {
             continue;
         };
+        let mut loop_kept: Vec<Edge> = Vec::new();
+        let mut raw_pts: Vec<(f64, f64)> = Vec::new();
         for e_val in edges {
             let Some(record) = e_val.as_object() else {
                 continue;
             };
+            let pts = edge_points_zr(record);
+            if pts.len() > 1 {
+                raw_pts.extend_from_slice(&pts[..pts.len() - 1]);
+            }
             let faces = edge_face_ids(record);
             if !faces.is_empty() && faces.iter().all(|fid| avoid.contains(fid)) {
                 continue;
@@ -1359,8 +1554,25 @@ pub fn heal_section(model: &SectionModel, avoid: &BTreeSet<i64>) -> ScResult<Vec
             if kind != "line" && kind != "arc" {
                 return Err(ScError::custom("Unsupported", "section_curve".to_string()));
             }
-            kept.push(_record_edge(record));
+            loop_kept.push(_record_edge(record));
         }
+        // Unclosed raw section wires (from a small B-Rep gap at an avoided cross-hole trim)
+        // skip `_finish_model`'s CCW normalization and may arrive clockwise. Normalize outer
+        // loops to CCW before bridging so axis edges consistently run toward +Z (d2o#2339).
+        let is_hole = lp.get("hole") == Some(&Value::Bool(true));
+        if has_open_wire && !is_hole && raw_pts.len() >= 3 && !loop_kept.is_empty() {
+            let mut area2 = 0.0_f64;
+            let n = raw_pts.len();
+            for k in 0..n {
+                let p0 = raw_pts[k];
+                let p1 = raw_pts[(k + 1) % n];
+                area2 += p0.0 * p1.1 - p1.0 * p0.1;
+            }
+            if area2 < -1e-6 {
+                loop_kept = loop_kept.iter().rev().map(_reverse_section_edge).collect();
+            }
+        }
+        kept.extend(loop_kept);
     }
     let starts: HashSet<(u64, u64)> = kept.iter().map(|e| pt_key(e.a)).collect();
     let ends: HashSet<(u64, u64)> = kept.iter().map(|e| pt_key(e.b)).collect();
@@ -1376,26 +1588,35 @@ pub fn heal_section(model: &SectionModel, avoid: &BTreeSet<i64>) -> ScResult<Vec
     let mut bridges: Vec<Edge> = Vec::new();
     let mut used: HashSet<usize> = HashSet::new();
     for e in &open_ends {
-        let mut best: Option<(usize, Edge, f64)> = None;
+        let mut best: Option<(usize, Vec<Edge>, usize, f64)> = None;
         for (si, f) in open_starts.iter().enumerate() {
             if used.contains(&si) {
                 continue;
             }
-            if let Some(br) = _bridge(e, f) {
-                let len = br.length();
-                if best.as_ref().is_none_or(|b| len < b.2) {
-                    best = Some((si, br, len));
+            let cand: Option<Vec<Edge>> = if let Some(br) = _bridge(e, f) {
+                Some(vec![br])
+            } else {
+                _bridge_corner(e, f).map(|pair| pair.to_vec())
+            };
+            if let Some(legs) = cand {
+                let nlegs = legs.len();
+                let len: f64 = legs.iter().map(Edge::length).sum();
+                if best
+                    .as_ref()
+                    .is_none_or(|b| (nlegs, PyFloat(len)) < (b.2, PyFloat(b.3)))
+                {
+                    best = Some((si, legs, nlegs, len));
                 }
             }
         }
-        let Some((si, br, _)) = best else {
+        let Some((si, legs, _, _)) = best else {
             return Err(ScError::custom(
                 "Unsupported",
                 "section_gap_not_closed".to_string(),
             ));
         };
         used.insert(si);
-        bridges.push(br);
+        bridges.extend(legs);
     }
     if used.len() != open_starts.len() {
         return Err(ScError::custom(
@@ -1403,11 +1624,17 @@ pub fn heal_section(model: &SectionModel, avoid: &BTreeSet<i64>) -> ScResult<Vec
             "section_gap_not_closed".to_string(),
         ));
     }
-    for bridge in &bridges {
-        for e in &kept {
+    for (bi, bridge) in bridges.iter().enumerate() {
+        for e in kept.iter().chain(bridges.iter().skip(bi + 1)) {
             for p in _crossings(bridge, e) {
                 let u = bridge.param(p);
-                if 1e-9 < u && u < 1.0 - 1e-9 && e.distance(p) <= 1e-9 && bridge.distance(p) <= 1e-9
+                let ue = e.param(p);
+                if 1e-9 < u
+                    && u < 1.0 - 1e-9
+                    && 1e-9 < ue
+                    && ue < 1.0 - 1e-9
+                    && e.distance(p) <= 1e-9
+                    && bridge.distance(p) <= 1e-9
                 {
                     return Err(ScError::custom(
                         "Unsupported",
@@ -1824,8 +2051,16 @@ pub fn turning_target_loops(
             }
             let model = &sections[&i];
             let bad_issue = model.issues.iter().any(|issue| {
-                issue.get("code").and_then(Value::as_str) != Some("section_curve_approximated")
-                    || !edge_face_ids(issue).iter().all(|fid| avoid.contains(fid))
+                match issue.get("code").and_then(Value::as_str) {
+                    Some("section_curve_approximated") => {
+                        !edge_face_ids(issue).iter().all(|fid| avoid.contains(fid))
+                    }
+                    // A small B-Rep gap at an avoided cross-hole trim produces an unclosed wire
+                    // that closes cleanly once avoided faces are removed and bridged; `heal_section`
+                    // + `try_prove` still require an issue-free closed loop passing `mesh_inside`.
+                    Some("section_wire_not_closed") => false,
+                    _ => true,
+                }
             });
             if model.loops.is_empty() || bad_issue {
                 reason = "section_issue".to_string();

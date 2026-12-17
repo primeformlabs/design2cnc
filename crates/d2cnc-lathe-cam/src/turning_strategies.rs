@@ -701,6 +701,84 @@ pub fn plan_profile(
             .map(|p| sign * (stock_axial - p.0) - contact)
             .fold(f64::NEG_INFINITY, f64::max);
         depth = 0.0_f64.max(max_d);
+        // When facing all the way to the centerline (R = 0), an angled insert flank (e.g.
+        // CNMG 5-deg lead angle) recedes in +R over the axial depth of cut, leaving an uncut
+        // centerline needle pip if the programmed path stops at R = 0. Extend any open R = 0
+        // endpoint across centerline by the exact polygon flank recess (bounded by nose_radius_mm,
+        // matching `qualify_axis_sweep`) so the full cut band clears R = 0 cleanly (d2o#2338).
+        if matches!(
+            tool.role.as_deref(),
+            Some("face" | "od_rough" | "od_finish" | "od_profile")
+        ) {
+            if let Some(nr) = tool
+                .cutting
+                .parameters
+                .get("nose_radius_mm")
+                .filter(|v| known(Some(v)))
+                .and_then(|v| v.value.as_f64())
+                .filter(|&v| finite_f64(v) && v > 0.0)
+            {
+                let cut_depth = if opts.finish_only {
+                    opts.finish_stock_allowance_mm.unwrap_or(depth)
+                } else {
+                    depth
+                }
+                .min(radial_step)
+                .max(0.0);
+                let poly_min_z = polygon.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let poly_max_z = polygon.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let (z_lo, z_hi) = if sign > 0.0 {
+                    (poly_min_z, (poly_min_z + cut_depth).min(poly_max_z))
+                } else {
+                    ((poly_max_z - cut_depth).max(poly_min_z), poly_max_z)
+                };
+                let poly_r_min_at_z = |z_val: f64| -> Option<f64> {
+                    let mut r_min = f64::INFINITY;
+                    let n = polygon.len();
+                    for k in 0..n {
+                        let a = polygon[k];
+                        let b = polygon[(k + 1) % n];
+                        if (a.0 - z_val).abs() <= 1e-12 {
+                            r_min = r_min.min(a.1);
+                        }
+                        if (b.0 - z_val).abs() <= 1e-12 {
+                            r_min = r_min.min(b.1);
+                        }
+                        if (a.0 < z_val && b.0 > z_val) || (b.0 < z_val && a.0 > z_val) {
+                            let t = (z_val - a.0) / (b.0 - a.0);
+                            r_min = r_min.min(a.1 + t * (b.1 - a.1));
+                        }
+                    }
+                    if r_min.is_finite() {
+                        Some(r_min)
+                    } else {
+                        None
+                    }
+                };
+                let mut max_pip_r = 0.0_f64;
+                for z_sample in [z_lo, z_hi]
+                    .into_iter()
+                    .chain(polygon.iter().map(|p| p.0).filter(|&z| z >= z_lo && z <= z_hi))
+                {
+                    if let Some(r_min) = poly_r_min_at_z(z_sample) {
+                        max_pip_r = max_pip_r.max(r_min);
+                    }
+                }
+                if max_pip_r > 1e-6 {
+                    // Stay strictly within both `qualify_axis_sweep` (`-nose_radius_mm`) and the
+                    // machine planning X-axis travel floor (`planning_x_min_mm = -0.2`).
+                    let max_overcut = nr.min(crate::turning_axis::MAX_PARTING_OVERTRAVEL_MM - 0.01);
+                    let overcut = (max_pip_r + 0.05).min(max_overcut);
+                    let last_idx = points.len() - 1;
+                    for idx in [0usize, last_idx] {
+                        let end_nbr = if idx == 0 { ends[0] } else { ends[1] };
+                        if points[idx].1 <= 1e-6 && end_nbr.is_none() {
+                            offset[idx].1 = offset[idx].1.min(-overcut);
+                        }
+                    }
+                }
+            }
+        }
     } else {
         // Cylinders contact along an edge, so their endpoints are already covered.
         // A taper or chamfer can contact on one vertex; extend the open ends along

@@ -1184,7 +1184,51 @@ pub fn _turning_target(
             let geom_clone = geometry.clone();
             let handed_clone = handed_off.to_vec();
             let env_clone = envelopes.to_vec();
+            let loops_clone = loops.clone();
             let mat = Arc::new(move || {
+                // Materialize directly by revolving the already-proven 2D turning target loops
+                // (avoids falling back into `BRepAlgoAPI_Defeaturing` / HANG-52 when `loops` came
+                // from `heal_section` — d2o#2339).
+                #[cfg(feature = "full-3d-sim")]
+                {
+                    let pieces = crate::section_target::_pieces(&loops_clone);
+                    let mut model = crate::material_regions::section_from_pieces(
+                        geom_clone.source_sha256.as_deref().unwrap_or(""),
+                        (0.0, 0.0, 0.0),
+                        (0.0, 0.0, 1.0),
+                        (0.0, 1.0, 0.0),
+                        &pieces,
+                        None,
+                    );
+                    if model.issues.is_empty() && model.faces().len() == 1 {
+                        if let Ok(dir_z) = gp_Dir::new(0.0, 0.0, 1.0) {
+                            let ax1 = gp_Ax1::new(&gp_Pnt::new(0.0, 0.0, 0.0), &dir_z);
+                            if let Ok(mut rev) = BRepPrimAPI_MakeRevol::new(
+                                &model.faces()[0],
+                                &ax1,
+                                2.0 * std::f64::consts::PI,
+                                true,
+                            ) {
+                                if let Ok(rev_shape) = rev.Shape() {
+                                    let mut writer = STEPControl_Writer::new();
+                                    if writer.Transfer(&rev_shape, STEPControl_AsIs).is_ok() {
+                                        if let Ok(bytes) =
+                                            writer.write_to_bytes("turning-target.step")
+                                        {
+                                            if let Ok(reloaded) = load_step_geometry_from_bytes(
+                                                &bytes,
+                                                "turning-target.step",
+                                                None,
+                                            ) {
+                                                return Ok(reloaded);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 _turning_target_3d(&geom_clone, &handed_clone, &env_clone)
                     .map(|t| t.geometry)
                     .map_err(|e| ScError::ValueError(e.message))
@@ -1437,6 +1481,30 @@ pub fn _turning_target_3d(
     let mut final_shape: Option<TopoDS_Shape> = None;
     let mut pending: Vec<JsonMap<String, Value>> = handed_off.to_vec();
 
+    // Fail fast with `nonturned_face_unclaimed` before extracting 16 sections, Z-bands, or
+    // invoking 3D `BRepAlgoAPI_Defeaturing` (HANG-52) whenever unclaimed non-turned faces exist
+    // outside `removed_set` (plus knurls and hex flats): removing only `removed_set` cannot
+    // resolve them (d2o#2329, d2o#2339).
+    let has_unclaimed_nonturned = {
+        let mut claimed: BTreeSet<i64> = removed_set.clone();
+        for k in recognize_knurls(geometry, 1e-4) {
+            for fid in i64_list_from_value(k.get("source_face_ids")) {
+                claimed.insert(fid);
+            }
+        }
+        if let Ok(hex) = crate::hex_stock::source_hex_stock(geometry) {
+            for fid in i64_list_from_value(hex.get("flat_face_ids")) {
+                claimed.insert(fid);
+            }
+        }
+        by_id
+            .iter()
+            .any(|(fid, face)| !_turned_face(face) && !claimed.contains(fid))
+    };
+    if has_unclaimed_nonturned {
+        return Err(failed(&pending));
+    }
+
     // Try fast axisymmetric section revolution and Z-banded target construction FIRST before
     // invoking SolidCore's 3D `BRepAlgoAPI_Defeaturing`, which can hang (>180s) on intersecting
     // cross-holes and multi-face turn-mill features (SolidCore HANG-52).
@@ -1566,32 +1634,12 @@ pub fn _turning_target_3d(
     }
 
     if final_shape.is_none() {
-        // Never invoke 3D `BRepAlgoAPI_Defeaturing` (which can hang >180s on SolidCore HANG-52)
-        // when unclaimed non-turned faces exist outside `removed_set` (plus knurls and hex flats):
-        // removing only `removed_set` cannot resolve them, so report `nonturned_face_unclaimed`
-        // immediately instead of timing out (d2o#2329).
-        let mut claimed: BTreeSet<i64> = removed_set.clone();
-        for k in recognize_knurls(geometry, 1e-4) {
-            for fid in i64_list_from_value(k.get("source_face_ids")) {
-                claimed.insert(fid);
-            }
-        }
-        if let Ok(hex) = crate::hex_stock::source_hex_stock(geometry) {
-            for fid in i64_list_from_value(hex.get("flat_face_ids")) {
-                claimed.insert(fid);
-            }
-        }
-        let has_unclaimed_nonturned = by_id
-            .iter()
-            .any(|(fid, face)| !_turned_face(face) && !claimed.contains(fid));
-        if !has_unclaimed_nonturned {
-            for rem in &attempts {
-                let (sh, pend) = heal(rem)?;
-                pending = pend;
-                if pending.is_empty() {
-                    final_shape = sh;
-                    break;
-                }
+        for rem in &attempts {
+            let (sh, pend) = heal(rem)?;
+            pending = pend;
+            if pending.is_empty() {
+                final_shape = sh;
+                break;
             }
         }
     }

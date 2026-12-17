@@ -596,7 +596,7 @@ pub fn recognize_holes(
                                 .iter()
                                 .all(|&p| _line_offset(origin, axis, p) <= radius + 1e-2)
                     }
-                    "cone" if nb.orientation == 1 => {
+                    "cone" => {
                         let coaxial_cone = nb
                             .axis_direction
                             .is_some_and(|d| _dot(d, axis).abs() > 1.0 - 1e-6)
@@ -604,11 +604,23 @@ pub fn recognize_holes(
                                 .axis_origin
                                 .is_some_and(|o| _line_offset(origin, axis, o) < 1e-4);
                         let verts = face_vertices(geometry, nb.index);
-                        coaxial_cone
+                        let is_bottom_point = nb.orientation == 1
                             && !verts.is_empty()
                             && verts
                                 .iter()
-                                .all(|&p| _line_offset(origin, axis, p) <= radius + 1e-2)
+                                .all(|&p| _line_offset(origin, axis, p) <= radius + 1e-2);
+                        let is_entrance_countersink = !verts.is_empty()
+                            && verts.iter().all(|&p| {
+                                let r = _line_offset(origin, axis, p);
+                                r >= radius - 1e-2 && r <= 2.5 * radius + 1e-2
+                            })
+                            && (verts
+                                .iter()
+                                .all(|&p| _dot(_sub(p, origin), axis) >= hi - 1e-2)
+                                || verts
+                                    .iter()
+                                    .all(|&p| _dot(_sub(p, origin), axis) <= lo + 1e-2));
+                        coaxial_cone && (is_bottom_point || is_entrance_countersink)
                     }
                     _ => false,
                 };

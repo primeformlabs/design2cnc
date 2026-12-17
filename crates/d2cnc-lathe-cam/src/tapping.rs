@@ -212,9 +212,7 @@ pub fn select_tap(
         .filter(|r| {
             r.get("role").and_then(Value::as_str) == Some("tap")
                 && r.get("hole_type").and_then(Value::as_str) == Some(topology)
-                && r.get("materials")
-                    .and_then(Value::as_array)
-                    .is_some_and(|mats| mats.iter().any(|m| m == material))
+                && crate::material_classes::materials_match(r, material)
                 && val_f64(r.get("thread_diameter_mm")) == Some(parsed.major_mm)
                 && val_f64(r.get("pitch_mm")) == Some(parsed.pitch_mm)
                 && r.get("tolerance_class").and_then(Value::as_str) == Some("6H")
@@ -576,18 +574,28 @@ pub fn _catalogue(tool: &ToolOrRow<'_>) -> Result<JsonMap<String, Value>, Tappin
                     }
                 }
             }
-            let allowed: Vec<Value> = contract
+            let allowed_strs: Vec<String> = contract
                 .materials
                 .value
                 .as_array()
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+            let allowed_classes = crate::material_classes::row_material_classes(&allowed_strs);
             let filtered: Vec<Value> = row
                 .get("materials")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter(|m| allowed.contains(m))
+                .filter(|m| {
+                    m.as_str().is_some_and(|s| {
+                        allowed_strs.iter().any(|a| a == s)
+                            || crate::material_classes::row_material_classes(&[s.to_string()])
+                                .iter()
+                                .any(|c| allowed_classes.contains(c))
+                    })
+                })
                 .cloned()
                 .collect();
             row.insert("materials".to_string(), Value::Array(filtered));
@@ -623,21 +631,9 @@ pub fn plan_tapping(
         .ok_or_else(|| TappingError::new("Missing thread designation.", None, None))?;
     let spec = parse_thread_spec(designation, Some("id"), None)
         .map_err(|e| TappingError::new(e.message().to_string(), None, None))?;
-    let group: Option<String> = if let Some(obj) = material.as_object() {
-        obj.get("iso_group")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    } else if let Some(s) = material.as_str() {
-        if s == "stainless_steel" {
-            Some("M".to_string())
-        } else if matches!(s, "mild_steel" | "steel" | "carbon_steel") {
-            Some("P".to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let group: Option<String> = crate::material_classes::resolve_material(material)
+        .ok()
+        .and_then(|mc| mc.iso_group);
     let hole_topology = hole.get("topology").and_then(Value::as_str);
     if thread.get("side").and_then(Value::as_str) != Some("id")
         || !matches!(spec.tolerance_class.as_deref(), None | Some("6H"))
@@ -655,20 +651,8 @@ pub fn plan_tapping(
         ));
     }
     let group_str = group.as_deref();
-    let expected_materials: &[&str] = if group_str == Some("M") {
-        &["stainless_steel"]
-    } else {
-        &["mild_steel", "steel", "carbon_steel"]
-    };
-    let row_mats: BTreeSet<String> = row
-        .get("materials")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(ToString::to_string))
-        .collect();
     if !matches!(group_str, Some("P" | "M"))
-        || !expected_materials.iter().any(|m| row_mats.contains(*m))
+        || !crate::material_classes::materials_match(&row, material)
     {
         return Err(TappingError::new(
             "The tap has no cutting data for this material.",
