@@ -904,8 +904,133 @@ pub fn recognize_flats_slots_pockets(
         }
     }
 
+    let mut turning_shoulders: BTreeSet<i64> = BTreeSet::new();
     for &f in faces.values() {
-        if visited.contains(&f.index) || f.surface_type != "plane" {
+        if f.surface_type != "plane" || excluded.contains(&f.index) {
+            continue;
+        }
+        let Some(f_normal) = f.oriented_normal else {
+            continue;
+        };
+        if _dot(f_normal, spindle_axis).abs() <= 1.0 - 1e-8 {
+            continue;
+        }
+        let mut outer_circle_lengths: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+        for eid in geometry.face_edges.get(&f.index).into_iter().flatten() {
+            let Some(e) = edges_map.get(eid).copied() else {
+                continue;
+            };
+            if e.curve_type != "circle" {
+                continue;
+            }
+            let Some(r) = e.radius else {
+                continue;
+            };
+            for &fid in &e.face_ids {
+                if fid == f.index {
+                    continue;
+                }
+                if let Some(n) = faces.get(&fid) {
+                    if (n.surface_type == "cylinder" || n.surface_type == "cone")
+                        && n.orientation == 0
+                        && coaxial(n)
+                        && !rises_from_floor(fid, f)
+                    {
+                        let r_key = (r * 10_000.0).round() as i64;
+                        let entry = outer_circle_lengths.entry(r_key).or_insert((r, 0.0));
+                        entry.0 = entry.0.max(r);
+                        entry.1 += e.length;
+                    }
+                }
+            }
+        }
+        let full_outer_circle_r = outer_circle_lengths
+            .values()
+            .filter_map(|&(r, total_len)| {
+                if (total_len - 2.0 * PI * r).abs() < 1e-3 {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .fold(None::<f64>, |acc, r| Some(acc.map_or(r, |m| m.max(r))));
+        let Some(r_outer) = full_outer_circle_r else {
+            continue;
+        };
+        let max_r_of = |fid: i64| -> Option<f64> {
+            face_vertices(geometry, fid)
+                .into_iter()
+                .map(|p| {
+                    let rad = radial(p);
+                    _dot(rad, rad).sqrt()
+                })
+                .fold(None::<f64>, |acc, r| Some(acc.map_or(r, |m| m.max(r))))
+        };
+        let face_max_r = max_r_of(f.index).unwrap_or(r_outer);
+        if (face_max_r - r_outer).abs() >= 1e-4 {
+            continue;
+        }
+        let adj_ids = adjacent.get(&f.index);
+        let has_rising_smaller_od = adj_ids.into_iter().flatten().any(|&fid| {
+            faces.get(&fid).is_some_and(|n| {
+                n.surface_type == "cylinder"
+                    && n.orientation == 0
+                    && coaxial(n)
+                    && n.radius.is_some_and(|r| r < r_outer - 1e-4)
+                    && rises_from_floor(fid, f)
+            })
+        });
+        if !has_rising_smaller_od {
+            continue;
+        }
+        let radial_floors: Vec<&FaceFeature> = adj_ids
+            .into_iter()
+            .flatten()
+            .filter_map(|fid| faces.get(fid).copied())
+            .filter(|rf| {
+                rf.surface_type == "plane"
+                    && rf.oriented_normal.is_some_and(|rn| _dot(rn, spindle_axis).abs() < 1e-6)
+                    && rises_from_floor(rf.index, f)
+                    && max_r_of(rf.index).is_some_and(|r| r < r_outer - 1e-4)
+            })
+            .collect();
+        if radial_floors.is_empty() {
+            continue;
+        }
+        let rising_planar_walls: Vec<&FaceFeature> = adj_ids
+            .into_iter()
+            .flatten()
+            .filter_map(|fid| faces.get(fid).copied())
+            .filter(|n| {
+                n.surface_type == "plane"
+                    && !excluded.contains(&n.index)
+                    && n.oriented_normal.is_some_and(|nn| {
+                        _dot(nn, f_normal).abs() < 1e-6
+                            && _dot(nn, _sub(n.center, f.center)) < -1e-7
+                    })
+                    && rises_from_floor(n.index, f)
+            })
+            .collect();
+        let all_walls_radial_recess = !rising_planar_walls.is_empty()
+            && rising_planar_walls.iter().all(|w| {
+                max_r_of(w.index).is_some_and(|r| r < r_outer - 1e-4)
+                    && radial_floors.iter().any(|rf| {
+                        adjacent
+                            .get(&w.index)
+                            .is_some_and(|s| s.contains(&rf.index))
+                            && rises_from_floor(w.index, rf)
+                    })
+            });
+        if all_walls_radial_recess {
+            turning_shoulders.insert(f.index);
+        }
+    }
+
+    for &f in faces.values() {
+        if visited.contains(&f.index)
+            || turning_shoulders.contains(&f.index)
+            || f.surface_type != "plane"
+        {
             continue;
         }
         let Some(f_normal) = f.oriented_normal else {
@@ -1061,7 +1186,12 @@ pub fn recognize_flats_slots_pockets(
 
         let walls: Vec<&FaceFeature> = wall_ids
             .iter()
-            .filter(|fid| !group.contains(fid) && !blends.contains(fid) && !excluded.contains(fid))
+            .filter(|fid| {
+                !group.contains(fid)
+                    && !blends.contains(fid)
+                    && !excluded.contains(fid)
+                    && !turning_shoulders.contains(fid)
+            })
             .map(|fid| faces[fid])
             .filter(|n| {
                 n.surface_type == "plane"

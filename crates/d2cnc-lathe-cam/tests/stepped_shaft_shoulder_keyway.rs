@@ -1,0 +1,292 @@
+//! Regression tests for stepped shafts with radial keyways opening flush into turning shoulders
+//! (PT-003586 / PC-602_fan-shaft):
+//!
+//! 1. Annular turning shoulders whose rising smaller OD step carries a radial keyway must NEVER be
+//!    misclassified as axial `slot_floor` features, so turning-target recovery preserves every OD
+//!    step (`Ø19 -> Ø25 -> Ø30 -> Ø24`) instead of healing over them.
+//! 2. Negative control: a true axial cross-slot cut all the way across a stepped shaft end flush
+//!    with the shoulder (no radial keyway floor) must STILL be recognized as `slot_floor`.
+
+use std::collections::BTreeSet;
+
+use d2cnc_classifier::geometry_loader::load_step_geometry;
+use d2cnc_lathe_cam::section_target::geometry_3d;
+use d2cnc_lathe_cam::v1_engine::part_01::{
+    _canonical_geometry, _find_axis, _nonturning_features, _turning_target,
+};
+use d2cnc_lathe_cam::v1_engine::part_07::{_step_bytes, run_v1_job};
+use d2cnc_lathe_cam::v1_engine::temp_dir_guard;
+use sc_occ::BRepAlgoAPI::BRepAlgoAPI_Cut;
+use sc_occ::BRepBuilderAPI::{BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon};
+use sc_occ::BRepPrimAPI::{BRepPrimAPI_MakeBox, BRepPrimAPI_MakeRevol};
+use sc_occ::TopoDS::TopoDS_Shape;
+use sc_occ::gp::{gp_Ax1, gp_Dir, gp_Pnt};
+use serde_json::{Map as JsonMap, Value};
+
+fn make_revolved_shape(section_zr: &[(f64, f64)]) -> TopoDS_Shape {
+    let mut poly = BRepBuilderAPI_MakePolygon::new();
+    for &(z, r) in section_zr {
+        poly.Add(&gp_Pnt::new(r, 0.0, z)).expect("add pt");
+    }
+    poly.Close().expect("close poly");
+    let wire = poly.Wire().expect("wire");
+    let face = BRepBuilderAPI_MakeFace::from_wire(&wire, true)
+        .expect("face")
+        .Face()
+        .expect("face shape");
+    let axis = gp_Ax1::new(
+        &gp_Pnt::new(0.0, 0.0, 0.0),
+        &gp_Dir::new(0.0, 0.0, 1.0).unwrap(),
+    );
+    let mut revol =
+        BRepPrimAPI_MakeRevol::new(&face, &axis, std::f64::consts::TAU, true).expect("revol");
+    revol.Shape().expect("revolved shape")
+}
+
+fn cut_box(shape: &TopoDS_Shape, x0: f64, y0: f64, z0: f64, dx: f64, dy: f64, dz: f64) -> TopoDS_Shape {
+    let mut bx = BRepPrimAPI_MakeBox::from_pnts(
+        &gp_Pnt::new(x0, y0, z0),
+        &gp_Pnt::new(x0 + dx, y0 + dy, z0 + dz),
+    )
+    .expect("box");
+    let box_shape = bx.Shape().expect("box shape");
+    let cut = BRepAlgoAPI_Cut::new(shape, &box_shape).expect("cut");
+    cut.Shape().expect("cut shape")
+}
+
+#[test]
+fn stepped_shaft_with_shoulder_flush_keyways_preserves_all_od_steps() {
+    d2cnc_lathe_cam::init_runtime_hooks();
+    // Exact stepped profile of PT-003586 (PC-602_fan-shaft):
+    // z=0..45: Ø19 (R=9.5), z=45..177: Ø25 (R=12.5), z=177..191: Ø30 (R=15.0), z=191..218: Ø24 (R=12.0)
+    let shaft = make_revolved_shape(&[
+        (0.0, 0.0),
+        (0.0, 9.5),
+        (45.0, 9.5),
+        (45.0, 12.5),
+        (177.0, 12.5),
+        (177.0, 15.0),
+        (191.0, 15.0),
+        (191.0, 12.0),
+        (218.0, 12.0),
+        (218.0, 0.0),
+    ]);
+    // Keyway 1 on Ø19 step: 6mm wide (x=-3..3), floor at y=-6.5, flush with shoulder z=45.
+    let with_kw1 = cut_box(&shaft, -3.0, -14.0, -1.0, 6.0, 7.5, 46.0);
+    // Keyway 2 on Ø24 step: 8mm wide (x=-4..4), floor at y=-8.0, flush with shoulder z=191.
+    let final_part = cut_box(&with_kw1, -4.0, -16.0, 191.0, 8.0, 8.0, 28.0);
+
+    let dir = temp_dir_guard("pt3586_regression").expect("temp_dir");
+    let step_path = dir.path().join("fan_shaft.step");
+    std::fs::write(&step_path, _step_bytes(&final_part).expect("step bytes")).expect("write step");
+
+    let raw = load_step_geometry(&step_path, None).expect("load step");
+    let axis = _find_axis(&raw, None).expect("find axis").expect("axis");
+    let (canonical, _) = _canonical_geometry(&raw, &axis, false).expect("canonicalize");
+
+    let nonturning = _nonturning_features(&canonical, &BTreeSet::new()).expect("nonturning");
+    // Must recognize ONLY the 2 real radial keyways — never the 2 annular turning shoulders!
+    assert_eq!(
+        nonturning.len(),
+        2,
+        "expected exactly 2 radial keyway slots, got: {nonturning:#?}"
+    );
+    for feat in &nonturning {
+        assert_eq!(
+            feat.get("kind").and_then(|v| v.as_str()),
+            Some("slot_floor"),
+            "unexpected feature kind: {feat:#?}"
+        );
+    }
+
+    let target = _turning_target(&canonical, &nonturning, &[])
+        .expect("turning target recovery must preserve all 4 stepped diameters");
+    let target_3d = geometry_3d(&target).expect("materialize 3D turning target");
+
+    let mut cyl_dias: Vec<i64> = target_3d
+        .face_features
+        .iter()
+        .filter(|f| f.surface_type == "cylinder" && f.orientation == 0)
+        .filter_map(|f| f.radius.map(|r| (r * 2.0).round() as i64))
+        .collect();
+    cyl_dias.sort();
+    cyl_dias.dedup();
+    assert_eq!(
+        cyl_dias,
+        vec![19, 24, 25, 30],
+        "turned target must preserve all 4 OD steps (Ø19, Ø24, Ø25, Ø30), got {cyl_dias:?}"
+    );
+
+    // Full end-to-end v1 lathe CAM job on the exact PT-003586 fan-shaft geometry:
+    // verify that all 4 OD steps (Ø19, Ø24, Ø25, Ø30) appear in the lathe plan and the job verifies!
+    let request: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+        "client_ref": { "purpose": "quote" },
+        "routing": { "family": "turn_mill" },
+        "material": {
+            "class": "mild_steel",
+            "grade": "1045",
+            "iso_group": "P",
+            "hardness_hb": 180.0
+        },
+        "tooling": {
+            "stations": [
+                {
+                    "station": 1, "offset_number": 1, "role": "od_rough",
+                    "tool_key": "od_rough_cnmg_steel", "assembly_id": "od_rough_cnmg_steel",
+                    "holder_iso": "MCBNR 2525", "insert_iso": "CNMG120408",
+                    "hand": "R", "nose_radius_mm": 0.8, "tip_direction": 3
+                },
+                {
+                    "station": 2, "offset_number": 2, "role": "od_finish",
+                    "tool_key": "od_finish_vbmt", "assembly_id": "od_finish_vbmt",
+                    "holder_iso": "SVUBR 2525-M16", "insert_iso": "VBMT160404",
+                    "hand": "R", "nose_radius_mm": 0.4, "tip_direction": 3
+                },
+                {
+                    "station": 3, "offset_number": 3, "role": "part_off",
+                    "tool_key": "partoff_mgmn", "assembly_id": "partoff_mgmn",
+                    "holder_iso": "AFQCR 2525", "insert_iso": "MGMN300",
+                    "hand": "N", "width_mm": 3.0, "max_depth_mm": 20.0,
+                    "nose_radius_mm": 0.2, "tip_direction": 3
+                },
+                {
+                    "station": 4, "offset_number": 4, "role": "groove_od",
+                    "tool_key": "groove_tdc_external", "assembly_id": "groove_tdc_external",
+                    "holder_iso": "TTER/L 2525 T22", "insert_iso": "TDC3",
+                    "hand": "L", "width_mm": 3.0, "max_depth_mm": 5.0,
+                    "nose_radius_mm": 0.2, "tip_direction": 3
+                }
+            ],
+            "spares": [
+                {
+                    "role": "centre_drill", "tool_key": "centre_drill_a2",
+                    "assembly_id": "centre_drill_a2", "holder_iso": "A2X5 CENTRE DRILL",
+                    "diameter_mm": 2.0, "max_depth_mm": 4.0
+                }
+            ],
+            "not_available": []
+        },
+        "stock": {
+            "form": "round_bar",
+            "available_diameters_mm": [20.0, 25.0, 30.0, 32.0, 35.0, 40.0]
+        },
+        "options": {
+            "tool_fallback": { "catalogue": true },
+            "layout": {
+                "insert_faces": "up",
+                "headstock_side": "left",
+                "turret_position": "rear",
+                "turning_spindle_direction": "M04"
+            },
+            "tailstock": {
+                "taper": "MT-4",
+                "present": true,
+                "centre_type": "live",
+                "tailstock_stop_s": 60.0,
+                "centre_point_length_mm": 40.0,
+                "centre_body_diameter_mm": 60.0,
+                "quill_pressure_adjustable": false,
+                "max_slenderness_chuck_only": 4.0,
+                "max_slenderness_with_tailstock": 20.0
+            },
+            "chuck": {
+                "jaw_sets": ["hard", "soft"],
+                "jaw_count": 3,
+                "clamp_force_kn": 60.0,
+                "min_grip_length_mm": 20.0,
+                "grip_ranges": [
+                    { "kind": "soft_s", "min_diameter_mm": 10.0, "max_diameter_mm": 83.0 }
+                ],
+                "soft_jaw_blank": { "material": "mild_steel", "height_mm": 40.0, "length_mm": 50.0 },
+                "reclamp_s": 120.0,
+                "work_zero_s": 180.0
+            },
+            "turret": {
+                "stations": 8,
+                "tool_side": "x_positive",
+                "insert_change_s": 120.0,
+                "external_shank_mm": [25.0, 25.0],
+                "max_boring_bar_od_mm": 40.0
+            },
+            "internal_corners": { "policy": "allow_tool_radius" },
+            "tailstock_centre_hole": { "policy": "keep" },
+            "sharp_corners": { "relief_groove": false },
+            "radial_allowance_mm": 1.0
+        }
+    }))
+    .expect("request json");
+
+    let step_str = step_path.to_string_lossy().to_string();
+    let result = run_v1_job(&step_str, &request, None, None, None, None);
+    let blockers = result
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let setups = result.get("setups").and_then(Value::as_array);
+    let outside = result
+        .get("section_profile")
+        .and_then(|sp| sp.get("outside"))
+        .and_then(Value::as_array);
+    let uncovered = result.get("uncovered_features").and_then(Value::as_array);
+    let blocker_codes: Vec<&str> = blockers
+        .iter()
+        .filter_map(|b| b.get("code").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        blocker_codes,
+        vec!["milling_handoff_pending"],
+        "turning NC must verify cleanly with only the 2 milled keyways handed off, got blockers={blockers:?}"
+    );
+    assert_eq!(uncovered.map_or(0, Vec::len), 2, "must hand off exactly 2 milled keyways");
+    assert_eq!(
+        setups.map_or(0, Vec::len),
+        2,
+        "stepped shaft with Ø24 behind Ø30 collar must plan Op 1 + Op 2 flip"
+    );
+    let mut prof_dias: Vec<i64> = outside
+        .into_iter()
+        .flatten()
+        .filter_map(|seg| seg.get("diameter_mm").and_then(Value::as_f64))
+        .map(|d| d.round() as i64)
+        .collect();
+    prof_dias.sort();
+    prof_dias.dedup();
+    for expected_d in [19, 24, 25, 30] {
+        assert!(
+            prof_dias.contains(&expected_d),
+            "turning section_profile.outside missing Ø{expected_d} mm step: got {prof_dias:?}"
+        );
+    }
+}
+
+#[test]
+fn true_axial_cross_slot_flush_with_shoulder_is_still_recognized_as_slot_floor() {
+    // Negative control: Ø30 base (z=0..20) + Ø20 boss (z=20..35) with a 6mm wide cross-slot
+    // cut ALL THE WAY ACROSS the Ø20 boss right down to z=20 (no radial keyway floor).
+    let base = make_revolved_shape(&[
+        (0.0, 0.0),
+        (0.0, 15.0),
+        (20.0, 15.0),
+        (20.0, 10.0),
+        (35.0, 10.0),
+        (35.0, 0.0),
+    ]);
+    let slotted = cut_box(&base, -3.0, -12.0, 20.0, 6.0, 24.0, 16.0);
+
+    let dir = temp_dir_guard("axial_cross_slot_neg").expect("temp_dir");
+    let step_path = dir.path().join("cross_slot.step");
+    std::fs::write(&step_path, _step_bytes(&slotted).expect("step bytes")).expect("write step");
+
+    let raw = load_step_geometry(&step_path, None).expect("load step");
+    let axis = _find_axis(&raw, None).expect("find axis").expect("axis");
+    let (canonical, _) = _canonical_geometry(&raw, &axis, false).expect("canonicalize");
+
+    let nonturning = _nonturning_features(&canonical, &BTreeSet::new()).expect("nonturning");
+    assert!(
+        nonturning
+            .iter()
+            .any(|f| f.get("kind").and_then(|v| v.as_str()) == Some("slot_floor")),
+        "true axial cross-slot flush with shoulder must still be recognized as slot_floor: {nonturning:#?}"
+    );
+}
