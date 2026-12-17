@@ -2071,7 +2071,14 @@ pub enum CompactOpAction {
         transform: PatternTransform,
         absorbed_count: usize,
     },
-    /// Skip emitting this operation (already emitted by an earlier `EmitMirrored` or `EmitPatternApply`).
+    /// Emit ONE operation referencing a native ClearNC v0.27.2+ multi-contour list
+    /// (`boundary: [c1, c2, ...]` or `contour: [c1, c2, ...]`) covering this op + absorbed peers
+    /// so ClearNC runs shortest-travel sequencing & sibling-boss keep-out protection.
+    EmitMultiContour {
+        contour_names: Vec<String>,
+        absorbed_count: usize,
+    },
+    /// Skip emitting this operation (already emitted by an earlier `EmitMirrored`, `EmitPatternApply`, or `EmitMultiContour`).
     Absorbed,
 }
 
@@ -2923,6 +2930,11 @@ pub fn plan_milling_compaction(plan: &MillingClearncPlan) -> CompactMillingLayou
             transform: PatternTransform,
             absorbed_count: usize,
         },
+        MultiContour {
+            contour_indices: Vec<usize>,
+            legacy_contours: Vec<(String, usize)>,
+            absorbed_count: usize,
+        },
         Absorbed,
     }
 
@@ -3136,6 +3148,7 @@ pub fn plan_milling_compaction(plan: &MillingClearncPlan) -> CompactMillingLayou
                 .into_iter()
                 .filter(|(oi, _)| !claimed.contains(oi))
                 .collect();
+            let mut pattern_claimed = false;
             if remaining.len() >= 3 {
                 let any_rest_ref = remaining.iter().any(|(oi, _)| {
                     legacy_contour_name_for_op(setup.index, *oi, &setup.operations[*oi])
@@ -3160,9 +3173,83 @@ pub fn plan_milling_compaction(plan: &MillingClearncPlan) -> CompactMillingLayou
                             for &oi in &rem_ops[1..] {
                                 actions[oi] = Some(PendingOpAction::Absorbed);
                             }
+                            pattern_claimed = true;
                         }
                     }
                 }
+            }
+
+            // 3. ClearNC v0.27.2+ Native Multi-Contour Lists:
+            //    Coalesce remaining non-mirrored same-setup identical-param `pocket` /
+            //    `profile_outside` / `profile_inside` / `edge_break` ops (`>= 2`) into a single
+            //    native `boundary: [c1, c2, ...]` / `contour: [c1, c2, ...]` op so ClearNC runs
+            //    shortest-travel sequencing & sibling-boss keep-out protection!
+            if !pattern_claimed && remaining.len() >= 2 {
+                // Partition into maximal conflict-free runs preserving operation order.
+                let mut run_ops: Vec<usize> = Vec::new();
+                let mut run_shapes: Vec<CompactContourShape> = Vec::new();
+                let flush_run = |r_ops: &mut Vec<usize>,
+                                 r_shapes: &mut Vec<CompactContourShape>,
+                                 registry: &mut ContourRegistry,
+                                 actions: &mut [Option<PendingOpAction>]| {
+                    if r_ops.len() >= 2 {
+                        let mut cidxs: Vec<usize> = Vec::with_capacity(r_ops.len());
+                        let mut legacy_pairs: Vec<(String, usize)> = Vec::new();
+                        let mut all_distinct = true;
+                        let mut seen_cidx: HashSet<usize> = HashSet::new();
+                        for (oi, shp) in r_ops.iter().copied().zip(r_shapes.iter().cloned()) {
+                            let cidx = registry.intern(shp, MirrorAxes::None, true, role);
+                            if !seen_cidx.insert(cidx) {
+                                all_distinct = false;
+                                break;
+                            }
+                            if let Some(ln) =
+                                legacy_contour_name_for_op(setup.index, oi, &setup.operations[oi])
+                            {
+                                legacy_pairs.push((ln, cidx));
+                            }
+                            cidxs.push(cidx);
+                        }
+                        if all_distinct && cidxs.len() >= 2 {
+                            let first_op = r_ops[0];
+                            actions[first_op] = Some(PendingOpAction::MultiContour {
+                                contour_indices: cidxs,
+                                legacy_contours: legacy_pairs,
+                                absorbed_count: r_ops.len() - 1,
+                            });
+                            for &oi in &r_ops[1..] {
+                                actions[oi] = Some(PendingOpAction::Absorbed);
+                            }
+                        }
+                    }
+                    r_ops.clear();
+                    r_shapes.clear();
+                };
+
+                for (oi, shp) in remaining {
+                    if run_ops.is_empty() {
+                        run_ops.push(oi);
+                        run_shapes.push(shp);
+                    } else {
+                        let mut cand_ops = run_ops.clone();
+                        cand_ops.push(oi);
+                        let mut cand_shapes = run_shapes.clone();
+                        cand_shapes.push(shp.clone());
+                        if group_has_no_intervening_conflict(
+                            &setup.operations,
+                            &cand_ops,
+                            &cand_shapes,
+                        ) {
+                            run_ops.push(oi);
+                            run_shapes.push(shp);
+                        } else {
+                            flush_run(&mut run_ops, &mut run_shapes, &mut registry, &mut actions);
+                            run_ops.push(oi);
+                            run_shapes.push(shp);
+                        }
+                    }
+                }
+                flush_run(&mut run_ops, &mut run_shapes, &mut registry, &mut actions);
             }
         }
 
@@ -3407,6 +3494,23 @@ pub fn plan_milling_compaction(plan: &MillingClearncPlan) -> CompactMillingLayou
                         macro_name,
                         contour_name: cname,
                         transform,
+                        absorbed_count,
+                    });
+                }
+                PendingOpAction::MultiContour {
+                    contour_indices,
+                    legacy_contours,
+                    absorbed_count,
+                } => {
+                    let contour_names: Vec<String> = contour_indices
+                        .iter()
+                        .map(|&i| registry.entries[i].name.clone())
+                        .collect();
+                    for (ln, cidx) in legacy_contours {
+                        legacy_contour_remap.insert(ln, registry.entries[cidx].name.clone());
+                    }
+                    op_actions.push(CompactOpAction::EmitMultiContour {
+                        contour_names,
                         absorbed_count,
                     });
                 }

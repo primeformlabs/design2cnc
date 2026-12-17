@@ -56,9 +56,9 @@ pub fn dialects() -> IndexMap<String, TeachingDialect> {
             default_absolute: true,
             g32_m4_phase_sign: 1,
             supported_g: vec![
-                0, 1, 2, 3, 4, 18, 21, 28, 32, 40, 50, 54, 55, 74, 76, 80, 84, 96, 97, 99,
+                0, 1, 2, 3, 4, 18, 21, 28, 32, 40, 50, 52, 54, 55, 74, 76, 80, 84, 96, 97, 99,
             ],
-            supported_m: vec![0, 3, 4, 5, 8, 9, 21, 22, 30],
+            supported_m: vec![0, 1, 3, 4, 5, 8, 9, 21, 22, 30],
         },
     );
     m

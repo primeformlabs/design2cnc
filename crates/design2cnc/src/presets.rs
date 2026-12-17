@@ -1077,6 +1077,7 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
             "nc_dialect": nc_dialect,
             "max_spindle_rpm": 3500,
             "turret": {
+                "stations": 12,
                 "insert_change_s": 120.0
             },
             "chuck": {
@@ -1135,13 +1136,35 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
             // `d2cnc_lathe_cam::v1_engine`).
             req["tools"] = Value::Array(tools.to_vec());
 
-            let max_turret_stations = req
+            let mut max_seen_station: i64 = 0;
+            for item in tools {
+                if let Some(st) = item
+                    .get("station")
+                    .or_else(|| item.get("turret_station"))
+                    .or_else(|| item.get("pocket"))
+                    .or_else(|| item.get("tool_number"))
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s > 0)
+                {
+                    max_seen_station = max_seen_station.max(st);
+                }
+            }
+            let configured_turret_stations = req
                 .get("machine")
                 .and_then(|m| m.get("turret"))
                 .and_then(|t| t.get("stations"))
                 .and_then(Value::as_i64)
                 .filter(|&n| n > 0)
                 .unwrap_or(12);
+            let max_turret_stations = configured_turret_stations.max(12).max(max_seen_station);
+            if let Some(m) = req.get_mut("machine").and_then(Value::as_object_mut) {
+                let turret = m
+                    .entry("turret".to_string())
+                    .or_insert_with(|| json!({}));
+                if let Some(tobj) = turret.as_object_mut() {
+                    tobj.insert("stations".to_string(), json!(max_turret_stations));
+                }
+            }
 
             let mut turret_entries: Vec<Value> = Vec::with_capacity(tools.len());
             let mut station_entries: Vec<Value> = Vec::new();

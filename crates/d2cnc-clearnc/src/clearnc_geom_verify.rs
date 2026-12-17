@@ -936,18 +936,46 @@ pub fn verify_milling_parity_and_geometry(
         let clr = &clearnc_setups[i];
         let setup_lbl = format!("setup_{}", i + 1);
 
-        // Axis span deltas (clamp cutting z_max to the stock-top band <= 2.0mm so air-approach
-        // retract heights like `prove_mode` DTG checkpoints at Z=2mm vs legacy plunges from Z=25mm
-        // do not trigger false mismatches, while keeping cutting floor `z_min` and XY strictly exact).
+        // Axis span deltas:
+        // - Clamp cutting `z_max` to the stock-top band <= 2.0mm so air-approach retract heights
+        //   (like `prove_mode` DTG checkpoints at Z=2mm vs legacy plunges from Z=25mm) do not
+        //   trigger false mismatches.
+        // - When the physical raw stock XY footprint is known, clamp XY bounds to the stock
+        //   footprint so air-only overhang (face-mill approach clearance or tangential lead-in/out
+        //   arcs strictly outside raw stock) does not trigger false mismatches, while keeping
+        //   all in-stock cutting extents and cutting floor `z_min` strictly exact.
+        let stock_xy = resolve_milling_stock_xy_footprint(
+            input.stock_size_mm,
+            leg,
+            input.target_part_bounds.as_ref(),
+        );
         match (&leg.cut_bounds, &clr.cut_bounds) {
             (Some(lb), Some(cb)) => {
+                let (lb_x0, lb_x1, lb_y0, lb_y1, cb_x0, cb_x1, cb_y0, cb_y1) =
+                    if let Some((sx0, sx1, sy0, sy1)) = stock_xy {
+                        (
+                            lb.x_min.clamp(sx0, sx1),
+                            lb.x_max.clamp(sx0, sx1),
+                            lb.y_min.clamp(sy0, sy1),
+                            lb.y_max.clamp(sy0, sy1),
+                            cb.x_min.clamp(sx0, sx1),
+                            cb.x_max.clamp(sx0, sx1),
+                            cb.y_min.clamp(sy0, sy1),
+                            cb.y_max.clamp(sy0, sy1),
+                        )
+                    } else {
+                        (
+                            lb.x_min, lb.x_max, lb.y_min, lb.y_max, cb.x_min, cb.x_max, cb.y_min,
+                            cb.y_max,
+                        )
+                    };
                 let lb_z_top = lb.z_max.min(2.0);
                 let cb_z_top = cb.z_max.min(2.0);
                 let deltas = [
-                    (lb.x_min - cb.x_min).abs(),
-                    (lb.x_max - cb.x_max).abs(),
-                    (lb.y_min - cb.y_min).abs(),
-                    (lb.y_max - cb.y_max).abs(),
+                    (lb_x0 - cb_x0).abs(),
+                    (lb_x1 - cb_x1).abs(),
+                    (lb_y0 - cb_y0).abs(),
+                    (lb_y1 - cb_y1).abs(),
                     (lb.z_min - cb.z_min).abs(),
                     (lb_z_top - cb_z_top).abs(),
                 ];
@@ -961,8 +989,8 @@ pub fn verify_milling_parity_and_geometry(
                         message: format!(
                             "{setup_lbl}: cutting axis span differs by {:.3} mm (legacy X[{:.2},{:.2}] Y[{:.2},{:.2}] Z[{:.2},{:.2}] vs clearnc X[{:.2},{:.2}] Y[{:.2},{:.2}] Z[{:.2},{:.2}])",
                             dmax,
-                            lb.x_min, lb.x_max, lb.y_min, lb.y_max, lb.z_min, lb_z_top,
-                            cb.x_min, cb.x_max, cb.y_min, cb.y_max, cb.z_min, cb_z_top,
+                            lb_x0, lb_x1, lb_y0, lb_y1, lb.z_min, lb_z_top,
+                            cb_x0, cb_x1, cb_y0, cb_y1, cb.z_min, cb_z_top,
                         ),
                     });
                 }
@@ -1023,13 +1051,14 @@ pub fn verify_milling_parity_and_geometry(
             _ => {}
         }
 
-        // 2.5D Heightmap comparison
+        // 2.5D Heightmap comparison (evaluated over physical stock material when stock footprint is known)
         let cmp = compare_milling_heightmaps(
             leg,
             clr,
             &input.tool_diameters_mm,
             fallback_dia,
             input.stock_size_mm,
+            stock_xy,
             tol,
         );
         worst_iou = worst_iou.min(cmp.iou);
@@ -2144,12 +2173,35 @@ struct HeightmapComparison {
     undercut_area_ratio: f64,
 }
 
+fn resolve_milling_stock_xy_footprint(
+    stock_size_mm: Option<[f64; 3]>,
+    leg: &MillingSetupMetrics,
+    target_part_bounds: Option<&AxisBounds3D>,
+) -> Option<(f64, f64, f64, f64)> {
+    let [sx, sy, _] = stock_size_mm?;
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    let hx = sx * 0.5;
+    let hy = sy * 0.5;
+    let corner_zeroed = target_part_bounds.is_none()
+        && leg.cut_bounds.as_ref().is_some_and(|lb| {
+            lb.x_min >= -0.5 && lb.x_max > hx + 1.0 && lb.y_min >= -0.5 && lb.y_max > hy + 1.0
+        });
+    if corner_zeroed {
+        Some((0.0, sx, 0.0, sy))
+    } else {
+        Some((-hx, hx, -hy, hy))
+    }
+}
+
 fn compare_milling_heightmaps(
     leg: &MillingSetupMetrics,
     clr: &MillingSetupMetrics,
     tool_diameters: &BTreeMap<usize, f64>,
     fallback_dia: f64,
     stock_size_mm: Option<[f64; 3]>,
+    stock_xy: Option<(f64, f64, f64, f64)>,
     tol: &GeomVerifyTolerances,
 ) -> HeightmapComparison {
     let mut b = AxisBounds3D::empty();
@@ -2163,8 +2215,9 @@ fn compare_milling_heightmaps(
     }
     if let Some([sx, sy, sz]) = stock_size_mm {
         if sx > 0.0 && sy > 0.0 {
-            b.include([-sx * 0.5, -sy * 0.5, -sz.abs()]);
-            b.include([sx * 0.5, sy * 0.5, 0.0]);
+            let (sx0, sx1, sy0, sy1) = stock_xy.unwrap_or((-sx * 0.5, sx * 0.5, -sy * 0.5, sy * 0.5));
+            b.include([sx0, sy0, -sz.abs()]);
+            b.include([sx1, sy1, 0.0]);
         }
     }
     if !b.is_valid() {
@@ -2178,16 +2231,21 @@ fn compare_milling_heightmaps(
         };
     }
 
-    let max_rad = tool_diameters
-        .values()
-        .copied()
-        .fold(fallback_dia, f64::max)
-        * 0.5;
-    let pad = max_rad + 2.0;
-    let x0 = b.x_min - pad;
-    let x1 = b.x_max + pad;
-    let y0 = b.y_min - pad;
-    let y1 = b.y_max + pad;
+    // When the raw stock XY footprint is known, restrict material-removal evaluation to the
+    // physical stock block so air-only lead-ins, lead-outs, and face-mill overhangs strictly
+    // outside raw stock cannot produce false gouges in thin air (while giving higher spatial
+    // resolution across the real part & stock).
+    let (x0, x1, y0, y1) = if let Some((sx0, sx1, sy0, sy1)) = stock_xy {
+        (sx0, sx1, sy0, sy1)
+    } else {
+        let max_rad = tool_diameters
+            .values()
+            .copied()
+            .fold(fallback_dia, f64::max)
+            * 0.5;
+        let pad = max_rad + 2.0;
+        (b.x_min - pad, b.x_max + pad, b.y_min - pad, b.y_max + pad)
+    };
     let nx = tol.mill_grid_cells.clamp(32, 256);
     let ny = tol.mill_grid_cells.clamp(32, 256);
     let dx = ((x1 - x0) / nx as f64).max(1e-3);
@@ -4034,5 +4092,63 @@ M30\n\
         assert!(!rep_sim_err.cycle_time_ok);
         assert!(rep_sim_err.findings.iter().any(|f| f.category == "simulation" && f.severity == FindingSeverity::Error));
         assert!(rep_sim_err.findings.iter().any(|f| f.category == "cycle_time" && f.severity == FindingSeverity::Error));
+    }
+
+    #[test]
+    fn milling_verifier_ignores_air_leadin_outside_stock_while_catching_in_stock_gouge() {
+        // Stock is 100x60x20 (X[-50,50], Y[-30,30]); Ø16 endmill (R=8) cuts outer profile 96x58
+        // (centerline X[-56,56], Y[-37,37]). ClearNC adds a 4mm tangential lead-in arc at Y=+41
+        // strictly in air outside raw stock (41 - 8 = 33 > 30).
+        let legacy_nc = "\
+%\nO1001\nG21 G17 G40 G49 G80 G90 G94\nG54\n\
+T01 M06\nS6000 M03\nG00 X0.0 Y37.0\nG00 G43 H01 Z25.0\n\
+G01 Z-10.0 F500.0\nG01 X56.0 F1500.0\nY-37.0\nX-56.0\nY37.0\nX0.0\n\
+G00 Z25.0\nM05\nM30\n%";
+        let clearnc_air_leadin_nc = "\
+%\nO1001\nG21 G17 G40 G49 G80 G90 G94\nG54\n\
+T01 M06\nS6000 M03\nG00 X-4.0 Y41.0\nG00 G43 H01 Z25.0\n\
+G01 Z-10.0 F500.0\nG03 X0.0 Y37.0 I4.0 J0.0 F1500.0\n\
+G01 X56.0\nY-37.0\nX-56.0\nY37.0\nX0.0\nG03 X4.0 Y41.0 I0.0 J4.0\n\
+G00 Z25.0\nM05\nM30\n%";
+        let clearnc_in_stock_gouge_nc = "\
+%\nO1001\nG21 G17 G40 G49 G80 G90 G94\nG54\n\
+T01 M06\nS6000 M03\nG00 X0.0 Y32.0\nG00 G43 H01 Z25.0\n\
+G01 Z-10.0 F500.0\nG01 X51.0 F1500.0\nY-32.0\nX-51.0\nY32.0\nX0.0\n\
+G00 Z25.0\nM05\nM30\n%";
+
+        let mut dias = BTreeMap::new();
+        dias.insert(1, 16.0);
+
+        let ok_rep = verify_milling_parity_and_geometry(
+            &MillingGeomVerifyInput {
+                legacy_setups_nc: vec![("Setup 1".into(), legacy_nc.into())],
+                clearnc_setups_nc: vec![("Setup 1".into(), clearnc_air_leadin_nc.into())],
+                tool_diameters_mm: dias.clone(),
+                stock_size_mm: Some([100.0, 60.0, 20.0]),
+                target_part_bounds: None,
+                clearnc_simulation: None,
+                clearnc_estimated_seconds: None,
+                legacy_estimated_seconds: None,
+            },
+            &GeomVerifyTolerances::default(),
+        );
+        assert!(ok_rep.overall_ok, "air-only lead-in outside raw stock must pass: {:?}", ok_rep.findings);
+        assert!(ok_rep.geometry_ok);
+
+        let gouge_rep = verify_milling_parity_and_geometry(
+            &MillingGeomVerifyInput {
+                legacy_setups_nc: vec![("Setup 1".into(), legacy_nc.into())],
+                clearnc_setups_nc: vec![("Setup 1".into(), clearnc_in_stock_gouge_nc.into())],
+                tool_diameters_mm: dias,
+                stock_size_mm: Some([100.0, 60.0, 20.0]),
+                target_part_bounds: None,
+                clearnc_simulation: None,
+                clearnc_estimated_seconds: None,
+                legacy_estimated_seconds: None,
+            },
+            &GeomVerifyTolerances::default(),
+        );
+        assert!(!gouge_rep.geometry_ok, "in-stock wall overcut must still fail");
+        assert!(gouge_rep.findings.iter().any(|f| f.code == "material_overcut_gouge"));
     }
 }
