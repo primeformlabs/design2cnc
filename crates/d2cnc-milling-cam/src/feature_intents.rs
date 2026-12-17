@@ -93,12 +93,22 @@ impl TappedHoleIntent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsSuppliedTolerance {
+    /// Maximum allowed oversize above nominal (mm, >= 0).
+    pub plus_mm: f64,
+    /// Maximum allowed undersize below nominal (mm, >= 0).
+    pub minus_mm: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedFeatureIntents {
     /// 0-based B-rep face IDs marked "Leave as-supplied".
     pub as_supplied_face_ids: BTreeSet<i64>,
     /// 1-based part-record face names (`"F1"`, `"F2"`, ...) marked "Leave as-supplied".
     pub as_supplied_face_names: BTreeSet<String>,
+    /// Structured size tolerance (+plus / -minus mm) per 0-based as-supplied face ID when specified.
+    pub as_supplied_face_tolerances: BTreeMap<i64, AsSuppliedTolerance>,
     /// Customer-marked tapped holes ("Tapped thread").
     pub tapped_hole_intents: Vec<TappedHoleIntent>,
 }
@@ -269,6 +279,39 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn finite_nonneg(value: Option<&Value>) -> Option<f64> {
+    let v = value?;
+    if v.is_boolean() {
+        return None;
+    }
+    let num = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    (num.is_finite() && num >= 0.0 && num <= 25.0).then_some(num)
+}
+
+fn parse_as_supplied_tolerance(entry: &Map<String, Value>) -> Option<AsSuppliedTolerance> {
+    let plus = finite_nonneg(
+        entry
+            .get("tolerance_plus_mm")
+            .or_else(|| entry.get("tolerancePlusMm")),
+    );
+    let minus = finite_nonneg(
+        entry
+            .get("tolerance_minus_mm")
+            .or_else(|| entry.get("toleranceMinusMm")),
+    );
+    if plus.is_none() && minus.is_none() {
+        return None;
+    }
+    Some(AsSuppliedTolerance {
+        plus_mm: round3(plus.unwrap_or(0.0)),
+        minus_mm: round3(minus.unwrap_or(0.0)),
+    })
+}
+
 /// Normalize `config["feature_intents"]` into a deterministic canonical JSON object for cache keys.
 ///
 /// Returns `None` when absent, empty, or containing only default (`standard` / `plain`) entries so
@@ -289,14 +332,15 @@ pub fn normalize_feature_intents_value(raw: &Value) -> Option<Value> {
 
         match (kind, choice) {
             ("face", "as_supplied") => {
-                normalized.insert(
-                    key.clone(),
-                    json!({
-                        "kind": "face",
-                        "choice": "as_supplied",
-                        "face_ids": face_id_vals,
-                    }),
-                );
+                let mut item = Map::new();
+                item.insert("kind".into(), json!("face"));
+                item.insert("choice".into(), json!("as_supplied"));
+                item.insert("face_ids".into(), Value::Array(face_id_vals));
+                if let Some(tol) = parse_as_supplied_tolerance(entry) {
+                    item.insert("tolerance_plus_mm".into(), json!(tol.plus_mm));
+                    item.insert("tolerance_minus_mm".into(), json!(tol.minus_mm));
+                }
+                normalized.insert(key.clone(), Value::Object(item));
             }
             ("face", "precision") => {
                 let mut item = Map::new();
@@ -428,6 +472,11 @@ pub fn parse_feature_intents(cfg: &Value) -> ParsedFeatureIntents {
         let face_names: BTreeSet<String> = face_ids.iter().map(|&id| face_id_to_name(id)).collect();
 
         if kind == "face" && choice == "as_supplied" {
+            if let Some(tol) = parse_as_supplied_tolerance(entry) {
+                for &fid in &face_ids {
+                    parsed.as_supplied_face_tolerances.insert(fid, tol);
+                }
+            }
             parsed.as_supplied_face_ids.extend(face_ids);
             parsed.as_supplied_face_names.extend(face_names);
         } else if kind == "hole" && choice == "tapped" {

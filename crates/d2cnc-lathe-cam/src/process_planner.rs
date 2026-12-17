@@ -667,11 +667,21 @@ pub fn plan_external_turning_operations(
     let env_radius = envelope["radius"].as_f64().unwrap();
     let env_z_max = envelope["z_max"].as_f64().unwrap();
     let brep = stock.and_then(|s| s.get("kind")).and_then(Value::as_str) == Some("brep");
-    for feature in &directed {
+    let allow_as_supplied_od = stock
+        .and_then(|s| s.get("allow_as_supplied_od"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut to_turn_directed: Vec<&JsonMap<String, Value>> = Vec::new();
+    let mut as_supplied_ids: Vec<Value> = Vec::new();
+    for feature in directed {
         let radii: Vec<f64> = points_zr(feature).into_iter().map(|p| p.1).collect();
         let min_r = radii.iter().copied().fold(f64::INFINITY, f64::min);
         let max_r = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let outside = if brep {
+        if allow_as_supplied_od && max_r <= env_radius + 1e-6 && min_r >= env_radius - 1e-6 {
+            as_supplied_ids.push(feature_id_val(feature));
+            continue;
+        }
+        let outside = if brep || allow_as_supplied_od {
             min_r >= env_radius - 1e-9 || max_r > env_radius + 1e-6
         } else {
             max_r >= env_radius - 1e-9
@@ -681,8 +691,11 @@ pub fn plan_external_turning_operations(
                 "od_stock_does_not_contain_profile",
                 feature_id_val(feature),
             ));
+        } else {
+            to_turn_directed.push(feature);
         }
     }
+    let directed = to_turn_directed;
 
     let mut ends: Vec<f64> = Vec::new();
     if !walls.is_empty() {
@@ -777,7 +790,8 @@ pub fn plan_external_turning_operations(
     if !blockers.is_empty() {
         return _blocked(blockers);
     }
-    let planned_ids: Vec<Value> = operations.iter().map(|t| t["feature_id"].clone()).collect();
+    let mut planned_ids: Vec<Value> = operations.iter().map(|t| t["feature_id"].clone()).collect();
+    planned_ids.extend(as_supplied_ids);
     let mut out = JsonMap::new();
     out.insert("ok".to_string(), Value::Bool(true));
     out.insert(
@@ -2145,20 +2159,35 @@ pub fn plan_mixed_turning_operations(
             blockers.push(blocker_code("parting_retained_point_not_in_workpiece"));
         }
         _claim(&mut owned, cutoff, "parting", &mut blockers);
+        let allow_as_supplied_od = stock
+            .and_then(|s| s.get("allow_as_supplied_od"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut to_turn_directed: Vec<&JsonMap<String, Value>> = Vec::new();
         for &feature in &directed {
-            let max_r = points_zr(feature)
-                .into_iter()
-                .map(|p| p.1)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if max_r >= env_radius - 1e-9 {
+            let radii: Vec<f64> = points_zr(feature).into_iter().map(|p| p.1).collect();
+            let min_r = radii.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_r = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if allow_as_supplied_od && max_r <= env_radius + 1e-6 && min_r >= env_radius - 1e-6 {
+                _claim(&mut owned, feature, "as_supplied", &mut blockers);
+                continue;
+            }
+            let outside = if allow_as_supplied_od {
+                min_r >= env_radius - 1e-9 || max_r > env_radius + 1e-6
+            } else {
+                max_r >= env_radius - 1e-9
+            };
+            if outside {
                 blockers.push(blocker_feature(
                     "od_stock_does_not_contain_profile",
                     feature_id_val(feature),
                 ));
             } else {
                 _claim(&mut owned, feature, "external", &mut blockers);
+                to_turn_directed.push(feature);
             }
         }
+        directed = to_turn_directed;
         for (i, &feature) in walls.iter().enumerate() {
             if i == ci {
                 continue;

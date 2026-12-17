@@ -1204,6 +1204,8 @@ pub fn _select_stock(
         if let Some(na) = hex_geometry.and_then(|h| h.get("normal_angle_rad")) {
             stock.insert("normal_angle_rad".to_string(), na.clone());
         }
+    } else if radial <= 1e-9 {
+        stock.insert("allow_as_supplied_od".to_string(), Value::Bool(true));
     }
     Ok(Some(stock))
 }

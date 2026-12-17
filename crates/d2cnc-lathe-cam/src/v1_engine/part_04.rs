@@ -2196,6 +2196,13 @@ pub fn _run_second_setup(
             let cur_r = val_f64(stock.get("radius_mm")).unwrap_or(0.0);
             stock.insert("radius_mm".to_string(), Value::from(cur_r.max(hr)));
         }
+    } else if result
+        .get("stock")
+        .and_then(|s| s.get("radial_allowance_mm"))
+        .and_then(Value::as_f64)
+        .is_some_and(|r| r <= 1e-9)
+    {
+        stock.insert("allow_as_supplied_od".to_string(), Value::Bool(true));
     }
     let mut zone = split.zone.clone();
     let grip = &split.grip;
