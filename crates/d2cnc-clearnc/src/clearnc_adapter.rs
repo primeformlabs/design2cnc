@@ -834,9 +834,39 @@ pub fn adapt_milling_workholding(
         .cloned();
 
     let is_jaw_pocket_setup = setup_posted.get("jaw_pocket").is_some_and(|v| !v.is_null());
-    let placement = placement_opt
+    let raw_placement = placement_opt
         .filter(|v| v.is_object())
         .or_else(|| setup_posted.get("placement").filter(|v| v.is_object()));
+    // Treat failed/placeholder placement objects (`{"status": "no_placement", ...}` or objects
+    // carrying no recognized holding/fixture/vise/clamp data) the same as `None` so the defensive
+    // oversized-stock strap-clamp guard ALWAYS triggers instead of fabricating an imaginary vise.
+    let placement = raw_placement.filter(|v| {
+        let Some(p) = v.as_object() else {
+            return false;
+        };
+        if p.get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("no_placement"))
+        {
+            return false;
+        }
+        let has_holding = p
+            .get("holding")
+            .or_else(|| p.get("method"))
+            .or_else(|| p.get("kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_any_hw = p.get("vise").is_some()
+            || p.get("view").and_then(|vw| vw.get("vise")).is_some()
+            || p.get("clampings").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            || p.get("clamps").is_some()
+            || p.get("first_clamps").is_some()
+            || p.get("second_clamps").is_some()
+            || p.get("dowels").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            || p.get("angle_plates").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            || p.get("soft_jaws").is_some();
+        has_holding || has_any_hw
+    });
 
     let stock = setup_posted.get("stock_size_mm");
     let sx = stock.and_then(|s| num_opt(s.get("x"))).unwrap_or(100.0);

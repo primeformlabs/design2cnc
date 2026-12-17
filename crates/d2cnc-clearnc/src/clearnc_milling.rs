@@ -1244,9 +1244,10 @@ pub fn translate_milling_program(
         // into a single multi-point `at: [(x1, y1), ...]` step (eliminating repetitive 1-hole steps).
         let clearnc_ops = batch_drill_cycles(clearnc_ops);
 
-        // Trim any synthesized (`auto_parallel_*`) under-supports around through-holes so
-        // through-drilling / through-boring never collides with a synthesized parallel (`CNC-SIM02`).
-        refine_auto_parallels_for_through_holes(
+        // Trim any under-part parallels (both explicit `milling_placement` and synthesized
+        // `auto_parallel_*`) around breakthrough drills/bores so through-hole tools (including
+        // drill tip cones) never collide with a parallel (`CNC-SIM02`).
+        refine_parallels_for_breakthrough_ops(
             &mut workholding.under_supports,
             &clearnc_ops,
             &tools,
@@ -1524,20 +1525,28 @@ fn find_matching_stage2_split_toolpath(
     None
 }
 
-/// Split synthesized (`auto_parallel_*`) under-part parallel bars around through-holes so
-/// through-drilling and through-boring never collide with auto-generated parallels (`CNC-SIM02`).
-/// Explicit user / `milling_placement` parallels are preserved verbatim.
-fn refine_auto_parallels_for_through_holes(
+/// Split under-part parallel bars (both explicit `milling_placement` parallels and synthesized
+/// `auto_parallel_*` bars) around any breakthrough hole/bore whose cutter tip reaches the
+/// parallel top (`z_tip <= sup.z_top_mm + 0.5mm`), preventing `CNC-SIM02` tool-into-parallel
+/// collisions across both Op 1 and Op 2+.
+fn refine_parallels_for_breakthrough_ops(
     supports: &mut Vec<crate::clearnc_adapter::ClearncUnderSupportSpec>,
     ops: &[ClearncMillingOp],
     tools: &[ClearncMillToolSpec],
     stock_size_mm: [f64; 3],
 ) {
-    if !supports.iter().any(|s| s.name.starts_with("auto_parallel_")) {
+    if !supports.iter().any(|s| s.kind == "parallel") {
         return;
     }
-    let stock_z = stock_size_mm[2];
-    let mut thru_holes: Vec<(f64, f64, f64)> = Vec::new();
+    let min_par_z_top = supports
+        .iter()
+        .filter(|s| s.kind == "parallel")
+        .map(|s| s.z_top_mm)
+        .fold(-stock_size_mm[2], f64::max);
+
+    // Collect `(x, y, clearance_radius, effective_tip_z)` for every drilling/boring/tapping op
+    // whose cutter tip reaches near or below the highest parallel top.
+    let mut thru_holes: Vec<(f64, f64, f64, f64)> = Vec::new();
     for op in ops {
         match op {
             ClearncMillingOp::DrillCycle {
@@ -1546,15 +1555,22 @@ fn refine_auto_parallels_for_through_holes(
                 z_end,
                 points,
                 ..
-            } if op_kind == "drill" && *z_end <= -stock_z + 0.75 => {
-                let dia = tools
-                    .iter()
-                    .find(|t| t.key == *tool)
-                    .map(|t| t.dia_mm)
-                    .unwrap_or(8.0);
-                let r = dia * 0.5 + 1.5;
-                for &[x, y] in points {
-                    thru_holes.push((x, y, r));
+            } if matches!(op_kind.as_str(), "drill" | "ream" | "tap" | "countersink") => {
+                let tspec = tools.iter().find(|t| t.key == *tool);
+                let dia = tspec.map(|t| t.dia_mm).unwrap_or(8.0);
+                let tip_cone = if op_kind == "drill" {
+                    let half_rad =
+                        (tspec.and_then(|t| t.tip_angle_deg).unwrap_or(118.0) * 0.5).to_radians();
+                    (dia * 0.5) / half_rad.tan().max(0.2)
+                } else {
+                    0.0
+                };
+                let tip_z = *z_end - tip_cone;
+                if tip_z <= min_par_z_top + 0.5 {
+                    let r = dia * 0.5 + 1.5;
+                    for &[x, y] in points {
+                        thru_holes.push((x, y, r, tip_z));
+                    }
                 }
             }
             ClearncMillingOp::CircleMill {
@@ -1562,10 +1578,10 @@ fn refine_auto_parallels_for_through_holes(
                 z_end,
                 points,
                 ..
-            } if *z_end <= -stock_z + 0.75 => {
+            } if *z_end <= min_par_z_top + 0.5 => {
                 let r = dia_mm * 0.5 + 1.5;
                 for &[x, y] in points {
-                    thru_holes.push((x, y, r));
+                    thru_holes.push((x, y, r, *z_end));
                 }
             }
             _ => {}
@@ -1577,7 +1593,7 @@ fn refine_auto_parallels_for_through_holes(
 
     let mut refined = Vec::with_capacity(supports.len() + 4);
     for sup in supports.drain(..) {
-        if !sup.name.starts_with("auto_parallel_") {
+        if sup.kind != "parallel" {
             refined.push(sup);
             continue;
         }
@@ -1588,9 +1604,14 @@ fn refine_auto_parallels_for_through_holes(
         let hits: Vec<(f64, f64, f64)> = thru_holes
             .iter()
             .copied()
-            .filter(|&(hx, hy, hr)| {
-                hx + hr > x0 && hx - hr < x1 && hy + hr > y0 && hy - hr < y1
+            .filter(|&(hx, hy, hr, tip_z)| {
+                tip_z <= sup.z_top_mm + 0.5
+                    && hx + hr > x0
+                    && hx - hr < x1
+                    && hy + hr > y0
+                    && hy - hr < y1
             })
+            .map(|(hx, hy, hr, _)| (hx, hy, hr))
             .collect();
         if hits.is_empty() {
             refined.push(sup);
@@ -1607,10 +1628,10 @@ fn refine_auto_parallels_for_through_holes(
                     if cut_b <= a || cut_a >= b {
                         next.push((a, b));
                     } else {
-                        if cut_a - a >= 12.0 {
+                        if cut_a - a >= 10.0 {
                             next.push((a, cut_a));
                         }
-                        if b - cut_b >= 12.0 {
+                        if b - cut_b >= 10.0 {
                             next.push((cut_b, b));
                         }
                     }
@@ -1637,10 +1658,10 @@ fn refine_auto_parallels_for_through_holes(
                     if cut_b <= a || cut_a >= b {
                         next.push((a, b));
                     } else {
-                        if cut_a - a >= 12.0 {
+                        if cut_a - a >= 10.0 {
                             next.push((a, cut_a));
                         }
-                        if b - cut_b >= 12.0 {
+                        if b - cut_b >= 10.0 {
                             next.push((cut_b, b));
                         }
                     }
@@ -2561,7 +2582,27 @@ fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingP
     let op1_1based = op1.index + 1;
     let op1_stock_z = op1.stock_size_mm[2];
 
-    // Inspect Op 1 outer profile (depth & bounds) and first drill op (legacy fallback)
+    // Inspect Op 1 face allowance, outer profile (exact ClearNC cumulative wall depth & bounds),
+    // and first drill op (legacy fallback).
+    let op1_removed_top_alw = op1
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            ClearncMillingOp::FaceMill { z_start, z_end, .. } => Some((*z_start - *z_end).max(0.0)),
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    let op1_finished_top_z = if op1.z_zero.as_deref() == Some("stock_top") {
+        -op1_removed_top_alw
+    } else {
+        0.0
+    };
+    let op1_remaining_billet_h = (op1_stock_z - op1_removed_top_alw).max(0.5);
+    let op1_is_clamped = matches!(
+        op1.workholding.kind.as_str(),
+        "strap_clamps" | "toe_clamps" | "fixture_plate"
+    ) && op1.workholding.vise.is_none();
+
     let mut op1_outer_info: Option<(usize, f64, f64, f64)> = None;
     let mut op1_first_drill_idx: Option<usize> = None;
     for (oi, op) in op1.operations.iter().enumerate() {
@@ -2573,7 +2614,7 @@ fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingP
                 contour,
                 ..
             } if side == "outside" => {
-                let depth = (*z_start - *z_end).abs();
+                let depth = (op1_finished_top_z - *z_end).max((*z_start - *z_end).abs());
                 let (w, h) = contour_bounds_xy(contour)
                     .map(|(x0, x1, y0, y1)| ((x1 - x0).abs(), (y1 - y0).abs()))
                     .unwrap_or((op1.stock_size_mm[0], op1.stock_size_mm[1]));
@@ -2590,12 +2631,14 @@ fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingP
         }
     }
     let op1_has_overhang_tab = op1_outer_info
-        .map(|(_, d, _, _)| d < op1_stock_z - 0.5)
+        .map(|(_, d, _, _)| d < op1_remaining_billet_h - 0.1)
         .unwrap_or(false);
     let op1_through_holes = collect_op1_through_holes(op1, &plan.tools);
 
     // Collect requested Op 1 datum-hole splits (deduplicated by (op_idx, pt_idx))
+    // and optional full-depth Op 1 clamped perimeter extension (`(op_idx, target_z_end)`).
     let mut hole_splits: Vec<(usize, usize, String)> = Vec::new();
+    let mut op1_outer_z_extend: Option<(usize, f64)> = None;
     let mut op2_plans: HashMap<usize, Op2DatumPlan> = HashMap::new();
     let mut need_legacy_drill_tag = false;
     let mut tag_counter_pairs = 0usize;
@@ -2809,8 +2852,48 @@ fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingP
                 );
                 continue;
             }
-            if let Some((_, _, w, h)) = op1_outer_info {
-                if !op1_has_overhang_tab {
+            if let Some((outer_oi, _, w, h)) = op1_outer_info {
+                // When Op 1 is held in strap/toe/fixture clamps on inset parallels (NO vise jaws
+                // around the perimeter!) and Op 1's outer profile left a partial-depth carrier tab
+                // while Op 2 has no full-breakthrough through-holes, extend Op 1's outer profile
+                // to full billet depth (`op1_finished_top_z - (remaining_billet_h - 0.05)`) if the
+                // cutter has sufficient flute length and clears parallels top (`CNC-M13`/`SIM02` safe).
+                let can_use_outer_web = if !op1_has_overhang_tab {
+                    true
+                } else if op1_is_clamped {
+                    if let ClearncMillingOp::PolygonProfile {
+                        tool,
+                        z_start,
+                        z_end,
+                        sides,
+                        ..
+                    } = &op1.operations[outer_oi]
+                    {
+                        let target_z_end =
+                            round3(op1_finished_top_z - (op1_remaining_billet_h - 0.05));
+                        let needed_flute = (*z_start - target_z_end).abs();
+                        let tool_ok = plan.tools.iter().find(|t| t.key == *tool).is_some_and(|t| {
+                            t.flute_len_mm + 0.1 >= needed_flute && t.reach_mm >= needed_flute
+                        });
+                        let clears_supports = op1
+                            .workholding
+                            .under_supports
+                            .iter()
+                            .all(|s| target_z_end >= s.z_top_mm + 0.02);
+                        if sides.is_none() && *z_end > target_z_end && tool_ok && clears_supports {
+                            op1_outer_z_extend = Some((outer_oi, target_z_end));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if can_use_outer_web {
                     let span = (w * 0.65).clamp(20.0, (setup.stock_size_mm[0] * 0.8).max(20.0));
                     op2_plans.insert(
                         setup.index,
@@ -2954,9 +3037,10 @@ fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingP
         }
     }
 
-    // Apply any Op 1 datum-hole splits and assemble the final `op1_tags` index map.
+    // Apply any Op 1 datum-hole splits and/or clamped full-depth perimeter wall extension,
+    // and assemble the final `op1_tags` index map.
     let mut op1_tags: HashMap<usize, String> = HashMap::new();
-    let final_plan = if hole_splits.is_empty() {
+    let final_plan = if hole_splits.is_empty() && op1_outer_z_extend.is_none() {
         if let Some((oi, _, _, _)) = op1_outer_info {
             op1_tags.insert(oi, "op1_outer_profile".to_string());
         }
@@ -2968,24 +3052,42 @@ fn plan_datum_referencing<'a>(plan: &'a MillingClearncPlan) -> DatumReferencingP
         std::borrow::Cow::Borrowed(plan)
     } else {
         let mut owned = plan.clone();
-        let (orig_to_new, tag_to_new_op) =
-            split_op1_datum_holes(&mut owned.setups[op1_pos].operations, &hole_splits);
-        for (tag, new_oi) in tag_to_new_op {
-            op1_tags.insert(new_oi, tag);
-        }
-        if let Some((oi, _, _, _)) = op1_outer_info {
-            if let Some(&new_oi) = orig_to_new.get(oi) {
-                op1_tags
-                    .entry(new_oi)
-                    .or_insert_with(|| "op1_outer_profile".to_string());
+        if let Some((ext_oi, target_z_end)) = op1_outer_z_extend {
+            if let Some(ClearncMillingOp::PolygonProfile { z_end, .. }) =
+                owned.setups[op1_pos].operations.get_mut(ext_oi)
+            {
+                *z_end = target_z_end;
             }
         }
-        if need_legacy_drill_tag {
-            if let Some(di) = op1_first_drill_idx {
-                if let Some(&new_di) = orig_to_new.get(di) {
+        if hole_splits.is_empty() {
+            if let Some((oi, _, _, _)) = op1_outer_info {
+                op1_tags.insert(oi, "op1_outer_profile".to_string());
+            }
+            if need_legacy_drill_tag {
+                if let Some(di) = op1_first_drill_idx {
+                    op1_tags.insert(di, "op1_datum_holes".to_string());
+                }
+            }
+        } else {
+            let (orig_to_new, tag_to_new_op) =
+                split_op1_datum_holes(&mut owned.setups[op1_pos].operations, &hole_splits);
+            for (tag, new_oi) in tag_to_new_op {
+                op1_tags.insert(new_oi, tag);
+            }
+            if let Some((oi, _, _, _)) = op1_outer_info {
+                if let Some(&new_oi) = orig_to_new.get(oi) {
                     op1_tags
-                        .entry(new_di)
-                        .or_insert_with(|| "op1_datum_holes".to_string());
+                        .entry(new_oi)
+                        .or_insert_with(|| "op1_outer_profile".to_string());
+                }
+            }
+            if need_legacy_drill_tag {
+                if let Some(di) = op1_first_drill_idx {
+                    if let Some(&new_di) = orig_to_new.get(di) {
+                        op1_tags
+                            .entry(new_di)
+                            .or_insert_with(|| "op1_datum_holes".to_string());
+                    }
                 }
             }
         }

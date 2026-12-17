@@ -1061,3 +1061,264 @@ fn small_plate_stays_in_150mm_vise_with_clean_op2_referencing_and_oversized_unpl
     );
     assert_no_m17_to_m24_or_sim02(&unplaced_out.validation, unplaced_out.simulation.as_ref(), "unplaced_guard", &unplaced_src);
 }
+
+#[test]
+fn no_placement_status_guard_and_clamped_op1_partial_perimeter_extend_for_op2_6dof_locate_datum() {
+    // 1. Verify `placement: {"status": "no_placement", ...}` on oversized stock triggers the
+    //    2-stage strap-clamp guard instead of fabricating an imaginary giant vise.
+    let no_placement_posted = json!({
+        "setups": [{
+            "work_offset": "G54",
+            "tool_axis_name": "+Z",
+            "stock_size_mm": { "x": 625.0, "y": 120.0, "z": 24.0 },
+            "placement": { "status": "no_placement", "reason": "all_clamps_obstructed" }
+        }]
+    });
+    let simple_prog = json!({
+        "material": "AL6061-T6",
+        "stock_box": { "x_min": -312.5, "x_max": 312.5, "y_min": -60.0, "y_max": 60.0, "z_min": -24.0, "z_max": 0.0 },
+        "operations": [{
+            "operation_type": "drill",
+            "setup_rank": 1,
+            "toolpaths": [{
+                "coordinate_system": "part_mm",
+                "tool_axis": [0, 0, 1],
+                "spindle_rpm": 3200.0,
+                "feed_mm_min": 320.0,
+                "tool": { "catalog_id": "DR-10", "tool_type": "twist_drill", "diameter_mm": 10.0, "flutes": 2, "flute_length_mm": 55.0, "reach_mm": 70.0 },
+                "moves": [
+                    { "type": "rapid", "position": [-120.0, 0.0, 5.0] },
+                    { "type": "plunge", "position": [-120.0, 0.0, -25.0] },
+                    { "type": "retract", "position": [-120.0, 0.0, 5.0] }
+                ]
+            }]
+        }]
+    });
+    let np_plan = translate_milling_program(
+        &simple_prog,
+        "NO_PLACEMENT_GUARD",
+        &large_plate_state(false),
+        &no_placement_posted,
+        None,
+    )
+    .expect("translate no_placement oversized plate");
+    assert_eq!(np_plan.setups[0].workholding.kind, "strap_clamps");
+    assert!(np_plan.setups[0].workholding.vise.is_none());
+    let np_src = render_milling_clearnc(&np_plan);
+    assert!(np_src.contains("type: strap_clamps"), "{np_src}");
+    assert!(np_src.contains("WARNING:"), "{np_src}");
+    let np_out = compile_clearnc_source(
+        &np_src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(&np_plan.tool_offsets),
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(
+        np_out.ok,
+        "no_placement guard compile failed:\nvalidation={}\nsim={:?}\ngv={:?}\nsrc=\n{np_src}",
+        np_out.validation, np_out.simulation, np_out.gcode_verification
+    );
+    assert_no_m17_to_m24_or_sim02(&np_out.validation, np_out.simulation.as_ref(), "no_placement_guard", &np_src);
+
+    // 2. Real-world clamped plate with 24mm billet (2mm top + 2mm bottom alw -> 20mm part):
+    //    - Op 1 (+Z, 2-stage strap clamps on 20mm inset parallels): faces 0 -> -2mm, mills
+    //      partial-depth outer profile -2 -> -18mm (with 40mm flute-length end mill), and drills
+    //      blind/counterbored holes stopping at -19mm (NOT through 24mm stock).
+    //    - Op 2 (-Z, 2-stage strap clamps on explicit parallels): has NO Op 1 through-holes,
+    //      PLUS drills a breakthrough hole right over an explicit parallel bar at y = -49mm.
+    //    Verify:
+    //    (a) Op 1 outer profile extends cleanly to -23.95mm (full billet wall, 0.05mm above -24mm parallels)
+    //    (b) Op 2 emits 6-DOF `locate_datum` (`rect_web` + `edge_two_point` + `parallels` + `method: auto`)
+    //    (c) Op 2 explicit parallel is auto-trimmed around the breakthrough hole (0 CNC-SIM02!)
+    let bridge_24 = ClearncMfgBridge {
+        contours: vec![ClearncContour2D {
+            feature_id: 1,
+            kind: "outer_profile".to_string(),
+            approach_dir: [0.0, 0.0, 1.0],
+            origin_mm: [0.0, 0.0, -2.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            depth_mm: 16.0,
+            floor_z_mm: -18.0,
+            outer: rect_verts(312.5, 60.0),
+            islands: vec![],
+            min_corner_radius_mm: None,
+        }],
+        ..Default::default()
+    };
+    let fm_tool = json!({
+        "catalog_id": "FM-50", "tool_type": "face_mill", "diameter_mm": 50.0,
+        "flutes": 5, "flute_length_mm": 10.0, "reach_mm": 40.0
+    });
+    let em16_tool = json!({
+        "catalog_id": "EM-16", "tool_type": "flat_end_mill", "diameter_mm": 16.0,
+        "flutes": 4, "flute_length_mm": 40.0, "reach_mm": 55.0
+    });
+    let dr8_tool = json!({
+        "catalog_id": "DR-8", "tool_type": "twist_drill", "diameter_mm": 8.0,
+        "flutes": 2, "flute_length_mm": 50.0, "reach_mm": 65.0
+    });
+    let state_24 = json!({
+        "safety": { "clearance_z_mm": 5.0 },
+        "magazine": {
+            "mounts": {
+                "FM-50": { "tool_number": 1, "pocket": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                "EM-16": { "tool_number": 2, "pocket": 2, "length_offset_number": 2, "diameter_offset_number": 2 },
+                "DR-8":  { "tool_number": 3, "pocket": 3, "length_offset_number": 3, "diameter_offset_number": 3 }
+            }
+        },
+        "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 }
+    });
+    let prog_24 = json!({
+        "material": "AL6061-T6",
+        "stock_box": { "x_min": -312.5, "x_max": 312.5, "y_min": -60.0, "y_max": 60.0, "z_min": -24.0, "z_max": 0.0 },
+        "operations": [
+            {
+                "operation_type": "face_mill",
+                "setup_rank": 1,
+                "toolpaths": [{
+                    "coordinate_system": "part_mm", "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 3000.0, "feed_mm_min": 1500.0,
+                    "tool": fm_tool,
+                    "moves": [
+                        { "type": "rapid", "position": [-330.0, -45.0, 5.0] },
+                        { "type": "plunge", "position": [-330.0, -45.0, -2.0] },
+                        { "type": "linear", "position": [330.0, -45.0, -2.0] },
+                        { "type": "linear", "position": [330.0, 0.0, -2.0] },
+                        { "type": "linear", "position": [-330.0, 0.0, -2.0] },
+                        { "type": "linear", "position": [-330.0, 45.0, -2.0] },
+                        { "type": "linear", "position": [330.0, 45.0, -2.0] },
+                        { "type": "retract", "position": [330.0, 45.0, 5.0] }
+                    ]
+                }]
+            },
+            {
+                "operation_type": "profile_outside",
+                "setup_rank": 1,
+                "toolpaths": [{
+                    "coordinate_system": "part_mm", "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 5000.0, "feed_mm_min": 1100.0,
+                    "tool": em16_tool,
+                    "metadata": { "engagement": { "ap_mm": 6.0, "ae_mm": 3.0 } },
+                    "moves": [
+                        { "type": "rapid", "position": [-320.5, -68.0, 5.0] },
+                        { "type": "plunge", "position": [-320.5, -68.0, -18.0] },
+                        { "type": "linear", "position": [320.5, -68.0, -18.0] },
+                        { "type": "linear", "position": [320.5, 68.0, -18.0] },
+                        { "type": "linear", "position": [-320.5, 68.0, -18.0] },
+                        { "type": "linear", "position": [-320.5, -68.0, -18.0] },
+                        { "type": "retract", "position": [-320.5, -68.0, 5.0] }
+                    ]
+                }]
+            },
+            {
+                "operation_type": "drill",
+                "setup_rank": 1,
+                "toolpaths": [{
+                    "coordinate_system": "part_mm", "tool_axis": [0, 0, 1],
+                    "spindle_rpm": 3600.0, "feed_mm_min": 360.0,
+                    "tool": dr8_tool,
+                    "moves": [
+                        { "type": "rapid", "position": [-200.0, 0.0, 5.0] },
+                        { "type": "plunge", "position": [-200.0, 0.0, -19.0] },
+                        { "type": "retract", "position": [-200.0, 0.0, 5.0] },
+                        { "type": "rapid", "position": [200.0, 0.0, 5.0] },
+                        { "type": "plunge", "position": [200.0, 0.0, -19.0] },
+                        { "type": "retract", "position": [200.0, 0.0, 5.0] }
+                    ]
+                }]
+            },
+            {
+                "operation_type": "face_mill",
+                "setup_rank": 2,
+                "toolpaths": [{
+                    "coordinate_system": "part_mm", "tool_axis": [0, 0, -1],
+                    "spindle_rpm": 3000.0, "feed_mm_min": 1500.0,
+                    "tool": fm_tool,
+                    "moves": [
+                        { "type": "rapid", "position": [-330.0, -45.0, -29.0] },
+                        { "type": "plunge", "position": [-330.0, -45.0, -22.0] },
+                        { "type": "linear", "position": [330.0, -45.0, -22.0] },
+                        { "type": "linear", "position": [330.0, 45.0, -22.0] },
+                        { "type": "linear", "position": [-330.0, 45.0, -22.0] },
+                        { "type": "retract", "position": [-330.0, 45.0, -29.0] }
+                    ]
+                }]
+            },
+            {
+                "operation_type": "drill",
+                "setup_rank": 2,
+                "toolpaths": [{
+                    "coordinate_system": "part_mm", "tool_axis": [0, 0, -1],
+                    "spindle_rpm": 3600.0, "feed_mm_min": 360.0,
+                    "tool": dr8_tool,
+                    // Note: in -Z setup (flipped about X), part y=+49 maps to setup y=-49 (right on par_front_s2!)
+                    // and part z=0 maps to setup z=-24 (breakthrough into parallel -> must auto-split parallel!)
+                    "moves": [
+                        { "type": "rapid", "position": [0.0, 49.0, -29.0] },
+                        { "type": "plunge", "position": [0.0, 49.0, 1.0] },
+                        { "type": "retract", "position": [0.0, 49.0, -29.0] }
+                    ]
+                }]
+            }
+        ]
+    });
+
+    let mut pl24 = large_plate_two_stage_placement();
+    for p in pl24["parallels"].as_array_mut().unwrap() {
+        p["z_top_mm"] = json!(-24.0);
+    }
+    let posted_24 = json!({
+        "setups": [
+            {
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 625.0, "y": 120.0, "z": 24.0 },
+                "placement": pl24
+            },
+            {
+                "work_offset": "G55",
+                "tool_axis_name": "-Z",
+                "stock_size_mm": { "x": 625.0, "y": 120.0, "z": 24.0 },
+                "placement": pl24
+            }
+        ]
+    });
+
+    let plan_24 = translate_milling_program(
+        &prog_24,
+        "CLAMPED_PARTIAL_PERIM_24MM",
+        &state_24,
+        &posted_24,
+        Some(&bridge_24),
+    )
+    .expect("translate 24mm clamped plate with partial Op 1 profile");
+    let src_24 = render_milling_clearnc(&plan_24);
+
+    // Op 1 profile_outside extended to full billet depth (-23.95mm, clearing -24mm parallels)
+    assert!(src_24.contains("z_bottom: -23.95mm"), "expected Op 1 profile extended to -23.95mm:\n{src_24}");
+    // Op 2 emits full 6-DOF locate_datum via rect_web + edge_two_point + parallels + method: auto
+    assert!(src_24.contains("locate_datum {"), "expected Op 2 locate_datum:\n{src_24}");
+    assert!(src_24.contains("rect_web(datum: \"op1_outer_profile\""), "{src_24}");
+    assert!(src_24.contains("rotation: edge_two_point(datum: \"op1_outer_profile\""), "{src_24}");
+    assert!(src_24.contains("method: auto"), "{src_24}");
+
+    let out_24 = compile_clearnc_source(
+        &src_24,
+        Some("mitsubishi_m80"),
+        None,
+        Some(&plan_24.tool_offsets),
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(
+        out_24.ok,
+        "24mm clamped Op 1+Op 2 compile failed:\nvalidation={}\nsim={:?}\ngv={:?}\nreplay={:?}\nsrc=\n{src_24}",
+        out_24.validation, out_24.simulation, out_24.gcode_verification, out_24.replay
+    );
+    assert_no_m17_to_m24_or_sim02(&out_24.validation, out_24.simulation.as_ref(), "clamped_24mm_partial_perim", &src_24);
+}
