@@ -25,7 +25,7 @@ use crate::shared::prelude::*;
 
 pub const SMALL_CNC_HOLE_REVIEW_MM: f64 = 0.5;
 pub const CNC_STOCK_ALLOWANCE_MM: f64 = 2.0;
-pub const PLAN_VERSION: &str = "machining-geometry-plan-v35";
+pub const PLAN_VERSION: &str = "machining-geometry-plan-v36";
 pub const PROFILE_OVERLAP_MM: f64 = 0.5;
 pub const TWO_SIDED_OVERLAP_MM: f64 = 0.5;
 pub const TURNED_AXIS_KEY: &str = "turned_axis";
@@ -3266,9 +3266,13 @@ pub(crate) fn merge_through_countersinks(mut explicit: Vec<Value>, geometry: &Va
                 existing_faces.insert(py_str(fid));
             }
         }
-        if truthy(get(c, "linked_hole_id")) {
-            let linked = py_str(get(c, "linked_hole_id"));
-            let side = get_str(c, "open_side").unwrap_or("").trim().to_uppercase();
+        let linked_val = or(get(c, "linked_hole_id"), get(c, "hole_id"));
+        if truthy(linked_val) {
+            let linked = py_str(linked_val);
+            let side = get_str(c, "open_side")
+                .or_else(|| get_str(c, "face_selector"))
+                .map(|s| s.trim().to_uppercase().replace('>', "+").replace('<', "-"))
+                .unwrap_or_default();
             existing_linked_sides.insert((linked, side));
         }
     }

@@ -21,7 +21,7 @@ use serde_json::Value;
 // py-diff: rc85 fixes d2o#2326 tight-clearance side bore skipping oversized op35_side_bore_rough and splits oversized end mill diagnostic.
 // py-diff: rc86 fixes d2o#2327 (cross-drill stub absorption, cavity cone 3D ball-nose routing) & d2o#2331 (revolved B-spline UV/period alignment).
 // py-diff: rc87 fixes d2o#2333 (horizontal open step & channel floor fillets via multi-pass bull/ball-nose + _level_prisms clearance), d2o#2327 residual (stale through_countersink unchamferable cavity cones), & d2o#2328 residual (bore_boss_recess annular VMC handoff).
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-16.rc87";
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-17.rc88";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

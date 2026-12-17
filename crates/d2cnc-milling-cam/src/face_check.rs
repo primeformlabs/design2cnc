@@ -258,9 +258,20 @@ pub fn _turning_centre(plan: &Value, part: &Value, axis: Option<&str>) -> ScResu
 
 /// The body of `_hole_cone` on a list of holes (the face check also asks it for one hole of the part).
 fn _hole_cone_in<'a>(face: &Value, holes: &'a [Value], part_faces: &[Value]) -> ScResult<(Option<&'a Value>, Option<&'static str>)> {
+    if get_str(face, "material_side") == Some("external") {
+        return Ok((None, None));
+    }
     let axis = _cardinal(get(face, "axis"));
     let point = get(face, "center");
     let Some(axis) = axis else { return Ok((None, None)) };
+    let cone_analytic = get(face, "analytic_geometry");
+    let cone_major = _number(get(cone_analytic, "major_diameter_mm"))
+        .or_else(|| _number(get(cone_analytic, "major_radius_mm")).map(|r| r * 2.0));
+    let cone_minor = _number(get(cone_analytic, "minor_diameter_mm"))
+        .or_else(|| _number(get(cone_analytic, "minor_radius_mm")).map(|r| r * 2.0));
+    let cone_angle = _number(get(cone_analytic, "included_angle_deg"))
+        .or_else(|| _number(get(face, "angle")))
+        .filter(|a| *a > 0.0);
     for hole in holes {
         if !is_dict(hole) || _cardinal(get(hole, "axis")) != Some(axis) {
             continue;
@@ -306,35 +317,38 @@ fn _hole_cone_in<'a>(face: &Value, holes: &'a [Value], part_faces: &[Value]) -> 
             or_num(_number(get(box_, &format!("{key}_max"))), Some(0.0)).unwrap()
                 - or_num(_number(get(box_, &format!("{key}_min"))), Some(0.0)).unwrap()
         }))?;
-        // A drill point is narrower than the hole; an entry chamfer or countersink is wider.
+        // A drill point tapers inward from this hole's bore diameter at an end of this hole's
+        // cylinder (with a drill-point included angle) — never hijack a much smaller coaxial hole's
+        // drill point onto an outer counterbore/pocket wall (d2o#2338, PT-014539 F15 vs F7).
         let inside = match (cone_low, cone_high) {
             (Some(cone_low), Some(cone_high)) => {
                 low - CENTRE_TOLERANCE_MM <= cone_low && cone_high <= high + CENTRE_TOLERANCE_MM
             }
             _ => false,
         };
-        let point_kind = width <= diameter + CENTRE_TOLERANCE_MM || (inside && width <= diameter + CENTRE_TOLERANCE_MM);
-        if point_kind {
+        let effective_major = cone_major.unwrap_or(width);
+        let major_matches_bore = (effective_major - diameter).abs() <= py_max2(CENTRE_TOLERANCE_MM, 0.35);
+        let tapers_inward = cone_minor.map_or(true, |md| md < diameter - 0.1);
+        let drill_point_angle = cone_angle.map_or(true, |inc| (105.0..=150.0).contains(&inc));
+        let axially_adjacent = match (cone_low, cone_high) {
+            (Some(c_lo), Some(c_hi)) => inside || (c_hi - low).abs() <= 0.5 || (c_lo - high).abs() <= 0.5,
+            _ => true,
+        };
+        if major_matches_bore && tapers_inward && drill_point_angle && axially_adjacent {
             return Ok((Some(hole), Some("point")));
         }
         // An entry chamfer/countersink must be an internal cone whose minor diameter matches the
         // hole bore, whose angle lies in the chamfer/countersink band, and which sits at an end
         // of the hole cylinder — not a wide coaxial revolved cavity frustum (d2o#2327).
-        if get_str(face, "material_side") == Some("external") {
+        if effective_major <= diameter + CENTRE_TOLERANCE_MM {
             continue;
         }
-        let cone_analytic = get(face, "analytic_geometry");
-        if let Some(minor_d) = _number(get(cone_analytic, "minor_diameter_mm"))
-            .or_else(|| _number(get(cone_analytic, "minor_radius_mm")).map(|r| r * 2.0))
-        {
-            if minor_d > diameter + 1.0 {
+        if let Some(minor_d) = cone_minor {
+            if minor_d > diameter + 1.0 || minor_d < diameter - 1.0 {
                 continue;
             }
         }
-        if let Some(inc_deg) = _number(get(cone_analytic, "included_angle_deg"))
-            .or_else(|| _number(get(face, "angle")))
-            .filter(|a| *a > 0.0)
-        {
+        if let Some(inc_deg) = cone_angle {
             if !(45.0..=150.0).contains(&inc_deg) {
                 continue;
             }
@@ -1469,7 +1483,8 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
         } else if let Some(planned) = hole_faces.get(&face_id).filter(|p| {
             !p.is_null()
                 || hole_reasons.contains_key(&face_id)
-                || !truthy(named_steps.get(&face_id).unwrap_or(&NONE))
+                || (!truthy(named_steps.get(&face_id).unwrap_or(&NONE))
+                    && !(countersinks.contains_key(&face_id) && !surface_faces.contains_key(&face_id)))
         }) {
             by = json!("hole");
             let (s, o, r) = _hole_row(face, Some(planned), hole_reasons.get(&face_id).map(String::as_str))?;

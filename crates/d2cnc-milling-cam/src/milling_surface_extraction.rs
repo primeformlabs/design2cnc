@@ -210,6 +210,15 @@ impl CqFace {
         #[cfg(not(feature = "solidcore"))]
         return Err(ScError::runtime_error("OCCT is not in this build: GeomAPI_ProjectPointOnSurf and BRepGProp_Face for cadquery Face.normalAt(Vector)"))
     }
+    /// Evaluate the 3D point and oriented outward unit normal directly at face parameters `(u, v)`
+    /// via `BRepGProp_Face::Normal`, avoiding `GeomAPI_ProjectPointOnSurf` UV-projection drift on
+    /// located/trimmed analytic surfaces (d2o#2338).
+    pub fn normal_at_uv(&self, u: f64, v: f64) -> ScResult<(Vec3, Vec3)> {
+        #[cfg(feature = "solidcore")]
+        return occt_impl::normal_at_uv(self, u, v);
+        #[cfg(not(feature = "solidcore"))]
+        return Err(ScError::runtime_error("OCCT is not in this build: BRepGProp_Face::Normal(u, v)"));
+    }
     /// `BRep_Tool.Triangulation_s(face, location)`: the nodes moved by the location and the triangles (from 1).
     pub fn triangulation(&self) -> ScResult<Option<(Vec<Vec3>, Vec<(i64, i64, i64)>)>> {
         #[cfg(feature = "solidcore")]
@@ -477,12 +486,11 @@ pub fn conical_frustum_features(shape: &CqShape) -> ScResult<Vec<Value>> {
             // The axis of the cone: a cone on the turning axis of a turn and mill part is a turned surface.
             feature.insert("axis_reference".into(), json!({"center": xyz(&center), "axis": xyz(&direction)}));
             let (u0, u1, v0, v1) = face.uv_bounds()?;
-            let point = face.surface_value((u0 + u1) / 2.0, (v0 + v1) / 2.0)?;
+            let (point, normal) = face.normal_at_uv((u0 + u1) / 2.0, (v0 + v1) / 2.0)?;
             let axis = direction;
             let offset = [point[0] - center[0], point[1] - center[1], point[2] - center[2]];
             let along = dot3(&offset, &axis);
             let radial = [offset[0] - axis[0] * along, offset[1] - axis[1] * along, offset[2] - axis[2] * along];
-            let normal = face.normal_at(point)?;
             let dot = dot3(&normal, &radial);
             if dot < 0.0 {
                 // A countersink or tapered bore is not an external loft.
@@ -1217,5 +1225,15 @@ pub mod occt_impl {
         occ(occ(BRepGProp_Face::new(shape))?.Normal(u, v, &mut found, &mut normal))?;
         occ(normal.Normalize())?;
         Ok([normal.X(), normal.Y(), normal.Z()])
+    }
+
+    pub fn normal_at_uv(face: &CqFace, u: f64, v: f64) -> ScResult<(Vec3, Vec3)> {
+        use so::BRepGProp::BRepGProp_Face;
+        use so::gp::gp_Vec;
+        let shape = wrapped(&face.wrapped)?;
+        let (mut found, mut normal) = (gp_Pnt::new(0.0, 0.0, 0.0), gp_Vec::new(0.0, 0.0, 0.0));
+        occ(occ(BRepGProp_Face::new(shape))?.Normal(u, v, &mut found, &mut normal))?;
+        occ(normal.Normalize())?;
+        Ok((pnt(&found), [normal.X(), normal.Y(), normal.Z()]))
     }
 }

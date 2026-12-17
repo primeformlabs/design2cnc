@@ -637,18 +637,59 @@ impl MachiningFeatureRecognizer {
             };
             let other: Vec<usize> = (0..3).filter(|&i| i != axis_idx).collect();
             let transverse = [c[other[0]], c[other[1]]];
-            // Skip cones already coaxial with an existing cylindrical hole.
-            let mid_pt = {
-                let mut p = c;
-                p[axis_idx] = 0.5 * (z_lo + z_hi);
-                json!({"x": fv(p[0]), "y": fv(p[1]), "z": fv(p[2])})
-            };
+            // Skip cones already coaxial with and axially adjacent to an existing cylindrical hole
+            // (check perpendicular radial distance + axial range rather than 3D origin distance,
+            // because a cylinder's CAD axis_origin_mm may sit outside its trimmed axial range, d2o#2338).
             let axis_vec = match axis_idx {
                 0 => json!({"x": 1.0, "y": 0.0, "z": 0.0}),
                 1 => json!({"x": 0.0, "y": 1.0, "z": 0.0}),
                 _ => json!({"x": 0.0, "y": 0.0, "z": 1.0}),
             };
-            if self._nearest_aligned_hole(&mid_pt, &axis_vec, existing_holes, 0.3).is_some() {
+            let axis_keys = ["x", "y", "z"];
+            let has_coaxial_barrel = existing_holes.iter().any(|hole| {
+                if !is_dict(hole) || !_axis_parallel(&axis_vec, get(hole, "axis"), None) {
+                    return false;
+                }
+                let hc = get(hole, "center");
+                let (Some(hx), Some(hy), Some(hz)) =
+                    (_number(get(hc, "x")), _number(get(hc, "y")), _number(get(hc, "z")))
+                else {
+                    return false;
+                };
+                let h_arr = [hx, hy, hz];
+                let radial = ((h_arr[other[0]] - transverse[0]).powi(2) + (h_arr[other[1]] - transverse[1]).powi(2)).sqrt();
+                if radial > 0.3 {
+                    return false;
+                }
+                // Check axial adjacency/overlap against the hole's B-Rep face range when available.
+                let hole_fid = or(get(hole, "face_id"), get(hole, "feature_id"));
+                let hole_range = if truthy(hole_fid) {
+                    let fid_str = py_str(hole_fid);
+                    faces.iter().find(|f| is_dict(f) && py_str(get(f, "id")) == fid_str).and_then(|f| {
+                        let ar = as_list(get(get(f, "analytic_geometry"), "axial_range_mm"));
+                        if ar.len() == 2 {
+                            if let (Some(a), Some(b)) = (_number(&ar[0]), _number(&ar[1])) {
+                                return Some((a.min(b), a.max(b)));
+                            }
+                        }
+                        let fb = get(f, "bbox");
+                        let lo = _number(get(fb, &format!("{}_min", axis_keys[axis_idx])))?;
+                        let hi = _number(get(fb, &format!("{}_max", axis_keys[axis_idx])))?;
+                        Some((lo.min(hi), lo.max(hi)))
+                    })
+                } else {
+                    None
+                };
+                match hole_range {
+                    Some((h_lo, h_hi)) => z_lo <= h_hi + 1.0 && z_hi >= h_lo - 1.0,
+                    None => {
+                        let h_depth = number_or(get(hole, "depth"), 0.0).abs();
+                        let h_mid = h_arr[axis_idx];
+                        z_lo <= h_mid + h_depth + 1.0 && z_hi >= h_mid - h_depth - 1.0
+                    }
+                }
+            });
+            if has_coaxial_barrel {
                 continue;
             }
             candidates.push(ConeInfo {

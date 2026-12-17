@@ -489,7 +489,7 @@ fn assert_volume_balanced(label: &str, vb: &Value) {
 
 #[test]
 fn issue_2333_mode1_open_step_r12_fillet_machined_laterally_on_steel_and_aluminum() {
-    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v35");
+    assert_eq!(PLAN_VERSION, "machining-geometry-plan-v36");
 
     // 1. Steel 4140 (14 mm deep x 30 mm long): multi-pass R1.0 bull-nose cuts the R1.2 open step fillet from >Z.
     let solid_14 = make_open_step_fillet_solid(1.2, 14.0, 30.0);
