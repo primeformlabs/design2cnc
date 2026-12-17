@@ -2148,7 +2148,11 @@ fn extract_clamps_from_placement(
                             .max(0.0);
                             (bx0, bx1, by0, by1, so)
                         } else {
-                            // Live 2-element pad point `[px, py]` + stud point `[sx, sy]`
+                            // Live 2-element pad point `[px, py]` + stud point `[sx, sy]`.
+                            // A strap clamp spans from its part-bite nose `pad` to its `heel`
+                            // along the pad->stud axis; `strap_w` (±half_w) applies ONLY
+                            // perpendicular to that axis (never elongating the bite nose deeper
+                            // onto the workpiece!).
                             let px = num_opt(p_arr.first()).unwrap_or(0.0) - cx;
                             let py = num_opt(p_arr.get(1)).unwrap_or(0.0) - cy;
                             let hx = 2.0 * sx - px;
@@ -2159,14 +2163,25 @@ fn extract_clamps_from_placement(
                                 .unwrap_or(default_strap_w)
                                 .max(10.0);
                             let half_w = strap_w * 0.5;
-                            let so = ((sx - px).hypot(sy - py) + half_w).max(half_w);
-                            (
-                                px.min(hx) - half_w,
-                                px.max(hx) + half_w,
-                                py.min(hy) - half_w,
-                                py.max(hy) + half_w,
-                                so,
-                            )
+                            if (px - sx).abs() >= (py - sy).abs() {
+                                // X-oriented strap (±X edge): length along X, width along Y
+                                (
+                                    px.min(hx),
+                                    px.max(hx),
+                                    py.min(hy) - half_w,
+                                    py.max(hy) + half_w,
+                                    (sx - px).abs(),
+                                )
+                            } else {
+                                // Y-oriented strap (±Y edge): width along X, length along Y
+                                (
+                                    px.min(hx) - half_w,
+                                    px.max(hx) + half_w,
+                                    py.min(hy),
+                                    py.max(hy),
+                                    (sy - py).abs(),
+                                )
+                            }
                         };
                         let name = c
                             .get("name")
@@ -4621,5 +4636,47 @@ mod tests {
         assert!((wh_exp.under_supports[0].x_mm - (-295.0)).abs() < 1e-6);
         // 4-element pad_mm stud_offset measured from inward bite tip: (-294.5) - (-332.5) = 38.0mm
         assert!((wh_exp.clamps[0].stud_offset_mm.unwrap_or(0.0) - 38.0).abs() < 0.01);
+
+        // 4. Live 2-element pad_mm applies strap width ONLY perpendicular to the strap axis
+        //    (never elongating the clamp nose deeper onto the workpiece!)
+        let placement_2pt = json!({
+            "holding": "clamps",
+            "center_mm": [312.5, 60.0],
+            "parallels_mm": 20.0,
+            "clampings": [
+                [
+                    {
+                        "label": "s1_left",
+                        "edge": "-x",
+                        "pad_mm": [15.0, 60.0],
+                        "stud_mm": [-25.0, 60.0],
+                        "strap": { "width_mm": 32.0, "length_mm": 150.0 }
+                    }
+                ],
+                [
+                    {
+                        "label": "s2_front",
+                        "edge": "-y",
+                        "pad_mm": [314.0, 15.0],
+                        "stud_mm": [314.0, -25.0],
+                        "strap": { "width_mm": 32.0, "length_mm": 150.0 }
+                    }
+                ]
+            ]
+        });
+        let wh_2pt = adapt_milling_workholding(&setup_large, Some(&placement_2pt), true, 0);
+        assert_eq!(wh_2pt.clamps.len(), 2);
+        // X-oriented clamp: pad_x = 15 - 312.5 = -297.5 (exact nose!), stud_x = -337.5, heel_x = -377.5
+        let c_x = &wh_2pt.clamps[0];
+        assert!((c_x.x_max_mm - (-297.5)).abs() < 0.01, "X strap nose must stay at -297.5, got {}", c_x.x_max_mm);
+        assert!((c_x.x_min_mm - (-377.5)).abs() < 0.01, "got {}", c_x.x_min_mm);
+        assert!((c_x.y_min_mm - (-16.0)).abs() < 0.01 && (c_x.y_max_mm - 16.0).abs() < 0.01);
+        assert!((c_x.stud_offset_mm.unwrap_or(0.0) - 40.0).abs() < 0.01);
+        // Y-oriented clamp: pad_y = 15 - 60 = -45.0 (exact nose!), stud_y = -85.0, heel_y = -125.0
+        let c_y = &wh_2pt.clamps[1];
+        assert!((c_y.y_max_mm - (-45.0)).abs() < 0.01, "Y strap nose must stay at -45.0, got {}", c_y.y_max_mm);
+        assert!((c_y.y_min_mm - (-125.0)).abs() < 0.01, "got {}", c_y.y_min_mm);
+        assert!((c_y.x_min_mm - (-14.5)).abs() < 0.01 && (c_y.x_max_mm - 17.5).abs() < 0.01);
+        assert!((c_y.stud_offset_mm.unwrap_or(0.0) - 40.0).abs() < 0.01);
     }
 }
