@@ -1224,4 +1224,136 @@ fn long_plate_625x120_rejects_single_vise_uses_two_stage_strap_clamps_splits_set
     assert!(cf["z_reference"].is_object(), "Op 2 common_features should include z_reference");
 }
 
+#[test]
+fn multi_feature_long_plate_setup1_and_setup2_both_place_symmetrically_with_no_cantilever_gaps() {
+    use d2cnc_milling_cam::milling_datum_plan::{datum_inputs, plan_datums};
+    use d2cnc_milling_cam::milling_placement::job_placements;
+
+    let inputs = default_shop_placement_inputs(150.0, 200.0);
+    // Setup 1 has asymmetric fixed features on -X near Y=±45 (which previously forced all 3
+    // Stage 2 clamps onto the +X half); Setup 2 has combined multi-feature ops spanning both
+    // ±X ends and Y=±40..43.5 (which previously caused `no_placement` and wiped out datums).
+    let setups = vec![
+        json!({
+            "rank": 1,
+            "face": ">Z",
+            "tool_axis": [0, 0, 1],
+            "holding": "vise",
+            "workpiece_mm": {"length": 625.0, "width": 120.0, "height": 20.0},
+            "density_g_cm3": 2.7,
+            "cut_regions": [
+                {"box": [-312.5, 312.5, -60.0, 60.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 63.0},
+                {"box": [-312.5, 312.5, -60.0, 60.0], "depth_mm": 18.0, "divisible": true, "perimeter_cut": true, "tool_diameter_mm": 16.0},
+                {"box": [-250.0, -20.0, -50.0, -35.0], "depth_mm": 17.0, "divisible": false, "tool_diameter_mm": 6.0},
+                {"box": [-250.0, -20.0, 35.0, 50.0], "depth_mm": 17.0, "divisible": false, "tool_diameter_mm": 6.0}
+            ]
+        }),
+        json!({
+            "rank": 2,
+            "face": "<Z",
+            "tool_axis": [0, 0, -1],
+            "holding": "vise",
+            "workpiece_mm": {"length": 625.0, "width": 120.0, "height": 20.0},
+            "density_g_cm3": 2.7,
+            "cut_regions": [
+                {"box": [-312.5, 312.5, -60.0, 60.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 63.0},
+                // Combined multi-bore op spanning both ±X ends and Y=±43.5
+                {"box": [-295.0, 295.0, -45.0, 45.0], "depth_mm": 12.0, "divisible": false, "tool_diameter_mm": 10.0},
+                // Combined multi-slot op along Y=±40
+                {"box": [-260.0, 260.0, -44.0, 44.0], "depth_mm": 8.0, "divisible": false, "tool_diameter_mm": 8.0}
+            ]
+        }),
+    ];
+
+    let placed = job_placements(&setups, Some(&inputs), &Value::Null, &Value::Null)
+        .expect("job_placements multi-feature long plate");
+    assert_eq!(placed["check"]["result"], json!("pass"), "both setups must place cleanly: {placed}");
+    let placements = placed["placements"].as_array().expect("placements");
+    assert_eq!(placements.len(), 2);
+
+    for (idx, p) in placements.iter().enumerate() {
+        assert_eq!(p["status"], json!("placed"), "setup {} must not be no_placement: {p}", idx + 1);
+        assert_eq!(p["holding"], json!("clamps"), "setup {} must use strap clamps: {p}", idx + 1);
+        let clampings = p["clampings"].as_array().expect("clampings");
+        assert_eq!(clampings.len(), 2, "setup {} must use 2-stage strap clamps: {p}", idx + 1);
+
+        let cx = p["center_mm"][0].as_f64().expect("center_x");
+        for (si, stage) in clampings.iter().enumerate() {
+            let fb_xs: Vec<f64> = stage
+                .as_array()
+                .expect("stage")
+                .iter()
+                .filter(|c| matches!(c["edge"].as_str(), Some("front" | "back")))
+                .map(|c| c["pad_mm"][0].as_f64().expect("pad_x") - cx)
+                .collect();
+            if !fb_xs.is_empty() {
+                let min_x = fb_xs.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_x = fb_xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    min_x < -60.0 && max_x > 60.0,
+                    "setup {} stage {} front/back clamps must be balanced across both -X and +X (got {fb_xs:?})",
+                    idx + 1,
+                    si + 1
+                );
+            }
+        }
+
+        // Verify parallels eliminate any unsupported X span > 3 * thickness (60 mm for 20 mm plate).
+        let par_list = p["parallels"].as_array().expect("parallels");
+        let mut x_intervals: Vec<(f64, f64)> = par_list
+            .iter()
+            .map(|par| {
+                let x = par["x_mm"].as_f64().expect("x_mm");
+                let sx = par["size_mm"][0].as_f64().expect("sx");
+                (x - sx / 2.0, x + sx / 2.0)
+            })
+            .collect();
+        x_intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut merged: Vec<(f64, f64)> = vec![];
+        for (a, b) in x_intervals {
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1 + 1e-3 {
+                    last.1 = last.1.max(b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        let max_allowed_gap = 60.5; // 3 * 20 mm + rounding tolerance
+        let left_overhang = merged[0].0 - (-312.5);
+        let right_overhang = 312.5 - merged.last().unwrap().1;
+        assert!(
+            left_overhang <= max_allowed_gap && right_overhang <= max_allowed_gap,
+            "setup {} end overhangs must be <= {max_allowed_gap} mm (left={left_overhang}, right={right_overhang})",
+            idx + 1
+        );
+        for w in merged.windows(2) {
+            let gap = w[1].0 - w[0].1;
+            assert!(
+                gap <= max_allowed_gap,
+                "setup {} unsupported X gap {gap:.1} mm exceeds 3*thickness ({max_allowed_gap} mm): {merged:?}",
+                idx + 1
+            );
+        }
+    }
+
+    // Verify datum planning succeeds (not `not_planned`) when both Setup 1 & Setup 2 place in strap clamps.
+    let plan = json!({
+        "finished_envelope": {"length": 621.0, "width": 116.0, "height": 18.0, "center_mm": [0.0, 0.0, -10.0]},
+        "stock": {"length": 625.0, "width": 120.0, "height": 20.0},
+        "operations": [
+            {"id": "op_face1", "status": "ready", "operation_type": "face_mill", "params": {"setup_rank": 1, "face_selector": ">Z"}},
+            {"id": "op_outer1", "status": "ready", "operation_type": "finish_envelope", "params": {"setup_rank": 1, "face_selector": ">Z", "depth": 18.0}},
+            {"id": "op_face2", "status": "ready", "operation_type": "face_mill", "params": {"setup_rank": 2, "face_selector": "<Z"}}
+        ]
+    });
+    let d_inputs = datum_inputs(&plan, &json!({})).expect("datum_inputs").expect("some");
+    let d_setups = vec![json!({"rank": 1, "axis": [0, 0, 1]}), json!({"rank": 2, "axis": [0, 0, -1]})];
+    let datums = plan_datums(&d_setups, &d_inputs, Some(placements), None, None, &Value::Null)
+        .expect("plan_datums");
+    assert_eq!(datums["status"], json!("ready"), "datum plan must be ready when both setups place: {datums}");
+    assert!(datums["setups"][1]["common_features"].is_object());
+    assert_eq!(datums["setups"][1]["common_features"]["needs_rotation_lock"], json!(true));
+}
+
 

@@ -1124,6 +1124,86 @@ pub fn _blocked_regions(fixed: &Regions, clamps: &[Clamp], grow: f64) -> Regions
 
 type Accept<'a> = &'a dyn Fn(&[Clamp], &[Clamp]) -> bool;
 
+/// Score how unbalanced / cantilevered a single clamping stage is across the workpiece `(sx, sy)`.
+/// Returns `(one_sided_flags, imbalance_mm)` — lower is better.
+/// `one_sided_flags > 0` indicates all clamps along a >200 mm axis sit on one half of center,
+/// leaving >50% of the plate cantilevered off the opposite end.
+fn stage_imbalance(clamps: &[Clamp], size: (f64, f64)) -> (i64, f64) {
+    let (half_x, half_y) = (size.0 / 2.0, size.1 / 2.0);
+    let mut one_sided = 0i64;
+    let mut score = 0.0f64;
+
+    let fb_xs: Vec<f64> = clamps
+        .iter()
+        .filter(|c| c.edge == "front" || c.edge == "back")
+        .map(|c| c.local[0])
+        .collect();
+    if !fb_xs.is_empty() {
+        let mut s_xs = sorted_f(&fb_xs, false);
+        let min_u = s_xs[0];
+        let max_u = *s_xs.last().unwrap();
+        let left_ov = py_max2(min_u + half_x, 0.0);
+        let right_ov = py_max2(half_x - max_u, 0.0);
+        let mean_u = s_xs.iter().sum::<f64>() / s_xs.len() as f64;
+        let mut max_gap = 0.0f64;
+        s_xs.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        for w in s_xs.windows(2) {
+            max_gap = py_max2(max_gap, w[1] - w[0]);
+        }
+        if size.0 > 200.0 && (min_u > -0.10 * size.0 || max_u < 0.10 * size.0) {
+            one_sided += 1;
+        }
+        score += py_max2(left_ov, right_ov) + 0.5 * max_gap + mean_u.abs();
+
+        // Penalize diagonal edge skew (e.g. all front clamps on -X and all back clamps on +X).
+        for edge_name in ["front", "back"] {
+            let exs: Vec<f64> = clamps.iter().filter(|c| c.edge == edge_name).map(|c| c.local[0]).collect();
+            if !exs.is_empty() && size.0 > 200.0 {
+                let emin = fmin(&exs).unwrap();
+                let emax = fmax(&exs).unwrap();
+                if emin > -0.10 * size.0 || emax < 0.10 * size.0 {
+                    score += 0.4 * size.0;
+                }
+            }
+        }
+    }
+
+    let lr_ys: Vec<f64> = clamps
+        .iter()
+        .filter(|c| c.edge == "left" || c.edge == "right")
+        .map(|c| c.local[1])
+        .collect();
+    if !lr_ys.is_empty() {
+        let mut s_ys = sorted_f(&lr_ys, false);
+        let min_v = s_ys[0];
+        let max_v = *s_ys.last().unwrap();
+        let front_ov = py_max2(min_v + half_y, 0.0);
+        let back_ov = py_max2(half_y - max_v, 0.0);
+        let mean_v = s_ys.iter().sum::<f64>() / s_ys.len() as f64;
+        let mut max_gap = 0.0f64;
+        s_ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        for w in s_ys.windows(2) {
+            max_gap = py_max2(max_gap, w[1] - w[0]);
+        }
+        if size.1 > 200.0 && (min_v > -0.10 * size.1 || max_v < 0.10 * size.1) {
+            one_sided += 1;
+        }
+        score += py_max2(front_ov, back_ov) + 0.5 * max_gap + mean_v.abs();
+    }
+
+    (one_sided, score)
+}
+
+fn two_clamping_imbalance(first: &[Clamp], second: &[Clamp], size: (f64, f64)) -> (i64, f64) {
+    let (os1, s1) = stage_imbalance(first, size);
+    let (os2, s2) = stage_imbalance(second, size);
+    (os1 + os2, s1 + s2)
+}
+
+fn better_two_clamping(cand: (i64, f64), best: (i64, f64)) -> bool {
+    cand.0 < best.0 || (cand.0 == best.0 && cand.1 < best.1 - 1e-4)
+}
+
 // py: backend/app/services/milling_placement.py::_clamp_plan @ 9a86876a54a2
 /// ``tool``: None is 0.0; ``min_clamps``: None is 2; ``cuts``: None or the fixed cuts.
 pub fn _clamp_plan(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &Value, whole: &Regions, fixed: &Regions,
@@ -1142,17 +1222,54 @@ pub fn _clamp_plan(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &
             return Ok(Some(vec![single[best].clone()]));
         }
     }
-    let found = _two_clampings(centre, size, layout, straps, fixed, clearance, spacing, tool, min_clamps, None)?;
+    let found_fixed = _two_clampings(centre, size, layout, straps, fixed, clearance, spacing, tool, min_clamps, None)?;
     let cuts = match cuts {
         Some(c) if !c.is_empty() => c,
-        _ => return Ok(found),
+        _ => return Ok(found_fixed),
     };
-    if found.is_some() {
-        return Ok(found);
+    if let Some(plan) = &found_fixed {
+        let (one_sided, _) = two_clamping_imbalance(&plan[0], &plan[1], size);
+        if one_sided == 0 {
+            return Ok(found_fixed);
+        }
     }
+    let empty_regions = Regions::__init__(vec![], Some(vec![]));
     let clear = |clamps: &[Clamp], cut: &Regions| clamps.iter().all(|clamp| _free(&clamp.footprint, cut, clearance));
-    let accept = |first: &[Clamp], second: &[Clamp]| cuts.iter().all(|cut| clear(first, cut) || clear(second, cut));
-    _two_clampings(centre, size, layout, straps, &Regions::__init__(vec![], Some(vec![])), clearance, spacing, tool, min_clamps, Some(&accept))
+    let accept_op = |first: &[Clamp], second: &[Clamp]| cuts.iter().all(|cut| clear(first, cut) || clear(second, cut));
+    if let Some(plan) = _two_clampings(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, Some(&accept_op))? {
+        let cand_score = two_clamping_imbalance(&plan[0], &plan[1], size);
+        if found_fixed.as_ref().map_or(true, |f| better_two_clamping(cand_score, two_clamping_imbalance(&f[0], &f[1], size))) {
+            return Ok(Some(plan));
+        }
+    }
+    // Tier 4: per-individual-box coverage (handles multi-feature ops whose combined bbox spans both stages).
+    let per_box_cuts: Vec<Regions> = cuts
+        .iter()
+        .flat_map(|cut| {
+            let highs = cut.high.as_ref().map(|h| &h.boxes);
+            cut.boxes.iter().enumerate().map(move |(idx, bx)| {
+                let hi = highs.and_then(|hb| hb.get(idx).copied()).map(|h| vec![h]);
+                Regions::__init__(vec![*bx], hi)
+            })
+        })
+        .collect();
+    let accept_box = |first: &[Clamp], second: &[Clamp]| {
+        per_box_cuts.iter().all(|cut| clear(first, cut) || clear(second, cut))
+    };
+    if let Some(plan) = _two_clampings(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, Some(&accept_box))? {
+        let cand_score = two_clamping_imbalance(&plan[0], &plan[1], size);
+        if found_fixed.as_ref().map_or(true, |f| better_two_clamping(cand_score, two_clamping_imbalance(&f[0], &f[1], size))) {
+            return Ok(Some(plan));
+        }
+    }
+    if found_fixed.is_some() {
+        return Ok(found_fixed);
+    }
+    // Tier 5: strictly disjoint 2-stage fallback when multi-feature op bounding boxes span both ends
+    // and edges simultaneously. `_two_clampings` enforces `_disjoint(first, second, 2*clearance + tool)`,
+    // which guarantees zero overlap between Stage 1 and Stage 2 expanded clamp zones so every cut point
+    // is accessible in at least one stage.
+    _two_clampings(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, None)
 }
 
 // py: backend/app/services/milling_placement.py::_two_clampings @ a666ae0291df
@@ -1162,16 +1279,48 @@ pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
     let margin = 2.0 * clearance + tool;
     let grow = margin - clearance;
     let ok = |first: &[Clamp], second: &[Clamp]| accept.map(|f| f(first, second)).unwrap_or(true);
+    let mut best: Option<((i64, f64), Vec<Vec<Clamp>>)> = None;
+    let mut consider = |first: &[Clamp], second: &[Clamp]| {
+        if !_disjoint(first, second, margin) || !ok(first, second) {
+            return;
+        }
+        let sc = two_clamping_imbalance(first, second, size);
+        if best.as_ref().map_or(true, |(b, _)| better_two_clamping(sc, *b)) {
+            best = Some((sc, vec![first.to_vec(), second.to_vec()]));
+        }
+    };
     for (i, first) in options.iter().enumerate() {
         let moved = _clamping_sets(centre, size, layout, straps, &_blocked_regions(fixed, first, grow), clearance, spacing,
                                    Some(min_clamps))?;
         for (j, second) in options.iter().chain(moved.iter()).enumerate() {
-            if j != i && _disjoint(first, second, margin) && ok(first, second) {
-                return Ok(Some(vec![first.clone(), second.clone()]));
+            if j != i {
+                consider(first, second);
             }
         }
     }
     let per_edge = std::cmp::max(1, py_ceil(min_clamps as f64 / 2.0)?);
+    // General-purpose ends-vs-middle 2-stage strap clamping for long narrow plates:
+    // Stage 1 clamps both outer ends on an opposing edge pair; Stage 2 moves clamps into the free middle.
+    let ends_per_edge = std::cmp::max(2, per_edge);
+    for pair in [["front", "back"], ["left", "right"]] {
+        let f0 = _edge_clamps(pair[0], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
+        let f1 = _edge_clamps(pair[1], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
+        let (Some(f0), Some(f1)) = (f0, f1) else { continue };
+        if f0.is_empty() || f1.is_empty() {
+            continue;
+        }
+        let first = concat(&f0, &f1);
+        if !_straps_fit(&first, straps, min_clamps)? {
+            continue;
+        }
+        let blocked = _blocked_regions(fixed, &first, grow);
+        let candidates = _clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?;
+        for second in candidates {
+            if _straps_fit(&second, straps, min_clamps)? {
+                consider(&first, &second);
+            }
+        }
+    }
     for pair in [["front", "back"], ["left", "right"]] {
         let f0 = _edge_clamps(pair[0], centre, size, layout, straps, fixed, clearance, spacing, Some(per_edge), Some("low"))?;
         let f1 = _edge_clamps(pair[1], centre, size, layout, straps, fixed, clearance, spacing, Some(per_edge), Some("high"))?;
@@ -1194,34 +1343,12 @@ pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
         }
         candidates.extend(_clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?);
         for second in candidates {
-            if _straps_fit(&second, straps, min_clamps)? && _disjoint(&first, &second, margin) && ok(&first, &second) {
-                return Ok(Some(vec![first, second]));
+            if _straps_fit(&second, straps, min_clamps)? {
+                consider(&first, &second);
             }
         }
     }
-    // General-purpose ends-vs-middle 2-stage strap clamping for long narrow plates:
-    // Stage 1 clamps both outer ends on an opposing edge pair; Stage 2 moves clamps into the free middle.
-    let ends_per_edge = std::cmp::max(2, per_edge);
-    for pair in [["front", "back"], ["left", "right"]] {
-        let f0 = _edge_clamps(pair[0], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
-        let f1 = _edge_clamps(pair[1], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
-        let (Some(f0), Some(f1)) = (f0, f1) else { continue };
-        if f0.is_empty() || f1.is_empty() {
-            continue;
-        }
-        let first = concat(&f0, &f1);
-        if !_straps_fit(&first, straps, min_clamps)? {
-            continue;
-        }
-        let blocked = _blocked_regions(fixed, &first, grow);
-        let candidates = _clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?;
-        for second in candidates {
-            if _straps_fit(&second, straps, min_clamps)? && _disjoint(&first, &second, margin) && ok(&first, &second) {
-                return Ok(Some(vec![first, second]));
-            }
-        }
-    }
-    Ok(None)
+    Ok(best.map(|(_, plan)| plan))
 }
 
 // py: backend/app/services/milling_placement.py::_ranges @ b862f86eedec
@@ -1284,15 +1411,17 @@ pub fn vise_cantilever_reason(along: f64, jaw_width: f64) -> Option<String> {
 }
 
 /// Build setup-local 3D parallel/riser support blocks beneath every strap-clamp pad across all
-/// stages so through-cuts have table clearance and every clamp pad has direct under-support
-/// (avoiding clamp-over-air and cantilever chatter) without encroaching on the outer perimeter cut
-/// or interior fixed cuts.
+/// stages, plus evenly spaced span-support risers whenever an unsupported span exceeds `3 * height`,
+/// so through-cuts have table clearance, every clamp pad has direct under-support (`CNC-M23`),
+/// and long plates stay free of cantilever chatter (`CNC-M24`) without encroaching on the outer
+/// perimeter cut or localized interior fixed features.
 fn strap_parallels_for_placement(
     plan: &[Vec<Clamp>],
     size: (f64, f64),
     height: f64,
     straps: &Value,
     kit: &Value,
+    fixed: &Regions,
 ) -> ScResult<Option<(f64, Vec<Value>)>> {
     let available: Vec<f64> = as_list(get(kit, "parallels"))
         .iter()
@@ -1329,6 +1458,34 @@ fn strap_parallels_for_placement(
     }
     let mut boxes: Vec<Bx> = vec![];
     let mut parallels: Vec<Value> = vec![];
+    fn push_block(
+        boxes: &mut Vec<Bx>,
+        parallels: &mut Vec<Value>,
+        height: f64,
+        par_h: f64,
+        name: String,
+        raw_bx: Bx,
+    ) -> bool {
+        let (sx, sy) = (raw_bx[1] - raw_bx[0], raw_bx[3] - raw_bx[2]);
+        if sx < 6.0 || sy < 6.0 {
+            return false;
+        }
+        if boxes.iter().any(|b| _overlaps(b, &raw_bx, 0.0)) {
+            return false;
+        }
+        boxes.push(raw_bx);
+        let cx = py_round((raw_bx[0] + raw_bx[1]) / 2.0, 3);
+        let cy = py_round((raw_bx[2] + raw_bx[3]) / 2.0, 3);
+        parallels.push(obj(vec![
+            ("name", s(&name)),
+            ("x_mm", vf(cx)),
+            ("y_mm", vf(cy)),
+            ("size_mm", vfl(&[py_round(sx, 3), py_round(sy, 3)])),
+            ("z_top_mm", vf(py_round(-height, 3))),
+            ("height_mm", vf(par_h)),
+        ]));
+        true
+    }
     for (stage_idx, stage) in plan.iter().enumerate() {
         for (ci, clamp) in stage.iter().enumerate() {
             let [pu, pv] = clamp.local;
@@ -1358,26 +1515,141 @@ fn strap_parallels_for_placement(
                     py_min2(lim_y1, pv + half_w),
                 ],
             };
-            let (sx, sy) = (raw_bx[1] - raw_bx[0], raw_bx[3] - raw_bx[2]);
-            if sx < 6.0 || sy < 6.0 {
-                continue;
-            }
-            if boxes.iter().any(|b| _overlaps(b, &raw_bx, 0.0)) {
-                continue;
-            }
-            boxes.push(raw_bx);
-            let cx = py_round((raw_bx[0] + raw_bx[1]) / 2.0, 3);
-            let cy = py_round((raw_bx[2] + raw_bx[3]) / 2.0, 3);
-            parallels.push(obj(vec![
-                ("name", s(&format!("parallel_s{}_{}_{}", stage_idx + 1, clamp.edge, ci + 1))),
-                ("x_mm", vf(cx)),
-                ("y_mm", vf(cy)),
-                ("size_mm", vfl(&[py_round(sx, 3), py_round(sy, 3)])),
-                ("z_top_mm", vf(py_round(-height, 3))),
-                ("height_mm", vf(par_h)),
-            ]));
+            push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_s{}_{}_{}", stage_idx + 1, clamp.edge, ci + 1), raw_bx);
         }
     }
+
+    // Add intermediate span-support risers whenever an unsupported span along X (or Y) exceeds
+    // `3 * height`, avoiding localized fixed features (<= 60 mm wide/deep) and perimeter edges.
+    let local_fixed: Vec<Bx> = fixed
+        .boxes
+        .iter()
+        .copied()
+        .filter(|b| (b[1] - b[0]) <= 60.0 + EPS && (b[3] - b[2]) <= 60.0 + EPS)
+        .collect();
+    let clear_of_local_fixed = |bx: &Bx| -> bool {
+        !local_fixed.iter().any(|fb| _overlaps(bx, fb, 3.0))
+    };
+    let max_span = (3.0 * height).clamp(45.0, 120.0);
+    let mut span_idx = 0usize;
+
+    // 1. Subdivide unsupported X gaps across `[lim_x0, lim_x1]`.
+    if lim_x1 - lim_x0 > max_span {
+        let mut x_intervals: Vec<(f64, f64)> = boxes.iter().map(|b| (b[0], b[1])).collect();
+        x_intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut merged: Vec<(f64, f64)> = vec![];
+        for (a, b) in x_intervals {
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1 + EPS {
+                    last.1 = py_max2(last.1, b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        let mut x_gaps: Vec<(f64, f64)> = vec![];
+        let mut cursor = lim_x0;
+        for (a, b) in &merged {
+            if *a - cursor > max_span + EPS {
+                x_gaps.push((cursor, *a));
+            }
+            cursor = py_max2(cursor, *b);
+        }
+        if lim_x1 - cursor > max_span + EPS {
+            x_gaps.push((cursor, lim_x1));
+        }
+
+        let bd = py_min2(24.0, (lim_y1 - lim_y0) * 0.28).max(12.0);
+        let y_span = lim_y1 - lim_y0;
+        for (g0, g1) in x_gaps {
+            let gap = g1 - g0;
+            let n_inserts = ((gap / max_span).ceil() as usize).saturating_sub(1).max(1);
+            let step = gap / (n_inserts as f64 + 1.0);
+            let bw = py_min2(strap_w, py_max2(16.0, step * 0.45)).min(gap - 4.0);
+            if bw < 10.0 {
+                continue;
+            }
+            for k in 1..=n_inserts {
+                let ux = g0 + step * (k as f64);
+                let bx0 = py_max2(lim_x0, ux - bw / 2.0);
+                let bx1 = py_min2(lim_x1, ux + bw / 2.0);
+                let front_bx = [bx0, bx1, lim_y0, py_min2(lim_y1, lim_y0 + bd)];
+                let back_bx = [bx0, bx1, py_max2(lim_y0, lim_y1 - bd), lim_y1];
+                let center_bx = [bx0, bx1, -bd / 2.0, bd / 2.0];
+                if y_span >= 2.5 * bd && clear_of_local_fixed(&front_bx) && clear_of_local_fixed(&back_bx) {
+                    span_idx += 1;
+                    push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_x_{span_idx}a"), front_bx);
+                    push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_x_{span_idx}b"), back_bx);
+                } else if clear_of_local_fixed(&center_bx) {
+                    span_idx += 1;
+                    push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_x_{span_idx}c"), center_bx);
+                } else {
+                    for (tag, cand) in [("a", front_bx), ("b", back_bx), ("c", center_bx)] {
+                        if clear_of_local_fixed(&cand) {
+                            span_idx += 1;
+                            if push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_x_{span_idx}{tag}"), cand) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Subdivide unsupported Y gaps across `[lim_y0, lim_y1]` for wide plates (e.g. > 200 mm).
+    if lim_y1 - lim_y0 > max_span + 40.0 {
+        let mut y_intervals: Vec<(f64, f64)> = boxes.iter().map(|b| (b[2], b[3])).collect();
+        y_intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut merged: Vec<(f64, f64)> = vec![];
+        for (a, b) in y_intervals {
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1 + EPS {
+                    last.1 = py_max2(last.1, b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        let mut y_gaps: Vec<(f64, f64)> = vec![];
+        let mut cursor = lim_y0;
+        for (a, b) in &merged {
+            if *a - cursor > max_span + EPS {
+                y_gaps.push((cursor, *a));
+            }
+            cursor = py_max2(cursor, *b);
+        }
+        if lim_y1 - cursor > max_span + EPS {
+            y_gaps.push((cursor, lim_y1));
+        }
+        let bw = py_min2(24.0, (lim_x1 - lim_x0) * 0.28).max(12.0);
+        for (g0, g1) in y_gaps {
+            let gap = g1 - g0;
+            let n_inserts = ((gap / max_span).ceil() as usize).saturating_sub(1).max(1);
+            let step = gap / (n_inserts as f64 + 1.0);
+            let bd = py_min2(strap_w, py_max2(16.0, step * 0.45)).min(gap - 4.0);
+            if bd < 10.0 {
+                continue;
+            }
+            for k in 1..=n_inserts {
+                let uy = g0 + step * (k as f64);
+                let by0 = py_max2(lim_y0, uy - bd / 2.0);
+                let by1 = py_min2(lim_y1, uy + bd / 2.0);
+                let left_bx = [lim_x0, py_min2(lim_x1, lim_x0 + bw), by0, by1];
+                let right_bx = [py_max2(lim_x0, lim_x1 - bw), lim_x1, by0, by1];
+                let center_bx = [-bw / 2.0, bw / 2.0, by0, by1];
+                if (lim_x1 - lim_x0) >= 2.5 * bw && clear_of_local_fixed(&left_bx) && clear_of_local_fixed(&right_bx) {
+                    span_idx += 1;
+                    push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_y_{span_idx}a"), left_bx);
+                    push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_y_{span_idx}b"), right_bx);
+                } else if clear_of_local_fixed(&center_bx) {
+                    span_idx += 1;
+                    push_block(&mut boxes, &mut parallels, height, par_h, format!("parallel_span_y_{span_idx}c"), center_bx);
+                }
+            }
+        }
+    }
+
     if parallels.is_empty() {
         return Ok(None);
     }
@@ -2217,7 +2489,7 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     let chosen = strap_choice(clamping, straps)?.unwrap_or_else(|| vec![json!({}); clamping.len()]);
                     clampings.push(Value::Array(clamping.iter().zip(&chosen).map(|(c, st)| clamp_value(c, st)).collect()));
                 }
-                let strap_parallels = strap_parallels_for_placement(&plan, size, height, straps, kit)?;
+                let strap_parallels = strap_parallels_for_placement(&plan, size, height, straps, kit, &fixed)?;
                 let (parallels_mm, stock_top_mm) = match &strap_parallels {
                     Some((par_h, _)) => (Some(*par_h), height + *par_h),
                     None => (None, height),
