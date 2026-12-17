@@ -216,6 +216,21 @@ pub fn datum_inputs(plan: &Value, config: &Value) -> ScResult<Option<Value>> {
     };
     let finished_box = _box(parts[0], parts[1], parts[2], centre);
     let mut machined: Vec<Value> = vec![];
+    let mut machined_features: Vec<Value> = vec![];
+    let face_to_part_pt = |face_s: &str, cx: f64, cy: f64| -> [f64; 3] {
+        match face_s {
+            ">Z" | "<Z" => [centre[0] + cx, centre[1] + cy, centre[2]],
+            ">X" | "<X" => [centre[0], centre[1] + cx, centre[2] + cy],
+            _ => [centre[0] + cx, centre[1], centre[2] + cy],
+        }
+    };
+    let face_extent = |face_s: &str| -> f64 {
+        match face_s {
+            ">Z" | "<Z" => parts[2],
+            ">X" | "<X" => parts[0],
+            _ => parts[1],
+        }
+    };
     for operation in as_list(get(plan, "operations")) {
         let params = or(get(operation, "params"), &e);
         let (rank, face) = (get(params, "setup_rank"), get(params, "face_selector"));
@@ -224,7 +239,9 @@ pub fn datum_inputs(plan: &Value, config: &Value) -> ScResult<Option<Value>> {
             continue;
         }
         let face_s = py_str(face);
+        let axis_vec = face_axis_of(&face_s).unwrap();
         let kind = get(operation, "operation_type");
+        let kind_s = py_str(kind);
         if py_eq(kind, &s("face_mill")) {
             machined.push(obj(vec![("rank", rank.clone()), ("face", face.clone()), ("band", Value::Null), ("operation", get(operation, "id").clone())]));
         } else if py_eq(kind, &s("finish_envelope")) && (face_s == ">Z" || face_s == "<Z") {
@@ -240,6 +257,75 @@ pub fn datum_inputs(plan: &Value, config: &Value) -> ScResult<Option<Value>> {
                     ("operation", get(operation, "id").clone()),
                 ]));
             }
+        } else if matches!(kind_s.as_str(), "drill" | "side_drill" | "bore" | "side_bore_rough" | "side_bore_finish") {
+            let ext = face_extent(&face_s);
+            for (hi, hole) in as_list(get(params, "holes")).iter().enumerate() {
+                let (Some(cx), Some(cy), Some(dia)) = (
+                    _number(get(hole, "cx")),
+                    _number(get(hole, "cy")),
+                    _number(get(hole, "diameter")).filter(|&d| d > 0.0),
+                ) else {
+                    continue;
+                };
+                let depth = _number(get(hole, "depth")).unwrap_or(ext);
+                let is_through = truthy(get(hole, "through")) || depth >= ext - 0.5;
+                let threaded = truthy(get(hole, "tapped_hole")) || truthy(get(hole, "threaded"));
+                let feat_kind = if kind_s.contains("bore") || py_eq(get(hole, "method"), &s("circular_interpolation")) {
+                    "bore"
+                } else {
+                    "hole"
+                };
+                let hole_id = if truthy(get(hole, "id")) {
+                    py_str(get(hole, "id"))
+                } else {
+                    format!("{}_h{}", py_str(get(operation, "id")), hi + 1)
+                };
+                let pt = face_to_part_pt(&face_s, cx, cy);
+                machined_features.push(obj(vec![
+                    ("rank", rank.clone()),
+                    ("face", face.clone()),
+                    ("axis", json!(axis_vec.to_vec())),
+                    ("kind", s(feat_kind)),
+                    ("id", s(&hole_id)),
+                    ("operation", get(operation, "id").clone()),
+                    ("center_mm", vfl(&[py_round(pt[0], 4), py_round(pt[1], 4), py_round(pt[2], 4)])),
+                    ("dia_mm", vf(py_round(dia, 4))),
+                    ("depth_mm", vf(py_round(depth, 4))),
+                    ("is_through", json!(is_through)),
+                    ("threaded", json!(threaded)),
+                ]));
+            }
+        } else if matches!(kind_s.as_str(), "pocket" | "profile_pocket_exact" | "slot") {
+            let (Some(length), Some(width)) = (
+                _number(get(params, "length")).filter(|&v| v > 0.0),
+                _number(get(params, "width")).filter(|&v| v > 0.0),
+            ) else {
+                continue;
+            };
+            let cx = _number(get(params, "cx")).unwrap_or(0.0);
+            let cy = _number(get(params, "cy")).unwrap_or(0.0);
+            let ext = face_extent(&face_s);
+            let depth = _number(get(params, "depth")).unwrap_or(0.0);
+            let is_through = truthy(get(params, "through")) || (depth > 0.0 && depth >= ext - 0.5);
+            let pt = face_to_part_pt(&face_s, cx, cy);
+            let feat_id = if let Some(first_fid) = as_list(get(operation, "feature_ids")).first() {
+                py_str(first_fid)
+            } else {
+                py_str(get(operation, "id"))
+            };
+            machined_features.push(obj(vec![
+                ("rank", rank.clone()),
+                ("face", face.clone()),
+                ("axis", json!(axis_vec.to_vec())),
+                ("kind", s(if kind_s == "slot" { "slot" } else { "pocket" })),
+                ("id", s(&feat_id)),
+                ("operation", get(operation, "id").clone()),
+                ("center_mm", vfl(&[py_round(pt[0], 4), py_round(pt[1], 4), py_round(pt[2], 4)])),
+                ("length_mm", vf(py_round(length, 4))),
+                ("width_mm", vf(py_round(width, 4))),
+                ("depth_mm", vf(py_round(depth, 4))),
+                ("is_through", json!(is_through)),
+            ]));
         }
     }
     let tolerance = if truthy(config) { datum_tolerance_mm(config)? } else { None };
@@ -248,6 +334,9 @@ pub fn datum_inputs(plan: &Value, config: &Value) -> ScResult<Option<Value>> {
         ("finished_box", rounded_box(&finished_box, 4)?),
         ("machined", Value::Array(machined)),
     ];
+    if !machined_features.is_empty() {
+        pairs.push(("machined_features", Value::Array(machined_features)));
+    }
     if let Some(t) = tolerance {
         pairs.push(("datum_tolerance_mm", vf(t)));
     }
@@ -1412,6 +1501,266 @@ fn refuse_touches(holder: &mut Value, solids: &[Value], workpiece: Option<[f64; 
     Ok(())
 }
 
+/// Minimum spacing (mm) between two Op 1 machined holes/bores to lock angular rotation on Op 2+.
+pub const MIN_TWO_HOLE_SPACING_MM: f64 = 10.0;
+
+fn _add_machined_features(features_before: &mut Vec<Value>, inputs: &Value, rank: &Value, number: i64) {
+    for item in as_list(get(inputs, "machined_features")) {
+        if py_eq(get(item, "rank"), rank) {
+            features_before.push(merge(&[item, &obj(vec![("machined_in_setup", json!(number))])]));
+        }
+    }
+}
+
+/// Build structured Op 2+ common-feature datum candidates (`two_holes`, `holes`, `pockets`,
+/// `machined_walls`, `z_reference`, `needs_rotation_lock`, `recommended_strategy`) in the current
+/// setup's exact local datum frame so downstream ClearNC translators can emit full 6-DOF
+/// `locate_datum` locking X, Y, Z, and rotation (especially for strap-clamped plates without a
+/// fixed vise jaw).
+fn _common_features_for_setup(
+    holding: &str,
+    axis: [i64; 3],
+    frame: &Frame,
+    origin: [f64; 3],
+    workpiece_top: f64,
+    side: &SideReader,
+    top: &Value,
+    seat: &Value,
+    support: &str,
+    solids: &[Value],
+    features_before: &[Value],
+) -> ScResult<Value> {
+    #[derive(Clone)]
+    struct HoleCand {
+        id: String,
+        kind: String,
+        x_mm: f64,
+        y_mm: f64,
+        dia_mm: f64,
+        depth_mm: f64,
+        is_through: bool,
+        threaded: bool,
+        clear_of_clamps: bool,
+        machined_in_setup: Value,
+        operation: Value,
+    }
+    impl HoleCand {
+        fn to_value(&self) -> Value {
+            obj(vec![
+                ("id", s(&self.id)),
+                ("kind", s(&self.kind)),
+                ("x_mm", vf(self.x_mm)),
+                ("y_mm", vf(self.y_mm)),
+                ("dia_mm", vf(self.dia_mm)),
+                ("depth_mm", vf(self.depth_mm)),
+                ("is_through", json!(self.is_through)),
+                ("threaded", json!(self.threaded)),
+                ("clear_of_clamps", json!(self.clear_of_clamps)),
+                ("machined_in_setup", self.machined_in_setup.clone()),
+                ("operation", self.operation.clone()),
+            ])
+        }
+        fn priority_rank(&self) -> (u8, u8, u8, u8) {
+            (
+                u8::from(self.clear_of_clamps),
+                u8::from(!self.threaded),
+                u8::from(self.is_through),
+                u8::from(self.kind == "bore"),
+            )
+        }
+    }
+
+    let mut holes: Vec<HoleCand> = vec![];
+    let mut pockets: Vec<Value> = vec![];
+
+    for feat in features_before {
+        let Some(feat_axis) = frame_axis(get(feat, "axis")) else { continue };
+        let dot = feat_axis[0] * axis[0] + feat_axis[1] * axis[1] + feat_axis[2] * axis[2];
+        let is_through = truthy(get(feat, "is_through"));
+        if dot.abs() != 1 || (!is_through && dot != 1) {
+            continue;
+        }
+        let center_v = as_list(get(feat, "center_mm"));
+        if center_v.len() < 3 {
+            continue;
+        }
+        let part_pt = [
+            _number(&center_v[0]).unwrap_or(0.0),
+            _number(&center_v[1]).unwrap_or(0.0),
+            _number(&center_v[2]).unwrap_or(0.0),
+        ];
+        let turned = nc_rotate(frame, part_pt);
+        let lx = py_round(turned[0] - origin[0], 3);
+        let ly = py_round(turned[1] - origin[1], 3);
+        let clear_of_clamps = _above(lx, ly, workpiece_top, solids).is_none();
+        let fkind = py_str(get(feat, "kind"));
+        if fkind == "hole" || fkind == "bore" {
+            let dia_mm = _number(get(feat, "dia_mm")).unwrap_or(0.0);
+            if dia_mm <= 0.0 {
+                continue;
+            }
+            let cand = HoleCand {
+                id: py_str(get(feat, "id")),
+                kind: fkind,
+                x_mm: lx,
+                y_mm: ly,
+                dia_mm: py_round(dia_mm, 3),
+                depth_mm: py_round(_number(get(feat, "depth_mm")).unwrap_or(0.0), 3),
+                is_through,
+                threaded: truthy(get(feat, "threaded")),
+                clear_of_clamps,
+                machined_in_setup: get(feat, "machined_in_setup").clone(),
+                operation: get(feat, "operation").clone(),
+            };
+            if let Some(existing) = holes.iter_mut().find(|h| (h.x_mm - cand.x_mm).abs() <= 0.2 && (h.y_mm - cand.y_mm).abs() <= 0.2) {
+                if (cand.priority_rank(), cand.dia_mm) > (existing.priority_rank(), existing.dia_mm) {
+                    *existing = cand;
+                }
+            } else {
+                holes.push(cand);
+            }
+        } else if fkind == "pocket" || fkind == "slot" {
+            pockets.push(obj(vec![
+                ("id", get(feat, "id").clone()),
+                ("kind", s(&fkind)),
+                ("x_mm", vf(lx)),
+                ("y_mm", vf(ly)),
+                ("length_mm", get(feat, "length_mm").clone()),
+                ("width_mm", get(feat, "width_mm").clone()),
+                ("depth_mm", get(feat, "depth_mm").clone()),
+                ("is_through", json!(is_through)),
+                ("clear_of_clamps", json!(clear_of_clamps)),
+                ("machined_in_setup", get(feat, "machined_in_setup").clone()),
+                ("operation", get(feat, "operation").clone()),
+            ]));
+        }
+    }
+
+    holes.sort_by(|a, b| {
+        b.priority_rank()
+            .cmp(&a.priority_rank())
+            .then_with(|| b.dia_mm.partial_cmp(&a.dia_mm).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.x_mm.partial_cmp(&b.x_mm).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.y_mm.partial_cmp(&b.y_mm).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Pick the widest-spaced pair of Op 1 machined holes/bores in priority tiers
+    // (preferring unclamped, unthreaded, probeable >= 3 mm diameter features first).
+    let tiers: [fn(&HoleCand) -> bool; 5] = [
+        |h| h.clear_of_clamps && !h.threaded && h.dia_mm >= 3.0 - EPS,
+        |h| h.clear_of_clamps && !h.threaded,
+        |h| h.clear_of_clamps,
+        |h| !h.threaded && h.dia_mm >= 3.0 - EPS,
+        |_| true,
+    ];
+    let mut two_holes = Value::Null;
+    for filter in tiers {
+        let pool: Vec<&HoleCand> = holes.iter().filter(|h| filter(h)).collect();
+        if pool.len() < 2 {
+            continue;
+        }
+        let mut best: Option<(f64, f64, &HoleCand, &HoleCand)> = None;
+        for i in 0..pool.len() {
+            for j in (i + 1)..pool.len() {
+                let (h1, h2) = (pool[i], pool[j]);
+                let dist = (h2.x_mm - h1.x_mm).hypot(h2.y_mm - h1.y_mm);
+                if dist < MIN_TWO_HOLE_SPACING_MM - EPS {
+                    continue;
+                }
+                let dia_sum = h1.dia_mm + h2.dia_mm;
+                let better = match best {
+                    None => true,
+                    Some((bd, bsum, _, _)) => dist > bd + 1e-4 || ((dist - bd).abs() <= 1e-4 && dia_sum > bsum + 1e-4),
+                };
+                if better {
+                    best = Some((dist, dia_sum, h1, h2));
+                }
+            }
+        }
+        if let Some((dist, _, h1, h2)) = best {
+            let (a, b) = if (h1.x_mm, h1.y_mm) <= (h2.x_mm, h2.y_mm) { (h1, h2) } else { (h2, h1) };
+            let angle_deg = (b.y_mm - a.y_mm).atan2(b.x_mm - a.x_mm).to_degrees();
+            two_holes = obj(vec![
+                ("a", a.to_value()),
+                ("b", b.to_value()),
+                ("spacing_mm", vf(py_round(dist, 3))),
+                ("angle_deg", vf(py_round(angle_deg, 3))),
+            ]);
+            break;
+        }
+    }
+
+    let mut machined_walls: Vec<Value> = vec![];
+    for (ax, sign) in [("x", -1i64), ("x", 1), ("y", -1), ("y", 1)] {
+        let wall = side.side(ax, sign)?;
+        if py_eq(get(&wall, "state"), &s("machined")) {
+            machined_walls.push(obj(vec![
+                ("axis", s(ax)),
+                ("sign", json!(sign)),
+                ("side", wall["side"].clone()),
+                ("part_face", wall["part_face"].clone()),
+                ("coordinate_mm", wall["coordinate_mm"].clone()),
+                ("machined_in_setup", wall["machined_in_setup"].clone()),
+            ]));
+        }
+    }
+
+    let z_reference = if py_eq(idx(top, "state")?, &s("machined")) {
+        obj(vec![
+            ("kind", s("machined_top_face")),
+            ("coordinate_mm", top["coordinate_mm"].clone()),
+            ("support", s(support)),
+            ("machined_in_setup", top["machined_in_setup"].clone()),
+        ])
+    } else if py_eq(idx(seat, "state")?, &s("machined")) {
+        obj(vec![
+            ("kind", s("machined_bottom_face")),
+            ("coordinate_mm", seat["coordinate_mm"].clone()),
+            ("support", s(support)),
+            ("machined_in_setup", seat["machined_in_setup"].clone()),
+        ])
+    } else {
+        obj(vec![
+            ("kind", s("raw_top_face")),
+            ("coordinate_mm", top["coordinate_mm"].clone()),
+            ("support", s(support)),
+            ("machined_in_setup", Value::Null),
+        ])
+    };
+
+    let needs_rotation_lock = !matches!(holding, "vise" | "soft_jaws" | "angle_plate");
+    let has_machined_x = machined_walls.iter().any(|w| py_eq(get(w, "axis"), &s("x")));
+    let has_machined_y = machined_walls.iter().any(|w| py_eq(get(w, "axis"), &s("y")));
+    let recommended_strategy = if !two_holes.is_null() && (needs_rotation_lock || (!has_machined_x && !has_machined_y)) {
+        "two_holes"
+    } else if holding == "vise" && has_machined_y {
+        "vise_fixed_jaw"
+    } else if !two_holes.is_null() {
+        "two_holes"
+    } else if !holes.is_empty() && !machined_walls.is_empty() {
+        "bore_and_edge"
+    } else if !pockets.is_empty() {
+        "pocket_and_edge"
+    } else if has_machined_x && has_machined_y {
+        "machined_walls"
+    } else {
+        "stock_walls"
+    };
+
+    let holes_v: Vec<Value> = holes.iter().map(HoleCand::to_value).collect();
+    Ok(obj(vec![
+        ("holding", s(if holding.is_empty() { "unknown" } else { holding })),
+        ("needs_rotation_lock", json!(needs_rotation_lock)),
+        ("recommended_strategy", s(recommended_strategy)),
+        ("two_holes", two_holes),
+        ("holes", Value::Array(holes_v)),
+        ("pockets", Value::Array(pockets)),
+        ("machined_walls", Value::Array(machined_walls)),
+        ("z_reference", z_reference),
+    ]))
+}
+
 // py: backend/app/services/milling_datum_plan.py::_plan_datums @ a9d780d428bf
 /// ``inputs``: Null is None; ``placements``: None is no placements.
 pub fn _plan_datums(setups: &[Value], inputs: &Value, placements: Option<&[Value]>, limit_mm: Option<f64>,
@@ -1429,6 +1778,7 @@ pub fn _plan_datums(setups: &[Value], inputs: &Value, placements: Option<&[Value
     let (stock_box, finished_box) = (idx(inputs, "stock_box")?, idx(inputs, "finished_box")?);
     let items: Vec<&Value> = placements.unwrap_or(&[]).iter().filter(|item| is_dict(item)).collect();
     let mut machined_before: Machined = IndexMap::new();
+    let mut features_before: Vec<Value> = vec![];
     let touched: RefCell<IndexMap<String, (usize, f64)>> = RefCell::new(IndexMap::new());
     let mut result: Vec<Value> = vec![];
     let ordered: Vec<&Value> = setups.iter().filter(|setup| is_dict(setup)).collect();
@@ -1479,7 +1829,13 @@ pub fn _plan_datums(setups: &[Value], inputs: &Value, placements: Option<&[Value
             "angle_plate" => "the table",
             "sub_plate" => "the sub-plate",
             "vise" => "the parallels",
-            "clamps" => "the table",
+            "clamps" => {
+                if _number(get(&placed_v, "parallels_mm")).map_or(false, |h| h > EPS) {
+                    "the parallels"
+                } else {
+                    "the table"
+                }
+            }
             "soft_jaws" => "the soft jaw pocket floor",
             _ => "the surface under the part",
         };
@@ -1642,9 +1998,26 @@ pub fn _plan_datums(setups: &[Value], inputs: &Value, placements: Option<&[Value
                 refuse_touches(&mut entry, &solids, _workpiece(placed, Some(&raw))?)?;
             }
         }
+        if index >= 1 {
+            let common = _common_features_for_setup(
+                &holding,
+                axis,
+                &frame,
+                origin,
+                workpiece_top,
+                &ctx.side,
+                &top,
+                &seat,
+                support,
+                &solids,
+                &features_before,
+            )?;
+            set(&mut entry, "common_features", common);
+        }
         result.push(entry);
         drop(ctx);
         _add_machined(&mut machined_before, inputs, &rank, index as i64 + 1)?;
+        _add_machined_features(&mut features_before, inputs, &rank, index as i64 + 1);
     }
     let mut station_offsets = vec![];
     for entry in &result {

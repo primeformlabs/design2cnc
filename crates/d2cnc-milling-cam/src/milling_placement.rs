@@ -861,6 +861,35 @@ pub fn _pick(candidates: &[f64], count: i64, low: f64, high: f64, sep: f64, alig
     if align == "even" {
         return _spread(candidates, count, low, high, sep);
     }
+    if align == "ends" {
+        let ordered = sorted_f(candidates, false);
+        if ordered.is_empty() {
+            return None;
+        }
+        let mut chosen: Vec<f64> = vec![];
+        let mut lo = 0usize;
+        let mut hi = ordered.len();
+        let mut take_low = true;
+        while lo < hi && (chosen.len() as i64) < count {
+            let value = if take_low {
+                let v = ordered[lo];
+                lo += 1;
+                v
+            } else {
+                hi -= 1;
+                ordered[hi]
+            };
+            if chosen.iter().all(|other| (value - other).abs() >= sep - EPS) {
+                chosen.push(value);
+                take_low = !take_low;
+            }
+        }
+        return if chosen.len() as i64 == count {
+            Some(sorted_f(&chosen, false))
+        } else {
+            None
+        };
+    }
     let ordered = sorted_f(candidates, align == "high");
     let mut chosen: Vec<f64> = vec![];
     for value in ordered {
@@ -1170,6 +1199,28 @@ pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
             }
         }
     }
+    // General-purpose ends-vs-middle 2-stage strap clamping for long narrow plates:
+    // Stage 1 clamps both outer ends on an opposing edge pair; Stage 2 moves clamps into the free middle.
+    let ends_per_edge = std::cmp::max(2, per_edge);
+    for pair in [["front", "back"], ["left", "right"]] {
+        let f0 = _edge_clamps(pair[0], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
+        let f1 = _edge_clamps(pair[1], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
+        let (Some(f0), Some(f1)) = (f0, f1) else { continue };
+        if f0.is_empty() || f1.is_empty() {
+            continue;
+        }
+        let first = concat(&f0, &f1);
+        if !_straps_fit(&first, straps, min_clamps)? {
+            continue;
+        }
+        let blocked = _blocked_regions(fixed, &first, grow);
+        let candidates = _clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?;
+        for second in candidates {
+            if _straps_fit(&second, straps, min_clamps)? && _disjoint(&first, &second, margin) && ok(&first, &second) {
+                return Ok(Some(vec![first, second]));
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -1207,6 +1258,131 @@ pub fn vise_tipping_reason(size: (f64, f64), height: f64, held: f64, clamp_force
 }
 
 pub const VISE_JAW_HEIGHT_MM: f64 = 50.0;
+/// Maximum workpiece length parallel to vise jaws (`along`) as a multiple of `jaw_width` for a single vise.
+/// Beyond `2.2 * jaw_width` (e.g. >330 mm in a 150 mm vise, >90 mm unsupported cantilever per side),
+/// a single vise risks chatter, bending, and tipping, so placement routes automatically to strap clamps.
+pub const MAX_VISE_OVERHANG_RATIO: f64 = 2.2;
+
+/// Reject a single machine vise when the workpiece length parallel to the jaws (`along`) creates
+/// excessive unsupported cantilever overhang beyond `jaw_width`.
+pub fn vise_cantilever_reason(along: f64, jaw_width: f64) -> Option<String> {
+    if jaw_width <= EPS {
+        return None;
+    }
+    let max_along = MAX_VISE_OVERHANG_RATIO * jaw_width;
+    if along > max_along + EPS {
+        let overhang = py_round((along - jaw_width) / 2.0, 1);
+        return Some(format!(
+            "The workpiece is {} mm long along the {} mm vise jaws ({} mm unsupported overhang per side, exceeding the single-vise limit of {} mm).",
+            gf(along),
+            gf(jaw_width),
+            gf(overhang),
+            gf(py_round(max_along, 1))
+        ));
+    }
+    None
+}
+
+/// Build setup-local 3D parallel/riser support blocks beneath every strap-clamp pad across all
+/// stages so through-cuts have table clearance and every clamp pad has direct under-support
+/// (avoiding clamp-over-air and cantilever chatter) without encroaching on the outer perimeter cut
+/// or interior fixed cuts.
+fn strap_parallels_for_placement(
+    plan: &[Vec<Clamp>],
+    size: (f64, f64),
+    height: f64,
+    straps: &Value,
+    kit: &Value,
+) -> ScResult<Option<(f64, Vec<Value>)>> {
+    let available: Vec<f64> = as_list(get(kit, "parallels"))
+        .iter()
+        .filter_map(|item| _number(get(item, "height_mm")))
+        .filter(|&h| h >= 5.0)
+        .collect();
+    if available.is_empty() {
+        return Ok(None);
+    }
+    let capacity = _number(get(straps, "capacity"));
+    let fitting: Vec<f64> = available
+        .into_iter()
+        .filter(|&h| capacity.map_or(true, |cap| height + h <= cap + EPS))
+        .collect();
+    if fitting.is_empty() {
+        return Ok(None);
+    }
+    // Prefer a standard 20 mm riser (>= 15 mm for drill breakthrough clearance), else closest available.
+    let preferred_pool: Vec<f64> = fitting.iter().copied().filter(|&h| h >= 15.0 - EPS).collect();
+    let pool = if preferred_pool.is_empty() { &fitting } else { &preferred_pool };
+    let Some(par_h) = first_min_by(pool, |h| (h - 20.0).abs()) else {
+        return Ok(None);
+    };
+    let par_h = py_round(par_h, 3);
+    let strap_w = ff(straps, "width")?;
+    let half_w = strap_w / 2.0;
+    let (half_x, half_y) = (size.0 / 2.0, size.1 / 2.0);
+    // Keep parallels strictly inside the outer perimeter cut zone (typically 2 mm stock allowance/side).
+    let edge_inset = (py_min2(size.0, size.1) * 0.08).clamp(2.5, 5.0);
+    let (lim_x0, lim_x1) = (-half_x + edge_inset, half_x - edge_inset);
+    let (lim_y0, lim_y1) = (-half_y + edge_inset, half_y - edge_inset);
+    if lim_x1 - lim_x0 < 10.0 || lim_y1 - lim_y0 < 10.0 {
+        return Ok(None);
+    }
+    let mut boxes: Vec<Bx> = vec![];
+    let mut parallels: Vec<Value> = vec![];
+    for (stage_idx, stage) in plan.iter().enumerate() {
+        for (ci, clamp) in stage.iter().enumerate() {
+            let [pu, pv] = clamp.local;
+            let raw_bx = match clamp.edge {
+                "front" => [
+                    py_max2(lim_x0, pu - half_w),
+                    py_min2(lim_x1, pu + half_w),
+                    lim_y0,
+                    py_min2(lim_y1, pv + half_w),
+                ],
+                "back" => [
+                    py_max2(lim_x0, pu - half_w),
+                    py_min2(lim_x1, pu + half_w),
+                    py_max2(lim_y0, pv - half_w),
+                    lim_y1,
+                ],
+                "left" => [
+                    lim_x0,
+                    py_min2(lim_x1, pu + half_w),
+                    py_max2(lim_y0, pv - half_w),
+                    py_min2(lim_y1, pv + half_w),
+                ],
+                _ => [
+                    py_max2(lim_x0, pu - half_w),
+                    lim_x1,
+                    py_max2(lim_y0, pv - half_w),
+                    py_min2(lim_y1, pv + half_w),
+                ],
+            };
+            let (sx, sy) = (raw_bx[1] - raw_bx[0], raw_bx[3] - raw_bx[2]);
+            if sx < 6.0 || sy < 6.0 {
+                continue;
+            }
+            if boxes.iter().any(|b| _overlaps(b, &raw_bx, 0.0)) {
+                continue;
+            }
+            boxes.push(raw_bx);
+            let cx = py_round((raw_bx[0] + raw_bx[1]) / 2.0, 3);
+            let cy = py_round((raw_bx[2] + raw_bx[3]) / 2.0, 3);
+            parallels.push(obj(vec![
+                ("name", s(&format!("parallel_s{}_{}_{}", stage_idx + 1, clamp.edge, ci + 1))),
+                ("x_mm", vf(cx)),
+                ("y_mm", vf(cy)),
+                ("size_mm", vfl(&[py_round(sx, 3), py_round(sy, 3)])),
+                ("z_top_mm", vf(py_round(-height, 3))),
+                ("height_mm", vf(par_h)),
+            ]));
+        }
+    }
+    if parallels.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((par_h, parallels)))
+}
 
 // py: backend/app/services/milling_placement.py::least_vise_grip @ 26f0115c65e2
 pub fn least_vise_grip(contact: (f64, f64), height: f64, clamp_force_n: f64, values: &Value, deepest: f64) -> ScResult<Option<f64>> {
@@ -1229,6 +1405,9 @@ pub fn vise_grip_band(size: (f64, f64), height: f64, vises: &[Value], rates: &Va
         let force = fg(vise, "clamp_force_n", VISE_CLAMP_FORCE_N)?;
         for (along, across) in [(size.0, size.1), (size.1, size.0)] {
             if across > ff(vise, "opening")? + EPS {
+                continue;
+            }
+            if vise_cantilever_reason(along, ff(vise, "jaw_width")?).is_some() {
                 continue;
             }
             let grip = least_vise_grip((py_min2(along, ff(vise, "jaw_width")?), across), height, force, &values, py_min2(jaw, height))?;
@@ -1910,6 +2089,11 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
             let vx = py_min2(py_max2(x_mid, xlo), xhi);
             for vise in &vises {
                 if size.1 > ff(vise, "opening")? + EPS {
+                    reasons.push(format!("The workpiece is {} mm wide: the vise opens {} mm.", gf(size.1), gv(&vise["opening"])?));
+                    continue;
+                }
+                if let Some(cantilever_why) = vise_cantilever_reason(size.0, ff(vise, "jaw_width")?) {
+                    reasons.push(cantilever_why);
                     continue;
                 }
                 let in_reach: Vec<f64> = lay_.slots.iter().copied().filter(|s| ylo - EPS <= *s && *s <= yhi + EPS).collect();
@@ -2033,16 +2217,26 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     let chosen = strap_choice(clamping, straps)?.unwrap_or_else(|| vec![json!({}); clamping.len()]);
                     clampings.push(Value::Array(clamping.iter().zip(&chosen).map(|(c, st)| clamp_value(c, st)).collect()));
                 }
+                let strap_parallels = strap_parallels_for_placement(&plan, size, height, straps, kit)?;
+                let (parallels_mm, stock_top_mm) = match &strap_parallels {
+                    Some((par_h, _)) => (Some(*par_h), height + *par_h),
+                    None => (None, height),
+                };
                 let mut entry = obj(vec![
                     ("status", s("placed")),
                     ("holding", s("clamps")),
                     ("item_ids", Value::Array(as_list(idx(straps, "item_ids")?).to_vec())),
                     ("rotation_deg", json!(rotation)),
                     ("center_mm", vfl(&[py_round(x, 1), py_round(y, 1)])),
-                    ("stock_top_mm", vf(py_round(height, 1))),
+                    ("stock_top_mm", vf(py_round(stock_top_mm, 1))),
                     ("clampings", Value::Array(clampings)),
                     ("holding_force", record),
                 ]);
+                if let Some((par_h, parallels)) = strap_parallels {
+                    set(&mut entry, "parallels_mm", vf(par_h));
+                    set(&mut entry, "parallels", Value::Array(parallels));
+                }
+                let _ = parallels_mm;
                 entry = merge(&[&entry, or(get(straps, "station"), &e)]);
                 if rank == 0.0 {
                     return Ok(entry);
@@ -2329,6 +2523,10 @@ fn _station_vise_with_options(
         let size = _turned_size((u, v), rotation)?;
         if size.1 > ff(&vise, "opening")? + EPS {
             reasons.push(format!("The part is wider than the vise opens ({} mm).", gv(&vise["opening"])?));
+            continue;
+        }
+        if let Some(cantilever_why) = vise_cantilever_reason(size.0, jaw_width) {
+            reasons.push(cantilever_why);
             continue;
         }
         let cut = bbox(&boxes);
@@ -3239,6 +3437,10 @@ pub fn _soft_jaw_holding(size: (f64, f64), height: f64, layout: &Lay, vises: &[V
     for vise in vises {
         if size.1 > ff(vise, "opening")? + EPS {
             reasons.push(format!("The workpiece is {} mm wide: the vise opens {} mm.", gf(size.1), gv(&vise["opening"])?));
+            continue;
+        }
+        if let Some(cantilever_why) = vise_cantilever_reason(size.0, ff(vise, "jaw_width")?) {
+            reasons.push(cantilever_why);
             continue;
         }
         let jaw = fg(vise, "jaw_height", VISE_JAW_HEIGHT_MM)?;

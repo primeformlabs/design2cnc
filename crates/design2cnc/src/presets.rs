@@ -588,7 +588,8 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
         .cloned()
         .unwrap_or_else(|| json!({ "x": 800.0, "y": 500.0, "z": 500.0 }));
 
-    let (placement, workholding) = build_milling_placement_and_workholding(overrides.workholding);
+    let (placement, workholding) =
+        build_milling_placement_and_workholding(&machine, overrides.workholding);
     let mut safety = json!({
         "optional_stop": overrides.optional_stop,
     });
@@ -652,20 +653,264 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
     }
 }
 
-fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Value, Value) {
+fn machine_num(val: &Value, path: &[&str]) -> Option<f64> {
+    let mut cur = val;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    if let Some(obj) = cur.as_object() {
+        cur = obj.get("value")?;
+    }
+    cur.as_f64().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn default_shop_table_layout(machine: &Value) -> Value {
+    let travel_x = machine_num(machine, &["travels", "x"]).unwrap_or(800.0);
+    let travel_y = machine_num(machine, &["travels", "y"]).unwrap_or(500.0);
+    let table_len = machine_num(machine, &["table", "length_mm"])
+        .or_else(|| machine_num(machine, &["table_size", "length"]))
+        .unwrap_or_else(|| travel_x.max(900.0))
+        .max(travel_x);
+    let table_wid = machine_num(machine, &["table", "width_mm"])
+        .or_else(|| machine_num(machine, &["table_size", "width"]))
+        .unwrap_or_else(|| travel_y.max(500.0))
+        .max(travel_y);
+    let slot_width = machine_num(machine, &["t_slots", "width"]).unwrap_or(18.0);
+    let overhang = machine_num(machine, &["max_overhang"]).unwrap_or(0.0);
+
+    // If the caller explicitly configured `t_slots` on `machine_profile`, honor it via `table_layout`.
+    if machine.get("t_slots").is_some_and(Value::is_object) {
+        let mut normalized = machine.clone();
+        if let Some(m) = normalized.as_object_mut() {
+            m.entry("table_size".to_string()).or_insert_with(|| {
+                json!({ "length": table_len, "width": table_wid })
+            });
+            m.entry("travels".to_string()).or_insert_with(|| {
+                json!({ "x": travel_x, "y": travel_y })
+            });
+        }
+        if let Ok(Some(layout)) = d2cnc_milling_cam::milling_placement::table_layout(&normalized) {
+            return layout;
+        }
+    }
+
+    // Standard VMC table T-slot layout: odd count centered on Y = table_wid / 2 at 100 mm pitch
+    // (e.g. 500 mm wide table -> 5 T-slots at [50, 150, 250, 350, 450] mm) so both a centered
+    // machine vise and front/back/end strap clamps reach T-slots cleanly.
+    let pitch = 100.0;
+    let half_slots = (((table_wid * 0.5) - 40.0) / pitch).floor().max(0.0) as i64;
+    let count = (2 * half_slots + 1).max(1);
+    let first = ((table_wid - (count - 1) as f64 * pitch) * 0.5).max(0.0);
+    let slots: Vec<f64> = (0..count)
+        .map(|i| ((first + i as f64 * pitch) * 1000.0).round() / 1000.0)
+        .collect();
+    let origin_x = ((table_len - travel_x) * 0.5 * 10.0).round() / 10.0;
+    let origin_y = ((table_wid - travel_y) * 0.5 * 10.0).round() / 10.0;
+
+    json!({
+        "length": table_len,
+        "width": table_wid,
+        "slot_width": slot_width,
+        "slots": slots,
+        "reach": [origin_x, origin_x + travel_x, origin_y, origin_y + travel_y],
+        "overhang": overhang,
+        "assumed": []
+    })
+}
+
+fn has_explicit_manual_clearnc_geometry(wh: &Map<String, Value>) -> bool {
+    const MANUAL_ARRAY_KEYS: [&str; 9] = [
+        "clamps",
+        "first_clamps",
+        "second_clamps",
+        "stages",
+        "supports",
+        "studs",
+        "risers",
+        "dowels",
+        "parallels",
+    ];
+    MANUAL_ARRAY_KEYS
+        .iter()
+        .any(|k| wh.get(*k).is_some_and(Value::is_array))
+}
+
+fn build_default_shop_placement(machine: &Value, wh_opt: Option<&Map<String, Value>>) -> Value {
+    let layout = default_shop_table_layout(machine);
+    let table_len = layout["length"].as_f64().unwrap_or(900.0);
+    let table_wid = layout["width"].as_f64().unwrap_or(500.0);
+    let slot_width = layout["slot_width"].as_f64().unwrap_or(18.0);
+
+    let wh_type = wh_opt
+        .and_then(|wh| {
+            wh.get("type")
+                .or_else(|| wh.get("method"))
+                .or_else(|| wh.get("kind"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    let force_strap_clamps = wh_type.contains("clamp") || wh_type.contains("strap");
+
+    let vise_sub = wh_opt.and_then(|wh| wh.get("vise")).and_then(Value::as_object);
+    let jaw_width_mm = wh_opt
+        .and_then(|wh| {
+            wh.get("jaw_width_mm")
+                .or_else(|| wh.get("vise_jaw_width_mm"))
+                .and_then(Value::as_f64)
+        })
+        .or_else(|| {
+            vise_sub
+                .and_then(|v| v.get("jaw_width_mm").or_else(|| v.get("jaw_width")))
+                .and_then(Value::as_f64)
+        })
+        .filter(|&v| v > 0.0)
+        .unwrap_or(150.0);
+    let max_opening_mm = wh_opt
+        .and_then(|wh| {
+            wh.get("max_opening_mm")
+                .or_else(|| wh.get("vise_max_opening_mm"))
+                .and_then(Value::as_f64)
+        })
+        .or_else(|| {
+            vise_sub
+                .and_then(|v| v.get("max_opening_mm").or_else(|| v.get("opening")))
+                .and_then(Value::as_f64)
+        })
+        .filter(|&v| v > 0.0)
+        .unwrap_or(200.0);
+    let jaw_height_mm = wh_opt
+        .and_then(|wh| wh.get("jaw_height_mm").and_then(Value::as_f64))
+        .or_else(|| {
+            vise_sub
+                .and_then(|v| v.get("jaw_height_mm").or_else(|| v.get("jaw_height")))
+                .and_then(Value::as_f64)
+        })
+        .filter(|&v| v > 0.0)
+        .unwrap_or(45.0);
+    let grip_mm = wh_opt
+        .and_then(|wh| {
+            wh.get("jaw_grip_height_mm")
+                .or_else(|| wh.get("grip_mm"))
+                .and_then(Value::as_f64)
+        })
+        .or_else(|| vise_sub.and_then(|v| v.get("grip_mm")).and_then(Value::as_f64))
+        .filter(|&v| v > 0.0);
+    let parallels_mm = wh_opt
+        .and_then(|wh| {
+            wh.get("parallels_height_mm")
+                .or_else(|| wh.get("parallels_mm"))
+                .and_then(Value::as_f64)
+        })
+        .filter(|&v| v > 0.0);
+    let clamp_clearance_mm = wh_opt
+        .and_then(|wh| wh.get("clamp_clearance_mm").and_then(Value::as_f64))
+        .filter(|&v| v > 0.0);
+
+    let mut shop_items: Vec<Value> = Vec::new();
+    if !force_strap_clamps {
+        let body_len = (max_opening_mm + 180.0).min(table_wid);
+        let body_wid = (jaw_width_mm + 30.0).min(table_len);
+        shop_items.push(json!({
+            "id": "default-shop-vise-150",
+            "name": format!("{}mm Machine Vise ({}mm opening)", jaw_width_mm as i64, max_opening_mm as i64),
+            "category": "machine_vise",
+            "status": "available",
+            "quantity": 1,
+            "specs": {
+                "jaw_width_mm": jaw_width_mm,
+                "max_opening_mm": max_opening_mm,
+                "jaw_height_mm": jaw_height_mm,
+                "height_mm": 135.0,
+                "body_length_mm": body_len,
+                "body_width_mm": body_wid,
+                "jaw_type": "Smooth",
+                "fixed_jaw": "back",
+                "clamp_force_kn": 25.0
+            }
+        }));
+    }
+
+    // Standard shop M16/M12 strap-clamp kit (12 straps across 200 mm and 150 mm lengths)
+    // so 1-stage and 2-stage strap clamping work cleanly on any part exceeding vise limits.
+    shop_items.push(json!({
+        "id": "default-shop-strap-kit",
+        "name": "58-piece Step Clamp Kit (M16, 18 mm T-slot)",
+        "category": "clamp",
+        "status": "available",
+        "quantity": 1,
+        "specs": {
+            "clamp_type": "Step clamp kit",
+            "slot_width_mm": slot_width,
+            "strap_count": 12,
+            "strap_length_mm": 200.0,
+            "strap_width_mm": 32.0,
+            "strap_sizes": "6x200x32, 6x150x32",
+            "capacity_mm": 150.0,
+            "stud_thread": "M16",
+            "strap_force_kn": 15.0,
+            "strap_thickness_mm": 20.0,
+            "nut_height_mm": 18.0,
+            "washer_diameter_mm": 30.0,
+            "stud_diameter_mm": 16.0,
+            "stud_projection_mm": 15.0
+        }
+    }));
+
+    // Standard matched parallel pairs (or caller's explicit parallel height).
+    let parallel_heights: Vec<f64> = match parallels_mm {
+        Some(h) => vec![h],
+        None => vec![15.0, 20.0, 25.0, 30.0, 35.0, 40.0],
+    };
+    for h in parallel_heights {
+        shop_items.push(json!({
+            "id": format!("default-parallels-{}mm", h as i64),
+            "name": format!("{} mm Matched Parallels", h),
+            "category": "parallels",
+            "status": "available",
+            "quantity": 1,
+            "specs": {
+                "height_mm": h,
+                "pair_tolerance_mm": 0.01
+            }
+        }));
+    }
+
+    let kit = d2cnc_milling_cam::milling_placement::holding_kit(&shop_items, Some(slot_width))
+        .unwrap_or_else(|_| json!({"vises": [], "straps": Value::Null}));
+    let mut rates = Map::new();
+    if let Some(g) = grip_mm {
+        rates.insert("vise_grip_mm".to_string(), json!(g));
+    }
+    if let Some(c) = clamp_clearance_mm {
+        rates.insert("clamp_clearance_mm".to_string(), json!(c));
+    }
+    let values = d2cnc_milling_cam::milling_placement::placement_values(&Value::Object(rates))
+        .unwrap_or_else(|_| json!({}));
+
+    json!({
+        "layout": layout,
+        "kit": kit,
+        "values": values,
+        "assumed": [],
+        "jaw_tools": Value::Null
+    })
+}
+
+fn build_milling_placement_and_workholding(
+    machine: &Value,
+    workholding: Option<&Value>,
+) -> (Value, Value) {
     let Some(wh) = workholding.and_then(Value::as_object) else {
-        return (Value::Null, Value::Null);
+        // Default realistic shop kit: 150 mm vise (200 mm max opening) + M16 strap-clamp kit + parallels.
+        return (build_default_shop_placement(machine, None), Value::Null);
     };
-    // `state["placement"]` is consumed by `milling_release_programs::_post_part` as a full
-    // factory `milling_placement::placement_inputs` object (`layout`, `kit`, `values`).
-    // Only forward it there when the caller supplied a complete placement kit; otherwise store
-    // the simplified ClearNC workholding settings under `state["workholding"]` so `post_part`
-    // does not fail with `KeyError: 'kit'` while `clearnc_milling` still honors grip/parallels.
-    let full_placement = if wh.contains_key("kit") && wh.contains_key("layout") && wh.contains_key("values") {
-        Value::Object(wh.clone())
-    } else {
-        Value::Null
-    };
+    // If the caller supplied a complete factory `milling_placement::placement_inputs` object
+    // (`kit`, `layout`, `values`), forward it directly.
+    if wh.contains_key("kit") && wh.contains_key("layout") && wh.contains_key("values") {
+        return (Value::Object(wh.clone()), Value::Object(wh.clone()));
+    }
+
     let wh_type = wh
         .get("type")
         .or_else(|| wh.get("method"))
@@ -694,9 +939,27 @@ fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Valu
         .filter(|&v| v >= 0.0);
     let jaw_width_mm = wh
         .get("jaw_width_mm")
+        .or_else(|| wh.get("vise_jaw_width_mm"))
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
         .unwrap_or(150.0);
+    let max_opening_mm = wh
+        .get("max_opening_mm")
+        .or_else(|| wh.get("vise_max_opening_mm"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(200.0);
+
+    // When the caller explicitly provides manual ClearNC clamp/stage/support/stud geometry or a
+    // custom fixture plate, keep `state["placement"] = Null` so `state["workholding"]` is honored
+    // verbatim without `job_placements` replacing it. Otherwise build the realistic shop placement
+    // kit incorporating all caller vise/clamp/parallel overrides.
+    let full_placement = if method == "fixture" || has_explicit_manual_clearnc_geometry(wh) {
+        Value::Null
+    } else {
+        build_default_shop_placement(machine, Some(wh))
+    };
+
     let mut obj = wh.clone();
     obj.insert("method".to_string(), json!(method));
     obj.insert("soft_jaws".to_string(), json!(soft_jaws));
@@ -714,6 +977,8 @@ fn build_milling_placement_and_workholding(workholding: Option<&Value>) -> (Valu
             .unwrap_or_default();
         vise.entry("jaw_width_mm".to_string())
             .or_insert_with(|| json!(jaw_width_mm));
+        vise.entry("max_opening_mm".to_string())
+            .or_insert_with(|| json!(max_opening_mm));
         if let Some(jh) = wh
             .get("jaw_height_mm")
             .and_then(Value::as_f64)
@@ -1043,7 +1308,10 @@ mod tests {
         assert_eq!(face63["max_step_over_pct"], 60.0);
         assert_eq!(face63["center_cutting"], false);
 
-        assert!(setup.state["placement"].is_null());
+        assert!(setup.state["placement"].is_object());
+        assert_eq!(setup.state["placement"]["kit"]["vises"][0]["jaw_width"], 150.0);
+        assert_eq!(setup.state["placement"]["kit"]["vises"][0]["opening"], 200.0);
+        assert!(setup.state["placement"]["kit"]["straps"]["count"].as_i64().unwrap_or(0) >= 8);
         assert_eq!(setup.state["workholding"]["method"], "vise");
         assert_eq!(setup.state["workholding"]["grip_mm"], 6.0);
         assert_eq!(setup.state["workholding"]["parallels_mm"], 32.0);
@@ -1160,5 +1428,55 @@ mod tests {
         assert_eq!(stored["supports"].as_array().map(Vec::len), Some(1));
         assert_eq!(stored["studs"].as_array().map(Vec::len), Some(1));
         assert_eq!(stored["stages"].as_array().map(Vec::len), Some(1));
+        // Explicit manual ClearNC arrays bypass automatic placement override.
+        assert!(setup.state["placement"].is_null());
+    }
+
+    #[test]
+    fn default_milling_setup_populates_realistic_shop_placement_and_honors_overrides() {
+        // 1. Default setup (no overrides) gets 150 mm vise (200 mm opening), M16 strap kit,
+        //    matched parallels, and centered 5-slot VMC table layout.
+        let default_setup = build_milling_setup(&PresetOverrides::default());
+        let p = &default_setup.state["placement"];
+        assert!(p.is_object(), "default milling setup must populate state.placement");
+        assert_eq!(p["layout"]["length"], 900.0);
+        assert_eq!(p["layout"]["width"], 500.0);
+        assert_eq!(p["layout"]["slots"], json!([50.0, 150.0, 250.0, 350.0, 450.0]));
+        assert_eq!(p["kit"]["vises"].as_array().map(Vec::len), Some(1));
+        assert_eq!(p["kit"]["vises"][0]["jaw_width"], 150.0);
+        assert_eq!(p["kit"]["vises"][0]["opening"], 200.0);
+        assert_eq!(p["kit"]["straps"]["count"], 12);
+        assert!(p["kit"]["parallels"].as_array().map(Vec::len).unwrap_or(0) >= 4);
+
+        // 2. Custom vise override (e.g. max_opening_mm: 300, jaw_width_mm: 180).
+        let custom_vise = json!({
+            "jaw_width_mm": 180.0,
+            "max_opening_mm": 300.0,
+            "jaw_height_mm": 55.0,
+            "grip_mm": 7.0,
+            "parallels_mm": 25.0
+        });
+        let custom_setup = build_milling_setup(&PresetOverrides {
+            workholding: Some(&custom_vise),
+            ..Default::default()
+        });
+        let cp = &custom_setup.state["placement"];
+        assert_eq!(cp["kit"]["vises"][0]["jaw_width"], 180.0);
+        assert_eq!(cp["kit"]["vises"][0]["opening"], 300.0);
+        assert_eq!(cp["kit"]["vises"][0]["jaw_height"], 55.0);
+        assert_eq!(cp["values"]["vise_grip_mm"], 7.0);
+        assert_eq!(cp["kit"]["parallels"].as_array().map(Vec::len), Some(1));
+        assert_eq!(cp["kit"]["parallels"][0]["height_mm"], 25.0);
+
+        // 3. Explicit strap_clamps request omits vises so placement routes straight to strap clamps.
+        let force_clamps = json!({ "type": "strap_clamps" });
+        let clamp_setup = build_milling_setup(&PresetOverrides {
+            workholding: Some(&force_clamps),
+            ..Default::default()
+        });
+        let sp = &clamp_setup.state["placement"];
+        assert!(sp.is_object());
+        assert_eq!(sp["kit"]["vises"].as_array().map(Vec::len), Some(0));
+        assert_eq!(sp["kit"]["straps"]["count"], 12);
     }
 }

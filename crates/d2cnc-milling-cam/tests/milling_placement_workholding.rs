@@ -845,4 +845,383 @@ fn issue_2307_pillar_perimeter_cut_clears_vise_or_fixture_while_face_mill_jaw_sw
     assert_eq!(reach_unsafe["status"], json!("cannot_reach"));
 }
 
+/// Build a default shop placement input matching `design2cnc::presets::build_default_shop_placement`
+/// (900x500 table, 5 centered T-slots, 150 mm vise with configurable opening, 12-strap M16 kit,
+/// and standard parallels).
+fn default_shop_placement_inputs(jaw_width_mm: f64, max_opening_mm: f64) -> Value {
+    let layout = json!({
+        "length": 900.0,
+        "width": 500.0,
+        "slot_width": 18.0,
+        "slots": [50.0, 150.0, 250.0, 350.0, 450.0],
+        "reach": [50.0, 850.0, 0.0, 500.0],
+        "overhang": 0.0,
+        "assumed": []
+    });
+    let mut items = vec![
+        json!({
+            "id": "default-shop-vise-150",
+            "name": format!("{}mm Machine Vise ({}mm opening)", jaw_width_mm as i64, max_opening_mm as i64),
+            "category": "machine_vise",
+            "status": "available",
+            "quantity": 1,
+            "specs": {
+                "jaw_width_mm": jaw_width_mm,
+                "max_opening_mm": max_opening_mm,
+                "jaw_height_mm": 45.0,
+                "height_mm": 135.0,
+                "body_length_mm": (max_opening_mm + 180.0).min(500.0),
+                "body_width_mm": (jaw_width_mm + 30.0).min(900.0),
+                "jaw_type": "Smooth",
+                "fixed_jaw": "back",
+                "clamp_force_kn": 25.0
+            }
+        }),
+        json!({
+            "id": "default-shop-strap-kit",
+            "name": "58-piece Step Clamp Kit (M16, 18 mm T-slot)",
+            "category": "clamp",
+            "status": "available",
+            "quantity": 1,
+            "specs": {
+                "clamp_type": "Step clamp kit",
+                "slot_width_mm": 18.0,
+                "strap_count": 12,
+                "strap_length_mm": 200.0,
+                "strap_width_mm": 32.0,
+                "strap_sizes": "6x200x32, 6x150x32",
+                "capacity_mm": 150.0,
+                "stud_thread": "M16",
+                "strap_force_kn": 15.0,
+                "strap_thickness_mm": 20.0,
+                "nut_height_mm": 18.0,
+                "washer_diameter_mm": 30.0,
+                "stud_diameter_mm": 16.0,
+                "stud_projection_mm": 15.0
+            }
+        }),
+    ];
+    for h in [15.0_f64, 20.0, 25.0, 30.0, 35.0, 40.0] {
+        items.push(json!({
+            "id": format!("default-parallels-{}mm", h as i64),
+            "name": format!("{h} mm Matched Parallels"),
+            "category": "parallels",
+            "status": "available",
+            "quantity": 1,
+            "specs": { "height_mm": h, "pair_tolerance_mm": 0.01 }
+        }));
+    }
+    let kit = d2cnc_milling_cam::milling_placement::holding_kit(&items, Some(18.0))
+        .expect("holding_kit");
+    let values = d2cnc_milling_cam::milling_placement::placement_values(&json!({}))
+        .expect("placement_values");
+    json!({
+        "layout": layout,
+        "kit": kit,
+        "values": values,
+        "assumed": [],
+        "jaw_tools": Value::Null
+    })
+}
+
+#[test]
+fn default_shop_kit_selects_vise_for_small_parts_and_strap_clamps_when_exceeding_vise_opening() {
+    use d2cnc_milling_cam::milling_placement::job_placements;
+
+    let default_inputs = default_shop_placement_inputs(150.0, 200.0);
+
+    // 1. Small plate (96 x 58 x 20 mm) -> selects default 150 mm vise.
+    let small_plate = vec![json!({
+        "rank": 1,
+        "face": ">Z",
+        "tool_axis": [0, 0, 1],
+        "holding": "vise",
+        "workpiece_mm": {"length": 96.0, "width": 58.0, "height": 20.0},
+        "density_g_cm3": 2.7,
+        "cut_regions": [
+            {"box": [-48.0, 48.0, -29.0, 29.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 50.0},
+            {"box": [-25.0, 25.0, -15.0, 15.0], "depth_mm": 10.0, "divisible": false, "tool_diameter_mm": 10.0}
+        ]
+    })];
+    let res_small = job_placements(&small_plate, Some(&default_inputs), &Value::Null, &Value::Null)
+        .expect("job_placements small plate");
+    assert_eq!(res_small["check"]["result"], json!("pass"));
+    assert_eq!(res_small["placements"][0]["holding"], json!("vise"));
+    assert_eq!(res_small["placements"][0]["status"], json!("placed"));
+
+    // 2. Normal bracket envelope (120 x 90 x 25 mm) -> also selects 150 mm vise.
+    let bracket = vec![json!({
+        "rank": 1,
+        "face": ">Z",
+        "tool_axis": [0, 0, 1],
+        "holding": "vise",
+        "workpiece_mm": {"length": 120.0, "width": 90.0, "height": 25.0},
+        "density_g_cm3": 2.7,
+        "cut_regions": [
+            {"box": [-60.0, 60.0, -45.0, 45.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 50.0},
+            {"box": [-30.0, 30.0, -20.0, 20.0], "depth_mm": 12.0, "divisible": false, "tool_diameter_mm": 10.0}
+        ]
+    })];
+    let res_bracket = job_placements(&bracket, Some(&default_inputs), &Value::Null, &Value::Null)
+        .expect("job_placements bracket");
+    assert_eq!(res_bracket["check"]["result"], json!("pass"));
+    assert_eq!(res_bracket["placements"][0]["holding"], json!("vise"));
+
+    // 3. Wide plate (250 x 220 x 20 mm) exceeds default 200 mm vise opening in both orientations
+    //    -> switches automatically to strap clamps + parallels.
+    let wide_plate = vec![json!({
+        "rank": 1,
+        "face": ">Z",
+        "tool_axis": [0, 0, 1],
+        "holding": "vise",
+        "workpiece_mm": {"length": 250.0, "width": 220.0, "height": 20.0},
+        "density_g_cm3": 2.7,
+        "cut_regions": [
+            {"box": [-125.0, 125.0, -110.0, 110.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 50.0},
+            {"box": [-40.0, 40.0, -40.0, 40.0], "depth_mm": 12.0, "divisible": false, "tool_diameter_mm": 10.0}
+        ]
+    })];
+    let res_wide_default = job_placements(&wide_plate, Some(&default_inputs), &Value::Null, &Value::Null)
+        .expect("job_placements wide plate default vise");
+    assert_eq!(res_wide_default["check"]["result"], json!("pass"));
+    assert_eq!(res_wide_default["placements"][0]["holding"], json!("clamps"));
+    assert_eq!(res_wide_default["placements"][0]["parallels_mm"], json!(20.0));
+    assert_eq!(res_wide_default["placements"][0]["stock_top_mm"], json!(40.0));
+    assert!(
+        !res_wide_default["placements"][0]["parallels"]
+            .as_array()
+            .expect("parallels array")
+            .is_empty(),
+        "strap clamp placement should emit 3D parallels under clamp pads"
+    );
+
+    // 4. Same wide plate (250 x 220 x 20 mm) fits in vise when caller configures max_opening_mm = 300.
+    let wide_vise_inputs = default_shop_placement_inputs(150.0, 300.0);
+    let res_wide_300 = job_placements(&wide_plate, Some(&wide_vise_inputs), &Value::Null, &Value::Null)
+        .expect("job_placements wide plate 300mm vise");
+    assert_eq!(res_wide_300["check"]["result"], json!("pass"));
+    assert_eq!(res_wide_300["placements"][0]["holding"], json!("vise"));
+}
+
+#[test]
+fn long_plate_625x120_rejects_single_vise_uses_two_stage_strap_clamps_splits_setup_and_plans_op2_two_hole_datum() {
+    use d2cnc_milling_cam::milling_clamp_order::split_setup;
+    use d2cnc_milling_cam::milling_datum_plan::{datum_inputs, plan_datums};
+    use d2cnc_milling_cam::milling_placement::{job_placements, vise_cantilever_reason};
+
+    // Cantilever overhang guard rejects 625 mm plate in a 150 mm jaw-width vise (> 330 mm max).
+    assert!(vise_cantilever_reason(625.0, 150.0).is_some());
+    assert!(vise_cantilever_reason(250.0, 150.0).is_none());
+
+    let inputs = default_shop_placement_inputs(150.0, 200.0);
+    let setups = vec![
+        json!({
+            "rank": 1,
+            "face": ">Z",
+            "tool_axis": [0, 0, 1],
+            "holding": "vise",
+            "workpiece_mm": {"length": 625.0, "width": 120.0, "height": 20.0},
+            "density_g_cm3": 2.7,
+            "cut_regions": [
+                {"box": [-312.5, 312.5, -60.0, 60.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 50.0},
+                {"box": [-312.5, 312.5, -60.0, 60.0], "depth_mm": 20.0, "divisible": true, "perimeter_cut": true, "tool_diameter_mm": 12.0},
+                {"box": [-266.0, -254.0, -6.0, 6.0], "depth_mm": 20.0, "divisible": false, "tool_diameter_mm": 12.0},
+                {"box": [254.0, 266.0, -6.0, 6.0], "depth_mm": 20.0, "divisible": false, "tool_diameter_mm": 12.0},
+                {"box": [-40.0, 40.0, -20.0, 20.0], "depth_mm": 10.0, "divisible": false, "tool_diameter_mm": 10.0}
+            ]
+        }),
+        json!({
+            "rank": 2,
+            "face": "<Z",
+            "tool_axis": [0, 0, -1],
+            "holding": "vise",
+            "workpiece_mm": {"length": 625.0, "width": 120.0, "height": 20.0},
+            "density_g_cm3": 2.7,
+            "cut_regions": [
+                {"box": [-312.5, 312.5, -60.0, 60.0], "depth_mm": 2.0, "divisible": true, "tool_diameter_mm": 50.0}
+            ]
+        }),
+    ];
+
+    let placed = job_placements(&setups, Some(&inputs), &Value::Null, &Value::Null)
+        .expect("job_placements long plate");
+    assert_eq!(placed["check"]["result"], json!("pass"), "long plate should place cleanly: {placed}");
+    let placements = placed["placements"].as_array().expect("placements array");
+    assert_eq!(placements.len(), 2);
+
+    for (idx, p) in placements.iter().enumerate() {
+        assert_eq!(p["status"], json!("placed"), "setup {} not placed: {p}", idx + 1);
+        assert_eq!(p["holding"], json!("clamps"), "setup {} must reject vise and use strap clamps: {p}", idx + 1);
+        assert_eq!(
+            p["clampings"].as_array().map(Vec::len),
+            Some(2),
+            "setup {} full-face/perimeter cut on long plate must use 2-stage strap clamps: {p}",
+            idx + 1
+        );
+        assert_eq!(p["parallels_mm"], json!(20.0), "setup {} should sit on 20 mm parallels", idx + 1);
+        assert_eq!(p["stock_top_mm"], json!(40.0), "setup {} stock_top_mm = height + parallels_mm", idx + 1);
+        let par_list = p["parallels"].as_array().expect("setup parallels array");
+        assert!(par_list.len() >= 2, "setup {} should emit 3D parallel blocks under pads", idx + 1);
+        for par in par_list {
+            assert_eq!(par["z_top_mm"], json!(-20.0));
+            assert_eq!(par["height_mm"], json!(20.0));
+        }
+    }
+
+    // Verify `milling_clamp_order::split_setup` cleanly splits Setup 1 toolpaths into Stage 1 + M00 + Stage 2.
+    let frame_box = json!({
+        "x_min": -312.5, "x_max": 312.5,
+        "y_min": -60.0,  "y_max": 60.0,
+        "z_min": -20.0,  "z_max": 0.0
+    });
+    let setup1_paths = json!({
+        "rank": 1,
+        "axis": [0, 0, 1],
+        "toolpaths": [
+            {
+                "operation": "drill_hole",
+                "tool": {"catalog_id": "drill_12", "diameter_mm": 12.0},
+                "feed_mm_min": 250.0,
+                "moves": [
+                    {"type": "rapid", "position": [-260.0, 0.0, 25.0]},
+                    {"type": "plunge", "position": [-260.0, 0.0, -20.0], "feed_mm_min": 180.0},
+                    {"type": "rapid", "position": [-260.0, 0.0, 25.0]}
+                ]
+            },
+            {
+                "operation": "drill_hole",
+                "tool": {"catalog_id": "drill_12", "diameter_mm": 12.0},
+                "feed_mm_min": 250.0,
+                "moves": [
+                    {"type": "rapid", "position": [260.0, 0.0, 25.0]},
+                    {"type": "plunge", "position": [260.0, 0.0, -20.0], "feed_mm_min": 180.0},
+                    {"type": "rapid", "position": [260.0, 0.0, 25.0]}
+                ]
+            },
+            {
+                "operation": "profile_outside",
+                "tool": {"catalog_id": "em_12", "diameter_mm": 12.0},
+                "feed_mm_min": 600.0,
+                "moves": [
+                    {"type": "rapid", "position": [-318.5, -66.0, 25.0]},
+                    {"type": "plunge", "position": [-318.5, -66.0, -10.0], "feed_mm_min": 200.0},
+                    {"type": "feed", "position": [318.5, -66.0, -10.0], "feed_mm_min": 600.0},
+                    {"type": "feed", "position": [318.5, 66.0, -10.0], "feed_mm_min": 600.0},
+                    {"type": "feed", "position": [-318.5, 66.0, -10.0], "feed_mm_min": 600.0},
+                    {"type": "feed", "position": [-318.5, -66.0, -10.0], "feed_mm_min": 600.0},
+                    {"type": "rapid", "position": [-318.5, -66.0, 25.0]}
+                ]
+            }
+        ]
+    });
+    let split = split_setup(&setup1_paths, &frame_box, &placements[0], None)
+        .expect("split_setup on 2-stage strap clamps");
+    assert_eq!(split["clamp_change"], json!(true), "split_setup must insert clamp_change M00 marker");
+    let split_paths = split["toolpaths"].as_array().expect("split toolpaths");
+    let marker_idx = split_paths
+        .iter()
+        .position(|p| p["clamp_change"] == json!(true))
+        .expect("M00 clamp_change marker present");
+    assert!(marker_idx > 0, "Stage 1 must have operations before M00 swap");
+    assert!(marker_idx + 1 < split_paths.len(), "Stage 2 must have operations after M00 swap");
+    assert!(
+        split_paths[..marker_idx].iter().all(|p| p["clamping"] == json!(1)),
+        "all paths before marker must be clamping 1"
+    );
+    assert!(
+        split_paths[marker_idx + 1..].iter().all(|p| p["clamping"] == json!(2)),
+        "all paths after marker must be clamping 2"
+    );
+
+    // Verify Op 2 common-feature datum planning on strap-clamped long plate emits 6-DOF two-hole datum.
+    let fake_plan = json!({
+        "finished_envelope": {"length": 621.0, "width": 116.0, "height": 18.0, "center_mm": [0.0, 0.0, -10.0]},
+        "stock": {"length": 625.0, "width": 120.0, "height": 20.0},
+        "operations": [
+            {
+                "id": "op_face_top",
+                "status": "ready",
+                "operation_type": "face_mill",
+                "params": {"setup_rank": 1, "face_selector": ">Z"}
+            },
+            {
+                "id": "op_profile_outer",
+                "status": "ready",
+                "operation_type": "finish_envelope",
+                "params": {"setup_rank": 1, "face_selector": ">Z", "depth": 18.0}
+            },
+            {
+                "id": "op_drill_thru",
+                "status": "ready",
+                "operation_type": "drill",
+                "params": {
+                    "setup_rank": 1,
+                    "face_selector": ">Z",
+                    "holes": [
+                        {"cx": -260.0, "cy": 0.0, "diameter": 12.0, "depth": 18.0, "is_through": true},
+                        {"cx": 260.0, "cy": 0.0, "diameter": 12.0, "depth": 18.0, "is_through": true},
+                        {"cx": -80.0, "cy": 15.0, "diameter": 8.0, "depth": 18.0, "is_through": true}
+                    ]
+                }
+            },
+            {
+                "id": "op_pocket_center",
+                "status": "ready",
+                "operation_type": "pocket_closed",
+                "params": {
+                    "setup_rank": 1,
+                    "face_selector": ">Z",
+                    "cx": 0.0,
+                    "cy": 0.0,
+                    "length": 80.0,
+                    "width": 40.0,
+                    "depth": 10.0
+                }
+            },
+            {
+                "id": "op_face_bottom",
+                "status": "ready",
+                "operation_type": "face_mill",
+                "params": {"setup_rank": 2, "face_selector": "<Z"}
+            }
+        ]
+    });
+    let d_inputs = datum_inputs(&fake_plan, &json!({}))
+        .expect("datum_inputs")
+        .expect("datum_inputs some");
+    let datum_setups = vec![
+        json!({"rank": 1, "axis": [0, 0, 1]}),
+        json!({"rank": 2, "axis": [0, 0, -1]}),
+    ];
+    let datums = plan_datums(
+        &datum_setups,
+        &d_inputs,
+        Some(placements),
+        None,
+        None,
+        &Value::Null,
+    )
+    .expect("plan_datums");
+    assert_eq!(datums["status"], json!("ready"), "datum plan should be ready: {datums}");
+    let op2_datum = &datums["setups"][1];
+    let cf = &op2_datum["common_features"];
+    assert!(cf.is_object(), "Op 2 must emit common_features: {op2_datum}");
+    assert_eq!(cf["holding"], json!("clamps"));
+    assert_eq!(cf["needs_rotation_lock"], json!(true));
+    assert_eq!(cf["recommended_strategy"], json!("two_holes"));
+    let two_holes = &cf["two_holes"];
+    assert!(two_holes.is_object(), "two_holes pair must be selected: {cf}");
+    let spacing = two_holes["spacing_mm"].as_f64().expect("spacing_mm");
+    assert!((spacing - 520.0).abs() < 0.2, "must pick widest-spaced Op 1 through-holes (520 mm apart), got {spacing}");
+    assert_eq!(two_holes["a"]["dia_mm"], json!(12.0));
+    assert_eq!(two_holes["b"]["dia_mm"], json!(12.0));
+    assert_eq!(two_holes["a"]["is_through"], json!(true));
+    assert_eq!(two_holes["b"]["is_through"], json!(true));
+    assert!(
+        cf["machined_walls"].as_array().map(Vec::len).unwrap_or(0) >= 2,
+        "Op 2 common_features should list Op 1 machined outer walls: {cf}"
+    );
+    assert!(cf["z_reference"].is_object(), "Op 2 common_features should include z_reference");
+}
+
 
