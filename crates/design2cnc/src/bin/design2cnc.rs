@@ -186,6 +186,14 @@ struct CompileArgs {
     #[arg(long)]
     has_probe: bool,
 
+    /// Machine vise jaw width in mm (default 150 mm).
+    #[arg(long)]
+    vise_jaw_width: Option<f64>,
+
+    /// Machine vise maximum jaw opening in mm (default 200 mm; configurable up to 300+ mm).
+    #[arg(long)]
+    vise_max_opening: Option<f64>,
+
     /// Lathe threading G-code cycle override (`g92`, `g76-two-line`, `g76-one-line`).
     #[arg(long, value_enum)]
     thread_cycle: Option<ThreadCycleArg>,
@@ -520,6 +528,20 @@ fn run_compile(args: CompileArgs) -> ExitCode {
     }
     if args.optional_stop {
         req.optional_stop = Some(true);
+    }
+    if args.vise_jaw_width.is_some() || args.vise_max_opening.is_some() {
+        let mut wh = req
+            .workholding
+            .take()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(jw) = args.vise_jaw_width.filter(|&v| v > 0.0) {
+            wh.insert("jaw_width_mm".to_string(), json!(jw));
+        }
+        if let Some(mo) = args.vise_max_opening.filter(|&v| v > 0.0) {
+            wh.insert("max_opening_mm".to_string(), json!(mo));
+        }
+        req.workholding = Some(Value::Object(wh));
     }
     if args.prove
         || args.safe_restart
