@@ -59,7 +59,7 @@ pub use part_05::*;
 pub use part_06::*;
 pub use part_07::*;
 
-pub const ENGINE_VERSION: &str = "engine-c/v1.24.25";
+pub const ENGINE_VERSION: &str = "engine-c/v1.24.26";
 
 pub const HANDOFF_KEEP_ASPECTS: &[&str] = &[
     "runout",

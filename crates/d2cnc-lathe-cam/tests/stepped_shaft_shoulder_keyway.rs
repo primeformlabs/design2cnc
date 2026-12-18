@@ -309,6 +309,53 @@ fn stepped_shaft_with_shoulder_flush_keyways_preserves_all_od_steps() {
         relief_setups, 2,
         "2-setup shaft with Setup 1 relief groove must emit both Op 1 and Op 2 setups"
     );
+
+    // Production order case: tight fixed_diameter_mm = 31.0 mm bar (0.5 mm radial allowance over Ø30 collar)
+    // in SS 304 (ISO M) with R0.2 finishing insert, 3 mm MGMN parting blade, Setup 1 relief groove, and kept centre hole.
+    let mut fixed31_req = relief_req.clone();
+    fixed31_req.insert(
+        "material".to_string(),
+        serde_json::json!({ "class": "stainless", "grade": "304", "iso_group": "M", "hardness_hb": 201.0 }),
+    );
+    if let Some(Value::Object(stock)) = fixed31_req.get_mut("stock") {
+        stock.insert("fixed_diameter_mm".to_string(), Value::from(31.0));
+        stock.insert("radial_allowance_mm".to_string(), Value::from(0.0));
+    }
+    if let Some(Value::Object(tooling)) = fixed31_req.get_mut("tooling") {
+        if let Some(Value::Array(stations)) = tooling.get_mut("stations") {
+            for t in stations.iter_mut() {
+                if t.get("role").and_then(Value::as_str) == Some("od_finish") {
+                    if let Some(obj) = t.as_object_mut() {
+                        obj.insert("insert_iso".to_string(), Value::from("VBMT160402"));
+                        obj.insert("nose_radius_mm".to_string(), Value::from(0.2));
+                    }
+                }
+            }
+        }
+    }
+    let fixed31_res = run_v1_job(&step_str, &fixed31_req, None, None, None, None);
+    let fixed31_blockers = fixed31_res
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let fixed31_codes: Vec<&str> = fixed31_blockers
+        .iter()
+        .filter_map(|b| b.get("code").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        fixed31_codes,
+        vec!["milling_handoff_pending"],
+        "tight Ø31mm fixed bar in SS 304 must verify cleanly through parting + Setup 2, got blockers={fixed31_blockers:?}"
+    );
+    let fixed31_setups = fixed31_res
+        .get("setups")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        fixed31_setups, 2,
+        "tight Ø31mm fixed bar in SS 304 must emit both Op 1 and Op 2 setups"
+    );
 }
 
 #[test]

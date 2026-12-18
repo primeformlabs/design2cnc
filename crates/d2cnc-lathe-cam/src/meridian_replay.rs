@@ -47,6 +47,9 @@ use crate::volume_check::{BooleanAlgo, _alerts, ACCEPTANCE_MM3};
 // The 3D replay accepts up to 1e-6 mm3 of common volume; the 2D path decides clear cases only.
 pub const EMPTY_MM3: f64 = 1e-9;
 pub const BALANCE_RELATIVE: f64 = 1e-10;
+/// Relative balance bound for 3D adaptive solid quadrature (`volume_check::REFINE_EPS` refines to 1e-7,
+/// so summing 3 solid uncertainty bounds can legitimately reach ~2e-7 * V even when |balance| ~ 1e-9 mm3).
+pub const SOLID_BALANCE_RELATIVE: f64 = 5e-7;
 pub const SCOPE: &str = "finite_full_revolution_cutter_on_actual_3d_stock";
 pub const _LIMIT: usize = 512;
 
@@ -505,7 +508,16 @@ pub fn _boolean(kind: &str, a: &TopoDS_Shape, b: &TopoDS_Shape) -> Result<TopoDS
     if !warnings.is_empty() && (kind != "cut" || !warnings_allowed) {
         return Err(_Doubt(format!("2D Boolean {kind} unresolved")));
     }
+    // An empty Compound is the valid result of `cut(after, before)` when `after ⊆ before`
+    // (conservation / equality checks). OpenCASCADE's BRepCheck_Analyzer treats an empty compound
+    // as valid, whereas `sc_occ::BRepCheck_Analyzer` returns false on empty compounds.
+    let is_empty_compound = !shape.IsNull()
+        && matches!(shape.ShapeType(), sc_occ::TopAbs::TopAbs_COMPOUND)
+        && !sc_occ::TopExp::TopExp_Explorer::new(&shape, sc_occ::TopAbs::TopAbs_VERTEX)
+            .map_err(|e| _Doubt(e.to_string()))?
+            .More();
     if kind == "cut"
+        && !is_empty_compound
         && !BRepCheck_Analyzer::new(&shape)
             .map_err(|e| _Doubt(e.to_string()))?
             .IsValid()

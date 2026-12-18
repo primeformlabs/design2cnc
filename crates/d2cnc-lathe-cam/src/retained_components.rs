@@ -134,3 +134,37 @@ where
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material_regions::revolve_section;
+    use crate::teaching_replay::rectangle;
+
+    #[test]
+    fn select_component_handles_boolean_part_off_multi_region_split() {
+        // Cut a single revolved bar (z=-245..0, r=15.5) with a 3 mm parting kerf (z=-221..-218)
+        // via 3D boolean cut, producing two disjoint regions from one body. Verify select_component
+        // isolates the retained part cleanly and its volume excludes the parted-off bar stub.
+        let bar_sec = rectangle(-245.0, 0.0, 0.0, 15.5).expect("bar rect");
+        let kerf_sec = rectangle(-221.0, -218.0, 0.0, 18.0).expect("kerf rect");
+        let bar = revolve_section(&bar_sec, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+            .expect("revolve bar");
+        let kerf = revolve_section(&kerf_sec, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+            .expect("revolve kerf");
+        let cut = sc_occ::BRepAlgoAPI::BRepAlgoAPI_Cut::new(&bar, &kerf).expect("part-off cut");
+        let parted = cut.Shape().expect("parted shape");
+
+        let pt = vec![Value::from(0.0), Value::from(7.5), Value::from(-217.0)];
+        let (kept, scrap) =
+            select_component(&parted, &pt).expect("select_component must isolate retained solid");
+        assert_eq!(scrap.len(), 1, "expected 1 discarded chuck stub");
+
+        let (kept_vol, _) = crate::milling_sweep::volume(&kept).expect("kept volume");
+        let expected_kept = std::f64::consts::PI * 15.5_f64.powi(2) * 218.0;
+        assert!(
+            (kept_vol - expected_kept).abs() / expected_kept < 1e-4,
+            "kept solid volume {kept_vol:.2} must match parted shaft {expected_kept:.2} (not include stub)"
+        );
+    }
+}

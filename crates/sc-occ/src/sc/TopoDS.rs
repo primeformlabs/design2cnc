@@ -13,7 +13,9 @@ use crate::sc::TopAbs::{
 use crate::sc::TopLoc::TopLoc_Location;
 use solidcore_ops::query::Query;
 use solidcore_ops::{Body, Order};
-use solidcore_record::brep::{Brep, Curve, Curve2, Face, Frame, Loop, Shell, Surface};
+use solidcore_record::brep::{
+    Brep, Curve, Curve2, EdgeUseRef, Face, Frame, Loop, OrientedFace, Region, Shell, Surface,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -592,6 +594,276 @@ impl Default for TopoDS_Shape {
     }
 }
 
+/// Extract a single bounded solid region (and any void cavities enclosed by its inner shells)
+/// from a multi-region SolidCore `Brep` into a standalone, canonically ordered single-solid `Brep`.
+///
+/// Without this split, `TopoDS_Solid` children of a parted/disconnected boolean result all share
+/// the same multi-region `ShapeBody`, causing `BRepClass3d_SolidClassifier`, `BRepGProp`, booleans,
+/// and meshers to see all disconnected solids together instead of the selected component alone.
+fn extract_region_brep(brep: &Brep, region_idx: usize) -> Option<Brep> {
+    let target = brep.regions.get(region_idx)?;
+    if target.void || target.shells.is_empty() {
+        return None;
+    }
+
+    let mut raw_regions: Vec<Region> = Vec::with_capacity(2);
+    raw_regions.push(Region {
+        shells: vec![target.shells[0]],
+        void: false,
+    });
+    raw_regions.push(Region {
+        shells: target.shells.clone(),
+        void: false,
+    });
+    for &inner_s in target.shells.iter().skip(1) {
+        if let Some(void_r) = brep
+            .regions
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(ri, r)| ri != region_idx && r.shells.first() == Some(&inner_s))
+            .map(|(_, r)| r)
+        {
+            if !void_r.void || void_r.shells.len() != 1 {
+                return None;
+            }
+            raw_regions.push(Region {
+                shells: void_r.shells.clone(),
+                void: true,
+            });
+        }
+    }
+
+    // 1. Canonical shell and face order: walk regions -> shells -> oriented faces.
+    let mut shell_map: HashMap<u32, u32> = HashMap::new();
+    let mut shell_order: Vec<u32> = Vec::new();
+    let mut face_map: HashMap<u32, u32> = HashMap::new();
+    let mut face_order: Vec<u32> = Vec::new();
+    let mut face_dir: Vec<bool> = Vec::new();
+    for region in &raw_regions {
+        for &s in &region.shells {
+            if shell_map.contains_key(&s) {
+                continue;
+            }
+            let new_s = u32::try_from(shell_order.len()).ok()?;
+            shell_map.insert(s, new_s);
+            shell_order.push(s);
+            if let Shell::Faces { faces, .. } = brep.shells.get(s as usize)? {
+                for of in faces {
+                    if !face_map.contains_key(&of.face) {
+                        let new_f = u32::try_from(face_order.len()).ok()?;
+                        face_map.insert(of.face, new_f);
+                        face_order.push(of.face);
+                        face_dir.push(of.forward);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Canonical edge order: walk faces (respecting first-seen face direction) -> loops -> edges,
+    // then wire edges walking shells.
+    let mut edge_map: HashMap<u32, u32> = HashMap::new();
+    let mut edge_order: Vec<u32> = Vec::new();
+    let mut first_use: Vec<Option<EdgeUseRef>> = Vec::new();
+    for (new_fi, &old_fi) in face_order.iter().enumerate() {
+        let f = brep.faces.get(old_fi as usize)?;
+        let forward = face_dir[new_fi];
+        for (li, l) in f.loops.iter().enumerate() {
+            let Loop::Edges { edges } = l else {
+                continue;
+            };
+            let n = edges.len();
+            for k in 0..n {
+                let p = if forward { k } else { n - 1 - k };
+                let u = edges.get(p)?;
+                let new_ei = match edge_map.get(&u.edge) {
+                    Some(&id) => id as usize,
+                    None => {
+                        let id = edge_order.len();
+                        edge_map.insert(u.edge, u32::try_from(id).ok()?);
+                        edge_order.push(u.edge);
+                        first_use.push(None);
+                        id
+                    }
+                };
+                if first_use[new_ei].is_none() {
+                    first_use[new_ei] = Some(EdgeUseRef {
+                        face: u32::try_from(new_fi).ok()?,
+                        r#loop: u32::try_from(li).ok()?,
+                        position: u32::try_from(p).ok()?,
+                        upper: !u.forward,
+                    });
+                }
+            }
+        }
+    }
+    for &old_s in &shell_order {
+        let wires: &[u32] = match brep.shells.get(old_s as usize)? {
+            Shell::Faces { wires, .. } => wires.as_slice(),
+            Shell::Wire { edges } => edges.as_slice(),
+            Shell::Vertex { .. } => &[],
+        };
+        for &e in wires {
+            if !edge_map.contains_key(&e) {
+                let id = u32::try_from(edge_order.len()).ok()?;
+                edge_map.insert(e, id);
+                edge_order.push(e);
+                first_use.push(None);
+            }
+        }
+    }
+
+    // 3. Canonical vertex order: walk edges -> vertices, then vertex loops, then vertex shells.
+    let mut vert_map: HashMap<u32, u32> = HashMap::new();
+    let mut vert_order: Vec<u32> = Vec::new();
+    let mut visit_v = |v: u32| -> Option<()> {
+        if !vert_map.contains_key(&v) {
+            let id = u32::try_from(vert_order.len()).ok()?;
+            vert_map.insert(v, id);
+            vert_order.push(v);
+        }
+        Some(())
+    };
+    for &old_e in &edge_order {
+        let e = brep.edges.get(old_e as usize)?;
+        visit_v(e.vertices[0])?;
+        visit_v(e.vertices[1])?;
+    }
+    for &old_f in &face_order {
+        let f = brep.faces.get(old_f as usize)?;
+        for l in &f.loops {
+            if let Loop::Vertex { vertex } = l {
+                visit_v(*vertex)?;
+            }
+        }
+    }
+    for &old_s in &shell_order {
+        if let Shell::Vertex { vertex } = brep.shells.get(old_s as usize)? {
+            visit_v(*vertex)?;
+        }
+    }
+
+    // 4. Rebuild remapped records.
+    let regions: Vec<Region> = raw_regions
+        .into_iter()
+        .map(|r| {
+            let shells = r
+                .shells
+                .into_iter()
+                .map(|s| shell_map.get(&s).copied())
+                .collect::<Option<Vec<u32>>>()?;
+            Some(Region {
+                shells,
+                void: r.void,
+            })
+        })
+        .collect::<Option<_>>()?;
+
+    let shells: Vec<Shell> = shell_order
+        .iter()
+        .map(|&old_s| match brep.shells.get(old_s as usize)? {
+            Shell::Faces { faces, wires } => {
+                let new_faces = faces
+                    .iter()
+                    .map(|of| {
+                        Some(OrientedFace {
+                            face: *face_map.get(&of.face)?,
+                            forward: of.forward,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let new_wires = wires
+                    .iter()
+                    .map(|e| edge_map.get(e).copied())
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Shell::Faces {
+                    faces: new_faces,
+                    wires: new_wires,
+                })
+            }
+            Shell::Wire { edges } => {
+                let new_edges = edges
+                    .iter()
+                    .map(|e| edge_map.get(e).copied())
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Shell::Wire { edges: new_edges })
+            }
+            Shell::Vertex { vertex } => Some(Shell::Vertex {
+                vertex: *vert_map.get(vertex)?,
+            }),
+        })
+        .collect::<Option<_>>()?;
+
+    let faces: Vec<Face> = face_order
+        .iter()
+        .map(|&old_f| {
+            let mut f = brep.faces.get(old_f as usize)?.clone();
+            for l in &mut f.loops {
+                match l {
+                    Loop::Edges { edges } => {
+                        for oe in edges.iter_mut() {
+                            oe.edge = *edge_map.get(&oe.edge)?;
+                        }
+                    }
+                    Loop::Vertex { vertex } => {
+                        *vertex = *vert_map.get(vertex)?;
+                    }
+                }
+            }
+            Some(f)
+        })
+        .collect::<Option<_>>()?;
+
+    let edges = edge_order
+        .iter()
+        .enumerate()
+        .map(|(new_ei, &old_e)| {
+            let mut e = brep.edges.get(old_e as usize)?.clone();
+            e.vertices = [
+                *vert_map.get(&e.vertices[0])?,
+                *vert_map.get(&e.vertices[1])?,
+            ];
+            let mut uses: Vec<EdgeUseRef> = e
+                .uses
+                .iter()
+                .filter_map(|u| {
+                    let nf = *face_map.get(&u.face)?;
+                    Some(EdgeUseRef {
+                        face: nf,
+                        r#loop: u.r#loop,
+                        position: u.position,
+                        upper: u.upper,
+                    })
+                })
+                .collect();
+            if let Some(primary) = first_use[new_ei] {
+                let pos = uses.iter().position(|u| *u == primary)?;
+                uses.rotate_left(pos);
+            }
+            e.uses = uses;
+            Some(e)
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let vertices = vert_order
+        .iter()
+        .map(|&old_v| brep.vertices.get(old_v as usize).cloned())
+        .collect::<Option<Vec<_>>>()?;
+
+    let extracted = Brep {
+        version: brep.version,
+        tolerance: brep.tolerance,
+        regions,
+        shells,
+        faces,
+        edges,
+        vertices,
+    };
+    extracted.validate_built().ok()?;
+    Some(extracted)
+}
+
 impl TopoDS_Shape {
     pub fn new() -> Self {
         Self {
@@ -623,10 +895,17 @@ impl TopoDS_Shape {
             let children = solid_regions
                 .into_iter()
                 .map(|region_idx| {
-                    Self::from_kind(ShapeKind::Solid {
-                        body: Arc::clone(&body),
-                        region_idx,
-                    })
+                    if let Some(split_brep) = extract_region_brep(&body.brep, region_idx) {
+                        Self::from_kind(ShapeKind::Solid {
+                            body: ShapeBody::from_brep(split_brep, body.step_meta.clone()),
+                            region_idx: 1,
+                        })
+                    } else {
+                        Self::from_kind(ShapeKind::Solid {
+                            body: Arc::clone(&body),
+                            region_idx,
+                        })
+                    }
                 })
                 .collect();
             return Self::from_kind(ShapeKind::Compound {

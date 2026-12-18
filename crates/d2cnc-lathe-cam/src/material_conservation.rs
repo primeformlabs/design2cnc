@@ -10,7 +10,7 @@ use sc_occ::BRepBuilderAPI::BRepBuilderAPI_Copy;
 use sc_occ::TopoDS::TopoDS_Shape;
 use sc_py::{py_sum_f64, JsonMap, ScError, ScResult, Value};
 
-use crate::meridian_replay::{conservation, BALANCE_RELATIVE};
+use crate::meridian_replay::{conservation, SOLID_BALANCE_RELATIVE};
 use crate::stock_backend::verify_material_conservation as strict_check;
 use crate::volume_check::{
     boolean_op, measure_volume, ACCEPTANCE_MM3, CONSTRUCTION_HARMLESS_ALERTS,
@@ -124,10 +124,11 @@ pub fn _verify_solids(
     let containment = (final_signed - common_signed).abs();
     let containment_error =
         final_q["uncertainty_mm3"].as_f64().unwrap() + common["uncertainty_mm3"].as_f64().unwrap();
-    // The difference must contain no solids, not merely have a rounded mass. The balance and containment limits grow
-    // with the stock volume, as the 2D check (meridian_replay.BALANCE_RELATIVE): the volume measurement of a large
-    // solid carries an error far above 1e-6 mm3, a loose slug is many orders larger (step-classifier#175).
-    let limit = ACCEPTANCE_MM3.max(BALANCE_RELATIVE * init_signed.abs());
+    // The difference must contain no solids, not merely have a rounded mass. The 3D balance and
+    // containment limits match the 3-solid adaptive quadrature refinement target (`REFINE_EPS` = 1e-7),
+    // so conservative OCCT integration bounds (~1e-10..2e-7 * V) never falsely fail exact cuts while
+    // loose slugs remain many orders of magnitude larger.
+    let limit = ACCEPTANCE_MM3.max(SOLID_BALANCE_RELATIVE * init_signed.abs());
     let added_abs = added["abs_mm3"].as_f64().unwrap();
     let added_unc = added["uncertainty_mm3"].as_f64().unwrap();
     let ok = added["solid_count"].as_i64().unwrap_or(-1) == 0
@@ -273,6 +274,11 @@ mod tests {
         )
         .expect("register cand");
         let rev_res = verify_material_conservation(&orig_rev, &cand_rev, false).expect("revolved check");
+        assert_eq!(
+            rev_res.get("method").and_then(Value::as_str),
+            Some("meridian_section"),
+            "meridian_replay::conservation must decide revolved stocks directly in 2D without 3D fallback: {rev_res:?}"
+        );
         assert_eq!(
             rev_res.get("ok").and_then(Value::as_bool),
             Some(true),

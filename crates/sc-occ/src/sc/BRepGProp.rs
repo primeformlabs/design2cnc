@@ -92,6 +92,25 @@ impl brepgprop {
                     }
                 }
                 Err(e) => {
+                    // SolidCore's `mass_properties` divides by volume for centroid/inertia and
+                    // errors with "nonpositive mass or volume" on degenerate zero-thickness slivers
+                    // (e.g. a boolean `common` of a grazing cutter tangent to a part face). Real
+                    // OCCT `BRepGProp::VolumeProperties` returns ~0 mass instead of throwing.
+                    // Verify via `Body::volume` that the signed volume really is negligible
+                    // (`<= 1e-6 mm^3`) so genuine inverted solids still fail closed.
+                    let msg = e.to_string();
+                    if msg.contains("nonpositive mass or volume") {
+                        if let Ok(v) = sc_body.volume(accuracy) {
+                            if v.is_finite() && v.abs() <= 1e-6 {
+                                let vol = v.abs();
+                                if vol > 0.0 {
+                                    props.combine(vol, [0.0; 3], [[0.0; 3]; 3]);
+                                    total_vol += vol;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     return Err(OccError::Runtime(format!(
                         "brepgprop::VolumeProperties: {e}"
                     )));

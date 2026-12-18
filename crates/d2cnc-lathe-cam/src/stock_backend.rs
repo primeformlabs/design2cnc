@@ -17,7 +17,7 @@ use crate::geometry_service::compare_solids;
 use crate::material_regions::{
     extract_section_loops, revolve_section, validate_region_reconstruction,
 };
-use crate::meridian_replay::BALANCE_RELATIVE;
+use crate::meridian_replay::SOLID_BALANCE_RELATIVE;
 use crate::milling_sweep::{replay as mill_replay, volume};
 use crate::region_replay::{is_g76_approximation, replay as rz_replay, replay_revolved};
 use crate::stock_artifacts::StockArtifacts;
@@ -418,9 +418,10 @@ pub fn verify_material_conservation(
             .map(|q| q["uncertainty_mm3"].as_f64().unwrap()),
         0.0,
     );
-    // The balance limit grows with the stock volume (meridian_replay.BALANCE_RELATIVE, step-classifier#175);
-    // added material keeps the fixed limit.
-    let limit = ACCEPTANCE_MM3.max(BALANCE_RELATIVE * a_signed.abs());
+    // The 3D balance limit scales with the stock volume at the 3-solid adaptive quadrature
+    // tolerance (`SOLID_BALANCE_RELATIVE`, consistent with `REFINE_EPS` = 1e-7); added material
+    // keeps the strict fixed `ACCEPTANCE_MM3` limit.
+    let limit = ACCEPTANCE_MM3.max(SOLID_BALANCE_RELATIVE * a_signed.abs());
     let extra_abs = extra["abs_mm3"].as_f64().unwrap();
     let extra_unc = extra["uncertainty_mm3"].as_f64().unwrap();
     let ok = balance.abs() + error <= limit && extra_abs + extra_unc <= ACCEPTANCE_MM3;

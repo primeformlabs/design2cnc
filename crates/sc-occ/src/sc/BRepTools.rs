@@ -15,24 +15,82 @@ use solidcore_ops::Body;
 use std::collections::{HashMap, HashSet};
 
 const SCBREP_MAGIC: &str = "SCBREP_SMB_V1\n";
+const SCBREP_COMPOUND_MAGIC: &str = "SCBREP_COMPOUND_V1\n";
 
 pub struct breptools;
 
 impl breptools {
     pub fn WriteToString(shape: &TopoDS_Shape) -> OccResult<String> {
-        let body = shape.materialized_body()?.ok_or_else(|| {
-            OccError::Runtime("breptools::WriteToString: shape has no SolidCore body".into())
-        })?;
-        let (kbody, _) = body.body_and_order()?;
-        let bytes = kbody
-            .to_smb(true)
-            .map_err(|e| OccError::Runtime(format!("breptools::WriteToString to_smb: {e}")))?;
-        let smb = String::from_utf8(bytes)
-            .map_err(|e| OccError::Runtime(format!("breptools::WriteToString utf8: {e}")))?;
-        Ok(format!("{SCBREP_MAGIC}{smb}"))
+        if let Some(body) = shape.materialized_body()? {
+            let (kbody, _) = body.body_and_order()?;
+            let bytes = kbody
+                .to_smb(true)
+                .map_err(|e| OccError::Runtime(format!("breptools::WriteToString to_smb: {e}")))?;
+            let smb = String::from_utf8(bytes)
+                .map_err(|e| OccError::Runtime(format!("breptools::WriteToString utf8: {e}")))?;
+            return Ok(format!("{SCBREP_MAGIC}{smb}"));
+        }
+        let mut raw = Vec::new();
+        shape.collect_bodies(&mut raw);
+        if raw.is_empty() {
+            return Err(OccError::Runtime(
+                "breptools::WriteToString: shape has no SolidCore body".into(),
+            ));
+        }
+        let mut out = String::from(SCBREP_COMPOUND_MAGIC);
+        out.push_str(&format!("{}\n", raw.len()));
+        for (body, loc) in raw {
+            let target = if loc.IsIdentity() {
+                body
+            } else {
+                body.transformed(&loc.Transformation())?
+            };
+            let (kbody, _) = target.body_and_order()?;
+            let bytes = kbody
+                .to_smb(true)
+                .map_err(|e| OccError::Runtime(format!("breptools::WriteToString to_smb: {e}")))?;
+            let smb = String::from_utf8(bytes)
+                .map_err(|e| OccError::Runtime(format!("breptools::WriteToString utf8: {e}")))?;
+            out.push_str(&format!("{}\n", smb.len()));
+            out.push_str(&smb);
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     pub fn ReadFromString(data: &str) -> OccResult<TopoDS_Shape> {
+        if let Some(rest) = data.strip_prefix(SCBREP_COMPOUND_MAGIC) {
+            let (count_line, mut tail) = rest.split_once('\n').ok_or_else(|| {
+                OccError::Runtime("breptools::ReadFromString: malformed compound header".into())
+            })?;
+            let count: usize = count_line.trim().parse().map_err(|e| {
+                OccError::Runtime(format!("breptools::ReadFromString count: {e}"))
+            })?;
+            let mut compound = crate::sc::TopoDS::TopoDS_Compound::new();
+            let builder = BRep_Builder::new();
+            builder.MakeCompound(&mut compound)?;
+            for _ in 0..count {
+                let (len_line, after_len) = tail.split_once('\n').ok_or_else(|| {
+                    OccError::Runtime("breptools::ReadFromString: missing item length".into())
+                })?;
+                let len: usize = len_line.trim().parse().map_err(|e| {
+                    OccError::Runtime(format!("breptools::ReadFromString item length: {e}"))
+                })?;
+                if after_len.len() < len {
+                    return Err(OccError::Runtime(
+                        "breptools::ReadFromString: truncated compound payload".into(),
+                    ));
+                }
+                let payload = &after_len[..len];
+                tail = after_len[len..].strip_prefix('\n').unwrap_or(&after_len[len..]);
+                let kbody = Body::from_smb(payload.as_bytes().to_vec(), true).map_err(|e| {
+                    OccError::Runtime(format!("breptools::ReadFromString from_smb: {e}"))
+                })?;
+                let child = TopoDS_Shape::from_solidcore_body(kbody)?;
+                builder.Add(&mut compound, &child)?;
+            }
+            return Ok(compound);
+        }
         let payload = data.strip_prefix(SCBREP_MAGIC).unwrap_or(data);
         let kbody = Body::from_smb(payload.as_bytes().to_vec(), true)
             .map_err(|e| OccError::Runtime(format!("breptools::ReadFromString from_smb: {e}")))?;
