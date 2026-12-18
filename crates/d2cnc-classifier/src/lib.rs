@@ -167,5 +167,7 @@ pub use models::{ClassificationResult, ClassificationStatus, ProcessFamily, Step
 mod solidcore_tests;
 #[cfg(test)]
 mod eccentric_turning_tests;
+#[cfg(test)]
+mod recess_openings_tests;
 #[cfg(all(test, feature = "full-processes"))]
 mod circular_sheet_slots_tests;
