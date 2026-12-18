@@ -137,6 +137,17 @@ fn window_closed_by_a_round_wall_keeps_its_sharp_corners() {
     assert_eq!(list(&found, "sharp_internal_corners").len(), 2);
 }
 
+#[test]
+fn two_segments_on_top_of_each_other_make_a_complete_chain() {
+    // MachinePlan-10K part 01043 ran past the end of such a chain and crashed the classifier.
+    let (a, b) = ([0.0, 0.0], [1.0, 0.0]);
+    let (loops, chains, _) = crate::mesh2d::_join(&[[1, 2], [2, 1]], &[[a, b], [b, a]], &[7, 8]);
+    assert!(loops.is_empty());
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].0, vec![a, b, a]);
+    assert_eq!(chains[0].1, vec![7, 8]);
+}
+
 /// Parts of MachinePlan-10K (CC BY 4.0, see tests/fixtures/machineplan/README.md).
 fn machineplan(number: &str) -> JsonMap<String, Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
