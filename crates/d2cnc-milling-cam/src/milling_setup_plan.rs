@@ -1200,6 +1200,17 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
 
     let blocked = |end: f64, sign: i64| -> ScResult<bool> {
         let sign_f = sign as f64;
+        let rim_r = (diameter * 0.5 - 0.25).max(0.0);
+        let rim_pts: Vec<(f64, f64)> = if rim_r > POSITION_TOLERANCE_MM {
+            (0..8)
+                .map(|k| {
+                    let theta = (k as f64) * std::f64::consts::FRAC_PI_4;
+                    (u + rim_r * theta.cos(), v + rim_r * theta.sin())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for plane in _planes(faces) {
             if _item(plane, "axis")?.as_str() != Some(axis) {
                 continue;
@@ -1210,6 +1221,74 @@ pub fn hole_access(hole: &Value, faces: &[Value]) -> ScResult<Value> {
             }
             if _plane_covers(plane, u, v)? == Some(true) {
                 return Ok(true);
+            }
+            // A full coaxial annular roof plane overhanging the hole rim (e.g. a narrower upper
+            // bore step or retaining lip) leaves centerline (u, v) open while blocking a 3-axis
+            // tool of diameter `diameter` from approaching along `sign`.
+            if !rim_pts.is_empty() {
+                let mut all_rim_covered = true;
+                for &(pu, pv) in &rim_pts {
+                    if _plane_covers(plane, pu, pv)? != Some(true) {
+                        all_rim_covered = false;
+                        break;
+                    }
+                }
+                if all_rim_covered {
+                    return Ok(true);
+                }
+            }
+        }
+        // A narrower coaxial internal cylinder along the approach path (e.g. a Ø35/Ø37 neck above a
+        // Ø47 bearing bore, or a Ø47 retaining lip in front of a Ø49.5 internal snap-ring groove)
+        // physically prevents a straight 3-axis cutter from reaching this bore from `sign`.
+        for face in faces {
+            if !is_dict(face) || in_ids(face) {
+                continue;
+            }
+            if get_str(face, "type") != Some("cylinder") || get_str(face, "material_side") != Some("internal") {
+                continue;
+            }
+            if _cardinal_axis(get(face, "axis")).map(|c| c.0) != Some(axis) {
+                continue;
+            }
+            let analytic = get(face, "analytic_geometry");
+            let other_diam = _number(get(face, "diameter"))
+                .or_else(|| _number(get(analytic, "radius_mm")).map(|r| r * 2.0));
+            let Some(other_diam) = other_diam else { continue };
+            if other_diam >= diameter - 0.15 {
+                continue;
+            }
+            let (cu, cv) = match get(analytic, "axis_origin_mm") {
+                Value::Array(items) if items.len() == 3 => (_number(&items[_xyz(first)]), _number(&items[_xyz(second)])),
+                _ => {
+                    let c = get(face, "center");
+                    (_number(get(c, first)), _number(get(c, second)))
+                }
+            };
+            let (Some(cu), Some(cv)) = (cu, cv) else { continue };
+            if (cu - u).abs() > POSITION_TOLERANCE_MM || (cv - v).abs() > POSITION_TOLERANCE_MM {
+                continue;
+            }
+            let axial: Vec<Option<f64>> = as_list(get(analytic, "axial_range_mm")).iter().map(_number).collect();
+            let span = if axial.len() == 2 && axial.iter().all(|item| item.is_some()) {
+                let (a, b) = (axial[0].unwrap(), axial[1].unwrap());
+                Some((py_min2(a, b), py_max2(a, b)))
+            } else {
+                let b = get(face, "bbox");
+                match (_number(get(b, &format!("{axis}_min"))), _number(get(b, &format!("{axis}_max")))) {
+                    (Some(a), Some(b)) => Some((py_min2(a, b), py_max2(a, b))),
+                    _ => None,
+                }
+            };
+            if let Some((a, b)) = span {
+                let lies_ahead = if sign > 0 {
+                    b > end + POSITION_TOLERANCE_MM && a >= end - POSITION_TOLERANCE_MM
+                } else {
+                    a < end - POSITION_TOLERANCE_MM && b <= end + POSITION_TOLERANCE_MM
+                };
+                if lies_ahead {
+                    return Ok(true);
+                }
             }
         }
         // An external cylinder perpendicular to the hole axis (e.g. the opposite OD wall of a turned sleeve)

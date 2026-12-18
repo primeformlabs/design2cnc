@@ -383,3 +383,55 @@ fn pt011907_coaxial_threads_disambiguate_and_radial_open_bore_m4_tapping_succeed
         );
     }
 }
+
+#[test]
+fn stepped_housing_bore_blocks_narrower_upper_necks_and_flags_recessed_snap_ring_groove() {
+    // P09_output_housing (PT-014689) stepped center bore from Z=56 (<Z, Op 2) to Z=130 (>Z, Op 1):
+    //   Ø86 (56..74) -> Ø47 lip (74..75) -> Ø49.5 circlip groove (75..76.85) ->
+    //   Ø47 bearing bore (76.85..117) -> Ø37 step (117..122.5) -> Ø35 seal bore (122.5..130)
+    let cyl = |id: &str, dia: f64, z0: f64, z1: f64| {
+        let r = dia * 0.5;
+        json!({
+            "id": id, "type": "cylinder", "material_side": "internal", "diameter": dia,
+            "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": (z0 + z1) * 0.5},
+            "analytic_geometry": {"axis_origin_mm": [0.0, 0.0, z0], "radius_mm": r, "axial_range_mm": [z0, z1]},
+            "bbox": {"x_min": -r, "x_max": r, "y_min": -r, "y_max": r, "z_min": z0, "z_max": z1}
+        })
+    };
+    let hole_of = |id: &str, dia: f64, z0: f64, z1: f64| {
+        json!({
+            "id": id, "face_id": id, "source_face_ids": [id],
+            "diameter": dia, "depth": z1 - z0,
+            "axis": {"x": 0.0, "y": 0.0, "z": 1.0}, "center": {"x": 0.0, "y": 0.0, "z": (z0 + z1) * 0.5}
+        })
+    };
+    let faces = vec![
+        cyl("F23", 86.0, 56.0, 74.0),
+        cyl("F39", 47.0, 74.0, 75.0),
+        cyl("F43", 49.5, 75.0, 76.85),
+        cyl("F46", 47.0, 76.85, 117.0),
+        cyl("F42", 37.0, 117.0, 122.5),
+        cyl("F38", 35.0, 122.5, 130.0),
+    ];
+
+    let dirs_of = |h: &Value| -> Vec<String> {
+        let acc = hole_access(h, &faces).unwrap();
+        as_list(get(&acc, "directions")).iter().map(py_str).collect()
+    };
+
+    // Ø35 top seal bore opens cleanly at >Z and can also be reached through wider bores from <Z
+    assert_eq!(dirs_of(&hole_of("F38", 35.0, 122.5, 130.0)), vec![">Z", "<Z"]);
+    // Ø37 step is blocked on >Z by narrower Ø35 neck -> reachable ONLY from <Z (Op 2)
+    assert_eq!(dirs_of(&hole_of("F42", 37.0, 117.0, 122.5)), vec!["<Z"]);
+    // Ø47 bearing bore is blocked on >Z by narrower Ø37 & Ø35 necks -> reachable ONLY from <Z (Op 2)
+    assert_eq!(dirs_of(&hole_of("F46", 47.0, 76.85, 117.0)), vec!["<Z"]);
+    // Ø47 1mm retaining lip is also reachable ONLY from <Z (Op 2)
+    assert_eq!(dirs_of(&hole_of("F39", 47.0, 74.0, 75.0)), vec!["<Z"]);
+    // Ø86 outer pilot bore is blocked on >Z by narrower bores -> reachable ONLY from <Z (Op 2)
+    assert_eq!(dirs_of(&hole_of("F23", 86.0, 56.0, 74.0)), vec!["<Z"]);
+    // Ø49.5 recessed internal snap-ring groove is blocked on BOTH ends by Ø47 walls -> unreachable undercut!
+    assert!(
+        dirs_of(&hole_of("F43", 49.5, 75.0, 76.85)).is_empty(),
+        "recessed Ø49.5 snap-ring groove behind Ø47 lip must be unreachable from both Z ends"
+    );
+}
