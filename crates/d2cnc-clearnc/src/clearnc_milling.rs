@@ -5592,12 +5592,12 @@ fn lower_toolpath_to_ops(
                 .and_then(|p| p.get("open_sides"))
                 .or_else(|| meta.and_then(|m| m.get("open_sides")))
                 .and_then(parse_open_sides_param);
-            // When `open_sides` is `"auto"` on a part-envelope boundary inset from raw stock by
-            // stock allowance (e.g. 105x105 part inside 109x109 stock, 2mm > ClearNC's 0.5mm
-            // auto-stock tolerance), resolve the exact open sides directly from where the planned
-            // cutting moves legally overhang past the boundary into open air.
+            // When `open_sides` is `"auto"` or omitted on a part-envelope boundary inset from raw
+            // stock by stock allowance (e.g. 105x105 part inside 109x109 stock, 2mm > ClearNC's
+            // 0.5mm auto-stock tolerance), resolve the exact open sides directly from where the
+            // planned cutting moves legally overhang past the boundary into open air.
             let open_sides = match raw_open_sides.as_deref() {
-                Some("auto") => {
+                Some("auto") | None => {
                     if let Some(b_verts) = boundary.as_ref() {
                         if let Some((bx0, bx1, by0, by1)) = contour_bounds_xy(b_verts) {
                             let half_sx = ctx.stock_size_mm[0] * 0.5;
@@ -15606,8 +15606,7 @@ mod tests {
                                 [0.0, -25.0, 35.0]
                             ]],
                             "z_top_point": [0.0, 0.0, 38.0],
-                            "step_over_mm": 24.0,
-                            "open_sides": "auto"
+                            "step_over_mm": 24.0
                         },
                         "moves": [
                             { "type": "rapid", "position": [-84.0, -84.0, 76.5] },

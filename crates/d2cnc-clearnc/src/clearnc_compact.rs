@@ -835,14 +835,15 @@ fn try_recognize_circle(verts: &[PolyVertex]) -> Option<CompactContourShape> {
             } else {
                 f64::INFINITY
             };
-            if sagitta <= COMPACT_TOL_MM
+            let sagitta_tol = 0.005;
+            if sagitta <= sagitta_tol
                 && verts.iter().all(|v| ((v.x - cx).hypot(v.y - cy) - r).abs() <= COMPACT_TOL_MM)
                 && (0..n).all(|i| {
                     let a = verts[i];
                     let b = verts[(i + 1) % n];
                     let mx = 0.5 * (a.x + b.x);
                     let my = 0.5 * (a.y + b.y);
-                    ((mx - cx).hypot(my - cy) - r).abs() <= COMPACT_TOL_MM
+                    ((mx - cx).hypot(my - cy) - r).abs() <= sagitta_tol
                 })
             {
                 return Some(CompactContourShape::Circle {
