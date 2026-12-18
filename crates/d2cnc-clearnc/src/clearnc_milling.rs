@@ -5532,6 +5532,16 @@ fn lower_toolpath_to_ops(
             .and_then(|p| p.get("boundary").or_else(|| p.get("contour")))
             .or_else(|| meta.and_then(|m| m.get("boundary").or_else(|| m.get("contour"))))
             .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin));
+        let explicit_islands: Vec<Vec<ClearncVertex2D>> = params
+            .and_then(|p| p.get("islands"))
+            .or_else(|| meta.and_then(|m| m.get("islands")))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin))
+                    .collect()
+            })
+            .unwrap_or_default();
         let explicit_leave = params
             .and_then(|p| {
                 p.get("leave_stock_mm")
@@ -5552,7 +5562,7 @@ fn lower_toolpath_to_ops(
             )
         {
             let matched = explicit_boundary
-                .map(|b| (b, Vec::new()))
+                .map(|b| (b, explicit_islands))
                 .or_else(|| {
                     match_mfg_bridge_contour(
                         ctx,
@@ -5583,12 +5593,12 @@ fn lower_toolpath_to_ops(
                 .or_else(|| meta.and_then(|m| m.get("open_sides")))
                 .and_then(parse_open_sides_param);
             // When an open-sided single-band `level_rough` has an explicit CAD waste boundary
-            // (e.g. ±X open L-bracket / sloped-gusset cavity) and `level_rough` does not support
-            // `open_sides` in the linked ClearNC schema, lower to native `pocket` (`open_sides`)
-            // so ClearNC enters cleanly from open stock edges and leaves zero corner slivers.
+            // (e.g. ±X open L-bracket / sloped-gusset cavity or open stock around a raised boss),
+            // lower to native `pocket` (`open_sides`) so ClearNC overhangs open stock edges cleanly,
+            // emits analytical CAD events for Op 1 -> Op 2 carry-over, and leaves zero corner slivers.
             if explicit_leave.is_none()
                 && open_sides.is_some()
-                && !clearnc_op_supports_field("level_rough", "open_sides")
+                && (!clearnc_op_supports_field("level_rough", "open_sides") || !islands.is_empty())
             {
                 if let Some(contour) = boundary {
                     return vec![ClearncMillingOp::PolygonPocket {
@@ -7046,7 +7056,21 @@ fn hydrate_tool_specs_from_state(tools: &mut [ClearncMillToolSpec], state: &Valu
                 .or_else(|| rec.get("neck_diameter_mm"))
                 .or_else(|| rec.get("neck_dia"))
                 .and_then(num_f64)
-                .filter(|&v| v > 0.0 && v <= spec.dia_mm + 1e-6);
+                .filter(|&v| v > 0.0 && v <= spec.dia_mm + 1e-6)
+                .or_else(|| {
+                    crate::clearnc_adapter::infer_indexable_neck_dia_mm(
+                        rec.get("category")
+                            .or_else(|| rec.get("tool_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        &spec.clearnc_type,
+                        &spec.label,
+                        rec.as_object(),
+                        spec.dia_mm,
+                        spec.flute_len_mm,
+                        spec.reach_mm,
+                    )
+                });
         }
         if spec.comp_mode.is_none() {
             spec.comp_mode = rec
@@ -15461,5 +15485,137 @@ mod tests {
         assert!(!src.contains("solid carbide"), "raw space-containing material must never be emitted:\n{src}");
         assert!(src.contains("coolant_type: dry"), "expected 'off' -> dry:\n{src}");
         assert!(src.contains("coolant_type: through_spindle"), "expected 'through-spindle' -> through_spindle:\n{src}");
+    }
+
+    #[test]
+    fn indexable_end_mill_infers_relieved_neck_and_open_level_rough_with_island_lowers_to_pocket() {
+        let bridge = d2cnc_mfg_model::clearnc_bridge::ClearncMfgBridge {
+            contours: vec![d2cnc_mfg_model::clearnc_bridge::ClearncContour2D {
+                feature_id: 1,
+                kind: "outer_profile".into(),
+                approach_dir: [0.0, 0.0, 1.0],
+                origin_mm: [0.0, 0.0, 38.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+                floor_z_mm: -34.0,
+                depth_mm: 72.0,
+                outer: vec![
+                    ClearncVertex2D { x: -52.5, y: -52.5, bulge: None },
+                    ClearncVertex2D { x: 52.5, y: -52.5, bulge: None },
+                    ClearncVertex2D { x: 52.5, y: 52.5, bulge: None },
+                    ClearncVertex2D { x: -52.5, y: 52.5, bulge: None },
+                ],
+                islands: vec![],
+                min_corner_radius_mm: None,
+            }],
+            ..Default::default()
+        };
+        let program = json!({
+            "material": "AL6061",
+            "stock_box": { "x_min": -54.5, "x_max": 54.5, "y_min": -54.5, "y_max": 54.5, "z_min": -40.0, "z_max": 40.0 },
+            "operations": [
+                {
+                    "operation_type": "level_rough",
+                    "toolpaths": [{
+                        "operation_type": "level_rough",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "tool": {
+                            "catalog_id": "CAT-EM-63",
+                            "label": "Ø63 flat end mill",
+                            "category": "end_mill",
+                            "diameter_mm": 63.0,
+                            "flutes": 4,
+                            "flute_length_mm": 15.0,
+                            "reach_mm": 90.0
+                        },
+                        "spindle_rpm": 2274.0,
+                        "feed_mm_min": 1114.0,
+                        "metadata": {
+                            "boundary": [
+                                [-54.5, -54.5, 35.0],
+                                [54.5, -54.5, 35.0],
+                                [54.5, 54.5, 35.0],
+                                [-54.5, 54.5, 35.0]
+                            ],
+                            "islands": [[
+                                [25.0, 0.0, 35.0],
+                                [0.0, 25.0, 35.0],
+                                [-25.0, 0.0, 35.0],
+                                [0.0, -25.0, 35.0]
+                            ]],
+                            "z_top_point": [0.0, 0.0, 38.0],
+                            "step_over_mm": 24.0,
+                            "open_sides": "auto"
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [-84.0, -84.0, 76.5] },
+                            { "type": "feed", "position": [-84.0, -84.0, 35.0] },
+                            { "type": "feed", "position": [84.0, -84.0, 35.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "profile_contour",
+                    "toolpaths": [{
+                        "operation_type": "profile_contour",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "tool": {
+                            "catalog_id": "VM11-IEM32",
+                            "label": "Ø32 indexable end mill APMT1604, SLA32",
+                            "category": "indexable_end_mill",
+                            "diameter_mm": 32.0,
+                            "flutes": 3,
+                            "flute_length_mm": 15.0,
+                            "reach_mm": 96.0,
+                            "shank_diameter_mm": 32.0
+                        },
+                        "spindle_rpm": 4476.0,
+                        "feed_mm_min": 2193.0,
+                        "moves": [
+                            { "type": "rapid", "position": [68.5, -68.5, 76.5] },
+                            { "type": "feed", "position": [68.5, -68.5, 23.0] },
+                            { "type": "feed", "position": [68.5, 68.5, 23.0] },
+                            { "type": "feed", "position": [-68.5, 68.5, 23.0] },
+                            { "type": "feed", "position": [-68.5, -68.5, 23.0] },
+                            { "type": "feed", "position": [68.5, -68.5, 8.0] },
+                            { "type": "feed", "position": [68.5, 68.5, 8.0] },
+                            { "type": "feed", "position": [-68.5, 68.5, 8.0] },
+                            { "type": "feed", "position": [-68.5, -68.5, 8.0] },
+                            { "type": "feed", "position": [68.5, -68.5, -34.0] },
+                            { "type": "feed", "position": [68.5, 68.5, -34.0] },
+                            { "type": "feed", "position": [-68.5, 68.5, -34.0] },
+                            { "type": "feed", "position": [-68.5, -68.5, -34.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "aluminum",
+            "material_grade": "6061",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 8000.0 }
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 109.0, "y": 109.0, "z": 80.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "PT-014689", &state, &posted, Some(&bridge))
+            .expect("translate indexable profile + open island level_rough");
+        let src = render_milling_clearnc(&plan);
+        assert!(!src.contains("sampled_surface"), "both ops must lower natively:\n{src}");
+        assert!(src.contains("neck_dia: 31mm"), "indexable Ø32 cutter must emit relieved neck_dia:\n{src}");
+        assert!(src.contains("pocket {"), "open level_rough with island must lower to native pocket:\n{src}");
+        assert!(src.contains("islands:"), "native pocket must preserve island contour:\n{src}");
+        assert!(src.contains("open_sides: auto"), "native pocket must preserve open_sides: auto:\n{src}");
+        assert!(src.contains("profile_outside {"), "deep profile_contour with indexable tool must lower to native profile_outside:\n{src}");
+        let val = clearnc::validate_source(&src);
+        assert!(val.0.ok(), "generated ClearNC must pass validation:\n{}\n{src}", val.0.format_human());
     }
 }

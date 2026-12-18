@@ -462,7 +462,18 @@ pub fn adapt_milling_tooling(
                 snap_tool.and_then(|s| s.get("neck_dia_mm")),
                 snap_tool.and_then(|s| s.get("neck_diameter_mm")),
             ])
-            .filter(|&v| v <= dia_mm + 1e-6);
+            .filter(|&v| v <= dia_mm + 1e-6)
+            .or_else(|| {
+                infer_indexable_neck_dia_mm(
+                    category,
+                    &clearnc_type,
+                    &label,
+                    snap_tool,
+                    dia_mm,
+                    flute_len_mm,
+                    reach_mm,
+                )
+            });
             let comp_mode = first_nonempty_str(&[
                 tool.get("comp_mode"),
                 tm_obj.and_then(|tm| tm.get("comp_mode")),
@@ -3750,6 +3761,59 @@ fn extract_snapshot_tools_by_id<'a>(
             .and_then(Value::as_array),
     );
     map
+}
+
+/// Indexable end mills / shoulder mills (`APMT1604`, `APMT1135`, etc.) have carbide inserts
+/// protruding past a relieved steel cutter body (`milling_end_mill_rule::INSERT_KINDS`), allowing
+/// multi-pass vertical wall cutting down to `reach_mm` at `<= flute_len_mm` per axial pass.
+/// When no explicit `neck_dia_mm` is recorded in the snapshot, infer a conservative relieved body
+/// diameter so ClearNC's `CNC-SIM03` and native `profile_outside` lowering agree with `wall_reach`.
+pub(crate) fn infer_indexable_neck_dia_mm(
+    category: &str,
+    clearnc_type: &str,
+    label: &str,
+    snap_tool: Option<&serde_json::Map<String, Value>>,
+    dia_mm: f64,
+    flute_len_mm: f64,
+    reach_mm: f64,
+) -> Option<f64> {
+    if !matches!(clearnc_type, "flat_end_mill" | "bull_nose_end_mill")
+        || dia_mm < 8.0
+        || reach_mm <= flute_len_mm + 0.5
+    {
+        return None;
+    }
+    let cat_l = category.trim().to_ascii_lowercase();
+    let lbl_l = label.to_ascii_lowercase();
+    let snap_cat = snap_tool
+        .and_then(|s| s.get("category").or_else(|| s.get("tool_type")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let snap_name = snap_tool
+        .and_then(|s| s.get("name").or_else(|| s.get("label")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_insert = snap_tool
+        .and_then(|s| s.get("insert_tool_item_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_indexable = matches!(
+        cat_l.as_str(),
+        "indexable_end_mill" | "shoulder_mill" | "high_feed_mill"
+    ) || matches!(
+        snap_cat.as_str(),
+        "indexable_end_mill" | "shoulder_mill" | "high_feed_mill"
+    ) || has_insert
+        || lbl_l.contains("indexable")
+        || snap_name.contains("indexable");
+    if is_indexable {
+        Some(round3((dia_mm - 1.0).max(dia_mm * 0.90)))
+    } else {
+        None
+    }
 }
 
 fn map_mill_tool_type(category: &str, op_type: &str, label: &str) -> String {

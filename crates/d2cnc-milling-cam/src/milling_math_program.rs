@@ -4934,40 +4934,84 @@ impl MathematicalProgram {
             if uniform_2d_shape {
                 let prism = &whole[0];
                 if let Ok(polys) = polygons(&prism.shape) {
-                    if polys.len() == 1 && interiors(&polys[0]).map_or(false, |h| h.is_empty()) {
-                        if let Ok(mut coords) = polys[0].exterior_coords() {
-                            if coords.len() >= 2 {
-                                let first = coords[0];
-                                let last = *coords.last().unwrap();
-                                if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-4 {
-                                    coords.pop();
+                    if polys.len() == 1 {
+                        let hole_rings = interiors(&polys[0]).unwrap_or_default();
+                        let mut valid_islands: Vec<Vec<(f64, f64)>> = Vec::with_capacity(hole_rings.len());
+                        let mut islands_ok = true;
+                        for ring in &hole_rings {
+                            match ring.coords() {
+                                Ok(mut rc) => {
+                                    if rc.len() >= 2 {
+                                        let first = rc[0];
+                                        let last = *rc.last().unwrap();
+                                        if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-4 {
+                                            rc.pop();
+                                        }
+                                    }
+                                    if rc.len() >= 3 && rc.len() <= 256 {
+                                        valid_islands.push(rc);
+                                    } else {
+                                        islands_ok = false;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    islands_ok = false;
+                                    break;
                                 }
                             }
-                            if coords.len() >= 3 && coords.len() <= 128 {
-                                let fl = whole.iter().map(prism_floor).fold(f64::INFINITY, f64::min);
-                                let tp_z = whole.iter().map(prism_top).fold(f64::NEG_INFINITY, f64::max);
-                                let bpts: Vec<Value> = coords
-                                    .iter()
-                                    .map(|&(pu, pv)| {
-                                        let w = path.world((pu - cu, pv - cv, fl));
-                                        json!([fnum(w[0]), fnum(w[1]), fnum(w[2])])
-                                    })
-                                    .collect();
-                                let top_w = path.world((0.0, 0.0, tp_z));
-                                let touches_stock = coords.iter().any(|&(pu, pv)| {
-                                    let su = pu - cu;
-                                    let sv = pv - cv;
-                                    su <= this.low[ax(u)] + 0.5
-                                        || su >= this.high[ax(u)] - 0.5
-                                        || sv <= this.low[ax(v)] + 0.5
-                                        || sv >= this.high[ax(v)] - 0.5
-                                });
-                                if let Some(meta) = done.pointer_mut("/toolpath/metadata") {
-                                    set_key(meta, "boundary", Value::Array(bpts));
-                                    set_key(meta, "z_top_point", json!([fnum(top_w[0]), fnum(top_w[1]), fnum(top_w[2])]));
-                                    set_key(meta, "step_over_mm", fnum(py_round(stepover, 4)));
-                                    if touches_stock {
-                                        set_key(meta, "open_sides", json!("auto"));
+                        }
+                        if islands_ok {
+                            if let Ok(mut coords) = polys[0].exterior_coords() {
+                                if coords.len() >= 2 {
+                                    let first = coords[0];
+                                    let last = *coords.last().unwrap();
+                                    if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-4 {
+                                        coords.pop();
+                                    }
+                                }
+                                if coords.len() >= 3 && coords.len() <= 256 {
+                                    let fl = whole.iter().map(prism_floor).fold(f64::INFINITY, f64::min);
+                                    let tp_z = whole.iter().map(prism_top).fold(f64::NEG_INFINITY, f64::max);
+                                    let bpts: Vec<Value> = coords
+                                        .iter()
+                                        .map(|&(pu, pv)| {
+                                            let w = path.world((pu - cu, pv - cv, fl));
+                                            json!([fnum(w[0]), fnum(w[1]), fnum(w[2])])
+                                        })
+                                        .collect();
+                                    let ipts: Vec<Value> = valid_islands
+                                        .iter()
+                                        .map(|ic| {
+                                            Value::Array(
+                                                ic.iter()
+                                                    .map(|&(pu, pv)| {
+                                                        let w = path.world((pu - cu, pv - cv, fl));
+                                                        json!([fnum(w[0]), fnum(w[1]), fnum(w[2])])
+                                                    })
+                                                    .collect(),
+                                            )
+                                        })
+                                        .collect();
+                                    let top_w = path.world((0.0, 0.0, tp_z));
+                                    let touches_stock = coords.iter().any(|&(pu, pv)| {
+                                        let su = pu - cu;
+                                        let sv = pv - cv;
+                                        su <= this.low[ax(u)] + 0.5
+                                            || su >= this.high[ax(u)] - 0.5
+                                            || sv <= this.low[ax(v)] + 0.5
+                                            || sv >= this.high[ax(v)] - 0.5
+                                    });
+                                    if let Some(meta) = done.pointer_mut("/toolpath/metadata") {
+                                        set_key(meta, "boundary", Value::Array(bpts));
+                                        if !ipts.is_empty() {
+                                            set_key(meta, "islands", Value::Array(ipts));
+                                        }
+                                        set_key(meta, "z_top_point", json!([fnum(top_w[0]), fnum(top_w[1]), fnum(top_w[2])]));
+                                        set_key(meta, "step_over_mm", fnum(py_round(stepover, 4)));
+                                        if touches_stock {
+                                            set_key(meta, "open_sides", json!("auto"));
+                                        }
                                     }
                                 }
                             }
