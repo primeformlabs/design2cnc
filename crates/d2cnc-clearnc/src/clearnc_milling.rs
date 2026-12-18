@@ -3378,11 +3378,19 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             if t.offset.diameter_offset > 0 && ctype != "touch_probe" {
                 tb.field("d_offset", expr::count(t.offset.diameter_offset as f64));
             }
-            if let Some(ref mat) = t.tool_material {
-                tb.field("material", expr::ident(mat));
+            if let Some(mat) = t
+                .tool_material
+                .as_deref()
+                .and_then(crate::clearnc_adapter::normalize_mill_tool_material)
+            {
+                tb.field("material", expr::ident(&mat));
             }
-            if let Some(ref ct) = t.coolant_type {
-                tb.field("coolant_type", expr::ident(ct));
+            if let Some(ct) = t
+                .coolant_type
+                .as_deref()
+                .and_then(crate::clearnc_adapter::normalize_mill_coolant_type)
+            {
+                tb.field("coolant_type", expr::ident(&ct));
             }
             if let Some(cr) = t.corner_rad_mm.filter(|&v| v > 0.0 && v < t.dia_mm * 0.5) {
                 tb.field("corner_rad", expr::mm(round3(cr)));
@@ -3403,8 +3411,12 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             }
             if matches!(ctype, "twist_drill" | "spot_drill" | "u_drill" | "indexable_drill") {
                 tb.max_depth(t.flute_len_mm);
-                if let Some(ref dr) = t.depth_ref {
-                    tb.field("depth_ref", expr::ident(dr));
+                if let Some(dr) = t
+                    .depth_ref
+                    .as_deref()
+                    .and_then(crate::clearnc_adapter::normalize_mill_depth_ref)
+                {
+                    tb.field("depth_ref", expr::ident(&dr));
                 }
             }
             if ctype == "center_drill" {
@@ -7049,8 +7061,7 @@ fn hydrate_tool_specs_from_state(tools: &mut [ClearncMillToolSpec], state: &Valu
                 .or_else(|| rec.get("substrate"))
                 .or_else(|| rec.get("material"))
                 .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
+                .and_then(crate::clearnc_adapter::normalize_mill_tool_material);
         }
         if spec.shank_dia_mm.is_none() {
             spec.shank_dia_mm = rec
@@ -7099,8 +7110,7 @@ fn hydrate_tool_specs_from_state(tools: &mut [ClearncMillToolSpec], state: &Valu
             spec.depth_ref = rec
                 .get("depth_ref")
                 .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "tip" | "full_dia"));
+                .and_then(crate::clearnc_adapter::normalize_mill_depth_ref);
         }
         if spec.max_step_over_pct.is_none() {
             spec.max_step_over_pct = rec
@@ -7117,17 +7127,7 @@ fn hydrate_tool_specs_from_state(tools: &mut [ClearncMillToolSpec], state: &Valu
                 .get("coolant_type")
                 .or_else(|| rec.get("coolant"))
                 .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase().replace(['-', ' '], "_"))
-                .and_then(|s| match s.as_str() {
-                    "through_spindle" | "tsc" | "high_pressure" | "internal" | "through" => {
-                        Some("through_spindle".to_string())
-                    }
-                    "flood" | "external" => Some("flood".to_string()),
-                    "mist" | "mql" => Some("mist".to_string()),
-                    "air" | "air_blast" => Some("air".to_string()),
-                    "off" | "dry" | "none" => Some("off".to_string()),
-                    _ => None,
-                });
+                .and_then(crate::clearnc_adapter::normalize_mill_coolant_type);
         }
         if spec.cut_width_mm.is_none() {
             spec.cut_width_mm = rec
@@ -7250,7 +7250,11 @@ fn inject_stainless_pilot_drill_from_state(
                     teeth: None,
                     neck_dia_mm: None,
                     comp_mode: None,
-                    tool_material: rec.get("tool_material").or_else(|| rec.get("material")).and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()),
+                    tool_material: rec
+                        .get("tool_material")
+                        .or_else(|| rec.get("material"))
+                        .and_then(Value::as_str)
+                        .and_then(crate::clearnc_adapter::normalize_mill_tool_material),
                     shank_dia_mm: rec.get("shank_diameter_mm").or_else(|| rec.get("shank_dia_mm")).and_then(num_f64).filter(|&v| v > 0.0),
                     holder_dia_mm: rec.get("holder_diameter_mm").or_else(|| rec.get("holder_dia_mm")).and_then(num_f64).filter(|&v| v > 0.0),
                     tip_rad_mm: None,
@@ -7370,7 +7374,7 @@ fn inject_stainless_pilot_drill_from_state(
         .get("tool_material")
         .or_else(|| rec.get("material"))
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
+        .and_then(crate::clearnc_adapter::normalize_mill_tool_material);
     let shank_dia = rec
         .get("shank_diameter_mm")
         .or_else(|| rec.get("shank_dia_mm"))
@@ -7390,7 +7394,7 @@ fn inject_stainless_pilot_drill_from_state(
     let depth_ref = rec
         .get("depth_ref")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
+        .and_then(crate::clearnc_adapter::normalize_mill_depth_ref);
     let offset = ClearncToolOffset {
         tool_number: tnum,
         length_offset: h_off,
@@ -7669,16 +7673,15 @@ fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<Cri
                 "u_drill" => Some(180.0),
                 _ => Some(118.0),
             });
-        let raw_mat = rec
+        let tool_material = rec
             .get("tool_material")
             .or_else(|| rec.get("material"))
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        let tool_material = raw_mat.map(|m| match m.as_str() {
-            "carbide" | "solid_carbide" => "coated_carbide".to_string(),
-            "cobalt" | "hss-co" => "hss_co".to_string(),
-            _ => m,
-        });
+            .and_then(crate::clearnc_adapter::normalize_mill_tool_material)
+            .map(|m| match m.as_str() {
+                "carbide" => "coated_carbide".to_string(),
+                _ => m,
+            });
         let shank_dia_mm = rec
             .get("shank_diameter_mm")
             .or_else(|| rec.get("shank_dia_mm"))
@@ -7692,11 +7695,11 @@ fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<Cri
         let depth_ref = rec
             .get("depth_ref")
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
+            .and_then(crate::clearnc_adapter::normalize_mill_depth_ref);
         let coolant_type = rec
             .get("coolant_type")
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
+            .and_then(crate::clearnc_adapter::normalize_mill_coolant_type);
 
         let (preferred_tnum, preferred_h, preferred_d, preferred_pocket) =
             if let Some(&(t, h, d, p)) = mag_by_id.get(&catalog_id) {
@@ -15339,5 +15342,124 @@ mod tests {
             "expected entry_pilot dispatched for narrow closed slot, got {:?}",
             outcome.multi_tool_plans[0].dispatched
         );
+    }
+
+    #[test]
+    fn catalog_tool_materials_and_coolant_normalize_to_valid_clearnc_idents() {
+        let program = json!({
+            "material": "Aluminum 6061",
+            "stock_box": { "x_min": -54.5, "x_max": 54.5, "y_min": -54.5, "y_max": 54.5, "z_min": -80.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "id": "op10_face",
+                    "operation_type": "face_mill",
+                    "toolpaths": [{
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 2400.0,
+                        "feed_mm_min": 1200.0,
+                        "tool": { "catalog_id": "CAT-FACE-63", "category": "face_mill", "diameter_mm": 63.0 },
+                        "moves": [
+                            { "type": "rapid", "position": [-60.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [-60.0, 0.0, -2.0] },
+                            { "type": "feed", "position": [60.0, 0.0, -2.0] },
+                            { "type": "retract", "position": [60.0, 0.0, 5.0] }
+                        ]
+                    }]
+                },
+                {
+                    "id": "op20_pocket",
+                    "operation_type": "pocket",
+                    "toolpaths": [{
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 4000.0,
+                        "feed_mm_min": 800.0,
+                        "tool": { "catalog_id": "CAT-EM-25", "category": "end_mill", "diameter_mm": 25.0 },
+                        "moves": [
+                            { "type": "rapid", "position": [0.0, 0.0, 5.0] },
+                            { "type": "plunge", "position": [0.0, 0.0, -5.0] },
+                            { "type": "feed", "position": [20.0, 0.0, -5.0] },
+                            { "type": "retract", "position": [20.0, 0.0, 5.0] }
+                        ]
+                    }]
+                },
+                {
+                    "id": "op30_bore",
+                    "operation_type": "bore",
+                    "toolpaths": [{
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 3500.0,
+                        "feed_mm_min": 300.0,
+                        "tool": { "catalog_id": "CAT-EM-6", "category": "end_mill", "diameter_mm": 6.0 },
+                        "moves": [
+                            { "type": "rapid", "position": [-20.0, -20.0, 5.0] },
+                            { "type": "plunge", "position": [-20.0, -20.0, -8.0] },
+                            { "type": "feed", "position": [-18.0, -20.0, -8.0] },
+                            { "type": "retract", "position": [-18.0, -20.0, 5.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "material_family": "aluminum",
+            "material_grade": "6061",
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 10000.0 },
+            "plan_cutters": [
+                {
+                    "assembly_id": "CAT-FACE-63",
+                    "category": "face_mill",
+                    "diameter_mm": 63.0,
+                    "flutes": 5,
+                    "flute_length_mm": 6.0,
+                    "reach_mm": 50.0,
+                    "tool_material": "steel",
+                    "coolant_type": "off"
+                },
+                {
+                    "assembly_id": "CAT-EM-25",
+                    "category": "end_mill",
+                    "diameter_mm": 25.0,
+                    "flutes": 2,
+                    "flute_length_mm": 60.0,
+                    "reach_mm": 80.0,
+                    "tool_material": "Solid carbide",
+                    "coolant_type": "external"
+                },
+                {
+                    "assembly_id": "CAT-EM-6",
+                    "category": "end_mill",
+                    "diameter_mm": 6.0,
+                    "flutes": 4,
+                    "flute_length_mm": 17.0,
+                    "reach_mm": 25.0,
+                    "tool_material": "HSS-Co",
+                    "coolant_type": "through-spindle"
+                }
+            ]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "tool_axis_name": "+Z",
+                "stock_size_mm": { "x": 109.0, "y": 109.0, "z": 80.0 },
+                "placement": { "method": "vise", "grip_mm": 6.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "PT-014689", &state, &posted, None)
+            .expect("translate program with catalog tool materials");
+        let src = render_milling_clearnc(&plan);
+        clearnc::parse(&src).unwrap_or_else(|e| {
+            panic!("generated ClearNC failed syntax parse at line {}: {}\n{src}", e.span.line, e.message)
+        });
+        assert!(src.contains("material: carbide"), "expected 'Solid carbide' -> carbide:\n{src}");
+        assert!(src.contains("material: hss_co"), "expected 'HSS-Co' -> hss_co:\n{src}");
+        assert!(!src.contains("material: steel"), "body material 'steel' must be omitted:\n{src}");
+        assert!(!src.contains("solid carbide"), "raw space-containing material must never be emitted:\n{src}");
+        assert!(src.contains("coolant_type: dry"), "expected 'off' -> dry:\n{src}");
+        assert!(src.contains("coolant_type: through_spindle"), "expected 'through-spindle' -> through_spindle:\n{src}");
     }
 }

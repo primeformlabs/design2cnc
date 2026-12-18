@@ -3465,14 +3465,22 @@ fn insert_iso_is_wiper(insert_iso: &str) -> bool {
     false
 }
 
-fn normalize_lathe_tool_material(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-        "hss" | "m2" | "hss_m2" => Some("hss".to_string()),
-        "hss_oxide" | "black_oxide" => Some("hss_oxide".to_string()),
-        "hss_co" | "hssco" | "hss_e" | "hsse" | "cobalt" | "m35" | "m42" => Some("hss_co".to_string()),
-        "coated_carbide" | "tialn" | "altin" | "tin" | "cvd" | "pvd" => Some("coated_carbide".to_string()),
-        "carbide" | "solid_carbide" | "hm" | "vhm" => Some("carbide".to_string()),
-        "indexable" | "indexable_carbide" => Some("indexable".to_string()),
+pub(crate) fn normalize_lathe_tool_material(raw: &str) -> Option<String> {
+    match normalize_ident_token(raw).as_str() {
+        "hss" | "high_speed_steel" | "m2" | "hss_m2" | "m2_hss" | "hss_bright" => {
+            Some("hss".to_string())
+        }
+        "hss_oxide" | "black_oxide" | "steam_oxide" | "hss_black" | "coated_hss" => {
+            Some("hss_oxide".to_string())
+        }
+        "hss_co" | "hssco" | "hss_e" | "hsse" | "hss_e_pm" | "hsse_pm" | "cobalt" | "m35"
+        | "m42" => Some("hss_co".to_string()),
+        "coated_carbide" | "tialn" | "altin" | "ticn" | "tin" | "cvd" | "pvd" => {
+            Some("coated_carbide".to_string())
+        }
+        "carbide" | "solid_carbide" | "uncoated_carbide" | "micrograin_carbide"
+        | "tungsten_carbide" | "hm" | "vhm" => Some("carbide".to_string()),
+        "indexable" | "indexable_carbide" | "carbide_insert" => Some("indexable".to_string()),
         "cbn" | "pcbn" => Some("cbn".to_string()),
         "ceramic" => Some("ceramic".to_string()),
         "pcd" | "diamond" => Some("pcd".to_string()),
@@ -3513,8 +3521,8 @@ fn infer_lathe_tool_material(
     None
 }
 
-fn normalize_lathe_coolant_type(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+pub(crate) fn normalize_lathe_coolant_type(raw: &str) -> Option<String> {
+    match normalize_ident_token(raw).as_str() {
         "tsc" | "through_spindle" | "through_tool" | "internal" | "hpc" | "through_coolant" => {
             Some("through_spindle".to_string())
         }
@@ -3621,34 +3629,66 @@ fn normalize_mill_comp_mode(raw: &str) -> Option<String> {
     }
 }
 
-fn normalize_mill_tool_material(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-        "hss" | "m2" | "hss_m2" => Some("hss".to_string()),
-        "hss_oxide" => Some("hss_oxide".to_string()),
-        "hss_co" | "hssco" | "cobalt" | "m35" | "m42" => Some("hss_co".to_string()),
-        "coated_carbide" | "tialn" | "altin" => Some("coated_carbide".to_string()),
-        "carbide" | "solid_carbide" => Some("carbide".to_string()),
-        "indexable" | "indexable_carbide" => Some("indexable_carbide".to_string()),
-        "cbn" => Some("cbn".to_string()),
+fn normalize_ident_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_us = false;
+    for ch in raw.trim().chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            prev_us = false;
+            ch.to_ascii_lowercase()
+        } else if matches!(ch, '_' | '-' | ' ' | '/' | '.') {
+            if prev_us || out.is_empty() {
+                continue;
+            }
+            prev_us = true;
+            '_'
+        } else {
+            continue;
+        };
+        out.push(mapped);
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+pub(crate) fn normalize_mill_tool_material(raw: &str) -> Option<String> {
+    match normalize_ident_token(raw).as_str() {
+        "hss" | "high_speed_steel" | "m2" | "hss_m2" | "m2_hss" | "hss_bright" => {
+            Some("hss".to_string())
+        }
+        "hss_oxide" | "steam_oxide" | "black_oxide" | "hss_black" | "coated_hss" | "hss_tin"
+        | "hss_tiain" => Some("hss_oxide".to_string()),
+        "hss_co" | "hssco" | "hss_e" | "hsse" | "hss_e_pm" | "hsse_pm" | "pm_hss" | "cobalt"
+        | "m35" | "m42" => Some("hss_co".to_string()),
+        "coated_carbide" | "tialn" | "altin" | "ticn" | "tin" | "cvd" | "pvd" => {
+            Some("coated_carbide".to_string())
+        }
+        "carbide" | "solid_carbide" | "uncoated_carbide" | "micrograin_carbide"
+        | "tungsten_carbide" | "hm" | "vhm" => Some("carbide".to_string()),
+        "indexable" | "indexable_carbide" | "carbide_insert" => {
+            Some("indexable_carbide".to_string())
+        }
+        "cbn" | "pcbn" => Some("cbn".to_string()),
         "ceramic" => Some("ceramic".to_string()),
-        "pcd" => Some("pcd".to_string()),
+        "pcd" | "diamond" => Some("pcd".to_string()),
         _ => None,
     }
 }
 
-fn normalize_mill_depth_ref(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+pub(crate) fn normalize_mill_depth_ref(raw: &str) -> Option<String> {
+    match normalize_ident_token(raw).as_str() {
         "full_dia" | "full" => Some("full_dia".to_string()),
         "tip" | "point" => Some("tip".to_string()),
         _ => None,
     }
 }
 
-fn normalize_mill_coolant_type(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-        "tsc" | "through_spindle" | "through_tool" | "internal" => {
-            Some("through_spindle".to_string())
-        }
+pub(crate) fn normalize_mill_coolant_type(raw: &str) -> Option<String> {
+    match normalize_ident_token(raw).as_str() {
+        "tsc" | "through_spindle" | "through_tool" | "high_pressure" | "hpc" | "internal"
+        | "through" | "through_coolant" => Some("through_spindle".to_string()),
         "flood" | "external" => Some("flood".to_string()),
         "mist" | "mql" => Some("mist".to_string()),
         "air" | "air_blast" => Some("air".to_string()),

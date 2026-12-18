@@ -1042,11 +1042,19 @@ pub fn build_lathe_clearnc_ast(plan: &LatheClearncPlan) -> clearnc::ProgramAst {
                     tb.field("wiper", expr::bool(true));
                 }
             }
-            if let Some(mat) = &t.tool_material {
-                tb.field("material", expr::ident(mat));
+            if let Some(mat) = t
+                .tool_material
+                .as_deref()
+                .and_then(crate::clearnc_adapter::normalize_lathe_tool_material)
+            {
+                tb.field("material", expr::ident(&mat));
             }
-            if let Some(ct) = &t.coolant_type {
-                tb.field("coolant_type", expr::ident(ct));
+            if let Some(ct) = t
+                .coolant_type
+                .as_deref()
+                .and_then(crate::clearnc_adapter::normalize_lathe_coolant_type)
+            {
+                tb.field("coolant_type", expr::ident(&ct));
             }
             if let Some(m) = &t.mounting {
                 tb.field("mounting", expr::ident(m));
