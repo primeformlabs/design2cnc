@@ -724,11 +724,11 @@ pub fn _kept_toolpath(native: &Value, toolpath: &Value) -> Value {
     out.insert("face_selector".into(), get(native, "face_selector").clone());
     out.insert("coordinate_system".into(), get(&metadata, "coordinate_system").clone());
     out.insert("tool_axis".into(), get(&metadata, "tool_axis").clone());
-    // Preserve structured `metadata` (engagement ap_mm/ae_mm, pass, coolant, boundary, open_sides) instead of stripping it.
+    // Preserve structured `metadata` (engagement ap_mm/ae_mm, pass, coolant, boundary, islands, open_sides) instead of stripping it.
     let mut meta_out = JsonMap::new();
     for key in [
         "coordinate_system", "tool_axis", "engine", "engagement", "pass", "coolant",
-        "boundary", "open_sides", "z_top_point", "step_over_mm", "edge_break", "side_corners",
+        "boundary", "islands", "open_sides", "z_top_point", "step_over_mm", "edge_break", "side_corners",
     ] {
         if !get(&metadata, key).is_null() {
             meta_out.insert(key.into(), get(&metadata, key).clone());

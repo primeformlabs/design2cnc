@@ -4935,7 +4935,7 @@ impl MathematicalProgram {
                 let prism = &whole[0];
                 if let Ok(polys) = polygons(&prism.shape) {
                     if polys.len() == 1 {
-                        let hole_rings = interiors(&polys[0]).unwrap_or_default();
+                        if let Ok(hole_rings) = interiors(&polys[0]) {
                         let mut valid_islands: Vec<Vec<(f64, f64)>> = Vec::with_capacity(hole_rings.len());
                         let mut islands_ok = true;
                         for ring in &hole_rings {
@@ -5015,6 +5015,7 @@ impl MathematicalProgram {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }

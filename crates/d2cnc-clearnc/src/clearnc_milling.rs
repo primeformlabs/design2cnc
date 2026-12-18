@@ -5588,10 +5588,71 @@ fn lower_toolpath_to_ops(
                 .and_then(|p| p.get("strategy"))
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase());
-            let open_sides = params
+            let raw_open_sides = params
                 .and_then(|p| p.get("open_sides"))
                 .or_else(|| meta.and_then(|m| m.get("open_sides")))
                 .and_then(parse_open_sides_param);
+            // When `open_sides` is `"auto"` on a part-envelope boundary inset from raw stock by
+            // stock allowance (e.g. 105x105 part inside 109x109 stock, 2mm > ClearNC's 0.5mm
+            // auto-stock tolerance), resolve the exact open sides directly from where the planned
+            // cutting moves legally overhang past the boundary into open air.
+            let open_sides = match raw_open_sides.as_deref() {
+                Some("auto") => {
+                    if let Some(b_verts) = boundary.as_ref() {
+                        if let Some((bx0, bx1, by0, by1)) = contour_bounds_xy(b_verts) {
+                            let half_sx = ctx.stock_size_mm[0] * 0.5;
+                            let half_sy = ctx.stock_size_mm[1] * 0.5;
+                            let mut min_mx = f64::INFINITY;
+                            let mut max_mx = f64::NEG_INFINITY;
+                            let mut min_my = f64::INFINITY;
+                            let mut max_my = f64::NEG_INFINITY;
+                            for mv in &moves {
+                                if mv.kind != "rapid" && mv.kind != "dwell" {
+                                    min_mx = min_mx.min(mv.x);
+                                    max_mx = max_mx.max(mv.x);
+                                    min_my = min_my.min(mv.y);
+                                    max_my = max_my.max(mv.y);
+                                }
+                            }
+                            let over_neg_x = min_mx < bx0 - 0.5;
+                            let over_pos_x = max_mx > bx1 + 0.5;
+                            let over_neg_y = min_my < by0 - 0.5;
+                            let over_pos_y = max_my > by1 + 0.5;
+                            let needs_explicit = (over_neg_x && bx0 > -half_sx + 0.5)
+                                || (over_pos_x && bx1 < half_sx - 0.5)
+                                || (over_neg_y && by0 > -half_sy + 0.5)
+                                || (over_pos_y && by1 < half_sy - 0.5);
+                            if needs_explicit {
+                                let mut sides = Vec::new();
+                                if over_neg_x || bx0 <= -half_sx + 0.5 {
+                                    sides.push("-x");
+                                }
+                                if over_pos_x || bx1 >= half_sx - 0.5 {
+                                    sides.push("+x");
+                                }
+                                if over_neg_y || by0 <= -half_sy + 0.5 {
+                                    sides.push("-y");
+                                }
+                                if over_pos_y || by1 >= half_sy - 0.5 {
+                                    sides.push("+y");
+                                }
+                                if !sides.is_empty() {
+                                    Some(sides.join(","))
+                                } else {
+                                    raw_open_sides
+                                }
+                            } else {
+                                raw_open_sides
+                            }
+                        } else {
+                            raw_open_sides
+                        }
+                    } else {
+                        raw_open_sides
+                    }
+                }
+                _ => raw_open_sides,
+            };
             // When an open-sided single-band `level_rough` has an explicit CAD waste boundary
             // (e.g. ±X open L-bracket / sloped-gusset cavity or open stock around a raised boss),
             // lower to native `pocket` (`open_sides`) so ClearNC overhangs open stock edges cleanly,
@@ -15533,10 +15594,10 @@ mod tests {
                         "feed_mm_min": 1114.0,
                         "metadata": {
                             "boundary": [
-                                [-54.5, -54.5, 35.0],
-                                [54.5, -54.5, 35.0],
-                                [54.5, 54.5, 35.0],
-                                [-54.5, 54.5, 35.0]
+                                [-52.5, -52.5, 35.0],
+                                [52.5, -52.5, 35.0],
+                                [52.5, 52.5, 35.0],
+                                [-52.5, 52.5, 35.0]
                             ],
                             "islands": [[
                                 [25.0, 0.0, 35.0],
@@ -15551,7 +15612,8 @@ mod tests {
                         "moves": [
                             { "type": "rapid", "position": [-84.0, -84.0, 76.5] },
                             { "type": "feed", "position": [-84.0, -84.0, 35.0] },
-                            { "type": "feed", "position": [84.0, -84.0, 35.0] }
+                            { "type": "feed", "position": [84.0, -84.0, 35.0] },
+                            { "type": "feed", "position": [84.0, 84.0, 35.0] }
                         ]
                     }]
                 },
@@ -15613,7 +15675,7 @@ mod tests {
         assert!(src.contains("neck_dia: 31mm"), "indexable Ø32 cutter must emit relieved neck_dia:\n{src}");
         assert!(src.contains("pocket {"), "open level_rough with island must lower to native pocket:\n{src}");
         assert!(src.contains("islands:"), "native pocket must preserve island contour:\n{src}");
-        assert!(src.contains("open_sides: auto"), "native pocket must preserve open_sides: auto:\n{src}");
+        assert!(src.contains("open_sides: [\"-x\", \"+x\", \"-y\", \"+y\"]"), "inset part-envelope open roughing must resolve explicit open_sides:\n{src}");
         assert!(src.contains("profile_outside {"), "deep profile_contour with indexable tool must lower to native profile_outside:\n{src}");
         let val = clearnc::validate_source(&src);
         assert!(val.0.ok(), "generated ClearNC must pass validation:\n{}\n{src}", val.0.format_human());
