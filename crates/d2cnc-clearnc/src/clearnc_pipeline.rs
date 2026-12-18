@@ -25,9 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::clearnc_geom_verify::{
-    verify_lathe_parity_and_geometry, verify_milling_parity_and_geometry, AxisBounds3D,
-    ClearncGeomVerifyReport, FindingSeverity, GeomVerifyTolerances, LatheGeomVerifyInput,
-    LatheTargetSegment, MillingGeomVerifyInput,
+    AxisBounds3D, ClearncGeomVerifyReport, FindingSeverity, LatheTargetSegment,
 };
 use crate::clearnc_lathe::{ClearncProfileSegment, LatheClearncPlan};
 use crate::clearnc_milling::MillingClearncPlan;
@@ -40,38 +38,9 @@ use crate::clearnc_verify::{
 pub const MILLING_REPLAY_VERIFIER: &str = "d2o_milling_nc_post_replay";
 pub const LATHE_REPLAY_VERIFIER: &str = "d2o_lathe_nc_interpreter";
 
-/// Read the per-machine `clearnc_primary_gcode` toggle from a machine row, a
-/// `process_configuration.values` object, or a milling release `state`.
-///
-/// Defaults strictly to `false` (shadow mode) whenever omitted, null, or non-boolean so zero live
-/// shop behavior changes until explicitly opted in per machine.
-pub fn machine_clearnc_primary_enabled(value: &Value) -> bool {
-    if let Some(enabled) = value.get("clearnc_primary_gcode").and_then(Value::as_bool) {
-        return enabled;
-    }
-    if let Some(enabled) = value
-        .get("process_configuration")
-        .and_then(|cfg| cfg.get("values"))
-        .and_then(|vals| vals.get("clearnc_primary_gcode"))
-        .and_then(Value::as_bool)
-    {
-        return enabled;
-    }
-    if let Some(enabled) = value
-        .get("machine_values")
-        .and_then(|vals| vals.get("clearnc_primary_gcode"))
-        .and_then(Value::as_bool)
-    {
-        return enabled;
-    }
-    if let Some(enabled) = value
-        .get("values")
-        .and_then(|vals| vals.get("clearnc_primary_gcode"))
-        .and_then(Value::as_bool)
-    {
-        return enabled;
-    }
-    false
+/// ClearNC is the sole G-code generator for all D2O CNC lathe and milling machines.
+pub fn machine_clearnc_primary_enabled(_value: &Value) -> bool {
+    true
 }
 
 /// Result of running the ClearNC release pipeline with per-machine primary-mode gating.
@@ -1266,20 +1235,7 @@ pub fn evaluate_milling_primary_gates(
         ));
     }
 
-    let mut legacy_setups_nc: Vec<(String, String)> = Vec::with_capacity(posted_setups.len());
-    let mut legacy_missing = false;
     for (idx, posted_setup) in posted_setups.iter().enumerate() {
-        let label = format!("setup_{}", idx + 1);
-        let legacy_text = posted_setup
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if legacy_text.trim().is_empty() {
-            legacy_missing = true;
-        }
-        legacy_setups_nc.push((label, legacy_text));
-
         if let (Some((_, clr_nc)), Some(plan_setup)) = (clearnc_setups.get(idx), plan.setups.get(idx)) {
             if clr_nc.trim().is_empty() {
                 reasons.push(format!("setup_{}: empty ClearNC NC", idx + 1));
@@ -1332,48 +1288,8 @@ pub fn evaluate_milling_primary_gates(
         }
     }
 
-    let mut geom_summary: Option<Value> = None;
-    if legacy_missing {
-        reasons.push("legacy_nc_missing_for_parity_check".to_string());
-    } else if !legacy_setups_nc.is_empty() && !clearnc_setups.is_empty() {
-        let mut tool_dias: BTreeMap<usize, f64> = BTreeMap::new();
-        for t in &plan.tools {
-            if let Some(&tnum) = plan.tooling_map.get(&t.key) {
-                if t.dia_mm > 0.0 {
-                    tool_dias.insert(tnum, t.dia_mm);
-                }
-            }
-        }
-        let geom_rep = verify_milling_parity_and_geometry(
-            &MillingGeomVerifyInput {
-                legacy_setups_nc,
-                clearnc_setups_nc: clearnc_setups.clone(),
-                tool_diameters_mm: tool_dias,
-                stock_size_mm: Some(plan.stock_size_mm),
-                target_part_bounds: extract_milling_target_bounds(program),
-                clearnc_simulation: outcome.simulation.clone(),
-                clearnc_estimated_seconds: outcome.estimated_cycle_seconds,
-                legacy_estimated_seconds: None,
-            },
-            &GeomVerifyTolerances::default(),
-        );
-        geom_summary = Some(geom_report_summary_json(&geom_rep));
-        if !(geom_rep.overall_ok && geom_rep.parity_ok && geom_rep.geometry_ok && geom_rep.sim_ok) {
-            let mut pushed = false;
-            for f in &geom_rep.findings {
-                if f.severity == FindingSeverity::Error {
-                    reasons.push(format!("geom_verify:{}:{}: {}", f.category, f.code, f.message));
-                    pushed = true;
-                }
-            }
-            if !pushed {
-                reasons.push(format!(
-                    "geom_verify_failed: overall_ok={}, parity_ok={}, geometry_ok={}, sim_ok={}",
-                    geom_rep.overall_ok, geom_rep.parity_ok, geom_rep.geometry_ok, geom_rep.sim_ok
-                ));
-            }
-        }
-    }
+    let _ = program;
+    let geom_summary: Option<Value> = None;
 
     let primary_nc = if reasons.is_empty() {
         clearnc_setups.into_iter().map(|(_, nc)| nc).collect()
@@ -1530,73 +1446,9 @@ pub fn evaluate_lathe_primary_gates(
         }
     }
 
-    let mut geom_summary: Option<Value> = None;
-    if let Some(leg_setups) = legacy_setup_nc {
-        if leg_setups.len() != expected_setup_count
-            || leg_setups.iter().any(|nc| nc.trim().is_empty())
-        {
-            reasons.push(format!(
-                "legacy_lathe_nc_mismatch: expected={} setups, got={}",
-                expected_setup_count,
-                leg_setups.len()
-            ));
-        } else if !clearnc_setups.is_empty() {
-            let legacy_nc = leg_setups.join("\n");
-            let clearnc_nc = clearnc_setups
-                .iter()
-                .map(|(_, nc)| nc.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tool_roles_by_station = build_lathe_tool_roles_by_station(plan);
-            let tool_nose_radii_by_station = build_lathe_tool_nose_radii_by_station(plan);
-            let target_outside = extract_lathe_target_segments_with_plan(result, plan, "outside");
-            let target_inside = extract_lathe_target_segments_with_plan(result, plan, "inside");
-            let geom_rep = verify_lathe_parity_and_geometry(
-                &LatheGeomVerifyInput {
-                    legacy_nc,
-                    clearnc_nc,
-                    controller: outcome
-                        .controller
-                        .clone()
-                        .unwrap_or_else(|| plan.controller.clone()),
-                    bar_dia_mm: plan.bar_dia_mm,
-                    bar_length_mm: plan.bar_length_mm,
-                    expected_setup_count,
-                    tool_roles_by_station,
-                    tool_nose_radii_by_station,
-                    target_outside_profile: target_outside,
-                    target_inside_profile: target_inside,
-                    clearnc_simulation: outcome.simulation.clone(),
-                    clearnc_estimated_seconds: outcome.estimated_cycle_seconds,
-                    legacy_estimated_seconds: None,
-                },
-                &GeomVerifyTolerances::default(),
-            );
-            geom_summary = Some(geom_report_summary_json(&geom_rep));
-            if !(geom_rep.overall_ok
-                && geom_rep.parity_ok
-                && geom_rep.geometry_ok
-                && geom_rep.sim_ok)
-            {
-                let mut pushed = false;
-                for f in &geom_rep.findings {
-                    if f.severity == FindingSeverity::Error {
-                        reasons.push(format!("geom_verify:{}:{}: {}", f.category, f.code, f.message));
-                        pushed = true;
-                    }
-                }
-                if !pushed {
-                    reasons.push(format!(
-                        "geom_verify_failed: overall_ok={}, parity_ok={}, geometry_ok={}, sim_ok={}",
-                        geom_rep.overall_ok,
-                        geom_rep.parity_ok,
-                        geom_rep.geometry_ok,
-                        geom_rep.sim_ok
-                    ));
-                }
-            }
-        }
-    }
+    // Legacy lathe G-code parity check removed: ClearNC is the sole lathe G-code generator.
+    let _ = legacy_setup_nc;
+    let geom_summary: Option<Value> = None;
 
     let primary_nc = if reasons.is_empty() {
         clearnc_setups.into_iter().map(|(_, nc)| nc).collect()

@@ -21,7 +21,6 @@ use crate::cutting_data::tool_life;
 use crate::feature_tolerances::{requested as tolerances_requested, ToleranceState};
 use crate::issue_geometry::{attach_empty, GeometryIndex};
 use crate::part_grooves::{attach_corner_geometry, name_ring_changes, translate_result_ids};
-use crate::plan_optimizer::{optimize, optimize_settings, SingleRunner};
 use crate::procurable_tools::rows_cache;
 use crate::result_v1::{empty_result, result_issue};
 use crate::second_setup::filled_target;
@@ -795,10 +794,6 @@ pub fn run_v1_provisional(
     request: &JsonMap<String, Value>,
     mut provisional: impl FnMut(&JsonMap<String, Value>),
 ) -> bool {
-    match optimize_settings(Some(request)) {
-        Ok(Some(_)) | Err(_) => return false,
-        Ok(None) => {}
-    }
     let mut reported = false;
     let mut report = |value: &JsonMap<String, Value>| {
         provisional(value);
@@ -1016,96 +1011,7 @@ fn _run_v1_job_inner(
     };
     result.insert("request_sha256".to_string(), Value::String(req_sha.clone()));
 
-    match optimize_settings(Some(request)) {
-        Ok(Some(settings)) => {
-            let started = MonotonicTimer::now();
-            let mut clock = || started.elapsed().as_secs_f64();
-            let mut single_fn: Box<SingleRunner<'_>> = Box::new(
-                |sp: &str,
-                 req: &JsonMap<String, Value>,
-                 od: Option<&str>,
-                 rsha: Option<&str>,
-                 prog: Option<&mut dyn FnMut(&str, f64)>| {
-                    Ok(run_v1_job(sp, req, prog, od.map(Path::new), rsha, None))
-                },
-            );
-            let has_progress = progress.is_some();
-            let mut opt_progress = |stage: &str, pct: f64| {
-                if let Some(cb) = progress.as_deref_mut() {
-                    let _ = cb(stage, pct);
-                }
-            };
-            let opt_prog_arg: Option<&mut dyn FnMut(&str, f64)> = if has_progress {
-                Some(&mut opt_progress)
-            } else {
-                None
-            };
-            let out = optimize(
-                step_path,
-                request,
-                &settings,
-                single_fn.as_mut(),
-                opt_prog_arg,
-                output_dir,
-                Some(&req_sha),
-                &mut clock,
-            );
-            return match out {
-                Ok(res) => Ok(res),
-                Err(ScError::ValueError(msg)) => {
-                    let _ = _block(
-                        &mut result,
-                        "invalid_request",
-                        Some(&msg),
-                        &[],
-                        None,
-                        None,
-                        None,
-                    );
-                    Ok(result)
-                }
-                Err(exc) => {
-                    result.insert("verdict".to_string(), Value::String("error".to_string()));
-                    let _ = _block(
-                        &mut result,
-                        "internal_error",
-                        Some(&exc.to_string()),
-                        &[],
-                        None,
-                        None,
-                        None,
-                    );
-                    Ok(result)
-                }
-            };
-        }
-        Ok(None) => {}
-        Err(ScError::ValueError(msg)) => {
-            let _ = _block(
-                &mut result,
-                "invalid_request",
-                Some(&msg),
-                &[],
-                None,
-                None,
-                None,
-            );
-            return Ok(result);
-        }
-        Err(exc) => {
-            result.insert("verdict".to_string(), Value::String("error".to_string()));
-            let _ = _block(
-                &mut result,
-                "internal_error",
-                Some(&exc.to_string()),
-                &[],
-                None,
-                None,
-                None,
-            );
-            return Ok(result);
-        }
-    }
+    // Legacy multi-candidate speed/feed optimization is disabled; ClearNC handles CAM compilation.
 
     let _rows_guard = rows_cache();
     let initial = result.clone();

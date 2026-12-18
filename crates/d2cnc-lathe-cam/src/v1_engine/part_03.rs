@@ -2699,7 +2699,7 @@ pub fn _fast_quote_eligible(
         .and_then(|v| v.as_object())
         .and_then(|c| c.get("purpose"))
         .and_then(|v| v.as_str());
-    if purpose != Some("quote") {
+    if !matches!(purpose, Some("quote" | "production")) {
         return false;
     }
     let stock = common_request.get("stock").and_then(|v| v.as_object());

@@ -5893,6 +5893,91 @@ pub fn _run(
                         .is_some_and(|a| !a.is_empty())
                 {
                     _setup_figures(result);
+                    let is_production = request
+                        .get("client_ref")
+                        .and_then(Value::as_object)
+                        .and_then(|c| c.get("purpose"))
+                        .and_then(Value::as_str)
+                        == Some("production");
+                    if is_production
+                        && result
+                            .get("programs")
+                            .and_then(Value::as_array)
+                            .is_none_or(|a| a.is_empty())
+                    {
+                        let setups_snap: Vec<JsonMap<String, Value>> = result
+                            .get("setups")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_object().cloned())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let ops_snap: Vec<JsonMap<String, Value>> = result
+                            .get("operations")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_object().cloned())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let dialect = machine
+                            .get("controller")
+                            .and_then(Value::as_object)
+                            .and_then(|c| c.get("post_id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("syntec_22ta_lathe")
+                            .to_string();
+                        let machine_id_val = machine.get("machine_id").cloned();
+                        let spindle_dir = machine
+                            .get("layout")
+                            .and_then(Value::as_object)
+                            .and_then(|l| l.get("turning_spindle_direction"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("M03")
+                            .to_string();
+                        for (idx, setup) in setups_snap.iter().enumerate() {
+                            let sid = setup
+                                .get("setup_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(if idx == 0 { "turning" } else { "second_setup" })
+                                .to_string();
+                            let prog_num = prog_range[0] + idx as i64;
+                            if let Ok(name) = syntec_file_name(prog_num) {
+                                let op_ids: Vec<Value> = ops_snap
+                                    .iter()
+                                    .filter(|op| {
+                                        op.get("setup_id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("turning")
+                                            == sid
+                                    })
+                                    .filter_map(|op| op.get("op_id").cloned())
+                                    .collect();
+                                let mut prog_row = JsonMap::new();
+                                prog_row.insert("setup_id".to_string(), Value::String(sid));
+                                prog_row.insert("file".to_string(), Value::String(name));
+                                prog_row.insert("program_number".to_string(), Value::from(prog_num));
+                                prog_row.insert("dialect".to_string(), Value::String(dialect.clone()));
+                                prog_row.insert("generator".to_string(), Value::String("clearnc".to_string()));
+                                if let Some(mid) = &machine_id_val {
+                                    if !mid.is_null() {
+                                        prog_row.insert("machine_id".to_string(), mid.clone());
+                                    }
+                                }
+                                prog_row.insert("operation_ids".to_string(), Value::Array(op_ids));
+                                prog_row.insert("manual_stage_boundary".to_string(), Value::Bool(idx > 0));
+                                prog_row.insert("path_reference".to_string(), Value::String(PATH_REFERENCE.to_string()));
+                                prog_row.insert("compensation".to_string(), Value::String(COMPENSATION.to_string()));
+                                prog_row.insert("spindle_direction".to_string(), Value::String(spindle_dir.clone()));
+                                prog_row.insert("initial_spindle_direction".to_string(), Value::String("stopped".to_string()));
+                                push_json_array_item(result, "programs", Value::Object(prog_row));
+                            }
+                        }
+                    }
                 }
                 if let Some(slot) = tolerance_out.as_deref_mut() {
                     *slot = state;
