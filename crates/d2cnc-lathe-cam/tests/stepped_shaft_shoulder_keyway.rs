@@ -258,6 +258,57 @@ fn stepped_shaft_with_shoulder_flush_keyways_preserves_all_od_steps() {
             "turning section_profile.outside missing Ø{expected_d} mm step: got {prof_dias:?}"
         );
     }
+
+    // Exact production PT-003586 configuration: exact 30mm as-supplied bar (`radial_allowance_mm: 0.0`),
+    // tailstock centre hole kept, AND DIN 509 relief groove selected on the Ø19/Ø25 shoulder.
+    // Setup 1's relief groove must carry into `setup1_target` so Setup 2 verifies with 0 uncut stock.
+    let mut relief_req = request.clone();
+    relief_req.insert(
+        "corner_choices".to_string(),
+        serde_json::json!([
+            { "choice": "relief_groove", "feature_id": "profile:section:0:7" }
+        ]),
+    );
+    if let Some(Value::Object(opts)) = relief_req.get_mut("options") {
+        opts.insert("radial_allowance_mm".to_string(), Value::from(0.0));
+        opts.insert("standard_reliefs".to_string(), Value::Bool(true));
+        opts.insert("standard_centre_holes".to_string(), Value::Bool(true));
+    }
+    let relief_res = run_v1_job(&step_str, &relief_req, None, None, None, None);
+    let relief_blockers = relief_res
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let relief_codes: Vec<&str> = relief_blockers
+        .iter()
+        .filter_map(|b| b.get("code").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        relief_codes,
+        vec!["milling_handoff_pending"],
+        "2-setup shaft with tailstock + Setup 1 relief groove must verify cleanly in Setup 2, got blockers={relief_blockers:?}"
+    );
+    let has_relief_change = relief_res
+        .get("part_changes")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("relief_groove"))
+        });
+    assert!(
+        has_relief_change,
+        "test must actually exercise a Setup 1 DIN 509 relief groove: part_changes={:?}",
+        relief_res.get("part_changes")
+    );
+    let relief_setups = relief_res
+        .get("setups")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        relief_setups, 2,
+        "2-setup shaft with Setup 1 relief groove must emit both Op 1 and Op 2 setups"
+    );
 }
 
 #[test]

@@ -2409,6 +2409,9 @@ pub fn _run(
             sp.geometry = geometry.clone();
             sp.section = section.clone();
             sp.features = features.clone();
+            if sp.setup1_target.is_some() {
+                sp.setup1_target = Some((geometry.clone(), section.clone()));
+            }
             sp.part_changes.extend(part_grooves.iter().cloned());
             if !grooved.is_empty() {
                 let fg = sp.final_geometry.as_ref().unwrap();
