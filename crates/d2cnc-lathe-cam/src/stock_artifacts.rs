@@ -1,7 +1,9 @@
 //! Content-addressed, verified B-rep stock artifacts for common StockRef records.
 //! Ported 1:1 from `lathe_cam/stock_artifacts.py`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use sc_occ::BRepCheck::BRepCheck_Analyzer;
 use sc_occ::BRepTools::breptools;
@@ -14,6 +16,7 @@ use crate::meridian_replay::{remember_read, remember_text};
 #[derive(Debug, Clone)]
 pub struct StockArtifacts {
     pub directory: PathBuf,
+    cache: Arc<Mutex<HashMap<String, TopoDS_Shape>>>,
 }
 
 impl StockArtifacts {
@@ -24,6 +27,7 @@ impl StockArtifacts {
         let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         Ok(Self {
             directory: resolved,
+            cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -67,6 +71,9 @@ impl StockArtifacts {
         } else {
             crate::work_dir::fs_write(&path, raw)?;
         }
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(sha.clone(), shape.clone());
+        }
         Ok(StockRef {
             stock_id: stock_id.to_string(),
             representation: representation.to_string(),
@@ -98,6 +105,11 @@ impl StockArtifacts {
                 "stale or corrupt stock artifact".to_string(),
             ));
         }
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(cached) = guard.get(sha_str) {
+                return Ok(cached.clone());
+            }
+        }
         let text = String::from_utf8(raw)
             .map_err(|e| ScError::ValueError(format!("invalid UTF-8 stock artifact: {e}")))?;
         let shape = breptools::ReadFromString(&text)
@@ -111,6 +123,9 @@ impl StockArtifacts {
         }
         if let Some(sha) = r#ref.identity_sha256.as_deref() {
             remember_read(&shape, sha);
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.insert(sha.to_string(), shape.clone());
+            }
         }
         Ok(shape)
     }

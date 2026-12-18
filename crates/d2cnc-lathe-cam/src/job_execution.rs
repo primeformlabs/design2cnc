@@ -262,6 +262,7 @@ pub fn execute_operation(
     };
 
     // A caller-supplied backend cannot bypass the representation restriction.
+    let mut incoming_shape_cache: Option<TopoDS_Shape> = None;
     let result = if !issues.is_empty() {
         let mut report = JsonMap::new();
         report.insert("ok".to_string(), Value::Bool(false));
@@ -282,7 +283,7 @@ pub fn execute_operation(
         }
     } else {
         let incoming_shape = artifacts.get(&stock)?;
-        if let Some(backend) = replay_backend {
+        let out = if let Some(backend) = replay_backend {
             backend(stream, &incoming_shape, &tools, protected, fixtures)?
         } else {
             let rr = replay(stream, &incoming_shape, &tools, protected, fixtures, false);
@@ -292,7 +293,9 @@ pub fn execute_operation(
                 all_components_shape: None,
                 discarded_shapes: Vec::new(),
             }
-        }
+        };
+        incoming_shape_cache = Some(incoming_shape);
+        out
     };
 
     let mut record = JsonMap::new();
@@ -383,7 +386,10 @@ pub fn execute_operation(
         });
     }
 
-    let mut original_stock = artifacts.get(&stock)?;
+    let mut original_stock = match incoming_shape_cache {
+        Some(sh) => sh,
+        None => artifacts.get(&stock)?,
+    };
     let out_shape = result
         .shape
         .as_ref()

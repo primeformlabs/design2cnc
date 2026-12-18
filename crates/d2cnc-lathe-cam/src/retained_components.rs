@@ -60,7 +60,17 @@ pub fn select_component(
             scrap.push(p);
         }
     }
-    Ok((kept.unwrap(), scrap))
+    let kept = kept.unwrap();
+    let _ = crate::meridian_replay::register_retained_component(
+        shape,
+        &kept,
+        (
+            point[0].as_f64().unwrap(),
+            point[1].as_f64().unwrap(),
+            point[2].as_f64().unwrap(),
+        ),
+    );
+    Ok((kept, scrap))
 }
 
 // py: lathe_cam/retained_components.py::with_separation @ 8a1366b244e4

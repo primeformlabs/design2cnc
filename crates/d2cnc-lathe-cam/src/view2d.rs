@@ -192,6 +192,58 @@ pub fn _chain(polylines: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<Vec<[f64; 2]>>
 
 // py: lathe_cam/view2d.py::shape_section @ bdb5f76cae7c
 pub fn shape_section(shape: &TopoDS_Shape, deflection: f64) -> Vec<Vec<[f64; 2]>> {
+    // Fast exact path for registered revolved stock: the X = 0 cross-section is the
+    // registered (Z, R) meridian section mirrored across R = 0 (omitting axis segments).
+    if let Some(sec) = crate::meridian_replay::stock_section_of(
+        Some(shape),
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0),
+    ) {
+        if let Ok(mut explorer) = TopExp_Explorer::new(&sec, TopAbs_EDGE) {
+            let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
+            while explorer.More() {
+                let cur = explorer.Current();
+                explorer.Next();
+                let Ok(cur_shape) = cur else { continue };
+                let Ok(edge) = topods::Edge(&cur_shape) else {
+                    continue;
+                };
+                let Ok(curve) = BRepAdaptor_Curve::new(&edge) else {
+                    continue;
+                };
+                let Ok(sampler) = GCPnts_QuasiUniformDeflection::new(&curve, deflection) else {
+                    continue;
+                };
+                if !sampler.IsDone() {
+                    continue;
+                }
+                let mut pos: Vec<[f64; 2]> = Vec::new();
+                for i in 1..=sampler.NbPoints() {
+                    let Ok(p) = sampler.Value(i) else { continue };
+                    let pz = py_round(p.X(), 4);
+                    let pr = py_round(p.Y(), 4);
+                    let point = [pz, pr];
+                    if pos.last().is_none_or(|&prev| prev != point) {
+                        pos.push(point);
+                    }
+                }
+                if pos.len() < 2 {
+                    continue;
+                }
+                // Skip axis segments (r == 0 along the entire edge) so upper and lower halves
+                // chain across the spindle axis just like a 3D X = 0 section slice.
+                if pos.iter().all(|&[_, r]| r.abs() <= 1e-4) {
+                    continue;
+                }
+                let neg: Vec<[f64; 2]> = pos.iter().rev().map(|&[z, r]| [z, -r]).collect();
+                lines.push(pos);
+                lines.push(neg);
+            }
+            if !lines.is_empty() {
+                return _chain(&lines, 1e-4);
+            }
+        }
+    }
     // The loops of the section of `shape` by the plane X = 0, as lists of [z, y] (signed radius).
     let Ok(x_dir) = gp_Dir::new(1.0, 0.0, 0.0) else {
         return Vec::new();

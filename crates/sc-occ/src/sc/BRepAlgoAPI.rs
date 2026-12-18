@@ -47,6 +47,7 @@ struct BooleanEngine {
     tools: Vec<TopoDS_Shape>,
     non_destructive: bool,
     run_parallel: bool,
+    built: bool,
     done: bool,
     errors: Vec<String>,
     warnings: Vec<String>,
@@ -61,6 +62,7 @@ impl BooleanEngine {
             tools: Vec::new(),
             non_destructive: true,
             run_parallel: false,
+            built: false,
             done: false,
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -70,15 +72,30 @@ impl BooleanEngine {
 
     fn set_arguments(&mut self, list: &TopTools_ListOfShape) {
         self.args = list.as_slice().to_vec();
+        self.built = false;
         self.done = false;
     }
 
     fn set_tools(&mut self, list: &TopTools_ListOfShape) {
         self.tools = list.as_slice().to_vec();
+        self.built = false;
         self.done = false;
     }
 
     fn build(&mut self) -> OccResult<()> {
+        if self.built {
+            return if self.done {
+                Ok(())
+            } else {
+                Err(OccError::Runtime(
+                    self.errors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "BRepAlgoAPI: operation failed".into()),
+                ))
+            };
+        }
+        self.built = true;
         #[cfg(not(feature = "solid-modeling"))]
         {
             self.done = false;
@@ -264,6 +281,12 @@ fn run_sheet_boolean(
         };
     }
     for t in tools {
+        if op == BooleanOp::Subtract && aabb_disjoint(&acc, &t) {
+            continue;
+        }
+        if op == BooleanOp::Intersect && aabb_disjoint(&acc, &t) {
+            return Ok(None);
+        }
         match boolean2d_or_3d(acc, t, op) {
             Ok(Some(next)) => acc = next,
             Ok(None) => return Ok(None),
@@ -517,11 +540,19 @@ fn intersect_face_collections(
                 if let (Ok(ba), Ok(bb)) =
                     (shape_to_solidcore_body(fa), shape_to_solidcore_body(fb))
                 {
-                    if let Ok(Some(inter)) = boolean2d(ba, bb, BooleanOp::Intersect) {
-                        if let Ok(sh) = body_to_boolean_result_shape(inter, true) {
-                            out_faces.push(sh);
+                    match boolean2d(ba, bb, BooleanOp::Intersect) {
+                        Ok(Some(inter)) => {
+                            if let Ok(sh) = body_to_boolean_result_shape(inter, true) {
+                                out_faces.push(sh);
+                                continue;
+                            }
+                        }
+                        Ok(None) => {
+                            // Exact 2D coplanar boolean proved the two planar faces are disjoint;
+                            // do not fall through to the 50-point sampling fallback.
                             continue;
                         }
+                        Err(_) => {}
                     }
                 }
             } else {

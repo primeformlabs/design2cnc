@@ -428,20 +428,23 @@ where
             return Ok(());
         }
         let stock_check = compare_shapes(planned_stock, &replayed_shape)?;
-        let target_check = compare_shapes(original, &replayed_shape)?;
         // A preparatory stage must agree with planned stock and preserve the
-        // original target. Retained excess remains the whole-program obligation.
-        let target_ok = if require_complete_part {
-            target_check.get("ok") == Some(&Value::Bool(true))
+        // original target (already enforced as the protected guard during replay).
+        // Comparing against the full target solid is only required for whole-part checks.
+        let target_check = if require_complete_part {
+            Some(compare_shapes(original, &replayed_shape)?)
         } else {
-            replayed_ok
+            None
+        };
+        let target_ok = match &target_check {
+            Some(check) => check.get("ok") == Some(&Value::Bool(true)),
+            None => replayed_ok,
         };
         let ok = stock_check.get("ok") == Some(&Value::Bool(true)) && target_ok;
         result.insert("stock_agreement".to_string(), Value::Object(stock_check));
-        result.insert(
-            "original_comparison".to_string(),
-            Value::Object(target_check),
-        );
+        if let Some(check) = target_check {
+            result.insert("original_comparison".to_string(), Value::Object(check));
+        }
         result.insert("ok".to_string(), Value::Bool(ok));
         result.insert(
             "scope".to_string(),

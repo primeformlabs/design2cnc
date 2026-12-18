@@ -632,6 +632,22 @@ pub fn _initial_stock(spec: &JsonMap<String, Value>) -> ScResult<(TopoDS_Shape, 
                 .Shape()
                 .map_err(|e| ScError::custom("OccError", e.to_string()))?;
             shape = boolean("cut", &shape, &opening)?;
+            if let Ok(sec) = crate::teaching_replay::face(&[
+                (a, inner),
+                (step, inner),
+                (step, 0.0),
+                (b, 0.0),
+                (b, r),
+                (a, r),
+            ]) {
+                let _ = meridian_register(
+                    &shape,
+                    &sec,
+                    (0.0, 0.0, 0.0),
+                    (0.0, 0.0, 1.0),
+                    "stock",
+                );
+            }
         }
         return Ok((shape, "brep_3d"));
     }

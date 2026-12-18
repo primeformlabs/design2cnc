@@ -356,6 +356,59 @@ fn stepped_shaft_with_shoulder_flush_keyways_preserves_all_od_steps() {
         fixed31_setups, 2,
         "tight Ø31mm fixed bar in SS 304 must emit both Op 1 and Op 2 setups"
     );
+
+    // Production-mode verification (full 2-setup replay + parting separation + Setup 2 flip +
+    // independent NC replay): must stay on the 2D meridian fast path and complete well under
+    // the 180s worker timeout rather than falling back to per-move 3D solid booleans in Setup 2.
+    let mut prod_req = fixed31_req.clone();
+    prod_req.insert(
+        "client_ref".to_string(),
+        serde_json::json!({ "purpose": "production" }),
+    );
+    let t0 = std::time::Instant::now();
+    let step_for_thread = step_str.clone();
+    let prod_res = std::thread::Builder::new()
+        .name("prod-fixed31-2setup".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_v1_job(&step_for_thread, &prod_req, None, None, None, None))
+        .expect("spawn production-mode test thread")
+        .join()
+        .expect("join production-mode test thread");
+    let prod_elapsed = t0.elapsed().as_secs_f64();
+    let stats = d2cnc_lathe_cam::meridian_replay::stats_snapshot();
+    let prod_blockers = prod_res
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prod_codes: Vec<&str> = prod_blockers
+        .iter()
+        .filter_map(|b| b.get("code").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        prod_codes,
+        vec!["milling_handoff_pending"],
+        "production-mode tight Ø31mm fixed bar in SS 304 must verify cleanly through parting + Setup 2 + independent NC replay, got blockers={prod_blockers:?}"
+    );
+    let prod_setups = prod_res
+        .get("setups")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        prod_setups, 2,
+        "production-mode tight Ø31mm fixed bar must emit both Op 1 and Op 2 setups"
+    );
+    assert_eq!(
+        stats.get("no_section").and_then(Value::as_i64).unwrap_or(0),
+        0,
+        "production 2-setup parting + flip must keep 2D meridian section across Setup 2 (no 3D fallback), stats={stats:?}"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        prod_elapsed < 120.0,
+        "production-mode 2-setup verification took {prod_elapsed:.2}s (expected < 120s; stats={stats:?})"
+    );
+    let _ = prod_elapsed;
 }
 
 #[test]

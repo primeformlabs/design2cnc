@@ -10,11 +10,12 @@ use crate::cam_contracts::StockRef;
 use crate::cam_resources::{identity, MotionPoint, MotionStream, ToolContract};
 use crate::cutter_geometry::{build_cutting_body, build_noncutting_bodies};
 use crate::material_regions::revolve_section;
+use crate::meridian_replay;
 use crate::milling_sweep::{boolean, volume};
 use crate::region_replay::sweep_polygon;
 use crate::stock_artifacts::StockArtifacts;
 use crate::tooling::known;
-use crate::turning_solid_replay::holder_occupancy;
+use crate::turning_solid_replay::{holder_occupancy, holder_section};
 use crate::turning_strategies::cutting_polygon;
 
 pub type SpindleFrame = ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64));
@@ -151,6 +152,46 @@ pub fn endpoint_bodies(
         );
     }
     Ok(shapes)
+}
+
+fn endpoint_sections(
+    point: &MotionPoint,
+    tool: &ToolContract,
+    spindle: Option<SpindleFrame>,
+) -> ScResult<Option<Vec<TopoDS_Shape>>> {
+    let keys: Vec<&str> = point.linear_mm.keys().map(String::as_str).collect();
+    if !(keys.len() == 2 && point.linear_mm.contains_key("R") && point.linear_mm.contains_key("Z")) {
+        return Ok(None);
+    }
+    if spindle.is_none() {
+        return Ok(None);
+    }
+    let Some(pz) = point.linear_mm.get("Z").copied().flatten() else {
+        return Ok(None);
+    };
+    let Some(pr) = point.linear_mm.get("R").copied().flatten() else {
+        return Ok(None);
+    };
+    let p = (pz, pr);
+    let holder = tool.noncutting.parameters.get("holder_zr_mm");
+    if !known(holder) {
+        return Ok(None);
+    }
+    let polygon = cutting_polygon(tool)?;
+    let crosses_axis = polygon
+        .iter()
+        .map(|&(_z, r)| r + p.1)
+        .fold(f64::INFINITY, f64::min)
+        < 0.0;
+    let role = tool.role.as_deref().unwrap_or("");
+    let cutter_sec = if matches!(role, "bore" | "groove_internal") && crosses_axis {
+        holder_section(&polygon, p, p)?
+    } else {
+        sweep_polygon(&polygon, p, p, None)?
+    };
+    let holder_poly = parse_poly_pairs(&holder.unwrap().value)?;
+    let holder_sec = holder_section(&holder_poly, p, p)?;
+    Ok(Some(vec![cutter_sec, holder_sec]))
 }
 
 // py: lathe_cam/setup_transition.py::verify_manual_transition @ fd1c8fb416d5
@@ -312,16 +353,45 @@ pub fn verify_manual_transition(
             }
         };
 
-        if volume(enclosure)?.0 <= 1e-6 {
+        let meridian_enc = if meridian_replay::enabled() {
+            spindle.and_then(|(origin, sp_axis, _)| {
+                meridian_replay::section_of(Some(enclosure), origin, sp_axis)
+                    .map(|sec| (sec, origin, sp_axis))
+            })
+        } else {
+            None
+        };
+        let meridian_stock = meridian_enc
+            .as_ref()
+            .and_then(|(_, origin, sp_axis)| meridian_replay::section_of(Some(&stock), *origin, *sp_axis));
+
+        let enc_nonempty_2d = meridian_enc
+            .as_ref()
+            .and_then(|(sec, _, _)| meridian_replay::revolved_volume(sec).ok())
+            .is_some_and(|v| v > 1e-6);
+        if !enc_nonempty_2d && volume(enclosure)?.0 <= 1e-6 {
             return Err(ScError::ValueError("empty transfer enclosure".to_string()));
         }
-        if !negligible(&boolean("common", enclosure, &stock)?)? {
+        let enc_stock_disjoint_2d = meridian_enc
+            .as_ref()
+            .zip(meridian_stock.as_ref())
+            .is_some_and(|((enc_sec, _, _), stock_sec)| {
+                meridian_replay::section_disjoint(enc_sec, stock_sec)
+            });
+        if !enc_stock_disjoint_2d && !negligible(&boolean("common", enclosure, &stock)?)? {
             return Err(ScError::ValueError(
                 "transfer envelope intersects stock or fixture".to_string(),
             ));
         }
         for obstacle in fixtures {
-            if !negligible(&boolean("common", enclosure, obstacle)?)? {
+            let disjoint_2d = meridian_enc
+                .as_ref()
+                .and_then(|(enc_sec, origin, sp_axis)| {
+                    meridian_replay::section_of(Some(obstacle), *origin, *sp_axis)
+                        .map(|obs_sec| meridian_replay::section_disjoint(enc_sec, &obs_sec))
+                })
+                .unwrap_or(false);
+            if !disjoint_2d && !negligible(&boolean("common", enclosure, obstacle)?)? {
                 return Err(ScError::ValueError(
                     "transfer envelope intersects stock or fixture".to_string(),
                 ));
@@ -337,6 +407,17 @@ pub fn verify_manual_transition(
             let tool = tools
                 .get(tool_id)
                 .ok_or_else(|| ScError::KeyError(tool_id.to_string()))?;
+            if let Some((ref enc_sec, _, _)) = meridian_enc {
+                if let Ok(Some(secs)) = endpoint_sections(pt, tool, spindle) {
+                    if !secs.is_empty()
+                        && secs
+                            .iter()
+                            .all(|s| meridian_replay::section_contained(s, enc_sec))
+                    {
+                        continue;
+                    }
+                }
+            }
             let tool_axis = axes.and_then(|m| m.get(tool_id).copied());
             for body in endpoint_bodies(pt, tool, tool_axis, spindle)? {
                 if !contained(&body, enclosure)? {

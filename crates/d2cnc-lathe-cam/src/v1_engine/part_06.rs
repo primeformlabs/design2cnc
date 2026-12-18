@@ -7162,11 +7162,21 @@ pub fn _run(
                 return Ok(());
             }
 
-            let all_volume =
-                val_f64(measure_volume(Some(all_comp_shape))?.get("abs_mm3")).unwrap_or(0.0);
+            let all_volume = match crate::meridian_replay::stock_volume(all_comp_shape) {
+                Some(v) => v,
+                None => val_f64(measure_volume(Some(all_comp_shape))?.get("abs_mm3")).unwrap_or(0.0),
+            };
             removed_mm3 += (carried_volume - all_volume).max(0.0);
+            let same_shape = all_comp_shape.IsSame(&replayed_shape);
             carry = replayed_shape;
-            carried_volume = val_f64(measure_volume(Some(&carry))?.get("abs_mm3")).unwrap_or(0.0);
+            carried_volume = if same_shape {
+                all_volume
+            } else {
+                match crate::meridian_replay::stock_volume(&carry) {
+                    Some(v) => v,
+                    None => val_f64(measure_volume(Some(&carry))?.get("abs_mm3")).unwrap_or(0.0),
+                }
+            };
             let sid = stage.get("stage_id").and_then(|v| v.as_str()).unwrap_or("");
             let sref = nc_store.put(
                 Some(&carry),

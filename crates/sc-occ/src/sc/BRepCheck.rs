@@ -23,19 +23,21 @@ impl BRepCheck_Analyzer {
         let valid = match &shape.kind {
             ShapeKind::Null => false,
             ShapeKind::Solid { body, .. } | ShapeKind::Shell { body, .. } => {
-                if body.brep.faces.is_empty() {
-                    false
-                } else if let Ok((kbody, _)) = body.body_and_order() {
-                    let mut b = kbody.kernel();
-                    match Kernel::default()
-                        .with_sampled_trim_raise(|k| check_brep(k, &mut b, CheckLevel::Level0))
-                    {
-                        Ok(res) => res.pointers.is_passed() && res.assert_valid != Some(false),
-                        Err(_) => false,
+                *body.checked_valid.get_or_init(|| {
+                    if body.brep.faces.is_empty() {
+                        false
+                    } else if let Ok((kbody, _)) = body.body_and_order() {
+                        let mut b = kbody.kernel();
+                        match Kernel::default()
+                            .with_sampled_trim_raise(|k| check_brep(k, &mut b, CheckLevel::Level0))
+                        {
+                            Ok(res) => res.pointers.is_passed() && res.assert_valid != Some(false),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
                     }
-                } else {
-                    false
-                }
+                })
             }
             ShapeKind::Compound { children, .. } => {
                 !children.is_empty()

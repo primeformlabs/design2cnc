@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::sync::{LazyLock, Mutex};
 
+use sc_occ::BRepAdaptor::BRepAdaptor_Curve;
 use sc_occ::BRepAlgoAPI::{BRepAlgoAPI_Common, BRepAlgoAPI_Cut};
 use sc_occ::BRepBndLib::brepbndlib;
 use sc_occ::BRepCheck::BRepCheck_Analyzer;
@@ -24,8 +25,11 @@ use sc_occ::BRepGProp::brepgprop;
 use sc_occ::BRepTools::breptools;
 use sc_occ::Bnd::Bnd_Box;
 use sc_occ::GProp::GProp_GProps;
+use sc_occ::GeomAbs::{GeomAbs_Circle, GeomAbs_Line};
 use sc_occ::ShapeUpgrade::ShapeUpgrade_UnifySameDomain;
-use sc_occ::TopoDS::TopoDS_Shape;
+use sc_occ::TopAbs::{TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE};
+use sc_occ::TopExp::TopExp_Explorer;
+use sc_occ::TopoDS::{topods, TopoDS_Shape};
 use sc_py::{py_sha256_hex, IndexMap, JsonMap, PyFloat, ScError, ScResult, Value};
 
 use crate::cam_resources::{finite, finite_f64, MotionStream, ToolContract};
@@ -34,6 +38,7 @@ use crate::geometry_service::{
 };
 use crate::material_regions::revolve_section;
 use crate::region_replay::sweep_polygon;
+use crate::section_boolean::{self, Edge as SecEdge};
 use crate::teaching_replay::rectangle;
 use crate::tooling::known;
 use crate::turning_arcs::{
@@ -258,6 +263,368 @@ pub fn section_of(
     Some(entry.0)
 }
 
+/// Return the registered meridian section ONLY when `shape` is a verified `"stock"` revolution
+/// about `(origin, axis)` (never `"target"`, which may carry non-axisymmetric features).
+pub fn stock_section_of(
+    shape: Option<&TopoDS_Shape>,
+    origin: (f64, f64, f64),
+    axis: (f64, f64, f64),
+) -> Option<TopoDS_Shape> {
+    let shape = shape?;
+    let entry = _known(shape).or_else(|| {
+        let key = _key(shape).ok()?;
+        let guard = STATE.lock().unwrap();
+        guard.texts.get(&key).cloned()
+    })?;
+    if entry.1 != _basis(origin, axis) || entry.2 != "stock" {
+        return None;
+    }
+    Some(entry.0)
+}
+
+/// Exact Pappus revolved volume (mm³) for a registered `"stock"` solid of revolution; returns
+/// `None` for any unknown or target shape so the caller runs 3D volume integration.
+pub fn stock_volume(shape: &TopoDS_Shape) -> Option<f64> {
+    let entry = _known(shape).or_else(|| {
+        let key = _key(shape).ok()?;
+        let guard = STATE.lock().unwrap();
+        guard.texts.get(&key).cloned()
+    })?;
+    if entry.2 != "stock" {
+        return None;
+    }
+    revolved_volume(&entry.0).ok()
+}
+
+/// Carry over the 2D meridian section of a separated solid component (`retained_components::select_component`)
+/// when `source_shape` is a registered revolution (e.g. a parted-off bar split into retained shaft + stub).
+/// Fails closed (registers nothing) unless exactly one face of `source_shape`'s meridian section
+/// contains the projected `retained_point` in `(Z, R)`.
+pub fn register_retained_component(
+    source_shape: &TopoDS_Shape,
+    kept_shape: &TopoDS_Shape,
+    retained_point: (f64, f64, f64),
+) -> bool {
+    let Some((section, (origin, axis), kind)) = _known(source_shape).or_else(|| {
+        let key = _key(source_shape).ok()?;
+        let guard = STATE.lock().unwrap();
+        guard.texts.get(&key).cloned()
+    }) else {
+        return false;
+    };
+    let a_len = (axis.0 * axis.0 + axis.1 * axis.1 + axis.2 * axis.2).sqrt();
+    if !a_len.is_finite() || a_len <= 1e-12 {
+        return false;
+    }
+    let a = (axis.0 / a_len, axis.1 / a_len, axis.2 / a_len);
+    let d = (
+        retained_point.0 - origin.0,
+        retained_point.1 - origin.1,
+        retained_point.2 - origin.2,
+    );
+    let z_pt = d.0 * a.0 + d.1 * a.1 + d.2 * a.2;
+    let rx = d.0 - z_pt * a.0;
+    let ry = d.1 - z_pt * a.1;
+    let rz = d.2 - z_pt * a.2;
+    let r_pt = (rx * rx + ry * ry + rz * rz).sqrt();
+    if !z_pt.is_finite() || !r_pt.is_finite() {
+        return false;
+    }
+    let pt2d = sc_occ::gp::gp_Pnt::new(z_pt, r_pt, 0.0);
+    let Ok(mut exp) =
+        sc_occ::TopExp::TopExp_Explorer::new(&section, sc_occ::TopAbs::TopAbs_FACE)
+    else {
+        return false;
+    };
+    let mut matched_faces: Vec<TopoDS_Shape> = Vec::new();
+    while exp.More() {
+        if let Ok(cur) = exp.Current() {
+            if let Ok(face) = sc_occ::TopoDS::topods::Face(&cur) {
+                if let Ok(clf) =
+                    sc_occ::BRepClass::BRepClass_FaceClassifier::new(&face, &pt2d, 1e-6)
+                {
+                    if clf.State() == sc_occ::TopAbs::TopAbs_IN {
+                        matched_faces.push(face);
+                    }
+                }
+            }
+        }
+        exp.Next();
+    }
+    if matched_faces.len() != 1 {
+        return false;
+    }
+    register(kept_shape, &matched_faces[0], origin, axis, &kind).is_ok()
+}
+
+/// Exact closed-form Pappus volume `2π ∬ r dz dr = 2π ∮ (-r²/2) dz` of directed `(Z, R)` loops
+/// made of lines and circular arcs. Returns `None` if any point reaches `r < -1e-9` or is non-finite.
+fn loops_revolved_volume(loops: &[Vec<SecEdge>]) -> Option<f64> {
+    let mut moment = 0.0_f64;
+    for lp in loops {
+        for e in lp {
+            if e.a.1 < -1e-9 || e.b.1 < -1e-9 {
+                return None;
+            }
+            if e.kind == "line" {
+                let dz = e.b.0 - e.a.0;
+                let r0 = e.a.1;
+                let r1 = e.b.1;
+                moment += -dz * (r0 * r0 + r0 * r1 + r1 * r1) / 6.0;
+            } else if e.kind == "arc" {
+                let c = e.c?;
+                let r = e.radius?;
+                let sweep = e.sweep?;
+                if !r.is_finite() || !sweep.is_finite() || r <= 0.0 {
+                    return None;
+                }
+                let t0 = e.t0();
+                let t1 = t0 + sweep;
+                // Check lowest point of arc for negative radius.
+                let mid = e.point(0.5);
+                if mid.1 < -1e-9 {
+                    return None;
+                }
+                // F(t) = (R/2) * [ -cr^2 cos(t) + 2 cr R (t/2 - sin(2t)/4) + R^2 (-cos(t) + cos^3(t)/3) ]
+                let cr = c.1;
+                let prim = |t: f64| -> f64 {
+                    let ct = t.cos();
+                    let s2t = (2.0 * t).sin();
+                    0.5 * r
+                        * (-cr * cr * ct
+                            + 2.0 * cr * r * (0.5 * t - 0.25 * s2t)
+                            + r * r * (-ct + ct * ct * ct / 3.0))
+                };
+                moment += prim(t1) - prim(t0);
+            } else {
+                return None;
+            }
+        }
+    }
+    if !moment.is_finite() {
+        return None;
+    }
+    Some((2.0 * PI * moment).max(0.0))
+}
+
+fn loops_bbox(loops: &[Vec<SecEdge>]) -> Option<(f64, f64, f64, f64)> {
+    let (mut z0, mut z1, mut r0, mut r1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for lp in loops {
+        for e in lp {
+            let (ez0, ez1, er0, er1) = e.r#box();
+            z0 = z0.min(ez0);
+            z1 = z1.max(ez1);
+            r0 = r0.min(er0);
+            r1 = r1.max(er1);
+        }
+    }
+    if z0.is_finite() && z1.is_finite() && r0.is_finite() && r1.is_finite() {
+        Some((z0, z1, r0, r1))
+    } else {
+        None
+    }
+}
+
+fn bboxes_apart(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    !section_boolean::_boxes_meet(a, b, 1e-6)
+}
+
+/// Extract directed 2D `(Z, R)` `section_boolean` loops from a planar Z=0 meridian `TopoDS_Shape`
+/// composed strictly of `GeomAbs_Line` and `GeomAbs_Circle` edges. Fails closed (`None`) on any
+/// non-line/arc curve, non-planar edge, link error, or Pappus volume discrepancy.
+fn shape_to_section_loops(shape: &TopoDS_Shape) -> Option<Vec<Vec<SecEdge>>> {
+    if shape.IsNull() {
+        return None;
+    }
+    let mut fexp = TopExp_Explorer::new(shape, TopAbs_FACE).ok()?;
+    let mut all_loops: Vec<Vec<SecEdge>> = Vec::new();
+    let mut face_count = 0usize;
+    while fexp.More() {
+        face_count += 1;
+        let fshape = fexp.Current().ok()?;
+        let face = topods::Face(&fshape).ok()?;
+        let mut wexp = TopExp_Explorer::new(&face, TopAbs_WIRE).ok()?;
+        while wexp.More() {
+            let wshape = wexp.Current().ok()?;
+            let mut eexp = TopExp_Explorer::new(&wshape, TopAbs_EDGE).ok()?;
+            let mut wire_edges: Vec<SecEdge> = Vec::new();
+            while eexp.More() {
+                let eshape = eexp.Current().ok()?;
+                let edge = topods::Edge(&eshape).ok()?;
+                let curve = BRepAdaptor_Curve::new(&edge).ok()?;
+                let mut u0 = curve.FirstParameter();
+                let mut u1 = curve.LastParameter();
+                if !u0.is_finite() || !u1.is_finite() {
+                    return None;
+                }
+                if edge.Orientation() == TopAbs_REVERSED {
+                    std::mem::swap(&mut u0, &mut u1);
+                }
+                let ctype = curve.GetType();
+                if ctype == GeomAbs_Line {
+                    let p0 = curve.Value(u0).ok()?;
+                    let p1 = curve.Value(u1).ok()?;
+                    if p0.Z().abs() > 1e-6 || p1.Z().abs() > 1e-6 {
+                        return None;
+                    }
+                    let a = (p0.X(), p0.Y());
+                    let b = (p1.X(), p1.Y());
+                    if sc_py::py_hypot(b.0 - a.0, b.1 - a.1) <= 1e-10 {
+                        eexp.Next();
+                        continue;
+                    }
+                    wire_edges.push(SecEdge {
+                        kind: "line".to_string(),
+                        a,
+                        b,
+                        c: None,
+                        radius: None,
+                        sweep: None,
+                        face_ids: Vec::new(),
+                        axis: a.1.abs() <= 1e-9 && b.1.abs() <= 1e-9,
+                    });
+                } else if ctype == GeomAbs_Circle {
+                    let circ = curve.Circle().ok()?;
+                    let loc = circ.Location();
+                    let dir = circ.Axis().Direction();
+                    let r = circ.Radius();
+                    if loc.Z().abs() > 1e-6 || dir.Z().abs() < 1.0 - 1e-6 || !r.is_finite() || r <= 1e-9 {
+                        return None;
+                    }
+                    let c = (loc.X(), loc.Y());
+                    let sign = if dir.Z() >= 0.0 { 1.0 } else { -1.0 };
+                    let total_sweep = (u1 - u0) * sign;
+                    if !total_sweep.is_finite() || total_sweep.abs() <= 1e-10 {
+                        eexp.Next();
+                        continue;
+                    }
+                    // Split full or >300° circles into two arcs so endpoints are distinct.
+                    let spans: Vec<(f64, f64)> = if total_sweep.abs() >= 2.0 * PI - 1e-5 {
+                        let um = 0.5 * (u0 + u1);
+                        vec![(u0, um), (um, u1)]
+                    } else {
+                        vec![(u0, u1)]
+                    };
+                    for (sa, sb) in spans {
+                        let p0 = curve.Value(sa).ok()?;
+                        let p1 = curve.Value(sb).ok()?;
+                        let pm = curve.Value(0.5 * (sa + sb)).ok()?;
+                        if p0.Z().abs() > 1e-6 || p1.Z().abs() > 1e-6 {
+                            return None;
+                        }
+                        let sw = (sb - sa) * sign;
+                        let cand = SecEdge {
+                            kind: "arc".to_string(),
+                            a: (p0.X(), p0.Y()),
+                            b: (p1.X(), p1.Y()),
+                            c: Some(c),
+                            radius: Some(r),
+                            sweep: Some(sw),
+                            face_ids: Vec::new(),
+                            axis: false,
+                        };
+                        let cm = cand.point(0.5);
+                        if sc_py::py_hypot(cm.0 - pm.X(), cm.1 - pm.Y()) > 1e-4 {
+                            return None;
+                        }
+                        wire_edges.push(cand);
+                    }
+                } else {
+                    return None;
+                }
+                eexp.Next();
+            }
+            if !wire_edges.is_empty() {
+                // Weld nearly-coincident curve endpoints (e.g. line-to-arc 1e-15 ULP drift)
+                // so `section_boolean::_link`'s exact-bit vertex lookup matches every shared vertex.
+                let mut canonical: Vec<(f64, f64)> = Vec::new();
+                let mut weld = |p: (f64, f64)| -> (f64, f64) {
+                    for &q in &canonical {
+                        if sc_py::py_hypot(p.0 - q.0, p.1 - q.1) <= 1e-7 {
+                            return q;
+                        }
+                    }
+                    canonical.push(p);
+                    p
+                };
+                for e in &mut wire_edges {
+                    e.a = weld(e.a);
+                    e.b = weld(e.b);
+                }
+                let linked = section_boolean::_link(&wire_edges).ok()?;
+                all_loops.extend(linked);
+            }
+            wexp.Next();
+        }
+        fexp.Next();
+    }
+    if face_count == 0 {
+        return Some(Vec::new());
+    }
+    let directed = section_boolean::directed(&all_loops);
+    // Cross-check extracted Pappus volume against the B-rep's revolved_volume to fail closed
+    // on any orientation, shared-edge, or overlapping-face anomaly.
+    let v_brep = revolved_volume(shape).ok()?;
+    let v_loops = loops_revolved_volume(&directed)?;
+    let tol = 1e-5_f64.max(1e-6 * v_brep.abs());
+    if (v_brep - v_loops).abs() > tol {
+        return None;
+    }
+    Some(directed)
+}
+
+fn empty_loops(
+    a: &[Vec<SecEdge>],
+    a_box: Option<(f64, f64, f64, f64)>,
+    b: &[Vec<SecEdge>],
+    b_box: Option<(f64, f64, f64, f64)>,
+) -> Option<bool> {
+    let (Some(ab), Some(bb)) = (a_box, b_box) else {
+        return Some(true);
+    };
+    if bboxes_apart(ab, bb) {
+        return Some(true);
+    }
+    let common = section_boolean::boolean("common", a, b).ok()?;
+    let vol = loops_revolved_volume(&common)?;
+    Some(vol <= EMPTY_MM3)
+}
+
+/// Fail-closed 2D Pappus check proving two meridian sections on the same axis are strictly disjoint.
+/// Returns `true` only when `_empty` proves zero overlap without warnings; `false` means the caller
+/// must decide in 3D.
+pub fn section_disjoint(a: &TopoDS_Shape, b: &TopoDS_Shape) -> bool {
+    if let (Some(la), Some(lb)) = (shape_to_section_loops(a), shape_to_section_loops(b)) {
+        if empty_loops(&la, loops_bbox(&la), &lb, loops_bbox(&lb)) == Some(true) {
+            return true;
+        }
+    }
+    _empty(a, b, None).is_ok()
+}
+
+/// Fail-closed 2D Pappus check proving `inner` is contained in `outer` (both meridian sections on
+/// the same axis): `V(inner \ outer) <= EMPTY_MM3`. Returns `false` on any doubt so the caller
+/// decides in 3D.
+pub fn section_contained(inner: &TopoDS_Shape, outer: &TopoDS_Shape) -> bool {
+    if let (Some(li), Some(lo)) = (shape_to_section_loops(inner), shape_to_section_loops(outer)) {
+        if let Ok(outside) = section_boolean::boolean("cut", &li, &lo) {
+            if loops_revolved_volume(&outside).is_some_and(|v| v <= EMPTY_MM3) {
+                return true;
+            }
+        }
+    }
+    let run = (|| -> Result<bool, _Doubt> {
+        let outside = _boolean("cut", inner, outer)?;
+        Ok(revolved_volume(&outside)? <= EMPTY_MM3)
+    })();
+    matches!(run, Ok(true))
+}
+
 // py: lathe_cam/meridian_replay.py::remember_text @ f7a73bccef66
 pub fn remember_text(shape: &TopoDS_Shape, text_sha256: &str) -> bool {
     // The artifact store wrote `shape` as this text (StockArtifacts.put).
@@ -316,10 +683,45 @@ pub fn conservation(
         if first.1 != second.1 || first.2 == "target" || second.2 == "target" {
             return Ok(None);
         }
-        let initial = revolved_volume(&first.0)?;
-        let final_v = revolved_volume(&second.0)?;
-        let removed = revolved_volume(&_boolean("cut", &first.0, &second.0)?)?;
-        let added = revolved_volume(&_boolean("cut", &second.0, &first.0)?)?;
+        let (initial, final_v, removed, added) = if let (Some(la), Some(lb)) = (
+            shape_to_section_loops(&first.0),
+            shape_to_section_loops(&second.0),
+        ) {
+            if let (Some(vi), Some(vf), Ok(rem_l), Ok(add_l)) = (
+                loops_revolved_volume(&la),
+                loops_revolved_volume(&lb),
+                section_boolean::boolean("cut", &la, &lb),
+                section_boolean::boolean("cut", &lb, &la),
+            ) {
+                if let (Some(vr), Some(va)) = (
+                    loops_revolved_volume(&rem_l),
+                    loops_revolved_volume(&add_l),
+                ) {
+                    (vi, vf, vr, va)
+                } else {
+                    (
+                        revolved_volume(&first.0)?,
+                        revolved_volume(&second.0)?,
+                        revolved_volume(&_boolean("cut", &first.0, &second.0)?)?,
+                        revolved_volume(&_boolean("cut", &second.0, &first.0)?)?,
+                    )
+                }
+            } else {
+                (
+                    revolved_volume(&first.0)?,
+                    revolved_volume(&second.0)?,
+                    revolved_volume(&_boolean("cut", &first.0, &second.0)?)?,
+                    revolved_volume(&_boolean("cut", &second.0, &first.0)?)?,
+                )
+            }
+        } else {
+            (
+                revolved_volume(&first.0)?,
+                revolved_volume(&second.0)?,
+                revolved_volume(&_boolean("cut", &first.0, &second.0)?)?,
+                revolved_volume(&_boolean("cut", &second.0, &first.0)?)?,
+            )
+        };
         let balance = initial - final_v - removed;
         // Three revolved volumes of a large part carry a float error near 1e-11 of the volume: the limit grows
         // with it, so a 0.1 m3 part is not sent to the slower, noisier 3D check (step-classifier#175, L1-403).
@@ -385,8 +787,41 @@ pub fn compare(
             .find(|&&(k, _)| k == "boolean_empty_volume_mm3")
             .map(|&(_, v)| v)
             .unwrap_or(1e-3);
-        let missing = revolved_volume(&_boolean("cut", &first.0, &second.0)?)?;
-        let excess = revolved_volume(&_boolean("cut", &second.0, &first.0)?)?;
+        let (missing, excess, orig_vol) = if let (Some(la), Some(lb)) = (
+            shape_to_section_loops(&first.0),
+            shape_to_section_loops(&second.0),
+        ) {
+            if let (Some(vo), Ok(miss_l), Ok(exc_l)) = (
+                loops_revolved_volume(&la),
+                section_boolean::boolean("cut", &la, &lb),
+                section_boolean::boolean("cut", &lb, &la),
+            ) {
+                if let (Some(vm), Some(ve)) = (
+                    loops_revolved_volume(&miss_l),
+                    loops_revolved_volume(&exc_l),
+                ) {
+                    (vm, ve, vo)
+                } else {
+                    (
+                        revolved_volume(&_boolean("cut", &first.0, &second.0)?)?,
+                        revolved_volume(&_boolean("cut", &second.0, &first.0)?)?,
+                        revolved_volume(&first.0)?,
+                    )
+                }
+            } else {
+                (
+                    revolved_volume(&_boolean("cut", &first.0, &second.0)?)?,
+                    revolved_volume(&_boolean("cut", &second.0, &first.0)?)?,
+                    revolved_volume(&first.0)?,
+                )
+            }
+        } else {
+            (
+                revolved_volume(&_boolean("cut", &first.0, &second.0)?)?,
+                revolved_volume(&_boolean("cut", &second.0, &first.0)?)?,
+                revolved_volume(&first.0)?,
+            )
+        };
         if missing > empty || excess > empty {
             return Ok(None);
         }
@@ -411,10 +846,8 @@ pub fn compare(
         }
         let mut res =
             GeometryServiceResult::new("ok", "boolean_within_acceptance_or_empty_agreement");
-        res.diagnostics.insert(
-            "original_volume_mm3".to_string(),
-            Value::from(revolved_volume(&first.0)?),
-        );
+        res.diagnostics
+            .insert("original_volume_mm3".to_string(), Value::from(orig_vol));
         res.diagnostics.insert("missing".to_string(), side(missing));
         res.diagnostics.insert("excess".to_string(), side(excess));
         res.diagnostics
@@ -570,14 +1003,121 @@ pub fn _apart(
     }
 }
 
+/// Conservative 2D edge-AABB index for a single-face planar meridian section in Z=0.
+/// Proves strict disjointness from any query shape whose bounding rectangle does not meet
+/// any boundary edge box and has a corner classified strictly `TopAbs_OUT` (Jordan curve theorem).
+/// Always fails closed (`false`) so the caller falls back to the exact 2D Boolean.
+struct MeridianFaceIndex {
+    face: TopoDS_Shape,
+    z0: f64,
+    r0: f64,
+    z1: f64,
+    r1: f64,
+    edge_boxes: Vec<(f64, f64, f64, f64)>,
+}
+
+impl MeridianFaceIndex {
+    fn try_build(shape: &TopoDS_Shape) -> Option<Self> {
+        let mut fexp =
+            sc_occ::TopExp::TopExp_Explorer::new(shape, sc_occ::TopAbs::TopAbs_FACE).ok()?;
+        let mut face: Option<TopoDS_Shape> = None;
+        while fexp.More() {
+            if face.is_some() {
+                return None;
+            }
+            let cur = fexp.Current().ok()?;
+            face = Some(sc_occ::TopoDS::topods::Face(&cur).ok()?);
+            fexp.Next();
+        }
+        let face = face?;
+        let mut eexp =
+            sc_occ::TopExp::TopExp_Explorer::new(&face, sc_occ::TopAbs::TopAbs_EDGE).ok()?;
+        let mut edge_boxes = Vec::new();
+        let (mut z0, mut r0, mut z1, mut r1) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        const PAD: f64 = 1e-4;
+        while eexp.More() {
+            let cur = eexp.Current().ok()?;
+            let mut eb = Bnd_Box::new();
+            brepbndlib::Add(&cur, &mut eb).ok()?;
+            let (ez0, er0, _, ez1, er1, _) = eb.Get().ok()?;
+            if ![ez0, er0, ez1, er1].iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let (ez0, er0, ez1, er1) = (ez0 - PAD, er0 - PAD, ez1 + PAD, er1 + PAD);
+            z0 = z0.min(ez0);
+            r0 = r0.min(er0);
+            z1 = z1.max(ez1);
+            r1 = r1.max(er1);
+            edge_boxes.push((ez0, er0, ez1, er1));
+            eexp.Next();
+        }
+        if edge_boxes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            face,
+            z0,
+            r0,
+            z1,
+            r1,
+            edge_boxes,
+        })
+    }
+
+    fn strictly_disjoint(&self, query_box: &Bnd_Box) -> bool {
+        let Ok((qx0, qy0, _, qx1, qy1, _)) = query_box.Get() else {
+            return false;
+        };
+        if ![qx0, qy0, qx1, qy1].iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if qx1 < self.z0 || qx0 > self.z1 || qy1 < self.r0 || qy0 > self.r1 {
+            return true;
+        }
+        for &(ez0, er0, ez1, er1) in &self.edge_boxes {
+            if !(qx1 < ez0 || qx0 > ez1 || qy1 < er0 || qy0 > er1) {
+                return false;
+            }
+        }
+        let pt = sc_occ::gp::gp_Pnt::new(qx0, qy0, 0.0);
+        sc_occ::BRepClass::BRepClass_FaceClassifier::new(&self.face, &pt, 1e-4)
+            .map(|clf| clf.State() == sc_occ::TopAbs::TopAbs_OUT)
+            .unwrap_or(false)
+    }
+}
+
 // py: lathe_cam/meridian_replay.py::_empty @ 98df6c978edb
 pub fn _empty(
     shape: &TopoDS_Shape,
     obstacle: &TopoDS_Shape,
     obstacle_box: Option<&Bnd_Box>,
 ) -> Result<(), _Doubt> {
-    if _apart(shape, obstacle, obstacle_box)? {
+    _empty_indexed(shape, obstacle, obstacle_box, None)
+}
+
+fn _empty_indexed(
+    shape: &TopoDS_Shape,
+    obstacle: &TopoDS_Shape,
+    obstacle_box: Option<&Bnd_Box>,
+    obstacle_index: Option<&MeridianFaceIndex>,
+) -> Result<(), _Doubt> {
+    let sbox = _box(shape)?;
+    let apart = match obstacle_box {
+        Some(obox) => obox.IsOut(&sbox),
+        None => _box(obstacle)?.IsOut(&sbox),
+    };
+    if apart {
         return Ok(());
+    }
+    if let Some(idx) = obstacle_index {
+        if idx.strictly_disjoint(&sbox) {
+            return Ok(());
+        }
     }
     if revolved_volume(&_boolean("common", shape, obstacle)?)? > EMPTY_MM3 {
         return Err(_Doubt("occupancy not clearly empty".to_string()));
@@ -686,13 +1226,16 @@ pub fn _replay(
         Vec<(String, Option<PyFloat>)>,
     )> = BTreeSet::new();
     let mut current_box = _box(&current)?;
+    let mut current_index: Option<Option<MeridianFaceIndex>> = None;
     let guard_box = match guard {
         Some(g) => Some(_box(g)?),
         None => None,
     };
-    let mut obstacle_boxes: Vec<(&TopoDS_Shape, Bnd_Box)> = Vec::with_capacity(obstacles.len());
+    let guard_index = guard.and_then(MeridianFaceIndex::try_build);
+    let mut obstacle_boxes: Vec<(&TopoDS_Shape, Bnd_Box, Option<MeridianFaceIndex>)> =
+        Vec::with_capacity(obstacles.len());
     for obs in obstacles {
-        obstacle_boxes.push((obs, _box(obs)?));
+        obstacle_boxes.push((obs, _box(obs)?, MeridianFaceIndex::try_build(obs)));
     }
     if stream.current_identity()? != stream.content_sha256 {
         return Err(_Doubt("motion identity changed".to_string()));
@@ -794,13 +1337,23 @@ pub fn _replay(
         } else {
             holder_section(&holder_poly, a, b)?
         };
-        _empty(&housing, &current, Some(&current_box))?;
-        for (obstacle, obox) in &obstacle_boxes {
-            _empty(&housing, obstacle, Some(obox))?;
-            _empty(&cutter, obstacle, Some(obox))?;
+        if !_apart(&housing, &current, Some(&current_box))? {
+            let cidx = current_index
+                .get_or_insert_with(|| MeridianFaceIndex::try_build(&current))
+                .as_ref();
+            _empty_indexed(&housing, &current, Some(&current_box), cidx)?;
+        }
+        for (obstacle, obox, oidx) in &obstacle_boxes {
+            _empty_indexed(&housing, obstacle, Some(obox), oidx.as_ref())?;
+            _empty_indexed(&cutter, obstacle, Some(obox), oidx.as_ref())?;
         }
         if event.kind == "rapid" {
-            _empty(&cutter, &current, Some(&current_box))?;
+            if !_apart(&cutter, &current, Some(&current_box))? {
+                let cidx = current_index
+                    .get_or_insert_with(|| MeridianFaceIndex::try_build(&current))
+                    .as_ref();
+                _empty_indexed(&cutter, &current, Some(&current_box), cidx)?;
+            }
         } else {
             if event.feed.mode != "per_revolution"
                 || !event.feed.value.is_some_and(|v| finite_f64(v) && v > 0.0)
@@ -809,7 +1362,7 @@ pub fn _replay(
                 return Err(_Doubt("turning cutting data unknown".to_string()));
             }
             if let Some(g) = guard {
-                _empty(&cutter, g, guard_box.as_ref())?;
+                _empty_indexed(&cutter, g, guard_box.as_ref(), guard_index.as_ref())?;
             }
             let ka = (PyFloat(a.0), PyFloat(a.1));
             let kb = (PyFloat(b.0), PyFloat(b.1));
@@ -828,9 +1381,16 @@ pub fn _replay(
             );
             if !cleared.contains(&signature) && tool.role.as_deref() != Some("form_knurl") {
                 // A cutter apart from the stock removes nothing: skip the Boolean.
-                if !_apart(&cutter, &current, Some(&current_box))? {
-                    current = _boolean("cut", &current, &cutter)?;
-                    current_box = _box(&current)?;
+                let cutter_box = _box(&cutter)?;
+                if !current_box.IsOut(&cutter_box) {
+                    let cidx = current_index
+                        .get_or_insert_with(|| MeridianFaceIndex::try_build(&current))
+                        .as_ref();
+                    if !cidx.is_some_and(|idx| idx.strictly_disjoint(&cutter_box)) {
+                        current = _boolean("cut", &current, &cutter)?;
+                        current_box = _box(&current)?;
+                        current_index = None;
+                    }
                 }
                 cleared.insert(signature);
             }
