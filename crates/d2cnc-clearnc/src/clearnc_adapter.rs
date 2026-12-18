@@ -325,6 +325,11 @@ pub fn adapt_milling_tooling(
     let mounts_by_asm = extract_magazine_mounts(state, posted);
     let snapshot_by_id = extract_snapshot_tools_by_id(state);
     let mut specs_by_catalog: BTreeMap<String, ClearncMillToolSpec> = BTreeMap::new();
+    let mut used_tool_numbers: HashSet<usize> = mounts_by_asm
+        .values()
+        .map(|m| m.tool_number)
+        .collect();
+    let mut used_keys: HashSet<String> = HashSet::new();
     let mut next_fallback_t: usize = 1;
 
     // Collect every real tool referenced across all operation toolpaths.
@@ -561,10 +566,14 @@ pub fn adapt_milling_tooling(
             };
 
             let offset = if let Some(m) = mounts_by_asm.get(&catalog_id) {
+                used_tool_numbers.insert(m.tool_number);
                 m.clone()
             } else {
+                while used_tool_numbers.contains(&next_fallback_t) {
+                    next_fallback_t += 1;
+                }
                 let t = next_fallback_t;
-                next_fallback_t += 1;
+                used_tool_numbers.insert(t);
                 ClearncToolOffset {
                     tool_number: t,
                     length_offset: t,
@@ -572,11 +581,18 @@ pub fn adapt_milling_tooling(
                     pocket: Some(t),
                 }
             };
-            let key = format!(
+            let base_key = format!(
                 "t{:02}_{}",
                 offset.tool_number,
                 sanitize_ident(&format!("{clearnc_type}_{}", fmt_compact(dia_mm)))
             );
+            let mut key = base_key.clone();
+            let mut suffix = 2usize;
+            while used_keys.contains(&key) {
+                key = format!("{base_key}_{suffix}");
+                suffix += 1;
+            }
+            used_keys.insert(key.clone());
 
             specs_by_catalog.insert(
                 catalog_id.clone(),
@@ -704,17 +720,15 @@ pub fn adapt_milling_tooling(
                 m.get("gauge_length_mm"),
             ])
             .unwrap_or(50.0);
-            let used_t: HashSet<usize> = specs_by_catalog
-                .values()
-                .map(|s| s.offset.tool_number)
-                .collect();
             let offset = if let Some(mo) = mounts_by_asm.get(&cid) {
+                used_tool_numbers.insert(mo.tool_number);
                 mo.clone()
             } else {
-                while used_t.contains(&next_fallback_t) {
+                while used_tool_numbers.contains(&next_fallback_t) {
                     next_fallback_t += 1;
                 }
                 let t = next_fallback_t;
+                used_tool_numbers.insert(t);
                 ClearncToolOffset {
                     tool_number: t,
                     length_offset: t,
@@ -722,11 +736,18 @@ pub fn adapt_milling_tooling(
                     pocket: Some(t),
                 }
             };
-            let key = format!(
+            let base_key = format!(
                 "t{:02}_{}",
                 offset.tool_number,
                 sanitize_ident(&format!("touch_probe_{}", fmt_compact(dia_mm)))
             );
+            let mut key = base_key.clone();
+            let mut suffix = 2usize;
+            while used_keys.contains(&key) {
+                key = format!("{base_key}_{suffix}");
+                suffix += 1;
+            }
+            used_keys.insert(key.clone());
             specs_by_catalog.insert(
                 cid.clone(),
                 ClearncMillToolSpec {
@@ -4678,5 +4699,91 @@ mod tests {
         assert!((c_y.y_min_mm - (-125.0)).abs() < 0.01, "got {}", c_y.y_min_mm);
         assert!((c_y.x_min_mm - (-14.5)).abs() < 0.01 && (c_y.x_max_mm - 17.5).abs() < 0.01);
         assert!((c_y.stud_offset_mm.unwrap_or(0.0) - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn adapt_milling_tooling_avoids_tool_number_and_key_collisions_between_catalogue_and_mounted_tools() {
+        let program = json!({
+            "operations": [
+                {
+                    "operation_type": "face_mill",
+                    "toolpaths": [{
+                        "operation_type": "face_mill",
+                        "tool": {
+                            "catalog_id": "CAT-face-63",
+                            "tool_type": "face_mill",
+                            "diameter_mm": 63.0,
+                            "flutes": 5,
+                            "flute_length_mm": 12.0,
+                            "reach_mm": 45.0
+                        }
+                    }]
+                },
+                {
+                    "operation_type": "level_rough",
+                    "toolpaths": [{
+                        "operation_type": "level_rough",
+                        "tool": {
+                            "catalog_id": "JOB-face-63",
+                            "tool_type": "face_mill",
+                            "diameter_mm": 63.0,
+                            "flutes": 6,
+                            "flute_length_mm": 12.0,
+                            "reach_mm": 45.0
+                        }
+                    }]
+                },
+                {
+                    "operation_type": "pocket",
+                    "toolpaths": [{
+                        "operation_type": "pocket",
+                        "tool": {
+                            "catalog_id": "CAT-em-12-dup",
+                            "tool_type": "end_mill",
+                            "diameter_mm": 12.0,
+                            "flutes": 4,
+                            "flute_length_mm": 25.0,
+                            "reach_mm": 40.0
+                        }
+                    }]
+                },
+                {
+                    "operation_type": "profile",
+                    "toolpaths": [{
+                        "operation_type": "profile",
+                        "tool": {
+                            "catalog_id": "JOB-em-12-dup",
+                            "tool_type": "end_mill",
+                            "diameter_mm": 12.0,
+                            "flutes": 4,
+                            "flute_length_mm": 25.0,
+                            "reach_mm": 40.0
+                        }
+                    }]
+                }
+            ]
+        });
+        // Owned JOB-face-63 is mounted at T01; both EM12 entries share T02 via a mount collision.
+        let state = json!({
+            "magazine": {
+                "mounts": {
+                    "JOB-face-63": { "tool_number": 1, "pocket": 1 },
+                    "CAT-em-12-dup": { "tool_number": 2, "pocket": 2 },
+                    "JOB-em-12-dup": { "tool_number": 2, "pocket": 2 }
+                }
+            }
+        });
+        let (tools, offsets) = adapt_milling_tooling(&program, &state, &json!({})).expect("adapt_milling_tooling");
+        assert_eq!(tools.len(), 4);
+        let keys: HashSet<&str> = tools.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys.len(), 4, "Every ClearNC tool declaration must have a unique key: {tools:?}");
+        assert_eq!(offsets.len(), 4);
+        let cat_face = tools.iter().find(|t| t.catalog_id == "CAT-face-63").unwrap();
+        let job_face = tools.iter().find(|t| t.catalog_id == "JOB-face-63").unwrap();
+        assert_eq!(job_face.offset.tool_number, 1);
+        assert_ne!(
+            cat_face.offset.tool_number, job_face.offset.tool_number,
+            "Fallback tool number for catalogue tool must skip mounted T01/T02"
+        );
     }
 }
