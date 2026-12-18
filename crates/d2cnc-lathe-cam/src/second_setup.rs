@@ -1995,13 +1995,37 @@ pub fn holding(
             .filter_map(|s| finished_part(s, z_min))
             .collect();
     }
+    let mut part_front: Option<f64> = None;
+    let mut part_back: Option<f64> = None;
+    let mut min_od_dia: Option<f64> = None;
+    for f in features {
+        let is_od = opt_str(f.get("side")) == Some("od");
+        for (z, r) in parse_points_zr(f.get("points_zr")) {
+            part_front = Some(part_front.map_or(z, |m| m.max(z)));
+            part_back = Some(part_back.map_or(z, |m| m.min(z)));
+            if is_od && r > TOL {
+                let d = 2.0 * r;
+                min_od_dia = Some(min_od_dia.map_or(d, |m| m.min(d)));
+            }
+        }
+    }
+    let part_length = match (part_front, part_back) {
+        (Some(f), Some(b)) if f > b + TOL => f - b,
+        _ => 0.0,
+    };
+
     let mut tried: Vec<Value> = Vec::new();
     let mut failed: Option<(String, JsonMap<String, Value>)> = None;
+    let mut initial_valid: Option<(JsonMap<String, Value>, JsonMap<String, Value>)> = None;
     for surface in &surfaces {
         let (grip, missing, reason, values) =
             _holding_on(limits, features, threads, surface, limit_mm, max_rpm)?;
-        if grip.is_some() || !missing.is_empty() {
+        if !missing.is_empty() {
             return Ok((grip, missing, reason, values));
+        }
+        if let Some(g) = grip {
+            initial_valid = Some((g, values));
+            break;
         }
         let reason_str = reason.unwrap_or_default();
         let dia = opt_f64(surface.get("diameter_mm")).unwrap_or(0.0);
@@ -2027,6 +2051,96 @@ pub fn holding(
         if failed.is_none() {
             failed = Some((reason_str, values));
         }
+    }
+    if let Some((best_grip, best_values)) = initial_valid {
+        // When gripping the front-most tip leaves a slender cantilever (L/D > 3.5) on a long
+        // shaft, check if sliding the shaft deeper through plain soft jaws into the chuck/spindle
+        // through-bore achieves a much shorter, rigid stick-out with full grip length.
+        if finished_from_z_mm.is_none() && part_length > TOL {
+            let front_z = part_front.unwrap_or(0.0);
+            let back_z = part_back.unwrap_or(0.0);
+            let stick_out_of = |g: &JsonMap<String, Value>| -> f64 {
+                let gl = opt_f64(g.get("length_mm")).unwrap_or(0.0);
+                let fg = opt_f64(g.get("front_gap_mm")).unwrap_or(0.0);
+                (part_length - gl - fg).max(0.0)
+            };
+            let init_stick = stick_out_of(&best_grip);
+            let init_dia = opt_f64(best_grip.get("diameter_mm")).unwrap_or(1.0);
+            let ref_dia = min_od_dia.unwrap_or(init_dia).min(init_dia).max(1.0);
+            if init_stick / ref_dia > 3.5 {
+                let through_bore =
+                    opt_f64(limits.get("through_bore_mm")).unwrap_or(DEFAULT_THROUGH_BORE_MM);
+                let max_pass_dia = through_bore - THROUGH_BORE_CLEARANCE_MM + TOL;
+                let target_len = if force_data_sent(limits) {
+                    limits
+                        .get("soft_jaw_blank")
+                        .and_then(Value::as_object)
+                        .and_then(|b| opt_f64(b.get("height_mm")))
+                        .map(|h| (POCKET_HEIGHT_SHARE * h).min(limit_mm.unwrap_or(f64::INFINITY)))
+                } else {
+                    opt_f64(limits.get("min_grip_length_mm"))
+                };
+                if let Some(target_len) = target_len.filter(|&l| l > TOL) {
+                    let mut chosen = (best_grip, best_values, init_stick, init_dia);
+                    for surface in &surfaces {
+                        if opt_str(surface.get("surface")) == Some("finished_sphere")
+                            || val_truthy(surface.get("recessed_pocket"))
+                        {
+                            continue;
+                        }
+                        let Some(dia) = opt_f64(surface.get("diameter_mm")) else {
+                            continue;
+                        };
+                        let clear_dia = opt_f64(surface.get("clear_diameter_mm")).unwrap_or(0.0);
+                        if dia > max_pass_dia || clear_dia > max_pass_dia {
+                            continue;
+                        }
+                        let Some((z0, z1)) = pair_f64(surface.get("z_mm")) else {
+                            continue;
+                        };
+                        let min_jaw_z = z0.max(back_z + BACK_SHOULDER_JAW_CLEARANCE_MM);
+                        let jaw_face_z = if z1 - (min_jaw_z + JAW_FACE_CLEARANCE_MM) >= target_len - TOL {
+                            min_jaw_z + JAW_FACE_CLEARANCE_MM
+                        } else {
+                            min_jaw_z
+                        };
+                        if z1 - jaw_face_z + TOL < target_len {
+                            continue;
+                        }
+                        let slid_z1 = jaw_face_z + target_len;
+                        let mut slid = surface.clone();
+                        slid.insert("z_mm".to_string(), serde_json::json!([jaw_face_z, slid_z1]));
+                        slid.insert(
+                            "available_length_mm".to_string(),
+                            serde_json::json!(target_len),
+                        );
+                        slid.insert(
+                            "front_gap_mm".to_string(),
+                            serde_json::json!((front_z - slid_z1).max(0.0)),
+                        );
+                        slid.insert("in_jaw_bore".to_string(), Value::Bool(true));
+                        slid.insert("through_bore_slide".to_string(), Value::Bool(true));
+                        slid.remove("seat_z_mm");
+                        let (cand_grip, cand_missing, _, cand_values) =
+                            _holding_on(limits, features, threads, &slid, limit_mm, max_rpm)?;
+                        if !cand_missing.is_empty() {
+                            continue;
+                        }
+                        if let Some(cg) = cand_grip {
+                            let c_stick = stick_out_of(&cg);
+                            let c_dia = opt_f64(cg.get("diameter_mm")).unwrap_or(0.0);
+                            if c_stick + TOL < chosen.2
+                                || ((c_stick - chosen.2).abs() <= TOL && c_dia > chosen.3 + TOL)
+                            {
+                                chosen = (cg, cand_values, c_stick, c_dia);
+                            }
+                        }
+                    }
+                    return Ok((Some(chosen.0), Vec::new(), None, chosen.1));
+                }
+            }
+        }
+        return Ok((Some(best_grip), Vec::new(), None, best_values));
     }
     // Fallback to internal soft-jaw chucking (ID grip) on concentric front-opening bores
     // (e.g. wide rings/rollers like PT-008870 Ø60x20 with Ø32 bore & contoured R2 nose) before
@@ -2871,6 +2985,7 @@ pub fn soft_jaws(
         .min(POCKET_HEIGHT_SHARE * blank_height)
         .min(limit_mm.unwrap_or(f64::INFINITY));
     let mut passes_through_bore = false;
+    let through_bore_slide = val_truthy(surface.get("through_bore_slide"));
     if val_truthy(surface.get("in_jaw_bore")) {
         let front_gap = val_f64(surface.get("front_gap_mm"), "front_gap_mm")?;
         let is_sphere = opt_str(surface.get("surface")) == Some("finished_sphere");
@@ -2878,13 +2993,17 @@ pub fn soft_jaws(
         let through_bore =
             opt_f64(limits.get("through_bore_mm")).unwrap_or(DEFAULT_THROUGH_BORE_MM);
         let clear_dia = opt_f64(surface.get("clear_diameter_mm")).unwrap_or(2.0 * radius);
-        // When a narrower front shank/taper (e.g. MT2 Ø17.78 mm) fits inside both the jaw step
-        // bore and the chuck/spindle through-bore, it extends through the jaws into the spindle
-        // bore rather than bottoming against the jaw blank height.
+        // When a narrower front shank/taper (e.g. MT2 Ø17.78 mm) or a long stepped shaft fits
+        // inside both the jaw bore and the chuck/spindle through-bore, it extends through the jaws
+        // into the spindle bore rather than bottoming against the jaw blank height.
         passes_through_bore = !is_sphere
             && !is_recessed
-            && clear_dia < 2.0 * radius - TOL
-            && clear_dia <= through_bore - THROUGH_BORE_CLEARANCE_MM + TOL;
+            && if through_bore_slide {
+                clear_dia.max(2.0 * radius) <= through_bore - THROUGH_BORE_CLEARANCE_MM + TOL
+            } else {
+                clear_dia < 2.0 * radius - TOL
+                    && clear_dia <= through_bore - THROUGH_BORE_CLEARANCE_MM + TOL
+            };
         if !passes_through_bore {
             length = length.min(blank_height - front_gap);
         } else if front_gap > blank_height + TOL {
@@ -2942,23 +3061,25 @@ pub fn soft_jaws(
         return Ok(Some(jaws));
     }
     let mut step: Option<JsonMap<String, Value>> = None;
-    if let Some((f0, f1)) = face {
-        if f1 > f0 + TOL {
-            let mut width = (radius - f0).min(blank_length).min(radius / 2.0);
-            if let Some(clear_dia) = opt_f64(surface.get("clear_diameter_mm")) {
-                width = width.min(radius - clear_dia / 2.0 - THREAD_CLEARANCE_MM);
-            }
-            if width > TOL {
-                let mut s = JsonMap::new();
-                s.insert(
-                    "diameter_mm".to_string(),
-                    serde_json::json!(py_round(2.0 * (radius - width), 6)),
-                );
-                s.insert(
-                    "width_mm".to_string(),
-                    serde_json::json!(py_round(width, 6)),
-                );
-                step = Some(s);
+    if !through_bore_slide {
+        if let Some((f0, f1)) = face {
+            if f1 > f0 + TOL {
+                let mut width = (radius - f0).min(blank_length).min(radius / 2.0);
+                if let Some(clear_dia) = opt_f64(surface.get("clear_diameter_mm")) {
+                    width = width.min(radius - clear_dia / 2.0 - THREAD_CLEARANCE_MM);
+                }
+                if width > TOL {
+                    let mut s = JsonMap::new();
+                    s.insert(
+                        "diameter_mm".to_string(),
+                        serde_json::json!(py_round(2.0 * (radius - width), 6)),
+                    );
+                    s.insert(
+                        "width_mm".to_string(),
+                        serde_json::json!(py_round(width, 6)),
+                    );
+                    step = Some(s);
+                }
             }
         }
     }

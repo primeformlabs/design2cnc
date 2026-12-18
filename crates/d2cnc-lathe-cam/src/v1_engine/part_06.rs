@@ -5364,6 +5364,7 @@ pub fn _run(
     });
     if let Some(ref sec) = opts.second {
         if let Some(s) = setup_row.as_object_mut() {
+            s.insert("work_offset".to_string(), Value::String("G55".to_string()));
             s.insert(
                 "workholding".to_string(),
                 Value::Object(_second_setup_workholding(sec)),

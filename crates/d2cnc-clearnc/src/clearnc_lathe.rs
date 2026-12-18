@@ -7813,7 +7813,7 @@ mod tests {
                 },
                 {
                     "setup_id": "second_setup",
-                    "work_offset": "G54",
+                    "work_offset": "G55",
                     "tailstock": false,
                     "stock": { "length_mm": 32.0, "diameter_mm": 44.0 },
                     "workholding": { "type": "3_jaw_chuck", "jaws": "soft", "jaw_kind": "soft_s", "grip_diameter_mm": 44.0, "grip_length_mm": 14.0, "stick_out_mm": 18.0, "grip_surface": "finished_od" },
@@ -8652,6 +8652,322 @@ mod tests {
         assert!(
             ti_vc < al_vc * 0.5,
             "expected Titanium auto_params Vc ({ti_vc}) << Aluminum Vc ({al_vc})"
+        );
+    }
+
+    #[test]
+    fn mcbnr_holder_infers_indexable_carbide_not_cbn() {
+        let result = json!({
+            "stock": {"form": "round_bar", "diameter_mm": 31.0, "length_mm": 60.0, "face_allowance_mm": 1.0},
+            "section_profile": {
+                "outside": [
+                    {"z_from_mm": 0.0, "z_to_mm": -30.0, "diameter_mm": 25.0}
+                ]
+            },
+            "setups": [{
+                "setup_id": "turning",
+                "work_offset": "G54",
+                "tailstock": false,
+                "workholding": {"type": "3_jaw_chuck", "jaws": "hard", "grip_diameter_mm": 31.0, "grip_length_mm": 20.0, "stick_out_mm": 40.0},
+                "operation_ids": ["op1", "op2"]
+            }],
+            "tools": [
+                {
+                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "assembly_id": "od_rough_cnmg_mm_mcbnr_2",
+                    "station": 1,
+                    "offset_number": 1,
+                    "holder_iso": "MCBNR-2525",
+                    "insert_iso": "CNMG120408-MM",
+                    "nose_radius_mm": 0.8,
+                    "tip_direction": 3
+                },
+                {
+                    "tool_key": "od_finish_cbn_cnma",
+                    "assembly_id": "od_finish_cbn_cnma",
+                    "station": 2,
+                    "offset_number": 2,
+                    "holder_iso": "DCLNR-2525",
+                    "insert_iso": "CNMA120408",
+                    "nose_radius_mm": 0.8,
+                    "tip_direction": 3
+                }
+            ],
+            "operations": [
+                {"op_id": "op1", "setup_id": "turning", "kind": "od_rough", "tool_key": "od_rough_cnmg_mm_mcbnr", "station": 1,
+                 "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0}, "spindle_direction": "M04", "feed_mm_rev": 0.2, "doc_mm": 2.0,
+                 "z_from_mm": 0.0, "z_to_mm": -30.0, "diameter_mm": 25.0},
+                {"op_id": "op2", "setup_id": "turning", "kind": "od_finish", "tool_key": "od_finish_cbn_cnma", "station": 2,
+                 "spindle": {"mode": "css", "vc_m_min": 160.0, "max_rpm": 2500.0}, "spindle_direction": "M04", "feed_mm_rev": 0.08, "doc_mm": 0.3,
+                 "z_from_mm": 0.0, "z_to_mm": -30.0, "diameter_mm": 25.0}
+            ]
+        });
+        let req = json!({
+            "material": {"class": "stainless", "grade": "304", "iso_group": "M", "hardness_hb": 201},
+            "options": {"layout": {"insert_faces": "up", "headstock_side": "left", "turret_position": "rear", "turning_spindle_direction": "M04"}}
+        });
+        let plan = translate_lathe_result(&result, &req, "MCBNR-TEST").expect("translate");
+        let src = render_lathe_clearnc(&plan);
+        let rough_block = src
+            .split("tool ")
+            .find(|b| b.starts_with("t01_"))
+            .expect("t01 tool block");
+        assert!(
+            rough_block.contains("material: indexable") && !rough_block.contains("material: cbn"),
+            "MCBNR holder must infer indexable carbide, not CBN:\n{rough_block}"
+        );
+        let cbn_block = src
+            .split("tool ")
+            .find(|b| b.starts_with("t02_"))
+            .expect("t02 tool block");
+        assert!(
+            cbn_block.contains("material: cbn"),
+            "explicit CBN tool must still infer cbn:\n{cbn_block}"
+        );
+    }
+
+    #[test]
+    fn two_setup_stepped_shaft_with_through_bore_grip_passes_all_clearnc_gates() {
+        let result = json!({
+            "stock": {
+                "form": "round_bar",
+                "diameter_mm": 31.0,
+                "length_mm": 258.0,
+                "face_allowance_mm": 1.0
+            },
+            "section_profile": {
+                "outside": [
+                    {"z_from_mm": 0.0, "z_to_mm": -45.0, "diameter_mm": 19.0},
+                    {"z_from_mm": -45.0, "z_to_mm": -177.0, "diameter_mm": 25.0},
+                    {"z_from_mm": -177.0, "z_to_mm": -191.0, "diameter_mm": 30.0},
+                    {"z_from_mm": -191.0, "z_to_mm": -218.0, "diameter_mm": 24.0}
+                ]
+            },
+            "setups": [
+                {
+                    "setup_id": "turning",
+                    "work_offset": "G54",
+                    "tailstock": true,
+                    "workholding": {
+                        "type": "3_jaw_chuck",
+                        "jaws": "hard",
+                        "grip_diameter_mm": 31.0,
+                        "grip_length_mm": 22.0,
+                        "stick_out_mm": 225.0
+                    },
+                    "operation_ids": ["op1", "op2", "op3", "op4"]
+                },
+                {
+                    "setup_id": "second_setup",
+                    "work_offset": "G55",
+                    "tailstock": false,
+                    "stock": {
+                        "form": "setup_1_part",
+                        "diameter_mm": 30.0,
+                        "length_mm": 218.0,
+                        "face_allowance_mm": 0.0,
+                        "grip_mm": 20.0
+                    },
+                    "workholding": {
+                        "type": "3_jaw_chuck",
+                        "jaws": "soft",
+                        "grip_diameter_mm": 25.0,
+                        "grip_length_mm": 20.0,
+                        "stick_out_mm": 41.5,
+                        "part_in_jaw_bore_mm": 156.5,
+                        "soft_jaws": {
+                            "form": "plain",
+                            "bore_diameter_mm": 25.0,
+                            "grip_length_mm": 20.0,
+                            "through_bore_clearance": true
+                        }
+                    },
+                    "operation_ids": ["op5", "op6", "op7"]
+                }
+            ],
+            "tools": [
+                {
+                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "assembly_id": "od_rough_cnmg_mm_mcbnr_2",
+                    "station": 1,
+                    "offset_number": 1,
+                    "holder_iso": "MCBNR-2525",
+                    "insert_iso": "CNMG120408-MM",
+                    "nose_radius_mm": 0.8,
+                    "tip_direction": 3
+                },
+                {
+                    "tool_key": "od_finish_vbmt_r02",
+                    "assembly_id": "od_finish_vbmt_r02",
+                    "station": 7,
+                    "offset_number": 7,
+                    "holder_iso": "SVUBR-2525M-16",
+                    "insert_iso": "VBMT160402",
+                    "nose_radius_mm": 0.2,
+                    "tip_direction": 3
+                },
+                {
+                    "tool_key": "centre_drill_a2",
+                    "assembly_id": "centre_drill_a2",
+                    "station": 6,
+                    "offset_number": 6,
+                    "holder_iso": "chuck-1-13 + MT4-JT6",
+                    "insert_iso": "HSS-A2x5",
+                    "drill_dia_mm": 2.0,
+                    "tool_kind": "centre_drill"
+                }
+            ],
+            "operations": [
+                {
+                    "op_id": "op1",
+                    "setup_id": "turning",
+                    "kind": "face",
+                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "station": 1,
+                    "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M04",
+                    "feed_mm_rev": 0.2,
+                    "doc_mm": 1.0
+                },
+                {
+                    "op_id": "op2",
+                    "setup_id": "turning",
+                    "kind": "center_drill",
+                    "tool_key": "centre_drill_a2",
+                    "station": 6,
+                    "spindle": {"mode": "rpm", "rpm": 1200.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M03",
+                    "feed_mm_rev": 0.05,
+                    "doc_mm": 4.0
+                },
+                {
+                    "op_id": "op3",
+                    "setup_id": "turning",
+                    "kind": "od_rough",
+                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "station": 1,
+                    "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M04",
+                    "feed_mm_rev": 0.22,
+                    "doc_mm": 2.0,
+                    "finish_allowance_mm": 0.4,
+                    "z_from_mm": 0.0,
+                    "z_to_mm": -177.0,
+                    "diameter_mm": 19.0
+                },
+                {
+                    "op_id": "op4",
+                    "setup_id": "turning",
+                    "kind": "od_finish",
+                    "tool_key": "od_finish_vbmt_r02",
+                    "station": 7,
+                    "spindle": {"mode": "css", "vc_m_min": 135.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M04",
+                    "feed_mm_rev": 0.08,
+                    "doc_mm": 0.4,
+                    "z_from_mm": 0.0,
+                    "z_to_mm": -177.0,
+                    "diameter_mm": 19.0
+                },
+                {
+                    "op_id": "op5",
+                    "setup_id": "second_setup",
+                    "kind": "face",
+                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "station": 1,
+                    "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M04",
+                    "feed_mm_rev": 0.2,
+                    "doc_mm": 0.5
+                },
+                {
+                    "op_id": "op6",
+                    "setup_id": "second_setup",
+                    "kind": "od_rough",
+                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "station": 1,
+                    "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M04",
+                    "feed_mm_rev": 0.22,
+                    "doc_mm": 2.0,
+                    "finish_allowance_mm": 0.4,
+                    "z_from_mm": 0.0,
+                    "z_to_mm": -27.0,
+                    "diameter_mm": 24.0
+                },
+                {
+                    "op_id": "op7",
+                    "setup_id": "second_setup",
+                    "kind": "od_finish",
+                    "tool_key": "od_finish_vbmt_r02",
+                    "station": 7,
+                    "spindle": {"mode": "css", "vc_m_min": 135.0, "max_rpm": 2500.0},
+                    "spindle_direction": "M04",
+                    "feed_mm_rev": 0.08,
+                    "doc_mm": 0.4,
+                    "z_from_mm": 0.0,
+                    "z_to_mm": -27.0,
+                    "diameter_mm": 24.0
+                }
+            ],
+            "programs": [
+                {"setup_id": "turning", "file": "O5000.NC", "generator": "clearnc"},
+                {"setup_id": "second_setup", "file": "O5001.NC", "generator": "clearnc"}
+            ]
+        });
+        let req = json!({
+            "material": {"class": "stainless", "grade": "304", "iso_group": "M", "hardness_hb": 201},
+            "machine": {
+                "controller": {"vendor": "Syntec", "model": "22TA"},
+                "envelope": {"max_turning_diameter_mm": 460.0, "max_turning_length_mm": 450.0, "spindle_bore_mm": 65.0},
+                "spindle": {"max_rpm": 2500.0, "power_kw": 7.5}
+            },
+            "options": {
+                "layout": {
+                    "insert_faces": "up",
+                    "headstock_side": "left",
+                    "turret_position": "rear",
+                    "turning_spindle_direction": "M04"
+                }
+            }
+        });
+        let plan = translate_lathe_result(&result, &req, "PT-003586").expect("translate");
+        let src = render_lathe_clearnc(&plan);
+        assert!(
+            !src.contains("material: cbn"),
+            "MCBNR roughing tool must not be emitted as CBN:\n{src}"
+        );
+        let tmap: HashMap<String, usize> = plan.tooling_map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let outcome = crate::clearnc_pipeline::compile_clearnc_source_with_lathe_options(
+            &src,
+            Some(&plan.controller),
+            Some(&tmap),
+            Some(&plan.tool_offsets),
+            Some(5000),
+            Some(false),
+            Some("standard"),
+            clearnc::LathePostOptions { split_setups: true, ..Default::default() },
+        );
+        let err_count = outcome
+            .validation
+            .get("diagnostics")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|d| d.get("severity").and_then(|s| s.as_str()) == Some("error"))
+                    .count()
+            })
+            .unwrap_or(99);
+        assert_eq!(
+            err_count, 0,
+            "2-setup stepped shaft with Ø25 through-bore Setup 2 grip must have 0 ClearNC errors: {:?}",
+            outcome.validation
+        );
+        let (reasons, _, _) =
+            crate::clearnc_pipeline::evaluate_lathe_primary_gates(&plan, &outcome, &result, None);
+        assert!(
+            reasons.is_empty(),
+            "2-setup stepped shaft must pass all ClearNC primary gates, got reasons={reasons:?}"
         );
     }
 }

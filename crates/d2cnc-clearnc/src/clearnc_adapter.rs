@@ -3499,6 +3499,11 @@ pub(crate) fn normalize_lathe_tool_material(raw: &str) -> Option<String> {
     }
 }
 
+fn has_material_token(raw: &str, token: &str) -> bool {
+    raw.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(token))
+}
+
 fn infer_lathe_tool_material(
     clearnc_type: &str,
     assembly_id: &str,
@@ -3513,10 +3518,12 @@ fn infer_lathe_tool_material(
         if lower.contains("hss") || lower.contains("din338") || lower.contains("din333") {
             return Some("hss".to_string());
         }
-        if lower.contains("cbn") {
+        // Match CBN/PCBN/PCD only as standalone tokens so ISO turning holder codes
+        // like MCBNR / MCBNL are never misclassified as CBN inserts.
+        if has_material_token(cand, "cbn") || has_material_token(cand, "pcbn") {
             return Some("cbn".to_string());
         }
-        if lower.contains("pcd") {
+        if has_material_token(cand, "pcd") {
             return Some("pcd".to_string());
         }
         if lower.contains("ceramic") {

@@ -1428,20 +1428,26 @@ pub fn evaluate_lathe_primary_gates(
             }
         }
 
-        if let Some(su) = result_setups.get(idx) {
-            if let Some(wo) = su
-                .get("work_offset")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !nc_contains_code(clr_nc, wo) {
-                    reasons.push(format!(
-                        "setup_{}: work_offset_mismatch (expected {})",
-                        idx + 1,
-                        wo
-                    ));
-                }
+        let expected_wo = plan
+            .setups
+            .get(idx)
+            .map(|s| s.workholding.work_offset.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result_setups
+                    .get(idx)
+                    .and_then(|su| su.get("work_offset"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(wo) = expected_wo {
+            if !nc_contains_code(clr_nc, wo) {
+                reasons.push(format!(
+                    "setup_{}: work_offset_mismatch (expected {})",
+                    idx + 1,
+                    wo
+                ));
             }
         }
     }

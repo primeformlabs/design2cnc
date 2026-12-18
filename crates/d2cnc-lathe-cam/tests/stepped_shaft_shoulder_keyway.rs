@@ -244,6 +244,35 @@ fn stepped_shaft_with_shoulder_flush_keyways_preserves_all_od_steps() {
         2,
         "stepped shaft with Ø24 behind Ø30 collar must plan Op 1 + Op 2 flip"
     );
+    let setup2_wh = setups
+        .and_then(|s| s.get(1))
+        .and_then(|s| s.get("workholding"))
+        .and_then(Value::as_object)
+        .expect("setup 2 workholding");
+    let s2_grip_d = setup2_wh
+        .get("grip_diameter_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let s2_stick_out = setup2_wh
+        .get("stick_out_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(999.0);
+    assert!(
+        (s2_grip_d - 25.0).abs() < 0.1,
+        "Setup 2 on 218mm fan shaft must slide Ø19 end into spindle bore and grip Ø25 middle land, got grip_diameter_mm={s2_grip_d} ({setup2_wh:?})"
+    );
+    assert!(
+        s2_stick_out < 55.0,
+        "Setup 2 through-bore chucking must keep cantilever stick_out < 55mm (L/D < 2.3), got stick_out_mm={s2_stick_out} ({setup2_wh:?})"
+    );
+    assert_eq!(
+        setup2_wh
+            .get("soft_jaws")
+            .and_then(|j| j.get("through_bore_clearance"))
+            .and_then(Value::as_bool),
+        Some(true),
+        "Setup 2 soft jaws must flag through_bore_clearance=true"
+    );
     let mut prof_dias: Vec<i64> = outside
         .into_iter()
         .flatten()
