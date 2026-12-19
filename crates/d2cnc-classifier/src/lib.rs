@@ -128,6 +128,7 @@ pub mod geometry_loader;
 pub mod manufacturing;
 pub mod material;
 pub mod mesh2d;
+pub mod milled_shapes;
 pub mod milling_fallback;
 pub mod models;
 pub mod pmi;

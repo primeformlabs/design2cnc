@@ -12,6 +12,7 @@ use sc_occ::solidcore_ops::{make_box, make_cylinder, Body};
 use sc_py::{JsonMap, Value};
 
 use crate::manufacturing::detect_manufacturing_features;
+use crate::milled_shapes::{milled_shapes, MilledShapeKind};
 
 fn cut(base: Body, tool: Body) -> Body {
     boolean(base, tool, BooleanOp::Subtract)
@@ -148,6 +149,50 @@ fn two_segments_on_top_of_each_other_make_a_complete_chain() {
     assert_eq!(chains[0].1, vec![7, 8]);
 }
 
+/// The slots, steps and chamfers of a body, with the rounded width.
+fn shapes(body: Body) -> Vec<(MilledShapeKind, Option<f64>)> {
+    let (record, _order) = body.to_record().expect("to_record");
+    let geometry =
+        crate::load_geometry_from_solidcore_brep(Arc::new(record), "part.step", None, None)
+            .expect("load geometry");
+    let pockets: Vec<JsonMap<String, Value>> =
+        list(&detect_manufacturing_features(&geometry, false), "pockets")
+            .iter()
+            .filter_map(|pocket| pocket.as_object().cloned())
+            .collect();
+    milled_shapes(&geometry, &pockets)
+        .into_iter()
+        .map(|s| (s.kind, s.width.map(|w| (w * 1000.0).round() / 1000.0)))
+        .collect()
+}
+
+#[test]
+fn open_and_half_open_slots_are_slots() {
+    let through = cut(block(), make_box([-5.0, 25.0, 25.0], [110.0, 30.0, 20.0]).expect("slot"));
+    assert_eq!(shapes(through), vec![(MilledShapeKind::Slot, Some(30.0))]);
+    let half = cut(block(), make_box([-5.0, 25.0, 25.0], [60.0, 30.0, 20.0]).expect("slot"));
+    assert_eq!(shapes(half), vec![(MilledShapeKind::Slot, Some(30.0))]);
+}
+
+#[test]
+fn corner_and_side_steps_are_steps() {
+    let corner = cut(block(), make_box([70.0, 50.0, 25.0], [40.0, 40.0, 20.0]).expect("notch"));
+    assert_eq!(shapes(corner), vec![(MilledShapeKind::Step, None)]);
+    let side = cut(block(), make_box([-5.0, 50.0, 25.0], [110.0, 40.0, 20.0]).expect("side"));
+    assert_eq!(shapes(side), vec![(MilledShapeKind::Step, None)]);
+}
+
+#[test]
+fn closed_shapes_and_bosses_are_no_slot_and_no_step() {
+    assert!(shapes(block()).is_empty());
+    let window = make_box([30.0, 25.0, -5.0], [40.0, 30.0, 60.0]).expect("window");
+    assert!(shapes(cut(block(), window)).is_empty());
+    let pocket = make_box([30.0, 25.0, 25.0], [40.0, 30.0, 60.0]).expect("pocket");
+    assert!(shapes(cut(block(), pocket)).is_empty());
+    let boss = make_box([40.0, 30.0, 35.0], [20.0, 20.0, 20.0]).expect("boss");
+    assert!(shapes(join(block(), boss)).is_empty());
+}
+
 /// Parts of MachinePlan-10K (CC BY 4.0, see tests/fixtures/machineplan/README.md).
 fn machineplan(number: &str) -> JsonMap<String, Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -168,4 +213,22 @@ fn machineplan_through_holes_from_a_slot_floor() {
 fn machineplan_pocket_in_a_recess_floor() {
     // NX mills one closed rectangular pocket; it opens into the floor of another recess.
     assert_eq!(list(&machineplan("00168"), "pockets").len(), 1);
+}
+
+#[test]
+fn machineplan_register_names_the_slot_the_step_and_the_chamfer() {
+    // NX has one slot in part 00060, and one corner notch and one chamfer in part 00168.
+    for (number, expected) in [("00060", vec!["slot"]), ("00168", vec!["step", "chamfer"])] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/machineplan/featured_part_{number}.stp"));
+        let result = crate::classifier::classify_step_file(&path).to_dict();
+        let named: Vec<String> = result["feature_register"]["features"]
+            .as_array()
+            .expect("features")
+            .iter()
+            .filter(|f| f["source"] == "classifier.milled_shapes")
+            .map(|f| f["kind"].as_str().expect("kind").to_string())
+            .collect();
+        assert_eq!(named, expected, "part {number}");
+    }
 }
