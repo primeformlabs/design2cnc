@@ -232,3 +232,19 @@ fn machineplan_register_names_the_slot_the_step_and_the_chamfer() {
         assert_eq!(named, expected, "part {number}");
     }
 }
+
+#[test]
+fn machineplan_hole_through_a_chamfer_keeps_the_height_of_the_part() {
+    // The edge of a round wall in a chamfer is an arc of an ellipse. It reached above the top face,
+    // so the plate had the wrong height and no through profile.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/machineplan/featured_part_00086.stp");
+    let geometry = crate::geometry_loader::load_step_geometry(&path, None).expect("load STEP");
+    assert!(geometry.edge_features.iter().any(|edge| edge.curve_type == "ellipse"));
+    let (low, high) =
+        crate::boundary_extent::boundary_interval(&geometry, (0.0, 0.0, 1.0), None).expect("span");
+    let (bottom, top) = (geometry.bounds_min.expect("box").2, geometry.bounds_max.expect("box").2);
+    assert!((low - bottom).abs() < 1e-4 && (high - top).abs() < 1e-4, "{low} {high}");
+    let unfold = crate::unfold_test::run_unfold_test(&geometry, None);
+    assert!(crate::through_profile::through_profile(&geometry, Some(&unfold.details)).is_some());
+}
