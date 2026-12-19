@@ -415,6 +415,13 @@ pub fn _join(keys: &[[i64; 2]], local: &[[[f64; 2]; 2]], faces: &[i64]) -> Secti
             }
             path.push(current);
         }
+        if current == start && path.len() == 2 {
+            // Two segments on top of each other: there and back is a chain, and a chain has one
+            // point more than it has segments. Without the last point the readers run past the end.
+            path.push(start);
+            chains.push((path.iter().map(|k| point_of[k]).collect(), path_faces));
+            continue;
+        }
         let coords: Vec<[f64; 2]> = path.iter().map(|k| point_of[k]).collect();
         if current == start && path.len() >= 3 {
             loops.push(coords);

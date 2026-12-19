@@ -50,7 +50,7 @@ use crate::tolerance_questions::{
 };
 use crate::unfold_test::run_unfold_test;
 
-pub const ENGINE_VERSION: &str = "0.8.31";
+pub const ENGINE_VERSION: &str = "0.8.34";
 
 // One part per STEP file: D2O splits assemblies and sends each part on its own.
 pub const MULTIPLE_PARTS_CODE: &str = "multiple_parts_not_supported";
@@ -82,7 +82,7 @@ pub fn algorithm_config() -> JsonMap<String, Value> {
     );
 
     let mut cfg = JsonMap::new();
-    cfg.insert("implementation_revision".to_string(), Value::from(49));
+    cfg.insert("implementation_revision".to_string(), Value::from(52));
     cfg.insert(
         "shaft_routing".to_string(),
         Value::String("two_journals_complete_face_partition/v2".to_string()),

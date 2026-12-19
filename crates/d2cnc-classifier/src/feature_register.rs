@@ -15,6 +15,7 @@ use sc_py::{py_round, py_sum_f64, JsonMap, PyFloat, Value};
 
 use crate::geometry_loader::principal_frame;
 use crate::manufacturing::detect_manufacturing_features;
+use crate::milled_shapes::{milled_shapes, MilledShapeKind};
 use crate::models::{EdgeFeature, ProcessFamily, StepGeometry};
 use crate::{lathe_cam_bridge, TurnedSectionModel};
 
@@ -273,6 +274,12 @@ pub fn build_feature_register(
                 });
             }
         }
+    }
+
+    if family == Some(ProcessFamily::MILLING) {
+        run_section(&mut features, &mut issues, "milled_shapes", || {
+            Ok(_milled_shape_features(&context, &pockets))
+        });
     }
 
     // Last, so that the rows above keep their register order (primeformlabs/d2o#803).
@@ -1502,6 +1509,74 @@ pub fn _cutout_features(
         row.insert(
             "source".to_string(),
             Value::String("classifier.manufacturing.through_cutouts".to_string()),
+        );
+        rows.push(row);
+    }
+    rows
+}
+
+/// Slots, steps and flat chamfers of a milled part (no Python counterpart). They are extra names:
+/// the faces of a slot or a step are also in a `cutout` row.
+pub fn _milled_shape_features(
+    context: &_Context<'_>,
+    pockets: &[JsonMap<String, Value>],
+) -> Vec<JsonMap<String, Value>> {
+    let geometry = context.geometry;
+    let mut rows: Vec<JsonMap<String, Value>> = Vec::new();
+    for shape in milled_shapes(geometry, pockets) {
+        let kind = match shape.kind {
+            MilledShapeKind::Slot => "slot",
+            MilledShapeKind::Step => "step",
+            MilledShapeKind::Chamfer => "chamfer",
+        };
+        let face = &geometry.face_features[shape.face_id as usize];
+        // The walls of a chamfer are the faces next to it, not a part of it.
+        let chamfer = shape.kind == MilledShapeKind::Chamfer;
+        let mut face_ids: Vec<i64> = vec![shape.face_id];
+        if !chamfer {
+            face_ids.extend(&shape.wall_face_ids);
+        }
+        let mut nominal = JsonMap::new();
+        let mut sizes = JsonMap::new();
+        if let Some(width) = shape.width {
+            nominal.insert("width_mm".to_string(), opt_f64_to_val(_round(Some(width), 6)));
+            sizes.insert("width".to_string(), Value::from(width));
+        }
+        if let Some(depth) = shape.depth {
+            nominal.insert("depth_mm".to_string(), opt_f64_to_val(_round(Some(depth), 6)));
+            sizes.insert("depth".to_string(), Value::from(depth));
+        }
+        let mut row = JsonMap::new();
+        row.insert(
+            "id".to_string(),
+            Value::String(format!("{kind}:{}", shape.face_id)),
+        );
+        row.insert("kind".to_string(), Value::String(kind.to_string()));
+        row.insert("face_ids".to_string(), i64_slice_to_val(&face_ids));
+        row.insert(
+            "edge_ids".to_string(),
+            i64_slice_to_val(&context.face_edges(&face_ids)),
+        );
+        row.insert("nominal".to_string(), Value::Object(nominal));
+        row.insert(
+            "signature".to_string(),
+            Value::Object(_signature(
+                context,
+                kind,
+                Some(face.center),
+                None,
+                None,
+                face.oriented_normal.or(face.normal),
+                sizes,
+            )),
+        );
+        row.insert(
+            "related_face_ids".to_string(),
+            i64_slice_to_val(if chamfer { &shape.wall_face_ids } else { &[] }),
+        );
+        row.insert(
+            "source".to_string(),
+            Value::String("classifier.milled_shapes".to_string()),
         );
         rows.push(row);
     }

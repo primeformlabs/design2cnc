@@ -463,6 +463,11 @@ pub fn _blind_pockets(
             }
         }
         if references.is_empty() {
+            // The pocket is sunk in the floor of another recess: no wall meets an outer face of
+            // the part, and the mouth is that recess floor.
+            references = _recess_floor_references(geometry, &neighbors, outer_planes, floor, &planar_walls);
+        }
+        if references.is_empty() {
             continue;
         }
         let reference = *references
@@ -513,6 +518,55 @@ pub fn _blind_pockets(
         pockets.push(entry);
     }
     pockets
+}
+
+/// Mouth faces of a pocket that opens into another recess (no Python counterpart).
+///
+/// A mouth is a plane on the empty side of the floor, facing the same way as the floor, next to a
+/// wall. At least three walls must face the middle of the floor: the side faces of a boss on a
+/// recess floor face away from it, and the top of a boss is no mouth. A floor that runs out to an
+/// outer face of the part is open: a plate with raised bosses is no pocket.
+fn _recess_floor_references<'a>(
+    geometry: &'a StepGeometry,
+    neighbors: &BTreeMap<i64, BTreeSet<i64>>,
+    outer_planes: &BTreeSet<i64>,
+    floor: &FaceFeature,
+    planar_walls: &[&FaceFeature],
+) -> IndexMap<i64, &'a FaceFeature> {
+    let mut references: IndexMap<i64, &FaceFeature> = IndexMap::new();
+    let Some(up) = floor.oriented_normal else {
+        return references;
+    };
+    if neighbors
+        .get(&floor.index)
+        .is_some_and(|ids| ids.iter().any(|id| outer_planes.contains(id)))
+    {
+        return references;
+    }
+    let lin_tol = _linear_tolerance(geometry);
+    let enclosing: Vec<&&FaceFeature> = planar_walls
+        .iter()
+        .filter(|wall| {
+            wall.oriented_normal
+                .is_some_and(|n| _dot(_subtract(floor.center, wall.center), n) > lin_tol)
+        })
+        .collect();
+    if enclosing.len() < 3 {
+        return references;
+    }
+    for wall in enclosing {
+        for &candidate_id in neighbors.get(&wall.index).into_iter().flatten() {
+            let candidate = &geometry.face_features[candidate_id as usize];
+            if candidate.index != floor.index
+                && candidate.surface_type == "plane"
+                && candidate.oriented_normal.is_some_and(|n| _dot(n, up) >= 1.0 - 1e-6)
+                && _dot(_subtract(candidate.center, floor.center), up) > lin_tol
+            {
+                references.insert(candidate.index, candidate);
+            }
+        }
+    }
+    references
 }
 
 // py: classifier/manufacturing.py::_through_cutouts @ 14092c4f6fb7
@@ -603,11 +657,52 @@ pub fn _through_cutouts(
         entry.insert("opening_face_ids".to_string(), serde_json::json!([p0, p1]));
         entry.insert(
             "sharp_corner_edge_ids".to_string(),
-            serde_json::json!(_sharp_edges_between(geometry, &component)),
+            serde_json::json!(_sharp_cutout_edges(geometry, &component)),
         );
         cutouts.push(entry);
     }
     cutouts
+}
+
+/// True when the wall of a hole ends at both sides in a plane that faces away from the hole.
+fn _both_ends_open(
+    geometry: &StepGeometry,
+    group: &[&FaceFeature],
+    adjacent: &[i64],
+    direction: (f64, f64, f64),
+    axial_range: &dyn Fn(&FaceFeature) -> Option<(f64, f64)>,
+    tolerance: f64,
+) -> bool {
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for face in group {
+        let Some((start, end)) = axial_range(face) else {
+            return false;
+        };
+        let (start, end) = if _dot(face.axis_direction.unwrap(), direction) < 0.0 {
+            (-end, -start)
+        } else {
+            (start, end)
+        };
+        low = low.min(start);
+        high = high.max(end);
+    }
+    if high - low <= tolerance {
+        return false;
+    }
+    let opens = |position: f64, side: f64| {
+        let at_end: Vec<f64> = adjacent
+            .iter()
+            .map(|&index| &geometry.face_features[index as usize])
+            .filter(|f| {
+                f.surface_type == "plane"
+                    && (_dot(f.center, direction) - position).abs() <= tolerance
+            })
+            .filter_map(|f| f.oriented_normal.map(|n| _dot(n, direction) * side))
+            .filter(|facing| facing.abs() >= 1.0 - 1e-6)
+            .collect();
+        !at_end.is_empty() && at_end.iter().all(|&facing| facing > 0.0)
+    };
+    opens(low, -1.0) && opens(high, 1.0)
 }
 
 // py: classifier/manufacturing.py::_holes @ ef6bbc121f71
@@ -831,8 +926,12 @@ pub fn _holes(geometry: &StepGeometry) -> Vec<JsonMap<String, Value>> {
             .map(|f| _dot(f.center, rep_dir))
             .collect();
         outer_positions.sort_by(|a, b| PyFloat(*a).cmp(&PyFloat(*b)));
-        let through = outer_positions.len() >= 2
-            && (outer_positions[outer_positions.len() - 1] - outer_positions[0]) > tolerance;
+        // Both ends on the part box (the Python rule), or each end opens through a plane that faces
+        // away from the hole: the floor of a pocket, slot, step or counterbore. The floor of a blind
+        // hole faces into the hole.
+        let through = (outer_positions.len() >= 2
+            && (outer_positions[outer_positions.len() - 1] - outer_positions[0]) > tolerance)
+            || _both_ends_open(geometry, &group, &adjacent, rep_dir, &axial_range, tolerance);
         let face_ids: Vec<i64> = component.into_iter().collect();
         let first_id = face_ids[0];
         let mut entry = JsonMap::new();
@@ -1729,6 +1828,54 @@ pub fn _sharp_edges_between(geometry: &StepGeometry, wall_ids: &BTreeSet<i64>) -
                 && _faces_form_corner(geometry, edge.face_ids[0], edge.face_ids[1], Some(edge))
         })
         .map(|edge| edge.index)
+        .collect()
+}
+
+/// The sharp edges of a cutout that an end mill cannot make (no Python counterpart).
+///
+/// A square edge between a wall and an open floor is the bottom edge of an end mill that stands on
+/// the floor: the floor of a slot or a step that is open to one side. Only an edge between faces
+/// that the rest of the cutout closes off (the corner of a window) keeps the cutter radius.
+fn _sharp_cutout_edges(geometry: &StepGeometry, component: &BTreeSet<i64>) -> Vec<i64> {
+    let lin_tol = _linear_tolerance(geometry);
+    let neighbors = _face_neighbors(geometry);
+    // Round walls next to the cutout close it too (a D-shaped window), but a hole along the tool
+    // axis does not.
+    let round: BTreeSet<i64> = component
+        .iter()
+        .flat_map(|id| neighbors.get(id).into_iter().flatten().copied())
+        .filter(|&id| geometry.face_features[id as usize].surface_type != "plane")
+        .collect();
+    // No face of the cutout stands in front of this face and looks back at it.
+    let open = |face: &FaceFeature| -> bool {
+        let Some(out) = face.oriented_normal else {
+            return false;
+        };
+        !component.iter().any(|&id| {
+            let other = &geometry.face_features[id as usize];
+            id != face.index
+                && _dot(_subtract(other.center, face.center), out) > lin_tol
+                && other.oriented_normal.map_or(true, |n| _dot(n, out) < -1e-6)
+        }) && !round.iter().any(|&id| {
+            let other = &geometry.face_features[id as usize];
+            _dot(_subtract(other.center, face.center), out) > lin_tol
+                && other
+                    .axis_direction
+                    .map_or(true, |axis| _dot(axis, out).abs() < 1.0 - 1e-6)
+        })
+    };
+    _sharp_edges_between(geometry, component)
+        .into_iter()
+        .filter(|&edge_id| {
+            let edge = &geometry.edge_features[edge_id as usize];
+            let first = &geometry.face_features[edge.face_ids[0] as usize];
+            let second = &geometry.face_features[edge.face_ids[1] as usize];
+            let square = match (first.normal, second.normal) {
+                (Some(n1), Some(n2)) => _dot(n1, n2).abs() <= 1e-6,
+                _ => false,
+            };
+            !(square && (open(first) || open(second)))
+        })
         .collect()
 }
 
