@@ -314,7 +314,28 @@ fn cached_vmc_toolcat_rows() -> &'static Vec<Value> {
 /// the owned crib cannot physically fit or reach a feature (e.g. deep holes in thick plates,
 /// indexable U-drills Ø13–40 mm, DIN 340/1869 long-series drills, and long-neck end mills).
 pub fn standard_vmc_catalog_tools(material_family: &str) -> Vec<Value> {
-    let iso = iso_group_for_material_family(material_family);
+    cached_standard_vmc_catalog_tools(iso_group_for_material_family(material_family)).clone()
+}
+
+fn cached_standard_vmc_catalog_tools(iso: &'static str) -> &'static Vec<Value> {
+    static ISO_P: OnceLock<Vec<Value>> = OnceLock::new();
+    static ISO_M: OnceLock<Vec<Value>> = OnceLock::new();
+    static ISO_K: OnceLock<Vec<Value>> = OnceLock::new();
+    static ISO_S: OnceLock<Vec<Value>> = OnceLock::new();
+    static ISO_H: OnceLock<Vec<Value>> = OnceLock::new();
+    static ISO_N: OnceLock<Vec<Value>> = OnceLock::new();
+    let slot = match iso {
+        "P" => &ISO_P,
+        "M" => &ISO_M,
+        "K" => &ISO_K,
+        "S" => &ISO_S,
+        "H" => &ISO_H,
+        _ => &ISO_N,
+    };
+    slot.get_or_init(|| build_standard_vmc_catalog_tools_for_iso(iso))
+}
+
+fn build_standard_vmc_catalog_tools_for_iso(iso: &str) -> Vec<Value> {
     let preferred_flutes = if iso == "N" { 3_i64 } else { 4_i64 };
     let mut out = Vec::new();
 
@@ -1942,5 +1963,177 @@ mod tests {
         });
         assert_eq!(strict.cutters.len(), m80.len());
         assert!(strict.cutters.iter().all(|c| c["owned"] == true));
+    }
+
+    #[test]
+    fn standard_vmc_catalog_tools_caches_identically_by_iso_group() {
+        let steel_a = standard_vmc_catalog_tools("steel");
+        let steel_b = standard_vmc_catalog_tools("carbon_steel");
+        let alum = standard_vmc_catalog_tools("aluminum");
+        assert!(!steel_a.is_empty());
+        assert_eq!(steel_a, steel_b, "same ISO P group must return identical cached catalog");
+        assert!(!alum.is_empty());
+    }
+
+    #[test]
+    fn setup_surface_nearest_fast_matches_legacy_on_vertical_bore_walls() {
+        use d2cnc_milling_cam::milling_program_check::{Frame, Seg, V3, _SetupSurface, A2_OFF};
+
+        let n_sides = 64usize;
+        let radius = 10.0_f64;
+        let (z0, z1) = (-50.0_f64, 0.0_f64);
+        let mut verts: Vec<V3> = Vec::with_capacity(n_sides * 2 + 1);
+        let mut tris: Vec<[usize; 3]> = Vec::with_capacity(n_sides * 3);
+        for i in 0..n_sides {
+            let a = 2.0 * std::f64::consts::PI * (i as f64) / (n_sides as f64);
+            verts.push([radius * a.cos(), radius * a.sin(), z0]);
+            verts.push([radius * a.cos(), radius * a.sin(), z1]);
+        }
+        let fc = verts.len();
+        verts.push([0.0, 0.0, z0]);
+        for i in 0..n_sides {
+            let j = (i + 1) % n_sides;
+            tris.push([2 * i, 2 * j, 2 * j + 1]);
+            tris.push([2 * i, 2 * j + 1, 2 * i + 1]);
+            tris.push([fc, 2 * i, 2 * j]);
+        }
+        let frame: Frame = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut surface = _SetupSurface::__init__(&verts, &tris, &frame).unwrap();
+        let n_seg = 80usize;
+        let orbit_r = 4.0_f64;
+        let segs: Vec<Seg> = (0..n_seg)
+            .map(|i| {
+                let a0 = 2.0 * std::f64::consts::PI * (i as f64) / (n_seg as f64);
+                let a1 = 2.0 * std::f64::consts::PI * ((i + 1) as f64) / (n_seg as f64);
+                [
+                    [orbit_r * a0.cos(), orbit_r * a0.sin()],
+                    [orbit_r * a1.cos(), orbit_r * a1.sin()],
+                ]
+            })
+            .collect();
+
+        let fast_safe = surface.nearest(&segs, -45.0, -10.0, 5.95, -45.0, None).unwrap();
+        let fast_hit = surface.nearest(&segs, -45.0, -10.0, 6.15, -45.0, None).unwrap();
+        A2_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        let leg_safe = surface.nearest(&segs, -45.0, -10.0, 5.95, -45.0, None).unwrap();
+        let leg_hit = surface.nearest(&segs, -45.0, -10.0, 6.15, -45.0, None).unwrap();
+        A2_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        assert!(fast_safe.is_none() && leg_safe.is_none());
+        let (fd, _, _) = fast_hit.expect("fast must detect vertical cylinder gouge");
+        let (ld, _, _) = leg_hit.expect("legacy must detect vertical cylinder gouge");
+        assert!((fd - ld).abs() < 1e-6, "fast depth {fd} != legacy depth {ld}");
+    }
+
+    #[test]
+    fn drill_tool_selection_honors_180deg_udrill_tip_angle_and_fallback() {
+        use d2cnc_milling_cam::milling_math_program::MathematicalProgram;
+
+        let op = json!({
+            "id": "op20_drill_u40",
+            "operation_type": "drill",
+            "status": "ready",
+            "params": {
+                "face_selector": ">Z",
+                "diameter": 40.0,
+                "depth": 148.3,
+                "cx": 0.0,
+                "cy": 0.0,
+                "through": true,
+                "method": "drill",
+                "tool": {
+                    "id": "cat_01_udrill_4d",
+                    "assembly_id": "CAT-WC40-4D",
+                    "category": "drill_bit",
+                    "diameter_mm": 40.0,
+                    "flute_mm": 160.0,
+                    "reach_mm": 164.0,
+                    "max_depth_mm": 160.0,
+                    "tip_angle_deg": 180.0
+                }
+            }
+        });
+        let plan = json!({
+            "stock": {"length": 120.0, "width": 120.0, "height": 152.3, "stock_form": "block"},
+            "finished_envelope": {"length": 100.0, "width": 100.0, "height": 148.3, "center_mm": {"x": 0.0, "y": 0.0, "z": 0.0}},
+            "operations": [op.clone()]
+        });
+        let snapshot = json!({
+            "tools": [{
+                "assembly_id": "CAT-WC40-4D",
+                "cutter_tool_item_id": "cid-wc40-4d",
+                "tool_type": "drill",
+                "diameter_mm": 40.0,
+                "flute_length_mm": 160.0,
+                "reach_mm": 164.0,
+                "max_depth_mm": 160.0,
+                "tip_angle_deg": 180.0,
+                "num_flutes": 2,
+                "tool_material": "indexable_carbide",
+                "source": "catalogue",
+                "owned": false
+            }]
+        });
+        let cutters = vec![json!({
+            "id": "cat_01_udrill_4d",
+            "assembly_id": "CAT-WC40-4D",
+            "cutter_tool_item_id": "cid-wc40-4d",
+            "category": "drill_bit",
+            "diameter_mm": 40.0,
+            "flute_mm": 160.0,
+            "reach_mm": 164.0,
+            "max_depth_mm": 160.0,
+            "tip_angle_deg": 180.0,
+            "flutes": 2,
+            "source": "catalogue",
+            "owned": false
+        })];
+        let machine = json!({"maximum_spindle_speed_rpm": 12000.0, "max_power_kw": 11.0});
+        let cutting = json!({"drill": {"vc_m_min": 20.0, "feed_per_rev_ratio": 0.015}});
+        let mut prog = MathematicalProgram::__init__(&plan, json!({}), &snapshot, &cutters, &machine, &cutting).unwrap();
+        assert!(!prog.generate(&op, None).unwrap().is_empty());
+
+        // Deep 165 mm stock where preferred 4D (160 mm) is slightly short must fall back to 5D (200 mm).
+        let plan_deep = json!({
+            "stock": {"length": 120.0, "width": 120.0, "height": 165.0, "stock_form": "block"},
+            "finished_envelope": {"length": 100.0, "width": 100.0, "height": 161.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 0.0}},
+            "operations": [op.clone()]
+        });
+        let snapshot_two = json!({
+            "tools": [
+                snapshot["tools"][0].clone(),
+                {
+                    "assembly_id": "CAT-WC40-5D",
+                    "cutter_tool_item_id": "cid-wc40-5d",
+                    "tool_type": "drill",
+                    "diameter_mm": 40.0,
+                    "flute_length_mm": 200.0,
+                    "reach_mm": 204.0,
+                    "max_depth_mm": 200.0,
+                    "tip_angle_deg": 180.0,
+                    "num_flutes": 2,
+                    "tool_material": "indexable_carbide",
+                    "source": "catalogue",
+                    "owned": false
+                }
+            ]
+        });
+        let mut cutters_two = cutters.clone();
+        cutters_two.push(json!({
+            "id": "cat_01_udrill_5d",
+            "assembly_id": "CAT-WC40-5D",
+            "cutter_tool_item_id": "cid-wc40-5d",
+            "category": "drill_bit",
+            "diameter_mm": 40.0,
+            "flute_mm": 200.0,
+            "reach_mm": 204.0,
+            "max_depth_mm": 200.0,
+            "tip_angle_deg": 180.0,
+            "flutes": 2,
+            "source": "catalogue",
+            "owned": false
+        }));
+        let mut prog_deep = MathematicalProgram::__init__(&plan_deep, json!({}), &snapshot_two, &cutters_two, &machine, &cutting).unwrap();
+        assert!(!prog_deep.generate(&op, None).unwrap().is_empty());
     }
 }
