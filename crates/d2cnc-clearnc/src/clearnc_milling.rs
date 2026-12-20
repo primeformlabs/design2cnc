@@ -2205,13 +2205,15 @@ fn bbox_overlaps_clamps(
 fn op_overlaps_stage_clamps(
     op: &ClearncMillingOp,
     tool_dia: f64,
+    holder_dia: f64,
     active_clamps: &[&ClearncClampSpec],
     stock_size_mm: [f64; 3],
 ) -> bool {
     if active_clamps.is_empty() {
         return false;
     }
-    let margin = tool_dia * 0.5 + 2.0;
+    // ClearNC keeps the tool holder clear of the clamps too, and the holder can be wider than the cutter.
+    let margin = tool_dia.max(holder_dia) * 0.5 + 3.0;
     match op {
         ClearncMillingOp::FaceMill { boundary, .. } => {
             if let Some(verts) = boundary {
@@ -2237,7 +2239,7 @@ fn op_overlaps_stage_clamps(
             width_mm,
             ..
         } => {
-            let slot_margin = width_mm.unwrap_or(tool_dia) * 0.5 + 2.0;
+            let slot_margin = (width_mm.unwrap_or(tool_dia) * 0.5 + 2.0).max(margin);
             if let (Some(p0), Some(p1)) = (*start_xy, *end_xy) {
                 bbox_overlaps_clamps(
                     p0[0].min(p1[0]),
@@ -2260,7 +2262,7 @@ fn op_overlaps_stage_clamps(
             .iter()
             .any(|&pt| !point_clear_of_clamps(pt, margin, active_clamps)),
         ClearncMillingOp::CircleMill { points, dia_mm, .. } => {
-            let r_margin = dia_mm * 0.5 + 2.0;
+            let r_margin = (dia_mm + holder_dia) * 0.5 + 3.0;
             points
                 .iter()
                 .any(|&pt| !point_clear_of_clamps(pt, r_margin, active_clamps))
@@ -3858,7 +3860,15 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 } else {
                     &stage2_clamps
                 };
-                if !op_overlaps_stage_clamps(op_ref, tool_dia, active_clamps, setup.stock_size_mm) {
+                // A fixed stage makes ClearNC leave the operation out when the holder meets a clamp there. Without one it
+                // takes the other clamping.
+                let holder_dia = plan
+                    .tools
+                    .iter()
+                    .filter(|t| t.clearnc_type != "face_mill" && t.dia_mm <= tool_dia.max(16.0))
+                    .filter_map(|t| t.holder_dia_mm)
+                    .fold(0.0, f64::max);
+                if !op_overlaps_stage_clamps(op_ref, tool_dia, holder_dia, active_clamps, setup.stock_size_mm) {
                     ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
                 }
             };
