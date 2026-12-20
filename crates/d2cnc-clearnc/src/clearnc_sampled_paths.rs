@@ -385,6 +385,102 @@ fn without_tiny_lines(moves: Vec<ClearncSampledMove>) -> Vec<ClearncSampledMove>
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Native cycles
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The straight pieces of a closed contour, an arc as 16 chords.
+fn contour_edges(contour: &[ClearncVertex2D]) -> Vec<[[f64; 2]; 2]> {
+    let mut points = Vec::new();
+    for (k, a) in contour.iter().enumerate() {
+        let b = &contour[(k + 1) % contour.len()];
+        points.push([a.x, a.y]);
+        if let Some(bulge) = a.bulge.filter(|v| v.abs() > 1e-6) {
+            // The centre of the arc lies on the middle line of its chord.
+            let h = (1.0 - bulge * bulge) / (4.0 * bulge);
+            let (cx, cy) = ((a.x + b.x) / 2.0 - h * (b.y - a.y), (a.y + b.y) / 2.0 + h * (b.x - a.x));
+            for n in 1..16 {
+                let (sin, cos) = (4.0 * bulge.atan() * n as f64 / 16.0).sin_cos();
+                let (dx, dy) = (a.x - cx, a.y - cy);
+                points.push([cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]);
+            }
+        }
+    }
+    (0..points.len()).map(|k| [points[k], points[(k + 1) % points.len()]]).collect()
+}
+
+/// The cutter fits somewhere between the walls of `boundary` and its `islands`.
+///
+/// When it does not, the native `level_rough` and `pocket` cycles still run along the middle of the contour and cut into
+/// the walls on both sides. The planned path must then run as it is. The cutter may go over a side that `open_sides`
+/// names, and for `auto` over a side at the edge of the stock.
+pub fn cutter_fits(
+    boundary: &[ClearncVertex2D],
+    islands: &[Vec<ClearncVertex2D>],
+    tool_dia: f64,
+    open_sides: Option<&str>,
+    stock_xy: [f64; 2],
+) -> bool {
+    const AT_SIDE_MM: f64 = 0.5;
+    let need = tool_dia / 2.0 - 0.005;
+    let mut edges = contour_edges(boundary);
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for p in edges.iter().flatten() {
+        for k in 0..2 {
+            low[k] = low[k].min(p[k]);
+            high[k] = high[k].max(p[k]);
+        }
+    }
+    let sides = open_sides.unwrap_or("").to_ascii_lowercase();
+    let open = |name: &str, side: f64, stock: f64| {
+        sides.contains(name) || (sides.contains("auto") && (side - stock).abs() <= AT_SIDE_MM)
+    };
+    // An open side is no wall: it moves out by more than the cutter.
+    for (k, [minus, plus]) in [["-x", "+x"], ["-y", "+y"]].into_iter().enumerate() {
+        let half = stock_xy[k] / 2.0;
+        let (out_low, out_high) = (open(minus, low[k], -half), open(plus, high[k], half));
+        let (at_low, at_high) = (low[k], high[k]);
+        for p in edges.iter_mut().flatten() {
+            if out_low && p[k] <= at_low + AT_SIDE_MM {
+                p[k] -= 2.0 * tool_dia;
+            } else if out_high && p[k] >= at_high - AT_SIDE_MM {
+                p[k] += 2.0 * tool_dia;
+            }
+        }
+        low[k] -= if out_low { 2.0 * tool_dia } else { 0.0 };
+        high[k] += if out_high { 2.0 * tool_dia } else { 0.0 };
+    }
+    edges.extend(islands.iter().flat_map(|island| contour_edges(island)));
+    // The distance to the nearest wall, below 0 outside the area.
+    let room = |x: f64, y: f64| {
+        let mut inside = false;
+        let mut near = f64::INFINITY;
+        for [a, b] in &edges {
+            if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+                inside = !inside;
+            }
+            near = near.min(point_segment_distance([x, y], [a[0], a[1], 0.0], [b[0], b[1], 0.0]));
+        }
+        if inside { near } else { -near }
+    };
+    // Squares that can hold the centre of the cutter, each cut into four until one is found or none is left.
+    let half = (high[0] - low[0]).max(high[1] - low[1]) / 2.0;
+    let mut squares = vec![((low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0, half)];
+    while let Some((x, y, half)) = squares.pop() {
+        let here = room(x, y);
+        if here >= need {
+            return true;
+        }
+        if here + half * std::f64::consts::SQRT_2 < need || half < 0.002 {
+            continue;
+        }
+        let h = half / 2.0;
+        squares.extend([(x - h, y - h, h), (x + h, y - h, h), (x - h, y + h, h), (x + h, y + h, h)]);
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Clampings
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -903,6 +999,28 @@ mod tests {
         assert_eq!((out[3].i, out[3].j), (Some(0.0004), Some(10.0)));
         let whole = vec![rapid([0.0, 0.0, 5.0]), line(0.0, 0.0, -1.0), line(0.01, 0.0, -1.0), line(5.0, 0.0, -1.0)];
         assert_eq!(without_tiny_lines(whole.clone()), whole);
+    }
+
+    #[test]
+    fn a_native_cycle_needs_a_cutter_that_fits_between_the_walls() {
+        let rect = |x: f64, y: f64| {
+            [[-x, -y], [x, -y], [x, y], [-x, y]].map(|p| ClearncVertex2D { x: p[0] / 2.0, y: p[1] / 2.0, bulge: None }).to_vec()
+        };
+        let fits = |x: f64, y: f64, sides: Option<&str>| cutter_fits(&rect(x, y), &[], 32.0, sides, [377.0, 316.0]);
+        // Part 00006 of MachinePlan-10K: a slot of 31 mm over the whole part, and a cutter of 32 mm.
+        assert!(!fits(31.0, 312.0, None));
+        assert!(!fits(31.0, 312.0, Some("-y,+y")));
+        assert!(fits(31.0, 312.0, Some("+x")));
+        assert!(fits(32.0, 312.0, None) && fits(40.0, 33.0, None));
+        // `auto` opens only a side at the edge of the stock.
+        assert!(!fits(31.0, 316.0, Some("auto")));
+        assert!(!fits(377.0, 20.0, Some("auto")) && fits(60.0, 316.0, Some("auto")));
+        // A round pocket, and an island that leaves 30 mm on each side.
+        let round = |d: f64| [-d / 2.0, d / 2.0].map(|x| ClearncVertex2D { x, y: 0.0, bulge: Some(1.0) }).to_vec();
+        assert!(cutter_fits(&round(33.0), &[], 32.0, None, [377.0, 316.0]));
+        assert!(!cutter_fits(&round(31.0), &[], 32.0, None, [377.0, 316.0]));
+        assert!(!cutter_fits(&rect(100.0, 100.0), &[rect(40.0, 40.0)], 45.0, None, [377.0, 316.0]));
+        assert!(cutter_fits(&rect(100.0, 100.0), &[rect(40.0, 40.0)], 25.0, None, [377.0, 316.0]));
     }
 
     #[test]

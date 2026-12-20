@@ -5711,6 +5711,13 @@ fn lower_toolpath_to_ops(
                 }
                 _ => raw_open_sides,
             };
+            // Between walls that are too near for the cutter, only the planned path keeps out of the walls.
+            if let Some(contour) = boundary.as_ref() {
+                let stock_xy = [ctx.stock_size_mm[0], ctx.stock_size_mm[1]];
+                if !crate::clearnc_sampled_paths::cutter_fits(contour, &islands, tool.dia_mm, open_sides.as_deref(), stock_xy) {
+                    return make_sampled(op_type, moves);
+                }
+            }
             // When an open-sided single-band `level_rough` has an explicit CAD waste boundary
             // (e.g. ±X open L-bracket / sloped-gusset cavity or open stock around a raised boss),
             // lower to native `pocket` (`open_sides`) so ClearNC overhangs open stock edges cleanly,
