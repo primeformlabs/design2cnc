@@ -325,18 +325,75 @@ pub fn adapt_milling_tooling(
     let mounts_by_asm = extract_magazine_mounts(state, posted);
     let snapshot_by_id = extract_snapshot_tools_by_id(state);
     let mut specs_by_catalog: BTreeMap<String, ClearncMillToolSpec> = BTreeMap::new();
-    let mut used_tool_numbers: HashSet<usize> = mounts_by_asm
+    let all_mounted_tool_numbers: HashSet<usize> = mounts_by_asm
         .values()
         .map(|m| m.tool_number)
         .collect();
+    let mag_cap: usize = state
+        .get("machine_values")
+        .or_else(|| state.get("values"))
+        .and_then(|m| m.get("tool_magazine_capacity"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).max(1))
+        .unwrap_or(24);
     let mut used_keys: HashSet<String> = HashSet::new();
-    let mut next_fallback_t: usize = 1;
 
     // Collect every real tool referenced across all operation toolpaths.
     let ops = program
         .get("operations")
         .and_then(Value::as_array)
         .ok_or_else(|| "milling program missing operations[] array".to_string())?;
+
+    // Reserve tool numbers ONLY for mounted tools actually referenced by this program so
+    // unmounted catalog tools can swap cleanly into an unused ATC pocket within `1..=mag_cap`
+    // without exceeding magazine capacity (`CNC-T13`).
+    let mut used_tool_numbers: HashSet<usize> = HashSet::new();
+    for op in ops {
+        let mut tp_list: Vec<&Value> = Vec::new();
+        if let Some(arr) = op.get("toolpaths").and_then(Value::as_array) {
+            tp_list.extend(arr.iter());
+        } else if let Some(tp) = op.get("toolpath").filter(|v| v.is_object()) {
+            tp_list.push(tp);
+        }
+        for tp in tp_list {
+            if tp.get("clamp_change").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(tool) = tp.get("tool").or_else(|| op.get("tool")).and_then(Value::as_object) {
+                if let Some(cid) = tool
+                    .get("catalog_id")
+                    .or_else(|| tool.get("assembly_id"))
+                    .or_else(|| tool.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(m) = mounts_by_asm.get(cid) {
+                        used_tool_numbers.insert(m.tool_number);
+                    }
+                }
+            }
+        }
+    }
+    let allocate_fallback_t =
+        |used: &mut HashSet<usize>| -> usize {
+            if let Some(t) = (1..=mag_cap)
+                .find(|t| !used.contains(t) && !all_mounted_tool_numbers.contains(t))
+            {
+                used.insert(t);
+                return t;
+            }
+            if let Some(t) = (1..=mag_cap).rev().find(|t| !used.contains(t)) {
+                used.insert(t);
+                return t;
+            }
+            let mut t = mag_cap + 1;
+            while used.contains(&t) {
+                t += 1;
+            }
+            used.insert(t);
+            t
+        };
 
     for op in ops {
         let op_type = op
@@ -403,17 +460,25 @@ pub fn adapt_milling_tooling(
                 .and_then(Value::as_u64)
                 .map(|n| n.clamp(1, 24) as u32)
                 .unwrap_or_else(|| default_flutes(&clearnc_type));
+            let snap_tool = snapshot_by_id.get(&catalog_id).copied();
             let flute_len_mm = num_opt(tool.get("flute_length_mm"))
+                .or_else(|| num_opt(tool.get("flute_mm")))
                 .or_else(|| num_opt(tool.get("cutting_length_mm")))
                 .or_else(|| num_opt(tool.get("cut_length_mm")))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("flute_length_mm"))))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("flute_mm"))))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("cutting_length_mm"))))
                 .filter(|&v| v > 0.0)
                 .unwrap_or_else(|| (dia_mm * 2.5).max(12.0));
             let reach_mm = num_opt(tool.get("reach_mm"))
+                .or_else(|| num_opt(tool.get("usable_length_mm")))
                 .or_else(|| num_opt(tool.get("stickout_mm")))
                 .or_else(|| num_opt(tool.get("gauge_length_mm")))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("reach_mm"))))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("usable_length_mm"))))
+                .or_else(|| snap_tool.and_then(|s| num_opt(s.get("stickout_mm"))))
                 .filter(|&v| v >= flute_len_mm)
                 .unwrap_or_else(|| (flute_len_mm * 1.35).max(flute_len_mm + 8.0));
-            let snap_tool = snapshot_by_id.get(&catalog_id).copied();
             let corner_rad_mm = num_opt(tool.get("corner_radius_mm"))
                 .or_else(|| num_opt(tool.get("radius_mm")))
                 .or_else(|| snap_tool.and_then(|s| num_opt(s.get("corner_radius_mm"))))
@@ -524,7 +589,16 @@ pub fn adapt_milling_tooling(
                 tool.get("coolant_type"),
                 snap_tool.and_then(|s| s.get("coolant_type")),
             ])
-            .and_then(normalize_mill_coolant_type);
+            .and_then(normalize_mill_coolant_type)
+            .or_else(|| {
+                let tsc = tool.get("coolant_through").and_then(Value::as_bool) == Some(true)
+                    || snap_tool
+                        .and_then(|s| s.get("coolant_through"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    || clearnc_type == "u_drill";
+                tsc.then(|| "through_spindle".to_string())
+            });
             let cut_width_mm = first_pos_num(&[
                 tool.get("cut_width_mm"),
                 tool.get("cut_width"),
@@ -580,11 +654,7 @@ pub fn adapt_milling_tooling(
                 used_tool_numbers.insert(m.tool_number);
                 m.clone()
             } else {
-                while used_tool_numbers.contains(&next_fallback_t) {
-                    next_fallback_t += 1;
-                }
-                let t = next_fallback_t;
-                used_tool_numbers.insert(t);
+                let t = allocate_fallback_t(&mut used_tool_numbers);
                 ClearncToolOffset {
                     tool_number: t,
                     length_offset: t,
@@ -735,11 +805,7 @@ pub fn adapt_milling_tooling(
                 used_tool_numbers.insert(mo.tool_number);
                 mo.clone()
             } else {
-                while used_tool_numbers.contains(&next_fallback_t) {
-                    next_fallback_t += 1;
-                }
-                let t = next_fallback_t;
-                used_tool_numbers.insert(t);
+                let t = allocate_fallback_t(&mut used_tool_numbers);
                 ClearncToolOffset {
                     tool_number: t,
                     length_offset: t,

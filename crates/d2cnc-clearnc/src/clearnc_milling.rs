@@ -5169,6 +5169,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
         let use_multi_stage =
             is_clamp_method && !stage1_clamps.is_empty() && !stage2_clamps.is_empty();
 
+        let oriented_stock = oriented_setup_stock_size_mm(plan.stock_size_mm, setup);
         b.setup(&setup.title, Some(axis_str), |sb| {
             // 1. Native ClearNC workholding emission
             let wh_method = setup.workholding.kind.as_str();
@@ -5178,8 +5179,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     .vise
                     .as_ref()
                     .map(|v| v.jaw_grip_z_mm)
-                    .unwrap_or_else(|| -(setup.stock_size_mm[2] - 5.0).max(5.0));
-                let jaw_top_z = compute_safe_vise_jaw_top_z(setup, raw_jaw);
+                    .unwrap_or_else(|| -(oriented_stock[2] - 5.0).max(5.0));
+                let jaw_top_z = compute_safe_vise_jaw_top_z(setup, oriented_stock, raw_jaw);
                 sb.workholding_field("type", expr::ident("soft_jaws"))
                     .workholding_field("jaw_top_z", expr::mm(jaw_top_z));
                 if let Some(sj_cname) = soft_jaw_contour_names.get(&setup.index) {
@@ -5294,24 +5295,28 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 sb.workholding_field("type", expr::ident(ctype))
                     .workholding_field("keep_out", expr::list(clamp_exprs));
             } else if let Some(vise) = &setup.workholding.vise {
-                let min_valid_jaw_z = -(plan.stock_size_mm[2] - 3.0).max(1.0);
+                let min_valid_jaw_z = if setup.is_soft_jaw_setup {
+                    -(plan.stock_size_mm[2] - 3.0).max(1.0)
+                } else {
+                    -(oriented_stock[2] - 3.0).max(1.0)
+                };
                 let jaw_top_z = if setup.is_soft_jaw_setup {
                     vise.jaw_grip_z_mm.max(min_valid_jaw_z)
                 } else {
-                    compute_safe_vise_jaw_top_z(setup, vise.jaw_grip_z_mm)
+                    compute_safe_vise_jaw_top_z(setup, oriented_stock, vise.jaw_grip_z_mm)
                 };
                 let parallels_top_z = if setup.from_setup.is_none() {
-                    vise.parallels_mm.map(|_| -setup.stock_size_mm[2])
+                    vise.parallels_mm.map(|_| -oriented_stock[2])
                 } else {
                     None
                 };
                 sb.workholding_vise(jaw_top_z, parallels_top_z);
             } else {
-                let default_jaw = -(setup.stock_size_mm[2] - 5.0).max(5.0);
+                let default_jaw = -(oriented_stock[2] - 5.0).max(5.0);
                 let jaw_top_z = if setup.is_soft_jaw_setup {
                     default_jaw
                 } else {
-                    compute_safe_vise_jaw_top_z(setup, default_jaw)
+                    compute_safe_vise_jaw_top_z(setup, oriented_stock, default_jaw)
                 };
                 sb.workholding_vise(jaw_top_z, None);
             }
@@ -13004,15 +13009,40 @@ fn face_mill_matches_clearnc_sweep(
     covers_x && covers_y && (spans_full_x || spans_full_y)
 }
 
+/// Return the physical `[sx, sy, sz]` stock dimensions in a setup's own rotated frame.
+///
+/// Setup 2+ (`from_setup: 1`) with `stand_front_up`/`stand_back_up` (`±Y`) stands the stock on
+/// its Y face so setup height is Op 1 `stock_y`; `stand_left_up`/`stand_right_up` (`±X`) stands
+/// it on X so setup height is Op 1 `stock_x`.
+fn oriented_setup_stock_size_mm(plan_stock: [f64; 3], setup: &ClearncMillingSetup) -> [f64; 3] {
+    if setup.is_soft_jaw_setup || setup.from_setup.is_none() {
+        return setup.stock_size_mm;
+    }
+    match setup.flip_mode.as_deref() {
+        Some("stand_front_up" | "stand_back_up") => [plan_stock[0], plan_stock[2], plan_stock[1]],
+        Some("stand_left_up" | "stand_right_up") => [plan_stock[2], plan_stock[1], plan_stock[0]],
+        Some("flip_front_to_back" | "flip_left_to_right") => plan_stock,
+        _ => match setup.tool_axis_name.as_str() {
+            "+Y" | "-Y" => [plan_stock[0], plan_stock[2], plan_stock[1]],
+            "+X" | "-X" => [plan_stock[2], plan_stock[1], plan_stock[0]],
+            _ => setup.stock_size_mm,
+        },
+    }
+}
+
 /// Compute a physically solid, collision-free vise `jaw_top_z` for a part setup.
 ///
 /// Raises shallow default grips (e.g. 5mm on a 144mm tall block) up to ~35% of setup stock
 /// height (capped at 45mm) so tall multi-setup blocks never trigger CNC-SIM06 tipping warnings,
 /// while strictly keeping jaws >= 2.0mm below the deepest outer/perimeter cut in the setup.
-fn compute_safe_vise_jaw_top_z(setup: &ClearncMillingSetup, base_jaw_top_z: f64) -> f64 {
-    let stock_x = setup.stock_size_mm[0].max(1.0);
-    let stock_y = setup.stock_size_mm[1].max(1.0);
-    let stock_z = setup.stock_size_mm[2].max(1.0);
+fn compute_safe_vise_jaw_top_z(
+    setup: &ClearncMillingSetup,
+    oriented_stock: [f64; 3],
+    base_jaw_top_z: f64,
+) -> f64 {
+    let stock_x = oriented_stock[0].max(1.0);
+    let stock_y = oriented_stock[1].max(1.0);
+    let stock_z = oriented_stock[2].max(1.0);
     let half_x = stock_x * 0.5;
     let half_y = stock_y * 0.5;
 
@@ -13053,13 +13083,22 @@ fn compute_safe_vise_jaw_top_z(setup: &ClearncMillingSetup, base_jaw_top_z: f64)
                     None
                 }
             }
-            ClearncMillingOp::PolygonPocket { z_end, contour, .. } => {
-                let touches_edge = contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
-                    x0 <= -half_x + 1.5
-                        || x1 >= half_x - 1.5
-                        || y0 <= -half_y + 1.5
-                        || y1 >= half_y - 1.5
-                });
+            ClearncMillingOp::PolygonPocket {
+                z_end,
+                contour,
+                open_sides,
+                ..
+            } => {
+                let opens_to_jaw = open_sides
+                    .as_deref()
+                    .is_some_and(|s| s.contains("+y") || s.contains("-y"));
+                let touches_edge = opens_to_jaw
+                    || contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
+                        x0 <= -half_x + 1.5
+                            || x1 >= half_x - 1.5
+                            || y0 <= -half_y + 1.5
+                            || y1 >= half_y - 1.5
+                    });
                 touches_edge.then_some(*z_end)
             }
             ClearncMillingOp::Slot {

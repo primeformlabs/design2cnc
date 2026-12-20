@@ -1152,6 +1152,8 @@ impl Tool {
             ("tip_diameter_mm", &["tip_diameter_mm"][..]),
             ("center_cutting", &["center_cutting"][..]),
             ("coolant_type", &["coolant_type"][..]),
+            ("coolant_through", &["coolant_through"][..]),
+            ("max_depth_mm", &["max_depth_mm"][..]),
             ("reach_mm", &["reach_mm", "stickout_mm"][..]),
             ("cutting_length_mm", &["cutting_length_mm"][..]),
             ("pitch_mm", &["pitch_mm", "thread_pitch_mm"][..]),
@@ -4458,10 +4460,14 @@ impl MathematicalProgram {
             let mut band = 0.0;
             if drill {
                 let angle = number(&get_or(&tool.row, "tip_angle_deg", json!(118)), "drill point angle", true)?;
-                if angle >= 180.0 {
-                    return Err(ScError::value_error("The drill point angle must be less than 180 degrees."));
+                if angle > 180.0 + 1e-6 {
+                    return Err(ScError::value_error("The drill point angle must be at most 180 degrees."));
                 }
-                let point = tool.radius()? / radians(angle / 2.0).tan();
+                let point = if (angle - 180.0).abs() <= 1e-6 {
+                    0.0
+                } else {
+                    tool.radius()? / radians(angle / 2.0).tan()
+                };
                 let candidate = if !through && !truthy(get(&v, "drill_point")) { get(&v, "floor_tool").clone() } else { Value::Null };
                 hole_bottom = floor;
                 band = 0.0;

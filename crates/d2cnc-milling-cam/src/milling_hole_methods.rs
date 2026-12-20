@@ -923,6 +923,10 @@ pub fn cheaper_hole_method(
 pub fn floor_cone_mm(diameter: f64, drill: Option<&Value>) -> f64 {
     let drill = drill.filter(|d| truthy(d)).unwrap_or(empty_dict());
     let mut point = or_num(_number(get(drill, "tip_angle_deg")), _number(get(drill, "point_angle_deg"))).unwrap_or(ASSUMED_DRILL_POINT_DEG);
+    // Flat-bottom / indexable U-drills declare a 180° point angle and produce zero tip cone.
+    if (point - 180.0).abs() <= 1e-6 {
+        return 0.0;
+    }
     if !(point < 180.0) {
         point = ASSUMED_DRILL_POINT_DEG;
     }

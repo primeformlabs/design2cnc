@@ -1931,6 +1931,25 @@ const DIN340: &[(f64, i64, i64)] = &[
     (31.5, 316, 207),
 ];
 
+const DIN1869_S1: &[(f64, i64, i64)] = &[
+    (3.35, 160, 110),
+    (3.75, 165, 115),
+    (4.25, 175, 120),
+    (4.75, 185, 125),
+    (5.3, 195, 135),
+    (6.0, 205, 140),
+    (6.7, 215, 150),
+    (7.5, 225, 155),
+    (8.5, 240, 165),
+    (9.5, 250, 175),
+    (10.6, 265, 185),
+    (11.8, 280, 195),
+    (13.2, 295, 205),
+    (14.0, 310, 215),
+    (15.0, 320, 220),
+    (16.0, 330, 225),
+];
+
 const DIN6537: &[(f64, i64, i64, i64, i64)] = &[
     (3.0, 62, 20, 66, 28),
     (6.0, 66, 28, 82, 44),
@@ -2091,6 +2110,44 @@ pub fn twist_drills() -> ScResult<Vec<Value>> {
             pmap(vec![
                 ("diameter_mm", Value::from(d)),
                 ("length_class", Value::from("long")),
+                ("flute_length_mm", Value::from(flute)),
+                ("overall_length_mm", Value::from(oal)),
+                ("point_angle_deg", Value::from(135_i64)),
+                ("shank", Value::from("straight")),
+                ("shank_diameter_mm", Value::from(d)),
+                ("max_depth_mm", Value::from((flute as f64) - d)),
+            ]),
+            opts,
+        )?);
+    }
+
+    // DIN 1869 Series 1 extra-long straight-shank HSS-Co parabolic deep-hole twist drills
+    // (0.1 mm increments Ø3.0..13.0 mm and 0.5 mm increments Ø13.5..16.0 mm).
+    let mut sizes_1869: BTreeSet<PyFloat> = BTreeSet::new();
+    for d in _steps(3.0, 13.0, 0.1) {
+        sizes_1869.insert(PyFloat(d));
+    }
+    for d in _steps(13.5, 16.0, 0.5) {
+        sizes_1869.insert(PyFloat(d));
+    }
+    for PyFloat(d) in sizes_1869 {
+        let (oal, flute) = _table(DIN1869_S1, d);
+        let dg = fmt_g_f64(d);
+        let code = format!("DIN1869 S1 HSS-Co {dg}");
+        let mut opts = RowOptions::new(
+            "HSS-Co",
+            &["P", "M", "K", "N"],
+            Some(2.6 * _hss_price(d, "HSS-Co")),
+            Some(&code),
+        );
+        opts.standard = Some("DIN 1869");
+        rows.push(row(
+            "twist_drill",
+            &format!("din1869-s1-hss-co-{dg}"),
+            &["drill", "pilot_drill"],
+            pmap(vec![
+                ("diameter_mm", Value::from(d)),
+                ("length_class", Value::from("extra_long")),
                 ("flute_length_mm", Value::from(flute)),
                 ("overall_length_mm", Value::from(oal)),
                 ("point_angle_deg", Value::from(135_i64)),
@@ -3054,12 +3111,14 @@ pub fn end_mills() -> ScResult<Vec<Value>> {
             )?);
         }
         if (1.0..=12.0).contains(&df) {
-            for neck_reach in [3_i64, 6] {
+            let reaches: &[i64] = if df >= 8.0 { &[3, 6, 8] } else { &[3, 6] };
+            for &neck_reach in reaches {
                 let code = format!("Long-neck end mill D{dg} reach {neck_reach}D");
+                let mult_price = if neck_reach >= 8 { 2.9 } else { 2.2 };
                 let mut opts = RowOptions::new(
                     "carbide",
-                    &["P", "M", "K", "H"],
-                    Some(2.2 * 30.0 * df.max(2.0).powf(1.6)),
+                    &["P", "M", "K", "N", "H"],
+                    Some(mult_price * 30.0 * df.max(2.0).powf(1.6)),
                     Some(&code),
                 );
                 opts.coating = Some("AlTiN");
@@ -3080,6 +3139,38 @@ pub fn end_mills() -> ScResult<Vec<Value>> {
                         ),
                         ("centre_cutting", Value::Bool(true)),
                         ("max_hardness_hrc", Value::from(60_i64)),
+                    ]),
+                    opts,
+                )?);
+            }
+        } else if (14.0..=25.0).contains(&df) {
+            // Heavy-plate relieved-neck 4-flute carbide end mills for deep bores and tall pockets.
+            for (neck_reach, mult_price) in [(5_i64, 2.3_f64), (8, 3.1)] {
+                let code = format!("Long-neck end mill 4F D{dg} reach {neck_reach}D");
+                let mut opts = RowOptions::new(
+                    "carbide",
+                    &["P", "M", "K", "N", "H"],
+                    Some(mult_price * 30.0 * df.powf(1.6)),
+                    Some(&code),
+                );
+                opts.coating = Some("AlTiN");
+                rows.push(row(
+                    "end_mill",
+                    &format!("long-neck-{dg}-{neck_reach}d"),
+                    &["mill_side", "mill_slot", "mill_profile"],
+                    pmap(vec![
+                        ("diameter_mm", d.to_value()),
+                        ("flutes", Value::from(4_i64)),
+                        ("length_of_cut_mm", Value::from(py_round(2.0 * df, 1))),
+                        ("reach_mm", d.mul_i64(neck_reach).to_value()),
+                        ("neck_diameter_mm", Value::from(py_round(0.92 * df, 2))),
+                        ("shank_diameter_mm", Value::from(shank)),
+                        (
+                            "overall_length_mm",
+                            Value::from(py_round0((neck_reach as f64) * df + 55.0)?),
+                        ),
+                        ("centre_cutting", Value::Bool(true)),
+                        ("max_hardness_hrc", Value::from(58_i64)),
                     ]),
                     opts,
                 )?);

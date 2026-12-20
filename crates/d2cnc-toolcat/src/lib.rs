@@ -296,4 +296,22 @@ mod tests {
             "planned DIN 338 HSS-Co 118-deg drill must support stainless"
         );
     }
+
+    #[test]
+    fn heavy_plate_deep_hole_drills_and_long_neck_end_mills_present() {
+        let rows = data::all_rows().expect("all_rows");
+        let din1869 = rows
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some("twist_drill:din1869-s1-hss-co-5-8"))
+            .expect("missing DIN 1869 S1 extra-long Ø5.8 mm drill");
+        assert_eq!(din1869["params"]["flute_length_mm"].as_i64(), Some(140));
+        assert_eq!(din1869["params"]["shank"].as_str(), Some("straight"));
+
+        let ln20 = rows
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some("end_mill:long-neck-20-8d"))
+            .expect("missing long-neck Ø20 8D end mill");
+        assert_eq!(ln20["params"]["reach_mm"].as_i64(), Some(160));
+        assert!(ln20["params"]["neck_diameter_mm"].as_f64().unwrap() < 19.0);
+    }
 }

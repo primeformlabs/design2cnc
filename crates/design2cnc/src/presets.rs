@@ -1,6 +1,7 @@
 //! Default shop machine, cutting-data, and tool-crib presets with explicit caller overrides.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use sc_py::JsonMap;
 use serde_json::{json, Map, Value};
@@ -264,6 +265,379 @@ fn default_milling_tools() -> Vec<Value> {
             v
         })
         .collect()
+}
+
+fn iso_group_for_material_family(family: &str) -> &'static str {
+    match family.to_ascii_lowercase().as_str() {
+        "steel" | "mild_steel" | "mild steel" | "carbon_steel" | "carbon steel" | "alloy_steel" => "P",
+        "stainless" | "stainless_steel" | "stainless steel" => "M",
+        "cast_iron" | "cast iron" => "K",
+        "titanium" | "inconel" | "superalloy" => "S",
+        "hardened" | "tool_steel" => "H",
+        _ => "N",
+    }
+}
+
+fn holder_dia_for_shank(shank_mm: f64) -> f64 {
+    if shank_mm <= 10.0 {
+        28.0 // ER16
+    } else if shank_mm <= 16.0 {
+        42.0 // ER25
+    } else if shank_mm <= 20.0 {
+        50.0 // ER32
+    } else if shank_mm <= 26.0 {
+        63.0 // ER40
+    } else {
+        72.0 // BT40 SLA32 side-lock
+    }
+}
+
+fn cached_vmc_toolcat_rows() -> &'static Vec<Value> {
+    static ROWS: OnceLock<Vec<Value>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        d2cnc_toolcat::data::all_rows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                r.get("machines")
+                    .and_then(Value::as_array)
+                    .is_some_and(|m| m.iter().any(|x| x.as_str() == Some("vmc")))
+            })
+            .collect()
+    })
+}
+
+/// Build Tier-2 market catalog VMC cutters from `d2cnc-toolcat` for the given material family.
+///
+/// Every entry carries `source: "catalogue"` and `owned: false` so `d2cnc-milling-cam` always
+/// prefers Tier-1 owned shop crib tools first and only pulls from this standard catalog when
+/// the owned crib cannot physically fit or reach a feature (e.g. deep holes in thick plates,
+/// indexable U-drills Ø13–40 mm, DIN 340/1869 long-series drills, and long-neck end mills).
+pub fn standard_vmc_catalog_tools(material_family: &str) -> Vec<Value> {
+    let iso = iso_group_for_material_family(material_family);
+    let preferred_flutes = if iso == "N" { 3_i64 } else { 4_i64 };
+    let mut out = Vec::new();
+
+    for row in cached_vmc_toolcat_rows() {
+        let Some(family) = row.get("family").and_then(Value::as_str) else {
+            continue;
+        };
+        let groups_ok = row
+            .get("material_groups")
+            .and_then(Value::as_array)
+            .is_some_and(|g| g.iter().any(|x| x.as_str() == Some(iso)));
+        if !groups_ok {
+            continue;
+        }
+        let Some(params) = row.get("params").and_then(Value::as_object) else {
+            continue;
+        };
+        let raw_id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        if raw_id.is_empty() {
+            continue;
+        }
+        let order_code = row
+            .get("order_code")
+            .and_then(Value::as_str)
+            .unwrap_or(raw_id);
+        let raw_mat = row
+            .get("tool_material")
+            .and_then(Value::as_str)
+            .unwrap_or("carbide");
+        let price = row.get("price_inr").and_then(Value::as_f64).unwrap_or(1000.0);
+
+        match family {
+            "u_drill" => {
+                let Some(dia) = params.get("diameter_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let Some(max_depth) = params.get("max_depth_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let ratio = params.get("depth_ratio").and_then(Value::as_i64).unwrap_or(3);
+                let shank = params.get("shank_diameter_mm").and_then(Value::as_f64).unwrap_or(25.0);
+                let holder_dia = holder_dia_for_shank(shank).max(dia + 12.0);
+                // Prefix `01_udrill_{ratio}d` ensures U-drills beat twist drills and shorter L/D wins.
+                let sort_id = format!("cat_01_udrill_{ratio}d_{raw_id}");
+                let asm_id = format!("CAT-{raw_id}");
+                out.push(json!({
+                    "id": sort_id,
+                    "assembly_id": asm_id,
+                    "catalogue_id": raw_id,
+                    "cutter_tool_item_id": format!("cid-cat-{raw_id}"),
+                    "name": format!("Indexable U-Drill {order_code}"),
+                    "category": "drill_bit",
+                    "tool_type": "drill",
+                    "diameter_mm": dia,
+                    "flute_length_mm": max_depth,
+                    "flute_mm": max_depth,
+                    "reach_mm": max_depth + 4.0,
+                    "usable_length_mm": max_depth + 4.0,
+                    "max_depth_mm": max_depth,
+                    "flutes": 2,
+                    "num_flutes": 2,
+                    "angle_deg": 180.0,
+                    "tip_angle_deg": 180.0,
+                    "point_angle_deg": 180.0,
+                    "tool_material": "indexable_carbide",
+                    "coolant_through": true,
+                    "coolant_type": "through_spindle",
+                    "shank_diameter_mm": shank,
+                    "holder_diameter_mm": holder_dia,
+                    "measured_length_mm": max_depth + 65.0,
+                    "center_cutting": true,
+                    "source": "catalogue",
+                    "owned": false,
+                    "tier": 2,
+                    "price_inr": price,
+                    "pack_qty": 1,
+                }));
+            }
+            "twist_drill" => {
+                let shank_kind = params
+                    .get("shank")
+                    .and_then(Value::as_str)
+                    .unwrap_or("straight");
+                if !shank_kind.eq_ignore_ascii_case("straight") {
+                    continue;
+                }
+                let point_angle = params
+                    .get("point_angle_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(118.0);
+                let length_class = params
+                    .get("length_class")
+                    .and_then(Value::as_str)
+                    .unwrap_or("jobber");
+                // Keep one canonical grade per DIN length series (carbide 3xD/5xD + HSS-Co 135°).
+                if raw_mat.eq_ignore_ascii_case("HSS") {
+                    continue;
+                }
+                if raw_mat.eq_ignore_ascii_case("HSS-Co") && (point_angle - 118.0).abs() < 1.0 {
+                    continue;
+                }
+                let Some(dia) = params.get("diameter_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let Some(flute) = params.get("flute_length_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let oal = params
+                    .get("overall_length_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(flute + 45.0);
+                let max_depth = params
+                    .get("max_depth_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or((flute - dia).max(flute * 0.8));
+                let shank = params
+                    .get("shank_diameter_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(dia);
+                let reach = (oal - 28.0).max(flute);
+                let holder_dia = holder_dia_for_shank(shank).max(dia + 12.0);
+                let tool_material = if raw_mat.eq_ignore_ascii_case("carbide") {
+                    "coated_carbide"
+                } else {
+                    "hss_co"
+                };
+                let coolant_through = params
+                    .get("coolant_through")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                // Deterministic stiffness & productivity priority:
+                // 02 = DIN 6537 3xD carbide, 03 = DIN 6537 5xD carbide,
+                // 04 = DIN 338 jobber HSS-Co, 05 = DIN 340 long HSS-Co, 06 = DIN 1869 extra-long HSS-Co.
+                let rank = match length_class {
+                    "3xD" => "02_c3d",
+                    "5xD" => "03_c5d",
+                    "jobber" => "04_jobber",
+                    "long" => "05_long",
+                    _ => "06_xlong",
+                };
+                let sort_id = format!("cat_{rank}_{raw_id}");
+                let asm_id = format!("CAT-{raw_id}");
+                let mut entry = json!({
+                    "id": sort_id,
+                    "assembly_id": asm_id,
+                    "catalogue_id": raw_id,
+                    "cutter_tool_item_id": format!("cid-cat-{raw_id}"),
+                    "name": order_code,
+                    "category": "drill_bit",
+                    "tool_type": "drill",
+                    "diameter_mm": dia,
+                    "flute_length_mm": flute,
+                    "flute_mm": flute,
+                    "reach_mm": reach,
+                    "usable_length_mm": reach,
+                    "max_depth_mm": max_depth,
+                    "flutes": 2,
+                    "num_flutes": 2,
+                    "angle_deg": point_angle,
+                    "tip_angle_deg": point_angle,
+                    "point_angle_deg": point_angle,
+                    "tool_material": tool_material,
+                    "shank_diameter_mm": shank,
+                    "holder_diameter_mm": holder_dia,
+                    "measured_length_mm": reach + 35.0,
+                    "center_cutting": true,
+                    "source": "catalogue",
+                    "owned": false,
+                    "tier": 2,
+                    "price_inr": price,
+                    "pack_qty": 1,
+                });
+                if coolant_through {
+                    entry["coolant_through"] = json!(true);
+                    entry["coolant_type"] = json!("through_spindle");
+                }
+                out.push(entry);
+            }
+            "end_mill" => {
+                if params.get("centre_cutting").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                if !raw_mat.eq_ignore_ascii_case("carbide") {
+                    continue;
+                }
+                let is_long_neck = params.get("neck_diameter_mm").and_then(Value::as_f64).is_some();
+                let flutes = params.get("flutes").and_then(Value::as_i64).unwrap_or(4);
+                if !is_long_neck && flutes != preferred_flutes {
+                    continue;
+                }
+                let Some(dia) = params.get("diameter_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let Some(flute) = params.get("length_of_cut_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let reach = params
+                    .get("reach_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(flute)
+                    .max(flute);
+                let shank = params
+                    .get("shank_diameter_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(dia);
+                let holder_dia = holder_dia_for_shank(shank).max(dia + 12.0);
+                // Prefer shortest sufficient reach class and largest fitting diameter (stiffest cut).
+                let ratio_rank = if !is_long_neck && reach <= dia * 3.0 {
+                    "01_std"
+                } else if !is_long_neck {
+                    "02_long"
+                } else if reach <= dia * 3.5 {
+                    "03_ln3d"
+                } else if reach <= dia * 5.5 {
+                    "04_ln5d"
+                } else if reach <= dia * 6.5 {
+                    "05_ln6d"
+                } else {
+                    "06_ln8d"
+                };
+                let inv_dia = ((100.0 - dia).clamp(0.0, 99.9) * 10.0).round() as i64;
+                let sort_id = format!("cat_{ratio_rank}_{inv_dia:04}_{raw_id}");
+                let asm_id = format!("CAT-{raw_id}");
+                let mut entry = json!({
+                    "id": sort_id,
+                    "assembly_id": asm_id,
+                    "catalogue_id": raw_id,
+                    "cutter_tool_item_id": format!("cid-cat-{raw_id}"),
+                    "name": order_code,
+                    "category": "end_mill",
+                    "tool_type": "flat_endmill",
+                    "end_type": "Flat",
+                    "diameter_mm": dia,
+                    "flute_length_mm": flute,
+                    "flute_mm": flute,
+                    "reach_mm": reach,
+                    "usable_length_mm": reach,
+                    "flutes": flutes,
+                    "num_flutes": flutes,
+                    "tool_material": "coated_carbide",
+                    "comp_mode": "wear",
+                    "shank_diameter_mm": shank,
+                    "holder_diameter_mm": holder_dia,
+                    "measured_length_mm": reach + 35.0,
+                    "center_cutting": true,
+                    "source": "catalogue",
+                    "owned": false,
+                    "tier": 2,
+                    "price_inr": price,
+                    "pack_qty": 1,
+                });
+                if let Some(nd) = params.get("neck_diameter_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) {
+                    entry["neck_diameter_mm"] = json!(nd);
+                    entry["neck_length_mm"] = json!(reach);
+                }
+                out.push(entry);
+            }
+            "ball_end_mill" => {
+                let Some(dia) = params.get("diameter_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let Some(flute) = params.get("length_of_cut_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) else {
+                    continue;
+                };
+                let reach = params
+                    .get("reach_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(flute)
+                    .max(flute);
+                let shank = params
+                    .get("shank_diameter_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(dia);
+                let flutes = params.get("flutes").and_then(Value::as_i64).unwrap_or(2);
+                let holder_dia = holder_dia_for_shank(shank).max(dia + 12.0);
+                let rank = if reach <= dia * 2.5 { "01_std" } else if reach <= dia * 4.5 { "02_ln4d" } else { "03_ln6d" };
+                let sort_id = format!("cat_ball_{rank}_{raw_id}");
+                let asm_id = format!("CAT-{raw_id}");
+                let mut entry = json!({
+                    "id": sort_id,
+                    "assembly_id": asm_id,
+                    "catalogue_id": raw_id,
+                    "cutter_tool_item_id": format!("cid-cat-{raw_id}"),
+                    "name": order_code,
+                    "category": "ball_end_mill",
+                    "tool_type": "ball_endmill",
+                    "end_type": "Ball",
+                    "diameter_mm": dia,
+                    "corner_radius_mm": dia * 0.5,
+                    "flute_length_mm": flute,
+                    "flute_mm": flute,
+                    "reach_mm": reach,
+                    "usable_length_mm": reach,
+                    "flutes": flutes,
+                    "num_flutes": flutes,
+                    "tool_material": "coated_carbide",
+                    "shank_diameter_mm": shank,
+                    "holder_diameter_mm": holder_dia,
+                    "measured_length_mm": reach + 35.0,
+                    "center_cutting": true,
+                    "source": "catalogue",
+                    "owned": false,
+                    "tier": 2,
+                    "price_inr": price,
+                    "pack_qty": 1,
+                });
+                if let Some(nd) = params.get("neck_diameter_mm").and_then(Value::as_f64).filter(|&v| v > 0.0) {
+                    entry["neck_diameter_mm"] = json!(nd);
+                    entry["neck_length_mm"] = json!(reach);
+                }
+                out.push(entry);
+            }
+            _ => {}
+        }
+    }
+
+    out
 }
 
 fn merge_json_object(base: &mut Value, overlay: &Value) {
@@ -577,6 +951,17 @@ pub fn build_milling_setup(overrides: &PresetOverrides<'_>) -> MillingMachineSet
             "diameter_offset_number": diameter_offset,
             "action": "keep",
         }));
+    }
+
+    // When `strict_owned_tools` is false (default), append our Tier-2 standard VMC catalog
+    // (`d2cnc-toolcat`: indexable U-drills Ø13–40 mm, DIN 338/340/1869 drills, DIN 6537 solid
+    // carbide drills, and long-neck relieved-neck flat/ball end mills). Tier-1 owned shop tools
+    // always take precedence; catalog cutters are pulled only when the owned crib cannot reach.
+    if !overrides.strict_owned_tools {
+        for cat_entry in standard_vmc_catalog_tools(&material_family) {
+            snapshot_tools.push(cat_entry.clone());
+            cutters.push(cat_entry);
+        }
     }
 
     let tool_snapshot = json!({
@@ -1501,5 +1886,61 @@ mod tests {
         assert!(sp.is_object());
         assert_eq!(sp["kit"]["vises"].as_array().map(Vec::len), Some(0));
         assert_eq!(sp["kit"]["straps"]["count"], 12);
+    }
+
+    #[test]
+    fn two_tier_vmc_catalog_appends_industrial_tools_and_honors_strict_owned_mode() {
+        // Default (`strict_owned_tools: false`) keeps all 24 Tier-1 owned starter tools AND
+        // appends Tier-2 catalog tools (U-drills Ø13..40, DIN 340/1869 deep drills, long-neck mills).
+        let setup = build_milling_setup(&PresetOverrides {
+            material_family: Some("steel"),
+            strict_owned_tools: false,
+            ..Default::default()
+        });
+        let owned_count = setup.cutters.iter().filter(|c| c["owned"] == true).count();
+        let cat_count = setup.cutters.iter().filter(|c| c["source"] == "catalogue").count();
+        assert_eq!(owned_count, 24, "must retain all 24 owned starter tools");
+        assert!(cat_count > 300, "must append Tier-2 market catalog tools (got {cat_count})");
+        assert!(
+            setup.cutters.iter().any(|c| {
+                c["source"] == "catalogue"
+                    && c["name"].as_str().is_some_and(|n| n.contains("U-Drill"))
+                    && c["diameter_mm"].as_f64() == Some(40.0)
+                    && c["max_depth_mm"].as_f64() == Some(200.0)
+            }),
+            "catalog must expose Ø40 5D indexable U-drill for heavy steel plates"
+        );
+        assert!(
+            setup.cutters.iter().any(|c| {
+                c["source"] == "catalogue"
+                    && c["category"] == "drill_bit"
+                    && c["diameter_mm"].as_f64() == Some(5.8)
+                    && c["flute_length_mm"].as_f64().is_some_and(|f| f >= 135.0)
+            }),
+            "catalog must expose DIN 1869 extra-long Ø5.8 mm drill"
+        );
+        assert!(
+            setup.cutters.iter().any(|c| {
+                c["source"] == "catalogue"
+                    && c["category"] == "end_mill"
+                    && c["diameter_mm"].as_f64() == Some(20.0)
+                    && c["reach_mm"].as_f64().is_some_and(|r| r >= 150.0)
+                    && c["neck_diameter_mm"].as_f64().is_some_and(|n| n < 19.0)
+            }),
+            "catalog must expose Ø20 relieved-neck 8D end mill"
+        );
+        // Magazine mounts must only contain Tier-1 owned tools, never unmounted catalog items.
+        assert_eq!(setup.state["magazine"]["tools"].as_array().map(Vec::len), Some(24));
+
+        // Strict owned mode (`strict_owned_tools: true`) excludes all Tier-2 catalog tools.
+        let m80 = internal_shop_m80_milling_tools();
+        let strict = build_milling_setup(&PresetOverrides {
+            material_family: Some("stainless"),
+            tools: Some(&m80),
+            strict_owned_tools: true,
+            ..Default::default()
+        });
+        assert_eq!(strict.cutters.len(), m80.len());
+        assert!(strict.cutters.iter().all(|c| c["owned"] == true));
     }
 }
