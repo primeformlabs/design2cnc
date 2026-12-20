@@ -851,7 +851,11 @@ pub fn setup_reaches(setups: &mut Vec<Value>, operations: &[MachiningPlanOperati
                         Some((a, b, c, d)) => round_box(&[a, b, c, d]),
                         None => round_box(&whole),
                     };
-                    regions.push(json!({"box": b, "divisible": true, "depth_mm": num_f(py_round(cut, 3))}));
+                    let mut r = json!({"box": b, "divisible": true, "depth_mm": num_f(py_round(cut, 3))});
+                    if found.is_some() {
+                        r["cavity"] = json!(true);
+                    }
+                    regions.push(r);
                     depth = py_max2(depth, cut);
                 }
                 continue;
@@ -895,6 +899,12 @@ pub fn setup_reaches(setups: &mut Vec<Value>, operations: &[MachiningPlanOperati
                     None => round_box(&whole),
                 };
                 let mut region = json!({"box": b, "divisible": divisible, "depth_mm": num_f(py_round(cut, 3))});
+                if found.is_some() && matches!(
+                    kind,
+                    "pocket" | "profile_pocket" | "profile_pocket_exact" | "slot" | "slot_mill" | "semi_cylindrical_groove" | "level_rough" | "bore" | "drill"
+                ) {
+                    region["cavity"] = json!(true);
+                }
                 // The planned tool of a cut made in one go: the clamps keep clear of its holder only
                 // where the holder comes down below them (milling_placement, d2o#2277).
                 if let Some(tool) = tool.filter(|tool| truthy(tool)) {

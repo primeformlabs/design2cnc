@@ -922,10 +922,152 @@ fn edge_name(edge: &str) -> &'static str {
     }
 }
 
+/// Minimum solid bearing area fraction required under a Stage 2 strap-clamp part bite
+/// (keeps >= 60% solid bearing — rejecting > 40% cavity loss and giving a 10% margin above
+/// ClearNC's 50% `CNC-M23` error floor).
+pub const STAGE2_MIN_SOLID_BEARING_FRAC: f64 = 0.60;
+
+/// Exact 2D union area of axis-aligned rectangles `[x0, x1, y0, y1]`.
+fn rect_union_area(rects: &[Bx]) -> f64 {
+    if rects.is_empty() {
+        return 0.0;
+    }
+    let mut xs: Vec<f64> = Vec::with_capacity(rects.len() * 2);
+    for r in rects {
+        if r[1] > r[0] + EPS && r[3] > r[2] + EPS {
+            xs.push(r[0]);
+            xs.push(r[1]);
+        }
+    }
+    if xs.len() < 2 {
+        return 0.0;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    xs.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    let mut total = 0.0f64;
+    for w in xs.windows(2) {
+        let (x0, x1) = (w[0], w[1]);
+        let dx = x1 - x0;
+        if dx <= EPS {
+            continue;
+        }
+        let xm = 0.5 * (x0 + x1);
+        let mut ys: Vec<(f64, f64)> = rects
+            .iter()
+            .filter(|r| r[0] <= xm && xm <= r[1] && r[3] > r[2] + EPS)
+            .map(|r| (r[2], r[3]))
+            .collect();
+        if ys.is_empty() {
+            continue;
+        }
+        ys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cur_y0 = ys[0].0;
+        let mut cur_y1 = ys[0].1;
+        let mut y_len = 0.0f64;
+        for &(y0, y1) in ys.iter().skip(1) {
+            if y0 <= cur_y1 + EPS {
+                cur_y1 = py_max2(cur_y1, y1);
+            } else {
+                y_len += cur_y1 - cur_y0;
+                cur_y0 = y0;
+                cur_y1 = y1;
+            }
+        }
+        y_len += cur_y1 - cur_y0;
+        total += dx * y_len;
+    }
+    total
+}
+
+/// Compute `(solid_bearing_fraction, center_in_cavity)` for a clamp's part-bite footprint
+/// (`footprint[0]` clipped to the workpiece box `[-size.0/2, size.0/2, -size.1/2, size.1/2]`)
+/// against machined cavities in setup-local coordinates.
+pub fn clamp_cavity_bearing(footprint: &[Bx], size: (f64, f64), cavities: &[Bx]) -> (f64, bool) {
+    if cavities.is_empty() || footprint.is_empty() {
+        return (1.0, false);
+    }
+    let strap = footprint[0];
+    let bx0 = py_max2(strap[0], -size.0 / 2.0);
+    let bx1 = py_min2(strap[1], size.0 / 2.0);
+    let by0 = py_max2(strap[2], -size.1 / 2.0);
+    let by1 = py_min2(strap[3], size.1 / 2.0);
+    if bx1 <= bx0 + EPS || by1 <= by0 + EPS {
+        return (1.0, false);
+    }
+    let bite_area = (bx1 - bx0) * (by1 - by0);
+    let cx = 0.5 * (bx0 + bx1);
+    let cy = 0.5 * (by0 + by1);
+    let mut center_in_cavity = false;
+    let mut clipped: Vec<Bx> = Vec::new();
+    for cav in cavities {
+        if cx >= cav[0] - EPS && cx <= cav[1] + EPS && cy >= cav[2] - EPS && cy <= cav[3] + EPS {
+            center_in_cavity = true;
+        }
+        let ix0 = py_max2(bx0, cav[0]);
+        let ix1 = py_min2(bx1, cav[1]);
+        let iy0 = py_max2(by0, cav[2]);
+        let iy1 = py_min2(by1, cav[3]);
+        if ix1 > ix0 + EPS && iy1 > iy0 + EPS {
+            clipped.push([ix0, ix1, iy0, iy1]);
+        }
+    }
+    if clipped.is_empty() {
+        return (1.0, center_in_cavity);
+    }
+    let cav_area = rect_union_area(&clipped);
+    let solid = ((bite_area - cav_area) / bite_area).clamp(0.0, 1.0);
+    (solid, center_in_cavity)
+}
+
+/// True when a Stage 2 clamp pad has acceptable solid bearing (`>= STAGE2_MIN_SOLID_BEARING_FRAC`
+/// and its part-bite center does not land inside a machined cavity).
+fn stage2_footprint_solid(footprint: &[Bx], size: (f64, f64), cavities: &[Bx]) -> bool {
+    if cavities.is_empty() {
+        return true;
+    }
+    let (solid, center_in_cav) = clamp_cavity_bearing(footprint, size, cavities);
+    !center_in_cav && solid >= STAGE2_MIN_SOLID_BEARING_FRAC - EPS
+}
+
+/// Count Stage 2 clamps violating solid bearing and return `(violations, min_solid_bearing_frac)`.
+fn stage2_cavity_score(second: &[Clamp], size: (f64, f64), cavities: &[Bx]) -> (i64, f64) {
+    if cavities.is_empty() {
+        return (0, 1.0);
+    }
+    let mut violations = 0i64;
+    let mut min_solid = 1.0f64;
+    for clamp in second {
+        let (solid, center_in_cav) = clamp_cavity_bearing(&clamp.footprint, size, cavities);
+        if center_in_cav || solid < STAGE2_MIN_SOLID_BEARING_FRAC - EPS {
+            violations += 1;
+        }
+        if solid < min_solid {
+            min_solid = solid;
+        }
+    }
+    (violations, min_solid)
+}
+
 // py: backend/app/services/milling_placement.py::_edge_clamps @ b4418a66706e
 /// ``min_count``: None is 1; ``align``: None is "even".
 pub fn _edge_clamps(edge: &str, centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &Value, regions: &Regions,
                     clearance: f64, spacing: f64, min_count: Option<i64>, align: Option<&str>) -> ScResult<Option<Vec<Clamp>>> {
+    _edge_clamps_with_cavities(edge, centre, size, layout, straps, regions, clearance, spacing, min_count, align, &[])
+}
+
+pub fn _edge_clamps_with_cavities(
+    edge: &str,
+    centre: (f64, f64),
+    size: (f64, f64),
+    layout: &Lay,
+    straps: &Value,
+    regions: &Regions,
+    clearance: f64,
+    spacing: f64,
+    min_count: Option<i64>,
+    align: Option<&str>,
+    cavities: &[Bx],
+) -> ScResult<Option<Vec<Clamp>>> {
     let (min_count, align) = (min_count.unwrap_or(1), align.unwrap_or("even"));
     let ((cx, cy), (a, b)) = (centre, size);
     let (width, reach) = (ff(straps, "width")?, ff(straps, "length")? / 2.0);
@@ -951,12 +1093,15 @@ pub fn _edge_clamps(edge: &str, centre: (f64, f64), size: (f64, f64), layout: &L
         u_grid.push(high);
         for inset in _insets(width, reach - (stud_y - edge_y).abs(), b / 2.0)? {
             let pad_v = sign * (b / 2.0 - inset);
-            let candidates: Vec<f64> = if regions.is_empty() {
+            let candidates: Vec<f64> = if regions.is_empty() && cavities.is_empty() {
                 u_grid.clone()
             } else {
                 let mut kept = vec![];
                 for &u in &u_grid {
-                    if _free(&_footprint((u, pad_v), (u, stud_y - cy), straps)?, regions, clearance) {
+                    let fp = _footprint((u, pad_v), (u, stud_y - cy), straps)?;
+                    if (regions.is_empty() || _free(&fp, regions, clearance))
+                        && stage2_footprint_solid(&fp, size, cavities)
+                    {
                         kept.push(u);
                     }
                 }
@@ -1003,12 +1148,15 @@ pub fn _edge_clamps(edge: &str, centre: (f64, f64), size: (f64, f64), layout: &L
     let sep = if count > 1 { py_max2(width, washer) } else { width };
     for inset in _insets(width, reach - stud_clear, a / 2.0)? {
         let pad_u = sign * (a / 2.0 - inset);
-        let free: Vec<f64> = if regions.is_empty() {
+        let free: Vec<f64> = if regions.is_empty() && cavities.is_empty() {
             rows.iter().map(|r| r.0).collect()
         } else {
             let mut kept = vec![];
             for (v, _) in &rows {
-                if _free(&_footprint((pad_u, *v), (stud_x - cx, *v), straps)?, regions, clearance) {
+                let fp = _footprint((pad_u, *v), (stud_x - cx, *v), straps)?;
+                if (regions.is_empty() || _free(&fp, regions, clearance))
+                    && stage2_footprint_solid(&fp, size, cavities)
+                {
                     kept.push(*v);
                 }
             }
@@ -1043,6 +1191,20 @@ fn concat(a: &[Clamp], b: &[Clamp]) -> Vec<Clamp> {
 /// ``min_clamps``: None is 2.
 pub fn _clamping_sets(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &Value, regions: &Regions, clearance: f64,
                       spacing: f64, min_clamps: Option<i64>) -> ScResult<Vec<Vec<Clamp>>> {
+    _clamping_sets_with_cavities(centre, size, layout, straps, regions, clearance, spacing, min_clamps, &[])
+}
+
+pub fn _clamping_sets_with_cavities(
+    centre: (f64, f64),
+    size: (f64, f64),
+    layout: &Lay,
+    straps: &Value,
+    regions: &Regions,
+    clearance: f64,
+    spacing: f64,
+    min_clamps: Option<i64>,
+    cavities: &[Bx],
+) -> ScResult<Vec<Vec<Clamp>>> {
     let min_clamps = min_clamps.unwrap_or(2);
     let mut sets: Vec<Vec<Clamp>> = vec![];
     let per_edge = std::cmp::max(1, py_ceil(min_clamps as f64 / 2.0)?);
@@ -1052,16 +1214,16 @@ pub fn _clamping_sets(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
     for (p, (pair, edge_len)) in pairs.iter().enumerate() {
         let base_need = std::cmp::max(1, py_ceil(edge_len / spacing)?);
         if min_clamps > 2 && per_edge > base_need {
-            let b0 = _edge_clamps(pair[0], centre, size, layout, straps, regions, clearance, spacing, Some(1), None)?;
-            let b1 = _edge_clamps(pair[1], centre, size, layout, straps, regions, clearance, spacing, Some(1), None)?;
+            let b0 = _edge_clamps_with_cavities(pair[0], centre, size, layout, straps, regions, clearance, spacing, Some(1), None, cavities)?;
+            let b1 = _edge_clamps_with_cavities(pair[1], centre, size, layout, straps, regions, clearance, spacing, Some(1), None, cavities)?;
             let (Some(b0), Some(b1)) = (b0, b1) else { continue };
             if b0.is_empty() || b1.is_empty() {
                 continue;
             }
             base_by_pair.push((p, concat(&b0, &b1)));
         }
-        let c0 = _edge_clamps(pair[0], centre, size, layout, straps, regions, clearance, spacing, Some(per_edge), None)?;
-        let c1 = _edge_clamps(pair[1], centre, size, layout, straps, regions, clearance, spacing, Some(per_edge), None)?;
+        let c0 = _edge_clamps_with_cavities(pair[0], centre, size, layout, straps, regions, clearance, spacing, Some(per_edge), None, cavities)?;
+        let c1 = _edge_clamps_with_cavities(pair[1], centre, size, layout, straps, regions, clearance, spacing, Some(per_edge), None, cavities)?;
         if let (Some(c0), Some(c1)) = (c0, c1) {
             if !c0.is_empty() && !c1.is_empty() {
                 let found = concat(&c0, &c1);
@@ -1204,11 +1366,48 @@ fn better_two_clamping(cand: (i64, f64), best: (i64, f64)) -> bool {
     cand.0 < best.0 || (cand.0 == best.0 && cand.1 < best.1 - 1e-4)
 }
 
+/// Combined 2-stage score: `(stage2_cavity_violations, one_sided_flags, -min_solid_bearing_pct, imbalance_mm)`
+/// — lower is strictly better so cavity-clean Stage 2 clamping (`CNC-M23` prevention) takes priority.
+fn two_clamping_score(first: &[Clamp], second: &[Clamp], size: (f64, f64), cavities: &[Bx]) -> (i64, i64, f64, f64) {
+    let (cav_viol, min_solid) = stage2_cavity_score(second, size, cavities);
+    let (os, imb) = two_clamping_imbalance(first, second, size);
+    (cav_viol, os, -min_solid, imb)
+}
+
+fn better_two_clamping_score(cand: (i64, i64, f64, f64), best: (i64, i64, f64, f64)) -> bool {
+    if cand.0 != best.0 {
+        return cand.0 < best.0;
+    }
+    // When both still have violations, prefer higher minimum solid bearing fraction.
+    if cand.0 > 0 && (cand.2 - best.2).abs() > 1e-4 {
+        return cand.2 < best.2;
+    }
+    cand.1 < best.1 || (cand.1 == best.1 && cand.3 < best.3 - 1e-4)
+}
+
 // py: backend/app/services/milling_placement.py::_clamp_plan @ 9a86876a54a2
 /// ``tool``: None is 0.0; ``min_clamps``: None is 2; ``cuts``: None or the fixed cuts.
 pub fn _clamp_plan(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &Value, whole: &Regions, fixed: &Regions,
                    clearance: f64, spacing: f64, tool: Option<f64>, min_clamps: Option<i64>, whole_covered: bool,
                    cuts: Option<&[Regions]>) -> ScResult<Option<Vec<Vec<Clamp>>>> {
+    _clamp_plan_with_cavities(centre, size, layout, straps, whole, fixed, clearance, spacing, tool, min_clamps, whole_covered, cuts, &[])
+}
+
+pub fn _clamp_plan_with_cavities(
+    centre: (f64, f64),
+    size: (f64, f64),
+    layout: &Lay,
+    straps: &Value,
+    whole: &Regions,
+    fixed: &Regions,
+    clearance: f64,
+    spacing: f64,
+    tool: Option<f64>,
+    min_clamps: Option<i64>,
+    whole_covered: bool,
+    cuts: Option<&[Regions]>,
+    stage2_cavities: &[Bx],
+) -> ScResult<Option<Vec<Vec<Clamp>>>> {
     let (tool, min_clamps) = (tool.unwrap_or(0.0), min_clamps.unwrap_or(2));
     if !whole_covered {
         let single = _clamping_sets(centre, size, layout, straps, whole, clearance, spacing, Some(min_clamps))?;
@@ -1222,23 +1421,23 @@ pub fn _clamp_plan(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &
             return Ok(Some(vec![single[best].clone()]));
         }
     }
-    let found_fixed = _two_clampings(centre, size, layout, straps, fixed, clearance, spacing, tool, min_clamps, None)?;
+    let found_fixed = _two_clampings_with_cavities(centre, size, layout, straps, fixed, clearance, spacing, tool, min_clamps, None, stage2_cavities)?;
     let cuts = match cuts {
         Some(c) if !c.is_empty() => c,
         _ => return Ok(found_fixed),
     };
     if let Some(plan) = &found_fixed {
-        let (one_sided, _) = two_clamping_imbalance(&plan[0], &plan[1], size);
-        if one_sided == 0 {
+        let (cav_viol, one_sided, _, _) = two_clamping_score(&plan[0], &plan[1], size, stage2_cavities);
+        if cav_viol == 0 && one_sided == 0 {
             return Ok(found_fixed);
         }
     }
     let empty_regions = Regions::__init__(vec![], Some(vec![]));
     let clear = |clamps: &[Clamp], cut: &Regions| clamps.iter().all(|clamp| _free(&clamp.footprint, cut, clearance));
     let accept_op = |first: &[Clamp], second: &[Clamp]| cuts.iter().all(|cut| clear(first, cut) || clear(second, cut));
-    if let Some(plan) = _two_clampings(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, Some(&accept_op))? {
-        let cand_score = two_clamping_imbalance(&plan[0], &plan[1], size);
-        if found_fixed.as_ref().map_or(true, |f| better_two_clamping(cand_score, two_clamping_imbalance(&f[0], &f[1], size))) {
+    if let Some(plan) = _two_clampings_with_cavities(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, Some(&accept_op), stage2_cavities)? {
+        let cand_score = two_clamping_score(&plan[0], &plan[1], size, stage2_cavities);
+        if found_fixed.as_ref().map_or(true, |f| better_two_clamping_score(cand_score, two_clamping_score(&f[0], &f[1], size, stage2_cavities))) {
             return Ok(Some(plan));
         }
     }
@@ -1256,9 +1455,9 @@ pub fn _clamp_plan(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &
     let accept_box = |first: &[Clamp], second: &[Clamp]| {
         per_box_cuts.iter().all(|cut| clear(first, cut) || clear(second, cut))
     };
-    if let Some(plan) = _two_clampings(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, Some(&accept_box))? {
-        let cand_score = two_clamping_imbalance(&plan[0], &plan[1], size);
-        if found_fixed.as_ref().map_or(true, |f| better_two_clamping(cand_score, two_clamping_imbalance(&f[0], &f[1], size))) {
+    if let Some(plan) = _two_clampings_with_cavities(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, Some(&accept_box), stage2_cavities)? {
+        let cand_score = two_clamping_score(&plan[0], &plan[1], size, stage2_cavities);
+        if found_fixed.as_ref().map_or(true, |f| better_two_clamping_score(cand_score, two_clamping_score(&f[0], &f[1], size, stage2_cavities))) {
             return Ok(Some(plan));
         }
     }
@@ -1269,30 +1468,70 @@ pub fn _clamp_plan(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &
     // and edges simultaneously. `_two_clampings` enforces `_disjoint(first, second, 2*clearance + tool)`,
     // which guarantees zero overlap between Stage 1 and Stage 2 expanded clamp zones so every cut point
     // is accessible in at least one stage.
-    _two_clampings(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, None)
+    _two_clampings_with_cavities(centre, size, layout, straps, &empty_regions, clearance, spacing, tool, min_clamps, None, stage2_cavities)
 }
 
 // py: backend/app/services/milling_placement.py::_two_clampings @ a666ae0291df
 pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps: &Value, fixed: &Regions, clearance: f64,
                       spacing: f64, tool: f64, min_clamps: i64, accept: Option<Accept>) -> ScResult<Option<Vec<Vec<Clamp>>>> {
+    _two_clampings_with_cavities(centre, size, layout, straps, fixed, clearance, spacing, tool, min_clamps, accept, &[])
+}
+
+pub fn _two_clampings_with_cavities(
+    centre: (f64, f64),
+    size: (f64, f64),
+    layout: &Lay,
+    straps: &Value,
+    fixed: &Regions,
+    clearance: f64,
+    spacing: f64,
+    tool: f64,
+    min_clamps: i64,
+    accept: Option<Accept>,
+    stage2_cavities: &[Bx],
+) -> ScResult<Option<Vec<Vec<Clamp>>>> {
     let options = _clamping_sets(centre, size, layout, straps, fixed, clearance, spacing, Some(min_clamps))?;
     let margin = 2.0 * clearance + tool;
     let grow = margin - clearance;
     let ok = |first: &[Clamp], second: &[Clamp]| accept.map(|f| f(first, second)).unwrap_or(true);
-    let mut best: Option<((i64, f64), Vec<Vec<Clamp>>)> = None;
-    let mut consider = |first: &[Clamp], second: &[Clamp]| {
+    let mut best: Option<((i64, i64, f64, f64), Vec<Vec<Clamp>>)> = None;
+    let mut consider_order = |first: &[Clamp], second: &[Clamp]| {
         if !_disjoint(first, second, margin) || !ok(first, second) {
             return;
         }
-        let sc = two_clamping_imbalance(first, second, size);
-        if best.as_ref().map_or(true, |(b, _)| better_two_clamping(sc, *b)) {
+        let sc = two_clamping_score(first, second, size, stage2_cavities);
+        if best.as_ref().map_or(true, |(b, _)| better_two_clamping_score(sc, *b)) {
             best = Some((sc, vec![first.to_vec(), second.to_vec()]));
         }
     };
+    let mut consider = |first: &[Clamp], second: &[Clamp]| {
+        consider_order(first, second);
+        if !stage2_cavities.is_empty() {
+            // Also evaluate swapping Stage 1 and Stage 2: Stage 1 clamps onto solid unmachined stock,
+            // so moving cavity-overlapping clamps into Stage 1 eliminates `CNC-M23` on Stage 2 while
+            // keeping both stages balanced across the workpiece.
+            consider_order(second, first);
+        }
+    };
     for (i, first) in options.iter().enumerate() {
-        let moved = _clamping_sets(centre, size, layout, straps, &_blocked_regions(fixed, first, grow), clearance, spacing,
-                                   Some(min_clamps))?;
-        for (j, second) in options.iter().chain(moved.iter()).enumerate() {
+        let blocked = _blocked_regions(fixed, first, grow);
+        let moved = _clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?;
+        let moved_cav = if !stage2_cavities.is_empty() {
+            _clamping_sets_with_cavities(
+                centre,
+                size,
+                layout,
+                straps,
+                &blocked,
+                clearance,
+                spacing,
+                Some(min_clamps),
+                stage2_cavities,
+            )?
+        } else {
+            vec![]
+        };
+        for (j, second) in options.iter().chain(moved.iter()).chain(moved_cav.iter()).enumerate() {
             if j != i {
                 consider(first, second);
             }
@@ -1300,7 +1539,8 @@ pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
     }
     let per_edge = std::cmp::max(1, py_ceil(min_clamps as f64 / 2.0)?);
     // General-purpose ends-vs-middle 2-stage strap clamping for long narrow plates:
-    // Stage 1 clamps both outer ends on an opposing edge pair; Stage 2 moves clamps into the free middle.
+    // Stage 1 clamps both outer ends on an opposing edge pair; Stage 2 moves clamps into the free middle
+    // (or vice versa via Stage 1/2 swap when middle clamps sit over Stage-2 cavities).
     let ends_per_edge = std::cmp::max(2, per_edge);
     for pair in [["front", "back"], ["left", "right"]] {
         let f0 = _edge_clamps(pair[0], centre, size, layout, straps, fixed, clearance, spacing, Some(ends_per_edge), Some("ends"))?;
@@ -1314,7 +1554,20 @@ pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
             continue;
         }
         let blocked = _blocked_regions(fixed, &first, grow);
-        let candidates = _clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?;
+        let mut candidates = _clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?;
+        if !stage2_cavities.is_empty() {
+            candidates.extend(_clamping_sets_with_cavities(
+                centre,
+                size,
+                layout,
+                straps,
+                &blocked,
+                clearance,
+                spacing,
+                Some(min_clamps),
+                stage2_cavities,
+            )?);
+        }
         for second in candidates {
             if _straps_fit(&second, straps, min_clamps)? {
                 consider(&first, &second);
@@ -1342,6 +1595,26 @@ pub fn _two_clampings(centre: (f64, f64), size: (f64, f64), layout: &Lay, straps
             }
         }
         candidates.extend(_clamping_sets(centre, size, layout, straps, &blocked, clearance, spacing, Some(min_clamps))?);
+        if !stage2_cavities.is_empty() {
+            let cs0 = _edge_clamps_with_cavities(pair[0], centre, size, layout, straps, &blocked, clearance, spacing, Some(per_edge), Some("high"), stage2_cavities)?;
+            let cs1 = _edge_clamps_with_cavities(pair[1], centre, size, layout, straps, &blocked, clearance, spacing, Some(per_edge), Some("low"), stage2_cavities)?;
+            if let (Some(cs0), Some(cs1)) = (cs0, cs1) {
+                if !cs0.is_empty() && !cs1.is_empty() {
+                    candidates.push(concat(&cs0, &cs1));
+                }
+            }
+            candidates.extend(_clamping_sets_with_cavities(
+                centre,
+                size,
+                layout,
+                straps,
+                &blocked,
+                clearance,
+                spacing,
+                Some(min_clamps),
+                stage2_cavities,
+            )?);
+        }
         for second in candidates {
             if _straps_fit(&second, straps, min_clamps)? {
                 consider(&first, &second);
@@ -2308,6 +2581,39 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
         let fixed_low: Vec<Bx> = low_env.iter().zip(&regions).filter(|(_, r)| !truthy(get(r, "divisible"))).map(|(b, _)| *b).collect();
         let fixed_high: Vec<Bx> = high_env.iter().zip(&regions).filter(|(_, r)| !truthy(get(r, "divisible"))).map(|(b, _)| *b).collect();
         let fixed = Regions::__init__(fixed_low, Some(fixed_high));
+        let wp_area = size.0 * size.1;
+        let stage2_cavities: Vec<Bx> = boxes
+            .iter()
+            .zip(&regions)
+            .filter(|(bx, r)| {
+                if truthy(get(r, "perimeter_cut")) {
+                    return false;
+                }
+                let op_type = get_str(r, "operation_type").unwrap_or("");
+                if matches!(op_type, "face_mill" | "edge_break" | "finish_envelope") {
+                    return false;
+                }
+                let bx_area = py_max2(bx[1] - bx[0], 0.0) * py_max2(bx[3] - bx[2], 0.0);
+                if bx_area <= EPS || (wp_area > EPS && bx_area >= 0.95 * wp_area) {
+                    return false;
+                }
+                truthy(get(r, "cavity"))
+                    || matches!(
+                        op_type,
+                        "pocket"
+                            | "profile_pocket"
+                            | "profile_pocket_exact"
+                            | "slot"
+                            | "slot_mill"
+                            | "semi_cylindrical_groove"
+                            | "level_rough"
+                            | "bore"
+                            | "drill"
+                    )
+                    || !truthy(get(r, "divisible"))
+            })
+            .map(|(bx, _)| *bx)
+            .collect();
         let cuts: Vec<Regions> = low_env
             .iter()
             .zip(&high_env)
@@ -2469,8 +2775,8 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
             let mut strap_force_reason: Option<String> = None;
             let mut strap_placed: Option<(f64, Value)> = None;
             for &y in &y_positions {
-                let plan = _clamp_plan((x, y), size, &lay_, straps, &whole, &fixed, clearance, spacing, Some(tool), Some(min_clamps),
-                                       whole_covered, Some(&cuts))?;
+                let plan = _clamp_plan_with_cavities((x, y), size, &lay_, straps, &whole, &fixed, clearance, spacing, Some(tool), Some(min_clamps),
+                                       whole_covered, Some(&cuts), &stage2_cavities)?;
                 let Some(plan) = plan.filter(|p| !p.is_empty()) else { continue };
                 let least = plan.iter().map(|c| c.len()).min().unwrap() as i64;
                 let record = holding_force::strap_checks(&force, size, height, least, strap_n, &values, density, &strap_assumed)?;
@@ -2518,8 +2824,8 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
             }
             if strap_placed.is_none() && strap_force_reason.is_none() && min_clamps > 2 {
                 for &y in &y_positions {
-                    let plan = _clamp_plan((x, y), size, &lay_, straps, &whole, &fixed, clearance, spacing, Some(tool), Some(2),
-                                           whole_covered, Some(&cuts))?;
+                    let plan = _clamp_plan_with_cavities((x, y), size, &lay_, straps, &whole, &fixed, clearance, spacing, Some(tool), Some(2),
+                                           whole_covered, Some(&cuts), &stage2_cavities)?;
                     let Some(plan) = plan.filter(|p| !p.is_empty()) else { continue };
                     let least = plan.iter().map(|c| c.len()).min().unwrap() as i64;
                     let record = holding_force::strap_checks(&force, size, height, least, strap_n, &values, density, &strap_assumed)?;
@@ -2542,8 +2848,8 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
                     ]);
                     let mut any = false;
                     for &y in &y_positions {
-                        let plan = _clamp_plan((x, y), size, &lay_, &longest, &whole, &fixed, clearance, spacing, Some(tool),
-                                               Some(min_clamps), whole_covered, Some(&cuts))?;
+                        let plan = _clamp_plan_with_cavities((x, y), size, &lay_, &longest, &whole, &fixed, clearance, spacing, Some(tool),
+                                               Some(min_clamps), whole_covered, Some(&cuts), &stage2_cavities)?;
                         if plan.map(|p| !p.is_empty()).unwrap_or(false) {
                             any = true;
                             break;
