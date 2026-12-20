@@ -1039,6 +1039,8 @@ pub fn translate_milling_program(
         let first_swap_idx = toolpaths
             .iter()
             .position(|tp| tp.get("clamp_change").and_then(Value::as_bool) == Some(true));
+        // The plan has two clampings but no clamp change of its own: ClearNC chooses the clamping of each operation.
+        let free_clampings = has_two_stage_clamps && first_swap_idx.is_none();
         let mut consumed_stage2_tps: HashSet<usize> = HashSet::new();
         let mut swap_count = 0usize;
 
@@ -1194,6 +1196,10 @@ pub fn translate_milling_program(
                 }
             }
 
+            // The exact path, for a `level_rough` that neither clamping can run as one native operation.
+            let planned_moves: Option<Vec<ClearncSampledMove>> = (free_clampings
+                && op_type.to_ascii_lowercase().contains("rough"))
+            .then(|| parsed_moves.iter().map(|p| p.mv.clone()).collect());
             let lowered_ops = match coalesced_ops {
                 Some(ops) => ops,
                 None => lower_toolpath_to_ops(
@@ -1209,6 +1215,34 @@ pub fn translate_milling_program(
                     next_op_idx,
                     &mut feature_state,
                 ),
+            };
+
+            let lowered_ops = match (planned_moves, lowered_ops.as_slice()) {
+                (
+                    Some(moves),
+                    [ClearncMillingOp::LevelRough {
+                        tool, rpm, feed_mm_min, z_start, z_end, boundary, coolant, ..
+                    }],
+                ) if crate::clearnc_sampled_paths::Clampings::new(
+                    &workholding.clamps,
+                    &clearnc_ops,
+                    &tools,
+                    [setup_stock[0], setup_stock[1]],
+                )
+                .is_some_and(|c| !c.one_is_clear_for_area(tool_spec, &moves, boundary.as_deref(), *z_end)) =>
+                {
+                    vec![ClearncMillingOp::SampledSurface {
+                        label: op_type.to_string(),
+                        tool: tool.clone(),
+                        rpm: *rpm,
+                        feed_mm_min: *feed_mm_min,
+                        z_min: *z_end,
+                        z_max: round4(z_start.min(z_end + tool_spec.reach_mm)).max(*z_end),
+                        moves,
+                        coolant: coolant.clone(),
+                    }]
+                }
+                _ => lowered_ops,
             };
 
             for op in lowered_ops {
@@ -1280,6 +1314,14 @@ pub fn translate_milling_program(
         );
 
         let safety = adapt_milling_safety(state, &workholding, max_z);
+        // Sampled paths: one piece for each clamping, and ramps for cutters that cannot cut at their centre.
+        let clearnc_ops = crate::clearnc_sampled_paths::make_machinable(
+            clearnc_ops,
+            &tools,
+            free_clampings.then_some(workholding.clamps.as_slice()),
+            [setup_stock[0], setup_stock[1]],
+            safety.retract_z_mm,
+        );
         let (z_zero, datum_corner) = resolve_setup_z_zero_and_corner(
             &workholding,
             &clearnc_ops,
@@ -3790,6 +3832,15 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             let mut tagged_op1_pocket = false;
             let mut current_stage = 1usize;
 
+            // Without a clamp change in the plan, ClearNC finds the clamping that is clear for a 3D path. A fixed
+            // "Stage 1" would hide the second clamping from it.
+            let plan_has_swap =
+                setup.operations.iter().any(|op| matches!(op, ClearncMillingOp::ClampSwap { .. }));
+            let maybe_attach_stage_3d = |ob: &mut clearnc::builder::OpBuilder, stg: usize| {
+                if use_multi_stage && plan_has_swap {
+                    ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
+                }
+            };
             let maybe_attach_stage = |ob: &mut clearnc::builder::OpBuilder, stg: usize| {
                 if use_multi_stage {
                     ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
@@ -5032,6 +5083,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         .feed_mm_min(*feed_mm_min);
                                 }
                                 emit_coolant(ob, coolant);
+                                // A cutter without centre cutting edges cannot go straight down into the material.
+                                if tspec.is_some_and(|t| !t.center_cutting) {
+                                    ob.field(
+                                        "entry",
+                                        expr::ramp(crate::clearnc_sampled_paths::RAMP_ANGLE_DEG),
+                                    );
+                                }
                                 if let Some(ls) = leave_stock_mm.filter(|&v| v >= 0.0) {
                                     ob.field("leave_stock", expr::mm(round3(ls)));
                                 }
@@ -5045,7 +5103,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         emit_open_sides_field(ob, os);
                                     }
                                 }
-                                maybe_attach_stage(ob, current_stage);
+                                maybe_attach_stage_3d(ob, current_stage);
                             });
                         });
                     }
@@ -5096,7 +5154,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
                                 }
                                 emit_coolant(ob, coolant);
-                                maybe_attach_stage(ob, current_stage);
+                                maybe_attach_stage_3d(ob, current_stage);
                             });
                         });
                     }
@@ -5178,7 +5236,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         .speed_rpm(*rpm as f64)
                                         .feed_mm_min(*feed_mm_min);
                                     emit_coolant(ob, coolant);
-                                    maybe_attach_stage(ob, current_stage);
+                                    maybe_attach_stage_3d(ob, current_stage);
                                 });
                             } else {
                                 let move_exprs =
@@ -5192,7 +5250,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         .feed_mm_min(*feed_mm_min);
                                     emit_coolant(ob, coolant);
                                     ob.field("moves", clearnc::expr::list(move_exprs));
-                                    maybe_attach_stage(ob, current_stage);
+                                    maybe_attach_stage_3d(ob, current_stage);
                                 });
                             }
                         });
@@ -14740,6 +14798,21 @@ mod tests {
             "Fix A / C2 ClearNC compile failed: validation={} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.replay
         );
+
+        // A native `level_rough` ramps in only with a cutter that has no centre cutting edges.
+        let mut rough = plan.clone();
+        rough.setups[1].operations = vec![serde_json::from_value(json!({
+            "kind": "level_rough", "tool": rough.tools[0].key, "rpm": 2000, "feed_mm_min": 600.0,
+            "z_start": 0.0, "z_end": -4.0, "step_down_mm": 1.0, "step_over_mm": 8.0
+        }))
+        .expect("level_rough")];
+        for center_cutting in [true, false] {
+            rough.tools[0].center_cutting = center_cutting;
+            let src = render_milling_clearnc(&rough);
+            let at = src.find("level_rough {").expect("native level_rough");
+            let op = &src[at..at + src[at..].find("\n    }").unwrap_or(src.len() - at)];
+            assert_eq!(op.contains("entry: ramp"), !center_cutting, "{op}");
+        }
     }
 
     #[test]
