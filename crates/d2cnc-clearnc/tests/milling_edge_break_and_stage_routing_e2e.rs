@@ -910,3 +910,235 @@ fn sampled_surface_3d_sloped_split_preserves_z_and_safe_approach() {
 
     assert_clean_compile_and_sim(&src, &plan.tool_offsets, "sampled_surface_3d_sloped_split");
 }
+
+/// Regression test for Stage-1 `face_mill` unfaced top-stock shadows in 2-stage strap clamps:
+/// When an earlier Ø50mm `face_mill` (`from_z: 0mm, to_z: -2mm`) leaves unfaced top-stock shadows
+/// around Stage 1 strap clamps (especially between closely-spaced clamps and at clamp-adjacent corners),
+/// smaller Ø10mm `edge_break { path: line }` / `raw_toolpath` and Ø16mm `sampled_surface` ops MUST
+/// NOT pin segments inside that unfaced shadow into `Stage 1` (which causes `CNC-M17` on `raw_toolpath`
+/// / `sampled_surface` and `CNC-SIM01` rapid-into-unfaced-stock on `edge_break { path: line }`).
+#[test]
+fn two_stage_face_mill_unfaced_shadow_defers_edge_break_and_raw_ops_to_stage2() {
+    let stock_x = 206.0;
+    let stock_y = 500.0;
+    let stock_z = 120.0;
+    let cx = stock_x * 0.5;
+    let cy = stock_y * 0.5;
+    let state = json!({
+        "material": "EN8",
+        "controller": "mitsubishi_m80",
+        "magazine": {
+            "tools": [
+                { "catalog_id": "FM-50", "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                { "catalog_id": "EM-16", "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 },
+                { "catalog_id": "CH-10", "tool_number": 12, "length_offset_number": 12, "diameter_offset_number": 12 }
+            ]
+        },
+        "plan_cutters": [
+            { "catalog_id": "FM-50", "category": "face_mill", "diameter_mm": 50.0, "flutes": 5, "flute_length_mm": 12.0, "reach_mm": 45.0, "shank_diameter_mm": 20.0, "holder_diameter_mm": 42.0, "center_cutting": false },
+            { "catalog_id": "EM-16", "category": "end_mill", "diameter_mm": 16.0, "flutes": 3, "flute_length_mm": 40.0, "reach_mm": 65.0, "shank_diameter_mm": 16.0, "holder_diameter_mm": 38.0, "center_cutting": true },
+            { "catalog_id": "CH-10", "category": "chamfer_mill", "diameter_mm": 10.0, "flutes": 4, "flute_length_mm": 10.0, "reach_mm": 35.0, "shank_diameter_mm": 10.0, "holder_diameter_mm": 32.0, "tip_angle_deg": 90.0, "center_cutting": true }
+        ]
+    });
+
+    // Exact 4+4 side-clamp layout where Stage 1 clamps at left (-199.4, -99.4) and right (+100.6, +200.6)
+    // leave unfaced Ø50mm face-mill shadows between and adjacent to each clamp pair.
+    let placement = json!({
+        "holding": "clamps",
+        "center_mm": [cx, cy],
+        "rotation_deg": 0,
+        "parallels_mm": 20.0,
+        "strap_thickness_mm": 20.0,
+        "stud_height_mm": 53.0,
+        "stud_dia_mm": 30.0,
+        "parallels": [
+            { "name": "par_l1", "x_mm": -83.8, "y_mm": -199.4, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_l2", "x_mm": -83.8, "y_mm":  -99.4, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_l3", "x_mm": -83.8, "y_mm":  100.6, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_l4", "x_mm": -83.8, "y_mm":  200.6, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_r1", "x_mm":  83.8, "y_mm": -199.4, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_r2", "x_mm":  83.8, "y_mm":  -99.4, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_r3", "x_mm":  83.8, "y_mm":  100.6, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 },
+            { "name": "par_r4", "x_mm":  83.8, "y_mm":  200.6, "size_mm": [28.0, 32.0], "z_top_mm": -120.0, "height_mm": 20.0 }
+        ],
+        "clampings": [
+            [
+                { "label": "clamp_s1_left_1",  "edge": "-x", "pad_mm": [cx - 161.8, cx - 85.8, cy - 215.4, cy - 183.4], "stud_mm": [cx - 161.8, cy - 199.4] },
+                { "label": "clamp_s1_left_2",  "edge": "-x", "pad_mm": [cx - 161.8, cx - 85.8, cy - 115.4, cy - 83.4],  "stud_mm": [cx - 161.8, cy - 99.4] },
+                { "label": "clamp_s1_right_3", "edge": "+x", "pad_mm": [cx + 85.8,  cx + 161.8, cy + 84.6, cy + 116.6], "stud_mm": [cx + 161.8, cy + 100.6] },
+                { "label": "clamp_s1_right_4", "edge": "+x", "pad_mm": [cx + 85.8,  cx + 161.8, cy + 184.6, cy + 216.6], "stud_mm": [cx + 161.8, cy + 200.6] }
+            ],
+            [
+                { "label": "clamp_s2_left_1",  "edge": "-x", "pad_mm": [cx - 161.8, cx - 85.8, cy + 84.6, cy + 116.6],  "stud_mm": [cx - 161.8, cy + 100.6] },
+                { "label": "clamp_s2_left_2",  "edge": "-x", "pad_mm": [cx - 161.8, cx - 85.8, cy + 184.6, cy + 216.6], "stud_mm": [cx - 161.8, cy + 200.6] },
+                { "label": "clamp_s2_right_3", "edge": "+x", "pad_mm": [cx + 85.8,  cx + 161.8, cy - 215.4, cy - 183.4], "stud_mm": [cx + 161.8, cy - 199.4] },
+                { "label": "clamp_s2_right_4", "edge": "+x", "pad_mm": [cx + 85.8,  cx + 161.8, cy - 115.4, cy - 83.4],  "stud_mm": [cx + 161.8, cy - 99.4] }
+            ]
+        ]
+    });
+    let posted = json!({
+        "setups": [{
+            "work_offset": "G54",
+            "tool_axis": [0, 0, 1],
+            "stock_size_mm": [stock_x, stock_y, stock_z],
+            "datum_lines": ["X: centre_on_walls", "Y: centre_on_walls", "Z: touch_face (raw)"],
+            "placement": placement,
+            "safety": { "retract_z_mm": 63.0, "clearance_z_mm": 5.0, "max_spindle_rpm": 10000 }
+        }],
+        "placements": [placement]
+    });
+
+    let bridge = ClearncMfgBridge {
+        contours: vec![ClearncContour2D {
+            feature_id: 1,
+            kind: "outer_profile".to_string(),
+            approach_dir: [0.0, 0.0, 1.0],
+            origin_mm: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            depth_mm: 118.0,
+            floor_z_mm: -118.0,
+            outer: rect_verts(101.0, 248.0),
+            islands: vec![],
+            min_corner_radius_mm: None,
+        }],
+        ..Default::default()
+    };
+
+    let ops = vec![
+        // S1: Ø50mm Face Mill (leaves unfaced shadows around s1_left_1/2 and s1_right_3/4 in Stage 1)
+        json!({
+            "operation_type": "face_mill",
+            "setup_rank": 1,
+            "toolpaths": [{
+                "operation_type": "face_mill",
+                "coordinate_system": "part_mm",
+                "tool_axis": [0, 0, 1],
+                "tool": face_tool(),
+                "spindle_rpm": 1200,
+                "feed_mm_min": 500.0,
+                "moves": [
+                    { "type": "rapid", "position": [-130.0, -250.0, 5.0] },
+                    { "type": "linear", "position": [-130.0, -250.0, -2.0], "feed_mm_min": 500.0 },
+                    { "type": "linear", "position": [130.0, -250.0, -2.0], "feed_mm_min": 500.0 },
+                    { "type": "linear", "position": [130.0, 250.0, -2.0], "feed_mm_min": 500.0 },
+                    { "type": "linear", "position": [-130.0, 250.0, -2.0], "feed_mm_min": 500.0 },
+                    { "type": "rapid", "position": [-130.0, 250.0, 5.0] }
+                ]
+            }]
+        }),
+        // S2: Single-pass open straight `edge_break` along full left edge (`x = -101.3mm`, `y = 247.4 -> -247.4`)
+        // Previously triggered `CNC-SIM01` at `(-101.3, -133.4, -0.50)` and `(-101.3, -233.4, -0.50)`!
+        json!({
+            "operation_type": "edge_break",
+            "setup_rank": 2,
+            "toolpaths": [{
+                "operation_type": "edge_break",
+                "coordinate_system": "part_mm",
+                "tool_axis": [0, 0, 1],
+                "tool": ch10_tool(),
+                "spindle_rpm": 3500,
+                "feed_mm_min": 840.0,
+                "metadata": {
+                    "edge_break": {
+                        "kind": "chamfer",
+                        "side": "outside",
+                        "size_mm": 3.1,
+                        "closed": false,
+                        "pass_count": 1,
+                        "depth_mm": 3.6,
+                        "tip_offset_mm": 0.5,
+                        "z_face_point": [0.0, 0.0, -2.0]
+                    }
+                },
+                "moves": [
+                    { "type": "rapid", "position": [-107.3, 247.4, 5.0] },
+                    { "type": "linear", "position": [-107.3, 247.4, -5.6], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [-101.3, 247.4, -5.6], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [-101.3, -247.4, -5.6], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [-107.3, -247.4, -5.6], "feed_mm_min": 840.0 },
+                    { "type": "rapid", "position": [-107.3, -247.4, 5.0] }
+                ]
+            }]
+        }),
+        // S3: Multi-pass stepped `edge_break` (`raw_toolpath`) along full right edge (`x = 101.3mm`, `y = -247.4 -> 247.4`)
+        // Previously triggered `CNC-M17` because Stage 1 split entered right Stage-1 clamp unfaced shadow!
+        json!({
+            "operation_type": "edge_break",
+            "setup_rank": 3,
+            "toolpaths": [{
+                "operation_type": "edge_break",
+                "coordinate_system": "part_mm",
+                "tool_axis": [0, 0, 1],
+                "tool": ch10_tool(),
+                "spindle_rpm": 3500,
+                "feed_mm_min": 840.0,
+                "metadata": {
+                    "edge_break": {
+                        "kind": "chamfer",
+                        "side": "outside",
+                        "size_mm": 6.5,
+                        "closed": false,
+                        "pass_count": 2
+                    }
+                },
+                "moves": [
+                    { "type": "rapid", "position": [101.3, -253.4, 5.0] },
+                    { "type": "linear", "position": [101.3, -253.4, -5.5], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [101.3, -247.4, -5.5], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [101.3, 247.4, -5.5], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [101.3, 253.4, -5.5], "feed_mm_min": 840.0 },
+                    { "type": "rapid", "position": [101.3, 253.4, 5.0] },
+                    { "type": "rapid", "position": [101.8, -253.4, 5.0] },
+                    { "type": "linear", "position": [101.8, -253.4, -9.0], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [101.8, -247.4, -9.0], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [101.8, 247.4, -9.0], "feed_mm_min": 840.0 },
+                    { "type": "linear", "position": [101.8, 253.4, -9.0], "feed_mm_min": 840.0 },
+                    { "type": "rapid", "position": [101.8, 253.4, 5.0] }
+                ]
+            }]
+        }),
+        // S4: `sampled_surface` with one stroke inside Stage 1 unfaced shadow `(-90, -135)` and
+        // another stroke near Stage 2 right clamp `(85, -100)` -> MUST split cleanly across Stage 1 & Stage 2!
+        json!({
+            "operation_type": "surface_finish",
+            "setup_rank": 4,
+            "toolpaths": [{
+                "operation_type": "surface_finish",
+                "coordinate_system": "part_mm",
+                "tool_axis": [0, 0, 1],
+                "tool": em16_tool(),
+                "spindle_rpm": 2400,
+                "feed_mm_min": 640.0,
+                "moves": [
+                    { "type": "rapid", "position": [-90.0, -135.0, 5.0] },
+                    { "type": "linear", "position": [-90.0, -135.0, -10.0], "feed_mm_min": 400.0 },
+                    { "type": "linear", "position": [-70.0, -135.0, -10.0], "feed_mm_min": 640.0 },
+                    { "type": "rapid", "position": [-70.0, -135.0, 5.0] },
+                    { "type": "rapid", "position": [70.0, -100.0, 5.0] },
+                    { "type": "linear", "position": [70.0, -100.0, -10.0], "feed_mm_min": 400.0 },
+                    { "type": "linear", "position": [90.0, -100.0, -10.0], "feed_mm_min": 640.0 },
+                    { "type": "rapid", "position": [90.0, -100.0, 5.0] }
+                ]
+            }]
+        }),
+    ];
+
+    let program = json!({
+        "stock": { "x_min": -103.0, "x_max": 103.0, "y_min": -250.0, "y_max": 250.0, "z_min": -120.0, "z_max": 0.0 },
+        "operations": ops
+    });
+    let plan = translate_milling_program(&program, "FACE_SHADOW_STAGE2", &state, &posted, Some(&bridge))
+        .expect("translate face-mill shadow multi-stage plan");
+
+    let src = render_milling_clearnc(&plan);
+    assert!(
+        src.contains("edge_break {") && src.contains("path: line from"),
+        "Single-pass open edge_break must lower natively:\n{src}"
+    );
+    assert!(
+        src.contains("stages: [\"Stage 1\"]") && src.contains("stages: [\"Stage 2\"]"),
+        "Ops must split cleanly across Stage 1 and Stage 2:\n{src}"
+    );
+    assert_clean_compile_and_sim(&src, &plan.tool_offsets, "two_stage_face_mill_unfaced_shadow");
+}
