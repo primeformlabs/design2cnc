@@ -104,11 +104,65 @@ pub fn conic_data(curve: &BRepAdaptor_Curve, kind: &str) -> ConicData {
             curve_origin: Some((loc.X(), loc.Y(), loc.Z())),
             curve_x_direction: Some((xdir.X(), xdir.Y(), xdir.Z())),
             curve_y_direction: Some((ydir.X(), ydir.Y(), ydir.Z())),
-            parameter_range: Some((curve.FirstParameter(), curve.LastParameter())),
+            parameter_range: _ellipse_angles(
+                curve,
+                (loc.X(), loc.Y(), loc.Z()),
+                (xdir.X(), xdir.Y(), xdir.Z()),
+                (ydir.X(), ydir.Y(), ydir.Z()),
+                primitive.MajorRadius(),
+                primitive.MinorRadius(),
+            )
+            .or(Some((curve.FirstParameter(), curve.LastParameter()))),
             radius: Some(primitive.MajorRadius()),
             minor_radius: Some(primitive.MinorRadius()),
         }
     }
+}
+
+/// The angles of the two ends of an elliptical edge (no Python counterpart).
+///
+/// SolidCore gives the range of an ellipse in its own curve parameter (a half turn is 2), not as an
+/// angle. Read as an angle, the arc lies on another part of the ellipse: a hole through a chamfer
+/// then reached above the top of the part. The angles come from points of the edge. `None` when the
+/// points do not lie on the ellipse.
+fn _ellipse_angles(
+    curve: &BRepAdaptor_Curve,
+    origin: (f64, f64, f64),
+    x_axis: (f64, f64, f64),
+    y_axis: (f64, f64, f64),
+    major: f64,
+    minor: f64,
+) -> Option<(f64, f64)> {
+    const STEPS: usize = 16;
+    if major <= 0.0 || minor <= 0.0 {
+        return None;
+    }
+    let (first, last) = (curve.FirstParameter(), curve.LastParameter());
+    let mut start = 0.0;
+    let mut angle = 0.0;
+    for step in 0..=STEPS {
+        let point = curve
+            .Value(first + (last - first) * (step as f64) / (STEPS as f64))
+            .ok()?;
+        let offset = (
+            point.X() - origin.0,
+            point.Y() - origin.1,
+            point.Z() - origin.2,
+        );
+        let (x, y) = (dot(offset, x_axis) / major, dot(offset, y_axis) / minor);
+        if (x * x + y * y - 1.0).abs() > 1e-4 {
+            return None;
+        }
+        let raw = y.atan2(x);
+        if step == 0 {
+            start = raw;
+            angle = raw;
+        } else {
+            // The same turn as the point before: each step is far less than half a turn.
+            angle += (raw - angle + PI).rem_euclid(2.0 * PI) - PI;
+        }
+    }
+    Some((start, angle))
 }
 
 // py: classifier/boundary_extent.py::_conic_interval @ 9e277ac5e4ba
