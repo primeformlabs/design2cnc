@@ -8032,7 +8032,7 @@ mod tests {
                     "station": 1,
                     "offset_number": 11,
                     "insert_iso": "CNMG120408-WM",
-                    "holder_iso": "PCLNR2020K12",
+                    "holder_iso": "PCLNL2020K12",
                     "nose_radius_mm": 0.8,
                     "tip_direction": 3,
                     "comp_mode": "controller"
@@ -8099,6 +8099,7 @@ mod tests {
         assert!(src.contains("spindle_power_kw: 15"), "{src}");
         assert!(src.contains("insert: \"CNMG120408-WM\""), "{src}");
         assert!(src.contains("approach: 95deg"), "{src}");
+        assert!(src.contains("hand: left"), "{src}");
         assert!(src.contains("wiper: true"), "{src}");
         assert!(src.contains("comp_mode: controller"), "{src}");
         assert!(src.contains("station: 1"), "{src}");
@@ -8129,7 +8130,8 @@ mod tests {
             Some(clearnc::CompiledGcode::Single(s)) => s.as_str(),
             _ => "",
         };
-        // Upright right-hand turning tool on rear-slant turret requires M04 CCW spindle rotation!
+        // Upright turning tool on rear-slant turret (PCLNL left-hand holder cutting toward -Z)
+        // requires M04 CCW spindle rotation!
         assert!(gcode.contains("M04"), "expected M04 spindle direction for upright rear-slant tool:\n{gcode}");
     }
 

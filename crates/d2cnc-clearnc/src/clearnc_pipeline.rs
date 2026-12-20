@@ -601,6 +601,7 @@ pub fn compile_clearnc_source_with_config(
         mill3_post: cfg.mill3_post.clone(),
         lathe_post: cfg.lathe_post.clone(),
         tool_setup: cfg.tool_setup.clone(),
+        ..Default::default()
     };
 
     let mut compiled = compile_program_with_config_and_pickup(
