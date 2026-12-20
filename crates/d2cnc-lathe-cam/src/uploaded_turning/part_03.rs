@@ -1645,8 +1645,19 @@ pub fn _holder_polygon(
         [behind + shank, shank + 8.0],
         [behind, shank + 8.0],
     ];
+    let cuts_toward_chuck = tool.get("tip_direction").and_then(Value::as_i64) == Some(3)
+        || _quantity(tool, "tip_direction").and_then(|v| v.as_i64()) == Some(3)
+        || tool.get("layout_code").and_then(Value::as_str) == Some("M04")
+        || tool.get("tool_side").and_then(Value::as_str) == Some("x_positive")
+        || tool
+            .get("procurement")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("layout_code"))
+            .and_then(Value::as_str)
+            == Some("M04");
     if _quantity(tool, "hand").and_then(|v| v.as_str().map(ToString::to_string))
         == Some("left_hand".to_string())
+        && !cuts_toward_chuck
     {
         polygon = polygon.into_iter().rev().map(|[z, r]| [-z, r]).collect();
     }

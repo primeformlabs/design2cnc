@@ -24,7 +24,7 @@ use crate::second_setup as ss;
 use crate::tailstock as ts;
 use crate::thread_cycle::machine_spindle_max_rpm;
 use crate::tool_availability::{build_pool, job_cost_inputs, CATALOGUE};
-use crate::tool_inventory::{ignored_items, insert_items_for, parse_inventory};
+use crate::tool_inventory::{ignored_items, insert_items_for, owned_turning_rows, parse_inventory};
 use crate::tool_tip::{
     hand_rule_tip, physical_key, tip_family, tip_offset, tool_tip, PROGRAMMED_POINT,
 };
@@ -510,7 +510,7 @@ pub fn _add_inventory_tools(
     request: &JsonMap<String, Value>,
     mut result: Option<&mut JsonMap<String, Value>>,
 ) -> ScResult<()> {
-    let (rows, unmatched) = if parse_tools(request.get("tooling"))?.is_empty() {
+    let (mut rows, unmatched) = if parse_tools(request.get("tooling"))?.is_empty() {
         (Vec::new(), Vec::new())
     } else {
         let mut probe_machine = machine.clone();
@@ -518,6 +518,16 @@ pub fn _add_inventory_tools(
         let catalogue = tool_rows_arc(&probe_machine)?;
         owned_tool_rows(machine, request.get("tooling"), &catalogue)?
     };
+    let existing_slice: Vec<Value> = machine
+        .get("assemblies")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let turning_rows = owned_turning_rows(
+        request.get("tooling").and_then(Value::as_object),
+        &existing_slice,
+    )?;
+    rows.extend(turning_rows);
     let table_val = machine
         .entry("assemblies".to_string())
         .or_insert_with(|| Value::Array(Vec::new()));

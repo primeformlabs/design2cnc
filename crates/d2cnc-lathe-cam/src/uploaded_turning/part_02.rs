@@ -1617,6 +1617,8 @@ pub fn _external_passes(
                 .ok_or_else(|| ScError::KeyError(local_finish.to_string()))?;
             if _quantity(local_tool_cfg, "hand").and_then(|v| v.as_str().map(ToString::to_string))
                 == Some("left_hand".to_string())
+                && local_tool_cfg.get("tip_direction").and_then(Value::as_i64) != Some(3)
+                && _quantity(local_tool_cfg, "tip_direction").and_then(|v| v.as_i64()) != Some(3)
             {
                 let wall = features.iter().find(|other| {
                     let op = pts_zr(other);

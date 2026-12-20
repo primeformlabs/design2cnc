@@ -1133,3 +1133,539 @@ pub fn shared_stations(
     }
     out
 }
+
+fn materials_for_iso_class(iso_class: &str) -> &'static [&'static str] {
+    match iso_class {
+        "P" => &["mild_steel", "steel", "carbon_steel", "alloy_steel"],
+        "M" => &["stainless_steel", "stainless"],
+        "K" => &["cast_iron"],
+        "N" => &["aluminium", "aluminum", "non_ferrous", "brass", "copper"],
+        "S" => &["titanium", "inconel", "superalloy"],
+        "H" => &["hardened_steel"],
+        _ => &[],
+    }
+}
+
+fn catalogue_row_by_id(catalogue_id: &str) -> Option<&'static JsonMap<String, Value>> {
+    static INDEX: OnceLock<BTreeMap<String, &'static JsonMap<String, Value>>> = OnceLock::new();
+    let map = INDEX.get_or_init(|| {
+        let mut m = BTreeMap::new();
+        if let Some(rows) = d2cnc_toolcat::catalogue()
+            .get("rows")
+            .and_then(Value::as_array)
+        {
+            for r in rows {
+                if let Some(obj) = r.as_object() {
+                    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+                        m.insert(id.to_string(), obj);
+                    }
+                }
+            }
+        }
+        m
+    });
+    map.get(catalogue_id).copied()
+}
+
+fn insert_iso_classes(item: &JsonMap<String, Value>) -> Vec<String> {
+    let mut classes: BTreeSet<String> = BTreeSet::new();
+    let specs = item.get("specs").and_then(Value::as_object);
+    if let Some(groups) = specs
+        .and_then(|s| s.get("iso_groups"))
+        .and_then(Value::as_array)
+    {
+        for g in groups {
+            if let Some(s) = g.as_str() {
+                let up = s.trim().to_ascii_uppercase();
+                if up.len() == 1 && ISO_CLASSES.contains(up.as_str()) {
+                    classes.insert(up);
+                }
+            }
+        }
+    }
+    if let Some(mats) = specs
+        .and_then(|s| s.get("materials"))
+        .and_then(Value::as_array)
+    {
+        for m in mats {
+            if let Some(s) = m.as_str() {
+                if let Some(cls) = material_class_for(&s.trim().to_ascii_lowercase()) {
+                    classes.insert(cls.to_string());
+                }
+            }
+        }
+    }
+    if classes.is_empty() {
+        if let Some(cls) = _item_class(item) {
+            classes.insert(cls);
+        }
+    }
+    if classes.is_empty() {
+        if let Some(cid) = item.get("catalogue_id").and_then(Value::as_str) {
+            if let Some(cat_row) = catalogue_row_by_id(cid) {
+                if let Some(groups) = cat_row.get("material_groups").and_then(Value::as_array) {
+                    for g in groups {
+                        if let Some(s) = g.as_str() {
+                            let up = s.trim().to_ascii_uppercase();
+                            if up.len() == 1 && ISO_CLASSES.contains(up.as_str()) {
+                                classes.insert(up);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    classes.into_iter().collect()
+}
+
+/// Synthesize owned indexable turning & boring assemblies (`face`, `od_rough`, `od_finish`, `bore`)
+/// directly from `tooling.inventory.holders` × `tooling.inventory.inserts` whenever no stocked
+/// assembly in `existing_assemblies` already covers that `(role, holder, insert, iso_class)` pair.
+///
+/// Resolves insert material compatibility from explicit shop specs, ISO application labels, and
+/// `d2cnc_toolcat` catalogue knowledge so adding or reassigning any stocked insert never requires
+/// static engine table edits.
+pub fn owned_turning_rows(
+    tooling: Option<&JsonMap<String, Value>>,
+    existing_assemblies: &[Value],
+) -> ScResult<Vec<JsonMap<String, Value>>> {
+    let Some(inventory) = parse_inventory(tooling)? else {
+        return Ok(Vec::new());
+    };
+    let holders = inventory
+        .get("holders")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let inserts = inventory
+        .get("inserts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if holders.is_empty() || inserts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let existing_objs: Vec<&JsonMap<String, Value>> = existing_assemblies
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|r| r.get("stocked").and_then(Value::as_bool) != Some(false))
+        .collect();
+
+    let already_covered = |role: &str, holder_iso: &str, insert_iso: &str, iso_class: &str| -> bool {
+        existing_objs.iter().any(|row| {
+            if row.get("role").and_then(Value::as_str) != Some(role) {
+                return false;
+            }
+            let h_match = _row_codes(row, None, "holder")
+                .iter()
+                .any(|c| _codes_match(Some(holder_iso), Some(c)));
+            if !h_match {
+                return false;
+            }
+            _row_insert_keys(row, None).iter().any(|(base, cls)| {
+                _codes_match(Some(insert_iso), Some(base))
+                    && cls.as_deref() == Some(iso_class)
+            })
+        })
+    };
+
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut out: Vec<JsonMap<String, Value>> = Vec::new();
+
+    for h_val in holders {
+        let Some(h) = h_val.as_object() else {
+            continue;
+        };
+        let cat = h.get("category").and_then(Value::as_str).unwrap_or("");
+        if non_bool_int(h.get("quantity")).unwrap_or(0) <= 0
+            || !matches!(cat, "turning_holder" | "boring_bar")
+        {
+            continue;
+        }
+        let Some(holder_iso) = h
+            .get("iso_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let dec_h = crate::iso_tooling::decode_holder(Some(holder_iso));
+        let fam = dec_h.get("family").and_then(Value::as_str).unwrap_or("");
+        let is_boring = fam == "boring" || cat == "boring_bar";
+        if is_boring {
+            if fam != "boring" {
+                continue;
+            }
+        } else {
+            if fam != "external" {
+                continue;
+            }
+            let approach = dec_h
+                .get("approach_angle_deg")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if approach < 75.0 {
+                continue;
+            }
+        }
+        let h_specs = h.get("specs").and_then(Value::as_object);
+        let h_cat_params = h
+            .get("catalogue_id")
+            .and_then(Value::as_str)
+            .and_then(catalogue_row_by_id)
+            .and_then(|r| r.get("params"))
+            .and_then(Value::as_object);
+        let hand = dec_h
+            .get("hand")
+            .and_then(Value::as_str)
+            .or_else(|| h_specs.and_then(|s| s.get("hand")).and_then(Value::as_str))
+            .unwrap_or("");
+        if !matches!(hand, "R" | "L") {
+            continue;
+        }
+        let orientation = if hand == "L" { "left_hand" } else { "right_hand" };
+        let holder_seat = h_specs
+            .and_then(|s| s.get("insert_iso_code"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let seat_size: Option<String> = holder_seat.and_then(|seat| {
+            let norm = _norm(Some(seat));
+            let b = norm.as_bytes();
+            if b.len() >= 6
+                && b[0..4].iter().all(u8::is_ascii_alphabetic)
+                && b[4..6].iter().all(u8::is_ascii_digit)
+            {
+                Some(norm[4..6].to_string())
+            } else {
+                None
+            }
+        });
+        let Some(h_shape) = dec_h.get("insert_shape_code").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(h_clr) = dec_h.get("clearance_code").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(h_size) = dec_h
+            .get("insert_size_code")
+            .and_then(Value::as_str)
+            .or(seat_size.as_deref())
+        else {
+            continue;
+        };
+        let shank_mm = h_specs
+            .and_then(|s| non_bool_int(s.get("shank_mm").or_else(|| s.get("shank_diameter_mm"))))
+            .or_else(|| {
+                non_bool_int(
+                    dec_h
+                        .get("shank_diameter_mm")
+                        .or_else(|| dec_h.get("shank_height_mm")),
+                )
+            })
+            .filter(|&v| v > 0)
+            .unwrap_or(25);
+        let min_bore_mm = h_specs
+            .and_then(|s| s.get("min_bore_mm").and_then(Value::as_f64))
+            .or_else(|| dec_h.get("min_bore_mm").and_then(Value::as_f64))
+            .or_else(|| h_cat_params.and_then(|p| p.get("min_bore_mm").and_then(Value::as_f64)))
+            .filter(|&v| v.is_finite() && v > 0.0);
+        let f_mm = h_specs
+            .and_then(|s| s.get("f_mm").and_then(Value::as_f64))
+            .or_else(|| dec_h.get("f_mm").and_then(Value::as_f64))
+            .or_else(|| h_cat_params.and_then(|p| p.get("f_mm").and_then(Value::as_f64)))
+            .or_else(|| {
+                is_boring
+                    .then_some(min_bore_mm)
+                    .flatten()
+                    .map(|mb| (mb - (shank_mm as f64) * 0.5 - 1.0).max((shank_mm as f64) * 0.65))
+            })
+            .filter(|&v| v.is_finite() && v > 0.0);
+        let reach_mm = h_specs
+            .and_then(|s| s.get("reach_mm").or_else(|| s.get("max_depth_mm")).and_then(Value::as_f64))
+            .or_else(|| h_cat_params.and_then(|p| p.get("reach_mm").and_then(Value::as_f64)))
+            .or_else(|| is_boring.then_some((shank_mm as f64) * 3.0))
+            .filter(|&v| v.is_finite() && v > 0.0);
+        let holder_norm = _norm(Some(holder_iso));
+        if holder_norm.is_empty() {
+            continue;
+        }
+        let target_roles: &[&str] = if is_boring {
+            &["bore"]
+        } else {
+            &["face", "od_rough", "od_finish"]
+        };
+
+        for ins_val in inserts {
+            let Some(ins) = ins_val.as_object() else {
+                continue;
+            };
+            if non_bool_int(ins.get("quantity")).unwrap_or(0) <= 0
+                || ins.get("category").and_then(Value::as_str) != Some("turning_insert")
+            {
+                continue;
+            }
+            let iso_classes = insert_iso_classes(ins);
+            if iso_classes.is_empty() {
+                continue;
+            }
+            let Some(insert_iso) = ins
+                .get("iso_code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let dec_i = crate::iso_tooling::decode_insert(Some(insert_iso));
+            let i_shape = dec_i.get("shape_code").and_then(Value::as_str);
+            let i_clr = dec_i.get("clearance_code").and_then(Value::as_str);
+            let i_size = dec_i.get("size_code").and_then(Value::as_str);
+            if i_shape != Some(h_shape) || i_clr != Some(h_clr) || i_size != Some(h_size) {
+                continue;
+            }
+            if let Some(seat) = holder_seat {
+                if !_codes_match(Some(insert_iso), Some(seat)) {
+                    continue;
+                }
+            }
+            let ins_specs = ins.get("specs").and_then(Value::as_object);
+            let nose_r = dec_i
+                .get("nose_radius_mm")
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    ins_specs
+                        .and_then(|s| s.get("nose_radius_mm"))
+                        .and_then(Value::as_f64)
+                })
+                .filter(|&r| r.is_finite() && r > 0.0);
+            let Some(nose_r) = nose_r else {
+                continue;
+            };
+            let insert_norm = _norm(Some(insert_iso));
+            if insert_norm.is_empty() {
+                continue;
+            }
+            let mut cat_ids: Vec<Value> = Vec::new();
+            for cid in [
+                h.get("catalogue_id").and_then(Value::as_str),
+                ins.get("catalogue_id").and_then(Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !cid.is_empty() {
+                    cat_ids.push(Value::String(cid.to_string()));
+                }
+            }
+            let grade = ins
+                .get("grade")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+
+            for iso_class in &iso_classes {
+                let mats = materials_for_iso_class(iso_class);
+                if mats.is_empty() {
+                    continue;
+                }
+                for &role in target_roles {
+                    if role == "od_finish" && nose_r > 0.8 + 1e-6 {
+                        continue;
+                    }
+                    if already_covered(role, holder_iso, insert_iso, iso_class) {
+                        continue;
+                    }
+                    let dedupe_key = (
+                        role.to_string(),
+                        holder_norm.clone(),
+                        insert_norm.clone(),
+                        iso_class.clone(),
+                    );
+                    if !seen.insert(dedupe_key) {
+                        continue;
+                    }
+                    let aid = format!(
+                        "inv_{role}_{}_{}_{}",
+                        holder_norm.to_lowercase(),
+                        insert_norm.to_lowercase(),
+                        iso_class.to_lowercase()
+                    );
+                    let mut row = JsonMap::new();
+                    row.insert("assembly_id".to_string(), Value::String(aid));
+                    row.insert("role".to_string(), Value::String(role.to_string()));
+                    row.insert(
+                        "source".to_string(),
+                        Value::String("d2o_inventory".to_string()),
+                    );
+                    row.insert("stocked".to_string(), Value::Bool(true));
+                    row.insert(
+                        "substrate".to_string(),
+                        Value::String("carbide".to_string()),
+                    );
+                    row.insert(
+                        "holder_sku".to_string(),
+                        Value::String(holder_iso.to_string()),
+                    );
+                    row.insert(
+                        "holder_iso".to_string(),
+                        Value::String(holder_iso.to_string()),
+                    );
+                    row.insert(
+                        "insert_code".to_string(),
+                        Value::String(insert_iso.to_string()),
+                    );
+                    row.insert(
+                        "insert_iso".to_string(),
+                        Value::String(insert_iso.to_string()),
+                    );
+                    if let Some(g) = grade {
+                        row.insert("insert_grade".to_string(), Value::String(g.to_string()));
+                    }
+                    row.insert(
+                        "orientation".to_string(),
+                        Value::String(orientation.to_string()),
+                    );
+                    row.insert(
+                        "materials".to_string(),
+                        Value::Array(
+                            mats.iter()
+                                .map(|m| Value::String((*m).to_string()))
+                                .collect(),
+                        ),
+                    );
+                    row.insert("nose_radius_mm".to_string(), serde_json::json!(nose_r));
+                    if is_boring {
+                        row.insert(
+                            "shank_diameter_mm".to_string(),
+                            serde_json::json!(shank_mm),
+                        );
+                        row.insert(
+                            "station_hint".to_string(),
+                            Value::String("internal_40".to_string()),
+                        );
+                        if let Some(mb) = min_bore_mm {
+                            row.insert("min_bore_mm".to_string(), serde_json::json!(mb));
+                        }
+                        if let Some(f) = f_mm {
+                            row.insert("f_mm".to_string(), serde_json::json!(f));
+                        }
+                        if let Some(r) = reach_mm {
+                            row.insert("reach_mm".to_string(), serde_json::json!(r));
+                        }
+                    } else {
+                        row.insert("shank_mm".to_string(), serde_json::json!(shank_mm));
+                        row.insert(
+                            "station_hint".to_string(),
+                            Value::String(format!("external_{shank_mm}x{shank_mm}")),
+                        );
+                    }
+                    row.insert("socket".to_string(), Value::Null);
+                    if !cat_ids.is_empty() {
+                        row.insert("catalogue_ids".to_string(), Value::Array(cat_ids.clone()));
+                    }
+                    row.insert(
+                        "evidence_status".to_string(),
+                        Value::String("inventory_chain_geometry_incomplete".to_string()),
+                    );
+                    row.insert(
+                        "insert_label_establishes_geometry".to_string(),
+                        Value::Bool(false),
+                    );
+                    out.push(row);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_turning_rows_synthesizes_od_and_bore_from_inventory_and_catalogue() {
+        let tooling: JsonMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "inventory": {
+                "holders": [
+                    {
+                        "item_id": "h-btjnl",
+                        "category": "turning_holder",
+                        "iso_code": "BTJNL 2525-M16",
+                        "quantity": 1,
+                        "specs": {"hand": "L", "shank_mm": 25, "insert_iso_code": "TNMG1604"}
+                    },
+                    {
+                        "item_id": "h-edjnl",
+                        "category": "turning_holder",
+                        "iso_code": "EDJNL 2525",
+                        "quantity": 1,
+                        "specs": {"hand": "L", "shank_mm": 25, "insert_iso_code": "DNMG1506"}
+                    },
+                    {
+                        "item_id": "h-bore12",
+                        "category": "boring_bar",
+                        "iso_code": "S12M-SCLCL06",
+                        "quantity": 1,
+                        "specs": {"hand": "L", "shank_diameter_mm": 12}
+                    }
+                ],
+                "inserts": [
+                    {
+                        "item_id": "i-tnmg-ss",
+                        "category": "turning_insert",
+                        "iso_code": "TNMG160404",
+                        "grade": "PC9030",
+                        "quantity": 10,
+                        "catalogue_id": "turning_insert:tnmg160404-m",
+                        "specs": {"application": "M (stainless)", "nose_radius_mm": 0.4}
+                    },
+                    {
+                        "item_id": "i-dnmg-cv",
+                        "category": "turning_insert",
+                        "iso_code": "DNMG150604",
+                        "grade": "CV325",
+                        "quantity": 10,
+                        "catalogue_id": "turning_insert:dnmg150604-mt",
+                        "specs": {"nose_radius_mm": 0.4}
+                    },
+                    {
+                        "item_id": "i-ccmt-ss",
+                        "category": "turning_insert",
+                        "iso_code": "CCMT060204",
+                        "grade": "GC1125",
+                        "quantity": 10,
+                        "specs": {"application": "M (stainless)", "nose_radius_mm": 0.4}
+                    }
+                ],
+                "built": []
+            }
+        }))
+        .unwrap();
+        let existing = vec![serde_json::json!({
+            "assembly_id": "od_face_tnmg_stainless",
+            "role": "face",
+            "holder_sku": "BTJNL-2525",
+            "insert_code": "TNMG160404-SS",
+            "materials": ["stainless_steel", "stainless"]
+        })];
+        let rows = owned_turning_rows(Some(&tooling), &existing).expect("owned_turning_rows");
+        let aids: BTreeSet<String> = rows
+            .iter()
+            .filter_map(|r| r.get("assembly_id").and_then(Value::as_str).map(String::from))
+            .collect();
+        // Existing face assembly is NOT duplicated; od_rough + od_finish ARE synthesized for BTJNL+TNMG(M)
+        assert!(!aids.contains("inv_face_btjnl2525m16_tnmg160404_m"));
+        assert!(aids.contains("inv_od_rough_btjnl2525m16_tnmg160404_m"));
+        assert!(aids.contains("inv_od_finish_btjnl2525m16_tnmg160404_m"));
+        // DNMG with blank specs.application resolves P from d2cnc_toolcat catalogue_id
+        assert!(aids.contains("inv_od_rough_edjnl2525_dnmg150604_p"));
+        assert!(aids.contains("inv_od_finish_edjnl2525_dnmg150604_p"));
+        // Boring bar + stainless CCMT060204 synthesizes bore assembly with min_bore_mm
+        let bore = rows
+            .iter()
+            .find(|r| r.get("assembly_id").and_then(Value::as_str) == Some("inv_bore_s12msclcl06_ccmt060204_m"))
+            .expect("expected synthesized stainless boring bar assembly");
+        assert!(bore.get("min_bore_mm").and_then(Value::as_f64).is_some_and(|v| v > 12.0));
+    }
+}

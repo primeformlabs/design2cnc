@@ -1128,6 +1128,7 @@ pub fn _insert_polygon(
     holder: &JsonMap<String, Value>,
     internal: bool,
     core_only: bool,
+    cuts_toward_chuck_override: bool,
 ) -> ScResult<Option<Vec<[f64; 2]>>> {
     let shape = insert
         .get("shape_code")
@@ -1172,7 +1173,11 @@ pub fn _insert_polygon(
         .map(|[z, r]| [z - shift * bisector.cos(), r - shift * bisector.sin()])
         .collect();
     let mut polygon = _rounded_polygon(&vertices, radius_val, core_only)?;
-    let z_sign = if hand == "L" { -1.0 } else { 1.0 };
+    let z_sign = if hand == "L" && !cuts_toward_chuck_override {
+        -1.0
+    } else {
+        1.0
+    };
     let r_sign = if internal { -1.0 } else { 1.0 };
     for pt in &mut polygon {
         pt[0] *= z_sign;
@@ -1241,11 +1246,18 @@ pub fn nominal_tool_geometry(assembly_row: &JsonMap<String, Value>) -> JsonMap<S
     );
 
     let hand = holder.get("hand").and_then(|v| v.as_str());
+    let m04_left_toward_chuck = !internal
+        && hand == Some("L")
+        && (row.get("layout_code").and_then(|v| v.as_str()) == Some("M04")
+            || row.get("tool_side").and_then(|v| v.as_str()) == Some("x_positive")
+            || row.get("d2o_tip_direction").and_then(|v| v.as_i64()) == Some(3)
+            || row.get("tip_direction").and_then(|v| v.as_i64()) == Some(3));
     let mut tip: Option<i64> = if directional {
         match (internal, hand) {
             (true, Some("R")) => Some(2),
             (true, Some("L")) => Some(1),
             (false, Some("R")) => Some(3),
+            (false, Some("L")) if m04_left_toward_chuck => Some(3),
             (false, Some("L")) => Some(4),
             _ => None,
         }
@@ -1294,11 +1306,11 @@ pub fn nominal_tool_geometry(assembly_row: &JsonMap<String, Value>) -> JsonMap<S
     let mut polygon: Option<Vec<[f64; 2]>> = None;
     let mut core: Option<Vec<[f64; 2]>> = None;
     if !conflicts && matches!(holder_fam, Some("external" | "boring")) {
-        match _insert_polygon(&insert, &holder, internal, false) {
+        match _insert_polygon(&insert, &holder, internal, false, m04_left_toward_chuck) {
             Ok(p) => {
                 polygon = p;
                 if polygon.is_some() && radius.map(|r| r != 0.0).unwrap_or(false) {
-                    match _insert_polygon(&insert, &holder, internal, true) {
+                    match _insert_polygon(&insert, &holder, internal, true, m04_left_toward_chuck) {
                         Ok(c) => core = c,
                         Err(e) => missing.push(e.message().to_string()),
                     }

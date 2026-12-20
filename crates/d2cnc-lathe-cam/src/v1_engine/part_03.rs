@@ -1261,9 +1261,12 @@ pub fn _assign_tools(
         );
         entry.insert("reference_point".to_string(), Value::Null);
         for geom_key in [
+            "role",
             "tool_kind",
             "drill_dia_mm",
             "actual_shank_mm",
+            "shank_diameter_mm",
+            "min_bore_mm",
             "countersink_angle_deg",
             "point_angle_deg",
             "pilot_length_mm",
@@ -1273,6 +1276,20 @@ pub fn _assign_tools(
             if let Some(val) = row.get(geom_key).filter(|v| !v.is_null()) {
                 entry.insert(geom_key.to_string(), val.clone());
             }
+        }
+        let tool_hand = nominal
+            .get("holder")
+            .and_then(|h| h.get("hand"))
+            .and_then(Value::as_str)
+            .filter(|h| matches!(*h, "R" | "L" | "N"))
+            .or_else(|| match row.get("orientation").and_then(Value::as_str) {
+                Some("right_hand") => Some("R"),
+                Some("left_hand") => Some("L"),
+                Some("neutral") => Some("N"),
+                _ => None,
+            });
+        if let Some(h) = tool_hand {
+            entry.insert("hand".to_string(), Value::String(h.to_string()));
         }
 
         if let (Some(ref ip), Some(ref inv)) = (&item_plan, &inventory) {

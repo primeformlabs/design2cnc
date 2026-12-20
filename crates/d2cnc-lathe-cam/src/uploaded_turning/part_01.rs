@@ -730,6 +730,20 @@ pub fn development_configuration(
             if let Some(tier) = row.get("tool_tier").filter(|v| !v.is_null()) {
                 tool_mut.insert("tool_tier".to_string(), tier.clone());
             }
+            if let Some(lc) = row.get("layout_code").filter(|v| !v.is_null()) {
+                tool_mut.insert("layout_code".to_string(), lc.clone());
+            }
+            if let Some(ts) = row.get("tool_side").filter(|v| !v.is_null()) {
+                tool_mut.insert("tool_side".to_string(), ts.clone());
+            }
+            let nom_tip = nominal_tool_geometry(row)
+                .get("tip_direction")
+                .and_then(Value::as_i64)
+                .or_else(|| row.get("d2o_tip_direction").and_then(Value::as_i64))
+                .or_else(|| row.get("tip_direction").and_then(Value::as_i64));
+            if let Some(td) = nom_tip {
+                tool_mut.insert("tip_direction".to_string(), Value::from(td));
+            }
         }
         let copy_cat = row.get("stocked") == Some(&Value::Bool(false))
             || row
@@ -1156,6 +1170,7 @@ pub fn _candidates(
             (
                 tier_rank(Some(tool)),
                 aid.starts_with("od_cat_") || aid.starts_with("bore_cat_"),
+                aid.starts_with("inv_"),
                 PyFloat(purchase_cost(Some(tool))),
             )
         },

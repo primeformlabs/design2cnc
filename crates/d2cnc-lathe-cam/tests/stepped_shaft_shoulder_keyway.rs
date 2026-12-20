@@ -339,6 +339,138 @@ fn stepped_shaft_with_shoulder_flush_keyways_preserves_all_od_steps() {
         "2-setup shaft with Setup 1 relief groove must emit both Op 1 and Op 2 setups"
     );
 
+    // SS 304 stainless steel with ONLY stocked left-hand BTJNL 2525-M16 + TNMG160404-SS in
+    // `tooling.inventory` (and ONLY `od_face_tnmg_stainless` in `spares` — matching live D2O):
+    // Design2CNC must dynamically synthesize OD roughing + OD finishing from inventory and verify
+    // cleanly in Tier 1 (OWNED) with ZERO procured tools!
+    let mut ss_req = relief_req.clone();
+    ss_req.insert(
+        "material".to_string(),
+        serde_json::json!({
+            "class": "stainless_steel",
+            "grade": "304",
+            "iso_group": "M",
+            "hardness_hb": 201.0
+        }),
+    );
+    ss_req.insert(
+        "tooling".to_string(),
+        serde_json::json!({
+            "stations": [],
+            "spares": [
+                {
+                    "role": "face", "tool_key": "od_face_tnmg_stainless",
+                    "assembly_id": "od_face_tnmg_stainless", "holder_iso": "BTJNL 2525-M16",
+                    "insert_iso": "TNMG160404", "hand": "L", "nose_radius_mm": 0.4, "tip_direction": 3
+                },
+                {
+                    "role": "part_off", "tool_key": "partoff_mgmn", "assembly_id": "partoff_mgmn",
+                    "holder_iso": "AFQCR 2525", "insert_iso": "MGMN300", "hand": "N",
+                    "width_mm": 3.0, "max_depth_mm": 20.0, "nose_radius_mm": 0.2
+                },
+                {
+                    "role": "groove_od", "tool_key": "groove_mgmn", "assembly_id": "groove_mgmn",
+                    "holder_iso": "AFQCR 2525", "insert_iso": "MGMN300", "hand": "N",
+                    "width_mm": 3.0, "max_depth_mm": 20.0, "nose_radius_mm": 0.2
+                },
+                {
+                    "role": "centre_drill", "tool_key": "centre_drill_a2",
+                    "assembly_id": "centre_drill_a2", "holder_iso": "A2X5 CENTRE DRILL",
+                    "diameter_mm": 2.0, "max_depth_mm": 4.0
+                }
+            ],
+            "not_available": [],
+            "inventory": {
+                "holders": [
+                    {
+                        "item_id": "d2220c2c-d099-44ad-a6e9-1fb6b4beeb8b",
+                        "type_id": "17ebdf0b-7d61-447b-b4fd-6abdd367b5c0",
+                        "category": "turning_holder",
+                        "iso_code": "BTJNL 2525-M16",
+                        "quantity": 1,
+                        "specs": {
+                            "hand": "L",
+                            "iso_code": "BTJNL 2525-M16",
+                            "shank_mm": 25,
+                            "insert_iso_code": "TNMG1604"
+                        }
+                    },
+                    {
+                        "item_id": "935cac79-8540-474a-9f5a-633dd78b4629",
+                        "type_id": "f97d260d-fd90-48a3-a0b9-1b009fd2580d",
+                        "category": "grooving_holder",
+                        "iso_code": "AFQCR 2525",
+                        "quantity": 1,
+                        "specs": { "iso_code": "AFQCR 2525", "shank_mm": 25 }
+                    }
+                ],
+                "inserts": [
+                    {
+                        "item_id": "c6cea092-39aa-4131-9c0a-8f8235ecb109",
+                        "type_id": "b8f616e8-1db7-45e1-86e0-19e24e19d9a1",
+                        "category": "turning_insert",
+                        "iso_code": "TNMG160404",
+                        "grade": "PC9030",
+                        "quantity": 10,
+                        "catalogue_id": "turning_insert:tnmg160404-m",
+                        "specs": {
+                            "grade": "PC9030",
+                            "iso_code": "TNMG160404",
+                            "application": "M (stainless)",
+                            "chipbreaker": "HS",
+                            "cutting_edges": 6,
+                            "nose_radius_mm": 0.4
+                        }
+                    },
+                    {
+                        "item_id": "ca0a38a9-6b4f-4f4a-9452-a330fe8f6a95",
+                        "type_id": "6138cf51-e50c-4cb6-becc-177fa08335e3",
+                        "category": "turning_insert",
+                        "iso_code": "MGMN300",
+                        "grade": "T15H",
+                        "quantity": 10,
+                        "specs": { "iso_code": "MGMN300", "nose_radius_mm": 0.2 }
+                    }
+                ],
+                "tools": [],
+                "built": []
+            }
+        }),
+    );
+    let ss_res = run_v1_job(&step_str, &ss_req, None, None, None, None);
+    let ss_blockers: Vec<&str> = ss_res
+        .get("blockers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("code").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ss_blockers,
+        vec!["milling_handoff_pending"],
+        "SS 304 shaft with stocked BTJNL/TNMG160404-SS in tooling.inventory must verify cleanly, got blockers={:?}",
+        ss_res.get("blockers")
+    );
+    let ss_procure = ss_res
+        .get("tools_to_procure")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        ss_procure, 0,
+        "SS 304 shaft with stocked BTJNL/TNMG160404-SS in tooling.inventory must require 0 procured tools, got {:?}",
+        ss_res.get("tools_to_procure")
+    );
+    let ss_tier = ss_res
+        .get("tool_availability")
+        .and_then(|ta| ta.get("tier_used"))
+        .and_then(Value::as_i64)
+        .unwrap_or(99);
+    assert_eq!(
+        ss_tier, 1,
+        "SS 304 shaft must use Tier 1 (OWNED) stocked tools, got tier_used={ss_tier} ({:?})",
+        ss_res.get("tool_availability")
+    );
+
     // Production order case: tight fixed_diameter_mm = 31.0 mm bar (0.5 mm radial allowance over Ø30 collar)
     // in SS 304 (ISO M) with R0.2 finishing insert, 3 mm MGMN parting blade, Setup 1 relief groove, and kept centre hole.
     let mut fixed31_req = relief_req.clone();
