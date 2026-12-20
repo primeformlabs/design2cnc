@@ -238,6 +238,54 @@ fn priority2_cutter_record_and_reach_status_honor_relieved_neck_reach_without_st
         json!(MISSING),
         "D3 / shank D6 micro end mill must not interpolate D4.5 x 20mm bore past 12mm flute: {micro_res}"
     );
+
+    // 4. Straight-shank non-relieved end mill (EM-8: dia=8, shank=8, flute=24, reach=45, no neck relief)
+    //    must stay capped at 24mm solid wall height (`CNC-SIM03`), while still honoring 45mm reach when
+    //    cutting a recessed bore whose solid wall height is <= 24mm (e.g. 11mm wall below a 24mm pocket).
+    let em8_straight = json!({
+        "id": "em-8",
+        "category": "end_mill",
+        "diameter_mm": 8.0,
+        "shank_diameter_mm": 8.0,
+        "flute_mm": 24.0,
+        "reach_mm": 45.0,
+        "source": "owned",
+        "owned": true
+    });
+    assert_eq!(
+        _reach_status(&em8_straight, Some(24.0), Reach::Num(Some(24.0))),
+        "ok",
+        "straight-shank EM-8 must pass at 24mm flute length"
+    );
+    assert_eq!(
+        _reach_status(&em8_straight, Some(11.0), Reach::Num(Some(35.0))),
+        "ok",
+        "straight-shank EM-8 must pass recessed 11mm wall at 35mm total reach (<= 45mm)"
+    );
+    assert_eq!(
+        _reach_status(&em8_straight, Some(25.0), Reach::Num(Some(25.0))),
+        "short",
+        "straight-shank EM-8 without neck relief must reject 25mm solid wall (> 24mm flute, CNC-SIM03)"
+    );
+
+    // Relieved-neck EM-16 (neck_dia=15.2, neck_len=65, flute=40, reach=65) honors full 65mm.
+    let em16_relieved = json!({
+        "id": "em-16",
+        "category": "end_mill",
+        "diameter_mm": 16.0,
+        "shank_diameter_mm": 16.0,
+        "neck_diameter_mm": 15.2,
+        "neck_length_mm": 65.0,
+        "flute_mm": 40.0,
+        "reach_mm": 65.0,
+        "source": "owned",
+        "owned": true
+    });
+    assert_eq!(
+        _reach_status(&em16_relieved, Some(65.0), Reach::Num(Some(65.0))),
+        "ok",
+        "relieved-neck EM-16 must honor full 65mm neck reach"
+    );
 }
 
 #[test]
@@ -245,9 +293,11 @@ fn priority2_non_crib_fractional_holes_auto_plan_as_circular_milling_single_and_
     init_stock_engine();
     let crib = default_shop_crib();
 
-    // Single-sided fractional non-crib hole diameters beyond flute length but within relieved reach:
+    // Single-sided fractional non-crib hole diameters:
+    // - Straight-shank EM-8 (flute=24mm, reach=45mm) handles D10.1 up to 24mm wall height;
+    // - Relieved-neck EM-12 (flute=32mm, reach=55mm) & EM-16 (flute=40mm, reach=65mm) honor full neck reach.
     for (dia, depth, expected_tool) in [
-        (10.1, 35.0, "em-8"),
+        (10.1, 22.0, "em-8"),
         (16.3, 48.0, "em-12"),
         (16.9, 50.0, "em-12"),
         (33.5, 58.0, "em-16"),

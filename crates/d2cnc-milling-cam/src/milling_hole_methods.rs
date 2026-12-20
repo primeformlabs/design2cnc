@@ -403,9 +403,12 @@ pub fn cutter_has_relieved_neck(cutter: &Value) -> bool {
 /// Effective axial hole-making cut depth of a cutter:
 /// - Twist drills (`drill_bit`) are strictly limited by `min(flute_mm, max_depth_mm)` because chips
 ///   cannot evacuate past the flutes (`CNC-M05`).
-/// - Relieved-neck / reduced-shank / long-reach end mills (`neck_dia < dia`, `shank_dia < dia`, or
-///   explicit `reach_mm > flute_mm`) honor `reach_mm` (bounded by `neck_length_mm` when recorded)
-///   during helical circular interpolation because each axial step is `ap <= flute_mm`.
+/// - Relieved-neck (`neck_dia <= dia - NECK_RELIEF_MM`) or reduced-shank (`shank_dia <= dia - NECK_RELIEF_MM`)
+///   end mills honor `reach_mm` (bounded by `neck_length_mm` when recorded) during helical circular
+///   interpolation because the non-cutting neck/shank clears the bore wall (`CNC-SIM03`).
+/// - Straight-shank / non-relieved end mills (`shank_dia >= dia`, no neck relief) remain strictly
+///   bounded by `flute_mm` for solid wall height (matching `milling_end_mill_rule::hole_reach` and
+///   ClearNC `CNC-SIM03`), while still honoring `reach_mm` for total immersion through cleared upper air.
 pub fn cutter_effective_hole_cut_mm(cutter: &Value) -> Option<f64> {
     let flute = cutter_flute(cutter)?;
     let reach_val = _number(get(cutter, "reach_mm")).unwrap_or(flute);
@@ -430,12 +433,6 @@ pub fn cutter_effective_hole_cut_mm(cutter: &Value) -> Option<f64> {
                 }
             }
             if dia > 0.0 && shank.map_or(false, |s| s <= narrow) {
-                return Some(py_max2(flute, reach_val));
-            }
-            // Honor explicit `reach_mm > flute_mm` for helical interpolation only when the shank
-            // is not stepped up thicker than the cutting flutes (e.g. a D3 / shank D6 micro end mill
-            // cannot plunge deeper than `flute_mm` into a small bore without shank collision).
-            if reach_val > flute + 1e-6 && shank.map_or(true, |s| dia <= 0.0 || s <= dia + 1e-6) {
                 return Some(py_max2(flute, reach_val));
             }
             Some(flute)

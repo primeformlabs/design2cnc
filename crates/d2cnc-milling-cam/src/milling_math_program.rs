@@ -2411,10 +2411,8 @@ impl MathematicalProgram {
                 }
             }
             // Guard stepped-up-shank micro end mills (e.g. D3 / shank D6) during helical circular
-            // interpolation (`wall == 0.0`, `maximum == Some(hole_dia)`): when the non-cutting shank
-            // exceeds the cutting diameter and does not clear the bore wall, cap immersion at
-            // `cutter_effective_hole_cut_mm` (`flute_mm` / recorded `neck_length_mm`).
-            if !kind_in(&kind, &["drill", "spot_drill", "reamer"]) && args.wall <= EPS {
+            // interpolation when a stepped shank does not clear the bore wall.
+            if !kind_in(&kind, &["drill", "spot_drill", "reamer"]) {
                 if let Some(hole_max_dia) = args.maximum {
                     let shank = crate::milling_hole_methods::_number(get(&cutter, "shank_diameter_mm"))
                         .or_else(|| crate::milling_hole_methods::_number(get(&cutter, "shank_dia_mm")));
@@ -2424,7 +2422,7 @@ impl MathematicalProgram {
                         {
                             let eff_cut = crate::milling_hole_methods::cutter_effective_hole_cut_mm(&cutter)
                                 .unwrap_or(0.0);
-                            if required > eff_cut + crate::milling_end_mill_rule::TOLERANCE_MM {
+                            if args.wall > eff_cut + crate::milling_end_mill_rule::TOLERANCE_MM {
                                 continue;
                             }
                         }
@@ -4391,10 +4389,14 @@ impl MathematicalProgram {
             let cut = if is_dict(get(&v, "cut")) { get(&v, "cut").clone() } else { json!({}) };
             let actual_cut = pmax(entry - floor, 0.0);
             let actual_reach = pmax(top - floor, 0.0);
-            let flute_cut = pmax(
-                if truthy(get(&cut, "flute_mm")) { number(key(&cut, "flute_mm")?, "hole flute cut", true)? } else { actual_cut },
-                actual_cut,
-            );
+            // `cut.flute_mm` carries the true B-rep solid wall height of the hole (excluding already-cleared
+            // upper pocket air for recessed flat-bottom bores); fall back to `actual_cut` when absent.
+            let planned_flute_cut = if truthy(get(&cut, "flute_mm")) {
+                number(key(&cut, "flute_mm")?, "hole flute cut", true)?
+            } else {
+                actual_cut
+            };
+            let flute_cut = pmax(planned_flute_cut, actual_cut);
             let reach_cut = pmax(
                 if truthy(get(&cut, "reach_mm")) { number(key(&cut, "reach_mm")?, "hole reach", true)? } else { actual_reach },
                 actual_reach,
@@ -4403,9 +4405,10 @@ impl MathematicalProgram {
             let reaming = kind == "ream" || kind == "ream_hole";
             // For twist drills, enforce total programmed immersion including drill point cone
             // against `flute_mm` / `max_depth_mm` (`CNC-M05` alignment).
-            // For helical circular interpolation (`!drill && !reaming`), axial cuts step down at
-            // `ap <= flute_len` clearing the bore above the current Z level, so total reach (`reach_cut`)
-            // governs tool eligibility (matching `_reach_status` and ClearNC `CNC-M05`/`CNC-SIM03`).
+            // For helical circular interpolation (`!drill && !reaming`), enforce the solid wall height
+            // (`planned_flute_cut`) against `wall_reach` (`flute_mm` for straight-shank non-relieved end
+            // mills, `neck_length`/`reach_mm` for relieved-neck end mills — matching `_reach_status` and
+            // ClearNC `CNC-SIM03`) while enforcing `reach_cut` against `reach_mm`.
             let has_floor_tool = drill
                 && !through
                 && !truthy(get(&v, "drill_point"))
@@ -4421,7 +4424,7 @@ impl MathematicalProgram {
             } else if reaming {
                 flute_cut
             } else {
-                0.0
+                planned_flute_cut
             };
             let req_depth = if drill { drill_total_depth } else { reach_cut };
             let primary_args = ToolArgs {
@@ -4441,7 +4444,7 @@ impl MathematicalProgram {
                         wanted: None,
                         diameter: None,
                         maximum: Some(pmax(diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM, 0.5)),
-                        wall: 0.0,
+                        wall: planned_flute_cut,
                         depth: reach_cut,
                         ..Default::default()
                     })?
