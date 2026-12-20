@@ -1668,6 +1668,7 @@ pub struct ToolArgs {
     pub local: Option<ReachFn>,
     pub pocket: Option<(f64, bool)>,
     pub hole: Option<(f64, f64)>,
+    pub ignore_op_tool: bool,
 }
 
 pub type LevelFrame = Rc<(Frame, PartFaces)>;
@@ -2291,7 +2292,7 @@ impl MathematicalProgram {
                 excluded.insert(py_str(item));
             }
         }
-        if allowed.is_empty() && is_dict(get(&params, "tool")) && truthy(get(get(&params, "tool"), "assembly_id")) {
+        if !args.ignore_op_tool && allowed.is_empty() && is_dict(get(&params, "tool")) && truthy(get(get(&params, "tool"), "assembly_id")) {
             allowed = self.scope_keys(get(&params, "tool"))?;
         }
         let mut candidates: Vec<Value> = vec![];
@@ -2383,7 +2384,18 @@ impl MathematicalProgram {
             };
             cutter.insert("flutes".into(), flutes);
             cutter.insert("holder_diameter_mm".into(), get(row, "holder_diameter_mm").clone());
-            for extra_key in ["neck_diameter_mm", "neck_dia_mm", "neck_length_mm", "neck_len_mm", "shank_diameter_mm", "shank_dia_mm", "max_depth_mm"] {
+            for extra_key in [
+                "neck_diameter_mm",
+                "neck_dia_mm",
+                "neck_length_mm",
+                "neck_len_mm",
+                "shank_diameter_mm",
+                "shank_dia_mm",
+                "max_depth_mm",
+                "tip_angle_deg",
+                "point_angle_deg",
+                "angle_deg",
+            ] {
                 if !cutter.contains_key(extra_key) || cutter.get(extra_key).map_or(true, |v| v.is_null()) {
                     let rv = get(row, extra_key);
                     if !rv.is_null() {
@@ -2396,16 +2408,21 @@ impl MathematicalProgram {
                 Some(local) => local(&cutter)?,
                 None => args.depth,
             };
+            let eff_wall = if kind_in(&kind, &["drill"]) && args.local.is_some() {
+                pmax(args.wall, required)
+            } else {
+                args.wall
+            };
             if let Some((narrow, slot)) = args.pocket {
-                if !ext_pocket_fits(&cutter, Some(narrow), args.wall, args.maximum, slot, Some(required))? {
+                if !ext_pocket_fits(&cutter, Some(narrow), eff_wall, args.maximum, slot, Some(required))? {
                     continue;
                 }
-            } else if !ext_fits(&cutter, args.wall, Some(required), args.maximum)? {
+            } else if !ext_fits(&cutter, eff_wall, Some(required), args.maximum)? {
                 continue;
             }
             if kind_in(&kind, &["drill"]) {
                 if let Some(md) = crate::milling_hole_methods::_number(get(&cutter, "max_depth_mm")) {
-                    if args.wall > md + crate::milling_end_mill_rule::TOLERANCE_MM
+                    if eff_wall > md + crate::milling_end_mill_rule::TOLERANCE_MM
                         || required > md + crate::milling_end_mill_rule::TOLERANCE_MM
                     {
                         continue;
@@ -4415,39 +4432,60 @@ impl MathematicalProgram {
                 && !through
                 && !truthy(get(&v, "drill_point"))
                 && is_dict(get(&v, "floor_tool"));
-            let drill_tip = if drill && !has_floor_tool {
-                crate::milling_hole_methods::floor_cone_mm(diameter, None)
+            // Compute per-cutter drill tip cone (0 mm for 180° indexable U-drills, smaller cone
+            // for 135° DIN 340/1869 cobalt drills, 118° default) via `ToolArgs.local`.
+            let drill_local: Option<ReachFn> = if drill && !has_floor_tool {
+                let rc = reach_cut;
+                let d = diameter;
+                Some(Rc::new(move |cutter: &Value| {
+                    Ok(rc + crate::milling_hole_methods::floor_cone_mm(d, Some(cutter)))
+                }))
             } else {
-                0.0
+                None
             };
-            let drill_total_depth = reach_cut + drill_tip;
             let bore_wall = if drill {
-                drill_total_depth
+                reach_cut
             } else if reaming {
                 flute_cut
             } else {
                 planned_flute_cut
             };
-            let req_depth = if drill { drill_total_depth } else { reach_cut };
+            let req_depth = reach_cut;
             let primary_args = ToolArgs {
                 wanted: preferred.clone(),
                 diameter: if drill || reaming { Some(diameter) } else { None },
                 maximum: if drill { None } else { Some(diameter) },
                 wall: bore_wall,
                 depth: req_depth,
+                local: drill_local.clone(),
                 ..Default::default()
             };
             let mut tool = match self.tool(op, kinds, primary_args) {
                 Ok(t) => t,
+                Err(e) if drill && is_value_error(&e) && preferred.is_some() => {
+                    // Fallback to any reachable eligible drill of the same diameter if the planned
+                    // drill's reach/max_depth was slightly exceeded by stock face/exit allowance.
+                    self.tool(op, kinds, ToolArgs {
+                        wanted: wanted.cloned(),
+                        diameter: Some(diameter),
+                        maximum: None,
+                        wall: reach_cut,
+                        depth: reach_cut,
+                        local: drill_local,
+                        ignore_op_tool: true,
+                        ..Default::default()
+                    })?
+                }
                 Err(e) if !drill && !reaming && is_value_error(&e) && preferred.is_some() => {
                     // Fallback to any reachable eligible end mill in the shop crib if the planned
                     // tool's reach was slightly exceeded by stock face/exit allowance.
                     self.tool(op, &["flat_endmill", "end_mill"], ToolArgs {
-                        wanted: None,
+                        wanted: wanted.cloned(),
                         diameter: None,
                         maximum: Some(pmax(diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM, 0.5)),
                         wall: planned_flute_cut,
                         depth: reach_cut,
+                        ignore_op_tool: true,
                         ..Default::default()
                     })?
                 }
@@ -6727,5 +6765,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn drill_tool_selection_honors_per_cutter_tip_angle_and_fallback() {
+        // Reproduces #142 Rank 1: a Ø40 x 148.3 mm through hole in a 152.3 mm stock has
+        // 0 mm tip cone for a 180° indexable U-drill (fits 160 mm max_depth) whereas a hardcoded
+        // 118° cone adds +12.02 mm = 164.32 mm > 160 mm and falsely rejects it.
+        let op = json!({
+            "id": "op20_drill_u40",
+            "operation_type": "drill",
+            "status": "ready",
+            "params": {
+                "face_selector": ">Z",
+                "diameter": 40.0,
+                "depth": 148.3,
+                "cx": 0.0,
+                "cy": 0.0,
+                "through": true,
+                "method": "drill",
+                "tool": {
+                    "id": "cat_01_udrill_4d",
+                    "assembly_id": "CAT-WC40-4D",
+                    "category": "drill_bit",
+                    "diameter_mm": 40.0,
+                    "flute_mm": 160.0,
+                    "reach_mm": 164.0,
+                    "max_depth_mm": 160.0,
+                    "tip_angle_deg": 180.0
+                }
+            }
+        });
+        let plan = json!({
+            "stock": {"length": 120.0, "width": 120.0, "height": 152.3, "stock_form": "block"},
+            "finished_envelope": {"length": 100.0, "width": 100.0, "height": 148.3, "center_mm": {"x": 0.0, "y": 0.0, "z": 0.0}},
+            "operations": [op.clone()]
+        });
+        let snapshot = json!({
+            "tools": [{
+                "assembly_id": "CAT-WC40-4D",
+                "cutter_tool_item_id": "cid-wc40-4d",
+                "tool_type": "drill",
+                "diameter_mm": 40.0,
+                "flute_length_mm": 160.0,
+                "reach_mm": 164.0,
+                "max_depth_mm": 160.0,
+                "tip_angle_deg": 180.0,
+                "num_flutes": 2,
+                "tool_material": "indexable_carbide",
+                "source": "catalogue",
+                "owned": false
+            }]
+        });
+        let cutters = vec![json!({
+            "id": "cat_01_udrill_4d",
+            "assembly_id": "CAT-WC40-4D",
+            "cutter_tool_item_id": "cid-wc40-4d",
+            "category": "drill_bit",
+            "diameter_mm": 40.0,
+            "flute_mm": 160.0,
+            "reach_mm": 164.0,
+            "max_depth_mm": 160.0,
+            "tip_angle_deg": 180.0,
+            "flutes": 2,
+            "source": "catalogue",
+            "owned": false
+        })];
+        let machine = json!({"maximum_spindle_speed_rpm": 12000.0, "max_power_kw": 11.0});
+        let cutting = json!({
+            "drill": {"vc_m_min": 20.0, "feed_per_rev_ratio": 0.015}
+        });
+        let mut prog = MathematicalProgram::__init__(&plan, json!({}), &snapshot, &cutters, &machine, &cutting)
+            .expect("MathematicalProgram::__init__");
+        let paths = prog.generate(&op, None).expect("180-deg U-drill with 160 mm max_depth must clear 152.3 mm thru-hole");
+        assert!(!paths.is_empty());
+
+        // Also test unpinned drill fallback when the preferred 4D U-drill is slightly short
+        // (165 mm stock) while a 5D U-drill (200 mm) is available in snapshot.
+        let plan_deep = json!({
+            "stock": {"length": 120.0, "width": 120.0, "height": 165.0, "stock_form": "block"},
+            "finished_envelope": {"length": 100.0, "width": 100.0, "height": 161.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 0.0}},
+            "operations": [op.clone()]
+        });
+        let snapshot_two = json!({
+            "tools": [
+                snapshot["tools"][0].clone(),
+                {
+                    "assembly_id": "CAT-WC40-5D",
+                    "cutter_tool_item_id": "cid-wc40-5d",
+                    "tool_type": "drill",
+                    "diameter_mm": 40.0,
+                    "flute_length_mm": 200.0,
+                    "reach_mm": 204.0,
+                    "max_depth_mm": 200.0,
+                    "tip_angle_deg": 180.0,
+                    "num_flutes": 2,
+                    "tool_material": "indexable_carbide",
+                    "source": "catalogue",
+                    "owned": false
+                }
+            ]
+        });
+        let mut cutters_two = cutters.clone();
+        cutters_two.push(json!({
+            "id": "cat_01_udrill_5d",
+            "assembly_id": "CAT-WC40-5D",
+            "cutter_tool_item_id": "cid-wc40-5d",
+            "category": "drill_bit",
+            "diameter_mm": 40.0,
+            "flute_mm": 200.0,
+            "reach_mm": 204.0,
+            "max_depth_mm": 200.0,
+            "tip_angle_deg": 180.0,
+            "flutes": 2,
+            "source": "catalogue",
+            "owned": false
+        }));
+        let mut prog_deep = MathematicalProgram::__init__(&plan_deep, json!({}), &snapshot_two, &cutters_two, &machine, &cutting)
+            .expect("MathematicalProgram::__init__ deep");
+        let paths_deep = prog_deep.generate(&op, None).expect("must fall back to 5D U-drill when preferred 4D is slightly short");
+        assert!(!paths_deep.is_empty());
     }
 }

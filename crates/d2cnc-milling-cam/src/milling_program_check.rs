@@ -14,6 +14,7 @@ use crate::shared::shapely::{Cap, Geometry, Join, Predicate, StrTree};
 use crate::milling_math_program::{idx, is_value_error, key};
 use crate::milling_surface_extraction::{CqFace, CqShape};
 use sc_py::py_format;
+use rstar::{RTree, RTreeObject, AABB};
 use std::cell::RefCell;
 use std::rc::Rc;
 use sc_py::MonotonicTimer;
@@ -216,34 +217,133 @@ fn a2_trace() -> bool {
     A2_TRACE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A2: the boxes of the path segments, in chunks of 16 segments with the box of each chunk.
-struct SegmentBoxes {
+/// 3D AABB entry for fast O(log N + K) triangle lookup in `_SetupSurface`.
+#[derive(Clone, Copy, Debug)]
+struct TriRTreeEntry {
+    index: usize,
+    envelope: AABB<[f64; 3]>,
+}
+
+impl RTreeObject for TriRTreeEntry {
+    type Envelope = AABB<[f64; 3]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
+
+/// 2D AABB entry for fast O(log M + K) segment lookup within a sweep.
+#[derive(Clone, Copy, Debug)]
+struct SegRTreeEntry {
+    index: usize,
+    envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for SegRTreeEntry {
+    type Envelope = AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
+
+/// A2: the boxes of the path segments, in chunks of 16 segments with the box of each chunk,
+/// plus an optional 2D R*-tree for large sweeps (> 32 segments).
+pub struct SegmentBoxes {
+    overall: [f64; 4],
     boxes: Vec<[f64; 4]>,
     chunks: Vec<[f64; 4]>,
+    seg_tree: Option<RTree<SegRTreeEntry>>,
 }
 
 const BOX_CHUNK: usize = 16;
 
-/// The gap between two boxes: never more than the distance between any two shapes in them.
-fn box_gap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+/// Squared gap between two 2D AABBs (`[x0, y0, x1, y1]`).
+#[inline]
+fn box_gap2(a: &[f64; 4], b: &[f64; 4]) -> f64 {
     let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0.0);
     let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0.0);
-    (dx * dx + dy * dy).sqrt()
+    dx * dx + dy * dy
+}
+
+/// The gap between two boxes: never more than the distance between any two shapes in them.
+fn box_gap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    box_gap2(a, b).sqrt()
 }
 
 impl SegmentBoxes {
     fn new(segments: &[Seg]) -> SegmentBoxes {
-        let boxes: Vec<[f64; 4]> = segments
-            .iter()
-            .map(|s| [s[0][0].min(s[1][0]), s[0][1].min(s[1][1]), s[0][0].max(s[1][0]), s[0][1].max(s[1][1])])
-            .collect();
+        let mut overall = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut boxes: Vec<[f64; 4]> = Vec::with_capacity(segments.len());
+        for s in segments {
+            let b = [
+                s[0][0].min(s[1][0]),
+                s[0][1].min(s[1][1]),
+                s[0][0].max(s[1][0]),
+                s[0][1].max(s[1][1]),
+            ];
+            overall[0] = overall[0].min(b[0]);
+            overall[1] = overall[1].min(b[1]);
+            overall[2] = overall[2].max(b[2]);
+            overall[3] = overall[3].max(b[3]);
+            boxes.push(b);
+        }
         let chunks = boxes
             .chunks(BOX_CHUNK)
             .map(|c| c.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |u, b| {
                 [u[0].min(b[0]), u[1].min(b[1]), u[2].max(b[2]), u[3].max(b[3])]
             }))
             .collect();
-        SegmentBoxes { boxes, chunks }
+        let seg_tree = if boxes.len() > 32 {
+            let entries: Vec<SegRTreeEntry> = boxes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.iter().all(|v| v.is_finite()))
+                .map(|(index, b)| SegRTreeEntry {
+                    index,
+                    envelope: AABB::from_corners([b[0], b[1]], [b[2], b[3]]),
+                })
+                .collect();
+            Some(RTree::bulk_load(entries))
+        } else {
+            None
+        };
+        SegmentBoxes { overall, boxes, chunks, seg_tree }
+    }
+
+    /// Visit every segment index whose AABB is within `limit` of `b`. Stops early when `f` returns `true`.
+    #[inline]
+    fn for_each_near(&self, b: &[f64; 4], limit: f64, mut f: impl FnMut(usize) -> bool) {
+        if self.boxes.is_empty() {
+            return;
+        }
+        let pad = limit + 1e-12;
+        let pad2 = pad * pad;
+        if b.iter().all(|v| v.is_finite()) && self.overall.iter().all(|v| v.is_finite()) {
+            if box_gap2(b, &self.overall) > pad2 {
+                return;
+            }
+            if let Some(ref tree) = self.seg_tree {
+                let q = AABB::from_corners([b[0] - pad, b[1] - pad], [b[2] + pad, b[3] + pad]);
+                for entry in tree.locate_in_envelope_intersecting(&q) {
+                    if box_gap2(b, &self.boxes[entry.index]) <= pad2 && f(entry.index) {
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+        for (k, chunk) in self.chunks.iter().enumerate() {
+            if box_gap2(b, chunk) > pad2 {
+                continue;
+            }
+            let end = ((k + 1) * BOX_CHUNK).min(self.boxes.len());
+            for j in k * BOX_CHUNK..end {
+                if box_gap2(b, &self.boxes[j]) <= pad2 && f(j) {
+                    return;
+                }
+            }
+        }
     }
 
     /// True when the box ``b`` is within ``limit`` of the box of one segment (a box that is not finite is kept).
@@ -251,26 +351,236 @@ impl SegmentBoxes {
         if !b.iter().all(|v| v.is_finite()) {
             return true;
         }
-        self.chunks.iter().enumerate().any(|(k, chunk)| {
-            box_gap(b, chunk) <= limit
-                && self.boxes[k * BOX_CHUNK..((k + 1) * BOX_CHUNK).min(self.boxes.len())].iter().any(|s| box_gap(b, s) <= limit)
-        })
+        let mut hit = false;
+        self.for_each_near(b, limit, |_| {
+            hit = true;
+            true
+        });
+        hit
     }
 
     /// A3: true when the triangle ``t`` (box ``b``) is proved farther than ``limit`` from every segment.
     fn far(&self, segments: &[Seg], t: &[V2; 3], b: &[f64; 4], limit: f64) -> bool {
-        for (k, chunk) in self.chunks.iter().enumerate() {
-            if box_gap(b, chunk) > limit {
-                continue;
+        let mut close = false;
+        self.for_each_near(b, limit, |j| {
+            if !far_from_segment(&segments[j], t, limit) {
+                close = true;
+                true
+            } else {
+                false
             }
-            for j in k * BOX_CHUNK..((k + 1) * BOX_CHUNK).min(self.boxes.len()) {
-                if box_gap(b, &self.boxes[j]) <= limit && !far_from_segment(&segments[j], t, limit) {
-                    return false;
-                }
+        });
+        !close
+    }
+}
+
+/// Exact squared distance from point `p` to segment `a-b`, plus the closest point on `a-b`.
+#[inline]
+fn point_seg_dist2_closest(p: V2, a: V2, b: V2) -> (f64, V2) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a[0] + t * dx;
+    let cy = a[1] + t * dy;
+    let ex = p[0] - cx;
+    let ey = p[1] - cy;
+    (ex * ex + ey * ey, [cx, cy])
+}
+
+/// Exact squared distance between segment `s0-s1` and segment `e0-e1`, plus the closest point on `s0-s1`.
+#[inline]
+fn seg_seg_dist2_closest(s0: V2, s1: V2, e0: V2, e1: V2) -> (f64, V2) {
+    let o1 = orient(&s0, &s1, &e0);
+    let o2 = orient(&s0, &s1, &e1);
+    let o3 = orient(&e0, &e1, &s0);
+    let o4 = orient(&e0, &e1, &s1);
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+    {
+        let r = [s1[0] - s0[0], s1[1] - s0[1]];
+        let s = [e1[0] - e0[0], e1[1] - e0[1]];
+        let rxs = r[0] * s[1] - r[1] * s[0];
+        if rxs.abs() > 0.0 {
+            let t = (((e0[0] - s0[0]) * s[1] - (e0[1] - s0[1]) * s[0]) / rxs).clamp(0.0, 1.0);
+            return (0.0, [s0[0] + t * r[0], s0[1] + t * r[1]]);
+        }
+    }
+    let (mut best_d2, mut best_pt) = point_seg_dist2_closest(e0, s0, s1);
+    if best_d2 == 0.0 {
+        return (0.0, best_pt);
+    }
+    let (d2, pt) = point_seg_dist2_closest(e1, s0, s1);
+    if d2 < best_d2 {
+        best_d2 = d2;
+        best_pt = pt;
+        if best_d2 == 0.0 {
+            return (0.0, best_pt);
+        }
+    }
+    let (d2, _) = point_seg_dist2_closest(s0, e0, e1);
+    if d2 < best_d2 {
+        best_d2 = d2;
+        best_pt = s0;
+        if best_d2 == 0.0 {
+            return (0.0, best_pt);
+        }
+    }
+    let (d2, _) = point_seg_dist2_closest(s1, e0, e1);
+    if d2 < best_d2 {
+        best_d2 = d2;
+        best_pt = s1;
+    }
+    (best_d2, best_pt)
+}
+
+/// True when `p` lies inside or on the boundary of convex polygon `verts[..count]` (`count >= 3`).
+#[inline]
+fn point_in_convex_poly(p: V2, verts: &[V2], count: usize) -> bool {
+    let mut has_pos = false;
+    let mut has_neg = false;
+    for k in 0..count {
+        let next = if k + 1 < count { k + 1 } else { 0 };
+        let o = orient(&verts[k], &verts[next], &p);
+        if o > 0.0 {
+            has_pos = true;
+        } else if o < 0.0 {
+            has_neg = true;
+        }
+        if has_pos && has_neg {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact squared distance between a 2D convex polygon (when `is_poly`) or polyline (`!is_poly`)
+/// of `verts[..count]` (`count >= 2`) and segment `seg`, plus the closest point on `seg`.
+#[inline]
+fn poly_seg_dist2_closest(verts: &[V2], count: usize, is_poly: bool, seg: &Seg) -> (f64, V2) {
+    let [s0, s1] = *seg;
+    if is_poly && count >= 3 {
+        if point_in_convex_poly(s0, verts, count) {
+            return (0.0, s0);
+        }
+        if point_in_convex_poly(s1, verts, count) {
+            return (0.0, s1);
+        }
+    }
+    let edges = if is_poly { count } else { count.saturating_sub(1) };
+    if edges == 0 {
+        return point_seg_dist2_closest(verts[0], s0, s1);
+    }
+    let mut best_d2 = f64::INFINITY;
+    let mut best_pt = s0;
+    for k in 0..edges {
+        let next = if k + 1 < count { k + 1 } else { 0 };
+        let (d2, pt) = seg_seg_dist2_closest(s0, s1, verts[k], verts[next]);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = pt;
+            if best_d2 == 0.0 {
+                return (0.0, best_pt);
             }
         }
-        true
     }
+    (best_d2, best_pt)
+}
+
+/// Stack-allocated Sutherland-Hodgman clip of a single triangle against `low <= z <= high`.
+/// Matches `clip_band` bit-for-bit with zero heap allocations.
+#[inline]
+fn clip_band_one(t: &[V2; 3], h: &[f64; 3], low: f64, high: f64) -> ([V3; 5], usize) {
+    let mut poly = [[0.0; 3]; 6];
+    for k in 0..3 {
+        poly[k] = [t[k][0], t[k][1], h[k]];
+    }
+    let mut count = 3usize;
+    for (limit, sign) in [(low, 1.0), (high, -1.0)] {
+        let mut out = [[0.0; 3]; 6];
+        let mut filled = 0usize;
+        for k in 0..count {
+            let current = poly[k];
+            let following = poly[if k + 1 < count { k + 1 } else { 0 }];
+            let inside = sign * (current[2] - limit) >= 0.0;
+            let inside_next = sign * (following[2] - limit) >= 0.0;
+            if inside {
+                out[filled] = current;
+                filled += 1;
+            }
+            if inside != inside_next {
+                let step = following[2] - current[2];
+                let frac = (limit - current[2]) / if step.abs() > EPS { step } else { 1.0 };
+                out[filled] = [
+                    current[0] + frac * (following[0] - current[0]),
+                    current[1] + frac * (following[1] - current[1]),
+                    current[2] + frac * (following[2] - current[2]),
+                ];
+                filled += 1;
+            }
+        }
+        poly = out;
+        count = filled;
+    }
+    let capped = count.min(5);
+    let last = poly[if capped >= 1 { capped - 1 } else { 0 }];
+    let mut fixed = [[0.0; 3]; 5];
+    for k in 0..5 {
+        fixed[k] = if k >= capped { last } else { poly[k] };
+    }
+    (fixed, capped)
+}
+
+/// Exact fast check: returns `true` iff triangle `t` (planar OR edge-on/vertical!) is within `radius`
+/// of at least one segment in `segments`. Zero heap allocations.
+#[inline]
+fn tri_within_radius_fast(
+    t: &[V2; 3],
+    tri_aabb: &[f64; 4],
+    segments: &[Seg],
+    seg_boxes: &SegmentBoxes,
+    radius: f64,
+) -> bool {
+    let r_pad = radius + 1e-12;
+    let r2_pad = r_pad * r_pad;
+    let area = ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs() / 2.0;
+    let (verts, count, is_poly): ([V2; 3], usize, bool) = if area > 1e-9 {
+        (*t, 3, true)
+    } else {
+        // Edge-on / vertical triangle (e.g. cylinder or pocket wall): segment between two farthest corners.
+        let pairs = [[0usize, 1usize], [1, 2], [0, 2]];
+        let mut best_l2 = -1.0;
+        let mut best_p = pairs[0];
+        for p in pairs {
+            let dx = t[p[0]][0] - t[p[1]][0];
+            let dy = t[p[0]][1] - t[p[1]][1];
+            let l2 = dx * dx + dy * dy;
+            if l2 > best_l2 {
+                best_l2 = l2;
+                best_p = p;
+            }
+        }
+        if best_l2 > 1e-18 {
+            ([t[best_p[0]], t[best_p[1]], t[best_p[1]]], 2, false)
+        } else {
+            ([t[best_p[0]], t[best_p[0]], t[best_p[0]]], 1, false)
+        }
+    };
+    let mut within = false;
+    seg_boxes.for_each_near(tri_aabb, r_pad, |j| {
+        let (d2, _) = poly_seg_dist2_closest(&verts, count, is_poly, &segments[j]);
+        if d2 <= r2_pad {
+            within = true;
+            true
+        } else {
+            false
+        }
+    });
+    within
 }
 
 /// A3 fast path proof (test only): the pairs where the squared decision and `py_hypot(dx, dy) > limit` differ.
@@ -1002,6 +1312,15 @@ pub struct _SetupSurface {
     pub _tops: Option<TopGrid>,
     /// A3 (Rust only): the size of the setup surface (the larger side of its 2D box), for the distance margin.
     pub _size: f64,
+    /// Precomputed 2D AABB `[min_x, min_y, max_x, max_y]` per triangle.
+    tri_aabbs: Vec<[f64; 4]>,
+    /// Single 3D R*-tree over all finite triangles `[min_x, min_y, low_z]..[max_x, max_y, high_z]`.
+    tri_tree: RTree<TriRTreeEntry>,
+    /// Fallback list for any non-finite triangles (always empty on valid STEP meshes).
+    non_finite_tris: Vec<usize>,
+    /// Global Z bounds of all triangles for O(1) out-of-range rejection.
+    min_z: f64,
+    max_z: f64,
 }
 
 impl _SetupSurface {
@@ -1010,20 +1329,53 @@ impl _SetupSurface {
         let local: Vec<V3> = vertices.iter().map(|v| loc(frame, v)).collect();
         let mut uv = Vec::with_capacity(triangles.len());
         let mut h = Vec::with_capacity(triangles.len());
-        for t in triangles {
+        let mut low = Vec::with_capacity(triangles.len());
+        let mut high = Vec::with_capacity(triangles.len());
+        let mut tri_aabbs = Vec::with_capacity(triangles.len());
+        let mut rtree_entries = Vec::with_capacity(triangles.len());
+        let mut non_finite_tris = Vec::new();
+        let mut extent = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for (index, t) in triangles.iter().enumerate() {
             let mut corners = [[0.0; 2]; 3];
             let mut heights = [0.0; 3];
             for k in 0..3 {
                 let p = local.get(t[k]).ok_or_else(|| ScError::index_error("index out of bounds"))?;
                 corners[k] = [p[0], p[1]];
                 heights[k] = p[2];
+                if p[0].is_finite() && p[1].is_finite() {
+                    extent[0] = extent[0].min(p[0]);
+                    extent[1] = extent[1].min(p[1]);
+                    extent[2] = extent[2].max(p[0]);
+                    extent[3] = extent[3].max(p[1]);
+                }
+            }
+            let lo_z = np_min(&heights);
+            let hi_z = np_max(&heights);
+            let aabb = [
+                corners[0][0].min(corners[1][0]).min(corners[2][0]),
+                corners[0][1].min(corners[1][1]).min(corners[2][1]),
+                corners[0][0].max(corners[1][0]).max(corners[2][0]),
+                corners[0][1].max(corners[1][1]).max(corners[2][1]),
+            ];
+            if aabb.iter().all(|v| v.is_finite()) && lo_z.is_finite() && hi_z.is_finite() {
+                min_z = min_z.min(lo_z);
+                max_z = max_z.max(hi_z);
+                rtree_entries.push(TriRTreeEntry {
+                    index,
+                    envelope: AABB::from_corners([aabb[0], aabb[1], lo_z], [aabb[2], aabb[3], hi_z]),
+                });
+            } else {
+                non_finite_tris.push(index);
             }
             uv.push(corners);
             h.push(heights);
+            low.push(lo_z);
+            high.push(hi_z);
+            tri_aabbs.push(aabb);
         }
-        let low: Vec<f64> = h.iter().map(|x| np_min(x)).collect();
-        let high: Vec<f64> = h.iter().map(|x| np_max(x)).collect();
-        let geoms = Self::_geoms(&uv)?;
+        let tri_tree = RTree::bulk_load(rtree_entries);
         let mut order: Vec<usize> = (0..high.len()).collect();
         // numpy stable argsort: NaN last.
         order.sort_by(|&a, &b| match (high[a].is_nan(), high[b].is_nan()) {
@@ -1034,12 +1386,25 @@ impl _SetupSurface {
         });
         let tops: Vec<f64> = order.iter().map(|&i| high[i]).collect();
         let chunk = (order.len() / TREE_PARTS).max(1);
-        let mut extent = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for p in uv.iter().flatten().filter(|p| p[0].is_finite() && p[1].is_finite()) {
-            extent = [extent[0].min(p[0]), extent[1].min(p[1]), extent[2].max(p[0]), extent[3].max(p[1])];
-        }
         let _size = if extent[0] <= extent[2] { (extent[2] - extent[0]).max(extent[3] - extent[1]) } else { 0.0 };
-        Ok(_SetupSurface { uv, h, low, high, geoms, order, tops, chunk, _trees: IndexMap::new(), _tops: None, _size })
+        Ok(_SetupSurface {
+            uv,
+            h,
+            low,
+            high,
+            geoms: Vec::new(),
+            order,
+            tops,
+            chunk,
+            _trees: IndexMap::new(),
+            _tops: None,
+            _size,
+            tri_aabbs,
+            tri_tree,
+            non_finite_tris,
+            min_z,
+            max_z,
+        })
     }
 
     // py: backend/app/services/milling_program_check.py::_SetupSurface.local_top @ 02969909afae
@@ -1132,6 +1497,9 @@ impl _SetupSurface {
     // py: backend/app/services/milling_program_check.py::_SetupSurface._tree @ 3bb6fcfdfc52
     /// (tree, triangle indices) of a set of triangles that holds every triangle with its top above ``low``.
     pub fn _tree(&mut self, low: f64) -> ScResult<TreeEntry> {
+        if self.geoms.is_empty() && !self.uv.is_empty() {
+            self.geoms = Self::_geoms(&self.uv)?;
+        }
         // ``np.searchsorted(self.tops, low, side="right")``
         let position = self.tops.partition_point(|&t| t <= low);
         let start = position / self.chunk * self.chunk;
@@ -1535,12 +1903,151 @@ impl _SetupSurface {
         Ok(self._thread_region(faces, frame, path, tap, major_mm)?.0)
     }
 
+    /// Exact pure-f64 3D R*-tree + stack-allocated 2D geometry implementation of `nearest`,
+    /// reusing prebuilt `SegmentBoxes` across all tool pieces of a sweep.
+    pub fn nearest_indexed(
+        &self,
+        segments: &[Seg],
+        seg_boxes: &SegmentBoxes,
+        low: f64,
+        high: f64,
+        radius: f64,
+        base: f64,
+        ignore: Option<&[bool]>,
+    ) -> ScResult<Option<(f64, usize, Pt)>> {
+        if radius <= 0.0 || segments.is_empty() || self.uv.is_empty() {
+            return Ok(None);
+        }
+        if self.non_finite_tris.is_empty() && (low >= self.max_z || high <= self.min_z) {
+            return Ok(None);
+        }
+        if !seg_boxes.overall.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        let pad = radius + 1e-9;
+        let q = AABB::from_corners(
+            [seg_boxes.overall[0] - pad, seg_boxes.overall[1] - pad, low],
+            [seg_boxes.overall[2] + pad, seg_boxes.overall[3] + pad, high],
+        );
+
+        let mut best: Option<(f64, usize, V2)> = None;
+        let mut eval_tri = |i: usize| {
+            if self.high[i] <= low || self.low[i] >= high {
+                return;
+            }
+            if let Some(mask) = ignore {
+                if mask[i] {
+                    return;
+                }
+            }
+            let max_possible_top = self.high[i].min(high);
+            if max_possible_top <= base {
+                return;
+            }
+            let cur_max_r = match best {
+                Some((bd, _, _)) => {
+                    if max_possible_top - base < bd {
+                        return;
+                    }
+                    // Any triangle farther than `radius - bd` cannot achieve depth >= bd.
+                    (radius - bd + 1e-12).max(0.0)
+                }
+                None => radius,
+            };
+            if !tri_within_radius_fast(&self.uv[i], &self.tri_aabbs[i], segments, seg_boxes, cur_max_r) {
+                return;
+            }
+            let (ring, count) = clip_band_one(&self.uv[i], &self.h[i], low, high);
+            if count < 2 {
+                return;
+            }
+            let mut top = f64::NEG_INFINITY;
+            for k in 0..count {
+                if ring[k][2] > top {
+                    top = ring[k][2];
+                }
+            }
+            let z_overlap = top - base;
+            if z_overlap <= 0.0 {
+                return;
+            }
+            if let Some((bd, _, _)) = best {
+                if z_overlap < bd {
+                    return;
+                }
+            }
+            // Match `band_geoms` polygon vs polyline area threshold exactly.
+            let mut area = 0.0;
+            for k in 0..5 {
+                let next = ring[(k + 1) % 5];
+                area += ring[k][0] * next[1] - next[0] * ring[k][1];
+            }
+            let is_poly = (area.abs() / 2.0) > 1e-9;
+            let mut verts = [[0.0; 2]; 5];
+            let mut piece_aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for k in 0..count {
+                let v = [ring[k][0], ring[k][1]];
+                verts[k] = v;
+                piece_aabb[0] = piece_aabb[0].min(v[0]);
+                piece_aabb[1] = piece_aabb[1].min(v[1]);
+                piece_aabb[2] = piece_aabb[2].max(v[0]);
+                piece_aabb[3] = piece_aabb[3].max(v[1]);
+            }
+            let mut min_d2 = f64::INFINITY;
+            let mut closest_pt = [0.0, 0.0];
+            seg_boxes.for_each_near(&piece_aabb, cur_max_r, |j| {
+                let (d2, pt) = poly_seg_dist2_closest(&verts, count, is_poly, &segments[j]);
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                    closest_pt = pt;
+                    if min_d2 == 0.0 {
+                        return true;
+                    }
+                }
+                false
+            });
+            if !min_d2.is_finite() {
+                return;
+            }
+            let d = min_d2.sqrt();
+            if d >= radius {
+                return;
+            }
+            let depth = (radius - d).min(z_overlap);
+            if depth <= 0.0 {
+                return;
+            }
+            match best {
+                None => best = Some((depth, i, closest_pt)),
+                Some((bd, bi, _)) if depth > bd || (depth == bd && i < bi) => {
+                    best = Some((depth, i, closest_pt));
+                }
+                _ => {}
+            }
+        };
+
+        for entry in self.tri_tree.locate_in_envelope_intersecting(&q) {
+            eval_tri(entry.index);
+        }
+        for &i in &self.non_finite_tris {
+            eval_tri(i);
+        }
+        Ok(best.map(|(depth, tri, pt)| (depth, tri, (pt[0], pt[1]))))
+    }
+
     // py: backend/app/services/milling_program_check.py::_SetupSurface.nearest @ 8e6ddebb4cb6
     /// (the depth, the triangle, the point) of the deepest triangle piece between the heights low and high that is
     /// nearer to the path (``segments``: 2D segments) than ``radius``, else None. The depth is the smaller of the
     /// overlap across (radius less the distance) and the overlap up (the top of the piece less ``base``).
     pub fn nearest(&mut self, segments: &[Seg], low: f64, high: f64, radius: f64, base: f64, ignore: Option<&[bool]>)
         -> ScResult<Option<(f64, usize, Pt)>> {
+        if !a2_trace()
+            && !A2_OFF.load(std::sync::atomic::Ordering::Relaxed)
+            && !A3_OFF.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let seg_boxes = SegmentBoxes::new(segments);
+            return self.nearest_indexed(segments, &seg_boxes, low, high, radius, base, ignore);
+        }
         if radius <= 0.0 {
             return Ok(None);
         }
@@ -1792,21 +2299,20 @@ fn sweep_runs(rapid: &[bool], keys: &[f64]) -> Vec<(usize, usize)> {
     bounds.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-fn finish_sweeps(result: Vec<(Sweep, Vec<Vec<Seg>>)>) -> ScResult<Vec<Sweep>> {
+fn finish_sweeps(result: Vec<(Sweep, Vec<Vec<Seg>>)>, build_geoms: bool) -> ScResult<Vec<Sweep>> {
     result
         .into_iter()
         .map(|(mut sweep, parts)| {
             sweep.coords = parts.into_iter().flatten().collect();
-            sweep.segments = sweep.coords.iter().map(seg_line).collect::<ScResult<_>>()?;
+            if build_geoms {
+                sweep.segments = sweep.coords.iter().map(seg_line).collect::<ScResult<_>>()?;
+            }
             Ok(sweep)
         })
         .collect()
 }
 
-// py: backend/app/services/milling_program_check.py::sweeps @ 42dcc441db02
-/// The moves of one toolpath as sweeps: runs of segments of one kind (cut or rapid) at one tip height (the lowest
-/// point of each segment). The tool comes down to the first position from above.
-pub fn sweeps(path: &Value, frame: &Frame) -> ScResult<Vec<Sweep>> {
+fn sweeps_inner(path: &Value, frame: &Frame, build_geoms: bool) -> ScResult<Vec<Sweep>> {
     let (local, rapid) = match sweep_points(path, frame)? {
         Some(v) => v,
         None => return Ok(vec![]),
@@ -1838,13 +2344,17 @@ pub fn sweeps(path: &Value, frame: &Frame) -> ScResult<Vec<Sweep>> {
             }
         }
     }
-    finish_sweeps(result)
+    finish_sweeps(result, build_geoms)
 }
 
-// py: backend/app/services/milling_program_check.py::ball_sweeps @ 995efdfea1c1
-/// The moves of a ball end mill path as sweeps (d2o#2123 follow-up): the cuts go in height bands of
-/// ``BALL_BAND_MM``. ``h`` is the lowest tip of the band and ``h_clear`` the highest tip.
-pub fn ball_sweeps(path: &Value, frame: &Frame) -> ScResult<Vec<Sweep>> {
+// py: backend/app/services/milling_program_check.py::sweeps @ 42dcc441db02
+/// The moves of one toolpath as sweeps: runs of segments of one kind (cut or rapid) at one tip height (the lowest
+/// point of each segment). The tool comes down to the first position from above.
+pub fn sweeps(path: &Value, frame: &Frame) -> ScResult<Vec<Sweep>> {
+    sweeps_inner(path, frame, true)
+}
+
+fn ball_sweeps_inner(path: &Value, frame: &Frame, build_geoms: bool) -> ScResult<Vec<Sweep>> {
     let (local, rapid) = match sweep_points(path, frame)? {
         Some(v) => v,
         None => return Ok(vec![]),
@@ -1886,7 +2396,14 @@ pub fn ball_sweeps(path: &Value, frame: &Frame) -> ScResult<Vec<Sweep>> {
             }
         }
     }
-    finish_sweeps(result)
+    finish_sweeps(result, build_geoms)
+}
+
+// py: backend/app/services/milling_program_check.py::ball_sweeps @ 995efdfea1c1
+/// The moves of a ball end mill path as sweeps (d2o#2123 follow-up): the cuts go in height bands of
+/// ``BALL_BAND_MM``. ``h`` is the lowest tip of the band and ``h_clear`` the highest tip.
+pub fn ball_sweeps(path: &Value, frame: &Frame) -> ScResult<Vec<Sweep>> {
+    ball_sweeps_inner(path, frame, true)
 }
 
 /// A dict keyed by a float (Python ``dict[float, ...]``), in insertion order.
@@ -2236,6 +2753,8 @@ impl _Stock {
             }
             let (du, dv) = (bx - ax, by - ay);
             let length = du * du + dv * dv;
+            let use_sq = radius.is_finite() && radius >= 0.0 && radius < 1e150;
+            let r2 = radius * radius;
             let mut mask = Vec::with_capacity(((hi[0] - lo[0]) * (hi[1] - lo[1])) as usize);
             for i in lo[0]..hi[0] {
                 let u = self.origin[0] + (i as f64 + 0.5) * self.cell;
@@ -2243,9 +2762,13 @@ impl _Stock {
                     let v = self.origin[1] + (j as f64 + 0.5) * self.cell;
                     let (pu, pv) = (u - ax, v - ay);
                     let along = if length > EPS { ((pu * du + pv * dv) / length).clamp(0.0, 1.0) } else { 0.0 };
-                    // `np.hypot`: the C library hypot (`f64::hypot`).
-                    #[allow(clippy::disallowed_methods)] // numpy np.hypot is the C library hypot
-                    let inside = (pu - along * du).hypot(pv - along * dv) <= radius;
+                    let ex = pu - along * du;
+                    let ey = pv - along * dv;
+                    let inside = if use_sq {
+                        ex * ex + ey * ey <= r2
+                    } else {
+                        ex.hypot(ey) <= radius
+                    };
                     mask.push(inside);
                 }
             }
@@ -2562,10 +3085,14 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                 ceiling = (if s.high.is_empty() { f64::NEG_INFINITY } else { np_max(&s.high) })
                     .max(stock.top.unwrap_or(f64::NEG_INFINITY));
             }
-            let path_sweeps = if ball { ball_sweeps(path, &frame)? } else { sweeps(path, &frame)? };
+            let path_sweeps = if ball { ball_sweeps_inner(path, &frame, false)? } else { sweeps_inner(path, &frame, false)? };
+            let use_fast_nearest = !a2_trace()
+                && !A2_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                && !A3_OFF.load(std::sync::atomic::Ordering::Relaxed);
             for sweep in &path_sweeps {
                 let (h, rapid) = (sweep.h, sweep.kind == "rapid");
                 let segments = &sweep.coords;
+                let seg_boxes = if use_fast_nearest { Some(SegmentBoxes::new(segments)) } else { None };
                 if args.below_top_only && args.stock_box.is_none() {
                     let pieces: Vec<&Piece> =
                         if rapid || args.cutter_below_top { profile.iter().collect() } else { profile.iter().filter(|p| p.4 != "cutter").collect() };
@@ -2650,10 +3177,15 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                             ];
                         }
                         let mut found = None;
+                        let rad_add = f64::from_bits(CHECK_RADIUS_ADD.load(std::sync::atomic::Ordering::Relaxed));
                         for (lo, hi, rad, ignore) in bands {
                             if lo < hi {
-                                if let Some(contact) = surface.borrow_mut().nearest(segments, lo, hi, rad - limit
-                                    + f64::from_bits(CHECK_RADIUS_ADD.load(std::sync::atomic::Ordering::Relaxed)), h + a, ignore)? {
+                                let hit = if let Some(ref sb) = seg_boxes {
+                                    surface.borrow().nearest_indexed(segments, sb, lo, hi, rad - limit + rad_add, h + a, ignore)?
+                                } else {
+                                    surface.borrow_mut().nearest(segments, lo, hi, rad - limit + rad_add, h + a, ignore)?
+                                };
+                                if let Some(contact) = hit {
                                     found = Some(contact);
                                     break;
                                 }
@@ -3366,4 +3898,81 @@ pub fn _collisions(hits: &[Value], unsupported: &[String], round_stock: bool, as
         base.insert("stock_model".into(), json!("turned_shape_box"));
     }
     Ok(Value::Object(base))
+}
+
+#[cfg(test)]
+mod nearest_indexed_tests {
+    use super::*;
+
+    fn cylinder_mesh(radius: f64, z0: f64, z1: f64, n_sides: usize) -> (Vec<V3>, Vec<[usize; 3]>) {
+        let mut verts = Vec::with_capacity(n_sides * 2 + 2);
+        let mut tris = Vec::with_capacity(n_sides * 3);
+        for i in 0..n_sides {
+            let a = 2.0 * std::f64::consts::PI * (i as f64) / (n_sides as f64);
+            verts.push([radius * a.cos(), radius * a.sin(), z0]);
+            verts.push([radius * a.cos(), radius * a.sin(), z1]);
+        }
+        // Horizontal floor center vertex + sloped ledge triangle.
+        let floor_center = verts.len();
+        verts.push([0.0, 0.0, z0]);
+        for i in 0..n_sides {
+            let j = (i + 1) % n_sides;
+            let b0 = 2 * i;
+            let t0 = 2 * i + 1;
+            let b1 = 2 * j;
+            let t1 = 2 * j + 1;
+            // Vertical cylinder wall triangles (project to 0-area 2D segments!).
+            tris.push([b0, b1, t1]);
+            tris.push([b0, t1, t0]);
+            // Horizontal floor triangles at z0.
+            tris.push([floor_center, b0, b1]);
+        }
+        (verts, tris)
+    }
+
+    #[test]
+    fn nearest_indexed_matches_legacy_on_vertical_cylinder_and_floor() {
+        let (verts, tris) = cylinder_mesh(10.0, -50.0, 0.0, 64);
+        let frame: Frame = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut surface = _SetupSurface::__init__(&verts, &tris, &frame).unwrap();
+
+        // Circular helical orbit of radius 4.0 mm with 80 segments (> WHOLE_PATH_SEGMENTS).
+        let n_seg = 80;
+        let orbit_r = 4.0;
+        let mut segs: Vec<Seg> = Vec::with_capacity(n_seg);
+        for i in 0..n_seg {
+            let a0 = 2.0 * std::f64::consts::PI * (i as f64) / (n_seg as f64);
+            let a1 = 2.0 * std::f64::consts::PI * ((i + 1) as f64) / (n_seg as f64);
+            segs.push([
+                [orbit_r * a0.cos(), orbit_r * a0.sin()],
+                [orbit_r * a1.cos(), orbit_r * a1.sin()],
+            ]);
+        }
+        let seg_boxes = SegmentBoxes::new(&segs);
+
+        // 1. Safe cutter (radius 5.95 < 10.0 - 4.0 = 6.0): must report None on vertical walls.
+        let fast_safe = surface.nearest_indexed(&segs, &seg_boxes, -45.0, -10.0, 5.95, -45.0, None).unwrap();
+        assert!(fast_safe.is_none(), "expected no hit for clear cutter, got {fast_safe:?}");
+
+        // 2. Overcutting cutter (radius 6.15 > 6.0): must detect exact ~0.15 mm gouge against vertical cylinder wall.
+        let fast_hit = surface.nearest_indexed(&segs, &seg_boxes, -45.0, -10.0, 6.15, -45.0, None).unwrap();
+        let (depth, tri, pt) = fast_hit.expect("expected vertical wall gouge hit");
+        assert!((depth - 0.15).abs() < 0.02, "expected ~0.15 mm gouge depth, got {depth}");
+        assert!(tri < tris.len());
+        let pt_r = (pt.0 * pt.0 + pt.1 * pt.1).sqrt();
+        assert!((pt_r - orbit_r).abs() < 0.05, "closest point must lie on orbit, got r={pt_r}");
+
+        // 3. Above part (low >= max_z): must short-circuit to None.
+        let fast_above = surface.nearest_indexed(&segs, &seg_boxes, 1.0, 20.0, 20.0, 1.0, None).unwrap();
+        assert!(fast_above.is_none());
+
+        // 4. Compare directly against legacy GEOS path (via A2_OFF) for exact parity.
+        A2_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        let legacy_safe = surface.nearest(&segs, -45.0, -10.0, 5.95, -45.0, None).unwrap();
+        let legacy_hit = surface.nearest(&segs, -45.0, -10.0, 6.15, -45.0, None).unwrap();
+        A2_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(legacy_safe.is_none());
+        let (leg_depth, _, _) = legacy_hit.expect("legacy expected hit");
+        assert!((depth - leg_depth).abs() < 1e-6, "fast depth {depth} vs legacy {leg_depth}");
+    }
 }
