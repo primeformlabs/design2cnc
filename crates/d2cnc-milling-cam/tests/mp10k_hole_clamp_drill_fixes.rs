@@ -207,6 +207,37 @@ fn priority2_cutter_record_and_reach_status_honor_relieved_neck_reach_without_st
         "short",
         "relieved-neck end mill with 55mm reach must reject 60mm hole"
     );
+
+    // 3. Stepped-up-shank micro end mill (dia=3mm, shank_dia=6mm, flute=12mm, reach=30mm)
+    //    must NOT be granted 30mm reach beyond its 12mm flutes (shank collision in small bore).
+    let micro_stepped = json!({
+        "id": "em-3-s6",
+        "category": "end_mill",
+        "diameter_mm": 3.0,
+        "shank_diameter_mm": 6.0,
+        "flute_mm": 12.0,
+        "reach_mm": 30.0,
+        "source": "owned",
+        "owned": true
+    });
+    assert_eq!(
+        _reach_status(&micro_stepped, Some(10.0), Reach::Num(Some(10.0))),
+        "ok",
+        "stepped-up-shank micro end mill must pass within its 12mm flute length"
+    );
+    assert_eq!(
+        _reach_status(&micro_stepped, Some(20.0), Reach::Num(Some(20.0))),
+        "short",
+        "stepped-up-shank micro end mill (D3 / shank D6, flute 12mm) must reject 20mm bore"
+    );
+    let micro_crib = OwnedCutters::__init__(vec![micro_stepped], None, None);
+    let micro_res = hole_method(4.5, Some(20.0), &micro_crib, Reach::Num(Some(20.0)), false)
+        .expect("hole_method stepped shank");
+    assert_eq!(
+        micro_res["method"],
+        json!(MISSING),
+        "D3 / shank D6 micro end mill must not interpolate D4.5 x 20mm bore past 12mm flute: {micro_res}"
+    );
 }
 
 #[test]

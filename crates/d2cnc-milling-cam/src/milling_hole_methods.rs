@@ -417,14 +417,25 @@ pub fn cutter_effective_hole_cut_mm(cutter: &Value) -> Option<f64> {
         Some("end_mill") => {
             let dia = _number(get(cutter, "diameter_mm")).unwrap_or(0.0);
             let narrow = dia - crate::milling_end_mill_rule::NECK_RELIEF_MM + 1e-9;
+            let shank = _number(get(cutter, "shank_diameter_mm")).or_else(|| _number(get(cutter, "shank_dia_mm")));
+            let stepped_up_shank = dia > 0.0 && shank.map_or(false, |s| s > dia + 1e-6);
             let neck = _number(get(cutter, "neck_diameter_mm")).or_else(|| _number(get(cutter, "neck_dia_mm")));
             let neck_len = _number(get(cutter, "neck_length_mm")).or_else(|| _number(get(cutter, "neck_len_mm")));
             if dia > 0.0 && neck.map_or(false, |n| n <= narrow) {
-                let lim = neck_len.map_or(reach_val, |nl| py_min2(nl, reach_val));
-                return Some(py_max2(flute, lim));
+                if let Some(nl) = neck_len {
+                    return Some(py_max2(flute, py_min2(nl, reach_val)));
+                }
+                if !stepped_up_shank {
+                    return Some(py_max2(flute, reach_val));
+                }
             }
-            let shank = _number(get(cutter, "shank_diameter_mm")).or_else(|| _number(get(cutter, "shank_dia_mm")));
-            if (dia > 0.0 && shank.map_or(false, |s| s <= narrow)) || reach_val > flute + 1e-6 {
+            if dia > 0.0 && shank.map_or(false, |s| s <= narrow) {
+                return Some(py_max2(flute, reach_val));
+            }
+            // Honor explicit `reach_mm > flute_mm` for helical interpolation only when the shank
+            // is not stepped up thicker than the cutting flutes (e.g. a D3 / shank D6 micro end mill
+            // cannot plunge deeper than `flute_mm` into a small bore without shank collision).
+            if reach_val > flute + 1e-6 && shank.map_or(true, |s| dia <= 0.0 || s <= dia + 1e-6) {
                 return Some(py_max2(flute, reach_val));
             }
             Some(flute)

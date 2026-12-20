@@ -2381,7 +2381,7 @@ impl MathematicalProgram {
             };
             cutter.insert("flutes".into(), flutes);
             cutter.insert("holder_diameter_mm".into(), get(row, "holder_diameter_mm").clone());
-            for extra_key in ["neck_diameter_mm", "neck_dia_mm", "neck_length_mm", "neck_len_mm", "shank_diameter_mm", "max_depth_mm"] {
+            for extra_key in ["neck_diameter_mm", "neck_dia_mm", "neck_length_mm", "neck_len_mm", "shank_diameter_mm", "shank_dia_mm", "max_depth_mm"] {
                 if !cutter.contains_key(extra_key) || cutter.get(extra_key).map_or(true, |v| v.is_null()) {
                     let rv = get(row, extra_key);
                     if !rv.is_null() {
@@ -2407,6 +2407,27 @@ impl MathematicalProgram {
                         || required > md + crate::milling_end_mill_rule::TOLERANCE_MM
                     {
                         continue;
+                    }
+                }
+            }
+            // Guard stepped-up-shank micro end mills (e.g. D3 / shank D6) during helical circular
+            // interpolation (`wall == 0.0`, `maximum == Some(hole_dia)`): when the non-cutting shank
+            // exceeds the cutting diameter and does not clear the bore wall, cap immersion at
+            // `cutter_effective_hole_cut_mm` (`flute_mm` / recorded `neck_length_mm`).
+            if !kind_in(&kind, &["drill", "spot_drill", "reamer"]) && args.wall <= EPS {
+                if let Some(hole_max_dia) = args.maximum {
+                    let shank = crate::milling_hole_methods::_number(get(&cutter, "shank_diameter_mm"))
+                        .or_else(|| crate::milling_hole_methods::_number(get(&cutter, "shank_dia_mm")));
+                    if let Some(s) = shank {
+                        if s > d + 1e-6
+                            && s > hole_max_dia - crate::milling_end_mill_rule::NECK_RELIEF_MM + 1e-9
+                        {
+                            let eff_cut = crate::milling_hole_methods::cutter_effective_hole_cut_mm(&cutter)
+                                .unwrap_or(0.0);
+                            if required > eff_cut + crate::milling_end_mill_rule::TOLERANCE_MM {
+                                continue;
+                            }
+                        }
                     }
                 }
             }
