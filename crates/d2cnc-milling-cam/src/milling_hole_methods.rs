@@ -21,6 +21,9 @@ pub const INTERPOLATION_MAX_TOOL_RATIO: f64 = 0.8;
 /// boring an ISO M6 Ø6.6 mm clearance hole with R0.30 mm radial orbit).
 pub const INTERPOLATION_TIGHT_MAX_TOOL_RATIO: f64 = 0.93;
 pub const INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM: f64 = 0.35;
+/// Minimum diametral clearance for non-crib circular-milling fallback with an owned end mill
+/// (`tool_dia <= hole_dia - 0.5 mm`, e.g. Ø16 mm end mill in a Ø16.6 mm bore when Ø12 mm is too short).
+pub const INTERPOLATION_NON_CRIB_CLEARANCE_MM: f64 = 0.5;
 pub const CUTTER_CATEGORIES: &[&str] = &["drill_bit", "end_mill", "indexable_end_mill"];
 pub const NOT_HOLE_DRILLS: &[&str] = &["centre", "center", "spot"];
 pub const REACH_KEYS: &[&str] = &["length_of_cut_mm", "flute_length_mm", "reach_mm", "max_depth_mm"];
@@ -116,19 +119,29 @@ pub fn cutter_record(item_id: &str, category: &str, name: Option<&str>, specs: &
     }
     let mut flute = REACH_KEYS.iter().find_map(|key| _number(get(specs, key)));
     let projection = PROJECTION_KEYS.iter().find_map(|key| _number(get(specs, key)));
+    let explicit_reach = _number(get(specs, "reach_mm")).or_else(|| _number(get(specs, "usable_length_mm")));
     // A holder that grips part of the flute leaves the projection as the flute length.
     if let (Some(f), Some(p)) = (flute, projection) {
         flute = Some(py_min2(f, p));
     }
-    let reach = match projection {
-        Some(p) => Some(py_max2(p, flute.unwrap_or(0.0))),
-        None => flute,
+    let reach = match (projection, explicit_reach) {
+        (Some(p), Some(r)) => Some(py_max2(py_min2(p, r), flute.unwrap_or(0.0))),
+        (Some(p), None) => Some(py_max2(p, flute.unwrap_or(0.0))),
+        (None, Some(r)) => Some(py_max2(r, flute.unwrap_or(0.0))),
+        (None, None) => flute,
     };
     // An indexable cutter records its teeth as insert pockets.
     let raw = or(or(get(specs, "flutes"), get(specs, "num_flutes")), get(specs, "insert_pockets"));
     let flutes = _number(raw);
     let category = if category == "indexable_end_mill" { "end_mill" } else { category };
     let holder = _number(get(specs, "holder_diameter_mm"));
+    let neck_dia = _number(get(specs, "neck_diameter_mm")).or_else(|| _number(get(specs, "neck_dia_mm")));
+    let neck_len = _number(get(specs, "neck_length_mm")).or_else(|| _number(get(specs, "neck_len_mm")));
+    let shank_dia = _number(get(specs, "shank_diameter_mm")).or_else(|| _number(get(specs, "shank_dia_mm")));
+    let max_depth = _number(get(specs, "max_depth_mm"));
+    let tip_angle = _number(get(specs, "tip_angle_deg"))
+        .or_else(|| _number(get(specs, "point_angle_deg")))
+        .or_else(|| _number(get(specs, "angle_deg")));
     let name = match name {
         Some(n) if !n.is_empty() => n,
         _ => match tool_type_name {
@@ -152,6 +165,21 @@ pub fn cutter_record(item_id: &str, category: &str, name: Option<&str>, specs: &
     }
     if let Some(h) = holder {
         out.insert("holder_diameter_mm".into(), num_f(h));
+    }
+    if let Some(nd) = neck_dia {
+        out.insert("neck_diameter_mm".into(), num_f(nd));
+    }
+    if let Some(nl) = neck_len {
+        out.insert("neck_length_mm".into(), num_f(nl));
+    }
+    if let Some(sd) = shank_dia {
+        out.insert("shank_diameter_mm".into(), num_f(sd));
+    }
+    if let Some(md) = max_depth {
+        out.insert("max_depth_mm".into(), num_f(md));
+    }
+    if let Some(ta) = tip_angle {
+        out.insert("tip_angle_deg".into(), num_f(ta));
     }
     Some(Value::Object(out))
 }
@@ -356,6 +384,63 @@ pub fn cutter_flute(cutter: &Value) -> Option<f64> {
     or_num(flute, _number(get(cutter, "reach_mm"))) // py-suspect-ok
 }
 
+/// Whether an end mill has a physically relieved neck or reduced shank (`neck_dia` or `shank_dia`
+/// smaller than cutting diameter by at least `NECK_RELIEF_MM`).
+pub fn cutter_has_relieved_neck(cutter: &Value) -> bool {
+    let dia = match _number(get(cutter, "diameter_mm")) {
+        Some(d) if d > 0.0 => d,
+        _ => return false,
+    };
+    let narrow = dia - crate::milling_end_mill_rule::NECK_RELIEF_MM + 1e-9;
+    let neck = _number(get(cutter, "neck_diameter_mm")).or_else(|| _number(get(cutter, "neck_dia_mm")));
+    if neck.map_or(false, |n| n <= narrow) {
+        return true;
+    }
+    let shank = _number(get(cutter, "shank_diameter_mm")).or_else(|| _number(get(cutter, "shank_dia_mm")));
+    shank.map_or(false, |s| s <= narrow)
+}
+
+/// Effective axial hole-making cut depth of a cutter:
+/// - Twist drills (`drill_bit`) are strictly limited by `min(flute_mm, max_depth_mm)` because chips
+///   cannot evacuate past the flutes (`CNC-M05`).
+/// - Relieved-neck (`neck_dia <= dia - NECK_RELIEF_MM`) or reduced-shank (`shank_dia <= dia - NECK_RELIEF_MM`)
+///   end mills honor `reach_mm` (bounded by `neck_length_mm` when recorded) during helical circular
+///   interpolation because the non-cutting neck/shank clears the bore wall (`CNC-SIM03`).
+/// - Straight-shank / non-relieved end mills (`shank_dia >= dia`, no neck relief) remain strictly
+///   bounded by `flute_mm` for solid wall height (matching `milling_end_mill_rule::hole_reach` and
+///   ClearNC `CNC-SIM03`), while still honoring `reach_mm` for total immersion through cleared upper air.
+pub fn cutter_effective_hole_cut_mm(cutter: &Value) -> Option<f64> {
+    let flute = cutter_flute(cutter)?;
+    let reach_val = _number(get(cutter, "reach_mm")).unwrap_or(flute);
+    match canonical_category(cutter) {
+        Some("drill_bit") => {
+            let max_depth = _number(get(cutter, "max_depth_mm")).map_or(flute, |md| py_min2(flute, md));
+            Some(max_depth)
+        }
+        Some("end_mill") => {
+            let dia = _number(get(cutter, "diameter_mm")).unwrap_or(0.0);
+            let narrow = dia - crate::milling_end_mill_rule::NECK_RELIEF_MM + 1e-9;
+            let shank = _number(get(cutter, "shank_diameter_mm")).or_else(|| _number(get(cutter, "shank_dia_mm")));
+            let stepped_up_shank = dia > 0.0 && shank.map_or(false, |s| s > dia + 1e-6);
+            let neck = _number(get(cutter, "neck_diameter_mm")).or_else(|| _number(get(cutter, "neck_dia_mm")));
+            let neck_len = _number(get(cutter, "neck_length_mm")).or_else(|| _number(get(cutter, "neck_len_mm")));
+            if dia > 0.0 && neck.map_or(false, |n| n <= narrow) {
+                if let Some(nl) = neck_len {
+                    return Some(py_max2(flute, py_min2(nl, reach_val)));
+                }
+                if !stepped_up_shank {
+                    return Some(py_max2(flute, reach_val));
+                }
+            }
+            if dia > 0.0 && shank.map_or(false, |s| s <= narrow) {
+                return Some(py_max2(flute, reach_val));
+            }
+            Some(flute)
+        }
+        _ => Some(flute),
+    }
+}
+
 // py: backend/app/services/milling_hole_methods.py::_reach_status @ 6580cbec7556
 /// `length`: the material height that the flutes cut; `reach`: the depth of the deepest cut below the highest
 /// material near the hole.
@@ -366,10 +451,26 @@ pub fn _reach_status(cutter: &Value, length: Option<f64>, reach: Reach) -> &'sta
     };
     let reach = reach.of(cutter);
     let deepest = py_max2(or_num(reach, Some(length)).unwrap(), length);
-    if flute >= length - 1e-6 && _number(get(cutter, "reach_mm")).unwrap_or(flute) >= deepest - 1e-6 {
-        "ok"
+    let cutter_reach = _number(get(cutter, "reach_mm")).unwrap_or(flute);
+    if canonical_category(cutter) == Some("drill_bit") {
+        // Twist drills must clear full programmed immersion + drill point cone within `min(flute_mm, max_depth_mm)`
+        // and `reach_mm` so we never emit a `CNC-M05`-violating drill op.
+        let drill_limit = cutter_effective_hole_cut_mm(cutter).unwrap_or(flute);
+        let dia = _number(get(cutter, "diameter_mm")).unwrap_or(0.0);
+        let tip_cone = if dia > 0.0 { floor_cone_mm(dia, Some(cutter)) } else { 0.0 };
+        let total_drill_depth = deepest + tip_cone;
+        if drill_limit >= total_drill_depth - 1e-6 && cutter_reach >= total_drill_depth - 1e-6 {
+            "ok"
+        } else {
+            "short"
+        }
     } else {
-        "short"
+        let eff_cut = cutter_effective_hole_cut_mm(cutter).unwrap_or(flute);
+        if eff_cut >= length - 1e-6 && cutter_reach >= deepest - 1e-6 {
+            "ok"
+        } else {
+            "short"
+        }
     }
 }
 
@@ -396,6 +497,7 @@ const TOOL_KEYS: &[&str] = &[
     "id", "category", "name", "diameter_mm", "corner_radius_mm", "flute_mm", "reach_mm", "flutes", "tip_angle_deg",
     "tip_diameter_mm", "radius_mm", "assembly_id", "catalogue_id", "source", "owned", "tier", "purchase_tools",
     "tool_material", "path", "spot_drill", "stickout_mm", "holder_diameter_mm", "shank_diameter_mm",
+    "neck_diameter_mm", "neck_length_mm", "max_depth_mm",
 ];
 
 // py: backend/app/services/milling_hole_methods.py::_tool @ 4fd3568345f9
@@ -466,7 +568,18 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
     if !market.is_empty() {
         let method = hole_method_view(diameter, length, &cutters.with_items(owned.clone()), reach, mill_first)?;
         let missing = get_str(&method, "method") == Some(MISSING);
-        if !missing && purchase_rule(cutters.context()) == WHEN_NEEDED {
+        // When an owned tool only succeeded via a tight-clearance (>0.8*D) end mill whose flutes are
+        // shorter than the hole without a relieved neck, still allow a qualified catalogue exact drill
+        // (when present in `market`) to win instead of forcing a tight-clearance non-relieved bore.
+        let tight_unrelieved = get_str(&method, "method") == Some(INTERPOLATION) && {
+            let mt = get(&method, "tool");
+            let td = _number(get(mt, "diameter_mm")).unwrap_or(0.0);
+            let tf = cutter_flute(mt).unwrap_or(f64::INFINITY);
+            td > diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9
+                && !cutter_has_relieved_neck(mt)
+                && length.map_or(false, |l| tf < l - 1e-6)
+        };
+        if !missing && !tight_unrelieved && purchase_rule(cutters.context()) == WHEN_NEEDED {
             return Ok(method);
         }
         let routes = [("drill_bit", DRILL), ("end_mill", INTERPOLATION)];
@@ -501,7 +614,7 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
                 break;
             }
         }
-        if missing {
+        if missing || tight_unrelieved {
             return Ok(match bought {
                 Some((record, _)) => record,
                 None => method,
@@ -540,9 +653,12 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
     let mut short: Vec<&Value> = Vec::new();
     let mut mills: Vec<&Value> = Vec::new();
     let mut tight_mills: Vec<&Value> = Vec::new();
-    let tight_max_dia = py_min2(
-        diameter * INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
-        diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+    let tight_max_dia = py_max2(
+        py_min2(
+            diameter * INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
+            diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+        ),
+        diameter - INTERPOLATION_NON_CRIB_CLEARANCE_MM,
     );
     for cutter in cutters.items.iter().copied() {
         if canonical_category(cutter) == Some("end_mill") {

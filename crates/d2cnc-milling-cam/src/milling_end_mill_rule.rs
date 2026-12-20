@@ -42,12 +42,13 @@ pub fn wall_reach(cutter: &Value) -> f64 {
     let diameter = or_num(_number(get(cutter, "diameter_mm")), Some(0.0)).unwrap();
     if diameter > 0.0 && reach_val > length + 1e-6 {
         let narrow = diameter - NECK_RELIEF_MM + 1e-9;
-        if let (Some(neck), Some(neck_length)) =
-            (_number(get(cutter, "neck_diameter_mm")), _number(get(cutter, "neck_length_mm")))
-        {
+        let neck = _number(get(cutter, "neck_diameter_mm")).or_else(|| _number(get(cutter, "neck_dia_mm")));
+        let neck_length = _number(get(cutter, "neck_length_mm")).or_else(|| _number(get(cutter, "neck_len_mm")));
+        if let Some(neck) = neck {
             if neck <= narrow {
-                length = py_max2(length, py_min2(neck_length, reach_val));
-                if neck_length < reach_val - 1e-6 {
+                let nl = neck_length.unwrap_or(reach_val);
+                length = py_max2(length, py_min2(nl, reach_val));
+                if nl < reach_val - 1e-6 {
                     return length;
                 }
             }
@@ -75,11 +76,13 @@ pub fn hole_reach(cutter: &Value) -> f64 {
     .unwrap();
     let mut length = py_min2(flutes, if projection != 0.0 { projection } else { f64::INFINITY });
     let narrow = diameter - NECK_RELIEF_MM + 1e-9;
-    let (neck, neck_length) = (_number(get(cutter, "neck_diameter_mm")), _number(get(cutter, "neck_length_mm")));
-    if let (Some(neck), Some(neck_length)) = (neck, neck_length) {
+    let neck = _number(get(cutter, "neck_diameter_mm")).or_else(|| _number(get(cutter, "neck_dia_mm")));
+    let neck_length = _number(get(cutter, "neck_length_mm")).or_else(|| _number(get(cutter, "neck_len_mm")));
+    if let Some(neck) = neck {
         if neck <= narrow {
-            length = py_max2(length, py_min2(neck_length, if projection != 0.0 { projection } else { neck_length }));
-            if neck_length < projection - 1e-6 {
+            let nl = neck_length.unwrap_or(if projection != 0.0 { projection } else { length });
+            length = py_max2(length, py_min2(nl, if projection != 0.0 { projection } else { nl }));
+            if projection != 0.0 && nl < projection - 1e-6 {
                 return length; // the shank above the neck
             }
         }

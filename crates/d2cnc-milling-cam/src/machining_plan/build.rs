@@ -1720,9 +1720,10 @@ impl MachiningGeometryPlanBuilder {
             let half = length / 2.0 + TWO_SIDED_OVERLAP_MM;
             let full_reach = reach_of(reach);
             // 1. Try exact-diameter two-sided drilling first (`mill_first = false`): each end drills
-            //    half + overlap + drill tip cone so full cylindrical diameters overlap cleanly at center.
-            let tip = crate::milling_hole_methods::floor_cone_mm(diameter, None);
-            let half_drill = py_min2(half + tip, length);
+            //    cylindrical depth `half = length/2 + overlap`, and `_reach_status` + `milling_math_program`
+            //    account for the drill tip cone once so full cylindrical diameters overlap cleanly at center
+            //    without double-counting the tip cone or exceeding flute `max_depth`.
+            let half_drill = py_min2(half, length);
             let shorter_drill = length - half_drill;
             let half_reach_drill = move |cutter: &Value| -> Option<f64> {
                 let full = full_reach.of(cutter);
@@ -1788,9 +1789,12 @@ impl MachiningGeometryPlanBuilder {
                     let dia_ok = if cat == "drill_bit" {
                         (cd - diameter).abs() <= crate::milling_hole_methods::DRILL_MATCH_MM
                     } else if cat == "end_mill" {
-                        let tight_max = py_min2(
-                            diameter * crate::milling_hole_methods::INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
-                            diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+                        let tight_max = py_max2(
+                            py_min2(
+                                diameter * crate::milling_hole_methods::INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
+                                diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+                            ),
+                            diameter - crate::milling_hole_methods::INTERPOLATION_NON_CRIB_CLEARANCE_MM,
                         );
                         cd > 0.0
                             && (cd <= diameter * crate::milling_hole_methods::INTERPOLATION_MAX_TOOL_RATIO + 1e-9
@@ -1801,13 +1805,18 @@ impl MachiningGeometryPlanBuilder {
                     if !dia_ok {
                         continue;
                     }
-                    let Some(flute) = crate::milling_hole_methods::cutter_flute(cutter) else {
+                    let Some(eff_cut) = crate::milling_hole_methods::cutter_effective_hole_cut_mm(cutter) else {
                         continue;
                     };
-                    let reach_lim = _number(get(cutter, "reach_mm")).unwrap_or(flute);
+                    let reach_lim = _number(get(cutter, "reach_mm")).unwrap_or(eff_cut);
+                    let tip_deduct = if cat == "drill_bit" {
+                        crate::milling_hole_methods::floor_cone_mm(cd, Some(cutter))
+                    } else {
+                        0.0
+                    };
                     let full = side_reach.of(cutter).unwrap_or(side_len);
                     let overhead = py_max2(full - side_len, 0.0);
-                    let cap = py_min2(flute, reach_lim - overhead);
+                    let cap = py_min2(eff_cut - tip_deduct, reach_lim - overhead - tip_deduct);
                     if cap > best {
                         best = cap;
                     }
@@ -1849,8 +1858,7 @@ impl MachiningGeometryPlanBuilder {
             }
 
             let eval_side = |cut_d: f64, side_len: f64, side_reach: Reach| -> ScResult<Option<Value>> {
-                let tip = crate::milling_hole_methods::floor_cone_mm(diameter, None);
-                let drill_d = py_min2(cut_d + tip, side_len);
+                let drill_d = py_min2(cut_d, side_len);
                 let shorter_drill = py_max2(side_len - drill_d, 0.0);
                 let drill_reach_fn = move |c: &Value| -> Option<f64> {
                     side_reach.of(c).map(|full| py_max2(full - shorter_drill, drill_d))
@@ -2268,7 +2276,12 @@ impl MachiningGeometryPlanBuilder {
             };
             let approach_planes = feat.map(|f| get(f, "approach_planes"));
             let (_, plane) = face_plane_with(&dims, face, approach_planes);
-            let allowance = side_allowance(face);
+            let datum_face_alw = match face {
+                ">Z" => fitem(&datums, "top_cleanup_depth_mm").unwrap_or(0.0).max(0.0),
+                "<Z" => fitem(&datums, "bottom_cleanup_depth_mm").unwrap_or(0.0).max(0.0),
+                _ => 0.0,
+            };
+            let allowance = py_max2(side_allowance(face), datum_face_alw);
             let (near, far) = near_far(span, plane)?;
             let length = far - near + if flutes && near <= 0.01 { allowance } else { 0.0 };
             let size = if diameter != 0.0 { diameter } else { or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap() };

@@ -2381,6 +2381,14 @@ impl MathematicalProgram {
             };
             cutter.insert("flutes".into(), flutes);
             cutter.insert("holder_diameter_mm".into(), get(row, "holder_diameter_mm").clone());
+            for extra_key in ["neck_diameter_mm", "neck_dia_mm", "neck_length_mm", "neck_len_mm", "shank_diameter_mm", "shank_dia_mm", "max_depth_mm"] {
+                if !cutter.contains_key(extra_key) || cutter.get(extra_key).map_or(true, |v| v.is_null()) {
+                    let rv = get(row, extra_key);
+                    if !rv.is_null() {
+                        cutter.insert(extra_key.into(), rv.clone());
+                    }
+                }
+            }
             let cutter = Value::Object(cutter);
             let required = match &args.local {
                 Some(local) => local(&cutter)?,
@@ -2392,6 +2400,34 @@ impl MathematicalProgram {
                 }
             } else if !ext_fits(&cutter, args.wall, Some(required), args.maximum)? {
                 continue;
+            }
+            if kind_in(&kind, &["drill"]) {
+                if let Some(md) = crate::milling_hole_methods::_number(get(&cutter, "max_depth_mm")) {
+                    if args.wall > md + crate::milling_end_mill_rule::TOLERANCE_MM
+                        || required > md + crate::milling_end_mill_rule::TOLERANCE_MM
+                    {
+                        continue;
+                    }
+                }
+            }
+            // Guard stepped-up-shank micro end mills (e.g. D3 / shank D6) during helical circular
+            // interpolation when a stepped shank does not clear the bore wall.
+            if !kind_in(&kind, &["drill", "spot_drill", "reamer"]) {
+                if let Some(hole_max_dia) = args.maximum {
+                    let shank = crate::milling_hole_methods::_number(get(&cutter, "shank_diameter_mm"))
+                        .or_else(|| crate::milling_hole_methods::_number(get(&cutter, "shank_dia_mm")));
+                    if let Some(s) = shank {
+                        if s > d + 1e-6
+                            && s > hole_max_dia - crate::milling_end_mill_rule::NECK_RELIEF_MM + 1e-9
+                        {
+                            let eff_cut = crate::milling_hole_methods::cutter_effective_hole_cut_mm(&cutter)
+                                .unwrap_or(0.0);
+                            if args.wall > eff_cut + crate::milling_end_mill_rule::TOLERANCE_MM {
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             if let Some((hole_diameter, depth)) = args.hole {
                 if !ext_hole_floor_fits(&merged(row, &cutter), hole_diameter, Some(depth))? {
@@ -4353,24 +4389,68 @@ impl MathematicalProgram {
             let cut = if is_dict(get(&v, "cut")) { get(&v, "cut").clone() } else { json!({}) };
             let actual_cut = pmax(entry - floor, 0.0);
             let actual_reach = pmax(top - floor, 0.0);
-            let flute_cut = pmax(
-                if truthy(get(&cut, "flute_mm")) { number(key(&cut, "flute_mm")?, "hole flute cut", true)? } else { actual_cut },
-                actual_cut,
-            );
+            // `cut.flute_mm` carries the true B-rep solid wall height of the hole (excluding already-cleared
+            // upper pocket air for recessed flat-bottom bores); fall back to `actual_cut` when absent.
+            let planned_flute_cut = if truthy(get(&cut, "flute_mm")) {
+                number(key(&cut, "flute_mm")?, "hole flute cut", true)?
+            } else {
+                actual_cut
+            };
+            let flute_cut = pmax(planned_flute_cut, actual_cut);
             let reach_cut = pmax(
                 if truthy(get(&cut, "reach_mm")) { number(key(&cut, "reach_mm")?, "hole reach", true)? } else { actual_reach },
                 actual_reach,
             );
             let kinds: &[&str] = if drill { &["drill", "spot_drill"] } else { &["flat_endmill", "end_mill", "reamer"] };
             let reaming = kind == "ream" || kind == "ream_hole";
-            let mut tool = self.tool(op, kinds, ToolArgs {
-                wanted: preferred,
+            // For twist drills, enforce total programmed immersion including drill point cone
+            // against `flute_mm` / `max_depth_mm` (`CNC-M05` alignment).
+            // For helical circular interpolation (`!drill && !reaming`), enforce the solid wall height
+            // (`planned_flute_cut`) against `wall_reach` (`flute_mm` for straight-shank non-relieved end
+            // mills, `neck_length`/`reach_mm` for relieved-neck end mills — matching `_reach_status` and
+            // ClearNC `CNC-SIM03`) while enforcing `reach_cut` against `reach_mm`.
+            let has_floor_tool = drill
+                && !through
+                && !truthy(get(&v, "drill_point"))
+                && is_dict(get(&v, "floor_tool"));
+            let drill_tip = if drill && !has_floor_tool {
+                crate::milling_hole_methods::floor_cone_mm(diameter, None)
+            } else {
+                0.0
+            };
+            let drill_total_depth = reach_cut + drill_tip;
+            let bore_wall = if drill {
+                drill_total_depth
+            } else if reaming {
+                flute_cut
+            } else {
+                planned_flute_cut
+            };
+            let req_depth = if drill { drill_total_depth } else { reach_cut };
+            let primary_args = ToolArgs {
+                wanted: preferred.clone(),
                 diameter: if drill || reaming { Some(diameter) } else { None },
                 maximum: if drill { None } else { Some(diameter) },
-                wall: if drill { 0.0 } else { flute_cut },
-                depth: reach_cut,
+                wall: bore_wall,
+                depth: req_depth,
                 ..Default::default()
-            })?;
+            };
+            let mut tool = match self.tool(op, kinds, primary_args) {
+                Ok(t) => t,
+                Err(e) if !drill && !reaming && is_value_error(&e) && preferred.is_some() => {
+                    // Fallback to any reachable eligible end mill in the shop crib if the planned
+                    // tool's reach was slightly exceeded by stock face/exit allowance.
+                    self.tool(op, &["flat_endmill", "end_mill"], ToolArgs {
+                        wanted: None,
+                        diameter: None,
+                        maximum: Some(pmax(diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM, 0.5)),
+                        wall: planned_flute_cut,
+                        depth: reach_cut,
+                        ..Default::default()
+                    })?
+                }
+                Err(e) => return Err(e),
+            };
             let mut path = self.path(if drill { "drill" } else { "bore" }, &selector, &tool)?;
             let mut floor_tool: Option<Value> = None;
             let (x, y) = (number(&get_or(&v, "cx", json!(0)), "hole X", false)?, number(&get_or(&v, "cy", json!(0)), "hole Y", false)?);
