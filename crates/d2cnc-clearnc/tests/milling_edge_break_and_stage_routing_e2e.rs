@@ -803,3 +803,110 @@ fn open_edge_break_preserves_direction_and_clamped_leave_stock_level_rough_split
 
     assert_clean_compile_and_sim(&src, &plan.tool_offsets, "open_eb_dir_and_clamped_lr_leave");
 }
+
+/// Regression test for `split_sampled_moves_across_stages`:
+/// 1. 3D sloped linear stroke straddling both Stage 1 and Stage 2 clamps MUST preserve exact
+///    linearly interpolated `(za, zb)` along the 3D segment (never flattening Z to `next_z`).
+/// 2. When a stroke cuts above `Z=0` (e.g. `z = +4mm -> -12mm`), `wrap_stroke` MUST compute
+///    approach Z from `max_cut_z` so rapids never drop below `max_cut_z`.
+#[test]
+fn sampled_surface_3d_sloped_split_preserves_z_and_safe_approach() {
+    let (state, posted) = two_stage_plate_state_and_posted();
+    let mut ops = base_face_and_profile_ops();
+
+    // 3D sloped `surface_finish` along right edge (`x = 140.0`, `y = -160.0 -> +160.0`)
+    // sloping linearly from `z = +4.0` down to `z = -12.0`: `z(y) = -4.0 - 0.05 * y`.
+    // Straddles Stage 1 back clamp (`y >= 150`) AND Stage 2 right clamp (`y in [-16, 16]`).
+    // Initial rapid is deliberately low (`z = 2.0 < max_cut_z = 4.0`) to prove `wrap_stroke`
+    // clamps approach Z to `>= max_cut_z + clearance_z` (>= 6.0mm).
+    ops.push(json!({
+        "operation_type": "surface_finish",
+        "setup_rank": 3,
+        "toolpaths": [{
+            "operation_type": "surface_finish",
+            "coordinate_system": "part_mm",
+            "tool_axis": [0, 0, 1],
+            "tool": em16_tool(),
+            "spindle_rpm": 2400,
+            "feed_mm_min": 640.0,
+            "moves": [
+                { "type": "rapid", "position": [140.0, -160.0, 2.0] },
+                { "type": "linear", "position": [140.0, -160.0, 4.0], "feed_mm_min": 400.0 },
+                { "type": "linear", "position": [140.0, 160.0, -12.0], "feed_mm_min": 640.0 },
+                { "type": "rapid", "position": [140.0, 160.0, 5.0] }
+            ]
+        }]
+    }));
+
+    let program = json!({
+        "stock": { "x_min": -142.0, "x_max": 142.0, "y_min": -168.0, "y_max": 168.0, "z_min": -60.0, "z_max": 0.0 },
+        "operations": ops
+    });
+    let bridge = outer_bridge();
+    let plan = translate_milling_program(&program, "SLOPED_3D_SPLIT", &state, &posted, Some(&bridge))
+        .expect("translate 3D sloped sampled_surface split");
+
+    let src = render_milling_clearnc(&plan);
+    assert!(
+        src.contains("(Stage 1)") && src.contains("(Stage 2)"),
+        "Dual-stage-blocked 3D sloped sampled_surface must split into Stage 1 and Stage 2:\n{src}"
+    );
+
+    // Inspect the emitted `sampled_surface` moves directly from the rendered ClearNC AST:
+    // Every `linear(x: 140mm, y: <y>mm, z: <z>mm, ...)` must lie on `z(y) = -4.0 - 0.05 * y`,
+    // and every rapid at `y = -160mm` (where `max_cut_z = 4.0`) must be `>= 6.0mm`!
+    let mut checked_linear = 0usize;
+    let mut checked_positive_z_rapid = 0usize;
+    let mut saw_positive_z_cut = false;
+    let mut saw_negative_z_cut = false;
+    for line in src.lines().map(str::trim) {
+        let is_linear = line.starts_with("line(");
+        let is_rapid = line.starts_with("rapid(");
+        if !is_linear && !is_rapid {
+            continue;
+        }
+        let parse_coord = |key: &str| -> Option<f64> {
+            let start = line.find(key)? + key.len();
+            let rest = &line[start..];
+            let end = rest.find("mm")?;
+            rest[..end].trim().parse::<f64>().ok()
+        };
+        let (Some(x), Some(y), Some(z)) = (parse_coord("x: "), parse_coord("y: "), parse_coord("z: "))
+        else {
+            continue;
+        };
+        if (x - 140.0).abs() > 0.1 {
+            continue;
+        }
+        if is_linear {
+            let expected_z = -4.0 - 0.05 * y;
+            assert!(
+                (z - expected_z).abs() <= 0.02,
+                "3D sloped segment Z was flattened/corrupted at y={y}: got z={z}, expected {expected_z}\nline: {line}\n{src}"
+            );
+            checked_linear += 1;
+            if z > 1.0 {
+                saw_positive_z_cut = true;
+            }
+            if z < -6.0 {
+                saw_negative_z_cut = true;
+            }
+        } else if is_rapid && (y + 160.0).abs() <= 0.1 {
+            assert!(
+                z >= 6.0 - 1e-3,
+                "Rapid above positive-Z cut (z=+4mm) dropped below max_cut_z + clearance_z: got z={z}\nline: {line}\n{src}"
+            );
+            checked_positive_z_rapid += 1;
+        }
+    }
+    assert!(
+        checked_linear >= 4 && saw_positive_z_cut && saw_negative_z_cut,
+        "Expected split 3D linear slope points across both positive and negative Z (checked={checked_linear}):\n{src}"
+    );
+    assert!(
+        checked_positive_z_rapid >= 1,
+        "Expected at least one safe rapid approach above y=-160mm:\n{src}"
+    );
+
+    assert_clean_compile_and_sim(&src, &plan.tool_offsets, "sampled_surface_3d_sloped_split");
+}

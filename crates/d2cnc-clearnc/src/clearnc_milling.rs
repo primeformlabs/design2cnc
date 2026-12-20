@@ -2730,13 +2730,18 @@ fn split_sampled_moves_across_stages(
                        approach_z: f64,
                        cuts: &[ClearncSampledMove],
                        out: &mut Vec<ClearncSampledMove>| {
-        let min_cut_z = cuts
+        let max_cut_z = cuts
             .iter()
             .filter(|c| c.kind != "dwell")
             .map(|c| c.z)
-            .fold(0.0_f64, f64::min);
-        let default_app = (min_cut_z.max(0.0) + clearance_z.max(2.0)).min(retract_z);
-        let app_z = approach_z.min(default_app).clamp(clearance_z.max(1.0), retract_z);
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_cut_z = if max_cut_z.is_finite() { max_cut_z } else { 0.0 };
+        let default_app = (max_cut_z.max(0.0) + clearance_z.max(2.0)).min(retract_z);
+        let app_z = if approach_z < retract_z - 0.1 {
+            approach_z.clamp(default_app, retract_z)
+        } else {
+            default_app
+        };
         out.push(ClearncSampledMove {
             kind: "rapid".to_string(),
             x: entry_xy[0],
@@ -2778,19 +2783,19 @@ fn split_sampled_moves_across_stages(
         });
     };
 
-    let push_linear_chains = |segs: &[([f64; 2], [f64; 2], f64, f64)],
+    let push_linear_chains = |segs: &[([f64; 2], f64, [f64; 2], f64, f64)],
                               approach_z: f64,
                               out: &mut Vec<ClearncSampledMove>| {
-        // Merge contiguous segments at the same Z into connected strokes.
+        // Merge contiguous 3D linear segments into connected strokes, preserving interpolated Z.
         let mut i = 0;
         while i < segs.len() {
-            let (start_xy, _, z0, f0) = segs[i];
+            let (start_xy, za0, end_xy, zb0, f0) = segs[i];
             let mut cuts = vec![
                 ClearncSampledMove {
                     kind: "linear".to_string(),
                     x: start_xy[0],
                     y: start_xy[1],
-                    z: z0,
+                    z: za0,
                     feed_mm_min: Some(f0),
                     i: None,
                     j: None,
@@ -2798,32 +2803,35 @@ fn split_sampled_moves_across_stages(
                 },
                 ClearncSampledMove {
                     kind: "linear".to_string(),
-                    x: segs[i].1[0],
-                    y: segs[i].1[1],
-                    z: z0,
+                    x: end_xy[0],
+                    y: end_xy[1],
+                    z: zb0,
                     feed_mm_min: Some(f0),
                     i: None,
                     j: None,
                     dwell_s: None,
                 },
             ];
-            let mut cur_end = segs[i].1;
+            let mut cur_end = end_xy;
+            let mut cur_z = zb0;
             let mut j = i + 1;
             while j < segs.len() {
-                let (na, nb, nz, nf) = segs[j];
-                if (nz - z0).abs() <= 1e-3 && (na[0] - cur_end[0]).hypot(na[1] - cur_end[1]) <= 0.05
+                let (na, nza, nb, nzb, nf) = segs[j];
+                if (nza - cur_z).abs() <= 1e-3
+                    && (na[0] - cur_end[0]).hypot(na[1] - cur_end[1]) <= 0.05
                 {
                     cuts.push(ClearncSampledMove {
                         kind: "linear".to_string(),
                         x: nb[0],
                         y: nb[1],
-                        z: nz,
+                        z: nzb,
                         feed_mm_min: Some(nf),
                         i: None,
                         j: None,
                         dwell_s: None,
                     });
                     cur_end = nb;
+                    cur_z = nzb;
                     j += 1;
                 } else {
                     break;
@@ -2858,8 +2866,8 @@ fn split_sampled_moves_across_stages(
 
         let mut prev_xy = st.entry_xy;
         let mut prev_z = st.approach_z;
-        let mut st_s1_segs: Vec<([f64; 2], [f64; 2], f64, f64)> = Vec::new();
-        let mut st_s2_segs: Vec<([f64; 2], [f64; 2], f64, f64)> = Vec::new();
+        let mut st_s1_segs: Vec<([f64; 2], f64, [f64; 2], f64, f64)> = Vec::new();
+        let mut st_s2_segs: Vec<([f64; 2], f64, [f64; 2], f64, f64)> = Vec::new();
 
         for mv in &st.cuts {
             if mv.kind == "dwell" {
@@ -2867,7 +2875,9 @@ fn split_sampled_moves_across_stages(
             }
             let next_xy = [mv.x, mv.y];
             let next_z = mv.z;
-            let horiz = (next_xy[0] - prev_xy[0]).hypot(next_xy[1] - prev_xy[1]);
+            let dx = next_xy[0] - prev_xy[0];
+            let dy = next_xy[1] - prev_xy[1];
+            let horiz = dx.hypot(dy);
             if horiz > 1e-4 {
                 let seg_z = prev_z.min(next_z);
                 let feed = mv.feed_mm_min.unwrap_or(default_feed);
@@ -2881,11 +2891,21 @@ fn split_sampled_moves_across_stages(
                     stage2,
                     base_clearance,
                 )?;
+                let len2 = dx * dx + dy * dy;
+                let z_at = |pt: [f64; 2]| -> f64 {
+                    if (next_z - prev_z).abs() <= 1e-6 || len2 <= 1e-12 {
+                        next_z
+                    } else {
+                        let t = (((pt[0] - prev_xy[0]) * dx + (pt[1] - prev_xy[1]) * dy) / len2)
+                            .clamp(0.0, 1.0);
+                        round4(prev_z + (next_z - prev_z) * t)
+                    }
+                };
                 for (a, b) in p1_segs {
-                    st_s1_segs.push((a, b, next_z, feed));
+                    st_s1_segs.push((a, z_at(a), b, z_at(b), feed));
                 }
                 for (a, b) in p2_segs {
-                    st_s2_segs.push((a, b, next_z, feed));
+                    st_s2_segs.push((a, z_at(a), b, z_at(b), feed));
                 }
             }
             prev_xy = next_xy;
