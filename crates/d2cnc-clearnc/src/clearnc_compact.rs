@@ -2312,8 +2312,12 @@ fn extract_groupable_op(
             floor_z_mm,
             tip_offset_mm,
             contour,
+            path_line,
             coolant,
         } => {
+            if path_line.is_some() || contour.is_empty() {
+                return None;
+            }
             let shape = recognize_contour_shape(contour, true, false);
             let sig = OpParamSignature {
                 stage,
@@ -2382,8 +2386,16 @@ fn op_bounds_xy(op: &ClearncMillingOp) -> Option<(f64, f64, f64, f64)> {
     };
     match op {
         ClearncMillingOp::PolygonPocket { contour, .. }
-        | ClearncMillingOp::PolygonProfile { contour, .. }
-        | ClearncMillingOp::EdgeBreak { contour, .. } => contour_bounds(contour),
+        | ClearncMillingOp::PolygonProfile { contour, .. } => contour_bounds(contour),
+        ClearncMillingOp::EdgeBreak {
+            contour, path_line, ..
+        } => {
+            if let Some((a, b)) = *path_line {
+                Some((a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1])))
+            } else {
+                contour_bounds(contour)
+            }
+        }
         ClearncMillingOp::FaceMill { boundary: Some(c), .. }
         | ClearncMillingOp::LevelRough { boundary: Some(c), .. }
         | ClearncMillingOp::SurfaceFinish { boundary: Some(c), .. }
@@ -3394,9 +3406,14 @@ pub fn plan_milling_compaction(plan: &MillingClearncPlan) -> CompactMillingLayou
                         legacy_islands: Vec::new(),
                     }
                 }
-                ClearncMillingOp::EdgeBreak { contour, .. } => {
-                    let shape = recognize_contour_shape(contour, true, false);
-                    let cidx = registry.intern(shape, MirrorAxes::None, true, ContourRole::EdgeBreak);
+                ClearncMillingOp::EdgeBreak {
+                    contour, path_line, ..
+                } if path_line.is_none() && !contour.is_empty() => {
+                    let is_open_two_pt = contour.len() == 2
+                        && contour.iter().all(|v| v.bulge.is_none_or(|b| b.abs() <= 1e-6));
+                    let is_closed = !is_open_two_pt;
+                    let shape = recognize_contour_shape(contour, is_closed, false);
+                    let cidx = registry.intern(shape, MirrorAxes::None, is_closed, ContourRole::EdgeBreak);
                     PendingOpAction::Normal {
                         contour_idx: Some(cidx),
                         island_indices: Vec::new(),
@@ -3556,7 +3573,10 @@ fn legacy_contour_name_for_op(
     let n = op_idx + 1;
     match op {
         ClearncMillingOp::PolygonPocket { .. } => Some(format!("s{s}_op{n}_pocket")),
-        ClearncMillingOp::PolygonProfile { .. } | ClearncMillingOp::EdgeBreak { .. } => {
+        ClearncMillingOp::PolygonProfile { .. } => Some(format!("s{s}_op{n}_contour")),
+        ClearncMillingOp::EdgeBreak { path_line, contour, .. }
+            if path_line.is_none() && !contour.is_empty() =>
+        {
             Some(format!("s{s}_op{n}_contour"))
         }
         ClearncMillingOp::FaceMill { boundary: Some(_), .. } => {

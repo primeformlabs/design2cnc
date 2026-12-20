@@ -511,6 +511,7 @@ fn cross_op_deduplication_remaps_rest_pocket_and_handles_winding_rotation() {
                 floor_z_mm: Some(-8.0),
                 tip_offset_mm: Some(0.5),
                 contour: pocket_cw_rotated,
+                path_line: None,
                 coolant: "mist".into(),
             },
         ],
@@ -1217,6 +1218,7 @@ fn non_mirrored_identical_pockets_profiles_and_edge_breaks_coalesce_to_native_mu
         floor_z_mm: Some(-8.0),
         tip_offset_mm: Some(0.5),
         contour: rect_ccw(cx, cy, w, h),
+        path_line: None,
         coolant: "flood".to_string(),
     };
 

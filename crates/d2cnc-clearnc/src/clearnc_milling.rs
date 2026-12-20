@@ -313,6 +313,10 @@ pub enum ClearncMillingOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tip_offset_mm: Option<f64>,
         contour: Vec<ClearncVertex2D>,
+        /// Optional open straight-line tool-centerline path (`path: line from (x1, y1) to (x2, y2)`).
+        /// When `Some((a, b))`, ClearNC compiles an open straight edge-break pass directly along `a -> b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_line: Option<([f64; 2], [f64; 2])>,
         #[serde(default = "default_coolant_flood")]
         coolant: String,
     },
@@ -2140,90 +2144,922 @@ fn point_clear_of_clamps(xy: [f64; 2], margin: f64, clamps: &[&ClearncClampSpec]
     })
 }
 
-fn bbox_overlaps_clamps(
+/// Default extra radial clearance beyond tool/shank/holder radius around active clamps
+/// (matches ClearNC v0.28.0 `workholding_stages::DEFAULT_CLAMP_CLEARANCE_MM`).
+const DEFAULT_STAGE_CLAMP_CLEARANCE_MM: f64 = 2.5;
+/// Conservative extra safety margin (mm) over ClearNC's default clamp clearance so any
+/// segment routed or split by D2O is strictly clear of ClearNC's exact validation & simulation.
+const CLAMP_CLEARANCE_SAFETY_PAD_MM: f64 = 0.5;
+/// Default protruding threaded stud / flange nut outer diameter (matches ClearNC v0.28.0).
+const DEFAULT_CLAMP_STUD_DIA_MM: f64 = 22.0;
+
+/// Compute the protruding threaded stud / flange-nut keepout box `([sx0, sx1], [sy0, sy1], sz_top)`
+/// matching ClearNC v0.28.0 `StageClamp::stud_keepout_box` 1:1.
+fn clamp_stud_keepout_box(c: &ClearncClampSpec) -> Option<([f64; 2], [f64; 2], f64)> {
+    let sz_top = c.stud_z_top_mm.filter(|v| v.is_finite())?;
+    let r = c
+        .stud_dia_mm
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_CLAMP_STUD_DIA_MM)
+        * 0.5;
+    let cx = 0.5 * (c.x_min_mm + c.x_max_mm);
+    let cy = 0.5 * (c.y_min_mm + c.y_max_mm);
+    let dx = (c.x_max_mm - c.x_min_mm).max(0.0);
+    let dy = (c.y_max_mm - c.y_min_mm).max(0.0);
+
+    let (scx, scy) = if cx.abs() < 1e-4 && cy.abs() < 1e-4 {
+        (cx, cy)
+    } else if dy > dx + 1e-3 && cy.abs() > 1e-3 {
+        let off = c
+            .stud_offset_mm
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.60 * dy);
+        if cy >= 0.0 {
+            (cx, c.y_min_mm + off)
+        } else {
+            (cx, c.y_max_mm - off)
+        }
+    } else if dx > dy + 1e-3 && cx.abs() > 1e-3 {
+        let off = c
+            .stud_offset_mm
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.60 * dx);
+        if cx >= 0.0 {
+            (c.x_min_mm + off, cy)
+        } else {
+            (c.x_max_mm - off, cy)
+        }
+    } else if cy.abs() >= cx.abs() {
+        let off = c
+            .stud_offset_mm
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.60 * dy);
+        if cy >= 0.0 {
+            (cx, c.y_min_mm + off)
+        } else {
+            (cx, c.y_max_mm - off)
+        }
+    } else {
+        let off = c
+            .stud_offset_mm
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.60 * dx);
+        if cx >= 0.0 {
+            (c.x_min_mm + off, cy)
+        } else {
+            (c.x_max_mm - off, cy)
+        }
+    };
+
+    Some(([scx - r, scx + r], [scy - r, scy + r], sz_top))
+}
+
+/// Effective radial margin (mm) required around a clamp/stud at height `clamp_z_top` for a tool
+/// cutting down to `op_z_bot` (matching ClearNC v0.28.0 `workholding_stages::effective_radial_margin`).
+/// Returns `None` when the tool stays strictly above `clamp_z_top + 1.0`.
+fn effective_tool_clamp_margin(
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    op_z_bot: f64,
+    clamp_z_top: f64,
+    base_clearance: f64,
+) -> Option<f64> {
+    if op_z_bot > clamp_z_top + 1.0 {
+        return None;
+    }
+    let dia = tool.map(|t| t.dia_mm).unwrap_or(tool_dia).max(0.5);
+    let mut max_r = dia * 0.5;
+    if let Some(t) = tool {
+        if let Some(sdia) = t.shank_dia_mm.filter(|v| v.is_finite() && *v > 0.0) {
+            if op_z_bot + t.flute_len_mm < clamp_z_top + 1.0 {
+                max_r = max_r.max(sdia * 0.5);
+            }
+        }
+        if let Some(hdia) = t.holder_dia_mm.filter(|v| v.is_finite() && *v > 0.0) {
+            if op_z_bot + t.reach_mm < clamp_z_top + 1.0 {
+                max_r = max_r.max(hdia * 0.5);
+            }
+        }
+    }
+    Some(max_r + base_clearance.max(0.0))
+}
+
+/// True when point `(x, y)` at cutting depth `op_z_bot` is clear of EVERY active clamp body
+/// and protruding stud in `clamps`.
+fn point_clear_of_clamps_3d(
+    x: f64,
+    y: f64,
+    op_z_bot: f64,
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    clamps: &[&ClearncClampSpec],
+    base_clearance: f64,
+) -> bool {
+    for c in clamps {
+        if let Some(m) = effective_tool_clamp_margin(tool, tool_dia, op_z_bot, c.z_top_mm, base_clearance) {
+            if x >= c.x_min_mm - m
+                && x <= c.x_max_mm + m
+                && y >= c.y_min_mm - m
+                && y <= c.y_max_mm + m
+            {
+                return false;
+            }
+        }
+        if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = clamp_stud_keepout_box(c) {
+            if let Some(sm) = effective_tool_clamp_margin(tool, tool_dia, op_z_bot, sz_top, base_clearance) {
+                if x >= sx0 - sm && x <= sx1 + sm && y >= sy0 - sm && y <= sy1 + sm {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True when the entire 2D segment `(x0, y0) -> (x1, y1)` at height `seg_z` is clear of `clamps`.
+fn segment_clear_of_clamps_3d(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    seg_z: f64,
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    clamps: &[&ClearncClampSpec],
+    base_clearance: f64,
+) -> bool {
+    if clamps.is_empty() {
+        return true;
+    }
+    let dist = (x1 - x0).hypot(y1 - y0);
+    let steps = ((dist / 1.5).ceil() as usize).clamp(1, 300);
+    for i in 0..=steps {
+        let t = (i as f64) / (steps as f64);
+        let x = x0 + (x1 - x0) * t;
+        let y = y0 + (y1 - y0) * t;
+        if !point_clear_of_clamps_3d(x, y, seg_z, tool, tool_dia, clamps, base_clearance) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when an axis-aligned XY bounding box at depth `op_z_bot` overlaps any active clamp or stud.
+fn bbox_overlaps_clamps_3d(
     x0: f64,
     x1: f64,
     y0: f64,
     y1: f64,
-    margin: f64,
+    op_z_bot: f64,
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
     clamps: &[&ClearncClampSpec],
+    base_clearance: f64,
 ) -> bool {
-    clamps.iter().any(|c| {
-        x1 + margin >= c.x_min_mm
-            && x0 - margin <= c.x_max_mm
-            && y1 + margin >= c.y_min_mm
-            && y0 - margin <= c.y_max_mm
-    })
+    for c in clamps {
+        if let Some(m) = effective_tool_clamp_margin(tool, tool_dia, op_z_bot, c.z_top_mm, base_clearance) {
+            if x1 + m >= c.x_min_mm
+                && x0 - m <= c.x_max_mm
+                && y1 + m >= c.y_min_mm
+                && y0 - m <= c.y_max_mm
+            {
+                return true;
+            }
+        }
+        if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = clamp_stud_keepout_box(c) {
+            if let Some(sm) = effective_tool_clamp_margin(tool, tool_dia, op_z_bot, sz_top, base_clearance) {
+                if x1 + sm >= sx0 && x0 - sm <= sx1 && y1 + sm >= sy0 && y0 - sm <= sy1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
-/// True when a native splittable operation overlaps any clamp active in the current stage.
-/// Returning `true` causes `build_milling_clearnc_ast` to omit `stages: [...]` so ClearNC v0.27.1
-/// `distribute_multistage_program` automatically splits/routes the operation across stages with
-/// zero clamp collisions and full coverage.
+/// Maximum effective clamp Z top across a set of clamps (including protruding threaded studs).
+fn max_clamp_effective_z(clamps: &[&ClearncClampSpec]) -> Option<f64> {
+    clamps
+        .iter()
+        .map(|c| {
+            c.stud_z_top_mm
+                .filter(|v| v.is_finite())
+                .map_or(c.z_top_mm, |sz| sz.max(c.z_top_mm))
+        })
+        .reduce(f64::max)
+}
+
+/// Lift any horizontal `rapid` traverse in `moves` that lies at or below active clamp/stud height
+/// up to `safe_retract_z`, preventing low-Z rapid collisions across strap clamps in `sampled_surface`
+/// / `raw_toolpath` blocks.
+fn lift_sampled_moves_over_clamps(
+    moves: &[ClearncSampledMove],
+    clamps: &[&ClearncClampSpec],
+    retract_z: f64,
+) -> Vec<ClearncSampledMove> {
+    let Some(max_cz) = max_clamp_effective_z(clamps) else {
+        return moves.to_vec();
+    };
+    let safe_z = round4(retract_z.max(max_cz + 5.0));
+    let mut out: Vec<ClearncSampledMove> = Vec::with_capacity(moves.len() + 8);
+    let mut cur_x: Option<f64> = None;
+    let mut cur_y: Option<f64> = None;
+    let mut cur_z: f64 = safe_z;
+
+    for mv in moves {
+        if mv.kind == "dwell" {
+            out.push(mv.clone());
+            continue;
+        }
+        if mv.kind == "rapid" {
+            let horiz_dist = match (cur_x, cur_y) {
+                (Some(px), Some(py)) => (mv.x - px).hypot(mv.y - py),
+                _ => 0.0,
+            };
+            if horiz_dist > 0.05 && cur_z.min(mv.z) <= max_cz + 1.5 {
+                let (px, py) = (cur_x.unwrap_or(mv.x), cur_y.unwrap_or(mv.y));
+                if cur_z < safe_z - 0.1 {
+                    // Replace a trailing pure-vertical retract rapid at `(px, py)` directly with `safe_z`.
+                    let merged_prev = out.last_mut().is_some_and(|prev| {
+                        if prev.kind == "rapid"
+                            && (prev.x - px).hypot(prev.y - py) <= 1e-4
+                            && prev.z < safe_z - 0.1
+                        {
+                            prev.z = safe_z;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !merged_prev {
+                        out.push(ClearncSampledMove {
+                            kind: "rapid".to_string(),
+                            x: px,
+                            y: py,
+                            z: safe_z,
+                            feed_mm_min: None,
+                            i: None,
+                            j: None,
+                            dwell_s: None,
+                        });
+                    }
+                }
+                out.push(ClearncSampledMove {
+                    kind: "rapid".to_string(),
+                    x: mv.x,
+                    y: mv.y,
+                    z: safe_z,
+                    feed_mm_min: None,
+                    i: None,
+                    j: None,
+                    dwell_s: None,
+                });
+                if mv.z < safe_z - 0.1 {
+                    out.push(mv.clone());
+                }
+            } else {
+                out.push(mv.clone());
+            }
+            cur_x = Some(mv.x);
+            cur_y = Some(mv.y);
+            cur_z = mv.z;
+        } else {
+            out.push(mv.clone());
+            cur_x = Some(mv.x);
+            cur_y = Some(mv.y);
+            cur_z = mv.z;
+        }
+    }
+    out
+}
+
+/// Evaluate whether an entire `SampledSurface` / `raw_toolpath` move list is clear of `clamps`
+/// (matching ClearNC v0.28.0 `extract_3d_op_clearance_spec` + `is_3d_op_clear_in_stage`).
+fn sampled_moves_clear_of_clamps(
+    moves: &[ClearncSampledMove],
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    clamps: &[&ClearncClampSpec],
+    retract_z: f64,
+    base_clearance: f64,
+) -> bool {
+    if clamps.is_empty() {
+        return true;
+    }
+    let mut cur_x: Option<f64> = None;
+    let mut cur_y: Option<f64> = None;
+    let mut cur_z = retract_z;
+
+    for mv in moves {
+        if mv.kind == "dwell" {
+            continue;
+        }
+        let seg_z = cur_z.min(mv.z);
+        if let (Some(px), Some(py)) = (cur_x, cur_y) {
+            if !segment_clear_of_clamps_3d(
+                px,
+                py,
+                mv.x,
+                mv.y,
+                seg_z,
+                tool,
+                tool_dia,
+                clamps,
+                base_clearance,
+            ) {
+                return false;
+            }
+            // For circular arcs, also verify the arc midpoint stays clear of clamps.
+            if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+                if let (Some(i_off), Some(j_off)) = (mv.i, mv.j) {
+                    let cx = px + i_off;
+                    let cy = py + j_off;
+                    let r = i_off.hypot(j_off);
+                    if r > 1e-4 {
+                        let a0 = (py - cy).atan2(px - cx);
+                        let a1 = (mv.y - cy).atan2(mv.x - cx);
+                        let mut sweep = a1 - a0;
+                        if mv.kind == "arc_ccw" {
+                            if sweep <= 1e-6 {
+                                sweep += std::f64::consts::TAU;
+                            }
+                        } else if sweep >= -1e-6 {
+                            sweep -= std::f64::consts::TAU;
+                        }
+                        let samples = ((sweep.abs() * r / 2.0).ceil() as usize).clamp(2, 64);
+                        for k in 1..samples {
+                            let ang = a0 + sweep * (k as f64 / samples as f64);
+                            let ax = cx + r * ang.cos();
+                            let ay = cy + r * ang.sin();
+                            if !point_clear_of_clamps_3d(
+                                ax,
+                                ay,
+                                seg_z,
+                                tool,
+                                tool_dia,
+                                clamps,
+                                base_clearance,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !point_clear_of_clamps_3d(
+            mv.x,
+            mv.y,
+            mv.z,
+            tool,
+            tool_dia,
+            clamps,
+            base_clearance,
+        ) {
+            return false;
+        }
+        cur_x = Some(mv.x);
+        cur_y = Some(mv.y);
+        cur_z = mv.z;
+    }
+    true
+}
+
+/// Split a straight 2D line segment `p0 -> p1` at depth `seg_z` across Stage 1 and Stage 2 clamps
+/// with 100% coverage and a 2.5mm blend overlap where Stage 2 rejoins Stage 1.
+/// Returns `None` if ANY sample along `p0 -> p1` is blocked in BOTH Stage 1 and Stage 2.
+#[allow(clippy::too_many_arguments)]
+fn split_line_segment_across_stages(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    seg_z: f64,
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    stage1: &[&ClearncClampSpec],
+    stage2: &[&ClearncClampSpec],
+    base_clearance: f64,
+) -> Option<(Vec<([f64; 2], [f64; 2])>, Vec<([f64; 2], [f64; 2])>)> {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = dx.hypot(dy);
+    if len <= 1e-4 {
+        let c1 = point_clear_of_clamps_3d(p0[0], p0[1], seg_z, tool, tool_dia, stage1, base_clearance);
+        let c2 = point_clear_of_clamps_3d(p0[0], p0[1], seg_z, tool, tool_dia, stage2, base_clearance);
+        return if c1 {
+            Some((vec![(p0, p1)], Vec::new()))
+        } else if c2 {
+            Some((Vec::new(), vec![(p0, p1)]))
+        } else {
+            None
+        };
+    }
+
+    let n_bins = ((len / 0.5).ceil() as usize).clamp(32, 2000);
+    let ds = len / (n_bins as f64);
+    let mut s1_clear = vec![false; n_bins];
+    let mut s2_clear = vec![false; n_bins];
+
+    for i in 0..n_bins {
+        let t0 = (i as f64) / (n_bins as f64);
+        let t1 = ((i + 1) as f64) / (n_bins as f64);
+        let tm = 0.5 * (t0 + t1);
+        let check_bin = |clamps: &[&ClearncClampSpec]| -> bool {
+            for t in [t0, tm, t1] {
+                let x = p0[0] + dx * t;
+                let y = p0[1] + dy * t;
+                if !point_clear_of_clamps_3d(x, y, seg_z, tool, tool_dia, clamps, base_clearance) {
+                    return false;
+                }
+            }
+            true
+        };
+        s1_clear[i] = check_bin(stage1);
+        s2_clear[i] = check_bin(stage2);
+        if !s1_clear[i] && !s2_clear[i] {
+            return None;
+        }
+    }
+
+    // Assign uncovered clear bins to Stage 1 first, suppressing tiny isolated Stage 1 slivers
+    // (< 2.5mm) that Stage 2 already covers cleanly.
+    let mut s1_cut = s1_clear.clone();
+    let min_frag_bins = ((2.5 / ds).ceil() as usize).max(2);
+    let mut idx = 0;
+    while idx < n_bins {
+        if !s1_cut[idx] {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < n_bins && s1_cut[idx] {
+            idx += 1;
+        }
+        let end = idx;
+        if end - start < min_frag_bins && (start..end).all(|k| s2_clear[k]) {
+            for k in start..end {
+                s1_cut[k] = false;
+            }
+        }
+    }
+
+    // Stage 2 covers every bin not cut in Stage 1, plus a 2.5mm blend overlap into adjacent
+    // Stage-2-clear bins so there is zero uncut step at the handoff.
+    let mut s2_cut = vec![false; n_bins];
+    for i in 0..n_bins {
+        if !s1_cut[i] {
+            s2_cut[i] = true;
+        }
+    }
+    let ov_bins = ((2.5 / ds).ceil() as usize).min(n_bins / 4);
+    if ov_bins > 0 {
+        let orig_s2 = s2_cut.clone();
+        for i in 0..n_bins {
+            if !orig_s2[i] {
+                continue;
+            }
+            if i > 0 && !orig_s2[i - 1] {
+                for step in 1..=ov_bins {
+                    if i >= step && s2_clear[i - step] {
+                        s2_cut[i - step] = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if i + 1 < n_bins && !orig_s2[i + 1] {
+                for step in 1..=ov_bins {
+                    if i + step < n_bins && s2_clear[i + step] {
+                        s2_cut[i + step] = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let extract_runs = |mask: &[bool]| -> Vec<([f64; 2], [f64; 2])> {
+        let mut segs = Vec::new();
+        let mut i = 0;
+        while i < n_bins {
+            if !mask[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n_bins && mask[i] {
+                i += 1;
+            }
+            let end = i;
+            let t0 = (start as f64) / (n_bins as f64);
+            let t1 = (end as f64) / (n_bins as f64);
+            let a = [round4(p0[0] + dx * t0), round4(p0[1] + dy * t0)];
+            let b = [round4(p0[0] + dx * t1), round4(p0[1] + dy * t1)];
+            if (b[0] - a[0]).hypot(b[1] - a[1]) >= 0.05 {
+                segs.push((a, b));
+            }
+        }
+        segs
+    };
+
+    Some((extract_runs(&s1_cut), extract_runs(&s2_cut)))
+}
+
+/// Split a multi-stroke `SampledSurface` / `raw_toolpath` move sequence across Stage 1 and Stage 2
+/// when the monolithic sequence overlaps clamps in BOTH stages (e.g., full-edge stepped chamfers or
+/// multi-region roughing). Guarantees 100% cutting coverage and verifies each emitted stage sequence
+/// is strictly clear of its active clamps & studs; returns `None` if any cut is blocked in BOTH stages.
+#[allow(clippy::too_many_arguments)]
+fn split_sampled_moves_across_stages(
+    moves: &[ClearncSampledMove],
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    stage1: &[&ClearncClampSpec],
+    stage2: &[&ClearncClampSpec],
+    retract_z: f64,
+    clearance_z: f64,
+    default_feed: f64,
+    base_clearance: f64,
+) -> Option<(Vec<ClearncSampledMove>, Vec<ClearncSampledMove>)> {
+    // 1. Decompose `moves` into continuous cutting strokes bounded by rapid retracts.
+    struct Stroke {
+        entry_xy: [f64; 2],
+        approach_z: f64,
+        cuts: Vec<ClearncSampledMove>,
+    }
+
+    let mut strokes: Vec<Stroke> = Vec::new();
+    let mut cur_x: Option<f64> = None;
+    let mut cur_y: Option<f64> = None;
+    let mut cur_z: f64 = retract_z;
+    let mut active_stroke: Option<Stroke> = None;
+
+    for mv in moves {
+        if mv.kind == "rapid" {
+            if let Some(st) = active_stroke.take() {
+                if !st.cuts.is_empty() {
+                    strokes.push(st);
+                }
+            }
+            cur_x = Some(mv.x);
+            cur_y = Some(mv.y);
+            cur_z = mv.z;
+        } else {
+            let st = active_stroke.get_or_insert_with(|| Stroke {
+                entry_xy: [cur_x.unwrap_or(mv.x), cur_y.unwrap_or(mv.y)],
+                approach_z: cur_z.min(retract_z),
+                cuts: Vec::new(),
+            });
+            st.cuts.push(mv.clone());
+            if mv.kind != "dwell" {
+                cur_x = Some(mv.x);
+                cur_y = Some(mv.y);
+                cur_z = mv.z;
+            }
+        }
+    }
+    if let Some(st) = active_stroke.take() {
+        if !st.cuts.is_empty() {
+            strokes.push(st);
+        }
+    }
+    if strokes.is_empty() {
+        return None;
+    }
+
+    let wrap_stroke = |entry_xy: [f64; 2],
+                       approach_z: f64,
+                       cuts: &[ClearncSampledMove],
+                       out: &mut Vec<ClearncSampledMove>| {
+        let min_cut_z = cuts
+            .iter()
+            .filter(|c| c.kind != "dwell")
+            .map(|c| c.z)
+            .fold(0.0_f64, f64::min);
+        let default_app = (min_cut_z.max(0.0) + clearance_z.max(2.0)).min(retract_z);
+        let app_z = approach_z.min(default_app).clamp(clearance_z.max(1.0), retract_z);
+        out.push(ClearncSampledMove {
+            kind: "rapid".to_string(),
+            x: entry_xy[0],
+            y: entry_xy[1],
+            z: retract_z,
+            feed_mm_min: None,
+            i: None,
+            j: None,
+            dwell_s: None,
+        });
+        if app_z < retract_z - 0.1 {
+            out.push(ClearncSampledMove {
+                kind: "rapid".to_string(),
+                x: entry_xy[0],
+                y: entry_xy[1],
+                z: app_z,
+                feed_mm_min: None,
+                i: None,
+                j: None,
+                dwell_s: None,
+            });
+        }
+        let mut last_xy = entry_xy;
+        for c in cuts {
+            out.push(c.clone());
+            if c.kind != "dwell" {
+                last_xy = [c.x, c.y];
+            }
+        }
+        out.push(ClearncSampledMove {
+            kind: "rapid".to_string(),
+            x: last_xy[0],
+            y: last_xy[1],
+            z: retract_z,
+            feed_mm_min: None,
+            i: None,
+            j: None,
+            dwell_s: None,
+        });
+    };
+
+    let push_linear_chains = |segs: &[([f64; 2], [f64; 2], f64, f64)],
+                              approach_z: f64,
+                              out: &mut Vec<ClearncSampledMove>| {
+        // Merge contiguous segments at the same Z into connected strokes.
+        let mut i = 0;
+        while i < segs.len() {
+            let (start_xy, _, z0, f0) = segs[i];
+            let mut cuts = vec![
+                ClearncSampledMove {
+                    kind: "linear".to_string(),
+                    x: start_xy[0],
+                    y: start_xy[1],
+                    z: z0,
+                    feed_mm_min: Some(f0),
+                    i: None,
+                    j: None,
+                    dwell_s: None,
+                },
+                ClearncSampledMove {
+                    kind: "linear".to_string(),
+                    x: segs[i].1[0],
+                    y: segs[i].1[1],
+                    z: z0,
+                    feed_mm_min: Some(f0),
+                    i: None,
+                    j: None,
+                    dwell_s: None,
+                },
+            ];
+            let mut cur_end = segs[i].1;
+            let mut j = i + 1;
+            while j < segs.len() {
+                let (na, nb, nz, nf) = segs[j];
+                if (nz - z0).abs() <= 1e-3 && (na[0] - cur_end[0]).hypot(na[1] - cur_end[1]) <= 0.05
+                {
+                    cuts.push(ClearncSampledMove {
+                        kind: "linear".to_string(),
+                        x: nb[0],
+                        y: nb[1],
+                        z: nz,
+                        feed_mm_min: Some(nf),
+                        i: None,
+                        j: None,
+                        dwell_s: None,
+                    });
+                    cur_end = nb;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            wrap_stroke(start_xy, approach_z, &cuts, out);
+            i = j;
+        }
+    };
+
+    let mut s1_moves: Vec<ClearncSampledMove> = Vec::new();
+    let mut s2_moves: Vec<ClearncSampledMove> = Vec::new();
+
+    for st in &strokes {
+        let mut probe: Vec<ClearncSampledMove> = Vec::with_capacity(st.cuts.len() + 3);
+        wrap_stroke(st.entry_xy, st.approach_z, &st.cuts, &mut probe);
+
+        if sampled_moves_clear_of_clamps(&probe, tool, tool_dia, stage1, retract_z, base_clearance) {
+            s1_moves.extend(probe);
+            continue;
+        }
+        if sampled_moves_clear_of_clamps(&probe, tool, tool_dia, stage2, retract_z, base_clearance) {
+            s2_moves.extend(probe);
+            continue;
+        }
+
+        // Stroke straddles clamps in BOTH Stage 1 & Stage 2: split linear segments cleanly!
+        // Abort if any circular arc is present in a straddling stroke (never corrupt arc geometry).
+        if st.cuts.iter().any(|m| matches!(m.kind.as_str(), "arc_cw" | "arc_ccw")) {
+            return None;
+        }
+
+        let mut prev_xy = st.entry_xy;
+        let mut prev_z = st.approach_z;
+        let mut st_s1_segs: Vec<([f64; 2], [f64; 2], f64, f64)> = Vec::new();
+        let mut st_s2_segs: Vec<([f64; 2], [f64; 2], f64, f64)> = Vec::new();
+
+        for mv in &st.cuts {
+            if mv.kind == "dwell" {
+                continue;
+            }
+            let next_xy = [mv.x, mv.y];
+            let next_z = mv.z;
+            let horiz = (next_xy[0] - prev_xy[0]).hypot(next_xy[1] - prev_xy[1]);
+            if horiz > 1e-4 {
+                let seg_z = prev_z.min(next_z);
+                let feed = mv.feed_mm_min.unwrap_or(default_feed);
+                let (p1_segs, p2_segs) = split_line_segment_across_stages(
+                    prev_xy,
+                    next_xy,
+                    seg_z,
+                    tool,
+                    tool_dia,
+                    stage1,
+                    stage2,
+                    base_clearance,
+                )?;
+                for (a, b) in p1_segs {
+                    st_s1_segs.push((a, b, next_z, feed));
+                }
+                for (a, b) in p2_segs {
+                    st_s2_segs.push((a, b, next_z, feed));
+                }
+            }
+            prev_xy = next_xy;
+            prev_z = next_z;
+        }
+
+        push_linear_chains(&st_s1_segs, st.approach_z, &mut s1_moves);
+        push_linear_chains(&st_s2_segs, st.approach_z, &mut s2_moves);
+    }
+
+    // Final safety proof: both resulting stage move lists must be 100% clear of their own clamps!
+    if !s1_moves.is_empty()
+        && !sampled_moves_clear_of_clamps(&s1_moves, tool, tool_dia, stage1, retract_z, base_clearance)
+    {
+        return None;
+    }
+    if !s2_moves.is_empty()
+        && !sampled_moves_clear_of_clamps(&s2_moves, tool, tool_dia, stage2, retract_z, base_clearance)
+    {
+        return None;
+    }
+    if s1_moves.is_empty() && s2_moves.is_empty() {
+        return None;
+    }
+    Some((s1_moves, s2_moves))
+}
+
+/// True when an operation overlaps any clamp (body or protruding stud) active in the current stage.
+/// Returning `true` causes `build_milling_clearnc_ast` to omit `stages: [...]` (or route/split)
+/// so ClearNC's `distribute_multistage_program` automatically splits/routes the operation across
+/// stages with zero clamp collisions and full coverage.
 fn op_overlaps_stage_clamps(
     op: &ClearncMillingOp,
+    tool: Option<&ClearncMillToolSpec>,
     tool_dia: f64,
     active_clamps: &[&ClearncClampSpec],
     stock_size_mm: [f64; 3],
+    retract_z: f64,
 ) -> bool {
     if active_clamps.is_empty() {
         return false;
     }
-    let margin = tool_dia * 0.5 + 2.0;
+    let clear_mm = DEFAULT_STAGE_CLAMP_CLEARANCE_MM + CLAMP_CLEARANCE_SAFETY_PAD_MM;
+    let margin = tool_dia * 0.5 + clear_mm;
     match op {
-        ClearncMillingOp::FaceMill { boundary, .. } => {
+        ClearncMillingOp::FaceMill {
+            boundary, z_end, ..
+        } => {
             if let Some(verts) = boundary {
                 if let Some((x0, x1, y0, y1)) = contour_bounds_xy(verts) {
-                    return bbox_overlaps_clamps(x0, x1, y0, y1, margin, active_clamps);
+                    return bbox_overlaps_clamps_3d(
+                        x0, x1, y0, y1, *z_end, tool, tool_dia, active_clamps, clear_mm,
+                    );
                 }
             }
             let hx = stock_size_mm[0] * 0.5;
             let hy = stock_size_mm[1] * 0.5;
-            bbox_overlaps_clamps(-hx, hx, -hy, hy, margin, active_clamps)
+            bbox_overlaps_clamps_3d(
+                -hx, hx, -hy, hy, *z_end, tool, tool_dia, active_clamps, clear_mm,
+            )
         }
-        ClearncMillingOp::PolygonProfile { contour, .. }
-        | ClearncMillingOp::EdgeBreak { contour, .. }
-        | ClearncMillingOp::PolygonPocket { contour, .. } => {
+        ClearncMillingOp::PolygonProfile { contour, z_end, .. }
+        | ClearncMillingOp::PolygonPocket { contour, z_end, .. } => {
             contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
-                bbox_overlaps_clamps(x0, x1, y0, y1, margin, active_clamps)
+                bbox_overlaps_clamps_3d(
+                    x0, x1, y0, y1, *z_end, tool, tool_dia, active_clamps, clear_mm,
+                )
             })
+        }
+        ClearncMillingOp::EdgeBreak {
+            contour,
+            path_line,
+            z_top,
+            size_mm,
+            tip_offset_mm,
+            ..
+        } => {
+            let z_bot = *z_top - (*size_mm + tip_offset_mm.unwrap_or(0.5));
+            if let Some((a, b)) = *path_line {
+                !segment_clear_of_clamps_3d(
+                    a[0], a[1], b[0], b[1], z_bot, tool, tool_dia, active_clamps, clear_mm,
+                )
+            } else {
+                contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
+                    bbox_overlaps_clamps_3d(
+                        x0, x1, y0, y1, z_bot, tool, tool_dia, active_clamps, clear_mm,
+                    )
+                })
+            }
+        }
+        ClearncMillingOp::LevelRough {
+            boundary, z_end, ..
+        }
+        | ClearncMillingOp::SurfaceFinish {
+            boundary, z_end, ..
+        } => {
+            if let Some(verts) = boundary {
+                if let Some((x0, x1, y0, y1)) = contour_bounds_xy(verts) {
+                    return bbox_overlaps_clamps_3d(
+                        x0, x1, y0, y1, *z_end, tool, tool_dia, active_clamps, clear_mm,
+                    );
+                }
+            }
+            let hx = stock_size_mm[0] * 0.5;
+            let hy = stock_size_mm[1] * 0.5;
+            bbox_overlaps_clamps_3d(
+                -hx, hx, -hy, hy, *z_end, tool, tool_dia, active_clamps, clear_mm,
+            )
+        }
+        ClearncMillingOp::SampledSurface { moves, .. } => {
+            !sampled_moves_clear_of_clamps(moves, tool, tool_dia, active_clamps, retract_z, clear_mm)
         }
         ClearncMillingOp::Slot {
             start_xy,
             end_xy,
             contour,
             width_mm,
+            z_end,
             ..
         } => {
-            let slot_margin = width_mm.unwrap_or(tool_dia) * 0.5 + 2.0;
+            let slot_dia = width_mm.unwrap_or(tool_dia).max(tool_dia);
             if let (Some(p0), Some(p1)) = (*start_xy, *end_xy) {
-                bbox_overlaps_clamps(
+                bbox_overlaps_clamps_3d(
                     p0[0].min(p1[0]),
                     p0[0].max(p1[0]),
                     p0[1].min(p1[1]),
                     p0[1].max(p1[1]),
-                    slot_margin,
+                    *z_end,
+                    tool,
+                    slot_dia,
                     active_clamps,
+                    clear_mm,
                 )
             } else if let Some(verts) = contour {
                 contour_bounds_xy(verts).is_some_and(|(x0, x1, y0, y1)| {
-                    bbox_overlaps_clamps(x0, x1, y0, y1, slot_margin, active_clamps)
+                    bbox_overlaps_clamps_3d(
+                        x0, x1, y0, y1, *z_end, tool, slot_dia, active_clamps, clear_mm,
+                    )
                 })
             } else {
                 false
             }
         }
-        ClearncMillingOp::DrillCycle { points, .. }
-        | ClearncMillingOp::ThreadMill { points, .. } => points
-            .iter()
-            .any(|&pt| !point_clear_of_clamps(pt, margin, active_clamps)),
-        ClearncMillingOp::CircleMill { points, dia_mm, .. } => {
-            let r_margin = dia_mm * 0.5 + 2.0;
-            points
-                .iter()
-                .any(|&pt| !point_clear_of_clamps(pt, r_margin, active_clamps))
+        ClearncMillingOp::DrillCycle { points, z_end, .. } => points.iter().any(|&pt| {
+            !point_clear_of_clamps_3d(pt[0], pt[1], *z_end, tool, tool_dia, active_clamps, clear_mm)
+        }),
+        ClearncMillingOp::ThreadMill {
+            points,
+            z_start,
+            depth_mm,
+            ..
+        } => {
+            let z_bot = *z_start - depth_mm.abs();
+            points.iter().any(|&pt| {
+                !point_clear_of_clamps_3d(pt[0], pt[1], z_bot, tool, tool_dia, active_clamps, clear_mm)
+            })
         }
-        _ => false,
+        ClearncMillingOp::CircleMill {
+            points,
+            dia_mm,
+            z_end,
+            ..
+        } => {
+            let eff_dia = dia_mm.max(tool_dia);
+            points.iter().any(|&pt| {
+                !point_clear_of_clamps_3d(
+                    pt[0], pt[1], *z_end, tool, eff_dia, active_clamps, clear_mm,
+                ) || !point_clear_of_clamps(pt, eff_dia * 0.5 + 2.0, active_clamps)
+            })
+        }
+        _ => {
+            let _ = margin;
+            false
+        }
     }
 }
 
@@ -3807,7 +4643,32 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 } else {
                     &stage2_clamps
                 };
-                if !op_overlaps_stage_clamps(op_ref, tool_dia, active_clamps, setup.stock_size_mm) {
+                let op_tool_key = match op_ref {
+                    ClearncMillingOp::FaceMill { tool, .. }
+                    | ClearncMillingOp::PolygonPocket { tool, .. }
+                    | ClearncMillingOp::RestPocket { tool, .. }
+                    | ClearncMillingOp::ThreadMill { tool, .. }
+                    | ClearncMillingOp::PolygonProfile { tool, .. }
+                    | ClearncMillingOp::Slot { tool, .. }
+                    | ClearncMillingOp::DrillCycle { tool, .. }
+                    | ClearncMillingOp::CircleMill { tool, .. }
+                    | ClearncMillingOp::EdgeBreak { tool, .. }
+                    | ClearncMillingOp::TSlot { tool, .. }
+                    | ClearncMillingOp::Engrave { tool, .. }
+                    | ClearncMillingOp::LevelRough { tool, .. }
+                    | ClearncMillingOp::SurfaceFinish { tool, .. }
+                    | ClearncMillingOp::SampledSurface { tool, .. } => Some(tool.as_str()),
+                    ClearncMillingOp::ClampSwap { .. } => None,
+                };
+                let tool_spec = op_tool_key.and_then(|k| plan.tools.iter().find(|t| t.key == k));
+                if !op_overlaps_stage_clamps(
+                    op_ref,
+                    tool_spec,
+                    tool_dia,
+                    active_clamps,
+                    setup.stock_size_mm,
+                    setup.safety.retract_z_mm,
+                ) {
                     ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
                 }
             };
@@ -4800,9 +5661,152 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         size_mm,
                         floor_z_mm,
                         tip_offset_mm,
+                        path_line,
                         coolant,
                         ..
                     } => {
+                        let eb_tool_spec = plan.tools.iter().find(|t| t.key == *tool);
+                        let eb_dia = eb_tool_spec.map(|t| t.dia_mm).unwrap_or(10.0);
+                        if let Some((p0, p1)) = *path_line {
+                            let emit_open_eb = |sb: &mut clearnc::builder::SetupBuilder,
+                                                title: String,
+                                                a: [f64; 2],
+                                                b: [f64; 2],
+                                                stage_opt: Option<usize>| {
+                                sb.step(title, None, |st| {
+                                    st.op("edge_break", |ob| {
+                                        ob.tool(tool)
+                                            .field(
+                                                "path",
+                                                expr::line_path(
+                                                    (round4(a[0]), round4(a[1])),
+                                                    (round4(b[0]), round4(b[1])),
+                                                ),
+                                            )
+                                            .field("side", expr::ident(side))
+                                            .field("z_face", expr::mm(*z_top))
+                                            .field("size", expr::mm(*size_mm));
+                                        if let Some(fz) = floor_z_mm.filter(|v| v.is_finite()) {
+                                            ob.field("floor_z", expr::mm(round4(fz)));
+                                        }
+                                        if let Some(to) = tip_offset_mm.filter(|&v| v >= 0.0) {
+                                            ob.field("tip_offset", expr::mm(round3(to)));
+                                        }
+                                        if !delegate {
+                                            ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
+                                        }
+                                        emit_coolant(ob, coolant);
+                                        if let Some(stg) = stage_opt {
+                                            ob.field(
+                                                "stages",
+                                                expr::list(vec![expr::str(format!("Stage {stg}"))]),
+                                            );
+                                        }
+                                    });
+                                });
+                            };
+                            if !use_multi_stage {
+                                emit_open_eb(
+                                    sb,
+                                    format!("S{n} - Edge Break ({side})"),
+                                    p0,
+                                    p1,
+                                    None,
+                                );
+                            } else {
+                                let eb_z_bot = *z_top - (*size_mm + tip_offset_mm.unwrap_or(0.5));
+                                let clear_mm =
+                                    DEFAULT_STAGE_CLAMP_CLEARANCE_MM + CLAMP_CLEARANCE_SAFETY_PAD_MM;
+                                let clear_s1 = segment_clear_of_clamps_3d(
+                                    p0[0],
+                                    p0[1],
+                                    p1[0],
+                                    p1[1],
+                                    eb_z_bot,
+                                    eb_tool_spec,
+                                    eb_dia,
+                                    &stage1_clamps,
+                                    clear_mm,
+                                );
+                                let clear_s2 = segment_clear_of_clamps_3d(
+                                    p0[0],
+                                    p0[1],
+                                    p1[0],
+                                    p1[1],
+                                    eb_z_bot,
+                                    eb_tool_spec,
+                                    eb_dia,
+                                    &stage2_clamps,
+                                    clear_mm,
+                                );
+                                if clear_s1 && (current_stage <= 1 || !clear_s2) {
+                                    emit_open_eb(
+                                        sb,
+                                        format!("S{n} - Edge Break ({side})"),
+                                        p0,
+                                        p1,
+                                        Some(1),
+                                    );
+                                } else if clear_s2 {
+                                    emit_open_eb(
+                                        sb,
+                                        format!("S{n} - Edge Break ({side})"),
+                                        p0,
+                                        p1,
+                                        Some(2),
+                                    );
+                                } else if let Some((s1_segs, s2_segs)) =
+                                    split_line_segment_across_stages(
+                                        p0,
+                                        p1,
+                                        eb_z_bot,
+                                        eb_tool_spec,
+                                        eb_dia,
+                                        &stage1_clamps,
+                                        &stage2_clamps,
+                                        clear_mm,
+                                    )
+                                {
+                                    for (idx, (a, b)) in s1_segs.into_iter().enumerate() {
+                                        let suffix = if idx == 0 {
+                                            "Stage 1".to_string()
+                                        } else {
+                                            format!("Stage 1.{idx}")
+                                        };
+                                        emit_open_eb(
+                                            sb,
+                                            format!("S{n} - Edge Break ({side}, {suffix})"),
+                                            a,
+                                            b,
+                                            Some(1),
+                                        );
+                                    }
+                                    for (idx, (a, b)) in s2_segs.into_iter().enumerate() {
+                                        let suffix = if idx == 0 {
+                                            "Stage 2".to_string()
+                                        } else {
+                                            format!("Stage 2.{idx}")
+                                        };
+                                        emit_open_eb(
+                                            sb,
+                                            format!("S{n} - Edge Break ({side}, {suffix})"),
+                                            a,
+                                            b,
+                                            Some(2),
+                                        );
+                                    }
+                                } else {
+                                    emit_open_eb(
+                                        sb,
+                                        format!("S{n} - Edge Break ({side})"),
+                                        p0,
+                                        p1,
+                                        Some(current_stage),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         let (cname, multi_cnames) = match action {
                             crate::clearnc_compact::CompactOpAction::EmitNormal { contour_name, .. } => {
                                 (contour_name.clone().unwrap_or_default(), Vec::new())
@@ -4839,12 +5843,6 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
                             }
                             emit_coolant(ob, coolant);
-                            let eb_dia = plan
-                                .tools
-                                .iter()
-                                .find(|t| t.key == *tool)
-                                .map(|t| t.dia_mm)
-                                .unwrap_or(10.0);
                             maybe_attach_stage_for_op(ob, current_stage, op, eb_dia);
                         };
                         if let crate::clearnc_compact::CompactOpAction::EmitPatternApply {
@@ -5045,7 +6043,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         emit_open_sides_field(ob, os);
                                     }
                                 }
-                                maybe_attach_stage(ob, current_stage);
+                                maybe_attach_stage_for_op(ob, current_stage, op, dia);
                             });
                         });
                     }
@@ -5096,7 +6094,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                     ob.speed_rpm(*rpm as f64).feed_mm_min(*feed_mm_min);
                                 }
                                 emit_coolant(ob, coolant);
-                                maybe_attach_stage(ob, current_stage);
+                                maybe_attach_stage_for_op(ob, current_stage, op, dia);
                             });
                         });
                     }
@@ -5110,92 +6108,214 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         moves,
                         coolant,
                     } => {
-                        let mut raw_moves: Vec<RawMove> = Vec::with_capacity(moves.len() + 2);
-                        if let Some(first_xy) = moves.iter().find(|m| m.kind != "dwell") {
-                            raw_moves.push(RawMove::Rapid {
-                                x: Some(first_xy.x),
-                                y: Some(first_xy.y),
-                                z: Some(setup.safety.retract_z_mm),
-                            });
-                        }
-                        for mv in moves {
-                            match mv.kind.as_str() {
-                                "rapid" => raw_moves.push(RawMove::Rapid {
-                                    x: Some(mv.x),
-                                    y: Some(mv.y),
-                                    z: Some(mv.z),
-                                }),
-                                "arc_cw" => raw_moves.push(RawMove::ArcCw {
-                                    x: mv.x,
-                                    y: mv.y,
-                                    z: Some(mv.z),
-                                    i: mv.i,
-                                    j: mv.j,
-                                    r: None,
-                                    feed: mv.feed_mm_min,
-                                }),
-                                "arc_ccw" => raw_moves.push(RawMove::ArcCcw {
-                                    x: mv.x,
-                                    y: mv.y,
-                                    z: Some(mv.z),
-                                    i: mv.i,
-                                    j: mv.j,
-                                    r: None,
-                                    feed: mv.feed_mm_min,
-                                }),
-                                "dwell" => raw_moves.push(RawMove::Dwell {
-                                    seconds: mv.dwell_s.unwrap_or(0.25),
-                                }),
-                                _ => raw_moves.push(RawMove::Linear {
-                                    x: Some(mv.x),
-                                    y: Some(mv.y),
-                                    z: Some(mv.z),
-                                    feed: mv.feed_mm_min,
-                                }),
-                            }
-                        }
-                        raw_moves.push(RawMove::Rapid {
-                            x: None,
-                            y: None,
-                            z: Some(setup.safety.retract_z_mm),
+                        let ss_tool_spec = plan.tools.iter().find(|t| t.key == *tool);
+                        let ss_dia = ss_tool_spec.map(|t| t.dia_mm).unwrap_or(10.0);
+                        let allow_sampled_surface = ss_tool_spec.is_none_or(|t| {
+                            matches!(
+                                t.clearnc_type.as_str(),
+                                "ball_end_mill" | "flat_end_mill" | "bull_nose_end_mill"
+                            )
                         });
-                        let allow_sampled_surface = plan
-                            .tools
-                            .iter()
-                            .find(|t| t.key == *tool)
-                            .is_none_or(|t| {
-                                matches!(
-                                    t.clearnc_type.as_str(),
-                                    "ball_end_mill" | "flat_end_mill" | "bull_nose_end_mill"
-                                )
-                            });
-                        sb.step(format!("S{n} - {label}"), None, |st| {
-                            if allow_sampled_surface {
-                                st.sampled_surface(tool, &raw_moves, |ob| {
-                                    ob.z_top(*z_max)
-                                        .z_bottom(*z_min)
-                                        .retract_z(setup.safety.retract_z_mm)
-                                        .speed_rpm(*rpm as f64)
-                                        .feed_mm_min(*feed_mm_min);
-                                    emit_coolant(ob, coolant);
-                                    maybe_attach_stage(ob, current_stage);
+                        let all_clamp_refs: Vec<&ClearncClampSpec> =
+                            setup.workholding.clamps.iter().collect();
+                        let lifted_moves = if all_clamp_refs.is_empty() {
+                            moves.clone()
+                        } else {
+                            lift_sampled_moves_over_clamps(
+                                moves,
+                                &all_clamp_refs,
+                                setup.safety.retract_z_mm,
+                            )
+                        };
+                        let emit_sampled_step = |sb: &mut clearnc::builder::SetupBuilder,
+                                                 step_title: String,
+                                                 step_moves: &[ClearncSampledMove],
+                                                 stage_opt: Option<usize>| {
+                            let mut raw_moves: Vec<RawMove> =
+                                Vec::with_capacity(step_moves.len() + 2);
+                            if let Some(first_xy) = step_moves.iter().find(|m| m.kind != "dwell") {
+                                let already_at_retract = first_xy.kind == "rapid"
+                                    && (first_xy.z - setup.safety.retract_z_mm).abs() <= 0.1;
+                                if !already_at_retract {
+                                    raw_moves.push(RawMove::Rapid {
+                                        x: Some(first_xy.x),
+                                        y: Some(first_xy.y),
+                                        z: Some(setup.safety.retract_z_mm),
+                                    });
+                                }
+                            }
+                            for mv in step_moves {
+                                match mv.kind.as_str() {
+                                    "rapid" => raw_moves.push(RawMove::Rapid {
+                                        x: Some(mv.x),
+                                        y: Some(mv.y),
+                                        z: Some(mv.z),
+                                    }),
+                                    "arc_cw" => raw_moves.push(RawMove::ArcCw {
+                                        x: mv.x,
+                                        y: mv.y,
+                                        z: Some(mv.z),
+                                        i: mv.i,
+                                        j: mv.j,
+                                        r: None,
+                                        feed: mv.feed_mm_min,
+                                    }),
+                                    "arc_ccw" => raw_moves.push(RawMove::ArcCcw {
+                                        x: mv.x,
+                                        y: mv.y,
+                                        z: Some(mv.z),
+                                        i: mv.i,
+                                        j: mv.j,
+                                        r: None,
+                                        feed: mv.feed_mm_min,
+                                    }),
+                                    "dwell" => raw_moves.push(RawMove::Dwell {
+                                        seconds: mv.dwell_s.unwrap_or(0.25),
+                                    }),
+                                    _ => raw_moves.push(RawMove::Linear {
+                                        x: Some(mv.x),
+                                        y: Some(mv.y),
+                                        z: Some(mv.z),
+                                        feed: mv.feed_mm_min,
+                                    }),
+                                }
+                            }
+                            let ends_at_retract = step_moves
+                                .iter()
+                                .rev()
+                                .find(|m| m.kind != "dwell")
+                                .is_some_and(|m| {
+                                    m.kind == "rapid"
+                                        && (m.z - setup.safety.retract_z_mm).abs() <= 0.1
                                 });
+                            if !ends_at_retract {
+                                raw_moves.push(RawMove::Rapid {
+                                    x: None,
+                                    y: None,
+                                    z: Some(setup.safety.retract_z_mm),
+                                });
+                            }
+                            sb.step(step_title, None, |st| {
+                                if allow_sampled_surface {
+                                    st.sampled_surface(tool, &raw_moves, |ob| {
+                                        ob.z_top(*z_max)
+                                            .z_bottom(*z_min)
+                                            .retract_z(setup.safety.retract_z_mm)
+                                            .speed_rpm(*rpm as f64)
+                                            .feed_mm_min(*feed_mm_min);
+                                        emit_coolant(ob, coolant);
+                                        if let Some(stg) = stage_opt {
+                                            ob.field(
+                                                "stages",
+                                                expr::list(vec![expr::str(format!("Stage {stg}"))]),
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    let move_exprs =
+                                        raw_moves.iter().map(RawMove::to_expr).collect();
+                                    st.op("raw_toolpath", |ob| {
+                                        ob.tool(tool)
+                                            .z_top(*z_max)
+                                            .z_bottom(*z_min)
+                                            .retract_z(setup.safety.retract_z_mm)
+                                            .speed_rpm(*rpm as f64)
+                                            .feed_mm_min(*feed_mm_min);
+                                        emit_coolant(ob, coolant);
+                                        ob.field("moves", clearnc::expr::list(move_exprs));
+                                        if let Some(stg) = stage_opt {
+                                            ob.field(
+                                                "stages",
+                                                expr::list(vec![expr::str(format!("Stage {stg}"))]),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        };
+
+                        if !use_multi_stage {
+                            emit_sampled_step(sb, format!("S{n} - {label}"), &lifted_moves, None);
+                        } else {
+                            let clear_mm =
+                                DEFAULT_STAGE_CLAMP_CLEARANCE_MM + CLAMP_CLEARANCE_SAFETY_PAD_MM;
+                            let clear_s1 = sampled_moves_clear_of_clamps(
+                                &lifted_moves,
+                                ss_tool_spec,
+                                ss_dia,
+                                &stage1_clamps,
+                                setup.safety.retract_z_mm,
+                                clear_mm,
+                            );
+                            let clear_s2 = sampled_moves_clear_of_clamps(
+                                &lifted_moves,
+                                ss_tool_spec,
+                                ss_dia,
+                                &stage2_clamps,
+                                setup.safety.retract_z_mm,
+                                clear_mm,
+                            );
+                            if clear_s1 && clear_s2 {
+                                // Clear in both stages: omit `stages:` so ClearNC honors face-mill
+                                // stage dependencies while preferring Stage 1 when top face is ready.
+                                emit_sampled_step(
+                                    sb,
+                                    format!("S{n} - {label}"),
+                                    &lifted_moves,
+                                    None,
+                                );
+                            } else if clear_s1 {
+                                emit_sampled_step(
+                                    sb,
+                                    format!("S{n} - {label}"),
+                                    &lifted_moves,
+                                    Some(1),
+                                );
+                            } else if clear_s2 {
+                                emit_sampled_step(
+                                    sb,
+                                    format!("S{n} - {label}"),
+                                    &lifted_moves,
+                                    Some(2),
+                                );
+                            } else if let Some((s1_mvs, s2_mvs)) = split_sampled_moves_across_stages(
+                                &lifted_moves,
+                                ss_tool_spec,
+                                ss_dia,
+                                &stage1_clamps,
+                                &stage2_clamps,
+                                setup.safety.retract_z_mm,
+                                setup.safety.clearance_z_mm,
+                                *feed_mm_min,
+                                clear_mm,
+                            ) {
+                                if !s1_mvs.is_empty() {
+                                    emit_sampled_step(
+                                        sb,
+                                        format!("S{n} - {label} (Stage 1)"),
+                                        &s1_mvs,
+                                        Some(1),
+                                    );
+                                }
+                                if !s2_mvs.is_empty() {
+                                    emit_sampled_step(
+                                        sb,
+                                        format!("S{n} - {label} (Stage 2)"),
+                                        &s2_mvs,
+                                        Some(2),
+                                    );
+                                }
                             } else {
-                                let move_exprs =
-                                    raw_moves.iter().map(RawMove::to_expr).collect();
-                                st.op("raw_toolpath", |ob| {
-                                    ob.tool(tool)
-                                        .z_top(*z_max)
-                                        .z_bottom(*z_min)
-                                        .retract_z(setup.safety.retract_z_mm)
-                                        .speed_rpm(*rpm as f64)
-                                        .feed_mm_min(*feed_mm_min);
-                                    emit_coolant(ob, coolant);
-                                    ob.field("moves", clearnc::expr::list(move_exprs));
-                                    maybe_attach_stage(ob, current_stage);
-                                });
+                                // Genuinely blocked in both stages: omit `stages:` so ClearNC
+                                // validates all stages honestly and surfaces `CNC-M17`.
+                                emit_sampled_step(
+                                    sb,
+                                    format!("S{n} - {label}"),
+                                    &lifted_moves,
+                                    None,
+                                );
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -5550,7 +6670,23 @@ fn lower_toolpath_to_ops(
             })
             .and_then(num_f64)
             .filter(|&v| v >= 0.0);
+        let bridge_uniform_match = if explicit_boundary.is_none()
+            && level_rough_has_uniform_xy_footprint(&moves, tool.dia_mm)
+        {
+            match_mfg_bridge_contour(
+                ctx,
+                &moves,
+                &["pocket", "open_slot", "through_cutout"],
+                tool.dia_mm,
+                z_start,
+                z_end,
+                true,
+            )
+        } else {
+            None
+        };
         let wants_native = explicit_boundary.is_some()
+            || bridge_uniform_match.is_some()
             || explicit_leave.is_some()
             || params.and_then(|p| p.get("native")).and_then(Value::as_bool) == Some(true)
             || params.and_then(|p| p.get("tools")).is_some();
@@ -5558,11 +6694,12 @@ fn lower_toolpath_to_ops(
             && total_cut_depth <= eff_reach + 1e-3
             && matches!(
                 tool.clearnc_type.as_str(),
-                "flat_end_mill" | "bull_nose_end_mill" | "ball_end_mill"
+                "flat_end_mill" | "roughing_end_mill" | "bull_nose_end_mill" | "ball_end_mill"
             )
         {
             let matched = explicit_boundary
                 .map(|b| (b, explicit_islands))
+                .or(bridge_uniform_match)
                 .or_else(|| {
                     match_mfg_bridge_contour(
                         ctx,
@@ -5653,14 +6790,40 @@ fn lower_toolpath_to_ops(
                 }
                 _ => raw_open_sides,
             };
-            // When an open-sided single-band `level_rough` has an explicit CAD waste boundary
-            // (e.g. ±X open L-bracket / sloped-gusset cavity or open stock around a raised boss),
-            // lower to native `pocket` (`open_sides`) so ClearNC overhangs open stock edges cleanly,
-            // emits analytical CAD events for Op 1 -> Op 2 carry-over, and leaves zero corner slivers.
-            if explicit_leave.is_none()
-                && open_sides.is_some()
-                && (!clearnc_op_supports_field("level_rough", "open_sides") || !islands.is_empty())
-            {
+            // Lower `level_rough` with an explicit/matched CAD boundary to native `pocket` whenever:
+            // 1) `open_sides` is present (ClearNC v0.28.0 `pocket` natively overhangs open stock edges
+            //    and emits analytical CAD events for Op 1 -> Op 2 carry-over, whereas `level_rough`
+            //    always insets inside the boundary), OR
+            // 2) multi-stage strap clamps are active (ClearNC v0.28.0 `pocket` natively splits across
+            //    Stage 1 & Stage 2 via `plan_pocket_stages`, whereas `level_rough` is atomic/unsplittable!).
+            let has_multistage_clamps = ctx.workholding.clamps.iter().any(|c| c.clamping_stage >= 2);
+            let boundary_overlaps_clamps = has_multistage_clamps
+                && boundary.as_ref().is_some_and(|b| {
+                    let s1: Vec<&ClearncClampSpec> = ctx
+                        .workholding
+                        .clamps
+                        .iter()
+                        .filter(|c| c.clamping_stage <= 1)
+                        .collect();
+                    contour_bounds_xy(b).is_some_and(|(x0, x1, y0, y1)| {
+                        bbox_overlaps_clamps_3d(
+                            x0,
+                            x1,
+                            y0,
+                            y1,
+                            z_end,
+                            Some(tool),
+                            tool.dia_mm,
+                            &s1,
+                            DEFAULT_STAGE_CLAMP_CLEARANCE_MM + CLAMP_CLEARANCE_SAFETY_PAD_MM,
+                        )
+                    })
+                });
+            let promote_to_pocket = boundary.is_some()
+                && ((explicit_leave.is_none()
+                    && (open_sides.is_some() || !islands.is_empty() || has_multistage_clamps))
+                    || boundary_overlaps_clamps);
+            if promote_to_pocket {
                 if let Some(contour) = boundary {
                     return vec![ClearncMillingOp::PolygonPocket {
                         tool: tool.key.clone(),
@@ -5679,8 +6842,8 @@ fn lower_toolpath_to_ops(
                         islands,
                         strategy,
                         open_sides,
-                        leave_wall_mm: None,
-                        leave_floor_mm: None,
+                        leave_wall_mm: explicit_leave.map(round3),
+                        leave_floor_mm: explicit_leave.map(round3),
                         micro_lift_mm: None,
                         max_engagement_pct: None,
                         chip_thinning: None,
@@ -6108,8 +7271,8 @@ fn lower_toolpath_to_ops(
         return make_sampled(op_type, moves);
     }
 
-    // 8. Edge break (single-pass chamfer/round on verified CAD edge_break or contour -> native ClearNC `edge_break`;
-    //    multi-pass stepped chamfers or unmatched contours -> lossless `SampledSurface`).
+    // 8. Edge break (single-pass closed or open/straight chamfer/round -> native ClearNC `edge_break`;
+    //    multi-pass stepped chamfers or curved/unmatched contours -> lossless `SampledSurface`).
     if op_lower.contains("edge_break")
         || op_lower.contains("chamfer")
         || op_lower.contains("corner_round")
@@ -6119,7 +7282,7 @@ fn lower_toolpath_to_ops(
             "chamfer_mill" | "spot_drill" | "corner_rounding_mill"
         ) && z_levels.len() <= 1
         {
-            if let Some(eb_op) = try_lower_edge_break(
+            if let Some(eb_ops) = try_lower_edge_break(
                 tp,
                 tool,
                 rpm,
@@ -6131,7 +7294,7 @@ fn lower_toolpath_to_ops(
                 &coolant,
                 op_lower.contains("corner_round"),
             ) {
-                return vec![eb_op];
+                return eb_ops;
             }
         }
         return make_sampled(op_type, moves);
@@ -9760,9 +10923,155 @@ fn match_mfg_bridge_contour_for_edge_break(
     best.map(|(_, c)| c)
 }
 
+/// True when all cutting Z levels of a `level_rough` toolpath share a single uniform 2D XY
+/// bounding footprint (within `tool_dia + 2.0mm`), confirming it is safe to match against a
+/// single prismatic B-Rep contour without losing stepped multi-tier geometry.
+fn level_rough_has_uniform_xy_footprint(moves: &[ClearncSampledMove], tool_dia_mm: f64) -> bool {
+    let mut per_z: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
+    for m in moves {
+        if m.kind == "rapid" || m.kind == "dwell" {
+            continue;
+        }
+        let zk = (m.z * 100.0).round() as i64;
+        let e = per_z
+            .entry(zk)
+            .or_insert((f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY));
+        e.0 = e.0.min(m.x);
+        e.1 = e.1.max(m.x);
+        e.2 = e.2.min(m.y);
+        e.3 = e.3.max(m.y);
+    }
+    if per_z.is_empty() {
+        return false;
+    }
+    let tol = tool_dia_mm + 2.0;
+    let mut iter = per_z.values();
+    let &(x0, x1, y0, y1) = iter.next().unwrap();
+    iter.all(|&(ax0, ax1, ay0, ay1)| {
+        (ax0 - x0).abs() <= tol
+            && (ax1 - x1).abs() <= tol
+            && (ay0 - y0).abs() <= tol
+            && (ay1 - y1).abs() <= tol
+    })
+}
+
+/// Extract exact straight tool-centerline segments `(a, b)` from a single-pass open `edge_break`
+/// toolpath at cutting depth `z_end`. Returns `None` if any chain contains circular arcs or
+/// fails straight-segment verification (keeping complex/curved paths on `SampledSurface`).
+fn extract_open_straight_edge_break_segments(
+    moves: &[ClearncSampledMove],
+    z_end: f64,
+    tool_dia_mm: f64,
+    strip_d2o_open_leads: bool,
+) -> Option<Vec<([f64; 2], [f64; 2])>> {
+    // Split continuous cutting chains between `rapid` retracts.
+    let mut chains: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur_chain: Vec<[f64; 2]> = Vec::new();
+    let mut has_any_cut = false;
+
+    for mv in moves {
+        match mv.kind.as_str() {
+            "rapid" => {
+                if !cur_chain.is_empty() {
+                    chains.push(std::mem::take(&mut cur_chain));
+                }
+            }
+            "dwell" => {}
+            "arc_cw" | "arc_ccw" => {
+                // ClearNC `edge_break { path: line ... }` only supports straight segments;
+                // preserve curved open chamfers losslessly on `SampledSurface`.
+                return None;
+            }
+            _ => {
+                if (mv.z - z_end).abs() > 0.25 {
+                    continue;
+                }
+                has_any_cut = true;
+                let pt = [round4(mv.x), round4(mv.y)];
+                if cur_chain
+                    .last()
+                    .is_none_or(|p| (p[0] - pt[0]).hypot(p[1] - pt[1]) > 1e-4)
+                {
+                    cur_chain.push(pt);
+                }
+            }
+        }
+    }
+    if !cur_chain.is_empty() {
+        chains.push(cur_chain);
+    }
+    if !has_any_cut || chains.is_empty() {
+        return None;
+    }
+
+    let max_lead_len = tool_dia_mm + 4.0;
+    let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
+
+    for mut pts in chains {
+        if pts.len() < 2 {
+            continue;
+        }
+        // Reject closed loops here (handled by closed-contour `edge_break`).
+        if pts.len() >= 3
+            && (pts[0][0] - pts.last().unwrap()[0]).hypot(pts[0][1] - pts.last().unwrap()[1])
+                <= 0.05
+        {
+            return None;
+        }
+        // D2O `milling_math_program::edge_break` wraps every open chain `coords` with
+        // `[start_lead_pt, coords..., end_lead_pt]` where each lead length is `R + 1.0mm`.
+        if strip_d2o_open_leads && pts.len() >= 4 {
+            let lead_in_len = (pts[1][0] - pts[0][0]).hypot(pts[1][1] - pts[0][1]);
+            let n = pts.len();
+            let lead_out_len = (pts[n - 1][0] - pts[n - 2][0]).hypot(pts[n - 1][1] - pts[n - 2][1]);
+            if lead_in_len <= max_lead_len && lead_out_len <= max_lead_len {
+                pts = pts[1..n - 1].to_vec();
+            }
+        }
+        // Merge consecutive collinear points within 1e-3 mm perpendicular tolerance.
+        let mut simplified: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+        for pt in pts {
+            while simplified.len() >= 2 {
+                let a = simplified[simplified.len() - 2];
+                let b = simplified[simplified.len() - 1];
+                let ab = [b[0] - a[0], b[1] - a[1]];
+                let bc = [pt[0] - b[0], pt[1] - b[1]];
+                let ac = [pt[0] - a[0], pt[1] - a[1]];
+                let lac = ac[0].hypot(ac[1]);
+                let dot = ab[0] * bc[0] + ab[1] * bc[1];
+                if lac > 1e-6 && dot > 0.0 {
+                    let perp = (ab[0] * ac[1] - ab[1] * ac[0]).abs() / lac;
+                    if perp <= 1e-3 {
+                        simplified.pop();
+                        continue;
+                    }
+                }
+                break;
+            }
+            simplified.push(pt);
+        }
+        if simplified.len() < 2 {
+            continue;
+        }
+        for w in simplified.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            if (b[0] - a[0]).hypot(b[1] - a[1]) >= 0.25 {
+                segments.push((a, b));
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments)
+    }
+}
+
 /// Lower single-pass edge-break / chamfer operations onto native ClearNC `edge_break`
-/// ONLY when a verified CAD `ClearncEdgeBreak2D`, explicit contour, or verified bridge contour
-/// matches (preventing centerline double-offset or loss of stepped passes).
+/// (closed contours via `contour:`, or open straight chamfer passes via `path: line from ... to ...`),
+/// preserving multi-pass stepped chamfers and curved/unmatched passes on `SampledSurface`.
 #[allow(clippy::too_many_arguments)]
 fn try_lower_edge_break(
     tp: &Value,
@@ -9775,11 +11084,11 @@ fn try_lower_edge_break(
     ctx: &SetupLoweringCtx<'_>,
     coolant: &str,
     is_corner_round_op: bool,
-) -> Option<ClearncMillingOp> {
+) -> Option<Vec<ClearncMillingOp>> {
     let params = tp.get("op_params");
     let eb_meta = tp.get("metadata").and_then(|m| m.get("edge_break"));
 
-    // Preserve multi-pass stepped chamfers and partial open edge chains as lossless SampledSurface.
+    // Preserve multi-pass stepped chamfers as lossless SampledSurface (multi-stage split in AST builder).
     if eb_meta
         .and_then(|m| m.get("pass_count"))
         .and_then(Value::as_u64)
@@ -9787,13 +11096,10 @@ fn try_lower_edge_break(
     {
         return None;
     }
-    if eb_meta
+    let meta_is_open = eb_meta
         .and_then(|m| m.get("closed"))
         .and_then(Value::as_bool)
-        == Some(false)
-    {
-        return None;
-    }
+        == Some(false);
 
     let tip_r = tool.tip_rad_mm.unwrap_or(0.0).max(0.0);
     let angle_deg = tool.tip_angle_deg.unwrap_or(90.0).clamp(10.0, 170.0);
@@ -9809,7 +11115,7 @@ fn try_lower_edge_break(
         })
         .or_else(|| eb_meta.and_then(|m| m.get("size_mm")))
         .and_then(num_f64)
-        .filter(|&s| s > 0.05 && s <= max_bevel.min(tool.dia_mm * 0.45) + 1e-4);
+        .filter(|&s| s > 0.05 && s <= max_bevel + 1e-4);
     let explicit_side = params
         .and_then(|p| p.get("side"))
         .and_then(Value::as_str)
@@ -9841,14 +11147,20 @@ fn try_lower_edge_break(
     let explicit_floor_z = params
         .and_then(|p| p.get("floor_z").or_else(|| p.get("floor_z_mm")))
         .and_then(num_f64)
+        .or_else(|| {
+            eb_meta
+                .and_then(|m| m.get("floor_z_point"))
+                .and_then(|pt| rotate_value(ctx.frame, pt).ok())
+                .map(|rot| round4(rot[2] - ctx.origin[2]))
+        })
         .map(round4);
 
-    // 1. Prefer CAD-extracted `ClearncEdgeBreak2D` from `mfg_bridge.edge_breaks` when no explicit
-    //    contour override is supplied (carries exact B-Rep edge chain, size, side, z_face, floor_z).
+    // 1. Prefer CAD-extracted closed `ClearncEdgeBreak2D` from `mfg_bridge.edge_breaks` when no
+    //    explicit contour override is supplied and the pass is not marked open.
     let explicit_contour = params
         .and_then(|p| p.get("contour"))
         .and_then(|v| parse_explicit_contour_points(v, ctx.frame, ctx.origin));
-    if explicit_contour.is_none() {
+    if !meta_is_open && explicit_contour.is_none() {
         if let Some(matched) = match_mfg_bridge_edge_break(
             ctx,
             moves,
@@ -9859,7 +11171,7 @@ fn try_lower_edge_break(
             explicit_size,
             is_corner_round_op,
         ) {
-            return Some(ClearncMillingOp::EdgeBreak {
+            return Some(vec![ClearncMillingOp::EdgeBreak {
                 tool: tool.key.clone(),
                 rpm,
                 feed_mm_min: feed,
@@ -9869,13 +11181,13 @@ fn try_lower_edge_break(
                 floor_z_mm: explicit_floor_z.or(matched.floor_z_mm),
                 tip_offset_mm,
                 contour: matched.contour,
+                path_line: None,
                 coolant: coolant.to_string(),
-            });
+            }]);
         }
     }
 
-    // 2. Fallback to explicit `op_params` contour or verified sharp B-Rep `mfg_bridge.contours`
-    //    (chamfers / shop-standard deburr passes only — never corner-rounding mills without CAD round).
+    // 2. Validate chamfer cone geometry & tip/floor/jaw clearances (matching ClearNC `CNC-M15`).
     if is_corner_round_op || !matches!(tool.clearnc_type.as_str(), "chamfer_mill" | "spot_drill") {
         return None;
     }
@@ -9926,15 +11238,55 @@ fn try_lower_edge_break(
     if z_end >= z_face - 0.05 || (z_face - z_end - (size_mm + eff_tip_off)).abs() > 1.5 {
         return None;
     }
+    let tip_z = z_face - size_mm - eff_tip_off;
+    // Verify floor clearance (`CNC-M15`): if a floor obstacle sits strictly above `tip_z`, do not lower.
+    let validated_floor_z = match explicit_floor_z {
+        Some(fz) if fz - tip_z > 1e-3 => return None,
+        other => other,
+    };
     // Verify vise jaw clearance for outside perimeter edge breaks (ClearNC `CNC-M15`).
-    if side == "outside" && explicit_floor_z.is_none() && ctx.workholding.clamps.is_empty() {
-        let tip_z = z_face - size_mm - eff_tip_off;
+    if side == "outside" && validated_floor_z.is_none() && ctx.workholding.clamps.is_empty() {
         let min_achievable_jaw_z = -(ctx.stock_size_mm[2] - 3.0).max(1.0);
         if tip_z <= min_achievable_jaw_z + 0.5 {
             return None;
         }
     }
 
+    // 3. Open/straight edge-break lowering (`edge_break { path: line from (x1, y1) to (x2, y2) }`):
+    //    Lower single-pass open straight chains directly to native ClearNC `edge_break`!
+    let is_explicit_open_two_pt = explicit_contour.as_ref().is_some_and(|c| {
+        c.len() == 2 && c.iter().all(|v| v.bulge.is_none_or(|b| b.abs() <= 1e-6))
+    });
+    if meta_is_open || is_explicit_open_two_pt {
+        let segs = if is_explicit_open_two_pt {
+            let c = explicit_contour.as_ref().unwrap();
+            vec![([round4(c[0].x), round4(c[0].y)], [round4(c[1].x), round4(c[1].y)])]
+        } else {
+            extract_open_straight_edge_break_segments(moves, z_end, tool.dia_mm, true)?
+        };
+        let ops: Vec<ClearncMillingOp> = segs
+            .into_iter()
+            .map(|(a, b)| ClearncMillingOp::EdgeBreak {
+                tool: tool.key.clone(),
+                rpm,
+                feed_mm_min: feed,
+                side: side.to_string(),
+                z_top: round4(z_face),
+                size_mm: round3(size_mm),
+                floor_z_mm: validated_floor_z,
+                tip_offset_mm: Some(round3(eff_tip_off)),
+                contour: Vec::new(),
+                path_line: Some((a, b)),
+                coolant: coolant.to_string(),
+            })
+            .collect();
+        if !ops.is_empty() {
+            return Some(ops);
+        }
+        return None;
+    }
+
+    // 4. Closed contour fallback: explicit `op_params` contour or verified sharp B-Rep contour.
     let contour = explicit_contour.or_else(|| {
         let kinds: &[&str] = if side == "inside" {
             &["pocket", "through_cutout", "open_slot"]
@@ -9951,23 +11303,56 @@ fn try_lower_edge_break(
             z_face,
             z_end,
         )
-    })?;
-    if contour.len() < 2 || (contour.len() == 2 && contour.iter().all(|v| v.bulge.is_none())) {
-        return None;
+    });
+    if let Some(contour) = contour {
+        if contour.len() >= 2
+            && !(contour.len() == 2 && contour.iter().all(|v| v.bulge.is_none()))
+        {
+            return Some(vec![ClearncMillingOp::EdgeBreak {
+                tool: tool.key.clone(),
+                rpm,
+                feed_mm_min: feed,
+                side: side.to_string(),
+                z_top: round4(z_face),
+                size_mm: round3(size_mm),
+                floor_z_mm: validated_floor_z,
+                tip_offset_mm,
+                contour,
+                path_line: None,
+                coolant: coolant.to_string(),
+            }]);
+        }
     }
 
-    Some(ClearncMillingOp::EdgeBreak {
-        tool: tool.key.clone(),
-        rpm,
-        feed_mm_min: feed,
-        side: side.to_string(),
-        z_top: round4(z_face),
-        size_mm: round3(size_mm),
-        floor_z_mm: explicit_floor_z,
-        tip_offset_mm,
-        contour,
-        coolant: coolant.to_string(),
-    })
+    // 5. Fallback for single-pass open straight edge breaks without `metadata.edge_break.closed`
+    //    (e.g. direct/legacy single-pass straight chamfer toolpaths with explicit `size_mm`).
+    if explicit_size.is_some() {
+        if let Some(segs) =
+            extract_open_straight_edge_break_segments(moves, z_end, tool.dia_mm, false)
+        {
+            let ops: Vec<ClearncMillingOp> = segs
+                .into_iter()
+                .map(|(a, b)| ClearncMillingOp::EdgeBreak {
+                    tool: tool.key.clone(),
+                    rpm,
+                    feed_mm_min: feed,
+                    side: side.to_string(),
+                    z_top: round4(z_face),
+                    size_mm: round3(size_mm),
+                    floor_z_mm: validated_floor_z,
+                    tip_offset_mm: Some(round3(eff_tip_off)),
+                    contour: Vec::new(),
+                    path_line: Some((a, b)),
+                    coolant: coolant.to_string(),
+                })
+                .collect();
+            if !ops.is_empty() {
+                return Some(ops);
+            }
+        }
+    }
+
+    None
 }
 
 /// Lower exact-width straight or contoured slots (and CAD-extracted `ClearncSlot2D` slots) to
@@ -10920,9 +12305,23 @@ fn op_conflicts_with_hole_points(
                 .any(|&[px, py]| (px - at_xy[0]).hypot(py - at_xy[1]) < min_d)
         }
         ClearncMillingOp::PolygonPocket { contour, .. }
-        | ClearncMillingOp::PolygonProfile { contour, .. }
-        | ClearncMillingOp::EdgeBreak { contour, .. } => {
+        | ClearncMillingOp::PolygonProfile { contour, .. } => {
             let Some((x0, x1, y0, y1)) = contour_bounds_xy(contour) else {
+                return true;
+            };
+            incoming_pts.iter().any(|&[px, py]| {
+                px >= x0 - margin && px <= x1 + margin && py >= y0 - margin && py <= y1 + margin
+            })
+        }
+        ClearncMillingOp::EdgeBreak {
+            contour, path_line, ..
+        } => {
+            let bounds = if let Some((a, b)) = *path_line {
+                Some((a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1])))
+            } else {
+                contour_bounds_xy(contour)
+            };
+            let Some((x0, x1, y0, y1)) = bounds else {
                 return true;
             };
             incoming_pts.iter().any(|&[px, py]| {
