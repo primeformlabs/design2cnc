@@ -1517,9 +1517,43 @@ pub fn adapt_lathe_tooling(
                 None
             }
         });
+        let layout = request
+            .get("options")
+            .and_then(|o| o.get("layout"))
+            .or_else(|| request.get("machine").and_then(|m| m.get("layout")));
+        let is_m04_upright_rear = layout
+            .and_then(|l| l.get("turning_spindle_direction"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("M04"))
+            || (layout
+                .and_then(|l| l.get("insert_faces"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("up"))
+                && layout
+                    .and_then(|l| l.get("turret_position"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("rear")))
+            || (request
+                .get("machine")
+                .and_then(|m| m.get("tool_mounting"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("upright"))
+                && request
+                    .get("machine")
+                    .and_then(|m| m.get("turret"))
+                    .and_then(|t| t.as_str().or_else(|| t.get("position").and_then(Value::as_str)))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("rear")))
+            || request
+                .get("machine")
+                .and_then(|m| m.get("turret"))
+                .and_then(|t| t.get("tool_side"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("x_positive"));
         let tip_orientation = match (clearnc_type.as_str(), hand.as_deref(), tip_orientation) {
+            ("od_turn", Some("left"), None | Some(3)) if is_m04_upright_rear => Some(3),
             ("od_turn", Some("left"), None | Some(3)) => Some(4),
-            ("id_bore", Some("left"), None | Some(2)) => Some(1),
+            ("od_turn", Some("right"), None) if is_m04_upright_rear => Some(4),
+            ("id_bore", Some("left"), None | Some(2)) if !is_m04_upright_rear => Some(1),
             (_, _, other) => other,
         };
 

@@ -6330,18 +6330,25 @@ fn extract_lathe_machine_config(request: &Value, result: &Value) -> ClearncLathe
     let m = request
         .get("machine")
         .or_else(|| result.get("machine"));
-    let Some(m) = m else {
+    let layout = request
+        .get("options")
+        .and_then(|o| o.get("layout"))
+        .or_else(|| m.and_then(|mm| mm.get("layout")));
+    if m.is_none() && layout.is_none() {
         return ClearncLatheMachineConfig::default();
-    };
+    }
 
     let turret = m
-        .get("turret")
-        .and_then(|t| {
-            t.as_str()
-                .or_else(|| t.get("position").and_then(Value::as_str))
-                .or_else(|| t.get("layout").and_then(Value::as_str))
+        .and_then(|mm| {
+            mm.get("turret")
+                .and_then(|t| {
+                    t.as_str()
+                        .or_else(|| t.get("position").and_then(Value::as_str))
+                        .or_else(|| t.get("layout").and_then(Value::as_str))
+                })
+                .or_else(|| mm.get("turret_position").and_then(Value::as_str))
         })
-        .or_else(|| m.get("turret_position").and_then(Value::as_str))
+        .or_else(|| layout.and_then(|l| l.get("turret_position")).and_then(Value::as_str))
         .and_then(|raw| match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "rear" | "rear_slant" | "slant_bed" | "slant" => Some("rear".to_string()),
             "front" | "front_flat" | "flat_bed" | "flat" => Some("front".to_string()),
@@ -6350,10 +6357,13 @@ fn extract_lathe_machine_config(request: &Value, result: &Value) -> ClearncLathe
         });
 
     let tool_mounting = m
-        .get("tool_mounting")
-        .or_else(|| m.get("default_tool_mounting"))
-        .or_else(|| m.get("turret").and_then(|t| t.get("tool_mounting")))
-        .and_then(Value::as_str)
+        .and_then(|mm| {
+            mm.get("tool_mounting")
+                .or_else(|| mm.get("default_tool_mounting"))
+                .or_else(|| mm.get("turret").and_then(|t| t.get("tool_mounting")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| layout.and_then(|l| l.get("insert_faces")).and_then(Value::as_str))
         .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
             "inverted" | "upside_down" | "down" => Some("inverted".to_string()),
             "upright" | "right_side_up" | "up" => Some("upright".to_string()),
@@ -6361,65 +6371,76 @@ fn extract_lathe_machine_config(request: &Value, result: &Value) -> ClearncLathe
         });
 
     let headstock = m
-        .get("headstock")
-        .or_else(|| m.get("headstock_side"))
-        .and_then(Value::as_str)
+        .and_then(|mm| {
+            mm.get("headstock")
+                .or_else(|| mm.get("headstock_side"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| layout.and_then(|l| l.get("headstock_side")).and_then(Value::as_str))
         .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
             "left" | "l" => Some("left".to_string()),
             "right" | "r" => Some("right".to_string()),
             _ => None,
         });
 
-    let tailstock = m
-        .get("tailstock_mode")
-        .and_then(Value::as_str)
-        .or_else(|| m.get("tailstock").and_then(Value::as_str))
-        .or_else(|| {
-            m.get("tailstock")
-                .and_then(|t| t.get("mode").and_then(Value::as_str))
-        })
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "manual" | "manual_quill" => Some("manual".to_string()),
-            "programmable" | "programmable_quill" | "hydraulic" | "m_code" => {
-                Some("programmable".to_string())
-            }
-            "servo" | "nc_axis" | "nc" => Some("servo".to_string()),
-            "none" | "absent" => Some("none".to_string()),
-            _ => None,
-        })
-        .or_else(|| {
-            if m.get("tailstock")
-                .and_then(|t| t.get("present"))
-                .and_then(Value::as_bool)
-                == Some(false)
-            {
-                Some("none".to_string())
-            } else {
-                None
-            }
-        });
-
-    let chuck_dia_mm = num_opt(m.get("chuck_dia_mm"))
-        .or_else(|| num_opt(m.get("chuck_dia")))
-        .or_else(|| {
-            m.get("chuck").and_then(|c| {
-                num_opt(c.get("diameter_mm"))
-                    .or_else(|| num_opt(c.get("chuck_dia_mm")))
-                    .or_else(|| num_opt(c.get("outer_diameter_mm")))
+    let tailstock = m.and_then(|mm| {
+        mm.get("tailstock_mode")
+            .and_then(Value::as_str)
+            .or_else(|| mm.get("tailstock").and_then(Value::as_str))
+            .or_else(|| {
+                mm.get("tailstock")
+                    .and_then(|t| t.get("mode").and_then(Value::as_str))
             })
+            .and_then(|raw| match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "manual" | "manual_quill" => Some("manual".to_string()),
+                "programmable" | "programmable_quill" | "hydraulic" | "m_code" => {
+                    Some("programmable".to_string())
+                }
+                "servo" | "nc_axis" | "nc" => Some("servo".to_string()),
+                "none" | "absent" => Some("none".to_string()),
+                _ => None,
+            })
+            .or_else(|| {
+                if mm
+                    .get("tailstock")
+                    .and_then(|t| t.get("present"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                {
+                    Some("none".to_string())
+                } else {
+                    None
+                }
+            })
+    });
+
+    let chuck_dia_mm = m
+        .and_then(|mm| {
+            num_opt(mm.get("chuck_dia_mm"))
+                .or_else(|| num_opt(mm.get("chuck_dia")))
+                .or_else(|| {
+                    mm.get("chuck").and_then(|c| {
+                        num_opt(c.get("diameter_mm"))
+                            .or_else(|| num_opt(c.get("chuck_dia_mm")))
+                            .or_else(|| num_opt(c.get("outer_diameter_mm")))
+                    })
+                })
         })
         .filter(|&d| d > 20.0)
         .map(round3);
 
-    let spindle_power_kw = num_opt(m.get("spindle_power_kw"))
-        .or_else(|| num_opt(m.get("power_kw")))
-        .or_else(|| {
-            m.get("spindle").and_then(|s| {
-                num_opt(s.get("power_kw"))
-                    .or_else(|| num_opt(s.get("spindle_power_kw")))
-                    .or_else(|| num_opt(s.get("rated_power_kw")))
-                    .or_else(|| num_opt(s.get("continuous_kw")))
-            })
+    let spindle_power_kw = m
+        .and_then(|mm| {
+            num_opt(mm.get("spindle_power_kw"))
+                .or_else(|| num_opt(mm.get("power_kw")))
+                .or_else(|| {
+                    mm.get("spindle").and_then(|s| {
+                        num_opt(s.get("power_kw"))
+                            .or_else(|| num_opt(s.get("spindle_power_kw")))
+                            .or_else(|| num_opt(s.get("rated_power_kw")))
+                            .or_else(|| num_opt(s.get("continuous_kw")))
+                    })
+                })
         })
         .filter(|&kw| kw > 0.5)
         .map(round3);
@@ -8789,23 +8810,27 @@ mod tests {
             ],
             "tools": [
                 {
-                    "tool_key": "od_rough_cnmg_mm_mcbnr",
-                    "assembly_id": "od_rough_cnmg_mm_mcbnr_2",
+                    "tool_key": "inv_od_rough_btjnl2525m16_tnmg160404_m",
+                    "assembly_id": "od_face_tnmg_stainless",
+                    "role": "od_rough",
+                    "hand": "L",
                     "station": 1,
                     "offset_number": 1,
-                    "holder_iso": "MCBNR-2525",
-                    "insert_iso": "CNMG120408-MM",
-                    "nose_radius_mm": 0.8,
+                    "holder_iso": "BTJNL 2525-M16",
+                    "insert_iso": "TNMG160404",
+                    "nose_radius_mm": 0.4,
                     "tip_direction": 3
                 },
                 {
-                    "tool_key": "od_finish_vbmt_r02",
-                    "assembly_id": "od_finish_vbmt_r02",
+                    "tool_key": "inv_od_finish_btjnl2525m16_tnmg160404_m",
+                    "assembly_id": "od_face_tnmg_stainless",
+                    "role": "od_finish",
+                    "hand": "L",
                     "station": 7,
                     "offset_number": 7,
-                    "holder_iso": "SVUBR-2525M-16",
-                    "insert_iso": "VBMT160402",
-                    "nose_radius_mm": 0.2,
+                    "holder_iso": "BTJNL 2525-M16",
+                    "insert_iso": "TNMG160404",
+                    "nose_radius_mm": 0.4,
                     "tip_direction": 3
                 },
                 {
@@ -8824,7 +8849,7 @@ mod tests {
                     "op_id": "op1",
                     "setup_id": "turning",
                     "kind": "face",
-                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "tool_key": "inv_od_rough_btjnl2525m16_tnmg160404_m",
                     "station": 1,
                     "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
                     "spindle_direction": "M04",
@@ -8846,7 +8871,7 @@ mod tests {
                     "op_id": "op3",
                     "setup_id": "turning",
                     "kind": "od_rough",
-                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "tool_key": "inv_od_rough_btjnl2525m16_tnmg160404_m",
                     "station": 1,
                     "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
                     "spindle_direction": "M04",
@@ -8861,7 +8886,7 @@ mod tests {
                     "op_id": "op4",
                     "setup_id": "turning",
                     "kind": "od_finish",
-                    "tool_key": "od_finish_vbmt_r02",
+                    "tool_key": "inv_od_finish_btjnl2525m16_tnmg160404_m",
                     "station": 7,
                     "spindle": {"mode": "css", "vc_m_min": 135.0, "max_rpm": 2500.0},
                     "spindle_direction": "M04",
@@ -8875,7 +8900,7 @@ mod tests {
                     "op_id": "op5",
                     "setup_id": "second_setup",
                     "kind": "face",
-                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "tool_key": "inv_od_rough_btjnl2525m16_tnmg160404_m",
                     "station": 1,
                     "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
                     "spindle_direction": "M04",
@@ -8886,7 +8911,7 @@ mod tests {
                     "op_id": "op6",
                     "setup_id": "second_setup",
                     "kind": "od_rough",
-                    "tool_key": "od_rough_cnmg_mm_mcbnr",
+                    "tool_key": "inv_od_rough_btjnl2525m16_tnmg160404_m",
                     "station": 1,
                     "spindle": {"mode": "css", "vc_m_min": 120.0, "max_rpm": 2500.0},
                     "spindle_direction": "M04",
@@ -8901,7 +8926,7 @@ mod tests {
                     "op_id": "op7",
                     "setup_id": "second_setup",
                     "kind": "od_finish",
-                    "tool_key": "od_finish_vbmt_r02",
+                    "tool_key": "inv_od_finish_btjnl2525m16_tnmg160404_m",
                     "station": 7,
                     "spindle": {"mode": "css", "vc_m_min": 135.0, "max_rpm": 2500.0},
                     "spindle_direction": "M04",
@@ -8935,9 +8960,14 @@ mod tests {
         });
         let plan = translate_lathe_result(&result, &req, "PT-003586").expect("translate");
         let src = render_lathe_clearnc(&plan);
+        assert!(src.contains("turret: rear"), "Lokesh TL460 layout must emit turret: rear:\n{src}");
         assert!(
-            !src.contains("material: cbn"),
-            "MCBNR roughing tool must not be emitted as CBN:\n{src}"
+            src.contains("tool_mounting: upright"),
+            "Lokesh TL460 insert_faces=up layout must emit tool_mounting: upright:\n{src}"
+        );
+        assert!(
+            src.contains("tip_direction: 3"),
+            "Left-hand BTJNL on rear upright M04 lathe cuts toward chuck (tip_direction: 3):\n{src}"
         );
         let tmap: HashMap<String, usize> = plan.tooling_map.iter().map(|(k, &v)| (k.clone(), v)).collect();
         let outcome = crate::clearnc_pipeline::compile_clearnc_source_with_lathe_options(
