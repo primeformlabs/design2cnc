@@ -2906,16 +2906,60 @@ impl Stage1FaceCoverage {
     }
 }
 
-fn point_faced_in_stage1_primary(
+/// Effective radial footprint (mm) of `tool` against an unfaced Stage-1 top-stock plane at
+/// `face_from_z` when cutting down to `seg_z`. Matches ClearNC's stepped holder/shank geometry:
+/// expands from cutter radius to shank radius if `seg_z + flute_len < face_from_z + 0.1` and to
+/// holder radius if `seg_z + reach < face_from_z + 0.1`.
+fn effective_face_shadow_radius(
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    seg_z: f64,
+    face_from_z: f64,
+) -> f64 {
+    let mut r = tool_dia * 0.5;
+    if let Some(t) = tool {
+        if let Some(sdia) = t.shank_dia_mm.filter(|v| v.is_finite() && *v > 0.0) {
+            if seg_z + t.flute_len_mm < face_from_z + 0.1 {
+                r = r.max(sdia * 0.5);
+            }
+        }
+        if let Some(hdia) = t.holder_dia_mm.filter(|v| v.is_finite() && *v > 0.0) {
+            if seg_z + t.reach_mm < face_from_z + 0.1 {
+                r = r.max(hdia * 0.5);
+            }
+        }
+    }
+    r
+}
+
+fn point_faced_in_stage1_primary_3d(
     face_plans: &[&Stage1FaceCoverage],
     x: f64,
     y: f64,
-    op_r: f64,
+    seg_z: f64,
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
     op_z_top: f64,
 ) -> bool {
-    face_plans
-        .iter()
-        .all(|fp| fp.is_point_faced_in_stage1_primary(x, y, op_r, op_z_top))
+    face_plans.iter().all(|fp| {
+        let r = effective_face_shadow_radius(tool, tool_dia, seg_z, fp.from_z);
+        fp.is_point_faced_in_stage1_primary(x, y, r, op_z_top)
+    })
+}
+
+fn point_faced_in_stage1_3d(
+    face_plans: &[&Stage1FaceCoverage],
+    x: f64,
+    y: f64,
+    seg_z: f64,
+    tool: Option<&ClearncMillToolSpec>,
+    tool_dia: f64,
+    op_z_top: f64,
+) -> bool {
+    face_plans.iter().all(|fp| {
+        let r = effective_face_shadow_radius(tool, tool_dia, seg_z, fp.from_z);
+        fp.is_point_faced_in_stage1(x, y, r, op_z_top)
+    })
 }
 
 fn point_faced_in_stage1(
@@ -2956,9 +3000,12 @@ fn segment_faced_in_stage1(
 }
 
 /// True when `op` intersects an unfaced top-stock shadow left around Stage 1 clamps by an
-/// earlier multi-stage `FaceMill` op, meaning `stages: ["Stage 1"]` must NOT be pinned onto it.
+/// earlier multi-stage `FaceMill` op (including stepped holder/shank expansion when `z_end + reach`
+/// drops below the unfaced raw top plane `fp.from_z`), meaning `stages: ["Stage 1"]` must NOT be
+/// pinned onto it.
 fn op_overlaps_stage1_face_shadow(
     op: &ClearncMillingOp,
+    tool: Option<&ClearncMillToolSpec>,
     tool_dia: f64,
     face_plans: &[&Stage1FaceCoverage],
     stock_size_mm: [f64; 3],
@@ -2969,13 +3016,35 @@ fn op_overlaps_stage1_face_shadow(
     let op_r = tool_dia * 0.5;
     match op {
         ClearncMillingOp::FaceMill { .. } | ClearncMillingOp::ClampSwap { .. } => false,
-        ClearncMillingOp::PolygonProfile { contour, z_start, z_end, .. }
-        | ClearncMillingOp::PolygonPocket { contour, z_start, z_end, .. } => {
+        ClearncMillingOp::PolygonProfile {
+            contour,
+            z_start,
+            z_end,
+            side,
+            leave_wall_mm,
+            ..
+        } => {
+            let z_top = z_start.min(*z_end);
+            let extra_off = if side == "outside" {
+                op_r + leave_wall_mm.unwrap_or(0.0).max(0.0)
+            } else {
+                0.0
+            };
+            contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
+                face_plans.iter().any(|fp| {
+                    let eff_r =
+                        effective_face_shadow_radius(tool, tool_dia, *z_end, fp.from_z) + extra_off;
+                    !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, eff_r, z_top)
+                })
+            })
+        }
+        ClearncMillingOp::PolygonPocket { contour, z_start, z_end, .. } => {
             let z_top = z_start.min(*z_end);
             contour_bounds_xy(contour).is_some_and(|(x0, x1, y0, y1)| {
-                face_plans
-                    .iter()
-                    .any(|fp| !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, op_r, z_top))
+                face_plans.iter().any(|fp| {
+                    let eff_r = effective_face_shadow_radius(tool, tool_dia, *z_end, fp.from_z);
+                    !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, eff_r, z_top)
+                })
             })
         }
         ClearncMillingOp::EdgeBreak {
@@ -3015,9 +3084,10 @@ fn op_overlaps_stage1_face_shadow(
                     let hy = stock_size_mm[1] * 0.5;
                     (-hx, hx, -hy, hy)
                 });
-            face_plans
-                .iter()
-                .any(|fp| !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, op_r, z_top))
+            face_plans.iter().any(|fp| {
+                let eff_r = effective_face_shadow_radius(tool, tool_dia, *z_end, fp.from_z);
+                !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, eff_r, z_top)
+            })
         }
         ClearncMillingOp::SampledSurface {
             moves, z_min, z_max, ..
@@ -3026,7 +3096,7 @@ fn op_overlaps_stage1_face_shadow(
             moves
                 .iter()
                 .filter(|m| m.kind != "dwell")
-                .any(|m| !point_faced_in_stage1(face_plans, m.x, m.y, op_r, z_top))
+                .any(|m| !point_faced_in_stage1_3d(face_plans, m.x, m.y, m.z, tool, tool_dia, z_top))
         }
         ClearncMillingOp::Slot {
             start_xy,
@@ -3037,15 +3107,19 @@ fn op_overlaps_stage1_face_shadow(
             z_end,
             ..
         } => {
-            let slot_r = width_mm.unwrap_or(tool_dia).max(tool_dia) * 0.5;
+            let slot_dia = width_mm.unwrap_or(tool_dia).max(tool_dia);
             let z_top = z_start.min(*z_end);
             if let (Some(p0), Some(p1)) = (*start_xy, *end_xy) {
-                !segment_faced_in_stage1(face_plans, p0[0], p0[1], p1[0], p1[1], slot_r, z_top)
+                face_plans.iter().any(|fp| {
+                    let r = effective_face_shadow_radius(tool, slot_dia, *z_end, fp.from_z);
+                    !segment_faced_in_stage1(&[*fp], p0[0], p0[1], p1[0], p1[1], r, z_top)
+                })
             } else if let Some(verts) = contour {
                 contour_bounds_xy(verts).is_some_and(|(x0, x1, y0, y1)| {
-                    face_plans
-                        .iter()
-                        .any(|fp| !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, slot_r, z_top))
+                    face_plans.iter().any(|fp| {
+                        let r = effective_face_shadow_radius(tool, slot_dia, *z_end, fp.from_z);
+                        !fp.is_bbox_faced_in_stage1(x0, x1, y0, y1, r, z_top)
+                    })
                 })
             } else {
                 false
@@ -3060,13 +3134,16 @@ fn op_overlaps_stage1_face_shadow(
             let z_top = z_start.min(*z_end);
             points
                 .iter()
-                .any(|&pt| !point_faced_in_stage1(face_plans, pt[0], pt[1], op_r, z_top))
+                .any(|&pt| !point_faced_in_stage1_3d(face_plans, pt[0], pt[1], *z_end, tool, tool_dia, z_top))
         }
         ClearncMillingOp::ThreadMill {
-            points, z_start, ..
-        } => points
-            .iter()
-            .any(|&pt| !point_faced_in_stage1(face_plans, pt[0], pt[1], op_r, *z_start)),
+            points, z_start, depth_mm, ..
+        } => {
+            let z_bot = *z_start - depth_mm.abs();
+            points
+                .iter()
+                .any(|&pt| !point_faced_in_stage1_3d(face_plans, pt[0], pt[1], z_bot, tool, tool_dia, *z_start))
+        }
         ClearncMillingOp::CircleMill {
             points,
             dia_mm,
@@ -3074,20 +3151,531 @@ fn op_overlaps_stage1_face_shadow(
             z_end,
             ..
         } => {
-            let eff_r = dia_mm.max(tool_dia) * 0.5;
+            let eff_dia = dia_mm.max(tool_dia);
             let z_top = z_start.min(*z_end);
             points
                 .iter()
-                .any(|&pt| !point_faced_in_stage1(face_plans, pt[0], pt[1], eff_r, z_top))
+                .any(|&pt| !point_faced_in_stage1_3d(face_plans, pt[0], pt[1], *z_end, tool, eff_dia, z_top))
         }
         _ => false,
     }
 }
 
+/// Bottom Z depth (mm) of an operation for holder-vs-unfaced-stock reach checks.
+fn op_bottom_z_for_reach_check(op: &ClearncMillingOp) -> Option<f64> {
+    match op {
+        ClearncMillingOp::PolygonProfile { z_end, .. }
+        | ClearncMillingOp::PolygonPocket { z_end, .. }
+        | ClearncMillingOp::RestPocket { z_end, .. }
+        | ClearncMillingOp::Slot { z_end, .. }
+        | ClearncMillingOp::DrillCycle { z_end, .. }
+        | ClearncMillingOp::CircleMill { z_end, .. }
+        | ClearncMillingOp::LevelRough { z_end, .. }
+        | ClearncMillingOp::SurfaceFinish { z_end, .. } => Some(*z_end),
+        ClearncMillingOp::ThreadMill { z_start, depth_mm, .. } => Some(*z_start - depth_mm.abs()),
+        ClearncMillingOp::SampledSurface { z_min, .. } => Some(*z_min),
+        _ => None,
+    }
+}
+
+/// Convert `ClearncSampledMove` slices into ClearNC `RawMove` entries after coalescing sub-2µm
+/// micro-linear tessellation artifacts and wrapping with safe retract rapids.
+fn sampled_moves_to_raw_moves(
+    step_moves: &[ClearncSampledMove],
+    retract_z_mm: f64,
+) -> Vec<clearnc::RawMove> {
+    use clearnc::RawMove;
+    let clean_moves = coalesce_micro_linear_moves(step_moves);
+    let mut raw_moves: Vec<RawMove> = Vec::with_capacity(clean_moves.len() + 2);
+    if let Some(first_xy) = clean_moves.iter().find(|m| m.kind != "dwell") {
+        let already_at_retract =
+            first_xy.kind == "rapid" && (first_xy.z - retract_z_mm).abs() <= 0.1;
+        if !already_at_retract {
+            raw_moves.push(RawMove::Rapid {
+                x: Some(first_xy.x),
+                y: Some(first_xy.y),
+                z: Some(retract_z_mm),
+            });
+        }
+    }
+    for mv in &clean_moves {
+        match mv.kind.as_str() {
+            "rapid" => raw_moves.push(RawMove::Rapid {
+                x: Some(mv.x),
+                y: Some(mv.y),
+                z: Some(mv.z),
+            }),
+            "arc_cw" => raw_moves.push(RawMove::ArcCw {
+                x: mv.x,
+                y: mv.y,
+                z: Some(mv.z),
+                i: mv.i,
+                j: mv.j,
+                r: None,
+                feed: mv.feed_mm_min,
+            }),
+            "arc_ccw" => raw_moves.push(RawMove::ArcCcw {
+                x: mv.x,
+                y: mv.y,
+                z: Some(mv.z),
+                i: mv.i,
+                j: mv.j,
+                r: None,
+                feed: mv.feed_mm_min,
+            }),
+            "dwell" => raw_moves.push(RawMove::Dwell {
+                seconds: mv.dwell_s.unwrap_or(0.25),
+            }),
+            _ => raw_moves.push(RawMove::Linear {
+                x: Some(mv.x),
+                y: Some(mv.y),
+                z: Some(mv.z),
+                feed: mv.feed_mm_min,
+            }),
+        }
+    }
+    let ends_at_retract = clean_moves
+        .iter()
+        .rev()
+        .find(|m| m.kind != "dwell")
+        .is_some_and(|m| m.kind == "rapid" && (m.z - retract_z_mm).abs() <= 0.1);
+    if !ends_at_retract {
+        raw_moves.push(RawMove::Rapid {
+            x: None,
+            y: None,
+            z: Some(retract_z_mm),
+        });
+    }
+    raw_moves
+}
+
+/// Minimum 3D Euclidean distance (mm) for consecutive linear moves inside `sampled_surface` /
+/// `raw_toolpath`. Drops CAD/CAM tessellation micro-line artifacts (< 2 µm) that can trigger
+/// half-away-from-zero vs half-to-even `.xxx5` modal rounding desync (`CNC-GC04`) while never
+/// dropping Z plunges, arcs, dwells, or feed changes.
+const MICRO_LINEAR_MOVE_MIN_DIST_MM: f64 = 0.002;
+
+fn dist3d(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Coalesce/drop redundant sub-2µm micro-line segments in `sampled_surface` / `raw_toolpath`
+/// move sequences while preserving feed changes, Z plunges, rapids, dwells, and exact arc start
+/// geometry (`I`/`J` centers).
+fn coalesce_micro_linear_moves(moves: &[ClearncSampledMove]) -> Vec<ClearncSampledMove> {
+    let mut out: Vec<ClearncSampledMove> = Vec::with_capacity(moves.len());
+    let mut prev_before_last: Option<[f64; 3]> = None;
+    let mut last_emitted: Option<[f64; 3]> = None;
+    let mut raw_pos: Option<[f64; 3]> = None;
+    let mut pending_feed: Option<f64> = None;
+
+    for mv in moves {
+        match mv.kind.as_str() {
+            "dwell" => {
+                out.push(mv.clone());
+            }
+            "rapid" => {
+                let pos = [mv.x, mv.y, mv.z];
+                pending_feed = None;
+                prev_before_last = last_emitted;
+                last_emitted = Some(pos);
+                raw_pos = Some(pos);
+                out.push(mv.clone());
+            }
+            "arc_cw" | "arc_ccw" => {
+                let mut m = mv.clone();
+                if m.feed_mm_min.is_none() {
+                    m.feed_mm_min = pending_feed.take();
+                } else {
+                    pending_feed = None;
+                }
+                if let (Some(rp), Some(ep)) = (raw_pos, last_emitted) {
+                    if dist3d(rp, ep) > 1e-9 {
+                        let can_snap_prev_linear = out
+                            .last()
+                            .is_some_and(|prev| prev.kind == "linear")
+                            && prev_before_last
+                                .is_none_or(|pbl| dist3d(pbl, rp) >= MICRO_LINEAR_MOVE_MIN_DIST_MM);
+                        if can_snap_prev_linear {
+                            if let Some(prev) = out.last_mut() {
+                                prev.x = rp[0];
+                                prev.y = rp[1];
+                                prev.z = rp[2];
+                            }
+                            last_emitted = Some(rp);
+                        } else {
+                            let dx = rp[0] - ep[0];
+                            let dy = rp[1] - ep[1];
+                            if let Some(iv) = m.i.as_mut() {
+                                *iv = round4(*iv + dx);
+                            }
+                            if let Some(jv) = m.j.as_mut() {
+                                *jv = round4(*jv + dy);
+                            }
+                        }
+                    }
+                }
+                let pos = [m.x, m.y, m.z];
+                prev_before_last = last_emitted;
+                last_emitted = Some(pos);
+                raw_pos = Some(pos);
+                out.push(m);
+            }
+            _ => {
+                // Linear cutting move
+                let pos = [mv.x, mv.y, mv.z];
+                if let Some(ep) = last_emitted {
+                    if dist3d(ep, pos) < MICRO_LINEAR_MOVE_MIN_DIST_MM {
+                        if mv.feed_mm_min.is_some() {
+                            pending_feed = mv.feed_mm_min;
+                        }
+                        raw_pos = Some(pos);
+                        continue;
+                    }
+                }
+                let mut m = mv.clone();
+                if m.feed_mm_min.is_none() {
+                    m.feed_mm_min = pending_feed.take();
+                } else {
+                    pending_feed = None;
+                }
+                prev_before_last = last_emitted;
+                last_emitted = Some(pos);
+                raw_pos = Some(pos);
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// True when `t` is a smaller straight-shank (non-relieved) end mill whose `flute_len` is shorter
+/// than `depth_mm` while `reach_mm >= depth_mm`. ClearNC's `plan_multi_tool_bore` currently checks
+/// `reach >= depth` without checking `flute_len` vs `neck_dia`, which can pick such a tool and hit
+/// `CNC-SIM03`.
+fn is_short_flute_non_relieved_end_mill_for_depth(
+    t: &ClearncMillToolSpec,
+    max_dia_mm: f64,
+    depth_mm: f64,
+) -> bool {
+    if !matches!(
+        t.clearnc_type.as_str(),
+        "flat_end_mill" | "bull_nose_end_mill"
+    ) {
+        return false;
+    }
+    if t.dia_mm >= max_dia_mm - 1e-3 {
+        return false;
+    }
+    let above_flute_dia = t
+        .neck_dia_mm
+        .or(t.shank_dia_mm)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(t.dia_mm);
+    let is_relieved = above_flute_dia < t.dia_mm - 0.1;
+    !is_relieved
+        && t.flute_len_mm < depth_mm - 1e-3
+        && t.reach_mm >= depth_mm - 1e-3
+}
+
+/// Build CW climb outward-offset `SampledSurface` moves for the deep Z-band (`z_band_top .. z_end`)
+/// of an outside `PolygonProfile` whose tool holder drops below an unfaced Stage-1 top-stock plane.
+/// Returns `None` if the contour cannot be offset cleanly without self-intersection.
+#[allow(clippy::too_many_arguments)]
+fn build_outer_profile_band_moves(
+    contour: &[ClearncVertex2D],
+    stock_size_mm: [f64; 3],
+    tool_dia: f64,
+    leave_wall_mm: f64,
+    z_band_top: f64,
+    z_end: f64,
+    step_down_mm: f64,
+    step_over_mm: Option<f64>,
+    feed_mm_min: f64,
+    plunge_feed_mm_min: f64,
+    retract_z: f64,
+    clearance_z: f64,
+) -> Option<Vec<ClearncSampledMove>> {
+    if contour.len() < 3 || z_end >= z_band_top - 1e-4 {
+        return None;
+    }
+    // 1. Expand any bulge arcs into a clean closed 2D polyline (0.02 mm chord tolerance).
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(contour.len() * 2);
+    let n_raw = contour.len();
+    for i in 0..n_raw {
+        let a = &contour[i];
+        let b = &contour[(i + 1) % n_raw];
+        pts.push([a.x, a.y]);
+        if let Some(bulge) = a.bulge.filter(|v| v.is_finite() && v.abs() > 1e-6) {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let chord = dx.hypot(dy);
+            if chord > 1e-4 {
+                let sweep = 4.0 * bulge.atan();
+                let half_s = (sweep * 0.5).abs();
+                let sin_hs = half_s.sin();
+                if sin_hs > 1e-6 {
+                    let r = chord / (2.0 * sin_hs);
+                    let sag = r * (1.0 - half_s.cos());
+                    let d = r * half_s.cos();
+                    let mx = 0.5 * (a.x + b.x);
+                    let my = 0.5 * (a.y + b.y);
+                    // Left normal of a->b
+                    let nx = -dy / chord;
+                    let ny = dx / chord;
+                    let sign = if bulge > 0.0 { 1.0 } else { -1.0 };
+                    let cx = mx + sign * d * nx;
+                    let cy = my + sign * d * ny;
+                    let a0 = (a.y - cy).atan2(a.x - cx);
+                    let dtheta_max = if r > 0.02 {
+                        2.0 * (1.0 - 0.02 / r).clamp(-1.0, 1.0).acos()
+                    } else {
+                        std::f64::consts::FRAC_PI_4
+                    };
+                    let n_sub = if sag > 0.02 {
+                        ((sweep.abs() / dtheta_max.max(1e-3)).ceil() as usize).clamp(2, 128)
+                    } else {
+                        2
+                    };
+                    for k in 1..n_sub {
+                        let ang = a0 + sweep * (k as f64 / n_sub as f64);
+                        pts.push([round4(cx + r * ang.cos()), round4(cy + r * ang.sin())]);
+                    }
+                }
+            }
+        }
+    }
+    // Deduplicate consecutive near-identical vertices
+    let mut poly: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if poly
+            .last()
+            .is_none_or(|&q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-4)
+        {
+            poly.push(p);
+        }
+    }
+    while poly.len() > 1
+        && (poly[0][0] - poly[poly.len() - 1][0]).hypot(poly[0][1] - poly[poly.len() - 1][1])
+            <= 1e-4
+    {
+        poly.pop();
+    }
+    if poly.len() < 3 {
+        return None;
+    }
+
+    // Orient CCW so right-hand edge normal points outward.
+    let mut area2 = 0.0;
+    for i in 0..poly.len() {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % poly.len()];
+        area2 += p0[0] * p1[1] - p1[0] * p0[1];
+    }
+    if area2.abs() <= 1e-4 {
+        return None;
+    }
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+
+    // Compute radial passes (outer-to-inner if raw stock margin > 0.45 * tool_dia).
+    let (cx0, cx1, cy0, cy1) = contour_bounds_xy(contour)?;
+    let hx = stock_size_mm[0] * 0.5;
+    let hy = stock_size_mm[1] * 0.5;
+    let max_radial_stock = ((cx0 + hx)
+        .max(hx - cx1)
+        .max(cy0 + hy)
+        .max(hy - cy1))
+        .max(0.0);
+    let final_off = tool_dia * 0.5 + leave_wall_mm.max(0.0);
+    let mut radial_offsets: Vec<f64> = Vec::new();
+    if max_radial_stock > tool_dia * 0.45 {
+        let ae = step_over_mm.unwrap_or(tool_dia * 0.35).max(0.5);
+        let n_rad = ((max_radial_stock - leave_wall_mm.max(0.0)).max(0.0) / ae)
+            .ceil()
+            .max(1.0) as usize;
+        for ir in (0..n_rad).rev() {
+            radial_offsets.push(round4(final_off + (ir as f64) * ae));
+        }
+    } else {
+        radial_offsets.push(round4(final_off));
+    }
+
+    // Compute Z levels for the deep band.
+    let band_depth = (z_band_top - z_end).abs();
+    let sd = step_down_mm.max(0.5);
+    let n_z = (band_depth / sd).ceil().max(1.0) as usize;
+    let z_levels: Vec<f64> = (1..=n_z)
+        .map(|iz| {
+            if iz == n_z {
+                round4(z_end)
+            } else {
+                round4(z_band_top - band_depth * (iz as f64 / n_z as f64))
+            }
+        })
+        .collect();
+
+    let n = poly.len();
+    let p_feed = if plunge_feed_mm_min > 0.0 {
+        plunge_feed_mm_min
+    } else {
+        (feed_mm_min * 0.5).max(100.0)
+    };
+    let app_z = clearance_z.max(2.0).min(retract_z);
+
+    let mut moves: Vec<ClearncSampledMove> = Vec::new();
+    for &z_lvl in &z_levels {
+        for &off in &radial_offsets {
+            // Compute offset edges & corner joins for CCW `poly`.
+            struct OffEdge {
+                a: [f64; 2],
+                b: [f64; 2],
+                t: [f64; 2],
+                len: f64,
+            }
+            let mut edges: Vec<OffEdge> = Vec::with_capacity(n);
+            for i in 0..n {
+                let p0 = poly[i];
+                let p1 = poly[(i + 1) % n];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let len = dx.hypot(dy);
+                if len <= 1e-6 {
+                    return None;
+                }
+                let tx = dx / len;
+                let ty = dy / len;
+                let nx = ty;
+                let ny = -tx;
+                edges.push(OffEdge {
+                    a: [p0[0] + off * nx, p0[1] + off * ny],
+                    b: [p1[0] + off * nx, p1[1] + off * ny],
+                    t: [tx, ty],
+                    len,
+                });
+            }
+            // Trim concave corners; track convex roll-around arcs.
+            let mut has_arc: Vec<bool> = vec![false; n];
+            for i in 0..n {
+                let next = (i + 1) % n;
+                let cross = edges[i].t[0] * edges[next].t[1] - edges[i].t[1] * edges[next].t[0];
+                if cross > 1e-6 {
+                    has_arc[i] = true;
+                } else if cross < -1e-6 {
+                    // Intersect offset lines `a_i + s*t_i = a_next + u*t_next`.
+                    let rx = edges[next].a[0] - edges[i].a[0];
+                    let ry = edges[next].a[1] - edges[i].a[1];
+                    let s = (rx * edges[next].t[1] - ry * edges[next].t[0]) / cross;
+                    let u = (rx * edges[i].t[1] - ry * edges[i].t[0]) / cross;
+                    if s < 0.0 || s > edges[i].len || u < 0.0 || u > edges[next].len {
+                        return None;
+                    }
+                    let m = [edges[i].a[0] + s * edges[i].t[0], edges[i].a[1] + s * edges[i].t[1]];
+                    edges[i].b = m;
+                    edges[next].a = m;
+                }
+            }
+            // Emit CW climb traversal (reverse of CCW loop): edge b -> a, then convex corner arc_cw.
+            let start_xy = [round4(edges[n - 1].b[0]), round4(edges[n - 1].b[1])];
+            moves.push(ClearncSampledMove {
+                kind: "rapid".to_string(),
+                x: start_xy[0],
+                y: start_xy[1],
+                z: retract_z,
+                feed_mm_min: None,
+                i: None,
+                j: None,
+                dwell_s: None,
+            });
+            if app_z < retract_z - 0.1 {
+                moves.push(ClearncSampledMove {
+                    kind: "rapid".to_string(),
+                    x: start_xy[0],
+                    y: start_xy[1],
+                    z: app_z,
+                    feed_mm_min: None,
+                    i: None,
+                    j: None,
+                    dwell_s: None,
+                });
+            }
+            moves.push(ClearncSampledMove {
+                kind: "linear".to_string(),
+                x: start_xy[0],
+                y: start_xy[1],
+                z: z_lvl,
+                feed_mm_min: Some(p_feed),
+                i: None,
+                j: None,
+                dwell_s: None,
+            });
+            for step_rev in 0..n {
+                let idx = n - 1 - step_rev;
+                let e = &edges[idx];
+                let a_pt = [round4(e.a[0]), round4(e.a[1])];
+                let b_pt = [round4(e.b[0]), round4(e.b[1])];
+                if (b_pt[0] - a_pt[0]).hypot(b_pt[1] - a_pt[1]) > 1e-4 {
+                    moves.push(ClearncSampledMove {
+                        kind: "linear".to_string(),
+                        x: a_pt[0],
+                        y: a_pt[1],
+                        z: z_lvl,
+                        feed_mm_min: Some(feed_mm_min),
+                        i: None,
+                        j: None,
+                        dwell_s: None,
+                    });
+                }
+                let prev_idx = (idx + n - 1) % n;
+                if has_arc[prev_idx] {
+                    let corner_c = poly[idx];
+                    let target = [round4(edges[prev_idx].b[0]), round4(edges[prev_idx].b[1])];
+                    if (target[0] - a_pt[0]).hypot(target[1] - a_pt[1]) > 1e-4 {
+                        moves.push(ClearncSampledMove {
+                            kind: "arc_cw".to_string(),
+                            x: target[0],
+                            y: target[1],
+                            z: z_lvl,
+                            feed_mm_min: Some(feed_mm_min),
+                            i: Some(round4(corner_c[0] - a_pt[0])),
+                            j: Some(round4(corner_c[1] - a_pt[1])),
+                            dwell_s: None,
+                        });
+                    }
+                }
+            }
+            let end_xy = moves
+                .last()
+                .map(|m| [m.x, m.y])
+                .unwrap_or(start_xy);
+            moves.push(ClearncSampledMove {
+                kind: "rapid".to_string(),
+                x: end_xy[0],
+                y: end_xy[1],
+                z: retract_z,
+                feed_mm_min: None,
+                i: None,
+                j: None,
+                dwell_s: None,
+            });
+        }
+    }
+    if moves.is_empty() {
+        None
+    } else {
+        Some(moves)
+    }
+}
+
 /// Evaluate whether an entire `SampledSurface` / `raw_toolpath` move list is clear of `clamps`
 /// (matching ClearNC v0.28.0 `extract_3d_op_clearance_spec` + `is_3d_op_clear_in_stage`) and,
-/// when `stage1_face_opt` is `Some((face_plans, op_z_top))`, also lies strictly outside the
-/// Stage-1 unfaced stock shadow of earlier multi-stage `face_mill` operations.
+/// when `stage1_face_opt` is `Some((face_plans, op_z_top, primary_only))`, also lies strictly
+/// outside the Stage-1 unfaced stock shadow of earlier multi-stage `face_mill` operations
+/// (accounting for holder/shank expansion when `seg_z + reach < face_from_z`).
 fn sampled_moves_clear_of_clamps(
     moves: &[ClearncSampledMove],
     tool: Option<&ClearncMillToolSpec>,
@@ -3102,13 +3690,14 @@ fn sampled_moves_clear_of_clamps(
     if !check_clamps && !check_face {
         return true;
     }
-    let op_r = tool_dia * 0.5;
-    let pt_faced = |x: f64, y: f64| -> bool {
+    let pt_faced = |x: f64, y: f64, z: f64| -> bool {
         match stage1_face_opt {
             Some((fps, op_z_top, true)) => {
-                point_faced_in_stage1_primary(fps, x, y, op_r, op_z_top)
+                point_faced_in_stage1_primary_3d(fps, x, y, z, tool, tool_dia, op_z_top)
             }
-            Some((fps, op_z_top, false)) => point_faced_in_stage1(fps, x, y, op_r, op_z_top),
+            Some((fps, op_z_top, false)) => {
+                point_faced_in_stage1_3d(fps, x, y, z, tool, tool_dia, op_z_top)
+            }
             None => true,
         }
     };
@@ -3120,74 +3709,76 @@ fn sampled_moves_clear_of_clamps(
         if mv.kind == "dwell" {
             continue;
         }
-        if !pt_faced(mv.x, mv.y) {
+        if !pt_faced(mv.x, mv.y, mv.z) {
             return false;
         }
         let seg_z = cur_z.min(mv.z);
         if let (Some(px), Some(py)) = (cur_x, cur_y) {
-            if check_clamps
-                && !segment_clear_of_clamps_3d(
-                    px,
-                    py,
-                    mv.x,
-                    mv.y,
-                    seg_z,
-                    tool,
-                    tool_dia,
-                    clamps,
-                    base_clearance,
-                )
-            {
-                return false;
-            }
-            if mv.kind != "rapid" && check_face {
-                let dist = (mv.x - px).hypot(mv.y - py);
-                let steps = ((dist / 1.5).ceil() as usize).clamp(1, 300);
-                for i in 0..=steps {
-                    let t = (i as f64) / (steps as f64);
-                    if !pt_faced(px + (mv.x - px) * t, py + (mv.y - py) * t) {
+            let is_valid_arc = matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw")
+                && mv
+                    .i
+                    .zip(mv.j)
+                    .is_some_and(|(iv, jv)| iv.hypot(jv) > 1e-4);
+            if is_valid_arc {
+                let (i_off, j_off) = (mv.i.unwrap(), mv.j.unwrap());
+                let cx = px + i_off;
+                let cy = py + j_off;
+                let r = i_off.hypot(j_off);
+                let a0 = (py - cy).atan2(px - cx);
+                let a1 = (mv.y - cy).atan2(mv.x - cx);
+                let mut sweep = a1 - a0;
+                if mv.kind == "arc_ccw" {
+                    if sweep <= 1e-6 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                } else if sweep >= -1e-6 {
+                    sweep -= std::f64::consts::TAU;
+                }
+                let samples = ((sweep.abs() * r / 1.0).ceil() as usize).clamp(4, 128);
+                for k in 0..=samples {
+                    let ang = a0 + sweep * (k as f64 / samples as f64);
+                    let ax = cx + r * ang.cos();
+                    let ay = cy + r * ang.sin();
+                    if check_clamps
+                        && !point_clear_of_clamps_3d(
+                            ax,
+                            ay,
+                            seg_z,
+                            tool,
+                            tool_dia,
+                            clamps,
+                            base_clearance,
+                        )
+                    {
+                        return false;
+                    }
+                    if check_face && !pt_faced(ax, ay, seg_z) {
                         return false;
                     }
                 }
-            }
-            // For circular arcs, also verify sampled interior arc points stay clear of clamps & face shadow.
-            if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
-                if let (Some(i_off), Some(j_off)) = (mv.i, mv.j) {
-                    let cx = px + i_off;
-                    let cy = py + j_off;
-                    let r = i_off.hypot(j_off);
-                    if r > 1e-4 {
-                        let a0 = (py - cy).atan2(px - cx);
-                        let a1 = (mv.y - cy).atan2(mv.x - cx);
-                        let mut sweep = a1 - a0;
-                        if mv.kind == "arc_ccw" {
-                            if sweep <= 1e-6 {
-                                sweep += std::f64::consts::TAU;
-                            }
-                        } else if sweep >= -1e-6 {
-                            sweep -= std::f64::consts::TAU;
-                        }
-                        let samples = ((sweep.abs() * r / 2.0).ceil() as usize).clamp(2, 64);
-                        for k in 1..samples {
-                            let ang = a0 + sweep * (k as f64 / samples as f64);
-                            let ax = cx + r * ang.cos();
-                            let ay = cy + r * ang.sin();
-                            if check_clamps
-                                && !point_clear_of_clamps_3d(
-                                    ax,
-                                    ay,
-                                    seg_z,
-                                    tool,
-                                    tool_dia,
-                                    clamps,
-                                    base_clearance,
-                                )
-                            {
-                                return false;
-                            }
-                            if !pt_faced(ax, ay) {
-                                return false;
-                            }
+            } else {
+                if check_clamps
+                    && !segment_clear_of_clamps_3d(
+                        px,
+                        py,
+                        mv.x,
+                        mv.y,
+                        seg_z,
+                        tool,
+                        tool_dia,
+                        clamps,
+                        base_clearance,
+                    )
+                {
+                    return false;
+                }
+                if mv.kind != "rapid" && check_face {
+                    let dist = (mv.x - px).hypot(mv.y - py);
+                    let steps = ((dist / 1.5).ceil() as usize).clamp(1, 300);
+                    for i in 0..=steps {
+                        let t = (i as f64) / (steps as f64);
+                        if !pt_faced(px + (mv.x - px) * t, py + (mv.y - py) * t, seg_z) {
+                            return false;
                         }
                     }
                 }
@@ -3229,13 +3820,20 @@ fn split_line_segment_across_stages(
     stage1_face_plans: &[&Stage1FaceCoverage],
     base_clearance: f64,
 ) -> Option<(Vec<([f64; 2], [f64; 2])>, Vec<([f64; 2], [f64; 2])>)> {
-    let op_r = tool_dia * 0.5;
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let len = dx.hypot(dy);
     if len <= 1e-4 {
         let c1 = point_clear_of_clamps_3d(p0[0], p0[1], seg_z, tool, tool_dia, stage1, base_clearance)
-            && point_faced_in_stage1(stage1_face_plans, p0[0], p0[1], op_r, op_z_top);
+            && point_faced_in_stage1_3d(
+                stage1_face_plans,
+                p0[0],
+                p0[1],
+                seg_z,
+                tool,
+                tool_dia,
+                op_z_top,
+            );
         let c2 = point_clear_of_clamps_3d(p0[0], p0[1], seg_z, tool, tool_dia, stage2, base_clearance);
         return if c1 {
             Some((vec![(p0, p1)], Vec::new()))
@@ -3270,9 +3868,25 @@ fn split_line_segment_across_stages(
                 let x = p0[0] + dx * t;
                 let y = p0[1] + dy * t;
                 let ok = if primary_only {
-                    point_faced_in_stage1_primary(stage1_face_plans, x, y, op_r, op_z_top)
+                    point_faced_in_stage1_primary_3d(
+                        stage1_face_plans,
+                        x,
+                        y,
+                        seg_z,
+                        tool,
+                        tool_dia,
+                        op_z_top,
+                    )
                 } else {
-                    point_faced_in_stage1(stage1_face_plans, x, y, op_r, op_z_top)
+                    point_faced_in_stage1_3d(
+                        stage1_face_plans,
+                        x,
+                        y,
+                        seg_z,
+                        tool,
+                        tool_dia,
+                        op_z_top,
+                    )
                 };
                 if !ok {
                     return false;
@@ -3382,6 +3996,9 @@ fn split_line_segment_across_stages(
 /// Split a multi-stroke `SampledSurface` / `raw_toolpath` move sequence across Stage 1 and Stage 2
 /// when the monolithic sequence overlaps clamps in BOTH stages (or falls inside the Stage-1 unfaced
 /// top-stock shadow of an earlier `face_mill` while another stroke overlaps Stage 2 clamps).
+/// Supports both linear segments and circular arcs (`arc_cw`/`arc_ccw`): arcs wholly clear in one
+/// stage are preserved intact, while boundary-crossing arcs are chordally tessellated (~0.02 mm)
+/// and split cleanly via `split_line_segment_across_stages`.
 /// Guarantees 100% cutting coverage and verifies each emitted stage sequence is strictly clear of
 /// its active clamps/studs (and Stage 1 stays strictly outside unfaced `face_mill` shadows);
 /// returns `None` if any cut is blocked in BOTH stages.
@@ -3404,6 +4021,94 @@ fn split_sampled_moves_across_stages(
         entry_xy: [f64; 2],
         approach_z: f64,
         cuts: Vec<ClearncSampledMove>,
+    }
+
+    enum StagePiece {
+        Line {
+            start_xy: [f64; 2],
+            start_z: f64,
+            end_xy: [f64; 2],
+            end_z: f64,
+            feed: f64,
+        },
+        Arc {
+            kind: String,
+            start_xy: [f64; 2],
+            start_z: f64,
+            end_xy: [f64; 2],
+            end_z: f64,
+            i: f64,
+            j: f64,
+            feed: f64,
+        },
+    }
+
+    impl StagePiece {
+        fn start_xy(&self) -> [f64; 2] {
+            match self {
+                Self::Line { start_xy, .. } | Self::Arc { start_xy, .. } => *start_xy,
+            }
+        }
+        fn start_z(&self) -> f64 {
+            match self {
+                Self::Line { start_z, .. } | Self::Arc { start_z, .. } => *start_z,
+            }
+        }
+        fn end_xy(&self) -> [f64; 2] {
+            match self {
+                Self::Line { end_xy, .. } | Self::Arc { end_xy, .. } => *end_xy,
+            }
+        }
+        fn end_z(&self) -> f64 {
+            match self {
+                Self::Line { end_z, .. } | Self::Arc { end_z, .. } => *end_z,
+            }
+        }
+        fn feed(&self) -> f64 {
+            match self {
+                Self::Line { feed, .. } | Self::Arc { feed, .. } => *feed,
+            }
+        }
+        fn is_arc(&self) -> bool {
+            matches!(self, Self::Arc { .. })
+        }
+        fn to_move(&self) -> ClearncSampledMove {
+            match self {
+                Self::Line {
+                    end_xy,
+                    end_z,
+                    feed,
+                    ..
+                } => ClearncSampledMove {
+                    kind: "linear".to_string(),
+                    x: end_xy[0],
+                    y: end_xy[1],
+                    z: *end_z,
+                    feed_mm_min: Some(*feed),
+                    i: None,
+                    j: None,
+                    dwell_s: None,
+                },
+                Self::Arc {
+                    kind,
+                    end_xy,
+                    end_z,
+                    i,
+                    j,
+                    feed,
+                    ..
+                } => ClearncSampledMove {
+                    kind: kind.clone(),
+                    x: end_xy[0],
+                    y: end_xy[1],
+                    z: *end_z,
+                    feed_mm_min: Some(*feed),
+                    i: Some(*i),
+                    j: Some(*j),
+                    dwell_s: None,
+                },
+            }
+        }
     }
 
     let mut strokes: Vec<Stroke> = Vec::new();
@@ -3502,55 +4207,38 @@ fn split_sampled_moves_across_stages(
         });
     };
 
-    let push_linear_chains = |segs: &[([f64; 2], f64, [f64; 2], f64, f64)],
-                              approach_z: f64,
-                              out: &mut Vec<ClearncSampledMove>| {
-        // Merge contiguous 3D linear segments into connected strokes, preserving interpolated Z.
+    let push_stage_pieces = |pieces: &[StagePiece],
+                             approach_z: f64,
+                             out: &mut Vec<ClearncSampledMove>| {
+        // Merge contiguous 3D linear & arc pieces into connected strokes, preserving interpolated Z.
         let mut i = 0;
-        while i < segs.len() {
-            let (start_xy, za0, end_xy, zb0, f0) = segs[i];
+        while i < pieces.len() {
+            let p0 = &pieces[i];
+            let start_xy = p0.start_xy();
             let mut cuts = vec![
                 ClearncSampledMove {
                     kind: "linear".to_string(),
                     x: start_xy[0],
                     y: start_xy[1],
-                    z: za0,
-                    feed_mm_min: Some(f0),
+                    z: p0.start_z(),
+                    feed_mm_min: Some(p0.feed()),
                     i: None,
                     j: None,
                     dwell_s: None,
                 },
-                ClearncSampledMove {
-                    kind: "linear".to_string(),
-                    x: end_xy[0],
-                    y: end_xy[1],
-                    z: zb0,
-                    feed_mm_min: Some(f0),
-                    i: None,
-                    j: None,
-                    dwell_s: None,
-                },
+                p0.to_move(),
             ];
-            let mut cur_end = end_xy;
-            let mut cur_z = zb0;
+            let mut cur_end = p0.end_xy();
+            let mut cur_z = p0.end_z();
             let mut j = i + 1;
-            while j < segs.len() {
-                let (na, nza, nb, nzb, nf) = segs[j];
-                if (nza - cur_z).abs() <= 1e-3
-                    && (na[0] - cur_end[0]).hypot(na[1] - cur_end[1]) <= 0.05
-                {
-                    cuts.push(ClearncSampledMove {
-                        kind: "linear".to_string(),
-                        x: nb[0],
-                        y: nb[1],
-                        z: nzb,
-                        feed_mm_min: Some(nf),
-                        i: None,
-                        j: None,
-                        dwell_s: None,
-                    });
-                    cur_end = nb;
-                    cur_z = nzb;
+            while j < pieces.len() {
+                let pj = &pieces[j];
+                let gap = (pj.start_xy()[0] - cur_end[0]).hypot(pj.start_xy()[1] - cur_end[1]);
+                let max_gap = if pj.is_arc() { 1e-3 } else { 0.05 };
+                if (pj.start_z() - cur_z).abs() <= 1e-3 && gap <= max_gap {
+                    cuts.push(pj.to_move());
+                    cur_end = pj.end_xy();
+                    cur_z = pj.end_z();
                     j += 1;
                 } else {
                     break;
@@ -3594,15 +4282,68 @@ fn split_sampled_moves_across_stages(
         }
 
         // Stroke straddles clamps (or Stage 1 unfaced face-mill shadow) in BOTH Stage 1 & Stage 2:
-        // split linear segments cleanly! Abort if any circular arc is present in a straddling stroke.
-        if st.cuts.iter().any(|m| matches!(m.kind.as_str(), "arc_cw" | "arc_ccw")) {
-            return None;
-        }
-
+        // split linear segments and preserve wholly-clear arcs (or chordally tessellate ~0.02mm
+        // any arc that itself crosses a clamp or unfaced-shadow boundary).
         let mut prev_xy = st.entry_xy;
         let mut prev_z = st.approach_z;
-        let mut st_s1_segs: Vec<([f64; 2], f64, [f64; 2], f64, f64)> = Vec::new();
-        let mut st_s2_segs: Vec<([f64; 2], f64, [f64; 2], f64, f64)> = Vec::new();
+        let mut st_s1_pieces: Vec<StagePiece> = Vec::new();
+        let mut st_s2_pieces: Vec<StagePiece> = Vec::new();
+
+        let split_straight_into_pieces = |pa: [f64; 2],
+                                          za: f64,
+                                          pb: [f64; 2],
+                                          zb: f64,
+                                          feed: f64,
+                                          s1_out: &mut Vec<StagePiece>,
+                                          s2_out: &mut Vec<StagePiece>|
+         -> Option<()> {
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            if dx.hypot(dy) <= 1e-4 {
+                return Some(());
+            }
+            let seg_z = za.min(zb);
+            let (p1_segs, p2_segs) = split_line_segment_across_stages(
+                pa,
+                pb,
+                seg_z,
+                op_z_top,
+                tool,
+                tool_dia,
+                stage1,
+                stage2,
+                stage1_face_plans,
+                base_clearance,
+            )?;
+            let len2 = dx * dx + dy * dy;
+            let z_at = |pt: [f64; 2]| -> f64 {
+                if (zb - za).abs() <= 1e-6 || len2 <= 1e-12 {
+                    zb
+                } else {
+                    let t = (((pt[0] - pa[0]) * dx + (pt[1] - pa[1]) * dy) / len2).clamp(0.0, 1.0);
+                    round4(za + (zb - za) * t)
+                }
+            };
+            for (a, b) in p1_segs {
+                s1_out.push(StagePiece::Line {
+                    start_xy: a,
+                    start_z: z_at(a),
+                    end_xy: b,
+                    end_z: z_at(b),
+                    feed,
+                });
+            }
+            for (a, b) in p2_segs {
+                s2_out.push(StagePiece::Line {
+                    start_xy: a,
+                    start_z: z_at(a),
+                    end_xy: b,
+                    end_z: z_at(b),
+                    feed,
+                });
+            }
+            Some(())
+        };
 
         for mv in &st.cuts {
             if mv.kind == "dwell" {
@@ -3610,47 +4351,182 @@ fn split_sampled_moves_across_stages(
             }
             let next_xy = [mv.x, mv.y];
             let next_z = mv.z;
-            let dx = next_xy[0] - prev_xy[0];
-            let dy = next_xy[1] - prev_xy[1];
-            let horiz = dx.hypot(dy);
-            if horiz > 1e-4 {
-                let seg_z = prev_z.min(next_z);
-                let feed = mv.feed_mm_min.unwrap_or(default_feed);
-                let (p1_segs, p2_segs) = split_line_segment_across_stages(
-                    prev_xy,
-                    next_xy,
-                    seg_z,
-                    op_z_top,
-                    tool,
-                    tool_dia,
-                    stage1,
-                    stage2,
-                    stage1_face_plans,
-                    base_clearance,
-                )?;
-                let len2 = dx * dx + dy * dy;
-                let z_at = |pt: [f64; 2]| -> f64 {
-                    if (next_z - prev_z).abs() <= 1e-6 || len2 <= 1e-12 {
-                        next_z
-                    } else {
-                        let t = (((pt[0] - prev_xy[0]) * dx + (pt[1] - prev_xy[1]) * dy) / len2)
-                            .clamp(0.0, 1.0);
-                        round4(prev_z + (next_z - prev_z) * t)
+            let feed = mv.feed_mm_min.unwrap_or(default_feed);
+
+            if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+                if let Some((i_off, j_off)) = mv.i.zip(mv.j).filter(|(iv, jv)| iv.hypot(*jv) > 1e-4)
+                {
+                    let cx = prev_xy[0] + i_off;
+                    let cy = prev_xy[1] + j_off;
+                    let r = i_off.hypot(j_off);
+                    let a0 = (prev_xy[1] - cy).atan2(prev_xy[0] - cx);
+                    let a1 = (next_xy[1] - cy).atan2(next_xy[0] - cx);
+                    let mut sweep = a1 - a0;
+                    if mv.kind == "arc_ccw" {
+                        if sweep <= 1e-6 {
+                            sweep += std::f64::consts::TAU;
+                        }
+                    } else if sweep >= -1e-6 {
+                        sweep -= std::f64::consts::TAU;
                     }
-                };
-                for (a, b) in p1_segs {
-                    st_s1_segs.push((a, z_at(a), b, z_at(b), feed));
-                }
-                for (a, b) in p2_segs {
-                    st_s2_segs.push((a, z_at(a), b, z_at(b), feed));
+                    let seg_z = prev_z.min(next_z);
+                    let samples = ((sweep.abs() * r / 0.5).ceil() as usize).clamp(8, 256);
+                    let mut s1_clamps_ok = true;
+                    let mut s1_face_ok = true;
+                    let mut s1_face_primary_ok = true;
+                    let mut s2_clamps_ok = true;
+                    for k in 0..=samples {
+                        let ang = a0 + sweep * (k as f64 / samples as f64);
+                        let ax = cx + r * ang.cos();
+                        let ay = cy + r * ang.sin();
+                        if s1_clamps_ok
+                            && !point_clear_of_clamps_3d(
+                                ax,
+                                ay,
+                                seg_z,
+                                tool,
+                                tool_dia,
+                                stage1,
+                                base_clearance,
+                            )
+                        {
+                            s1_clamps_ok = false;
+                        }
+                        if s1_face_ok
+                            && !point_faced_in_stage1_3d(
+                                stage1_face_plans,
+                                ax,
+                                ay,
+                                seg_z,
+                                tool,
+                                tool_dia,
+                                op_z_top,
+                            )
+                        {
+                            s1_face_ok = false;
+                        }
+                        if s1_face_primary_ok
+                            && !point_faced_in_stage1_primary_3d(
+                                stage1_face_plans,
+                                ax,
+                                ay,
+                                seg_z,
+                                tool,
+                                tool_dia,
+                                op_z_top,
+                            )
+                        {
+                            s1_face_primary_ok = false;
+                        }
+                        if s2_clamps_ok
+                            && !point_clear_of_clamps_3d(
+                                ax,
+                                ay,
+                                seg_z,
+                                tool,
+                                tool_dia,
+                                stage2,
+                                base_clearance,
+                            )
+                        {
+                            s2_clamps_ok = false;
+                        }
+                    }
+                    let s1_ok = s1_clamps_ok && s1_face_ok;
+                    let s2_continues = st_s2_pieces.last().is_some_and(|p| {
+                        (p.end_xy()[0] - prev_xy[0]).hypot(p.end_xy()[1] - prev_xy[1]) <= 1e-3
+                            && (p.end_z() - prev_z).abs() <= 1e-3
+                    });
+                    let s1_continues = st_s1_pieces.last().is_some_and(|p| {
+                        (p.end_xy()[0] - prev_xy[0]).hypot(p.end_xy()[1] - prev_xy[1]) <= 1e-3
+                            && (p.end_z() - prev_z).abs() <= 1e-3
+                    });
+                    let make_arc = || StagePiece::Arc {
+                        kind: mv.kind.clone(),
+                        start_xy: prev_xy,
+                        start_z: prev_z,
+                        end_xy: next_xy,
+                        end_z: next_z,
+                        i: i_off,
+                        j: j_off,
+                        feed,
+                    };
+                    if s1_ok && s2_clamps_ok {
+                        if s2_continues && !s1_continues {
+                            st_s2_pieces.push(make_arc());
+                        } else {
+                            st_s1_pieces.push(make_arc());
+                        }
+                    } else if s1_ok {
+                        st_s1_pieces.push(make_arc());
+                    } else if s2_clamps_ok {
+                        st_s2_pieces.push(make_arc());
+                    } else if s1_clamps_ok && s1_face_primary_ok {
+                        st_s1_pieces.push(make_arc());
+                    } else {
+                        // Arc crosses a clamp or Stage-1 unfaced-shadow boundary: chordally
+                        // tessellate (~0.02 mm sagitta) and split each chord cleanly.
+                        const ARC_CHORD_TOL_MM: f64 = 0.02;
+                        let dtheta_max = if r > ARC_CHORD_TOL_MM {
+                            2.0 * (1.0 - ARC_CHORD_TOL_MM / r).clamp(-1.0, 1.0).acos()
+                        } else {
+                            std::f64::consts::FRAC_PI_4
+                        };
+                        let arc_len = sweep.abs() * r;
+                        let max_by_len = ((arc_len / 0.15).floor() as usize).max(1);
+                        let n_chords = ((sweep.abs() / dtheta_max.max(1e-3)).ceil() as usize)
+                            .clamp(2, 256)
+                            .min(max_by_len)
+                            .max(1);
+                        let mut c_prev = prev_xy;
+                        let mut c_z_prev = prev_z;
+                        for k in 1..=n_chords {
+                            let t = (k as f64) / (n_chords as f64);
+                            let c_next = if k == n_chords {
+                                next_xy
+                            } else {
+                                let ang = a0 + sweep * t;
+                                [round4(cx + r * ang.cos()), round4(cy + r * ang.sin())]
+                            };
+                            let c_z_next = if k == n_chords {
+                                next_z
+                            } else {
+                                round4(prev_z + (next_z - prev_z) * t)
+                            };
+                            split_straight_into_pieces(
+                                c_prev,
+                                c_z_prev,
+                                c_next,
+                                c_z_next,
+                                feed,
+                                &mut st_s1_pieces,
+                                &mut st_s2_pieces,
+                            )?;
+                            c_prev = c_next;
+                            c_z_prev = c_z_next;
+                        }
+                    }
+                    prev_xy = next_xy;
+                    prev_z = next_z;
+                    continue;
                 }
             }
+
+            split_straight_into_pieces(
+                prev_xy,
+                prev_z,
+                next_xy,
+                next_z,
+                feed,
+                &mut st_s1_pieces,
+                &mut st_s2_pieces,
+            )?;
             prev_xy = next_xy;
             prev_z = next_z;
         }
 
-        push_linear_chains(&st_s1_segs, st.approach_z, &mut s1_moves);
-        push_linear_chains(&st_s2_segs, st.approach_z, &mut s2_moves);
+        push_stage_pieces(&st_s1_pieces, st.approach_z, &mut s1_moves);
+        push_stage_pieces(&st_s2_pieces, st.approach_z, &mut s2_moves);
     }
 
     // Final safety proof: both resulting stage move lists must be 100% clear of their own clamps
@@ -5510,6 +6386,14 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                 } else {
                     Vec::new()
                 };
+                let overlaps_s1_face_shadow = stg <= 1
+                    && op_overlaps_stage1_face_shadow(
+                        op_ref,
+                        tool_spec,
+                        tool_dia,
+                        &active_face_plans,
+                        setup.stock_size_mm,
+                    );
                 if !op_overlaps_stage_clamps(
                     op_ref,
                     tool_spec,
@@ -5517,15 +6401,37 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     active_clamps,
                     setup.stock_size_mm,
                     setup.safety.retract_z_mm,
-                ) && (stg > 1
-                    || !op_overlaps_stage1_face_shadow(
-                        op_ref,
-                        tool_dia,
-                        &active_face_plans,
-                        setup.stock_size_mm,
-                    ))
+                ) && !overlaps_s1_face_shadow
                 {
                     ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
+                } else if stg <= 1 && overlaps_s1_face_shadow {
+                    // When cutting below `face_from_z - tool.reach_mm` inside a Stage-1 unfaced
+                    // clamp shadow, the tool holder would collide with raw Z=0 stock in Stage 1
+                    // (`CNC-SIM03`). Route cleanly to Stage 2 if clear of Stage 2 clamps!
+                    let unfaced_top_z = active_face_plans
+                        .iter()
+                        .filter(|fp| fp.to_z < fp.from_z - 1e-6)
+                        .map(|fp| fp.from_z)
+                        .reduce(f64::max);
+                    let holder_hits_unfaced = tool_spec
+                        .zip(op_bottom_z_for_reach_check(op_ref))
+                        .zip(unfaced_top_z)
+                        .is_some_and(|((t, z_bot), raw_z)| {
+                            t.holder_dia_mm.is_some_and(|hd| hd > t.dia_mm + 0.1)
+                                && (z_bot + t.reach_mm) < raw_z + 0.05
+                        });
+                    if holder_hits_unfaced
+                        && !op_overlaps_stage_clamps(
+                            op_ref,
+                            tool_spec,
+                            tool_dia,
+                            &stage2_clamps,
+                            setup.stock_size_mm,
+                            setup.safety.retract_z_mm,
+                        )
+                    {
+                        ob.field("stages", expr::list(vec![expr::str("Stage 2")]));
+                    }
                 }
             };
 
@@ -5934,6 +6840,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         finish,
                         rpm,
                         feed_mm_min,
+                        plunge_feed_mm_min,
                         z_start,
                         z_end,
                         step_down_mm,
@@ -5944,8 +6851,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         prev_tool,
                         prev_tool_dia_mm,
                         side,
+                        contour,
                         coolant,
-                        ..
                     } => {
                         let (cname, multi_cnames) = match action {
                             crate::clearnc_compact::CompactOpAction::EmitNormal { contour_name, .. } => {
@@ -5978,6 +6885,111 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         let supports_strategy = clearnc_op_supports_field(op_name, "strategy");
                         let is_mt_op = supports_multi_tool
                             && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
+
+                        // Unfaced-shadow holder reach check (multi-stage): when `z_end + reach_mm`
+                        // drops below an earlier Stage-1 `FaceMill`'s raw top `from_z` (e.g. Z=0.0)
+                        // AND the profile overlaps BOTH Stage-1 unfaced face shadows (at holder
+                        // radius) and Stage-2 clamps, split in Z at `z_safe = raw_z - reach + 0.25`:
+                        // keep native `profile_outside` down to `z_safe` (zero holder collision) and
+                        // stage-split the remaining deep Z-band (`z_safe .. z_end`) so Stage 1 stays
+                        // strictly outside holder-expanded Stage-1 unfaced shadows!
+                        let deep_band_split: Option<(f64, Vec<ClearncSampledMove>, Vec<ClearncSampledMove>)> =
+                            if use_multi_stage
+                                && current_stage <= 1
+                                && !is_mt_op
+                                && side == "outside"
+                                && sides.as_deref().is_none_or(|s| s == "all")
+                                && matches!(
+                                    action,
+                                    crate::clearnc_compact::CompactOpAction::EmitNormal { .. }
+                                )
+                            {
+                                let active_face_plans: Vec<&Stage1FaceCoverage> =
+                                    stage1_face_plans_by_idx
+                                        .iter()
+                                        .filter(|(fidx, _)| *fidx < op_idx)
+                                        .map(|(_, fp)| fp)
+                                        .collect();
+                                let raw_top_z = active_face_plans
+                                    .iter()
+                                    .filter(|fp| fp.to_z < fp.from_z - 1e-6)
+                                    .map(|fp| fp.from_z)
+                                    .reduce(f64::max);
+                                let needs_z_split = tspec.zip(raw_top_z).and_then(|(t, raw_z)| {
+                                    let holder_hits_unfaced = t
+                                        .holder_dia_mm
+                                        .is_some_and(|hd| hd > t.dia_mm + 0.1)
+                                        && (*z_end + t.reach_mm) < raw_z + 0.05;
+                                    if !holder_hits_unfaced {
+                                        return None;
+                                    }
+                                    let overlaps_s1_shadow = op_overlaps_stage1_face_shadow(
+                                        op,
+                                        Some(t),
+                                        dia,
+                                        &active_face_plans,
+                                        setup.stock_size_mm,
+                                    );
+                                    let overlaps_s2_clamps = op_overlaps_stage_clamps(
+                                        op,
+                                        Some(t),
+                                        dia,
+                                        &stage2_clamps,
+                                        setup.stock_size_mm,
+                                        setup.safety.retract_z_mm,
+                                    );
+                                    if overlaps_s1_shadow && overlaps_s2_clamps {
+                                        let z_safe = round3(raw_z - t.reach_mm + 0.25);
+                                        if *z_end < z_safe - 0.05 && z_safe < *z_start - 0.05 {
+                                            Some(z_safe)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(z_safe) = needs_z_split {
+                                    let clear_mm = DEFAULT_STAGE_CLAMP_CLEARANCE_MM
+                                        + CLAMP_CLEARANCE_SAFETY_PAD_MM;
+                                    build_outer_profile_band_moves(
+                                        contour,
+                                        setup.stock_size_mm,
+                                        dia,
+                                        leave_wall_mm.unwrap_or(0.0),
+                                        z_safe,
+                                        *z_end,
+                                        *step_down_mm,
+                                        *step_over_mm,
+                                        *feed_mm_min,
+                                        *plunge_feed_mm_min,
+                                        setup.safety.retract_z_mm,
+                                        setup.safety.clearance_z_mm,
+                                    )
+                                    .and_then(|band_moves| {
+                                        split_sampled_moves_across_stages(
+                                            &band_moves,
+                                            *z_end,
+                                            tspec,
+                                            dia,
+                                            &stage1_clamps,
+                                            &stage2_clamps,
+                                            &active_face_plans,
+                                            setup.safety.retract_z_mm,
+                                            setup.safety.clearance_z_mm,
+                                            *feed_mm_min,
+                                            clear_mm,
+                                        )
+                                    })
+                                    .map(|(s1_mvs, s2_mvs)| (z_safe, s1_mvs, s2_mvs))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                        let emit_z_end = deep_band_split.as_ref().map_or(*z_end, |(zs, _, _)| *zs);
                         let fill_profile_op = |ob: &mut clearnc::builder::OpBuilder| {
                             if supports_multi_tool && *tools_auto {
                                 ob.field("tools", expr::ident("auto"));
@@ -6008,7 +7020,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             } else {
                                 ob.contour(&cname);
                             }
-                            ob.z_top(*z_start).z_bottom(*z_end);
+                            ob.z_top(*z_start).z_bottom(emit_z_end);
                             if !delegate && !is_mt_op {
                                 ob.step_down(*step_down_mm);
                                 if let Some(so_mm) = step_over_mm.filter(|&v| v > 0.05) {
@@ -6068,6 +7080,37 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             sb.step(format!("S{n} - Profile ({side})"), None, |st| {
                                 st.op(op_name, fill_profile_op);
                             });
+                            if let Some((z_safe, s1_mvs, s2_mvs)) = deep_band_split {
+                                for (stg_idx, band_mvs) in [(1usize, s1_mvs), (2usize, s2_mvs)] {
+                                    if band_mvs.is_empty() {
+                                        continue;
+                                    }
+                                    let raw_moves = sampled_moves_to_raw_moves(
+                                        &band_mvs,
+                                        setup.safety.retract_z_mm,
+                                    );
+                                    sb.step(
+                                        format!("S{n} - Profile ({side}) deep pass (Stage {stg_idx})"),
+                                        None,
+                                        |st| {
+                                            st.sampled_surface(tool, &raw_moves, |ob| {
+                                                ob.z_top(z_safe)
+                                                    .z_bottom(*z_end)
+                                                    .retract_z(setup.safety.retract_z_mm)
+                                                    .speed_rpm(*rpm as f64)
+                                                    .feed_mm_min(*feed_mm_min);
+                                                emit_coolant(ob, coolant);
+                                                ob.field(
+                                                    "stages",
+                                                    expr::list(vec![expr::str(format!(
+                                                        "Stage {stg_idx}"
+                                                    ))]),
+                                                );
+                                            });
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                     ClearncMillingOp::Slot {
@@ -6447,21 +7490,105 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                             None
                         };
                         let supports_multi_tool = clearnc_op_supports_field(emit_kind, "tools");
-                        let is_mt_op = supports_multi_tool
-                            && (*tools_auto || tools.as_ref().is_some_and(|ts| ts.len() >= 2));
+                        let bore_depth = (*z_start - *z_end).abs().max(0.1);
+                        // Guard `bore { tools: auto }` (and explicit `tools: [...]`) against
+                        // short-flute non-relieved end mills (`flute_len < depth <= reach`) that
+                        // ClearNC's `plan_multi_tool_bore` would otherwise pick and trip `CNC-SIM03`.
+                        let bore_has_short_flute_hazard = emit_kind == "bore"
+                            && supports_multi_tool
+                            && plan.tools.iter().any(|t| {
+                                is_short_flute_non_relieved_end_mill_for_depth(
+                                    t, *dia_mm, bore_depth,
+                                )
+                            });
+                        let resolved_mt_tools: Option<Vec<String>> =
+                            if supports_multi_tool && *tools_auto {
+                                if bore_has_short_flute_hazard {
+                                    let safe_pool: Vec<String> = plan
+                                        .tools
+                                        .iter()
+                                        .filter(|t| {
+                                            matches!(
+                                                t.clearnc_type.as_str(),
+                                                "flat_end_mill"
+                                                    | "bull_nose_end_mill"
+                                                    | "twist_drill"
+                                                    | "u_drill"
+                                                    | "indexable_drill"
+                                                    | "spot_drill"
+                                                    | "center_drill"
+                                            ) && !is_short_flute_non_relieved_end_mill_for_depth(
+                                                t, *dia_mm, bore_depth,
+                                            )
+                                        })
+                                        .map(|t| t.key.clone())
+                                        .collect();
+                                    let has_safe_finisher = plan.tools.iter().any(|t| {
+                                        matches!(
+                                            t.clearnc_type.as_str(),
+                                            "flat_end_mill" | "bull_nose_end_mill"
+                                        ) && t.dia_mm < *dia_mm - 1e-3
+                                            && t.reach_mm >= bore_depth - 1e-3
+                                            && !is_short_flute_non_relieved_end_mill_for_depth(
+                                                t, *dia_mm, bore_depth,
+                                            )
+                                    });
+                                    if safe_pool.len() >= 2 && has_safe_finisher {
+                                        Some(safe_pool)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else if supports_multi_tool
+                                && tools.as_ref().is_some_and(|ts| ts.len() >= 2)
+                            {
+                                let orig = tools.as_ref().unwrap();
+                                if emit_kind == "bore" {
+                                    let filtered: Vec<String> = orig
+                                        .iter()
+                                        .filter(|k| {
+                                            plan.tools
+                                                .iter()
+                                                .find(|t| t.key == **k)
+                                                .is_none_or(|t| {
+                                                    !is_short_flute_non_relieved_end_mill_for_depth(
+                                                        t, *dia_mm, bore_depth,
+                                                    )
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let has_safe_finisher = filtered.iter().any(|k| {
+                                        plan.tools.iter().find(|t| t.key == *k).is_some_and(|t| {
+                                            matches!(
+                                                t.clearnc_type.as_str(),
+                                                "flat_end_mill" | "bull_nose_end_mill"
+                                            ) && t.dia_mm < *dia_mm - 1e-3
+                                                && t.reach_mm >= bore_depth - 1e-3
+                                        })
+                                    });
+                                    if filtered.len() >= 2 && has_safe_finisher {
+                                        Some(filtered)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    Some(orig.clone())
+                                }
+                            } else {
+                                None
+                            };
+                        let emit_tools_auto =
+                            supports_multi_tool && *tools_auto && !bore_has_short_flute_hazard;
+                        let is_mt_op = emit_tools_auto || resolved_mt_tools.is_some();
                         sb.step(format!("S{n} - Circle Mill (D{dia_mm:.1})"), None, |st| {
                             st.op(emit_kind, |ob| {
-                                if supports_multi_tool && *tools_auto {
+                                if emit_tools_auto {
                                     ob.field("tools", expr::ident("auto"));
-                                } else if supports_multi_tool
-                                    && tools.as_ref().is_some_and(|ts| ts.len() >= 2)
-                                {
-                                    let t_exprs = tools
-                                        .as_ref()
-                                        .unwrap()
-                                        .iter()
-                                        .map(|k| expr::ident(k))
-                                        .collect();
+                                } else if let Some(ref ts) = resolved_mt_tools {
+                                    let t_exprs = ts.iter().map(|k| expr::ident(k)).collect();
                                     ob.field("tools", expr::list(t_exprs));
                                 } else {
                                     ob.tool(tool);
@@ -6480,7 +7607,7 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 bind_at_points(ob, op_idx, points);
                                 ob.field("dia", expr::mm(round3(*dia_mm)))
                                     .z_top(*z_start)
-                                    .depth(round3((*z_start - *z_end).abs().max(0.1)));
+                                    .depth(round3(bore_depth));
                                 if !delegate && !is_mt_op {
                                     ob.step_down(*step_down_mm)
                                         .speed_rpm(*rpm as f64)
@@ -7003,70 +8130,10 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                                  step_title: String,
                                                  step_moves: &[ClearncSampledMove],
                                                  stage_opt: Option<usize>| {
-                            let mut raw_moves: Vec<RawMove> =
-                                Vec::with_capacity(step_moves.len() + 2);
-                            if let Some(first_xy) = step_moves.iter().find(|m| m.kind != "dwell") {
-                                let already_at_retract = first_xy.kind == "rapid"
-                                    && (first_xy.z - setup.safety.retract_z_mm).abs() <= 0.1;
-                                if !already_at_retract {
-                                    raw_moves.push(RawMove::Rapid {
-                                        x: Some(first_xy.x),
-                                        y: Some(first_xy.y),
-                                        z: Some(setup.safety.retract_z_mm),
-                                    });
-                                }
-                            }
-                            for mv in step_moves {
-                                match mv.kind.as_str() {
-                                    "rapid" => raw_moves.push(RawMove::Rapid {
-                                        x: Some(mv.x),
-                                        y: Some(mv.y),
-                                        z: Some(mv.z),
-                                    }),
-                                    "arc_cw" => raw_moves.push(RawMove::ArcCw {
-                                        x: mv.x,
-                                        y: mv.y,
-                                        z: Some(mv.z),
-                                        i: mv.i,
-                                        j: mv.j,
-                                        r: None,
-                                        feed: mv.feed_mm_min,
-                                    }),
-                                    "arc_ccw" => raw_moves.push(RawMove::ArcCcw {
-                                        x: mv.x,
-                                        y: mv.y,
-                                        z: Some(mv.z),
-                                        i: mv.i,
-                                        j: mv.j,
-                                        r: None,
-                                        feed: mv.feed_mm_min,
-                                    }),
-                                    "dwell" => raw_moves.push(RawMove::Dwell {
-                                        seconds: mv.dwell_s.unwrap_or(0.25),
-                                    }),
-                                    _ => raw_moves.push(RawMove::Linear {
-                                        x: Some(mv.x),
-                                        y: Some(mv.y),
-                                        z: Some(mv.z),
-                                        feed: mv.feed_mm_min,
-                                    }),
-                                }
-                            }
-                            let ends_at_retract = step_moves
-                                .iter()
-                                .rev()
-                                .find(|m| m.kind != "dwell")
-                                .is_some_and(|m| {
-                                    m.kind == "rapid"
-                                        && (m.z - setup.safety.retract_z_mm).abs() <= 0.1
-                                });
-                            if !ends_at_retract {
-                                raw_moves.push(RawMove::Rapid {
-                                    x: None,
-                                    y: None,
-                                    z: Some(setup.safety.retract_z_mm),
-                                });
-                            }
+                            let raw_moves = sampled_moves_to_raw_moves(
+                                step_moves,
+                                setup.safety.retract_z_mm,
+                            );
                             sb.step(step_title, None, |st| {
                                 if allow_sampled_surface {
                                     st.sampled_surface(tool, &raw_moves, |ob| {

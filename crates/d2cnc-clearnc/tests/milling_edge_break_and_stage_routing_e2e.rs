@@ -1142,3 +1142,479 @@ fn two_stage_face_mill_unfaced_shadow_defers_edge_break_and_raw_ops_to_stage2() 
     );
     assert_clean_compile_and_sim(&src, &plan.tool_offsets, "two_stage_face_mill_unfaced_shadow");
 }
+
+/// Regression test for Fix 1 (`CNC-GC04` `.xxx5` rounding-mode desync on sub-2µm micro-lines):
+/// Consecutive linear moves `< 0.002 mm` in `sampled_surface` (e.g. `69.3066 -> 69.3065 -> 69.3051`
+/// before an `arc_ccw`) are coalesced cleanly while preserving Z plunges, feed changes, and exact
+/// arc center geometry — compiling and verifying G-code with 0 `CNC-GC04` errors.
+#[test]
+fn sampled_surface_coalesces_sub_2um_micro_lines_and_prevents_cnc_gc04() {
+    let state = json!({
+        "material": "EN8",
+        "controller": "mitsubishi_m80",
+        "magazine": {
+            "tools": [
+                { "catalog_id": "EM-16", "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 }
+            ]
+        },
+        "plan_cutters": [
+            { "catalog_id": "EM-16", "category": "end_mill", "diameter_mm": 16.0, "flutes": 3, "flute_length_mm": 40.0, "reach_mm": 65.0, "shank_diameter_mm": 16.0, "holder_diameter_mm": 38.0, "center_cutting": true }
+        ]
+    });
+    let posted = json!({
+        "setups": [{
+            "work_offset": "G54",
+            "tool_axis": [0, 0, 1],
+            "stock_size_mm": [200.0, 200.0, 40.0],
+            "datum_lines": ["X: centre_on_walls", "Y: centre_on_walls", "Z: touch_face (raw)"],
+            "safety": { "retract_z_mm": 30.0, "clearance_z_mm": 5.0, "max_spindle_rpm": 10000 }
+        }]
+    });
+    let program = json!({
+        "stock": { "x_min": -100.0, "x_max": 100.0, "y_min": -100.0, "y_max": 100.0, "z_min": -40.0, "z_max": 0.0 },
+        "operations": [{
+            "operation_type": "surface_finish",
+            "setup_rank": 1,
+            "toolpaths": [{
+                "operation_type": "surface_finish",
+                "coordinate_system": "part_mm",
+                "tool_axis": [0, 0, 1],
+                "tool": em16_tool(),
+                "spindle_rpm": 2200,
+                "feed_mm_min": 643.2,
+                "moves": [
+                    { "type": "rapid", "position": [69.5163, -40.3554, 5.0] },
+                    // True Z plunge must never be dropped
+                    { "type": "linear", "position": [69.5163, -40.3554, -8.0], "feed_mm_min": 320.0 },
+                    { "type": "linear", "position": [69.3066, -40.4009, -8.0], "feed_mm_min": 643.2 },
+                    // 0.1µm `.xxx5` micro-line + 1.4µm micro-line (must be coalesced!)
+                    { "type": "linear", "position": [69.3065, -40.4009, -8.0], "feed_mm_min": 643.2 },
+                    { "type": "linear", "position": [69.3051, -40.4012, -8.0], "feed_mm_min": 550.0 },
+                    // Next linear move (no explicit feed) must inherit pending feed 550.0
+                    { "type": "linear", "position": [65.0, -40.4012, -8.0] },
+                    // Micro-line right before an arc_ccw must snap/preserve exact arc center
+                    { "type": "linear", "position": [64.9999, -40.4012, -8.0], "feed_mm_min": 643.2 },
+                    { "type": "arc_ccw", "position": [56.9999, -32.4012, -8.0], "i": 0.0, "j": 8.0, "feed_mm_min": 643.2 },
+                    { "type": "rapid", "position": [56.9999, -32.4012, 5.0] }
+                ]
+            }]
+        }]
+    });
+
+    let plan = translate_milling_program(&program, "MICRO_LINE_DEDUP", &state, &posted, None)
+        .expect("translate micro-line sampled_surface");
+    let src = render_milling_clearnc(&plan);
+    assert!(
+        !src.contains("69.3065mm"),
+        "0.1um micro-line at 69.3065mm must be dropped:\n{src}"
+    );
+    assert!(
+        src.contains("z: -8mm"),
+        "Z plunge to -8mm must be preserved:\n{src}"
+    );
+    assert!(
+        src.contains("feed: 550 mm/min"),
+        "Feed change on dropped micro-line must propagate to next linear move:\n{src}"
+    );
+    assert!(
+        src.contains("arc_ccw("),
+        "Arc move following micro-line must be preserved:\n{src}"
+    );
+    assert_clean_compile_and_sim(&src, &plan.tool_offsets, "micro_line_dedup_gc04");
+}
+
+/// Regression test for Fix 2A (`CNC-M17` on arc-bearing strokes in `split_sampled_moves_across_stages`):
+/// A single continuous `sampled_surface` stroke straddling BOTH Stage 1 and Stage 2 clamps that
+/// contains wholly-clear corner arcs AND an arc crossing directly across a Stage 1 clamp keepout
+/// boundary must split cleanly across Stage 1 and Stage 2 (preserving clear arcs intact and
+/// chordally tessellating the boundary-crossing arc) with 0 `CNC-M17` and 0 `CNC-SIM02`.
+#[test]
+fn split_sampled_moves_preserves_clear_arcs_and_tessellates_boundary_crossing_arcs() {
+    let (state, posted) = two_stage_plate_state_and_posted();
+    let mut ops = base_face_and_profile_ops();
+    // Single continuous stroke at Z=-10mm that:
+    // - Starts near Stage 1 front clamp (-125, -135) [Stage 2 only]
+    // - Rolls through a wholly Stage-2-clear corner arc around (-117, -127)
+    // - Sweeps a wide R=25mm arc across Y = -115..-65 entering Stage-1-clear territory
+    // - Runs up through X=-110 past Stage 2 left clamp (Y=0) [Stage 1 only]
+    // - Finishes with a wholly Stage-1-clear corner arc at (-110, 60) -> (-102, 68)
+    ops.push(json!({
+        "operation_type": "surface_finish",
+        "setup_rank": 3,
+        "toolpaths": [{
+            "operation_type": "surface_finish",
+            "coordinate_system": "part_mm",
+            "tool_axis": [0, 0, 1],
+            "tool": em16_tool(),
+            "spindle_rpm": 2400,
+            "feed_mm_min": 640.0,
+            "moves": [
+                { "type": "rapid", "position": [-125.0, -140.0, 5.0] },
+                { "type": "linear", "position": [-125.0, -140.0, -10.0], "feed_mm_min": 400.0 },
+                { "type": "linear", "position": [-125.0, -132.0, -10.0], "feed_mm_min": 640.0 },
+                // Wholly clear in Stage 2 (blocked in Stage 1 by s1_front): preserved as arc_cw
+                { "type": "arc_cw", "position": [-117.0, -124.0, -10.0], "i": 8.0, "j": 0.0, "feed_mm_min": 640.0 },
+                { "type": "linear", "position": [-110.0, -124.0, -10.0], "feed_mm_min": 640.0 },
+                // Large R=30mm arc crossing out of s1_front keepout into Stage 1 clear zone
+                { "type": "arc_ccw", "position": [-80.0, -94.0, -10.0], "i": 0.0, "j": 30.0, "feed_mm_min": 640.0 },
+                { "type": "linear", "position": [-110.0, -60.0, -10.0], "feed_mm_min": 640.0 },
+                // Runs right through s2_left clamp zone (X=-110, Y=-60..+60) -> Stage 1 only
+                { "type": "linear", "position": [-110.0, 60.0, -10.0], "feed_mm_min": 640.0 },
+                // Wholly clear in Stage 1 (blocked in Stage 2): preserved as arc_cw
+                { "type": "arc_cw", "position": [-102.0, 68.0, -10.0], "i": 8.0, "j": 0.0, "feed_mm_min": 640.0 },
+                { "type": "linear", "position": [-80.0, 68.0, -10.0], "feed_mm_min": 640.0 },
+                { "type": "rapid", "position": [-80.0, 68.0, 5.0] }
+            ]
+        }]
+    }));
+
+    let program = json!({
+        "stock": { "x_min": -142.0, "x_max": 142.0, "y_min": -168.0, "y_max": 168.0, "z_min": -60.0, "z_max": 0.0 },
+        "operations": ops
+    });
+    let plan = translate_milling_program(&program, "ARC_STAGE_SPLIT", &state, &posted, None)
+        .expect("translate arc-bearing two-stage sampled_surface");
+    let src = render_milling_clearnc(&plan);
+    assert!(
+        src.contains("stages: [\"Stage 1\"]") && src.contains("stages: [\"Stage 2\"]"),
+        "Arc-bearing straddling stroke must split across Stage 1 and Stage 2:\n{src}"
+    );
+    assert!(
+        src.contains("arc_cw("),
+        "Wholly-clear corner arcs in straddling stroke should be preserved intact:\n{src}"
+    );
+    assert_clean_compile_and_sim(&src, &plan.tool_offsets, "arc_bearing_stage_split");
+}
+
+/// Regression test for Fix 2B (`06756` S9 unfaced-shadow holder reach check):
+/// When `profile_outside` cuts to `z_bottom = -66.4mm` with `t02_flat_end_mill_16` (`reach = 65mm`,
+/// `holder_dia = 38mm`, `neck_dia = 15.2mm`) after an earlier Stage-1 `face_mill` (`0 -> -2mm`),
+/// the holder bottom (`-1.4mm`) clears faced `-2mm` stock but collides with unfaced `Z=0mm` Stage-1
+/// clamp shadows (`CNC-SIM03`). Splitting the bottom 1.65mm band across Stage 1 (strictly outside
+/// holder-expanded Stage-1 unfaced shadows) and Stage 2 eliminates `CNC-SIM03` with 0 regressions.
+#[test]
+fn two_stage_deep_profile_outside_avoids_holder_collision_with_unfaced_stage1_shadow() {
+    let stock_x = 401.4;
+    let stock_y = 330.9;
+    let stock_z = 72.4;
+    let cx = stock_x * 0.5;
+    let cy = stock_y * 0.5;
+    let em16_relieved = json!({
+        "catalog_id": "EM-16",
+        "category": "end_mill",
+        "diameter_mm": 16.0,
+        "flutes": 3,
+        "flute_length_mm": 40.0,
+        "reach_mm": 65.0,
+        "shank_diameter_mm": 16.0,
+        "neck_diameter_mm": 15.2,
+        "holder_diameter_mm": 38.0,
+        "center_cutting": true
+    });
+    let state = json!({
+        "material": "EN8",
+        "controller": "mitsubishi_m80",
+        "magazine": {
+            "tools": [
+                { "catalog_id": "FM-50", "tool_number": 1, "length_offset_number": 1, "diameter_offset_number": 1 },
+                { "catalog_id": "EM-16", "tool_number": 2, "length_offset_number": 2, "diameter_offset_number": 2 }
+            ]
+        },
+        "plan_cutters": [face_tool(), em16_relieved.clone()]
+    });
+    let placement = json!({
+        "holding": "clamps",
+        "center_mm": [cx, cy],
+        "rotation_deg": 0,
+        "parallels_mm": 20.0,
+        "strap_thickness_mm": 20.0,
+        "stud_height_mm": 53.0,
+        "stud_dia_mm": 30.0,
+        "parallels": [
+            { "name": "par_s1_f1", "x_mm": -182.2, "y_mm": -146.45, "size_mm": [27.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s1_f2", "x_mm": -149.7, "y_mm": -146.45, "size_mm": [32.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s1_b3", "x_mm":   70.3, "y_mm":  146.45, "size_mm": [32.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s1_b4", "x_mm":  182.2, "y_mm":  146.45, "size_mm": [27.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s2_f1", "x_mm":  -44.7, "y_mm": -146.45, "size_mm": [32.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s2_f2", "x_mm":   90.3, "y_mm": -146.45, "size_mm": [32.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s2_b3", "x_mm":  -94.7, "y_mm":  146.45, "size_mm": [32.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 },
+            { "name": "par_s2_b4", "x_mm":  -44.7, "y_mm":  146.45, "size_mm": [32.0, 28.0], "z_top_mm": -72.4, "height_mm": 20.0 }
+        ],
+        "clampings": [
+            [
+                { "label": "clamp_s1_front_1", "edge": "-y", "pad_mm": [cx - 200.7, cx - 168.7, cy - 250.4, cy - 148.4], "stud_mm": [cx - 184.7, cy - 199.4] },
+                { "label": "clamp_s1_front_2", "edge": "-y", "pad_mm": [cx - 165.7, cx - 133.7, cy - 250.4, cy - 148.4], "stud_mm": [cx - 149.7, cy - 199.4] },
+                { "label": "clamp_s1_back_3",  "edge": "+y", "pad_mm": [cx + 54.3,  cx + 86.3,  cy + 148.5, cy + 252.7], "stud_mm": [cx + 70.3,  cy + 200.6] },
+                { "label": "clamp_s1_back_4",  "edge": "+y", "pad_mm": [cx + 168.7, cx + 200.7, cy + 148.5, cy + 252.7], "stud_mm": [cx + 184.7, cy + 200.6] }
+            ],
+            [
+                { "label": "clamp_s2_front_1", "edge": "-y", "pad_mm": [cx - 60.7,  cx - 28.7,  cy - 250.4, cy - 148.4], "stud_mm": [cx - 44.7, cy - 199.4] },
+                { "label": "clamp_s2_front_2", "edge": "-y", "pad_mm": [cx + 74.3,  cx + 106.3, cy - 250.4, cy - 148.4], "stud_mm": [cx + 90.3, cy - 199.4] },
+                { "label": "clamp_s2_back_3",  "edge": "+y", "pad_mm": [cx - 110.7, cx - 78.7,  cy + 148.5, cy + 252.7], "stud_mm": [cx - 94.7, cy + 200.6] },
+                { "label": "clamp_s2_back_4",  "edge": "+y", "pad_mm": [cx - 60.7,  cx - 28.7,  cy + 148.5, cy + 252.7], "stud_mm": [cx - 44.7, cy + 200.6] }
+            ]
+        ]
+    });
+    let posted = json!({
+        "setups": [{
+            "work_offset": "G54",
+            "tool_axis": [0, 0, 1],
+            "stock_size_mm": [stock_x, stock_y, stock_z],
+            "datum_lines": ["X: centre_on_walls", "Y: centre_on_walls", "Z: touch_face (raw)"],
+            "placement": placement,
+            "safety": { "retract_z_mm": 63.0, "clearance_z_mm": 5.0, "max_spindle_rpm": 12000 }
+        }],
+        "placements": [placement]
+    });
+    let bridge = ClearncMfgBridge {
+        contours: vec![ClearncContour2D {
+            feature_id: 1,
+            kind: "outer_profile".to_string(),
+            approach_dir: [0.0, 0.0, 1.0],
+            origin_mm: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            depth_mm: 64.4,
+            floor_z_mm: -66.4,
+            outer: rect_verts(198.7, 163.45),
+            islands: vec![],
+            min_corner_radius_mm: None,
+        }],
+        ..Default::default()
+    };
+    let program = json!({
+        "stock": { "x_min": -cx, "x_max": cx, "y_min": -cy, "y_max": cy, "z_min": -stock_z, "z_max": 0.0 },
+        "operations": [
+            {
+                "operation_type": "face_mill",
+                "setup_rank": 1,
+                "toolpaths": [{
+                    "operation_type": "face_mill",
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "tool": face_tool(),
+                    "spindle_rpm": 1200,
+                    "feed_mm_min": 500.0,
+                    "moves": [
+                        { "type": "rapid", "position": [-230.0, -170.0, 5.0] },
+                        { "type": "linear", "position": [-230.0, -170.0, -2.0], "feed_mm_min": 500.0 },
+                        { "type": "linear", "position": [230.0, -170.0, -2.0], "feed_mm_min": 500.0 },
+                        { "type": "linear", "position": [230.0, 170.0, -2.0], "feed_mm_min": 500.0 },
+                        { "type": "linear", "position": [-230.0, 170.0, -2.0], "feed_mm_min": 500.0 },
+                        { "type": "rapid", "position": [-230.0, 170.0, 5.0] }
+                    ]
+                }]
+            },
+            {
+                "operation_type": "profile_outside",
+                "setup_rank": 2,
+                "params": { "z_top_mm": -2.0, "z_bottom_mm": -66.4 },
+                "toolpaths": [{
+                    "operation_type": "profile_outside",
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "tool": em16_relieved,
+                    "spindle_rpm": 2188,
+                    "feed_mm_min": 643.2,
+                    "moves": [
+                        { "type": "rapid", "position": [-206.7, -171.45, 5.0] },
+                        { "type": "plunge", "position": [-206.7, -171.45, -66.4], "feed_mm_min": 320.0 },
+                        { "type": "feed", "position": [206.7, -171.45, -66.4], "feed_mm_min": 643.2 },
+                        { "type": "feed", "position": [206.7, 171.45, -66.4], "feed_mm_min": 643.2 },
+                        { "type": "feed", "position": [-206.7, 171.45, -66.4], "feed_mm_min": 643.2 },
+                        { "type": "feed", "position": [-206.7, -171.45, -66.4], "feed_mm_min": 643.2 },
+                        { "type": "retract", "position": [-206.7, -171.45, 5.0] }
+                    ]
+                }]
+            }
+        ]
+    });
+
+    let mut plan = translate_milling_program(&program, "UNFACED_HOLDER_REACH", &state, &posted, Some(&bridge))
+        .expect("translate deep two-stage profile_outside");
+    // Ensure S2 is lowered as native `ClearncMillingOp::PolygonProfile` (exact `06756` S9 IR).
+    let tool_key = plan
+        .tools
+        .iter()
+        .find(|t| t.catalog_id == "EM-16")
+        .expect("EM-16 tool")
+        .key
+        .clone();
+    plan.setups[0].operations.retain(|op| matches!(op, ClearncMillingOp::FaceMill { .. }));
+    plan.setups[0].operations.push(ClearncMillingOp::PolygonProfile {
+        tool: tool_key,
+        tools: None,
+        tools_auto: false,
+        optimize: None,
+        finish: None,
+        rpm: 2188,
+        feed_mm_min: 643.2,
+        plunge_feed_mm_min: 320.0,
+        z_start: -2.0,
+        z_end: -66.4,
+        step_down_mm: 8.0,
+        step_over_mm: None,
+        leave_wall_mm: None,
+        sides: None,
+        strategy: Some("auto".to_string()),
+        prev_tool: None,
+        prev_tool_dia_mm: None,
+        side: "outside".to_string(),
+        contour: rect_verts(198.7, 163.45),
+        coolant: "flood".to_string(),
+    });
+    let src = render_milling_clearnc(&plan);
+    assert!(
+        src.contains("z_bottom: -64.75mm"),
+        "Upper native profile_outside must cap at safe holder Z (-64.75mm):\n{src}"
+    );
+    assert!(
+        src.contains("deep pass (Stage 1)") && src.contains("deep pass (Stage 2)"),
+        "Deep Z-band must split cleanly across Stage 1 and Stage 2:\n{src}"
+    );
+    assert_clean_compile_and_sim(&src, &plan.tool_offsets, "deep_profile_unfaced_holder_reach");
+}
+
+/// Regression test for Fix 3 (`07043` `bore { tools: auto }` short-flute straight-shank guard):
+/// When `plan.tools` contains a smaller non-relieved straight-shank end mill (`EM-8`, `flute=24mm <
+/// depth=38mm <= reach=45mm`) alongside a relieved-neck end mill (`EM-8-LN`, `reach=64mm,
+/// neck_dia=7.36mm`) and pilot drill (`DR-7.1`), `bore` MUST NOT emit `tools: auto` (which causes
+/// ClearNC `plan_multi_tool_bore` to pick `EM-8` and hit `CNC-SIM03`), and instead emits an
+/// explicit safe tool pool excluding `EM-8`.
+#[test]
+fn bore_tools_auto_guards_against_short_flute_straight_shank_end_mills() {
+    let em8_straight = json!({
+        "catalog_id": "EM-8",
+        "category": "end_mill",
+        "diameter_mm": 8.0,
+        "flutes": 3,
+        "flute_length_mm": 24.0,
+        "reach_mm": 45.0,
+        "shank_diameter_mm": 8.0,
+        "holder_diameter_mm": 32.0,
+        "center_cutting": true
+    });
+    let em8_relieved = json!({
+        "catalog_id": "EM-8-LN",
+        "category": "end_mill",
+        "diameter_mm": 8.0,
+        "flutes": 2,
+        "flute_length_mm": 12.0,
+        "reach_mm": 64.0,
+        "shank_diameter_mm": 8.0,
+        "neck_diameter_mm": 7.36,
+        "holder_diameter_mm": 28.0,
+        "center_cutting": true
+    });
+    let dr71 = json!({
+        "catalog_id": "DR-7.1",
+        "category": "drill",
+        "diameter_mm": 7.1,
+        "flutes": 2,
+        "flute_length_mm": 69.0,
+        "reach_mm": 81.0,
+        "shank_diameter_mm": 7.1,
+        "holder_diameter_mm": 28.0,
+        "tip_angle_deg": 135.0,
+        "center_cutting": true
+    });
+    let state = json!({
+        "material": "EN8",
+        "controller": "mitsubishi_m80",
+        "magazine": {
+            "tools": [
+                { "catalog_id": "EM-8",    "tool_number": 5,  "length_offset_number": 5,  "diameter_offset_number": 5 },
+                { "catalog_id": "EM-8-LN", "tool_number": 23, "length_offset_number": 23, "diameter_offset_number": 23 },
+                { "catalog_id": "DR-7.1",  "tool_number": 24, "length_offset_number": 24, "diameter_offset_number": 24 }
+            ]
+        },
+        "plan_cutters": [em8_straight.clone(), em8_relieved.clone(), dr71]
+    });
+    let posted = json!({
+        "setups": [{
+            "work_offset": "G54",
+            "tool_axis": [0, 0, 1],
+            "stock_size_mm": [100.0, 100.0, 50.0],
+            "datum_lines": ["X: centre_on_walls", "Y: centre_on_walls", "Z: touch_face (raw)"],
+            "safety": { "retract_z_mm": 30.0, "clearance_z_mm": 5.0, "max_spindle_rpm": 10000 }
+        }]
+    });
+    let program = json!({
+        "stock": { "x_min": -50.0, "x_max": 50.0, "y_min": -50.0, "y_max": 50.0, "z_min": -50.0, "z_max": 0.0 },
+        "operations": [
+            // Shallow slot using straight-shank EM-8 so t05_flat_end_mill_8 stays declared in `tools {}`
+            {
+                "operation_type": "slot_mill",
+                "setup_rank": 1,
+                "toolpaths": [{
+                    "operation_type": "slot_mill",
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "tool": em8_straight,
+                    "spindle_rpm": 3200,
+                    "feed_mm_min": 500.0,
+                    "moves": [
+                        { "type": "rapid", "position": [-35.0, 30.0, 5.0] },
+                        { "type": "plunge", "position": [-35.0, 30.0, -6.0], "feed_mm_min": 250.0 },
+                        { "type": "feed", "position": [35.0, 30.0, -6.0], "feed_mm_min": 500.0 },
+                        { "type": "retract", "position": [35.0, 30.0, 5.0] }
+                    ]
+                }]
+            },
+            {
+                "operation_type": "circle_mill",
+                "setup_rank": 2,
+                "params": { "dia_mm": 11.9, "points": [[0.0, 0.0]] },
+                "toolpaths": [{
+                    "operation_type": "circle_mill",
+                    "coordinate_system": "part_mm",
+                    "tool_axis": [0, 0, 1],
+                    "tool": em8_relieved,
+                    "spindle_rpm": 3200,
+                    "feed_mm_min": 420.0,
+                    "moves": [
+                        { "type": "rapid", "position": [1.95, 0.0, 5.0] },
+                        { "type": "plunge", "position": [1.95, 0.0, -2.0], "feed_mm_min": 420.0 },
+                        { "type": "arc_ccw", "position": [1.95, 0.0, -40.0], "i": -1.95, "j": 0.0, "feed_mm_min": 420.0 },
+                        { "type": "retract", "position": [1.95, 0.0, 5.0] }
+                    ]
+                }]
+            }
+        ]
+    });
+
+    let mut plan = translate_milling_program(&program, "BORE_SHORT_FLUTE_GUARD", &state, &posted, None)
+        .expect("translate bore with short-flute straight-shank tool in crib");
+    // Ensure the CircleMill op is lowered as multi-tool `bore { tools_auto: true }`.
+    let mut saw_bore = false;
+    for setup in &mut plan.setups {
+        for op in &mut setup.operations {
+            if let ClearncMillingOp::CircleMill {
+                op_kind,
+                tools_auto,
+                ..
+            } = op
+            {
+                *op_kind = "bore".to_string();
+                *tools_auto = true;
+                saw_bore = true;
+            }
+        }
+    }
+    assert!(saw_bore, "Expected a CircleMill/bore op in plan");
+
+    let src = render_milling_clearnc(&plan);
+    assert!(
+        !src.contains("tools: auto"),
+        "bore must NOT emit `tools: auto` when a short-flute straight-shank end mill is in plan.tools:\n{src}"
+    );
+    assert!(
+        src.contains("t23_flat_end_mill_8") && src.contains("t24_twist_drill_7p1"),
+        "Expected relieved-neck EM-8 and pilot drill in safe bore tool pool:\n{src}"
+    );
+    assert!(
+        !src.split("bore {").nth(1).unwrap_or("").contains("t05_flat_end_mill_8"),
+        "Short-flute straight-shank t05_flat_end_mill_8 must be excluded from bore tools list:\n{src}"
+    );
+    assert_clean_compile_and_sim(&src, &plan.tool_offsets, "bore_short_flute_straight_shank_guard");
+}
