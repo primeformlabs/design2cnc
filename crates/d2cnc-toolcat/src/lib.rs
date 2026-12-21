@@ -314,4 +314,41 @@ mod tests {
         assert_eq!(ln20["params"]["reach_mm"].as_i64(), Some(160));
         assert!(ln20["params"]["neck_diameter_mm"].as_f64().unwrap() < 19.0);
     }
+
+    #[test]
+    fn small_diameter_relieved_long_neck_end_mills_cover_4d_to_10d_monotonically() {
+        let rows = data::all_rows().expect("all_rows");
+        for d in [3_i64, 4, 5, 6, 8, 10, 12] {
+            let mut prev_price = 0.0_f64;
+            for mult in [3_i64, 4, 6, 8, 10] {
+                let id = format!("end_mill:long-neck-{d}-{mult}d");
+                let row = rows
+                    .iter()
+                    .find(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    .unwrap_or_else(|| panic!("missing relieved long-neck row {id}"));
+                let p = &row["params"];
+                assert_eq!(p["diameter_mm"].as_i64(), Some(d));
+                assert_eq!(p["reach_mm"].as_i64(), Some(mult * d));
+                assert!(
+                    p["neck_diameter_mm"].as_f64().unwrap() < d as f64 - 0.1,
+                    "{id} must have a relieved neck strictly narrower than cutting diameter"
+                );
+                assert_eq!(p["centre_cutting"].as_bool(), Some(true));
+                let price = row["price_inr"].as_f64().unwrap();
+                assert!(
+                    price > prev_price,
+                    "{id} price ({price}) must strictly exceed shorter reach price ({prev_price})"
+                );
+                prev_price = price;
+            }
+        }
+        // Micro diameters D1..D2.5 include 4D intermediate neck length as well (slug replaces '.' with '-').
+        for dg in ["1", "1-5", "2", "2-5"] {
+            let id = format!("end_mill:long-neck-{dg}-4d");
+            assert!(
+                rows.iter().any(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str())),
+                "missing micro 4D long-neck row {id}"
+            );
+        }
+    }
 }

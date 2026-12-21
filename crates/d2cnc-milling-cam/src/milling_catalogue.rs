@@ -1678,6 +1678,72 @@ pub fn best_cutter(
     Ok(best_cutter_refs(&cutters, material, depth, hole_diameter, prefer_largest, units, rule)?.cloned())
 }
 
+/// Stub-first / stiffness-first tie-break key for owned tools of equal diameter:
+/// prefer non-long-neck (stub/standard) over relieved long-neck, then shorter reach/flute.
+fn owned_stub_key(tool: &Value, dia: f64, prefer_largest: bool) -> (i64, u8, PyFloat, PyFloat) {
+    let dia_key = (dia * 100.0).round() as i64;
+    let primary = if prefer_largest { -dia_key } else { dia_key };
+    let long_neck = u8::from(crate::milling_hole_methods::cutter_has_relieved_neck(tool));
+    let flute = cutter_flute(tool).unwrap_or(dia * 2.5);
+    let reach = _number(get(tool, "reach_mm"))
+        .or_else(|| _number(get(tool, "stickout_mm")))
+        .unwrap_or(flute)
+        .max(flute);
+    (primary, long_neck, PyFloat(reach), PyFloat(flute))
+}
+
+/// Stub-first stiffness ranking for Tier-2 catalogue tools when no cost-book timing context is
+/// attached (standalone `design2cnc` / `MathematicalProgram::tool`):
+/// - For end mills / ball mills / chamfer mills:
+///   1. Non-long-neck standard/stub (`L/D <= 3.1`) first (never causes `CNC-M14` chatter on shallow cuts)
+///   2. Non-long-neck long-flute (`L/D > 3.1`) second
+///   3. Relieved long-neck third, ordered by lowest `L/D` bucket (`3D < 4D < 5D < 6D < 8D < 10D`)
+///   4. Largest fitting diameter (when `prefer_largest`, else smallest), then shortest reach
+/// - For drills: shortest sufficient `L/D` stiffness band first, then carbide/indexable before HSS-Co,
+///   then shortest reach.
+fn market_stub_key(tool: &Value, prefer_largest: bool) -> (u8, i64, PyFloat, PyFloat, String) {
+    let dia = _number(get(tool, "diameter_mm")).unwrap_or(1.0).max(1e-6);
+    let flute = cutter_flute(tool).unwrap_or(dia * 2.5);
+    let reach = _number(get(tool, "reach_mm"))
+        .or_else(|| _number(get(tool, "stickout_mm")))
+        .unwrap_or(flute)
+        .max(flute);
+    let ld = reach / dia;
+    let id = py_str(get(tool, "id"));
+    if crate::milling_hole_methods::canonical_category(tool) == Some("drill_bit") {
+        let ld_band: u8 = if ld <= 3.6 {
+            0
+        } else if ld <= 5.6 {
+            1
+        } else if ld <= 9.0 {
+            2
+        } else {
+            3
+        };
+        let mat = get_str(tool, "tool_material").unwrap_or("").to_ascii_lowercase();
+        let mat_rank: i64 = if mat.contains("indexable") {
+            0
+        } else if mat.contains("carbide") {
+            1
+        } else if mat.contains("hss_co") || mat.contains("hss-co") {
+            2
+        } else {
+            3
+        };
+        return (ld_band, mat_rank, PyFloat(reach), PyFloat(unit_price_of(tool).unwrap_or(0.0)), id);
+    }
+    let is_long_neck = crate::milling_hole_methods::cutter_has_relieved_neck(tool);
+    let (tier, ld_bucket): (u8, i64) = if !is_long_neck && ld <= 3.1 {
+        (0, 0)
+    } else if !is_long_neck {
+        (1, 0)
+    } else {
+        (2, (ld * 2.0).round() as i64)
+    };
+    let dia_rank = if prefer_largest { -dia } else { dia };
+    (tier, ld_bucket, PyFloat(dia_rank), PyFloat(reach), id)
+}
+
 /// `best_cutter` on a borrowed cutter list; the chosen cutter is one of the list. A catalogue cutter holds the whole
 /// cost context (about 0.2 MB), so a copy of a cutter list costs much time; Python shares the dicts.
 pub fn best_cutter_refs<'a>(
@@ -1693,17 +1759,26 @@ pub fn best_cutter_refs<'a>(
     let market: Vec<&'a Value> = cutters.iter().copied().filter(|t| is_catalogue(t)).collect();
     let mut owned_keyed = Vec::new();
     for tool in &owned {
-        owned_keyed.push((py_float(get(tool, "diameter_mm"))?, *tool));
+        let dia = py_float(get(tool, "diameter_mm"))?;
+        owned_keyed.push((owned_stub_key(tool, dia, prefer_largest), *tool));
     }
-    let owned_choice =
-        if prefer_largest { first_max(owned_keyed, |(k, _)| *k) } else { first_min(owned_keyed, |(k, _)| *k) }.map(|(_, t)| t);
-    let mut market_keyed = Vec::new();
-    for tool in &market {
-        let cost = cutter_cost(tool, material, depth, hole_diameter, None, false)?.unwrap_or(0.0);
-        market_keyed.push(((cost, py_str(get(tool, "id"))), *tool));
-    }
-    let bought = first_min(market_keyed, |(k, _)| k.clone()).map(|(_, t)| t);
+    let owned_choice = first_min(owned_keyed, |(k, _)| *k).map(|(_, t)| t);
     let found = market.iter().map(|t| cost_context_of(t)).find(|c| truthy(c));
+    let has_timed_context = found.is_some();
+    let bought = if has_timed_context {
+        let mut market_keyed = Vec::new();
+        for tool in &market {
+            let cost = cutter_cost(tool, material, depth, hole_diameter, None, false)?.unwrap_or(0.0);
+            market_keyed.push(((cost, py_str(get(tool, "id"))), *tool));
+        }
+        first_min(market_keyed, |(k, _)| k.clone()).map(|(_, t)| t)
+    } else {
+        let mut market_keyed = Vec::new();
+        for tool in &market {
+            market_keyed.push((market_stub_key(tool, prefer_largest), *tool));
+        }
+        first_min(market_keyed, |(k, _)| k.clone()).map(|(_, t)| t)
+    };
     let ruled: Option<Value> = rule.map(|rule| {
         let mut next = found.filter(|c| truthy(c)).map(dict_of).unwrap_or_default();
         next.insert("purchase_rule".into(), json!(rule));
@@ -1897,4 +1972,83 @@ pub fn plan_cutters(operations: &[Value], cutters: Option<&[Value]>, stock: Opti
         }
     }
     Ok(selected.into_iter().filter(|tool| truthy(tool)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_cutter_prefers_stub_and_standard_over_long_neck_for_shallow_cuts() {
+        let tools = vec![
+            json!({
+                "id": "cat_ln_4_6d", "category": "end_mill", "diameter_mm": 4.0,
+                "flute_mm": 6.0, "reach_mm": 24.0, "neck_diameter_mm": 3.68, "neck_length_mm": 24.0,
+                "source": "catalogue", "owned": false, "price_inr": 400.0
+            }),
+            json!({
+                "id": "cat_ln_12_6d", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 18.0, "reach_mm": 72.0, "neck_diameter_mm": 11.04, "neck_length_mm": 72.0,
+                "source": "catalogue", "owned": false, "price_inr": 3500.0
+            }),
+            json!({
+                "id": "cat_long_12", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 48.0, "reach_mm": 48.0,
+                "source": "catalogue", "owned": false, "price_inr": 2500.0
+            }),
+            json!({
+                "id": "cat_std_12", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 30.0, "reach_mm": 30.0,
+                "source": "catalogue", "owned": false, "price_inr": 1600.0
+            }),
+        ];
+        let chosen = best_cutter(&tools, None, 15.0, None, true, 1.0, None).unwrap().unwrap();
+        assert_eq!(get_str(&chosen, "id"), Some("cat_std_12"));
+    }
+
+    #[test]
+    fn best_cutter_prefers_lowest_ld_stiffest_long_neck_for_deep_cuts() {
+        let tools = vec![
+            json!({
+                "id": "cat_ln_8_8d", "category": "end_mill", "diameter_mm": 8.0,
+                "flute_mm": 12.0, "reach_mm": 64.0, "neck_diameter_mm": 7.36, "neck_length_mm": 64.0,
+                "source": "catalogue", "owned": false, "price_inr": 2400.0
+            }),
+            json!({
+                "id": "cat_ln_10_8d", "category": "end_mill", "diameter_mm": 10.0,
+                "flute_mm": 15.0, "reach_mm": 80.0, "neck_diameter_mm": 9.2, "neck_length_mm": 80.0,
+                "source": "catalogue", "owned": false, "price_inr": 3400.0
+            }),
+            json!({
+                "id": "cat_ln_12_6d", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 18.0, "reach_mm": 72.0, "neck_diameter_mm": 11.04, "neck_length_mm": 72.0,
+                "source": "catalogue", "owned": false, "price_inr": 3800.0
+            }),
+            json!({
+                "id": "cat_ln_12_8d", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 18.0, "reach_mm": 96.0, "neck_diameter_mm": 11.04, "neck_length_mm": 96.0,
+                "source": "catalogue", "owned": false, "price_inr": 4600.0
+            }),
+        ];
+        let chosen = best_cutter(&tools, None, 60.0, None, true, 1.0, None).unwrap().unwrap();
+        assert_eq!(get_str(&chosen, "id"), Some("cat_ln_12_6d"));
+    }
+
+    #[test]
+    fn best_cutter_owned_ties_break_stub_first() {
+        let tools = vec![
+            json!({
+                "id": "rough_12_long", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 44.0, "reach_mm": 65.0, "neck_diameter_mm": 11.4, "neck_length_mm": 65.0,
+                "source": "owned", "owned": true
+            }),
+            json!({
+                "id": "rough_12_std", "category": "end_mill", "diameter_mm": 12.0,
+                "flute_mm": 32.0, "reach_mm": 45.0,
+                "source": "owned", "owned": true
+            }),
+        ];
+        let chosen = best_cutter(&tools, None, 20.0, None, true, 1.0, None).unwrap().unwrap();
+        assert_eq!(get_str(&chosen, "id"), Some("rough_12_std"));
+    }
 }

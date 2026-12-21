@@ -559,9 +559,49 @@ pub fn hole_method(diameter: f64, length: Option<f64>, cutters: &OwnedCutters, r
     hole_method_view(diameter, length, &cutters.view(), reach, mill_first)
 }
 
+/// Guard stepped-up-shank micro end mills (e.g. D3 / shank D6) during helical interpolation
+/// when the stepped shank does not clear the bore wall past the cutter's effective relieved cut length.
+fn stepped_shank_blocks_hole(cutter: &Value, hole_diameter: f64, length: Option<f64>) -> bool {
+    if canonical_category(cutter) != Some("end_mill") {
+        return false;
+    }
+    let Some(dia) = _number(get(cutter, "diameter_mm")).filter(|&d| d > 0.0) else {
+        return false;
+    };
+    let Some(shank) = _number(get(cutter, "shank_diameter_mm"))
+        .or_else(|| _number(get(cutter, "shank_dia_mm")))
+    else {
+        return false;
+    };
+    if shank > dia + 1e-6 && shank > hole_diameter - crate::milling_end_mill_rule::NECK_RELIEF_MM + 1e-9 {
+        let eff_cut = cutter_effective_hole_cut_mm(cutter).unwrap_or(0.0);
+        if let Some(len) = length {
+            return len > eff_cut + crate::milling_end_mill_rule::TOLERANCE_MM;
+        }
+    }
+    false
+}
+
+/// Stub-first L/D ratio of a cutter (`reach_mm / diameter_mm`), used to prefer stiffer tools.
+fn cutter_ld_ratio(cutter: &Value) -> f64 {
+    let dia = _number(get(cutter, "diameter_mm")).unwrap_or(1.0).max(1e-6);
+    let reach = _number(get(cutter, "reach_mm"))
+        .or_else(|| _number(get(cutter, "stickout_mm")))
+        .or_else(|| cutter_flute(cutter))
+        .unwrap_or(dia * 3.0);
+    reach / dia
+}
+
 /// `hole_method` on a borrowed cutter list.
 pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView<'_>, reach: Reach, mill_first: bool) -> ScResult<Value> {
     use crate::milling_catalogue::{best_cutter_refs, choose_purchase, is_catalogue, purchase_rule, WHEN_NEEDED};
+    let tight_max_dia = py_max2(
+        py_min2(
+            diameter * INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
+            diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+        ),
+        diameter - INTERPOLATION_NON_CRIB_CLEARANCE_MM,
+    );
     // Each tier completes both methods before the next tier can be considered.
     let owned: Vec<&Value> = cutters.items.iter().copied().filter(|c| !is_catalogue(c)).collect();
     let market: Vec<&Value> = cutters.items.iter().copied().filter(|c| is_catalogue(c)).collect();
@@ -589,18 +629,48 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
         let mut bought: Option<(Value, &Value)> = None;
         for (category, route) in order {
             let mut fitting = Vec::new();
+            let mut tight_fitting = Vec::new();
             for cutter in market.iter().copied() {
                 if canonical_category(cutter) != Some(category) {
                     continue;
                 }
                 let d = diameter_of(cutter)?;
-                let fits = if category == "drill_bit" {
-                    (d - diameter).abs() <= DRILL_MATCH_MM
+                if category == "drill_bit" {
+                    if (d - diameter).abs() <= DRILL_MATCH_MM && _reach_status(cutter, length, reach) == "ok" {
+                        fitting.push(cutter);
+                    }
+                } else if !stepped_shank_blocks_hole(cutter, diameter, length)
+                    && _reach_status(cutter, length, reach) == "ok"
+                {
+                    if d <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
+                        fitting.push(cutter);
+                    } else if d > 0.0 && d <= tight_max_dia + 1e-9 {
+                        tight_fitting.push(cutter);
+                    }
+                }
+            }
+            // For non-standard / fractional deep holes where no exact twist drill exists (e.g.
+            // D14.3–D14.8 mm x 87–90 mm), fall back to tight-clearance helical interpolation
+            // (<= tight_max_dia, e.g. D12 8D with R1.15–1.4 mm orbit) when no standard <= 0.8*D
+            // end mill reaches — or when every <= 0.8*D candidate is ultra-slender (> 8D) while a
+            // stiffer <= 8D tight-clearance end mill fits with healthy orbit clearance.
+            if category == "end_mill" && !tight_fitting.is_empty() {
+                if fitting.is_empty() {
+                    fitting = tight_fitting;
                 } else {
-                    d <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9
-                };
-                if fits && _reach_status(cutter, length, reach) == "ok" {
-                    fitting.push(cutter);
+                    let best_std_ld = fitting
+                        .iter()
+                        .map(|c| cutter_ld_ratio(c))
+                        .fold(f64::INFINITY, py_min2);
+                    if best_std_ld > 8.05 {
+                        let stiffer_tight: Vec<&Value> = tight_fitting
+                            .into_iter()
+                            .filter(|c| cutter_ld_ratio(c) < best_std_ld - 0.5)
+                            .collect();
+                        if !stiffer_tight.is_empty() {
+                            fitting.extend(stiffer_tight);
+                        }
+                    }
                 }
             }
             let chosen = best_cutter_refs(&fitting, material, depth, Some(diameter), true, 1.0, None)?;
@@ -647,21 +717,19 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
     }
     let drills = py_sorted_by_key(
         drills,
-        |c| (_reach_status(c, length, reach) == "short", PyFloat(-py_float(or(get(c, "reach_mm"), &json!(0))).unwrap_or(0.0))),
+        |c| {
+            let is_short = _reach_status(c, length, reach) == "short";
+            let r = py_float(or(get(c, "reach_mm"), &json!(0))).unwrap_or(0.0);
+            // Stub-first among drills that reach the hole; keep longest failed drill when all are short.
+            (is_short, PyFloat(if is_short { -r } else { r }))
+        },
         false,
     );
     let mut short: Vec<&Value> = Vec::new();
     let mut mills: Vec<&Value> = Vec::new();
     let mut tight_mills: Vec<&Value> = Vec::new();
-    let tight_max_dia = py_max2(
-        py_min2(
-            diameter * INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
-            diameter - INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
-        ),
-        diameter - INTERPOLATION_NON_CRIB_CLEARANCE_MM,
-    );
     for cutter in cutters.items.iter().copied() {
-        if canonical_category(cutter) == Some("end_mill") {
+        if canonical_category(cutter) == Some("end_mill") && !stepped_shank_blocks_hole(cutter, diameter, length) {
             let cd = diameter_of(cutter)?;
             if cd <= diameter * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
                 mills.push(cutter);
@@ -670,8 +738,14 @@ pub fn hole_method_view(diameter: f64, length: Option<f64>, cutters: &CutterView
             }
         }
     }
-    let mills = py_sorted_by_key(mills, |c| PyFloat(-diameter_of(c).unwrap_or(0.0)), false);
-    let tight_mills = py_sorted_by_key(tight_mills, |c| PyFloat(-diameter_of(c).unwrap_or(0.0)), false);
+    let mill_sort_key = |c: &&Value| {
+        let d = diameter_of(c).unwrap_or(0.0);
+        let r = _number(get(c, "reach_mm")).or_else(|| cutter_flute(c)).unwrap_or(0.0);
+        // Largest fitting diameter first; among equal diameters prefer stub/non-relieved & shorter reach.
+        (PyFloat(-d), cutter_has_relieved_neck(c), PyFloat(r))
+    };
+    let mills = py_sorted_by_key(mills, mill_sort_key, false);
+    let tight_mills = py_sorted_by_key(tight_mills, mill_sort_key, false);
     let kinds = if mill_first { ["mill", "drill"] } else { ["drill", "mill"] };
     for kind in kinds {
         if kind == "drill" && !drills.is_empty() {
@@ -1009,4 +1083,124 @@ pub fn missing_tool_summary(methods: &[Value]) -> ScResult<Vec<Value>> {
         keyed.push(((PyFloat(diameter), PyFloat(reach)), row));
     }
     Ok(py_sorted_by_key(keyed, |(key, _)| *key, false).into_iter().map(|(_, row)| row).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_deep_hole_falls_back_to_stiff_tight_clearance_helical_interpolation() {
+        let cutters = OwnedCutters::__init__(
+            vec![
+                // Owned shop tools — too short for an 89.6 mm deep D14.8 mm hole.
+                json!({
+                    "id": "em10_owned", "category": "end_mill", "name": "10mm Flat End Mill",
+                    "diameter_mm": 10.0, "flute_mm": 28.0, "reach_mm": 50.0,
+                    "neck_diameter_mm": 9.4, "neck_length_mm": 50.0, "shank_diameter_mm": 10.0,
+                    "flutes": 3, "source": "owned", "owned": true
+                }),
+                json!({
+                    "id": "em12_owned", "category": "end_mill", "name": "12mm Flat End Mill",
+                    "diameter_mm": 12.0, "flute_mm": 32.0, "reach_mm": 55.0,
+                    "neck_diameter_mm": 11.4, "neck_length_mm": 55.0, "shank_diameter_mm": 12.0,
+                    "flutes": 3, "source": "owned", "owned": true
+                }),
+                // Standard DIN340 drills step by 0.5 mm above 13 mm — no exact 14.8 / 14.3 drill.
+                json!({
+                    "id": "cat_drill_14_5", "category": "drill_bit", "name": "DIN340 HSS-Co 14.5",
+                    "diameter_mm": 14.5, "flute_mm": 144.0, "reach_mm": 192.0, "max_depth_mm": 129.5,
+                    "flutes": 2, "tip_angle_deg": 135.0, "source": "catalogue", "owned": false, "price_inr": 600.0
+                }),
+                // Market end mills: D10 8D (short), D10 10D (slender 10D), D12 8D (stiffer 8D, tight clearance).
+                json!({
+                    "id": "cat_ln_10_8d", "category": "end_mill", "name": "Long-neck end mill D10 reach 8D",
+                    "diameter_mm": 10.0, "flute_mm": 15.0, "reach_mm": 80.0,
+                    "neck_diameter_mm": 9.2, "neck_length_mm": 80.0, "shank_diameter_mm": 10.0,
+                    "flutes": 2, "source": "catalogue", "owned": false, "price_inr": 3400.0
+                }),
+                json!({
+                    "id": "cat_ln_10_10d", "category": "end_mill", "name": "Long-neck end mill D10 reach 10D",
+                    "diameter_mm": 10.0, "flute_mm": 15.0, "reach_mm": 100.0,
+                    "neck_diameter_mm": 9.2, "neck_length_mm": 100.0, "shank_diameter_mm": 10.0,
+                    "flutes": 2, "source": "catalogue", "owned": false, "price_inr": 4100.0
+                }),
+                json!({
+                    "id": "cat_ln_12_8d", "category": "end_mill", "name": "Long-neck end mill D12 reach 8D",
+                    "diameter_mm": 12.0, "flute_mm": 18.0, "reach_mm": 96.0,
+                    "neck_diameter_mm": 11.04, "neck_length_mm": 96.0, "shank_diameter_mm": 12.0,
+                    "flutes": 2, "source": "catalogue", "owned": false, "price_inr": 4600.0
+                }),
+            ],
+            None,
+            None,
+        );
+
+        for (dia, depth) in [(14.8, 89.6), (14.3, 87.3)] {
+            let res = cheaper_hole_method(dia, Some(depth), &cutters, Reach::Num(Some(depth)), false, None, false, None)
+                .expect("cheaper_hole_method");
+            assert_eq!(get_str(&res, "method"), Some(INTERPOLATION), "D{dia} x {depth} must route to helical interpolation");
+            assert_eq!(
+                get_str(get(&res, "tool"), "id"),
+                Some("cat_ln_12_8d"),
+                "D{dia} x {depth} must pick stiffer D12 8D over slender D10 10D"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_hole_selection_prefers_stub_over_long_reach() {
+        let cutters = OwnedCutters::__init__(
+            vec![
+                json!({
+                    "id": "drill_8_long", "category": "drill_bit", "name": "8mm Long Drill",
+                    "diameter_mm": 8.0, "flute_mm": 100.0, "reach_mm": 120.0, "flutes": 2,
+                    "tip_angle_deg": 118.0, "source": "owned", "owned": true
+                }),
+                json!({
+                    "id": "drill_8_stub", "category": "drill_bit", "name": "8mm Stub Drill",
+                    "diameter_mm": 8.0, "flute_mm": 35.0, "reach_mm": 45.0, "flutes": 2,
+                    "tip_angle_deg": 118.0, "source": "owned", "owned": true
+                }),
+                json!({
+                    "id": "em_10_long", "category": "end_mill", "name": "10mm Long-Neck End Mill",
+                    "diameter_mm": 10.0, "flute_mm": 15.0, "reach_mm": 60.0,
+                    "neck_diameter_mm": 9.2, "neck_length_mm": 60.0, "shank_diameter_mm": 10.0,
+                    "flutes": 3, "source": "owned", "owned": true
+                }),
+                json!({
+                    "id": "em_10_std", "category": "end_mill", "name": "10mm Standard End Mill",
+                    "diameter_mm": 10.0, "flute_mm": 25.0, "reach_mm": 30.0,
+                    "shank_diameter_mm": 10.0, "flutes": 3, "source": "owned", "owned": true
+                }),
+            ],
+            None,
+            None,
+        );
+
+        let drill_res = hole_method(8.0, Some(20.0), &cutters, Reach::Num(Some(20.0)), false).unwrap();
+        assert_eq!(get_str(&drill_res, "method"), Some(DRILL));
+        assert_eq!(get_str(get(&drill_res, "tool"), "id"), Some("drill_8_stub"));
+
+        let bore_res = hole_method(14.0, Some(18.0), &cutters, Reach::Num(Some(18.0)), true).unwrap();
+        assert_eq!(get_str(&bore_res, "method"), Some(INTERPOLATION));
+        assert_eq!(get_str(get(&bore_res, "tool"), "id"), Some("em_10_std"));
+    }
+
+    #[test]
+    fn stepped_shank_micro_end_mill_blocked_without_neck_relief() {
+        let bad = json!({
+            "id": "em3_stepped", "category": "end_mill", "name": "3mm Stepped Shank",
+            "diameter_mm": 3.0, "flute_mm": 8.0, "reach_mm": 30.0, "shank_diameter_mm": 6.0,
+            "flutes": 2, "source": "owned", "owned": true
+        });
+        let good = json!({
+            "id": "em3_ln8d", "category": "end_mill", "name": "3mm Long-Neck 8D",
+            "diameter_mm": 3.0, "flute_mm": 4.5, "reach_mm": 24.0,
+            "neck_diameter_mm": 2.76, "neck_length_mm": 24.0, "shank_diameter_mm": 4.0,
+            "flutes": 2, "source": "catalogue", "owned": false
+        });
+        assert!(stepped_shank_blocks_hole(&bad, 5.0, Some(20.0)));
+        assert!(!stepped_shank_blocks_hole(&good, 5.0, Some(20.0)));
+    }
 }
