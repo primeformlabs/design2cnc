@@ -2547,6 +2547,118 @@ fn pt012492_boss_rejects_partial_outer_arc_cover_rim_and_keeps_full_boss() {
     assert!(_boss(&full_boss).unwrap().is_some());
 }
 
+/// Issue #2351: smooth stadium battery pocket (R8.1 ends), smooth stadium O-ring groove
+/// (parallel straight side + island walls, R8.7+ ends), and open two-wall side flat must NEVER
+/// emit false-positive `milling_corner_radius` rows — neither when v6+ B-Rep `open_corners` is
+/// present and empty nor in the legacy pre-v6 fallback path.
+#[test]
+fn issue_2351_smooth_stadium_pocket_oring_groove_and_side_flat_emit_zero_sharp_corners() {
+    use d2cnc_milling_cam::brep_feature_extractor::BREP_FEATURE_EXTRACTOR_VERSION;
+    use d2cnc_milling_cam::machining_source_analysis::_analysis_digest;
+    use d2cnc_milling_cam::milling_corners::{open_cavity_corner_rows, VERSION};
+    use d2cnc_milling_cam::milling_hole_methods::CutterList;
+
+    let bbox = json!({
+        "x_min": -24.0, "x_max": 24.0,
+        "y_min": -24.0, "y_max": 24.0,
+        "z_min": -47.5, "z_max": 0.0
+    });
+    let analysis = json!({
+        "bounding_box": bbox,
+        "faces": [
+            // Open +X two-wall side flat (floor +X at x=21.2, single vertical shoulder -Z at z=-12.0)
+            pt011908_test_plane_face("F10", "x", "+X", 21.2, [21.2, 21.2, -10.0, 10.0, -40.0, -12.0]),
+            pt011908_test_plane_face("F11", "z", "-Z", -12.0, [21.2, 24.0, -10.0, 10.0, -12.0, -12.0]),
+            // Stadium O-ring groove on +Y flat: floor +Y at y=18.5, two mutually parallel X-walls
+            pt011908_test_plane_face("F29", "y", "+Y", 18.5, [-10.0, 10.0, 18.5, 18.5, -42.0, -14.0]),
+            pt011908_test_plane_face("F30", "x", "+X", -8.7, [-8.7, -8.7, 18.5, 20.5, -34.0, -22.0]),
+            pt011908_test_plane_face("F31", "x", "-X", -10.5, [-10.5, -10.5, 18.5, 20.5, -34.0, -22.0]),
+            // Smooth stadium battery pocket: floor +Y at y=2.0, two mutually parallel X-walls
+            pt011908_test_plane_face("F37", "y", "+Y", 2.0, [-8.1, 8.1, 2.0, 2.0, -40.0, -16.0]),
+            pt011908_test_plane_face("F38", "x", "+X", -8.1, [-8.1, -8.1, 2.0, 18.5, -34.0, -22.0]),
+            pt011908_test_plane_face("F39", "x", "-X", 8.1, [8.1, 8.1, 2.0, 18.5, -34.0, -22.0])
+        ],
+        "pockets": [],
+        "slots": []
+    });
+    let analysis_sha256 = _analysis_digest(&analysis, None).unwrap();
+    let edm_measures = json!([
+        {"feature_id": "open:profile:1", "kind": "open", "sharp_corner": true, "trihedral": false, "wall_count": 2, "depth_mm": 12.0, "face_ids": [10, 11]},
+        {"feature_id": "open:profile:2", "kind": "open", "sharp_corner": true, "trihedral": false, "wall_count": 3, "depth_mm": 2.0, "face_ids": [29, 30, 31]},
+        {"feature_id": "open:profile:3", "kind": "open", "sharp_corner": true, "trihedral": false, "wall_count": 3, "depth_mm": 16.5, "face_ids": [37, 38, 39]}
+    ]);
+    let cutters = pt011908_standard_corner_cutters();
+    let cfg = json!({"material_family": "stainless", "material_grade": "304"});
+
+    // Case 1: v6+ B-Rep corner scan ran and confirmed `open_corners: []`.
+    // Must NEVER fall back to 2D `edm_features.measures` ghost rows.
+    let geometry_v6 = json!({
+        "step_sha256": "batteryblock2351",
+        "bounding_box": bbox,
+        "machining_part_analysis": {
+            "__body__": {
+                "node_id": "__body__",
+                "source_sha256": "batteryblock2351",
+                "extractor_version": BREP_FEATURE_EXTRACTOR_VERSION,
+                "analysis_sha256": analysis_sha256,
+                "analysis": analysis
+            }
+        },
+        "milling_corners": {
+            "__body__": {
+                "version": VERSION,
+                "source_step_sha256": "batteryblock2351",
+                "analysis_sha256": analysis_sha256,
+                "part_step_sha256": "batteryblockpart",
+                "pockets": {},
+                "outline": null,
+                "open_corners": []
+            }
+        },
+        "step_sorter": {
+            "classification": {
+                "edm_features": {
+                    "measures": edm_measures
+                }
+            }
+        }
+    });
+    let rows_v6 = open_cavity_corner_rows(&geometry_v6, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+    assert!(
+        rows_v6.is_empty(),
+        "v6+ completed B-Rep scan with empty open_corners must emit zero rows, got: {rows_v6:?}"
+    );
+
+    // Case 2: legacy pre-v6 fallback (no `open_corners` key at all) with hydrated
+    // `machining_part_analysis`: open two-wall flat and parallel-wall stadium grooves/pockets
+    // must still emit zero false-positive sharp corners.
+    let geometry_legacy = json!({
+        "step_sha256": "batteryblock2351",
+        "bounding_box": bbox,
+        "machining_part_analysis": {
+            "__body__": {
+                "node_id": "__body__",
+                "source_sha256": "batteryblock2351",
+                "extractor_version": BREP_FEATURE_EXTRACTOR_VERSION,
+                "analysis_sha256": analysis_sha256,
+                "analysis": analysis
+            }
+        },
+        "step_sorter": {
+            "classification": {
+                "edm_features": {
+                    "measures": edm_measures
+                }
+            }
+        }
+    });
+    let rows_legacy = open_cavity_corner_rows(&geometry_legacy, "__body__", CutterList::Plain(&cutters), &cfg).unwrap();
+    assert!(
+        rows_legacy.is_empty(),
+        "legacy fallback must skip open two-wall flats and parallel-wall stadium grooves/pockets, got: {rows_legacy:?}"
+    );
+}
+
 
 
 

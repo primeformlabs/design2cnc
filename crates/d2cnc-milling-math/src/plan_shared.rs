@@ -22,7 +22,8 @@ use serde_json::Value;
 // py-diff: rc86 fixes d2o#2327 (cross-drill stub absorption, cavity cone 3D ball-nose routing) & d2o#2331 (revolved B-spline UV/period alignment).
 // py-diff: rc87 fixes d2o#2333 (horizontal open step & channel floor fillets via multi-pass bull/ball-nose + _level_prisms clearance), d2o#2327 residual (stale through_countersink unchamferable cavity cones), & d2o#2328 residual (bore_boss_recess annular VMC handoff).
 // py-diff: rc89 fixes PT-014924..26 near-standard chamfer matching, 0-based countersink face normalization, and face-less blocker retention.
-pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-21.rc89";
+// py-diff: rc90 fixes d2o#2351 false-positive milling sharp-corner rows when v6+ B-Rep open_corners is present or walls are mutually parallel.
+pub const DEFAULT_MACHINING_PLAN_VERSION: &str = "2026-12-21.rc90";
 
 /// Derived tool life table (`kind:group` -> cutting minutes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

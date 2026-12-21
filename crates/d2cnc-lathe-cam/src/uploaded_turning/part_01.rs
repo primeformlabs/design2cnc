@@ -2047,6 +2047,8 @@ pub fn select_tools(
                 0.01
             };
             let feat_depth = val_f64(feature.get("depth_mm")).unwrap_or(0.0);
+            let rf_z0 = val_f64(feature.get("root_fillet_z0_mm")).unwrap_or(0.0);
+            let rf_z1 = val_f64(feature.get("root_fillet_z1_mm")).unwrap_or(0.0);
             let mut fit: Vec<JsonMap<String, Value>> = pool
                 .iter()
                 .filter(|tool| {
@@ -2058,7 +2060,13 @@ pub fn select_tools(
                     else {
                         return false;
                     };
+                    let nose_r = val_f64(_quantity(tool, "nose_radius_mm").as_ref()).unwrap_or(0.0);
+                    let delta_0 = (rf_z0 - nose_r).max(0.0);
+                    let delta_1 = (rf_z1 - nose_r).max(0.0);
+                    let fillet_clearance_ok = (delta_0 <= 1e-7 && delta_1 <= 1e-7)
+                        || (gw + delta_0 + delta_1 <= feat_w + 1e-9);
                     gw <= maximum_width + 1e-9
+                        && fillet_clearance_ok
                         && blade_fits(gw_v.as_ref().unwrap(), gap, clearance)
                         && max_d + 1e-9 >= feat_depth
                 })
@@ -2459,8 +2467,9 @@ pub fn groove_owned_features(
                 && f.get("kind").and_then(Value::as_str) != Some("groove")
                 && !source.is_disjoint(&source_edges_set(f))
                 && (f.get("side").and_then(Value::as_str) == Some("radial_wall")
-                    || (f.get("kind").and_then(Value::as_str) == Some("cylinder")
-                        && f.get("side").and_then(Value::as_str) == gside))
+                    || (f.get("side").and_then(Value::as_str) == gside
+                        && (f.get("kind").and_then(Value::as_str) == Some("cylinder")
+                            || f.get("profile_kind").and_then(Value::as_str) == Some("arc"))))
         })
         .cloned()
         .collect()
@@ -2574,6 +2583,21 @@ pub fn groove_blade_corners(
         } else {
             "groove_external"
         };
+        let owned = groove_owned_features(features, groove);
+        let gside_str = groove.get("side").and_then(Value::as_str).unwrap_or("od");
+        let sharp_corners = concave_joins(&owned, gside_str);
+        // When the groove already models root fillets >= the blade nose radius on every corner
+        // (no sharp concave joins and no under-sized root fillet arcs), the blade produces the
+        // modeled groove geometry with zero corner deviation — even under strict mode (d2o#2352).
+        let rf_z0 = val_f64(groove.get("root_fillet_z0_mm"));
+        let rf_z1 = val_f64(groove.get("root_fillet_z1_mm"));
+        let undersized_fillet = [rf_z0, rf_z1]
+            .into_iter()
+            .flatten()
+            .any(|rf| rf > 0.0 && rf < radius - 1e-7);
+        if sharp_corners.is_empty() && !undersized_fillet {
+            continue;
+        }
         if strict || radius > allowance + 1e-9 {
             let allow_eff = if strict { 0.0 } else { allowance };
             let mut vals = JsonMap::new();
@@ -2608,38 +2632,39 @@ pub fn groove_blade_corners(
             blockers.push(b);
             continue;
         }
-        let owned = groove_owned_features(features, groove);
-        match groove_corner_specs(groove, &owned, width, radius, sign, allowance, aid) {
-            Ok(sp) => specs.extend(sp),
-            Err(exc) => {
-                let mut vals = JsonMap::new();
-                vals.insert("nose_radius_mm".to_string(), Value::from(radius));
-                let mut b = JsonMap::new();
-                b.insert(
-                    "code".to_string(),
-                    Value::String("tool_missing_for_feature".to_string()),
-                );
-                b.insert(
-                    "detail".to_string(),
-                    Value::String("groove_corner_unreachable".to_string()),
-                );
-                b.insert(
-                    "tool_role".to_string(),
-                    Value::String(tool_role.to_string()),
-                );
-                b.insert(
-                    "feature_ids".to_string(),
-                    Value::Array(vec![Value::String(f_id(groove).to_string())]),
-                );
-                b.insert(
-                    "message".to_string(),
-                    Value::String(format!(
-                        "The {aid} blade cannot make the groove corner: {}.",
-                        exc.message()
-                    )),
-                );
-                b.insert("values".to_string(), Value::Object(vals));
-                blockers.push(b);
+        if !sharp_corners.is_empty() {
+            match groove_corner_specs(groove, &owned, width, radius, sign, allowance, aid) {
+                Ok(sp) => specs.extend(sp),
+                Err(exc) => {
+                    let mut vals = JsonMap::new();
+                    vals.insert("nose_radius_mm".to_string(), Value::from(radius));
+                    let mut b = JsonMap::new();
+                    b.insert(
+                        "code".to_string(),
+                        Value::String("tool_missing_for_feature".to_string()),
+                    );
+                    b.insert(
+                        "detail".to_string(),
+                        Value::String("groove_corner_unreachable".to_string()),
+                    );
+                    b.insert(
+                        "tool_role".to_string(),
+                        Value::String(tool_role.to_string()),
+                    );
+                    b.insert(
+                        "feature_ids".to_string(),
+                        Value::Array(vec![Value::String(f_id(groove).to_string())]),
+                    );
+                    b.insert(
+                        "message".to_string(),
+                        Value::String(format!(
+                            "The {aid} blade cannot make the groove corner: {}.",
+                            exc.message()
+                        )),
+                    );
+                    b.insert("values".to_string(), Value::Object(vals));
+                    blockers.push(b);
+                }
             }
         }
     }
@@ -2962,9 +2987,11 @@ pub fn _groove_owned(features: &[JsonMap<String, Value>]) -> BTreeSet<String> {
         }
         owned.insert(f_id(floor).to_string());
         for feature in features {
-            if feature.get("side").and_then(Value::as_str) == Some("radial_wall")
-                && !source.is_disjoint(&source_edges_set(feature))
-            {
+            let fside = feature.get("side").and_then(Value::as_str);
+            let is_wall = fside == Some("radial_wall");
+            let is_root_arc = fside == gside
+                && feature.get("profile_kind").and_then(Value::as_str) == Some("arc");
+            if (is_wall || is_root_arc) && !source.is_disjoint(&source_edges_set(feature)) {
                 owned.insert(f_id(feature).to_string());
             }
         }

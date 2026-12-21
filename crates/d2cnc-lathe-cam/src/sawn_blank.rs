@@ -888,6 +888,17 @@ pub fn _between(
         if hi > low + 2.0 * OVERLAP_MM {
             return Ok((low + hi) / 2.0);
         }
+        // An internal central boss inside a larger bore carries `side == "od"` with radius < `low`.
+        // Prefer the solid outer wall between `low` and the smallest external OD outside `low` so
+        // the sawn-slice fill never buries an internal bore boss (d2o#2352).
+        let ext_high = outside
+            .iter()
+            .copied()
+            .filter(|&r| r > low + 2.0 * OVERLAP_MM)
+            .fold(None::<f64>, |acc, r| Some(acc.map_or(r, |m| m.min(r))));
+        if let Some(ehi) = ext_high {
+            return Ok((low + ehi) / 2.0);
+        }
         if fill_rings {
             let low2 = inside
                 .iter()

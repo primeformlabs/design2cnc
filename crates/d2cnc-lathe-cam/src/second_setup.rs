@@ -247,6 +247,9 @@ pub fn back_zone(
             serde_json::json!([outline[outline.len() - 1].0, outline[0].0]),
         );
         out.insert("feature_id".to_string(), fid);
+        if let Some(segs) = bore.get("segments") {
+            out.insert("segments".to_string(), segs.clone());
+        }
         return Some(out);
     }
     let mut sorted_openings = openings;
@@ -281,6 +284,9 @@ pub fn back_zone(
         serde_json::json!([outline[outline.len() - 1].0, outline[index].0]),
     );
     out.insert("feature_id".to_string(), fid);
+    if let Some(segs) = bore.get("segments") {
+        out.insert("segments".to_string(), segs.clone());
+    }
     Some(out)
 }
 
@@ -701,8 +707,9 @@ pub fn back_stepped_od_zone(features: &[JsonMap<String, Value>]) -> Option<JsonM
 
         let ids = ordered_unique_strings(od_segs.iter().filter_map(|(fid, a, b)| {
             let (zlo, zhi) = sort_pair(a.0, b.0);
-            let on_split_wall =
-                (b.0 - a.0).abs() < TOL && (a.0 - z_split).abs() < 1e-4;
+            let on_split_wall = (b.0 - a.0).abs() < TOL
+                && (a.0 - z_split).abs() < 1e-4
+                && a.1.max(b.1) > inner + TOL;
             if zlo < z_split - TOL || on_split_wall {
                 Some(fid.clone())
             } else {
@@ -950,6 +957,139 @@ pub fn outside_planned_ids(
     Ok(ids)
 }
 
+struct BoreArcSegment {
+    p0: (f64, f64),
+    p_mid: (f64, f64),
+    p1: (f64, f64),
+    center: (f64, f64),
+    radius: f64,
+    sweep: f64,
+}
+
+fn parse_zone_arc_segments(zone: &JsonMap<String, Value>) -> Vec<BoreArcSegment> {
+    let Some(arr) = zone.get("segments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if opt_str(obj.get("kind")) != Some("arc") {
+            continue;
+        }
+        let pts = parse_points_zr(obj.get("points_zr"));
+        let Some(center) = pair_f64(obj.get("center_zr_mm")) else {
+            continue;
+        };
+        let Some(radius) = opt_f64(obj.get("radius_mm")).filter(|&r| r > 1e-6) else {
+            continue;
+        };
+        let Some(sweep) = opt_f64(obj.get("sweep_rad")).filter(|s| s.abs() > 1e-6) else {
+            continue;
+        };
+        if pts.len() == 3 {
+            out.push(BoreArcSegment {
+                p0: pts[0],
+                p_mid: pts[1],
+                p1: pts[2],
+                center,
+                radius,
+                sweep,
+            });
+        }
+    }
+    out
+}
+
+fn pt_near(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() <= 1e-5 && (a.1 - b.1).abs() <= 1e-5
+}
+
+/// Sample a bore outline slice into solid-side fill points, offsetting any curved arc segments
+/// along their true solid-side circular normal with fine angular sampling (`sagitta <= 0.25 *
+/// OVERLAP_MM`) so the fused fill solid never crosses the arc and traps sliver voids (d2o#2352).
+fn offset_bore_outline_points(
+    sub: &[(f64, f64)],
+    arcs: &[BoreArcSegment],
+    throat_opt: Option<f64>,
+    z_bounds: (f64, f64),
+) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let push_pt = |out: &mut Vec<(f64, f64)>, pt: (f64, f64)| {
+        let clamped = (
+            pt.0.clamp(z_bounds.0, z_bounds.1),
+            match throat_opt {
+                Some(th) => pt.1.max(th),
+                None => pt.1,
+            },
+        );
+        if out.last().is_none_or(|&last| {
+            (last.0 - clamped.0).abs() > 1e-9 || (last.1 - clamped.1).abs() > 1e-9
+        }) {
+            out.push(clamped);
+        }
+    };
+    let mut i = 0_usize;
+    while i < sub.len() {
+        let matched = if i + 2 < sub.len() {
+            arcs.iter().find_map(|arc| {
+                let fwd = pt_near(sub[i], arc.p0)
+                    && pt_near(sub[i + 1], arc.p_mid)
+                    && pt_near(sub[i + 2], arc.p1);
+                let rev = pt_near(sub[i], arc.p1)
+                    && pt_near(sub[i + 1], arc.p_mid)
+                    && pt_near(sub[i + 2], arc.p0);
+                if fwd {
+                    Some((arc, false))
+                } else if rev {
+                    Some((arc, true))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some((arc, reversed)) = matched {
+            // Concave arc (`sweep < 0`) has solid material outside the circle (`R + OVERLAP_MM`);
+            // convex arc (`sweep > 0`) has solid material inside the circle (`R - OVERLAP_MM`).
+            let r_off = if arc.sweep < 0.0 {
+                arc.radius + OVERLAP_MM
+            } else {
+                (arc.radius - OVERLAP_MM).max(1e-4)
+            };
+            let start_pt = if reversed { arc.p1 } else { arc.p0 };
+            let ang0 = (start_pt.1 - arc.center.1).atan2(start_pt.0 - arc.center.0);
+            let sweep_dir = if reversed { -arc.sweep } else { arc.sweep };
+            let target_sagitta = 0.25 * OVERLAP_MM;
+            let cos_arg = (1.0 - target_sagitta / r_off).clamp(-1.0, 1.0);
+            let max_step = (2.0 * cos_arg.acos()).max(1e-3);
+            let steps = ((sweep_dir.abs() / max_step).ceil() as usize).clamp(4, 64);
+            for k in 0..=steps {
+                let theta = ang0 + sweep_dir * (k as f64) / (steps as f64);
+                push_pt(
+                    &mut out,
+                    (
+                        arc.center.0 + r_off * theta.cos(),
+                        arc.center.1 + r_off * theta.sin(),
+                    ),
+                );
+            }
+            i += 3;
+            continue;
+        }
+        let (z, r) = sub[i];
+        let r_out = match throat_opt {
+            Some(th) if r <= th + TOL => r,
+            _ => r + OVERLAP_MM,
+        };
+        push_pt(&mut out, (z, r_out));
+        i += 1;
+    }
+    out
+}
+
 // py: lathe_cam/second_setup.py::setup1_fill @ 3cabe518796a
 pub fn setup1_fill(zone: &JsonMap<String, Value>, inner_mm: f64) -> ScResult<Vec<(f64, f64)>> {
     let kind = opt_str(zone.get("kind")).ok_or_else(|| ScError::KeyError("kind".into()))?;
@@ -988,10 +1128,28 @@ pub fn setup1_fill(zone: &JsonMap<String, Value>, inner_mm: f64) -> ScResult<Vec
         .get("index")
         .and_then(Value::as_u64)
         .ok_or_else(|| ScError::KeyError("index".into()))? as usize;
+    let arcs = parse_zone_arc_segments(zone);
+    let z_lo = outline
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::INFINITY, f64::min);
+    let z_hi = outline
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     if kind == "blind_back" {
         let bottom = outline[0].0 + OVERLAP_MM;
         let mut points = vec![(bottom, inner_mm), (bottom, outline[0].1 + OVERLAP_MM)];
-        points.extend(outline[1..].iter().map(|&(z, r)| (z, r + OVERLAP_MM)));
+        if arcs.is_empty() {
+            points.extend(outline[1..].iter().map(|&(z, r)| (z, r + OVERLAP_MM)));
+        } else {
+            points.extend(offset_bore_outline_points(
+                &outline[1..],
+                &arcs,
+                None,
+                (z_lo, bottom),
+            ));
+        }
         points.push((outline[outline.len() - 1].0, inner_mm));
         return Ok(points);
     }
@@ -1000,11 +1158,20 @@ pub fn setup1_fill(zone: &JsonMap<String, Value>, inner_mm: f64) -> ScResult<Vec
     if outline[index].1 > throat + TOL {
         points.push((outline[index].0, outline[index].1 + OVERLAP_MM));
     }
-    points.extend(
-        outline[index + 1..]
-            .iter()
-            .map(|&(z, r)| (z, if r > throat + TOL { r + OVERLAP_MM } else { r })),
-    );
+    if arcs.is_empty() {
+        points.extend(
+            outline[index + 1..]
+                .iter()
+                .map(|&(z, r)| (z, if r > throat + TOL { r + OVERLAP_MM } else { r })),
+        );
+    } else {
+        points.extend(offset_bore_outline_points(
+            &outline[index + 1..],
+            &arcs,
+            Some(throat),
+            (z_lo, z_hi),
+        ));
+    }
     points.push((outline[outline.len() - 1].0, throat));
     Ok(points)
 }
@@ -1040,12 +1207,30 @@ pub fn setup2_planning_fill(zone: &JsonMap<String, Value>) -> ScResult<Option<Ve
     if front.iter().all(|&(_, r)| r <= throat + TOL) {
         return Ok(None);
     }
+    let arcs = parse_zone_arc_segments(zone);
+    let z_lo = outline
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::INFINITY, f64::min);
+    let z_hi = outline
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     let mut points = vec![(front[0].0, throat)];
-    points.extend(
-        front[..front.len() - 1]
-            .iter()
-            .map(|&(z, r)| (z, if r > throat + TOL { r + OVERLAP_MM } else { r })),
-    );
+    if arcs.is_empty() {
+        points.extend(
+            front[..front.len() - 1]
+                .iter()
+                .map(|&(z, r)| (z, if r > throat + TOL { r + OVERLAP_MM } else { r })),
+        );
+    } else {
+        points.extend(offset_bore_outline_points(
+            &front[..front.len() - 1],
+            &arcs,
+            Some(throat),
+            (z_lo, z_hi),
+        ));
+    }
     points.push((front[front.len() - 1].0, throat));
     Ok(Some(points))
 }

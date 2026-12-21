@@ -2321,7 +2321,11 @@ pub fn open_cavity_corner_rows(
     }
 
     // 1. Direct B-rep open_corners from v6+ corner_record
+    let mut has_brep_open_corners = false;
     if let Some(record) = corner_record(geometry, node_id, false)? {
+        if is_list(get(&record, "open_corners")) {
+            has_brep_open_corners = true;
+        }
         for item in items_if_list(get(&record, "open_corners")) {
             if !open_corner_is_milling_wall_edge(item, &pocket_floor_faces) {
                 continue;
@@ -2385,7 +2389,14 @@ pub fn open_cavity_corner_rows(
     }
 
     // 2. Open-cavity sharp measures from step_sorter (`closed == false && min_corner_radius_mm == 0`)
-    // Works immediately even on v5 corner records where `open_corners` wasn't recorded yet.
+    // Fallback ONLY when no v6+ B-rep `open_corners` scan exists yet (legacy v5 records or before
+    // the B-rep corner worker has finished). When a v6+ `corner_record` already scanned the 3D
+    // solid (`open_corners` is present, even when empty `[]`), trust the exact B-rep edge scan so
+    // tangent-continuous stadium pockets/grooves and open parallel-wall flats never emit false
+    // `edge_ids: []` corner prompts (d2o#2351).
+    if has_brep_open_corners {
+        return Ok(rows);
+    }
     let sorter = step_sorter_for_node(or(geometry, &empty), node_id);
     let measures = edm_measures_of(&sorter);
     // Collect open sharp measures with axis + face_ids to detect orthogonal trihedral pairs.
@@ -2440,12 +2451,31 @@ pub fn open_cavity_corner_rows(
             continue;
         }
         if !is_trihedral && !pocket_floor_faces.is_empty() {
-            let non_floor_walls = fids
+            let non_floor_fids: Vec<i64> = fids
                 .iter()
-                .filter(|&&fid| !pocket_floor_faces.contains(&(fid + 1)))
-                .count();
-            if non_floor_walls < 3 {
+                .copied()
+                .filter(|&fid| !pocket_floor_faces.contains(&(fid + 1)))
+                .collect();
+            if non_floor_fids.len() < 3 {
                 continue;
+            }
+            // If all remaining non-floor walls resolve as planes and are mutually parallel (e.g.
+            // straight side walls + island walls of a tangent-continuous stadium O-ring groove
+            // viewed orthogonally, d2o#2351), every sharp junction in this measure is a
+            // wall-to-floor junction cut sharp by the flat-bottom end mill — zero wall-to-wall
+            // inside corners exist.
+            let wall_normals: Vec<Vec3> = non_floor_fids
+                .iter()
+                .filter_map(|&fid| faces_by_num.get(&(fid + 1)).and_then(|f| plane_unit_normal(f)))
+                .collect();
+            if wall_normals.len() == non_floor_fids.len() {
+                let has_wall_corner = (0..wall_normals.len()).any(|i| {
+                    ((i + 1)..wall_normals.len())
+                        .any(|j| _dot(&wall_normals[i], &wall_normals[j]).abs() < 0.95)
+                });
+                if !has_wall_corner {
+                    continue;
+                }
             }
         }
         if open_measure_cut_sharp_by_orthogonal_setup(fids, is_trihedral, &faces_by_num, &planes, &setup_sides)? {

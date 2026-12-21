@@ -329,7 +329,7 @@ fn build_stepped_plug_with_blind_drill_cone(cone_half_angle_deg: f64) -> TopoDS_
 #[test]
 fn issue_2338_version_bumps() {
     assert_eq!(PLAN_VERSION, "machining-geometry-plan-v36");
-    assert_eq!(DEFAULT_MACHINING_PLAN_VERSION, "2026-12-21.rc89");
+    assert_eq!(DEFAULT_MACHINING_PLAN_VERSION, "2026-12-21.rc90");
 }
 
 /// 1. `PT-014539` anonymized B-Rep: coaxial Ø6.3 blind hole + 118° drill-point cone inside a

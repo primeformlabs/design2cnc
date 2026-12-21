@@ -686,9 +686,64 @@ pub fn require_drillable_hole(
     Ok(())
 }
 
+/// Match a concave 90° groove root fillet arc connecting a flat groove floor endpoint to an
+/// adjacent `radial_wall`. Returns `(fillet_radius_mm, wall_endpoint)` when matched.
+fn _groove_root_arc(
+    arc_edge: &JsonMap<String, Value>,
+    side: &str,
+    r_floor: f64,
+    floor_end: (f64, f64),
+    other_floor_end: (f64, f64),
+    is_prev: bool,
+) -> Option<(f64, (f64, f64))> {
+    if edge_str(arc_edge, "kind") != "arc" || edge_str(arc_edge, "side") != side {
+        return None;
+    }
+    let sweep = val_f64(arc_edge.get("sweep_rad"))?;
+    if sweep >= -1e-6 || (sweep.abs() - std::f64::consts::FRAC_PI_2).abs() > 0.05 {
+        return None;
+    }
+    let r_fillet = val_f64(arc_edge.get("radius_mm"))?;
+    if r_fillet <= 1e-6 {
+        return None;
+    }
+    let center = arc_edge
+        .get("center_zr_mm")
+        .and_then(Value::as_array)
+        .and_then(|a| Some((val_f64(a.first())?, val_f64(a.get(1))?)))?;
+    let pts = edge_points(arc_edge);
+    if pts.len() < 2 {
+        return None;
+    }
+    let (wall_end, fl_pt) = if is_prev {
+        (pts[0], *pts.last().unwrap())
+    } else {
+        (*pts.last().unwrap(), pts[0])
+    };
+    if !_near(fl_pt, floor_end, 1e-4) {
+        return None;
+    }
+    let sign = if side == "od" { 1.0 } else { -1.0 };
+    let expected_r = r_floor + sign * r_fillet;
+    // Center lies directly above/below the floor tangent point, and wall_end extends outward
+    // along Z away from the other end of the groove floor.
+    if (center.0 - floor_end.0).abs() > 1e-3
+        || (center.1 - expected_r).abs() > 1e-3
+        || (wall_end.1 - expected_r).abs() > 1e-3
+        || ((wall_end.0 - floor_end.0).abs() - r_fillet).abs() > 1e-3
+    {
+        return None;
+    }
+    let floor_dir = floor_end.0 - other_floor_end.0;
+    if floor_dir.abs() > 1e-7 && (wall_end.0 - floor_end.0) * floor_dir <= 0.0 {
+        return None;
+    }
+    Some((r_fillet, wall_end))
+}
+
 // py: lathe_cam/turning_features.py::recognize_recesses @ e91a848073ca
 pub fn recognize_recesses(model: &SectionModel) -> Vec<JsonMap<String, Value>> {
-    // Local radial pockets, including ID grooves; neighbouring lips define depth.
+    // Local radial pockets, including ID grooves and filleted-root grooves; neighbouring lips define depth.
     let mut rows = Vec::new();
     let edges = classify_material_regions(model);
     let loop_ids: BTreeSet<i64> = edges.iter().map(edge_loop_id).collect();
@@ -698,6 +753,9 @@ pub fn recognize_recesses(model: &SectionModel) -> Vec<JsonMap<String, Value>> {
             .filter(|e| edge_loop_id(e) == loop_id)
             .collect();
         let n = lp.len();
+        if n < 3 {
+            continue;
+        }
         for (i, edge) in lp.iter().enumerate() {
             let side = edge_str(edge, "side");
             if (side != "id" && side != "od") || edge_str(edge, "kind") != "line" {
@@ -711,13 +769,51 @@ pub fn recognize_recesses(model: &SectionModel) -> Vec<JsonMap<String, Value>> {
             if (a.1 - b.1).abs() > 1e-7 {
                 continue;
             }
-            let prev = lp[(i + n - 1) % n];
-            let nxt = lp[(i + 1) % n];
-            if edge_str(prev, "side") != "radial_wall" || edge_str(nxt, "side") != "radial_wall" {
+            let prev1 = lp[(i + n - 1) % n];
+            let nxt1 = lp[(i + 1) % n];
+
+            let (prev_wall, prev_arc, prev_fillet_r, prev_z, prev_steps) =
+                if edge_str(prev1, "side") == "radial_wall" {
+                    (prev1, None, 0.0, a.0, 1_usize)
+                } else if let Some((rf, wall_end)) =
+                    _groove_root_arc(prev1, side, a.1, a, b, true)
+                {
+                    let prev2 = lp[(i + n - 2) % n];
+                    let p2p = edge_points(prev2);
+                    if edge_str(prev2, "side") != "radial_wall"
+                        || p2p.last().is_none_or(|&end| !_near(end, wall_end, 1e-4))
+                    {
+                        continue;
+                    }
+                    (prev2, Some(prev1), rf, wall_end.0, 2_usize)
+                } else {
+                    continue;
+                };
+
+            let (nxt_wall, nxt_arc, nxt_fillet_r, nxt_z, nxt_steps) =
+                if edge_str(nxt1, "side") == "radial_wall" {
+                    (nxt1, None, 0.0, b.0, 1_usize)
+                } else if let Some((rf, wall_end)) =
+                    _groove_root_arc(nxt1, side, b.1, b, a, false)
+                {
+                    let nxt2 = lp[(i + 2) % n];
+                    let n2p = edge_points(nxt2);
+                    if edge_str(nxt2, "side") != "radial_wall"
+                        || n2p.first().is_none_or(|&start| !_near(start, wall_end, 1e-4))
+                    {
+                        continue;
+                    }
+                    (nxt2, Some(nxt1), rf, wall_end.0, 2_usize)
+                } else {
+                    continue;
+                };
+
+            if 1 + prev_steps + nxt_steps > n {
                 continue;
             }
-            let pp = edge_points(prev);
-            let np = edge_points(nxt);
+
+            let pp = edge_points(prev_wall);
+            let np = edge_points(nxt_wall);
             let (Some(&p0), Some(&n1)) = (pp.first(), np.last()) else {
                 continue;
             };
@@ -731,6 +827,33 @@ pub fn recognize_recesses(model: &SectionModel) -> Vec<JsonMap<String, Value>> {
             if depth <= 1e-7 {
                 continue;
             }
+            // Verify both walls actually extend away from the groove floor beyond any root fillet.
+            if side == "od" {
+                if p0.1 <= a.1 + prev_fillet_r - 1e-6 || n1.1 <= b.1 + nxt_fillet_r - 1e-6 {
+                    continue;
+                }
+            } else if p0.1 >= a.1 - prev_fillet_r + 1e-6 || n1.1 >= b.1 - nxt_fillet_r + 1e-6 {
+                continue;
+            }
+
+            let z0 = prev_z.min(nxt_z);
+            let z1 = prev_z.max(nxt_z);
+            let (fillet_z0, fillet_z1) = if prev_z <= nxt_z {
+                (prev_fillet_r, nxt_fillet_r)
+            } else {
+                (nxt_fillet_r, prev_fillet_r)
+            };
+
+            let mut src_edges = vec![Value::String(edge_str(prev_wall, "edge_id").to_string())];
+            if let Some(pa) = prev_arc {
+                src_edges.push(Value::String(edge_str(pa, "edge_id").to_string()));
+            }
+            src_edges.push(Value::String(edge_str(edge, "edge_id").to_string()));
+            if let Some(na) = nxt_arc {
+                src_edges.push(Value::String(edge_str(na, "edge_id").to_string()));
+            }
+            src_edges.push(Value::String(edge_str(nxt_wall, "edge_id").to_string()));
+
             let mut row = JsonMap::new();
             row.insert(
                 "feature_id".to_string(),
@@ -742,20 +865,19 @@ pub fn recognize_recesses(model: &SectionModel) -> Vec<JsonMap<String, Value>> {
                 "capability".to_string(),
                 Value::String(format!("groove_{side}")),
             );
-            row.insert("width_mm".to_string(), Value::from((b.0 - a.0).abs()));
+            row.insert("width_mm".to_string(), Value::from((z1 - z0).abs()));
             row.insert("depth_mm".to_string(), Value::from(depth));
-            row.insert("z0_mm".to_string(), Value::from(a.0.min(b.0)));
-            row.insert("z1_mm".to_string(), Value::from(a.0.max(b.0)));
+            row.insert("z0_mm".to_string(), Value::from(z0));
+            row.insert("z1_mm".to_string(), Value::from(z1));
             row.insert("radius_mm".to_string(), Value::from(a.1));
             row.insert("entry_diameter_mm".to_string(), Value::from(2.0 * lip_min));
-            row.insert(
-                "source_edges".to_string(),
-                Value::Array(vec![
-                    Value::String(edge_str(prev, "edge_id").to_string()),
-                    Value::String(edge_str(edge, "edge_id").to_string()),
-                    Value::String(edge_str(nxt, "edge_id").to_string()),
-                ]),
-            );
+            if fillet_z0 > 0.0 {
+                row.insert("root_fillet_z0_mm".to_string(), Value::from(fillet_z0));
+            }
+            if fillet_z1 > 0.0 {
+                row.insert("root_fillet_z1_mm".to_string(), Value::from(fillet_z1));
+            }
+            row.insert("source_edges".to_string(), Value::Array(src_edges));
             row.insert(
                 "recognition".to_string(),
                 Value::String("recognized".to_string()),

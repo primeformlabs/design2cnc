@@ -202,7 +202,7 @@ pub fn resolve_threads(
             continue;
         }
 
-        let parsed: ScResult<(String, ThreadSpec, String, f64, f64, f64)> = (|| {
+        let parsed: ScResult<(String, ThreadSpec, String, f64, f64, f64, Option<f64>)> = (|| {
             let side_raw = item.get("side").and_then(Value::as_str).ok_or_else(|| {
                 ScError::ValueError("thread side must be od/external or id/internal".to_string())
             })?;
@@ -282,10 +282,21 @@ pub fn resolve_threads(
                     ));
                 }
             }
-            Ok((side.to_string(), spec, hand, lo, hi, diameter))
+            let explicit_depth = match item.get("thread_depth_mm") {
+                None | Some(Value::Null) => None,
+                Some(v) => match val_f64(Some(v)) {
+                    Some(d) if finite(v) && d > 0.0 => Some(d),
+                    _ => {
+                        return Err(ScError::ValueError(
+                            "thread_depth_mm must be a positive finite number.".to_string(),
+                        ));
+                    }
+                },
+            };
+            Ok((side.to_string(), spec, hand, lo, hi, diameter, explicit_depth))
         })();
 
-        let (side, spec, hand, lo, hi, diameter) = match parsed {
+        let (side, spec, hand, lo, hi, diameter, explicit_depth) = match parsed {
             Ok(v) => v,
             Err(exc) => {
                 let mut b = JsonMap::new();
@@ -353,8 +364,8 @@ pub fn resolve_threads(
             .unwrap_or("");
         let f_lo = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
         let f_hi = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-        let start = hi.min(f_hi);
-        let end = lo.max(f_lo);
+        let mut start = hi.min(f_hi);
+        let mut end = lo.max(f_lo);
         // Do not silently shorten a confirmed customer thread.
         if start < hi - 1e-7 || end > lo + 1e-7 {
             let mut b = JsonMap::new();
@@ -374,6 +385,18 @@ pub fn resolve_threads(
             );
             blockers.push(b);
             continue;
+        }
+        if let Some(d) = explicit_depth {
+            if side == "id" {
+                let bore_len = start - end;
+                if d < bore_len - 1e-7 {
+                    if hand == "left" {
+                        start = end + d;
+                    } else {
+                        end = start - d;
+                    }
+                }
+            }
         }
         let shoulder = f_lo;
         let radius = points[0].1;
@@ -514,6 +537,13 @@ pub fn resolve_threads(
         row.insert("spec".to_string(), Value::Object(spec.to_dict()));
         row.insert("z_start".to_string(), Value::from(start));
         row.insert("z_end".to_string(), Value::from(end));
+        row.insert(
+            "thread_depth_explicit".to_string(),
+            Value::Bool(explicit_depth.is_some()),
+        );
+        if let Some(d) = explicit_depth {
+            row.insert("requested_thread_depth_mm".to_string(), Value::from(d));
+        }
         row.insert("source_radius_mm".to_string(), Value::from(radius));
         if hand == "left" {
             row.insert("hand".to_string(), Value::String("left".to_string()));

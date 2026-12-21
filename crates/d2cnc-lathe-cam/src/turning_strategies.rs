@@ -1825,13 +1825,39 @@ pub fn plan_groove(
     } else {
         width
     };
-    let n = py_ceil((feat_width - width) / flat.max(1e-3) - 1e-9)?.max(1);
+    let r_nose = tool
+        .cutting
+        .parameters
+        .get("nose_radius_mm")
+        .and_then(|d| d.value.as_f64())
+        .filter(|&r| r > 0.0)
+        .unwrap_or_else(|| ((width - flat) / 2.0).max(0.0));
+    let rf_lo = feature
+        .get("root_fillet_z0_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let rf_hi = feature
+        .get("root_fillet_z1_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let delta_lo = (rf_lo - r_nose).max(0.0);
+    let delta_hi = (rf_hi - r_nose).max(0.0);
+    let has_fillet_roll = delta_lo > 1e-7 || delta_hi > 1e-7;
+    if has_fillet_roll && width + delta_lo + delta_hi > feat_width + 1e-9 {
+        return Err(ScError::ValueError(
+            "cutter does not fit filleted groove width".to_string(),
+        ));
+    }
     let z0 = val_f64_req(feature, "z0_mm")?;
-    let stations: Vec<f64> = if (feat_width - width).abs() <= 1e-9 {
-        vec![z0 - zmin]
+    let z1 = z0 + feat_width;
+    let inner_width = (feat_width - delta_lo - delta_hi).max(width);
+    let n = py_ceil((inner_width - width) / flat.max(1e-3) - 1e-9)?.max(1);
+    let z_first = z0 + delta_lo - zmin;
+    let stations: Vec<f64> = if (inner_width - width).abs() <= 1e-9 {
+        vec![z_first]
     } else {
         (0..=n)
-            .map(|i| z0 - zmin + (feat_width - width) * (i as f64) / (n as f64))
+            .map(|i| z_first + (inner_width - width) * (i as f64) / (n as f64))
             .collect()
     };
     let steps = py_ceil(depth / radial_step)?;
@@ -1857,6 +1883,108 @@ pub fn plan_groove(
             moves.push(("rapid".to_string(), (z, clearance_radius), None));
         }
     }
+
+    // Finish any root fillet larger than the blade nose radius by plunging down the groove wall
+    // to the fillet tangent point and rolling along the concentric quarter-circle arc of radius
+    // `delta = r_fillet - r_nose` into the cleared groove floor (d2o#2352).
+    let emit_fillet_arc = |moves: &mut Vec<TurningMove>,
+                           a: (f64, f64),
+                           b: (f64, f64),
+                           pc: (f64, f64),
+                           is_cw: bool| {
+        let seg_r = dist2(a, pc);
+        let r_dr = sc_py::py_round(2.0 * b.1, 3) / 2.0 - sc_py::py_round(2.0 * a.1, 3) / 2.0;
+        let r_dz = sc_py::py_round(b.0, 3) - sc_py::py_round(a.0, 3);
+        let r_chord = sc_py::py_hypot(r_dr, r_dz);
+        let r_rad = sc_py::py_round(seg_r, 3).abs();
+        let drift_exceeds = if r_rad <= 0.0 || r_chord <= 0.0 || r_chord > 2.0 * r_rad + 1e-9 {
+            true
+        } else {
+            let h = (r_rad * r_rad - r_chord * r_chord / 4.0).max(0.0).sqrt();
+            let s = if is_cw { -1.0 } else { 1.0 };
+            let posted_cz = sc_py::py_round(a.0, 3) + r_dz / 2.0 - s * r_dr / r_chord * h;
+            let posted_cr =
+                sc_py::py_round(2.0 * a.1, 3) / 2.0 + r_dr / 2.0 + s * r_dz / r_chord * h;
+            sc_py::py_hypot(posted_cz - pc.0, posted_cr - pc.1) > 0.0007
+        };
+        if seg_r <= 0.055 || drift_exceeds {
+            let ang_a = (a.1 - pc.1).atan2(a.0 - pc.0);
+            let ang_b = (b.1 - pc.1).atan2(b.0 - pc.0);
+            let tau = 2.0 * PI;
+            let seg_sweep = if is_cw {
+                -((ang_a - ang_b).rem_euclid(tau))
+            } else {
+                (ang_b - ang_a).rem_euclid(tau)
+            };
+            let target_err = 0.0002_f64;
+            let max_step = 2.0 * (1.0 - (target_err / seg_r).min(0.5)).acos();
+            let seg_n = ((seg_sweep.abs() / max_step).ceil() as usize).clamp(4, 16);
+            for k in 1..seg_n {
+                let theta = ang_a + seg_sweep * (k as f64) / (seg_n as f64);
+                moves.push((
+                    "linear".to_string(),
+                    (pc.0 + seg_r * theta.cos(), pc.1 + seg_r * theta.sin()),
+                    None,
+                ));
+            }
+            moves.push(("linear".to_string(), b, None));
+        } else {
+            let mut offset_map = IndexMap::new();
+            offset_map.insert("Z".to_string(), Some(pc.0 - a.0));
+            offset_map.insert("R".to_string(), Some(pc.1 - a.1));
+            moves.push((
+                if is_cw { "arc_cw" } else { "arc_ccw" }.to_string(),
+                b,
+                Some(offset_map),
+            ));
+        }
+    };
+
+    for (is_left, delta) in [(true, delta_lo), (false, delta_hi)] {
+        if delta <= 1e-7 {
+            continue;
+        }
+        let z_wall = if is_left { z0 - zmin } else { z1 - zmax };
+        let z_floor = if is_left {
+            z_wall + delta
+        } else {
+            z_wall - delta
+        };
+        let r_tan = final_r + sign * delta;
+        let depth_tan = (sign * (top - r_tan)).max(0.0);
+        let wall_steps = if depth_tan > 1e-9 {
+            py_ceil(depth_tan / radial_step)?
+        } else {
+            0
+        };
+        if moves.is_empty() {
+            push_safe_rapid_entry(&mut moves, side, initial, z_wall, clearance_radius);
+        } else {
+            moves.push(("rapid".to_string(), (z_wall, clearance_radius), None));
+        }
+        if top != clearance_radius {
+            moves.push(("rapid".to_string(), (z_wall, top), None));
+        }
+        for j in 1..=wall_steps {
+            moves.push((
+                "linear".to_string(),
+                (z_wall, top - sign * depth_tan.min((j as f64) * radial_step)),
+                None,
+            ));
+        }
+        let arc_start = (z_wall, r_tan);
+        let arc_end = (z_floor, final_r);
+        let arc_center = (z_floor, r_tan);
+        // OD (sign > 0): left fillet sweeps PI -> 3PI/2 (CCW); right fillet sweeps 0 -> -PI/2 (CW).
+        // ID (sign < 0): left fillet sweeps PI -> PI/2 (CW); right fillet sweeps 0 -> PI/2 (CCW).
+        let is_cw = (sign > 0.0) != is_left;
+        emit_fillet_arc(&mut moves, arc_start, arc_end, arc_center, is_cw);
+        moves.push(("linear".to_string(), (z_floor, top), None));
+        if top != clearance_radius {
+            moves.push(("rapid".to_string(), (z_floor, clearance_radius), None));
+        }
+    }
+
     push_safe_rapid_exit(&mut moves, side, clearance_radius, initial);
     _stream(
         &moves, operation, tool, setup_id, frame_id, feed, rpm, initial,

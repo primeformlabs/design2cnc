@@ -1212,6 +1212,9 @@ pub fn run_common_pipeline(
                         item.insert(k.to_string(), v.clone());
                     }
                 }
+                if let Some(v) = t.get("requested_thread_depth_mm") {
+                    item.insert("thread_depth_mm".to_string(), v.clone());
+                }
                 req_items.push(Value::Object(item));
             }
             let (recovered, issues) = resolve_threads(&req_items, &features);

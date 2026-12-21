@@ -762,54 +762,78 @@ pub fn plan_tapping(
         spec.pitch_mm * SPINDLE_STOP_REVOLUTIONS * (rpm as f64) / SPINDLE_STOP_REFERENCE_RPM;
     let chamfer = spec.pitch_mm * _positive(row.get("chamfer_pitches_max"), "Tap chamfer pitches")?;
     let z_start = val_f64(thread.get("z_start")).unwrap_or(f64::NAN);
-    let z_end = val_f64(thread.get("z_end")).unwrap_or(f64::NAN);
+    let entrance_z = val_f64(hole.get("entrance_z_mm")).unwrap_or(0.0);
+    let drill_end_z = val_f64(hole.get("drill_end_z_mm")).unwrap_or(0.0);
+    let thread_depth_explicit = thread
+        .get("thread_depth_explicit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut z_end = val_f64(thread.get("z_end")).unwrap_or(f64::NAN);
+    if thread_depth_explicit {
+        if let Some(req_d) = val_f64(thread.get("requested_thread_depth_mm")).filter(|&d| d > 0.0) {
+            z_end = (entrance_z - req_d).min(z_end);
+        }
+    }
+    if hole_topology == Some("blind") && z_end - chamfer - overrun < drill_end_z - 1e-7 {
+        let maximum_depth = entrance_z - drill_end_z - chamfer - overrun;
+        let min_viable_full_thread = (3.0 * spec.pitch_mm).max(overrun + 1e-3);
+        if !thread_depth_explicit && maximum_depth >= min_viable_full_thread - 1e-7 {
+            // Standard blind tapping (d2o#2353): when the customer confirms an internal thread
+            // without specifying an explicit thread depth, fit the full thread depth inside the
+            // modeled bore (leaving tap chamfer + spindle overrun clearance) instead of demanding
+            // extra drilling on every iteration.
+            z_end = drill_end_z + chamfer + overrun;
+        } else {
+            let needed_full_thread = if thread_depth_explicit {
+                entrance_z - z_end
+            } else {
+                min_viable_full_thread
+            };
+            let required_drill_end_z = entrance_z - needed_full_thread - chamfer - overrun;
+            let mut vals = JsonMap::new();
+            vals.insert(
+                "full_thread_needed_mm".to_string(),
+                Value::from(py_round(needed_full_thread, 6)),
+            );
+            vals.insert(
+                "full_thread_allowed_mm".to_string(),
+                Value::from(py_round(maximum_depth, 6)),
+            );
+            vals.insert(
+                "chamfer_length_mm".to_string(),
+                Value::from(py_round(chamfer, 6)),
+            );
+            vals.insert(
+                "overrun_allowance_mm".to_string(),
+                Value::from(py_round(overrun, 6)),
+            );
+            vals.insert(
+                "drill_end_z_mm".to_string(),
+                Value::from(py_round(drill_end_z, 6)),
+            );
+            vals.insert(
+                "required_drill_end_z_mm".to_string(),
+                Value::from(required_drill_end_z),
+            );
+            return Err(TappingError::new(
+                format!(
+                    "The blind hole permits {} mm full-thread depth from the entrance; the request needs {} mm. The tap needs {} mm chamfer and {} mm overrun clearance.",
+                    fmt_g(maximum_depth),
+                    fmt_g(needed_full_thread),
+                    fmt_g(chamfer),
+                    fmt_g(overrun),
+                ),
+                Some("tapping_depth_insufficient"),
+                Some(vals),
+            ));
+        }
+    }
     let usable = z_start - z_end;
     if !finite_f64(usable) || usable <= overrun {
         return Err(TappingError::new(
             "The usable thread length must exceed the spindle overrun allowance.",
             Some("tapping_depth_insufficient"),
             None,
-        ));
-    }
-    let entrance_z = val_f64(hole.get("entrance_z_mm")).unwrap_or(0.0);
-    let drill_end_z = val_f64(hole.get("drill_end_z_mm")).unwrap_or(0.0);
-    if hole_topology == Some("blind") && z_end - chamfer - overrun < drill_end_z - 1e-7 {
-        let maximum_depth = entrance_z - drill_end_z - chamfer - overrun;
-        let mut vals = JsonMap::new();
-        vals.insert(
-            "full_thread_needed_mm".to_string(),
-            Value::from(py_round(entrance_z - z_end, 6)),
-        );
-        vals.insert(
-            "full_thread_allowed_mm".to_string(),
-            Value::from(py_round(maximum_depth, 6)),
-        );
-        vals.insert(
-            "chamfer_length_mm".to_string(),
-            Value::from(py_round(chamfer, 6)),
-        );
-        vals.insert(
-            "overrun_allowance_mm".to_string(),
-            Value::from(py_round(overrun, 6)),
-        );
-        vals.insert(
-            "drill_end_z_mm".to_string(),
-            Value::from(py_round(drill_end_z, 6)),
-        );
-        vals.insert(
-            "required_drill_end_z_mm".to_string(),
-            Value::from(z_end - chamfer - overrun),
-        );
-        return Err(TappingError::new(
-            format!(
-                "The blind hole permits {} mm full-thread depth from the entrance; the request needs {} mm. The tap needs {} mm chamfer and {} mm overrun clearance.",
-                fmt_g(maximum_depth),
-                fmt_g(entrance_z - z_end),
-                fmt_g(chamfer),
-                fmt_g(overrun),
-            ),
-            Some("tapping_depth_insufficient"),
-            Some(vals),
         ));
     }
     let full_end = z_end + overrun;
