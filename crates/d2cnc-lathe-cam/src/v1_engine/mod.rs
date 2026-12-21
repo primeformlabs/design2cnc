@@ -367,6 +367,10 @@ pub struct V1Cache {
     pub canonical: HashMap<(String, String, bool), (StepGeometry, JsonMap<String, Value>)>,
     pub modeled_threads: HashMap<(String, String, String, bool, bool), JsonMap<String, Value>>,
     pub turning_target: HashMap<(String, String, String, String), StepGeometry>,
+    pub turning_target_flip:
+        HashMap<(String, String), (StepGeometry, [f64; 4])>,
+    pub machine_profiles:
+        HashMap<(String, Option<i64>), (JsonMap<String, Value>, JsonMap<String, Value>, Vec<Value>)>,
 }
 
 /// Native as-made state kept in side-channel alongside JSON `result`.

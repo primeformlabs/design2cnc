@@ -346,10 +346,25 @@ pub fn geometry_3d(geometry: &StepGeometry) -> ScResult<Arc<StepGeometry>> {
     Ok(Arc::new(geometry.clone()))
 }
 
+struct CachedSolidVolume {
+    shape: Option<OpaqueShape>,
+    volume: f64,
+}
+
 // py: lathe_cam/section_target.py::solid_volume @ bee35b91e932
 pub fn solid_volume(geometry: &StepGeometry) -> ScResult<f64> {
     if let Some(target) = geometry.cache_get::<SectionTarget>("section_target") {
         return Ok(target.volume_mm3);
+    }
+    if let Some(v) = geometry.volume {
+        if v.is_finite() && v > 0.0 {
+            return Ok(v.abs());
+        }
+    }
+    if let Some(cached) = geometry.cache_get::<CachedSolidVolume>("_solid_volume") {
+        if geometry.shape_ptr_eq(cached.shape.as_ref()) {
+            return Ok(cached.volume);
+        }
     }
     let shape = geometry
         .shape_ref()
@@ -357,7 +372,238 @@ pub fn solid_volume(geometry: &StepGeometry) -> ScResult<f64> {
     let mut props = GProp_GProps::new();
     brepgprop::VolumeProperties(shape, &mut props)
         .map_err(|e| ScError::custom("OccError", e.to_string()))?;
-    Ok(props.Mass().abs())
+    let vol = props.Mass().abs();
+    geometry.cache_set(
+        "_solid_volume",
+        Arc::new(CachedSolidVolume {
+            shape: geometry.shape.clone(),
+            volume: vol,
+        }),
+    );
+    Ok(vol)
+}
+
+/// Fast 2D axial-handoff fill when `geometry` is already a `SectionTarget` (pure 2D meridian loops).
+/// Returns `None` if `geometry` is not a `SectionTarget` or if the 2D boolean cannot close cleanly
+/// (callers then fall back to 3D `_fill_axial_handoffs_3d`).
+pub fn try_fill_axial_handoffs_2d(
+    geometry: &StepGeometry,
+    rows: &[JsonMap<String, Value>],
+) -> Option<StepGeometry> {
+    let target = geometry.cache_get::<SectionTarget>("section_target")?;
+    let mut loops = target.edge_loops.clone();
+
+    let snap_vertex = |loops: &[Vec<Edge>], target_pt: (f64, f64), tol: f64| -> (f64, f64) {
+        let mut best: Option<(f64, (f64, f64))> = None;
+        for lp in loops {
+            for e in lp {
+                for pt in [e.a, e.b] {
+                    let d = dist2(pt, target_pt);
+                    if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, pt));
+                    }
+                }
+            }
+        }
+        best.map_or(target_pt, |(_, p)| p)
+    };
+
+    for row in rows {
+        let values = row.get("handoff_values").and_then(|v| v.as_object())?;
+        let z0 = val_f64(values.get("z_from_mm"))?;
+        let z1 = val_f64(values.get("z_to_mm"))?;
+        if z1 <= z0 + 1e-9 {
+            return None;
+        }
+        let small = val_f64(values.get("small_diameter_mm"))? / 2.0;
+        let large = val_f64(values.get("large_diameter_mm"))? / 2.0;
+        if large <= small + 1e-9 {
+            return None;
+        }
+        let end = values.get("end").and_then(|v| v.as_str()).unwrap_or("front");
+        let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+
+        // Snap corners to existing loop vertices within 1e-4 mm so 6-decimal-rounded handoff
+        // dimensions match the exact B-Rep/section coordinates without leaving microscopic steps.
+        let plug_pts: Vec<(f64, f64)> = if kind == "bore_boss_recess" {
+            let p_z0 = snap_vertex(&loops, (z0, large), 1e-4);
+            let p_z1 = snap_vertex(&loops, (z1, large), 1e-4);
+            let z_lo = p_z0.0;
+            let z_hi = p_z1.0;
+            let r_hi = p_z0.1.max(p_z1.1);
+            vec![(z_lo, 0.0), (z_hi, 0.0), (z_hi, r_hi), (z_lo, r_hi)]
+        } else if kind == "entry_cone" {
+            if end == "back" {
+                let p_wide = snap_vertex(&loops, (z0, large), 1e-4);
+                let p_narrow = snap_vertex(&loops, (z1, small), 1e-4);
+                vec![(p_wide.0, p_narrow.1), p_narrow, p_wide]
+            } else {
+                let p_narrow = snap_vertex(&loops, (z0, small), 1e-4);
+                let p_wide = snap_vertex(&loops, (z1, large), 1e-4);
+                vec![p_narrow, (p_wide.0, p_narrow.1), p_wide]
+            }
+        } else {
+            let p_lo = snap_vertex(&loops, (z0, small), 1e-4);
+            let p_hi = snap_vertex(&loops, (z1, large), 1e-4);
+            let z_lo = p_lo.0;
+            let z_hi = p_hi.0;
+            let r_lo = p_lo.1;
+            let r_hi = p_hi.1;
+            vec![(z_lo, r_lo), (z_hi, r_lo), (z_hi, r_hi), (z_lo, r_hi)]
+        };
+
+        let plug = polygon(&plug_pts, &[]);
+        let fused = boolean("fuse", &loops, &plug).ok()?;
+        let next = _result(fused, true);
+        if next.is_empty() {
+            return None;
+        }
+        loops = next;
+    }
+
+    let mut prov = target.provenance.clone();
+    prov.insert(
+        "axial_handoffs".to_string(),
+        Value::Array(
+            rows.iter()
+                .filter_map(|r| r.get("feature_id").cloned())
+                .collect(),
+        ),
+    );
+    let geom_clone = geometry.clone();
+    let rows_clone = rows.to_vec();
+    let loops_clone = loops.clone();
+    let sha_hint = target.source_sha256.clone();
+    let mat: MaterializeFn = Arc::new(move || {
+        #[cfg(feature = "full-3d-sim")]
+        {
+            use d2cnc_classifier::geometry_loader::load_step_geometry_from_bytes;
+            use sc_occ::gp::{gp_Ax1, gp_Dir, gp_Pnt};
+            use sc_occ::BRepPrimAPI::BRepPrimAPI_MakeRevol;
+            use sc_occ::STEPControl::{STEPControl_AsIs, STEPControl_Writer};
+
+            let pieces = _pieces(&loops_clone);
+            let mut model = section_from_pieces(
+                &sha_hint,
+                CANONICAL_ORIGIN,
+                CANONICAL_AXIS,
+                (0.0, 1.0, 0.0),
+                &pieces,
+                None,
+            );
+            if model.issues.is_empty() && model.faces().len() == 1 {
+                if let Ok(dir_z) = gp_Dir::new(0.0, 0.0, 1.0) {
+                    let ax1 = gp_Ax1::new(&gp_Pnt::new(0.0, 0.0, 0.0), &dir_z);
+                    if let Ok(mut rev) = BRepPrimAPI_MakeRevol::new(
+                        &model.faces()[0],
+                        &ax1,
+                        2.0 * std::f64::consts::PI,
+                        true,
+                    ) {
+                        if let Ok(rev_shape) = rev.Shape() {
+                            let mut writer = STEPControl_Writer::new();
+                            if writer.Transfer(&rev_shape, STEPControl_AsIs).is_ok() {
+                                if let Ok(bytes) = writer.write_to_bytes("turning-target.step") {
+                                    if let Ok(reloaded) = load_step_geometry_from_bytes(
+                                        &bytes,
+                                        "turning-target.step",
+                                        None,
+                                    ) {
+                                        return Ok(reloaded);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::v1_engine::part_01::_fill_axial_handoffs_3d(&geom_clone, &rows_clone)
+    });
+    let st = SectionTarget::new(&loops, "turning_target", mat, Some(prov)).ok()?;
+    Some(attach_section_target(Arc::new(st)))
+}
+
+/// Flip a proven 2D `SectionTarget` across `z' = z_sum - z` (Setup 1 <-> Setup 2 end-for-end
+/// canonical flip). Returns `None` if `source` is not a `SectionTarget` or flipped loops fail
+/// validation/volume parity.
+pub fn try_flip_section_target(source: &StepGeometry, z_sum: f64) -> Option<StepGeometry> {
+    let target = source.cache_get::<SectionTarget>("section_target")?;
+    let flipped_loops: Vec<Vec<Edge>> = target
+        .edge_loops
+        .iter()
+        .map(|lp| {
+            lp.iter()
+                .rev()
+                .map(|e| Edge {
+                    kind: e.kind.clone(),
+                    a: (z_sum - e.b.0, e.b.1),
+                    b: (z_sum - e.a.0, e.a.1),
+                    c: e.c.map(|(cz, cr)| (z_sum - cz, cr)),
+                    radius: e.radius,
+                    sweep: e.sweep,
+                    face_ids: e.face_ids.clone(),
+                    axis: e.axis,
+                })
+                .collect()
+        })
+        .collect();
+    let mut prov = target.provenance.clone();
+    prov.insert("flipped_from_setup1".to_string(), Value::Bool(true));
+    let loops_clone = flipped_loops.clone();
+    let sha_hint = target.source_sha256.clone();
+    let mat: MaterializeFn = Arc::new(move || {
+        #[cfg(feature = "full-3d-sim")]
+        {
+            use d2cnc_classifier::geometry_loader::load_step_geometry_from_bytes;
+            use sc_occ::gp::{gp_Ax1, gp_Dir, gp_Pnt};
+            use sc_occ::BRepPrimAPI::BRepPrimAPI_MakeRevol;
+            use sc_occ::STEPControl::{STEPControl_AsIs, STEPControl_Writer};
+
+            let pieces = _pieces(&loops_clone);
+            let mut model = section_from_pieces(
+                &sha_hint,
+                CANONICAL_ORIGIN,
+                CANONICAL_AXIS,
+                (0.0, 1.0, 0.0),
+                &pieces,
+                None,
+            );
+            if model.issues.is_empty() && model.faces().len() == 1 {
+                let dir_z =
+                    gp_Dir::new(0.0, 0.0, 1.0).map_err(|e| ScError::RuntimeError(e.to_string()))?;
+                let ax1 = gp_Ax1::new(&gp_Pnt::new(0.0, 0.0, 0.0), &dir_z);
+                let mut rev = BRepPrimAPI_MakeRevol::new(
+                    &model.faces()[0],
+                    &ax1,
+                    2.0 * std::f64::consts::PI,
+                    true,
+                )
+                .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+                let rev_shape = rev
+                    .Shape()
+                    .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+                let mut writer = STEPControl_Writer::new();
+                writer
+                    .Transfer(&rev_shape, STEPControl_AsIs)
+                    .map_err(|e| ScError::RuntimeError(e.to_string()))?;
+                let bytes = writer
+                    .write_to_bytes("turning-target.step")
+                    .map_err(|_| ScError::ValueError("turning target export failed".to_string()))?;
+                return load_step_geometry_from_bytes(&bytes, "turning-target.step", None)
+                    .map_err(|e| ScError::RuntimeError(e.to_string()));
+            }
+        }
+        Err(ScError::ValueError(
+            "flipped section target 3D materialization failed".to_string(),
+        ))
+    });
+    let st = SectionTarget::new(&flipped_loops, "turning_target", mat, Some(prov)).ok()?;
+    let vol_tol = (target.volume_mm3 * 1e-5).max(1e-3);
+    if (st.volume_mm3 - target.volume_mm3).abs() > vol_tol {
+        return None;
+    }
+    Some(attach_section_target(Arc::new(st)))
 }
 
 // py: lathe_cam/section_target.py::base_section @ 5a976fd2faad

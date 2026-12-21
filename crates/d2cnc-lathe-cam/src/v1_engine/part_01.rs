@@ -806,32 +806,56 @@ pub fn _axial_handoffs(
             let (Some(origin), Some(direction)) = (face.axis_origin, face.axis_direction) else {
                 continue;
             };
-            if sc_py::py_hypot(origin.0, origin.1) > 1e-6
-                || sc_py::py_hypot(direction.0, direction.1) > 1e-6
+            if sc_py::py_hypot(origin.0, origin.1) > 1e-5
+                || sc_py::py_hypot(direction.0, direction.1) > 1e-5
             {
                 continue;
             }
             let z = face.center.2;
-            let z_tol = if is_boss_recess { 1e-4 } else { 1e-6 };
+            let z_tol = 1e-4;
             if !(z0 - z_tol <= z && z <= z1 + z_tol) {
                 continue;
             }
             let radius = face.radius.unwrap_or(f64::NAN);
-            if is_boss_recess {
+            if face.surface_type == "cone" {
+                // `face.radius` on a STEP cone is `gp_Cone::RefRadius()` at `axis_origin`,
+                // which may lie outside the trimmed face (e.g., at `z = +0.01` or at the apex).
+                // Check the actual radial span of the trimmed face vertices when available.
+                let verts = crate::milling_features::face_vertices(geometry, face.index);
+                if !verts.is_empty() {
+                    let max_r = verts
+                        .iter()
+                        .map(|p| sc_py::py_hypot(p.0, p.1))
+                        .fold(0.0_f64, f64::max);
+                    let min_r = verts
+                        .iter()
+                        .map(|p| sc_py::py_hypot(p.0, p.1))
+                        .fold(f64::INFINITY, f64::min);
+                    if is_boss_recess {
+                        if !(max_r <= r_hi + 1e-3) {
+                            continue;
+                        }
+                    } else if !(min_r >= r_lo - 1e-3
+                        && max_r <= r_hi + 1e-3
+                        && max_r > r_lo + 1e-5)
+                    {
+                        continue;
+                    }
+                } else if is_boss_recess {
+                    if !(radius <= r_hi + 1e-4) {
+                        continue;
+                    }
+                } else if !(r_lo - 1e-4 <= radius && radius <= r_hi + 1e-4) {
+                    continue;
+                }
+            } else if is_boss_recess {
                 if !(radius <= r_hi + 1e-4) {
                     continue;
                 }
-            } else {
-                if face.surface_type == "cylinder"
-                    && !(r_lo + 1e-6 < radius && radius <= r_hi + 1e-6)
-                {
-                    continue;
-                }
-                if face.surface_type == "cone"
-                    && !(r_lo - 1e-6 <= radius && radius <= r_hi + 1e-6)
-                {
-                    continue;
-                }
+            } else if face.surface_type == "cylinder"
+                && !(r_lo + 1e-6 < radius && radius <= r_hi + 1e-4)
+            {
+                continue;
             }
             faces.push(face.index);
         }
@@ -946,6 +970,18 @@ pub fn _fill_axial_handoffs(
     geometry: &StepGeometry,
     rows: &[JsonMap<String, Value>],
 ) -> ScResult<StepGeometry> {
+    if let Some(filled) =
+        crate::section_target::try_fill_axial_handoffs_2d(geometry, rows)
+    {
+        return Ok(filled);
+    }
+    _fill_axial_handoffs_3d(geometry, rows)
+}
+
+pub fn _fill_axial_handoffs_3d(
+    geometry: &StepGeometry,
+    rows: &[JsonMap<String, Value>],
+) -> ScResult<StepGeometry> {
     #[cfg(not(feature = "full-3d-sim"))]
     {
         let _ = (geometry, rows);
@@ -974,6 +1010,7 @@ pub fn _fill_axial_handoffs(
         let large = val_f64(values.get("large_diameter_mm"))
             .ok_or_else(|| ScError::ValueError("large_diameter_mm missing".to_string()))?
             / 2.0;
+        let end = values.get("end").and_then(|v| v.as_str()).unwrap_or("front");
         let axis = gp_Ax2::new(&gp_Pnt::new(0.0, 0.0, z0), &dir_z)
             .map_err(|e| ScError::RuntimeError(e.to_string()))?;
         let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -990,7 +1027,12 @@ pub fn _fill_axial_handoffs(
             )
         } else {
             let outer = if kind == "entry_cone" {
-                BRepPrimAPI_MakeCone::new(&axis, small, large, z1 - z0)
+                let (r_z0, r_z1) = if end == "back" {
+                    (large, small)
+                } else {
+                    (small, large)
+                };
+                BRepPrimAPI_MakeCone::new(&axis, r_z0, r_z1, z1 - z0)
                     .and_then(|mut c| c.Shape())
                     .map_err(|e| ScError::RuntimeError(e.to_string()))?
             } else {

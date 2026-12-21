@@ -1051,6 +1051,17 @@ pub fn _rate_verdict(
     Ok(ok)
 }
 
+struct CachedRegisterHoles {
+    shape_weak: std::sync::Weak<dyn std::any::Any + Send + Sync>,
+    holes: Vec<JsonMap<String, Value>>,
+}
+
+fn register_holes_cache() -> &'static std::sync::Mutex<Vec<(usize, CachedRegisterHoles)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, CachedRegisterHoles)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 // py: lathe_cam/v1_engine.py::_map_tolerances @ 1031d69e46e4
 pub fn _map_tolerances(
     state: &mut ToleranceState,
@@ -1061,12 +1072,42 @@ pub fn _map_tolerances(
 ) {
     let links_im = btreemap_to_indexmap(links);
     let register_holes = || -> ScResult<Vec<JsonMap<String, Value>>> {
+        let shape_arc = source.shape.as_ref().map(|s| &s.0);
+        let shape_ptr = shape_arc.map(|a| std::sync::Arc::as_ptr(a) as *const () as usize);
+        if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+            if let Ok(guard) = register_holes_cache().lock() {
+                if let Some((_, cached)) = guard.iter().find(|(p, entry)| {
+                    *p == ptr
+                        && entry
+                            .shape_weak
+                            .upgrade()
+                            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, arc))
+                }) {
+                    return Ok(cached.holes.clone());
+                }
+            }
+        }
         let detected = detect_manufacturing_features(source, false);
-        let holes = detected
+        let holes: Vec<JsonMap<String, Value>> = detected
             .get("holes")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
             .unwrap_or_default();
+        if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+            if let Ok(mut guard) = register_holes_cache().lock() {
+                guard.retain(|(_, e)| e.shape_weak.strong_count() > 0);
+                if guard.len() >= 32 {
+                    guard.remove(0);
+                }
+                guard.push((
+                    ptr,
+                    CachedRegisterHoles {
+                        shape_weak: std::sync::Arc::downgrade(arc),
+                        holes: holes.clone(),
+                    },
+                ));
+            }
+        }
         Ok(holes)
     };
     state.map_features(features, &links_im, Some(&register_holes), nonturning);
@@ -2183,8 +2224,18 @@ pub fn _run_second_setup(
     let base_geom = cache
         .geometry
         .as_ref()
-        .ok_or_else(|| ScError::ValueError("cache.geometry missing".to_string()))?;
-    let (_geometry2, frame2) = _canonical_geometry(base_geom, found, !split.reverse)?;
+        .ok_or_else(|| ScError::ValueError("cache.geometry missing".to_string()))?
+        .clone();
+    let canonical_key = (
+        base_geom.source_sha256.clone().unwrap_or_default(),
+        format!("{:?}", found),
+        !split.reverse,
+    );
+    if !cache.canonical.contains_key(&canonical_key) {
+        let built = _canonical_geometry(&base_geom, found, !split.reverse)?;
+        cache.canonical.insert(canonical_key.clone(), built);
+    }
+    let frame2 = cache.canonical[&canonical_key].1.clone();
     let frame1 = result
         .get("part_frame")
         .and_then(|v| v.as_object())

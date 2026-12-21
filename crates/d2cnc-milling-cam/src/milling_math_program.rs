@@ -5728,7 +5728,8 @@ impl MathematicalProgram {
                 true,
             )?;
             let requested = number(&get_or(item, "countersink_angle", json!(90)), "countersink angle", true)?;
-            if (angle - requested).abs() > 0.01 {
+            let item_depth = crate::milling_catalogue::countersink_depth_mm(item, requested);
+            if !crate::milling_catalogue::countersink_angle_matches(requested, item_depth, angle) {
                 return Err(ScError::value_error("The chamfer mill angle differs from the countersink angle."));
             }
             let outer = number(get(item, "countersink_diameter"), "countersink diameter", true)? / 2.0;
@@ -8625,5 +8626,106 @@ mod tests {
         for (a, b) in pts_1d.iter().zip(pts_ref.iter()) {
             assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn countersink_accepts_near_90_small_chamfers_and_rejects_non_standard_cones() {
+        let ok_op = json!({
+            "id": "op25_countersinks",
+            "operation_type": "countersink",
+            "params": {
+                "face_selector": ">Z",
+                "countersinks": [
+                    {
+                        "id": "countersink:5",
+                        "diameter": 4.0,
+                        "countersink_diameter": 4.580645,
+                        "depth": 0.30,
+                        "countersink_angle": 88.122,
+                        "cx": -15.0,
+                        "cy": 0.0,
+                        "face_selector": ">Z"
+                    },
+                    {
+                        "id": "countersink:22",
+                        "diameter": 10.5,
+                        "countersink_diameter": 11.4804,
+                        "depth": 0.50,
+                        "countersink_angle": 88.865,
+                        "cx": 0.0,
+                        "cy": 0.0,
+                        "face_selector": ">Z"
+                    }
+                ]
+            }
+        });
+        let plan = json!({
+            "stock": {"length": 80.0, "width": 80.0, "height": 12.0, "stock_form": "block"},
+            "finished_envelope": {"length": 70.0, "width": 70.0, "height": 10.0, "center_mm": {"x": 0.0, "y": 0.0, "z": 5.0}},
+            "operations": [ok_op.clone()]
+        });
+        let snapshot = json!({
+            "tools": [{
+                "assembly_id": "CM-16-90",
+                "tool_type": "chamfer",
+                "diameter_mm": 16.0,
+                "tip_diameter_mm": 2.0,
+                "tip_angle_deg": 90.0,
+                "flute_length_mm": 10.0,
+                "reach_mm": 30.0,
+                "num_flutes": 2,
+                "tool_material": "carbide"
+            }]
+        });
+        let machine = json!({"maximum_spindle_speed_rpm": 12000.0, "max_power_kw": 11.0});
+        let cutting = json!({"end_mill": {"vc_m_min": 120.0, "feed_per_tooth_ratio": 0.005}});
+        let mut prog = MathematicalProgram::__init__(&plan, json!({}), &snapshot, &[], &machine, &cutting)
+            .expect("MathematicalProgram::__init__");
+        let built = prog
+            .countersink(&ok_op, None)
+            .expect("near-90° small chamfers (88.122° @ 0.3 mm, 88.865° @ 0.5 mm) must pass with 90° chamfer mill");
+        assert_eq!(built.len(), 2);
+
+        // Genuinely non-standard 73.7° cone MUST still be rejected.
+        let bad_73 = json!({
+            "id": "op25_countersinks_bad73",
+            "operation_type": "countersink",
+            "params": {
+                "face_selector": ">Z",
+                "countersinks": [{
+                    "id": "csk-73",
+                    "diameter": 6.0,
+                    "countersink_diameter": 6.6,
+                    "depth": 0.40,
+                    "countersink_angle": 73.74,
+                    "cx": 0.0,
+                    "cy": 0.0,
+                    "face_selector": ">Z"
+                }]
+            }
+        });
+        let err_73 = prog.countersink(&bad_73, None).expect_err("73.74° cone must be rejected");
+        assert!(err_73.message().contains("differs from the countersink angle"), "unexpected error: {err_73:?}");
+
+        // Large/deep 85° countersink (>0.05 mm deviation) MUST still be rejected.
+        let bad_deep_85 = json!({
+            "id": "op25_countersinks_bad85",
+            "operation_type": "countersink",
+            "params": {
+                "face_selector": ">Z",
+                "countersinks": [{
+                    "id": "csk-85-deep",
+                    "diameter": 6.0,
+                    "countersink_diameter": 9.665,
+                    "depth": 2.0,
+                    "countersink_angle": 85.0,
+                    "cx": 0.0,
+                    "cy": 0.0,
+                    "face_selector": ">Z"
+                }]
+            }
+        });
+        let err_85 = prog.countersink(&bad_deep_85, None).expect_err("deep 85° countersink must be rejected");
+        assert!(err_85.message().contains("differs from the countersink angle"), "unexpected error: {err_85:?}");
     }
 }

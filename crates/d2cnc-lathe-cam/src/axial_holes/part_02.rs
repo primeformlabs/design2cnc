@@ -31,7 +31,7 @@ use crate::cutting_data::load_cutting_data;
 use crate::face_recess::face_pocket_fit;
 use crate::iso_tooling::{decode_holder, nominal_tool_geometry};
 use crate::material_regions::SectionModel;
-use crate::procurable_tools::tool_rows;
+use crate::procurable_tools::{tool_rows, tool_rows_by_id_arc};
 use crate::second_setup::SOCKET_PLANNING_FACE_MM;
 use crate::tailstock::EXTRA_PREFIX;
 use crate::taper_features::taper_socket;
@@ -619,13 +619,7 @@ fn _select_run_tools_with_context(
     }
     let mut angle: Option<f64> = None;
     let mut full_end: Option<f64> = None;
-    let rows_list = tool_rows(machine)?;
-    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
-    for r in rows_list {
-        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
-            rows.insert(aid.to_string(), r);
-        }
-    }
+    let rows = tool_rows_by_id_arc(machine)?;
     let bars = candidates_hook(config, machine, "bore", material)?;
 
     let has_extra = features
@@ -2390,13 +2384,7 @@ pub fn _taper_socket_plan(
     } else {
         (t_pts[1], t_pts[0])
     };
-    let rows_list = tool_rows(machine)?;
-    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
-    for r in rows_list {
-        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
-            rows.insert(aid.to_string(), r);
-        }
-    }
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut sized: Option<JsonMap<String, Value>> = None;
     let mut hole_radius = pilot;
     if let Some(lo_z) = lo {
@@ -2810,13 +2798,7 @@ pub fn socket_back_zone(
     {
         return Ok(None);
     }
-    let rows_list = tool_rows(machine)?;
-    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
-    for r in rows_list {
-        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
-            rows.insert(aid.to_string(), r);
-        }
-    }
+    let rows = tool_rows_by_id_arc(machine)?;
     let end = back - BREAK_THROUGH_MM;
     let mut sizes: Vec<f64> = Vec::new();
     for role in ["drill", "pilot_drill"] {
@@ -2953,14 +2935,7 @@ pub fn deep_through_bore_back_zone(
     }
     let radius = diameter / 2.0;
 
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
 
     // If any compatible boring bar can reach the full depth in a single setup, do not split.
     for bar in candidates_hook(config, machine, "bore", material)? {

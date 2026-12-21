@@ -1788,31 +1788,110 @@ pub fn best_cutter_refs<'a>(
     choose_purchase(owned_choice, bought, context, material, depth, hole_diameter, units)
 }
 
+/// Standard chamfer mill / spot drill included angles (degrees) supported by the catalogue.
+pub const STANDARD_CHAMFER_ANGLES_DEG: [f64; 3] = [60.0, 90.0, 120.0];
+
+/// Maximum included-angle difference (deg) for a small near-standard chamfer/countersink to
+/// match a standard chamfer mill when its radial and axial geometric deviation are within tolerance.
+pub const CHAMFER_NEAR_ANGLE_MAX_DELTA_DEG: f64 = 5.0;
+
+/// Maximum radial/axial geometric deviation (mm) allowed when matching a small near-standard
+/// chamfer/countersink to a standard chamfer mill (e.g. a 0.3 mm chamfer at 88.12° vs 90° has
+/// ~0.01 mm deviation).
+pub const CHAMFER_NEAR_ANGLE_MAX_DEV_MM: f64 = 0.05;
+
+/// Compute the axial depth (mm) of a countersink item from its explicit `depth` or cone geometry.
+pub fn countersink_depth_mm(item: &Value, angle_deg: f64) -> Option<f64> {
+    if let Some(d) = _number(get(item, "depth")).filter(|v| v.is_finite() && *v > 0.0) {
+        return Some(d);
+    }
+    let major = _number(get(item, "countersink_diameter"))
+        .or_else(|| _number(get(item, "major_diameter")))?;
+    let minor = _number(get(item, "diameter"))?;
+    if major > minor && 0.0 < angle_deg && angle_deg < 180.0 {
+        let tan_half = (angle_deg / 2.0).to_radians().tan();
+        if tan_half > 1e-9 {
+            return Some((major - minor) / 2.0 / tan_half);
+        }
+    }
+    None
+}
+
+/// Whether a countersink with included angle `angle_deg` and optional axial depth `depth_mm`
+/// can be cut cleanly by a chamfer mill with included angle `tool_angle_deg`.
+///
+/// - Exact/tight match: `|tool_angle_deg - angle_deg| <= 0.5°` (regardless of depth).
+/// - Small near-standard chamfer match: `|tool_angle_deg - angle_deg| <= 5.0°` AND known positive
+///   `depth_mm` whose radial AND axial deviation from the tool cone are both `<= 0.05 mm`:
+///     - radial deviation: `depth * |tan(angle/2) - tan(tool_angle/2)|`
+///     - axial deviation:  `radial_dev / tan(tool_angle/2)`
+pub fn countersink_angle_matches(angle_deg: f64, depth_mm: Option<f64>, tool_angle_deg: f64) -> bool {
+    if !(0.0 < angle_deg && angle_deg < 180.0 && 0.0 < tool_angle_deg && tool_angle_deg < 180.0) {
+        return false;
+    }
+    let delta = (tool_angle_deg - angle_deg).abs();
+    if delta <= 0.5 + 1e-9 {
+        return true;
+    }
+    if delta > CHAMFER_NEAR_ANGLE_MAX_DELTA_DEG + 1e-9 {
+        return false;
+    }
+    let Some(depth) = depth_mm.filter(|d| d.is_finite() && *d > 0.0) else {
+        return false;
+    };
+    let tan_csk = (angle_deg / 2.0).to_radians().tan();
+    let tan_tool = (tool_angle_deg / 2.0).to_radians().tan();
+    if tan_tool <= 1e-9 {
+        return false;
+    }
+    let radial_dev = depth * (tan_csk - tan_tool).abs();
+    let axial_dev = radial_dev / tan_tool;
+    radial_dev.max(axial_dev) <= CHAMFER_NEAR_ANGLE_MAX_DEV_MM + 1e-9
+}
+
+/// Canonical grouping angle for a countersink item: snaps small near-standard chamfers to the
+/// closest standard chamfer mill angle (60°/90°/120°) when `countersink_angle_matches` passes,
+/// otherwise keeps the item's rounded angle so genuinely non-standard cones never merge into a
+/// standard chamfer batch.
+pub fn canonical_countersink_angle(item: &Value) -> f64 {
+    let raw = or_num(_number(get(item, "countersink_angle")), Some(90.0)).unwrap();
+    let depth = countersink_depth_mm(item, raw);
+    let mut best: Option<(f64, f64)> = None;
+    for &std_angle in &STANDARD_CHAMFER_ANGLES_DEG {
+        if countersink_angle_matches(raw, depth, std_angle) {
+            let delta = (std_angle - raw).abs();
+            if best.map_or(true, |(d, _)| delta < d) {
+                best = Some((delta, std_angle));
+            }
+        }
+    }
+    best.map(|(_, a)| a).unwrap_or_else(|| py_round(raw, 1))
+}
+
 // py: backend/app/services/milling_catalogue.py::countersink_cutter @ 3c856444c318
 /// The chamfer mill of a countersink step (#1323): its body covers the largest countersink, its tip fits the smallest
-/// hole, and its angle is the countersink angle. Owned first, then the catalogue mill of the lowest cost
+/// hole, and its angle matches every countersink in the batch (either exact within 0.5° or a small near-standard
+/// chamfer within 5° and <= 0.05 mm radial/axial deviation). Owned first, then the catalogue mill of the lowest cost
 /// (`best_cutter`); None when no mill fits. Python default: `material=None`.
 pub fn countersink_cutter(countersinks: &Value, cutters: Option<&[Value]>, material: Option<&str>) -> ScResult<Option<Value>> {
     let items: Vec<&Value> = items_if_list(countersinks).iter().filter(|item| is_dict(item)).collect();
     if items.is_empty() {
         return Ok(None);
     }
-    let mut angles: Vec<f64> = Vec::new();
-    for item in &items {
-        let a = py_round(py_float(or(get(item, "countersink_angle"), &json!(90.0)))?, 3);
-        if !angles.iter().any(|x| *x == a) {
-            angles.push(a);
-        }
-    }
-    if angles.len() != 1 {
-        return Ok(None);
-    }
-    let angle = angles[0];
     let fnum = |item: &Value, key: &str| -> ScResult<f64> { py_float(or(get(item, key), &json!(0.0))) };
+    let mut item_angles: Vec<(f64, Option<f64>)> = Vec::with_capacity(items.len());
+    let mut canonical_angles: Vec<f64> = Vec::new();
     let mut widest: Option<f64> = None;
     let mut narrowest: Option<f64> = None;
     let mut depth: Option<f64> = None;
     for item in &items {
+        let a = py_round(py_float(or(get(item, "countersink_angle"), &json!(90.0)))?, 3);
+        let item_depth = countersink_depth_mm(item, a);
+        item_angles.push((a, item_depth));
+        let canon = canonical_countersink_angle(item);
+        if !canonical_angles.iter().any(|x| (*x - canon).abs() <= 1e-6) {
+            canonical_angles.push(canon);
+        }
         let w = fnum(item, "countersink_diameter")?;
         widest = Some(match widest {
             Some(b) if !(w > b) => b,
@@ -1823,27 +1902,35 @@ pub fn countersink_cutter(countersinks: &Value, cutters: Option<&[Value]>, mater
             Some(b) if !(n < b) => b,
             _ => n,
         });
-        let own = fnum(item, "depth")?;
-        let d = if own != 0.0 {
-            own
-        } else {
-            (fnum(item, "countersink_diameter")? - fnum(item, "diameter")?) / 2.0 / (angle / 2.0).to_radians().tan()
-        };
+        let d = item_depth.unwrap_or_else(|| {
+            if 0.0 < a && a < 180.0 {
+                (w - n) / 2.0 / (a / 2.0).to_radians().tan()
+            } else {
+                0.0
+            }
+        });
         depth = Some(match depth {
             Some(b) if !(d > b) => b,
             _ => d,
         });
     }
     let (widest, narrowest, depth) = (widest.unwrap(), narrowest.unwrap(), depth.unwrap());
+    let fallback_angle = canonical_angles[0];
     let cone_angle = |cutter: &Value| -> Option<f64> {
         // The angle of the cone: an assembly records tip_angle_deg, a catalogue candidate angle_deg or point_angle_deg.
         ["tip_angle_deg", "angle_deg", "point_angle_deg"].iter().find_map(|key| _number(get(cutter, key)).filter(|v| *v != 0.0))
     };
     let mut mills: Vec<&Value> = Vec::new();
     for cutter in cutters.unwrap_or(&[]) {
+        let angle_ok = match cone_angle(cutter) {
+            Some(tool_angle) => item_angles
+                .iter()
+                .all(|&(a, d)| countersink_angle_matches(a, d, tool_angle)),
+            None => canonical_angles.len() == 1,
+        };
         if get(cutter, "category").as_str() == Some("chamfer_mill")
             && fnum(cutter, "tip_diameter_mm")? <= narrowest + 1e-6
-            && (cone_angle(cutter).is_none() || (cone_angle(cutter).unwrap() - angle).abs() <= 0.5)
+            && angle_ok
         {
             mills.push(cutter);
         }
@@ -1865,7 +1952,8 @@ pub fn countersink_cutter(countersinks: &Value, cutters: Option<&[Value]>, mater
                 .or_else(|| _number(get(cutter, "flute_mm")))
                 .filter(|v| *v != 0.0)
                 .unwrap_or(0.0);
-            if reach >= depth - 1e-6 && chamfer_height(cutter, angle)? > 0.0 {
+            let eff_angle = cone_angle(cutter).unwrap_or(fallback_angle);
+            if reach >= depth - 1e-6 && chamfer_height(cutter, eff_angle)? > 0.0 {
                 let mut next = dict_of(cutter);
                 next.insert("path".into(), json!(CIRCULAR_PATH));
                 fitting.push(Value::Object(next));
@@ -2050,5 +2138,131 @@ mod tests {
         ];
         let chosen = best_cutter(&tools, None, 20.0, None, true, 1.0, None).unwrap().unwrap();
         assert_eq!(get_str(&chosen, "id"), Some("rough_12_std"));
+    }
+
+    #[test]
+    fn near_standard_small_chamfers_match_90_deg_chamfer_mill_including_mixed_batch() {
+        // Real CAD hole entry chamfers (PT-014924/25/26): 88.122° at 0.30 mm depth and
+        // 88.865° at 0.50 mm depth (~0.01 mm radial/axial deviation from 90°).
+        assert!(countersink_angle_matches(88.122, Some(0.30), 90.0));
+        assert!(countersink_angle_matches(88.865, Some(0.50), 90.0));
+        assert!(countersink_angle_matches(90.0, None, 90.0));
+        assert!(countersink_angle_matches(89.6, None, 90.0));
+
+        let csk_small = json!({
+            "diameter": 4.0,
+            "countersink_diameter": 4.580645,
+            "depth": 0.30,
+            "countersink_angle": 88.122
+        });
+        let csk_large = json!({
+            "diameter": 10.5,
+            "countersink_diameter": 11.4804,
+            "depth": 0.50,
+            "countersink_angle": 88.865
+        });
+        assert_eq!(canonical_countersink_angle(&csk_small), 90.0);
+        assert_eq!(canonical_countersink_angle(&csk_large), 90.0);
+
+        let cutters = vec![
+            json!({
+                "id": "cm-12-90",
+                "category": "chamfer_mill",
+                "diameter_mm": 12.0,
+                "tip_diameter_mm": 2.0,
+                "tip_angle_deg": 90.0,
+                "flute_mm": 8.0,
+                "reach_mm": 25.0,
+                "source": "owned",
+                "owned": true
+            }),
+            json!({
+                "id": "cm-12-60",
+                "category": "chamfer_mill",
+                "diameter_mm": 12.0,
+                "tip_diameter_mm": 2.0,
+                "tip_angle_deg": 60.0,
+                "flute_mm": 8.0,
+                "reach_mm": 25.0,
+                "source": "owned",
+                "owned": true
+            }),
+        ];
+        // Individual and mixed-angle batch (88.122° + 88.865°) all match the single 90° chamfer mill.
+        let one_small = countersink_cutter(&json!([csk_small.clone()]), Some(&cutters), None).unwrap();
+        assert_eq!(one_small.as_ref().and_then(|c| get_str(c, "id")), Some("cm-12-90"));
+        let one_large = countersink_cutter(&json!([csk_large.clone()]), Some(&cutters), None).unwrap();
+        assert_eq!(one_large.as_ref().and_then(|c| get_str(c, "id")), Some("cm-12-90"));
+        let mixed = countersink_cutter(&json!([csk_small, csk_large]), Some(&cutters), None).unwrap();
+        assert_eq!(mixed.as_ref().and_then(|c| get_str(c, "id")), Some("cm-12-90"));
+
+        // Depth inferred from diameters when explicit `depth` is omitted (probe calls in build.rs / face_check.rs).
+        let probe_no_depth = json!([{
+            "diameter": 10.5,
+            "countersink_diameter": 11.4804,
+            "countersink_angle": 88.865
+        }]);
+        let matched = countersink_cutter(&probe_no_depth, Some(&cutters), None).unwrap();
+        assert_eq!(matched.as_ref().and_then(|c| get_str(c, "id")), Some("cm-12-90"));
+    }
+
+    #[test]
+    fn non_standard_and_deep_countersinks_do_not_falsely_snap() {
+        // True non-standard cavity cone (PT-013367: 73.74°), imperial 82° countersink, and
+        // large/deep 85° countersink (2.0 mm deep -> ~0.167 mm radial deviation > 0.05 mm).
+        assert!(!countersink_angle_matches(73.74, Some(0.30), 90.0));
+        assert!(!countersink_angle_matches(73.74, Some(0.30), 60.0));
+        assert!(!countersink_angle_matches(82.0, Some(0.30), 90.0));
+        assert!(!countersink_angle_matches(85.0, Some(2.0), 90.0));
+        assert!(!countersink_angle_matches(85.0, Some(1.0), 90.0));
+        // Unknown depth must not relax beyond the 0.5° tight match.
+        assert!(!countersink_angle_matches(88.122, None, 90.0));
+
+        let non_std_73 = json!({
+            "diameter": 11.549,
+            "countersink_diameter": 12.468,
+            "countersink_angle": 73.74
+        });
+        let deep_85 = json!({
+            "diameter": 6.0,
+            "countersink_diameter": 9.665,
+            "depth": 2.0,
+            "countersink_angle": 85.0
+        });
+        assert_eq!(canonical_countersink_angle(&non_std_73), 73.7);
+        assert_eq!(canonical_countersink_angle(&deep_85), 85.0);
+
+        let cutters = vec![
+            json!({
+                "id": "cm-16-90",
+                "category": "chamfer_mill",
+                "diameter_mm": 16.0,
+                "tip_diameter_mm": 2.0,
+                "tip_angle_deg": 90.0,
+                "flute_mm": 10.0,
+                "reach_mm": 30.0,
+                "source": "owned",
+                "owned": true
+            }),
+            json!({
+                "id": "cm-16-60",
+                "category": "chamfer_mill",
+                "diameter_mm": 16.0,
+                "tip_diameter_mm": 2.0,
+                "tip_angle_deg": 60.0,
+                "flute_mm": 10.0,
+                "reach_mm": 30.0,
+                "source": "owned",
+                "owned": true
+            }),
+        ];
+        assert!(countersink_cutter(&json!([non_std_73]), Some(&cutters), None).unwrap().is_none());
+        assert!(countersink_cutter(&json!([deep_85]), Some(&cutters), None).unwrap().is_none());
+        // Incompatible mixed standard angles (60° + 90°) must still return None.
+        let mixed_60_90 = json!([
+            {"diameter": 4.0, "countersink_diameter": 6.0, "countersink_angle": 60.0},
+            {"diameter": 4.0, "countersink_diameter": 6.0, "countersink_angle": 90.0}
+        ]);
+        assert!(countersink_cutter(&mixed_60_90, Some(&cutters), None).unwrap().is_none());
     }
 }

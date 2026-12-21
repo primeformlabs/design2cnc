@@ -117,12 +117,47 @@ pub fn _face_number(feature_id: &Value) -> Option<String> {
             return Some(format!("F{rest}"));
         }
     }
+    if let Some(rest) = text.strip_prefix("countersink:") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(idx) = rest.parse::<i64>() {
+                return Some(format!("F{}", idx + 1));
+            }
+        }
+    }
     let rest: String = text.chars().skip(1).collect();
     if text.starts_with('F') && !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
         Some(text)
     } else {
         None
     }
+}
+
+/// Normalize a face-id token (1-based `"F6"`, 0-based integer `5`, numeric string `"5"`,
+/// `"countersink:5"`, `"countersink-face-6"`, or `"countersink-F6"`) into a 1-based `"F{n}"` name.
+pub fn normalize_face_name(value: &Value) -> Option<String> {
+    if let Some(id) = crate::feature_intents::parse_face_id_value(value) {
+        return Some(crate::feature_intents::face_id_to_name(id));
+    }
+    _face_number(value)
+}
+
+/// Collect all 1-based B-rep face names (`"F{n}"`) referenced by a countersink item across
+/// `face_ids`, `face_id`, and `id` (handling both 1-based `"F6"` and 0-based step_classifier
+/// integer `5` / `"countersink:5"` tokens).
+pub fn countersink_face_names(item: &Value) -> Vec<String> {
+    let mut names: IndexSet<String> = IndexSet::new();
+    for value in as_list(get(item, "face_ids")) {
+        if let Some(name) = normalize_face_name(value) {
+            names.insert(name);
+        }
+    }
+    if let Some(name) = normalize_face_name(get(item, "face_id")) {
+        names.insert(name);
+    }
+    if let Some(name) = _face_number(get(item, "id")) {
+        names.insert(name);
+    }
+    names.into_iter().collect()
 }
 
 // py: backend/app/services/face_check.py::_turning_axis @ c83efec696d8
@@ -379,8 +414,19 @@ pub fn _countersink_fit(face: &Value, hole: &Value, cutters: Option<&[Value]>) -
         or_num(_number(get(box_, &format!("{key}_max"))), Some(0.0)).unwrap()
             - or_num(_number(get(box_, &format!("{key}_min"))), Some(0.0)).unwrap()
     }))?;
-    let item = json!({"diameter": num_f(or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap()),
-        "countersink_diameter": num_f(width), "countersink_angle": 90.0});
+    let ca = get(face, "analytic_geometry");
+    let major = _number(get(ca, "major_diameter_mm"))
+        .or_else(|| _number(get(ca, "major_radius_mm")).map(|r| r * 2.0))
+        .unwrap_or(width);
+    let angle = _number(get(ca, "included_angle_deg"))
+        .or_else(|| _number(get(face, "angle")))
+        .filter(|a| *a > 0.0 && *a < 180.0)
+        .unwrap_or(90.0);
+    let item = json!({
+        "diameter": num_f(or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap()),
+        "countersink_diameter": num_f(major),
+        "countersink_angle": num_f(angle),
+    });
     Ok(countersink_cutter(&json!([item]), cutters, None)?.is_some())
 }
 
@@ -478,14 +524,8 @@ pub fn _plan_items(plan: &Value, milling_cutters: Option<CutterList<'_>>) -> ScR
                 if !is_dict(item) {
                     continue;
                 }
-                // Its own face ("countersink-face-38"), and the entry cones it makes (d2o#1363).
-                let mut faces: IndexSet<String> = IndexSet::new();
-                if let Some(face) = _face_number(get(item, "id")) {
-                    faces.insert(face);
-                }
-                for value in as_list(get(item, "face_ids")) {
-                    faces.insert(py_str(value));
-                }
+                // Its own face ("countersink-face-38", "countersink:5"), and the entry cones it makes (d2o#1363).
+                let faces = countersink_face_names(item);
                 for face in faces {
                     countersinks.insert(
                         face,
@@ -1344,7 +1384,7 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
     let mut countersink_faces: IndexSet<String> = countersinks.keys().cloned().collect();
     for item in items_if_list(get(part, "countersinks")) {
         if is_dict(item) {
-            if let Some(face) = _face_number(get(item, "id")) {
+            for face in countersink_face_names(item) {
                 countersink_faces.insert(face);
             }
         }
@@ -2067,5 +2107,46 @@ mod extruded_wall_face_check_tests {
             assert_eq!(row["status"], json!("made"), "face {fid} must be made, got: {row}");
         }
         assert_eq!(get_str(&report, "status"), Some("made"));
+    }
+
+    #[test]
+    fn countersink_face_names_and_fit_handle_zero_based_classifier_ids_and_near_90_angles() {
+        assert_eq!(_face_number(&json!("countersink:5")).as_deref(), Some("F6"));
+        assert_eq!(_face_number(&json!("countersink:0")).as_deref(), Some("F1"));
+        assert_eq!(
+            countersink_face_names(&json!({"id": "countersink:5", "face_ids": [5]})),
+            vec!["F6".to_string()]
+        );
+        assert_eq!(
+            countersink_face_names(&json!({"id": "countersink:0", "face_ids": [0]})),
+            vec!["F1".to_string()]
+        );
+
+        let cutters = vec![json!({
+            "id": "cm-12-90", "category": "chamfer_mill",
+            "diameter_mm": 12.0, "tip_diameter_mm": 2.0, "tip_angle_deg": 90.0,
+            "flute_mm": 8.0, "reach_mm": 25.0, "source": "owned", "owned": true
+        })];
+        let hole = json!({"diameter": 4.0});
+        let near_90_cone = json!({
+            "id": "F6", "type": "cone", "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "bbox": {"x_min": -2.29, "x_max": 2.29, "y_min": -2.29, "y_max": 2.29, "z_min": 9.7, "z_max": 10.0},
+            "analytic_geometry": {"major_diameter_mm": 4.5806, "minor_diameter_mm": 4.0, "included_angle_deg": 88.122}
+        });
+        assert!(_countersink_fit(&near_90_cone, &hole, Some(&cutters)).unwrap());
+
+        let non_std_cone = json!({
+            "id": "F7", "type": "cone", "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "bbox": {"x_min": -3.0, "x_max": 3.0, "y_min": -3.0, "y_max": 3.0, "z_min": 8.0, "z_max": 10.0},
+            "analytic_geometry": {"major_diameter_mm": 6.0, "minor_diameter_mm": 4.0, "included_angle_deg": 73.74}
+        });
+        assert!(!_countersink_fit(&non_std_cone, &hole, Some(&cutters)).unwrap());
+
+        let deep_85_cone = json!({
+            "id": "F8", "type": "cone", "axis": {"x": 0.0, "y": 0.0, "z": 1.0},
+            "bbox": {"x_min": -4.0, "x_max": 4.0, "y_min": -4.0, "y_max": 4.0, "z_min": 7.8, "z_max": 10.0},
+            "analytic_geometry": {"major_diameter_mm": 8.0, "minor_diameter_mm": 4.0, "included_angle_deg": 85.0}
+        });
+        assert!(!_countersink_fit(&deep_85_cone, &hole, Some(&cutters)).unwrap());
     }
 }

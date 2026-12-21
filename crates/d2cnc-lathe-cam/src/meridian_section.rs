@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::hash::Hash;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use d2cnc_classifier::mesh2d::part_mesh;
 use d2cnc_classifier::models::StepGeometry;
@@ -1068,6 +1069,178 @@ pub fn _mesh_pieces(
     (out, Some(mesh.deflection))
 }
 
+struct CachedFaceBBoxes {
+    shape_weak: Weak<dyn std::any::Any + Send + Sync>,
+    boxes: Vec<Option<[f64; 6]>>,
+}
+
+struct CachedClassifiedFaces {
+    shape_weak: Weak<dyn std::any::Any + Send + Sync>,
+    origin: [u64; 3],
+    axis: [u64; 3],
+    faces: Vec<FaceClass>,
+}
+
+const SHAPE_CACHE_CAP: usize = 32;
+
+fn face_bboxes_cache() -> &'static Mutex<Vec<(usize, Arc<CachedFaceBBoxes>)>> {
+    static CACHE: OnceLock<Mutex<Vec<(usize, Arc<CachedFaceBBoxes>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn classified_faces_cache() -> &'static Mutex<Vec<(usize, Arc<CachedClassifiedFaces>)>> {
+    static CACHE: OnceLock<Mutex<Vec<(usize, Arc<CachedClassifiedFaces>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn norm_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn _face_bboxes(
+    geometry: &StepGeometry,
+    faces: &[TopoDS_Face],
+) -> ScResult<Arc<CachedFaceBBoxes>> {
+    let shape_arc = geometry.shape.as_ref().map(|s| &s.0);
+    let shape_ptr = shape_arc.map(|a| Arc::as_ptr(a) as *const () as usize);
+    if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+        if let Ok(guard) = face_bboxes_cache().lock() {
+            if let Some((_, cached)) = guard.iter().find(|(p, entry)| {
+                *p == ptr
+                    && entry.boxes.len() == faces.len()
+                    && entry
+                        .shape_weak
+                        .upgrade()
+                        .is_some_and(|live| Arc::ptr_eq(&live, arc))
+            }) {
+                return Ok(Arc::clone(cached));
+            }
+        }
+    }
+    let mut boxes = Vec::with_capacity(faces.len());
+    for (idx, face) in faces.iter().enumerate() {
+        // For planar faces bounded exclusively by straight line edges, the vertex AABB is
+        // exact and avoids expensive B-Rep tessellation inside `brepbndlib::Add_with`.
+        let is_polygonal_plane = geometry
+            .face_features
+            .get(idx)
+            .is_some_and(|ff| ff.index == idx as i64 && ff.surface_type == "plane")
+            && geometry.face_edges.get(&(idx as i64)).is_some_and(|eids| {
+                !eids.is_empty()
+                    && eids.iter().all(|&eid| {
+                        geometry
+                            .edge_features
+                            .get(eid as usize)
+                            .is_some_and(|ef| ef.index == eid && ef.curve_type == "line")
+                    })
+            });
+        if is_polygonal_plane {
+            let verts = crate::milling_features::face_vertices(geometry, idx as i64);
+            if !verts.is_empty() {
+                let mut x0 = f64::INFINITY;
+                let mut y0 = f64::INFINITY;
+                let mut z0 = f64::INFINITY;
+                let mut x1 = f64::NEG_INFINITY;
+                let mut y1 = f64::NEG_INFINITY;
+                let mut z1 = f64::NEG_INFINITY;
+                for (x, y, z) in verts {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    z0 = z0.min(z);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                    z1 = z1.max(z);
+                }
+                boxes.push(Some([x0, y0, z0, x1, y1, z1]));
+                continue;
+            }
+        }
+        let mut b = Bnd_Box::new();
+        brepbndlib::Add_with(face, &mut b, false)
+            .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+        if b.IsVoid() {
+            boxes.push(None);
+        } else {
+            let (x0, y0, z0, x1, y1, z1) = b
+                .Get()
+                .map_err(|e| ScError::custom("OccError", e.to_string()))?;
+            boxes.push(Some([x0, y0, z0, x1, y1, z1]));
+        }
+    }
+    let weak = shape_arc
+        .map(Arc::downgrade)
+        .unwrap_or_else(|| Weak::<()>::new() as Weak<dyn std::any::Any + Send + Sync>);
+    let cached = Arc::new(CachedFaceBBoxes {
+        shape_weak: weak,
+        boxes,
+    });
+    if let Some(ptr) = shape_ptr {
+        if let Ok(mut guard) = face_bboxes_cache().lock() {
+            guard.retain(|(_, e)| e.shape_weak.strong_count() > 0);
+            if guard.len() >= SHAPE_CACHE_CAP {
+                guard.remove(0);
+            }
+            guard.push((ptr, Arc::clone(&cached)));
+        }
+    }
+    Ok(cached)
+}
+
+fn _classified_faces(
+    geometry: &StepGeometry,
+    shape: &TopoDS_Shape,
+    frame: &_Frame,
+) -> ScResult<Vec<FaceClass>> {
+    let origin_key = [
+        norm_f64_bits(frame.o.0),
+        norm_f64_bits(frame.o.1),
+        norm_f64_bits(frame.o.2),
+    ];
+    let axis_key = [
+        norm_f64_bits(frame.a.0),
+        norm_f64_bits(frame.a.1),
+        norm_f64_bits(frame.a.2),
+    ];
+    let shape_arc = geometry.shape.as_ref().map(|s| &s.0);
+    let shape_ptr = shape_arc.map(|a| Arc::as_ptr(a) as *const () as usize);
+    if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+        if let Ok(guard) = classified_faces_cache().lock() {
+            if let Some((_, cached)) = guard.iter().find(|(p, entry)| {
+                *p == ptr
+                    && entry.origin == origin_key
+                    && entry.axis == axis_key
+                    && entry
+                        .shape_weak
+                        .upgrade()
+                        .is_some_and(|live| Arc::ptr_eq(&live, arc))
+            }) {
+                return Ok(cached.faces.clone());
+            }
+        }
+    }
+    let faces = classify_faces(shape, frame)?;
+    if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+        let cached = Arc::new(CachedClassifiedFaces {
+            shape_weak: Arc::downgrade(arc),
+            origin: origin_key,
+            axis: axis_key,
+            faces: faces.clone(),
+        });
+        if let Ok(mut guard) = classified_faces_cache().lock() {
+            guard.retain(|(_, e)| e.shape_weak.strong_count() > 0);
+            if guard.len() >= SHAPE_CACHE_CAP {
+                guard.remove(0);
+            }
+            guard.push((ptr, cached));
+        }
+    }
+    Ok(faces)
+}
+
 // py: lathe_cam/meridian_section.py::section @ 4b9c67e44c0f
 pub fn section(
     geometry: &StepGeometry,
@@ -1082,48 +1255,44 @@ pub fn section(
     let frame = _Frame::__init__(origin, axis, radial);
     let mut result = Section::default();
     let faces = _faces(shape)?;
-    result.faces = classify_faces(shape, &frame)?;
+    result.faces = _classified_faces(geometry, shape, &frame)?;
+    let bboxes = _face_bboxes(geometry, &faces)?;
     let mut pieces: Vec<Piece> = Vec::new();
     let mut mesh_faces: BTreeSet<i64> = BTreeSet::new();
     for (index, (face, cls)) in faces.iter().zip(result.faces.iter()).enumerate() {
         let index_i64 = index as i64;
-        let surface = BRepAdaptor_Surface::new(face)
-            .map_err(|e| ScError::custom("OccError", e.to_string()))?;
-        if !cls.coaxial {
-            // A face that does not cross the plane of H on the R >= 0 side has no piece.
-            let mut b = Bnd_Box::new();
-            brepbndlib::Add_with(face, &mut b, false)
-                .map_err(|e| ScError::custom("OccError", e.to_string()))?;
-            if b.IsVoid() {
-                continue;
-            }
-            let (x0, y0, z0, x1, y1, z1) = b
-                .Get()
-                .map_err(|e| ScError::custom("OccError", e.to_string()))?;
-            let mut corners = Vec::with_capacity(8);
+        // Conservative AABB check against the meridian half-plane H = {n == 0, r >= 0}.
+        // Also filters partial-arc coaxial faces (e.g., Hirth tooth/chamfer arcs spanning 10 deg)
+        // before constructing BRepAdaptor_Surface or _Domain (BRepTopAdaptor_FClass2d).
+        if let Some([x0, y0, z0, x1, y1, z1]) = bboxes.boxes[index] {
+            let mut min_n = f64::INFINITY;
+            let mut max_n = f64::NEG_INFINITY;
+            let mut max_r = f64::NEG_INFINITY;
             for cx in [x0, x1] {
                 for cy in [y0, y1] {
                     for cz in [z0, z1] {
-                        corners.push(frame.signed((cx, cy, cz)));
+                        let (_, r, n) = frame.signed((cx, cy, cz));
+                        if n < min_n {
+                            min_n = n;
+                        }
+                        if n > max_n {
+                            max_n = n;
+                        }
+                        if r > max_r {
+                            max_r = r;
+                        }
                     }
                 }
             }
-            let min_n = corners.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
-            let max_n = corners
-                .iter()
-                .map(|c| c.2)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if min_n > 1e-7 || max_n < -1e-7 {
+            let margin = if cls.coaxial { 1e-4 } else { 1e-7 };
+            if min_n > margin || max_n < -margin || max_r < -margin {
                 continue;
             }
-            let max_r = corners
-                .iter()
-                .map(|c| c.1)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if max_r < -1e-7 {
-                continue;
-            }
+        } else if !cls.coaxial {
+            continue;
         }
+        let surface = BRepAdaptor_Surface::new(face)
+            .map_err(|e| ScError::custom("OccError", e.to_string()))?;
         let domain = _Domain::__init__(face)?;
         let got: Option<Vec<Piece>> = if cls.coaxial {
             _coaxial_pieces(face, index_i64, &surface, &cls.kind, &frame, &domain)?
@@ -1444,14 +1613,30 @@ pub fn faces_containing(
     let shape = geometry
         .shape_ref()
         .ok_or_else(|| ScError::ValueError("geometry shape missing".to_string()))?;
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let faces = _faces(shape)?;
+    let bboxes = _face_bboxes(geometry, &faces)?;
+
     let mut prepared: Vec<(
         i64,
         BRepAdaptor_Surface,
         AnalyticPrimitive,
-        Bnd_Box,
+        [f64; 6],
         TopoDS_Face,
     )> = Vec::new();
-    for (index, face) in _faces(shape)?.into_iter().enumerate() {
+    for (index, face) in faces.into_iter().enumerate() {
+        let Some([x0, y0, z0, x1, y1, z1]) = bboxes.boxes[index] else {
+            continue;
+        };
+        let b = [x0 - tol, y0 - tol, z0 - tol, x1 + tol, y1 + tol, z1 + tol];
+        let any_pt_in_box = points.iter().any(|&(px, py, pz)| {
+            px >= b[0] && px <= b[3] && py >= b[1] && py <= b[4] && pz >= b[2] && pz <= b[5]
+        });
+        if !any_pt_in_box {
+            continue;
+        }
         let surface = BRepAdaptor_Surface::new(&face)
             .map_err(|e| ScError::custom("OccError", e.to_string()))?;
         let stype = surface.GetType();
@@ -1488,10 +1673,6 @@ pub fn faces_containing(
         } else {
             continue;
         };
-        let mut b = Bnd_Box::new();
-        brepbndlib::Add_with(&face, &mut b, false)
-            .map_err(|e| ScError::custom("OccError", e.to_string()))?;
-        b.Enlarge(tol);
         prepared.push((index as i64, surface, primitive, b, face));
     }
 
@@ -1501,7 +1682,7 @@ pub fn faces_containing(
         let pnt = gp_Pnt::new(px, py, pz);
         let mut found: BTreeSet<i64> = BTreeSet::new();
         for (index, surface, primitive, b, face) in &prepared {
-            if b.IsOutPoint(&pnt) {
+            if px < b[0] || px > b[3] || py < b[1] || py > b[4] || pz < b[2] || pz > b[5] {
                 continue;
             }
             let args = _shape_args(primitive);

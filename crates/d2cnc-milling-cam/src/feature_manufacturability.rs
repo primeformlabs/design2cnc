@@ -2073,8 +2073,27 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
                 for fid in fids.iter().filter_map(Value::as_str) {
                     if let Some(mapped) = feature_faces.get(fid).filter(|v| !v.is_empty()) {
                         face_set.extend(mapped.iter().copied());
-                    } else if let Some(id) = parse_face_id(fid) {
+                    } else if let Some(id) = parse_face_id(fid).or_else(|| {
+                        crate::face_check::_face_number(&Value::String(fid.to_string()))
+                            .as_deref()
+                            .and_then(parse_face_id)
+                    }) {
                         face_set.insert(id);
+                    }
+                }
+            }
+            if face_set.is_empty() {
+                if let Some(csks) = pass
+                    .get("params")
+                    .and_then(|p| p.get("countersinks"))
+                    .and_then(Value::as_array)
+                {
+                    for item in csks {
+                        for fname in crate::face_check::countersink_face_names(item) {
+                            if let Some(id) = parse_face_id(&fname) {
+                                face_set.insert(id);
+                            }
+                        }
                     }
                 }
             }
@@ -2726,11 +2745,13 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
     }
 
     // Faces marked as-supplied are never red/blocking.
+    // Keep genuinely face-less blockers intact; only drop a card when it had faces and all were removed.
     if !as_supplied_faces.is_empty() {
-        for feature in &mut cannot_make_features {
+        cannot_make_features.retain_mut(|feature| {
+            let had_faces = !feature.face_ids.is_empty();
             feature.face_ids.retain(|fid| !as_supplied_faces.contains(fid));
-        }
-        cannot_make_features.retain(|f| !f.face_ids.is_empty());
+            !had_faces || !feature.face_ids.is_empty()
+        });
         let as_supplied_list: Vec<i64> = as_supplied_faces.iter().copied().collect();
         let centroid = centroid_for_faces(&face_meta, &as_supplied_list);
         makeable_features.push(ManufacturabilityFeature {
@@ -2754,11 +2775,13 @@ pub fn build_feature_manufacturability(input: &FeatureManufacturabilityInput<'_>
     }
 
     // Faces handed off to Sinker EDM are never red/blocking on milling.
+    // Keep genuinely face-less blockers intact; only drop a card when it had faces and all were removed.
     if !sinker_edm_faces.is_empty() {
-        for feature in &mut cannot_make_features {
+        cannot_make_features.retain_mut(|feature| {
+            let had_faces = !feature.face_ids.is_empty();
             feature.face_ids.retain(|fid| !sinker_edm_faces.contains(fid));
-        }
-        cannot_make_features.retain(|f| !f.face_ids.is_empty());
+            !had_faces || !feature.face_ids.is_empty()
+        });
         let sinker_list: Vec<i64> = sinker_edm_faces.iter().copied().collect();
         let centroid = centroid_for_faces(&face_meta, &sinker_list);
         makeable_features.push(ManufacturabilityFeature {
@@ -4671,5 +4694,72 @@ mod tests {
         });
         assert_eq!(blocked.summary.cannot_make_count, 1);
         assert_eq!(blocked.features[0].kind.as_deref(), Some("volume_balance"));
+    }
+
+    #[test]
+    fn faceless_blocker_survives_sinker_edm_filtering_and_countersink_extracts_face_ids() {
+        let geom = json!({
+            "faces": [
+                {"id": "F6", "type": "cone", "area": 10.0, "center": {"x": 0.0, "y": 0.0, "z": 10.0}},
+                {"id": "F13", "type": "torus", "area": 220.0, "center": {"x": 5.0, "y": 0.0, "z": 5.0}}
+            ]
+        });
+        let preview = json!({
+            "coverage": {
+                "setup_plan": {"setups": [{"rank": 1, "face": ">Z"}]},
+                "edm_face_methods": {"F13": "sinker_edm"}
+            },
+            "process_review": {
+                "instances": [{
+                    "process": "cnc_milling",
+                    "operations": [
+                        {
+                            "id": "op25_countersinks",
+                            "operation_type": "countersink",
+                            "status": "unavailable",
+                            "label": "Countersink/chamfer 1 top-access feature",
+                            "unavailable_reason": "No chamfer mill for these countersinks that we have or can buy.",
+                            "feature_ids": ["countersink:5"],
+                            "params": {
+                                "face_selector": ">Z",
+                                "countersinks": [{"id": "countersink:5", "face_ids": [5]}]
+                            }
+                        },
+                        {
+                            "id": "op99_setup_blocker",
+                            "operation_type": "milling",
+                            "status": "unavailable",
+                            "label": "Fixture clearance issue",
+                            "unavailable_reason": "Workholding clearance check failed.",
+                            "feature_ids": [],
+                            "params": {"face_selector": ">Z"}
+                        }
+                    ]
+                }]
+            },
+            "preview_verification": {
+                "face_check": {
+                    "rows": [
+                        {"id": "F6", "status": "not_made", "by": "countersink", "operation_id": "op25_countersinks"},
+                        {"id": "F13", "status": "made", "by": "sinker_edm"}
+                    ]
+                }
+            }
+        });
+        let res = build_feature_manufacturability(&FeatureManufacturabilityInput {
+            preview: &preview,
+            part_geometry: &geom,
+            change_groups: &[],
+            accepted_changes: &json!({}),
+            sharp_corners: false,
+            edm_slots: false,
+            placement_evidence: None,
+            cannot_make_message: None,
+        });
+        assert_eq!(res.summary.cannot_make_count, 2, "both countersink and face-less blockers must survive Sinker EDM filtering");
+        let csk = res.features.iter().find(|f| f.id == "blocked-op25_countersinks").expect("blocked-op25_countersinks");
+        assert_eq!(csk.face_ids, vec![5], "countersink:5 must resolve to 0-based face_id 5");
+        let faceless = res.features.iter().find(|f| f.id == "blocked-op99_setup_blocker").expect("blocked-op99_setup_blocker");
+        assert!(faceless.face_ids.is_empty());
     }
 }

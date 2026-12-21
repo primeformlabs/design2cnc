@@ -3053,12 +3053,7 @@ pub fn _entry_cone_items(part_faces: &[Value], holes: &[&Value], countersinks: &
     // The cones that a countersink item names already: by its face ids, or by its own id.
     let mut taken: IndexSet<String> = IndexSet::new();
     for item in countersinks.iter() {
-        for face in as_list(get(item, "face_ids")) {
-            taken.insert(py_str(face));
-        }
-    }
-    for item in countersinks.iter() {
-        if let Some(face) = crate::face_check::_face_number(get(item, "id")).filter(|f| !f.is_empty()) {
+        for face in crate::face_check::countersink_face_names(item) {
             taken.insert(face);
         }
     }
@@ -3255,16 +3250,10 @@ pub(crate) fn merge_through_countersinks(mut explicit: Vec<Value>, geometry: &Va
             continue;
         }
         if truthy(get(c, "id")) {
-            let cid = py_str(get(c, "id"));
-            if let Some(fnum) = crate::face_check::_face_number(get(c, "id")) {
-                existing_faces.insert(fnum);
-            }
-            existing_ids.insert(cid);
+            existing_ids.insert(py_str(get(c, "id")));
         }
-        for fid in as_list(get(c, "face_ids")) {
-            if truthy(fid) {
-                existing_faces.insert(py_str(fid));
-            }
+        for fid in crate::face_check::countersink_face_names(c) {
+            existing_faces.insert(fid);
         }
         let linked_val = or(get(c, "linked_hole_id"), get(c, "hole_id"));
         if truthy(linked_val) {
@@ -3286,11 +3275,7 @@ pub(crate) fn merge_through_countersinks(mut explicit: Vec<Value>, geometry: &Va
         if item_id.as_ref().map_or(false, |id| existing_ids.contains(id)) {
             continue;
         }
-        let item_face_num = crate::face_check::_face_number(get(item, "id"));
-        if item_face_num.as_ref().map_or(false, |f| existing_faces.contains(f)) {
-            continue;
-        }
-        let item_faces: Vec<String> = as_list(get(item, "face_ids")).iter().filter(|f| truthy(f)).map(py_str).collect();
+        let item_faces = crate::face_check::countersink_face_names(item);
         if !item_faces.is_empty() && item_faces.iter().all(|f| existing_faces.contains(f)) {
             continue;
         }
@@ -3309,9 +3294,6 @@ pub(crate) fn merge_through_countersinks(mut explicit: Vec<Value>, geometry: &Va
         }
         if let Some(id) = item_id {
             existing_ids.insert(id);
-        }
-        if let Some(fnum) = item_face_num {
-            existing_faces.insert(fnum);
         }
         existing_faces.extend(item_faces);
         if !linked_key.is_empty() {
@@ -3364,21 +3346,10 @@ pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes:
                 _ => continue,
             };
             let (cx, cy) = placed(linked, &face)?;
+            let normalized_fids = crate::face_check::countersink_face_names(countersink);
             let (face_angle, face_minor_d, face_external) = {
-                let mut fids: Vec<String> = as_list(get(countersink, "face_ids"))
-                    .iter()
-                    .filter(|v| truthy(v))
-                    .map(py_str)
-                    .collect();
-                if fids.is_empty() {
-                    if let Some(fid) = get_str(countersink, "face_id").filter(|s| !s.is_empty()) {
-                        fids.push(fid.to_string());
-                    } else if let Some(fnum) = crate::face_check::_face_number(get(countersink, "id")) {
-                        fids.push(fnum);
-                    }
-                }
                 let pfaces = as_list(or(get(get(geometry, "machining_features"), "faces"), get(geometry, "faces")));
-                let matched = fids.iter().find_map(|fid| {
+                let matched = normalized_fids.iter().find_map(|fid| {
                     pfaces
                         .iter()
                         .find(|pf| is_dict(pf) && py_str(get(pf, "id")) == *fid)
@@ -3422,20 +3393,8 @@ pub fn _countersink_features(cfg: &Value, geometry: &Value, dims: &Value, holes:
                 "face_selector": face,
                 "confidence": "exact",
             });
-            let mut fids: Vec<String> = as_list(get(countersink, "face_ids"))
-                .iter()
-                .filter(|v| truthy(v))
-                .map(py_str)
-                .collect();
-            if fids.is_empty() {
-                if let Some(fid) = get_str(countersink, "face_id").filter(|s| !s.is_empty()) {
-                    fids.push(fid.to_string());
-                } else if let Some(fnum) = crate::face_check::_face_number(get(countersink, "id")) {
-                    fids.push(fnum);
-                }
-            }
-            if !fids.is_empty() {
-                set(&mut item, "face_ids", json!(fids));
+            if !normalized_fids.is_empty() {
+                set(&mut item, "face_ids", json!(normalized_fids));
             }
             features.push(item);
         }

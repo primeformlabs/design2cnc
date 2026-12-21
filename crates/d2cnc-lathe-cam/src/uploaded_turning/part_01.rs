@@ -1110,23 +1110,26 @@ pub fn _candidates(
                 continue;
             };
             let row = rows.get(assembly_id).unwrap_or(&empty_row);
-            let desc = format!(
-                "{} {}",
-                row.get("standard").and_then(Value::as_str).unwrap_or(""),
-                row.get("geometry_basis")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            )
-            .to_lowercase();
-            if row.get("custom").and_then(Value::as_bool).unwrap_or(false)
-                || desc.contains("custom")
-                || desc.contains("shop-ground")
-                || desc.contains("provisional_ground_edge")
-            {
-                continue;
-            }
             let row_role = row.get("role").and_then(Value::as_str).unwrap_or("");
             if row_role != role || row_role.starts_with("thread") {
+                continue;
+            }
+            if row.get("custom").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let std_str = row.get("standard").and_then(Value::as_str).unwrap_or("");
+            let basis_str = row
+                .get("geometry_basis")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if (!std_str.is_empty() || !basis_str.is_empty())
+                && {
+                    let desc = format!("{std_str} {basis_str}").to_lowercase();
+                    desc.contains("custom")
+                        || desc.contains("shop-ground")
+                        || desc.contains("provisional_ground_edge")
+                }
+            {
                 continue;
             }
             if !external_station_fits(row, Some(machine), None) {
@@ -1140,15 +1143,17 @@ pub fn _candidates(
             {
                 continue;
             }
-            let mut dev_row = JsonMap::new();
-            dev_row.insert(
-                "materials".to_string(),
-                tool.get("development_materials")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Array(Vec::new())),
-            );
-            if !_materials_match(row, material) && !_materials_match(&dev_row, material) {
-                continue;
+            if !_materials_match(row, material) {
+                let mut dev_row = JsonMap::new();
+                dev_row.insert(
+                    "materials".to_string(),
+                    tool.get("development_materials")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new())),
+                );
+                if !_materials_match(&dev_row, material) {
+                    continue;
+                }
             }
             if matches!(role, "bore" | "groove_internal")
                 && ["shank_diameter_mm", "reach_mm", "holder_clearance_envelope"]

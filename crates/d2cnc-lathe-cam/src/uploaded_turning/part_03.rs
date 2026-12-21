@@ -1442,11 +1442,18 @@ pub fn _shank_setback(tool: &JsonMap<String, Value>, shank: f64) -> f64 {
     let proc_code = tool
         .get("procurement")
         .and_then(Value::as_object)
-        .and_then(|r| r.get("holder_sku"))
+        .and_then(|r| r.get("holder_sku").or_else(|| r.get("holder_iso")))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let q_code = _quantity(tool, "holder_sku");
-    let code = proc_code.or_else(|| q_code.as_ref().and_then(Value::as_str));
+    let top_code = tool
+        .get("holder_sku")
+        .or_else(|| tool.get("holder_iso"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let q_code = _quantity(tool, "holder_sku").or_else(|| _quantity(tool, "holder_iso"));
+    let code = proc_code
+        .or(top_code)
+        .or_else(|| q_code.as_ref().and_then(Value::as_str));
     let decoded = match code {
         Some(c) if !c.is_empty() => decode_holder(Some(c)),
         _ => JsonMap::new(),

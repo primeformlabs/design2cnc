@@ -8,7 +8,7 @@ use crate::cam_resources::finite;
 use crate::drill_cycles::morse_fit;
 use crate::groove_fit::standards;
 use crate::holding::holding_purchase;
-use crate::procurable_tools::tool_rows;
+use crate::procurable_tools::tool_rows_by_id_arc;
 use crate::tool_availability::{job_cost, purchase_cost, tier_rank};
 use crate::turning_features::CENTRE_SEAT_TOL_MM;
 
@@ -750,14 +750,7 @@ pub fn select_central_boss_flat_tool(
         Some(sfz) => (hi + 2.0).max(sfz),
         None => hi + 2.0,
     };
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
 
     // (tier, needs_bar, -dia, tool)
     let mut pool: Vec<(i64, bool, f64, JsonMap<String, Value>)> = Vec::new();
@@ -887,14 +880,7 @@ pub fn select_flat_bottom_tool(
     }
     let radius = radius.or_else(|| _access_radius(&bores, lo));
     let ids = unique_ids(&bores);
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut pool: Vec<JsonMap<String, Value>> = Vec::new();
     let mut failure = "flat_bottom_tool_diameter_unavailable";
     let source_corner = features
@@ -1054,14 +1040,7 @@ pub fn select_centre_flat_tool(
         .reduce(f64::max)
         .ok_or_else(|| ScError::ValueError("no bores".to_string()))?;
     let radius = _access_radius(&bores, lo);
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut pool: Vec<(i64, f64, JsonMap<String, Value>)> = Vec::new();
     for tool in candidates_hook(config, machine, "drill", material)? {
         let aid = tool
@@ -1173,14 +1152,7 @@ pub fn select_entry_pilot_tool(
         Some(sfz) => (hi + 2.0).max(sfz),
         None => hi + 2.0,
     };
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut pool: Vec<(i64, f64, JsonMap<String, Value>, Vec<JsonMap<String, Value>>)> = Vec::new();
     for tool in candidates_hook(config, machine, "drill", material)? {
         let aid = tool
@@ -1412,14 +1384,7 @@ pub fn _step_predrill(
         .filter_map(|f| opt_f64(f.get("z1_mm")))
         .reduce(f64::max)
         .ok_or_else(|| ScError::ValueError("no bores".to_string()))?;
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let size = 2.0 * (outer - FLAT_FINISH_STOCK_MM);
     let mut fit: Vec<(JsonMap<String, Value>, f64)> = Vec::new();
     for role in ["drill", "pilot_drill"] {
@@ -1577,14 +1542,7 @@ pub fn _through_size_drill(
     if sec_pts.iter().any(|p| (p.1 - radius).abs() > 1e-7) {
         return Ok(None);
     }
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let end = lo - BREAK_THROUGH_MM;
     let mut drills: Vec<JsonMap<String, Value>> = Vec::new();
     for role in ["drill", "pilot_drill"] {
@@ -1991,14 +1949,7 @@ pub fn _spot_tools(
     pilot: f64,
 ) -> ScResult<Vec<JsonMap<String, Value>>> {
     // Check spot-drill reach against its own cone, not the complete bore.
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut out = Vec::new();
     for t in candidates_hook(config, machine, "center_drill", material)? {
         let Some(dia) = q_f64(&t, "drill_dia_mm") else {
@@ -2090,14 +2041,7 @@ pub fn _size_drill_entry_blocker(
         // A narrow section above the entry floor: not one drilled hole behind one entry.
         return Ok(None);
     }
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let entry = match stock_front_z {
         Some(sf) if sf.is_finite() => (hi + 2.0).max(sf),
         _ => hi + 2.0,
@@ -2378,14 +2322,7 @@ pub fn _select_through_size_tools(
     let ids = unique_ids(bores);
     let entry = hi + 2.0;
     let end = lo - BREAK_THROUGH_MM;
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
 
     let drill_fits = |tool: &JsonMap<String, Value>, size: f64| -> bool {
         let (Some(d), Some(angle)) = (q_f64(tool, "drill_dia_mm"), q_f64(tool, "point_angle_deg"))
@@ -3103,14 +3040,7 @@ pub fn _select_centre_tool(
     machine: &JsonMap<String, Value>,
     material: &Value,
 ) -> ScResult<HoleSelectionResult> {
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let ids = unique_ids(features);
     let issues = axial_profile_blockers(features);
     if !issues.is_empty() {
@@ -3569,14 +3499,7 @@ pub fn _select_blind_size_tool(
     let cone_z0 = req_f64(cone, "z0_mm")?;
     let cone_z1 = req_f64(cone, "z1_mm")?;
     let angle = (2.0 * (diameter / 2.0).atan2(cone_z1 - cone_z0)).to_degrees();
-    let rows_list = tool_rows(machine)?;
-    let rows: IndexMap<String, JsonMap<String, Value>> = rows_list
-        .into_iter()
-        .filter_map(|r| {
-            let aid = r.get("assembly_id")?.as_str()?.to_string();
-            Some((aid, r))
-        })
-        .collect();
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut fit: Vec<JsonMap<String, Value>> = Vec::new();
     let mut limit = "diameter or point angle";
     for role in ["drill", "pilot_drill"] {

@@ -862,18 +862,7 @@ impl MachiningGeometryPlanBuilder {
                 let kept: Vec<Value> = items_if_list(get(&geometry, "countersinks"))
                     .iter()
                     .filter(|csk| {
-                        let mut fids: Vec<String> = as_list(get(csk, "face_ids"))
-                            .iter()
-                            .filter(|v| truthy(v))
-                            .map(py_str)
-                            .collect();
-                        if fids.is_empty() {
-                            if let Some(fid) = get_str(csk, "face_id").filter(|s| !s.is_empty()) {
-                                fids.push(fid.to_string());
-                            } else if let Some(fnum) = crate::face_check::_face_number(get(csk, "id")) {
-                                fids.push(fnum);
-                            }
-                        }
+                        let fids = crate::face_check::countersink_face_names(csk);
                         let linked_dropped = get_str(csk, "linked_hole_id")
                             .is_some_and(|hid| dropped_csk_faces.contains(hid));
                         !linked_dropped && (fids.is_empty() || !fids.iter().any(|f| dropped_csk_faces.contains(f)))
@@ -1029,12 +1018,8 @@ impl MachiningGeometryPlanBuilder {
             if drill_point_cone_ids.is_empty() {
                 return true;
             }
-            let fnum = crate::face_check::_face_number(get(csk, "id"));
-            let fid = get_str(csk, "face_id").map(str::to_string);
-            let fids: Vec<String> = as_list(get(csk, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
-            let is_drill_point = fnum.as_ref().map_or(false, |f| drill_point_cone_ids.contains(f))
-                || fid.as_ref().map_or(false, |f| drill_point_cone_ids.contains(f))
-                || (!fids.is_empty() && fids.iter().all(|f| drill_point_cone_ids.contains(f)));
+            let fids = crate::face_check::countersink_face_names(csk);
+            let is_drill_point = !fids.is_empty() && fids.iter().all(|f| drill_point_cone_ids.contains(f));
             !is_drill_point
         })
         .collect();
@@ -1334,15 +1319,7 @@ impl MachiningGeometryPlanBuilder {
                 let kept: Vec<Value> = list
                     .iter()
                     .filter(|csk| {
-                        let mut fids: Vec<String> =
-                            as_list(get(csk, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
-                        if fids.is_empty() {
-                            if let Some(fid) = get_str(csk, "face_id").filter(|s| !s.is_empty()) {
-                                fids.push(fid.to_string());
-                            } else if let Some(fnum) = crate::face_check::_face_number(get(csk, "id")) {
-                                fids.push(fnum);
-                            }
-                        }
+                        let fids = crate::face_check::countersink_face_names(csk);
                         fids.is_empty() || !fids.iter().all(|f| surface_planned_face_ids.contains(f))
                     })
                     .cloned()
@@ -3104,15 +3081,7 @@ impl MachiningGeometryPlanBuilder {
         }
         if !non_countersink_cones.is_empty() {
             countersinks.retain(|item| {
-                let mut fids: Vec<String> =
-                    as_list(get(item, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
-                if fids.is_empty() {
-                    if let Some(fid) = get_str(item, "face_id").filter(|s| !s.is_empty()) {
-                        fids.push(fid.to_string());
-                    } else if let Some(fnum) = crate::face_check::_face_number(get(item, "id")) {
-                        fids.push(fnum);
-                    }
-                }
+                let fids = crate::face_check::countersink_face_names(item);
                 fids.is_empty() || !fids.iter().all(|f| non_countersink_cones.contains(f))
             });
         }
@@ -3169,10 +3138,7 @@ impl MachiningGeometryPlanBuilder {
                 center.insert(first.to_string(), num_f(cx + dk(dims_ref, &format!("{first}_center"))));
                 center.insert(second.to_string(), num_f(cy + dk(dims_ref, &format!("{second}_center"))));
                 let center = Value::Object(center);
-                let mut own_ids: IndexSet<String> = as_list(get(item, "face_ids")).iter().filter(|v| truthy(v)).map(py_str).collect();
-                if let Some(fnum) = crate::face_check::_face_number(get(item, "id")) {
-                    own_ids.insert(fnum);
-                }
+                let own_ids: IndexSet<String> = crate::face_check::countersink_face_names(item).into_iter().collect();
                 let other_faces: Vec<Value> = if own_ids.is_empty() {
                     part_faces.clone()
                 } else {
@@ -3212,8 +3178,10 @@ impl MachiningGeometryPlanBuilder {
             Ok(true)
         };
 
-        // One step for each setup face and angle: one chamfer mill cuts one angle (countersink_cutter).
-        let countersink_angle = |item: &Value| py_round(or_num(_number(get(item, "countersink_angle")), Some(90.0)).unwrap(), 1);
+        // One step for each setup face and canonical chamfer mill angle: one chamfer mill cuts one
+        // standard angle (countersink_cutter), so small near-standard chamfers (e.g. 88.12° and 88.86°
+        // within 0.05 mm radial/axial deviation of 90°) share one 90° chamfer mill batch.
+        let countersink_angle = |item: &Value| crate::milling_catalogue::canonical_countersink_angle(item);
         let mut countersink_faces: Vec<(String, f64)> = vec![];
         for countersink in &countersinks {
             let pair = (py_str(item(countersink, "face_selector")?), countersink_angle(countersink));
@@ -3293,13 +3261,8 @@ impl MachiningGeometryPlanBuilder {
         // Drop any unavailable conical-surface review ops whose B-rep face is already made by a planned countersink.
         let mut csk_covered_indices: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for csk in &countersinks {
-            for fid in as_list(get(csk, "face_ids")) {
-                if let Some(n) = py_str(fid).trim_start_matches('F').parse::<i64>().ok().filter(|n| *n > 0) {
-                    csk_covered_indices.insert(n - 1);
-                }
-            }
-            if let Some(face) = crate::face_check::_face_number(get(csk, "id")) {
-                if let Some(n) = face.trim_start_matches('F').parse::<i64>().ok().filter(|n| *n > 0) {
+            for fid in crate::face_check::countersink_face_names(csk) {
+                if let Some(n) = fid.trim_start_matches('F').parse::<i64>().ok().filter(|n| *n > 0) {
                     csk_covered_indices.insert(n - 1);
                 }
             }

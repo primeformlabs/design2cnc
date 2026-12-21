@@ -18,7 +18,7 @@ use crate::cam_resources::{finite, FeedContract, MotionStream, ToolContract};
 use crate::corner_deviations::corner_specs_for_tool;
 use crate::iso_tooling::nominal_tool_geometry;
 use crate::material_regions::SectionModel;
-use crate::procurable_tools::tool_rows;
+use crate::procurable_tools::tool_rows_by_id_arc;
 use crate::tooling::known;
 use crate::turning_features::recognize_bores;
 use crate::turning_strategies::{_stream, cutting_polygon};
@@ -61,13 +61,7 @@ pub fn step_corner_specs(
         b.insert("feature_ids".to_string(), Value::Array(ids));
         return Ok((Vec::new(), vec![b]));
     }
-    let rows_list = tool_rows(machine)?;
-    let mut rows: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
-    for r in rows_list {
-        if let Some(aid) = r.get("assembly_id").and_then(Value::as_str) {
-            rows.insert(aid.to_string(), r);
-        }
-    }
+    let rows = tool_rows_by_id_arc(machine)?;
     let mut seen_bars: IndexMap<String, ()> = IndexMap::new();
     for (key, tool) in selection {
         if key == "bore" || key.ends_with("/bore") {

@@ -8,7 +8,9 @@
 //! An empty list means "the whole part" or "not known" (a healed or knurl region has no link).
 //! Ported 1:1 from `lathe_cam/issue_geometry.py`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use d2cnc_classifier::feature_register::{_Context, _PartFrame, _section_face_links};
 use d2cnc_classifier::models::{EdgeFeature, FaceFeature, StepGeometry};
@@ -105,6 +107,62 @@ pub fn _same_surface(a: &FaceFeature, b: &FaceFeature, edge: &EdgeFeature) -> bo
     false
 }
 
+type SectionLinksKey = (bool, [u64; 9], u64);
+
+struct CachedSectionLinks {
+    shape_weak: Weak<dyn std::any::Any + Send + Sync>,
+    entries: HashMap<SectionLinksKey, BTreeMap<String, Vec<i64>>>,
+}
+
+const SECTION_LINKS_CACHE_CAP: usize = 32;
+
+fn section_links_cache() -> &'static Mutex<Vec<(usize, CachedSectionLinks)>> {
+    static CACHE: OnceLock<Mutex<Vec<(usize, CachedSectionLinks)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn norm_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn hash_classified_edges(edges: &BTreeMap<String, JsonMap<String, Value>>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (eid, edge) in edges {
+        eid.hash(&mut hasher);
+        if let Some(side) = edge.get("side").and_then(Value::as_str) {
+            side.hash(&mut hasher);
+        }
+        if let Some(kind) = edge.get("kind").and_then(Value::as_str) {
+            kind.hash(&mut hasher);
+        }
+        if let Some(pts) = edge.get("points_zr").and_then(Value::as_array) {
+            pts.len().hash(&mut hasher);
+            for p in pts {
+                if let Some(arr) = p.as_array() {
+                    for coord in arr {
+                        if let Some(v) = coord.as_f64() {
+                            norm_bits(v).hash(&mut hasher);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fids) = edge.get("face_ids").and_then(Value::as_array) {
+            fids.len().hash(&mut hasher);
+            for fid in fids {
+                if let Some(id) = fid.as_i64() {
+                    id.hash(&mut hasher);
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
+
 /// The B-rep faces of each engine feature id of one run.
 pub struct GeometryIndex<'a> {
     pub geometry: &'a StepGeometry,
@@ -139,6 +197,38 @@ impl<'a> GeometryIndex<'a> {
             .as_deref()
             .zip(self.geometry.shape_ref())
             .is_some_and(|(a, b)| a.IsSame(b));
+        let cache_key: SectionLinksKey = (
+            same_shape,
+            [
+                norm_bits(section.origin.0),
+                norm_bits(section.origin.1),
+                norm_bits(section.origin.2),
+                norm_bits(section.axis.0),
+                norm_bits(section.axis.1),
+                norm_bits(section.axis.2),
+                norm_bits(section.radial.0),
+                norm_bits(section.radial.1),
+                norm_bits(section.radial.2),
+            ],
+            hash_classified_edges(&edges),
+        );
+        let shape_arc = self.geometry.shape.as_ref().map(|s| &s.0);
+        let shape_ptr = shape_arc.map(|a| Arc::as_ptr(a) as *const () as usize);
+        if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+            if let Ok(guard) = section_links_cache().lock() {
+                if let Some((_, cached)) = guard.iter().find(|(p, entry)| {
+                    *p == ptr
+                        && entry
+                            .shape_weak
+                            .upgrade()
+                            .is_some_and(|live| Arc::ptr_eq(&live, arc))
+                }) {
+                    if let Some(hit) = cached.entries.get(&cache_key) {
+                        return hit.clone();
+                    }
+                }
+            }
+        }
         let turned_model = TurnedSectionModel {
             origin: section.origin,
             axis: section.axis,
@@ -151,7 +241,36 @@ impl<'a> GeometryIndex<'a> {
         };
         let empty_frame = _PartFrame::__init__(None, None, "unavailable", None);
         let context = _Context::__init__(self.geometry, empty_frame);
-        _section_face_links(&context, &turned_model, &edges)
+        let links = _section_face_links(&context, &turned_model, &edges);
+
+        if let (Some(arc), Some(ptr)) = (shape_arc, shape_ptr) {
+            if let Ok(mut guard) = section_links_cache().lock() {
+                guard.retain(|(_, e)| e.shape_weak.strong_count() > 0);
+                if let Some((_, existing)) = guard.iter_mut().find(|(p, entry)| {
+                    *p == ptr
+                        && entry
+                            .shape_weak
+                            .upgrade()
+                            .is_some_and(|live| Arc::ptr_eq(&live, arc))
+                }) {
+                    existing.entries.insert(cache_key, links.clone());
+                } else {
+                    if guard.len() >= SECTION_LINKS_CACHE_CAP {
+                        guard.remove(0);
+                    }
+                    let mut entries = HashMap::new();
+                    entries.insert(cache_key, links.clone());
+                    guard.push((
+                        ptr,
+                        CachedSectionLinks {
+                            shape_weak: Arc::downgrade(arc),
+                            entries,
+                        },
+                    ));
+                }
+            }
+        }
+        links
     }
 
     // py: lathe_cam/issue_geometry.py::GeometryIndex.add_section @ 4f1dc329ca29

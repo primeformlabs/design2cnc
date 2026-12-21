@@ -54,7 +54,7 @@ use crate::part_grooves::{
     socket_standard_depth, unreachable_rings, CENTRE_KIND, RELIEF_STANDARD_KIND,
 };
 use crate::post_syntec::{effective_spindle_max_rpm, syntec_file_name, PostHeader, PostStage};
-use crate::procurable_tools::tool_rows;
+use crate::procurable_tools::{tool_rows, tool_rows_arc, tool_rows_by_id_arc};
 use crate::production_threads::{
     add_thread_operations, g76_stage_request, protected_thread_target, replay_g76, resolve_threads,
 };
@@ -340,22 +340,66 @@ pub fn _run(
         .as_ref()
         .map(|p| ToleranceState::__init__(p, &request));
 
-    let (mut machine, config) = match _machine_profile(&request, Some(result), max_tier) {
-        Ok(pair) => pair,
-        Err(exc) => {
-            if let Some(slot) = tolerance_out.as_deref_mut() {
-                *slot = state;
+    let mut local_cache = V1Cache::default();
+    let cache: &mut V1Cache = opts.cache.as_deref_mut().unwrap_or(&mut local_cache);
+
+    let profile_key = (
+        py_json_dumps(
+            &serde_json::json!([
+                request.get("machine"),
+                request.get("tooling"),
+                request.get("options"),
+                request.get("material"),
+                request.get("costs"),
+            ]),
+            true,
+            Some((",", ":")),
+            false,
+        ),
+        max_tier,
+    );
+    let (mut machine, config) = if let Some((cached_m, cached_c, cached_w)) =
+        cache.machine_profiles.get(&profile_key)
+    {
+        for w in cached_w {
+            push_json_array_item(result, "warnings", w.clone());
+        }
+        (cached_m.clone(), cached_c.clone())
+    } else {
+        let mut scratch = JsonMap::new();
+        scratch.insert("warnings".to_string(), Value::Array(Vec::new()));
+        match _machine_profile(&request, Some(&mut scratch), max_tier) {
+            Ok((m, c)) => {
+                let warns = scratch
+                    .remove("warnings")
+                    .and_then(|v| match v {
+                        Value::Array(a) => Some(a),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                for w in &warns {
+                    push_json_array_item(result, "warnings", w.clone());
+                }
+                cache
+                    .machine_profiles
+                    .insert(profile_key, (m.clone(), c.clone(), warns));
+                (m, c)
             }
-            _block(
-                result,
-                "invalid_request",
-                Some(exc.message()),
-                &[],
-                None,
-                None,
-                None,
-            )?;
-            return Ok(());
+            Err(exc) => {
+                if let Some(slot) = tolerance_out.as_deref_mut() {
+                    *slot = state;
+                }
+                _block(
+                    result,
+                    "invalid_request",
+                    Some(exc.message()),
+                    &[],
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(());
+            }
         }
     };
 
@@ -371,8 +415,6 @@ pub fn _run(
     }
 
     report(&mut progress, "load", 0.0)?;
-    let mut local_cache = V1Cache::default();
-    let cache: &mut V1Cache = opts.cache.as_deref_mut().unwrap_or(&mut local_cache);
     if cache.geometry.is_none() {
         let loaded = load_step_geometry(Path::new(step_path), None)
             .map_err(|e| ScError::RuntimeError(e.to_string()))?;
@@ -1454,52 +1496,102 @@ pub fn _run(
                         ])
                     })
                     .collect();
+                let milled_json =
+                    py_json_dumps(&Value::Array(milled_key_data), false, None, false);
+                let env_key = format!("{:?}", envelopes);
+                let geom_sha = geometry.source_sha256.clone().unwrap_or_default();
                 let target_key = (
-                    geometry.source_sha256.clone().unwrap_or_default(),
+                    geom_sha.clone(),
                     py_json_dumps(
                         result.get("part_frame").unwrap_or(&Value::Null),
                         true,
                         None,
                         false,
                     ),
-                    py_json_dumps(&Value::Array(milled_key_data), false, None, false),
-                    format!("{:?}", envelopes),
+                    milled_json.clone(),
+                    env_key.clone(),
                 );
+                let cur_z_row: Option<[f64; 4]> = result
+                    .get("part_frame")
+                    .and_then(|v| v.as_object())
+                    .and_then(|pf| pf.get("source_to_canonical"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|rows| rows.get(2))
+                    .and_then(|v| v.as_array())
+                    .and_then(|r| {
+                        Some([
+                            r.first()?.as_f64()?,
+                            r.get(1)?.as_f64()?,
+                            r.get(2)?.as_f64()?,
+                            r.get(3)?.as_f64()?,
+                        ])
+                    });
                 if !cache.turning_target.contains_key(&target_key) {
-                    match _turning_target(&geometry, &milled, &envelopes) {
-                        Ok(tg) => {
-                            cache.turning_target.insert(target_key.clone(), tg);
-                        }
-                        Err(exc) => {
-                            let fids = if exc.feature_ids.is_empty() {
-                                nonturning
-                                    .iter()
-                                    .filter_map(|f| {
-                                        f.get("feature_id")
-                                            .and_then(|v| v.as_str())
-                                            .map(String::from)
-                                    })
-                                    .collect()
+                    let flip_key = (geom_sha.clone(), milled_json.clone());
+                    let flipped_opt = if envelopes.is_empty() {
+                        if let (Some(z_row), Some((src_tgt, src_z_row))) =
+                            (cur_z_row, cache.turning_target_flip.get(&flip_key))
+                        {
+                            let dot = z_row[0] * src_z_row[0]
+                                + z_row[1] * src_z_row[1]
+                                + z_row[2] * src_z_row[2];
+                            if dot < -1.0 + 1e-9 {
+                                let z_sum = z_row[3] + src_z_row[3];
+                                crate::section_target::try_flip_section_target(src_tgt, z_sum)
                             } else {
-                                exc.feature_ids
-                            };
-                            let vals_val = exc.values.map(Value::Object);
-                            _block(
-                                result,
-                                "turning_geometry_unresolved",
-                                Some(&exc.message),
-                                &fids,
-                                exc.reason.as_deref(),
-                                vals_val.as_ref(),
-                                None,
-                            )?;
-                            if let Some(slot) = tolerance_out.as_deref_mut() {
-                                *slot = state;
+                                None
                             }
-                            if let Some((idx_slot, _, _)) = issue_geometry_out.as_mut() {
-                                **idx_slot = Some(owned_index);
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(tg) = flipped_opt {
+                        cache.turning_target.insert(target_key.clone(), tg);
+                    } else {
+                        match _turning_target(&geometry, &milled, &envelopes) {
+                            Ok(tg) => {
+                                if envelopes.is_empty() {
+                                    if let Some(z_row) = cur_z_row {
+                                        cache
+                                            .turning_target_flip
+                                            .insert(flip_key, (tg.clone(), z_row));
+                                    }
+                                }
+                                cache.turning_target.insert(target_key.clone(), tg);
                             }
-                            return Ok(());
+                            Err(exc) => {
+                                let fids = if exc.feature_ids.is_empty() {
+                                    nonturning
+                                        .iter()
+                                        .filter_map(|f| {
+                                            f.get("feature_id")
+                                                .and_then(|v| v.as_str())
+                                                .map(String::from)
+                                        })
+                                        .collect()
+                                } else {
+                                    exc.feature_ids
+                                };
+                                let vals_val = exc.values.map(Value::Object);
+                                _block(
+                                    result,
+                                    "turning_geometry_unresolved",
+                                    Some(&exc.message),
+                                    &fids,
+                                    exc.reason.as_deref(),
+                                    vals_val.as_ref(),
+                                    None,
+                                )?;
+                                if let Some(slot) = tolerance_out.as_deref_mut() {
+                                    *slot = state;
+                                }
+                                if let Some((idx_slot, _, _)) = issue_geometry_out.as_mut() {
+                                    **idx_slot = Some(owned_index);
+                                }
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -1585,7 +1677,7 @@ pub fn _run(
             }
         }
         let (mut section, mut features, _points) = recognize_uploaded_part(&geometry)?;
-        let ring_rows = tool_rows(&machine)?;
+        let ring_rows = tool_rows_arc(&machine)?;
         let mat_val_str = Value::String(material.clone());
         let mut found_rings = unreachable_rings(&features, &ring_rows, &mat_val_str);
         if !found_rings.is_empty() {
@@ -1757,7 +1849,7 @@ pub fn _run(
             socket_hole_radius(&features)
         };
         let mut found_sockets = if let Some(sh) = socket_hole.filter(|&r| r != 0.0) {
-            socket_standard_depth(&features, &tool_rows(&machine)?, Some(sh))?
+            socket_standard_depth(&features, &tool_rows_arc(&machine)?, Some(sh))?
         } else {
             Vec::new()
         };
@@ -3161,7 +3253,7 @@ pub fn _run(
         }
     }
     if let Some(Value::Array(devs)) = result.get_mut("deviations") {
-        let m_rows = tool_rows(&machine)?;
+        let m_rows = tool_rows_arc(&machine)?;
         let relief_blades = crate::part_grooves::groove_blades(&m_rows, &plan_material);
         crate::part_grooves::annotate_corner_relief_availability_values(
             devs,
@@ -3506,12 +3598,17 @@ pub fn _run(
             }
         }
         inherited_ids = inherited_profile_ids(&features, hex_geometry.as_ref());
+        if let Some(ref lay) = split.as_ref().and_then(|s| s.layout.as_ref()) {
+            for fid in sb::stock_surface_ids(&features, lay) {
+                inherited_ids.insert(fid);
+            }
+        }
         let mut p_feats: Vec<JsonMap<String, Value>> = features
             .iter()
             .filter(|f| {
                 f.get("feature_id")
                     .and_then(|v| v.as_str())
-                    .is_none_or(|fid| !inherited_ids.contains(fid))
+                    .is_none_or(|fid| !inherited_ids.contains(fid) && !unplanned_ids.contains(fid))
             })
             .cloned()
             .collect();
@@ -3533,6 +3630,9 @@ pub fn _run(
             Some(&machine),
             &po,
         )?;
+        if work.is_some() {
+            inherited_ids.extend(unplanned_ids.iter().cloned());
+        }
         if planned.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let blks: Vec<JsonMap<String, Value>> = planned
                 .get("blockers")
@@ -3659,12 +3759,17 @@ pub fn _run(
         }
         features = target_features;
         inherited_ids = inherited_profile_ids(&features, hex_geometry.as_ref());
+        if let Some(ref lay) = split.as_ref().and_then(|s| s.layout.as_ref()) {
+            for fid in sb::stock_surface_ids(&features, lay) {
+                inherited_ids.insert(fid);
+            }
+        }
         let mut p_feats: Vec<JsonMap<String, Value>> = features
             .iter()
             .filter(|f| {
                 f.get("feature_id")
                     .and_then(|v| v.as_str())
-                    .is_none_or(|fid| !inherited_ids.contains(fid))
+                    .is_none_or(|fid| !inherited_ids.contains(fid) && !unplanned_ids.contains(fid))
             })
             .cloned()
             .collect();
@@ -3686,6 +3791,9 @@ pub fn _run(
             Some(&machine),
             &po,
         )?;
+        if work.is_some() {
+            inherited_ids.extend(unplanned_ids.iter().cloned());
+        }
         if planned.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let blks: Vec<JsonMap<String, Value>> = planned
                 .get("blockers")
@@ -4344,10 +4452,7 @@ pub fn _run(
 
     // Holding elements & drill chuck chains
     {
-        let holding_rows: IndexMap<String, JsonMap<String, Value>> = tool_rows(&machine)?
-            .into_iter()
-            .filter_map(|r| Some((r.get("assembly_id")?.as_str()?.to_string(), r)))
-            .collect();
+        let holding_rows = tool_rows_by_id_arc(&machine)?;
         let inv_holders: Vec<JsonMap<String, Value>> = request
             .get("tooling")
             .and_then(|v| v.as_object())
@@ -4451,10 +4556,7 @@ pub fn _run(
         .filter(|t| t.get("strategy").and_then(|v| v.as_str()) == Some("tapping"))
         .collect();
     if !tapping_tasks.is_empty() {
-        let rows: IndexMap<String, JsonMap<String, Value>> = tool_rows(&machine)?
-            .into_iter()
-            .filter_map(|r| Some((r.get("assembly_id")?.as_str()?.to_string(), r)))
-            .collect();
+        let rows = tool_rows_by_id_arc(&machine)?;
         let pool = machine.get("tool_pool").and_then(|v| v.as_object());
         let not_avail: BTreeSet<String> = pool
             .and_then(|p| p.get("not_available"))
@@ -4568,8 +4670,8 @@ pub fn _run(
 
     let mut role_probe = machine.clone();
     role_probe.insert("tip_excluded_tools".to_string(), Value::Null);
-    let tool_roles: IndexMap<String, String> = tool_rows(&role_probe)?
-        .into_iter()
+    let tool_roles: IndexMap<String, String> = tool_rows_arc(&role_probe)?
+        .iter()
         .filter_map(|r| {
             Some((
                 r.get("assembly_id")?.as_str()?.to_string(),
@@ -5842,7 +5944,7 @@ pub fn _run(
                             **ff_slot = final_faces_local;
                         }
                         if let Some(Value::Array(devs)) = result.get_mut("deviations") {
-                            let m_rows = tool_rows(&machine)?;
+                            let m_rows = tool_rows_arc(&machine)?;
                             let relief_blades =
                                 crate::part_grooves::groove_blades(&m_rows, &plan_material);
                             for dv in devs.iter_mut() {
@@ -8056,7 +8158,7 @@ pub fn _run(
                 **ff_slot = final_faces_local;
             }
             if let Some(Value::Array(devs)) = result.get_mut("deviations") {
-                let m_rows = tool_rows(&machine)?;
+                let m_rows = tool_rows_arc(&machine)?;
                 let relief_blades = crate::part_grooves::groove_blades(&m_rows, &plan_material);
                 for dv in devs.iter_mut() {
                     if let Some(d) = dv.as_object_mut() {
@@ -8343,11 +8445,8 @@ pub(crate) fn upgrade_or_accept_concave_fillets(
 
     let (allowance, strict) = corner_options(options)?;
     let cfg_tools = config.get("tools").and_then(Value::as_object);
-    let m_rows = tool_rows(machine)?;
-    let rows_by_id: IndexMap<String, JsonMap<String, Value>> = m_rows
-        .iter()
-        .filter_map(|r| Some((r.get("assembly_id")?.as_str()?.to_string(), r.clone())))
-        .collect();
+    let m_rows = tool_rows_arc(machine)?;
+    let rows_by_id = tool_rows_by_id_arc(machine)?;
     let mut od_candidates_cache: Option<Vec<JsonMap<String, Value>>> = None;
     let mut id_candidates_cache: Option<Vec<JsonMap<String, Value>>> = None;
     let mut added_tools: IndexMap<String, JsonMap<String, Value>> = IndexMap::new();
