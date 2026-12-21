@@ -553,12 +553,16 @@ fn build_standard_vmc_catalog_tools_for_iso(iso: &str) -> Vec<Value> {
                     "02_long"
                 } else if reach <= dia * 3.5 {
                     "03_ln3d"
+                } else if reach <= dia * 4.5 {
+                    "04_ln4d"
                 } else if reach <= dia * 5.5 {
-                    "04_ln5d"
+                    "05_ln5d"
                 } else if reach <= dia * 6.5 {
-                    "05_ln6d"
+                    "06_ln6d"
+                } else if reach <= dia * 8.5 {
+                    "07_ln8d"
                 } else {
-                    "06_ln8d"
+                    "08_ln10d"
                 };
                 let inv_dia = ((100.0 - dia).clamp(0.0, 99.9) * 10.0).round() as i64;
                 let sort_id = format!("cat_{ratio_rank}_{inv_dia:04}_{raw_id}");
@@ -2135,5 +2139,57 @@ mod tests {
         }));
         let mut prog_deep = MathematicalProgram::__init__(&plan_deep, json!({}), &snapshot_two, &cutters_two, &machine, &cutting).unwrap();
         assert!(!prog_deep.generate(&op, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn vmc_catalog_exposes_small_relieved_long_neck_end_mills_with_stub_first_sort_ids() {
+        let tools = standard_vmc_catalog_tools("aluminum");
+        for (dia, mult) in [
+            (3.0_f64, 4.0_f64),
+            (3.0, 8.0),
+            (4.0, 4.0),
+            (4.0, 8.0),
+            (4.0, 10.0),
+            (5.0, 6.0),
+            (5.0, 8.0),
+            (6.0, 4.0),
+            (6.0, 8.0),
+            (8.0, 10.0),
+            (10.0, 10.0),
+            (12.0, 8.0),
+        ] {
+            let expected_reach = dia * mult;
+            let hit = tools.iter().find(|t| {
+                t["category"] == "end_mill"
+                    && t["diameter_mm"].as_f64() == Some(dia)
+                    && t["reach_mm"].as_f64() == Some(expected_reach)
+                    && t["neck_diameter_mm"].as_f64().is_some_and(|n| n < dia - 0.1)
+                    && t["neck_length_mm"].as_f64() == Some(expected_reach)
+            });
+            assert!(
+                hit.is_some(),
+                "expected D{dia} {mult}D relieved long-neck end mill in VMC catalog"
+            );
+        }
+        // Standard stub D6 must sort strictly ahead of 4D, 6D, 8D, 10D long-neck D6 tools.
+        let id_of = |reach: f64, long_neck: bool| -> String {
+            tools
+                .iter()
+                .find(|t| {
+                    t["category"] == "end_mill"
+                        && t["diameter_mm"].as_f64() == Some(6.0)
+                        && (t["reach_mm"].as_f64().unwrap_or(0.0) - reach).abs() < 0.5
+                        && t.get("neck_diameter_mm").is_some() == long_neck
+                })
+                .and_then(|t| t["id"].as_str())
+                .unwrap_or_else(|| panic!("missing D6 reach={reach} long_neck={long_neck}"))
+                .to_string()
+        };
+        let std_id = id_of(15.0, false);
+        let ln4_id = id_of(24.0, true);
+        let ln6_id = id_of(36.0, true);
+        let ln8_id = id_of(48.0, true);
+        let ln10_id = id_of(60.0, true);
+        assert!(std_id < ln4_id && ln4_id < ln6_id && ln6_id < ln8_id && ln8_id < ln10_id);
     }
 }

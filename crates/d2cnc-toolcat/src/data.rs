@@ -3111,10 +3111,23 @@ pub fn end_mills() -> ScResult<Vec<Value>> {
             )?);
         }
         if (1.0..=12.0).contains(&df) {
-            let reaches: &[i64] = if df >= 8.0 { &[3, 6, 8] } else { &[3, 6] };
+            // Industrial relieved-neck carbide long-neck end mills:
+            // D1..D2.5: 3D/4D/6D; D3..D12: 3D/4D/6D/8D/10D with strictly monotonic pricing so
+            // stub/shorter-neck reaches always win over slender deep-reach cutters.
+            let reaches: &[i64] = if df >= 3.0 {
+                &[3, 4, 6, 8, 10]
+            } else {
+                &[3, 4, 6]
+            };
             for &neck_reach in reaches {
                 let code = format!("Long-neck end mill D{dg} reach {neck_reach}D");
-                let mult_price = if neck_reach >= 8 { 2.9 } else { 2.2 };
+                let mult_price = match neck_reach {
+                    ..=3 => 1.9,
+                    4 => 2.1,
+                    5..=6 => 2.4,
+                    7..=8 => 2.9,
+                    _ => 3.5,
+                };
                 let mut opts = RowOptions::new(
                     "carbide",
                     &["P", "M", "K", "N", "H"],
