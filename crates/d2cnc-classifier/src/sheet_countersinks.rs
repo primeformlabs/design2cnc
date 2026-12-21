@@ -355,6 +355,29 @@ pub fn prepare_cut_contours(
                 loops_arr[ch.index] = ch.circle;
             }
         }
+        if let Some(curves_arr) = pattern
+            .get_mut("internal_contour_curves")
+            .and_then(Value::as_array_mut)
+        {
+            if ch.index < curves_arr.len() {
+                if let Some(d_val) = ch
+                    .rows
+                    .first()
+                    .and_then(|r| r.get("pilot_diameter_mm"))
+                    .and_then(Value::as_f64)
+                    .filter(|d| *d > 1e-6)
+                {
+                    curves_arr[ch.index] = crate::contour_curves::contour_curve_to_value(
+                        &crate::contour_curves::ContourCurve::Circle {
+                            center: [ch.center.0, ch.center.1],
+                            radius: d_val * 0.5,
+                        },
+                    );
+                } else {
+                    curves_arr[ch.index] = Value::Null;
+                }
+            }
+        }
         if let Some(sources_arr) = pattern
             .get_mut("internal_contour_sources")
             .and_then(Value::as_array_mut)

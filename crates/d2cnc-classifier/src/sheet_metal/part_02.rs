@@ -1689,10 +1689,13 @@ pub fn _flat_cut_pattern(
     let origin = datum_face.center;
 
     let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut loop_curves: Vec<Option<crate::contour_curves::ContourCurve>> = Vec::new();
     let mut loop_edges: Vec<Vec<i64>> = Vec::new();
     let mut wire_explorer = TopExp_Explorer::new(&face, TopAbs_WIRE).ok()?;
     while wire_explorer.More() {
         let wire = topods::Wire(&wire_explorer.Current().ok()?).ok()?;
+        let wire_curve =
+            crate::contour_curves::extract_wire_curve(&wire, &face, origin, x_axis, y_axis);
         let mut ordered = BRepTools_WireExplorer::new(&wire, Some(&face)).ok()?;
         let mut points: Vec<[f64; 2]> = Vec::new();
         let mut edges: Vec<i64> = Vec::new();
@@ -1736,6 +1739,7 @@ pub fn _flat_cut_pattern(
                 points.pop();
             }
             loops.push(points);
+            loop_curves.push(wire_curve);
             loop_edges.push(edges);
         }
         wire_explorer.Next();
@@ -1753,14 +1757,22 @@ pub fn _flat_cut_pattern(
             outer_idx = idx;
         }
     }
-    let minimum_x = loops
+    let mut minimum_x = loops
         .iter()
         .flat_map(|lp| lp.iter().map(|p| p[0]))
         .fold(f64::INFINITY, f64::min);
-    let minimum_y = loops
+    let mut minimum_y = loops
         .iter()
         .flat_map(|lp| lp.iter().map(|p| p[1]))
         .fold(f64::INFINITY, f64::min);
+    for curve_opt in &loop_curves {
+        if let Some(curve) = curve_opt {
+            if let Some((cx0, cy0, _, _)) = crate::contour_curves::contour_curve_bounds(curve) {
+                minimum_x = minimum_x.min(cx0);
+                minimum_y = minimum_y.min(cy0);
+            }
+        }
+    }
     let shifted = |lp: &[[f64; 2]]| -> Value {
         Value::Array(
             lp.iter()
@@ -1775,13 +1787,30 @@ pub fn _flat_cut_pattern(
     };
 
     let outer_val = shifted(&loops[outer_idx]);
+    let outer_curve_val = loop_curves[outer_idx].as_ref().map(|c| {
+        crate::contour_curves::contour_curve_to_value(&crate::contour_curves::shift_contour_curve(
+            c, minimum_x, minimum_y,
+        ))
+    });
     let mut internal_vals: Vec<Value> = Vec::new();
+    let mut internal_curve_vals: Vec<Value> = Vec::new();
     let mut internal_sources: Vec<Value> = Vec::new();
-    for (idx, (lp, edges)) in loops.iter().zip(loop_edges.iter()).enumerate() {
+    for (idx, ((lp, curve_opt), edges)) in loops
+        .iter()
+        .zip(loop_curves.iter())
+        .zip(loop_edges.iter())
+        .enumerate()
+    {
         if idx == outer_idx {
             continue;
         }
         internal_vals.push(shifted(lp));
+        internal_curve_vals.push(match curve_opt {
+            Some(c) => crate::contour_curves::contour_curve_to_value(
+                &crate::contour_curves::shift_contour_curve(c, minimum_x, minimum_y),
+            ),
+            None => Value::Null,
+        });
         internal_sources.push(Value::Object(contour_source(
             geometry,
             datum_face.index,
@@ -1809,7 +1838,16 @@ pub fn _flat_cut_pattern(
     out.insert("units".to_string(), Value::String("mm".to_string()));
     out.insert("scale".to_string(), Value::String("1:1".to_string()));
     out.insert("outer_contour".to_string(), outer_val);
+    if let Some(curve_val) = outer_curve_val {
+        out.insert("outer_contour_curve".to_string(), curve_val);
+    }
     out.insert("internal_contours".to_string(), Value::Array(internal_vals));
+    if internal_curve_vals.iter().any(|v| !v.is_null()) {
+        out.insert(
+            "internal_contour_curves".to_string(),
+            Value::Array(internal_curve_vals),
+        );
+    }
     out.insert(
         "internal_contour_sources".to_string(),
         Value::Array(internal_sources),

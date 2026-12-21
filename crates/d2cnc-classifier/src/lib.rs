@@ -112,6 +112,7 @@ pub mod boundary_extent;
 pub mod classifier;
 pub mod closure_seams;
 pub mod coaxial_body;
+pub mod contour_curves;
 pub mod contour_sources;
 pub mod cross_hole_routing;
 pub mod cut_clearance;

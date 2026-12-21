@@ -512,6 +512,107 @@ pub fn _face_loops_uv(
     Some(order.into_iter().map(|idx| loops[idx].clone()).collect())
 }
 
+/// Extract exact analytic 2D curves for each wire of `face_id` in the same
+/// area-sorted order as `_face_loops_uv`.
+pub fn _face_loop_curves_uv(
+    geometry: &StepGeometry,
+    face_id: i64,
+    placement: &_PanelPlacement,
+) -> Vec<Option<crate::contour_curves::ContourCurve>> {
+    let Some(shape) = geometry.shape_ref() else {
+        return Vec::new();
+    };
+    let Ok(mut explorer) = TopExp_Explorer::new(shape, TopAbs_FACE) else {
+        return Vec::new();
+    };
+    let mut face_opt = None;
+    let mut index: i64 = 0;
+    while explorer.More() {
+        if index == face_id {
+            if let Ok(cur) = explorer.Current() {
+                if let Ok(f) = topods::Face(&cur) {
+                    face_opt = Some(f);
+                }
+            }
+            break;
+        }
+        index += 1;
+        explorer.Next();
+    }
+    let Some(face) = face_opt else {
+        return Vec::new();
+    };
+
+    let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut curves: Vec<Option<crate::contour_curves::ContourCurve>> = Vec::new();
+    let Ok(mut wire_explorer) = TopExp_Explorer::new(&face, TopAbs_WIRE) else {
+        return Vec::new();
+    };
+    while wire_explorer.More() {
+        if let Ok(w_shape) = wire_explorer.Current() {
+            if let Ok(wire) = topods::Wire(&w_shape) {
+                let wire_curve = crate::contour_curves::extract_wire_curve(
+                    &wire,
+                    &face,
+                    placement.origin,
+                    placement.u_axis,
+                    placement.v_axis,
+                );
+                if let Ok(mut ordered) = BRepTools_WireExplorer::new(&wire, Some(&face)) {
+                    let mut points: Vec<[f64; 2]> = Vec::new();
+                    while ordered.More() {
+                        if let Ok(edge) = ordered.Current() {
+                            if let Ok(curve) = BRepAdaptor_Curve::new(&edge) {
+                                let mut first = curve.FirstParameter();
+                                let mut last = curve.LastParameter();
+                                if edge.Orientation() == TopAbs_Orientation::TopAbs_REVERSED {
+                                    std::mem::swap(&mut first, &mut last);
+                                }
+                                let sample_count: usize =
+                                    if curve.GetType() == GeomAbs_CurveType::GeomAbs_Line {
+                                        2
+                                    } else {
+                                        33
+                                    };
+                                let denom = (sample_count.saturating_sub(1)).max(1) as f64;
+                                for sample in 0..sample_count {
+                                    let parameter =
+                                        first + (last - first) * (sample as f64) / denom;
+                                    if let Ok(point) = curve.Value(parameter) {
+                                        let uv = placement.world_to_uv([
+                                            point.X(),
+                                            point.Y(),
+                                            point.Z(),
+                                        ]);
+                                        let projected = [py_round(uv[0], 6), py_round(uv[1], 6)];
+                                        if points.last().copied() != Some(projected) {
+                                            points.push(projected);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ordered.Next();
+                    }
+                    if points.len() >= 3 {
+                        if points.first() == points.last() {
+                            points.pop();
+                        }
+                        loops.push(points);
+                        curves.push(wire_curve);
+                    }
+                }
+            }
+        }
+        wire_explorer.Next();
+    }
+    let mut order: Vec<usize> = (0..loops.len()).collect();
+    order.sort_by(|&a, &b| {
+        PyFloat(_polygon_area(&loops[b]).abs()).cmp(&PyFloat(_polygon_area(&loops[a]).abs()))
+    });
+    order.into_iter().map(|idx| curves[idx].clone()).collect()
+}
+
 // py: classifier/sheet_unfold.py::_fallback_panel_rectangle @ c155c7bbf0fb
 pub fn _fallback_panel_rectangle(
     geometry: &StepGeometry,

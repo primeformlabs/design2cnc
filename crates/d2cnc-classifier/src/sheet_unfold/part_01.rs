@@ -116,6 +116,7 @@ pub fn unfold_blank_flat_pattern_with_failure(
     let mut flange_polygons: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut flange_face_ids: Vec<i64> = Vec::new();
     let mut internal_contours: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut internal_curves: Vec<Option<crate::contour_curves::ContourCurve>> = Vec::new();
     let mut bend_rectangles: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut bend_outline_rects: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -144,6 +145,9 @@ pub fn unfold_blank_flat_pattern_with_failure(
             .collect(),
     );
     flange_face_ids.push(root_id);
+    let root_curves = _face_loop_curves_uv(geometry, root_id, &placements[&root_id]);
+    let root_det = placements[&root_id].flat_u.0 * placements[&root_id].flat_v.1
+        - placements[&root_id].flat_u.1 * placements[&root_id].flat_v.0;
     for (offset, loop_uv) in root_loops[1..].iter().enumerate() {
         let index = offset + 1;
         internal_contours.push(
@@ -152,6 +156,13 @@ pub fn unfold_blank_flat_pattern_with_failure(
                 .map(|&point| placements[&root_id].uv_to_flat(point))
                 .collect(),
         );
+        internal_curves.push(root_curves.get(index).and_then(|c| c.as_ref()).map(|c| {
+            crate::contour_curves::transform_contour_curve(
+                c,
+                |pt| placements[&root_id].uv_to_flat(pt),
+                root_det >= 0.0,
+            )
+        }));
         let eids: &[i64] = if index < root_edge_ids.len() {
             &root_edge_ids[index]
         } else {
@@ -356,6 +367,9 @@ pub fn unfold_blank_flat_pattern_with_failure(
         }
         flange_polygons.push(child_flat);
         flange_face_ids.push(child_id);
+        let child_curves = _face_loop_curves_uv(geometry, child_id, &child_local);
+        let child_det = child_placement.flat_u.0 * child_placement.flat_v.1
+            - child_placement.flat_u.1 * child_placement.flat_v.0;
         for (offset, loop_uv) in child_loops[1..].iter().enumerate() {
             let index = offset + 1;
             let unclipped: Vec<[f64; 2]> = loop_uv
@@ -366,6 +380,17 @@ pub fn unfold_blank_flat_pattern_with_failure(
             if hole.len() >= 3 {
                 let clipped = _contour_changed(&unclipped, &hole);
                 internal_contours.push(hole);
+                internal_curves.push(if clipped {
+                    None
+                } else {
+                    child_curves.get(index).and_then(|c| c.as_ref()).map(|c| {
+                        crate::contour_curves::transform_contour_curve(
+                            c,
+                            |pt| child_placement.uv_to_flat(pt),
+                            child_det >= 0.0,
+                        )
+                    })
+                });
                 let eids: &[i64] = if index < child_edge_ids.len() {
                     &child_edge_ids[index]
                 } else {
@@ -579,6 +604,17 @@ pub fn unfold_blank_flat_pattern_with_failure(
         .filter(|(loop_, _)| loop_.len() >= 3)
         .map(|(_, source)| Value::Object(source.clone()))
         .collect();
+    let kept_internal_curves: Vec<Value> = internal_contours
+        .iter()
+        .zip(internal_curves.iter())
+        .filter(|(loop_, _)| loop_.len() >= 3)
+        .map(|(_, curve_opt)| match curve_opt {
+            Some(c) => crate::contour_curves::contour_curve_to_value(
+                &crate::contour_curves::shift_contour_curve(c, min_x, min_y),
+            ),
+            None => Value::Null,
+        })
+        .collect();
 
     let bend_metadata = _compute_bend_metadata(
         &bends,
@@ -621,6 +657,12 @@ pub fn unfold_blank_flat_pattern_with_failure(
         "internal_contours".to_string(),
         Value::Array(shifted_internals.iter().map(|p| poly_to_value(p)).collect()),
     );
+    if kept_internal_curves.iter().any(|v| !v.is_null()) {
+        out.insert(
+            "internal_contour_curves".to_string(),
+            Value::Array(kept_internal_curves),
+        );
+    }
     out.insert(
         "internal_contour_sources".to_string(),
         Value::Array(kept_internal_sources),

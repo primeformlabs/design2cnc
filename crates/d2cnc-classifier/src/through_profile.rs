@@ -783,10 +783,18 @@ pub fn _flat_pattern(
 ) -> Option<JsonMap<String, Value>> {
     let (x_axis, y_axis) = plate_projection_frame(axis);
     let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut loop_curves: Vec<Option<crate::contour_curves::ContourCurve>> = Vec::new();
     let mut explorer = TopExp_Explorer::new(profile, TopAbs_WIRE).ok()?;
     while explorer.More() {
         let wire_shape = explorer.Current().ok()?;
         let wire = topods::Wire(&wire_shape).ok()?;
+        let wire_curve = crate::contour_curves::extract_wire_curve(
+            &wire,
+            profile,
+            (0.0, 0.0, 0.0),
+            x_axis,
+            y_axis,
+        );
         let mut ordered = BRepTools_WireExplorer::new(&wire, Some(profile)).ok()?;
         let mut points: Vec<[f64; 2]> = Vec::new();
         while ordered.More() {
@@ -818,6 +826,7 @@ pub fn _flat_pattern(
                 points.pop();
             }
             loops.push(points);
+            loop_curves.push(wire_curve);
         }
         explorer.Next();
     }
@@ -841,6 +850,14 @@ pub fn _flat_pattern(
             }
             if y < minimum_y {
                 minimum_y = y;
+            }
+        }
+    }
+    for curve_opt in &loop_curves {
+        if let Some(curve) = curve_opt {
+            if let Some((cx0, cy0, _, _)) = crate::contour_curves::contour_curve_bounds(curve) {
+                minimum_x = minimum_x.min(cx0);
+                minimum_y = minimum_y.min(cy0);
             }
         }
     }
@@ -903,6 +920,23 @@ pub fn _flat_pattern(
         Value::String("profile_prism_contains_part".to_string()),
     );
 
+    let outer_curve_val = loop_curves[outer_idx].as_ref().map(|c| {
+        crate::contour_curves::contour_curve_to_value(&crate::contour_curves::shift_contour_curve(
+            c, minimum_x, minimum_y,
+        ))
+    });
+    let inner_curve_vals: Vec<Value> = loop_curves
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != outer_idx)
+        .map(|(_, c_opt)| match c_opt {
+            Some(c) => crate::contour_curves::contour_curve_to_value(
+                &crate::contour_curves::shift_contour_curve(c, minimum_x, minimum_y),
+            ),
+            None => Value::Null,
+        })
+        .collect();
+
     let mut out = JsonMap::new();
     out.insert(
         "schema_version".to_string(),
@@ -918,10 +952,19 @@ pub fn _flat_pattern(
         "outer_contour".to_string(),
         serde_json::json!(shifted(outer)),
     );
+    if let Some(curve_val) = outer_curve_val {
+        out.insert("outer_contour_curve".to_string(), curve_val);
+    }
     out.insert(
         "internal_contours".to_string(),
         serde_json::json!(inner.iter().map(|lp| shifted(lp)).collect::<Vec<_>>()),
     );
+    if inner_curve_vals.iter().any(|v| !v.is_null()) {
+        out.insert(
+            "internal_contour_curves".to_string(),
+            Value::Array(inner_curve_vals),
+        );
+    }
     out.insert(
         "internal_contour_sources".to_string(),
         Value::Array(sources),

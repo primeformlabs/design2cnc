@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::sheet_unfold::_polygons_overlap_interior;
 
-pub const DXF_EXPORTER_VERSION: &str = "sheet-flat-pattern-dxf/v4";
+pub const DXF_EXPORTER_VERSION: &str = "sheet-flat-pattern-dxf/v5";
 pub const DXF_ACAD_VERSION: &str = "AC1024";
 pub const DXF_LAYERS: [&str; 6] = [
     "CUT_OUTER",
@@ -848,7 +848,27 @@ pub fn _export_flat_pattern_dxf(
         "2".to_string(),
         "ENTITIES".to_string(),
     ]);
-    lines.extend(_polyline(&outer, "CUT_OUTER"));
+    let outer_curve = crate::contour_curves::contour_curve_from_value(pattern.get("outer_contour_curve"));
+    let internal_curves: Vec<Option<crate::contour_curves::ContourCurve>> = pattern
+        .get("internal_contour_curves")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| crate::contour_curves::contour_curve_from_value(Some(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    match &outer_curve {
+        Some(crate::contour_curves::ContourCurve::Circle { center, radius }) => {
+            lines.extend(_circle((center[0], center[1]), *radius, "CUT_OUTER"));
+        }
+        Some(crate::contour_curves::ContourCurve::BulgedPolyline { vertices }) => {
+            lines.extend(_bulged_polyline(vertices, "CUT_OUTER"));
+        }
+        None => {
+            lines.extend(_polyline(&outer, "CUT_OUTER"));
+        }
+    }
     let mut internal_count: usize = 0;
     for (index, loop_) in internal {
         let key_str = index.to_string();
@@ -856,9 +876,17 @@ pub fn _export_flat_pattern_dxf(
             .and_then(|ca| ca.get(&key_str))
             .and_then(Value::as_object);
         match action {
-            None => {
-                lines.extend(_polyline(&loop_, "CUT_INNER"));
-            }
+            None => match internal_curves.get(index).and_then(|c| c.as_ref()) {
+                Some(crate::contour_curves::ContourCurve::Circle { center, radius }) => {
+                    lines.extend(_circle((center[0], center[1]), *radius, "CUT_INNER"));
+                }
+                Some(crate::contour_curves::ContourCurve::BulgedPolyline { vertices }) => {
+                    lines.extend(_bulged_polyline(vertices, "CUT_INNER"));
+                }
+                None => {
+                    lines.extend(_polyline(&loop_, "CUT_INNER"));
+                }
+            },
             Some(act) if act.get("action").and_then(Value::as_str) == Some("pilot") => {
                 let center = act
                     .get("center")
@@ -1166,6 +1194,40 @@ pub fn _polyline(points: &[(f64, f64)], layer: &str) -> Vec<String> {
         result.push(_format(y));
     }
     result
+}
+
+/// Emit a closed DXF `LWPOLYLINE` preserving exact per-vertex arc bulges (group code `42`).
+pub fn _bulged_polyline(vertices: &[[f64; 3]], layer: &str) -> Vec<String> {
+    let mut result = _entity_header("LWPOLYLINE", layer);
+    result.extend([
+        "90".to_string(),
+        vertices.len().to_string(),
+        "70".to_string(),
+        "1".to_string(),
+    ]);
+    for &[x, y, bulge] in vertices {
+        result.push("10".to_string());
+        result.push(_format(x));
+        result.push("20".to_string());
+        result.push(_format(y));
+        if bulge.abs() > 1e-12 {
+            result.push("42".to_string());
+            result.push(_format_bulge(bulge));
+        }
+    }
+    result
+}
+
+fn _format_bulge(value: f64) -> String {
+    let rounded = py_round(value, 9);
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let text = format!("{rounded:.9}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 // py: classifier/sheet_dxf.py::_validate_dxf_structure @ ac2799ab2b72

@@ -580,18 +580,26 @@ pub fn blank_with_overrides(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let curves = pattern
+        .get("internal_contour_curves")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
 
     let mut kept_contours: Vec<Value> = Vec::new();
     let mut kept_sources: Vec<Value> = Vec::new();
+    let mut kept_curves: Vec<Value> = Vec::new();
     for (index, contour) in contours.into_iter().enumerate() {
         let action = actions_map
             .get(&index.to_string())
             .and_then(|v| v.as_object());
         let source = sources.get(index).cloned().unwrap_or(Value::Null);
+        let curve = curves.get(index).cloned().unwrap_or(Value::Null);
         match action {
             None => {
                 kept_contours.push(contour);
                 kept_sources.push(source);
+                kept_curves.push(curve);
             }
             Some(act) if act.get("action").and_then(|v| v.as_str()) == Some("pilot") => {
                 let center_arr = act
@@ -616,6 +624,12 @@ pub fn blank_with_overrides(
                 );
                 kept_contours.push(pts_val);
                 kept_sources.push(source);
+                kept_curves.push(crate::contour_curves::contour_curve_to_value(
+                    &crate::contour_curves::ContourCurve::Circle {
+                        center: center_arr,
+                        radius: diam / 2.0,
+                    },
+                ));
             }
             Some(_) => {}
         }
@@ -625,6 +639,14 @@ pub fn blank_with_overrides(
         pattern.insert(
             "internal_contour_sources".to_string(),
             Value::Array(kept_sources),
+        );
+    }
+    if pattern.contains_key("internal_contour_curves")
+        || kept_curves.iter().any(|v| !v.is_null())
+    {
+        pattern.insert(
+            "internal_contour_curves".to_string(),
+            Value::Array(kept_curves),
         );
     }
     result.insert("flat_pattern".to_string(), Value::Object(pattern));
