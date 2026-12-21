@@ -23,6 +23,80 @@ use super::{
     SecondSetupInput, SplitState,
 };
 
+fn tool_role_family(role: Option<&str>) -> Option<&'static str> {
+    match role.map(str::trim).unwrap_or("") {
+        "od_rough" | "od_finish" | "od_face" | "od_turn" | "face" => Some("od_turn"),
+        "id_rough" | "id_finish" | "bore" | "id_bore" => Some("id_bore"),
+        _ => None,
+    }
+}
+
+fn norm_tool_code(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(|s| s.split_whitespace().collect::<String>().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn same_physical_setup_tool(existing: &JsonMap<String, Value>, candidate: &JsonMap<String, Value>) -> bool {
+    // Only consolidate real turret-mounted tools (not procurement-only rows with station = null).
+    if existing.get("station").and_then(Value::as_i64).is_none()
+        || candidate.get("station").and_then(Value::as_i64).is_none()
+    {
+        return false;
+    }
+    let r1 = existing.get("role").and_then(Value::as_str);
+    let r2 = candidate.get("role").and_then(Value::as_str);
+    let family_match = match (tool_role_family(r1), tool_role_family(r2)) {
+        (Some(f1), Some(f2)) => f1 == f2,
+        _ => r1.is_some() && r1 == r2,
+    };
+    if !family_match {
+        return false;
+    }
+    if existing.get("hand").and_then(Value::as_str) != candidate.get("hand").and_then(Value::as_str) {
+        return false;
+    }
+    if existing.get("tip_direction").and_then(Value::as_i64)
+        != candidate.get("tip_direction").and_then(Value::as_i64)
+    {
+        return false;
+    }
+    let nr_match = match (
+        existing.get("nose_radius_mm").and_then(Value::as_f64),
+        candidate.get("nose_radius_mm").and_then(Value::as_f64),
+    ) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-4,
+        (None, None) => true,
+        _ => false,
+    };
+    if !nr_match {
+        return false;
+    }
+    let h1 = existing.get("holder_item_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let h2 = candidate.get("holder_item_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let i1 = existing.get("insert_item_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let i2 = candidate.get("insert_item_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if let (Some(h1), Some(h2)) = (h1, h2) {
+        return h1 == h2 && i1 == i2;
+    }
+    // Without inventory item IDs, match identical assembly_id + holder_iso + insert_iso unless
+    // both entries were explicitly supplied on distinct physical turret stations.
+    let both_turret_distinct = existing.get("source").and_then(Value::as_str) == Some("d2o_turret")
+        && candidate.get("source").and_then(Value::as_str) == Some("d2o_turret")
+        && existing.get("station").and_then(Value::as_i64)
+            != candidate.get("station").and_then(Value::as_i64);
+    if both_turret_distinct {
+        return false;
+    }
+    let aid1 = existing.get("assembly_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let aid2 = candidate.get("assembly_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let hiso1 = norm_tool_code(existing.get("holder_iso"));
+    let hiso2 = norm_tool_code(candidate.get("holder_iso"));
+    let iiso1 = norm_tool_code(existing.get("insert_iso"));
+    let iiso2 = norm_tool_code(candidate.get("insert_iso"));
+    aid1.is_some() && aid1 == aid2 && hiso1.is_some() && hiso1 == hiso2 && iiso1 == iiso2
+}
+
 // py: lathe_cam/v1_engine.py::_merge_second_setup @ b4d16246764d
 #[allow(clippy::too_many_arguments)]
 pub fn _merge_second_setup(
@@ -47,12 +121,112 @@ pub fn _merge_second_setup(
         .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
         .unwrap_or_default();
 
+    // Consolidate Setup 2 tools against Setup 1 first so an identical physical holder + insert
+    // (e.g. `inv_od_finish_*` in Setup 1 and `inv_od_rough_*` in Setup 2 referencing the exact
+    // same physical holder & insert) stays on Setup 1's single turret station instead of
+    // requesting a duplicate copy on a second turret station.
+    let setup1_tools: Vec<JsonMap<String, Value>> = result
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|t| t.as_object().cloned()).collect())
+        .unwrap_or_default();
+    let mut known_by_key: IndexMap<String, (i64, i64)> = IndexMap::new();
+    let mut used_stations: BTreeSet<i64> = BTreeSet::new();
+    for t in &setup1_tools {
+        if let Some(st) = t.get("station").and_then(Value::as_i64) {
+            used_stations.insert(st);
+            if let Some(tk) = t.get("tool_key").and_then(Value::as_str) {
+                let off = t.get("offset_number").and_then(Value::as_i64).unwrap_or(st);
+                known_by_key.insert(tk.to_string(), (st, off));
+            }
+        } else if let Some(tk) = t.get("tool_key").and_then(Value::as_str) {
+            known_by_key.insert(tk.to_string(), (0, 0));
+        }
+    }
+
+    // Map Setup 2 `tool_key` -> (canonical `tool_key`, canonical `station`, canonical `offset_number`).
+    let mut tool_remap: IndexMap<String, (String, i64, i64)> = IndexMap::new();
+    let mut tools_to_append: Vec<JsonMap<String, Value>> = Vec::new();
+    if let Some(sub_tools) = sub.get("tools").and_then(|v| v.as_array()) {
+        for t in sub_tools {
+            let Some(obj) = t.as_object() else {
+                continue;
+            };
+            let tk = obj.get("tool_key").and_then(Value::as_str).unwrap_or("");
+            if let Some(&(st, off)) = known_by_key.get(tk) {
+                if st > 0 {
+                    let sub_st = obj.get("station").and_then(Value::as_i64).unwrap_or(st);
+                    let sub_off = obj.get("offset_number").and_then(Value::as_i64).unwrap_or(off);
+                    if sub_st != st || sub_off != off {
+                        tool_remap.insert(tk.to_string(), (tk.to_string(), st, off));
+                    }
+                }
+                continue;
+            }
+            if let Some(existing) = setup1_tools.iter().find(|s1| same_physical_setup_tool(s1, obj)) {
+                if let (Some(canon_tk), Some(st)) = (
+                    existing.get("tool_key").and_then(Value::as_str),
+                    existing.get("station").and_then(Value::as_i64),
+                ) {
+                    let off = existing
+                        .get("offset_number")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(st);
+                    tool_remap.insert(tk.to_string(), (canon_tk.to_string(), st, off));
+                    continue;
+                }
+            }
+            let mut copy = obj.clone();
+            if copy.get("assignment_basis").and_then(Value::as_str) == Some("provisional") {
+                if let Some(st) = copy.get("station").and_then(Value::as_i64) {
+                    if used_stations.contains(&st) {
+                        if let Some(free_st) = (1..=99).find(|n| !used_stations.contains(n)) {
+                            copy.insert("station".to_string(), Value::from(free_st));
+                            copy.insert("offset_number".to_string(), Value::from(free_st));
+                            tool_remap.insert(tk.to_string(), (tk.to_string(), free_st, free_st));
+                            used_stations.insert(free_st);
+                        }
+                    } else {
+                        used_stations.insert(st);
+                    }
+                }
+            } else if let Some(st) = copy.get("station").and_then(Value::as_i64) {
+                used_stations.insert(st);
+            }
+            known_by_key.insert(
+                tk.to_string(),
+                (
+                    copy.get("station").and_then(Value::as_i64).unwrap_or(0),
+                    copy.get("offset_number").and_then(Value::as_i64).unwrap_or(0),
+                ),
+            );
+            tools_to_append.push(copy);
+        }
+    }
+
     for op in &sub_ops {
         let mut copy = op.clone();
         copy.insert(
             "setup_id".to_string(),
             Value::String(ss::SETUP_ID.to_string()),
         );
+        if let Some(tk) = copy.get("tool_key").and_then(Value::as_str).map(String::from) {
+            if let Some((canon_tk, st, off)) = tool_remap.get(&tk) {
+                copy.insert("tool_key".to_string(), Value::String(canon_tk.clone()));
+                if copy.contains_key("tool_id") {
+                    copy.insert("tool_id".to_string(), Value::String(canon_tk.clone()));
+                }
+                if copy.contains_key("station") {
+                    copy.insert("station".to_string(), Value::from(*st));
+                }
+                if copy.contains_key("offset_number") {
+                    copy.insert("offset_number".to_string(), Value::from(*off));
+                }
+                if copy.contains_key("tool_code") {
+                    copy.insert("tool_code".to_string(), Value::from(st * 100 + off));
+                }
+            }
+        }
         push_json_array_item(result, "operations", Value::Object(copy));
     }
     if let Some(progs) = sub.get("programs").and_then(|v| v.as_array()) {
@@ -81,29 +255,8 @@ pub fn _merge_second_setup(
         }
     }
 
-    let known: BTreeSet<String> = result
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    t.as_object()
-                        .and_then(|o| o.get("tool_key"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(sub_tools) = sub.get("tools").and_then(|v| v.as_array()) {
-        for t in sub_tools {
-            if let Some(obj) = t.as_object() {
-                let tk = obj.get("tool_key").and_then(|v| v.as_str()).unwrap_or("");
-                if !known.contains(tk) {
-                    push_json_array_item(result, "tools", Value::Object(obj.clone()));
-                }
-            }
-        }
+    for tool_obj in tools_to_append {
+        push_json_array_item(result, "tools", Value::Object(tool_obj));
     }
     let all_tools: Vec<JsonMap<String, Value>> = result
         .get("tools")
@@ -1490,4 +1643,67 @@ pub fn _setup2_relief_choices(
         .cloned()
         .collect();
     Ok((kept, grooves))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn same_physical_setup_tool_matches_shared_holder_and_insert_across_roles() {
+        let s1_finish = json!({
+            "tool_key": "inv_od_finish_btjnl2525m16_tnmg160404_m",
+            "assembly_id": "od_face_tnmg_stainless",
+            "role": "od_finish",
+            "source": "d2o_inventory",
+            "station": 7,
+            "offset_number": 7,
+            "holder_iso": "BTJNL 2525-M16",
+            "insert_iso": "TNMG160404",
+            "holder_item_id": "d2220c2c-d099-44ad-a6e9-1fb6b4beeb8b",
+            "insert_item_id": "c6cea092-39aa-4131-9c0a-8f8235ecb109",
+            "hand": "L",
+            "nose_radius_mm": 0.4,
+            "tip_direction": 3
+        });
+        let s2_rough = json!({
+            "tool_key": "inv_od_rough_btjnl2525m16_tnmg160404_m",
+            "assembly_id": "od_face_tnmg_stainless",
+            "role": "od_rough",
+            "source": "d2o_inventory",
+            "station": 1,
+            "offset_number": 1,
+            "holder_iso": "BTJNL 2525-M16",
+            "insert_iso": "TNMG160404",
+            "holder_item_id": "d2220c2c-d099-44ad-a6e9-1fb6b4beeb8b",
+            "insert_item_id": "c6cea092-39aa-4131-9c0a-8f8235ecb109",
+            "hand": "L",
+            "nose_radius_mm": 0.4,
+            "tip_direction": 3
+        });
+        let other_holder = json!({
+            "tool_key": "inv_od_rough_mcbnr2525_cnmg120408_p",
+            "assembly_id": "od_rough_cnmg_steel",
+            "role": "od_rough",
+            "source": "d2o_inventory",
+            "station": 1,
+            "offset_number": 1,
+            "holder_iso": "MCBNR 2525",
+            "insert_iso": "CNMG120408",
+            "holder_item_id": "11111111-1111-1111-1111-111111111111",
+            "insert_item_id": "22222222-2222-2222-2222-222222222222",
+            "hand": "R",
+            "nose_radius_mm": 0.8,
+            "tip_direction": 3
+        });
+        assert!(same_physical_setup_tool(
+            s1_finish.as_object().unwrap(),
+            s2_rough.as_object().unwrap()
+        ));
+        assert!(!same_physical_setup_tool(
+            s1_finish.as_object().unwrap(),
+            other_holder.as_object().unwrap()
+        ));
+    }
 }

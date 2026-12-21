@@ -496,6 +496,9 @@ pub fn translate_lathe_result(
         if let Some(tk) = &t.tool_key {
             tool_by_id.entry(tk.clone()).or_insert(t);
         }
+        for alias in &t.alias_keys {
+            tool_by_id.entry(alias.clone()).or_insert(t);
+        }
     }
     let tool_by_role: HashMap<String, &ClearncLatheToolSpec> = tools
         .iter()
@@ -8959,6 +8962,16 @@ mod tests {
             }
         });
         let plan = translate_lathe_result(&result, &req, "PT-003586").expect("translate");
+        let od_turn_tools: Vec<_> = plan
+            .tools
+            .iter()
+            .filter(|t| t.clearnc_type == "od_turn")
+            .collect();
+        assert_eq!(
+            od_turn_tools.len(),
+            1,
+            "Identical physical BTJNL 2525-M16 + TNMG160404 rough & finish entries must consolidate onto one turret station, got: {od_turn_tools:?}"
+        );
         let src = render_lathe_clearnc(&plan);
         assert!(src.contains("turret: rear"), "Lokesh TL460 layout must emit turret: rear:\n{src}");
         assert!(

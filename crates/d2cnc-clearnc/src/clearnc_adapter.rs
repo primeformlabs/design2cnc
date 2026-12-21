@@ -199,6 +199,10 @@ pub struct ClearncLatheToolSpec {
     /// Original `tool_key` emitted by `d2o-lathe-engine::result_v1["tools"]` (may differ from `assembly_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_key: Option<String>,
+    /// Additional `tool_key` / `assembly_id` aliases consolidated onto this physical tool (e.g.
+    /// `inv_od_rough_*` and `inv_od_finish_*` backed by the same physical holder + insert).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alias_keys: Vec<String>,
     pub role: String,
     /// ClearNC lathe tool type (`od_turn`, `id_bore`, `od_groove`, `id_groove`, `face_groove`,
     /// `part_off`, `od_thread`, `id_thread`, `center_drill`, `spot_drill`, `twist_drill`,
@@ -1230,7 +1234,9 @@ pub fn adapt_lathe_tooling(
         }
     }
 
-    let mut specs = Vec::with_capacity(tools_arr.len());
+    let mut specs: Vec<ClearncLatheToolSpec> = Vec::with_capacity(tools_arr.len());
+    let mut spec_physical_ids: Vec<(Option<String>, Option<String>, Option<String>)> =
+        Vec::with_capacity(tools_arr.len());
     let mut offsets = BTreeMap::new();
     let mut used_station_offsets: HashSet<(usize, usize)> = HashSet::new();
     let mut next_station = 1usize;
@@ -1784,6 +1790,68 @@ pub fn adapt_lathe_tooling(
             None
         };
 
+        let holder_item_id = first_nonempty_str(&[obj.get("holder_item_id")]).map(str::to_string);
+        let insert_item_id = first_nonempty_str(&[obj.get("insert_item_id")]).map(str::to_string);
+        let tool_source = first_nonempty_str(&[obj.get("source")]).map(str::to_string);
+
+        // Consolidate duplicate turning/boring tool entries that represent the exact same physical
+        // holder + insert (e.g., `inv_od_rough_*` and `inv_od_finish_*` from the same single holder
+        // & insert across Setup 1 and Setup 2) onto one turret station so ClearNC never requests
+        // two stations for one physical tool.
+        if matches!(clearnc_type.as_str(), "od_turn" | "id_bore") {
+            let norm_iso = |opt: Option<&str>| -> Option<String> {
+                opt.map(|s| s.split_whitespace().collect::<String>().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+            };
+            let cand_hiso = norm_iso(holder_iso.as_deref());
+            let cand_iiso = norm_iso(insert_iso.as_deref().or(raw_insert_iso.as_deref()));
+            let dup_idx = specs.iter().enumerate().position(|(i, existing)| {
+                if existing.clearnc_type != clearnc_type
+                    || existing.hand != hand
+                    || existing.tip_orientation != tip_orientation
+                {
+                    return false;
+                }
+                let nr_ok = match (existing.nose_radius_mm, nose_radius_mm) {
+                    (Some(a), Some(b)) => (a - b).abs() <= 1e-4,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !nr_ok {
+                    return false;
+                }
+                let (ref ex_hid, ref ex_iid, ref ex_src) = spec_physical_ids[i];
+                if let (Some(h1), Some(h2)) = (ex_hid.as_deref(), holder_item_id.as_deref()) {
+                    return h1 == h2 && ex_iid.as_deref() == insert_item_id.as_deref();
+                }
+                let both_mounted_distinct = ex_src.as_deref() == Some("d2o_turret")
+                    && tool_source.as_deref() == Some("d2o_turret")
+                    && existing.station != station;
+                if both_mounted_distinct {
+                    return false;
+                }
+                existing.assembly_id == assembly_id
+                    && cand_hiso.is_some()
+                    && norm_iso(existing.holder_iso.as_deref()) == cand_hiso
+                    && norm_iso(existing.insert_iso.as_deref()) == cand_iiso
+            });
+            if let Some(idx) = dup_idx {
+                if let Some(tk) = tool_key {
+                    if specs[idx].tool_key.as_deref() != Some(tk.as_str())
+                        && !specs[idx].alias_keys.contains(&tk)
+                    {
+                        specs[idx].alias_keys.push(tk);
+                    }
+                }
+                if specs[idx].assembly_id != assembly_id
+                    && !specs[idx].alias_keys.contains(&assembly_id)
+                {
+                    specs[idx].alias_keys.push(assembly_id);
+                }
+                continue;
+            }
+        }
+
         let base_key = format!("t{:02}_{}", station, sanitize_ident(&clearnc_type));
         let mut key = base_key.clone();
         let mut suffix = 2usize;
@@ -1801,10 +1869,12 @@ pub fn adapt_lathe_tooling(
                 pocket: Some(station),
             },
         );
+        spec_physical_ids.push((holder_item_id, insert_item_id, tool_source));
         specs.push(ClearncLatheToolSpec {
             key,
             assembly_id,
             tool_key,
+            alias_keys: Vec::new(),
             role,
             clearnc_type,
             station,
