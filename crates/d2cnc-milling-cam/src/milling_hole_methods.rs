@@ -15,6 +15,8 @@ pub const DRILL: &str = "drill";
 pub const INTERPOLATION: &str = "circular_interpolation";
 pub const MISSING: &str = "missing_tool";
 pub const DRILL_MATCH_MM: f64 = 0.01;
+/// A drill can be this much under its own size.
+pub const DRILL_UNDER_SIZE_MM: f64 = 0.03;
 pub const INTERPOLATION_MAX_TOOL_RATIO: f64 = 0.8;
 /// Tight-clearance helical interpolation fallback ratio used only when no exact drill and no
 /// standard `<= 0.8 * D` end mill exist in the shop crib (e.g. Ø6.0 mm end mill helically
@@ -871,6 +873,34 @@ pub fn tap_drill_hole_method(
     material: Option<&str>,
 ) -> ScResult<Value> {
     cheaper_hole_method(tap_drill_diameter, length, cutters, reach, false, None, through, material)
+}
+
+/// The owned drills that are smaller than the hole by less than its general tolerance (`class`: f, m, c or v), the
+/// largest first, each with the cutter list of that size. A larger drill is never in the list: a drill cuts over its size.
+pub fn drills_within_tolerance(diameter: f64, class: &str, cutters: &OwnedCutters) -> Vec<(f64, OwnedCutters)> {
+    let Some(tolerance) = crate::feature_tolerances::iso_2768_linear_mm(Some(diameter), class) else {
+        return Vec::new();
+    };
+    let mut sizes: IndexMap<i64, (f64, Vec<Value>)> = IndexMap::new();
+    for cutter in &cutters.items {
+        if canonical_category(cutter) != Some("drill_bit") || crate::milling_catalogue::is_catalogue(cutter) {
+            continue;
+        }
+        let Ok(size) = diameter_of(cutter) else { continue };
+        let under = diameter - size;
+        if under > DRILL_MATCH_MM && under <= tolerance - DRILL_UNDER_SIZE_MM + 1e-9 {
+            let row = sizes
+                .entry((size * 1000.0).round() as i64)
+                .or_insert_with(|| (size, Vec::new()));
+            row.1.push(cutter.clone());
+        }
+    }
+    let mut out: Vec<(f64, OwnedCutters)> = sizes
+        .into_values()
+        .map(|(size, items)| (size, OwnedCutters::__init__(items, None, None)))
+        .collect();
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out
 }
 
 // py: backend/app/services/milling_hole_methods.py::cheaper_hole_method @ c673d330b823

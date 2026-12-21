@@ -855,6 +855,7 @@ fn run_milling_oneshot(
                     .unwrap_or("Operation could not be planned with the current tool crib");
                 warnings.push(format!("Skipped {op_id} ({label}): {reason}"));
             }
+            warnings.extend(drilled_under_size_warnings(op));
         }
     }
     warnings.extend(collect_finished_part_check_warnings(
@@ -1067,6 +1068,32 @@ fn run_milling_oneshot(
     }
 }
 
+/// One warning for each hole that a drill a little under its drawn size makes, with the tolerance that accepts it.
+pub(crate) fn drilled_under_size_warnings(op: &Value) -> Vec<String> {
+    let op_id = op.get("id").and_then(Value::as_str).unwrap_or("op");
+    let holes = op
+        .get("params")
+        .and_then(|p| p.get("holes"))
+        .and_then(Value::as_array);
+    holes
+        .into_iter()
+        .flatten()
+        .filter_map(|hole| {
+            let number = |key: &str| hole.get(key).and_then(Value::as_f64);
+            let (drawn, drilled, tolerance) = (
+                number("hole_diameter")?,
+                number("diameter")?,
+                number("size_tolerance_mm")?,
+            );
+            let id = hole.get("id").and_then(Value::as_str).unwrap_or("hole");
+            Some(format!(
+                "{op_id}: hole {id} is drawn D{drawn} mm and drilled D{drilled} mm. No owned tool makes the exact size; \
+                 the general tolerance of the hole is +/-{tolerance} mm."
+            ))
+        })
+        .collect()
+}
+
 /// Inspect milling's finished-part geometric verification (`finished_part_check` /
 /// `program_check.stock_vs_step` / `posted.checks.stock_vs_step`) and surface clear,
 /// actionable warnings whenever it reports `not_checked`, `fail`, or `0 faces` checked.
@@ -1273,6 +1300,81 @@ mod tests {
             "expected certification ok: {:?}",
             res.certification
         );
+    }
+
+    /// The plate has D6 holes. The shop has one drill, of `drill_mm`.
+    fn plate_with_drill(drill_mm: f64, threads: Option<Vec<Value>>) -> Result<StepToNcResult> {
+        let tool = |pocket: u32, id: &str, category: &str, d: f64, flute: f64, centre: bool| {
+            json!({"pocket": pocket, "tool_number": pocket, "length_offset_number": pocket, "assembly_id": id,
+                   "diameter_offset_number": pocket, "name": id, "category": category, "diameter_mm": d,
+                   "flute_length_mm": flute, "reach_mm": flute + 15.0, "flutes": 4, "tool_material": "carbide",
+                   "shank_diameter_mm": d, "holder_diameter_mm": 34.0, "center_cutting": centre})
+        };
+        let step_bytes = std::fs::read(examples_dir().join("hard_jaw_pocket_plate.step")).unwrap();
+        step_to_nc(
+            &step_bytes,
+            &StepToNcRequest {
+                part_name: Some("plate".into()),
+                material_family: Some("steel".into()),
+                material_grade: Some("EN8".into()),
+                controller: Some("mitsubishi_m80".into()),
+                strict_owned_tools: true,
+                tools: Some(vec![
+                    tool(1, "FM50", "face_mill", 50.0, 15.0, false),
+                    tool(2, "EM12", "end_mill", 12.0, 30.0, true),
+                    tool(3, "EM8", "end_mill", 8.0, 25.0, true),
+                    tool(4, "DRILL", "drill_bit", drill_mm, 60.0, true),
+                ]),
+                threads,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_drill_a_little_under_the_hole_is_used_and_reported() {
+        let exact = plate_with_drill(6.0, None).unwrap();
+        assert!(exact.ok, "{:?}", exact.errors);
+        assert!(
+            !exact.warnings.iter().any(|w| w.contains("is drawn")),
+            "{:?}",
+            exact.warnings
+        );
+
+        // The general tolerance of a D6 hole is +/-0.1 mm (ISO 2768-m).
+        let near = plate_with_drill(5.95, None).unwrap();
+        assert!(near.ok, "{:?}", near.errors);
+        let notes: Vec<&String> = near
+            .warnings
+            .iter()
+            .filter(|w| w.contains("is drawn D6 mm"))
+            .collect();
+        assert!(!notes.is_empty(), "{:?}", near.warnings);
+        assert!(
+            notes
+                .iter()
+                .all(|w| w.contains("drilled D5.95 mm") && w.contains("+/-0.1 mm")),
+            "{notes:?}"
+        );
+        assert!(
+            !near
+                .warnings
+                .iter()
+                .any(|w| w.contains("Finished-part check failed")),
+            "{:?}",
+            near.warnings
+        );
+    }
+
+    #[test]
+    fn a_drill_outside_the_tolerance_or_over_the_size_is_refused() {
+        for drill in [5.85, 6.05] {
+            let error = match plate_with_drill(drill, None) {
+                Err(error) => error.to_string(),
+                Ok(made) => panic!("D{drill} made the D6 holes: {:?}", made.warnings),
+            };
+            assert!(error.contains("No planned tool"), "D{drill}: {error}");
+        }
     }
 
     #[test]

@@ -1919,6 +1919,28 @@ impl MachiningGeometryPlanBuilder {
             }
         }
 
+        let toleranced = crate::milling_setup_plan::toleranced_hole_keys(&geometry, &cfg, node_id, &keyed_holes)?;
+        // The owned drills a little under the size of a hole that its general tolerance still accepts. A tapped hole
+        // keeps its tap drill, and a hole with a tolerance of their own keeps its exact size.
+        let general_class = {
+            let node = node_id.filter(|id| !id.is_empty()).unwrap_or("__body__");
+            let block = crate::feature_tolerances::block_for_node(&geometry, node).unwrap_or(Value::Null);
+            crate::feature_tolerances::general_class(&block, &cfg)
+        };
+        let near_drills = |key: &str, diameter: f64| -> Vec<(f64, OwnedCutters)> {
+            match milling_cutters {
+                Some(cutters)
+                    if !tap_drills.contains_key(key)
+                        && !thread_keys.contains(key)
+                        && !intent_tapped_hole_keys.contains(key)
+                        && !toleranced.contains(key) =>
+                {
+                    crate::milling_hole_methods::drills_within_tolerance(diameter, &general_class, cutters)
+                }
+                _ => Vec::new(),
+            }
+        };
+
         // py-fn: build.setup_reaches
         // A drill or end mill that D2O has or can buy reaches the hole from this face, or reaches half of it (d2o#1417),
         // or reaches a through pocket/slot from this face with local reach checked against adjacent walls.
@@ -2001,10 +2023,17 @@ impl MachiningGeometryPlanBuilder {
                     return Ok(true);
                 }
             }
+            for (size, drills) in near_drills(&requirement.id, diameter) {
+                let reach = local_reach(hole, face, span, size, None, req_planes.as_ref())?;
+                let found = crate::milling_hole_methods::hole_method(size, length, &drills, reach_of(reach.as_ref()), false)?;
+                reach_failed()?;
+                if get_str(&found, "method") == Some(DRILL) {
+                    return Ok(true);
+                }
+            }
             Ok(false)
         };
 
-        let toleranced = crate::milling_setup_plan::toleranced_hole_keys(&geometry, &cfg, node_id, &keyed_holes)?;
         let mut setup_plan = crate::milling_setup_plan::milling_setup_plan(
             &keyed_holes,
             &faces_value,
@@ -2304,6 +2333,8 @@ impl MachiningGeometryPlanBuilder {
         let is_side_face = |f: &str| side_faces.contains(&f) || crate::milling_setup_frame::is_indexed_face(f);
         // The method of each hole from the cutters D2O owns (#670 step 2, docs/MILLING_SETUP_PLAN.md).
         let mut hole_methods: IndexMap<String, Value> = IndexMap::new();
+        // The size of each hole that a drill a little under it makes.
+        let mut near_sizes: IndexMap<String, f64> = IndexMap::new();
         if let Some(cutters) = milling_cutters {
             // A flat floor takes an end mill, owned or from the catalogue, before a drill (d2o#1350).
             let floor_mills = OwnedCutters {
@@ -2424,6 +2455,34 @@ impl MachiningGeometryPlanBuilder {
                         }
                         let method = merged(&union(&head, &near), vec![("two_sided", Value::Object(two))]);
                         hole_methods.insert(key.clone(), method);
+                    }
+                }
+                if hole_methods.get(key).map_or(true, |m| get_str(m, "method") != Some(MISSING)) {
+                    continue;
+                }
+                // No tool makes the exact size (neither exact twist drill nor helical-boring end mill):
+                // try an owned undersize drill when the ISO 2768 general tolerance accepts that hole.
+                for (size, drills) in near_drills(key, diameter) {
+                    let (cut, reach) = hole_cut(hole, &face, size, true)?;
+                    let beyond = move |c: &Value| reach_of(reach.as_ref()).of(c).map(|far| far + exit_alw);
+                    let found = crate::milling_hole_methods::cheaper_hole_method(
+                        size,
+                        cut.map(|l| l + exit_alw),
+                        &drills,
+                        Reach::Func(&beyond),
+                        floors.contains_key(key),
+                        Some(&floor_mills),
+                        hole_through(hole),
+                        get_str(&stock, "material"),
+                    )?;
+                    reach_failed()?;
+                    if get_str(&found, "method") == Some(DRILL) {
+                        let head = json!({"hole_id": key, "face": face, "diameter_mm": num_f(size),
+                            "hole_diameter_mm": num_f(diameter),
+                            "size_tolerance_mm": crate::feature_tolerances::iso_2768_linear_mm(Some(diameter), &general_class)});
+                        hole_methods.insert(key.clone(), union(&head, &found));
+                        near_sizes.insert(key.clone(), size);
+                        break;
                     }
                 }
             }
@@ -2585,7 +2644,7 @@ impl MachiningGeometryPlanBuilder {
         let drill_payload = |hole: &Value, face: &str| -> ScResult<Option<Value>> {
             let key = key_of_hole(&key_of, hole)?;
             let mut diameter = or_num(_number(get(hole, "diameter")), Some(0.0)).unwrap();
-            if let Some(drill) = tap_drills.get(&key) {
+            if let Some(drill) = tap_drills.get(&key).or_else(|| near_sizes.get(&key)) {
                 diameter = *drill;
             }
             if diameter <= 0.0 {
@@ -2629,6 +2688,11 @@ impl MachiningGeometryPlanBuilder {
                 set(&mut payload, "method", item(method, "method")?.clone());
                 set(&mut payload, "tool", get(method, "tool").clone());
                 set(&mut payload, "reach", get(method, "reach").clone());
+                if near_sizes.contains_key(&key) {
+                    // The drawn size and its general tolerance: the drill is a little under the hole.
+                    set(&mut payload, "hole_diameter", get(method, "hole_diameter_mm").clone());
+                    set(&mut payload, "size_tolerance_mm", get(method, "size_tolerance_mm").clone());
+                }
                 if truthy(get(method, "cut")) {
                     // The flute and reach numbers of the plan's check, which the release generator checks (d2o#2060).
                     set(&mut payload, "cut", get(method, "cut").clone());

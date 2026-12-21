@@ -20,6 +20,9 @@ use std::rc::Rc;
 use sc_py::MonotonicTimer;
 
 pub const GOUGE_MM: f64 = 0.01;
+/// The top of a drill point and the floor that it touches are the same height within this (``sweeps`` rounds the tip
+/// height to 4 decimals).
+const POINT_TOP_MM: f64 = 1e-4;
 pub const LEFT_MM: f64 = 0.05;
 pub const TOUCH_MM: f64 = 0.01;
 // The surface triangles are this near to the true faces; the distance limits add it.
@@ -2980,6 +2983,7 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                 if truthy(n) { py_str(n) } else { "a tool".to_string() }
             };
             let is_tap = py_eq(get(&tool, "tool_type"), &json!("tap"));
+            let is_drill = py_eq(get(&tool, "tool_type"), &json!("drill"));
             let is_thread_mill = py_eq(get(&tool, "tool_type"), &json!("thread_mill"));
             let record_key = {
                 let c = get(&tool, "catalog_id");
@@ -3141,7 +3145,13 @@ pub fn check_program(part: &CqShape, setups: &[Value], mut args: CheckArgs) -> S
                         // The floor under the tip is not in the cutter: the band starts GOUGE_MM above the tip, the same
                         // at the foot of each cutter piece (fork PT-008024).
                         let clock = MonotonicTimer::now();
-                        let (low, high) = (h + if a <= EPS || (cutting && index == 0) { a + GOUGE_MM } else { a }, h + b);
+                        // The full diameter of a drill stops at the flat floor of a blind hole, where its point starts. The
+                        // top of the point only touches that floor: the rounding of the tip height must not make it a cut.
+                        let point_top = cutting && is_drill && index == slices - 1 && r1 > r0 + EPS;
+                        let (low, high) = (
+                            h + if a <= EPS || (cutting && index == 0) { a + GOUGE_MM } else { a },
+                            h + b - if point_top { POINT_TOP_MM } else { 0.0 },
+                        );
                         let mut bands: Vec<(f64, f64, f64, Option<&[bool]>)> = vec![(low, high, radius, None)];
                         if tap.is_some() && cutting {
                             // The specified thread authorizes its annulus inside that hole only.

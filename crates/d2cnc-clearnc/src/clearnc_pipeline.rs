@@ -570,6 +570,56 @@ pub fn compile_clearnc_source_with_lathe_options(
     )
 }
 
+/// The steps of `source` that the NC program does not have. `made`: the setup number and title of each step in it.
+///
+/// ClearNC leaves a step out when a clamp is in its way in the only stage that the step may use. It reports this as an
+/// information line only (`CNC-M17I`), so the program looks complete while a hole or a pocket is missing.
+fn steps_not_in_program(source: &str, made: &[(usize, String)]) -> Vec<String> {
+    const NO_CUT: [&str; 9] = [
+        "clamp_swap",
+        "reclamp",
+        "locate_datum",
+        "datum_pickup",
+        "dwell",
+        "optional_stop",
+        "check_tool",
+        "probe",
+        "note",
+    ];
+    let mut missing = Vec::new();
+    let mut setup = 0;
+    let mut lines = source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("setup ") {
+            setup += 1;
+        }
+        let Some(title) = line
+            .strip_prefix("step \"")
+            .and_then(|rest| rest.split('"').next())
+        else {
+            continue;
+        };
+        let operation = lines.peek().copied().unwrap_or("");
+        if operation == "}" || NO_CUT.iter().any(|kind| operation.starts_with(kind)) {
+            continue;
+        }
+        // ClearNC adds the stage in front of the title: `[Stage 1] S4 - Pocket`.
+        if !made
+            .iter()
+            .any(|(number, name)| *number == setup && name.contains(title))
+        {
+            missing.push(format!(
+                "Setup {setup}: step '{title}' is not in the NC program."
+            ));
+        }
+    }
+    missing
+}
+
 /// Compile ClearNC source with full v0.27.1 [`ClearncCompileConfig`] (milling & lathe post
 /// options, companion tool-setup program, probe/pickup mode, formal certification, CRLF
 /// sanitization) and dialect-aware independent verification across all 55 controllers.
@@ -632,7 +682,7 @@ pub fn compile_clearnc_source_with_config(
         .as_deref()
         .or(cfg.controller.as_deref());
 
-    let replay: Option<ClearncReplaySummary> = match (&compiled.gcode, compiled.flavor.as_deref()) {
+    let mut replay: Option<ClearncReplaySummary> = match (&compiled.gcode, compiled.flavor.as_deref()) {
         (Some(CompiledGcode::Setups(map)), Some("mill_3axis")) => {
             Some(verify_milling_nc_setups_for_controller(map, effective_ctrl))
         }
@@ -692,6 +742,22 @@ pub fn compile_clearnc_source_with_config(
             })
         }
     };
+
+    if let (Some("mill_3axis"), Some(_), Some(map), Some(rep)) = (
+        compiled.flavor.as_deref(),
+        &compiled.gcode,
+        &compiled.source_map,
+        replay.as_mut(),
+    ) {
+        let made: Vec<(usize, String)> = map
+            .entries
+            .iter()
+            .map(|e| (e.setup_index, e.step_title.clone()))
+            .collect();
+        let dropped = steps_not_in_program(source, &made);
+        rep.ok &= dropped.is_empty();
+        rep.problems.extend(dropped);
+    }
 
     let certification = if cfg.certify {
         let gcode_override = compiled.gcode.as_ref().map(|gc| match gc {
@@ -1468,6 +1534,96 @@ pub fn evaluate_lathe_primary_gates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_that_the_program_leaves_out_fails_the_replay() {
+        // Part 00396 of MachinePlan-10K: the tool holder meets a clamp of Stage 1, and the pocket may run in no other.
+        let source = |stages: &str| {
+            format!(
+                r#"clearnc v1
+program "DROPPED_STEP" {{
+  flavor: mill_3axis
+  units: metric
+  material: "EN8"
+}}
+stock {{
+  form: block
+  size: (225mm, 294mm, 55mm)
+}}
+tools {{
+  tool t02 {{ type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 20mm, reach: 35mm, center_cutting: true, pocket: 2, h_offset: 2, d_offset: 2, material: carbide, shank_dia: 12mm, holder_dia: 34mm }}
+}}
+contour pocket_1 {{
+  rect center: (-52.6mm, -48.45mm), size: (61.6mm, 80.1mm), corner_rad: 11.5mm
+}}
+setup "Setup 1 (+Z)" {{
+  workholding {{
+    type: strap_clamps
+    stages: [stage(name: "Stage 1", keep_out: [clamp(name: "a", center: (-133.5mm, -100mm), size: (76mm, 32mm), z_top: 20mm), clamp(name: "b", center: (133.5mm, 100mm), size: (76mm, 32mm), z_top: 20mm)]), stage(name: "Stage 2", keep_out: [clamp(name: "c", center: (-133.5mm, 100mm), size: (76mm, 32mm), z_top: 20mm), clamp(name: "d", center: (133.5mm, -100mm), size: (76mm, 32mm), z_top: 20mm)])]
+  }}
+  datum {{
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: stock_top
+    work_offset: "G54"
+  }}
+  safety {{
+    retract_z: 63mm
+    clearance_z: 5mm
+  }}
+  step "S1 - Drill" {{
+    pocket {{
+      tool: t02
+      boundary: pocket_1
+      z_top: 0mm
+      z_bottom: -5mm
+    }}
+  }}
+  step "S2 - Pocket" {{
+    pocket {{
+      tool: t02
+      boundary: pocket_1
+      z_top: -5mm
+      z_bottom: -14.3mm
+      {stages}
+    }}
+  }}
+}}
+"#
+            )
+        };
+        let made = [
+            (1, "[Stage 1] S1 - Drill".to_string()),
+            (1, "[Stage 2] S12 - Pocket".to_string()),
+        ];
+        assert_eq!(
+            steps_not_in_program(&source(""), &made),
+            ["Setup 1: step 'S2 - Pocket' is not in the NC program."]
+        );
+        let made = [
+            (1, "[Stage 1] S1 - Drill".to_string()),
+            (1, "[Stage 2] S2 - Pocket".to_string()),
+        ];
+        assert!(steps_not_in_program(&source(""), &made).is_empty());
+        let problems = |stages: &str| {
+            let out = compile_clearnc_source(&source(stages), None, None, None, None, None, None);
+            (
+                out.ok,
+                out.replay
+                    .map(|r| r.problems)
+                    .unwrap_or_default()
+                    .join(" "),
+                out.validation,
+            )
+        };
+        let (ok, text, report) = problems("stages: [\"Stage 1\"]");
+        assert!(
+            !ok && text.contains("step 'S2 - Pocket' is not in the NC program"),
+            "{text} {report}"
+        );
+        let (_, text, report) = problems("");
+        assert!(!text.contains("is not in the NC program"), "{text} {report}");
+    }
 
     #[test]
     fn surfaces_auto_derived_ops_and_referencing_plans_in_outcome_and_api_json() {

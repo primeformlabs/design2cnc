@@ -835,6 +835,8 @@ pub fn translate_milling_program(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut setups = Vec::with_capacity(sequence.len());
+    let mut planned_pocket_moves: HashMap<(usize, usize), (String, Vec<ClearncSampledMove>)> =
+        HashMap::new();
     let mut resolved_tap_pitches: HashMap<String, f64> = HashMap::new();
     let mut resolved_thread_mill_teeth: HashMap<String, u32> = HashMap::new();
     let mut op1_transform: Option<[[f64; 4]; 3]> = None;
@@ -1046,6 +1048,7 @@ pub fn translate_milling_program(
             .position(|tp| tp.get("clamp_change").and_then(Value::as_bool) == Some(true));
         let mut consumed_stage2_tps: HashSet<usize> = HashSet::new();
         let mut swap_count = 0usize;
+        let mut pocket_ordinal = 0usize;
 
         for (tp_idx, tp) in toolpaths.iter().enumerate() {
             if consumed_stage2_tps.contains(&tp_idx) {
@@ -1199,6 +1202,12 @@ pub fn translate_milling_program(
                 }
             }
 
+            let fallback_pocket_moves: Option<Vec<ClearncSampledMove>> = (!parsed_moves.is_empty()
+                && {
+                    let low = op_type.to_ascii_lowercase();
+                    low.contains("rough") || low.contains("pocket") || low.contains("slot")
+                })
+            .then(|| parsed_moves.iter().map(|p| p.mv.clone()).collect());
             let lowered_ops = match coalesced_ops {
                 Some(ops) => ops,
                 None => lower_toolpath_to_ops(
@@ -1217,6 +1226,22 @@ pub fn translate_milling_program(
             };
 
             for op in lowered_ops {
+                if matches!(
+                    op,
+                    ClearncMillingOp::PolygonPocket { .. }
+                        | ClearncMillingOp::LevelRough {
+                            boundary: Some(_),
+                            ..
+                        }
+                ) {
+                    if let Some(ref mvs) = fallback_pocket_moves {
+                        planned_pocket_moves.insert(
+                            (idx, pocket_ordinal),
+                            (op_type.to_string(), mvs.clone()),
+                        );
+                    }
+                    pocket_ordinal += 1;
+                }
                 // Propagate real D2O `tp["tapping"]["pitch_mm"]` onto the tool spec so ClearNC always
                 // emits the exact ISO metric tap spec (`M8x1.25`, `M10x1.5`, etc.) instead of M6x1.0!
                 if let ClearncMillingOp::DrillCycle {
@@ -1352,7 +1377,29 @@ pub fn translate_milling_program(
         state,
         &material,
         overall_stock,
+        &planned_pocket_moves,
     );
+
+    // Replace straight material plunges of non-center-cutting cutters on sampled paths with
+    // a 2-degree ramp along the planned centerline (`CNC-M01`, `CNC-SIM04`).
+    for setup in &mut setups {
+        let oriented = oriented_setup_stock_size_mm(overall_stock, setup);
+        let stock_xy = [
+            oriented[0].max(setup.stock_size_mm[0]),
+            oriented[1].max(setup.stock_size_mm[1]),
+        ];
+        let stock_top = if setup.z_zero.as_deref() == Some("stock_bottom") {
+            setup.stock_size_mm[2]
+        } else {
+            0.0
+        };
+        crate::clearnc_sampled_paths::ramp_non_center_cutting_sampled_ops(
+            &mut setup.operations,
+            &tools,
+            stock_xy,
+            stock_top,
+        );
+    }
 
     let tooling_map: BTreeMap<String, usize> = tool_offsets
         .iter()
@@ -2267,17 +2314,20 @@ fn effective_tool_clamp_margin(
     if op_z_bot > clamp_z_top + 1.0 {
         return None;
     }
-    let dia = tool.map(|t| t.dia_mm).unwrap_or(tool_dia).max(0.5);
+    let dia = tool.map(|t| t.dia_mm).unwrap_or(tool_dia).max(tool_dia).max(0.5);
     let mut max_r = dia * 0.5;
     if let Some(t) = tool {
+        // When `tool_dia` represents a wider feature envelope (e.g. `CircleMill` bore diameter or
+        // `Slot` width), the cutter center orbits at `orbit_r`, carrying shank/holder outward too.
+        let orbit_r = (dia - t.dia_mm).max(0.0) * 0.5;
         if let Some(sdia) = t.shank_dia_mm.filter(|v| v.is_finite() && *v > 0.0) {
             if op_z_bot + t.flute_len_mm < clamp_z_top + 1.0 {
-                max_r = max_r.max(sdia * 0.5);
+                max_r = max_r.max(orbit_r + sdia * 0.5);
             }
         }
         if let Some(hdia) = t.holder_dia_mm.filter(|v| v.is_finite() && *v > 0.0) {
             if op_z_bot + t.reach_mm < clamp_z_top + 1.0 {
-                max_r = max_r.max(hdia * 0.5);
+                max_r = max_r.max(orbit_r + hdia * 0.5);
             }
         }
     }
@@ -6434,6 +6484,88 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                         &active_face_plans,
                         setup.stock_size_mm,
                     );
+                // When ClearNC may dispatch additional tools for this step (explicit `tools`,
+                // `tools: auto`, or `entry: auto` / `CircleMill` pilot drills), only pin the stage
+                // if every candidate tool's holder is also clear of the active clamps.
+                let extra_tool_blocked = match op_ref {
+                    ClearncMillingOp::PolygonPocket { tools: Some(ts), .. }
+                    | ClearncMillingOp::LevelRough { tools: Some(ts), .. }
+                    | ClearncMillingOp::PolygonProfile { tools: Some(ts), .. }
+                    | ClearncMillingOp::Slot { tools: Some(ts), .. }
+                        if ts.len() >= 2 =>
+                    {
+                        ts.iter()
+                            .filter_map(|k| plan.tools.iter().find(|t| t.key == *k))
+                            .any(|cand| {
+                                op_overlaps_stage_clamps(
+                                    op_ref,
+                                    Some(cand),
+                                    tool_dia.max(cand.dia_mm),
+                                    active_clamps,
+                                    setup.stock_size_mm,
+                                    setup.safety.retract_z_mm,
+                                )
+                            })
+                    }
+                    ClearncMillingOp::PolygonPocket { tools_auto: true, .. }
+                    | ClearncMillingOp::LevelRough { tools_auto: true, .. }
+                    | ClearncMillingOp::PolygonProfile { tools_auto: true, .. }
+                    | ClearncMillingOp::Slot { tools_auto: true, .. } => plan
+                        .tools
+                        .iter()
+                        .filter(|t| {
+                            t.clearnc_type != "face_mill"
+                                && t.dia_mm <= tool_dia.max(16.0)
+                                && t.holder_dia_mm.is_some()
+                        })
+                        .any(|cand| {
+                            op_overlaps_stage_clamps(
+                                op_ref,
+                                Some(cand),
+                                tool_dia.max(cand.dia_mm),
+                                active_clamps,
+                                setup.stock_size_mm,
+                                setup.safety.retract_z_mm,
+                            )
+                        }),
+                    ClearncMillingOp::Slot { entry: Some(e), .. } if e == "auto" => plan
+                        .tools
+                        .iter()
+                        .filter(|t| {
+                            matches!(t.clearnc_type.as_str(), "twist_drill" | "spot_drill")
+                                && t.dia_mm <= tool_dia.max(16.0)
+                                && t.holder_dia_mm.is_some()
+                        })
+                        .any(|cand| {
+                            op_overlaps_stage_clamps(
+                                op_ref,
+                                Some(cand),
+                                tool_dia.max(cand.dia_mm),
+                                active_clamps,
+                                setup.stock_size_mm,
+                                setup.safety.retract_z_mm,
+                            )
+                        }),
+                    ClearncMillingOp::CircleMill { dia_mm, .. } => plan
+                        .tools
+                        .iter()
+                        .filter(|t| {
+                            matches!(t.clearnc_type.as_str(), "twist_drill" | "spot_drill")
+                                && t.dia_mm <= *dia_mm
+                                && t.holder_dia_mm.is_some()
+                        })
+                        .any(|cand| {
+                            op_overlaps_stage_clamps(
+                                op_ref,
+                                Some(cand),
+                                *dia_mm,
+                                active_clamps,
+                                setup.stock_size_mm,
+                                setup.safety.retract_z_mm,
+                            )
+                        }),
+                    _ => false,
+                };
                 if !op_overlaps_stage_clamps(
                     op_ref,
                     tool_spec,
@@ -6441,7 +6573,8 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                     active_clamps,
                     setup.stock_size_mm,
                     setup.safety.retract_z_mm,
-                ) && !overlaps_s1_face_shadow
+                ) && !extra_tool_blocked
+                    && !overlaps_s1_face_shadow
                 {
                     ob.field("stages", expr::list(vec![expr::str(format!("Stage {stg}"))]));
                 } else if stg <= 1 && overlaps_s1_face_shadow {
@@ -8069,6 +8202,13 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                         .feed_mm_min(*feed_mm_min);
                                 }
                                 emit_coolant(ob, coolant);
+                                // A cutter without centre cutting edges cannot go straight down into the material.
+                                if tspec.is_some_and(|t| !t.center_cutting) {
+                                    ob.field(
+                                        "entry",
+                                        expr::ramp(crate::clearnc_sampled_paths::RAMP_ANGLE_DEG),
+                                    );
+                                }
                                 if let Some(ls) = leave_stock_mm.filter(|&v| v >= 0.0) {
                                     ob.field("leave_stock", expr::mm(round3(ls)));
                                 }
@@ -8279,19 +8419,39 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
                                 *feed_mm_min,
                                 clear_mm,
                             ) {
-                                if !s1_mvs.is_empty() {
+                                let stock_xy = [setup.stock_size_mm[0], setup.stock_size_mm[1]];
+                                let stock_top = if setup.z_zero.as_deref() == Some("stock_bottom") {
+                                    setup.stock_size_mm[2]
+                                } else {
+                                    0.0
+                                };
+                                let s1_final = if ss_tool_spec.is_some_and(|t| !t.center_cutting) {
+                                    crate::clearnc_sampled_paths::ramp_plunges(
+                                        &s1_mvs, ss_dia, stock_xy, stock_top,
+                                    )
+                                } else {
+                                    s1_mvs
+                                };
+                                let s2_final = if ss_tool_spec.is_some_and(|t| !t.center_cutting) {
+                                    crate::clearnc_sampled_paths::ramp_plunges(
+                                        &s2_mvs, ss_dia, stock_xy, stock_top,
+                                    )
+                                } else {
+                                    s2_mvs
+                                };
+                                if !s1_final.is_empty() {
                                     emit_sampled_step(
                                         sb,
                                         format!("S{n} - {label} (Stage 1)"),
-                                        &s1_mvs,
+                                        &s1_final,
                                         Some(1),
                                     );
                                 }
-                                if !s2_mvs.is_empty() {
+                                if !s2_final.is_empty() {
                                     emit_sampled_step(
                                         sb,
                                         format!("S{n} - {label} (Stage 2)"),
-                                        &s2_mvs,
+                                        &s2_final,
                                         Some(2),
                                     );
                                 }
@@ -12029,76 +12189,117 @@ fn refine_pocket_cutters_and_tool_reaches(
     state: &Value,
     material: &str,
     overall_stock: [f64; 3],
+    planned_pocket_moves: &HashMap<(usize, usize), (String, Vec<ClearncSampledMove>)>,
 ) {
     let crib_mills = collect_owned_crib_mills(state);
     let (crib_drills, _) = collect_owned_crib_drills(state);
     let ld_thresh = material_stickout_ld_threshold(material);
 
-    // 1. Open-pocket & closed-pocket cutter span auto-step-down (`CNC-M10`)
+    // 1. Open-pocket & closed-pocket cutter span auto-step-down (`CNC-M10`), with last-resort
+    //    fallback to the checked planned sampled path if no smaller fitting crib cutter exists.
     for setup in setups.iter_mut() {
         if setup.is_soft_jaw_setup {
             continue;
         }
+        let setup_idx = setup.index;
         let oriented_stock = oriented_setup_stock_size_mm(overall_stock, setup);
+        let stock_xy = [oriented_stock[0], oriented_stock[1]];
+        let mut pocket_ordinal = 0usize;
         for op in setup.operations.iter_mut() {
-            let (tool_key_mut, contour_ref, open_sides_opt, z_start, z_end, step_down_mut, step_over_mut, strategy_mut) =
-                match op {
-                    ClearncMillingOp::PolygonPocket {
-                        tool,
-                        contour,
-                        open_sides,
-                        z_start,
-                        z_end,
-                        step_down_mm,
-                        step_over_mm,
-                        strategy,
-                        tools_auto,
-                        tools: mt_tools,
+            let is_tracked_pocket = matches!(
+                op,
+                ClearncMillingOp::PolygonPocket { .. }
+                    | ClearncMillingOp::LevelRough {
+                        boundary: Some(_),
                         ..
-                    } if !*tools_auto && mt_tools.as_ref().is_none_or(|v| v.len() < 2) => (
-                        tool,
-                        contour.as_slice(),
-                        open_sides.as_deref(),
-                        *z_start,
-                        *z_end,
-                        step_down_mm,
-                        step_over_mm,
-                        strategy,
-                    ),
-                    ClearncMillingOp::LevelRough {
-                        tool,
-                        boundary: Some(contour),
-                        open_sides,
-                        z_start,
-                        z_end,
-                        step_down_mm,
-                        step_over_mm,
-                        strategy,
-                        tools_auto,
-                        tools: mt_tools,
-                        ..
-                    } if !*tools_auto && mt_tools.as_ref().is_none_or(|v| v.len() < 2) => (
-                        tool,
-                        contour.as_slice(),
-                        open_sides.as_deref(),
-                        *z_start,
-                        *z_end,
-                        step_down_mm,
-                        step_over_mm,
-                        strategy,
-                    ),
-                    _ => continue,
-                };
+                    }
+            );
+            let cur_ordinal = pocket_ordinal;
+            if is_tracked_pocket {
+                pocket_ordinal += 1;
+            }
+            let (
+                tool_key_str,
+                contour_clone,
+                islands_clone,
+                open_sides_clone,
+                z_start,
+                z_end,
+                rpm,
+                feed_mm_min,
+                coolant_clone,
+            ) = match op {
+                ClearncMillingOp::PolygonPocket {
+                    tool,
+                    contour,
+                    islands,
+                    open_sides,
+                    z_start,
+                    z_end,
+                    rpm,
+                    feed_mm_min,
+                    coolant,
+                    tools_auto,
+                    tools: mt_tools,
+                    ..
+                } if !*tools_auto && mt_tools.as_ref().is_none_or(|v| v.len() < 2) => (
+                    tool.clone(),
+                    contour.clone(),
+                    islands.clone(),
+                    open_sides.clone(),
+                    *z_start,
+                    *z_end,
+                    *rpm,
+                    *feed_mm_min,
+                    coolant.clone(),
+                ),
+                ClearncMillingOp::LevelRough {
+                    tool,
+                    boundary: Some(contour),
+                    islands,
+                    open_sides,
+                    z_start,
+                    z_end,
+                    rpm,
+                    feed_mm_min,
+                    coolant,
+                    tools_auto,
+                    tools: mt_tools,
+                    ..
+                } if !*tools_auto && mt_tools.as_ref().is_none_or(|v| v.len() < 2) => (
+                    tool.clone(),
+                    contour.clone(),
+                    islands.clone(),
+                    open_sides.clone(),
+                    *z_start,
+                    *z_end,
+                    *rpm,
+                    *feed_mm_min,
+                    coolant.clone(),
+                ),
+                _ => continue,
+            };
 
-            let Some(min_span) = pocket_effective_min_span_mm(contour_ref, open_sides_opt, oriented_stock) else {
+            let Some(cur_tool) = tools.iter().find(|t| t.key == tool_key_str) else {
                 continue;
             };
-            let Some(cur_tool) = tools.iter().find(|t| t.key == *tool_key_mut) else {
-                continue;
-            };
-            if cur_tool.dia_mm < min_span - 0.02 {
+            let min_span_opt = pocket_effective_min_span_mm(
+                &contour_clone,
+                open_sides_clone.as_deref(),
+                oriented_stock,
+            );
+            let fits_walls = crate::clearnc_sampled_paths::cutter_fits(
+                &contour_clone,
+                &islands_clone,
+                cur_tool.dia_mm,
+                open_sides_clone.as_deref(),
+                stock_xy,
+            );
+            let span_too_narrow = min_span_opt.is_some_and(|ms| cur_tool.dia_mm >= ms - 0.02);
+            if !span_too_narrow && fits_walls {
                 continue;
             }
+            let min_span = min_span_opt.unwrap_or(cur_tool.dia_mm);
 
             let cut_depth = (z_start - z_end).abs().max(0.1);
             let total_immersion = (-z_end).max(cut_depth);
@@ -12106,7 +12307,18 @@ fn refine_pocket_cutters_and_tool_reaches(
 
             // Score candidate: (reach_and_flute_ok, comfortable_clearance, dia_q, stub_bonus, already_loaded)
             let score_candidate = |dia: f64, flute: f64, reach: f64, neck: Option<f64>, loaded: u8| -> Option<(u8, u8, i64, i64, u8)> {
-                if dia >= min_span - 0.02 || dia < 0.5 {
+                if (span_too_narrow && dia >= min_span - 0.02) || dia < 0.5 {
+                    return None;
+                }
+                if !fits_walls
+                    && !crate::clearnc_sampled_paths::cutter_fits(
+                        &contour_clone,
+                        &islands_clone,
+                        dia,
+                        open_sides_clone.as_deref(),
+                        stock_xy,
+                    )
+                {
                     return None;
                 }
                 let relieved = tool_has_relieved_neck(dia, neck);
@@ -12172,6 +12384,23 @@ fn refine_pocket_cutters_and_tool_reaches(
                     let k = ensure_crib_mill_in_tools(c, tools, tool_offsets);
                     (k, c.dia_mm, c.flute_len_mm)
                 };
+                let (tool_key_mut, step_down_mut, step_over_mut, strategy_mut) = match op {
+                    ClearncMillingOp::PolygonPocket {
+                        tool,
+                        step_down_mm,
+                        step_over_mm,
+                        strategy,
+                        ..
+                    }
+                    | ClearncMillingOp::LevelRough {
+                        tool,
+                        step_down_mm,
+                        step_over_mm,
+                        strategy,
+                        ..
+                    } => (tool, step_down_mm, step_over_mm, strategy),
+                    _ => unreachable!(),
+                };
                 *tool_key_mut = new_key;
                 *step_over_mut = step_over_mut.min(round3((new_dia * 0.50).max(0.25)));
                 let max_sd = if cut_depth > new_flute + 1e-3 {
@@ -12186,6 +12415,22 @@ fn refine_pocket_cutters_and_tool_reaches(
                     && min_span < new_dia * 2.0
                 {
                     *strategy_mut = None;
+                }
+            } else if !fits_walls {
+                // No smaller fitting crib cutter exists: keep the checked planned path verbatim
+                // rather than letting a native cycle run through walls that are narrower than the tool.
+                if let Some((label, moves)) = planned_pocket_moves.get(&(setup_idx, cur_ordinal)) {
+                    let z_max = round4(z_start.min(z_end + cur_tool.reach_mm)).max(z_end);
+                    *op = ClearncMillingOp::SampledSurface {
+                        label: label.clone(),
+                        tool: tool_key_str,
+                        rpm,
+                        feed_mm_min,
+                        z_min: z_end,
+                        z_max,
+                        moves: moves.clone(),
+                        coolant: coolant_clone,
+                    };
                 }
             }
         }
@@ -19868,6 +20113,21 @@ mod tests {
             "Fix A / C2 ClearNC compile failed: validation={} replay={:?}\nsrc=\n{src}",
             outcome.validation, outcome.replay
         );
+
+        // A native `level_rough` ramps in only with a cutter that has no centre cutting edges.
+        let mut rough = plan.clone();
+        rough.setups[1].operations = vec![serde_json::from_value(json!({
+            "kind": "level_rough", "tool": rough.tools[0].key, "rpm": 2000, "feed_mm_min": 600.0,
+            "z_start": 0.0, "z_end": -4.0, "step_down_mm": 1.0, "step_over_mm": 8.0
+        }))
+        .expect("level_rough")];
+        for center_cutting in [true, false] {
+            rough.tools[0].center_cutting = center_cutting;
+            let src = render_milling_clearnc(&rough);
+            let at = src.find("level_rough {").expect("native level_rough");
+            let op = &src[at..at + src[at..].find("\n    }").unwrap_or(src.len() - at)];
+            assert_eq!(op.contains("entry: ramp"), !center_cutting, "{op}");
+        }
     }
 
     #[test]
