@@ -23,10 +23,15 @@ pub type V3 = [f64; 3];
 pub type Tri = [V3; 3];
 
 pub const SAMPLE_MM: f64 = 0.5;
-pub const REFINE_MM: f64 = 0.002;
+pub const REFINE_MM: f64 = 0.005;
 pub const LEAVE_MM: f64 = 0.005;
 pub const REFINE_LEVELS: usize = 7;
-pub const SIMPLIFY_MM: f64 = 0.0005;
+pub const SIMPLIFY_MM: f64 = 0.005;
+pub const RULED_ASPECT_MIN: f64 = 2.5;
+pub const RULED_NORMAL_MAX: f64 = 0.05;
+pub const RULED_Z_SPREAD_MAX: f64 = 0.25;
+pub const RULED_SLICE_FRACTIONS: [f64; 7] = [0.10, 0.25, 0.40, 0.50, 0.60, 0.75, 0.90];
+pub const RULED_CROSS_REFINE_LEVELS: usize = 12;
 pub const SEMI_STOCK_MM: f64 = 0.2;
 pub const SEMI_STEP_RATIO: f64 = 2.0;
 pub const GRID_MM: f64 = 2.0;
@@ -985,12 +990,16 @@ fn refined_with_masks(
         for (k, i) in todo.iter().enumerate() {
             let chord = (heights[*i] + heights[i + 1]) / 2.0;
             let finite = found[k].is_finite() && chord.is_finite();
-            let gap = if finite { found[k] - chord } else { 0.0 };
+            let d = [points[i + 1][0] - points[*i][0], points[i + 1][1] - points[*i][1]];
+            let dxy = norm2(&d);
+            let dz = if finite { heights[i + 1] - heights[*i] } else { 0.0 };
+            let seg3 = (dxy * dxy + dz * dz).sqrt();
+            let cos_slope = if seg3 > 1e-12 { dxy / seg3 } else { 1.0 };
+            let gap = if finite { (found[k] - chord) * cos_slope } else { 0.0 };
             let mut s = finite && (gap > REFINE_MM || gap < -LEAVE_MM);
             // A segment with one end in no contact: its middle shows where the contact ends.
             s = s || (heights[*i].is_finite() != heights[i + 1].is_finite());
-            let d = [points[i + 1][0] - points[*i][0], points[i + 1][1] - points[*i][1]];
-            s = s && norm2(&d) > 1e-3;
+            s = s && dxy > 1e-3;
             split.push(s);
         }
         if !split.iter().any(|x| *x) {
@@ -1053,6 +1062,7 @@ pub fn simplified(points: &[V3]) -> Vec<V3> {
     if points.len() <= 2 {
         return points.to_vec();
     }
+    let tol2 = SIMPLIFY_MM * SIMPLIFY_MM;
     let mut keep = vec![0usize];
     let mut anchor = 0usize;
     while anchor < points.len() - 1 {
@@ -1061,20 +1071,20 @@ pub fn simplified(points: &[V3]) -> Vec<V3> {
         while probe < points.len() {
             let (a, b) = (points[anchor], points[probe]);
             let span = &points[anchor + 1..probe];
-            let length = sc_np::norm(&[b[0] - a[0], b[1] - a[1]]);
-            if length <= 1e-12 {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            if len2 <= 1e-24 {
                 break;
             }
             let off_chord = span.iter().any(|s| {
-                let share = norm2(&[s[0] - a[0], s[1] - a[1]]) / length;
-                (a[2] + share * (b[2] - a[2]) - s[2]).abs() > SIMPLIFY_MM
+                let as_ = [s[0] - a[0], s[1] - a[1], s[2] - a[2]];
+                let t = ((as_[0] * ab[0] + as_[1] * ab[1] + as_[2] * ab[2]) / len2).clamp(0.0, 1.0);
+                let dx = as_[0] - t * ab[0];
+                let dy = as_[1] - t * ab[1];
+                let dz = as_[2] - t * ab[2];
+                dx * dx + dy * dy + dz * dz > tol2
             });
-            let off_line = || {
-                span.iter().any(|s| {
-                    ((b[0] - a[0]) * (s[1] - a[1]) - (b[1] - a[1]) * (s[0] - a[0])).abs() / length > SIMPLIFY_MM
-                })
-            };
-            if off_chord || off_line() {
+            if off_chord {
                 break;
             }
             end = probe;
@@ -1104,6 +1114,380 @@ pub fn runs(mask: &[bool]) -> Vec<(usize, usize)> {
     found
 }
 
+/// Detect whether the triangles selected by `mask` form an elongated 1D-extruded / ruled surface
+/// along X (`0`) or Y (`1`). Returns `Some((ruling_axis, ruling_min, ruling_max))` when the 2D
+/// aspect ratio is at least `RULED_ASPECT_MIN` and the area-weighted normal component along the
+/// long axis is at most `RULED_NORMAL_MAX`.
+pub fn ruled_axis(surface: &DropSurface, mask: &[bool]) -> Option<(usize, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut sum_nx = 0.0;
+    let mut sum_ny = 0.0;
+    let mut sum_area2 = 0.0;
+    let mut count = 0usize;
+    for (t, m) in surface.tri.iter().zip(mask) {
+        if !*m {
+            continue;
+        }
+        count += 1;
+        for p in t {
+            min_x = npmin(min_x, p[0]);
+            max_x = npmax(max_x, p[0]);
+            min_y = npmin(min_y, p[1]);
+            max_y = npmax(max_y, p[1]);
+        }
+        let a = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+        let b = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+        let cx = (a[1] * b[2] - a[2] * b[1]).abs();
+        let cy = (a[2] * b[0] - a[0] * b[2]).abs();
+        let cz = (a[0] * b[1] - a[1] * b[0]).abs();
+        sum_nx += cx;
+        sum_ny += cy;
+        sum_area2 += (cx * cx + cy * cy + cz * cz).sqrt();
+    }
+    if count == 0 || sum_area2 <= 1e-12 {
+        return None;
+    }
+    let dx = max_x - min_x;
+    let dy = max_y - min_y;
+    let (ruling, span_long, span_short, n_long, r_lo, r_hi) = if dx >= dy {
+        (0usize, dx, dy, sum_nx, min_x, max_x)
+    } else {
+        (1usize, dy, dx, sum_ny, min_y, max_y)
+    };
+    if span_long <= 1e-3 || span_long < RULED_ASPECT_MIN * span_short.max(1e-6) {
+        return None;
+    }
+    if n_long > RULED_NORMAL_MAX * sum_area2 {
+        return None;
+    }
+    Some((ruling, r_lo, r_hi))
+}
+
+/// Build 3D arc-length-spaced longitudinal lines along the ruling axis for a verified 1D-extruded
+/// region component. Returns `Ok(None)` if the region is not cross-section invariant or if
+/// longitudinal passes would not reduce row count relative to cross-rastering.
+fn ruled_longitudinal_lines(
+    surface: &DropSurface,
+    part: &Geometry,
+    step: f64,
+    radius: f64,
+    target: &[bool],
+    cm: &[bool],
+    em: &[bool],
+    part_mask: &[bool],
+) -> ScResult<Option<Vec<Vec<Vec<V2>>>>> {
+    let (ruling, tri_r_lo, tri_r_hi) = match ruled_axis(surface, part_mask) {
+        Some(found) => found,
+        None => return Ok(None),
+    };
+    if tri_r_hi - tri_r_lo < 2.0 * step || step <= 1e-9 {
+        return Ok(None);
+    }
+    let (x0, y0, x1, y1) = part.bounds()?;
+    let across = 1 - ruling;
+    let (across_lo, across_hi) = if across == 0 { (x0, x1) } else { (y0, y1) };
+    let (ruling_lo, ruling_hi) = if ruling == 0 { (x0, x1) } else { (y0, y1) };
+    if across_hi - across_lo <= 1e-9 || ruling_hi - ruling_lo <= 1e-9 {
+        return Ok(None);
+    }
+    let cross_count = 1usize.max(ceil_i((ruling_hi - ruling_lo) / step - 1e-9) as usize);
+
+    // Sample K interior cross-sections strictly inside the target triangles' ruling extent
+    // (avoiding buffered end caps) to verify cross-section invariance and capture exact 3D profile.
+    let k_slices = RULED_SLICE_FRACTIONS.len();
+    let slice_vs: Vec<f64> =
+        RULED_SLICE_FRACTIONS.iter().map(|&f| tri_r_lo + f * (tri_r_hi - tri_r_lo)).collect();
+
+    let init_spacing = SAMPLE_MM.min(0.5 * step).max(0.05);
+    let init_n = 2usize.max(ceil_i((across_hi - across_lo) / init_spacing - 1e-9) as usize);
+    let mut us: Vec<f64> =
+        (0..=init_n).map(|i| across_lo + (across_hi - across_lo) * (i as f64) / (init_n as f64)).collect();
+
+    let make_pt = |u: f64, v: f64| -> V2 { if across == 0 { [u, v] } else { [v, u] } };
+    let eval_slices = |coords: &[f64]| -> (Vec<Vec<f64>>, Vec<Vec<bool>>) {
+        let mut pts = Vec::with_capacity(k_slices * coords.len());
+        for &v in &slice_vs {
+            for &u in coords {
+                pts.push(make_pt(u, v));
+            }
+        }
+        let (h_all, o_all) = surface.drop_with_masks(&pts, radius, Some(target), Some(cm), Some(em), true);
+        let mut heights = Vec::with_capacity(k_slices);
+        let mut mines = Vec::with_capacity(k_slices);
+        let m = coords.len();
+        for k in 0..k_slices {
+            let base = k * m;
+            let hs = h_all[base..base + m].to_vec();
+            let ms: Vec<bool> = o_all[base..base + m]
+                .iter()
+                .zip(&hs)
+                .map(|(o, h)| o.is_finite() && *o >= h - OWN_MM)
+                .collect();
+            heights.push(hs);
+            mines.push(ms);
+        }
+        (heights, mines)
+    };
+
+    let (mut heights, mut mines) = eval_slices(&us);
+    let ds_limit = (0.25 * step).min(0.25).max(0.02);
+    let tol_refine = REFINE_MM.min(LEAVE_MM);
+    let mut fresh = vec![true; us.len().saturating_sub(1)];
+
+    for _ in 0..RULED_CROSS_REFINE_LEVELS {
+        if us.len() < 2 || us.len() >= 4096 || !fresh.iter().any(|&x| x) {
+            break;
+        }
+        let todo: Vec<usize> = (0..fresh.len()).filter(|&i| fresh[i] && (us[i + 1] - us[i]) > 1e-4).collect();
+        if todo.is_empty() {
+            break;
+        }
+        let mids: Vec<f64> = todo.iter().map(|&i| 0.5 * (us[i] + us[i + 1])).collect();
+        let (mid_h, mid_m) = eval_slices(&mids);
+
+        let mut split = Vec::with_capacity(todo.len());
+        for (idx, &i) in todo.iter().enumerate() {
+            let du = us[i + 1] - us[i];
+            let mut need = false;
+            for k in 0..k_slices {
+                let m0 = mines[k][i];
+                let m1 = mines[k][i + 1];
+                let mm = mid_m[k][idx];
+                if m0 != m1 || m0 != mm {
+                    need = true;
+                    break;
+                }
+                if !m0 && !m1 && !mm {
+                    continue;
+                }
+                let h0 = heights[k][i];
+                let h1 = heights[k][i + 1];
+                let hm = mid_h[k][idx];
+                if h0.is_finite() != h1.is_finite() || !hm.is_finite() {
+                    need = true;
+                    break;
+                }
+                if h0.is_finite() && h1.is_finite() {
+                    let dz = h1 - h0;
+                    let seg3 = (du * du + dz * dz).sqrt();
+                    if seg3 > ds_limit {
+                        need = true;
+                        break;
+                    }
+                    let cos_slope = if seg3 > 1e-12 { du / seg3 } else { 1.0 };
+                    let gap = ((hm - 0.5 * (h0 + h1)) * cos_slope).abs();
+                    if gap > tol_refine {
+                        need = true;
+                        break;
+                    }
+                }
+            }
+            split.push(need);
+        }
+        if !split.iter().any(|&x| x) {
+            break;
+        }
+
+        let at: Vec<usize> = todo.iter().zip(&split).filter(|(_, &s)| s).map(|(&i, _)| i + 1).collect();
+        let vals: Vec<usize> = (0..todo.len()).filter(|&idx| split[idx]).collect();
+        let new_len = us.len() + at.len();
+        let mut new_us = Vec::with_capacity(new_len);
+        let mut new_h: Vec<Vec<f64>> = (0..k_slices).map(|_| Vec::with_capacity(new_len)).collect();
+        let mut new_m: Vec<Vec<bool>> = (0..k_slices).map(|_| Vec::with_capacity(new_len)).collect();
+        let mut next = 0usize;
+        for index in 0..us.len() {
+            if next < at.len() && at[next] == index {
+                let idx = vals[next];
+                new_us.push(mids[idx]);
+                for k in 0..k_slices {
+                    new_h[k].push(mid_h[k][idx]);
+                    new_m[k].push(mid_m[k][idx]);
+                }
+                next += 1;
+            }
+            new_us.push(us[index]);
+            for k in 0..k_slices {
+                new_h[k].push(heights[k][index]);
+                new_m[k].push(mines[k][index]);
+            }
+        }
+        us = new_us;
+        heights = new_h;
+        mines = new_m;
+
+        let mut marks = vec![false; us.len() - 1];
+        for (n, &a) in at.iter().enumerate() {
+            let pos = a + n;
+            marks[pos - 1] = true;
+            marks[pos] = true;
+        }
+        fresh = marks;
+    }
+
+    // Verify cross-section invariance across the K slices (rejects cones, tapers, twisted/freeform faces).
+    let active_slices = (0..k_slices).filter(|&k| mines[k].iter().any(|&m| m)).count();
+    if active_slices < 2 {
+        return Ok(None);
+    }
+    let n_u = us.len();
+    for j in 0..n_u {
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        let mut hits = 0usize;
+        let mut slope_cos_min = 1.0_f64;
+        for k in 0..k_slices {
+            if mines[k][j] && heights[k][j].is_finite() {
+                let z = heights[k][j];
+                z_min = npmin(z_min, z);
+                z_max = npmax(z_max, z);
+                hits += 1;
+                // Local cos(slope) from adjacent finite samples on slice k so normal offset is measured.
+                let mut best_c = 1.0_f64;
+                if j > 0 && heights[k][j - 1].is_finite() {
+                    let du = us[j] - us[j - 1];
+                    let dz = z - heights[k][j - 1];
+                    let s3 = (du * du + dz * dz).sqrt();
+                    if s3 > 1e-12 {
+                        best_c = best_c.min(du / s3);
+                    }
+                }
+                if j + 1 < n_u && heights[k][j + 1].is_finite() {
+                    let du = us[j + 1] - us[j];
+                    let dz = heights[k][j + 1] - z;
+                    let s3 = (du * du + dz * dz).sqrt();
+                    if s3 > 1e-12 {
+                        best_c = best_c.min(du / s3);
+                    }
+                }
+                slope_cos_min = slope_cos_min.min(best_c);
+            }
+        }
+        if hits >= 2 {
+            let spread_perp = (z_max - z_min) * slope_cos_min;
+            if spread_perp > RULED_Z_SPREAD_MAX {
+                return Ok(None);
+            }
+        }
+    }
+
+    // Build 3D arc-length-spaced cross-section coordinates across all target runs,
+    // including concave-curvature compensation so concave fillets also maintain uniform scallop height.
+    let any_mine: Vec<bool> = (0..n_u).map(|j| (0..k_slices).any(|k| mines[k][j])).collect();
+    let mut pass_us: Vec<f64> = Vec::new();
+    for (first, end) in runs(&any_mine) {
+        let len = end - first;
+        if len == 0 {
+            continue;
+        }
+        if len == 1 {
+            pass_us.push(us[first]);
+            continue;
+        }
+        let mut cum_s = vec![0.0_f64; len];
+        let mut prev_alpha: Vec<Option<f64>> = vec![None; k_slices];
+        for off in 0..(len - 1) {
+            let j = first + off;
+            let du = us[j + 1] - us[j];
+            let mut seg_ds = du;
+            for k in 0..k_slices {
+                if mines[k][j] && mines[k][j + 1] && heights[k][j].is_finite() && heights[k][j + 1].is_finite() {
+                    let dz = heights[k][j + 1] - heights[k][j];
+                    let ds_c = (du * du + dz * dz).sqrt();
+                    let alpha = dz.atan2(du);
+                    let ds_eff = match prev_alpha[k] {
+                        Some(pa) if alpha > pa => {
+                            // Concave upward curvature (z'' > 0): ds_surf = ds_c + R * d_alpha,
+                            // scallop height is governed by geometric mean sqrt(ds_c * ds_surf).
+                            let d_alpha = (alpha - pa).min(std::f64::consts::FRAC_PI_2);
+                            (ds_c * (ds_c + radius * d_alpha)).sqrt()
+                        }
+                        _ => ds_c,
+                    };
+                    prev_alpha[k] = Some(alpha);
+                    if ds_eff > seg_ds {
+                        seg_ds = ds_eff;
+                    }
+                } else {
+                    prev_alpha[k] = None;
+                }
+            }
+            cum_s[off + 1] = cum_s[off] + seg_ds;
+        }
+
+        let total_s = cum_s[len - 1];
+        if total_s <= 1e-9 {
+            pass_us.push(us[first]);
+            continue;
+        }
+        // Tiny 0.01 mm 3D arc-length inset at boundaries bordering !any_mine avoids OWN_MM seam chatter
+        // while adding < 0.01 mm worst-case boundary gap (<< LEFT_MM = 0.05 mm).
+        let inset_lo = if first > 0 { 0.01_f64.min(0.1 * total_s) } else { 0.0 };
+        let inset_hi = if end < n_u { 0.01_f64.min(0.1 * total_s) } else { 0.0 };
+        let s_start = inset_lo;
+        let s_end = (total_s - inset_hi).max(s_start);
+        let s_span = s_end - s_start;
+        let count = if s_span <= 1e-9 {
+            0usize
+        } else {
+            1usize.max(ceil_i(s_span / step - 1e-9) as usize)
+        };
+        let interp_u = |target_s: f64| -> f64 {
+            let pos = cum_s.partition_point(|&s| s < target_s);
+            if pos == 0 {
+                us[first]
+            } else if pos >= len {
+                us[end - 1]
+            } else {
+                let s0 = cum_s[pos - 1];
+                let s1 = cum_s[pos];
+                let frac = if (s1 - s0) > 1e-12 { (target_s - s0) / (s1 - s0) } else { 0.0 };
+                us[first + pos - 1] + frac * (us[first + pos] - us[first + pos - 1])
+            }
+        };
+        for m in 0..=count {
+            let target_s = if count == 0 { s_start } else { s_start + s_span * (m as f64) / (count as f64) };
+            pass_us.push(interp_u(target_s));
+        }
+    }
+
+    if pass_us.is_empty() || pass_us.len() >= cross_count {
+        return Ok(None);
+    }
+
+    let (first_r, last_r) = (ruling_lo - 1.0, ruling_hi + 1.0);
+    let build_row = |at: f64| -> ScResult<Vec<Vec<V2>>> {
+        let line = Geometry::line_string(&if ruling == 0 {
+            [(first_r, at), (last_r, at)]
+        } else {
+            [(at, first_r), (at, last_r)]
+        })?;
+        let found = part.intersection(&line)?;
+        let mut pieces: Vec<Vec<V2>> = Vec::new();
+        for piece in parts_of(&found)? {
+            if piece.geom_type() != "LineString" || piece.length()? <= 1e-6 {
+                continue;
+            }
+            let mut coords: Vec<V2> = piece.coords()?.into_iter().map(|(x, y)| [x, y]).collect();
+            if coords[coords.len() - 1][ruling] < coords[0][ruling] {
+                coords.reverse();
+            }
+            pieces.push(coords);
+        }
+        pieces.sort_by(|a, b| PyFloat(a[0][ruling]).cmp(&PyFloat(b[0][ruling])));
+        Ok(pieces)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if pass_us.len() >= 16 {
+        let rows: ScResult<Vec<Vec<Vec<V2>>>> = pass_us.par_iter().map(|&at| build_row(at)).collect();
+        return Ok(Some(rows?));
+    }
+    let rows: ScResult<Vec<Vec<Vec<V2>>>> = pass_us.iter().map(|&at| build_row(at)).collect();
+    Ok(Some(rows?))
+}
+
 // py: backend/app/services/milling_ball_path.py::surface_rows @ 116b044177f1
 pub fn surface_rows(
     surface: &DropSurface,
@@ -1113,8 +1497,7 @@ pub fn surface_rows(
     radius: f64,
     target: &[bool],
 ) -> ScResult<Vec<Vec<V3>>> {
-    let rows = row_lines(region, along, step)?;
-    if rows.is_empty() {
+    if region.is_empty()? {
         return Ok(Vec::new());
     }
     let (corner_mask, edge_mask) = surface.target_masks_arc(target);
@@ -1148,17 +1531,55 @@ pub fn surface_rows(
         }
         found
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let per_row: Vec<Vec<Vec<V3>>> = if rows.len() >= 4 {
-        rows.par_iter().enumerate().map(eval_row).collect()
+
+    let region_parts = parts_of(region)?;
+    let poly_parts: Vec<Geometry> = region_parts
+        .into_iter()
+        .filter(|g| matches!(g.geom_type(), "Polygon" | "MultiPolygon"))
+        .collect();
+    let components: Vec<&Geometry> = if poly_parts.is_empty() {
+        vec![region]
     } else {
-        rows.iter().enumerate().map(eval_row).collect()
+        poly_parts.iter().collect()
     };
-    #[cfg(target_arch = "wasm32")]
-    let per_row: Vec<Vec<Vec<V3>>> = rows.iter().enumerate().map(eval_row).collect();
+
     let mut pieces = Vec::new();
-    for found in per_row {
-        pieces.extend(found);
+    for part in &components {
+        let local_mask_storage: Option<Vec<bool>> = if components.len() > 1 {
+            let (bx0, by0, bx1, by1) = part.bounds()?;
+            Some(
+                (0..target.len())
+                    .map(|i| {
+                        target[i]
+                            && surface.hi[i][0] >= bx0
+                            && surface.lo[i][0] <= bx1
+                            && surface.hi[i][1] >= by0
+                            && surface.lo[i][1] <= by1
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let part_mask: &[bool] = local_mask_storage.as_deref().unwrap_or(target);
+        let rows = match ruled_longitudinal_lines(surface, part, step, radius, target, cm, em, part_mask)? {
+            Some(longitudinal) => longitudinal,
+            None => row_lines(part, along, step)?,
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let per_row: Vec<Vec<Vec<V3>>> = if rows.len() >= 4 {
+            rows.par_iter().enumerate().map(eval_row).collect()
+        } else {
+            rows.iter().enumerate().map(eval_row).collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let per_row: Vec<Vec<Vec<V3>>> = rows.iter().enumerate().map(eval_row).collect();
+        for found in per_row {
+            pieces.extend(found);
+        }
     }
     Ok(pieces)
 }
@@ -1457,7 +1878,12 @@ pub fn link_points(surface: &DropSurface, a: &[f64], b: &[f64], radius: f64) -> 
     if n < 2 {
         return Some(vec![]);
     }
-    Some((1..n - 1).map(|i| [points[i][0], points[i][1], heights[i]]).collect())
+    let full: Vec<V3> = (0..n).map(|i| [points[i][0], points[i][1], heights[i]]).collect();
+    let simp = simplified(&full);
+    if simp.len() <= 2 {
+        return Some(vec![]);
+    }
+    Some(simp[1..simp.len() - 1].to_vec())
 }
 
 // py: backend/app/services/milling_ball_path.py::material_layers @ dd2b91d11c51
@@ -1697,4 +2123,438 @@ pub fn ball_coverage(points: &[V3], centres: &[V3], radius: f64) -> Vec<f64> {
         return points.par_iter().map(query_one).collect();
     }
     points.iter().map(query_one).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID_FRAME: [V3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    /// Build a triangulated grid surface `z = f(u, v)` for `(u, v)` in `[u0, u1] x [v0, v1]`.
+    fn grid_mesh<F: Fn(f64, f64) -> f64>(
+        u0: f64,
+        u1: f64,
+        nu: usize,
+        v0: f64,
+        v1: f64,
+        nv: usize,
+        z_fn: F,
+    ) -> (Vec<V3>, Vec<[usize; 3]>) {
+        let mut verts = Vec::with_capacity((nu + 1) * (nv + 1));
+        for j in 0..=nv {
+            let v = v0 + (v1 - v0) * (j as f64) / (nv as f64);
+            for i in 0..=nu {
+                let u = u0 + (u1 - u0) * (i as f64) / (nu as f64);
+                verts.push([u, v, z_fn(u, v)]);
+            }
+        }
+        let mut tris = Vec::with_capacity(2 * nu * nv);
+        let row = nu + 1;
+        for j in 0..nv {
+            for i in 0..nu {
+                let a = j * row + i;
+                let b = a + 1;
+                let c = a + row;
+                let d = c + 1;
+                tris.push([a, b, d]);
+                tris.push([a, d, c]);
+            }
+        }
+        (verts, tris)
+    }
+
+    /// Build a triangulated Y-extruded arch of radius `arch_r` spanning angles `[-max_deg, +max_deg]`
+    /// and length `[y0, y1]`, optionally with flat floor flanges at both sides.
+    fn extruded_arch_mesh(
+        arch_r: f64,
+        max_deg: f64,
+        n_arc: usize,
+        y0: f64,
+        y1: f64,
+        ny: usize,
+        along_x: bool,
+    ) -> (Vec<V3>, Vec<[usize; 3]>) {
+        let max_rad = max_deg.to_radians();
+        let mut verts = Vec::with_capacity((n_arc + 1) * (ny + 1));
+        for j in 0..=ny {
+            let long = y0 + (y1 - y0) * (j as f64) / (ny as f64);
+            for i in 0..=n_arc {
+                let theta = -max_rad + 2.0 * max_rad * (i as f64) / (n_arc as f64);
+                let across = arch_r * theta.sin();
+                let z = arch_r * theta.cos();
+                if along_x {
+                    verts.push([long, across, z]);
+                } else {
+                    verts.push([across, long, z]);
+                }
+            }
+        }
+        let mut tris = Vec::with_capacity(2 * n_arc * ny);
+        let row = n_arc + 1;
+        for j in 0..ny {
+            for i in 0..n_arc {
+                let a = j * row + i;
+                let b = a + 1;
+                let c = a + row;
+                let d = c + 1;
+                tris.push([a, b, d]);
+                tris.push([a, d, c]);
+            }
+        }
+        (verts, tris)
+    }
+
+    fn moves_from_pieces(pieces: &[Vec<V3>], radius: f64) -> Vec<Value> {
+        let mut moves = Vec::new();
+        for piece in pieces {
+            let simp = simplified(piece);
+            if simp.len() < 2 {
+                continue;
+            }
+            let s0 = simp[0];
+            moves.push(json!({"type": "rapid", "position": [s0[0], s0[1], 100.0]}));
+            moves.push(json!({"type": "plunge", "position": [s0[0], s0[1], s0[2] - radius]}));
+            for p in &simp[1..] {
+                moves.push(json!({"type": "feed", "position": [p[0], p[1], p[2] - radius]}));
+            }
+            let sl = simp[simp.len() - 1];
+            moves.push(json!({"type": "retract", "position": [sl[0], sl[1], 100.0]}));
+        }
+        moves
+    }
+
+    fn sample_mesh_points(verts: &[V3], tris: &[[usize; 3]]) -> Vec<V3> {
+        let mut pts = Vec::with_capacity(tris.len() * 4);
+        for t in tris {
+            let (a, b, c) = (verts[t[0]], verts[t[1]], verts[t[2]]);
+            pts.push(a);
+            pts.push(b);
+            pts.push(c);
+            pts.push([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]);
+        }
+        pts
+    }
+
+    fn point_to_polyline_dist(p: V3, poly: &[V3]) -> f64 {
+        let mut best = f64::INFINITY;
+        for seg in poly.windows(2) {
+            let (a, b) = (seg[0], seg[1]);
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            let t = if len2 > 1e-24 {
+                ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = norm3(&[ap[0] - t * ab[0], ap[1] - t * ab[1], ap[2] - t * ab[2]]);
+            if d < best {
+                best = d;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn chordal_simplification_compacts_smooth_3d_arc_within_tolerance() {
+        // Dense 180-point semicircular ball-center arc (R_eff = 21.44 mm, slopes up to 87 deg).
+        let r_eff = 21.44;
+        let max_rad = 87.0_f64.to_radians();
+        let n = 400usize;
+        let dense: Vec<V3> = (0..=n)
+            .map(|i| {
+                let th = -max_rad + 2.0 * max_rad * (i as f64) / (n as f64);
+                [r_eff * th.sin(), 0.0, r_eff * th.cos()]
+            })
+            .collect();
+        let simp = simplified(&dense);
+        // With SIMPLIFY_MM = 0.005 mm on R=21.44 mm, chord length ~ 2*sqrt(2*21.44*0.005) ~ 0.93 mm
+        // across ~65 mm arc length -> ~70 segments vs 400 dense points (and vs ~230 at 0.0005 mm).
+        assert!(
+            simp.len() <= 90,
+            "expected <= 90 simplified points at 5um 3D tolerance, got {}",
+            simp.len()
+        );
+        let max_err = dense.iter().map(|&p| point_to_polyline_dist(p, &simp)).fold(0.0_f64, f64::max);
+        assert!(
+            max_err <= SIMPLIFY_MM + 1e-9,
+            "max 3D chordal error {max_err:.6} exceeded SIMPLIFY_MM ({SIMPLIFY_MM})"
+        );
+    }
+
+    #[test]
+    fn ruled_axis_detects_extruded_and_rejects_non_ruled() {
+        // Y-extruded arch: 22.8 mm wide x 200 mm long.
+        let (v_y, t_y) = extruded_arch_mesh(11.44, 87.0, 48, -100.0, 100.0, 20, false);
+        let s_y = DropSurface::__init__(&v_y, &t_y, &ID_FRAME);
+        let m_y = vec![true; t_y.len()];
+        let r_y = ruled_axis(&s_y, &m_y);
+        assert_eq!(r_y.map(|x| x.0), Some(1), "Y-extruded arch should detect ruling axis Y (1)");
+
+        // X-extruded arch: 200 mm long x 22.8 mm wide.
+        let (v_x, t_x) = extruded_arch_mesh(11.44, 87.0, 48, -100.0, 100.0, 20, true);
+        let s_x = DropSurface::__init__(&v_x, &t_x, &ID_FRAME);
+        let m_x = vec![true; t_x.len()];
+        let r_x = ruled_axis(&s_x, &m_x);
+        assert_eq!(r_x.map(|x| x.0), Some(0), "X-extruded arch should detect ruling axis X (0)");
+
+        // Non-ruled spherical dome (1:1 aspect ratio).
+        let (v_d, t_d) = grid_mesh(-15.0, 15.0, 24, -15.0, 15.0, 24, |x, y| {
+            let r2 = x * x + y * y;
+            (900.0 - r2).max(0.0).sqrt()
+        });
+        let s_d = DropSurface::__init__(&v_d, &t_d, &ID_FRAME);
+        assert!(ruled_axis(&s_d, &vec![true; t_d.len()]).is_none(), "dome must not be classified as ruled");
+
+        // Elongated wavy surface along Y (high |ny| -> non-ruled).
+        let (v_w, t_w) = grid_mesh(-10.0, 10.0, 12, -100.0, 100.0, 80, |x, y| {
+            10.0 - 0.05 * x * x + 4.0 * (y * std::f64::consts::TAU / 40.0).sin()
+        });
+        let s_w = DropSurface::__init__(&v_w, &t_w, &ID_FRAME);
+        assert!(
+            ruled_axis(&s_w, &vec![true; t_w.len()]).is_none(),
+            "wavy surface along Y must not be classified as ruled"
+        );
+    }
+
+    #[test]
+    fn y_extruded_steep_arch_compacts_longitudinally_with_full_coverage_and_zero_gouge() {
+        let radius = 10.0;
+        let step = 1.0; // SCALLOP_MM = 0.0125 mm for R = 10 mm
+        let (verts, tris) = extruded_arch_mesh(11.44, 87.0, 72, -100.0, 100.0, 16, false);
+        let surface = DropSurface::__init__(&verts, &tris, &ID_FRAME);
+        let target = vec![true; tris.len()];
+        let fp = footprint(&surface, &target).expect("footprint");
+        let region = buffer(&fp, radius - 0.01).expect("buffer");
+        let along = row_direction(&surface, &target);
+        assert_eq!(along, 0, "original row_direction picks cross-profile X (0)");
+
+        let pieces = surface_rows(&surface, &region, along, step, radius, &target).expect("surface_rows");
+        assert!(!pieces.is_empty());
+
+        // Verify passes run longitudinally along Y (constant X per pass) and collapse the entire
+        // 200 mm straight body of every pass into a single feed segment (with refinement only on the
+        // two end roll-overs).
+        let mut interior_segments = 0usize;
+        for piece in &pieces {
+            let dx = piece.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max)
+                - piece.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            assert!(dx < 1e-6, "longitudinal Y pass should have constant X, got dx={dx}");
+            let simp = simplified(piece);
+            // Count simplified vertices strictly inside the straight extruded body (-99 < y < 99).
+            let inner = simp.iter().filter(|p| p[1] > -99.0 && p[1] < 99.0).count();
+            interior_segments += inner;
+        }
+        assert!(
+            pieces.len() < 90,
+            "expected < 90 longitudinal passes (vs ~220 cross rows), got {}",
+            pieces.len()
+        );
+        assert!(
+            interior_segments <= pieces.len() * 2,
+            "expected straight extruded body to collapse to <= 2 interior points/pass, got {interior_segments} across {} passes",
+            pieces.len()
+        );
+
+        // Verify zero gouges (limit = 0.012 mm = GOUGE_MM + MESH_MM) and full ball coverage (<= 0.05 mm).
+        let moves = moves_from_pieces(&pieces, radius);
+        let found_gouges = gouges(&surface, &moves, &ID_FRAME, radius, 0.012).expect("gouges");
+        assert!(found_gouges.is_empty(), "expected zero gouges, found {found_gouges:?}");
+
+        let centres = path_centres(&moves, &ID_FRAME, radius, Some(0.25)).expect("path_centres");
+        let check_pts = sample_mesh_points(&verts, &tris);
+        let gaps = ball_coverage(&check_pts, &centres, radius);
+        let max_gap = gaps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_gap <= 0.030,
+            "expected uniform scallop coverage <= 0.030 mm (LEFT_MM=0.05), got {max_gap:.5} mm"
+        );
+    }
+
+    #[test]
+    fn x_extruded_steep_arch_compacts_longitudinally_with_full_coverage_and_zero_gouge() {
+        let radius = 10.0;
+        let step = 1.0;
+        let (verts, tris) = extruded_arch_mesh(11.44, 87.0, 72, -100.0, 100.0, 16, true);
+        let surface = DropSurface::__init__(&verts, &tris, &ID_FRAME);
+        let target = vec![true; tris.len()];
+        let fp = footprint(&surface, &target).expect("footprint");
+        let region = buffer(&fp, radius - 0.01).expect("buffer");
+        let along = row_direction(&surface, &target);
+
+        let pieces = surface_rows(&surface, &region, along, step, radius, &target).expect("surface_rows");
+        assert!(!pieces.is_empty());
+        assert!(pieces.len() < 90, "expected < 90 longitudinal X passes, got {}", pieces.len());
+        for piece in &pieces {
+            let dy = piece.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max)
+                - piece.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            assert!(dy < 1e-6, "longitudinal X pass should have constant Y, got dy={dy}");
+        }
+
+        let moves = moves_from_pieces(&pieces, radius);
+        let found_gouges = gouges(&surface, &moves, &ID_FRAME, radius, 0.012).expect("gouges");
+        assert!(found_gouges.is_empty(), "expected zero gouges, found {found_gouges:?}");
+
+        let centres = path_centres(&moves, &ID_FRAME, radius, Some(0.25)).expect("path_centres");
+        let check_pts = sample_mesh_points(&verts, &tris);
+        let gaps = ball_coverage(&check_pts, &centres, radius);
+        let max_gap = gaps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_gap <= 0.030, "expected coverage <= 0.030 mm, got {max_gap:.5} mm");
+    }
+
+    #[test]
+    fn y_extruded_concave_fillet_maintains_uniform_scallop_coverage() {
+        // Concave trough of radius rho = 12.0 mm machined by R = 10.0 mm ball (step = 1.0 mm).
+        // Without concave curvature compensation, ball-center arc-length step = 1.0 mm leaves
+        // ~0.075 mm cusp (> LEFT_MM = 0.05 mm). With compensation, cusp stays <= 0.025 mm.
+        let radius = 10.0;
+        let step = 1.0;
+        let rho = 12.0;
+        let max_rad = 65.0_f64.to_radians();
+        let n_arc = 64usize;
+        let ny = 12usize;
+        let mut verts = Vec::with_capacity((n_arc + 1) * (ny + 1));
+        for j in 0..=ny {
+            let y = -80.0 + 160.0 * (j as f64) / (ny as f64);
+            for i in 0..=n_arc {
+                let th = -max_rad + 2.0 * max_rad * (i as f64) / (n_arc as f64);
+                verts.push([rho * th.sin(), y, -rho * th.cos()]);
+            }
+        }
+        let mut tris = Vec::with_capacity(2 * n_arc * ny);
+        let row = n_arc + 1;
+        for j in 0..ny {
+            for i in 0..n_arc {
+                let a = j * row + i;
+                let b = a + 1;
+                let c = a + row;
+                let d = c + 1;
+                tris.push([a, b, d]);
+                tris.push([a, d, c]);
+            }
+        }
+        let surface = DropSurface::__init__(&verts, &tris, &ID_FRAME);
+        let target = vec![true; tris.len()];
+        let fp = footprint(&surface, &target).expect("footprint");
+        let region = buffer(&fp, radius - 0.01).expect("buffer");
+        let along = row_direction(&surface, &target);
+
+        let pieces = surface_rows(&surface, &region, along, step, radius, &target).expect("surface_rows");
+        assert!(!pieces.is_empty());
+        assert!(
+            pieces.len() < 80,
+            "expected longitudinal passes (< 80 vs ~180 cross rows), got {}",
+            pieces.len()
+        );
+        for piece in &pieces {
+            let dx = piece.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max)
+                - piece.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            assert!(dx < 1e-6, "longitudinal concave pass should have constant X, got dx={dx}");
+        }
+
+        let moves = moves_from_pieces(&pieces, radius);
+        let found_gouges = gouges(&surface, &moves, &ID_FRAME, radius, 0.012).expect("gouges");
+        assert!(found_gouges.is_empty(), "expected zero gouges, found {found_gouges:?}");
+
+        let centres = path_centres(&moves, &ID_FRAME, radius, Some(0.25)).expect("path_centres");
+        let check_pts = sample_mesh_points(&verts, &tris);
+        let gaps = ball_coverage(&check_pts, &centres, radius);
+        let max_gap = gaps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_gap <= 0.035,
+            "concave fillet coverage {max_gap:.5} mm must stay well below LEFT_MM=0.05 mm"
+        );
+    }
+
+    #[test]
+    fn tapered_cone_rejects_longitudinal_and_falls_back_to_cross_raster() {
+        // Tapered half-cone along Y: radius grows from 10 mm at y=-80 to 16 mm at y=+80 (slope 3.75%,
+        // |ny| ~ 0.037 <= 0.05, aspect ratio > 4:1, but cross-section shifts laterally by 6 mm!).
+        // Cross-section invariance MUST reject longitudinal mode and fall back to cross-rastering.
+        let radius = 10.0;
+        let step = 1.5;
+        let max_rad = 80.0_f64.to_radians();
+        let n_arc = 40usize;
+        let ny = 24usize;
+        let mut verts = Vec::with_capacity((n_arc + 1) * (ny + 1));
+        for j in 0..=ny {
+            let frac = (j as f64) / (ny as f64);
+            let y = -80.0 + 160.0 * frac;
+            let r = 10.0 + 6.0 * frac;
+            for i in 0..=n_arc {
+                let th = -max_rad + 2.0 * max_rad * (i as f64) / (n_arc as f64);
+                verts.push([r * th.sin(), y, r * th.cos()]);
+            }
+        }
+        let mut tris = Vec::with_capacity(2 * n_arc * ny);
+        let row = n_arc + 1;
+        for j in 0..ny {
+            for i in 0..n_arc {
+                let a = j * row + i;
+                let b = a + 1;
+                let c = a + row;
+                let d = c + 1;
+                tris.push([a, b, d]);
+                tris.push([a, d, c]);
+            }
+        }
+        let surface = DropSurface::__init__(&verts, &tris, &ID_FRAME);
+        let target = vec![true; tris.len()];
+        let fp = footprint(&surface, &target).expect("footprint");
+        let region = buffer(&fp, radius - 0.01).expect("buffer");
+        let along = row_direction(&surface, &target);
+
+        let pieces = surface_rows(&surface, &region, along, step, radius, &target).expect("surface_rows");
+        assert!(!pieces.is_empty());
+        // Cross-raster along X means each piece has constant Y (dy ~ 0).
+        let cross_passes = pieces
+            .iter()
+            .filter(|piece| {
+                let dy = piece.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max)
+                    - piece.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+                dy < 1e-6
+            })
+            .count();
+        assert_eq!(
+            cross_passes,
+            pieces.len(),
+            "tapered cone must fall back to cross-rastering (constant Y per row)"
+        );
+
+        let moves = moves_from_pieces(&pieces, radius);
+        let found_gouges = gouges(&surface, &moves, &ID_FRAME, radius, 0.012).expect("gouges");
+        assert!(found_gouges.is_empty(), "expected zero gouges, found {found_gouges:?}");
+
+        let centres = path_centres(&moves, &ID_FRAME, radius, Some(0.25)).expect("path_centres");
+        let check_pts = sample_mesh_points(&verts, &tris);
+        let gaps = ball_coverage(&check_pts, &centres, radius);
+        let max_gap = gaps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_gap <= 0.050, "tapered cone coverage {max_gap:.5} mm must be <= LEFT_MM=0.05 mm");
+    }
+
+    #[test]
+    fn link_points_simplifies_smooth_surface_links_without_gouging() {
+        let radius = 10.0;
+        let (verts, tris) = extruded_arch_mesh(11.44, 87.0, 72, -100.0, 100.0, 8, false);
+        let surface = DropSurface::__init__(&verts, &tris, &ID_FRAME);
+        // Link straight along the flat crest of the extruded arch (constant Z -> should simplify to 0 interior pts).
+        let flat_link = link_points(&surface, &[0.0, -50.0], &[0.0, 50.0], radius).expect("flat link");
+        assert!(
+            flat_link.is_empty(),
+            "constant-Z longitudinal link should simplify to 0 interior points, got {}",
+            flat_link.len()
+        );
+        // Link across a curved section of the arch (must simplify significantly and not gouge).
+        let curved_link = link_points(&surface, &[-5.0, 0.0], &[5.0, 0.0], radius).expect("curved link");
+        assert!(!curved_link.is_empty(), "curved link across arch crown needs interior points");
+        assert!(curved_link.len() < 20, "curved link should be compact (< 20 pts), got {}", curved_link.len());
+        let (h_a, _) = surface.drop(&[[-5.0, 0.0], [5.0, 0.0]], radius, None);
+        let mut poly = vec![[-5.0, 0.0, h_a[0]]];
+        poly.extend(curved_link);
+        poly.push([5.0, 0.0, h_a[1]]);
+        let moves = moves_from_pieces(&[poly], radius);
+        let found_gouges = gouges(&surface, &moves, &ID_FRAME, radius, 0.012).expect("gouges");
+        assert!(found_gouges.is_empty(), "simplified link must not gouge: {found_gouges:?}");
+    }
 }
