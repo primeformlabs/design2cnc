@@ -10691,10 +10691,21 @@ struct CribDrillCandidate {
     holder_dia_mm: Option<f64>,
     depth_ref: Option<String>,
     coolant_type: Option<String>,
+    owned: bool,
     preferred_tnum: Option<usize>,
     preferred_h: Option<usize>,
     preferred_d: Option<usize>,
     preferred_pocket: Option<usize>,
+}
+
+fn is_tier2_catalog_record(rec: &Value) -> bool {
+    rec.get("tier").and_then(Value::as_u64) == Some(2)
+        || rec
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| {
+                s.eq_ignore_ascii_case("catalogue") || s.eq_ignore_ascii_case("catalog")
+            })
 }
 
 fn drill_substrate_priority(clearnc_type: &str, tool_material: Option<&str>) -> u8 {
@@ -10709,6 +10720,13 @@ fn drill_substrate_priority(clearnc_type: &str, tool_material: Option<&str>) -> 
 }
 
 fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<CribDrillCandidate>) {
+    collect_crib_drills(state, false)
+}
+
+fn collect_crib_drills(
+    state: &Value,
+    include_tier2_catalog: bool,
+) -> (Vec<CribDrillCandidate>, Vec<CribDrillCandidate>) {
     // Build magazine lookup by assembly_id / catalog_id for accurate T/H/D offsets.
     let mut mag_by_id: HashMap<String, (usize, usize, usize, Option<usize>)> = HashMap::new();
     if let Some(arr) = state
@@ -10828,10 +10846,13 @@ fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<Cri
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for rec in raw_records {
-        // Respect strict owned shop crib semantics: skip unowned / to-be-procured entries.
-        if rec.get("owned").and_then(Value::as_bool) == Some(false)
-            || rec.get("purchase_required").and_then(Value::as_bool) == Some(true)
-        {
+        // Respect strict owned shop crib semantics: skip purchase-required entries, and only
+        // admit Tier-2 catalog entries (`source: "catalogue"` / `tier: 2`) when explicitly allowed
+        // as fallback for physical depth/reach safety (Tier-1 owned always takes priority).
+        let is_purchase_req = rec.get("purchase_required").and_then(Value::as_bool) == Some(true);
+        let is_owned = rec.get("owned").and_then(Value::as_bool) != Some(false);
+        let is_tier2_cat = !is_owned && is_tier2_catalog_record(rec);
+        if is_purchase_req || (!is_owned && !(include_tier2_catalog && is_tier2_cat)) {
             continue;
         }
         let cat = rec
@@ -10857,7 +10878,7 @@ fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<Cri
             .or_else(|| rec.get("dia_mm"))
             .or_else(|| rec.get("dia"))
             .and_then(num_f64)
-            .filter(|&d| d >= 2.0 && d <= 80.0)
+            .filter(|&d| d >= 0.5 && d <= 80.0)
         else {
             continue;
         };
@@ -10988,6 +11009,7 @@ fn collect_owned_crib_drills(state: &Value) -> (Vec<CribDrillCandidate>, Vec<Cri
             holder_dia_mm,
             depth_ref,
             coolant_type,
+            owned: is_owned,
             preferred_tnum,
             preferred_h,
             preferred_d,
@@ -11446,13 +11468,14 @@ struct CribMillCandidate {
     holder_dia_mm: Option<f64>,
     coolant_type: Option<String>,
     center_cutting: bool,
+    owned: bool,
     preferred_tnum: Option<usize>,
     preferred_h: Option<usize>,
     preferred_d: Option<usize>,
     preferred_pocket: Option<usize>,
 }
 
-fn collect_owned_crib_mills(state: &Value) -> Vec<CribMillCandidate> {
+fn collect_crib_mills(state: &Value, include_tier2_catalog: bool) -> Vec<CribMillCandidate> {
     let mut mag_by_id: HashMap<String, (usize, usize, usize, Option<usize>)> = HashMap::new();
     if let Some(arr) = state
         .get("magazine")
@@ -11570,9 +11593,10 @@ fn collect_owned_crib_mills(state: &Value) -> Vec<CribMillCandidate> {
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for rec in raw_records {
-        if rec.get("owned").and_then(Value::as_bool) == Some(false)
-            || rec.get("purchase_required").and_then(Value::as_bool) == Some(true)
-        {
+        let is_purchase_req = rec.get("purchase_required").and_then(Value::as_bool) == Some(true);
+        let is_owned = rec.get("owned").and_then(Value::as_bool) != Some(false);
+        let is_tier2_cat = !is_owned && is_tier2_catalog_record(rec);
+        if is_purchase_req || (!is_owned && !(include_tier2_catalog && is_tier2_cat)) {
             continue;
         }
         let cat = rec
@@ -11775,6 +11799,7 @@ fn collect_owned_crib_mills(state: &Value) -> Vec<CribMillCandidate> {
             holder_dia_mm,
             coolant_type,
             center_cutting,
+            owned: is_owned,
             preferred_tnum,
             preferred_h,
             preferred_d,
@@ -12030,8 +12055,8 @@ fn refine_pocket_cutters_and_tool_reaches(
     material: &str,
     overall_stock: [f64; 3],
 ) {
-    let crib_mills = collect_owned_crib_mills(state);
-    let (crib_drills, _) = collect_owned_crib_drills(state);
+    let crib_mills = collect_crib_mills(state, true);
+    let (crib_drills, _) = collect_crib_drills(state, true);
     let ld_thresh = material_stickout_ld_threshold(material);
 
     // 1. Open-pocket & closed-pocket cutter span auto-step-down (`CNC-M10`)
@@ -12104,13 +12129,13 @@ fn refine_pocket_cutters_and_tool_reaches(
             let total_immersion = (-z_end).max(cut_depth);
             let req_reach = total_immersion + 2.5;
 
-            // Score candidate: (reach_and_flute_ok, comfortable_clearance, dia_q, stub_bonus, already_loaded)
-            let score_candidate = |dia: f64, flute: f64, reach: f64, neck: Option<f64>, loaded: u8| -> Option<(u8, u8, i64, i64, u8)> {
+            // Score candidate: (fit_tier, owned_tier, comfortable_clearance, dia_q, stub_bonus, already_loaded)
+            let score_candidate = |dia: f64, flute: f64, reach: f64, neck: Option<f64>, owned: u8, loaded: u8| -> Option<(u8, u8, u8, i64, i64, u8)> {
                 if dia >= min_span - 0.02 || dia < 0.5 {
                     return None;
                 }
                 let relieved = tool_has_relieved_neck(dia, neck);
-                let flute_ok = flute >= cut_depth - 1e-3 || relieved;
+                let flute_ok = flute >= total_immersion.max(cut_depth) - 1e-3 || relieved;
                 let reach_ok = reach >= req_reach - 1e-3;
                 let fit_tier = match (reach_ok, flute_ok) {
                     (true, true) => 3u8,
@@ -12123,27 +12148,27 @@ fn refine_pocket_cutters_and_tool_reaches(
                 let dia_q = (dia * 100.0).round() as i64;
                 // Stub-first tie-breaker: prefer shorter reach among cutters that meet `req_reach`.
                 let stub_score = -((reach * 10.0).round() as i64);
-                Some((fit_tier, comfortable, dia_q, stub_score, loaded))
+                Some((fit_tier, owned, comfortable, dia_q, stub_score, loaded))
             };
 
-            let mut best_existing: Option<((u8, u8, i64, i64, u8), usize)> = None;
+            let mut best_existing: Option<((u8, u8, u8, i64, i64, u8), usize)> = None;
             for (ti, t) in tools.iter().enumerate() {
                 if !is_pocket_milling_cutter_type(&t.clearnc_type) || !t.center_cutting {
                     continue;
                 }
-                if let Some(sc) = score_candidate(t.dia_mm, t.flute_len_mm, t.reach_mm, t.neck_dia_mm, 1) {
+                if let Some(sc) = score_candidate(t.dia_mm, t.flute_len_mm, t.reach_mm, t.neck_dia_mm, 1, 1) {
                     if best_existing.as_ref().is_none_or(|b| sc > b.0) {
                         best_existing = Some((sc, ti));
                     }
                 }
             }
 
-            let mut best_crib: Option<((u8, u8, i64, i64, u8), usize)> = None;
+            let mut best_crib: Option<((u8, u8, u8, i64, i64, u8), usize)> = None;
             for (ci, c) in crib_mills.iter().enumerate() {
                 if !is_pocket_milling_cutter_type(&c.clearnc_type) || !c.center_cutting {
                     continue;
                 }
-                if let Some(sc) = score_candidate(c.dia_mm, c.flute_len_mm, c.reach_mm, c.neck_dia_mm, 0) {
+                if let Some(sc) = score_candidate(c.dia_mm, c.flute_len_mm, c.reach_mm, c.neck_dia_mm, u8::from(c.owned), 0) {
                     if best_crib.as_ref().is_none_or(|b| sc > b.0) {
                         best_crib = Some((sc, ci));
                     }
@@ -12152,8 +12177,8 @@ fn refine_pocket_cutters_and_tool_reaches(
 
             let chosen = match (best_existing, best_crib) {
                 (Some((se, ei)), Some((sc, ci))) => {
-                    // Prefer crib only if strictly better tier/clearance/diameter (ignore loaded bit).
-                    if (sc.0, sc.1, sc.2) > (se.0, se.1, se.2) {
+                    // Prefer crib only if strictly better (fit_tier, owned_tier, clearance, diameter).
+                    if (sc.0, sc.1, sc.2, sc.3) > (se.0, se.1, se.2, se.3) {
                         Some((None, Some(ci)))
                     } else {
                         Some((Some(ei), None))
@@ -12244,7 +12269,7 @@ fn refine_pocket_cutters_and_tool_reaches(
                 }
                 continue;
             }
-            // 2a. Deep twist drill exceeding `max_depth` (`flute_len_mm`) -> upgrade to deeper crib drill
+            // 2a. Deep twist drill exceeding `max_depth` (`flute_len_mm`) or `reach_mm` -> upgrade to deeper crib/catalog drill
             if let ClearncMillingOp::DrillCycle {
                 op_kind,
                 tool,
@@ -12256,19 +12281,42 @@ fn refine_pocket_cutters_and_tool_reaches(
                 if op_kind == "drill" {
                     let cut_depth = (*z_start - *z_end).abs();
                     let total_imm = (-*z_end).max(cut_depth);
-                    if let Some(cur) = tools.iter().find(|t| t.key == *tool) {
-                        if cut_depth > cur.flute_len_mm + 1e-3 || total_imm > cur.reach_mm + 1e-3 {
-                            let cur_dia = cur.dia_mm;
+                    if let Some(cur_idx) = tools.iter().position(|t| t.key == *tool) {
+                        let cur_flute = tools[cur_idx].flute_len_mm;
+                        let cur_reach = tools[cur_idx].reach_mm;
+                        let cur_dia = tools[cur_idx].dia_mm;
+                        let cur_type = tools[cur_idx].clearnc_type.clone();
+                        if cut_depth > cur_flute + 1e-3 || total_imm > cur_reach + 1e-3 {
                             let req_flute = cut_depth + 0.5;
                             let req_reach = total_imm + 1.0;
-                            if let Some(cand) = crib_drills
+                            if let Some(ei) = tools
+                                .iter()
+                                .enumerate()
+                                .filter(|&(ti, t)| {
+                                    ti != cur_idx
+                                        && t.clearnc_type == cur_type
+                                        && (t.dia_mm - cur_dia).abs() <= 0.05
+                                        && t.flute_len_mm >= req_flute
+                                        && t.reach_mm >= req_reach
+                                })
+                                .min_by(|a, b| a.1.reach_mm.total_cmp(&b.1.reach_mm))
+                                .map(|(ti, _)| ti)
+                            {
+                                *tool = tools[ei].key.clone();
+                            } else if let Some(cand) = crib_drills
                                 .iter()
                                 .filter(|c| {
                                     (c.dia_mm - cur_dia).abs() <= 0.05
                                         && c.flute_len_mm >= req_flute
                                         && c.reach_mm >= req_reach
                                 })
-                                .min_by(|a, b| a.reach_mm.total_cmp(&b.reach_mm))
+                                // Prefer Tier-1 owned drills first, then shortest sufficient reach (DIN 340 before DIN 1869)
+                                .min_by(|a, b| {
+                                    b.owned
+                                        .cmp(&a.owned)
+                                        .then_with(|| a.reach_mm.total_cmp(&b.reach_mm))
+                                        .then_with(|| a.flute_len_mm.total_cmp(&b.flute_len_mm))
+                                })
                             {
                                 *tool = ensure_crib_drill_in_tools(cand, tools, tool_offsets);
                             }
@@ -12380,7 +12428,7 @@ fn refine_pocket_cutters_and_tool_reaches(
                         total_immersion: (faced_top_z - *z_end).max(0.0),
                         holder_stage_checked: false,
                         exact_dia_required: false,
-                        checks_flute_len: false,
+                        checks_flute_len: true,
                     })
                 }
                 ClearncMillingOp::SurfaceFinish {
@@ -12414,7 +12462,7 @@ fn refine_pocket_cutters_and_tool_reaches(
                         total_immersion: (faced_top_z - *z_min).max(0.0),
                         holder_stage_checked: false,
                         exact_dia_required: true,
-                        checks_flute_len: false,
+                        checks_flute_len: true,
                     })
                 }
                 _ => None,
@@ -12438,10 +12486,11 @@ fn refine_pocket_cutters_and_tool_reaches(
                 && tools[cur_idx]
                     .holder_dia_mm
                     .is_some_and(|hd| hd > cur_dia + 0.1);
-            let margin = if has_holder_step { 2.5 } else { 0.05 };
+            let margin = if has_holder_step { 2.5 } else { 0.5 };
             let req_reach = tgt.total_immersion + margin;
+            let flute_depth = tgt.total_immersion.max(tgt.cut_depth);
             let needs_reach = cur_reach < req_reach - 1e-3;
-            let needs_flute = tgt.checks_flute_len && !cur_relieved && tgt.cut_depth > cur_flute + 1e-3;
+            let needs_flute = tgt.checks_flute_len && !cur_relieved && flute_depth > cur_flute + 1e-3;
 
             if !needs_reach && !needs_flute {
                 continue;
@@ -12463,45 +12512,46 @@ fn refine_pocket_cutters_and_tool_reaches(
                 }
             };
 
-            let mut best_existing: Option<((u8, i64, u8), usize)> = None;
+            let mut best_existing: Option<((u8, u8, i64, u8), usize)> = None;
             for (ti, t) in tools.iter().enumerate() {
                 if ti == cur_idx || !is_type_compat(&t.clearnc_type) || !is_dia_compat(t.dia_mm) {
                     continue;
                 }
                 let t_rel = tool_has_relieved_neck(t.dia_mm, t.neck_dia_mm);
                 let t_step = tgt.holder_stage_checked && t.holder_dia_mm.is_some_and(|hd| hd > t.dia_mm + 0.1);
-                let t_req = tgt.total_immersion + if t_step { 2.5 } else { 0.05 };
+                let t_req = tgt.total_immersion + if t_step { 2.5 } else { 0.5 };
                 if t.reach_mm < t_req - 1e-3 {
                     continue;
                 }
-                if tgt.checks_flute_len && !t_rel && tgt.cut_depth > t.flute_len_mm + 1e-3 {
+                if tgt.checks_flute_len && !t_rel && flute_depth > t.flute_len_mm + 1e-3 {
                     continue;
                 }
                 let exact_d = u8::from((t.dia_mm - cur_dia).abs() <= 0.05);
                 let stub = -((t.reach_mm * 10.0).round() as i64);
-                let sc = (exact_d, stub, 1u8);
+                let sc = (1u8, exact_d, stub, 1u8);
                 if best_existing.as_ref().is_none_or(|b| sc > b.0) {
                     best_existing = Some((sc, ti));
                 }
             }
 
-            let mut best_crib: Option<((u8, i64, u8), usize)> = None;
+            let mut best_crib: Option<((u8, u8, i64, u8), usize)> = None;
             for (ci, c) in crib_mills.iter().enumerate() {
                 if !is_type_compat(&c.clearnc_type) || !is_dia_compat(c.dia_mm) {
                     continue;
                 }
                 let c_rel = tool_has_relieved_neck(c.dia_mm, c.neck_dia_mm);
                 let c_step = tgt.holder_stage_checked && c.holder_dia_mm.is_some_and(|hd| hd > c.dia_mm + 0.1);
-                let c_req = tgt.total_immersion + if c_step { 2.5 } else { 0.05 };
+                let c_req = tgt.total_immersion + if c_step { 2.5 } else { 0.5 };
                 if c.reach_mm < c_req - 1e-3 {
                     continue;
                 }
-                if tgt.checks_flute_len && !c_rel && tgt.cut_depth > c.flute_len_mm + 1e-3 {
+                if tgt.checks_flute_len && !c_rel && flute_depth > c.flute_len_mm + 1e-3 {
                     continue;
                 }
+                let owned_tier = u8::from(c.owned);
                 let exact_d = u8::from((c.dia_mm - cur_dia).abs() <= 0.05);
                 let stub = -((c.reach_mm * 10.0).round() as i64);
-                let sc = (exact_d, stub, 0u8);
+                let sc = (owned_tier, exact_d, stub, 0u8);
                 if best_crib.as_ref().is_none_or(|b| sc > b.0) {
                     best_crib = Some((sc, ci));
                 }
@@ -12509,7 +12559,7 @@ fn refine_pocket_cutters_and_tool_reaches(
 
             match (best_existing, best_crib) {
                 (Some((se, ei)), Some((sc, ci))) => {
-                    if (sc.0, sc.1) > (se.0, se.1) {
+                    if (sc.0, sc.1, sc.2) > (se.0, se.1, se.2) {
                         *tgt.tool_key = ensure_crib_mill_in_tools(&crib_mills[ci], tools, tool_offsets);
                     } else {
                         *tgt.tool_key = tools[ei].key.clone();
@@ -12726,7 +12776,8 @@ fn refine_pocket_cutters_and_tool_reaches(
             if let Some(stub) = crib_mills
                 .iter()
                 .filter(|c| {
-                    c.clearnc_type == t.clearnc_type
+                    c.owned
+                        && c.clearnc_type == t.clearnc_type
                         && (c.dia_mm - t.dia_mm).abs() <= 0.05
                         && c.reach_mm < t.reach_mm - 0.5
                         && c.flute_len_mm < t.flute_len_mm - 0.5
@@ -12785,7 +12836,7 @@ fn auto_verify_and_upgrade_vise_workholding(plan: &mut MillingClearncPlan) {
         return;
     }
 
-    for _pass in 0..2 {
+    for _pass in 0..3 {
         let src = render_milling_clearnc(plan);
         let (val_report, sim_opt, _exp_opt, _opt) =
             clearnc::simulate_source_full(&src, Some(false), Some("fast"));
@@ -12809,7 +12860,10 @@ fn auto_verify_and_upgrade_vise_workholding(plan: &mut MillingClearncPlan) {
             for col in &sim.collisions {
                 let code = col.code.as_str();
                 let is_vise_jaw_sim02 = code == "CNC-SIM02"
-                    && (col.message.contains("vise jaw") || col.message.contains("jaw_top_z"));
+                    && (col.message.contains("vise jaw")
+                        || col.message.contains("soft jaw")
+                        || col.message.contains("soft_jaw")
+                        || col.message.contains("jaw_top_z"));
                 if !matches!(code, "CNC-SIM06" | "CNC-SIM07" | "CNC-SIM09") && !is_vise_jaw_sim02 {
                     continue;
                 }
@@ -12848,23 +12902,83 @@ fn auto_verify_and_upgrade_vise_workholding(plan: &mut MillingClearncPlan) {
                     _ => {}
                 }
             }
+
+            // Also inspect high-risk workholding warnings (`CNC-SIM06` low grip height /
+            // off-center single-end grip, plus any `CNC-SIM07`/`CNC-SIM09` warnings) emitted
+            // into `sim.warnings` so asymmetric organic brackets automatically upgrade to
+            // contoured `soft_jaws` or `fixture_plate`.
+            for warn in sim.all_warnings() {
+                let code = warn.code.as_str();
+                if !matches!(code, "CNC-SIM06" | "CNC-SIM07" | "CNC-SIM09") {
+                    continue;
+                }
+                let Some(pos) = match_setup_pos(warn.setup_index, &warn.setup_title) else {
+                    continue;
+                };
+                let entry = setup_issues
+                    .entry(pos)
+                    .or_insert_with(|| (false, false, None, Vec::new()));
+                entry.0 = true;
+                match code {
+                    "CNC-SIM06" => {
+                        if !entry.3.contains(&"CNC-SIM06") {
+                            entry.3.push("CNC-SIM06");
+                        }
+                    }
+                    "CNC-SIM07" => {
+                        if !entry.3.contains(&"CNC-SIM07") {
+                            entry.3.push("CNC-SIM07");
+                        }
+                    }
+                    "CNC-SIM09" => {
+                        entry.1 = true;
+                        if !entry.3.contains(&"CNC-SIM09") {
+                            entry.3.push("CNC-SIM09");
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         for diag in &val_report.diagnostics {
-            if diag.severity != clearnc::Severity::Error || diag.code != "CNC-M06" {
-                continue;
-            }
-            if !diag.message.contains("vise jaw") && !diag.message.contains("jaw_top_z") {
-                continue;
-            }
-            if let Some(ref stitle) = diag.setup {
-                if let Some(pos) = plan.setups.iter().position(|s| s.title == *stitle) {
-                    let entry = setup_issues
-                        .entry(pos)
-                        .or_insert_with(|| (false, false, None, Vec::new()));
-                    entry.0 = true;
-                    if !entry.3.contains(&"CNC-M06") {
-                        entry.3.push("CNC-M06");
+            if diag.code == "CNC-M06" && diag.severity == clearnc::Severity::Error {
+                if !diag.message.contains("vise jaw")
+                    && !diag.message.contains("soft jaw")
+                    && !diag.message.contains("soft_jaw")
+                    && !diag.message.contains("jaw_top_z")
+                {
+                    continue;
+                }
+                if let Some(ref stitle) = diag.setup {
+                    if let Some(pos) = plan.setups.iter().position(|s| s.title == *stitle) {
+                        let entry = setup_issues
+                            .entry(pos)
+                            .or_insert_with(|| (false, false, None, Vec::new()));
+                        entry.0 = true;
+                        if !entry.3.contains(&"CNC-M06") {
+                            entry.3.push("CNC-M06");
+                        }
+                    }
+                }
+            } else if matches!(diag.code.as_str(), "CNC-SIM06" | "CNC-SIM07" | "CNC-SIM09") {
+                if let Some(ref stitle) = diag.setup {
+                    if let Some(pos) = plan.setups.iter().position(|s| s.title == *stitle) {
+                        let entry = setup_issues
+                            .entry(pos)
+                            .or_insert_with(|| (false, false, None, Vec::new()));
+                        entry.0 = true;
+                        let tag: &'static str = match diag.code.as_str() {
+                            "CNC-SIM06" => "CNC-SIM06",
+                            "CNC-SIM07" => "CNC-SIM07",
+                            _ => {
+                                entry.1 = true;
+                                "CNC-SIM09"
+                            }
+                        };
+                        if !entry.3.contains(&tag) {
+                            entry.3.push(tag);
+                        }
                     }
                 }
             }
@@ -12952,9 +13066,10 @@ fn auto_verify_and_upgrade_vise_workholding(plan: &mut MillingClearncPlan) {
                             soft_jaws: true,
                         });
                     }
-                    if has_sim09 {
-                        setup.workholding.under_supports.clear();
-                    }
+                    // Contoured soft jaws support the part on a machined internal pocket floor,
+                    // never on flat vise parallels (`under_supports`).
+                    let _ = has_sim09;
+                    setup.workholding.under_supports.clear();
                     if setup.workholding.soft_jaw_spec.is_none() {
                         let outer_pts: Vec<[f64; 2]> = setup
                             .operations
@@ -21269,5 +21384,418 @@ mod tests {
             "expected zero CNC-SIM06/SIM09 collisions after soft_jaws auto-upgrade, got {:?}\n{src}",
             sim.collisions
         );
+    }
+
+    #[test]
+    fn off_center_and_low_grip_sim06_warnings_auto_upgrade_to_soft_jaws() {
+        // Mirrors `simjeb/{107,228,383,386}`: Setup 1 cuts away the right 76mm of a 100mm block
+        // leaving only an off-center 24mm leg at -X. On Setup 2 (-Z), ClearNC emits a high-risk
+        // `CNC-SIM06` warning (`off_center_vise_grip` / low grip) in `sim.warnings` (NOT
+        // `sim.collisions`). `auto_verify_and_upgrade_vise_workholding` must catch `sim.all_warnings()`,
+        // upgrade Setup 2 to contoured `soft_jaws` (clearing flat vise `under_supports`), and
+        // verify clean with 0 collisions and 0 `CNC-SIM06` warnings!
+        let bridge = d2cnc_mfg_model::clearnc_bridge::ClearncMfgBridge {
+            contours: vec![d2cnc_mfg_model::clearnc_bridge::ClearncContour2D {
+                feature_id: 1,
+                kind: "pocket".into(),
+                approach_dir: [0.0, 0.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+                floor_z_mm: -36.0,
+                depth_mm: 36.0,
+                outer: vec![
+                    ClearncVertex2D { x: -26.0, y: -30.0, bulge: None },
+                    ClearncVertex2D { x: 50.0, y: -30.0, bulge: None },
+                    ClearncVertex2D { x: 50.0, y: 30.0, bulge: None },
+                    ClearncVertex2D { x: -26.0, y: 30.0, bulge: None },
+                ],
+                islands: vec![],
+                min_corner_radius_mm: None,
+            }],
+            ..Default::default()
+        };
+        let program = json!({
+            "material": "AL6061-T6",
+            "stock_box": { "x_min": -50.0, "x_max": 50.0, "y_min": -30.0, "y_max": 30.0, "z_min": -40.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "level_rough",
+                    "toolpaths": [{
+                        "operation_type": "level_rough",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 4775.0,
+                        "feed_mm_min": 1800.0,
+                        "tool": {
+                            "catalog_id": "EM-16",
+                            "tool_type": "flat_end_mill",
+                            "diameter_mm": 16.0,
+                            "flutes": 3,
+                            "flute_length_mm": 40.0,
+                            "reach_mm": 65.0
+                        },
+                        "metadata": {
+                            "boundary": [
+                                [-26.0, -30.0, 0.0],
+                                [50.0, -30.0, 0.0],
+                                [50.0, 30.0, 0.0],
+                                [-26.0, 30.0, 0.0]
+                            ],
+                            "open_sides": ["+x", "-y", "+y"],
+                            "z_top_point": [0.0, 0.0, 0.0]
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [60.0, 0.0, 10.0] },
+                            { "type": "plunge", "position": [60.0, 0.0, -36.0] },
+                            { "type": "feed", "position": [-18.0, 0.0, -36.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "face_mill",
+                    "toolpaths": [{
+                        "operation_type": "face_mill",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, -1],
+                        "spindle_rpm": 3100.0,
+                        "feed_mm_min": 1780.0,
+                        "tool": {
+                            "catalog_id": "FM-50",
+                            "tool_type": "face_mill",
+                            "diameter_mm": 50.0,
+                            "flutes": 5,
+                            "flute_length_mm": 12.0,
+                            "reach_mm": 45.0,
+                            "center_cutting": false
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [0.0, -60.0, -50.0] },
+                            { "type": "plunge", "position": [0.0, -60.0, -38.0] },
+                            { "type": "feed", "position": [0.0, 60.0, -38.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 }
+        });
+        let posted = json!({
+            "setups": [
+                {
+                    "work_offset": "G54",
+                    "stock_size_mm": { "x": 100.0, "y": 60.0, "z": 40.0 },
+                    "placement": { "holding": "vise", "grip_mm": 8.0, "parallels_mm": 25.0 }
+                },
+                {
+                    "work_offset": "G55",
+                    "stock_size_mm": { "x": 100.0, "y": 60.0, "z": 40.0 },
+                    "placement": { "holding": "vise", "grip_mm": 20.0, "parallels_mm": 20.0 }
+                }
+            ]
+        });
+
+        let plan = translate_milling_program(&program, "SIMJEB_OFF_CENTER_SIM06", &state, &posted, Some(&bridge))
+            .expect("translate off-center bracket with SIM06 warning auto-upgrade");
+        assert_eq!(
+            plan.setups[1].workholding.kind, "soft_jaws",
+            "expected Setup 2 off-center CNC-SIM06 warning to auto-upgrade flat vise to soft_jaws"
+        );
+        assert!(
+            plan.setups[1].workholding.under_supports.is_empty(),
+            "soft_jaws upgrade must clear flat vise parallels (`under_supports`)"
+        );
+        let src = render_milling_clearnc(&plan);
+        let (val, sim_opt, _, _) = clearnc::simulate_source_full(&src, Some(false), Some("standard"));
+        assert!(val.ok(), "validation failed:\n{}\n{src}", val.format_human());
+        let sim = sim_opt.expect("sim");
+        assert!(
+            sim.collisions.is_empty(),
+            "expected zero collisions after soft_jaws upgrade, got {:?}\n{src}",
+            sim.collisions
+        );
+        let sim06_warns: Vec<_> = sim
+            .all_warnings()
+            .into_iter()
+            .filter(|w| w.code == "CNC-SIM06")
+            .collect();
+        assert!(
+            sim06_warns.is_empty(),
+            "expected zero CNC-SIM06 warnings after soft_jaws upgrade, got {:?}\n{src}",
+            sim06_warns
+        );
+    }
+
+    #[test]
+    fn deep_sampled_surface_non_relieved_end_mill_upgrades_to_relieved_long_neck_eliminating_sim03() {
+        // Mirrors `simjeb/{433,228,107}`: a straight-shank non-relieved Ø3mm end mill (`flute_len: 12mm`,
+        // `reach: 25mm`) runs a deep `sampled_surface` band at Z=-22..-24mm below faced top Z=-2mm
+        // (`immersion = 22mm > flute_len = 12mm`), which would trip G-code Replay `CNC-SIM03` (`CNC-GC05`).
+        // Must auto-upgrade to the shortest fitting relieved-neck Ø3mm end mill from crib/Tier-2 catalog!
+        let program = json!({
+            "material": "AL6061-T6",
+            "stock_box": { "x_min": -40.0, "x_max": 40.0, "y_min": -30.0, "y_max": 30.0, "z_min": -40.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "face_mill",
+                    "toolpaths": [{
+                        "operation_type": "face_mill",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 3100.0,
+                        "feed_mm_min": 1780.0,
+                        "tool": {
+                            "catalog_id": "FM-50",
+                            "tool_type": "face_mill",
+                            "diameter_mm": 50.0,
+                            "flutes": 5,
+                            "flute_length_mm": 12.0,
+                            "reach_mm": 45.0,
+                            "center_cutting": false
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [-70.0, 0.0, 10.0] },
+                            { "type": "plunge", "position": [-70.0, 0.0, -2.0] },
+                            { "type": "feed", "position": [70.0, 0.0, -2.0] }
+                        ]
+                    }]
+                },
+                {
+                    "operation_type": "profile_pocket",
+                    "toolpaths": [{
+                        "operation_type": "profile_pocket",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 12000.0,
+                        "feed_mm_min": 880.0,
+                        "tool": {
+                            "catalog_id": "EM-3",
+                            "tool_type": "flat_end_mill",
+                            "diameter_mm": 3.0,
+                            "flutes": 3,
+                            "flute_length_mm": 12.0,
+                            "reach_mm": 25.0,
+                            "shank_diameter_mm": 3.0,
+                            "holder_diameter_mm": 32.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [0.0, 0.0, 10.0] },
+                            { "type": "rapid", "position": [0.0, 0.0, 3.0] },
+                            { "type": "feed", "position": [0.0, 0.0, -22.0] },
+                            { "type": "feed", "position": [0.0, 0.0, -24.0] },
+                            { "type": "feed", "position": [8.0, 0.0, -24.0] },
+                            { "type": "rapid", "position": [8.0, 0.0, 10.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            {
+                                "assembly_id": "EM-3",
+                                "name": "3mm 3FL Carbide End Mill",
+                                "category": "end_mill",
+                                "diameter_mm": 3.0,
+                                "flutes": 3,
+                                "flute_length_mm": 12.0,
+                                "reach_mm": 25.0,
+                                "shank_diameter_mm": 3.0,
+                                "holder_diameter_mm": 32.0,
+                                "center_cutting": true,
+                                "owned": true
+                            },
+                            {
+                                "assembly_id": "CAT-long-neck-3-10d",
+                                "name": "3mm Long-Neck 10xD End Mill",
+                                "category": "end_mill",
+                                "diameter_mm": 3.0,
+                                "flutes": 2,
+                                "flute_length_mm": 4.5,
+                                "reach_mm": 30.0,
+                                "neck_diameter_mm": 2.76,
+                                "shank_diameter_mm": 4.0,
+                                "holder_diameter_mm": 28.0,
+                                "center_cutting": true,
+                                "source": "catalogue",
+                                "owned": false,
+                                "tier": 2
+                            }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "stock_size_mm": { "x": 80.0, "y": 60.0, "z": 40.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "SIMJEB433_SHANK_CLEARANCE", &state, &posted, None)
+            .expect("translate deep sampled_surface shank clearance");
+        let ss_tool_key = plan.setups[0]
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                ClearncMillingOp::SampledSurface { tool, z_min, .. } if *z_min <= -20.0 => {
+                    Some(tool.clone())
+                }
+                _ => None,
+            })
+            .expect("expected deep SampledSurface op");
+        let used_tool = plan
+            .tools
+            .iter()
+            .find(|t| t.key == ss_tool_key)
+            .expect("used tool declared");
+        assert!(
+            tool_has_relieved_neck(used_tool.dia_mm, used_tool.neck_dia_mm),
+            "expected deep SampledSurface Ø3mm op to upgrade to a relieved-neck cutter, got {:?}",
+            used_tool
+        );
+        assert_eq!(used_tool.catalog_id, "CAT-long-neck-3-10d");
+
+        let src = render_milling_clearnc(&plan);
+        let compiled = clearnc::compile_program_full(&src, Some("mitsubishi_m80"), None, None, None, Some("fast"));
+        assert!(
+            compiled.validation.ok(),
+            "expected zero validation/CNC-SIM03 errors:\n{}\n{src}",
+            compiled.validation.format_human()
+        );
+        if let Some(gv) = compiled.gcode_verification {
+            assert!(
+                gv.ok,
+                "expected G-code replay verification ok with zero CNC-GC05/CNC-SIM03 errors, got {:?}",
+                gv
+            );
+        }
+    }
+
+    #[test]
+    fn deep_twist_drill_exceeding_max_depth_upgrades_to_tier2_din340_crib_drill_eliminating_m05() {
+        // Mirrors `fabricad/00000071`: Ø4mm owned jobber drill (`flute_len: 36mm`, `max_depth: 36mm`)
+        // assigned to a 36.60mm deep hole -> must auto-upgrade to the shortest sufficient Tier-2
+        // catalog DIN 340 Ø4mm drill (`flute_len: 78mm`, `reach: 91mm`) rather than DIN 1869 (`147mm`),
+        // eliminating `CNC-M05`!
+        let program = json!({
+            "material": "EN8",
+            "stock_box": { "x_min": -30.0, "x_max": 30.0, "y_min": -30.0, "y_max": 30.0, "z_min": -50.0, "z_max": 0.0 },
+            "operations": [
+                {
+                    "operation_type": "drill",
+                    "toolpaths": [{
+                        "operation_type": "drill",
+                        "coordinate_system": "part_mm",
+                        "tool_axis": [0, 0, 1],
+                        "spindle_rpm": 2400.0,
+                        "feed_mm_min": 180.0,
+                        "tool": {
+                            "catalog_id": "DR-4",
+                            "tool_type": "twist_drill",
+                            "diameter_mm": 4.0,
+                            "flutes": 2,
+                            "flute_length_mm": 36.0,
+                            "reach_mm": 50.0,
+                            "shank_diameter_mm": 4.0,
+                            "holder_diameter_mm": 32.0
+                        },
+                        "moves": [
+                            { "type": "rapid", "position": [0.0, 0.0, 10.0] },
+                            { "type": "plunge", "position": [0.0, 0.0, -36.6] },
+                            { "type": "rapid", "position": [0.0, 0.0, 10.0] }
+                        ]
+                    }]
+                }
+            ]
+        });
+        let state = json!({
+            "values": { "nc_dialect": "mitsubishi_m80", "max_spindle_rpm": 12000 },
+            "parts": [{
+                "values": {
+                    "snapshot": {
+                        "tools": [
+                            {
+                                "assembly_id": "DR-4",
+                                "name": "4mm Jobber Twist Drill",
+                                "category": "drill_bit",
+                                "diameter_mm": 4.0,
+                                "flutes": 2,
+                                "flute_length_mm": 36.0,
+                                "reach_mm": 50.0,
+                                "point_angle_deg": 118.0,
+                                "owned": true
+                            },
+                            {
+                                "assembly_id": "CAT-din340-hss-co-4",
+                                "name": "DIN340 HSS-Co 4",
+                                "category": "drill_bit",
+                                "diameter_mm": 4.0,
+                                "flutes": 2,
+                                "flute_length_mm": 78.0,
+                                "reach_mm": 91.0,
+                                "point_angle_deg": 135.0,
+                                "tool_material": "hss_co",
+                                "source": "catalogue",
+                                "owned": false,
+                                "tier": 2
+                            },
+                            {
+                                "assembly_id": "CAT-din1869-s1-hss-co-4",
+                                "name": "DIN1869 S1 HSS-Co 4",
+                                "category": "drill_bit",
+                                "diameter_mm": 4.0,
+                                "flutes": 2,
+                                "flute_length_mm": 120.0,
+                                "reach_mm": 147.0,
+                                "point_angle_deg": 135.0,
+                                "tool_material": "hss_co",
+                                "source": "catalogue",
+                                "owned": false,
+                                "tier": 2
+                            }
+                        ]
+                    }
+                }
+            }]
+        });
+        let posted = json!({
+            "setups": [{
+                "work_offset": "G54",
+                "stock_size_mm": { "x": 60.0, "y": 60.0, "z": 50.0 }
+            }]
+        });
+
+        let plan = translate_milling_program(&program, "FABRICAD71_DRILL_M05", &state, &posted, None)
+            .expect("translate deep drill with DIN 340 Tier-2 upgrade");
+        let drill_tool_key = plan.setups[0]
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                ClearncMillingOp::DrillCycle { op_kind, tool, .. } if op_kind == "drill" => {
+                    Some(tool.clone())
+                }
+                _ => None,
+            })
+            .expect("expected drill op");
+        let used_drill = plan
+            .tools
+            .iter()
+            .find(|t| t.key == drill_tool_key)
+            .expect("used drill declared");
+        assert_eq!(
+            used_drill.catalog_id, "CAT-din340-hss-co-4",
+            "expected shortest sufficient DIN 340 Ø4mm drill, got {:?}",
+            used_drill
+        );
+        let src = render_milling_clearnc(&plan);
+        let (val, _) = clearnc::validate_source(&src);
+        assert!(val.ok(), "expected zero CNC-M05 errors:\n{}\n{src}", val.format_human());
     }
 }
