@@ -45,9 +45,14 @@ pub fn budget_value(key: &str) -> f64 {
 pub type MeridianCompareFn = fn(&TopoDS_Shape, &TopoDS_Shape) -> Option<GeometryServiceResult>;
 
 static MERIDIAN_COMPARE: OnceLock<MeridianCompareFn> = OnceLock::new();
+static MERIDIAN_COMPARE_FALLBACK: OnceLock<MeridianCompareFn> = OnceLock::new();
 
 pub fn register_meridian_compare(func: MeridianCompareFn) {
     let _ = MERIDIAN_COMPARE.set(func);
+}
+
+pub fn register_meridian_compare_fallback(func: MeridianCompareFn) {
+    let _ = MERIDIAN_COMPARE_FALLBACK.set(func);
 }
 
 #[derive(Clone)]
@@ -637,6 +642,11 @@ pub fn compare_solids(
         .and_then(Value::as_str)
         .unwrap_or("failed");
     if miss_status != "ok" {
+        if let Some(fallback) = MERIDIAN_COMPARE_FALLBACK.get() {
+            if let Some(res) = fallback(original, reconstructed) {
+                return res;
+            }
+        }
         let mut r = GeometryServiceResult::new("unresolved", format!("missing_cut_{miss_status}"));
         r.diagnostics
             .insert("missing".to_string(), Value::Object(missing));
@@ -649,6 +659,11 @@ pub fn compare_solids(
         .and_then(Value::as_str)
         .unwrap_or("failed");
     if exc_status != "ok" {
+        if let Some(fallback) = MERIDIAN_COMPARE_FALLBACK.get() {
+            if let Some(res) = fallback(original, reconstructed) {
+                return res;
+            }
+        }
         let mut r = GeometryServiceResult::new("unresolved", format!("excess_cut_{exc_status}"));
         r.diagnostics
             .insert("excess".to_string(), Value::Object(excess));

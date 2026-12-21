@@ -17,24 +17,32 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::sync::{LazyLock, Mutex};
 
+use sc_occ::gp::gp_Pnt;
+use sc_occ::BRep::BRep_Builder;
 use sc_occ::BRepAdaptor::BRepAdaptor_Curve;
 use sc_occ::BRepAlgoAPI::{BRepAlgoAPI_Common, BRepAlgoAPI_Cut};
 use sc_occ::BRepBndLib::brepbndlib;
+use sc_occ::BRepBuilderAPI::{
+    BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire,
+};
 use sc_occ::BRepCheck::BRepCheck_Analyzer;
 use sc_occ::BRepGProp::brepgprop;
 use sc_occ::BRepTools::breptools;
 use sc_occ::Bnd::Bnd_Box;
 use sc_occ::GProp::GProp_GProps;
 use sc_occ::GeomAbs::{GeomAbs_Circle, GeomAbs_Line};
+use sc_occ::ShapeFix::ShapeFix_Face;
 use sc_occ::ShapeUpgrade::ShapeUpgrade_UnifySameDomain;
-use sc_occ::TopAbs::{TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE};
+use sc_occ::TopAbs::{TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_SOLID, TopAbs_WIRE};
 use sc_occ::TopExp::TopExp_Explorer;
-use sc_occ::TopoDS::{topods, TopoDS_Shape};
+use sc_occ::TopoDS::{topods, TopoDS_Compound, TopoDS_Face, TopoDS_Shape, TopoDS_Wire};
+use sc_occ::GC::GC_MakeArcOfCircle;
 use sc_py::{py_sha256_hex, IndexMap, JsonMap, PyFloat, ScError, ScResult, Value};
 
 use crate::cam_resources::{finite, finite_f64, MotionStream, ToolContract};
 use crate::geometry_service::{
-    register_meridian_compare, GeometryServiceResult, ACCEPTANCE_BUDGETS,
+    budget_value, register_meridian_compare, register_meridian_compare_fallback,
+    GeometryServiceResult, ACCEPTANCE_BUDGETS,
 };
 use crate::material_regions::revolve_section;
 use crate::region_replay::sweep_polygon;
@@ -176,6 +184,7 @@ fn parse_holder_polygon(v: &Value) -> Result<Vec<(f64, f64)>, _Doubt> {
 // py: lathe_cam/meridian_replay.py::enabled @ 62f0d88eebd4
 pub fn enabled() -> bool {
     register_meridian_compare(compare);
+    register_meridian_compare_fallback(compare_verified_revolutions);
     std::env::var("LATHE_CAM_MERIDIAN_REPLAY")
         .map(|v| v != "0")
         .unwrap_or(true)
@@ -218,6 +227,7 @@ pub fn register(
     // `kind` 'target' marks the original part (from a verified section reconstruction);
     // a comparison with the target always stays in 3D (compare).
     register_meridian_compare(compare);
+    register_meridian_compare_fallback(compare_verified_revolutions);
     let basis = _basis(origin, axis);
     _remember(shape, section, basis, kind);
     let key = _key(shape)?;
@@ -497,27 +507,36 @@ fn shape_to_section_loops(shape: &TopoDS_Shape) -> Option<Vec<Vec<SecEdge>>> {
                         return None;
                     }
                     let c = (loc.X(), loc.Y());
-                    let sign = if dir.Z() >= 0.0 { 1.0 } else { -1.0 };
-                    let total_sweep = (u1 - u0) * sign;
-                    if !total_sweep.is_finite() || total_sweep.abs() <= 1e-10 {
+                    if (u1 - u0).abs() <= 1e-10 {
                         eexp.Next();
                         continue;
                     }
-                    // Split full or >300° circles into two arcs so endpoints are distinct.
-                    let spans: Vec<(f64, f64)> = if total_sweep.abs() >= 2.0 * PI - 1e-5 {
-                        let um = 0.5 * (u0 + u1);
-                        vec![(u0, um), (um, u1)]
-                    } else {
-                        vec![(u0, u1)]
-                    };
+                    let p_start = curve.Value(u0).ok()?;
+                    let p_end = curve.Value(u1).ok()?;
+                    // Split closed/full circles into two arcs so endpoints are distinct.
+                    let spans: Vec<(f64, f64)> =
+                        if sc_py::py_hypot(p_end.X() - p_start.X(), p_end.Y() - p_start.Y()) <= 1e-5 {
+                            let um = 0.5 * (u0 + u1);
+                            vec![(u0, um), (um, u1)]
+                        } else {
+                            vec![(u0, u1)]
+                        };
                     for (sa, sb) in spans {
                         let p0 = curve.Value(sa).ok()?;
                         let p1 = curve.Value(sb).ok()?;
                         let pm = curve.Value(0.5 * (sa + sb)).ok()?;
-                        if p0.Z().abs() > 1e-6 || p1.Z().abs() > 1e-6 {
+                        if p0.Z().abs() > 1e-6 || p1.Z().abs() > 1e-6 || pm.Z().abs() > 1e-6 {
                             return None;
                         }
-                        let sw = (sb - sa) * sign;
+                        let t0 = (p0.Y() - c.1).atan2(p0.X() - c.0);
+                        let tm = (pm.Y() - c.1).atan2(pm.X() - c.0);
+                        let t1 = (p1.Y() - c.1).atan2(p1.X() - c.0);
+                        let ccw_m = (tm - t0).rem_euclid(2.0 * PI);
+                        let ccw_1 = (t1 - t0).rem_euclid(2.0 * PI);
+                        if ccw_1 <= 1e-10 || (2.0 * PI - ccw_1) <= 1e-10 {
+                            continue;
+                        }
+                        let sw = if ccw_m < ccw_1 { ccw_1 } else { ccw_1 - 2.0 * PI };
                         let cand = SecEdge {
                             kind: "arc".to_string(),
                             a: (p0.X(), p0.Y()),
@@ -528,8 +547,7 @@ fn shape_to_section_loops(shape: &TopoDS_Shape) -> Option<Vec<Vec<SecEdge>>> {
                             face_ids: Vec::new(),
                             axis: false,
                         };
-                        let cm = cand.point(0.5);
-                        if sc_py::py_hypot(cm.0 - pm.X(), cm.1 - pm.Y()) > 1e-4 {
+                        if cand.distance((pm.X(), pm.Y())) > 1e-4 {
                             return None;
                         }
                         wire_edges.push(cand);
@@ -576,6 +594,322 @@ fn shape_to_section_loops(shape: &TopoDS_Shape) -> Option<Vec<Vec<SecEdge>>> {
         return None;
     }
     Some(directed)
+}
+
+/// Extract directed 2D `(Z, R)` `section_boolean` loops from a planar `Z = 0` sheet/face
+/// `TopoDS_Shape` composed strictly of `GeomAbs_Line` and `GeomAbs_Circle` edges (including
+/// signed `R < 0` coordinates used before axis reflection in `turning_arcs`). Fails closed
+/// (`None`) on any 3D solid, non-planar edge, unsupported curve, or area discrepancy.
+fn shape_to_planar_loops(shape: &TopoDS_Shape) -> Option<Vec<Vec<SecEdge>>> {
+    if shape.IsNull() {
+        return None;
+    }
+    if TopExp_Explorer::new(shape, TopAbs_SOLID).ok()?.More() {
+        return None;
+    }
+    let mut fexp = TopExp_Explorer::new(shape, TopAbs_FACE).ok()?;
+    let mut all_loops: Vec<Vec<SecEdge>> = Vec::new();
+    let mut face_count = 0usize;
+    while fexp.More() {
+        face_count += 1;
+        let fshape = fexp.Current().ok()?;
+        let face = topods::Face(&fshape).ok()?;
+        let mut wexp = TopExp_Explorer::new(&face, TopAbs_WIRE).ok()?;
+        while wexp.More() {
+            let wshape = wexp.Current().ok()?;
+            let mut eexp = TopExp_Explorer::new(&wshape, TopAbs_EDGE).ok()?;
+            let mut wire_edges: Vec<SecEdge> = Vec::new();
+            while eexp.More() {
+                let eshape = eexp.Current().ok()?;
+                let edge = topods::Edge(&eshape).ok()?;
+                let curve = BRepAdaptor_Curve::new(&edge).ok()?;
+                let mut u0 = curve.FirstParameter();
+                let mut u1 = curve.LastParameter();
+                if !u0.is_finite() || !u1.is_finite() {
+                    return None;
+                }
+                if edge.Orientation() == TopAbs_REVERSED {
+                    std::mem::swap(&mut u0, &mut u1);
+                }
+                let ctype = curve.GetType();
+                if ctype == GeomAbs_Line {
+                    let p0 = curve.Value(u0).ok()?;
+                    let p1 = curve.Value(u1).ok()?;
+                    if p0.Z().abs() > 1e-6 || p1.Z().abs() > 1e-6 {
+                        return None;
+                    }
+                    let a = (p0.X(), p0.Y());
+                    let b = (p1.X(), p1.Y());
+                    if sc_py::py_hypot(b.0 - a.0, b.1 - a.1) <= 1e-10 {
+                        eexp.Next();
+                        continue;
+                    }
+                    wire_edges.push(SecEdge {
+                        kind: "line".to_string(),
+                        a,
+                        b,
+                        c: None,
+                        radius: None,
+                        sweep: None,
+                        face_ids: Vec::new(),
+                        axis: a.1.abs() <= 1e-9 && b.1.abs() <= 1e-9,
+                    });
+                } else if ctype == GeomAbs_Circle {
+                    let circ = curve.Circle().ok()?;
+                    let loc = circ.Location();
+                    let dir = circ.Axis().Direction();
+                    let r = circ.Radius();
+                    if loc.Z().abs() > 1e-6
+                        || dir.Z().abs() < 1.0 - 1e-6
+                        || !r.is_finite()
+                        || r <= 1e-9
+                    {
+                        return None;
+                    }
+                    let c = (loc.X(), loc.Y());
+                    if (u1 - u0).abs() <= 1e-10 {
+                        eexp.Next();
+                        continue;
+                    }
+                    let p_start = curve.Value(u0).ok()?;
+                    let p_end = curve.Value(u1).ok()?;
+                    let spans: Vec<(f64, f64)> =
+                        if sc_py::py_hypot(p_end.X() - p_start.X(), p_end.Y() - p_start.Y()) <= 1e-5 {
+                            let um = 0.5 * (u0 + u1);
+                            vec![(u0, um), (um, u1)]
+                        } else {
+                            vec![(u0, u1)]
+                        };
+                    for (sa, sb) in spans {
+                        let p0 = curve.Value(sa).ok()?;
+                        let p1 = curve.Value(sb).ok()?;
+                        let pm = curve.Value(0.5 * (sa + sb)).ok()?;
+                        if p0.Z().abs() > 1e-6 || p1.Z().abs() > 1e-6 || pm.Z().abs() > 1e-6 {
+                            return None;
+                        }
+                        let t0 = (p0.Y() - c.1).atan2(p0.X() - c.0);
+                        let tm = (pm.Y() - c.1).atan2(pm.X() - c.0);
+                        let t1 = (p1.Y() - c.1).atan2(p1.X() - c.0);
+                        let ccw_m = (tm - t0).rem_euclid(2.0 * PI);
+                        let ccw_1 = (t1 - t0).rem_euclid(2.0 * PI);
+                        if ccw_1 <= 1e-10 || (2.0 * PI - ccw_1) <= 1e-10 {
+                            continue;
+                        }
+                        let sw = if ccw_m < ccw_1 { ccw_1 } else { ccw_1 - 2.0 * PI };
+                        let cand = SecEdge {
+                            kind: "arc".to_string(),
+                            a: (p0.X(), p0.Y()),
+                            b: (p1.X(), p1.Y()),
+                            c: Some(c),
+                            radius: Some(r),
+                            sweep: Some(sw),
+                            face_ids: Vec::new(),
+                            axis: false,
+                        };
+                        if cand.distance((pm.X(), pm.Y())) > 1e-4 {
+                            return None;
+                        }
+                        wire_edges.push(cand);
+                    }
+                } else {
+                    return None;
+                }
+                eexp.Next();
+            }
+            if !wire_edges.is_empty() {
+                let mut canonical: Vec<(f64, f64)> = Vec::new();
+                let mut weld = |p: (f64, f64)| -> (f64, f64) {
+                    for &q in &canonical {
+                        if sc_py::py_hypot(p.0 - q.0, p.1 - q.1) <= 1e-7 {
+                            return q;
+                        }
+                    }
+                    canonical.push(p);
+                    p
+                };
+                for e in &mut wire_edges {
+                    e.a = weld(e.a);
+                    e.b = weld(e.b);
+                }
+                let linked = section_boolean::_link(&wire_edges).ok()?;
+                all_loops.extend(linked);
+            }
+            wexp.Next();
+        }
+        fexp.Next();
+    }
+    if face_count == 0 {
+        return Some(Vec::new());
+    }
+    let directed = section_boolean::directed(&all_loops);
+    let mut props = GProp_GProps::new();
+    brepgprop::SurfaceProperties(shape, &mut props).ok()?;
+    let area_brep = props.Mass().abs();
+    let area_loops: f64 = directed.iter().map(|lp| section_boolean::signed_area(lp)).sum();
+    if !area_loops.is_finite() || area_loops < -1e-6 {
+        return None;
+    }
+    let tol = 1e-5_f64.max(1e-5 * area_brep);
+    if (area_brep - area_loops.abs()).abs() > tol {
+        return None;
+    }
+    Some(directed)
+}
+
+fn wire_from_section_loop(lp: &[SecEdge]) -> Option<TopoDS_Wire> {
+    let mut builder = BRepBuilderAPI_MakeWire::new();
+    let pnt = |q: (f64, f64)| gp_Pnt::new(q.0, q.1, 0.0);
+    let mut added = 0usize;
+    for e in lp {
+        if e.kind == "line" {
+            if sc_py::py_hypot(e.b.0 - e.a.0, e.b.1 - e.a.1) <= 1e-10 {
+                continue;
+            }
+            let oc_edge = BRepBuilderAPI_MakeEdge::from_pnts(&pnt(e.a), &pnt(e.b))
+                .ok()?
+                .Edge()
+                .ok()?;
+            builder.Add(&oc_edge).ok()?;
+            added += 1;
+        } else if e.kind == "arc" {
+            let sweep = e.sweep?;
+            if !sweep.is_finite() || sweep.abs() <= 1e-10 {
+                continue;
+            }
+            // Split reflex/full arcs (>180 deg) so 3-point arc construction stays well-conditioned.
+            let n_sub = if sweep.abs() > PI { 2usize } else { 1usize };
+            for i in 0..n_sub {
+                let u0 = (i as f64) / (n_sub as f64);
+                let u1 = ((i + 1) as f64) / (n_sub as f64);
+                let um = 0.5 * (u0 + u1);
+                let p0 = if i == 0 { e.a } else { e.point(u0) };
+                let pm = e.point(um);
+                let p1 = if i + 1 == n_sub { e.b } else { e.point(u1) };
+                let curve = GC_MakeArcOfCircle::from_3pnts(&pnt(p0), &pnt(pm), &pnt(p1))
+                    .ok()?
+                    .Value()
+                    .ok()?;
+                let oc_edge = BRepBuilderAPI_MakeEdge::from_curve(&curve)
+                    .ok()?
+                    .Edge()
+                    .ok()?;
+                builder.Add(&oc_edge).ok()?;
+                added += 1;
+            }
+        } else {
+            return None;
+        }
+    }
+    if added == 0 || !builder.IsDone() {
+        return None;
+    }
+    builder.Wire().ok()
+}
+
+fn section_loops_to_shape(loops: &[Vec<SecEdge>]) -> Option<TopoDS_Shape> {
+    if loops.is_empty() {
+        return Some(TopoDS_Compound::new().into());
+    }
+    let mut outers: Vec<(&[SecEdge], f64, TopoDS_Wire)> = Vec::new();
+    let mut holes: Vec<(&[SecEdge], TopoDS_Wire)> = Vec::new();
+    for lp in loops {
+        if lp.is_empty() {
+            continue;
+        }
+        let area = section_boolean::signed_area(lp);
+        if area.abs() <= 1e-12 {
+            continue;
+        }
+        let wire = wire_from_section_loop(lp)?;
+        if area > 0.0 {
+            outers.push((lp.as_slice(), area, wire));
+        } else {
+            holes.push((lp.as_slice(), wire));
+        }
+    }
+    if outers.is_empty() {
+        return None;
+    }
+    let mut hole_owners: Vec<Vec<usize>> = vec![Vec::new(); outers.len()];
+    for (hi, (hlp, _)) in holes.iter().enumerate() {
+        let probe = hlp[0].point(0.5);
+        let mut best: Option<(usize, f64)> = None;
+        for (oi, (olp, oarea, _)) in outers.iter().enumerate() {
+            if section_boolean::winding(&[olp.to_vec()], probe) > 0 {
+                if best.is_none_or(|(_, ba)| *oarea < ba) {
+                    best = Some((oi, *oarea));
+                }
+            }
+        }
+        let (owner, _) = best?;
+        hole_owners[owner].push(hi);
+    }
+
+    let mut faces: Vec<TopoDS_Face> = Vec::with_capacity(outers.len());
+    for (oi, (_, _, outer_wire)) in outers.iter().enumerate() {
+        let mut maker = BRepBuilderAPI_MakeFace::from_wire(outer_wire, true).ok()?;
+        for &hi in &hole_owners[oi] {
+            maker.Add(&holes[hi].1).ok()?;
+        }
+        if !maker.IsDone() {
+            return None;
+        }
+        let raw_face = maker.Face().ok()?;
+        let mut fix = ShapeFix_Face::new(&raw_face).ok()?;
+        let _ = fix.FixOrientation();
+        let _ = fix.Perform();
+        faces.push(fix.Face().ok()?);
+    }
+
+    let shape: TopoDS_Shape = if faces.len() == 1 {
+        faces.into_iter().next().unwrap().into()
+    } else {
+        let mut comp = TopoDS_Compound::new();
+        let builder = BRep_Builder::new();
+        builder.MakeCompound(&mut comp).ok()?;
+        for f in &faces {
+            builder.Add(&mut comp, f).ok()?;
+        }
+        comp.into()
+    };
+
+    if !BRepCheck_Analyzer::new(&shape).ok()?.IsValid() {
+        return None;
+    }
+    let expected_area: f64 = loops.iter().map(|lp| section_boolean::signed_area(lp)).sum();
+    let mut props = GProp_GProps::new();
+    brepgprop::SurfaceProperties(&shape, &mut props).ok()?;
+    let actual_area = props.Mass().abs();
+    let tol = 1e-4_f64.max(1e-4 * expected_area.abs());
+    if (actual_area - expected_area.abs()).abs() > tol {
+        return None;
+    }
+    Some(shape)
+}
+
+/// Exact fail-closed 2D line/arc Boolean fallback for planar `Z = 0` meridian sheet shapes when
+/// `BRepAlgoAPI` sheet classification fails on tangent circular arcs (e.g. `turning_arcs` sweeps).
+/// Returns `None` for any 3D solid, non-planar shape, unsupported curve, or verification mismatch.
+pub fn planar_section_boolean(
+    kind: &str,
+    a: &TopoDS_Shape,
+    b: &TopoDS_Shape,
+) -> Option<TopoDS_Shape> {
+    if !matches!(kind, "fuse" | "cut" | "common") {
+        return None;
+    }
+    let la = shape_to_planar_loops(a)?;
+    let lb = shape_to_planar_loops(b)?;
+    let raw = section_boolean::boolean(kind, &la, &lb).ok()?;
+    let unified: Vec<Vec<SecEdge>> = raw
+        .into_iter()
+        .map(|lp| section_boolean::unify(&lp))
+        .filter(|lp| !lp.is_empty())
+        .collect();
+    if unified.is_empty() && kind == "fuse" && (!la.is_empty() || !lb.is_empty()) {
+        return None;
+    }
+    section_loops_to_shape(&unified)
 }
 
 fn empty_loops(
@@ -862,6 +1196,169 @@ pub fn compare(
         );
         res.payload
             .insert("agreement".to_string(), Value::Bool(true));
+        Ok(Some(res))
+    })();
+    run.ok().flatten()
+}
+
+/// Exact 2D meridian comparison fallback for `geometry_service::compare_solids` when 3D
+/// `BRepAlgoAPI_Cut` itself fails (`op_status != "ok"`, e.g. on coincident knife-edge cones).
+/// Decides ONLY when both shapes are verified solids of revolution registered on the exact same
+/// `(origin, axis)` (including `"target"` whose coaxial faces and Pappus volume were verified by
+/// `validate_region_reconstruction`). Applies the exact same `ACCEPTANCE_BUDGETS` as 3D comparison
+/// and returns `"incomplete"` (never falsely passes) if residuals exceed acceptance.
+pub fn compare_verified_revolutions(
+    original: &TopoDS_Shape,
+    reconstructed: &TopoDS_Shape,
+) -> Option<GeometryServiceResult> {
+    if !enabled() || original.IsNull() || reconstructed.IsNull() {
+        return None;
+    }
+    let lookup = |s: &TopoDS_Shape| -> Option<MeridianEntry> {
+        _known(s).or_else(|| {
+            let k = _key(s).ok()?;
+            let guard = STATE.lock().unwrap();
+            guard.texts.get(&k).cloned()
+        })
+    };
+    let run = (|| -> Result<Option<GeometryServiceResult>, _Doubt> {
+        let first = lookup(original);
+        let second = lookup(reconstructed);
+        let (Some(first), Some(second)) = (first, second) else {
+            return Ok(None);
+        };
+        if first.1 != second.1
+            || !matches!(first.2.as_str(), "stock" | "target")
+            || !matches!(second.2.as_str(), "stock" | "target")
+        {
+            return Ok(None);
+        }
+        let extent_from_loops = |loops: &[Vec<SecEdge>]| -> f64 {
+            match loops_bbox(loops) {
+                Some((z0, z1, _r0, r1)) => (z1 - z0).max(2.0 * r1.max(0.0)).max(0.0),
+                None => 0.0,
+            }
+        };
+        let extent_from_shape = |sec: &TopoDS_Shape| -> Result<f64, _Doubt> {
+            let mut bnd = Bnd_Box::new();
+            brepbndlib::Add(sec, &mut bnd).map_err(|e| _Doubt(e.to_string()))?;
+            if bnd.IsVoid() {
+                return Ok(0.0);
+            }
+            let (z0, _r0, _, z1, r1, _) = bnd.Get().map_err(|e| _Doubt(e.to_string()))?;
+            Ok((z1 - z0).max(2.0 * r1.max(0.0)).max(0.0))
+        };
+
+        let (miss_v, miss_ext, exc_v, exc_ext, orig_vol) = if let (Some(la), Some(lb)) = (
+            shape_to_section_loops(&first.0),
+            shape_to_section_loops(&second.0),
+        ) {
+            if let (Some(vo), Ok(miss_l), Ok(exc_l)) = (
+                loops_revolved_volume(&la),
+                section_boolean::boolean("cut", &la, &lb),
+                section_boolean::boolean("cut", &lb, &la),
+            ) {
+                if let (Some(vm), Some(ve)) = (
+                    loops_revolved_volume(&miss_l),
+                    loops_revolved_volume(&exc_l),
+                ) {
+                    (
+                        vm,
+                        extent_from_loops(&miss_l),
+                        ve,
+                        extent_from_loops(&exc_l),
+                        vo,
+                    )
+                } else {
+                    let ms = _boolean("cut", &first.0, &second.0)?;
+                    let es = _boolean("cut", &second.0, &first.0)?;
+                    (
+                        revolved_volume(&ms)?,
+                        extent_from_shape(&ms)?,
+                        revolved_volume(&es)?,
+                        extent_from_shape(&es)?,
+                        revolved_volume(&first.0)?,
+                    )
+                }
+            } else {
+                let ms = _boolean("cut", &first.0, &second.0)?;
+                let es = _boolean("cut", &second.0, &first.0)?;
+                (
+                    revolved_volume(&ms)?,
+                    extent_from_shape(&ms)?,
+                    revolved_volume(&es)?,
+                    extent_from_shape(&es)?,
+                    revolved_volume(&first.0)?,
+                )
+            }
+        } else {
+            let ms = _boolean("cut", &first.0, &second.0)?;
+            let es = _boolean("cut", &second.0, &first.0)?;
+            (
+                revolved_volume(&ms)?,
+                extent_from_shape(&ms)?,
+                revolved_volume(&es)?,
+                extent_from_shape(&es)?,
+                revolved_volume(&first.0)?,
+            )
+        };
+
+        let vol = orig_vol.max(1e-12);
+        let empty_tol = budget_value("boolean_empty_volume_mm3");
+        let frac_tol = budget_value("boolean_residual_volume_frac");
+        let extent_tol = budget_value("boolean_residual_max_component_extent_mm");
+
+        let miss_empty = miss_v <= empty_tol;
+        let exc_empty = exc_v <= empty_tol;
+        let miss_ok = miss_empty || (miss_v / vol <= frac_tol && miss_ext <= extent_tol);
+        let exc_ok = exc_empty || (exc_v / vol <= frac_tol && exc_ext <= extent_tol);
+
+        {
+            let mut guard = STATE.lock().unwrap();
+            guard.meridian_compare += 1;
+        }
+        let side = |volume: f64, extent: f64, is_empty: bool| -> Value {
+            let mut m = JsonMap::new();
+            m.insert("op_status".to_string(), Value::String("ok".to_string()));
+            m.insert("volume_mm3".to_string(), Value::from(volume));
+            m.insert(
+                "max_extent_mm".to_string(),
+                Value::from(if is_empty { 0.0 } else { extent }),
+            );
+            m.insert("empty_result".to_string(), Value::Bool(is_empty));
+            m.insert(
+                "method".to_string(),
+                Value::String("meridian_section_fallback".to_string()),
+            );
+            Value::Object(m)
+        };
+        let mut budgets = JsonMap::new();
+        for (k, v) in ACCEPTANCE_BUDGETS {
+            budgets.insert(k.to_string(), Value::from(v));
+        }
+        let mut res = if miss_ok && exc_ok {
+            GeometryServiceResult::new("ok", "boolean_within_acceptance_or_empty_agreement")
+        } else {
+            GeometryServiceResult::new("incomplete", "boolean_residual_exceeds_acceptance")
+        };
+        res.diagnostics
+            .insert("original_volume_mm3".to_string(), Value::from(orig_vol));
+        res.diagnostics
+            .insert("missing".to_string(), side(miss_v, miss_ext, miss_empty));
+        res.diagnostics
+            .insert("excess".to_string(), side(exc_v, exc_ext, exc_empty));
+        res.diagnostics
+            .insert("missing_empty_agreement".to_string(), Value::Bool(miss_empty));
+        res.diagnostics
+            .insert("excess_empty_agreement".to_string(), Value::Bool(exc_empty));
+        res.diagnostics
+            .insert("acceptance_budgets".to_string(), Value::Object(budgets));
+        res.diagnostics.insert(
+            "method".to_string(),
+            Value::String("meridian_section_fallback".to_string()),
+        );
+        res.payload
+            .insert("agreement".to_string(), Value::Bool(miss_ok && exc_ok));
         Ok(Some(res))
     })();
     run.ok().flatten()
@@ -1428,4 +1925,65 @@ pub fn _replay(
         Value::String("meridian_section".to_string()),
     );
     Ok(SolidReplayResult { report, shape })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::teaching_replay::face;
+    use crate::turning_arcs::circle_face;
+
+    #[test]
+    fn planar_section_boolean_fuses_overlapping_circle_and_rect_with_signed_r() {
+        let rect = rectangle(-4.0, 4.0, -2.0, 2.0).expect("rect face");
+        let disk = circle_face((4.0, 0.0), 2.0).expect("circle face");
+        let fused = planar_section_boolean("fuse", &rect, &disk)
+            .expect("exact 2D planar line/arc fuse should succeed");
+        let mut props = GProp_GProps::new();
+        brepgprop::SurfaceProperties(&fused, &mut props).expect("surface area");
+        // Rectangle area 8*4 = 32 plus half-disk area 0.5*pi*4 = 2*pi
+        let expected = 32.0 + 2.0 * PI;
+        assert!(
+            (props.Mass().abs() - expected).abs() < 1e-3,
+            "fused area {} differed from expected {}",
+            props.Mass().abs(),
+            expected
+        );
+    }
+
+    #[test]
+    fn planar_section_boolean_rejects_3d_solids() {
+        let sec = rectangle(0.0, 10.0, 0.0, 5.0).expect("rect");
+        let solid = revolve_section(&sec, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
+            .expect("revolve");
+        assert!(planar_section_boolean("fuse", &solid, &solid).is_none());
+    }
+
+    #[test]
+    fn compare_verified_revolutions_accepts_matching_target_and_rejects_residual() {
+        let origin = (0.0, 0.0, 0.0);
+        let axis = (0.0, 0.0, 1.0);
+        let radial = (1.0, 0.0, 0.0);
+        // Hollow cone cross-section with knife-edge at (z=10, r=5), matching alibre/cone.stp
+        let cone_sec = face(&[(0.0, 5.0), (0.0, 15.0), (10.0, 5.0)]).expect("cone sec");
+        let cone_target = revolve_section(&cone_sec, origin, axis, radial).expect("revolve target");
+        let cone_stock = revolve_section(&cone_sec, origin, axis, radial).expect("revolve stock");
+        register(&cone_target, &cone_sec, origin, axis, "target").expect("reg target");
+        register(&cone_stock, &cone_sec, origin, axis, "stock").expect("reg stock");
+
+        let ok_res = compare_verified_revolutions(&cone_target, &cone_stock)
+            .expect("verified revolution fallback should resolve");
+        assert_eq!(ok_res.status, "ok", "matching cone should pass: {ok_res:?}");
+
+        // Slightly oversized stock must be rejected as incomplete (never falsely pass)
+        let bad_sec = face(&[(0.0, 5.0), (0.0, 16.0), (10.0, 5.0)]).expect("bad cone sec");
+        let bad_stock = revolve_section(&bad_sec, origin, axis, radial).expect("revolve bad");
+        register(&bad_stock, &bad_sec, origin, axis, "stock").expect("reg bad");
+        let bad_res = compare_verified_revolutions(&cone_target, &bad_stock)
+            .expect("verified revolution fallback should resolve mismatch");
+        assert_eq!(
+            bad_res.status, "incomplete",
+            "mismatched cone must fail: {bad_res:?}"
+        );
+    }
 }

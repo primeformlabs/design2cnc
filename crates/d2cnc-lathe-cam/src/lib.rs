@@ -431,7 +431,12 @@ pub fn init_runtime_hooks() {
 
         // 2. geometry_service -> meridian_replay
         #[cfg(feature = "full-3d-sim")]
-        geometry_service::register_meridian_compare(meridian_replay::compare);
+        {
+            geometry_service::register_meridian_compare(meridian_replay::compare);
+            geometry_service::register_meridian_compare_fallback(
+                meridian_replay::compare_verified_revolutions,
+            );
+        }
 
         // 3. stock_backend -> helical_replay
         #[cfg(feature = "full-3d-sim")]
