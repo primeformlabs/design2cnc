@@ -3149,7 +3149,16 @@ impl MathematicalProgram {
                 Some(local) => local(&cutter)?,
                 None => args.depth,
             };
-            let eff_wall = if kind_in(&kind, &["drill"]) && args.local.is_some() {
+            let is_recessed_drill = kind_in(&kind, &["drill"])
+                && args.local.is_some()
+                && args.wall > 0.0
+                && args.wall < args.depth - 2.5;
+            let eff_wall = if is_recessed_drill {
+                // For a recessed hole on a lower step, chip evacuation (`flute_mm` / `max_depth_mm`)
+                // only engages the solid hole wall + drill tip cone, while `required` enforces full
+                // holder-to-stock-top `reach_mm` (`CNC-M05`).
+                args.wall + pmax(required - args.depth, 0.0)
+            } else if kind_in(&kind, &["drill"]) && args.local.is_some() {
                 pmax(args.wall, required)
             } else {
                 args.wall
@@ -3163,9 +3172,8 @@ impl MathematicalProgram {
             }
             if kind_in(&kind, &["drill"]) {
                 if let Some(md) = crate::milling_hole_methods::_number(get(&cutter, "max_depth_mm")) {
-                    if eff_wall > md + crate::milling_end_mill_rule::TOLERANCE_MM
-                        || required > md + crate::milling_end_mill_rule::TOLERANCE_MM
-                    {
+                    let check_md = if is_recessed_drill { eff_wall } else { pmax(eff_wall, required) };
+                    if check_md > md + crate::milling_end_mill_rule::TOLERANCE_MM {
                         continue;
                     }
                 }
@@ -5317,7 +5325,8 @@ impl MathematicalProgram {
             let entry = number(&get_or(&v, "entry_plane_mm", fnum(top)), "hole entry plane", false)?;
             let mut floor = if through { bottom } else { entry - number(get(&v, "depth"), "hole depth", true)? };
             let pilot_bottom = floor;
-            let drill = ["drill", "side_drill", "mill_cross_hole", "semi_cylindrical_groove"].contains(&kind.as_str())
+            let (x, y) = (number(&get_or(&v, "cx", json!(0)), "hole X", false)?, number(&get_or(&v, "cy", json!(0)), "hole Y", false)?);
+            let mut drill = ["drill", "side_drill", "mill_cross_hole", "semi_cylindrical_groove"].contains(&kind.as_str())
                 && !matches!(get(&v, "method"), Value::String(s) if s == "circular_interpolation");
             // The hole's own planned tool, within the tools that the caller allows.
             let own_tool = get(&v, "tool");
@@ -5336,27 +5345,64 @@ impl MathematicalProgram {
                 wanted.cloned()
             };
             // The plan's check gives the material height that the flutes cut and the depth below the highest material.
-            // Clamp against the actual programmed axial cut (`entry - floor` / `top - floor`) so a
-            // stale or underestimated `cut` record never approves an end mill whose shank would collide.
+            // For non-recessed holes starting near stock `top`, clamp against `actual_reach = top - floor`
+            // so a stale or underestimated `cut` record never approves an end mill whose shank would collide.
+            // For genuinely recessed holes on lower steps/flanges (`cut.reach_mm` & `cut.flute_mm` > 2.5 mm
+            // below `top - floor`), trust `build.rs::local_reach` (which already checks 3D holder clearance
+            // against all part planes + facing/exit allowances) while still respecting live remaining uncut
+            // stock above `(x, y)` whenever `material_top` is available.
             let cut = if is_dict(get(&v, "cut")) { get(&v, "cut").clone() } else { json!({}) };
             let actual_cut = pmax(entry - floor, 0.0);
             let actual_reach = pmax(top - floor, 0.0);
+            let has_cut_flute = truthy(get(&cut, "flute_mm"));
+            let has_cut_reach = truthy(get(&cut, "reach_mm"));
             // `cut.flute_mm` carries the true B-rep solid wall height of the hole (excluding already-cleared
             // upper pocket air for recessed flat-bottom bores); fall back to `actual_cut` when absent.
-            let planned_flute_cut = if truthy(get(&cut, "flute_mm")) {
+            let planned_flute_cut = if has_cut_flute {
                 number(key(&cut, "flute_mm")?, "hole flute cut", true)?
             } else {
                 actual_cut
             };
-            let flute_cut = pmax(planned_flute_cut, actual_cut);
-            let reach_cut = pmax(
-                if truthy(get(&cut, "reach_mm")) { number(key(&cut, "reach_mm")?, "hole reach", true)? } else { actual_reach },
-                actual_reach,
-            );
+            let planned_reach_cut = if has_cut_reach {
+                number(key(&cut, "reach_mm")?, "hole reach", true)?
+            } else {
+                actual_reach
+            };
+            let live_stock_top = self
+                .material_top(&selector, &[(x, y)])
+                .ok()
+                .flatten()
+                .and_then(|tops| tops.into_iter().next())
+                .filter(|t| t.is_finite());
+            let is_recessed = has_cut_flute
+                && has_cut_reach
+                && planned_flute_cut < actual_reach - 2.5
+                && planned_reach_cut < actual_reach - 2.5;
+            let flute_cut = if is_recessed {
+                planned_flute_cut
+            } else {
+                pmax(planned_flute_cut, actual_cut)
+            };
+            // Always enforce full holder-to-stock-top reach (`actual_reach = top - floor`) so no
+            // short-reach tool holder can collide with stock top / upper cavity walls (`CNC-M05` /
+            // `CNC-SIM03`), while keeping `bore_wall` at the true solid hole height (`planned_flute_cut`)
+            // on genuinely recessed steps so long-reach drills/end mills pass flute & `max_depth` checks.
+            let reach_cut = pmax(planned_reach_cut, actual_reach);
+            let hole_top = if is_recessed {
+                let step_top = floor + pmax(planned_flute_cut, 0.5);
+                let guarded_top = match live_stock_top {
+                    Some(m_top) if m_top > step_top => m_top,
+                    _ => step_top,
+                };
+                pmin(top, guarded_top)
+            } else {
+                top
+            };
             let kinds: &[&str] = if drill { &["drill", "spot_drill"] } else { &["flat_endmill", "end_mill", "reamer"] };
             let reaming = kind == "ream" || kind == "ream_hole";
-            // For twist drills, enforce total programmed immersion including drill point cone
-            // against `flute_mm` / `max_depth_mm` (`CNC-M05` alignment).
+            // For twist drills, enforce chip-evacuation cut height (`planned_flute_cut` when recessed,
+            // `reach_cut` otherwise) + tip cone against `flute_mm` / `max_depth_mm`, while always
+            // enforcing full immersion `reach_cut + tip_cone` against `reach_mm` (`CNC-M05` alignment).
             // For helical circular interpolation (`!drill && !reaming`), enforce the solid wall height
             // (`planned_flute_cut`) against `wall_reach` (`flute_mm` for straight-shank non-relieved end
             // mills, `neck_length`/`reach_mm` for relieved-neck end mills — matching `_reach_status` and
@@ -5376,8 +5422,9 @@ impl MathematicalProgram {
             } else {
                 None
             };
+            let drill_wall = if is_recessed { planned_flute_cut } else { reach_cut };
             let bore_wall = if drill {
-                reach_cut
+                drill_wall
             } else if reaming {
                 flute_cut
             } else {
@@ -5393,21 +5440,73 @@ impl MathematicalProgram {
                 local: drill_local.clone(),
                 ..Default::default()
             };
+            let tight_max_dia = pmax(
+                pmin(
+                    diameter * crate::milling_hole_methods::INTERPOLATION_TIGHT_MAX_TOOL_RATIO,
+                    diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM,
+                ),
+                diameter - crate::milling_hole_methods::INTERPOLATION_NON_CRIB_CLEARANCE_MM,
+            );
             let mut tool = match self.tool(op, kinds, primary_args) {
                 Ok(t) => t,
-                Err(e) if drill && is_value_error(&e) && preferred.is_some() => {
-                    // Fallback to any reachable eligible drill of the same diameter if the planned
-                    // drill's reach/max_depth was slightly exceeded by stock face/exit allowance.
-                    self.tool(op, kinds, ToolArgs {
-                        wanted: wanted.cloned(),
-                        diameter: Some(diameter),
-                        maximum: None,
-                        wall: reach_cut,
-                        depth: reach_cut,
-                        local: drill_local,
-                        ignore_op_tool: true,
-                        ..Default::default()
-                    })?
+                Err(e) if drill && is_value_error(&e) => {
+                    // 1. Try any reachable eligible drill of the exact same diameter (e.g. if the
+                    //    planned drill's reach/max_depth was exceeded by full immersion or stock allowance).
+                    let any_drill = if preferred.is_some() {
+                        self.tool(op, kinds, ToolArgs {
+                            wanted: wanted.cloned(),
+                            diameter: Some(diameter),
+                            maximum: None,
+                            wall: drill_wall,
+                            depth: reach_cut,
+                            local: drill_local,
+                            ignore_op_tool: true,
+                            ..Default::default()
+                        })
+                    } else {
+                        Err(e)
+                    };
+                    match any_drill {
+                        Ok(t) => t,
+                        Err(e_drill) => {
+                            // 2. General helical/circular boring fallback for `side_drill` / `drill`
+                            //    (e.g. large D20 mm holes or fractional imperial sizes like D6.35/D7.94 mm
+                            //    when no matching twist/U-drill exists or reaches): select a stiff flat
+                            //    end mill using the exact same clearance, reach, and stepped-shank rules.
+                            let std_max = diameter * crate::milling_hole_methods::INTERPOLATION_MAX_TOOL_RATIO;
+                            let mut mill_found = if std_max > 0.5 {
+                                self.tool(op, &["flat_endmill", "end_mill"], ToolArgs {
+                                    wanted: wanted.cloned(),
+                                    diameter: None,
+                                    maximum: Some(std_max),
+                                    wall: planned_flute_cut,
+                                    depth: reach_cut,
+                                    ignore_op_tool: true,
+                                    ..Default::default()
+                                }).ok()
+                            } else {
+                                None
+                            };
+                            if mill_found.is_none() && tight_max_dia > 0.5 && tight_max_dia > std_max + 1e-6 {
+                                mill_found = self.tool(op, &["flat_endmill", "end_mill"], ToolArgs {
+                                    wanted: wanted.cloned(),
+                                    diameter: None,
+                                    maximum: Some(tight_max_dia),
+                                    wall: planned_flute_cut,
+                                    depth: reach_cut,
+                                    ignore_op_tool: true,
+                                    ..Default::default()
+                                }).ok();
+                            }
+                            match mill_found {
+                                Some(t) => {
+                                    drill = false;
+                                    t
+                                }
+                                None => return Err(e_drill),
+                            }
+                        }
+                    }
                 }
                 Err(e) if !drill && !reaming && is_value_error(&e) && preferred.is_some() => {
                     // Fallback to any reachable eligible end mill in the shop crib if the planned
@@ -5415,7 +5514,7 @@ impl MathematicalProgram {
                     self.tool(op, &["flat_endmill", "end_mill"], ToolArgs {
                         wanted: wanted.cloned(),
                         diameter: None,
-                        maximum: Some(pmax(diameter - crate::milling_hole_methods::INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM, 0.5)),
+                        maximum: Some(pmax(tight_max_dia, 0.5)),
                         wall: planned_flute_cut,
                         depth: reach_cut,
                         ignore_op_tool: true,
@@ -5426,7 +5525,6 @@ impl MathematicalProgram {
             };
             let mut path = self.path(if drill { "drill" } else { "bore" }, &selector, &tool)?;
             let mut floor_tool: Option<Value> = None;
-            let (x, y) = (number(&get_or(&v, "cx", json!(0)), "hole X", false)?, number(&get_or(&v, "cy", json!(0)), "hole Y", false)?);
             let mut hole_bottom = floor;
             let mut band = 0.0;
             if drill {
@@ -5455,7 +5553,21 @@ impl MathematicalProgram {
                     floor_tool = Some(candidate);
                 }
                 let peck = get_or(&v, "peck", get_or(&p, "peck", json!(false)));
-                if truthy(&peck) {
+                if hole_top < top - 0.5 {
+                    path.r#move("rapid", (x, y, path.safe), None, None, None)?;
+                    path.r#move("rapid", (x, y, hole_top), None, None, None)?;
+                    if truthy(&peck) {
+                        let pd = get(&v, "peck_depth");
+                        let amount = if truthy(pd) { py_float(pd)? } else { tool.diameter()? };
+                        for z in levels(hole_top, floor, amount)? {
+                            path.r#move("plunge", (x, y, z), None, None, None)?;
+                            path.r#move("retract", (x, y, hole_top), None, None, None)?;
+                        }
+                    } else {
+                        path.r#move("plunge", (x, y, floor), None, None, None)?;
+                    }
+                    path.r#move("retract", (x, y, path.safe), None, None, None)?;
+                } else if truthy(&peck) {
                     let pd = get(&v, "peck_depth");
                     let amount = if truthy(pd) { py_float(pd)? } else { tool.diameter()? };
                     for z in levels(top, floor, amount)? {
@@ -5482,16 +5594,16 @@ impl MathematicalProgram {
                         step = s;
                         rings = vec![radius];
                         path.tool = tool.clone();
-                        path.set_engagement(wall, pmin(step, top - floor));
+                        path.set_engagement(wall, pmin(step, pmax(hole_top - floor, EPS)));
                     } else {
                         let (s, ring) = self.bore_steps(&tool, radius)?;
                         step = s;
                         let count = std::cmp::max(1, py_ceil(radius / ring - EPS)?);
                         rings = (0..=count).map(|i| radius * i as f64 / count as f64).collect();
                         // The first ring after the plunge, and each next ring, cuts one radial step (d2o#2120).
-                        path.set_engagement(radius / count as f64, pmin(step, top - floor));
+                        path.set_engagement(radius / count as f64, pmin(step, pmax(hole_top - floor, EPS)));
                     }
-                    for z in levels(top, floor, step)? {
+                    for z in levels(hole_top, floor, step)? {
                         for r in &rings {
                             let n = std::cmp::max(12, 4 * resolution(pmax(*r, CHORD_MM))?);
                             let circle = if *r > EPS { Self::ring_points(x, y, *r, n) } else { vec![(x, y)] };
@@ -7357,7 +7469,7 @@ impl MathematicalProgram {
         // Quick O(log N) BVH reachability probe before generating full footprints/rows; skip the
         // expensive 4M-triangle quadtree subdivision in `ball_reaches_none` on dense CAD meshes
         // since `fast_ball_surface_rows` itself checks `finish_pieces.is_empty()` in milliseconds.
-        if surface.tri.len() < 4_000 && ball_reaches_none(&surface, low, high, radius, &target)? {
+        if wanted.is_some() && surface.tri.len() < 4_000 && ball_reaches_none(&surface, low, high, radius, &target)? {
             return Err(ScError::value_error("The ball end mill reaches no point of the 3D surface from this setup."));
         }
         // The faces by the row direction that suits them; the footprint of each group, grown by the ball radius.
@@ -7414,6 +7526,55 @@ impl MathematicalProgram {
             Ok((centres(ball_r, fin_step)?, centres(ball_r + stock, sem_step)?))
         };
         let (mut finish_pieces, mut semi_pieces) = build_pieces(radius, step, semi_step)?;
+        // If the initially planned ball end mill (e.g. Ø8 mm) cannot reach any contact point on a
+        // tight concave fillet or small sculpted face, step down to smaller ball end mills from the
+        // crib/catalogue (up to 5 steps) using the O(log N) BVH drop-cutter.
+        if finish_pieces.is_empty() && wanted.is_none() {
+            let mut probe_max_dia = 2.0 * radius - 0.1;
+            for _ in 0..5 {
+                if probe_max_dia < 0.9 {
+                    break;
+                }
+                let Ok(smaller) = self.tool(op, &["ball_endmill"], ToolArgs {
+                    wanted: None,
+                    maximum: Some(probe_max_dia),
+                    depth: reach,
+                    ignore_op_tool: true,
+                    ..Default::default()
+                }) else {
+                    break;
+                };
+                let new_r = smaller.radius()?;
+                let new_step = surface_scallop_step(new_r, scallop)?;
+                let new_semi_step = ball_semi_step_ratio() * new_step;
+                let (new_fin, new_sem) = build_pieces(new_r, new_step, new_semi_step)?;
+                if !new_fin.is_empty() {
+                    tool = smaller;
+                    radius = new_r;
+                    step = new_step;
+                    semi_step = new_semi_step;
+                    finish_pieces = new_fin;
+                    semi_pieces = new_sem;
+                    break;
+                }
+                probe_max_dia = 2.0 * new_r - 0.1;
+            }
+            // For tiny sub-mm^2 gap/seam slivers where nominal scallop spacing straddles the entire
+            // projected footprint, retry once at fine scanline pitch; if surrounding geometry still
+            // completely shields every point of a < 1.0 mm^2 sliver, skip cleanly as a no-op.
+            if finish_pieces.is_empty() && footprint_area_mm2 < 2.0 {
+                let fine_step = pmin(step, 0.12);
+                let (fine_fin, fine_sem) = build_pieces(radius, fine_step, pmin(semi_step, 0.24))?;
+                if !fine_fin.is_empty() {
+                    step = fine_step;
+                    semi_step = pmin(semi_step, 0.24);
+                    finish_pieces = fine_fin;
+                    semi_pieces = fine_sem;
+                } else if footprint_area_mm2 < 1.0 {
+                    return Ok(vec![]);
+                }
+            }
+        }
         if finish_pieces.is_empty() {
             return Err(ScError::value_error("The ball end mill reaches no point of the 3D surface from this setup."));
         }
@@ -7528,6 +7689,51 @@ impl MathematicalProgram {
                             deepest_all = new_deepest;
                             max_stock_immersion = new_imm;
                             ball_reach_limit = reach_limit_of(&tool);
+                        }
+                    }
+                }
+            }
+            // 3. If the initially planned compact ball end mill (e.g. Ø8 capped at 4D/6D = 32–48 mm)
+            //    still falls short of `max_stock_immersion`, try larger long-neck ball end mills
+            //    (Ø10 6D = 60 mm, Ø12 6D = 72 mm) in ascending diameter order to preserve surface fidelity.
+            if max_stock_immersion > ball_reach_limit + 0.5 && 2.0 * radius < 12.0 - 0.05 {
+                for cand_dia in [10.0_f64, 12.0_f64] {
+                    if cand_dia <= 2.0 * radius + 0.05 {
+                        continue;
+                    }
+                    let Ok(longer) = self.tool(op, &["ball_endmill"], ToolArgs {
+                        wanted: None,
+                        diameter: Some(cand_dia),
+                        depth: max_stock_immersion,
+                        ignore_op_tool: true,
+                        ..Default::default()
+                    }) else {
+                        continue;
+                    };
+                    if reach_limit_of(&longer) + 0.5 < max_stock_immersion {
+                        continue;
+                    }
+                    let new_r = longer.radius()?;
+                    let new_step = surface_scallop_step(new_r, scallop)?;
+                    let new_semi_step = ball_semi_step_ratio() * new_step;
+                    let (new_fin, new_sem) = build_pieces(new_r, new_step, new_semi_step)?;
+                    if !new_fin.is_empty() {
+                        let new_depth = pmin(self.roughing_step(&longer, &json!({}), Some(new_semi_step))?, new_r);
+                        let (new_tops, new_deepest, new_imm) =
+                            eval_immersion(self, &new_sem, &new_fin, new_r, new_depth)?;
+                        if reach_limit_of(&longer) + 0.5 >= new_imm {
+                            tool = longer;
+                            radius = new_r;
+                            step = new_step;
+                            semi_step = new_semi_step;
+                            depth = new_depth;
+                            finish_pieces = new_fin;
+                            semi_pieces = new_sem;
+                            semi_tops = new_tops;
+                            deepest_all = new_deepest;
+                            max_stock_immersion = new_imm;
+                            ball_reach_limit = reach_limit_of(&tool);
+                            break;
                         }
                     }
                 }
