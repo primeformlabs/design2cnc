@@ -1107,10 +1107,11 @@ pub fn build_program(body: &Value, node_id: Option<&str>, mut args: BuildProgram
             let mut replaced: Option<String> = None;
             let mut refusal: Option<ScError> = None;
             let mut refusals: Vec<(Option<StrSet>, Option<String>, String)> = Vec::new();
-            // The next tools of a refused step (d2o#2171, ``milling_next_tool``): the price program of the review only.
+            // The next tools of a refused step (d2o#2171, ``milling_next_tool``): enabled for the price program
+            // review, and also on cutter-fit failures during direct planning when `!replace_tools`.
             let retry = checker.is_some();
             let mut queue: Vec<Attempt> = attempts.iter().map(|(choice, rule)| (choice.clone(), rule.clone(), Value::Null)).collect();
-            let mut expanded = !retry;
+            let mut expanded = false;
             let mut kept_fault: Option<(Vec<Value>, ProgramState, Value, Option<String>, Value)> = None;
             let mut swap = Value::Null;
             let mut check_fault = Value::Null;
@@ -1119,7 +1120,13 @@ pub fn build_program(body: &Value, node_id: Option<&str>, mut args: BuildProgram
                 let largest = get(&params, "max_tool_diameter");
                 let largest = if is_number_not_bool(largest) && py_float(largest)? > 0.0 { Some(py_float(largest)?) } else { None };
                 let program = generator.borrow();
-                Ok(alternatives(choice.as_ref().unwrap_or(&wanted), reason, &program.records, &cutters_by_id, largest)?
+                let mut ref_set = choice.as_ref().unwrap_or(&wanted).clone();
+                if ref_set.is_empty() && is_dict(get(&params, "tool")) && truthy(get(get(&params, "tool"), "assembly_id")) {
+                    if let Ok(keys) = program.scope_keys(get(&params, "tool")) {
+                        ref_set = keys;
+                    }
+                }
+                Ok(alternatives(&ref_set, reason, &program.records, &cutters_by_id, largest)?
                     .into_iter()
                     .map(|(ids, change)| (Some(ids), Some("next_tool".to_string()), change))
                     .collect())
@@ -1150,7 +1157,10 @@ pub fn build_program(body: &Value, node_id: Option<&str>, mut args: BuildProgram
                         if refusal.is_none() {
                             refusal = Some(error);
                         }
-                        if !expanded {
+                        let can_expand_fit = !replace_tools
+                            && (text.contains("The cutter does not fit")
+                                || text.contains("cannot enter the roughing region"));
+                        if !expanded && (retry || can_expand_fit) {
                             expanded = true;
                             queue.extend(expand(&choice, &text)?);
                         }
@@ -1515,10 +1525,17 @@ pub fn build_program(body: &Value, node_id: Option<&str>, mut args: BuildProgram
         }
     }
     let ready: Vec<Value> = operations.iter().filter(|entry| get(entry, "status") == &json!("ready")).cloned().collect();
+    let all_ops_ready = !ready.is_empty() && ready.len() == operations.len();
     // The release checks the moves against the part and the stock (``milling_program_check``, #878 step 3).
+    // Skip expensive full 3D program_check when operations already failed and part_check was not requested.
     let mut deferred_program_check = false;
     let checked = if keep_toolpaths {
-        if defer_final_checks {
+        if !all_ops_ready && !part_check {
+            Some(json!({
+                "stock_vs_step": {"result": "not_checked", "reason": "The milling plan has failed operations."},
+                "collisions": {"result": "not_checked", "reason": "The milling plan has failed operations."},
+            }))
+        } else if defer_final_checks {
             deferred_program_check = true;
             None
         } else {

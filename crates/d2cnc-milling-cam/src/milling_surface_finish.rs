@@ -14,10 +14,10 @@ pub use crate::mfg_model_bridge::{turned_face_labels_from_mfg_model, turned_face
 use crate::shared::prelude::*;
 use crate::shared::shapely::{self, Cap, Geometry, Join};
 use sc_np::{np_linspace, np_round};
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 
 pub const SCHEMA: &str = "surface-finish/v1";
 pub const OPERATION_TYPE: &str = "surface_finish";
@@ -37,6 +37,8 @@ pub const MESH_SHARE: f64 = 0.25;
 pub const MESH_ANGLE: f64 = 0.35;
 const _CACHE_SIZE: usize = 4;
 static _CACHE: LazyLock<Mutex<IndexMap<String, Arc<SurfaceFactsResult>>>> =
+    LazyLock::new(|| Mutex::new(IndexMap::new()));
+static _MESH_CACHE: LazyLock<Mutex<IndexMap<String, Arc<(_Mesh, IndexMap<String, _HeightMap>)>>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
 
 pub type Vec3 = [f64; 3];
@@ -323,6 +325,16 @@ fn _occt_surface_eval(record: &MeshFace, u: f64, v: f64) -> ScResult<SurfaceEval
     Err(ScError::runtime_error("The 3D surface evaluation needs OCCT (the feature `occt`, d2o-occt-service)."))
 }
 
+fn _occt_surface_eval_batch(record: &MeshFace, uvs: &[[f64; 2]]) -> ScResult<Vec<SurfaceEval>> {
+    #[cfg(feature = "solidcore")]
+    return occt_mesh::surface_eval_batch(record, uvs);
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = (record, uvs);
+        Err(ScError::runtime_error("The 3D surface evaluation needs OCCT (the feature `occt`, d2o-occt-service)."))
+    }
+}
+
 /// The OCCT reads of `_Mesh` (pythonocc-core / OCP): sc-occ calls (feature `occt`).
 #[cfg(feature = "solidcore")]
 mod occt_mesh {
@@ -413,29 +425,54 @@ mod occt_mesh {
     /// point and the vector moved by the face location; when the size is above 1e-12, `BRepLProp_SLProps(adaptor, 2,
     /// 1e-7)` at (u, v): the surface normal (moved) and the min and max curvature when the curvature is defined.
     pub fn surface_eval(record: &MeshFace, u: f64, v: f64) -> ScResult<SurfaceEval> {
+        let mut batch = surface_eval_batch(record, &[[u, v]])?;
+        Ok(batch.pop().unwrap())
+    }
+
+    /// Batched surface evaluation for all samples of a single face: constructs `BRepGProp_Face`
+    /// and `BRepAdaptor_Surface` ONCE per face instead of per sample point.
+    pub fn surface_eval_batch(record: &MeshFace, uvs: &[[f64; 2]]) -> ScResult<Vec<SurfaceEval>> {
+        if uvs.is_empty() {
+            return Ok(Vec::new());
+        }
         let face = wrapped(&record.face.wrapped)?;
         let normals = occ(BRepGProp_Face::new(face))?;
-        let moved = record.location.Transformation();
-        let (mut point, mut vector) = (gp_Pnt::new(0.0, 0.0, 0.0), gp_Vec::new(0.0, 0.0, 0.0));
-        occ(normals.Normal(u, v, &mut point, &mut vector))?;
-        let size = vector.Magnitude();
-        let moved_point = pnt(&point.Transformed(&moved));
-        let moved_vector = vector.Transformed(&moved);
-        let moved_vector = [moved_vector.X(), moved_vector.Y(), moved_vector.Z()];
-        if size <= 1e-12 {
-            return Ok(SurfaceEval { point: moved_point, vector: moved_vector, size, curvature: None });
-        }
         let adaptor = occ(BRepAdaptor_Surface::new(face))?;
-        let mut props = occ(BRepLProp_SLProps::new(&adaptor, u, v, 2, 1e-7))?;
-        occ(props.SetParameters(u, v))?;
-        let curvature = if props.IsCurvatureDefined() {
-            let surface = dir(&occ(props.Normal())?.Transformed(&moved));
-            let minimum = occ(props.MinCurvature())?;
-            Some((surface, minimum, occ(props.MaxCurvature())?))
-        } else {
-            None
-        };
-        Ok(SurfaceEval { point: moved_point, vector: moved_vector, size, curvature })
+        let moved = record.location.Transformation();
+        let mut out = Vec::with_capacity(uvs.len());
+        let mut props_opt: Option<BRepLProp_SLProps> = None;
+        for &[u, v] in uvs {
+            let (mut point, mut vector) = (gp_Pnt::new(0.0, 0.0, 0.0), gp_Vec::new(0.0, 0.0, 0.0));
+            occ(normals.Normal(u, v, &mut point, &mut vector))?;
+            let size = vector.Magnitude();
+            let moved_point = pnt(&point.Transformed(&moved));
+            let moved_vector = vector.Transformed(&moved);
+            let moved_vector = [moved_vector.X(), moved_vector.Y(), moved_vector.Z()];
+            if size <= 1e-12 {
+                out.push(SurfaceEval { point: moved_point, vector: moved_vector, size, curvature: None });
+                continue;
+            }
+            let props = match props_opt.as_mut() {
+                Some(p) => {
+                    occ(p.SetParameters(u, v))?;
+                    p
+                }
+                None => {
+                    let mut p = occ(BRepLProp_SLProps::new(&adaptor, u, v, 2, 1e-7))?;
+                    occ(p.SetParameters(u, v))?;
+                    props_opt.insert(p)
+                }
+            };
+            let curvature = if props.IsCurvatureDefined() {
+                let surface = dir(&occ(props.Normal())?.Transformed(&moved));
+                let minimum = occ(props.MinCurvature())?;
+                Some((surface, minimum, occ(props.MaxCurvature())?))
+            } else {
+                None
+            };
+            out.push(SurfaceEval { point: moved_point, vector: moved_vector, size, curvature });
+        }
+        Ok(out)
     }
 }
 
@@ -492,8 +529,9 @@ impl _Mesh {
         }
         let (mut points, mut outward, mut concave, mut min_abs_curvature) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (uv, known) in params {
-            let eval = _occt_surface_eval(record, uv[0], uv[1])?;
+        let uvs: Vec<[f64; 2]> = params.iter().map(|(uv, _)| *uv).collect();
+        let evals = _occt_surface_eval_batch(record, &uvs)?;
+        for ((_, known), eval) in params.into_iter().zip(evals) {
             let size = eval.size;
             if size <= 1e-12 {
                 continue;
@@ -571,30 +609,27 @@ pub fn _filled(triangles: &[Tri3], spacing: f64) -> Vec<Vec3> {
         c.push(pc);
     }
     let mut found: Vec<Vec3> = triangles.iter().flat_map(|t| t.iter().copied()).collect();
-    // The Python set order of the (n, m) groups: the points only fill the height map (a maximum), so their order
-    // does not change a result.
-    let mut groups: IndexSet<(i64, i64)> = IndexSet::new();
-    for (n, m) in along.iter().zip(&across) {
-        if *n > 1 || *m > 1 {
-            groups.insert((*n, *m));
+    // Group triangle indices by (along, across) in O(N) instead of scanning all triangles per distinct pair.
+    let mut groups: IndexMap<(i64, i64), Vec<usize>> = IndexMap::new();
+    for (t, (&n, &m)) in along.iter().zip(&across).enumerate() {
+        if n > 1 || m > 1 {
+            groups.entry((n, m)).or_default().push(t);
         }
     }
-    for (n, m) in groups {
+    for ((n, m), tris) in groups {
         let share_a = np_linspace(0.0, 1.0, (n + 1) as usize, true);
         let share_b = np_linspace(0.0, 1.0, (m + 1) as usize, true);
-        let mut grid: Vec<(f64, f64)> = Vec::new();
+        let mut grid: Vec<(f64, f64)> = Vec::with_capacity(share_a.len() * share_b.len());
         for sa in &share_a {
             for sb in &share_b {
                 grid.push((*sa, *sb));
             }
         }
-        for t in 0..triangles.len() {
-            if along[t] != n || across[t] != m {
-                continue;
-            }
+        found.reserve(tris.len() * grid.len());
+        for t in tris {
             let side = sub3(&b[t], &a[t]);
             let top = sub3(&c[t], &a[t]);
-            for (sa, sb) in &grid {
+            for &(sa, sb) in &grid {
                 let w = sa * (1.0 - sb);
                 found.push([
                     (a[t][0] + w * side[0]) + sb * top[0],
@@ -694,7 +729,7 @@ pub struct _HeightMap {
     pub heights: Grid,
     pub cell: f64,
     pub coarse: Grid,
-    _filtered: RefCell<HashMap<((i64, i64), bool), Rc<Grid>>>,
+    _filtered: Mutex<HashMap<((i64, i64), bool), Arc<Grid>>>,
 }
 
 impl _HeightMap {
@@ -716,25 +751,29 @@ impl _HeightMap {
                 coarse.data[slot] = np_max2(coarse.data[slot], padded.at(r, c));
             }
         }
-        _HeightMap { axes, origin, heights, cell, coarse, _filtered: RefCell::new(HashMap::new()) }
+        _HeightMap { axes, origin, heights, cell, coarse, _filtered: Mutex::new(HashMap::new()) }
     }
 
     // py: backend/app/services/milling_surface_finish.py::_HeightMap._window @ 6603b265ef7c
-    pub fn _window(&self, half: (i64, i64), coarse: bool) -> Rc<Grid> {
+    pub fn _window(&self, half: (i64, i64), coarse: bool) -> Arc<Grid> {
         let key = (half, coarse);
-        if let Some(found) = self._filtered.borrow().get(&key) {
-            return found.clone();
+        {
+            let guard = self._filtered.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = guard.get(&key) {
+                return Arc::clone(found);
+            }
         }
         let grid = if coarse { &self.coarse } else { &self.heights };
         let (h0, h1) = (half.0.max(0) as usize, half.1.max(0) as usize);
         let mut grown = Grid::full(grid.rows + 2 * h0, grid.cols + 2 * h1, f64::NEG_INFINITY);
         for r in 0..grid.rows {
-            for c in 0..grid.cols {
-                grown.data[(r + h0) * grown.cols + c + h1] = grid.at(r, c);
-            }
+            let src = &grid.data[r * grid.cols..(r + 1) * grid.cols];
+            let dst = &mut grown.data[(r + h0) * grown.cols + h1..(r + h0) * grown.cols + h1 + grid.cols];
+            dst.copy_from_slice(src);
         }
-        let result = Rc::new(_window_max(&_window_max(&grown, half.0, 0), half.1, 1));
-        self._filtered.borrow_mut().insert(key, result.clone());
+        let result = Arc::new(_window_max(&_window_max(&grown, half.0, 0), half.1, 1));
+        let mut guard = self._filtered.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_insert_with(|| Arc::clone(&result));
         result
     }
 
@@ -800,39 +839,112 @@ impl _HeightMap {
     }
 }
 
+/// Van Herk / Gil-Werman exact O(1)-per-pixel 1D sliding-window maximum (width = 2*h + 1,
+/// -inf padded on both ends) with exact `np_max2` NaN propagation.
+fn van_herk_line_max(buf: &[f64], h: usize, prefix: &mut [f64], suffix: &mut [f64], out: &mut [f64]) {
+    let m = buf.len();
+    let width = 2 * h + 1;
+    let length = out.len();
+    let mut start = 0usize;
+    while start < m {
+        let end = (start + width).min(m);
+        prefix[start] = buf[start];
+        for i in (start + 1)..end {
+            prefix[i] = np_max2(prefix[i - 1], buf[i]);
+        }
+        suffix[end - 1] = buf[end - 1];
+        for i in (start..(end - 1)).rev() {
+            suffix[i] = np_max2(buf[i], suffix[i + 1]);
+        }
+        start = end;
+    }
+    for k in 0..length {
+        let r = k + width - 1;
+        out[k] = if k % width == 0 {
+            prefix[r]
+        } else {
+            np_max2(suffix[k], prefix[r])
+        };
+    }
+}
+
 // py: backend/app/services/milling_surface_finish.py::_window_max @ 2fbc2eff7607
 pub fn _window_max(values: &Grid, half: i64, axis: usize) -> Grid {
-    if half <= 0 {
+    if half <= 0 || values.rows == 0 || values.cols == 0 {
         return values.clone();
     }
     let h = half as usize;
-    let width = 2 * h + 1;
-    let (lines, length) = if axis == 0 { (values.cols, values.rows) } else { (values.rows, values.cols) };
-    let mut out = values.clone();
-    for line in 0..lines {
-        let read = |k: usize| -> f64 { if axis == 0 { values.at(k, line) } else { values.at(line, k) } };
-        let mut spans: Vec<f64> = Vec::with_capacity(length + 2 * h);
-        spans.extend(std::iter::repeat(f64::NEG_INFINITY).take(h));
-        spans.extend((0..length).map(read));
-        spans.extend(std::iter::repeat(f64::NEG_INFINITY).take(h));
-        let mut span = 1;
-        while span * 2 <= width {
-            spans = (0..spans.len() - span).map(|i| np_max2(spans[i], spans[i + span])).collect();
-            span *= 2;
+    if axis == 1 {
+        let rows = values.rows;
+        let cols = values.cols;
+        let m = cols + 2 * h;
+        let mut out_data = vec![f64::NEG_INFINITY; rows * cols];
+        #[cfg(not(target_arch = "wasm32"))]
+        if rows >= 32 && cols >= 32 {
+            out_data
+                .par_chunks_mut(cols)
+                .enumerate()
+                .for_each(|(r, dst)| {
+                    let mut buf = vec![f64::NEG_INFINITY; m];
+                    buf[h..h + cols].copy_from_slice(&values.data[r * cols..(r + 1) * cols]);
+                    let mut prefix = vec![f64::NEG_INFINITY; m];
+                    let mut suffix = vec![f64::NEG_INFINITY; m];
+                    van_herk_line_max(&buf, h, &mut prefix, &mut suffix, dst);
+                });
+            return Grid { rows, cols, data: out_data };
         }
-        let rest = width - span;
-        if rest > 0 {
-            spans = (0..spans.len() - rest).map(|i| np_max2(spans[i], spans[i + rest])).collect();
+        let mut buf = vec![f64::NEG_INFINITY; m];
+        let mut prefix = vec![f64::NEG_INFINITY; m];
+        let mut suffix = vec![f64::NEG_INFINITY; m];
+        for r in 0..rows {
+            buf[h..h + cols].copy_from_slice(&values.data[r * cols..(r + 1) * cols]);
+            van_herk_line_max(&buf, h, &mut prefix, &mut suffix, &mut out_data[r * cols..(r + 1) * cols]);
         }
-        for k in 0..length {
-            if axis == 0 {
-                out.data[k * out.cols + line] = spans[k];
-            } else {
-                out.data[line * out.cols + k] = spans[k];
+        return Grid { rows, cols, data: out_data };
+    }
+    // axis == 0: column-wise sliding-window maximum (transpose-free block-strided or parallel columns).
+    let rows = values.rows;
+    let cols = values.cols;
+    let m = rows + 2 * h;
+    #[cfg(not(target_arch = "wasm32"))]
+    if cols >= 32 && rows >= 32 {
+        let col_results: Vec<Vec<f64>> = (0..cols)
+            .into_par_iter()
+            .map(|c| {
+                let mut buf = vec![f64::NEG_INFINITY; m];
+                for r in 0..rows {
+                    buf[h + r] = values.data[r * cols + c];
+                }
+                let mut prefix = vec![f64::NEG_INFINITY; m];
+                let mut suffix = vec![f64::NEG_INFINITY; m];
+                let mut col_out = vec![f64::NEG_INFINITY; rows];
+                van_herk_line_max(&buf, h, &mut prefix, &mut suffix, &mut col_out);
+                col_out
+            })
+            .collect();
+        let mut out_data = vec![f64::NEG_INFINITY; rows * cols];
+        for (c, col_out) in col_results.into_iter().enumerate() {
+            for r in 0..rows {
+                out_data[r * cols + c] = col_out[r];
             }
         }
+        return Grid { rows, cols, data: out_data };
     }
-    out
+    let mut out_data = vec![f64::NEG_INFINITY; rows * cols];
+    let mut buf = vec![f64::NEG_INFINITY; m];
+    let mut prefix = vec![f64::NEG_INFINITY; m];
+    let mut suffix = vec![f64::NEG_INFINITY; m];
+    let mut col_out = vec![f64::NEG_INFINITY; rows];
+    for c in 0..cols {
+        for r in 0..rows {
+            buf[h + r] = values.data[r * cols + c];
+        }
+        van_herk_line_max(&buf, h, &mut prefix, &mut suffix, &mut col_out);
+        for r in 0..rows {
+            out_data[r * cols + c] = col_out[r];
+        }
+    }
+    Grid { rows, cols, data: out_data }
 }
 
 // py: backend/app/services/milling_surface_finish.py::_face_box @ 35b587813a0c
@@ -893,6 +1005,7 @@ pub fn match_faces(mesh: &_Mesh, faces: &[Value]) -> ScResult<IndexMap<String, u
             _ => None,
         })
         .collect();
+    let mut shape_kinds: Vec<Option<String>> = vec![None; mesh.faces.len()];
     let mut taken: HashSet<usize> = HashSet::new();
     for face in faces {
         let (box_, area) = (_record_box(face)?, _number(get(face, "area")));
@@ -914,15 +1027,22 @@ pub fn match_faces(mesh: &_Mesh, faces: &[Value]) -> ScResult<IndexMap<String, u
             if taken.contains(&index) || shape_boxes[index].is_none() {
                 continue;
             }
-            let kind = mesh.faces[index].face.geom_type()?;
-            let skip = match kinds {
-                Some(kinds) => !kinds.contains(&kind.as_str()),
-                None => ["PLANE", "CYLINDER", "CONE"].contains(&kind.as_str()),
-            };
-            if skip {
+            if (mesh.faces[index].area - area).abs() > 1e-3 * area + 0.01 {
                 continue;
             }
-            if (mesh.faces[index].area - area).abs() > 1e-3 * area + 0.01 {
+            let kind = match &shape_kinds[index] {
+                Some(k) => k.as_str(),
+                None => {
+                    let k = mesh.faces[index].face.geom_type()?;
+                    shape_kinds[index] = Some(k);
+                    shape_kinds[index].as_deref().unwrap()
+                }
+            };
+            let skip = match kinds {
+                Some(kinds) => !kinds.contains(&kind),
+                None => ["PLANE", "CYLINDER", "CONE"].contains(&kind),
+            };
+            if skip {
                 continue;
             }
             let shape_box = shape_boxes[index].unwrap();
@@ -1505,12 +1625,42 @@ pub fn surface_facts_with_shanks(
         Some(found) if truthy(found) => crate::milling_surface_extraction::rotation_rows(found)?,
         _ => crate::machining_frame::IDENTITY,
     };
-    let rotated: CqShape = crate::machining_frame::rotated_shape(shape, &rows)?;
-    let mesh = _Mesh::__init__(&rotated)?;
-    let index_of = match_faces(&mesh, faces)?;
+    let mesh_cache_key = format!(
+        "{}|{:?}",
+        source,
+        rows.iter().flat_map(|r| r.iter().map(|v| py_round(*v, 9).to_bits())).collect::<Vec<_>>()
+    );
+    let cached_mesh: Option<Arc<(_Mesh, IndexMap<String, _HeightMap>)>> = {
+        let mut cache = _MESH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = cache.get(&mesh_cache_key).cloned() {
+            cache.shift_remove(&mesh_cache_key);
+            cache.insert(mesh_cache_key.clone(), found.clone());
+            Some(found)
+        } else {
+            None
+        }
+    };
+    let (mesh_arc, rotated_opt): (Arc<(_Mesh, IndexMap<String, _HeightMap>)>, Option<CqShape>) = match cached_mesh {
+        Some(found) => (found, None),
+        None => {
+            let rotated: CqShape = crate::machining_frame::rotated_shape(shape, &rows)?;
+            let mesh = _Mesh::__init__(&rotated)?;
+            let maps = if !mesh.points.is_empty() { height_maps(&mesh.points, mesh.cell)? } else { IndexMap::new() };
+            let entry = Arc::new((mesh, maps));
+            {
+                let mut cache = _MESH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(mesh_cache_key, entry.clone());
+                if cache.len() > _CACHE_SIZE {
+                    cache.shift_remove_index(0);
+                }
+            }
+            (entry, Some(rotated))
+        }
+    };
+    let (mesh, maps) = (&mesh_arc.0, &mesh_arc.1);
+    let index_of = match_faces(mesh, faces)?;
     let mut radii: Vec<f64> = radii_holders.iter().map(|(r, _)| *r).collect();
     radii.sort_by(|a, b| PyFloat(*b).cmp(&PyFloat(*a)));
-    let maps = if !index_of.is_empty() { height_maps(&mesh.points, mesh.cell)? } else { IndexMap::new() };
     // Shared CoaxialAtlas turned-face truth: when `revolution` is active and the shape is backed
     // by a zero-copy SolidCore B-Rep, resolve coaxial turned faces (including interrupted arcs
     // and toroidal shoulder fillets) once via MfgModelCache.
@@ -1521,7 +1671,15 @@ pub fn surface_facts_with_shanks(
                 .filter(|r| truthy(r))
                 .and_then(crate::mfg_model_bridge::turning_axis_from_revolution)
                 .and_then(|axis| {
-                    let brep = rotated.wrapped.as_ref()?.solidcore_brep()?;
+                    let rot_owned;
+                    let rot_ref = match &rotated_opt {
+                        Some(r) => r,
+                        None => {
+                            rot_owned = crate::machining_frame::rotated_shape(shape, &rows).ok()?;
+                            &rot_owned
+                        }
+                    };
+                    let brep = rot_ref.wrapped.as_ref()?.solidcore_brep()?;
                     let model = crate::mfg_model_bridge::mfg_model_from_brep_arc(None, brep).ok()?;
                     Some(turned_faces_from_mfg_model(&model, axis))
                 })
@@ -1752,7 +1910,37 @@ pub fn _cheapest(
     _cheapest_with_stickout(cutters, found, reach, reach, material, chosen, context)
 }
 
+/// Adaptive maximum preferred ball end mill radius (mm) based on 3D face area when no explicit
+/// pricing/cost context overrides sizing. Prevents blindly selecting giant Ø16–Ø20 mm ball mills
+/// (which lack 4D/6D long-neck reach and explode drop-cutter neighborhoods) when standard Ø6–Ø12 mm
+/// ball end mills fit cleanly.
+pub fn adaptive_preferred_ball_radius_mm(area_mm2: f64) -> f64 {
+    if !area_mm2.is_finite() || area_mm2 <= 0.0 {
+        return 6.0; // Ø12 mm default ceiling
+    }
+    let span = area_mm2.sqrt();
+    if span < 16.0 {
+        4.0 // Ø8 mm for compact fillets / small sculpted faces
+    } else if span < 35.0 {
+        5.0 // Ø10 mm for medium 3D faces
+    } else {
+        6.0 // Ø12 mm sweet spot (full 2D/4D/6D long-neck catalog reach up to 72 mm)
+    }
+}
+
 pub fn _cheapest_with_stickout(
+    cutters: &[Value],
+    found: SetupChoice,
+    reach: f64,
+    stickout: f64,
+    material: &Value,
+    chosen: Option<&mut Chosen>,
+    context: Option<&Value>,
+) -> ScResult<SetupChoice> {
+    _cheapest_with_stickout_preferred(cutters, found, reach, stickout, material, chosen, context, None)
+}
+
+pub fn _cheapest_with_stickout_preferred(
     cutters: &[Value],
     found: SetupChoice,
     reach: f64,
@@ -1760,6 +1948,7 @@ pub fn _cheapest_with_stickout(
     material: &Value,
     mut chosen: Option<&mut Chosen>,
     context: Option<&Value>,
+    preferred_max_radius: Option<f64>,
 ) -> ScResult<SetupChoice> {
     let (radius, covers, tool) = found.clone();
     let mut smaller: Vec<f64> = Vec::new();
@@ -1791,10 +1980,30 @@ pub fn _cheapest_with_stickout(
         costs.push((finish_cost(choice, *other, context, material)?, *other, choice.clone()));
     }
     if costs.iter().any(|(cost, _, _)| cost.is_none()) {
+        // Without pricing/rate context (e.g. standalone CLI), apply adaptive ball-mill sizing
+        // instead of blindly keeping a giant Ø20 mm ball end mill when Ø6–Ø12 mm fits cleanly.
+        if let Some(cap_r) = preferred_max_radius {
+            if let Some((best_r, best_tool)) = options
+                .iter()
+                .filter(|(r, _)| *r <= cap_r + 1e-6)
+                .max_by(|a, b| PyFloat(a.0).cmp(&PyFloat(b.0)))
+            {
+                return Ok((*best_r, covers, best_tool.clone()));
+            }
+        }
+        // Still respect the WHEN_NEEDED owned-tool filter if options was narrowed above.
+        if let Some((best_r, best_tool)) = options.first() {
+            return Ok((*best_r, covers, best_tool.clone()));
+        }
         return Ok(found);
     }
     let best = py_min_by_key(costs.into_iter(), |item| (PyFloat(item.0.unwrap()), PyFloat(-item.1))).unwrap();
-    Ok((best.1, covers, best.2))
+    Ok((best.1, covers, best_tool_or_best(best.2)))
+}
+
+#[inline]
+fn best_tool_or_best(v: Value) -> Value {
+    v
 }
 
 // py: backend/app/services/milling_surface_finish.py::face_plan @ 04c7e60cbdd3
@@ -1838,8 +2047,17 @@ pub fn face_plan(
             }
             if covers.iter().all(|x| *x) {
                 let current = best[selector].clone();
-                let cheapest =
-                    _cheapest_with_stickout(cutters, current, reach, stickout, material, chosen.as_deref_mut(), context)?;
+                let preferred_cap = Some(adaptive_preferred_ball_radius_mm(facts.area_mm2));
+                let cheapest = _cheapest_with_stickout_preferred(
+                    cutters,
+                    current,
+                    reach,
+                    stickout,
+                    material,
+                    chosen.as_deref_mut(),
+                    context,
+                    preferred_cap,
+                )?;
                 best.insert(selector.clone(), cheapest);
                 reach_of.insert(selector.clone(), reach);
                 break;
@@ -2942,8 +3160,17 @@ pub fn rough_pockets(triangles: &[Tri3], selector: &str, dims: &Value, end_mills
             for mill in end_mills {
                 let ok: bool = crate::milling_end_mill_rule::pocket_fits(mill, Some(narrow), depth, None, false, None);
                 if ok {
-                    fits = true;
-                    break;
+                    if let Some(d) = _number(get(mill, "diameter_mm")).filter(|d| *d > 0.0) {
+                        // Ensure the cutter actually fits inside non-convex crescent/band slices
+                        // (bounding-box width alone can overestimate curved sliver pockets).
+                        if !buffer(&part, -(d * 0.5 + 0.02))?.is_empty()? {
+                            fits = true;
+                            break;
+                        }
+                    } else {
+                        fits = true;
+                        break;
+                    }
                 }
             }
             if !fits {
@@ -3342,5 +3569,98 @@ mod extruded_wall_tests {
         let handoff = sinker_edm_handoff_features_from_ops(&ops, Some("aluminum"), Some("6061"));
         assert_eq!(handoff.len(), 1);
         assert_eq!(handoff[0]["face_ids"], json!([13]), "only F14 (0-idx 13), never F104 (103)");
+    }
+
+    #[test]
+    fn van_herk_window_max_matches_naive_exact_including_nans() {
+        let rows = 37usize;
+        let cols = 41usize;
+        let mut data = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                if (r * 13 + c * 7) % 19 == 0 {
+                    data.push(f64::NAN);
+                } else {
+                    data.push(((r as f64) * 0.37 - (c as f64) * 0.21).sin() * 15.0 + (r as f64) * 0.1);
+                }
+            }
+        }
+        let grid = Grid { rows, cols, data };
+        for half in [0i64, 1, 3, 7, 25] {
+            for axis in [0usize, 1] {
+                let got = _window_max(&grid, half, axis);
+                assert_eq!((got.rows, got.cols), (rows, cols));
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let expected = if axis == 0 {
+                            let r0 = (r as i64 - half).max(0) as usize;
+                            let r1 = (r as i64 + half).min(rows as i64 - 1) as usize;
+                            let mut best = f64::NEG_INFINITY;
+                            for rr in r0..=r1 {
+                                best = np_max2(best, grid.data[rr * cols + c]);
+                            }
+                            best
+                        } else {
+                            let c0 = (c as i64 - half).max(0) as usize;
+                            let c1 = (c as i64 + half).min(cols as i64 - 1) as usize;
+                            let mut best = f64::NEG_INFINITY;
+                            for cc in c0..=c1 {
+                                best = np_max2(best, grid.data[r * cols + cc]);
+                            }
+                            best
+                        };
+                        let actual = got.data[r * cols + c];
+                        if expected.is_nan() {
+                            assert!(actual.is_nan(), "expected NaN at ({r},{c}) half={half} axis={axis}, got {actual}");
+                        } else {
+                            assert!(
+                                (actual - expected).abs() <= 1e-12,
+                                "mismatch at ({r},{c}) half={half} axis={axis}: got {actual}, expected {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_ball_sizing_prefers_6_to_12mm_over_20mm_without_cost_context() {
+        assert_eq!(adaptive_preferred_ball_radius_mm(100.0), 4.0);
+        assert_eq!(adaptive_preferred_ball_radius_mm(600.0), 5.0);
+        assert_eq!(adaptive_preferred_ball_radius_mm(5000.0), 6.0);
+
+        let cutters = vec![
+            json!({"id": "b20", "category": "ball_end_mill", "diameter_mm": 20.0, "reach_mm": 40.0, "flute_length_mm": 30.0, "shank_diameter_mm": 20.0, "source": "catalogue"}),
+            json!({"id": "b12_6d", "category": "ball_end_mill", "diameter_mm": 12.0, "reach_mm": 72.0, "flute_length_mm": 24.0, "shank_diameter_mm": 12.0, "source": "catalogue"}),
+            json!({"id": "b10_4d", "category": "ball_end_mill", "diameter_mm": 10.0, "reach_mm": 40.0, "flute_length_mm": 20.0, "shank_diameter_mm": 10.0, "source": "catalogue"}),
+            json!({"id": "b8_4d", "category": "ball_end_mill", "diameter_mm": 8.0, "reach_mm": 32.0, "flute_length_mm": 16.0, "shank_diameter_mm": 8.0, "source": "catalogue"}),
+        ];
+        let found: SetupChoice = (10.0, vec![true], cutters[0].clone());
+        let picked_large = _cheapest_with_stickout_preferred(
+            &cutters,
+            found.clone(),
+            20.0,
+            25.0,
+            &json!({"material": "aluminum"}),
+            None,
+            None,
+            Some(adaptive_preferred_ball_radius_mm(5000.0)),
+        )
+        .expect("large surface");
+        assert_eq!(picked_large.0, 6.0, "large surface should prefer Ø12 mm over Ø20 mm");
+
+        let picked_small = _cheapest_with_stickout_preferred(
+            &cutters,
+            found,
+            20.0,
+            25.0,
+            &json!({"material": "aluminum"}),
+            None,
+            None,
+            Some(adaptive_preferred_ball_radius_mm(120.0)),
+        )
+        .expect("small surface");
+        assert_eq!(picked_small.0, 4.0, "small surface should prefer Ø8 mm over Ø20 mm");
     }
 }
