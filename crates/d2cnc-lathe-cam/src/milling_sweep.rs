@@ -48,6 +48,11 @@ pub fn boolean(kind: &str, a: &TopoDS_Shape, b: &TopoDS_Shape) -> ScResult<TopoD
         return Ok(result.shape.unwrap());
     }
     if result.status != "resolved" || result.shape.is_none() {
+        if matches!(kind, "fuse" | "cut" | "common") {
+            if let Some(fallback) = crate::meridian_replay::planar_section_boolean(kind, a, b) {
+                return Ok(fallback);
+            }
+        }
         return Err(ScError::ValueError(format!(
             "milling {kind} Boolean unresolved: {reasons:?}"
         )));

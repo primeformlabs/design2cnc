@@ -4052,6 +4052,12 @@ pub fn _run(
                 .and_then(|d| d.get("value")),
         )
         .unwrap_or(12.0);
+        let c_lim_pre = tail.get("limits").and_then(|v| v.as_object());
+        let centre_clear_r = py_round(
+            val_f64(c_lim_pre.and_then(|l| l.get("centre_body_diameter_mm"))).unwrap_or(0.0) / 2.0
+                + 2.0,
+            6,
+        );
         let start_z = py_round(max_feat_z + axial_clr, 6);
         let eng_flags = ts::engaged(&ordered_ops);
         for (task, engaged) in ordered_ops.iter_mut().zip(eng_flags) {
@@ -4063,10 +4069,19 @@ pub fn _run(
                         init_zr.first().and_then(|x| x.as_f64()),
                         init_zr.get(1).and_then(|x| x.as_f64()),
                     ) {
-                        if z0 > start_z {
+                        let new_z0 = if z0 > start_z { start_z } else { z0 };
+                        // Small bar stocks (e.g. Ø10-Ø16 mm) can have stock_r + radial_clearance
+                        // below the live centre body radius; lift the parked start radius clear of
+                        // the tailstock live centre body while it is engaged.
+                        let new_r0 = if r0 > 0.0 && centre_clear_r > 2.0 {
+                            r0.max(centre_clear_r)
+                        } else {
+                            r0
+                        };
+                        if (new_z0 - z0).abs() > 1e-9 || (new_r0 - r0).abs() > 1e-9 {
                             task.insert(
                                 "initial_position_zr".to_string(),
-                                serde_json::json!([start_z, r0]),
+                                serde_json::json!([new_z0, new_r0]),
                             );
                         }
                     }
