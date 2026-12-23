@@ -471,7 +471,9 @@ fn add_edge_linear_props(edge: &TopoDS_Shape, props: &mut GProp_GProps) -> OccRe
     match &edge.kind {
         ShapeKind::Edge { body, edge_idx } => {
             if let Some(edge_rec) = body.brep.edges.get(*edge_idx) {
-                if matches!(edge_rec.curve, Curve::Line { .. } | Curve::Circle { .. }) {
+                if edge_rec.nurbs.is_none()
+                    && matches!(edge_rec.curve, Curve::Line { .. } | Curve::Circle { .. })
+                {
                     let (len, com) =
                         curve_length_and_centroid(&edge_rec.curve, edge_rec.interval, &trsf, is_id);
                     if len.is_finite() && len > 0.0 {
@@ -607,6 +609,62 @@ mod tests {
         assert!(
             rel < 1e-10,
             "achieved relative error ({rel}) must reflect actual convergence, not input eps 1e-7"
+        );
+    }
+
+    #[test]
+    fn linear_properties_respects_nurbs_backed_circle_edges() {
+        use crate::sc::BRepAlgoAPI::BRepAlgoAPI_Cut;
+        use crate::sc::BRepBuilderAPI::{BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon};
+        use crate::sc::BRepPrimAPI::{BRepPrimAPI_MakeBox, BRepPrimAPI_MakeRevol};
+        use crate::sc::TopAbs::TopAbs_EDGE;
+        use crate::sc::TopExp::topexp;
+        use crate::sc::gp::gp_Ax1;
+
+        let mut poly = BRepBuilderAPI_MakePolygon::new();
+        for &(z, r) in &[(0.0, 0.0), (0.0, 9.5), (45.0, 9.5), (45.0, 12.5), (90.0, 12.5), (90.0, 0.0)] {
+            poly.Add(&gp_Pnt::new(r, 0.0, z)).expect("add pt");
+        }
+        poly.Close().expect("close poly");
+        let face = BRepBuilderAPI_MakeFace::from_wire(&poly.Wire().expect("wire"), true)
+            .expect("face")
+            .Face()
+            .expect("face shape");
+        let axis = gp_Ax1::new(&gp_Pnt::new(0.0, 0.0, 0.0), &gp_Dir::new(0.0, 0.0, 1.0).unwrap());
+        let shaft = BRepPrimAPI_MakeRevol::new(&face, &axis, std::f64::consts::TAU, true)
+            .expect("revol")
+            .Shape()
+            .expect("revolved shape");
+        let slot = BRepPrimAPI_MakeBox::from_pnts(&gp_Pnt::new(-3.0, -14.0, -1.0), &gp_Pnt::new(3.0, -6.5, 45.0))
+            .expect("box")
+            .Shape()
+            .expect("box shape");
+        let cut = BRepAlgoAPI_Cut::new(&shaft, &slot).expect("cut").Shape().expect("cut shape");
+
+        let mut edges = TopTools_IndexedMapOfShape::new();
+        topexp::MapShapes(&cut, TopAbs_EDGE, &mut edges).expect("map edges");
+        let mut max_circle_len = 0.0_f64;
+        for i in 1..=edges.Size() {
+            let e = edges.FindKey(i).expect("edge");
+            if let ShapeKind::Edge { body, edge_idx } = &e.kind {
+                let (sc_body, order) = body.body_and_order().expect("body");
+                let kernel_len = sc_body.edge_length(order, *edge_idx, DEFAULT_ACCURACY).expect("edge_length").abs();
+                let mut props = GProp_GProps::new();
+                brepgprop::LinearProperties(&e, &mut props).expect("linear props");
+                assert!(
+                    (props.Mass() - kernel_len).abs() < 1e-3,
+                    "edge {edge_idx}: LinearProperties={} != kernel_len={kernel_len}",
+                    props.Mass()
+                );
+                if matches!(body.brep.edges[*edge_idx].curve, Curve::Circle { .. }) {
+                    max_circle_len = max_circle_len.max(props.Mass());
+                }
+            }
+        }
+        assert!(
+            (max_circle_len - std::f64::consts::TAU * 12.5).abs() < 1e-3,
+            "expected full Ø25 circle edge length {:.4}, got {max_circle_len:.4}",
+            std::f64::consts::TAU * 12.5
         );
     }
 }
