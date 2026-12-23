@@ -12,6 +12,10 @@ use crate::sc::TopLoc::TopLoc_Location;
 use crate::sc::TopTools::TopTools_IndexedMapOfShape;
 use crate::sc::TopoDS::{ShapeBody, ShapeKind, TopoDS_Face, TopoDS_Shape};
 use solidcore::eval::CurveEval;
+use solidcore::mass::integrator::properties::{
+    face_area as kernel_face_area, face_centroid as kernel_face_centroid,
+};
+use solidcore::Kernel;
 use solidcore_record::brep::{Curve, Surface};
 use std::collections::HashSet;
 
@@ -216,28 +220,16 @@ fn add_face_surface_props(face: &TopoDS_Shape, props: &mut GProp_GProps) -> OccR
     };
     match &face.kind {
         ShapeKind::Face { body, face_idx } => {
-            let (sc_body, order) = body.body_and_order()?;
-            match sc_body.face_centroid(order, *face_idx, DEFAULT_ACCURACY) {
-                Ok(fc) => {
-                    let area = fc.area.abs() * scale_area;
-                    let com = if is_id {
-                        fc.centroid
-                    } else {
-                        trsf.apply_point(fc.centroid)
-                    };
-                    if area.is_finite() && area > 0.0 {
-                        props.combine(area, com, [[0.0; 3]; 3]);
-                    }
-                }
-                Err(_) => {
-                    // Fallback to face_area when centroid integration refuses a sliver face.
-                    if let Ok(a) = sc_body.face_area(order, *face_idx, DEFAULT_ACCURACY) {
-                        let area = a.abs() * scale_area;
-                        if area.is_finite() && area > 0.0 {
-                            let com = face_fallback_center(body, *face_idx, &trsf, is_id);
-                            props.combine(area, com, [[0.0; 3]; 3]);
-                        }
-                    }
+            let cached = cached_face_surface_props(body)?;
+            if let Some(Some((raw_area, raw_com))) = cached.get(*face_idx) {
+                let area = raw_area.abs() * scale_area;
+                let com = if is_id {
+                    *raw_com
+                } else {
+                    trsf.apply_point(*raw_com)
+                };
+                if area.is_finite() && area > 0.0 {
+                    props.combine(area, com, [[0.0; 3]; 3]);
                 }
             }
             Ok(())
@@ -252,6 +244,41 @@ fn add_face_surface_props(face: &TopoDS_Shape, props: &mut GProp_GProps) -> OccR
         }
         _ => Ok(()),
     }
+}
+
+fn cached_face_surface_props(body: &ShapeBody) -> OccResult<&[Option<(f64, [f64; 3])>]> {
+    if let Some(cached) = body.face_surface_props.get() {
+        return Ok(cached.as_slice());
+    }
+    let (sc_body, order) = body.body_and_order()?;
+    let (measure, measure_order) = sc_body
+        .copy_with_order(order)
+        .map_err(|e| OccError::Runtime(format!("BRepGProp copy_with_order: {e}")))?;
+    let kernel = Kernel::default();
+    let mut kb = measure.kernel();
+    let id_trsf = gp_Trsf::new();
+    let mut out = Vec::with_capacity(measure_order.faces.len());
+    for (fi, &fid) in measure_order.faces.iter().enumerate() {
+        let entry = match kernel_face_centroid(&kernel, &mut kb, fid, DEFAULT_ACCURACY) {
+            Ok((area, pt)) if area.is_finite() && area.abs() > 0.0 && pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() => {
+                Some((area.abs(), [pt.x, pt.y, pt.z]))
+            }
+            _ => match kernel_face_area(&kernel, &mut kb, fid, DEFAULT_ACCURACY) {
+                Ok(area) if area.is_finite() && area.abs() > 0.0 => {
+                    let com = face_fallback_center(body, fi, &id_trsf, true);
+                    Some((area.abs(), com))
+                }
+                _ => None,
+            },
+        };
+        out.push(entry);
+    }
+    let _ = body.face_surface_props.set(out);
+    Ok(body
+        .face_surface_props
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]))
 }
 
 fn face_fallback_center(body: &ShapeBody, face_idx: usize, trsf: &gp_Trsf, is_id: bool) -> [f64; 3] {
@@ -443,6 +470,16 @@ fn add_edge_linear_props(edge: &TopoDS_Shape, props: &mut GProp_GProps) -> OccRe
     };
     match &edge.kind {
         ShapeKind::Edge { body, edge_idx } => {
+            if let Some(edge_rec) = body.brep.edges.get(*edge_idx) {
+                if matches!(edge_rec.curve, Curve::Line { .. } | Curve::Circle { .. }) {
+                    let (len, com) =
+                        curve_length_and_centroid(&edge_rec.curve, edge_rec.interval, &trsf, is_id);
+                    if len.is_finite() && len > 0.0 {
+                        props.combine(len, com, [[0.0; 3]; 3]);
+                    }
+                    return Ok(());
+                }
+            }
             let (sc_body, order) = body.body_and_order()?;
             let len = sc_body
                 .edge_length(order, *edge_idx, DEFAULT_ACCURACY)

@@ -913,13 +913,23 @@ fn compute_edge_dihedral(
 ) -> Option<(ConvexityBand, Option<f64>, Option<f64>)> {
     let (n1, n2) = (normal_of(a)?, normal_of(b)?);
     let angle = dot(n1, n2).clamp(-1.0, 1.0).acos().to_degrees();
-    let edge_forward = brep.faces[a].loops.iter().find_map(|lp| match lp {
-        Loop::Edges { edges } => edges
-            .iter()
-            .find(|u| u.edge as usize == edge_idx)
-            .map(|u| u.forward),
-        Loop::Vertex { .. } => None,
-    })?;
+    let edge_forward = brep.edges[edge_idx]
+        .uses
+        .iter()
+        .find(|u| u.face as usize == a)
+        .and_then(|u| match brep.faces[a].loops.get(u.r#loop as usize)? {
+            Loop::Edges { edges } => edges.get(u.position as usize).map(|oe| oe.forward),
+            Loop::Vertex { .. } => None,
+        })
+        .or_else(|| {
+            brep.faces[a].loops.iter().find_map(|lp| match lp {
+                Loop::Edges { edges } => edges
+                    .iter()
+                    .find(|u| u.edge as usize == edge_idx)
+                    .map(|u| u.forward),
+                Loop::Vertex { .. } => None,
+            })
+        })?;
     let sign = dot(cross(n1, n2), tangent) * if face_a_forward == edge_forward { 1.0 } else { -1.0 };
     let signed = if sign >= 0.0 { angle } else { -angle };
     let band = if angle < TANGENT_ANGLE_DEG {

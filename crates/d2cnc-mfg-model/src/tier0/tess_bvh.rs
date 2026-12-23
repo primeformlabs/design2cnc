@@ -174,6 +174,24 @@ impl Bvh3D {
         t_max: f64,
         ignore_faces: &[FaceId],
     ) -> Option<BvhHit> {
+        let mut mask = vec![false; self.face_triangle_ranges.len()];
+        for &fid in ignore_faces {
+            if let Some(slot) = mask.get_mut(fid.index()) {
+                *slot = true;
+            }
+        }
+        self.ray_cast_masked(origin, dir, t_min, t_max, &mask)
+    }
+
+    /// Cast a ray `(origin, dir)` over `[t_min, t_max]`, skipping faces marked `true` in `ignore_mask` (O(1) per triangle).
+    pub fn ray_cast_masked(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f64,
+        t_max: f64,
+        ignore_mask: &[bool],
+    ) -> Option<BvhHit> {
         let dir = unit(dir)?;
         if self.nodes.is_empty() {
             return None;
@@ -201,7 +219,7 @@ impl Bvh3D {
                 let end = start + node.count as usize;
                 for &ti in &self.tri_indices[start..end] {
                     let fid = self.tri_face[ti as usize];
-                    if ignore_faces.contains(&fid) {
+                    if ignore_mask.get(fid.index()).copied().unwrap_or(false) {
                         continue;
                     }
                     let tri = self.triangles[ti as usize];
@@ -239,6 +257,22 @@ impl Bvh3D {
         max_dist: f64,
         ignore_faces: &[FaceId],
     ) -> Option<ProximityQueryResult> {
+        let mut mask = vec![false; self.face_triangle_ranges.len()];
+        for &fid in ignore_faces {
+            if let Some(slot) = mask.get_mut(fid.index()) {
+                *slot = true;
+            }
+        }
+        self.nearest_point_masked(point, max_dist, &mask)
+    }
+
+    /// Find the nearest surface point on the mesh within `max_dist`, skipping faces marked `true` in `ignore_mask` (O(1) per triangle).
+    pub fn nearest_point_masked(
+        &self,
+        point: Vec3,
+        max_dist: f64,
+        ignore_mask: &[bool],
+    ) -> Option<ProximityQueryResult> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -259,7 +293,7 @@ impl Bvh3D {
                 let end = start + node.count as usize;
                 for &ti in &self.tri_indices[start..end] {
                     let fid = self.tri_face[ti as usize];
-                    if ignore_faces.contains(&fid) {
+                    if ignore_mask.get(fid.index()).copied().unwrap_or(false) {
                         continue;
                     }
                     let tri = self.triangles[ti as usize];
@@ -310,6 +344,25 @@ impl Bvh3D {
         max_radial_dist: f64,
         ignore_faces: &[FaceId],
     ) -> Option<ProximityQueryResult> {
+        let mut mask = vec![false; self.face_triangle_ranges.len()];
+        for &fid in ignore_faces {
+            if let Some(slot) = mask.get_mut(fid.index()) {
+                *slot = true;
+            }
+        }
+        self.axial_clearance_check_masked(origin, axis, z_min, z_max, max_radial_dist, &mask)
+    }
+
+    /// Masked O(1)-lookup variant of [`Self::axial_clearance_check`].
+    pub fn axial_clearance_check_masked(
+        &self,
+        origin: Vec3,
+        axis: Vec3,
+        z_min: f64,
+        z_max: f64,
+        max_radial_dist: f64,
+        ignore_mask: &[bool],
+    ) -> Option<ProximityQueryResult> {
         let axis = unit(axis)?;
         if self.nodes.is_empty() || z_max <= z_min {
             return None;
@@ -321,7 +374,7 @@ impl Bvh3D {
             let z = z_min + (z_max - z_min) * (i as f64 / steps as f64);
             let station = add(origin, scale(axis, z));
             let cap = best.map_or(max_radial_dist, |b| b.distance_mm);
-            if let Some(hit) = self.nearest_point(station, cap, ignore_faces) {
+            if let Some(hit) = self.nearest_point_masked(station, cap, ignore_mask) {
                 // Only count obstacles whose closest point actually projects into the approach zone
                 // above the entry plane (`z_proj >= z_min - 0.1`), ignoring flat floor faces below.
                 let z_proj = dot(sub(hit.closest_point, origin), axis);

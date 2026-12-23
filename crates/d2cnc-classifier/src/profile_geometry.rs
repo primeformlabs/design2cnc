@@ -49,6 +49,20 @@ pub fn line_distance(a: (f64, f64, f64), b: (f64, f64, f64), axis: (f64, f64, f6
     (0.0_f64.max(dot(delta, delta) - proj * proj)).sqrt()
 }
 
+/// O(1) lookup of an `EdgeFeature` by its canonical index, avoiding rebuilding an `IndexMap`
+/// across all edges on every face query.
+#[inline]
+pub fn edge_by_index(geometry: &StepGeometry, edge_id: i64) -> Option<&EdgeFeature> {
+    if edge_id >= 0 {
+        if let Some(edge) = geometry.edge_features.get(edge_id as usize) {
+            if edge.index == edge_id {
+                return Some(edge);
+            }
+        }
+    }
+    geometry.edge_features.iter().find(|e| e.index == edge_id)
+}
+
 // py: classifier/profile_geometry.py::edges_by_index @ 5ddee6b0c393
 pub fn edges_by_index(geometry: &StepGeometry) -> IndexMap<i64, &EdgeFeature> {
     let mut map = IndexMap::with_capacity(geometry.edge_features.len());
@@ -60,11 +74,10 @@ pub fn edges_by_index(geometry: &StepGeometry) -> IndexMap<i64, &EdgeFeature> {
 
 // py: classifier/profile_geometry.py::face_points @ 4637f1b43e08
 pub fn face_points(geometry: &StepGeometry, face: &FaceFeature) -> Vec<(f64, f64, f64)> {
-    let edges = edges_by_index(geometry);
     let mut out = Vec::new();
     if let Some(edge_ids) = geometry.face_edges.get(&face.index) {
-        for e in edge_ids {
-            if let Some(edge) = edges.get(e) {
+        for &e in edge_ids {
+            if let Some(edge) = edge_by_index(geometry, e) {
                 for v in &edge.vertex_ids {
                     if let Some(&pt) = geometry.vertex_points.get(v) {
                         out.push(pt);

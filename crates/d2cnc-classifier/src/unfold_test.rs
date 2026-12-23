@@ -105,6 +105,10 @@ pub fn run_unfold_test(geometry: &StepGeometry, debug: Option<&mut DebugLog>) ->
 
     // On a narrow ring the cylindrical rim pair can outweigh the planar skins.
     // Prefer the planar separation only when every boundary proves that extrusion.
+    // Note: `_flat_profile_edge_faces` (`_plate_walls`) requires EVERY planar face parallel to
+    // the plate normal to sit at the extreme bounds `span.0` or `span.1`. Any normal group with
+    // interior planar faces (e.g. hundreds of cutout side walls across a perforated panel) can
+    // never satisfy `_flat_profile_edge_faces`, so skip such groups before O(G^2) pairing.
     let mut planar_pairs: Vec<JsonMap<String, Value>> = Vec::new();
     let planes: Vec<FaceFeature> = geometry
         .face_features
@@ -113,14 +117,31 @@ pub fn run_unfold_test(geometry: &StepGeometry, debug: Option<&mut DebugLog>) ->
         .cloned()
         .collect();
     for group in _grouped_faces(&planes, |face| _direction_key(face.normal.unwrap())) {
-        for (index, first) in group.iter().enumerate() {
-            for second in &group[index + 1..] {
-                if let Some(pair) = _plane_thickness_pair(first, second, absolute_tolerance, false)
-                {
-                    planar_pairs.push(pair);
+        if group.len() < 2 {
+            continue;
+        }
+        if let Some(rep_n) = group[0].normal {
+            let mut w_min = f64::INFINITY;
+            let mut w_max = f64::NEG_INFINITY;
+            for f in &group {
+                let w = _dot(f.center, rep_n);
+                if w < w_min {
+                    w_min = w;
+                }
+                if w > w_max {
+                    w_max = w;
                 }
             }
+            let span_tol = ((w_max - w_min) * 1e-4).max(1e-3);
+            let all_at_extremes = group.iter().all(|f| {
+                let w = _dot(f.center, rep_n);
+                (w - w_min).abs() <= span_tol || (w_max - w).abs() <= span_tol
+            });
+            if !all_at_extremes {
+                continue;
+            }
         }
+        _collect_planar_thickness_pairs(&group, absolute_tolerance, false, &mut planar_pairs);
     }
     let planar_cluster = _dominant_thickness_cluster(&planar_pairs);
     if !planar_cluster.is_empty() {
@@ -457,6 +478,202 @@ where
     buckets.into_values().collect()
 }
 
+/// Sweep-line acceleration for parallel planar face pairs within one normal group.
+///
+/// Any valid pair passing `_plane_thickness_pair` satisfies `area_ratio >= 0.55` and
+/// `lateral <= max(a1, a2).sqrt() * 0.75`. Since `a2 <= a1 / 0.55`, sorting by one transverse
+/// coordinate `u` lets us break as soon as `u2 - u1 > (a1 / 0.55).sqrt() * 0.75` with zero
+/// false negatives, turning O(G^2) into near-O(G log G) on densely perforated panels.
+fn _collect_planar_thickness_pairs(
+    group: &[FaceFeature],
+    tolerance: f64,
+    require_thin_face: bool,
+    out: &mut Vec<JsonMap<String, Value>>,
+) {
+    if group.len() < 2 {
+        return;
+    }
+    // Small groups stay direct to avoid sort overhead.
+    if group.len() <= 32 {
+        for (position, first) in group.iter().enumerate() {
+            for second in &group[position + 1..] {
+                if let Some(pair) =
+                    _plane_thickness_pair(first, second, tolerance, require_thin_face)
+                {
+                    out.push(pair);
+                }
+            }
+        }
+        return;
+    }
+    let Some(rep_n) = group[0].normal else {
+        return;
+    };
+    let (u_dir, v_dir) = transverse_frame(rep_n);
+    // Choose whichever transverse axis has the wider spatial spread so thin-sheet cutout walls
+    // (where one transverse axis is the 1.5 mm Z thickness!) sweep along the wide panel span.
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut coords: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(group.len());
+    for (idx, f) in group.iter().enumerate() {
+        let u = _dot(f.center, u_dir);
+        let v = _dot(f.center, v_dir);
+        let w = _dot(f.center, rep_n);
+        if u < u_min {
+            u_min = u;
+        }
+        if u > u_max {
+            u_max = u;
+        }
+        if v < v_min {
+            v_min = v;
+        }
+        if v > v_max {
+            v_max = v;
+        }
+        coords.push((u, v, w, idx));
+    }
+    let use_u = (u_max - u_min) >= (v_max - v_min);
+    if use_u {
+        coords.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
+    } else {
+        coords.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.3.cmp(&b.3)));
+    }
+
+    let mut matched_indices: Vec<(usize, usize)> = Vec::new();
+    for i in 0..coords.len() {
+        let (u1, v1, w1, idx1) = coords[i];
+        let p1 = if use_u { u1 } else { v1 };
+        let q1 = if use_u { v1 } else { u1 };
+        let f1 = &group[idx1];
+        // Exact mathematical upper bound on |u2 - u1| and |v2 - v1| for any pair with f1:
+        // area_ratio = min(a1, a2) / max(a1, a2) >= 0.55 => max(a1, a2) <= a1 / 0.55.
+        let max_char = (f1.area.max(0.0) / 0.55).sqrt();
+        let max_lat = max_char * 0.75 + 1e-6;
+        let max_w = if require_thin_face {
+            max_char * 0.25 + 1e-6
+        } else {
+            f64::INFINITY
+        };
+        for &(u2, v2, w2, idx2) in &coords[i + 1..] {
+            let p2 = if use_u { u2 } else { v2 };
+            if p2 - p1 > max_lat {
+                break;
+            }
+            let q2 = if use_u { v2 } else { u2 };
+            if (q2 - q1).abs() > max_lat {
+                continue;
+            }
+            if (w2 - w1).abs() > max_w {
+                continue;
+            }
+            let (lo_idx, hi_idx) = if idx1 < idx2 { (idx1, idx2) } else { (idx2, idx1) };
+            let f_lo = &group[lo_idx];
+            let f_hi = &group[hi_idx];
+            if _plane_thickness_pair(f_lo, f_hi, tolerance, require_thin_face).is_some() {
+                matched_indices.push((lo_idx, hi_idx));
+            }
+        }
+    }
+    // Preserve exact original nested-loop pair ordering.
+    matched_indices.sort_unstable();
+    for (lo_idx, hi_idx) in matched_indices {
+        if let Some(pair) =
+            _plane_thickness_pair(&group[lo_idx], &group[hi_idx], tolerance, require_thin_face)
+        {
+            out.push(pair);
+        }
+    }
+}
+
+/// Sweep-line acceleration for coaxial cylindrical face pairs within one axis-direction group.
+///
+/// Any valid pair passing `_cylinder_thickness_pair` must have `_line_distance(o1, o2, d1) <= 10*tol`,
+/// so sorting by the wider transverse axis of `axis_origin` breaks immediately on non-coaxial cylinders.
+fn _collect_cylinder_thickness_pairs(
+    group: &[FaceFeature],
+    tolerance: f64,
+    out: &mut Vec<JsonMap<String, Value>>,
+) {
+    if group.len() < 2 {
+        return;
+    }
+    if group.len() <= 32 {
+        for (position, first) in group.iter().enumerate() {
+            for second in &group[position + 1..] {
+                if let Some(pair) = _cylinder_thickness_pair(first, second, tolerance) {
+                    out.push(pair);
+                }
+            }
+        }
+        return;
+    }
+    let Some(rep_d) = group[0].axis_direction else {
+        return;
+    };
+    let (u_dir, v_dir) = transverse_frame(rep_d);
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut items: Vec<(f64, f64, usize)> = Vec::with_capacity(group.len());
+    for (idx, f) in group.iter().enumerate() {
+        let Some(o) = f.axis_origin else {
+            continue;
+        };
+        let u = _dot(o, u_dir);
+        let v = _dot(o, v_dir);
+        if u < u_min {
+            u_min = u;
+        }
+        if u > u_max {
+            u_max = u;
+        }
+        if v < v_min {
+            v_min = v;
+        }
+        if v > v_max {
+            v_max = v;
+        }
+        items.push((u, v, idx));
+    }
+    let use_u = (u_max - u_min) >= (v_max - v_min);
+    if use_u {
+        items.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    } else {
+        items.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    }
+    let line_tol = tolerance * 10.0 + 1e-9;
+    let mut matched: Vec<(usize, usize)> = Vec::new();
+    for i in 0..items.len() {
+        let (u1, v1, idx1) = items[i];
+        let p1 = if use_u { u1 } else { v1 };
+        let q1 = if use_u { v1 } else { u1 };
+        for &(u2, v2, idx2) in &items[i + 1..] {
+            let p2 = if use_u { u2 } else { v2 };
+            if p2 - p1 > line_tol {
+                break;
+            }
+            let q2 = if use_u { v2 } else { u2 };
+            if (q2 - q1).abs() > line_tol {
+                continue;
+            }
+            let (lo, hi) = if idx1 < idx2 { (idx1, idx2) } else { (idx2, idx1) };
+            if _cylinder_thickness_pair(&group[lo], &group[hi], tolerance).is_some() {
+                matched.push((lo, hi));
+            }
+        }
+    }
+    matched.sort_unstable();
+    for (lo, hi) in matched {
+        if let Some(pair) = _cylinder_thickness_pair(&group[lo], &group[hi], tolerance) {
+            out.push(pair);
+        }
+    }
+}
+
 // py: classifier/unfold_test.py::_thickness_pairs @ 5ada5674694e
 pub fn _thickness_pairs(faces: &[FaceFeature], tolerance: f64) -> Vec<JsonMap<String, Value>> {
     let mut pairs: Vec<JsonMap<String, Value>> = Vec::new();
@@ -476,24 +693,12 @@ pub fn _thickness_pairs(faces: &[FaceFeature], tolerance: f64) -> Vec<JsonMap<St
         .cloned()
         .collect();
     for group in _grouped_faces(&planes, |face| _direction_key(face.normal.unwrap())) {
-        for (position, first) in group.iter().enumerate() {
-            for second in &group[position + 1..] {
-                if let Some(pair) = _plane_thickness_pair(first, second, tolerance, true) {
-                    pairs.push(pair);
-                }
-            }
-        }
+        _collect_planar_thickness_pairs(&group, tolerance, true, &mut pairs);
     }
     for group in _grouped_faces(&cylinders, |face| {
         _direction_key(face.axis_direction.unwrap())
     }) {
-        for (position, first) in group.iter().enumerate() {
-            for second in &group[position + 1..] {
-                if let Some(pair) = _cylinder_thickness_pair(first, second, tolerance) {
-                    pairs.push(pair);
-                }
-            }
-        }
+        _collect_cylinder_thickness_pairs(&group, tolerance, &mut pairs);
     }
     pairs
 }
@@ -616,10 +821,14 @@ pub fn _overlapping_skin_pairs(
         points
     };
 
-    let extent = |face: &FaceFeature,
-                  frame: ((f64, f64, f64), (f64, f64, f64))|
+    let mut boundary_cache: std::collections::HashMap<i64, Vec<(f64, f64, f64)>> =
+        std::collections::HashMap::new();
+    let mut extent = |face: &FaceFeature,
+                      frame: ((f64, f64, f64), (f64, f64, f64))|
      -> Option<[(f64, f64); 2]> {
-        let points = boundary_points(face);
+        let points = boundary_cache
+            .entry(face.index)
+            .or_insert_with(|| boundary_points(face));
         if points.is_empty() {
             return None;
         }
@@ -1071,57 +1280,74 @@ pub fn _dominant_thickness_cluster(
             .then_with(|| sa.cmp(&sb))
     });
 
-    let weight_fn = |cluster: &[JsonMap<String, Value>]| -> f64 {
-        py_sum_f64(
-            cluster
-                .iter()
-                .map(|item| item.get("weight").and_then(Value::as_f64).unwrap_or(0.0)),
-            0.0,
-        )
-    };
-    let mean_fn = |cluster: &[JsonMap<String, Value>]| -> f64 {
-        let vals: Vec<f64> = cluster
-            .iter()
-            .map(|item| item.get("thickness").and_then(Value::as_f64).unwrap_or(0.0))
-            .collect();
-        let wts: Vec<f64> = cluster
-            .iter()
-            .map(|item| item.get("weight").and_then(Value::as_f64).unwrap_or(0.0))
-            .collect();
-        _weighted_mean(&vals, &wts)
-    };
+    // Running (weighted_thickness_sum, weight_sum) per cluster avoids O(M^2) resumming
+    // on dense perforated sheets with tens of thousands of planar thickness pairs.
+    struct ThicknessCluster {
+        items: Vec<JsonMap<String, Value>>,
+        weight_sum: f64,
+        weighted_t_sum: f64,
+    }
+    impl ThicknessCluster {
+        #[inline]
+        fn mean(&self) -> f64 {
+            self.weighted_t_sum / self.weight_sum.max(1e-12)
+        }
+        #[inline]
+        fn push(&mut self, pair: JsonMap<String, Value>, t: f64, w: f64) {
+            self.items.push(pair);
+            self.weight_sum += w;
+            self.weighted_t_sum += t * w;
+        }
+    }
 
-    let mut clusters: Vec<Vec<JsonMap<String, Value>>> = Vec::new();
+    let mut clusters: Vec<ThicknessCluster> = Vec::new();
+    let mut first_active = 0usize;
     for pair in ordered {
         let pt = pair.get("thickness").and_then(Value::as_f64).unwrap_or(0.0);
-        let matched = clusters
-            .iter_mut()
-            .find(|cluster| (pt - mean_fn(cluster)).abs() <= pt.max(1e-12) * 0.03);
-        if let Some(m) = matched {
-            m.push(pair);
+        let pw = pair.get("weight").and_then(Value::as_f64).unwrap_or(0.0);
+        let tol = pt.max(1e-12) * 0.03;
+        // Because `ordered` is sorted ascending by thickness, cluster means are non-decreasing
+        // and any cluster whose mean is strictly below `pt - tol` can never match `pt` or any
+        // subsequent larger thickness.
+        while first_active < clusters.len() && pt - clusters[first_active].mean() > tol + 1e-12 {
+            first_active += 1;
+        }
+        let mut matched_idx = None;
+        for (offset, cluster) in clusters[first_active..].iter().enumerate() {
+            if (pt - cluster.mean()).abs() <= tol {
+                matched_idx = Some(first_active + offset);
+                break;
+            }
+        }
+        if let Some(idx) = matched_idx {
+            clusters[idx].push(pair, pt, pw);
         } else {
-            clusters.push(vec![pair]);
+            clusters.push(ThicknessCluster {
+                items: vec![pair],
+                weight_sum: pw,
+                weighted_t_sum: pt * pw,
+            });
         }
     }
 
     clusters.sort_by(|a, b| {
-        weight_fn(b)
-            .total_cmp(&weight_fn(a))
-            .then_with(|| (-mean_fn(b)).total_cmp(&(-mean_fn(a))))
+        b.weight_sum
+            .total_cmp(&a.weight_sum)
+            .then_with(|| (-b.mean()).total_cmp(&(-a.mean())))
     });
-    let best_weight = weight_fn(&clusters[0]);
-    let best_thickness = mean_fn(&clusters[0]);
+    let best_weight = clusters[0].weight_sum;
+    let best_thickness = clusters[0].mean();
     // Cavity-scale pairs can out-weigh true sheet skins after near-thickness
     // merging (~200/201.6/203). Prefer a much thinner cluster that still covers
     // most of the same paired area.
     for candidate in &clusters[1..] {
-        let candidate_weight = weight_fn(candidate);
-        let candidate_thickness = mean_fn(candidate);
+        let candidate_weight = candidate.weight_sum;
+        let candidate_thickness = candidate.mean();
         if candidate_thickness <= best_thickness * 0.1 && candidate_weight >= best_weight * 0.7 {
-            return candidate.clone();
+            return candidate.items.clone();
         }
     }
-    clusters.into_iter().next().unwrap_or_default()
+    clusters.into_iter().next().map(|c| c.items).unwrap_or_default()
 }
 
 // py: classifier/unfold_test.py::_normalize_cylindrical_pairs @ 1ec516d2f007
@@ -1519,11 +1745,6 @@ pub fn _thickness_edge_faces(
             neighbors.insert(first);
         }
     }
-    let edges_by_index: BTreeMap<i64, f64> = geometry
-        .edge_features
-        .iter()
-        .map(|edge| (edge.index, edge.length))
-        .collect();
     let mut credited: BTreeSet<i64> = BTreeSet::new();
     for face_index in neighbors {
         let face = &geometry.face_features[face_index as usize];
@@ -1532,7 +1753,9 @@ pub fn _thickness_edge_faces(
             .get(&face_index)
             .map(|eids| {
                 eids.iter()
-                    .filter_map(|eid| edges_by_index.get(eid).copied())
+                    .filter_map(|&eid| {
+                        crate::profile_geometry::edge_by_index(geometry, eid).map(|e| e.length)
+                    })
                     .collect()
             })
             .unwrap_or_default();

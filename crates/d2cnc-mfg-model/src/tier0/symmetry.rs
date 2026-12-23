@@ -166,6 +166,22 @@ fn verify_symmetry_plane(
     let mut partner: Vec<Option<usize>> = vec![None; n_faces];
     let mut max_err = 0.0f64;
 
+    // Spatial index by (surface_class, material_side, loop_count) sorted by centroid X so
+    // mirror lookup runs in O(log F) per face instead of O(F^2) on 3,000+ face panels.
+    let mut buckets: std::collections::HashMap<
+        (SurfaceClass, crate::tier0::topology::MaterialSide, usize),
+        Vec<(f64, usize)>,
+    > = std::collections::HashMap::new();
+    for (idx, f) in topo.faces.iter().enumerate() {
+        buckets
+            .entry((f.surface_class, f.material_side, f.loops.len()))
+            .or_default()
+            .push((f.centroid_mm[0], idx));
+    }
+    for list in buckets.values_mut() {
+        list.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
     for i in 0..n_faces {
         if partner[i].is_some() {
             continue;
@@ -179,11 +195,21 @@ fn verify_symmetry_plane(
             .axis_or_normal
             .map(|a| reflect_vector(a, normal));
 
+        let Some(bucket) = buckets.get(&(fi.surface_class, fi.material_side, fi.loops.len())) else {
+            return None;
+        };
+        let x_lo = refl_centroid[0] - pos_tol - 1e-6;
+        let x_hi = refl_centroid[0] + pos_tol + 1e-6;
+        let start = bucket.partition_point(|&(x, _)| x < x_lo);
+
         let mut best_j: Option<usize> = None;
         let mut best_err = f64::INFINITY;
 
-        for j in i..n_faces {
-            if j != i && partner[j].is_some() {
+        for &(cx, j) in &bucket[start..] {
+            if cx > x_hi {
+                break;
+            }
+            if j < i || (j != i && partner[j].is_some()) {
                 continue;
             }
             let fj = &topo.faces[j];

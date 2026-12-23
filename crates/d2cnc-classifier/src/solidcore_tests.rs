@@ -442,3 +442,279 @@ fn solidcore_geometry_loader_and_sub_analyzers() {
 
     maybe_dump("classifier_geom", &Value::Object(dump));
 }
+
+#[test]
+fn dense_perforated_bent_sheet_panel_classifies_linearly_and_accurately() {
+    use sc_occ::solidcore_ops::affine::{rotation, translation};
+    use sc_occ::solidcore_ops::boolean::{boolean, BooleanOp};
+    use sc_occ::solidcore_ops::{make_box, make_cylinder, Body};
+    use solidcore_record::brep::{
+        Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region,
+        Shell, Surface, Vertex, VERSION,
+    };
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    static BRIDGE: StubLatheCamBridge = StubLatheCamBridge;
+    crate::register_lathe_cam_bridge(&BRIDGE);
+
+    // Build a 342 x 265 x 1.5 mm sheet panel with 300 hexagonal cutouts (1,806 faces) + 2 bends
+    // (~1,814 faces total), mirroring dense perforated enclosures like PT-015177 / PT-015178.
+    let (width, height, thickness, nx, ny, n_sides) = (342.0_f64, 265.0_f64, 1.5_f64, 20usize, 15usize, 6usize);
+    let tol = 1e-6;
+    let pcurve_line = |a: [f64; 2], b: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![a, b],
+    };
+
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut faces: Vec<Face> = vec![
+        Face {
+            surface: Surface::Plane {
+                origin: [0.0, 0.0, thickness],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            nurbs: None,
+            domain: [[-10.0, width + 10.0], [-10.0, height + 10.0]],
+            loops: Vec::new(),
+        },
+        Face {
+            surface: Surface::Plane {
+                origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, -1.0, 0.0],
+            },
+            nurbs: None,
+            domain: [[-10.0, width + 10.0], [-height - 10.0, 10.0]],
+            loops: Vec::new(),
+        },
+    ];
+
+    let mut add_polygon_prism = |pts: &[[f64; 2]]| {
+        let k = pts.len();
+        let mut vb = Vec::with_capacity(k);
+        let mut vt = Vec::with_capacity(k);
+        for &[x, y] in pts {
+            vb.push(vertices.len() as u32);
+            vertices.push(Vertex { point: [x, y, 0.0], tolerance: tol });
+            vt.push(vertices.len() as u32);
+            vertices.push(Vertex { point: [x, y, thickness], tolerance: tol });
+        }
+        let mut eb = Vec::with_capacity(k);
+        let mut et = Vec::with_capacity(k);
+        let mut ev = Vec::with_capacity(k);
+        for i in 0..k {
+            let j = (i + 1) % k;
+            eb.push(edges.len() as u32);
+            edges.push(Edge {
+                curve: Curve::Line { start: vertices[vb[i] as usize].point, end: vertices[vb[j] as usize].point },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [vb[i], vb[j]],
+                tolerance: tol,
+                uses: Vec::new(),
+            });
+            et.push(edges.len() as u32);
+            edges.push(Edge {
+                curve: Curve::Line { start: vertices[vt[i] as usize].point, end: vertices[vt[j] as usize].point },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [vt[i], vt[j]],
+                tolerance: tol,
+                uses: Vec::new(),
+            });
+            ev.push(edges.len() as u32);
+            edges.push(Edge {
+                curve: Curve::Line { start: vertices[vb[i] as usize].point, end: vertices[vt[i] as usize].point },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [vb[i], vt[i]],
+                tolerance: tol,
+                uses: Vec::new(),
+            });
+        }
+        let top_oes = (0..k)
+            .map(|i| OrientedEdge {
+                edge: et[i],
+                forward: true,
+                pcurve: pcurve_line(pts[i], pts[(i + 1) % k]),
+            })
+            .collect();
+        faces[0].loops.push(Loop::Edges { edges: top_oes });
+
+        let bot_oes = (0..k)
+            .map(|step| {
+                let i = k - 1 - step;
+                let j = (i + 1) % k;
+                OrientedEdge {
+                    edge: eb[i],
+                    forward: false,
+                    pcurve: pcurve_line([pts[i][0], -pts[i][1]], [pts[j][0], -pts[j][1]]),
+                }
+            })
+            .collect();
+        faces[1].loops.push(Loop::Edges { edges: bot_oes });
+
+        for i in 0..k {
+            let j = (i + 1) % k;
+            let dx = pts[j][0] - pts[i][0];
+            let dy = pts[j][1] - pts[i][1];
+            let len = dx.hypot(dy);
+            let oes = vec![
+                OrientedEdge { edge: eb[i], forward: true, pcurve: pcurve_line([0.0, 0.0], [len, 0.0]) },
+                OrientedEdge { edge: ev[j], forward: true, pcurve: pcurve_line([len, 0.0], [len, thickness]) },
+                OrientedEdge { edge: et[i], forward: false, pcurve: pcurve_line([0.0, thickness], [len, thickness]) },
+                OrientedEdge { edge: ev[i], forward: false, pcurve: pcurve_line([0.0, 0.0], [0.0, thickness]) },
+            ];
+            faces.push(Face {
+                surface: Surface::Plane {
+                    origin: [pts[i][0], pts[i][1], 0.0],
+                    u_axis: [dx / len, dy / len, 0.0],
+                    v_axis: [0.0, 0.0, 1.0],
+                },
+                nurbs: None,
+                domain: [[-1.0, len + 1.0], [-1.0, thickness + 1.0]],
+                loops: vec![Loop::Edges { edges: oes }],
+            });
+        }
+    };
+
+    add_polygon_prism(&[[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]);
+    let (mx, my) = (18.0, 18.0);
+    let px = (width - 2.0 * mx) / nx as f64;
+    let py = (height - 2.0 * my) / ny as f64;
+    let rad = (px.min(py) * 0.34).max(1.5);
+    for ix in 0..nx {
+        for iy in 0..ny {
+            let cx = mx + (ix as f64 + 0.5) * px;
+            let cy = my + (iy as f64 + 0.5) * py;
+            let poly: Vec<[f64; 2]> = (0..n_sides)
+                .map(|s| {
+                    let ang = -(s as f64) * TAU / n_sides as f64;
+                    [cx + rad * ang.cos(), cy + rad * ang.sin()]
+                })
+                .collect();
+            add_polygon_prism(&poly);
+        }
+    }
+
+    let mut edge_remap: Vec<Option<u32>> = vec![None; edges.len()];
+    let mut new_edges: Vec<Edge> = Vec::with_capacity(edges.len());
+    let mut vert_remap: Vec<Option<u32>> = vec![None; vertices.len()];
+    let mut new_vertices: Vec<Vertex> = Vec::with_capacity(vertices.len());
+    for (fi, f) in faces.iter_mut().enumerate() {
+        for (li, l) in f.loops.iter_mut().enumerate() {
+            if let Loop::Edges { edges: oes } = l {
+                for (pos, oe) in oes.iter_mut().enumerate() {
+                    let old_e = oe.edge as usize;
+                    let ne = if let Some(ne) = edge_remap[old_e] {
+                        ne
+                    } else {
+                        let mut e = edges[old_e].clone();
+                        e.uses.clear();
+                        for slot in &mut e.vertices {
+                            let old_v = *slot as usize;
+                            let nv = if let Some(nv) = vert_remap[old_v] {
+                                nv
+                            } else {
+                                let nv = new_vertices.len() as u32;
+                                new_vertices.push(vertices[old_v].clone());
+                                vert_remap[old_v] = Some(nv);
+                                nv
+                            };
+                            *slot = nv;
+                        }
+                        let ne = new_edges.len() as u32;
+                        new_edges.push(e);
+                        edge_remap[old_e] = Some(ne);
+                        ne
+                    };
+                    oe.edge = ne;
+                    new_edges[ne as usize].uses.push(EdgeUseRef {
+                        face: fi as u32,
+                        r#loop: li as u32,
+                        position: pos as u32,
+                        upper: !oe.forward,
+                    });
+                }
+            }
+        }
+    }
+
+    let plate_brep = Brep {
+        version: VERSION,
+        tolerance: tol,
+        regions: vec![
+            Region { shells: vec![0], void: false },
+            Region { shells: vec![0], void: false },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..faces.len() as u32)
+                .map(|face| OrientedFace { face, forward: true })
+                .collect(),
+            wires: Vec::new(),
+        }],
+        faces,
+        edges: new_edges,
+        vertices: new_vertices,
+    };
+    let (plate_body, _) = Body::from_record(&plate_brep, true).expect("plate Body::from_record");
+
+    let r_in = 1.5;
+    let r_out = r_in + thickness;
+    let make_flange = |side_y: f64, flip_y: bool| -> Body {
+        let outer = make_cylinder([0.0, 0.0, 0.0], r_out, width).unwrap();
+        let inner = make_cylinder([0.0, 0.0, -1.0], r_in, width + 2.0).unwrap();
+        let tube = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+        let clip = make_box([-r_out - 1.0, -r_out - 1.0, -1.0], [r_out + 1.0, r_out + 1.0, width + 2.0]).unwrap();
+        let quarter = boolean(tube, clip, BooleanOp::Intersect).unwrap().unwrap();
+        quarter.transform(&rotation([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], -FRAC_PI_2).unwrap()).unwrap();
+        if flip_y {
+            quarter.transform(&rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], std::f64::consts::PI).unwrap()).unwrap();
+            quarter.transform(&translation([0.0, side_y, r_out]).unwrap()).unwrap();
+            let wall = make_box([0.0, side_y + r_in, r_out], [width, thickness, 40.0]).unwrap();
+            boolean(quarter, wall, BooleanOp::Union).unwrap().unwrap()
+        } else {
+            quarter.transform(&translation([width, side_y, r_out]).unwrap()).unwrap();
+            let wall = make_box([0.0, side_y - r_out, r_out], [width, thickness, 40.0]).unwrap();
+            boolean(quarter, wall, BooleanOp::Union).unwrap().unwrap()
+        }
+    };
+    let b1 = boolean(plate_body, make_flange(0.0, false), BooleanOp::Union).unwrap().unwrap();
+    let bent = boolean(b1, make_flange(height, true), BooleanOp::Union).unwrap().unwrap();
+    let (bent_rec, _) = bent.to_record().expect("bent to_record");
+    let brep = Arc::new(bent_rec);
+    assert!(brep.faces.len() > 1800, "expected >1800 faces, got {}", brep.faces.len());
+
+    let started = Instant::now();
+    let model = d2cnc_mfg_model::MfgPartModel::from_brep(Arc::clone(&brep))
+        .expect("MfgPartModel::from_brep");
+    let res = crate::classify_with_mfg_model(
+        Arc::clone(&model),
+        "dense_perforated_2bend_panel.step",
+        None,
+        None,
+    );
+    let elapsed = started.elapsed().as_secs_f64();
+
+    assert_eq!(res.family, Some(crate::models::ProcessFamily::SHEET_METAL));
+    assert_eq!(res.status, crate::models::ClassificationStatus::CLASSIFIED);
+    let mfg = res.mfg_model.as_ref().and_then(Value::as_object).expect("mfg_model summary");
+    assert_eq!(mfg.get("sheet_bend_count").and_then(Value::as_u64), Some(2));
+    let prox_count = mfg
+        .get("relation_counts")
+        .and_then(|r| r.get("proximity"))
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::MAX);
+    assert!(
+        prox_count < 3000,
+        "proximity relations must remain bounded on dense perforated panels, got {prox_count}"
+    );
+    assert!(
+        elapsed < 15.0,
+        "dense 1,814-face 2-bend panel must classify in seconds (took {elapsed:.2}s)"
+    );
+}

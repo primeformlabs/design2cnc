@@ -868,6 +868,8 @@ impl FeatureGraph {
         }
 
         let mut hole_clusters: Vec<HoleCluster> = Vec::new();
+        let mut hole_spatial: HashMap<([i64; 3], [i64; 3]), Vec<usize>> = HashMap::new();
+        let hole_cell = 0.2_f64;
         for f in &topo.faces {
             if f.material_side != MaterialSide::Internal {
                 continue;
@@ -893,10 +895,41 @@ impl FeatureGraph {
                 }
             }
 
-            if let Some(cl) = hole_clusters.iter_mut().find(|cl| {
-                dot(cl.axis, ax).abs() >= 0.999
-                    && point_to_line_distance(canon_o, cl.origin, cl.axis) <= 0.05
-            }) {
+            let dir_key = [
+                (ax[0] * 20.0).round() as i64,
+                (ax[1] * 20.0).round() as i64,
+                (ax[2] * 20.0).round() as i64,
+            ];
+            let orig_cell = [
+                (canon_o[0] / hole_cell).floor() as i64,
+                (canon_o[1] / hole_cell).floor() as i64,
+                (canon_o[2] / hole_cell).floor() as i64,
+            ];
+            let mut matched_cl = None;
+            'hole_search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let key = (
+                            dir_key,
+                            [orig_cell[0] + dx, orig_cell[1] + dy, orig_cell[2] + dz],
+                        );
+                        if let Some(indices) = hole_spatial.get(&key) {
+                            for &idx in indices {
+                                let cl = &hole_clusters[idx];
+                                if dot(cl.axis, ax).abs() >= 0.999
+                                    && point_to_line_distance(canon_o, cl.origin, cl.axis) <= 0.05
+                                {
+                                    matched_cl = Some(idx);
+                                    break 'hole_search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(idx) = matched_cl {
+                let cl = &mut hole_clusters[idx];
                 if f.surface_class == SurfaceClass::Cylinder {
                     cl.cyl_faces.push(f.id);
                     if let Some(r) = f.analytic.radius_mm {
@@ -923,6 +956,7 @@ impl FeatureGraph {
                 } else {
                     cone_faces.push(f.id);
                 }
+                let idx = hole_clusters.len();
                 hole_clusters.push(HoleCluster {
                     origin: canon_o,
                     axis: ax,
@@ -931,6 +965,10 @@ impl FeatureGraph {
                     radii,
                     combined_span_deg: span,
                 });
+                hole_spatial
+                    .entry((dir_key, orig_cell))
+                    .or_default()
+                    .push(idx);
             }
         }
 
@@ -1371,54 +1409,127 @@ impl FeatureGraph {
             .flat_map(|r| [(r.from, r.to), (r.to, r.from)])
             .collect();
 
-        let edge_sets: Vec<HashSet<EdgeId>> = features
-            .iter()
-            .map(|f| f.edge_ids.iter().copied().collect())
-            .collect();
-        let face_sets: Vec<HashSet<FaceId>> = features
-            .iter()
-            .map(|f| f.face_ids.iter().copied().collect())
-            .collect();
+        // 7a. Intersects: inverted face & edge incidence finds all shared-face/shared-edge
+        // feature pairs in O(F + E) instead of O(N^2) pairwise HashSet scans.
+        let mut intersecting_pairs: BTreeSet<(FeatureId, FeatureId)> = BTreeSet::new();
+        for fids in &face_to_features {
+            if fids.len() < 2 {
+                continue;
+            }
+            for a in 0..fids.len() {
+                for b in (a + 1)..fids.len() {
+                    let (lo, hi) = if fids[a] < fids[b] {
+                        (fids[a], fids[b])
+                    } else {
+                        (fids[b], fids[a])
+                    };
+                    if !contains_pairs.contains(&(lo, hi)) {
+                        intersecting_pairs.insert((lo, hi));
+                    }
+                }
+            }
+        }
+        let mut edge_to_features: Vec<SmallVec<[FeatureId; 2]>> =
+            vec![SmallVec::new(); topo.edges.len()];
+        for feat in &features {
+            for &eid in &feat.edge_ids {
+                edge_to_features[eid.index()].push(feat.id);
+            }
+        }
+        for fids in &edge_to_features {
+            if fids.len() < 2 {
+                continue;
+            }
+            for a in 0..fids.len() {
+                for b in (a + 1)..fids.len() {
+                    let (lo, hi) = if fids[a] < fids[b] {
+                        (fids[a], fids[b])
+                    } else {
+                        (fids[b], fids[a])
+                    };
+                    if !contains_pairs.contains(&(lo, hi)) {
+                        intersecting_pairs.insert((lo, hi));
+                    }
+                }
+            }
+        }
+        for &(from, to) in &intersecting_pairs {
+            relations.push(FeatureRelation {
+                from,
+                to,
+                kind: FeatureRelationKind::Intersects,
+            });
+        }
 
-        let proximity_cutoff = (mass.local_aabb_mm.diagonal() * 0.25).max(15.0);
+        // 7b. Proximity: sweep-line along the widest part axis with bounded manufacturing clearance
+        // cutoff so dense perforated panels don't emit 50,000+ quadratic vent-to-vent edges.
         let n_feat = features.len();
+        let proximity_cutoff = if n_feat > 64 {
+            // For high-feature-count parts (e.g. perforated panels with hundreds of cutouts),
+            // capture meaningful local thin-wall / neighbor proximity without O(N^2) blow-up.
+            15.0_f64.min((mass.local_aabb_mm.diagonal() * 0.25).max(5.0))
+        } else {
+            (mass.local_aabb_mm.diagonal() * 0.25).max(15.0)
+        };
+        let extents = mass.local_aabb_mm.extents();
+        let sweep_axis = if extents[0] >= extents[1] && extents[0] >= extents[2] {
+            0
+        } else if extents[1] >= extents[2] {
+            1
+        } else {
+            2
+        };
+        let mut prox_candidates: Vec<(f64, usize)> = features
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                !matches!(
+                    f.kind,
+                    MfgFeatureKind::SheetPanel(_) | MfgFeatureKind::InternalFillet(_)
+                )
+            })
+            .map(|(idx, f)| (f.aabb_mm.min[sweep_axis], idx))
+            .collect();
+        prox_candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for i in 0..n_feat {
-            for j in (i + 1)..n_feat {
-                let fi = &features[i];
+        let max_prox_per_feature: usize = if n_feat > 64 { 8 } else { usize::MAX };
+        let mut prox_counts: Vec<usize> = vec![0; n_feat];
+        for pos in 0..prox_candidates.len() {
+            let i = prox_candidates[pos].1;
+            if prox_counts[i] >= max_prox_per_feature {
+                continue;
+            }
+            let fi = &features[i];
+            let max_bound = fi.aabb_mm.max[sweep_axis] + proximity_cutoff;
+            for &(min_j, j) in &prox_candidates[pos + 1..] {
+                if min_j > max_bound {
+                    break;
+                }
+                if prox_counts[j] >= max_prox_per_feature {
+                    continue;
+                }
                 let fj = &features[j];
-                if contains_pairs.contains(&(fi.id, fj.id)) {
+                let (lo_id, hi_id) = if fi.id < fj.id {
+                    (fi.id, fj.id)
+                } else {
+                    (fj.id, fi.id)
+                };
+                if contains_pairs.contains(&(lo_id, hi_id))
+                    || intersecting_pairs.contains(&(lo_id, hi_id))
+                {
                     continue;
                 }
-
-                // 7a. Intersects: shared FaceId OR shared EdgeId between two non-contained features!
-                let shares_face = face_sets[i].iter().any(|f| face_sets[j].contains(f));
-                let shares_edge = !shares_face && edge_sets[i].iter().any(|e| edge_sets[j].contains(e));
-                if shares_face || shares_edge {
+                let clearance_mm = aabb_distance(&fi.aabb_mm, &fj.aabb_mm);
+                if clearance_mm > 1e-4 && clearance_mm <= proximity_cutoff {
                     relations.push(FeatureRelation {
-                        from: fi.id,
-                        to: fj.id,
-                        kind: FeatureRelationKind::Intersects,
+                        from: lo_id,
+                        to: hi_id,
+                        kind: FeatureRelationKind::Proximity { clearance_mm },
                     });
-                    continue;
-                }
-
-                // 7b. Proximity: exact clearance between nearby non-intersecting machining features.
-                let skip_prox = matches!(
-                    fi.kind,
-                    MfgFeatureKind::SheetPanel(_) | MfgFeatureKind::InternalFillet(_)
-                ) || matches!(
-                    fj.kind,
-                    MfgFeatureKind::SheetPanel(_) | MfgFeatureKind::InternalFillet(_)
-                );
-                if !skip_prox {
-                    let clearance_mm = aabb_distance(&fi.aabb_mm, &fj.aabb_mm);
-                    if clearance_mm > 1e-4 && clearance_mm <= proximity_cutoff {
-                        relations.push(FeatureRelation {
-                            from: fi.id,
-                            to: fj.id,
-                            kind: FeatureRelationKind::Proximity { clearance_mm },
-                        });
+                    prox_counts[i] += 1;
+                    prox_counts[j] += 1;
+                    if prox_counts[i] >= max_prox_per_feature {
+                        break;
                     }
                 }
             }
@@ -1444,23 +1555,57 @@ impl FeatureGraph {
             }
         }
 
-        // Global mirror pairs across verified SymmetryPlanes:
-        for (p_idx, plane) in symmetry.planes.iter().enumerate() {
-            for i in 0..n_feat {
-                for j in (i + 1)..n_feat {
-                    if features[i].kind.kind_tag() != features[j].kind.kind_tag() {
+        // Global mirror pairs across verified SymmetryPlanes in O(N * avg_faces) via O(1) partner table:
+        if !symmetry.planes.is_empty() && n_feat > 1 {
+            let mut face_set_to_feat: HashMap<(&'static str, &[FaceId]), FeatureId> =
+                HashMap::with_capacity(n_feat);
+            for feat in &features {
+                if !feat.face_ids.is_empty() {
+                    face_set_to_feat.insert((feat.kind.kind_tag(), feat.face_ids.as_slice()), feat.id);
+                }
+            }
+            for (p_idx, plane) in symmetry.planes.iter().enumerate() {
+                let mut partner_lut: Vec<Option<FaceId>> = vec![None; topo.faces.len()];
+                for &(a, b) in &plane.mirrored_pairs {
+                    partner_lut[a.index()] = Some(b);
+                    partner_lut[b.index()] = Some(a);
+                }
+                for &s in &plane.self_symmetric_faces {
+                    partner_lut[s.index()] = Some(s);
+                }
+                let mut mirrored_buf: Vec<FaceId> = Vec::new();
+                for feat in &features {
+                    if feat.face_ids.is_empty() {
                         continue;
                     }
-                    if plane.are_face_sets_mirrored(&features[i].face_ids, &features[j].face_ids) {
-                        relations.push(FeatureRelation {
-                            from: features[i].id,
-                            to: features[j].id,
-                            kind: FeatureRelationKind::DatumSymmetryPattern {
-                                pattern_kind: SymmetryLinkKind::Mirrored {
-                                    symmetry_plane_index: p_idx,
+                    mirrored_buf.clear();
+                    let mut all_mapped = true;
+                    for &fid in &feat.face_ids {
+                        if let Some(p) = partner_lut[fid.index()] {
+                            mirrored_buf.push(p);
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                    if !all_mapped {
+                        continue;
+                    }
+                    mirrored_buf.sort_unstable();
+                    if let Some(&other_id) =
+                        face_set_to_feat.get(&(feat.kind.kind_tag(), mirrored_buf.as_slice()))
+                    {
+                        if feat.id < other_id {
+                            relations.push(FeatureRelation {
+                                from: feat.id,
+                                to: other_id,
+                                kind: FeatureRelationKind::DatumSymmetryPattern {
+                                    pattern_kind: SymmetryLinkKind::Mirrored {
+                                        symmetry_plane_index: p_idx,
+                                    },
                                 },
-                            },
-                        });
+                            });
+                        }
                     }
                 }
             }

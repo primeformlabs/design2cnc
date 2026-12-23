@@ -731,14 +731,31 @@ fn evaluate_placement_clearance(
     topo: &FaceAdjacencyGraph,
     tess_bvh: &SharedTessAndBvh,
 ) -> LocalClearanceStatus {
+    // Only Hole and Pocket placements perform BVH clearance queries; skip lazy BVH construction
+    // when a part only contains through-cutouts / sheet bends / turned segments.
+    if !matches!(feat.kind, MfgFeatureKind::Hole(_) | MfgFeatureKind::Pocket(_)) {
+        return LocalClearanceStatus {
+            is_clear: true,
+            min_neighbor_clearance_mm: None,
+            obstructing_face_ids: Vec::new(),
+            notes: Vec::new(),
+        };
+    }
+
     let bvh = tess_bvh.bvh();
+    let n_faces = topo.faces.len();
 
     match &feat.kind {
         MfgFeatureKind::Hole(hole) => {
-            let mut ignore: Vec<FaceId> = placement_faces.to_vec();
+            let mut ignore_mask = vec![false; n_faces];
+            for &fid in placement_faces {
+                if let Some(slot) = ignore_mask.get_mut(fid.index()) {
+                    *slot = true;
+                }
+            }
             if let Some(ef) = hole.entry_face_id {
-                if !ignore.contains(&ef) {
-                    ignore.push(ef);
+                if let Some(slot) = ignore_mask.get_mut(ef.index()) {
+                    *slot = true;
                 }
             }
             // Also ignore any flat planar face coplanar with or below the entry plane.
@@ -746,8 +763,8 @@ fn evaluate_placement_clearance(
             for f in &topo.faces {
                 if f.surface_class == crate::tier0::topology::SurfaceClass::Plane {
                     let [_, hi] = project_bbox(&f.aabb_mm, hole.approach_dir);
-                    if hi <= entry_lvl + 0.15 && !ignore.contains(&f.id) {
-                        ignore.push(f.id);
+                    if hi <= entry_lvl + 0.15 {
+                        ignore_mask[f.id.index()] = true;
                     }
                 }
             }
@@ -757,12 +774,12 @@ fn evaluate_placement_clearance(
             let probe_radius = radius + 25.0;
 
             // 1. Direct overhead ray check along approach_dir (catches overhangs/roofs above hole).
-            if let Some(hit) = bvh.ray_cast(
+            if let Some(hit) = bvh.ray_cast_masked(
                 add(hole.entry_point, scale(hole.approach_dir, 0.25)),
                 hole.approach_dir,
                 0.0,
                 check_height,
-                &ignore,
+                &ignore_mask,
             ) {
                 return LocalClearanceStatus {
                     is_clear: false,
@@ -776,13 +793,13 @@ fn evaluate_placement_clearance(
             }
 
             // 2. Radial neighbor-wall clearance check above the entry plane!
-            if let Some(prox) = bvh.axial_clearance_check(
+            if let Some(prox) = bvh.axial_clearance_check_masked(
                 hole.entry_point,
                 hole.approach_dir,
                 0.5,
                 check_height,
                 probe_radius,
-                &ignore,
+                &ignore_mask,
             ) {
                 let radial_clearance = (prox.distance_mm - radius).max(0.0);
                 let is_clear = radial_clearance >= DEFAULT_HOLDER_RADIAL_CLEARANCE_MM;
@@ -817,15 +834,25 @@ fn evaluate_placement_clearance(
                 feat.centroid_mm,
                 scale(dir, top_lvl - dot(feat.centroid_mm, dir)),
             );
-            let mut ignore = placement_faces.to_vec();
-            for f in &topo.faces {
-                let [_, hi] = project_bbox(&f.aabb_mm, dir);
-                if hi <= top_lvl + 0.15 && !ignore.contains(&f.id) {
-                    ignore.push(f.id);
+            let mut ignore_mask = vec![false; n_faces];
+            for &fid in placement_faces {
+                if let Some(slot) = ignore_mask.get_mut(fid.index()) {
+                    *slot = true;
                 }
             }
-            if let Some(hit) = bvh.ray_cast(add(top_center, scale(dir, 0.25)), dir, 0.0, 50.0, &ignore)
-            {
+            for f in &topo.faces {
+                let [_, hi] = project_bbox(&f.aabb_mm, dir);
+                if hi <= top_lvl + 0.15 {
+                    ignore_mask[f.id.index()] = true;
+                }
+            }
+            if let Some(hit) = bvh.ray_cast_masked(
+                add(top_center, scale(dir, 0.25)),
+                dir,
+                0.0,
+                50.0,
+                &ignore_mask,
+            ) {
                 return LocalClearanceStatus {
                     is_clear: false,
                     min_neighbor_clearance_mm: Some(0.0),

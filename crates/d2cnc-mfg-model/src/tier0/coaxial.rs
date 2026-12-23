@@ -68,6 +68,11 @@ impl CoaxialAtlas {
         }
 
         let mut drafts: Vec<DraftFamily> = Vec::new();
+        // Spatial hash bucket keyed by quantized canonical direction + origin cell (0.2 mm)
+        // so thousands of non-coaxial cylinders (e.g. perforated sheet corner fillets) build in O(C).
+        let mut spatial_buckets: std::collections::HashMap<([i64; 3], [i64; 3]), Vec<usize>> =
+            std::collections::HashMap::new();
+        let cell_size = 0.2_f64;
         for f in &topo.faces {
             if !matches!(
                 f.surface_class,
@@ -86,19 +91,57 @@ impl CoaxialAtlas {
                 continue;
             };
             let canon_origin = canonical_line_origin(raw_origin, dir);
+            let dir_key = [
+                (dir[0] * 20.0).round() as i64,
+                (dir[1] * 20.0).round() as i64,
+                (dir[2] * 20.0).round() as i64,
+            ];
+            let orig_cell = [
+                (canon_origin[0] / cell_size).floor() as i64,
+                (canon_origin[1] / cell_size).floor() as i64,
+                (canon_origin[2] / cell_size).floor() as i64,
+            ];
 
-            if let Some(fam) = drafts.iter_mut().find(|fam| {
-                dot(fam.direction, dir).abs() >= AXIS_PARALLEL_DOT
-                    && point_to_line_distance(canon_origin, fam.origin, fam.direction)
-                        <= AXIS_COLLINEAR_TOL_MM
-            }) {
-                fam.faces.push(f.id);
+            let mut matched_idx = None;
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let key = (
+                            dir_key,
+                            [orig_cell[0] + dx, orig_cell[1] + dy, orig_cell[2] + dz],
+                        );
+                        if let Some(indices) = spatial_buckets.get(&key) {
+                            for &idx in indices {
+                                let fam = &drafts[idx];
+                                if dot(fam.direction, dir).abs() >= AXIS_PARALLEL_DOT
+                                    && point_to_line_distance(
+                                        canon_origin,
+                                        fam.origin,
+                                        fam.direction,
+                                    ) <= AXIS_COLLINEAR_TOL_MM
+                                {
+                                    matched_idx = Some(idx);
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(idx) = matched_idx {
+                drafts[idx].faces.push(f.id);
             } else {
+                let idx = drafts.len();
                 drafts.push(DraftFamily {
                     origin: canon_origin,
                     direction: dir,
                     faces: vec![f.id],
                 });
+                spatial_buckets
+                    .entry((dir_key, orig_cell))
+                    .or_default()
+                    .push(idx);
             }
         }
 

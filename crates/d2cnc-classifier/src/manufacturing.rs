@@ -605,20 +605,36 @@ pub fn _through_cutouts(
         if component.len() < 3 {
             continue;
         }
-        let shared: Vec<_> = geometry
-            .edge_features
-            .iter()
-            .filter(|e| {
-                e.face_ids.len() == 2 && e.face_ids.iter().all(|fid| component.contains(fid))
-            })
-            .collect();
-        if exclude_convex_perimeters
-            && !shared.is_empty()
-            && shared
-                .iter()
-                .all(|e| matches!(e.convexity.as_deref(), Some("convex" | "tangent")))
-        {
-            continue;
+        if exclude_convex_perimeters {
+            let mut seen_edges: BTreeSet<i64> = BTreeSet::new();
+            let mut has_shared = false;
+            let mut all_convex_or_tangent = true;
+            for &fid in &component {
+                if let Some(eids) = geometry.face_edges.get(&fid) {
+                    for &eid in eids {
+                        if !seen_edges.insert(eid) {
+                            continue;
+                        }
+                        if let Some(e) = geometry.edge_features.get(eid as usize) {
+                            if e.face_ids.len() == 2
+                                && e.face_ids.iter().all(|f| component.contains(f))
+                            {
+                                has_shared = true;
+                                if !matches!(e.convexity.as_deref(), Some("convex" | "tangent")) {
+                                    all_convex_or_tangent = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !all_convex_or_tangent {
+                    break;
+                }
+            }
+            if has_shared && all_convex_or_tangent {
+                continue;
+            }
         }
         let mut adj_set: BTreeSet<i64> = BTreeSet::new();
         for &face_id in &component {
@@ -657,7 +673,7 @@ pub fn _through_cutouts(
         entry.insert("opening_face_ids".to_string(), serde_json::json!([p0, p1]));
         entry.insert(
             "sharp_corner_edge_ids".to_string(),
-            serde_json::json!(_sharp_cutout_edges(geometry, &component)),
+            serde_json::json!(_sharp_cutout_edges_with_neighbors(geometry, &component, &neighbors)),
         );
         cutouts.push(entry);
     }
@@ -1818,6 +1834,30 @@ pub fn _projected_bounds(
 
 // py: classifier/manufacturing.py::_sharp_edges_between @ a0625d865386
 pub fn _sharp_edges_between(geometry: &StepGeometry, wall_ids: &BTreeSet<i64>) -> Vec<i64> {
+    if !geometry.face_edges.is_empty() {
+        let mut candidate_eids: BTreeSet<i64> = BTreeSet::new();
+        for &fid in wall_ids {
+            if let Some(eids) = geometry.face_edges.get(&fid) {
+                candidate_eids.extend(eids.iter().copied());
+            }
+        }
+        return candidate_eids
+            .into_iter()
+            .filter_map(|eid| {
+                let edge = geometry.edge_features.get(eid as usize)?;
+                if edge.index == eid
+                    && edge.curve_type == "line"
+                    && edge.face_ids.len() == 2
+                    && edge.face_ids.iter().all(|fid| wall_ids.contains(fid))
+                    && _faces_form_corner(geometry, edge.face_ids[0], edge.face_ids[1], Some(edge))
+                {
+                    Some(edge.index)
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
     geometry
         .edge_features
         .iter()
@@ -1837,8 +1877,16 @@ pub fn _sharp_edges_between(geometry: &StepGeometry, wall_ids: &BTreeSet<i64>) -
 /// the floor: the floor of a slot or a step that is open to one side. Only an edge between faces
 /// that the rest of the cutout closes off (the corner of a window) keeps the cutter radius.
 fn _sharp_cutout_edges(geometry: &StepGeometry, component: &BTreeSet<i64>) -> Vec<i64> {
-    let lin_tol = _linear_tolerance(geometry);
     let neighbors = _face_neighbors(geometry);
+    _sharp_cutout_edges_with_neighbors(geometry, component, &neighbors)
+}
+
+fn _sharp_cutout_edges_with_neighbors(
+    geometry: &StepGeometry,
+    component: &BTreeSet<i64>,
+    neighbors: &BTreeMap<i64, BTreeSet<i64>>,
+) -> Vec<i64> {
+    let lin_tol = _linear_tolerance(geometry);
     // Round walls next to the cutout close it too (a D-shaped window), but a hole along the tool
     // axis does not.
     let round: BTreeSet<i64> = component

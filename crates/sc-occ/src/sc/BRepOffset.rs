@@ -124,13 +124,23 @@ fn analyse_body(
                     continue;
                 }
                 let face_forward = body.face_forward(*a);
-                let edge_forward = body.brep.faces[*a].loops.iter().find_map(|lp| match lp {
-                    Loop::Edges { edges } => edges
-                        .iter()
-                        .find(|u| u.edge as usize == edge_idx)
-                        .map(|u| u.forward),
-                    Loop::Vertex { .. } => None,
-                });
+                let edge_forward = e_rec
+                    .uses
+                    .iter()
+                    .find(|u| u.face as usize == *a)
+                    .and_then(|u| match body.brep.faces[*a].loops.get(u.r#loop as usize)? {
+                        Loop::Edges { edges } => edges.get(u.position as usize).map(|oe| oe.forward),
+                        Loop::Vertex { .. } => None,
+                    })
+                    .or_else(|| {
+                        body.brep.faces[*a].loops.iter().find_map(|lp| match lp {
+                            Loop::Edges { edges } => edges
+                                .iter()
+                                .find(|u| u.edge as usize == edge_idx)
+                                .map(|u| u.forward),
+                            Loop::Vertex { .. } => None,
+                        })
+                    });
                 let Some(edge_forward) = edge_forward else {
                     out.insert(key, ChFiDS_Other);
                     continue;

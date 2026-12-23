@@ -8,7 +8,7 @@ use sc_py::IndexMap;
 
 use crate::mesh2d::part_mesh;
 use crate::models::{EdgeFeature, FaceFeature, OpaqueShape, StepGeometry};
-use crate::profile_geometry::{dot, edges_by_index, face_points, interval, points, unit};
+use crate::profile_geometry::{dot, edge_by_index, face_points, interval, points, unit};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConicData {
@@ -250,10 +250,9 @@ pub fn boundary_interval(
         spans.push(span);
     }
     if let Some(f) = face {
-        let edges = edges_by_index(geometry);
         if let Some(edge_ids) = geometry.face_edges.get(&f.index) {
-            for edge_id in edge_ids {
-                if let Some(edge) = edges.get(edge_id) {
+            for &edge_id in edge_ids {
+                if let Some(edge) = edge_by_index(geometry, edge_id) {
                     if let Some(span) = _conic_interval(edge, axis) {
                         spans.push(span);
                     }
