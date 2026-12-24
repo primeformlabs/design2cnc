@@ -1117,6 +1117,42 @@ impl MachiningGeometryPlanBuilder {
                 .filter(|p| truthy(p));
             }
         }
+        // Modeled 3D helical screw-thread faces (flanks, crests, roots, termination caps) from
+        // `step_sorter.classification`: cut by tapping / thread milling, never 3D ball-milled.
+        let mut modeled_thread_faces: Vec<String> = {
+            let mut set: IndexSet<String> = IndexSet::new();
+            let ss = crate::step_sorter_parts::step_sorter_for_node(
+                &raw_geometry,
+                node_id.unwrap_or(""),
+                None,
+            )
+            .unwrap_or(&NONE);
+            let cls = get(ss, "classification");
+            let push_fids = |arr: &[Value], out: &mut IndexSet<String>| {
+                for v in arr {
+                    if let Some(i) = v.as_i64().filter(|&i| i >= 0) {
+                        out.insert(format!("F{}", i + 1));
+                    } else if let Some(s) = v.as_str().filter(|s| s.starts_with('F')) {
+                        out.insert(s.to_string());
+                    }
+                }
+            };
+            push_fids(as_list(get(get(cls, "hole_features"), "modeled_thread_face_ids")), &mut set);
+            for feat in as_list(get(get(cls, "feature_register"), "features")) {
+                let kind = get_str(feat, "kind").unwrap_or("");
+                if kind.starts_with("thread_") || kind.starts_with("modeled_helix_") {
+                    let fids = if truthy(get(feat, "all_face_ids")) {
+                        as_list(get(feat, "all_face_ids"))
+                    } else {
+                        as_list(get(feat, "face_ids"))
+                    };
+                    push_fids(fids, &mut set);
+                }
+            }
+            let mut v: Vec<String> = set.into_iter().collect();
+            v.sort();
+            v
+        };
         // The faces that only a ball end mill makes (d2o#1440, milling_surface_finish).
         let mut surface_plans: IndexMap<String, Value> = IndexMap::new();
         let mut surface_facts: IndexMap<String, crate::milling_surface_finish::FaceFacts> = IndexMap::new();
@@ -1125,6 +1161,7 @@ impl MachiningGeometryPlanBuilder {
         if let Some(cutters) = milling_cutters {
             // A countersink or a hole entry is a cone on a hole axis: the candidates leave those (PT-002686).
             let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+            excluded.extend(modeled_thread_faces.iter().cloned());
             for hole in &all_holes {
                 let ids: Vec<Value> = if truthy(get(hole, "source_face_ids")) {
                     as_list(get(hole, "source_face_ids")).to_vec()
@@ -5153,6 +5190,12 @@ impl MachiningGeometryPlanBuilder {
         // The faces of revolution of a part turned first: the lathe makes them (d2o#1707, face_check).
         if !turned_faces.is_empty() {
             coverage.insert("turned_faces".into(), json!(turned_faces));
+        }
+        // CAD-modeled 3D helical screw-thread faces: cut by tapping / thread milling, not 3D ball-milling.
+        if !modeled_thread_faces.is_empty() {
+            modeled_thread_faces.sort();
+            modeled_thread_faces.dedup();
+            coverage.insert("modeled_thread_faces".into(), json!(modeled_thread_faces));
         }
         // Strictly vertical 2D extruded/ruled spline walls on the outer silhouette: side-milled by finish_envelope.
         if !extruded_profile_faces.is_empty() {

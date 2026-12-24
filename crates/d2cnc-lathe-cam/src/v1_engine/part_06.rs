@@ -1102,31 +1102,42 @@ pub fn _run(
             let prep_res = preparation_geometry(&geometry, &modeled_qualified).and_then(|prep_g| {
                 let mut tnt = _nonturning_features(&prep_g, &BTreeSet::new())?;
                 if !off_axis_rows.is_empty() {
-                    let prep_off_axis_faces: BTreeSet<i64> = detect_modeled_threads(&prep_g, true)?
-                        .into_iter()
-                        .filter(|e| {
-                            let dir_z = e
-                                .get("axis_direction")
-                                .and_then(|v| v.as_array())
-                                .and_then(|a| a.get(2))
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            let ox = e
-                                .get("axis_origin")
-                                .and_then(|v| v.as_array())
-                                .and_then(|a| a.first())
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(f64::INFINITY);
-                            let oy = e
-                                .get("axis_origin")
-                                .and_then(|v| v.as_array())
-                                .and_then(|a| a.get(1))
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(f64::INFINITY);
-                            dir_z.abs() < 1.0 - 1e-7 || sc_py::py_hypot(ox, oy) > 1e-5
-                        })
+                    let prep_off_axis_edges: Vec<JsonMap<String, Value>> =
+                        detect_modeled_threads(&prep_g, true)?
+                            .into_iter()
+                            .filter(|e| {
+                                let dir_z = e
+                                    .get("axis_direction")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|a| a.get(2))
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                let ox = e
+                                    .get("axis_origin")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(f64::INFINITY);
+                                let oy = e
+                                    .get("axis_origin")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|a| a.get(1))
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(f64::INFINITY);
+                                dir_z.abs() < 1.0 - 1e-7 || sc_py::py_hypot(ox, oy) > 1e-5
+                            })
+                            .collect();
+                    let mut prep_off_axis_faces: BTreeSet<i64> = prep_off_axis_edges
+                        .iter()
                         .flat_map(|e| i64_list_from_value(e.get("face_ids")))
                         .collect();
+                    for group in crate::thread_extraction::_groups(&prep_off_axis_edges) {
+                        prep_off_axis_faces.extend(
+                            d2cnc_classifier::threaded_turning::modeled_thread_group_all_faces(
+                                &prep_g, &group,
+                            ),
+                        );
+                    }
                     if !prep_off_axis_faces.is_empty() {
                         let fids_val = Value::Array(
                             prep_off_axis_faces.into_iter().map(Value::from).collect(),

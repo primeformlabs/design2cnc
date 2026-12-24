@@ -2831,6 +2831,12 @@ pub fn _ordered_route_plan(body: &Value, node_id: Option<&str>, cfg: &Value, ins
     if !turned_faces.is_empty() {
         coverage.insert("turned_faces".into(), json!(turned_faces));
     }
+    if let Some(plan) = milling_plan {
+        let mt_faces = as_list(get(&plan.coverage, "modeled_thread_faces"));
+        if !mt_faces.is_empty() {
+            coverage.insert("modeled_thread_faces".into(), Value::Array(mt_faces.to_vec()));
+        }
+    }
     coverage.insert("final_replay_can_match_step".into(), json!(false));
     coverage.insert("can_complete_final_shape".into(), json!(false));
     let node_value = match node_id {

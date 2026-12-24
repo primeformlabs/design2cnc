@@ -61,7 +61,7 @@ pub fn thread_termination_faces(
             .get("measured_lead_mm")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let owned: BTreeSet<i64> = group
+        let mut owned: BTreeSet<i64> = group
             .iter()
             .flat_map(|e| {
                 e.get("face_ids")
@@ -70,10 +70,19 @@ pub fn thread_termination_faces(
                     .flat_map(|arr| arr.iter().filter_map(Value::as_i64))
             })
             .collect();
+        for fid in d2cnc_classifier::threaded_turning::modeled_thread_group_bspline_faces(
+            geometry, &group,
+        ) {
+            owned.insert(fid);
+        }
         let helices: BTreeSet<i64> = owned
             .iter()
             .copied()
-            .filter(|i| faces[i].surface_type == "bspline")
+            .filter(|i| {
+                faces
+                    .get(i)
+                    .is_some_and(|f| matches!(f.surface_type.as_str(), "bspline" | "other"))
+            })
             .collect();
         let end_lo = group
             .iter()

@@ -105,6 +105,10 @@ pub(crate) fn lathe_cam_bridge() -> &'static dyn LatheCamBridge {
         .expect("d2cnc_classifier::LatheCamBridge must be registered before routing calls")
 }
 
+pub(crate) fn try_lathe_cam_bridge() -> Option<&'static dyn LatheCamBridge> {
+    LATHE_CAM_BRIDGE.get().copied()
+}
+
 pub mod api_messages;
 pub mod assembly_split;
 pub mod bar_turning;

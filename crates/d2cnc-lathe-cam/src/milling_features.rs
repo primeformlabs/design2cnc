@@ -771,6 +771,13 @@ pub fn recognize_flats_slots_pockets(
     for fid in thread_termination_faces(geometry, &helices) {
         excluded.insert(fid);
     }
+    for group in crate::thread_extraction::_groups(&helices) {
+        for fid in d2cnc_classifier::threaded_turning::modeled_thread_group_bspline_faces(
+            geometry, &group,
+        ) {
+            excluded.insert(fid);
+        }
+    }
     for edge in &helices {
         if let Some(arr) = edge.get("face_ids").and_then(Value::as_array) {
             for v in arr {

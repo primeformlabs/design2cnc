@@ -50,7 +50,7 @@ use crate::tolerance_questions::{
 };
 use crate::unfold_test::run_unfold_test;
 
-pub const ENGINE_VERSION: &str = "0.8.34";
+pub const ENGINE_VERSION: &str = "0.8.35";
 
 // One part per STEP file: D2O splits assemblies and sends each part on its own.
 pub const MULTIPLE_PARTS_CODE: &str = "multiple_parts_not_supported";

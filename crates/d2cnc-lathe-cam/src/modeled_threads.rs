@@ -196,6 +196,7 @@ pub fn qualify(
     );
     let groups = _groups(edges);
     let mut caps: BTreeMap<Vec<i64>, Vec<i64>> = BTreeMap::new();
+    let mut extra_bsplines: BTreeMap<Vec<i64>, Vec<i64>> = BTreeMap::new();
     let mut all_term_faces: BTreeSet<i64> = BTreeSet::new();
     for group in &groups {
         let mut fids: BTreeSet<i64> = BTreeSet::new();
@@ -209,10 +210,14 @@ pub fn qualify(
             }
         }
         let key: Vec<i64> = fids.into_iter().collect();
+        let extra = d2cnc_classifier::threaded_turning::modeled_thread_group_bspline_faces(
+            geometry, group,
+        );
         let term = thread_termination_faces(geometry, group);
         for &t in &term {
             all_term_faces.insert(t);
         }
+        extra_bsplines.insert(key.clone(), extra);
         caps.insert(key, term);
     }
 
@@ -244,6 +249,7 @@ pub fn qualify(
             .filter_map(Value::as_i64)
             .collect();
         let term_ids = caps.get(&reg_fids).cloned().unwrap_or_default();
+        let assoc_bsplines = extra_bsplines.get(&reg_fids).cloned().unwrap_or_default();
         region.insert(
             "thread_termination_face_ids".to_string(),
             Value::Array(term_ids.iter().map(|&i| Value::from(i)).collect()),
@@ -259,6 +265,7 @@ pub fn qualify(
             .collect();
         let mut src_set: BTreeSet<i64> = BTreeSet::new();
         src_set.extend(reg_fids.iter().copied());
+        src_set.extend(assoc_bsplines.iter().copied());
         src_set.extend(term_ids.iter().copied());
         src_set.extend(fragments.iter().copied());
         let src_face_ids: Vec<i64> = src_set.into_iter().collect();

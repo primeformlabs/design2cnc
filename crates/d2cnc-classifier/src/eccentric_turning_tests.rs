@@ -123,7 +123,7 @@ fn classifier_routes_turning_then_milling_for_the_d_bore_only() {
 
 #[test]
 fn algorithm_config_and_fingerprints_map_eccentric_turning() {
-    assert_eq!(crate::ENGINE_VERSION, "0.8.34");
+    assert_eq!(crate::ENGINE_VERSION, "0.8.35");
     let cfg = crate::classifier::algorithm_config();
     assert_eq!(cfg.get("implementation_revision").and_then(Value::as_i64), Some(52));
     assert_eq!(

@@ -4284,6 +4284,30 @@ fn cutter_corner_radius(c: &JsonMap<String, Value>) -> f64 {
     }
 }
 
+/// Collect every face ID belonging to modeled helical screw threads (both on-axis and off-axis
+/// tapped holes, including adjacent helical/runout B-spline surfaces and small radial thread
+/// termination caps) so standard modeled threads are never misclassified as covered blind
+/// undercuts or deep mould cavities requiring Sinker EDM.
+fn _modeled_thread_faces(geometry: &StepGeometry) -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    let Some(bridge) = crate::try_lathe_cam_bridge() else {
+        return out;
+    };
+    let threads = bridge.detect_modeled_threads(geometry);
+    if threads.is_empty() {
+        return out;
+    }
+    for group in bridge.thread_extraction_groups(&threads) {
+        out.extend(crate::threaded_turning::modeled_thread_group_all_faces(
+            geometry, &group,
+        ));
+        for fid in bridge.thread_termination_faces(geometry, &group) {
+            out.insert(fid);
+        }
+    }
+    out
+}
+
 /// Detect blind narrow curved/toroidal mould cavities & covered blind undercuts that 3-axis
 /// ball/end mills cannot reach and that Sinker EDM finishes on electrically conductive materials.
 pub fn _mould_cavities(
@@ -4318,6 +4342,9 @@ pub fn _mould_cavities(
     // Coaxial/axisymmetric internal grooves (e.g. O-ring grooves inside turned caps, adaptors,
     // and hex fittings) are machined by a lathe internal grooving bar, not Sinker EDM.
     let turned_groove_faces = _turned_internal_groove_faces(geometry, shape, probe, &links);
+    // Modeled 3D helical screw threads (e.g. tapped M4 holes modeled in CAD) are cut with taps,
+    // thread mills, or lathe threading inserts, never burned with Sinker EDM electrodes.
+    let modeled_thread_faces = _modeled_thread_faces(geometry);
 
     let mut undercut_faces: BTreeSet<i64> = BTreeSet::new();
     let mut deep_fillet_faces: BTreeSet<i64> = BTreeSet::new();
@@ -4326,6 +4353,10 @@ pub fn _mould_cavities(
     let mut face_depth: IndexMap<i64, (f64, (f64, f64, f64))> = IndexMap::new();
 
     for face in &geometry.face_features {
+        // Skip modeled helical screw thread faces (flanks, crests, roots, and termination caps).
+        if modeled_thread_faces.contains(&face.index) {
+            continue;
+        }
         // Skip degenerate CAD intersection slivers (e.g. 0.01 mm cross-hole artifacts).
         if face.area < 0.05 {
             continue;

@@ -1622,6 +1622,12 @@ pub fn _thread_features(
             }
         }
         let face_ids: Vec<i64> = face_set.iter().copied().collect();
+        let mut all_face_set =
+            crate::threaded_turning::modeled_thread_group_all_faces(context.geometry, &group);
+        for fid in bridge.thread_termination_faces(context.geometry, &group) {
+            all_face_set.insert(fid);
+        }
+        let all_face_ids: Vec<i64> = all_face_set.into_iter().collect();
         let side = match first.get("side").and_then(Value::as_str) {
             Some("internal") => "internal",
             Some("external") => "external",
@@ -1767,6 +1773,7 @@ pub fn _thread_features(
             }),
         );
         row.insert("face_ids".to_string(), i64_slice_to_val(&face_ids));
+        row.insert("all_face_ids".to_string(), i64_slice_to_val(&all_face_ids));
         row.insert("edge_ids".to_string(), i64_slice_to_val(&edge_ids));
         row.insert("nominal".to_string(), Value::Object(nominal));
         row.insert("measurements".to_string(), Value::Object(measured));

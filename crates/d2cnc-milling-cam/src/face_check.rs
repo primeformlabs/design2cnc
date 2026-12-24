@@ -691,7 +691,7 @@ pub fn _plane_row(face: &Value, planes: &[&Value], dims: &Value, end_mills: &[&V
 /// The width of the air in front of a square plane: the distance to the nearest plane that faces it back across the
 /// air and covers at least half of its area. None: no such plane (an open side).
 pub fn _gap_ahead(face: &Value, planes: &[&Value]) -> ScResult<Option<f64>> {
-    use crate::milling_setup_plan::_transverse;
+    use crate::milling_setup_plan::{_floor_samples, _plane_covers, _transverse};
     let axis = py_str(get(face, "axis"));
     let side = py_str(or(or(get(face, "outward_side"), get(face, "side")), &json!("")));
     let coordinate = _number(get(face, "coordinate"));
@@ -715,6 +715,12 @@ pub fn _gap_ahead(face: &Value, planes: &[&Value]) -> ScResult<Option<f64>> {
         return Ok(None);
     }
     let area = (l[1] - l[0]) * (l[3] - l[2]);
+    let face_has_loops = !items_if_list(get(face, "loops")).is_empty();
+    let face_samples = if face_has_loops {
+        _floor_samples(face)?
+    } else {
+        Vec::new()
+    };
     let mut nearest: Option<f64> = None;
     let facing = if sign > 0.0 { "-" } else { "+" };
     for plane in planes {
@@ -740,7 +746,37 @@ pub fn _gap_ahead(face: &Value, planes: &[&Value]) -> ScResult<Option<f64>> {
         let b: Vec<f64> = bounds.iter().map(|item| item.unwrap()).collect();
         let overlap = py_max2(0.0, py_min2(l[1], b[1]) - py_max2(l[0], b[0]))
             * py_max2(0.0, py_min2(l[3], b[3]) - py_max2(l[2], b[2]));
-        if overlap >= 0.5 * area {
+        if overlap <= 0.0 {
+            continue;
+        }
+        // When both planes carry polygon loops, test actual point-in-polygon overlap rather than
+        // rectangular bounding boxes so an outer annular ring (e.g. a rim groove wall) never
+        // falsely overlaps a disjoint inner pocket floor (PT-015181). Fall back to the bbox check
+        // whenever `_plane_covers` returns `None` (no polygon vertices on the loop records).
+        let covers_half = if !face_samples.is_empty() {
+            let mut decided = 0usize;
+            let mut covered = 0usize;
+            for &(u, v) in &face_samples {
+                match _plane_covers(plane, u, v)? {
+                    Some(true) => {
+                        decided += 1;
+                        covered += 1;
+                    }
+                    Some(false) => {
+                        decided += 1;
+                    }
+                    None => {}
+                }
+            }
+            if decided > 0 {
+                covered * 2 >= decided
+            } else {
+                overlap >= 0.5 * area
+            }
+        } else {
+            overlap >= 0.5 * area
+        };
+        if covers_half {
             nearest = Some(distance);
         }
     }
@@ -1412,6 +1448,9 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
     let edm_faces = _str_set(get(coverage, "edm_faces"));
     // The method of each EDM face (wire or sinker EDM); a plan with no methods: wire EDM.
     let edm_methods = get(coverage, "edm_face_methods");
+    // CAD-modeled 3D helical screw-thread faces (flanks, crests, roots, termination caps): cut by
+    // tapping or thread milling rather than 3D ball surfacing or Sinker EDM (PT-015181).
+    let modeled_thread_faces = _str_set(get(coverage, "modeled_thread_faces"));
     // The faces that only a ball end mill makes (d2o#1440): every step that lists a face must be made.
     let mut surface_faces: IndexMap<String, Vec<&Value>> = IndexMap::new();
     for operation in operations {
@@ -1486,6 +1525,9 @@ pub fn face_check<'c, C: Into<CutterList<'c>>>(
         } else if edm_faces.contains(&face_id) {
             let method = get(edm_methods, &face_id);
             by = json!(if truthy(method) { py_str(method) } else { "wire_edm".to_string() });
+            status = "made";
+        } else if modeled_thread_faces.contains(&face_id) {
+            by = json!("thread");
             status = "made";
         } else if axis.is_some() && (turned_faces.contains(&face_id) || _on_axis(face, axis.unwrap(), &centre)) {
             by = json!("turning");
@@ -2148,5 +2190,45 @@ mod extruded_wall_face_check_tests {
             "analytic_geometry": {"major_diameter_mm": 8.0, "minor_diameter_mm": 4.0, "included_angle_deg": 85.0}
         });
         assert!(!_countersink_fit(&deep_85_cone, &hole, Some(&cutters)).unwrap());
+    }
+
+    #[test]
+    fn pt015181_gap_ahead_ignores_disjoint_inner_pocket_on_annular_rim_groove() {
+        let circle_loop = |r: f64, z: f64| {
+            let pts: Vec<Value> = (0..32)
+                .map(|i| {
+                    let a = 2.0 * std::f64::consts::PI * (i as f64) / 32.0;
+                    json!([r * a.cos(), r * a.sin(), z])
+                })
+                .collect();
+            json!({"points_3d": pts})
+        };
+        // F24: upward-facing annular wall of 2.7 mm external rim groove (R_in=26.5, R_out=29.6, Z=-5.2)
+        let f24 = json!({
+            "id": "F24", "type": "plane", "axis": "z", "coordinate": -5.2, "outward_side": "+Z",
+            "bbox": {"x_min": -29.6, "x_max": 29.6, "y_min": -29.6, "y_max": 29.6, "z_min": -5.2, "z_max": -5.2},
+            "loops": [circle_loop(29.6, -5.2), circle_loop(26.5, -5.2)]
+        });
+        // F22: downward-facing opposing wall of the same 2.7 mm rim groove (R_in=26.5, R_out=29.6, Z=-2.5)
+        let f22 = json!({
+            "id": "F22", "type": "plane", "axis": "z", "coordinate": -2.5, "outward_side": "-Z",
+            "bbox": {"x_min": -29.6, "x_max": 29.6, "y_min": -29.6, "y_max": 29.6, "z_min": -2.5, "z_max": -2.5},
+            "loops": [circle_loop(29.6, -2.5), circle_loop(26.5, -2.5)]
+        });
+        // F28: disjoint inner central pocket floor (R=23.2, Z=-4.5, facing -Z) — bbox overlaps F24
+        // by >50%, but zero points overlap in XY.
+        let f28 = json!({
+            "id": "F28", "type": "plane", "axis": "z", "coordinate": -4.5, "outward_side": "-Z",
+            "bbox": {"x_min": -23.2, "x_max": 23.2, "y_min": -23.2, "y_max": 23.2, "z_min": -4.5, "z_max": -4.5},
+            "loops": [circle_loop(23.2, -4.5)]
+        });
+        let planes = [&f24, &f22, &f28];
+        let gap_f24 = _gap_ahead(&f24, &planes).unwrap().expect("F24 faces F22 across 2.7 mm groove");
+        assert!(
+            (gap_f24 - 2.7).abs() < 1e-6,
+            "expected true 2.7 mm rim groove gap on F24 (ignoring disjoint inner pocket F28 at 0.7 mm), got {gap_f24}"
+        );
+        let gap_f22 = _gap_ahead(&f22, &planes).unwrap().expect("F22 faces F24 across 2.7 mm groove");
+        assert!((gap_f22 - 2.7).abs() < 1e-6, "expected 2.7 mm gap on F22, got {gap_f22}");
     }
 }
