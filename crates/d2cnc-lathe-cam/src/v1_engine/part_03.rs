@@ -965,8 +965,225 @@ pub fn _assign_tools(
         .filter(|(aid, _)| required_ids.contains(*aid))
         .filter_map(|(_, s)| val_i64_strict(s.get("station")))
         .collect();
-    let mut used_codes: BTreeSet<i64> = BTreeSet::new();
+
+    // d2o#2360: Cross-turret physical equivalence and holder-reuse helpers so:
+    // 1. A required tool physically identical to an already-mounted assembly (e.g. `groove_mgmn`
+    //    matching mounted `partoff_mgmn` on T2) stays on that mounted station regardless of tool
+    //    processing order, without displacing other stations or dragging its mounted twin off T2.
+    // 2. When no exact/equivalent assembly is mounted and all stations are occupied, we prefer an
+    //    insert-only swap on a non-protected station that already holds the same physical holder
+    //    (e.g. T3/T5 `BTJNL 2525-M16`) before displacing an unrelated holder (e.g. T1 `SER 2525-M16`).
+    let norm_iso = |raw: Option<&str>| -> Option<String> {
+        let s: String = raw?
+            .split_whitespace()
+            .collect::<String>()
+            .to_ascii_uppercase();
+        (!s.is_empty()).then_some(s)
+    };
+    let field_across = |objs: &[Option<&JsonMap<String, Value>>], keys: &[&str]| -> Option<String> {
+        for obj in objs.iter().flatten() {
+            for &key in keys {
+                if let Some(s) = obj.get(key).and_then(Value::as_str).map(str::trim) {
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+    let built_holder_by_aid: IndexMap<String, String> = inventory
+        .as_ref()
+        .and_then(|inv| inv.get("built"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter_map(|b| {
+            let aid = b.get("assembly_id").and_then(Value::as_str)?.trim();
+            let hid = b.get("holder_item_id").and_then(Value::as_str)?.trim();
+            (!aid.is_empty() && !hid.is_empty()).then(|| (aid.to_string(), hid.to_string()))
+        })
+        .collect();
+    let mounted_by_station: BTreeMap<i64, (String, &JsonMap<String, Value>)> = stations
+        .iter()
+        .filter_map(|(aid, obj)| {
+            let st = val_i64_strict(obj.get("station"))?;
+            Some((st, (aid.clone(), obj)))
+        })
+        .collect();
+    let holder_master_of = |aid: &str, extra: Option<&JsonMap<String, Value>>| -> Option<String> {
+        field_across(
+            &[
+                extra,
+                stations.get(aid),
+                spares.get(aid),
+                rows.get(aid),
+                item_plan.as_ref().and_then(|ip| ip.items.get(aid)),
+            ],
+            &["holder_tool_master_id", "holder_type_id"],
+        )
+    };
+    let insert_master_of = |aid: &str, extra: Option<&JsonMap<String, Value>>| -> Option<String> {
+        field_across(
+            &[
+                extra,
+                stations.get(aid),
+                spares.get(aid),
+                rows.get(aid),
+                item_plan.as_ref().and_then(|ip| ip.items.get(aid)),
+            ],
+            &["insert_tool_master_id", "insert_type_id"],
+        )
+    };
+    let holder_item_of = |aid: &str, extra: Option<&JsonMap<String, Value>>| -> Option<String> {
+        field_across(
+            &[
+                item_plan.as_ref().and_then(|ip| ip.items.get(aid)),
+                extra,
+                stations.get(aid),
+                spares.get(aid),
+                rows.get(aid),
+            ],
+            &["holder_item_id"],
+        )
+        .or_else(|| built_holder_by_aid.get(aid).cloned())
+    };
+    let holder_iso_of = |aid: &str, extra: Option<&JsonMap<String, Value>>| -> Option<String> {
+        norm_iso(
+            field_across(
+                &[extra, stations.get(aid), spares.get(aid), rows.get(aid)],
+                &["holder_iso", "holder_sku"],
+            )
+            .as_deref(),
+        )
+    };
+    let insert_iso_of = |aid: &str, extra: Option<&JsonMap<String, Value>>| -> Option<String> {
+        norm_iso(
+            field_across(
+                &[extra, stations.get(aid), spares.get(aid), rows.get(aid)],
+                &["insert_iso", "insert_code"],
+            )
+            .as_deref(),
+        )
+    };
+    let hand_of = |aid: &str, extra: Option<&JsonMap<String, Value>>| -> Option<String> {
+        field_across(
+            &[extra, stations.get(aid), spares.get(aid), rows.get(aid)],
+            &["hand"],
+        )
+        .map(|s| s.to_ascii_uppercase())
+    };
+    let lists_equiv_to = |src: &str, extra: Option<&JsonMap<String, Value>>, target: &str| -> bool {
+        [extra, stations.get(src), spares.get(src), rows.get(src)]
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("equivalent_assembly_ids").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|s| s == target)
+    };
+    let is_physically_equivalent_mounted =
+        |aid: &str, mounted_aid: &str, mounted_obj: &JsonMap<String, Value>| -> bool {
+            if aid == mounted_aid {
+                return true;
+            }
+            if lists_equiv_to(aid, None, mounted_aid)
+                || lists_equiv_to(mounted_aid, Some(mounted_obj), aid)
+            {
+                return true;
+            }
+            if let (Some(hm_a), Some(hm_m)) = (
+                holder_master_of(aid, None),
+                holder_master_of(mounted_aid, Some(mounted_obj)),
+            ) {
+                if hm_a == hm_m {
+                    let im_a = insert_master_of(aid, None);
+                    let im_m = insert_master_of(mounted_aid, Some(mounted_obj));
+                    if im_a.is_some() || im_m.is_some() {
+                        return im_a == im_m;
+                    }
+                    // Both solid tools with identical holder master and no insert.
+                    if insert_iso_of(aid, None).is_none()
+                        && insert_iso_of(mounted_aid, Some(mounted_obj)).is_none()
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Some(ref ip) = item_plan {
+                if ip.shares_unit(aid, mounted_aid) {
+                    if let (Some(id_a), Some(id_m)) = (ip.ident.get(aid), ip.ident.get(mounted_aid))
+                    {
+                        if id_a == id_m {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+    let shares_physical_holder =
+        |aid: &str, mounted_aid: &str, mounted_obj: &JsonMap<String, Value>| -> bool {
+            if let (Some(hm_a), Some(hm_m)) = (
+                holder_master_of(aid, None),
+                holder_master_of(mounted_aid, Some(mounted_obj)),
+            ) {
+                return hm_a == hm_m;
+            }
+            if let (Some(hi_a), Some(hi_m)) = (
+                holder_item_of(aid, None),
+                holder_item_of(mounted_aid, Some(mounted_obj)),
+            ) {
+                if hi_a == hi_m {
+                    return true;
+                }
+            }
+            if let (Some(iso_a), Some(iso_m)) = (
+                holder_iso_of(aid, None),
+                holder_iso_of(mounted_aid, Some(mounted_obj)),
+            ) {
+                if iso_a == iso_m {
+                    let hand_ok = match (
+                        hand_of(aid, None),
+                        hand_of(mounted_aid, Some(mounted_obj)),
+                    ) {
+                        (Some(ha), Some(hm)) => ha == hm,
+                        _ => true,
+                    };
+                    return hand_ok;
+                }
+            }
+            false
+        };
+
+    // Pre-match required tools to equivalent mounted assemblies across the whole turret
+    // and pre-seed `unit_station` / `protected_stations` before iterating `selected_tools`.
+    let mut equiv_mounted: IndexMap<String, (i64, Option<i64>, String)> = IndexMap::new();
     let mut unit_station: IndexMap<(String, usize), i64> = IndexMap::new();
+    for aid in &required_ids {
+        if let Some(s) = stations.get(aid) {
+            if let Some(st) = val_i64_strict(s.get("station")) {
+                protected_stations.insert(st);
+                if let Some(Some(u)) = item_plan.as_ref().and_then(|ip| ip.unit.get(aid)) {
+                    unit_station.entry(u.clone()).or_insert(st);
+                }
+            }
+            continue;
+        }
+        if let Some((&st, (mounted_aid, mounted_obj))) = mounted_by_station
+            .iter()
+            .find(|(_, (m_aid, m_obj))| is_physically_equivalent_mounted(aid, m_aid, m_obj))
+        {
+            let mounted_off = val_i64_strict(mounted_obj.get("offset_number"));
+            equiv_mounted.insert(aid.clone(), (st, mounted_off, mounted_aid.clone()));
+            protected_stations.insert(st);
+            if let Some(Some(u)) = item_plan.as_ref().and_then(|ip| ip.unit.get(aid)) {
+                unit_station.entry(u.clone()).or_insert(st);
+            }
+        }
+    }
+    let mut used_codes: BTreeSet<i64> = BTreeSet::new();
     let mut assigned: BTreeSet<String> = BTreeSet::new();
     let mut first_use: IndexMap<String, usize> = IndexMap::new();
     let mut last_use: IndexMap<String, usize> = IndexMap::new();
@@ -1018,17 +1235,26 @@ pub fn _assign_tools(
             .and_then(|v| v.as_i64())
             .unwrap_or(1)
             % 100;
-        let mut station_val = supplied
+        let direct_station_val = supplied
             .get("station")
             .filter(|v| !v.is_null())
             .or_else(|| row.get("station").filter(|v| !v.is_null()))
             .or_else(|| row.get("turret_station").filter(|v| !v.is_null()))
             .cloned();
-        let offset_val = supplied
+        let mut station_val = direct_station_val.clone();
+        let mut offset_val = supplied
             .get("offset_number")
             .filter(|v| !v.is_null())
             .or_else(|| row.get("offset_number").filter(|v| !v.is_null()))
             .cloned();
+        if station_val.is_none() {
+            if let Some((st, off, _)) = equiv_mounted.get(aid) {
+                station_val = Some(Value::from(*st));
+                if offset_val.is_none() {
+                    offset_val = off.map(Value::from);
+                }
+            }
+        }
         let mut shared: Option<i64> = None;
         if let Some(ref ip) = item_plan {
             if station_val.is_none() {
@@ -1037,9 +1263,28 @@ pub fn _assign_tools(
                 }
             }
             if let Some(Some(u)) = ip.unit.get(aid) {
+                if station_val.is_none() {
+                    if let Some(&st) = ip.unit_built_station.get(u) {
+                        if !protected_stations.contains(&st) {
+                            station_val = Some(Value::from(st));
+                            used.shift_remove(&st);
+                        }
+                    }
+                }
                 if let Some(&st) = unit_station.get(u) {
                     shared = Some(st);
-                    station_val = Some(Value::from(st));
+                    if direct_station_val.is_none() {
+                        station_val = Some(Value::from(st));
+                    }
+                }
+            }
+        }
+        if shared.is_none() {
+            if let Some((st, _, mounted_aid)) = equiv_mounted.get(aid) {
+                if required_ids.contains(mounted_aid)
+                    || used.get(st).is_some_and(|other| other != aid && required_ids.contains(other))
+                {
+                    shared = Some(*st);
                 }
             }
         }
@@ -1067,9 +1312,28 @@ pub fn _assign_tools(
                 .find(|n| !used.contains_key(n))
                 .unwrap_or(0);
             if default_st == 0 {
-                default_st = (1..=turret_stations)
-                    .find(|n| !protected_stations.contains(n))
-                    .unwrap_or(0);
+                // d2o#2360: Prefer an insert-only swap on a non-protected station that already
+                // holds the same physical holder (breaking ties by matching insert_iso, then
+                // lowest station) before displacing an unrelated holder.
+                let req_insert_iso = insert_iso_of(aid, None);
+                let holder_match = (1..=turret_stations)
+                    .filter(|n| !protected_stations.contains(n))
+                    .filter_map(|n| {
+                        let (m_aid, m_obj) = mounted_by_station.get(&n)?;
+                        if !shares_physical_holder(aid, m_aid, m_obj) {
+                            return None;
+                        }
+                        let same_insert_iso = req_insert_iso.is_some()
+                            && insert_iso_of(m_aid, Some(m_obj)) == req_insert_iso;
+                        Some((if same_insert_iso { 0usize } else { 1usize }, n))
+                    })
+                    .min()
+                    .map(|(_, n)| n);
+                default_st = holder_match.unwrap_or_else(|| {
+                    (1..=turret_stations)
+                        .find(|n| !protected_stations.contains(n))
+                        .unwrap_or(0)
+                });
                 if default_st != 0 {
                     used.shift_remove(&default_st);
                 }
@@ -1151,11 +1415,20 @@ pub fn _assign_tools(
             )?;
             return Ok(false);
         };
+        let is_equiv_occupant = |other: &str| -> bool {
+            equiv_mounted
+                .get(aid)
+                .is_some_and(|(st, _, m)| *st == station && m == other)
+                || equiv_mounted
+                    .get(other)
+                    .is_some_and(|(st, _, m)| *st == station && m == aid)
+        };
         let conflict = used.get(&station).is_some_and(|other| other != aid)
             && swap.is_none()
             && !item_plan
                 .as_ref()
-                .is_some_and(|ip| ip.shares_unit(&used[&station], aid));
+                .is_some_and(|ip| ip.shares_unit(&used[&station], aid))
+            && !is_equiv_occupant(&used[&station]);
         if !(1..=turret_stations).contains(&station) || !(1..=99).contains(&offset) || conflict {
             _block(
                 result,

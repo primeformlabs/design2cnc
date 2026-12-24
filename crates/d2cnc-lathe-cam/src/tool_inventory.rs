@@ -679,6 +679,7 @@ pub struct ItemPlan {
     pub changes: Vec<JsonMap<String, Value>>,
     pub missing: Vec<(String, String)>,
     pub built_station: IndexMap<String, i64>,
+    pub unit_built_station: IndexMap<(String, usize), i64>,
 }
 
 impl Default for ItemPlan {
@@ -697,6 +698,7 @@ impl ItemPlan {
             changes: Vec::new(),
             missing: Vec::new(),
             built_station: IndexMap::new(),
+            unit_built_station: IndexMap::new(),
         }
     }
 
@@ -852,15 +854,95 @@ pub fn plan_items(
     }
     let occupant: IndexMap<usize, String> =
         occupied.iter().map(|(aid, &u)| (u, aid.clone())).collect();
+    for (aid, &u) in &occupied {
+        if let Some(&st) = plan.built_station.get(aid) {
+            plan.unit_built_station.insert(units[u].clone(), st);
+        }
+    }
     let job: HashSet<String> = order.iter().cloned().collect();
 
-    let rank = |u: usize, own: Option<usize>| -> (usize, usize) {
+    // Compute insert identity for occupied mounted assemblies not in `order`, and check
+    // explicit `equivalent_assembly_ids` / master IDs so a required spare (e.g. `groove_mgmn`)
+    // prioritizes reusing the exact physical unit already mounted on the turret (`partoff_mgmn` on T2)
+    // even if a spare holder exists in inventory (d2o#2360).
+    let mut occupied_ident: IndexMap<String, InsertIdent> = IndexMap::new();
+    for aid in occupied.keys() {
+        if let Some(id) = plan.ident.get(aid) {
+            occupied_ident.insert(aid.clone(), id.clone());
+        } else if let Some(row) = rows.get(aid) {
+            let options = insert_items_for(row, supplied.get(aid), inventory);
+            let id = match &options {
+                None => InsertIdent::NoInsert(aid.clone()),
+                Some(opts) => {
+                    if let Some(first) = opts.first() {
+                        InsertIdent::ItemId(
+                            first
+                                .get("item_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        )
+                    } else {
+                        InsertIdent::InsertKey(_row_insert_key(row, supplied.get(aid)))
+                    }
+                }
+            };
+            occupied_ident.insert(aid.clone(), id);
+        }
+    }
+    let is_phys_equiv = |aid: &str, other: &str| -> bool {
+        if aid == other {
+            return true;
+        }
+        let lists_equiv = |src: &str, target: &str| -> bool {
+            [supplied.get(src), rows.get(src)]
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.get("equivalent_assembly_ids").and_then(Value::as_array))
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|s| s == target)
+        };
+        if lists_equiv(aid, other) || lists_equiv(other, aid) {
+            return true;
+        }
+        let field_of = |id: &str, key: &str| -> Option<&str> {
+            [supplied.get(id), rows.get(id)]
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.get(key).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        };
+        if let (Some(hm_a), Some(hm_b)) = (
+            field_of(aid, "holder_tool_master_id"),
+            field_of(other, "holder_tool_master_id"),
+        ) {
+            if hm_a == hm_b
+                && field_of(aid, "insert_tool_master_id")
+                    == field_of(other, "insert_tool_master_id")
+            {
+                return true;
+            }
+        }
+        if let (Some(id_a), Some(id_b)) = (plan.ident.get(aid), occupied_ident.get(other)) {
+            if matches!(id_a, InsertIdent::ItemId(_)) && id_a == id_b {
+                return true;
+            }
+        }
+        false
+    };
+
+    let rank = |u: usize, own: Option<usize>, aid: &str| -> (usize, usize) {
         if Some(u) == own {
             return (0, u);
         }
         let Some(holder_aid) = occupant.get(&u) else {
             return (1, u);
         };
+        if is_phys_equiv(aid, holder_aid) {
+            return (0, u);
+        }
         if job.contains(holder_aid) {
             return (4, u);
         }
@@ -911,7 +993,7 @@ pub fn plan_items(
             continue;
         }
         let own = occupied.get(aid).copied();
-        let sorted_opts = py_sorted_by_key(options, |&u| rank(u, own), false);
+        let sorted_opts = py_sorted_by_key(options, |&u| rank(u, own, aid), false);
         allowed.insert(aid.clone(), sorted_opts);
     }
 
