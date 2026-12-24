@@ -124,6 +124,7 @@ pub mod edm;
 pub mod edm_features;
 pub mod family_fingerprints;
 pub mod feature_register;
+pub mod five_axis;
 pub mod fold_faces;
 pub mod geometry_loader;
 pub mod manufacturing;
@@ -158,6 +159,10 @@ pub use classifier::{
     classify_family_with_mfg_model, classify_geometry, classify_solidcore_brep,
     classify_solidcore_brep_with_step_bytes, classify_step_file, classify_with_mfg_model,
     unfold_solidcore_brep, unfold_with_mfg_model, ENGINE_VERSION,
+};
+pub use five_axis::{
+    detect_five_axis_from_geometry, detect_five_axis_from_mfg_model, FiveAxisAssessment,
+    FiveAxisMode,
 };
 pub use geometry_loader::{
     load_geometry_from_shape, load_geometry_from_solidcore_brep, load_step_geometry,

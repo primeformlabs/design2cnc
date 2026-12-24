@@ -19,6 +19,8 @@ pub enum ProcessFamily {
     SHEET_METAL,
     #[serde(rename = "milling")]
     MILLING,
+    #[serde(rename = "mill_5axis")]
+    MILL_5AXIS,
     #[serde(rename = "ambiguous")]
     AMBIGUOUS,
 }
@@ -31,6 +33,7 @@ impl ProcessFamily {
             Self::SECTION => "section",
             Self::SHEET_METAL => "sheet_metal",
             Self::MILLING => "milling",
+            Self::MILL_5AXIS => "mill_5axis",
             Self::AMBIGUOUS => "ambiguous",
         }
     }
@@ -42,6 +45,7 @@ impl ProcessFamily {
             "section" => Ok(Self::SECTION),
             "sheet_metal" => Ok(Self::SHEET_METAL),
             "milling" => Ok(Self::MILLING),
+            "mill_5axis" | "five_axis" | "5axis" => Ok(Self::MILL_5AXIS),
             "ambiguous" => Ok(Self::AMBIGUOUS),
             other => Err(ScError::ValueError(format!(
                 "'{other}' is not a valid ProcessFamily"
@@ -343,6 +347,8 @@ pub struct ClassificationResult {
     pub mfg_model: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_patterns: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_axis_evidence: Option<Value>,
 }
 
 impl ClassificationResult {
@@ -437,6 +443,7 @@ pub fn normalize_routing_plan(plan: Option<Value>) -> Option<Value> {
         Some("turn_mill") => "Turn + Mill",
         Some("sheet_metal") => "Sheet Metal",
         Some("milling") => "Milling",
+        Some("mill_5axis") => "5-Axis Milling",
         Some("section") => "Section",
         Some("ambiguous") => "Ambiguous",
         _ => "selected",

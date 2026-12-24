@@ -474,6 +474,332 @@ pub fn verify_lathe_nc(nc_text: &str, controller: &str) -> ClearncReplaySummary 
     }
 }
 
+/// Dialect-aware verification for 5-axis milling (`mill_5axis`) setup NC files across all 15
+/// ClearNC 5-axis controllers (Fanuc 31i-B5 / Mitsubishi M80 / Mazak EIA, Siemens SINUMERIK 840D /
+/// DMG MORI / Hermle, Haas NGC UMC-750/500, Okuma OSP-P300MA/P500).
+///
+/// Enforces:
+/// - Non-empty setup map & non-empty ASCII NC payloads with executable blocks.
+/// - ClearNC `CNC-GC12` hardware-compliance audit (`audit_gcode_controller_compliance`).
+/// - Dialect-aware balanced Tilted Work Plane (TWP) and RTCP/TCPC modal safety invariants:
+///   - Fanuc/M80/Mazak: `G68.2`/`G69` TWP, `G43.4`/`G43.5` + `G49` RTCP
+///   - Siemens 840D: `CYCLE800(...)`/`CYCLE800()` TWP, `TRAORI`/`TRAFOOF` RTCP
+///   - Haas NGC: `G254`/`G255` DWO, `G234` + `G49` TCPC
+///   - Okuma OSP: `CALL OO88 PX=...`/`CALL OO88` TWP, `G169`/`G170` TCP
+/// - Mutual exclusion of TWP and RTCP, cancellation before `M06` tool changes and `M30`/`M02` end,
+///   `G93`/`G94` inverse-time feed balance, and mandatory `M05` spindle stop + `M30`/`M02` end.
+pub fn verify_mill5_nc_setups(setups_nc: &BTreeMap<String, String>) -> ClearncReplaySummary {
+    verify_mill5_nc_setups_for_controller(setups_nc, None)
+}
+
+/// Dialect-aware verification for 5-axis milling (`mill_5axis`) setup NC files for a target
+/// controller across all 15 ClearNC 5-axis profiles.
+pub fn verify_mill5_nc_setups_for_controller(
+    setups_nc: &BTreeMap<String, String>,
+    controller: Option<&str>,
+) -> ClearncReplaySummary {
+    let mut setups = BTreeMap::new();
+    let mut all_problems = Vec::new();
+    let effective_ctrl = controller.map(str::trim).filter(|s| !s.is_empty());
+    let dialect = resolve_controller_dialect(effective_ctrl.or(Some("fanuc_5axis")), false);
+
+    if setups_nc.is_empty() {
+        all_problems.push("mill5_replay:no_nc_setups_emitted".to_string());
+    }
+
+    for (setup_name, nc_text) in setups_nc {
+        let mut setup_problems = Vec::new();
+        let mut exec_blocks = 0usize;
+
+        if nc_text.trim().is_empty() {
+            setup_problems.push("mill5_replay:empty_program".to_string());
+        } else if !nc_text.is_ascii() {
+            setup_problems.push("mill5_replay:non_ascii_characters".to_string());
+        } else {
+            let compliance_issues = audit_gcode_controller_compliance(nc_text, dialect);
+            for iss in compliance_issues {
+                setup_problems.push(format!("CNC-GC12 L{}: {}", iss.line, iss.message));
+            }
+
+            let mut twp_active = false;
+            let mut rtcp_active = false;
+            let mut g93_active = false;
+            let mut seen_m05 = false;
+            let mut seen_end = false;
+
+            for (idx, raw) in nc_text.lines().enumerate() {
+                let line_no = idx + 1;
+                let cleaned = strip_nc_comments_for_dialect(raw, dialect);
+                let upper = cleaned.trim().to_ascii_uppercase();
+                if upper.is_empty()
+                    || upper == "%"
+                    || upper.starts_with('$')
+                    || is_program_number_header(&upper)
+                {
+                    continue;
+                }
+
+                let tokens = strip_leading_block_number(&upper);
+                if tokens.is_empty() {
+                    continue;
+                }
+                exec_blocks += 1;
+
+                // Dialect-specific TWP / RTCP activation & cancellation
+                match dialect {
+                    ControllerDialect::Siemens840d => {
+                        if let Some(has_args) = parse_cycle800_has_args(&upper) {
+                            if has_args {
+                                if rtcp_active {
+                                    setup_problems.push(format!(
+                                        "mill5_safety:L{line_no}:twp_activated_while_rtcp_active"
+                                    ));
+                                }
+                                twp_active = true;
+                            } else {
+                                twp_active = false;
+                            }
+                        }
+                        if tokens
+                            .iter()
+                            .any(|t| *t == "TRAORI" || t.starts_with("TRAORI("))
+                        {
+                            if twp_active {
+                                setup_problems.push(format!(
+                                    "mill5_safety:L{line_no}:rtcp_activated_while_twp_active"
+                                ));
+                            }
+                            rtcp_active = true;
+                        }
+                        if tokens.contains(&"TRAFOOF") {
+                            rtcp_active = false;
+                        }
+                    }
+                    ControllerDialect::HaasNgc => {
+                        if tokens.contains(&"G254") {
+                            if rtcp_active {
+                                setup_problems.push(format!(
+                                    "mill5_safety:L{line_no}:twp_activated_while_rtcp_active"
+                                ));
+                            }
+                            twp_active = true;
+                        }
+                        if tokens.contains(&"G255") {
+                            twp_active = false;
+                        }
+                        if tokens.contains(&"G234") {
+                            if twp_active {
+                                setup_problems.push(format!(
+                                    "mill5_safety:L{line_no}:rtcp_activated_while_twp_active"
+                                ));
+                            }
+                            rtcp_active = true;
+                        }
+                        if tokens.contains(&"G49") {
+                            rtcp_active = false;
+                        }
+                    }
+                    ControllerDialect::OkumaOsp => {
+                        if let Some(has_args) = parse_okuma_oo88_has_args(&tokens) {
+                            if has_args {
+                                if rtcp_active {
+                                    setup_problems.push(format!(
+                                        "mill5_safety:L{line_no}:twp_activated_while_rtcp_active"
+                                    ));
+                                }
+                                twp_active = true;
+                            } else {
+                                twp_active = false;
+                            }
+                        }
+                        if tokens.contains(&"G169") {
+                            if twp_active {
+                                setup_problems.push(format!(
+                                    "mill5_safety:L{line_no}:rtcp_activated_while_twp_active"
+                                ));
+                            }
+                            rtcp_active = true;
+                        }
+                        if tokens.contains(&"G170") {
+                            rtcp_active = false;
+                        }
+                    }
+                    _ => {
+                        // Fanuc ISO / Mitsubishi M80 / Mazak EIA
+                        if tokens.contains(&"G68.2") {
+                            if rtcp_active {
+                                setup_problems.push(format!(
+                                    "mill5_safety:L{line_no}:twp_activated_while_rtcp_active"
+                                ));
+                            }
+                            twp_active = true;
+                        }
+                        if tokens.contains(&"G69") {
+                            twp_active = false;
+                        }
+                        if tokens.contains(&"G43.4") || tokens.contains(&"G43.5") {
+                            if twp_active {
+                                setup_problems.push(format!(
+                                    "mill5_safety:L{line_no}:rtcp_activated_while_twp_active"
+                                ));
+                            }
+                            rtcp_active = true;
+                        }
+                        if tokens.contains(&"G49") {
+                            rtcp_active = false;
+                        }
+                    }
+                }
+
+                // Inverse-time feed (G93) / feed-per-minute (G94) balance
+                if tokens.contains(&"G93") {
+                    g93_active = true;
+                }
+                if tokens.contains(&"G94") {
+                    g93_active = false;
+                }
+
+                // Tool change safety boundary (M06 / M6)
+                if tokens.contains(&"M06") || tokens.contains(&"M6") {
+                    if twp_active {
+                        setup_problems.push(format!(
+                            "mill5_safety:L{line_no}:twp_active_at_tool_change"
+                        ));
+                    }
+                    if rtcp_active {
+                        setup_problems.push(format!(
+                            "mill5_safety:L{line_no}:rtcp_active_at_tool_change"
+                        ));
+                    }
+                    if g93_active {
+                        setup_problems.push(format!(
+                            "mill5_safety:L{line_no}:g93_active_at_tool_change"
+                        ));
+                    }
+                }
+
+                // Spindle stop
+                if tokens.contains(&"M05") || tokens.contains(&"M5") {
+                    seen_m05 = true;
+                }
+
+                // Program termination
+                if tokens.contains(&"M30") || tokens.contains(&"M02") || tokens.contains(&"M2") {
+                    seen_end = true;
+                    if twp_active {
+                        setup_problems.push(format!(
+                            "mill5_safety:L{line_no}:twp_uncancelled_at_program_end"
+                        ));
+                    }
+                    if rtcp_active {
+                        setup_problems.push(format!(
+                            "mill5_safety:L{line_no}:rtcp_uncancelled_at_program_end"
+                        ));
+                    }
+                    if g93_active {
+                        setup_problems.push(format!(
+                            "mill5_safety:L{line_no}:g93_uncancelled_at_program_end"
+                        ));
+                    }
+                }
+            }
+
+            if exec_blocks == 0 {
+                setup_problems.push("mill5_replay:zero_executable_blocks".to_string());
+            } else {
+                if !seen_end {
+                    if twp_active {
+                        setup_problems.push("mill5_safety:twp_left_active_at_eof".to_string());
+                    }
+                    if rtcp_active {
+                        setup_problems.push("mill5_safety:rtcp_left_active_at_eof".to_string());
+                    }
+                    if g93_active {
+                        setup_problems.push("mill5_safety:g93_left_active_at_eof".to_string());
+                    }
+                    setup_problems
+                        .push("mill5_safety:missing_program_end_m30_m02".to_string());
+                }
+                if !seen_m05 {
+                    setup_problems.push("mill5_safety:missing_spindle_stop_m05".to_string());
+                }
+            }
+        }
+
+        for p in &setup_problems {
+            all_problems.push(format!("{setup_name}: {p}"));
+        }
+        setups.insert(
+            setup_name.clone(),
+            ClearncSetupReplay {
+                ok: setup_problems.is_empty(),
+                problems: setup_problems,
+                move_count: Some(exec_blocks),
+                cutting_seconds: None,
+                block_count: Some(nc_text.lines().count()),
+            },
+        );
+    }
+
+    ClearncReplaySummary {
+        ok: all_problems.is_empty() && !setups.is_empty(),
+        verifier: "clearnc_mill5_dialect_verify".to_string(),
+        problems: all_problems,
+        setups,
+    }
+}
+
+fn strip_nc_comments_for_dialect(line: &str, dialect: ControllerDialect) -> String {
+    if dialect == ControllerDialect::Siemens840d {
+        // On Siemens SINUMERIK 840D, ';' starts comments and '(...)' holds cycle/function arguments.
+        line.split(';').next().unwrap_or(line).to_string()
+    } else {
+        strip_nc_comments(line)
+    }
+}
+
+fn is_program_number_header(upper: &str) -> bool {
+    upper.starts_with('O')
+        && upper.len() > 1
+        && upper[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_leading_block_number(upper: &str) -> Vec<&str> {
+    let mut tokens: Vec<&str> = upper.split_whitespace().collect();
+    while let Some(first) = tokens.first() {
+        if first.starts_with('N')
+            && first.len() > 1
+            && first[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            tokens.remove(0);
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
+/// Detect `CYCLE800(...)` on Siemens SINUMERIK 840D.
+/// Returns `Some(true)` for activation with arguments, `Some(false)` for cancel `CYCLE800()`,
+/// or `None` if the line does not invoke `CYCLE800`.
+fn parse_cycle800_has_args(upper: &str) -> Option<bool> {
+    let idx = upper.find("CYCLE800(")?;
+    let rest = &upper[idx + "CYCLE800(".len()..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim();
+    Some(!inner.is_empty())
+}
+
+/// Detect `CALL OO88` on Okuma OSP-P300MA/P500.
+/// Returns `Some(true)` when arguments (e.g., `PX=...`, `PA=...`) activate 3D coordinate
+/// conversion, `Some(false)` for bare `CALL OO88` cancel, or `None` otherwise.
+fn parse_okuma_oo88_has_args(tokens: &[&str]) -> Option<bool> {
+    let pos = tokens.windows(2).position(|w| w[0] == "CALL" && w[1] == "OO88")?;
+    let after = &tokens[pos + 2..];
+    let has_param = after.iter().any(|tok| tok.contains('='));
+    Some(has_param)
+}
+
 fn strip_nc_comments(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut depth = 0usize;

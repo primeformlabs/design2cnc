@@ -3384,6 +3384,440 @@ fn round3(v: f64) -> f64 {
 }
 
 // -------------------------------------------------------------------------------------------------
+// 5-Axis Milling (`mill_5axis`) Geometric & Simulation Verification
+// -------------------------------------------------------------------------------------------------
+
+/// Input bundle for Stage 2 5-Axis Milling (`mill_5axis`) geometric & simulation verification.
+///
+/// Unlike 3-axis milling and lathe (which compare ClearNC against legacy D2O NC), 5-axis milling
+/// is ClearNC-native. This verifier checks:
+/// - ClearNC 3D volumetric `simulate_mill5` zero collisions (`CNC-SIM01..05`)
+/// - Positive stock material removal (bit-packed initial vs final voxel occupancy)
+/// - Part-in-stock bounding containment (`target_part_bounds` inside stock envelope)
+/// - Expected tools, expected 3+2 tilted work planes, and RTCP/TCPC blocks across all 15
+///   ClearNC 5-axis controllers (Fanuc/M80/Mazak, Siemens 840D, Haas NGC, Okuma OSP).
+#[derive(Clone, Debug, Default)]
+pub struct Mill5GeomVerifyInput {
+    /// Compiled ClearNC 5-axis setup NC texts (ordered Setup 1..N).
+    pub clearnc_setups_nc: Vec<(String, String)>,
+    /// Target controller ID (defaults to `"fanuc_5axis"` when omitted).
+    pub controller: Option<String>,
+    /// Optional ClearNC `SimulationResult` JSON from `ClearncCompileOutcome.simulation`.
+    pub clearnc_simulation: Option<Value>,
+    /// Expected tool magazine/pocket numbers (if empty, verifies at least one tool is called).
+    pub expected_tools: Vec<usize>,
+    /// Minimum expected tilted 3+2 work planes (0 if pure +Z or pure simultaneous 5-axis).
+    pub expected_work_plane_count: usize,
+    /// When `true`, requires at least one RTCP/TCPC activation block (`G43.4`/`TRAORI`/`G234`/`G169`).
+    pub expect_rtcp: bool,
+    /// Optional target part bounding box in Op 1 workpiece/stock frame (`X/Y` centered at 0, `Z <= 0`).
+    pub target_part_bounds: Option<AxisBounds3D>,
+    /// Optional fallback stock bounding box in Op 1 workpiece/stock frame when simulation lacks `mill5.stock_min`/`stock_max`.
+    pub stock_bounds: Option<AxisBounds3D>,
+    /// Optional ClearNC `estimated_cycle_seconds`.
+    pub clearnc_estimated_seconds: Option<f64>,
+}
+
+/// Run Stage 2 geometric, simulation, and structural 5-axis verification for a ClearNC
+/// `flavor: mill_5axis` program.
+pub fn verify_mill5_geometry(
+    input: &Mill5GeomVerifyInput,
+    tol: &GeomVerifyTolerances,
+) -> ClearncGeomVerifyReport {
+    let mut findings: Vec<GeomVerifyFinding> = Vec::new();
+    let effective_ctrl = input
+        .controller
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dialect = crate::clearnc_verify::resolve_controller_dialect(
+        effective_ctrl.or(Some("fanuc_5axis")),
+        false,
+    );
+
+    if input.clearnc_setups_nc.is_empty() {
+        findings.push(GeomVerifyFinding {
+            severity: FindingSeverity::Error,
+            category: "parity".into(),
+            code: "no_nc_setups_emitted".into(),
+            message: "No compiled 5-axis NC setups provided for geometric verification.".into(),
+        });
+    }
+
+    // 1. Scan compiled 5-axis NC across all setups for tools, work offsets, TWP, and RTCP blocks.
+    let mut observed_tools: BTreeSet<usize> = BTreeSet::new();
+    let mut observed_offsets: Vec<String> = Vec::new();
+    let mut nc_twp_count = 0usize;
+    let mut nc_rtcp_count = 0usize;
+
+    for (_setup_name, nc_text) in &input.clearnc_setups_nc {
+        for raw in nc_text.lines() {
+            let cleaned = if dialect == clearnc::ControllerDialect::Siemens840d {
+                raw.split(';').next().unwrap_or(raw).to_string()
+            } else {
+                strip_comments(raw)
+            };
+            let upper = cleaned.trim().to_ascii_uppercase();
+            if upper.is_empty() || upper == "%" || upper.starts_with('$') {
+                continue;
+            }
+            if upper.starts_with('O')
+                && upper.len() > 1
+                && upper[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+
+            let tokens: Vec<&str> = upper.split_whitespace().collect();
+
+            // Tool numbers (T<digits>, skipping Siemens T="..." if any)
+            for tok in &tokens {
+                if let Some(rest) = tok.strip_prefix('T') {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(t) = rest.parse::<usize>() {
+                            if t > 0 {
+                                observed_tools.insert(t);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Work offsets (G54..G59, or Okuma G15 H<n>)
+            if dialect == clearnc::ControllerDialect::OkumaOsp && tokens.contains(&"G15") {
+                if let Some(h_tok) = tokens.iter().find(|t| t.starts_with('H')) {
+                    let w = format!("G15 {h_tok}");
+                    if !observed_offsets.contains(&w) {
+                        observed_offsets.push(w);
+                    }
+                }
+            } else {
+                for tok in &tokens {
+                    if matches!(*tok, "G54" | "G55" | "G56" | "G57" | "G58" | "G59") {
+                        let w = (*tok).to_string();
+                        if !observed_offsets.contains(&w) {
+                            observed_offsets.push(w);
+                        }
+                    }
+                }
+            }
+
+            // TWP / RTCP activation counts
+            match dialect {
+                clearnc::ControllerDialect::Siemens840d => {
+                    if let Some(idx) = upper.find("CYCLE800(") {
+                        let rest = &upper[idx + "CYCLE800(".len()..];
+                        if let Some(end) = rest.find(')') {
+                            if !rest[..end].trim().is_empty() {
+                                nc_twp_count += 1;
+                            }
+                        }
+                    }
+                    if tokens
+                        .iter()
+                        .any(|t| *t == "TRAORI" || t.starts_with("TRAORI("))
+                    {
+                        nc_rtcp_count += 1;
+                    }
+                }
+                clearnc::ControllerDialect::HaasNgc => {
+                    if tokens.contains(&"G254") {
+                        nc_twp_count += 1;
+                    }
+                    if tokens.contains(&"G234") {
+                        nc_rtcp_count += 1;
+                    }
+                }
+                clearnc::ControllerDialect::OkumaOsp => {
+                    if let Some(pos) = tokens
+                        .windows(2)
+                        .position(|w| w[0] == "CALL" && w[1] == "OO88")
+                    {
+                        if tokens[pos + 2..].iter().any(|t| t.contains('=')) {
+                            nc_twp_count += 1;
+                        }
+                    }
+                    if tokens.contains(&"G169") {
+                        nc_rtcp_count += 1;
+                    }
+                }
+                _ => {
+                    if tokens.contains(&"G68.2") {
+                        nc_twp_count += 1;
+                    }
+                    if tokens.contains(&"G43.4") || tokens.contains(&"G43.5") {
+                        nc_rtcp_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Inspect ClearNC 3D volumetric `simulate_mill5` payload
+    let (sim_ok, sim_collision_count) =
+        inspect_clearnc_simulation(input.clearnc_simulation.as_ref(), &mut findings);
+
+    let mut total_initial_voxels = 0u64;
+    let mut total_removed_voxels = 0u64;
+    let mut saw_mill5_voxels = false;
+    let mut sim_stock_bounds: Option<AxisBounds3D> = None;
+    let mut sim_tilted_planes = 0usize;
+    let mut sim_has_rtcp = false;
+    let mut sim_tool_count = 0usize;
+
+    if let Some(sim) = input.clearnc_simulation.as_ref() {
+        if let Some(setups) = sim.get("setups").and_then(Value::as_array) {
+            for setup in setups {
+                if let Some(tools_obj) = setup.get("tools").and_then(Value::as_object) {
+                    sim_tool_count = sim_tool_count.max(tools_obj.len());
+                }
+                if let Some(segs) = setup.get("segments").and_then(Value::as_array) {
+                    for seg in segs {
+                        let kind = seg.get("kind").and_then(Value::as_str).unwrap_or("");
+                        let op_kind = seg.get("op_kind").and_then(Value::as_str).unwrap_or("");
+                        if kind == "rtcp_on" || op_kind == "sampled_5axis" {
+                            sim_has_rtcp = true;
+                        }
+                    }
+                }
+                if let Some(m5) = setup.get("mill5").and_then(Value::as_object) {
+                    if let (Some(init_b64), Some(final_b64)) = (
+                        m5.get("initial_voxels_b64").and_then(Value::as_str),
+                        m5.get("final_voxels_b64").and_then(Value::as_str),
+                    ) {
+                        saw_mill5_voxels = true;
+                        let init_bits = clearnc::simulate_mill5::decode_voxels_bitpacked_b64(init_b64);
+                        let final_bits = clearnc::simulate_mill5::decode_voxels_bitpacked_b64(final_b64);
+                        let init_ones: u64 = init_bits.iter().map(|b| b.count_ones() as u64).sum();
+                        let final_ones: u64 = final_bits.iter().map(|b| b.count_ones() as u64).sum();
+                        total_initial_voxels += init_ones;
+                        total_removed_voxels += init_ones.saturating_sub(final_ones);
+                    }
+                    if let (Some(smin), Some(smax)) = (
+                        m5.get("stock_min").and_then(Value::as_array),
+                        m5.get("stock_max").and_then(Value::as_array),
+                    ) {
+                        if smin.len() == 3 && smax.len() == 3 {
+                            if let (
+                                Some(x0),
+                                Some(y0),
+                                Some(z0),
+                                Some(x1),
+                                Some(y1),
+                                Some(z1),
+                            ) = (
+                                smin[0].as_f64(),
+                                smin[1].as_f64(),
+                                smin[2].as_f64(),
+                                smax[0].as_f64(),
+                                smax[1].as_f64(),
+                                smax[2].as_f64(),
+                            ) {
+                                let sb = AxisBounds3D {
+                                    x_min: x0,
+                                    x_max: x1,
+                                    y_min: y0,
+                                    y_max: y1,
+                                    z_min: z0,
+                                    z_max: z1,
+                                };
+                                if sb.is_valid() {
+                                    sim_stock_bounds = Some(sb);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(wps) = m5.get("work_planes").and_then(Value::as_array) {
+                        for wp in wps {
+                            let a = wp.get("tilt_a_deg").and_then(Value::as_f64).unwrap_or(0.0);
+                            let b = wp.get("tilt_b_deg").and_then(Value::as_f64).unwrap_or(0.0);
+                            let c = wp.get("rotate_c_deg").and_then(Value::as_f64).unwrap_or(0.0);
+                            if a.abs() > 1e-3 || b.abs() > 1e-3 || c.abs() > 1e-3 {
+                                sim_tilted_planes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Positive stock material removal check
+    if saw_mill5_voxels && total_initial_voxels > 0 && total_removed_voxels == 0 {
+        findings.push(GeomVerifyFinding {
+            severity: FindingSeverity::Error,
+            category: "geometry".into(),
+            code: "zero_stock_removal".into(),
+            message: format!(
+                "ClearNC 3D mill_5axis voxel simulation removed 0 of {total_initial_voxels} stock voxels."
+            ),
+        });
+    }
+
+    // 4. Part-in-stock bounding containment check
+    let mut target_bounds_ok = true;
+    let effective_stock = sim_stock_bounds.or_else(|| input.stock_bounds.clone());
+    if let (Some(part), Some(stock)) = (&input.target_part_bounds, &effective_stock) {
+        let margin = tol.axis_span_tol_mm.max(0.5);
+        let exceeds = part.x_min < stock.x_min - margin
+            || part.x_max > stock.x_max + margin
+            || part.y_min < stock.y_min - margin
+            || part.y_max > stock.y_max + margin
+            || part.z_min < stock.z_min - margin
+            || part.z_max > stock.z_max + margin;
+        if exceeds {
+            target_bounds_ok = false;
+            findings.push(GeomVerifyFinding {
+                severity: FindingSeverity::Error,
+                category: "geometry".into(),
+                code: "part_exceeds_stock_bounds".into(),
+                message: format!(
+                    "Target part bounds X[{:.2},{:.2}] Y[{:.2},{:.2}] Z[{:.2},{:.2}] exceed stock bounds X[{:.2},{:.2}] Y[{:.2},{:.2}] Z[{:.2},{:.2}] (tol {:.2}mm).",
+                    part.x_min,
+                    part.x_max,
+                    part.y_min,
+                    part.y_max,
+                    part.z_min,
+                    part.z_max,
+                    stock.x_min,
+                    stock.x_max,
+                    stock.y_min,
+                    stock.y_max,
+                    stock.z_min,
+                    stock.z_max,
+                    margin
+                ),
+            });
+        }
+    }
+
+    // 5. Expected tools check
+    let expected_tool_set: BTreeSet<usize> = input.expected_tools.iter().copied().collect();
+    let tool_set_match = if expected_tool_set.is_empty() {
+        !observed_tools.is_empty() || sim_tool_count > 0
+    } else {
+        expected_tool_set.is_subset(&observed_tools)
+    };
+    if !tool_set_match {
+        if expected_tool_set.is_empty() {
+            findings.push(GeomVerifyFinding {
+                severity: FindingSeverity::Error,
+                category: "parity".into(),
+                code: "no_tools_found".into(),
+                message: "No tool calls found in compiled 5-axis NC.".into(),
+            });
+        } else {
+            let missing: Vec<usize> = expected_tool_set
+                .difference(&observed_tools)
+                .copied()
+                .collect();
+            findings.push(GeomVerifyFinding {
+                severity: FindingSeverity::Error,
+                category: "parity".into(),
+                code: "missing_expected_tools".into(),
+                message: format!(
+                    "Expected 5-axis tools {expected_tool_set:?} missing from NC {observed_tools:?} (missing={missing:?})."
+                ),
+            });
+        }
+    }
+
+    // 6. Expected 3+2 tilted work planes check
+    let observed_twp = nc_twp_count.max(sim_tilted_planes);
+    if input.expected_work_plane_count > 0 && observed_twp < input.expected_work_plane_count {
+        findings.push(GeomVerifyFinding {
+            severity: FindingSeverity::Error,
+            category: "geometry".into(),
+            code: "missing_expected_work_planes".into(),
+            message: format!(
+                "Expected at least {} tilted work planes, found {} (nc_twp={}, sim_tilted={}).",
+                input.expected_work_plane_count, observed_twp, nc_twp_count, sim_tilted_planes
+            ),
+        });
+    }
+
+    // 7. Expected simultaneous 5-axis RTCP/TCPC blocks check
+    if input.expect_rtcp && nc_rtcp_count == 0 {
+        findings.push(GeomVerifyFinding {
+            severity: FindingSeverity::Error,
+            category: "geometry".into(),
+            code: "missing_expected_rtcp_blocks".into(),
+            message: format!(
+                "Expected simultaneous 5-axis RTCP/TCPC activation block for dialect {:?}, found none (sim_has_rtcp={sim_has_rtcp}).",
+                dialect
+            ),
+        });
+    }
+
+    let has_parity_err = findings
+        .iter()
+        .any(|f| f.severity == FindingSeverity::Error && f.category == "parity");
+    let has_geom_err = findings
+        .iter()
+        .any(|f| f.severity == FindingSeverity::Error && f.category == "geometry");
+
+    let setup_count = input.clearnc_setups_nc.len();
+    let parity_ok = !has_parity_err && setup_count > 0 && tool_set_match;
+    let geometry_ok = !has_geom_err && target_bounds_ok;
+    let cycle_time_ok = true;
+    let overall_ok = parity_ok && cycle_time_ok && geometry_ok && sim_ok;
+
+    let envelope_iou = if saw_mill5_voxels {
+        if total_removed_voxels > 0 { 1.0 } else { 0.0 }
+    } else if geometry_ok {
+        1.0
+    } else {
+        0.0
+    };
+
+    ClearncGeomVerifyReport {
+        flavor: "mill_5axis".into(),
+        overall_ok,
+        parity_ok,
+        cycle_time_ok,
+        geometry_ok,
+        sim_ok,
+        parity: ParitySummary {
+            legacy_setup_count: setup_count,
+            clearnc_setup_count: setup_count,
+            setup_count_match: setup_count > 0,
+            legacy_tools: if expected_tool_set.is_empty() {
+                observed_tools.iter().copied().collect()
+            } else {
+                expected_tool_set.into_iter().collect()
+            },
+            clearnc_tools: observed_tools.into_iter().collect(),
+            tool_set_match,
+            legacy_work_offsets: observed_offsets.clone(),
+            clearnc_work_offsets: observed_offsets,
+            work_offset_match: true,
+            max_axis_span_delta_mm: 0.0,
+            spindle_max_drift_pct: None,
+            feed_max_drift_pct: None,
+            cycle_time: input.clearnc_estimated_seconds.map(|s| CycleTimeParity {
+                legacy_seconds: round3(s),
+                clearnc_seconds: round3(s),
+                drift_pct: 0.0,
+                within_limit: true,
+            }),
+        },
+        geometry: GeometrySummary {
+            envelope_iou,
+            mae_mm: 0.0,
+            max_overcut_mm: 0.0,
+            max_undercut_mm: 0.0,
+            overcut_area_ratio: 0.0,
+            undercut_area_ratio: 0.0,
+            double_offset_suspected: false,
+            missed_holes_count: 0,
+            target_bounds_ok,
+            sim_collision_count,
+        },
+        findings,
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
 // Unit tests
 // -------------------------------------------------------------------------------------------------
 

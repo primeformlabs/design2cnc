@@ -8,6 +8,7 @@ pub mod clearnc_adapter;
 pub mod clearnc_compact;
 pub mod clearnc_geom_verify;
 pub mod clearnc_lathe;
+pub mod clearnc_mill5;
 pub mod clearnc_milling;
 pub mod clearnc_pipeline;
 pub mod clearnc_sampled_paths;

@@ -8,6 +8,7 @@ pub const LASER_CUTTING: &str = "laser_cutting";
 pub const BENDING: &str = "bending";
 pub const CNC_TURNING: &str = "cnc_turning";
 pub const CNC_MILLING: &str = "cnc_milling";
+pub const CNC_MILLING_5AXIS: &str = "cnc_milling_5axis";
 pub const WIRE_EDM: &str = "wire_edm";
 pub const SINKER_EDM: &str = "sinker_edm";
 pub const EDM_PROCESSES: &[&str] = &[WIRE_EDM, SINKER_EDM];
@@ -24,7 +25,7 @@ pub const TURNED_EXTERIOR_TURN_MILL: &str = "turned_exterior_turn_mill";
 pub const UNDECIDED: &str = "classifier_undecided";
 pub const UNDECIDED_TURNING: &str = "classifier_undecided_spindle_axis";
 
-pub const _FALLBACK_FAMILIES: &[&str] = &["turning", "turn_mill", "milling"];
+pub const _FALLBACK_FAMILIES: &[&str] = &["turning", "turn_mill", "milling", "mill_5axis"];
 pub const _HOLE_KINDS: &[&str] = &["hole_through", "hole_blind"];
 pub const _AXIS_SINE: f64 = 1e-4;
 pub const _AXIS_DISTANCE_MM: f64 = 1e-3;
@@ -694,6 +695,11 @@ pub fn build_process_routes(
             steps.extend(_edm_steps(&required, false));
             routes.push(_route(steps, Some(TURNED_EXTERIOR_TURN_MILL)));
         }
+    } else if family == Some("mill_5axis") {
+        let fam_ev = _family_evidence(classification, family);
+        let mut steps = vec![_step(CNC_MILLING_5AXIS, BLOCK, &[])];
+        steps.extend(_edm_steps(&required, false));
+        routes.push(_route(steps, fam_ev.as_deref()));
     }
 
     let mut out = JsonMap::new();

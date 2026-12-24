@@ -11,9 +11,9 @@ use std::process::{Command, ExitCode};
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use design2cnc::{
-    build_milling_setup, controller_export_filename, internal_shop_m80_milling_tools,
-    normalize_gcode_crlf, step_to_nc, PresetOverrides, ProcessOverride, StepToNcRequest,
-    ThreadCycleMode,
+    build_mill5_setup, build_milling_setup, controller_export_filename,
+    internal_shop_m80_milling_tools, normalize_gcode_crlf, step_to_nc, PresetOverrides,
+    ProcessOverride, StepToNcRequest, ThreadCycleMode,
 };
 use serde_json::{json, Value};
 
@@ -27,6 +27,8 @@ enum ProcessArg {
     Auto,
     Lathe,
     Mill3axis,
+    #[value(alias = "mill_5axis", alias = "5axis", alias = "five-axis")]
+    Mill5axis,
 }
 
 impl From<ProcessArg> for ProcessOverride {
@@ -35,6 +37,7 @@ impl From<ProcessArg> for ProcessOverride {
             ProcessArg::Auto => ProcessOverride::Auto,
             ProcessArg::Lathe => ProcessOverride::Lathe,
             ProcessArg::Mill3axis => ProcessOverride::Mill3axis,
+            ProcessArg::Mill5axis => ProcessOverride::Mill5axis,
         }
     }
 }
@@ -42,6 +45,8 @@ impl From<ProcessArg> for ProcessOverride {
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum InitProcessArg {
     Mill3axis,
+    #[value(alias = "mill_5axis", alias = "5axis", alias = "five-axis")]
+    Mill5axis,
     Lathe,
 }
 
@@ -106,7 +111,7 @@ struct CompileArgs {
     #[arg(long)]
     request_json: Option<PathBuf>,
 
-    /// Process family override (`auto`, `lathe`, `mill3axis`).
+    /// Process family override (`auto`, `lathe`, `mill3axis`, `mill5axis`).
     #[arg(long, value_enum)]
     process: Option<ProcessArg>,
 
@@ -256,7 +261,7 @@ struct MachinesArgs {
 
 #[derive(ClapArgs, Debug)]
 struct InitShopArgs {
-    /// Target process preset (`mill3axis` or `lathe`).
+    /// Target process preset (`mill3axis`, `mill5axis`, or `lathe`).
     #[arg(long, value_enum, default_value = "mill3axis")]
     process: InitProcessArg,
 
@@ -264,7 +269,7 @@ struct InitShopArgs {
     #[arg(long)]
     material_family: Option<String>,
 
-    /// Target controller ID (defaults to `mitsubishi_m80` for milling, `syntec_22ta` for lathe).
+    /// Target controller ID (defaults to `mitsubishi_m80` for 3-axis, `fanuc_5axis` for 5-axis, `syntec_22ta` for lathe).
     #[arg(long)]
     controller: Option<String>,
 
@@ -403,6 +408,24 @@ fn run_init_shop(args: InitShopArgs) -> ExitCode {
                 "optional_stop": matches!(args.shop_crib, ShopCribArg::M80),
                 "machine_profile": setup.machine,
                 "tools": tools
+            })
+        }
+        InitProcessArg::Mill5axis => {
+            let fam = args.material_family.as_deref().unwrap_or("aluminum");
+            let ctrl = args.controller.as_deref().unwrap_or("fanuc_5axis");
+            let setup = build_mill5_setup(&PresetOverrides {
+                material_family: Some(fam),
+                controller: Some(ctrl),
+                ..Default::default()
+            });
+            json!({
+                "process_override": "mill_5axis",
+                "material_family": setup.material_family,
+                "material_grade": setup.material_grade,
+                "controller": setup.controller,
+                "strict_owned_tools": setup.strict_owned_tools,
+                "machine_profile": setup.machine,
+                "tools": setup.tools
             })
         }
         InitProcessArg::Lathe => {
@@ -574,6 +597,16 @@ fn run_compile(args: CompileArgs) -> ExitCode {
             mp.resume_from_stage = Some(stage.clone());
         }
         req.mill3_post = Some(mp);
+    }
+    if args.prove || args.safe_restart {
+        let mut mp5 = req.mill5_post.clone().unwrap_or_default();
+        if args.prove {
+            mp5.prove_mode = true;
+        }
+        if args.safe_restart {
+            mp5.safe_restart = true;
+        }
+        req.mill5_post = Some(mp5);
     }
     if args.thread_cycle.is_some()
         || args.use_g28_home

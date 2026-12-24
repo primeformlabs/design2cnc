@@ -1082,6 +1082,42 @@ pub fn review_mesh(solid: &CqShape, limit: i64) -> ScResult<PartMesh> {
 pub fn part_mesh(solid: &CqShape, tolerance: f64, limit: Option<i64>) -> ScResult<PartMesh> {
     // Read the verified triangulations directly from a private copy, without changing the caller's mesh.
     let solid = occt_copy(solid)?;
+    // Adaptive deflection guard for high-face-count / freeform solids (>500 faces or >50 freeform
+    // faces): prevents 2-micron tessellation from exploding into millions of triangles while
+    // keeping standard <=500-face 3-axis parts at exact `tolerance`.
+    let effective_tolerance = {
+        let all_faces = solid.faces()?;
+        let face_count = all_faces.len();
+        let mut freeform_count = 0usize;
+        if face_count <= 500 {
+            for f in &all_faces {
+                let kind = f.geom_type()?;
+                if !matches!(
+                    kind.as_str(),
+                    "PLANE" | "CYLINDER" | "CONE" | "SPHERE" | "TORUS"
+                ) {
+                    freeform_count += 1;
+                    if freeform_count > 50 {
+                        break;
+                    }
+                }
+            }
+        }
+        if face_count > 500 || freeform_count > 50 {
+            let lengths = solid.bounding_box_lengths()?;
+            let diag = (lengths[0] * lengths[0]
+                + lengths[1] * lengths[1]
+                + lengths[2] * lengths[2])
+                .sqrt();
+            if diag.is_finite() && diag > 0.0 {
+                tolerance.max((diag * 2e-4).max(MESH_MM))
+            } else {
+                tolerance
+            }
+        } else {
+            tolerance
+        }
+    };
     let mut made: i64 = 0;
     let mut meshes: Vec<(CqFace, OcctFaceMesh)> = vec![];
     let mut broke = false;
@@ -1090,7 +1126,7 @@ pub fn part_mesh(solid: &CqShape, tolerance: f64, limit: Option<i64>) -> ScResul
         if attempt > 0 {
             occt_clean(&solid)?;
         }
-        let done = occt_incremental_mesh(&solid, tolerance / 2f64.powi(attempt + 1))?;
+        let done = occt_incremental_mesh(&solid, effective_tolerance / 2f64.powi(attempt + 1))?;
         if !done {
             return Err(ScError::value_error("The milling checker could not mesh the part at its required accuracy."));
         }
@@ -1103,7 +1139,7 @@ pub fn part_mesh(solid: &CqShape, tolerance: f64, limit: Option<i64>) -> ScResul
         }
         if meshes.iter().all(|(_, mesh)| {
             let deflection = mesh.deflection();
-            deflection.is_finite() && 0.0 <= deflection && deflection <= tolerance
+            deflection.is_finite() && 0.0 <= deflection && deflection <= effective_tolerance
         }) {
             broke = true;
             break;

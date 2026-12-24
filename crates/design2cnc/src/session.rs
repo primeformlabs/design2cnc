@@ -11,12 +11,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Once};
 
 #[cfg(feature = "clearnc-compile")]
-use clearnc::{LathePostOptions, Mill3PostOptions, ToolSetupOptions};
+use clearnc::{LathePostOptions, Mill3PostOptions, Mill5PostOptions, ToolSetupOptions};
+use d2cnc_5axis_cam::{plan_mill5_part, Mill5PlanRequest, Mill5ProgramPlan};
 use d2cnc_classifier::models::ClassificationResult;
 use d2cnc_classifier::pmi::{has_pmi_tokens, read_pmi};
 #[cfg(feature = "clearnc-compile")]
 use d2cnc_clearnc::clearnc_adapter::ClearncToolOffset;
 use d2cnc_clearnc::clearnc_lathe::{translate_lathe_result, LatheClearncPlan};
+use d2cnc_clearnc::clearnc_mill5::{translate_mill5_program, Mill5ClearncPlan};
 use d2cnc_clearnc::clearnc_milling::{translate_milling_program, MillingClearncPlan};
 #[cfg(feature = "clearnc-compile")]
 use d2cnc_clearnc::clearnc_pipeline::{
@@ -37,7 +39,7 @@ use sc_py::JsonMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::presets::MillingMachineSetup;
+use crate::presets::{Mill5MachineSetup, MillingMachineSetup};
 use crate::{Result, StepToNcError};
 
 static MILLING_STOCK_ENGINE_INIT: Once = Once::new();
@@ -59,6 +61,11 @@ pub struct MillingPlanConfig {
     /// Optional explicit/PMI thread specifications to preserve into `MachiningFeatureRecognizer`
     /// alongside any threads automatically extracted from STEP PMI annotations.
     pub threads: Vec<Value>,
+    /// When `false` (default), [`StepSession::plan_milling`] runs a fast (<10 ms) Tier-0 5-axis
+    /// pre-flight check and fails immediately with `mill3axis_unsupported_5axis_geometry` on
+    /// genuine 5-axis parts instead of stalling the 3-axis recognizer. Set `true` to opt in to
+    /// best-effort 3-axis planning anyway.
+    pub allow_3axis_best_effort: bool,
 }
 
 impl MillingPlanConfig {
@@ -68,6 +75,7 @@ impl MillingPlanConfig {
             part_check: false,
             run_post_part: true,
             threads: Vec::new(),
+            allow_3axis_best_effort: false,
         }
     }
 }
@@ -81,6 +89,36 @@ pub struct MillingPlanOutput {
     pub state: Value,
 }
 
+/// Configuration for [`StepSession::plan_mill5`].
+#[derive(Clone, Debug)]
+pub struct Mill5PlanConfig {
+    pub setup: Mill5MachineSetup,
+    pub scallop_height_mm: f64,
+    pub enable_simultaneous_5x: bool,
+    pub max_workplanes: usize,
+    pub max_simultaneous_moves: usize,
+}
+
+impl Mill5PlanConfig {
+    pub fn new(setup: Mill5MachineSetup) -> Self {
+        let defaults = Mill5PlanRequest::default();
+        Self {
+            setup,
+            scallop_height_mm: defaults.scallop_height_mm,
+            enable_simultaneous_5x: defaults.enable_simultaneous_5x,
+            max_workplanes: defaults.max_workplanes,
+            max_simultaneous_moves: defaults.max_simultaneous_moves,
+        }
+    }
+}
+
+/// Output of [`StepSession::plan_mill5`].
+#[derive(Clone, Debug)]
+pub struct Mill5PlanOutput {
+    pub request: Mill5PlanRequest,
+    pub plan: Mill5ProgramPlan,
+}
+
 /// Options for [`compile_and_verify`].
 #[cfg(feature = "clearnc-compile")]
 #[derive(Clone, Debug, Default)]
@@ -92,6 +130,7 @@ pub struct CompileAndVerifyOptions {
     pub optimize_tool_changes: Option<bool>,
     pub resolution: Option<String>,
     pub mill3_post: Mill3PostOptions,
+    pub mill5_post: Mill5PostOptions,
     pub lathe_post: LathePostOptions,
     pub tool_setup: ToolSetupOptions,
     pub has_probe: Option<bool>,
@@ -243,6 +282,15 @@ impl StepSession {
 
     /// Stage 3b: Run in-memory 3-axis CNC milling planning (`milling_program::build_program` + `post_part`).
     pub fn plan_milling(&self, cfg: &MillingPlanConfig) -> Result<MillingPlanOutput> {
+        if !cfg.allow_3axis_best_effort {
+            let assessment = d2cnc_classifier::detect_five_axis_from_mfg_model(&self.model);
+            if assessment.is_five_axis {
+                return Err(StepToNcError::MillingPlan(format!(
+                    "mill3axis_unsupported_5axis_geometry: {} Re-run with --process auto or --process mill5axis.",
+                    assessment.summary
+                )));
+            }
+        }
         ensure_milling_stock_engine();
         let geom_data = self.extract_milling_geometry_data(
             &cfg.setup.material_family,
@@ -369,6 +417,40 @@ impl StepSession {
             posted,
             state: cfg.setup.state.clone(),
         })
+    }
+
+    /// Stage 3c: Run pure-Rust 5-axis (3+2 indexed + simultaneous RTCP) CAM planning directly on
+    /// `Arc<MfgPartModel>` without triggering heavy Tier-1 feature recognition.
+    pub fn plan_mill5(&self, cfg: &Mill5PlanConfig) -> Result<Mill5PlanOutput> {
+        let iso_group = match cfg.setup.material_family.to_ascii_lowercase().as_str() {
+            "steel" | "mild_steel" | "mild steel" | "carbon_steel" | "carbon steel"
+            | "alloy_steel" => Some("P".to_string()),
+            "stainless" | "stainless_steel" | "stainless steel" => Some("M".to_string()),
+            "cast_iron" | "cast iron" => Some("K".to_string()),
+            "titanium" | "inconel" | "superalloy" => Some("S".to_string()),
+            "aluminum" | "aluminium" | "brass" | "copper" | "plastic" => Some("N".to_string()),
+            _ => None,
+        };
+        let request = Mill5PlanRequest {
+            program_name: self.label.clone(),
+            material: cfg.setup.material_grade.clone(),
+            material_group: iso_group,
+            machine: cfg.setup.machine.clone(),
+            tools: cfg.setup.tools.clone(),
+            strict_owned_tools: cfg.setup.strict_owned_tools,
+            stock_form: cfg.setup.stock_form,
+            stock_allowance_mm: cfg.setup.stock_allowance_mm,
+            top_allowance_mm: cfg.setup.top_allowance_mm,
+            grip_stub_mm: cfg.setup.grip_stub_mm,
+            work_offset: cfg.setup.work_offset.clone(),
+            scallop_height_mm: cfg.scallop_height_mm,
+            enable_simultaneous_5x: cfg.enable_simultaneous_5x,
+            max_workplanes: cfg.max_workplanes,
+            max_simultaneous_moves: cfg.max_simultaneous_moves,
+        };
+        let plan = plan_mill5_part(&self.model, &request)
+            .map_err(|e| StepToNcError::Mill5Plan(e.to_string()))?;
+        Ok(Mill5PlanOutput { request, plan })
     }
 
     fn extract_milling_geometry_data(
@@ -678,6 +760,14 @@ pub fn translate_milling_to_clearnc(
         .map_err(|e| StepToNcError::Translation(e.to_string()))
 }
 
+/// Stage 4c: Translate a [`Mill5ProgramPlan`] into a typed [`Mill5ClearncPlan`].
+pub fn translate_mill5_to_clearnc(
+    plan: &Mill5ProgramPlan,
+    title: &str,
+) -> Result<Mill5ClearncPlan> {
+    translate_mill5_program(plan, title).map_err(|e| StepToNcError::Translation(e.to_string()))
+}
+
 /// Stage 5: Compile ClearNC source via embedded `clearnc` + run independent D2O safety replay.
 #[cfg(feature = "clearnc-compile")]
 pub fn compile_and_verify(source: &str, opts: &CompileAndVerifyOptions) -> ClearncCompileOutcome {
@@ -691,6 +781,7 @@ pub fn compile_and_verify(source: &str, opts: &CompileAndVerifyOptions) -> Clear
             optimize_tool_changes: opts.optimize_tool_changes,
             resolution: opts.resolution.clone(),
             mill3_post: opts.mill3_post.clone(),
+            mill5_post: opts.mill5_post.clone(),
             lathe_post: opts.lathe_post.clone(),
             tool_setup: opts.tool_setup.clone(),
             has_probe: opts.has_probe,

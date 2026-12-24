@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>De-Feature Studio — 3D CAD Stock Restoration Explorer</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2338bdf8' stroke-width='2'%3E%3Cpath d='M12 2L21 7V17L12 22L3 17V7L12 2Z'/%3E%3Ccircle cx='12' cy='12' r='2.5' fill='%23f59e0b' stroke='none'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.168.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.168.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Offline / Three.js load failure banner -->
+  <div id="offlineBanner" class="offline-banner hidden" role="alert">
+    <span class="offline-icon">⚠</span>
+    <span id="offlineMessage">Unable to load Three.js 3D viewport from CDN (check internet connectivity). Feature list and inspector remain available.</span>
+    <button id="dismissOfflineBtn" class="btn-icon-sm" title="Dismiss">&times;</button>
+  </div>
+
+  <!-- Full-window drag-and-drop overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <div class="drop-icon">
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M12 3v12m0 0l-4-4m4 4l4-4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 15v3a3 3 0 003 3h10a3 3 0 003-3v-3" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <h2>Drop STEP File to Analyze</h2>
+      <p>Supports <code>.step</code> and <code>.stp</code> B-Rep solids — automatic symmetry grouping &amp; stock restoration</p>
+    </div>
+  </div>
+
+  <!-- Top Header Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M12 22V12M12 12L21 7M12 12L3 7" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.65"/>
+            <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">DE-FEATURE STUDIO</span>
+          <span class="brand-sub">CAD → Billet Stock Explorer</span>
+        </div>
+      </div>
+
+      <div class="divider-v"></div>
+
+      <!-- Sample picker + Open STEP -->
+      <div class="loader-controls">
+        <div class="select-wrap" title="Select a bundled STEP sample">
+          <label for="sampleSelect" class="sr-only">STEP Sample</label>
+          <select id="sampleSelect" class="control-select">
+            <option value="">Loading samples…</option>
+          </select>
+        </div>
+
+        <button id="openStepBtn" class="btn btn-primary" title="Upload a local .step or .stp file">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Open STEP</span>
+        </button>
+        <input id="stepFileInput" type="file" accept=".step,.stp,.STEP,.STP" class="hidden" />
+      </div>
+
+      <div class="divider-v"></div>
+
+      <!-- Stock Form Toggle -->
+      <div class="segmented-group" role="group" aria-label="Stock Form">
+        <span class="group-label">Stock</span>
+        <div class="segmented" id="stockFormToggle">
+          <button type="button" class="seg-btn active" data-stock="auto" title="Auto-detect Cylinder vs Block stock">Auto</button>
+          <button type="button" class="seg-btn" data-stock="cylinder" title="Force cylindrical bar stock">Cylinder</button>
+          <button type="button" class="seg-btn" data-stock="block" title="Force rectangular block stock">Block</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Header Telemetry: Stock Closure Progress & Symmetry Compression -->
+    <div class="topbar-right">
+      <div class="symmetry-pill" id="symmetrySummaryPill" title="Total recognized feature instances compressed into unique canonical prototypes">
+        <span class="pill-icon">◈</span>
+        <div class="pill-body">
+          <span class="pill-label">SYMMETRY COMPRESSION</span>
+          <span class="pill-value mono" id="symmetryRatioText">—</span>
+        </div>
+      </div>
+
+      <div class="stock-meter" id="stockClosureMeter" title="Volumetric restoration from finished part to 100.0% solid stock billet">
+        <div class="stock-meter-header">
+          <span class="meter-label">STOCK CLOSURE</span>
+          <span class="meter-readout mono" id="stockMeterText">
+            <span id="partVolPct">—</span>
+            <span class="arrow">→</span>
+            <strong id="restoredVolPct">—</strong>
+            <span class="target">/ 100.0%</span>
+          </span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-part" id="meterBarPart" style="width: 0%"></div>
+          <div class="meter-bar-filled" id="meterBarFilled" style="width: 0%"></div>
+          <div class="meter-bar-active" id="meterBarActive" style="width: 0%"></div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <!-- Left Panel: Ordered Feature Timeline Stack -->
+    <aside class="panel panel-left" id="featurePanel">
+      <div class="panel-header">
+        <div class="mode-switch" id="modeToggle" role="tablist" aria-label="Sequence Mode">
+          <button type="button" class="mode-btn active" data-mode="defeature" role="tab" aria-selected="true" title="Start at finished CAD part and suppress features to restore solid stock">
+            <span class="mode-title">De-Feature</span>
+            <span class="mode-sub">Part → Stock</span>
+          </button>
+          <button type="button" class="mode-btn" data-mode="machine" role="tab" aria-selected="false" title="Start at solid stock billet and cut features to produce finished part">
+            <span class="mode-title">Machine</span>
+            <span class="mode-sub">Stock → Part</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="stack-subheader">
+        <div class="stack-stats">
+          <span class="mono" id="featureCountLabel">0 features</span>
+          <span class="dot">·</span>
+          <span id="orderHintLabel">Finest → Solid Billet</span>
+        </div>
+        <button id="stepResetStateBtn" class="btn-link" title="Jump to step 0">Reset</button>
+      </div>
+
+      <!-- Baseline Step 0 Card (Finished Part or Solid Stock depending on mode) -->
+      <div class="feature-list" id="featureList" role="list">
+        <div class="empty-state" id="emptyFeatureState">
+          <div class="spinner-sm"></div>
+          <p>Waiting for STEP analysis…</p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Panel: Interactive 3D CAD Viewport -->
+    <section class="viewport-wrap" id="viewportWrap">
+      <div id="viewportCanvasHost" class="viewport-canvas-host"></div>
+
+      <!-- Loading Overlay -->
+      <div id="loadingOverlay" class="loading-overlay hidden">
+        <div class="loading-card">
+          <div class="spinner"></div>
+          <div class="loading-text">
+            <strong id="loadingTitle">Analyzing STEP Geometry…</strong>
+            <span id="loadingSubtitle">Recognizing symmetry patterns &amp; computing volumetric delta fills</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Error Overlay -->
+      <div id="errorOverlay" class="error-overlay hidden">
+        <div class="error-card">
+          <h3>Analysis Failed</h3>
+          <p id="errorMessage">Could not analyze the selected STEP file.</p>
+          <button id="retryBtn" class="btn btn-primary">Retry</button>
+        </div>
+      </div>
+
+      <!-- Floating Top-Left HUD: Part & Step Status -->
+      <div class="hud hud-top-left" id="partHud">
+        <div class="hud-part-row">
+          <span class="hud-badge" id="stockKindBadge">STOCK</span>
+          <h1 class="hud-part-name" id="hudPartName">No part loaded</h1>
+        </div>
+        <div class="hud-meta mono" id="hudPartMeta">—</div>
+        <div class="hud-step-banner hidden" id="hudStepBanner">
+          <span class="step-pulse-dot" id="hudStepDot"></span>
+          <span class="hud-step-label" id="hudStepLabel">Step 0 — Finished CAD Part</span>
+        </div>
+      </div>
+
+      <!-- Floating Top-Right HUD: Display & Highlight Toggles -->
+      <div class="hud hud-top-right">
+        <div class="tool-group" role="group" aria-label="Display options">
+          <button type="button" class="tool-btn active" id="toggleStockGhost" title="Toggle Solid Stock Wireframe Ghost (G)">
+            <span class="tool-dot"></span>Stock Ghost
+          </button>
+          <button type="button" class="tool-btn active" id="toggleCadEdges" title="Toggle CAD Crease Edges (E)">
+            <span class="tool-dot"></span>CAD Edges
+          </button>
+          <button type="button" class="tool-btn" id="toggleColorByFeature" title="Color Part Faces by Feature Group (C)">
+            <span class="tool-dot"></span>Color by Feature
+          </button>
+          <button type="button" class="tool-btn" id="toggleXray" title="X-Ray Translucent Part (X)">
+            <span class="tool-dot"></span>X-Ray Part
+          </button>
+        </div>
+
+        <div class="tool-group" role="group" aria-label="Symmetry highlight scope">
+          <button type="button" class="tool-btn active" id="toggleHighlightScope" title="Toggle highlighting All N× Symmetric Instances vs Single Canonical Prototype (P)">
+            <span class="scope-icon">◈</span>
+            <span id="highlightScopeLabel">All N× Instances</span>
+          </button>
+        </div>
+
+        <div class="tool-group camera-group" role="group" aria-label="Camera views">
+          <button type="button" class="cam-btn" data-cam="iso" title="Isometric View">Iso</button>
+          <button type="button" class="cam-btn" data-cam="top" title="Top (+Z) View">Top</button>
+          <button type="button" class="cam-btn" data-cam="front" title="Front (-Y) View">Front</button>
+          <button type="button" class="cam-btn" data-cam="side" title="Side (+X) View">Side</button>
+          <button type="button" class="cam-btn" data-cam="reset" title="Reset Camera (R)">↺</button>
+        </div>
+      </div>
+
+      <!-- Floating Legend (Bottom-Left above timeline) -->
+      <div class="hud hud-legend" id="viewportLegend">
+        <div class="legend-item">
+          <span class="swatch swatch-part"></span>
+          <span>Finished Part</span>
+        </div>
+        <div class="legend-item">
+          <span class="swatch swatch-active" id="legendActiveSwatch"></span>
+          <span id="legendActiveLabel">Active Step Fill</span>
+        </div>
+        <div class="legend-item">
+          <span class="swatch swatch-filled"></span>
+          <span id="legendFilledLabel">Restored Billet</span>
+        </div>
+      </div>
+
+      <!-- Floating Bottom Timeline Scrubber Dock -->
+      <div class="timeline-dock" id="timelineDock">
+        <div class="timeline-controls">
+          <button type="button" class="tl-btn" id="prevStepBtn" title="Previous Step (←)" aria-label="Previous step">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+          </button>
+          <button type="button" class="tl-btn tl-btn-play" id="playPauseBtn" title="Play / Pause Sequence (Space)" aria-label="Play or pause">
+            <svg id="playIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="pauseIcon" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+          </button>
+          <button type="button" class="tl-btn" id="nextStepBtn" title="Next Step (→)" aria-label="Next step">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+          </button>
+        </div>
+
+        <div class="timeline-slider-area">
+          <div class="timeline-labels">
+            <span class="mono tl-step-counter" id="tlStepCounter">Step 0 / 0</span>
+            <span class="tl-step-name" id="tlStepName">Finished STEP Part</span>
+            <span class="mono tl-step-pct" id="tlStepPct">—</span>
+          </div>
+          <div class="slider-wrap">
+            <input type="range" id="timelineSlider" class="timeline-slider" min="0" max="0" value="0" step="1" aria-label="Feature Timeline Step" />
+            <div class="slider-ticks" id="sliderTicks"></div>
+          </div>
+        </div>
+
+        <div class="timeline-speed">
+          <select id="playSpeedSelect" class="speed-select" title="Playback speed">
+            <option value="1800">0.75×</option>
+            <option value="1200" selected>1.0×</option>
+            <option value="700">1.5×</option>
+            <option value="400">2.5×</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Panel: Feature & Symmetry Detail Inspector -->
+    <aside class="panel panel-right" id="inspectorPanel">
+      <div class="inspector-scroll">
+        <!-- Selected Feature Card -->
+        <section class="inspector-section" id="featureInspectorSection">
+          <div class="section-kicker">FEATURE INSPECTOR</div>
+          <div id="inspectorEmpty" class="inspector-empty">
+            <p>Select any feature from the timeline or click a surface in the 3D viewport to inspect its symmetry compression, ordering rationale, and volumetric delta fill.</p>
+          </div>
+
+          <div id="inspectorContent" class="hidden">
+            <div class="insp-header">
+              <div class="insp-badges">
+                <span class="step-pill mono" id="inspStepBadge">#1</span>
+                <span class="cat-badge" id="inspCategoryBadge">Category</span>
+                <span class="proc-badge" id="inspProcessBadge">3+2 Indexed</span>
+              </div>
+              <h2 class="insp-title" id="inspName">Feature Name</h2>
+              <p class="insp-desc" id="inspDesc">Ordering and manufacturing rationale.</p>
+            </div>
+
+            <!-- Symmetry Compression Card -->
+            <div class="symmetry-card" id="inspSymmetryCard">
+              <div class="sym-card-top">
+                <div class="sym-ring" id="inspSymRing" aria-hidden="true">
+                  <svg id="inspSymSvg" width="44" height="44" viewBox="0 0 44 44"></svg>
+                </div>
+                <div class="sym-card-meta">
+                  <div class="sym-title-row">
+                    <span class="sym-count mono" id="inspSymCount">1× Unique</span>
+                    <span class="sym-kind-tag" id="inspSymKind">Unique</span>
+                  </div>
+                  <div class="sym-detail mono" id="inspSymDetail">Single non-repeating feature</div>
+                </div>
+              </div>
+
+              <div class="sym-face-grid">
+                <div class="mini-metric">
+                  <span class="mm-label">Prototype Faces</span>
+                  <span class="mm-val mono" id="inspProtoFaces">—</span>
+                </div>
+                <div class="mini-metric">
+                  <span class="mm-label">Total Group Faces</span>
+                  <span class="mm-val mono" id="inspTotalFaces">—</span>
+                </div>
+                <div class="mini-metric">
+                  <span class="mm-label">Compression</span>
+                  <span class="mm-val mono" id="inspCompression">—</span>
+                </div>
+              </div>
+
+              <div class="sym-highlight-toggle" id="inspSymToggleWrap">
+                <span class="toggle-caption">CAD Face Highlight</span>
+                <div class="segmented segmented-sm" id="inspHighlightScope">
+                  <button type="button" class="seg-btn" data-scope="prototype">1× Prototype</button>
+                  <button type="button" class="seg-btn active" data-scope="all">All N× Instances</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Volume Metrics -->
+            <div class="metrics-grid">
+              <div class="metric-box">
+                <span class="mb-label">Delta Fill Volume</span>
+                <span class="mb-value mono" id="inspVolCm3">—</span>
+                <span class="mb-sub mono" id="inspVolMm3">—</span>
+              </div>
+              <div class="metric-box">
+                <span class="mb-label">Share of Removable</span>
+                <span class="mb-value mono" id="inspVolPct">—</span>
+                <span class="mb-sub" id="inspCumPct">—</span>
+              </div>
+            </div>
+
+            <!-- Action Controls -->
+            <div class="insp-actions">
+              <button type="button" class="btn btn-accent" id="isolatePulseBtn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>
+                </svg>
+                <span id="isolatePulseLabel">Isolate &amp; Pulse 3D Fill</span>
+              </button>
+              <div class="insp-actions-row">
+                <button type="button" class="btn btn-secondary" id="jumpToFeatureBtn">Jump to Step</button>
+                <button type="button" class="btn btn-secondary" id="focusFeatureBtn">Focus 3D</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Part & Stock Summary Card -->
+        <section class="inspector-section" id="partTelemetrySection">
+          <div class="section-kicker">PART &amp; BILLET TELEMETRY</div>
+          <div class="telemetry-list" id="telemetryList">
+            <div class="tel-row"><span>Stock Envelope</span><strong class="mono" id="telStockForm">—</strong></div>
+            <div class="tel-row"><span>Stock Dimensions</span><strong class="mono" id="telStockDims">—</strong></div>
+            <div class="tel-row"><span>Part Bounding Box</span><strong class="mono" id="telPartBbox">—</strong></div>
+            <div class="tel-row"><span>Finished Part Volume</span><strong class="mono" id="telPartVol">—</strong></div>
+            <div class="tel-row"><span>Raw Billet Volume</span><strong class="mono" id="telStockVol">—</strong></div>
+            <div class="tel-row"><span>Removable Stock</span><strong class="mono" id="telDeltaVol">—</strong></div>
+            <div class="tel-row"><span>Buy-to-Fly Ratio</span><strong class="mono" id="telBuyToFly">—</strong></div>
+            <div class="tel-row"><span>B-Rep Faces / Prototypes</span><strong class="mono" id="telFaces">—</strong></div>
+            <div class="tel-row"><span>Detected Symmetries</span><strong class="mono" id="telSymmetries">—</strong></div>
+            <div class="tel-row"><span>Analysis Time</span><strong class="mono" id="telElapsed">—</strong></div>
+          </div>
+        </section>
+
+        <!-- Keyboard Shortcuts hint -->
+        <section class="inspector-section shortcuts-section">
+          <div class="section-kicker">SHORTCUTS</div>
+          <div class="shortcut-grid">
+            <span><kbd>Space</kbd> Play / Pause</span>
+            <span><kbd>←</kbd><kbd>→</kbd> Step</span>
+            <span><kbd>M</kbd> Mode</span>
+            <span><kbd>G</kbd> Stock Ghost</span>
+            <span><kbd>E</kbd> Edges</span>
+            <span><kbd>X</kbd> X-Ray</span>
+            <span><kbd>C</kbd> Color Map</span>
+            <span><kbd>P</kbd> 1× / N×</span>
+            <span><kbd>R</kbd> Reset View</span>
+          </div>
+        </section>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

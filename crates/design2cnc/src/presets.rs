@@ -3,6 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use d2cnc_5axis_cam::{
+    Mill5Kinematics, Mill5MachineSpec, Mill5StockForm, Mill5ToolCribEntry, Mill5ToolKind,
+};
 use sc_py::JsonMap;
 use serde_json::{json, Map, Value};
 
@@ -37,6 +40,94 @@ pub struct MillingMachineSetup {
     pub stock_override: Option<Value>,
     pub stock_allowance_mm: Option<f64>,
     pub strict_owned_tools: bool,
+}
+
+/// Complete in-memory 5-axis machine, tool crib, and setup configuration for `d2cnc-5axis-cam`.
+#[derive(Clone, Debug)]
+pub struct Mill5MachineSetup {
+    pub machine: Mill5MachineSpec,
+    pub tools: Vec<Mill5ToolCribEntry>,
+    pub material_family: String,
+    pub material_grade: String,
+    pub controller: String,
+    pub stock_form: Mill5StockForm,
+    pub stock_allowance_mm: f64,
+    pub top_allowance_mm: f64,
+    pub grip_stub_mm: f64,
+    pub work_offset: String,
+    pub strict_owned_tools: bool,
+    pub optional_stop: bool,
+}
+
+/// Default 5-axis starter tool crib covering facing, 3+2 roughing/finishing, simultaneous
+/// ball-nose surfacing, chamfering, spot drilling, and metric twist drilling.
+pub fn default_mill5_tools() -> Vec<Mill5ToolCribEntry> {
+    struct ToolSpec {
+        pocket: u32,
+        id: &'static str,
+        kind: Mill5ToolKind,
+        dia: f64,
+        flutes: u32,
+        flute_len: f64,
+        reach: f64,
+        neck_dia: Option<f64>,
+        shank_dia: f64,
+        holder_dia: f64,
+        angle_deg: Option<f64>,
+        center_cutting: bool,
+        max_depth: Option<f64>,
+    }
+
+    let specs = [
+        ToolSpec { pocket: 1, id: "fm50", kind: Mill5ToolKind::FaceMill, dia: 50.0, flutes: 5, flute_len: 10.0, reach: 45.0, neck_dia: None, shank_dia: 22.0, holder_dia: 50.0, angle_deg: None, center_cutting: false, max_depth: None },
+        ToolSpec { pocket: 2, id: "em16", kind: Mill5ToolKind::FlatEndMill, dia: 16.0, flutes: 3, flute_len: 36.0, reach: 60.0, neck_dia: Some(15.2), shank_dia: 16.0, holder_dia: 42.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 3, id: "em12", kind: Mill5ToolKind::FlatEndMill, dia: 12.0, flutes: 3, flute_len: 30.0, reach: 55.0, neck_dia: Some(11.4), shank_dia: 12.0, holder_dia: 38.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 4, id: "em10", kind: Mill5ToolKind::FlatEndMill, dia: 10.0, flutes: 3, flute_len: 24.0, reach: 48.0, neck_dia: Some(9.4), shank_dia: 10.0, holder_dia: 34.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 5, id: "em8", kind: Mill5ToolKind::FlatEndMill, dia: 8.0, flutes: 3, flute_len: 22.0, reach: 42.0, neck_dia: Some(7.4), shank_dia: 8.0, holder_dia: 32.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 6, id: "em6", kind: Mill5ToolKind::FlatEndMill, dia: 6.0, flutes: 3, flute_len: 18.0, reach: 36.0, neck_dia: Some(5.6), shank_dia: 6.0, holder_dia: 28.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 7, id: "em4", kind: Mill5ToolKind::FlatEndMill, dia: 4.0, flutes: 3, flute_len: 12.0, reach: 26.0, neck_dia: Some(3.7), shank_dia: 4.0, holder_dia: 24.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 8, id: "bm10", kind: Mill5ToolKind::BallEndMill, dia: 10.0, flutes: 2, flute_len: 20.0, reach: 50.0, neck_dia: Some(9.4), shank_dia: 10.0, holder_dia: 34.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 9, id: "bm8", kind: Mill5ToolKind::BallEndMill, dia: 8.0, flutes: 2, flute_len: 16.0, reach: 44.0, neck_dia: Some(7.4), shank_dia: 8.0, holder_dia: 32.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 10, id: "bm6", kind: Mill5ToolKind::BallEndMill, dia: 6.0, flutes: 2, flute_len: 14.0, reach: 38.0, neck_dia: Some(5.6), shank_dia: 6.0, holder_dia: 28.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 11, id: "bm4", kind: Mill5ToolKind::BallEndMill, dia: 4.0, flutes: 2, flute_len: 10.0, reach: 28.0, neck_dia: Some(3.7), shank_dia: 4.0, holder_dia: 24.0, angle_deg: None, center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 12, id: "ch10", kind: Mill5ToolKind::ChamferMill, dia: 10.0, flutes: 4, flute_len: 10.0, reach: 32.0, neck_dia: None, shank_dia: 10.0, holder_dia: 32.0, angle_deg: Some(90.0), center_cutting: false, max_depth: None },
+        ToolSpec { pocket: 13, id: "sd8", kind: Mill5ToolKind::SpotDrill, dia: 8.0, flutes: 2, flute_len: 16.0, reach: 34.0, neck_dia: None, shank_dia: 8.0, holder_dia: 32.0, angle_deg: Some(90.0), center_cutting: true, max_depth: None },
+        ToolSpec { pocket: 14, id: "dr4", kind: Mill5ToolKind::TwistDrill, dia: 4.0, flutes: 2, flute_len: 36.0, reach: 48.0, neck_dia: None, shank_dia: 4.0, holder_dia: 24.0, angle_deg: Some(118.0), center_cutting: true, max_depth: Some(32.0) },
+        ToolSpec { pocket: 15, id: "dr5", kind: Mill5ToolKind::TwistDrill, dia: 5.0, flutes: 2, flute_len: 44.0, reach: 56.0, neck_dia: None, shank_dia: 5.0, holder_dia: 28.0, angle_deg: Some(118.0), center_cutting: true, max_depth: Some(40.0) },
+        ToolSpec { pocket: 16, id: "dr6", kind: Mill5ToolKind::TwistDrill, dia: 6.0, flutes: 2, flute_len: 50.0, reach: 64.0, neck_dia: None, shank_dia: 6.0, holder_dia: 28.0, angle_deg: Some(118.0), center_cutting: true, max_depth: Some(46.0) },
+        ToolSpec { pocket: 17, id: "dr8", kind: Mill5ToolKind::TwistDrill, dia: 8.0, flutes: 2, flute_len: 60.0, reach: 74.0, neck_dia: None, shank_dia: 8.0, holder_dia: 32.0, angle_deg: Some(118.0), center_cutting: true, max_depth: Some(56.0) },
+        ToolSpec { pocket: 18, id: "dr10", kind: Mill5ToolKind::TwistDrill, dia: 10.0, flutes: 2, flute_len: 70.0, reach: 84.0, neck_dia: None, shank_dia: 10.0, holder_dia: 34.0, angle_deg: Some(118.0), center_cutting: true, max_depth: Some(64.0) },
+        ToolSpec { pocket: 19, id: "dr12", kind: Mill5ToolKind::TwistDrill, dia: 12.0, flutes: 2, flute_len: 80.0, reach: 94.0, neck_dia: None, shank_dia: 12.0, holder_dia: 38.0, angle_deg: Some(118.0), center_cutting: true, max_depth: Some(72.0) },
+    ];
+
+    specs
+        .iter()
+        .map(|s| Mill5ToolCribEntry {
+            id: s.id.to_string(),
+            kind: s.kind,
+            diameter_mm: s.dia,
+            flutes: s.flutes,
+            flute_len_mm: s.flute_len,
+            reach_mm: s.reach,
+            shank_dia_mm: Some(s.shank_dia),
+            neck_dia_mm: s.neck_dia,
+            neck_len_mm: s.neck_dia.map(|_| s.reach),
+            holder_dia_mm: Some(s.holder_dia),
+            holder_len_mm: Some(42.0),
+            gauge_len_mm: Some(s.reach + 48.0),
+            corner_rad_mm: None,
+            angle_deg: s.angle_deg,
+            center_cutting: s.center_cutting,
+            max_depth_mm: s.max_depth,
+            material: "carbide".to_string(),
+            coolant_type: "flood".to_string(),
+            pocket: Some(s.pocket),
+            h_offset: Some(s.pocket),
+            d_offset: Some(s.pocket),
+            catalog_id: None,
+            owned: true,
+        })
+        .collect()
 }
 
 fn cutting_data_for_material(family: &str) -> Value {
@@ -1686,6 +1777,479 @@ pub fn build_lathe_request(overrides: &PresetOverrides<'_>) -> JsonMap<String, V
     }
 
     req.as_object().cloned().unwrap_or_default()
+}
+
+fn parse_mill5_tool_kind(raw: &str) -> Mill5ToolKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "face_mill" | "face" | "shell_mill" => Mill5ToolKind::FaceMill,
+        "bull_nose" | "bull_nose_end_mill" | "corner_radius_end_mill" => {
+            Mill5ToolKind::BullNoseEndMill
+        }
+        "ball_end_mill" | "ball_endmill" | "ball_nose" | "ball_nose_end_mill" => {
+            Mill5ToolKind::BallEndMill
+        }
+        "chamfer_mill" | "chamfer" => Mill5ToolKind::ChamferMill,
+        "spot_drill" | "spot" => Mill5ToolKind::SpotDrill,
+        "center_drill" => Mill5ToolKind::CenterDrill,
+        "twist_drill" | "drill" | "drill_bit" | "carbide_drill" | "hss_drill" => {
+            Mill5ToolKind::TwistDrill
+        }
+        "reamer" => Mill5ToolKind::Reamer,
+        "bore_head" | "boring_head" => Mill5ToolKind::BoreHead,
+        "rigid_tap" | "tap" => Mill5ToolKind::RigidTap,
+        "thread_mill" => Mill5ToolKind::ThreadMill,
+        _ => Mill5ToolKind::FlatEndMill,
+    }
+}
+
+fn parse_mill5_tool_value(raw: &Value, idx: usize) -> Option<Mill5ToolCribEntry> {
+    if let Ok(mut entry) = serde_json::from_value::<Mill5ToolCribEntry>(raw.clone()) {
+        if entry.diameter_mm.is_finite() && entry.diameter_mm > 0.0 {
+            if entry.pocket.is_none() {
+                entry.pocket = Some((idx + 1) as u32);
+            }
+            if entry.h_offset.is_none() {
+                entry.h_offset = entry.pocket;
+            }
+            if entry.d_offset.is_none() {
+                entry.d_offset = entry.pocket;
+            }
+            return Some(entry);
+        }
+    }
+    let obj = raw.as_object()?;
+    let dia = obj
+        .get("diameter_mm")
+        .or_else(|| obj.get("dia_mm"))
+        .or_else(|| obj.get("dia"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let raw_kind = obj
+        .get("kind")
+        .or_else(|| obj.get("category"))
+        .or_else(|| obj.get("tool_type"))
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("flat_end_mill");
+    let kind = parse_mill5_tool_kind(raw_kind);
+    let pocket = obj
+        .get("pocket")
+        .or_else(|| obj.get("tool_number"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .unwrap_or((idx + 1) as u32);
+    let h_offset = obj
+        .get("h_offset")
+        .or_else(|| obj.get("length_offset_number"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .unwrap_or(pocket);
+    let d_offset = obj
+        .get("d_offset")
+        .or_else(|| obj.get("diameter_offset_number"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .unwrap_or(pocket);
+    let id = obj
+        .get("id")
+        .or_else(|| obj.get("assembly_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("t{pocket:02}"));
+    let flute_len = obj
+        .get("flute_len_mm")
+        .or_else(|| obj.get("flute_length_mm"))
+        .or_else(|| obj.get("flute_mm"))
+        .or_else(|| obj.get("flute_len"))
+        .or_else(|| obj.get("length_of_cut_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or((dia * 2.5).max(10.0));
+    let reach = obj
+        .get("reach_mm")
+        .or_else(|| obj.get("usable_length_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(flute_len + 12.0)
+        .max(flute_len);
+    let shank_dia = obj
+        .get("shank_dia_mm")
+        .or_else(|| obj.get("shank_diameter_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(dia);
+    let holder_dia = obj
+        .get("holder_dia_mm")
+        .or_else(|| obj.get("holder_diameter_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| holder_dia_for_shank(shank_dia).max(dia + 12.0));
+    let flutes = obj
+        .get("flutes")
+        .or_else(|| obj.get("num_flutes"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .unwrap_or(if matches!(kind, Mill5ToolKind::BallEndMill | Mill5ToolKind::TwistDrill | Mill5ToolKind::SpotDrill) { 2 } else { 3 });
+    let angle_deg = obj
+        .get("angle_deg")
+        .or_else(|| obj.get("tip_angle_deg"))
+        .or_else(|| obj.get("point_angle_deg"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or(match kind {
+            Mill5ToolKind::SpotDrill | Mill5ToolKind::ChamferMill => Some(90.0),
+            Mill5ToolKind::TwistDrill => Some(118.0),
+            _ => None,
+        });
+    let material = obj
+        .get("material")
+        .or_else(|| obj.get("tool_material"))
+        .and_then(Value::as_str)
+        .unwrap_or("carbide")
+        .to_string();
+    let coolant_type = obj
+        .get("coolant_type")
+        .and_then(Value::as_str)
+        .unwrap_or("flood")
+        .to_string();
+
+    Some(Mill5ToolCribEntry {
+        id,
+        kind,
+        diameter_mm: dia,
+        flutes,
+        flute_len_mm: flute_len,
+        reach_mm: reach,
+        shank_dia_mm: Some(shank_dia),
+        neck_dia_mm: obj
+            .get("neck_dia_mm")
+            .or_else(|| obj.get("neck_diameter_mm"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        neck_len_mm: obj
+            .get("neck_len_mm")
+            .or_else(|| obj.get("neck_length_mm"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        holder_dia_mm: Some(holder_dia),
+        holder_len_mm: obj
+            .get("holder_len_mm")
+            .or_else(|| obj.get("holder_length_mm"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or(Some(42.0)),
+        gauge_len_mm: obj
+            .get("gauge_len_mm")
+            .or_else(|| obj.get("measured_length_mm"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or(Some(reach + 48.0)),
+        corner_rad_mm: obj
+            .get("corner_rad_mm")
+            .or_else(|| obj.get("corner_radius_mm"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        angle_deg,
+        center_cutting: obj
+            .get("center_cutting")
+            .and_then(Value::as_bool)
+            .unwrap_or(!matches!(kind, Mill5ToolKind::FaceMill | Mill5ToolKind::ChamferMill)),
+        max_depth_mm: obj
+            .get("max_depth_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        material,
+        coolant_type,
+        pocket: Some(pocket),
+        h_offset: Some(h_offset),
+        d_offset: Some(d_offset),
+        catalog_id: obj
+            .get("catalog_id")
+            .or_else(|| obj.get("catalogue_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        owned: obj.get("owned").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
+fn parse_angle_pair(val: &Value) -> Option<[f64; 2]> {
+    let arr = val.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let a = arr[0].as_f64()?;
+    let b = arr[1].as_f64()?;
+    if a.is_finite() && b.is_finite() {
+        Some([a, b])
+    } else {
+        None
+    }
+}
+
+/// Build a complete 5-axis machine setup backed by ClearNC's 15 built-in `mill_5axis` profiles
+/// (`clearnc::resolve_machine`, default `"fanuc_5axis"`), preserving exact kinematics, rotary
+/// limits, linear travels, spindle RPM, and `remap_rotary_to_limits` flags.
+pub fn build_mill5_setup(overrides: &PresetOverrides<'_>) -> Mill5MachineSetup {
+    let material_family = overrides
+        .material_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("aluminum")
+        .to_string();
+    let material_grade = overrides
+        .material_grade
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(match material_family.to_ascii_lowercase().as_str() {
+            "steel" | "mild_steel" | "mild steel" | "carbon_steel" | "carbon steel" => "EN8",
+            "stainless" | "stainless_steel" | "stainless steel" => "SS304",
+            "brass" => "C36000",
+            "titanium" => "Ti-6Al-4V",
+            _ => "AL6061-T6",
+        })
+        .to_string();
+
+    let controller = overrides
+        .controller
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            overrides
+                .machine_profile
+                .and_then(|m| m.get("controller").or_else(|| m.get("nc_dialect")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("fanuc_5axis")
+        .to_string();
+
+    let resolved_profile = clearnc::resolve_machine(&controller)
+        .filter(|m| m.flavor.eq_ignore_ascii_case("mill_5axis"))
+        .or_else(|| clearnc::resolve_machine("fanuc_5axis"));
+
+    let mut machine = if let Some(prof) = resolved_profile {
+        let kin = Mill5Kinematics::from_str_lossy(&prof.kinematics.archetype)
+            .unwrap_or(Mill5Kinematics::TrunnionAc);
+        let a_limits = prof.kinematics.a_limits_deg.unwrap_or(if kin.uses_b_axis() {
+            [0.0, 0.0]
+        } else {
+            [-120.0, 30.0]
+        });
+        let b_limits = prof.kinematics.b_limits_deg.unwrap_or(if kin.uses_b_axis() {
+            [-35.0, 120.0]
+        } else {
+            [0.0, 0.0]
+        });
+        let c_limits = prof.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
+        let travels = [
+            if prof.kinematics.x_travel_mm.is_finite() && prof.kinematics.x_travel_mm > 0.0 {
+                prof.kinematics.x_travel_mm
+            } else {
+                650.0
+            },
+            if prof.kinematics.y_travel_mm.is_finite() && prof.kinematics.y_travel_mm > 0.0 {
+                prof.kinematics.y_travel_mm
+            } else {
+                500.0
+            },
+            if prof.kinematics.z_travel_mm.is_finite() && prof.kinematics.z_travel_mm > 0.0 {
+                prof.kinematics.z_travel_mm
+            } else {
+                450.0
+            },
+        ];
+        let max_rpm = if prof.kinematics.max_spindle_rpm > 0 {
+            prof.kinematics.max_spindle_rpm as f64
+        } else {
+            15_000.0
+        };
+        Mill5MachineSpec {
+            controller: controller.clone(),
+            kinematics: kin,
+            a_limits_deg: a_limits,
+            b_limits_deg: b_limits,
+            c_limits_deg: c_limits,
+            travels_mm: travels,
+            max_rpm,
+            max_feed_mm_min: 8_000.0,
+            spindle_power_kw: 15.0,
+            base_rpm: Some(1500.0),
+            max_torque_nm: Some(95.0),
+            trunnion_dia_mm: Some(500.0),
+            remap_rotary_to_limits: prof.options.remap_rotary_to_limits,
+        }
+    } else {
+        Mill5MachineSpec {
+            controller: controller.clone(),
+            ..Mill5MachineSpec::default()
+        }
+    };
+
+    if let Some(mp) = overrides.machine_profile.and_then(Value::as_object) {
+        if let Some(kin_str) = mp.get("kinematics").and_then(Value::as_str) {
+            if let Some(kin) = Mill5Kinematics::from_str_lossy(kin_str) {
+                machine.kinematics = kin;
+            }
+        }
+        if let Some(al) = mp
+            .get("a_limits_deg")
+            .or_else(|| mp.get("a_limits"))
+            .and_then(parse_angle_pair)
+        {
+            machine.a_limits_deg = al;
+        }
+        if let Some(bl) = mp
+            .get("b_limits_deg")
+            .or_else(|| mp.get("b_limits"))
+            .and_then(parse_angle_pair)
+        {
+            machine.b_limits_deg = bl;
+        }
+        if let Some(cl) = mp
+            .get("c_limits_deg")
+            .or_else(|| mp.get("c_limits"))
+            .and_then(parse_angle_pair)
+        {
+            machine.c_limits_deg = cl;
+        }
+        if let Some(arr) = mp.get("travels_mm").and_then(Value::as_array) {
+            if arr.len() == 3 {
+                if let (Some(x), Some(y), Some(z)) =
+                    (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                {
+                    if x > 0.0 && y > 0.0 && z > 0.0 {
+                        machine.travels_mm = [x, y, z];
+                    }
+                }
+            }
+        } else if let Some(tr) = mp.get("travels").and_then(Value::as_object) {
+            let x = tr.get("x").and_then(Value::as_f64).unwrap_or(machine.travels_mm[0]);
+            let y = tr.get("y").and_then(Value::as_f64).unwrap_or(machine.travels_mm[1]);
+            let z = tr.get("z").and_then(Value::as_f64).unwrap_or(machine.travels_mm[2]);
+            if x > 0.0 && y > 0.0 && z > 0.0 {
+                machine.travels_mm = [x, y, z];
+            }
+        }
+        if let Some(rpm) = mp
+            .get("max_rpm")
+            .or_else(|| mp.get("maximum_spindle_speed_rpm"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            machine.max_rpm = rpm;
+        }
+        if let Some(feed) = mp
+            .get("max_feed_mm_min")
+            .or_else(|| mp.get("max_cutting_feed_mm_min"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            machine.max_feed_mm_min = feed;
+        }
+        if let Some(kw) = mp
+            .get("spindle_power_kw")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            machine.spindle_power_kw = kw;
+        }
+        if let Some(brpm) = mp
+            .get("base_rpm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            machine.base_rpm = Some(brpm);
+        }
+        if let Some(tq) = mp
+            .get("max_torque_nm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            machine.max_torque_nm = Some(tq);
+        }
+        if let Some(td) = mp
+            .get("trunnion_dia_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            machine.trunnion_dia_mm = Some(td);
+        }
+        if let Some(remap) = mp.get("remap_rotary_to_limits").and_then(Value::as_bool) {
+            machine.remap_rotary_to_limits = remap;
+        }
+    }
+
+    let tools: Vec<Mill5ToolCribEntry> = match overrides.tools {
+        Some(list) if !list.is_empty() => {
+            let parsed: Vec<Mill5ToolCribEntry> = list
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| parse_mill5_tool_value(v, i))
+                .collect();
+            if parsed.is_empty() {
+                default_mill5_tools()
+            } else {
+                parsed
+            }
+        }
+        _ => default_mill5_tools(),
+    };
+
+    let stock_form = overrides
+        .stock_override
+        .and_then(|s| s.get("form").or_else(|| s.get("shape")))
+        .and_then(Value::as_str)
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "block" => Mill5StockForm::Block,
+            "dovetail_block" | "dovetail" => Mill5StockForm::DovetailBlock,
+            "cylinder" | "round" | "round_bar" => Mill5StockForm::Cylinder,
+            "tube" => Mill5StockForm::Tube,
+            _ => Mill5StockForm::Auto,
+        })
+        .unwrap_or(Mill5StockForm::Auto);
+
+    let stock_allowance_mm = overrides
+        .stock_allowance_mm
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(2.0);
+
+    let work_offset = overrides
+        .workholding
+        .and_then(|w| w.get("work_offset"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("G54")
+        .to_string();
+
+    let grip_stub_mm = overrides
+        .workholding
+        .and_then(|w| {
+            w.get("grip_stub_mm")
+                .or_else(|| w.get("grip_mm"))
+                .or_else(|| w.get("jaw_grip_height_mm"))
+        })
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 6.0)
+        .unwrap_or(12.0);
+
+    Mill5MachineSetup {
+        machine,
+        tools,
+        material_family,
+        material_grade,
+        controller,
+        stock_form,
+        stock_allowance_mm,
+        top_allowance_mm: 1.0,
+        grip_stub_mm,
+        work_offset,
+        strict_owned_tools: overrides.strict_owned_tools,
+        optional_stop: overrides.optional_stop,
+    }
 }
 
 #[cfg(test)]

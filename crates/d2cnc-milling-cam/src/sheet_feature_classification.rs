@@ -37,58 +37,228 @@ fn floats_of(a: &Value, key: &str) -> Option<Vec<f64>> {
     items.iter().map(|value| py_float(value).ok()).collect()
 }
 
+/// Read up to 3 numeric entries from `a[key]` onto the stack without cloning the parent map.
+fn floats_3_of(a: &Value, key: &str) -> Option<[f64; 3]> {
+    let items = as_dict(a)?.get(key)?;
+    match items {
+        Value::Array(arr) if arr.len() == 3 => Some([
+            py_float(&arr[0]).ok()?,
+            py_float(&arr[1]).ok()?,
+            py_float(&arr[2]).ok()?,
+        ]),
+        _ => {
+            let v = floats_of(a, key)?;
+            if v.len() == 3 {
+                Some([v[0], v[1], v[2]])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Read sorted `(lo, hi)` axial range from `a["axial_range_mm"]` without cloning `a`.
+/// Preserves the exact `IndexError` when the array has fewer than two elements.
+fn sorted_axial_pair(a: &Value) -> Option<ScResult<(f64, f64)>> {
+    let raw = floats_of(a, "axial_range_mm")?;
+    if raw.len() < 2 {
+        return Some(Err(ScError::index_error("list index out of range")));
+    }
+    let mut vals = raw;
+    vals.sort_by(|x, y| PyFloat(*x).cmp(&PyFloat(*y)));
+    Some(Ok((vals[0], vals[1])))
+}
+
 // py: backend/app/services/sheet_feature_classification.py::_coaxial_overlap @ 8b29dbcb2754
 /// Both faces lie on one cylinder: same radius, same axis line, and overlapping axial ranges.
 pub fn _coaxial_overlap(first: &Value, second: &Value) -> ScResult<bool> {
-    let geometry = |face: &Value| -> Value {
-        let value = get(face, "analytic_geometry");
-        if truthy(value) {
-            value.clone()
-        } else {
-            json!({})
-        }
-    };
-    let (a, b) = (geometry(first), geometry(second));
-    let radius = |g: &Value| -> Option<f64> { as_dict(g).and_then(|map| map.get("radius_mm")).and_then(|v| py_float(v).ok()) };
-    let parsed = (|| -> Option<_> {
-        let radius_a = radius(&a)?;
-        let radius_b = radius(&b)?;
-        let direction = floats_of(&a, "axis_direction")?;
-        let other_direction = floats_of(&b, "axis_direction")?;
-        let origin = floats_of(&a, "axis_origin_mm")?;
-        let other_origin = floats_of(&b, "axis_origin_mm")?;
-        let range_a = py_sorted_by_key(floats_of(&a, "axial_range_mm")?, |v| PyFloat(*v), false);
-        let range_b = py_sorted_by_key(floats_of(&b, "axial_range_mm")?, |v| PyFloat(*v), false);
-        Some((radius_a, radius_b, direction, other_direction, origin, other_origin, range_a, range_b))
-    })();
-    let Some((radius_a, radius_b, direction, other_direction, origin, other_origin, range_a, range_b)) = parsed else {
-        return Ok(false);
-    };
-    if (radius_a - radius_b).abs() > 0.01 || direction.len() != 3 || other_direction.len() != 3 {
+    let a = get(first, "analytic_geometry");
+    let b = get(second, "analytic_geometry");
+    if !truthy(a) || !truthy(b) {
         return Ok(false);
     }
-    let dot: f64 = direction.iter().zip(other_direction.iter()).fold(0.0, |sum, (x, y)| sum + x * y);
+    let radius = |g: &Value| -> Option<f64> {
+        as_dict(g)
+            .and_then(|map| map.get("radius_mm"))
+            .and_then(|v| py_float(v).ok())
+    };
+    let (Some(radius_a), Some(radius_b)) = (radius(a), radius(b)) else {
+        return Ok(false);
+    };
+    if (radius_a - radius_b).abs() > 0.01 {
+        return Ok(false);
+    }
+    let (Some(direction), Some(other_direction)) =
+        (floats_3_of(a, "axis_direction"), floats_3_of(b, "axis_direction"))
+    else {
+        return Ok(false);
+    };
+    let dot = direction[0] * other_direction[0]
+        + direction[1] * other_direction[1]
+        + direction[2] * other_direction[2];
     if dot.abs() < 0.999 {
         return Ok(false);
     }
-    let offset: Vec<f64> = other_origin.iter().zip(origin.iter()).map(|(other, own)| other - own).collect();
-    let along: f64 = offset.iter().zip(direction.iter()).fold(0.0, |sum, (x, y)| sum + x * y);
-    let off_axis: f64 = offset
-        .iter()
-        .zip(direction.iter())
-        .fold(0.0, |sum, (value, axis)| {
-            let d = value - along * axis;
-            sum + d * d
-        });
+    let (Some(origin), Some(other_origin)) =
+        (floats_3_of(a, "axis_origin_mm"), floats_3_of(b, "axis_origin_mm"))
+    else {
+        return Ok(false);
+    };
+    let offset = [
+        other_origin[0] - origin[0],
+        other_origin[1] - origin[1],
+        other_origin[2] - origin[2],
+    ];
+    let along = offset[0] * direction[0] + offset[1] * direction[1] + offset[2] * direction[2];
+    let off_axis = (offset[0] - along * direction[0]).powi(2)
+        + (offset[1] - along * direction[1]).powi(2)
+        + (offset[2] - along * direction[2]).powi(2);
     if off_axis > 0.01 * 0.01 {
         return Ok(false);
     }
-    let index = |range: &[f64], at: usize| -> ScResult<f64> {
-        range.get(at).copied().ok_or_else(|| ScError::index_error("list index out of range"))
+    let Some(range_a) = sorted_axial_pair(a) else {
+        return Ok(false);
     };
-    let (a0, a1, b0, b1) = (index(&range_a, 0)?, index(&range_a, 1)?, index(&range_b, 0)?, index(&range_b, 1)?);
+    let Some(range_b) = sorted_axial_pair(b) else {
+        return Ok(false);
+    };
+    let (a0, a1) = range_a?;
+    let (b0, b1) = range_b?;
     let overlap = py_min2(a1, b1) - py_max2(a0, b0);
     Ok(overlap >= 0.5 * py_min2(a1 - a0, b1 - b0) - 0.01)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CylBucketKey {
+    rad_bin: i64,
+    dir_bins: [i64; 3],
+}
+
+fn cyl_bucket_key(radius: f64, dir: [f64; 3]) -> Option<CylBucketKey> {
+    if !radius.is_finite() || !dir.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Radius tolerance is 0.01 mm; 0.05 mm bins + +/-1 neighbor lookup guarantees zero misses.
+    // Axis parallel check is |dot| >= 0.999 (<= 0.045 per coord); 0.2 bins on |dir| + +/-1 guarantees zero misses.
+    let rad_bin = (radius / 0.05).floor() as i64;
+    let dir_bins = [
+        (dir[0].abs() * 5.0).floor() as i64,
+        (dir[1].abs() * 5.0).floor() as i64,
+        (dir[2].abs() * 5.0).floor() as i64,
+    ];
+    Some(CylBucketKey { rad_bin, dir_bins })
+}
+
+struct InternalCylEntry<'a> {
+    face: &'a Value,
+    radius: f64,
+    dir: [f64; 3],
+}
+
+struct InternalCylinderIndex<'a> {
+    buckets: std::collections::HashMap<CylBucketKey, Vec<InternalCylEntry<'a>>>,
+}
+
+impl<'a> InternalCylinderIndex<'a> {
+    fn build(faces: &'a [Value]) -> Self {
+        let mut buckets: std::collections::HashMap<CylBucketKey, Vec<InternalCylEntry<'a>>> =
+            std::collections::HashMap::new();
+        for face in faces {
+            if !is_dict(face)
+                || get_str(face, "type") != Some("cylinder")
+                || get_str(face, "material_side") != Some("internal")
+            {
+                continue;
+            }
+            let ag = get(face, "analytic_geometry");
+            if !truthy(ag) {
+                continue;
+            }
+            let Some(radius) = as_dict(ag)
+                .and_then(|m| m.get("radius_mm"))
+                .and_then(|v| py_float(v).ok())
+            else {
+                continue;
+            };
+            let Some(dir) = floats_3_of(ag, "axis_direction") else {
+                continue;
+            };
+            let Some(key) = cyl_bucket_key(radius, dir) else {
+                continue;
+            };
+            buckets.entry(key).or_default().push(InternalCylEntry { face, radius, dir });
+        }
+        Self { buckets }
+    }
+
+    fn closed_faces(&self, face: &Value) -> ScResult<Option<Vec<Value>>> {
+        if !truthy(face)
+            || get_str(face, "type") != Some("cylinder")
+            || get_str(face, "material_side") != Some("internal")
+        {
+            return Ok(None);
+        }
+        let ag = get(face, "analytic_geometry");
+        let Some(radius) = as_dict(ag)
+            .and_then(|m| m.get("radius_mm"))
+            .and_then(|v| py_float(v).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(dir) = floats_3_of(ag, "axis_direction") else {
+            return Ok(None);
+        };
+        let Some(base_key) = cyl_bucket_key(radius, dir) else {
+            return Ok(None);
+        };
+
+        let mut members: Vec<Value> = vec![face.clone()];
+        let face_id = get(face, "id");
+        for dr in -1..=1 {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let key = CylBucketKey {
+                            rad_bin: base_key.rad_bin + dr,
+                            dir_bins: [
+                                base_key.dir_bins[0] + dx,
+                                base_key.dir_bins[1] + dy,
+                                base_key.dir_bins[2] + dz,
+                            ],
+                        };
+                        let Some(entries) = self.buckets.get(&key) else {
+                            continue;
+                        };
+                        for entry in entries {
+                            let other = entry.face;
+                            if std::ptr::eq(other, face)
+                                || (entry.radius - radius).abs() > 0.01
+                                || (entry.dir[0] * dir[0]
+                                    + entry.dir[1] * dir[1]
+                                    + entry.dir[2] * dir[2])
+                                    .abs()
+                                    < 0.999
+                                || py_eq(get(other, "id"), face_id)
+                            {
+                                continue;
+                            }
+                            if _coaxial_overlap(face, other)? {
+                                members.push(other.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let span = members.iter().fold(0.0, |sum, item| {
+            sum + _number(get(item, "angular_span_deg")).unwrap_or(0.0)
+        });
+        Ok(if members.len() > 1 && span >= FULL_CYLINDER_MIN_SPAN_DEG {
+            Some(members)
+        } else {
+            None
+        })
+    }
 }
 
 // py: backend/app/services/sheet_feature_classification.py::closed_cylinder_faces @ 8846120048db
@@ -100,6 +270,11 @@ pub fn closed_cylinder_faces(face: &Value, faces: &[Value]) -> ScResult<Option<V
     if !truthy(face) || get_str(face, "type") != Some("cylinder") || get_str(face, "material_side") != Some("internal") {
         return Ok(None);
     }
+    let ag = get(face, "analytic_geometry");
+    let face_rad = as_dict(ag)
+        .and_then(|m| m.get("radius_mm"))
+        .and_then(|v| py_float(v).ok());
+    let face_dir = floats_3_of(ag, "axis_direction");
     let mut members: Vec<Value> = vec![face.clone()];
     for other in faces {
         if std::ptr::eq(other, face)
@@ -109,6 +284,22 @@ pub fn closed_cylinder_faces(face: &Value, faces: &[Value]) -> ScResult<Option<V
             || py_eq(get(other, "id"), get(face, "id"))
         {
             continue;
+        }
+        if let (Some(fr), Some(fd)) = (face_rad, face_dir) {
+            let oag = get(other, "analytic_geometry");
+            let orad = as_dict(oag)
+                .and_then(|m| m.get("radius_mm"))
+                .and_then(|v| py_float(v).ok());
+            if let Some(orad) = orad {
+                if (orad - fr).abs() > 0.01 {
+                    continue;
+                }
+            }
+            if let Some(od) = floats_3_of(oag, "axis_direction") {
+                if (od[0] * fd[0] + od[1] * fd[1] + od[2] * fd[2]).abs() < 0.999 {
+                    continue;
+                }
+            }
         }
         if _coaxial_overlap(face, other)? {
             members.push(other.clone());
@@ -304,6 +495,15 @@ pub fn absorb_coaxial_cross_hole_stubs(holes: &mut [Value], faces: &[Value]) {
         return;
     }
 
+    // Bucket `hole_geoms` by quantized (radius_mm, |axis_dir|) to avoid O(F * H^2) scans.
+    let mut hole_buckets: std::collections::HashMap<CylBucketKey, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, hg) in hole_geoms.iter().enumerate() {
+        if let Some(key) = cyl_bucket_key(hg.radius, hg.axis) {
+            hole_buckets.entry(key).or_default().push(idx);
+        }
+    }
+
     let mut additions: IndexMap<usize, Vec<String>> = IndexMap::new();
     for face in faces {
         if !is_dict(face)
@@ -326,88 +526,111 @@ pub fn absorb_coaxial_cross_hole_stubs(holes: &mut [Value], faces: &[Value]) {
         else {
             continue;
         };
+        let Some(base_key) = cyl_bucket_key(f_rad, f_axis) else {
+            continue;
+        };
 
         let mut matched_idx: Option<usize> = None;
-        for hg in &hole_geoms {
-            if (f_rad - hg.radius).abs() > 0.02 {
-                continue;
-            }
-            let dot = f_axis[0] * hg.axis[0] + f_axis[1] * hg.axis[1] + f_axis[2] * hg.axis[2];
-            if dot.abs() < 0.999 {
-                continue;
-            }
-            let diff = [
-                f_orig[0] - hg.origin[0],
-                f_orig[1] - hg.origin[1],
-                f_orig[2] - hg.origin[2],
-            ];
-            let shift = diff[0] * hg.axis[0] + diff[1] * hg.axis[1] + diff[2] * hg.axis[2];
-            let off_sq = (diff[0] - shift * hg.axis[0]).powi(2)
-                + (diff[1] - shift * hg.axis[1]).powi(2)
-                + (diff[2] - shift * hg.axis[2]).powi(2);
-            if off_sq > 0.02 * 0.02 {
-                continue;
-            }
-            let (f_lo, f_hi) = if dot >= 0.0 {
-                (shift + f_lo_local, shift + f_hi_local)
-            } else {
-                (shift - f_hi_local, shift - f_lo_local)
-            };
-            let gap = (f_lo - hg.t_hi).max(hg.t_lo - f_hi).max(0.0);
-            let stub_len = (f_hi - f_lo).max(0.0);
-            let contiguous = gap <= 0.05 && stub_len <= (4.0 * hg.radius).max(2.0);
-            let cross_gap = gap <= 3.0 * hg.radius && stub_len <= (4.0 * hg.radius).max(2.0);
-            if !contiguous && !cross_gap {
-                continue;
-            }
+        'bucket_search: for dr in -1..=1 {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let key = CylBucketKey {
+                            rad_bin: base_key.rad_bin + dr,
+                            dir_bins: [
+                                base_key.dir_bins[0] + dx,
+                                base_key.dir_bins[1] + dy,
+                                base_key.dir_bins[2] + dz,
+                            ],
+                        };
+                        let Some(hg_indices) = hole_buckets.get(&key) else {
+                            continue;
+                        };
+                        for &hg_idx in hg_indices {
+                            let hg = &hole_geoms[hg_idx];
+                            if (f_rad - hg.radius).abs() > 0.02 {
+                                continue;
+                            }
+                            let dot = f_axis[0] * hg.axis[0] + f_axis[1] * hg.axis[1] + f_axis[2] * hg.axis[2];
+                            if dot.abs() < 0.999 {
+                                continue;
+                            }
+                            let diff = [
+                                f_orig[0] - hg.origin[0],
+                                f_orig[1] - hg.origin[1],
+                                f_orig[2] - hg.origin[2],
+                            ];
+                            let shift = diff[0] * hg.axis[0] + diff[1] * hg.axis[1] + diff[2] * hg.axis[2];
+                            let off_sq = (diff[0] - shift * hg.axis[0]).powi(2)
+                                + (diff[1] - shift * hg.axis[1]).powi(2)
+                                + (diff[2] - shift * hg.axis[2]).powi(2);
+                            if off_sq > 0.02 * 0.02 {
+                                continue;
+                            }
+                            let (f_lo, f_hi) = if dot >= 0.0 {
+                                (shift + f_lo_local, shift + f_hi_local)
+                            } else {
+                                (shift - f_hi_local, shift - f_lo_local)
+                            };
+                            let gap = (f_lo - hg.t_hi).max(hg.t_lo - f_hi).max(0.0);
+                            let stub_len = (f_hi - f_lo).max(0.0);
+                            let contiguous = gap <= 0.05 && stub_len <= (4.0 * hg.radius).max(2.0);
+                            let cross_gap = gap <= 3.0 * hg.radius && stub_len <= (4.0 * hg.radius).max(2.0);
+                            if !contiguous && !cross_gap {
+                                continue;
+                            }
 
-            // Confirm another non-parallel accepted hole intersects `hg`'s axis right at this junction.
-            let t_near_h = if f_lo >= hg.t_hi {
-                hg.t_hi
-            } else if f_hi <= hg.t_lo {
-                hg.t_lo
-            } else {
-                0.5 * (f_lo + f_hi)
-            };
-            let t_probes = [f_lo, f_hi, 0.5 * (f_lo + f_hi), t_near_h];
-            let has_cross_hole = hole_geoms.iter().any(|other| {
-                if other.hole_idx == hg.hole_idx {
-                    return false;
-                }
-                let odot = other.axis[0] * hg.axis[0]
-                    + other.axis[1] * hg.axis[1]
-                    + other.axis[2] * hg.axis[2];
-                if odot.abs() >= 0.9 {
-                    return false;
-                }
-                let radial_tol = hg.radius + other.radius + 0.15;
-                let axial_tol = hg.radius + 0.15;
-                t_probes.iter().any(|&tp| {
-                    let pt = [
-                        hg.origin[0] + tp * hg.axis[0],
-                        hg.origin[1] + tp * hg.axis[1],
-                        hg.origin[2] + tp * hg.axis[2],
-                    ];
-                    let rel = [
-                        pt[0] - other.origin[0],
-                        pt[1] - other.origin[1],
-                        pt[2] - other.origin[2],
-                    ];
-                    let along = rel[0] * other.axis[0]
-                        + rel[1] * other.axis[1]
-                        + rel[2] * other.axis[2];
-                    if along < other.t_lo - axial_tol || along > other.t_hi + axial_tol {
-                        return false;
+                            // Confirm another non-parallel accepted hole intersects `hg`'s axis right at this junction.
+                            let t_near_h = if f_lo >= hg.t_hi {
+                                hg.t_hi
+                            } else if f_hi <= hg.t_lo {
+                                hg.t_lo
+                            } else {
+                                0.5 * (f_lo + f_hi)
+                            };
+                            let t_probes = [f_lo, f_hi, 0.5 * (f_lo + f_hi), t_near_h];
+                            let has_cross_hole = hole_geoms.iter().any(|other| {
+                                if other.hole_idx == hg.hole_idx {
+                                    return false;
+                                }
+                                let odot = other.axis[0] * hg.axis[0]
+                                    + other.axis[1] * hg.axis[1]
+                                    + other.axis[2] * hg.axis[2];
+                                if odot.abs() >= 0.9 {
+                                    return false;
+                                }
+                                let radial_tol = hg.radius + other.radius + 0.15;
+                                let axial_tol = hg.radius + 0.15;
+                                t_probes.iter().any(|&tp| {
+                                    let pt = [
+                                        hg.origin[0] + tp * hg.axis[0],
+                                        hg.origin[1] + tp * hg.axis[1],
+                                        hg.origin[2] + tp * hg.axis[2],
+                                    ];
+                                    let rel = [
+                                        pt[0] - other.origin[0],
+                                        pt[1] - other.origin[1],
+                                        pt[2] - other.origin[2],
+                                    ];
+                                    let along = rel[0] * other.axis[0]
+                                        + rel[1] * other.axis[1]
+                                        + rel[2] * other.axis[2];
+                                    if along < other.t_lo - axial_tol || along > other.t_hi + axial_tol {
+                                        return false;
+                                    }
+                                    let perp_sq = (rel[0] - along * other.axis[0]).powi(2)
+                                        + (rel[1] - along * other.axis[1]).powi(2)
+                                        + (rel[2] - along * other.axis[2]).powi(2);
+                                    perp_sq <= radial_tol * radial_tol
+                                })
+                            });
+                            if has_cross_hole {
+                                matched_idx = Some(hg.hole_idx);
+                                break 'bucket_search;
+                            }
+                        }
                     }
-                    let perp_sq = (rel[0] - along * other.axis[0]).powi(2)
-                        + (rel[1] - along * other.axis[1]).powi(2)
-                        + (rel[2] - along * other.axis[2]).powi(2);
-                    perp_sq <= radial_tol * radial_tol
-                })
-            });
-            if has_cross_hole {
-                matched_idx = Some(hg.hole_idx);
-                break;
+                }
             }
         }
 
@@ -455,6 +678,7 @@ pub fn classify_cylindrical_hole_candidates(holes: &[Value], faces: &[Value]) ->
             face_by_id.insert(py_str(get(face, "id")), face);
         }
     }
+    let cyl_index = InternalCylinderIndex::build(faces);
     let mut accepted: Vec<Value> = Vec::new();
     let mut excluded: Vec<Value> = Vec::new();
     let mut unverified: Vec<Value> = Vec::new();
@@ -486,7 +710,7 @@ pub fn classify_cylindrical_hole_candidates(holes: &[Value], faces: &[Value]) ->
             partial = get(&candidate, "partial_cylinder").clone();
         }
 
-        let joined = closed_cylinder_faces(face_or, faces)?.filter(|members| !members.is_empty());
+        let joined = cyl_index.closed_faces(face_or)?.filter(|members| !members.is_empty());
         if let Some(joined) = &joined {
             let ranges: Vec<Vec<f64>> = joined.iter().map(axial_range).collect::<ScResult<_>>()?;
             let first = |range: &Vec<f64>, at: usize| -> ScResult<f64> {

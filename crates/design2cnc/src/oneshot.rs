@@ -13,14 +13,16 @@ use clearnc::{
     AutoDefaultsAudit, CertificationReport, CompiledGcode, MultiToolPlanSummary,
     PreFlightSetupCard, ProcessHealthReport,
 };
-use clearnc::{LathePostOptions, Mill3PostOptions, ToolSetupOptions};
+use clearnc::{LathePostOptions, Mill3PostOptions, Mill5PostOptions, ToolSetupOptions};
 use d2cnc_classifier::models::ProcessFamily;
 #[cfg(feature = "clearnc-compile")]
 use d2cnc_clearnc::clearnc_geom_verify::{
-    verify_lathe_parity_and_geometry, verify_milling_parity_and_geometry, ClearncGeomVerifyReport,
-    FindingSeverity, GeomVerifyTolerances, LatheGeomVerifyInput, MillingGeomVerifyInput,
+    verify_lathe_parity_and_geometry, verify_mill5_geometry, verify_milling_parity_and_geometry,
+    AxisBounds3D, ClearncGeomVerifyReport, FindingSeverity, GeomVerifyTolerances,
+    LatheGeomVerifyInput, Mill5GeomVerifyInput, MillingGeomVerifyInput,
 };
 use d2cnc_clearnc::clearnc_lathe::render_lathe_clearnc;
+use d2cnc_clearnc::clearnc_mill5::render_mill5_clearnc;
 use d2cnc_clearnc::clearnc_milling::render_milling_clearnc;
 #[cfg(feature = "clearnc-compile")]
 use d2cnc_clearnc::clearnc_pipeline::{
@@ -34,11 +36,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cad_mesh::{build_cad_mesh, CadMeshPayload};
-use crate::presets::{build_lathe_request, build_milling_setup, PresetOverrides};
+use crate::presets::{build_lathe_request, build_mill5_setup, build_milling_setup, PresetOverrides};
 #[cfg(feature = "clearnc-compile")]
 use crate::session::{compile_and_verify, CompileAndVerifyOptions};
 use crate::session::{
-    translate_lathe_to_clearnc, translate_milling_to_clearnc, MillingPlanConfig, StepSession,
+    translate_lathe_to_clearnc, translate_mill5_to_clearnc, translate_milling_to_clearnc,
+    Mill5PlanConfig, MillingPlanConfig, StepSession,
 };
 use crate::{Result, StepToNcError};
 
@@ -55,6 +58,13 @@ pub enum ProcessOverride {
         alias = "cnc_milling"
     )]
     Mill3axis,
+    #[serde(
+        rename = "mill_5axis",
+        alias = "mill5axis",
+        alias = "5axis",
+        alias = "five_axis"
+    )]
+    Mill5axis,
 }
 
 impl Default for ProcessOverride {
@@ -126,6 +136,9 @@ pub struct StepToNcRequest {
     /// `only_stage`, `resume_from_stage`, `stage_overrides`, etc.).
     #[serde(default)]
     pub mill3_post: Option<Mill3PostOptions>,
+    /// Optional ClearNC 5-axis milling post options (`prove_mode`, `safe_restart`).
+    #[serde(default)]
+    pub mill5_post: Option<Mill5PostOptions>,
     /// Optional ClearNC v0.27.1 lathe post options (`thread_cycle`, `use_g28_home`,
     /// `tailstock_engage_code`, `tailstock_retract_code`, `split_setups`).
     #[serde(default)]
@@ -246,7 +259,9 @@ fn infer_process_family(
     match override_opt.unwrap_or(ProcessOverride::Auto) {
         ProcessOverride::Lathe => "lathe",
         ProcessOverride::Mill3axis => "mill_3axis",
+        ProcessOverride::Mill5axis => "mill_5axis",
         ProcessOverride::Auto => match classified {
+            Some(ProcessFamily::MILL_5AXIS) => "mill_5axis",
             Some(ProcessFamily::TURNING) | Some(ProcessFamily::TURN_MILL) => "lathe",
             _ => "mill_3axis",
         },
@@ -313,10 +328,12 @@ pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcRe
         )?;
         let default_material = match target_process {
             "lathe" => "EN8",
+            "mill_5axis" => "AL6061-T6",
             _ => "AL6061-T6",
         };
         let default_controller = match target_process {
             "lathe" => "syntec_22ta",
+            "mill_5axis" => "fanuc_5axis",
             _ => "mitsubishi_m80",
         };
         let material = req
@@ -384,6 +401,13 @@ pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcRe
 
     match target_process {
         "lathe" => run_lathe_oneshot(
+            &session,
+            &part_name,
+            classification_summary,
+            &overrides,
+            req,
+        ),
+        "mill_5axis" => run_mill5_oneshot(
             &session,
             &part_name,
             classification_summary,
@@ -648,6 +672,7 @@ fn run_lathe_oneshot(
                     .unwrap_or_else(|| "standard".to_string()),
             ),
             mill3_post: req.mill3_post.clone().unwrap_or_default(),
+            mill5_post: req.mill5_post.clone().unwrap_or_default(),
             lathe_post,
             tool_setup: req.tool_setup.clone().unwrap_or_default(),
             has_probe: req.has_probe,
@@ -815,6 +840,12 @@ fn run_milling_oneshot(
     let setup = build_milling_setup(overrides);
     let tool_dias = setup.tool_diameters.clone();
     let mut cfg = MillingPlanConfig::new(setup);
+    cfg.allow_3axis_best_effort = req
+        .provider_options
+        .as_ref()
+        .and_then(|o| o.get("allow_3axis_best_effort"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(ref threads) = req.threads {
         cfg.threads = threads.clone();
     }
@@ -957,6 +988,7 @@ fn run_milling_oneshot(
                     .unwrap_or_else(|| "standard".to_string()),
             ),
             mill3_post,
+            mill5_post: req.mill5_post.clone().unwrap_or_default(),
             lathe_post: req.lathe_post.clone().unwrap_or_default(),
             tool_setup: req.tool_setup.clone().unwrap_or_default(),
             has_probe: req.has_probe,
@@ -1065,6 +1097,247 @@ fn run_milling_oneshot(
         errors,
         cad_mesh,
     })
+    }
+}
+
+fn run_mill5_oneshot(
+    session: &StepSession,
+    part_name: &str,
+    classification_summary: ClassificationSummary,
+    overrides: &PresetOverrides<'_>,
+    req: &StepToNcRequest,
+) -> Result<StepToNcResult> {
+    let setup = build_mill5_setup(overrides);
+    let mut cfg = Mill5PlanConfig::new(setup);
+    if let Some(opts) = req.provider_options.as_ref().and_then(Value::as_object) {
+        if let Some(sc) = opts
+            .get("scallop_height_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            cfg.scallop_height_mm = sc;
+        }
+        if let Some(en) = opts.get("enable_simultaneous_5x").and_then(Value::as_bool) {
+            cfg.enable_simultaneous_5x = en;
+        }
+        if let Some(mw) = opts
+            .get("max_workplanes")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        {
+            cfg.max_workplanes = mw as usize;
+        }
+        if let Some(mm) = opts
+            .get("max_simultaneous_moves")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        {
+            cfg.max_simultaneous_moves = mm as usize;
+        }
+    }
+
+    let planned = session.plan_mill5(&cfg)?;
+    let plan = translate_mill5_to_clearnc(&planned.plan, part_name)?;
+    let clearnc_source = render_mill5_clearnc(&plan);
+    let controller = req
+        .controller
+        .clone()
+        .unwrap_or_else(|| plan.controller.clone());
+
+    let cad_mesh = if req.include_cad_mesh {
+        Some(build_cad_mesh(
+            session.mfg_model(),
+            req.mesh_deflection_mm,
+            Some(plan.op1_transform),
+            "op1_datum",
+            "mill5_op1_workpiece",
+        )?)
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "clearnc-compile"))]
+    {
+        let warnings = plan.warnings.clone();
+        return Ok(StepToNcResult {
+            ok: true,
+            process_family: "mill_5axis".to_string(),
+            part_name: part_name.to_string(),
+            material: plan.material.clone(),
+            controller,
+            classification_summary,
+            clearnc_source,
+            compiled_gcode: None,
+            setups_nc: Vec::new(),
+            tool_setup_gcode: None,
+            source_map: None,
+            validation: Value::Null,
+            error_count: 0,
+            warning_count: warnings.len(),
+            optimization: None,
+            tool_changes_saved: None,
+            gcode_verification: None,
+            replay_summary: None,
+            geom_verify: None,
+            simulation: None,
+            process_health: None,
+            setup_card: None,
+            auto_defaults_audit: None,
+            multi_tool_plans: Vec::new(),
+            auto_derived_ops: Vec::new(),
+            referencing_plans: Vec::new(),
+            certification: None,
+            estimated_cycle_seconds: None,
+            warnings,
+            errors: Vec::new(),
+            cad_mesh,
+        });
+    }
+
+    #[cfg(feature = "clearnc-compile")]
+    {
+        let tooling_hash: HashMap<String, usize> = plan
+            .tooling_map
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+
+        let mill5_post = req.mill5_post.clone().unwrap_or_default();
+
+        let mut outcome = compile_and_verify(
+            &clearnc_source,
+            &CompileAndVerifyOptions {
+                controller: Some(controller.clone()),
+                tooling_map: Some(tooling_hash),
+                tool_offsets: Some(plan.tool_offsets.clone()),
+                program_number: req.program_number,
+                optimize_tool_changes: Some(req.optimize_tool_changes.unwrap_or(true)),
+                resolution: Some(
+                    req.resolution
+                        .clone()
+                        .unwrap_or_else(|| "standard".to_string()),
+                ),
+                mill3_post: req.mill3_post.clone().unwrap_or_default(),
+                mill5_post,
+                lathe_post: req.lathe_post.clone().unwrap_or_default(),
+                tool_setup: req.tool_setup.clone().unwrap_or_default(),
+                has_probe: req.has_probe,
+                pickup_mode: req.pickup_mode.clone(),
+                certify: req.certify,
+                normalize_crlf: req.normalize_crlf,
+            },
+        );
+        outcome.extend_warnings(plan.warnings.iter().cloned());
+
+        let setups_nc = outcome
+            .gcode
+            .as_ref()
+            .map(ordered_compiled_setup_nc)
+            .unwrap_or_default();
+
+        let geom_verify = if req.include_geom_verify && !setups_nc.is_empty() {
+            let expected_tools: Vec<usize> = plan.tooling_map.values().copied().collect();
+            let expected_work_plane_count = plan
+                .work_planes
+                .iter()
+                .filter(|wp| {
+                    !wp.operations.is_empty()
+                        && !(wp.is_top_plane
+                            && wp.tilt_a_deg.abs() <= 1e-3
+                            && wp.tilt_b_deg.abs() <= 1e-3
+                            && wp.rotate_c_deg.abs() <= 1e-3
+                            && wp.origin_mm[0].abs() <= 1e-3
+                            && wp.origin_mm[1].abs() <= 1e-3
+                            && wp.origin_mm[2].abs() <= 1e-3)
+                })
+                .count();
+            let pb = plan.part_bounds_op1_mm;
+            let target_part_bounds = Some(AxisBounds3D {
+                x_min: pb[0][0],
+                x_max: pb[1][0],
+                y_min: pb[0][1],
+                y_max: pb[1][1],
+                z_min: pb[0][2],
+                z_max: pb[1][2],
+            });
+            let [sx, sy, sz] = plan.stock.bounding_size_mm();
+            let stock_bounds = Some(AxisBounds3D {
+                x_min: -0.5 * sx,
+                x_max: 0.5 * sx,
+                y_min: -0.5 * sy,
+                y_max: 0.5 * sy,
+                z_min: -sz,
+                z_max: 0.0,
+            });
+            Some(verify_mill5_geometry(
+                &Mill5GeomVerifyInput {
+                    clearnc_setups_nc: setups_nc.clone(),
+                    controller: Some(
+                        outcome
+                            .controller
+                            .clone()
+                            .unwrap_or_else(|| controller.clone()),
+                    ),
+                    clearnc_simulation: outcome.simulation.clone(),
+                    expected_tools,
+                    expected_work_plane_count,
+                    expect_rtcp: !plan.simultaneous_ops.is_empty(),
+                    target_part_bounds,
+                    stock_bounds,
+                    clearnc_estimated_seconds: outcome.estimated_cycle_seconds,
+                },
+                &GeomVerifyTolerances::default(),
+            ))
+        } else {
+            None
+        };
+
+        let simulation = outcome.simulation.clone().or_else(|| {
+            req.include_simulation.then(|| {
+                simulate_clearnc_source(
+                    &clearnc_source,
+                    Some(req.optimize_tool_changes.unwrap_or(true)),
+                    req.resolution.as_deref(),
+                )
+            })
+        });
+
+        let errors = collect_outcome_errors(&outcome, geom_verify.as_ref());
+        let ok = outcome.ok && geom_verify.as_ref().is_none_or(|g| g.overall_ok);
+
+        Ok(StepToNcResult {
+            ok,
+            process_family: "mill_5axis".to_string(),
+            part_name: part_name.to_string(),
+            material: plan.material.clone(),
+            controller: outcome.controller.unwrap_or(controller),
+            classification_summary,
+            clearnc_source,
+            compiled_gcode: outcome.gcode,
+            setups_nc,
+            tool_setup_gcode: outcome.tool_setup_gcode,
+            source_map: outcome.source_map,
+            validation: outcome.validation,
+            error_count: outcome.error_count,
+            warning_count: outcome.warning_count,
+            optimization: outcome.optimization,
+            tool_changes_saved: outcome.tool_changes_saved,
+            gcode_verification: outcome.gcode_verification,
+            replay_summary: outcome.replay,
+            geom_verify,
+            simulation,
+            process_health: outcome.process_health,
+            setup_card: outcome.setup_card,
+            auto_defaults_audit: outcome.auto_defaults_audit,
+            multi_tool_plans: outcome.multi_tool_plans,
+            auto_derived_ops: outcome.auto_derived_ops,
+            referencing_plans: outcome.referencing_plans,
+            certification: outcome.certification,
+            estimated_cycle_seconds: outcome.estimated_cycle_seconds,
+            warnings: outcome.warnings,
+            errors,
+            cad_mesh,
+        })
     }
 }
 

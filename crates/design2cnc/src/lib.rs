@@ -19,14 +19,22 @@ use thiserror::Error;
 
 pub use clearnc::{
     normalize_gcode_crlf, sanitize_controller_filename, AutoDefaultsAudit, CertificationReport,
-    CompiledGcode, LathePostOptions, Mill3PostOptions, MultiToolPlanSummary, PreFlightSetupCard,
-    ProcessHealthReport, ThreadCycleMode, ToolSetupOptions,
+    CompiledGcode, LathePostOptions, Mill3PostOptions, Mill5PostOptions, MultiToolPlanSummary,
+    PreFlightSetupCard, ProcessHealthReport, ThreadCycleMode, ToolSetupOptions,
+};
+pub use d2cnc_5axis_cam::{
+    Mill5CoverageSummary, Mill5Kinematics, Mill5MachineSpec, Mill5PlanRequest, Mill5ProgramPlan,
+    Mill5StockForm, Mill5ToolCribEntry, Mill5ToolKind,
+};
+pub use d2cnc_classifier::five_axis::{
+    detect_five_axis_from_mfg_model, FiveAxisAssessment, FiveAxisMode,
 };
 pub use d2cnc_classifier::models::{ClassificationResult, ProcessFamily};
 pub use d2cnc_clearnc::clearnc_adapter::ClearncToolOffset;
 #[cfg(feature = "clearnc-compile")]
 pub use d2cnc_clearnc::clearnc_geom_verify::{ClearncGeomVerifyReport, GeomVerifyTolerances};
 pub use d2cnc_clearnc::clearnc_lathe::{render_lathe_clearnc, LatheClearncPlan};
+pub use d2cnc_clearnc::clearnc_mill5::{render_mill5_clearnc, Mill5ClearncPlan};
 pub use d2cnc_clearnc::clearnc_milling::{render_milling_clearnc, MillingClearncPlan};
 #[cfg(feature = "clearnc-compile")]
 pub use d2cnc_clearnc::clearnc_pipeline::{
@@ -42,14 +50,14 @@ pub use oneshot::{
     step_to_nc, ClassificationSummary, ProcessOverride, StepToNcRequest, StepToNcResult,
 };
 pub use presets::{
-    build_lathe_request, build_milling_setup, internal_shop_m80_milling_tools,
-    MillingMachineSetup, PresetOverrides,
+    build_lathe_request, build_mill5_setup, build_milling_setup, default_mill5_tools,
+    internal_shop_m80_milling_tools, Mill5MachineSetup, MillingMachineSetup, PresetOverrides,
 };
 #[cfg(feature = "clearnc-compile")]
 pub use session::{compile_and_verify, CompileAndVerifyOptions};
 pub use session::{
-    translate_lathe_to_clearnc, translate_milling_to_clearnc, MillingPlanConfig,
-    MillingPlanOutput, StepSession,
+    translate_lathe_to_clearnc, translate_mill5_to_clearnc, translate_milling_to_clearnc,
+    Mill5PlanConfig, Mill5PlanOutput, MillingPlanConfig, MillingPlanOutput, StepSession,
 };
 
 #[derive(Debug, Error)]
@@ -60,6 +68,8 @@ pub enum StepToNcError {
     Classification(String),
     #[error("Milling planning failed: {0}")]
     MillingPlan(String),
+    #[error("5-axis milling planning failed: {0}")]
+    Mill5Plan(String),
     #[error("Lathe planning failed: {0}")]
     LathePlan(String),
     #[error("ClearNC translation failed: {0}")]

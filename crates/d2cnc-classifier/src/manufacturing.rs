@@ -996,7 +996,10 @@ pub fn _manufacturing_issues(
     unfold_test: &JsonMap<String, Value>,
 ) -> Vec<JsonMap<String, Value>> {
     let mut issues: Vec<JsonMap<String, Value>> = Vec::new();
-    if matches!(family, ProcessFamily::MILLING | ProcessFamily::TURN_MILL) {
+    if matches!(
+        family,
+        ProcessFamily::MILLING | ProcessFamily::MILL_5AXIS | ProcessFamily::TURN_MILL
+    ) {
         let mut feature_by_id: IndexMap<String, &JsonMap<String, Value>> = IndexMap::new();
         for key in ["pockets", "through_cutouts"] {
             if let Some(arr) = features.get(key).and_then(Value::as_array) {
@@ -1570,6 +1573,24 @@ pub fn _operation_flow(
                 );
             }
         }
+        ProcessFamily::MILL_5AXIS => {
+            add(
+                &mut operations,
+                "Prepare billet stock".to_string(),
+                "mill_5axis",
+                Vec::new(),
+                "Use billet or round stock sized around the part envelope for 5-axis workholding."
+                    .to_string(),
+            );
+            add(
+                &mut operations,
+                "Rough and finish 5-axis indexed and simultaneous surfaces".to_string(),
+                "mill_5axis",
+                Vec::new(),
+                "Machine multi-angle 3+2 features and simultaneous sculpted surfaces on a 5-axis machining center."
+                    .to_string(),
+            );
+        }
         _ => {}
     }
 
@@ -2030,6 +2051,7 @@ pub fn _family_label(family: ProcessFamily) -> &'static str {
         ProcessFamily::TURN_MILL => "Turn + Mill",
         ProcessFamily::SHEET_METAL => "Sheet Metal",
         ProcessFamily::MILLING => "Milling",
+        ProcessFamily::MILL_5AXIS => "5-Axis Milling",
         ProcessFamily::AMBIGUOUS => "Ambiguous",
         ProcessFamily::SECTION => "Section",
     }

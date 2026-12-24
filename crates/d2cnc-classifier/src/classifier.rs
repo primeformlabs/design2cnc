@@ -16,6 +16,9 @@ use crate::debug_log::DebugLog;
 use crate::edm::{flat_blank_size, EDM_VERSION};
 use crate::edm_features::{detect_edm_geometry, EDM_FEATURES_VERSION};
 use crate::feature_register::{build_feature_register, FEATURE_REGISTER_VERSION};
+use crate::five_axis::{
+    detect_five_axis_from_geometry, detect_five_axis_from_mfg_model, FiveAxisAssessment,
+};
 use crate::geometry_loader::{
     load_geometry_from_solidcore_brep, load_step_geometry, occ_backend_info, GeometryLoadError,
 };
@@ -430,6 +433,175 @@ pub fn unfold_solidcore_brep(
     Ok(run_unfold_test(&geometry, None))
 }
 
+fn _five_axis_routing_plan(assessment: &FiveAxisAssessment) -> JsonMap<String, Value> {
+    let mut plan = JsonMap::new();
+    plan.insert(
+        "selected_family".to_string(),
+        Value::String(ProcessFamily::MILL_5AXIS.as_str().to_string()),
+    );
+    plan.insert(
+        "routing_evidence".to_string(),
+        Value::String("strong".to_string()),
+    );
+    plan.insert(
+        "summary".to_string(),
+        Value::String(format!(
+            "Routing evidence for the 5-Axis Milling flow; machinability is decided by that flow's CAM. {}",
+            assessment.summary
+        )),
+    );
+    let mut ops = Vec::new();
+    let mut op1 = JsonMap::new();
+    op1.insert("step".to_string(), Value::from(1_i64));
+    op1.insert(
+        "operation".to_string(),
+        Value::String("Prepare billet stock".to_string()),
+    );
+    op1.insert(
+        "process_family".to_string(),
+        Value::String("mill_5axis".to_string()),
+    );
+    op1.insert("feature_ids".to_string(), Value::Array(Vec::new()));
+    op1.insert(
+        "rationale".to_string(),
+        Value::String(
+            "Use billet or round stock sized around the part envelope for 5-axis workholding."
+                .to_string(),
+        ),
+    );
+    ops.push(Value::Object(op1));
+    let mut op2 = JsonMap::new();
+    op2.insert("step".to_string(), Value::from(2_i64));
+    op2.insert(
+        "operation".to_string(),
+        Value::String("Rough and finish 5-axis indexed and simultaneous surfaces".to_string()),
+    );
+    op2.insert(
+        "process_family".to_string(),
+        Value::String("mill_5axis".to_string()),
+    );
+    op2.insert("feature_ids".to_string(), Value::Array(Vec::new()));
+    op2.insert("rationale".to_string(), Value::String(assessment.summary.clone()));
+    ops.push(Value::Object(op2));
+    plan.insert("operations".to_string(), Value::Array(ops));
+    plan.insert(
+        "assumptions".to_string(),
+        Value::Array(vec![Value::String(
+            "Routing evidence covers nominal STEP topology only; the flow's CAM decides machinability."
+                .to_string(),
+        )]),
+    );
+    plan.insert("issues".to_string(), Value::Array(Vec::new()));
+    plan
+}
+
+fn _five_axis_tier0_result(
+    model: &d2cnc_mfg_model::MfgPartModel,
+    assessment: &FiveAxisAssessment,
+    label: &str,
+    step_bytes: Option<&[u8]>,
+    full_payload: bool,
+    started: &MonotonicTimer,
+) -> ClassificationResult {
+    let mut debug = DebugLog::new();
+    let mut extra = JsonMap::new();
+    extra.insert(
+        "mode".to_string(),
+        Value::String(assessment.mode.as_str().to_string()),
+    );
+    extra.insert(
+        "confidence".to_string(),
+        Value::from(py_round(assessment.confidence, 6)),
+    );
+    extra.insert(
+        "non_cardinal_direction_clusters".to_string(),
+        Value::from(assessment.non_cardinal_direction_clusters as i64),
+    );
+    extra.insert(
+        "compound_3d_feature_count".to_string(),
+        Value::from(assessment.compound_3d_feature_count as i64),
+    );
+    extra.insert(
+        "freeform_face_count".to_string(),
+        Value::from(assessment.freeform_face_count as i64),
+    );
+    extra.insert(
+        "freeform_area_fraction".to_string(),
+        Value::from(py_round(assessment.freeform_area_fraction, 6)),
+    );
+    debug.add(
+        "classifier",
+        "Tier-0 5-axis detector classified part as mill_5axis",
+        Some(extra),
+    );
+
+    let candidates = vec![Value::Object(_candidate(
+        ProcessFamily::MILL_5AXIS,
+        assessment.confidence,
+        assessment.mode.as_str(),
+    ))];
+    let evidence = serde_json::to_value(assessment).ok();
+
+    if !full_payload {
+        let mut res = _family_only(
+            Some(ProcessFamily::MILL_5AXIS),
+            Some(assessment.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            None,
+            None,
+        );
+        res.debug_log = debug.to_list().into_iter().map(Value::Object).collect();
+        res.five_axis_evidence = evidence;
+        res.runtime_seconds = Some(py_round(started.elapsed().as_secs_f64(), 6));
+        return res;
+    }
+
+    let (backend_name, backend_version) =
+        occ_backend_info().unwrap_or_else(|_| ("solidcore".to_string(), ENGINE_VERSION.to_string()));
+    let mut debug_entries = debug.to_list();
+    let pmi = match step_bytes {
+        Some(bytes) => _read_step_pmi(Path::new(label), &mut debug_entries, Some(bytes)),
+        None => empty_pmi("", "none"),
+    };
+    let summary = d2cnc_mfg_model::MfgModelSummary::from_model(model, false);
+    let mfg_model_val = serde_json::to_value(&summary).ok();
+
+    let mut res = ClassificationResult {
+        family: Some(ProcessFamily::MILL_5AXIS),
+        confidence: Some(py_round(assessment.confidence, 6)),
+        candidates,
+        spin_test: None,
+        unfold_test: None,
+        milling_evidence: None,
+        debug_log: debug_entries.into_iter().map(Value::Object).collect(),
+        engine_version: ENGINE_VERSION.to_string(),
+        manufacturing_plan: Some(Value::Object(_five_axis_routing_plan(assessment))),
+        sheet_metal_analysis: None,
+        status: ClassificationStatus::CLASSIFIED,
+        backend_name,
+        backend_version,
+        algorithm_fingerprint: ALGORITHM_FINGERPRINT.clone(),
+        runtime_seconds: None,
+        error_code: None,
+        error_message: None,
+        feature_register: None,
+        pmi: Some(Value::Object(pmi)),
+        tolerances: None,
+        flat_cut_fallback: None,
+        edm_geometry: None,
+        through_profile: None,
+        mfg_model: mfg_model_val,
+        feature_patterns: None,
+        five_axis_evidence: evidence,
+    };
+    res.__post_init__();
+    let tols = _result_tolerances(&res, step_bytes);
+    res.tolerances = Some(Value::Object(tols));
+    res.runtime_seconds = Some(py_round(started.elapsed().as_secs_f64(), 6));
+    res
+}
+
 /// Zero-copy entry point backed by a shared Layer 2 [`d2cnc_mfg_model::MfgPartModel`].
 ///
 /// Passes `Arc::clone(model.brep())` zero-copy into [`classify_solidcore_brep_with_step_bytes`]
@@ -441,6 +613,12 @@ pub fn classify_with_mfg_model(
     source_sha256: Option<String>,
     step_bytes: Option<&[u8]>,
 ) -> ClassificationResult {
+    let started = MonotonicTimer::now();
+    let five_axis = detect_five_axis_from_mfg_model(&model);
+    if five_axis.is_five_axis {
+        return _five_axis_tier0_result(&model, &five_axis, label, step_bytes, true, &started);
+    }
+
     let mut result = classify_solidcore_brep_with_step_bytes(
         std::sync::Arc::clone(model.brep()),
         label,
@@ -469,6 +647,11 @@ pub fn classify_family_with_mfg_model(
     source_sha256: Option<String>,
 ) -> ClassificationResult {
     let started = MonotonicTimer::now();
+    let five_axis = detect_five_axis_from_mfg_model(&model);
+    if five_axis.is_five_axis {
+        return _five_axis_tier0_result(&model, &five_axis, label, None, false, &started);
+    }
+
     let mut debug = DebugLog::new();
     let mut result = match load_geometry_from_solidcore_brep(
         std::sync::Arc::clone(model.brep()),
@@ -799,6 +982,45 @@ pub fn classify_geometry(
             None,
             None,
         );
+    }
+
+    let five_axis_assessment = detect_five_axis_from_geometry(geometry);
+    if five_axis_assessment.is_five_axis {
+        candidates.push(Value::Object(_candidate(
+            ProcessFamily::MILL_5AXIS,
+            five_axis_assessment.confidence,
+            five_axis_assessment.mode.as_str(),
+        )));
+        let mut extra = JsonMap::new();
+        extra.insert(
+            "mode".to_string(),
+            Value::String(five_axis_assessment.mode.as_str().to_string()),
+        );
+        extra.insert(
+            "confidence".to_string(),
+            Value::from(py_round(five_axis_assessment.confidence, 6)),
+        );
+        debug.add(
+            "classifier",
+            "5-axis geometry detector classified part as mill_5axis",
+            Some(extra),
+        );
+        let mut res = build_fn(
+            Some(ProcessFamily::MILL_5AXIS),
+            Some(five_axis_assessment.confidence),
+            ClassificationStatus::CLASSIFIED,
+            candidates,
+            None,
+            None,
+            None,
+            debug,
+            Some(geometry),
+            None,
+            None,
+            None,
+        );
+        res.five_axis_evidence = serde_json::to_value(&five_axis_assessment).ok();
+        return res;
     }
 
     let run_unfold = |g: &StepGeometry, d: Option<&mut DebugLog>| -> TestResult {
@@ -1259,7 +1481,12 @@ pub fn classify_geometry(
         }
     }
 
-    if gear || knurl {
+    let five_axis_blocks_gear_override = spin_match < 0.90
+        && (five_axis_assessment.is_five_axis
+            || five_axis_assessment.compound_3d_feature_count > 0
+            || (five_axis_assessment.freeform_area_fraction >= 0.08
+                && five_axis_assessment.non_cardinal_direction_clusters >= 4));
+    if (gear || knurl) && !five_axis_blocks_gear_override {
         let family = if gear {
             ProcessFamily::TURN_MILL
         } else {
@@ -1946,6 +2173,7 @@ pub fn _family_only(
         through_profile: None,
         mfg_model: None,
         feature_patterns: None,
+        five_axis_evidence: None,
     };
     res.__post_init__();
     res
@@ -2791,6 +3019,7 @@ pub fn _failure(
         through_profile: None,
         mfg_model: None,
         feature_patterns: None,
+        five_axis_evidence: None,
     };
     res.__post_init__();
     res
@@ -2959,6 +3188,7 @@ pub fn _result(
         through_profile: None,
         mfg_model: None,
         feature_patterns: None,
+        five_axis_evidence: None,
     };
     res.__post_init__();
     res

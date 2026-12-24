@@ -17,8 +17,9 @@ use clearnc::{
     certify_program, compile_program_with_config_and_pickup, normalize_gcode_crlf,
     sanitize_controller_filename, simulate_source_full, tooling_map_from_pockets, validate_source,
     AutoDefaultsAudit, CertificationReport, CertifyExecOptions, CertifyRequest, CompileOptions,
-    CompiledGcode, GcodeOverride, LathePostOptions, Mill3PostOptions, MultiToolPlanSummary,
-    PreFlightSetupCard, ProcessHealthReport, ToolSetupOptions, ToolSlot, ToolingMap,
+    CompiledGcode, GcodeOverride, LathePostOptions, Mill3PostOptions, Mill5PostOptions,
+    MultiToolPlanSummary, PreFlightSetupCard, ProcessHealthReport, ToolSetupOptions, ToolSlot,
+    ToolingMap,
 };
 use crate::clearnc_adapter::ClearncToolOffset;
 use serde::{Deserialize, Serialize};
@@ -28,15 +29,17 @@ use crate::clearnc_geom_verify::{
     AxisBounds3D, ClearncGeomVerifyReport, FindingSeverity, LatheTargetSegment,
 };
 use crate::clearnc_lathe::{ClearncProfileSegment, LatheClearncPlan};
+use crate::clearnc_mill5::Mill5ClearncPlan;
 use crate::clearnc_milling::MillingClearncPlan;
 use crate::clearnc_verify::{
     resolve_controller_dialect, summarize_gcode_verification, verify_lathe_nc,
-    verify_milling_nc_setups_for_controller, ClearncGcodeVerifySummary, ClearncReplaySummary,
-    ClearncSetupReplay,
+    verify_mill5_nc_setups_for_controller, verify_milling_nc_setups_for_controller,
+    ClearncGcodeVerifySummary, ClearncReplaySummary, ClearncSetupReplay,
 };
 
 pub const MILLING_REPLAY_VERIFIER: &str = "d2o_milling_nc_post_replay";
 pub const LATHE_REPLAY_VERIFIER: &str = "d2o_lathe_nc_interpreter";
+pub const MILL5_REPLAY_VERIFIER: &str = "clearnc_mill5_dialect_verify";
 
 /// ClearNC is the sole G-code generator for all D2O CNC lathe and milling machines.
 pub fn machine_clearnc_primary_enabled(_value: &Value) -> bool {
@@ -84,7 +87,9 @@ pub fn ordered_compiled_setup_nc(gcode: &CompiledGcode) -> Vec<(String, String)>
 
 /// Default authoritative D2O replay verifier name for a ClearNC program flavor/controller.
 pub fn default_replay_verifier(flavor: Option<&str>, controller: Option<&str>) -> &'static str {
-    if matches!(flavor, Some("lathe"))
+    if matches!(flavor, Some("mill_5axis")) {
+        MILL5_REPLAY_VERIFIER
+    } else if matches!(flavor, Some("lathe"))
         || controller
             .map(|c| c.to_ascii_lowercase())
             .is_some_and(|c| c.contains("lathe") || c.contains("syntec"))
@@ -350,6 +355,8 @@ pub struct ClearncCompileConfig {
     pub resolution: Option<String>,
     #[serde(default)]
     pub mill3_post: Mill3PostOptions,
+    #[serde(default)]
+    pub mill5_post: Mill5PostOptions,
     #[serde(default)]
     pub lathe_post: LathePostOptions,
     #[serde(default)]
@@ -649,6 +656,7 @@ pub fn compile_clearnc_source_with_config(
         optimize_tool_changes: cfg.optimize_tool_changes,
         resolution: cfg.resolution.clone(),
         mill3_post: cfg.mill3_post.clone(),
+        mill5_post: cfg.mill5_post.clone(),
         lathe_post: cfg.lathe_post.clone(),
         tool_setup: cfg.tool_setup.clone(),
         ..Default::default()
@@ -690,6 +698,14 @@ pub fn compile_clearnc_source_with_config(
             let mut map = BTreeMap::new();
             map.insert("Setup 1".to_string(), nc.clone());
             Some(verify_milling_nc_setups_for_controller(&map, effective_ctrl))
+        }
+        (Some(CompiledGcode::Setups(map)), Some("mill_5axis")) => {
+            Some(verify_mill5_nc_setups_for_controller(map, effective_ctrl))
+        }
+        (Some(CompiledGcode::Single(nc)), Some("mill_5axis")) => {
+            let mut map = BTreeMap::new();
+            map.insert("setup_1".to_string(), nc.clone());
+            Some(verify_mill5_nc_setups_for_controller(&map, effective_ctrl))
         }
         (Some(CompiledGcode::Single(nc)), Some("lathe")) => Some(verify_lathe_nc(
             nc,
@@ -869,6 +885,34 @@ pub fn compile_lathe_plan_with_config(
     cfg: &ClearncCompileConfig,
 ) -> ClearncCompileOutcome {
     let source = crate::clearnc_lathe::render_lathe_clearnc(plan);
+    let mut resolved_cfg = cfg.clone();
+    if resolved_cfg.controller.is_none() {
+        resolved_cfg.controller = Some(plan.controller.clone());
+    }
+    if resolved_cfg.tooling_map.is_none() && !plan.tooling_map.is_empty() {
+        resolved_cfg.tooling_map = Some(
+            plan.tooling_map
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+        );
+    }
+    if resolved_cfg.tool_offsets.is_none() && !plan.tool_offsets.is_empty() {
+        resolved_cfg.tool_offsets = Some(plan.tool_offsets.clone());
+    }
+    let mut outcome = compile_clearnc_source_with_config(&source, &resolved_cfg);
+    outcome.extend_warnings(plan.warnings.iter().cloned());
+    outcome
+}
+
+/// Render and compile a translated [`Mill5ClearncPlan`] with full [`ClearncCompileConfig`],
+/// propagating `plan.controller`, `plan.tooling_map`, `plan.tool_offsets`, and `plan.warnings`
+/// onto the returned [`ClearncCompileOutcome`].
+pub fn compile_mill5_plan_with_config(
+    plan: &Mill5ClearncPlan,
+    cfg: &ClearncCompileConfig,
+) -> ClearncCompileOutcome {
+    let source = crate::clearnc_mill5::render_mill5_clearnc(plan);
     let mut resolved_cfg = cfg.clone();
     if resolved_cfg.controller.is_none() {
         resolved_cfg.controller = Some(plan.controller.clone());

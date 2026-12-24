@@ -29,7 +29,7 @@ pub const MIN_FLAT_FACE_WIDTH_MM: f64 = 5.0;
 pub const MAX_FLAT_FACES: usize = 60;
 // Two flat faces are parallel when 1 - |cos| of the angle between their normals is at most this.
 pub const _PARALLEL_TOLERANCE: f64 = 1e-6;
-pub const _FLAT_FACE_FAMILIES: [&str; 3] = ["milling", "turning", "turn_mill"];
+pub const _FLAT_FACE_FAMILIES: [&str; 4] = ["milling", "mill_5axis", "turning", "turn_mill"];
 pub const _FLAT_FACE_ASPECTS: [&str; 3] = ["flatness", "parallelism", "surface_finish"];
 // Key features without PMI above this count are left out (an issue says so).
 pub const MAX_KEY_FEATURES: usize = 300;
@@ -129,7 +129,7 @@ const _TURNING_FAMILIES: [&str; 2] = ["turning", "turn_mill"];
 
 fn fallback_processes(family: &str) -> &'static [&'static str] {
     match family {
-        "milling" => &["vmc"],
+        "milling" | "mill_5axis" => &["vmc"],
         "turning" => &["lathe_cam"],
         "turn_mill" => &["lathe_cam", "vmc"],
         _ => &[],
@@ -1133,7 +1133,7 @@ impl _Builder {
                 }
                 p
             }
-            Some("milling") => vec!["vmc".to_string()],
+            Some("milling" | "mill_5axis") => vec!["vmc".to_string()],
             _ => Vec::new(),
         };
         process.push("inspection".to_string());

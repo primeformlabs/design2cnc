@@ -763,6 +763,29 @@ pub fn _inner_rings(face: &Value) -> ScResult<Vec<Shape>> {
     Ok(rings.into_iter().skip(1).collect())
 }
 
+/// Pre-indexed horizontal internal floor-fillet candidate for `_level_prisms` along one axis.
+pub struct FloorFilletCandidate {
+    pub key: String,
+    pub o_lo: f64,
+    pub o_hi: f64,
+    pub radius: f64,
+    pub c_axis: Option<f64>,
+    pub bounds_2d: geo::Bounds,
+}
+
+/// Pre-indexed below-floor edge-extension candidate (chamfer/non-plane) for `_level_prisms` along one axis.
+pub struct EdgeExtensionCandidate {
+    pub key: String,
+    pub o_lo: f64,
+    pub o_hi: f64,
+    pub bounds_2d: geo::Bounds,
+}
+
+#[inline]
+fn bounds_2d_overlap(a: geo::Bounds, b: geo::Bounds) -> bool {
+    a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1
+}
+
 /// The faces of a document seen along one axis, made once (#1654).
 pub struct AxisFaces {
     /// (face key, level, outline) of each plane face across the axis.
@@ -777,6 +800,10 @@ pub struct AxisFaces {
     pub level_values: Vec<f64>,
     pub section_low: Vec<f64>,
     pub section_high: Vec<f64>,
+    /// Pre-indexed internal horizontal cylinder candidates for `_level_prisms`.
+    pub floor_fillets: Vec<FloorFilletCandidate>,
+    /// Pre-indexed sloped-plane / non-plane edge-extension candidates for `_level_prisms`.
+    pub edge_extensions: Vec<EdgeExtensionCandidate>,
 }
 
 fn tree_boxes(shapes: impl Iterator<Item = Shape>) -> ScResult<Vec<geo::Bounds>> {
@@ -798,11 +825,20 @@ impl AxisFaces {
             level_values: vec![],
             section_low: vec![],
             section_high: vec![],
+            floor_fillets: vec![],
+            edge_extensions: vec![],
         };
+        let (u_ax, v_ax) = plane(axis)?;
+        let u_min_k = format!("{u_ax}_min");
+        let u_max_k = format!("{u_ax}_max");
+        let v_min_k = format!("{v_ax}_min");
+        let v_max_k = format!("{v_ax}_max");
+        let ax_min_k = format!("{axis}_min");
+        let ax_max_k = format!("{axis}_max");
         for (key, face) in faces.faces.iter() {
             let bounds = or(get(face, "bbox"), &NONE);
-            let low = _number(get(bounds, &format!("{axis}_min")));
-            let high = _number(get(bounds, &format!("{axis}_max")));
+            let low = _number(get(bounds, &ax_min_k));
+            let high = _number(get(bounds, &ax_max_k));
             let is_plane = py_eq(get(face, "type"), &json!("plane"));
             let across = is_plane && last_lower(&str_or_empty(get(face, "side"))) == axis;
             if across {
@@ -819,6 +855,52 @@ impl AxisFaces {
                 (Some(l), Some(h)) => (l, h),
                 _ => continue,
             };
+            // Pre-index `_level_prisms` candidates once per axis with 2D AABBs.
+            if let (Some(u0), Some(v0), Some(u1), Some(v1)) = (
+                _number(get(bounds, &u_min_k)),
+                _number(get(bounds, &v_min_k)),
+                _number(get(bounds, &u_max_k)),
+                _number(get(bounds, &v_max_k)),
+            ) {
+                if u1 > u0 && v1 > v0 {
+                    let b2d = (u0, v0, u1, v1);
+                    let kind = str_or_empty(get(face, "type"));
+                    let mut is_floor_fillet = false;
+                    if kind == "cylinder" && get_str(face, "material_side") == Some("internal") {
+                        let cyl_axis = crate::face_check::_cardinal(get(face, "axis"));
+                        let r = _number(get(get(face, "analytic_geometry"), "radius_mm"))
+                            .or_else(|| _number(get(face, "diameter")).map(|d| d / 2.0))
+                            .unwrap_or(0.0);
+                        if cyl_axis.is_some_and(|ca| ca != axis) && r > 0.05 {
+                            me.floor_fillets.push(FloorFilletCandidate {
+                                key: key.clone(),
+                                o_lo: low,
+                                o_hi: high,
+                                radius: r,
+                                c_axis: _number(get(get(face, "center"), axis)),
+                                bounds_2d: b2d,
+                            });
+                            is_floor_fillet = true;
+                        }
+                    }
+                    let include_edge_ext = if is_plane {
+                        let normal = or(get(face, "outward_normal"), get(face, "normal"));
+                        let n_along = if is_dict(normal) { _number(get(normal, axis)) } else { None };
+                        matches!(n_along, Some(n) if n.abs() >= WALL_NORMAL && n.abs() < 0.999)
+                    } else {
+                        true
+                    };
+                    if include_edge_ext {
+                        let _ = is_floor_fillet;
+                        me.edge_extensions.push(EdgeExtensionCandidate {
+                            key: key.clone(),
+                            o_lo: low,
+                            o_hi: high,
+                            bounds_2d: b2d,
+                        });
+                    }
+                }
+            }
             if (is_plane && !across && _wall(face, axis))
                 || (py_eq(get(face, "type"), &json!("cylinder")) && str_or_empty(get(face, "axis_name")) == axis)
             {
@@ -885,8 +967,9 @@ pub fn _find_tops(face: &Value, faces: &PartFaces, axis: &str, outward: i64) -> 
         _ => return Ok(vec![]),
     };
     let index = _axis_faces(faces, axis)?;
+    let outer_bounds = outer.bounds()?;
     let mut tops = vec![];
-    for position in geo::box_query(&index.tree, outer.bounds()?) {
+    for position in geo::box_query(&index.tree, outer_bounds) {
         let (other_key, _, outline) = &index.across[position];
         let other = &faces.faces[other_key];
         let mut outline = outline.clone();
@@ -902,23 +985,52 @@ pub fn _find_tops(face: &Value, faces: &PartFaces, axis: &str, outward: i64) -> 
         if _face_matches_axis(other, axis) {
             let rings = _memo(faces, &[MemoObj::Face(other)], "inner", || _inner_rings(other))?;
             if !rings.is_empty() {
-                let face_mat = _memo(faces, &[MemoObj::Face(face)], &format!("loops|{axis}"), || _loops_polygon(face, axis))?;
+                let mut face_mat_opt: Option<Rc<Option<Shape>>> = None;
                 for ring in rings.iter() {
-                    let contains_outer = rc(ring.buffer(SIMPLIFY_MM, 16, Cap::Round, Join::Round, 5.0)?).contains(&outer)?;
-                    let exposes_floor = !is_ceiling
-                        && face_mat.as_ref().as_ref().map_or(false, |m| {
+                    // Gate expensive GEOS buffer + intersection behind cheap 2D AABB overlap check.
+                    let rb = ring.bounds()?;
+                    let rb_pad = (
+                        rb.0 - SIMPLIFY_MM,
+                        rb.1 - SIMPLIFY_MM,
+                        rb.2 + SIMPLIFY_MM,
+                        rb.3 + SIMPLIFY_MM,
+                    );
+                    if !bounds_2d_overlap(rb_pad, outer_bounds) {
+                        continue;
+                    }
+                    let may_contain = rb_pad.0 <= outer_bounds.0
+                        && rb_pad.1 <= outer_bounds.1
+                        && rb_pad.2 >= outer_bounds.2
+                        && rb_pad.3 >= outer_bounds.3;
+                    let contains_outer = may_contain
+                        && rc(ring.buffer(SIMPLIFY_MM, 16, Cap::Round, Join::Round, 5.0)?).contains(&outer)?;
+                    let exposes_floor = if !contains_outer && !is_ceiling && bounds_2d_overlap(rb, outer_bounds) {
+                        let face_mat = match &face_mat_opt {
+                            Some(m) => m,
+                            None => {
+                                let m = _memo(faces, &[MemoObj::Face(face)], &format!("loops|{axis}"), || {
+                                    _loops_polygon(face, axis)
+                                })?;
+                                face_mat_opt = Some(m);
+                                face_mat_opt.as_ref().unwrap()
+                            }
+                        };
+                        face_mat.as_ref().as_ref().map_or(false, |m| {
                             rc(m.intersection(ring).unwrap_or_else(|_| Geometry::empty_polygon().unwrap()))
                                 .area()
                                 .unwrap_or(0.0)
                                 > EPS
-                        });
+                        })
+                    } else {
+                        false
+                    };
                     if contains_outer || exposes_floor {
                         outline = rc(outline.difference(ring)?);
                     }
                 }
             }
         }
-        if rc(outline.intersection(&outer)?).area()? > EPS {
+        if !outline.is_empty()? && bounds_2d_overlap(outline.bounds()?, outer_bounds) && rc(outline.intersection(&outer)?).area()? > EPS {
             tops.push((height, outline));
         }
     }
@@ -974,62 +1086,63 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
     // clears the bottom fillet cusps.
     let mut floor_fillet_extensions: Vec<(f64, Shape)> = vec![];
     let near_outer = rc(outer.buffer(WALL_TOUCH_MM, 16, Cap::Round, Join::Round, 5.0)?);
+    let near_bounds = near_outer.bounds()?;
     let part_bounds = _part_rect(frame, axis)?;
+    let part_bounds_2d = part_bounds.bounds()?;
     let entry = frame.entry(axis, side)?;
-    for other in faces.faces.values() {
+    let index = _axis_faces(faces, axis)?;
+
+    // Track keys already consumed as upward-facing floor fillets so they are not re-added as below-floor extensions.
+    let mut consumed_fillets: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for cand in &index.floor_fillets {
+        let other = &faces.faces[&cand.key];
         if std::ptr::eq(other, face) {
             continue;
         }
-        let kind = str_or_empty(get(other, "type"));
-        let ob = or(get(other, "bbox"), &NONE);
-        let (Some(o_lo), Some(o_hi)) = (_number(get(ob, &format!("{axis}_min"))), _number(get(ob, &format!("{axis}_max")))) else {
+        // Cheap 2D AABB overlap gate before any GEOS polygon construction or boolean ops.
+        if !bounds_2d_overlap(cand.bounds_2d, near_bounds)
+            || !bounds_2d_overlap(cand.bounds_2d, part_bounds_2d)
+        {
             continue;
+        }
+        let (o_lo, o_hi, r, c_axis) = (cand.o_lo, cand.o_hi, cand.radius, cand.c_axis);
+        let mid_axis = (o_lo + o_hi) / 2.0;
+        let sits_on_floor_upward = if outward > 0 {
+            o_lo >= floor - WALL_TOUCH_MM
+                && o_lo <= floor + SIMPLIFY_MM
+                && o_hi > floor + EPS
+                && o_hi <= floor + r * 1.25 + SIMPLIFY_MM
+                && o_hi < entry - EPS
+                && c_axis.map_or(true, |c| c >= o_hi - 0.15 && c > mid_axis)
+        } else {
+            o_hi <= floor + WALL_TOUCH_MM
+                && o_hi >= floor - SIMPLIFY_MM
+                && o_lo < floor - EPS
+                && o_lo >= floor - r * 1.25 - SIMPLIFY_MM
+                && o_lo > entry + EPS
+                && c_axis.map_or(true, |c| c <= o_lo + 0.15 && c < mid_axis)
         };
-        if kind == "cylinder" && get_str(other, "material_side") == Some("internal") {
-            let cyl_axis = crate::face_check::_cardinal(get(other, "axis"));
-            let r = _number(get(get(other, "analytic_geometry"), "radius_mm"))
-                .or_else(|| _number(get(other, "diameter")).map(|d| d / 2.0))
-                .unwrap_or(0.0);
-            if cyl_axis.is_some_and(|ca| ca != axis) && r > 0.05 {
-                let c_axis = _number(get(get(other, "center"), axis));
-                let mid_axis = (o_lo + o_hi) / 2.0;
-                let sits_on_floor_upward = if outward > 0 {
-                    o_lo >= floor - WALL_TOUCH_MM
-                        && o_lo <= floor + SIMPLIFY_MM
-                        && o_hi > floor + EPS
-                        && o_hi <= floor + r * 1.25 + SIMPLIFY_MM
-                        && o_hi < entry - EPS
-                        && c_axis.map_or(true, |c| c >= o_hi - 0.15 && c > mid_axis)
-                } else {
-                    o_hi <= floor + WALL_TOUCH_MM
-                        && o_hi >= floor - SIMPLIFY_MM
-                        && o_lo < floor - EPS
-                        && o_lo >= floor - r * 1.25 - SIMPLIFY_MM
-                        && o_lo > entry + EPS
-                        && c_axis.map_or(true, |c| c <= o_lo + 0.15 && c < mid_axis)
-                };
-                if sits_on_floor_upward {
-                    if let Some(foot) = _loops_polygon(&json!({"bbox": ob}), axis)? {
-                        let clipped = rc(foot.intersection(&part_bounds)?);
-                        if clipped.area()? > EPS && clipped.intersects(&near_outer)? {
-                            let fillet_top = if outward > 0 { o_hi } else { o_lo };
-                            floor_fillet_extensions.push((fillet_top, clipped));
-                        }
-                    }
-                    continue;
-                }
+        if sits_on_floor_upward {
+            consumed_fillets.insert(cand.key.as_str());
+            let (u0, v0, u1, v1) = cand.bounds_2d;
+            let foot = rc(shapely::box_(u0, v0, u1, v1, true)?);
+            let clipped = rc(foot.intersection(&part_bounds)?);
+            if clipped.area()? > EPS && clipped.intersects(&near_outer)? {
+                let fillet_top = if outward > 0 { o_hi } else { o_lo };
+                floor_fillet_extensions.push((fillet_top, clipped));
             }
         }
-        if kind == "plane" {
-            // Skip flat planes perpendicular to `axis` (|n_axis| >= 0.999) and vertical walls (|n_axis| < WALL_NORMAL).
-            // Keep sloped edge-break / chamfer planes (WALL_NORMAL <= |n_axis| < 0.999) sitting strictly below `floor`.
-            let normal = or(get(other, "outward_normal"), get(other, "normal"));
-            let n_along = if is_dict(normal) { _number(get(normal, axis)) } else { None };
-            match n_along {
-                Some(n) if n.abs() >= WALL_NORMAL && n.abs() < 0.999 => {}
-                _ => continue,
-            }
+    }
+
+    for cand in &index.edge_extensions {
+        if consumed_fillets.contains(cand.key.as_str()) {
+            continue;
         }
+        let other = &faces.faces[&cand.key];
+        if std::ptr::eq(other, face) {
+            continue;
+        }
+        let (o_lo, o_hi) = (cand.o_lo, cand.o_hi);
         let strictly_below = if outward > 0 {
             o_hi <= floor + SIMPLIFY_MM && o_hi >= floor - WALL_TOUCH_MM && o_lo < floor - EPS
         } else {
@@ -1038,11 +1151,17 @@ pub fn _level_prisms(face: &Value, faces: &PartFaces, frame: &Frame, axis: &str,
         if !strictly_below {
             continue;
         }
-        if let Some(foot) = _loops_polygon(&json!({"bbox": ob}), axis)? {
-            let clipped = rc(foot.intersection(&part_bounds)?);
-            if clipped.area()? > EPS && clipped.intersects(&near_outer)? {
-                edge_extensions.push(clipped);
-            }
+        // Cheap 2D AABB overlap gate before any GEOS polygon construction or boolean ops.
+        if !bounds_2d_overlap(cand.bounds_2d, near_bounds)
+            || !bounds_2d_overlap(cand.bounds_2d, part_bounds_2d)
+        {
+            continue;
+        }
+        let (u0, v0, u1, v1) = cand.bounds_2d;
+        let foot = rc(shapely::box_(u0, v0, u1, v1, true)?);
+        let clipped = rc(foot.intersection(&part_bounds)?);
+        if clipped.area()? > EPS && clipped.intersects(&near_outer)? {
+            edge_extensions.push(clipped);
         }
     }
     if !edge_extensions.is_empty() {
