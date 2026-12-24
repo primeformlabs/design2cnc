@@ -692,6 +692,127 @@ pub fn slice_plan(
     Ok(out)
 }
 
+/// Returns `true` when Setup-1 chuck jaws gripping `[part_min, jaw_end]` cover a larger back OD
+/// flange that steps down toward `+Z` (a smaller external OD appears at a strictly larger `Z`
+/// within `[part_min, jaw_end]`). Leaving such a step inside Setup 1's jaw zone forces Setup 2 to
+/// cut a back-facing OD shoulder that standard right-hand turning tools cannot reach (PT-015201).
+pub fn grip_hides_back_flange_shoulder(
+    features: &[JsonMap<String, Value>],
+    part_min: f64,
+    jaw_end: f64,
+) -> bool {
+    if jaw_end <= part_min + OVERLAP_MM {
+        return false;
+    }
+    let max_id_r = _radius_band(features, part_min, jaw_end, "id")
+        .into_iter()
+        .fold(0.0_f64, f64::max);
+    let min_ext_r = max_id_r + 2.0 * OVERLAP_MM;
+
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in _segments(features, &["od"]) {
+        let lo = a.0.min(b.0).max(part_min);
+        let hi = a.0.max(b.0).min(jaw_end);
+        if hi < lo - TOL {
+            continue;
+        }
+        if (b.0 - a.0).abs() < TOL {
+            if a.1 > min_ext_r {
+                samples.push((lo, a.1));
+            }
+            if b.1 > min_ext_r {
+                samples.push((lo, b.1));
+            }
+        } else {
+            for z in [lo, hi] {
+                let r = a.1 + (b.1 - a.1) * (z - a.0) / (b.0 - a.0);
+                if r > min_ext_r {
+                    samples.push((z, r));
+                }
+            }
+        }
+    }
+    if samples.len() < 2 {
+        return false;
+    }
+    samples.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let mut prev_max_r: Option<f64> = None;
+    let mut i = 0;
+    while i < samples.len() {
+        let z0 = samples[i].0;
+        let mut bucket_min = samples[i].1;
+        let mut bucket_max = samples[i].1;
+        i += 1;
+        while i < samples.len() && (samples[i].0 - z0).abs() <= TOL {
+            bucket_min = bucket_min.min(samples[i].1);
+            bucket_max = bucket_max.max(samples[i].1);
+            i += 1;
+        }
+        if let Some(prev) = prev_max_r {
+            if bucket_min < prev - 0.1 {
+                return true;
+            }
+            prev_max_r = Some(prev.max(bucket_max));
+        } else {
+            prev_max_r = Some(bucket_max);
+        }
+    }
+    false
+}
+
+/// Feature-aware wrapper around [`slice_plan`]: when Setup-1 jaws would grip past a back OD
+/// flange shoulder (forcing Setup 2 to cut a back-facing OD shoulder), grow `side_2` into
+/// sacrificial Setup-2 waste stock so Setup 1 holds behind `part_min` (`band_radius = None`) and
+/// turns the flange shoulder cleanly from the front with a standard right-hand OD tool (PT-015201).
+pub fn slice_plan_for_features(
+    features: &[JsonMap<String, Value>],
+    part_z: (f64, f64),
+    face_mm: f64,
+    grip_mm: f64,
+    saw: &JsonMap<String, Value>,
+    corner_mm: f64,
+) -> ScResult<JsonMap<String, Value>> {
+    let mut plan = slice_plan(part_z, face_mm, grip_mm, saw, corner_mm)?;
+    let length = part_z.1 - part_z.0;
+    let mut side_1 = val_f64(
+        plan.get("face_allowance_side_1_mm"),
+        "face_allowance_side_1_mm",
+    )?;
+    let mut side_2 = val_f64(
+        plan.get("face_allowance_side_2_mm"),
+        "face_allowance_side_2_mm",
+    )?;
+    let jaw_end = part_z.0 - side_2 + grip_mm;
+    if grip_hides_back_flange_shoulder(features, part_z.0, jaw_end) {
+        let required_overturn = if corner_mm > TOL {
+            (corner_mm + OVERTURN_MARGIN_MM).min(BACK_OVERTURN_MM)
+        } else {
+            0.0
+        };
+        let min_side_2 = grip_mm + JAW_CLEARANCE_MM + required_overturn;
+        let deficit = min_side_2 - side_2;
+        if deficit > TOL {
+            let min_side_1 = face_stock(saw, face_mm.min(MIN_SIDE_1_FACE_MM))?
+                .max(MIN_SIDE_1_TOTAL_MM)
+                .min(side_1);
+            let shift = (side_1 - min_side_1).max(0.0).min(deficit);
+            side_1 -= shift;
+            side_2 += deficit;
+            let slice_length = length + side_1 + side_2;
+            let kerf = val_f64(saw.get("kerf_mm"), "kerf_mm")?;
+            plan.insert("face_allowance_side_1_mm".to_string(), Value::from(side_1));
+            plan.insert("face_allowance_side_2_mm".to_string(), Value::from(side_2));
+            plan.insert("slice_length_mm".to_string(), Value::from(slice_length));
+            plan.insert(
+                "bar_length_mm".to_string(),
+                Value::from(slice_length + kerf),
+            );
+        }
+    }
+    Ok(plan)
+}
+
 // py: lathe_cam/sawn_blank.py::unavailable_message @ a88a8cd2f3b1
 pub fn unavailable_message(
     reason: &str,
@@ -1333,4 +1454,84 @@ pub fn setup2_feature(points: &[(f64, f64)], layout: &JsonMap<String, Value>) ->
         }
     }
     false
+}
+
+#[cfg(test)]
+mod back_flange_shoulder_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn od_feat(pts: &[(f64, f64)]) -> JsonMap<String, Value> {
+        let arr: Vec<Value> = pts.iter().map(|&(z, r)| json!([z, r])).collect();
+        let mut m = JsonMap::new();
+        m.insert("side".to_string(), json!("od"));
+        m.insert("points_zr".to_string(), Value::Array(arr));
+        m
+    }
+
+    fn test_saw() -> JsonMap<String, Value> {
+        serde_json::from_value(json!({
+            "id": "saw-1",
+            "method": "saw",
+            "kerf_mm": 2.0,
+            "min_slice_mm": 10.0,
+            "cut_accuracy_mm": 0.5,
+            "heat_affected_mm": 0.0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn thin_back_flange_steps_down_and_grows_side2_past_jaw_grip() {
+        // PT-015201 profile: 1.3 mm thick Ø59.2 back flange at Z=[-7.4,-6.1],
+        // stepping down to Ø53.0 neck/body at Z=[-6.1, 0.0].
+        let features = vec![
+            od_feat(&[(-7.4, 29.6), (-6.1, 29.6)]),
+            od_feat(&[(-6.1, 26.5), (0.0, 26.5)]),
+        ];
+        let saw = test_saw();
+        let base = slice_plan((-7.4, 0.0), 2.0, 4.05, &saw, 0.4).unwrap();
+        let base_side2 = base["face_allowance_side_2_mm"].as_f64().unwrap();
+        assert!(
+            grip_hides_back_flange_shoulder(&features, -7.4, -7.4 - base_side2 + 4.05),
+            "base sawn slice jaw_end must be flagged as hiding the Ø59.2->Ø53.0 flange shoulder"
+        );
+
+        let grown =
+            slice_plan_for_features(&features, (-7.4, 0.0), 2.0, 4.05, &saw, 0.4).unwrap();
+        let side2 = grown["face_allowance_side_2_mm"].as_f64().unwrap();
+        let jaw_end = -7.4 - side2 + 4.05;
+        assert!(
+            jaw_end < -7.4 - JAW_CLEARANCE_MM + 1e-6,
+            "grown side_2={side2} must keep Setup 1 jaw_end={jaw_end} behind part_min (-7.4)"
+        );
+    }
+
+    #[test]
+    fn plain_disc_and_step_up_do_not_grow_slice() {
+        let saw = test_saw();
+
+        let plain = vec![od_feat(&[(-7.4, 29.6), (0.0, 29.6)])];
+        let base = slice_plan((-7.4, 0.0), 2.0, 4.05, &saw, 0.4).unwrap();
+        let plain_plan =
+            slice_plan_for_features(&plain, (-7.4, 0.0), 2.0, 4.05, &saw, 0.4).unwrap();
+        assert_eq!(plain_plan["slice_length_mm"], base["slice_length_mm"]);
+        assert_eq!(
+            plain_plan["face_allowance_side_2_mm"],
+            base["face_allowance_side_2_mm"]
+        );
+
+        // Smaller back OD stepping UP to larger front OD is NOT a back-facing shoulder.
+        let step_up = vec![
+            od_feat(&[(-7.4, 20.0), (-6.1, 20.0)]),
+            od_feat(&[(-6.1, 29.6), (0.0, 29.6)]),
+        ];
+        let step_up_plan =
+            slice_plan_for_features(&step_up, (-7.4, 0.0), 2.0, 4.05, &saw, 0.4).unwrap();
+        assert_eq!(step_up_plan["slice_length_mm"], base["slice_length_mm"]);
+        assert_eq!(
+            step_up_plan["face_allowance_side_2_mm"],
+            base["face_allowance_side_2_mm"]
+        );
+    }
 }

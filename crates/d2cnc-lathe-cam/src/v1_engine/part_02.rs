@@ -1411,7 +1411,7 @@ pub fn _cut_blank_decision(
         )?;
         return Ok(CutBlankOutcome::Blocked);
     };
-    let plan = sb::slice_plan((z_min, z_max), face, grip_mm, &saw, corner)?;
+    let plan = sb::slice_plan_for_features(features, (z_min, z_max), face, grip_mm, &saw, corner)?;
     let mut dec = JsonMap::new();
     dec.insert("saw".to_string(), Value::Object(saw));
     dec.insert("seconds".to_string(), Value::from(seconds));
@@ -1621,7 +1621,7 @@ pub fn _priced_blank_decision(
     } else {
         let (saw, seconds) = saw_res.unwrap();
         let grip = slice_grip.unwrap();
-        let plan = sb::slice_plan((z_min, z_max), face, grip, &saw, corner)?;
+        let plan = sb::slice_plan_for_features(features, (z_min, z_max), face, grip, &saw, corner)?;
         let bar_len = val_f64(plan.get("bar_length_mm")).unwrap_or(0.0);
         let slice_len = val_f64(plan.get("slice_length_mm")).unwrap_or(0.0);
         let mut row = pb::route_estimate(
