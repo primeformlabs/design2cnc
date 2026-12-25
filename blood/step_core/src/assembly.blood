@@ -1,0 +1,429 @@
+/// Pure ISO 10303-21 product structure and assembly DAG resolver (`caps: []`).
+namespace d2cnc_step_core.assembly
+
+/// Hard recursion bound guarding assembly resolution against cyclic product graphs.
+pub const MAX_ASSEMBLY_DEPTH: u64 = 64
+
+/// A single resolved occurrence of a product in the STEP assembly hierarchy.
+@derive(Eq, Show)
+pub struct AssemblyOccurrence {
+    pub product_name: str
+    pub solid_entity_ids: Vec<u64>
+    pub placement_chain_ids: Vec<(u64, u64)>
+    pub occurrence_path: str
+}
+
+@derive(Copy)
+priv struct AssemblyEdge {
+    nauo_id: u64
+    child_pd_id: u64
+    transform_pair: Option<(u64, u64)>
+}
+
+priv struct AssemblyGraph {
+    pd_names: Map<u64, str>
+    pd_to_reps: Map<u64, Vec<u64>>
+    rep_links: Map<u64, Vec<u64>>
+    children: Map<u64, Vec<AssemblyEdge>>
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, val: u64) {
+    if !xs.contains(val) {
+        xs.push(val)
+    }
+}
+
+priv fn resolve_product_name(ex: d2cnc_step_core.p21.StepExchange, pd_id: u64) -> str {
+    let .Some(pd_ent) = d2cnc_step_core.p21.find_entity(ex, pd_id) else {
+        return ""
+    }
+    let .Some(pd_params) = d2cnc_step_core.p21.entity_params_for(pd_ent, "PRODUCT_DEFINITION") else {
+        return ""
+    }
+    if pd_params.len() < 3 {
+        return ""
+    }
+    let .Some(pdf_id) = d2cnc_step_core.p21.as_ref(pd_params[2].clone()) else {
+        return ""
+    }
+    let .Some(pdf_ent) = d2cnc_step_core.p21.find_entity(ex, pdf_id) else {
+        return ""
+    }
+    let pdf_params = d2cnc_step_core.p21.entity_params_for(pdf_ent, "PRODUCT_DEFINITION_FORMATION")
+        ?? d2cnc_step_core.p21.entity_params_for(pdf_ent, "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE")
+        ?? []
+    if pdf_params.len() < 3 {
+        return ""
+    }
+    let .Some(prod_id) = d2cnc_step_core.p21.as_ref(pdf_params[2].clone()) else {
+        return ""
+    }
+    let .Some(prod_ent) = d2cnc_step_core.p21.find_entity(ex, prod_id) else {
+        return ""
+    }
+    let .Some(prod_params) = d2cnc_step_core.p21.entity_params_for(prod_ent, "PRODUCT") else {
+        return ""
+    }
+    if prod_params.is_empty() {
+        return ""
+    }
+    d2cnc_step_core.p21.as_str(prod_params[0].clone()) ?? ""
+}
+
+priv fn extract_transform_pair(
+    ex: d2cnc_step_core.p21.StepExchange,
+    rep_rel_id: u64,
+) -> Option<(u64, u64)> {
+    let .Some(rel_ent) = d2cnc_step_core.p21.find_entity(ex, rep_rel_id) else {
+        return .None
+    }
+    let .Some(rrwt_params) = d2cnc_step_core.p21.entity_params_for(rel_ent, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") else {
+        return .None
+    }
+    if rrwt_params.is_empty() {
+        return .None
+    }
+    let .Some(idt_id) = d2cnc_step_core.p21.as_ref(rrwt_params[0].clone()) else {
+        return .None
+    }
+    let .Some(idt_ent) = d2cnc_step_core.p21.find_entity(ex, idt_id) else {
+        return .None
+    }
+    let .Some(idt_params) = d2cnc_step_core.p21.entity_params_for(idt_ent, "ITEM_DEFINED_TRANSFORMATION") else {
+        return .None
+    }
+    if idt_params.len() < 4 {
+        return .None
+    }
+    let .Some(from_id) = d2cnc_step_core.p21.as_ref(idt_params[2].clone()) else {
+        return .None
+    }
+    let .Some(to_id) = d2cnc_step_core.p21.as_ref(idt_params[3].clone()) else {
+        return .None
+    }
+    .Some((from_id, to_id))
+}
+
+priv fn extract_representation_items(ent: d2cnc_step_core.p21.StepEntity) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let params = d2cnc_step_core.p21.entity_params_for(ent, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+        ?? d2cnc_step_core.p21.entity_params_for(ent, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+        ?? d2cnc_step_core.p21.entity_params_for(ent, "FACETED_BREP_SHAPE_REPRESENTATION")
+        ?? d2cnc_step_core.p21.entity_params_for(ent, "SHAPE_REPRESENTATION")
+        ?? d2cnc_step_core.p21.entity_params_for(ent, "REPRESENTATION")
+        ?? []
+    if params.len() < 2 {
+        return out
+    }
+    if d2cnc_step_core.p21.as_list(params[1].clone()) is .Some(items) {
+        for i in 0..items.len() {
+            if d2cnc_step_core.p21.as_ref(items[i].clone()) is .Some(item_id) {
+                out.push(item_id)
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_solids_from_rep(
+    ex: d2cnc_step_core.p21.StepExchange,
+    g: AssemblyGraph,
+    rep_id: u64,
+    depth: u64,
+    mut visited_reps: Vec<u64>,
+    mut solids: Vec<u64>,
+    mut placements: Vec<(u64, u64)>,
+) fails { d2cnc_step_core.p21.StepError } {
+    if depth >= MAX_ASSEMBLY_DEPTH {
+        fail .DepthExceeded(depth)
+    }
+    if visited_reps.contains(rep_id) {
+        return
+    }
+    visited_reps.push(rep_id)
+
+    if d2cnc_step_core.p21.find_entity(ex, rep_id) is .Some(rep_ent) {
+        let items = extract_representation_items(rep_ent)
+        for i in 0..items.len() {
+            let item_id = items[i]
+            if d2cnc_step_core.p21.find_entity(ex, item_id) is .Some(item_ent) {
+                if d2cnc_step_core.p21.entity_has_keyword(item_ent, "MANIFOLD_SOLID_BREP") {
+                    push_unique_u64(mut solids, item_id)
+                } else if d2cnc_step_core.p21.entity_params_for(item_ent, "MAPPED_ITEM") is .Some(mp) {
+                    if mp.len() >= 3 {
+                        if d2cnc_step_core.p21.as_ref(mp[1].clone()) is .Some(rm_id) {
+                            let target_ax = d2cnc_step_core.p21.as_ref(mp[2].clone())
+                            if d2cnc_step_core.p21.find_entity(ex, rm_id) is .Some(rm_ent) {
+                                if d2cnc_step_core.p21.entity_params_for(rm_ent, "REPRESENTATION_MAP") is .Some(rmp) {
+                                    if rmp.len() >= 2 {
+                                        let origin_ax = d2cnc_step_core.p21.as_ref(rmp[0].clone())
+                                        if origin_ax is .Some(o_id) && target_ax is .Some(t_id) {
+                                            placements.push((o_id, t_id))
+                                        }
+                                        if d2cnc_step_core.p21.as_ref(rmp[1].clone()) is .Some(sub_rep_id) {
+                                            collect_solids_from_rep(
+                                                ex,
+                                                g,
+                                                sub_rep_id,
+                                                depth + 1,
+                                                mut visited_reps,
+                                                mut solids,
+                                                mut placements,
+                                            )?
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if g.rep_links.lookup(rep_id) is .Some(linked) {
+        for i in 0..linked.len() {
+            collect_solids_from_rep(
+                ex,
+                g,
+                linked[i],
+                depth + 1,
+                mut visited_reps,
+                mut solids,
+                mut placements,
+            )?
+        }
+    }
+}
+
+priv fn walk_product_definition(
+    ex: d2cnc_step_core.p21.StepExchange,
+    g: AssemblyGraph,
+    pd_id: u64,
+    depth: u64,
+    path: str,
+    chain: Vec<(u64, u64)>,
+    mut active_pds: Vec<u64>,
+    mut out: Vec<AssemblyOccurrence>,
+) fails { d2cnc_step_core.p21.StepError } {
+    if depth >= MAX_ASSEMBLY_DEPTH {
+        fail .DepthExceeded(depth)
+    }
+    if active_pds.contains(pd_id) {
+        fail .DepthExceeded(depth)
+    }
+    active_pds.push(pd_id)
+
+    let name = g.pd_names.lookup(pd_id) ?? "PD#$pd_id"
+    let occ_path = if path.is_empty() {
+        name.clone()
+    } else {
+        "$path/$name"
+    }
+
+    let solids: Vec<u64> = []
+    let rep_placements: Vec<(u64, u64)> = chain.clone()
+    if g.pd_to_reps.lookup(pd_id) is .Some(reps) {
+        let visited_reps: Vec<u64> = []
+        for i in 0..reps.len() {
+            collect_solids_from_rep(
+                ex,
+                g,
+                reps[i],
+                depth,
+                mut visited_reps,
+                mut solids,
+                mut rep_placements,
+            )?
+        }
+    }
+
+    if !solids.is_empty() {
+        out.push(AssemblyOccurrence {
+            product_name: name,
+            solid_entity_ids: move solids,
+            placement_chain_ids: move rep_placements,
+            occurrence_path: occ_path.clone(),
+        })
+    }
+
+    if g.children.lookup(pd_id) is .Some(edges) {
+        for i in 0..edges.len() {
+            let edge = edges[i]
+            let next_chain = chain.clone()
+            if edge.transform_pair is .Some(pair) {
+                next_chain.push(pair)
+            }
+            walk_product_definition(
+                ex,
+                g,
+                edge.child_pd_id,
+                depth + 1,
+                occ_path,
+                next_chain,
+                mut active_pds,
+                mut out,
+            )?
+        }
+    }
+
+    let _popped = try { active_pds.pop()? }
+}
+
+priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<AssemblyOccurrence> fails { d2cnc_step_core.p21.StepError } {
+    // Map PRODUCT_DEFINITION_SHAPE -> PRODUCT_DEFINITION (or NAUO).
+    let pds_to_def: Map<u64, u64> = Map.new()
+    let pds_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "PRODUCT_DEFINITION_SHAPE")
+    for i in 0..pds_ents.len() {
+        let ent = pds_ents[i].clone()
+        if d2cnc_step_core.p21.entity_params_for(ent, "PRODUCT_DEFINITION_SHAPE") is .Some(params) {
+            if params.len() >= 3 {
+                if d2cnc_step_core.p21.as_ref(params[2].clone()) is .Some(def_id) {
+                    pds_to_def.insert(ent.id, def_id)
+                }
+            }
+        }
+    }
+
+    // Map PRODUCT_DEFINITION -> shape representation IDs via SHAPE_DEFINITION_REPRESENTATION.
+    let pd_to_reps: Map<u64, Vec<u64>> = Map.new()
+    let sdr_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "SHAPE_DEFINITION_REPRESENTATION")
+    for i in 0..sdr_ents.len() {
+        let ent = sdr_ents[i].clone()
+        if d2cnc_step_core.p21.entity_params_for(ent, "SHAPE_DEFINITION_REPRESENTATION") is .Some(params) {
+            if params.len() >= 2 {
+                if d2cnc_step_core.p21.as_ref(params[0].clone()) is .Some(pds_id) {
+                    if d2cnc_step_core.p21.as_ref(params[1].clone()) is .Some(rep_id) {
+                        if pds_to_def.lookup(pds_id) is .Some(pd_id) {
+                            let list = pd_to_reps.lookup(pd_id) ?? []
+                            push_unique_u64(mut list, rep_id)
+                            pd_to_reps.insert(pd_id, move list)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Map NAUO -> transform pair via CONTEXT_DEPENDENT_SHAPE_REPRESENTATION.
+    let nauo_to_trsf: Map<u64, (u64, u64)> = Map.new()
+    let cdsr_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+    for i in 0..cdsr_ents.len() {
+        let ent = cdsr_ents[i].clone()
+        if d2cnc_step_core.p21.entity_params_for(ent, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") is .Some(params) {
+            if params.len() >= 2 {
+                if d2cnc_step_core.p21.as_ref(params[0].clone()) is .Some(rel_id) {
+                    if d2cnc_step_core.p21.as_ref(params[1].clone()) is .Some(pds_id) {
+                        if pds_to_def.lookup(pds_id) is .Some(nauo_id) {
+                            if extract_transform_pair(ex, rel_id) is .Some(pair) {
+                                nauo_to_trsf.insert(nauo_id, pair)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Map non-transform SHAPE_REPRESENTATION_RELATIONSHIP links between representations.
+    let rep_links: Map<u64, Vec<u64>> = Map.new()
+    let srr_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "SHAPE_REPRESENTATION_RELATIONSHIP")
+    for i in 0..srr_ents.len() {
+        let ent = srr_ents[i].clone()
+        if d2cnc_step_core.p21.entity_has_keyword(ent, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
+            continue
+        }
+        if d2cnc_step_core.p21.entity_params_for(ent, "REPRESENTATION_RELATIONSHIP") is .Some(params) {
+            if params.len() >= 4 {
+                if d2cnc_step_core.p21.as_ref(params[2].clone()) is .Some(r1) {
+                    if d2cnc_step_core.p21.as_ref(params[3].clone()) is .Some(r2) {
+                        let l1 = rep_links.lookup(r1) ?? []
+                        push_unique_u64(mut l1, r2)
+                        rep_links.insert(r1, move l1)
+                    }
+                }
+            }
+        }
+    }
+
+    // Build parent -> child edges from NEXT_ASSEMBLY_USAGE_OCCURRENCE.
+    let children: Map<u64, Vec<AssemblyEdge>> = Map.new()
+    let is_child: Set<u64> = Set.new()
+    let nauo_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+    for i in 0..nauo_ents.len() {
+        let ent = nauo_ents[i].clone()
+        if d2cnc_step_core.p21.entity_params_for(ent, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") is .Some(params) {
+            if params.len() >= 5 {
+                if d2cnc_step_core.p21.as_ref(params[3].clone()) is .Some(parent_pd) {
+                    if d2cnc_step_core.p21.as_ref(params[4].clone()) is .Some(child_pd) {
+                        let trsf = nauo_to_trsf.lookup(ent.id)
+                        let edges = children.lookup(parent_pd) ?? []
+                        edges.push(AssemblyEdge {
+                            nauo_id: ent.id,
+                            child_pd_id: child_pd,
+                            transform_pair: trsf,
+                        })
+                        children.insert(parent_pd, move edges)
+                        let _added = is_child.insert(child_pd)
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect product names for all PRODUCT_DEFINITIONs in file order.
+    let pd_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "PRODUCT_DEFINITION")
+    let pd_names: Map<u64, str> = Map.new()
+    let roots: Vec<u64> = []
+    for i in 0..pd_ents.len() {
+        let pd_id = pd_ents[i].id
+        pd_names.insert(pd_id, resolve_product_name(ex, pd_id))
+        if !is_child.contains(pd_id) {
+            roots.push(pd_id)
+        }
+    }
+
+    let g = AssemblyGraph {
+        pd_names: move pd_names,
+        pd_to_reps: move pd_to_reps,
+        rep_links: move rep_links,
+        children: move children,
+    }
+
+    let out: Vec<AssemblyOccurrence> = []
+    if !pd_ents.is_empty() && roots.is_empty() {
+        // Every product definition is marked as a child -> cycle in assembly graph.
+        fail .DepthExceeded(MAX_ASSEMBLY_DEPTH)
+    }
+
+    for i in 0..roots.len() {
+        let active_pds: Vec<u64> = []
+        walk_product_definition(ex, g, roots[i], 0, "", [], mut active_pds, mut out)?
+    }
+
+    // Fallback: if no PRODUCT_DEFINITION root yielded solids, surface standalone MANIFOLD_SOLID_BREPs.
+    if out.is_empty() {
+        let solid_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "MANIFOLD_SOLID_BREP")
+        if !solid_ents.is_empty() {
+            let ids: Vec<u64> = []
+            for i in 0..solid_ents.len() {
+                ids.push(solid_ents[i].id)
+            }
+            out.push(AssemblyOccurrence {
+                product_name: ex.header_file_name.clone(),
+                solid_entity_ids: move ids,
+                placement_chain_ids: [],
+                occurrence_path: ex.header_file_name.clone(),
+            })
+        }
+    }
+
+    out
+}
+
+/// Resolves all reachable assembly occurrences and `MANIFOLD_SOLID_BREP` IDs deterministically.
+pub fn resolve_assemblies(ex: d2cnc_step_core.p21.StepExchange) -> Result<Vec<AssemblyOccurrence>, d2cnc_step_core.p21.StepError> {
+    try {
+        resolve_assemblies_inner(ex)?
+    }
+}

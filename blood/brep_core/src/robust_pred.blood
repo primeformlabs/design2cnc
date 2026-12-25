@@ -1,0 +1,485 @@
+/// First-principles Shewchuk (1997) adaptive-precision floating-point arithmetic and exact
+/// geometric predicates (`orient2d`, `orient3d`, `incircle`). Pure IEEE-754 `f64`, zero FFI.
+namespace d2cnc_brep_core.robust_pred
+
+// IEEE-754 double-precision constants (Shewchuk 1997).
+priv const SPLITTER: f64 = 134217729.0 // 2^27 + 1
+priv const CCWERRBOUND_A: f64 = 3.3306690738754716e-16
+priv const O3DERRBOUND_A: f64 = 7.771561172376103e-16
+priv const ICCERRBOUND_A: f64 = 1.1102230246251565e-15
+
+/// Error-free transformation: `a + b == s + e` with `|e| <= 0.5 ulp(s)` (Knuth TwoSum).
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b
+    let b_virt = x - a
+    let a_virt = x - b_virt
+    let b_round = b - b_virt
+    let a_round = a - a_virt
+    (x, a_round + b_round)
+}
+
+/// Error-free transformation assuming `|a| >= |b|` (Dekker FastTwoSum).
+pub fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b
+    let b_virt = x - a
+    let y = b - b_virt
+    (x, y)
+}
+
+/// Error-free transformation: `a - b == d + e`.
+pub fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x = a - b
+    let b_virt = a - x
+    let a_virt = x + b_virt
+    let b_round = b_virt - b
+    let a_round = a - a_virt
+    (x, a_round + b_round)
+}
+
+/// Veltkamp split of an IEEE-754 `f64` into non-overlapping 26-bit `(hi, lo)` with `a == hi + lo`.
+pub fn split(a: f64) -> (f64, f64) {
+    let c = SPLITTER * a
+    let a_big = c - a
+    let a_hi = c - a_big
+    let a_lo = a - a_hi
+    (a_hi, a_lo)
+}
+
+/// Error-free transformation: `a * b == p + e` (Dekker TwoProduct without requiring FMA).
+pub fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b
+    let (a_hi, a_lo) = split(a)
+    let (b_hi, b_lo) = split(b)
+    let err1 = x - (a_hi * b_hi)
+    let err2 = err1 - (a_lo * b_hi)
+    let err3 = err2 - (a_hi * b_lo)
+    let y = (a_lo * b_lo) - err3
+    (x, y)
+}
+
+/// Adds scalar `b` to non-overlapping expansion `e`, eliminating zero components.
+pub fn grow_expansion_zeroelim(e: [f64], b: f64) -> Vec<f64> {
+    let h: Vec<f64> = Vec.with_capacity(e.len() + 1)
+    let q = b
+    for i in 0..e.len() {
+        let (q_new, hh) = two_sum(q, e[i])
+        q = q_new
+        if hh != 0.0 { h.push(hh) }
+    }
+    if q != 0.0 || h.is_empty() {
+        h.push(q)
+    }
+    h
+}
+
+/// Sums two non-overlapping expansions `e` and `f` via Shewchuk linear expansion merge, zero-eliminating.
+pub fn expansion_sum_zeroelim(e: [f64], f: [f64]) -> Vec<f64> {
+    let elen = e.len()
+    let flen = f.len()
+    if elen == 0 {
+        let out: Vec<f64> = Vec.with_capacity(flen)
+        for v in f { out.push(v) }
+        return out
+    }
+    if flen == 0 {
+        let out: Vec<f64> = Vec.with_capacity(elen)
+        for v in e { out.push(v) }
+        return out
+    }
+    let h: Vec<f64> = Vec.with_capacity(elen + flen)
+    let eindex: u64 = 0
+    let findex: u64 = 0
+    let enow = e[0]
+    let fnow = f[0]
+    let q: f64 = 0.0
+    if (fnow > enow) == (fnow > -enow) {
+        q = enow
+        eindex += 1
+    } else {
+        q = fnow
+        findex += 1
+    }
+    if eindex < elen && findex < flen {
+        enow = e[eindex]
+        fnow = f[findex]
+        let qnew: f64 = 0.0
+        let hh: f64 = 0.0
+        if (fnow > enow) == (fnow > -enow) {
+            let (qn, h0) = fast_two_sum(enow, q)
+            qnew = qn
+            hh = h0
+            eindex += 1
+        } else {
+            let (qn, h0) = fast_two_sum(fnow, q)
+            qnew = qn
+            hh = h0
+            findex += 1
+        }
+        q = qnew
+        if hh != 0.0 { h.push(hh) }
+        while eindex < elen && findex < flen {
+            enow = e[eindex]
+            fnow = f[findex]
+            if (fnow > enow) == (fnow > -enow) {
+                let (qn, h0) = two_sum(q, enow)
+                q = qn
+                if h0 != 0.0 { h.push(h0) }
+                eindex += 1
+            } else {
+                let (qn, h0) = two_sum(q, fnow)
+                q = qn
+                if h0 != 0.0 { h.push(h0) }
+                findex += 1
+            }
+        }
+    }
+    while eindex < elen {
+        let (qn, h0) = two_sum(q, e[eindex])
+        q = qn
+        if h0 != 0.0 { h.push(h0) }
+        eindex += 1
+    }
+    while findex < flen {
+        let (qn, h0) = two_sum(q, f[findex])
+        q = qn
+        if h0 != 0.0 { h.push(h0) }
+        findex += 1
+    }
+    if q != 0.0 || h.is_empty() {
+        h.push(q)
+    }
+    h
+}
+
+/// Multiplies expansion `e` by scalar `b`, eliminating zero components.
+pub fn scale_expansion_zeroelim(e: [f64], b: f64) -> Vec<f64> {
+    if e.is_empty() || b == 0.0 {
+        return [0.0]
+    }
+    let h: Vec<f64> = Vec.with_capacity(e.len() * 2)
+    let (q, hh) = two_product(e[0], b)
+    if hh != 0.0 { h.push(hh) }
+    for i in 1..e.len() {
+        let (prod1, prod0) = two_product(e[i], b)
+        let (sum, h1) = two_sum(q, prod0)
+        if h1 != 0.0 { h.push(h1) }
+        let (q_next, h2) = fast_two_sum(prod1, sum)
+        q = q_next
+        if h2 != 0.0 { h.push(h2) }
+    }
+    if q != 0.0 || h.is_empty() {
+        h.push(q)
+    }
+    h
+}
+
+/// Negates every component of an expansion.
+pub fn negate_expansion(e: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(e.len())
+    for v in e { out.push(-v) }
+    out
+}
+
+/// Estimates the value of a non-overlapping expansion by summing its components.
+pub fn estimate(e: [f64]) -> f64 {
+    let q: f64 = 0.0
+    for v in e { q += v }
+    q
+}
+
+/// Exact sign of a non-overlapping Shewchuk expansion (`-1`, `0`, or `+1`).
+pub fn expansion_sign(e: [f64]) -> i8 {
+    let i = e.len()
+    while i > 0 {
+        i -= 1
+        let v = e[i]
+        if v > 0.0 { return 1i8 }
+        if v < 0.0 { return -1i8 }
+    }
+    0i8
+}
+
+priv fn finalize_expansion(e: [f64]) -> f64 {
+    let s = expansion_sign(e)
+    if s == 0i8 { return 0.0 }
+    let est = estimate(e)
+    if est == 0.0 {
+        let i = e.len()
+        while i > 0 {
+            i -= 1
+            if e[i] != 0.0 { return e[i] }
+        }
+        0.0
+    } else {
+        est
+    }
+}
+
+priv fn minor2_exp(a1: f64, a2: f64, b1: f64, b2: f64) -> Vec<f64> {
+    let (p1, p0) = two_product(a1, b2)
+    let (q1, q0) = two_product(a2, b1)
+    let ea: [f64; 2] = [p0, p1]
+    let eb: [f64; 2] = [-q0, -q1]
+    expansion_sum_zeroelim(ea, eb)
+}
+
+/// Exact `orient2d` using Shewchuk adaptive expansions (exact even on nearly collinear points).
+pub fn orient2d_exact(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    pc: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let aterms = minor2_exp(pa.x, pa.x, pc.y, pb.y)
+    let bterms = minor2_exp(pb.x, pb.x, pa.y, pc.y)
+    let cterms = minor2_exp(pc.x, pc.x, pb.y, pa.y)
+    let ab = expansion_sum_zeroelim(aterms.view_of(), bterms.view_of())
+    let d = expansion_sum_zeroelim(ab.view_of(), cterms.view_of())
+    finalize_expansion(d.view_of())
+}
+
+/// Adaptive-precision 2D orientation predicate:
+/// `> 0.0` if `(pa, pb, pc)` is CCW (left turn), `< 0.0` if CW, `== 0.0` if collinear.
+pub fn orient2d(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    pc: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let detleft = (pa.x - pc.x) * (pb.y - pc.y)
+    let detright = (pa.y - pc.y) * (pb.x - pc.x)
+    let det = detleft - detright
+    let detsum = if detleft > 0.0 {
+        if detright <= 0.0 { return det }
+        detleft + detright
+    } else if detleft < 0.0 {
+        if detright >= 0.0 { return det }
+        -detleft - detright
+    } else {
+        return det
+    }
+    let errbound = CCWERRBOUND_A * detsum
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+    orient2d_exact(pa, pb, pc)
+}
+
+/// Exact sign of `orient2d(pa, pb, pc)` in `{-1, 0, +1}`.
+pub fn orient2d_sign(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    pc: d2cnc_brep_core.geom.Pt2,
+) -> i8 {
+    let d = orient2d(pa, pb, pc)
+    if d > 0.0 { 1i8 } else if d < 0.0 { -1i8 } else { 0i8 }
+}
+
+/// Exact `orient3d` using full Shewchuk expansion arithmetic.
+pub fn orient3d_exact(
+    pa: d2cnc_brep_core.geom.Pt3,
+    pb: d2cnc_brep_core.geom.Pt3,
+    pc: d2cnc_brep_core.geom.Pt3,
+    pd: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    let ab = minor2_exp(pa.x, pa.y, pb.x, pb.y)
+    let bc = minor2_exp(pb.x, pb.y, pc.x, pc.y)
+    let cd = minor2_exp(pc.x, pc.y, pd.x, pd.y)
+    let da = minor2_exp(pd.x, pd.y, pa.x, pa.y)
+    let ac = minor2_exp(pa.x, pa.y, pc.x, pc.y)
+    let bd = minor2_exp(pb.x, pb.y, pd.x, pd.y)
+
+    let neg_ac = negate_expansion(ac.view_of())
+    let neg_bd = negate_expansion(bd.view_of())
+
+    let cda = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(cd.view_of(), da.view_of()).view_of(),
+        ac.view_of(),
+    )
+    let dab = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(da.view_of(), ab.view_of()).view_of(),
+        bd.view_of(),
+    )
+    let abc = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(ab.view_of(), bc.view_of()).view_of(),
+        neg_ac.view_of(),
+    )
+    let bcd = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(bc.view_of(), cd.view_of()).view_of(),
+        neg_bd.view_of(),
+    )
+
+    let adet = scale_expansion_zeroelim(bcd.view_of(), pa.z)
+    let bdet = scale_expansion_zeroelim(cda.view_of(), -pb.z)
+    let cdet = scale_expansion_zeroelim(dab.view_of(), pc.z)
+    let ddet = scale_expansion_zeroelim(abc.view_of(), -pd.z)
+
+    let abdet = expansion_sum_zeroelim(adet.view_of(), bdet.view_of())
+    let cddet = expansion_sum_zeroelim(cdet.view_of(), ddet.view_of())
+    let d = expansion_sum_zeroelim(abdet.view_of(), cddet.view_of())
+    finalize_expansion(d.view_of())
+}
+
+/// Adaptive-precision 3D orientation predicate:
+/// `> 0.0` if `pd` lies below the oriented plane `(pa, pb, pc)` (Shewchuk convention),
+/// `< 0.0` if above, `== 0.0` if coplanar.
+pub fn orient3d(
+    pa: d2cnc_brep_core.geom.Pt3,
+    pb: d2cnc_brep_core.geom.Pt3,
+    pc: d2cnc_brep_core.geom.Pt3,
+    pd: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    let adx = pa.x - pd.x
+    let bdx = pb.x - pd.x
+    let cdx = pc.x - pd.x
+    let ady = pa.y - pd.y
+    let bdy = pb.y - pd.y
+    let cdy = pc.y - pd.y
+    let adz = pa.z - pd.z
+    let bdz = pb.z - pd.z
+    let cdz = pc.z - pd.z
+
+    let bdxcdy = bdx * cdy
+    let cdxbdy = cdx * bdy
+    let cdxady = cdx * ady
+    let adxcdy = adx * cdy
+    let adxbdy = adx * bdy
+    let bdxady = bdx * ady
+
+    let det = adz * (bdxcdy - cdxbdy) + bdz * (cdxady - adxcdy) + cdz * (adxbdy - bdxady)
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * adz.abs()
+        + (cdxady.abs() + adxcdy.abs()) * bdz.abs()
+        + (adxbdy.abs() + bdxady.abs()) * cdz.abs()
+    let errbound = O3DERRBOUND_A * permanent
+    if det > errbound || -det > errbound {
+        return det
+    }
+    orient3d_exact(pa, pb, pc, pd)
+}
+
+/// Exact sign of `orient3d(pa, pb, pc, pd)` in `{-1, 0, +1}`.
+pub fn orient3d_sign(
+    pa: d2cnc_brep_core.geom.Pt3,
+    pb: d2cnc_brep_core.geom.Pt3,
+    pc: d2cnc_brep_core.geom.Pt3,
+    pd: d2cnc_brep_core.geom.Pt3,
+) -> i8 {
+    let d = orient3d(pa, pb, pc, pd)
+    if d > 0.0 { 1i8 } else if d < 0.0 { -1i8 } else { 0i8 }
+}
+
+/// Exact `incircle` via lifting onto the paraboloid `(x, y, x^2 + y^2)` and exact 4x4 expansion.
+pub fn incircle_exact(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    pc: d2cnc_brep_core.geom.Pt2,
+    pd: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let bc = minor2_exp(pb.x, pb.y, pc.x, pc.y)
+    let ca = minor2_exp(pc.x, pc.y, pa.x, pa.y)
+    let ab = minor2_exp(pa.x, pa.y, pb.x, pb.y)
+    let ad = minor2_exp(pa.x, pa.y, pd.x, pd.y)
+    let bd = minor2_exp(pb.x, pb.y, pd.x, pd.y)
+    let cd = minor2_exp(pc.x, pc.y, pd.x, pd.y)
+
+    let neg_ad = negate_expansion(ad.view_of())
+    let neg_bd = negate_expansion(bd.view_of())
+    let neg_ca = negate_expansion(ca.view_of())
+
+    let bcd = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(bc.view_of(), cd.view_of()).view_of(),
+        neg_bd.view_of(),
+    )
+    let cda = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(cd.view_of(), neg_ad.view_of()).view_of(),
+        neg_ca.view_of(),
+    )
+    let dab = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(neg_ad.view_of(), ab.view_of()).view_of(),
+        bd.view_of(),
+    )
+    let abc = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(ab.view_of(), bc.view_of()).view_of(),
+        ca.view_of(),
+    )
+
+    let a_xx = scale_expansion_zeroelim(scale_expansion_zeroelim(bcd.view_of(), pa.x).view_of(), pa.x)
+    let a_yy = scale_expansion_zeroelim(scale_expansion_zeroelim(bcd.view_of(), pa.y).view_of(), pa.y)
+    let b_xx = scale_expansion_zeroelim(scale_expansion_zeroelim(cda.view_of(), -pb.x).view_of(), pb.x)
+    let b_yy = scale_expansion_zeroelim(scale_expansion_zeroelim(cda.view_of(), -pb.y).view_of(), pb.y)
+    let c_xx = scale_expansion_zeroelim(scale_expansion_zeroelim(dab.view_of(), pc.x).view_of(), pc.x)
+    let c_yy = scale_expansion_zeroelim(scale_expansion_zeroelim(dab.view_of(), pc.y).view_of(), pc.y)
+    let d_xx = scale_expansion_zeroelim(scale_expansion_zeroelim(abc.view_of(), -pd.x).view_of(), pd.x)
+    let d_yy = scale_expansion_zeroelim(scale_expansion_zeroelim(abc.view_of(), -pd.y).view_of(), pd.y)
+
+    let s1 = expansion_sum_zeroelim(a_xx.view_of(), a_yy.view_of())
+    let s2 = expansion_sum_zeroelim(b_xx.view_of(), b_yy.view_of())
+    let s3 = expansion_sum_zeroelim(c_xx.view_of(), c_yy.view_of())
+    let s4 = expansion_sum_zeroelim(d_xx.view_of(), d_yy.view_of())
+    let sum = expansion_sum_zeroelim(
+        expansion_sum_zeroelim(s1.view_of(), s2.view_of()).view_of(),
+        expansion_sum_zeroelim(s3.view_of(), s4.view_of()).view_of(),
+    )
+    finalize_expansion(sum.view_of())
+}
+
+/// Adaptive-precision `incircle` predicate:
+/// `> 0.0` if `pd` lies inside the circumcircle of CCW `(pa, pb, pc)`, `< 0.0` if outside, `== 0.0` if cocircular.
+pub fn incircle(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    pc: d2cnc_brep_core.geom.Pt2,
+    pd: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let adx = pa.x - pd.x
+    let ady = pa.y - pd.y
+    let bdx = pb.x - pd.x
+    let bdy = pb.y - pd.y
+    let cdx = pc.x - pd.x
+    let cdy = pc.y - pd.y
+
+    let bdxcdy = bdx * cdy
+    let cdxbdy = cdx * bdy
+    let alift = adx * adx + ady * ady
+
+    let cdxady = cdx * ady
+    let adxcdy = adx * cdy
+    let blift = bdx * bdx + bdy * bdy
+
+    let adxbdy = adx * bdy
+    let bdxady = bdx * ady
+    let clift = cdx * cdx + cdy * cdy
+
+    let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady)
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift
+        + (cdxady.abs() + adxcdy.abs()) * blift
+        + (adxbdy.abs() + bdxady.abs()) * clift
+    let errbound = ICCERRBOUND_A * permanent
+    if det > errbound || -det > errbound {
+        return det
+    }
+    incircle_exact(pa, pb, pc, pd)
+}
+
+/// Exact sign of `incircle(pa, pb, pc, pd)` in `{-1, 0, +1}`.
+pub fn incircle_sign(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    pc: d2cnc_brep_core.geom.Pt2,
+    pd: d2cnc_brep_core.geom.Pt2,
+) -> i8 {
+    let d = incircle(pa, pb, pc, pd)
+    if d > 0.0 { 1i8 } else if d < 0.0 { -1i8 } else { 0i8 }
+}
+
+/// Exact proper 2D segment intersection test (true iff segments strictly cross in their interiors).
+pub fn segments_properly_intersect_2d(
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    c: d2cnc_brep_core.geom.Pt2,
+    d: d2cnc_brep_core.geom.Pt2,
+) -> bool {
+    let o1 = orient2d_sign(a, b, c)
+    let o2 = orient2d_sign(a, b, d)
+    let o3 = orient2d_sign(c, d, a)
+    let o4 = orient2d_sign(c, d, b)
+    (o1 * o2 < 0i8) && (o3 * o4 < 0i8)
+}

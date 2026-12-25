@@ -1,0 +1,868 @@
+/// Pure-Blood IEEE-754 floating-point geometry primitives, frames, transforms, bounding boxes,
+/// and cyclic Jacobi symmetric 3x3 eigensolver.
+namespace d2cnc_brep_core.geom
+
+/// Threshold below which vector length or matrix determinant is treated as degenerate.
+pub const ZERO_TOL: f64 = 1e-12
+
+/// Default tolerance for rigid-proper matrix verification (`||R^T R - I||_inf`, `|det(R) - 1|`).
+pub const RIGID_TOL: f64 = 1e-9
+
+/// 2D Euclidean vector.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Vec2 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+pub fn Vec2.zero() -> Vec2 { Vec2 { x: 0.0, y: 0.0 } }
+pub fn Vec2.unit_x() -> Vec2 { Vec2 { x: 1.0, y: 0.0 } }
+pub fn Vec2.unit_y() -> Vec2 { Vec2 { x: 0.0, y: 1.0 } }
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn Vec2.neg(v: Vec2) -> Vec2 { Vec2 { x: -v.x, y: -v.y } }
+pub fn Vec2.scale(v: Vec2, s: f64) -> Vec2 { Vec2 { x: v.x * s, y: v.y * s } }
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 { a.x * b.x + a.y * b.y }
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 { a.x * b.y - a.y * b.x }
+pub fn Vec2.perp(v: Vec2) -> Vec2 { Vec2 { x: -v.y, y: v.x } }
+pub fn Vec2.norm_sq(v: Vec2) -> f64 { v.x * v.x + v.y * v.y }
+pub fn Vec2.norm(v: Vec2) -> f64 { v.norm_sq().sqrt() }
+pub fn Vec2.distance(a: Vec2, b: Vec2) -> f64 { a.sub(b).norm() }
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    Vec2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+pub fn Vec2.is_finite(v: Vec2) -> bool { v.x.is_finite() && v.y.is_finite() }
+
+pub fn Vec2.normalize(v: Vec2) -> Result<Vec2, d2cnc_brep_core.error.CadError> {
+    if !v.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite Vec2"))
+    }
+    let l = v.norm()
+    if l < ZERO_TOL {
+        return .Err(.DegenerateGeometry("zero-length Vec2"))
+    }
+    .Ok(v.scale(1.0 / l))
+}
+
+pub fn Vec2.project_onto(v: Vec2, onto: Vec2) -> Result<Vec2, d2cnc_brep_core.error.CadError> {
+    let denom = onto.norm_sq()
+    if denom < ZERO_TOL * ZERO_TOL || !denom.is_finite() {
+        return .Err(.DegenerateGeometry("project_onto zero-length Vec2"))
+    }
+    .Ok(onto.scale(v.dot(onto) / denom))
+}
+
+/// 3D Euclidean vector.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn Vec3.unit_x() -> Vec3 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+pub fn Vec3.unit_y() -> Vec3 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+pub fn Vec3.unit_z() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.neg(v: Vec3) -> Vec3 { Vec3 { x: -v.x, y: -v.y, z: -v.z } }
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 { Vec3 { x: v.x * s, y: v.y * s, z: v.z * s } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+pub fn Vec3.norm_sq(v: Vec3) -> f64 { v.x * v.x + v.y * v.y + v.z * v.z }
+pub fn Vec3.norm(v: Vec3) -> f64 { v.norm_sq().sqrt() }
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 { a.sub(b).norm() }
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+pub fn Vec3.is_finite(v: Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+pub fn Vec3.normalize(v: Vec3) -> Result<Vec3, d2cnc_brep_core.error.CadError> {
+    if !v.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite Vec3"))
+    }
+    let l = v.norm()
+    if l < ZERO_TOL {
+        return .Err(.DegenerateGeometry("zero-length Vec3"))
+    }
+    .Ok(v.scale(1.0 / l))
+}
+
+pub fn Vec3.project_onto(v: Vec3, onto: Vec3) -> Result<Vec3, d2cnc_brep_core.error.CadError> {
+    let denom = onto.norm_sq()
+    if denom < ZERO_TOL * ZERO_TOL || !denom.is_finite() {
+        return .Err(.DegenerateGeometry("project_onto zero-length Vec3"))
+    }
+    .Ok(onto.scale(v.dot(onto) / denom))
+}
+
+/// 2D Euclidean point.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Pt2 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+pub fn Pt2.new(x: f64, y: f64) -> Pt2 { Pt2 { x, y } }
+pub fn Pt2.origin() -> Pt2 { Pt2 { x: 0.0, y: 0.0 } }
+pub fn Pt2.add_vec(p: Pt2, v: Vec2) -> Pt2 { Pt2 { x: p.x + v.x, y: p.y + v.y } }
+pub fn Pt2.sub_pt(a: Pt2, b: Pt2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn Pt2.sub_vec(p: Pt2, v: Vec2) -> Pt2 { Pt2 { x: p.x - v.x, y: p.y - v.y } }
+pub fn Pt2.distance_sq(a: Pt2, b: Pt2) -> f64 { a.sub_pt(b).norm_sq() }
+pub fn Pt2.distance(a: Pt2, b: Pt2) -> f64 { a.sub_pt(b).norm() }
+pub fn Pt2.lerp(a: Pt2, b: Pt2, t: f64) -> Pt2 {
+    Pt2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+pub fn Pt2.to_vec(p: Pt2) -> Vec2 { Vec2 { x: p.x, y: p.y } }
+pub fn Pt2.from_vec(v: Vec2) -> Pt2 { Pt2 { x: v.x, y: v.y } }
+pub fn Pt2.is_finite(p: Pt2) -> bool { p.x.is_finite() && p.y.is_finite() }
+
+/// 3D Euclidean point.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Pt3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub fn Pt3.new(x: f64, y: f64, z: f64) -> Pt3 { Pt3 { x, y, z } }
+pub fn Pt3.origin() -> Pt3 { Pt3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn Pt3.add_vec(p: Pt3, v: Vec3) -> Pt3 { Pt3 { x: p.x + v.x, y: p.y + v.y, z: p.z + v.z } }
+pub fn Pt3.sub_pt(a: Pt3, b: Pt3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Pt3.sub_vec(p: Pt3, v: Vec3) -> Pt3 { Pt3 { x: p.x - v.x, y: p.y - v.y, z: p.z - v.z } }
+pub fn Pt3.distance_sq(a: Pt3, b: Pt3) -> f64 { a.sub_pt(b).norm_sq() }
+pub fn Pt3.distance(a: Pt3, b: Pt3) -> f64 { a.sub_pt(b).norm() }
+pub fn Pt3.lerp(a: Pt3, b: Pt3, t: f64) -> Pt3 {
+    Pt3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+pub fn Pt3.to_vec(p: Pt3) -> Vec3 { Vec3 { x: p.x, y: p.y, z: p.z } }
+pub fn Pt3.from_vec(v: Vec3) -> Pt3 { Pt3 { x: v.x, y: v.y, z: v.z } }
+pub fn Pt3.is_finite(p: Pt3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+/// Oriented 3D axis `(origin, unit direction)`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Axis3 {
+    pub origin: Pt3 = Pt3 {}
+    pub dir: Vec3 = Vec3 { z: 1.0 }
+}
+
+pub fn Axis3.world_z() -> Axis3 {
+    Axis3 { origin: Pt3.origin(), dir: Vec3.unit_z() }
+}
+
+pub fn Axis3.from_origin_dir(origin: Pt3, dir: Vec3) -> Result<Axis3, d2cnc_brep_core.error.CadError> {
+    if !origin.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite Axis3 origin"))
+    }
+    let unit = dir.normalize()?
+    .Ok(Axis3 { origin, dir: unit })
+}
+
+pub fn Axis3.is_finite(a: Axis3) -> bool { a.origin.is_finite() && a.dir.is_finite() }
+
+/// Right-handed orthonormal 3D coordinate frame `(origin, x_dir, y_dir, z_dir)`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Frame3 {
+    pub origin: Pt3 = Pt3 {}
+    pub x_dir: Vec3 = Vec3 { x: 1.0 }
+    pub y_dir: Vec3 = Vec3 { y: 1.0 }
+    pub z_dir: Vec3 = Vec3 { z: 1.0 }
+}
+
+pub fn Frame3.world() -> Frame3 {
+    Frame3 {
+        origin: Pt3.origin(),
+        x_dir: Vec3.unit_x(),
+        y_dir: Vec3.unit_y(),
+        z_dir: Vec3.unit_z(),
+    }
+}
+
+/// Builds a right-handed orthonormal frame using modified Gram-Schmidt from `z` and `x_hint`.
+pub fn Frame3.from_origin_z_x(
+    origin: Pt3,
+    z: Vec3,
+    x_hint: Vec3,
+) -> Result<Frame3, d2cnc_brep_core.error.CadError> {
+    if !origin.is_finite() || !z.is_finite() || !x_hint.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite Frame3 inputs"))
+    }
+    let z_hat = z.normalize()?
+    let x_hint_n = x_hint.normalize()?
+    let x_proj = x_hint_n.sub(z_hat.scale(x_hint_n.dot(z_hat)))
+    if x_proj.norm() < ZERO_TOL {
+        return .Err(.DegenerateGeometry("collinear frame z and x_hint vectors"))
+    }
+    let x_hat = x_proj.normalize()?
+    let y_hat = z_hat.cross(x_hat).normalize()?
+    // Second orthogonalization pass to tighten precision near 1e-15.
+    let x_ref = y_hat.cross(z_hat).normalize()?
+    .Ok(Frame3 { origin, x_dir: x_ref, y_dir: y_hat, z_dir: z_hat })
+}
+
+/// Builds a right-handed orthonormal frame from `origin` and `z` with a canonical orthogonal `x_hint`.
+pub fn Frame3.from_origin_z(origin: Pt3, z: Vec3) -> Result<Frame3, d2cnc_brep_core.error.CadError> {
+    let z_hat = z.normalize()?
+    let ax = z_hat.x.abs()
+    let ay = z_hat.y.abs()
+    let az = z_hat.z.abs()
+    let x_hint = if ax <= ay && ax <= az {
+        Vec3.unit_x()
+    } else if ay <= az {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    Frame3.from_origin_z_x(origin, z_hat, x_hint)
+}
+
+pub fn Frame3.to_world_point(f: Frame3, local: Pt3) -> Pt3 {
+    let disp = f.x_dir.scale(local.x).add(f.y_dir.scale(local.y)).add(f.z_dir.scale(local.z))
+    f.origin.add_vec(disp)
+}
+
+pub fn Frame3.to_local_point(f: Frame3, world: Pt3) -> Pt3 {
+    let d = world.sub_pt(f.origin)
+    Pt3.new(d.dot(f.x_dir), d.dot(f.y_dir), d.dot(f.z_dir))
+}
+
+pub fn Frame3.to_world_dir(f: Frame3, local: Vec3) -> Vec3 {
+    f.x_dir.scale(local.x).add(f.y_dir.scale(local.y)).add(f.z_dir.scale(local.z))
+}
+
+pub fn Frame3.to_local_dir(f: Frame3, world: Vec3) -> Vec3 {
+    Vec3.new(world.dot(f.x_dir), world.dot(f.y_dir), world.dot(f.z_dir))
+}
+
+pub fn Frame3.is_orthonormal(f: Frame3, tol: f64) -> bool {
+    let ex = (f.x_dir.norm() - 1.0).abs()
+    let ey = (f.y_dir.norm() - 1.0).abs()
+    let ez = (f.z_dir.norm() - 1.0).abs()
+    let dxy = f.x_dir.dot(f.y_dir).abs()
+    let dxz = f.x_dir.dot(f.z_dir).abs()
+    let dyz = f.y_dir.dot(f.z_dir).abs()
+    let rh = f.x_dir.cross(f.y_dir).dot(f.z_dir)
+    ex < tol && ey < tol && ez < tol && dxy < tol && dxz < tol && dyz < tol && (rh - 1.0).abs() < tol
+}
+
+pub fn Frame3.is_finite(f: Frame3) -> bool {
+    f.origin.is_finite() && f.x_dir.is_finite() && f.y_dir.is_finite() && f.z_dir.is_finite()
+}
+
+/// Row-major 3x3 matrix acting on column vectors.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Mat3 {
+    pub m00: f64 = 1.0
+    pub m01: f64 = 0.0
+    pub m02: f64 = 0.0
+    pub m10: f64 = 0.0
+    pub m11: f64 = 1.0
+    pub m12: f64 = 0.0
+    pub m20: f64 = 0.0
+    pub m21: f64 = 0.0
+    pub m22: f64 = 1.0
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+    }
+}
+
+pub fn Mat3.zero() -> Mat3 {
+    Mat3 {
+        m00: 0.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 0.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 0.0,
+    }
+}
+
+pub fn Mat3.from_rows(r0: Vec3, r1: Vec3, r2: Vec3) -> Mat3 {
+    Mat3 {
+        m00: r0.x, m01: r0.y, m02: r0.z,
+        m10: r1.x, m11: r1.y, m12: r1.z,
+        m20: r2.x, m21: r2.y, m22: r2.z,
+    }
+}
+
+pub fn Mat3.from_cols(c0: Vec3, c1: Vec3, c2: Vec3) -> Mat3 {
+    Mat3 {
+        m00: c0.x, m01: c1.x, m02: c2.x,
+        m10: c0.y, m11: c1.y, m12: c2.y,
+        m20: c0.z, m21: c1.z, m22: c2.z,
+    }
+}
+
+pub fn Mat3.row(m: Mat3, r: u32) -> Vec3 {
+    if r == 0 {
+        Vec3.new(m.m00, m.m01, m.m02)
+    } else if r == 1 {
+        Vec3.new(m.m10, m.m11, m.m12)
+    } else {
+        Vec3.new(m.m20, m.m21, m.m22)
+    }
+}
+
+pub fn Mat3.col(m: Mat3, c: u32) -> Vec3 {
+    if c == 0 {
+        Vec3.new(m.m00, m.m10, m.m20)
+    } else if c == 1 {
+        Vec3.new(m.m01, m.m11, m.m21)
+    } else {
+        Vec3.new(m.m02, m.m12, m.m22)
+    }
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+
+pub fn Mat3.mul_vec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z,
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z,
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z,
+    }
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m10, m02: m.m20,
+        m10: m.m01, m11: m.m11, m12: m.m21,
+        m20: m.m02, m21: m.m12, m22: m.m22,
+    }
+}
+
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+        - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+        + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20)
+}
+
+pub fn Mat3.invert(m: Mat3) -> Result<Mat3, d2cnc_brep_core.error.CadError> {
+    if !m.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite Mat3"))
+    }
+    let d = m.det()
+    if d.abs() < ZERO_TOL {
+        return .Err(.DegenerateGeometry("singular Mat3"))
+    }
+    let inv = 1.0 / d
+    .Ok(Mat3 {
+        m00: (m.m11 * m.m22 - m.m12 * m.m21) * inv,
+        m01: (m.m02 * m.m21 - m.m01 * m.m22) * inv,
+        m02: (m.m01 * m.m12 - m.m02 * m.m11) * inv,
+        m10: (m.m12 * m.m20 - m.m10 * m.m22) * inv,
+        m11: (m.m00 * m.m22 - m.m02 * m.m20) * inv,
+        m12: (m.m02 * m.m10 - m.m00 * m.m12) * inv,
+        m20: (m.m10 * m.m21 - m.m11 * m.m20) * inv,
+        m21: (m.m01 * m.m20 - m.m00 * m.m21) * inv,
+        m22: (m.m00 * m.m11 - m.m01 * m.m10) * inv,
+    })
+}
+
+pub fn Mat3.frobenius_norm(m: Mat3) -> f64 {
+    (m.m00 * m.m00 + m.m01 * m.m01 + m.m02 * m.m02
+        + m.m10 * m.m10 + m.m11 * m.m11 + m.m12 * m.m12
+        + m.m20 * m.m20 + m.m21 * m.m21 + m.m22 * m.m22).sqrt()
+}
+
+pub fn Mat3.max_abs_diff_identity(m: Mat3) -> f64 {
+    let e = (m.m00 - 1.0).abs()
+    let e1 = m.m01.abs()
+    if e1 > e { e = e1 }
+    let e2 = m.m02.abs()
+    if e2 > e { e = e2 }
+    let e3 = m.m10.abs()
+    if e3 > e { e = e3 }
+    let e4 = (m.m11 - 1.0).abs()
+    if e4 > e { e = e4 }
+    let e5 = m.m12.abs()
+    if e5 > e { e = e5 }
+    let e6 = m.m20.abs()
+    if e6 > e { e = e6 }
+    let e7 = m.m21.abs()
+    if e7 > e { e = e7 }
+    let e8 = (m.m22 - 1.0).abs()
+    if e8 > e { e = e8 }
+    e
+}
+
+pub fn Mat3.is_orthogonal(m: Mat3, tol: f64) -> bool {
+    if !m.is_finite() { return false }
+    let g = m.transpose().mul(m)
+    g.max_abs_diff_identity() < tol
+}
+
+pub fn Mat3.is_finite(m: Mat3) -> bool {
+    m.m00.is_finite() && m.m01.is_finite() && m.m02.is_finite()
+        && m.m10.is_finite() && m.m11.is_finite() && m.m12.is_finite()
+        && m.m20.is_finite() && m.m21.is_finite() && m.m22.is_finite()
+}
+
+/// Homogeneous affine / rigid 3D transformation `p' = rot * p + trans`.
+/// Stores the full 3x3 linear matrix in `rot` so `is_rigid_proper` rejects mirrors, scale, and shear.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct RigidTrsf {
+    pub rot: Mat3 = Mat3 {}
+    pub trans: Vec3 = Vec3 {}
+    pub scale: f64 = 1.0
+    pub is_mirrored: bool = false
+}
+
+pub fn RigidTrsf.identity() -> RigidTrsf {
+    RigidTrsf { rot: Mat3.identity(), trans: Vec3.zero(), scale: 1.0, is_mirrored: false }
+}
+
+pub fn RigidTrsf.from_translation(t: Vec3) -> RigidTrsf {
+    RigidTrsf { rot: Mat3.identity(), trans: t, scale: 1.0, is_mirrored: false }
+}
+
+/// Builds a proper rotation around the line `(origin, axis)` by `angle_rad` (Rodrigues formula).
+pub fn RigidTrsf.from_rotation_axis_angle(
+    origin: Pt3,
+    axis: Vec3,
+    angle_rad: f64,
+) -> Result<RigidTrsf, d2cnc_brep_core.error.CadError> {
+    if !origin.is_finite() || !angle_rad.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite rotation parameter"))
+    }
+    let u = axis.normalize()?
+    let (s, c) = angle_rad.sin_cos()
+    let t = 1.0 - c
+    let rot = Mat3 {
+        m00: t * u.x * u.x + c,
+        m01: t * u.x * u.y - s * u.z,
+        m02: t * u.x * u.z + s * u.y,
+        m10: t * u.x * u.y + s * u.z,
+        m11: t * u.y * u.y + c,
+        m12: t * u.y * u.z - s * u.x,
+        m20: t * u.x * u.z - s * u.y,
+        m21: t * u.y * u.z + s * u.x,
+        m22: t * u.z * u.z + c,
+    }
+    let ov = origin.to_vec()
+    let trans = ov.sub(rot.mul_vec(ov))
+    .Ok(RigidTrsf { rot, trans, scale: 1.0, is_mirrored: false })
+}
+
+/// Builds a uniform scaling transform centered at `origin`.
+pub fn RigidTrsf.from_scale(
+    origin: Pt3,
+    s: f64,
+) -> Result<RigidTrsf, d2cnc_brep_core.error.CadError> {
+    if !origin.is_finite() || !s.is_finite() || s.abs() < ZERO_TOL {
+        return .Err(.DegenerateGeometry("invalid or zero scale factor"))
+    }
+    let rot = Mat3 {
+        m00: s, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: s, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: s,
+    }
+    let ov = origin.to_vec()
+    let trans = ov.sub(ov.scale(s))
+    .Ok(RigidTrsf { rot, trans, scale: s, is_mirrored: s < 0.0 })
+}
+
+/// Builds a Householder mirror reflection across the plane `(origin, normal)`.
+pub fn RigidTrsf.from_mirror_plane(
+    origin: Pt3,
+    normal: Vec3,
+) -> Result<RigidTrsf, d2cnc_brep_core.error.CadError> {
+    if !origin.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite mirror plane origin"))
+    }
+    let n = normal.normalize()?
+    let rot = Mat3 {
+        m00: 1.0 - 2.0 * n.x * n.x,
+        m01: -2.0 * n.x * n.y,
+        m02: -2.0 * n.x * n.z,
+        m10: -2.0 * n.y * n.x,
+        m11: 1.0 - 2.0 * n.y * n.y,
+        m12: -2.0 * n.y * n.z,
+        m20: -2.0 * n.z * n.x,
+        m21: -2.0 * n.z * n.y,
+        m22: 1.0 - 2.0 * n.z * n.z,
+    }
+    let ov = origin.to_vec()
+    let trans = ov.sub(rot.mul_vec(ov))
+    .Ok(RigidTrsf { rot, trans, scale: 1.0, is_mirrored: true })
+}
+
+/// Maps local coordinates in `f` into world coordinates.
+pub fn RigidTrsf.from_frame_to_world(f: Frame3) -> RigidTrsf {
+    let rot = Mat3.from_cols(f.x_dir, f.y_dir, f.z_dir)
+    RigidTrsf { rot, trans: f.origin.to_vec(), scale: 1.0, is_mirrored: false }
+}
+
+/// Maps world coordinates into local coordinates of `f`.
+pub fn RigidTrsf.from_world_to_frame(f: Frame3) -> RigidTrsf {
+    let rot = Mat3.from_rows(f.x_dir, f.y_dir, f.z_dir)
+    let trans = rot.mul_vec(f.origin.to_vec()).neg()
+    RigidTrsf { rot, trans, scale: 1.0, is_mirrored: false }
+}
+
+/// Composes `a` after `b` so `compose(a, b)(p) == a(b(p))`.
+pub fn RigidTrsf.compose(a: RigidTrsf, b: RigidTrsf) -> RigidTrsf {
+    RigidTrsf {
+        rot: a.rot.mul(b.rot),
+        trans: a.rot.mul_vec(b.trans).add(a.trans),
+        scale: a.scale * b.scale,
+        is_mirrored: a.is_mirrored != b.is_mirrored,
+    }
+}
+
+/// Exact inverse of `t`; fails on singular linear part.
+pub fn RigidTrsf.invert(t: RigidTrsf) -> Result<RigidTrsf, d2cnc_brep_core.error.CadError> {
+    let inv_rot = t.rot.invert()?
+    let inv_trans = inv_rot.mul_vec(t.trans).neg()
+    let inv_scale = if t.scale.abs() >= ZERO_TOL { 1.0 / t.scale } else { 1.0 }
+    .Ok(RigidTrsf {
+        rot: inv_rot,
+        trans: inv_trans,
+        scale: inv_scale,
+        is_mirrored: t.is_mirrored,
+    })
+}
+
+/// Returns true iff `||R^T R - I||_inf < tol` and `|det(R) - 1| < tol`.
+/// Accepts proper rigid rotations+translations and rejects mirrors, non-unit scales, and shears.
+pub fn RigidTrsf.is_rigid_proper(t: RigidTrsf, tol: f64) -> bool {
+    if !t.is_finite() { return false }
+    t.rot.is_orthogonal(tol) && (t.rot.det() - 1.0).abs() < tol
+}
+
+pub fn RigidTrsf.transform_point(t: RigidTrsf, p: Pt3) -> Pt3 {
+    Pt3.from_vec(t.rot.mul_vec(p.to_vec()).add(t.trans))
+}
+
+pub fn RigidTrsf.transform_dir(t: RigidTrsf, d: Vec3) -> Vec3 {
+    t.rot.mul_vec(d)
+}
+
+pub fn RigidTrsf.transform_frame(
+    t: RigidTrsf,
+    f: Frame3,
+) -> Result<Frame3, d2cnc_brep_core.error.CadError> {
+    let origin = t.transform_point(f.origin)
+    let z_dir = t.transform_dir(f.z_dir)
+    let x_dir = t.transform_dir(f.x_dir)
+    Frame3.from_origin_z_x(origin, z_dir, x_dir)
+}
+
+pub fn RigidTrsf.transform_bbox(t: RigidTrsf, b: BBox3) -> BBox3 {
+    if b.is_empty() { return BBox3.empty() }
+    let out = BBox3.empty()
+    let xs: [f64; 2] = [b.min.x, b.max.x]
+    let ys: [f64; 2] = [b.min.y, b.max.y]
+    let zs: [f64; 2] = [b.min.z, b.max.z]
+    for xi in 0..2 {
+        for yi in 0..2 {
+            for zi in 0..2 {
+                out = out.extend_point(t.transform_point(Pt3.new(xs[xi], ys[yi], zs[zi])))
+            }
+        }
+    }
+    out
+}
+
+pub fn RigidTrsf.is_finite(t: RigidTrsf) -> bool {
+    t.rot.is_finite() && t.trans.is_finite() && t.scale.is_finite()
+}
+
+/// 2D axis-aligned bounding box.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct BBox2 {
+    pub min: Pt2 = Pt2 {}
+    pub max: Pt2 = Pt2 {}
+}
+
+pub fn BBox2.empty() -> BBox2 {
+    BBox2 {
+        min: Pt2.new(std.f64.INFINITY, std.f64.INFINITY),
+        max: Pt2.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY),
+    }
+}
+
+pub fn BBox2.from_point(p: Pt2) -> BBox2 {
+    BBox2 { min: p, max: p }
+}
+
+pub fn BBox2.is_empty(b: BBox2) -> bool {
+    b.min.x > b.max.x || b.min.y > b.max.y
+}
+
+pub fn BBox2.extend_point(b: BBox2, p: Pt2) -> BBox2 {
+    if b.is_empty() { return BBox2.from_point(p) }
+    BBox2 {
+        min: Pt2.new(std.f64.min(b.min.x, p.x), std.f64.min(b.min.y, p.y)),
+        max: Pt2.new(std.f64.max(b.max.x, p.x), std.f64.max(b.max.y, p.y)),
+    }
+}
+
+pub fn BBox2.union(a: BBox2, b: BBox2) -> BBox2 {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    BBox2 {
+        min: Pt2.new(std.f64.min(a.min.x, b.min.x), std.f64.min(a.min.y, b.min.y)),
+        max: Pt2.new(std.f64.max(a.max.x, b.max.x), std.f64.max(a.max.y, b.max.y)),
+    }
+}
+
+pub fn BBox2.intersects(a: BBox2, b: BBox2) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    !(a.max.x < b.min.x || b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y)
+}
+
+pub fn BBox2.contains_point(b: BBox2, p: Pt2) -> bool {
+    if b.is_empty() { return false }
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y
+}
+
+pub fn BBox2.center(b: BBox2) -> Pt2 {
+    Pt2.new(0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y))
+}
+
+pub fn BBox2.extents(b: BBox2) -> Vec2 {
+    if b.is_empty() { return Vec2.zero() }
+    b.max.sub_pt(b.min)
+}
+
+pub fn BBox2.diagonal(b: BBox2) -> f64 {
+    b.extents().norm()
+}
+
+/// 3D axis-aligned bounding box.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct BBox3 {
+    pub min: Pt3 = Pt3 {}
+    pub max: Pt3 = Pt3 {}
+}
+
+pub fn BBox3.empty() -> BBox3 {
+    BBox3 {
+        min: Pt3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY),
+        max: Pt3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY),
+    }
+}
+
+pub fn BBox3.from_point(p: Pt3) -> BBox3 {
+    BBox3 { min: p, max: p }
+}
+
+pub fn BBox3.is_empty(b: BBox3) -> bool {
+    b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z
+}
+
+pub fn BBox3.extend_point(b: BBox3, p: Pt3) -> BBox3 {
+    if b.is_empty() { return BBox3.from_point(p) }
+    BBox3 {
+        min: Pt3.new(
+            std.f64.min(b.min.x, p.x),
+            std.f64.min(b.min.y, p.y),
+            std.f64.min(b.min.z, p.z),
+        ),
+        max: Pt3.new(
+            std.f64.max(b.max.x, p.x),
+            std.f64.max(b.max.y, p.y),
+            std.f64.max(b.max.z, p.z),
+        ),
+    }
+}
+
+pub fn BBox3.union(a: BBox3, b: BBox3) -> BBox3 {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    BBox3 {
+        min: Pt3.new(
+            std.f64.min(a.min.x, b.min.x),
+            std.f64.min(a.min.y, b.min.y),
+            std.f64.min(a.min.z, b.min.z),
+        ),
+        max: Pt3.new(
+            std.f64.max(a.max.x, b.max.x),
+            std.f64.max(a.max.y, b.max.y),
+            std.f64.max(a.max.z, b.max.z),
+        ),
+    }
+}
+
+pub fn BBox3.intersects(a: BBox3, b: BBox3) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    !(a.max.x < b.min.x || b.max.x < a.min.x
+        || a.max.y < b.min.y || b.max.y < a.min.y
+        || a.max.z < b.min.z || b.max.z < a.min.z)
+}
+
+pub fn BBox3.contains_point(b: BBox3, p: Pt3) -> bool {
+    if b.is_empty() { return false }
+    p.x >= b.min.x && p.x <= b.max.x
+        && p.y >= b.min.y && p.y <= b.max.y
+        && p.z >= b.min.z && p.z <= b.max.z
+}
+
+pub fn BBox3.center(b: BBox3) -> Pt3 {
+    Pt3.new(
+        0.5 * (b.min.x + b.max.x),
+        0.5 * (b.min.y + b.max.y),
+        0.5 * (b.min.z + b.max.z),
+    )
+}
+
+pub fn BBox3.extents(b: BBox3) -> Vec3 {
+    if b.is_empty() { return Vec3.zero() }
+    b.max.sub_pt(b.min)
+}
+
+pub fn BBox3.diagonal(b: BBox3) -> f64 {
+    b.extents().norm()
+}
+
+/// Eigenvalues (sorted ascending) and right-handed orthonormal eigenvectors of a symmetric 3x3 matrix.
+@derive(Copy, Default, Eq, Show)
+pub struct Eigen3 {
+    pub values: [f64; 3] = [0.0, 0.0, 0.0]
+    pub vectors: [Vec3; 3] = [Vec3 { x: 1.0 }, Vec3 { y: 1.0 }, Vec3 { z: 1.0 }]
+}
+
+priv fn jacobi_rotate(mut a: [[f64; 3]; 3], mut v: [[f64; 3]; 3], p: u64, q: u64) {
+    let apq = a[p][q]
+    let app = a[p][p]
+    let aqq = a[q][q]
+    let tau = (aqq - app) / (2.0 * apq)
+    let t = if tau.abs() > 1e15 {
+        0.5 / tau
+    } else if tau >= 0.0 {
+        1.0 / (tau + (1.0 + tau * tau).sqrt())
+    } else {
+        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+    }
+    let c = 1.0 / (1.0 + t * t).sqrt()
+    let s = t * c
+
+    a[p][p] = app - t * apq
+    a[q][q] = aqq + t * apq
+    a[p][q] = 0.0
+    a[q][p] = 0.0
+
+    for k in 0..3u64 {
+        if k != p && k != q {
+            let akp = a[k][p]
+            let akq = a[k][q]
+            let nkp = c * akp - s * akq
+            let nkq = s * akp + c * akq
+            a[k][p] = nkp
+            a[p][k] = nkp
+            a[k][q] = nkq
+            a[q][k] = nkq
+        }
+    }
+
+    for k in 0..3u64 {
+        let vkp = v[k][p]
+        let vkq = v[k][q]
+        v[k][p] = c * vkp - s * vkq
+        v[k][q] = s * vkp + c * vkq
+    }
+}
+
+/// Cyclic Jacobi eigensolver for a real symmetric 3x3 matrix.
+/// Converges to `1e-15 * ||A||_F` within at most 50 sweeps.
+/// Returns eigenvalues sorted ascending and a right-handed orthonormal eigenvector triad.
+pub fn eigen_symmetric_3x3(m: Mat3) -> Eigen3 {
+    let a01 = 0.5 * (m.m01 + m.m10)
+    let a02 = 0.5 * (m.m02 + m.m20)
+    let a12 = 0.5 * (m.m12 + m.m21)
+    let a: [[f64; 3]; 3] = [
+        [m.m00, a01, a02],
+        [a01, m.m11, a12],
+        [a02, a12, m.m22],
+    ]
+    let v: [[f64; 3]; 3] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+
+    let frob = (a[0][0] * a[0][0] + a[1][1] * a[1][1] + a[2][2] * a[2][2]
+        + 2.0 * (a01 * a01 + a02 * a02 + a12 * a12)).sqrt()
+    let tol = 1e-15 * frob
+
+    if frob > 0.0 {
+        for _sweep in 0..50u64 {
+            let max_off = std.f64.max(
+                a[0][1].abs(),
+                std.f64.max(a[0][2].abs(), a[1][2].abs()),
+            )
+            if max_off <= tol {
+                break
+            }
+            if a[0][1].abs() > tol { jacobi_rotate(mut a, mut v, 0, 1) }
+            if a[0][2].abs() > tol { jacobi_rotate(mut a, mut v, 0, 2) }
+            if a[1][2].abs() > tol { jacobi_rotate(mut a, mut v, 1, 2) }
+        }
+    }
+
+    let vals: [f64; 3] = [a[0][0], a[1][1], a[2][2]]
+    let vecs: [Vec3; 3] = [
+        Vec3.new(v[0][0], v[1][0], v[2][0]),
+        Vec3.new(v[0][1], v[1][1], v[2][1]),
+        Vec3.new(v[0][2], v[1][2], v[2][2]),
+    ]
+
+    // Deterministic sorting network for ascending eigenvalues.
+    if vals[0] > vals[1] {
+        let tv = vals[0]; vals[0] = vals[1]; vals[1] = tv
+        let te = vecs[0]; vecs[0] = vecs[1]; vecs[1] = te
+    }
+    if vals[1] > vals[2] {
+        let tv = vals[1]; vals[1] = vals[2]; vals[2] = tv
+        let te = vecs[1]; vecs[1] = vecs[2]; vecs[2] = te
+    }
+    if vals[0] > vals[1] {
+        let tv = vals[0]; vals[0] = vals[1]; vals[1] = tv
+        let te = vecs[0]; vecs[0] = vecs[1]; vecs[1] = te
+    }
+
+    // Normalize eigenvectors and enforce right-handedness (e0 x e1 == e2).
+    for i in 0..3u64 {
+        let l = vecs[i].norm()
+        if l > ZERO_TOL {
+            vecs[i] = vecs[i].scale(1.0 / l)
+        }
+    }
+    if vecs[0].cross(vecs[1]).dot(vecs[2]) < 0.0 {
+        vecs[2] = vecs[2].neg()
+    }
+
+    Eigen3 { values: vals, vectors: vecs }
+}

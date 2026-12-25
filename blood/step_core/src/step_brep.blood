@@ -1,0 +1,1409 @@
+/// Pure ISO 10303-21 STEP-to-B-Rep geometry & topology builder, assembly placement composer,
+/// and entity provenance linker (`caps: []`, zero filesystem/env/global state).
+namespace d2cnc_step_core.step_brep
+
+/// Bi-directional provenance mapping between B-Rep face/edge indices and STEP `#entity_id`s.
+@derive(Eq, Show)
+pub struct StepProvenance {
+    pub face_step_ids: Vec<u64>
+    pub edge_step_ids: Vec<u64>
+    priv face_by_step: Map<u64, u32>
+    priv edge_by_step: Map<u64, u32>
+}
+
+/// Creates an empty provenance table.
+pub fn StepProvenance.new() -> StepProvenance {
+    StepProvenance {
+        face_step_ids: [],
+        edge_step_ids: [],
+        face_by_step: Map.new(),
+        edge_by_step: Map.new(),
+    }
+}
+
+/// Deep-copies a `StepProvenance` table.
+pub fn StepProvenance.duplicate(p: StepProvenance) -> StepProvenance {
+    let fids: Vec<u64> = Vec.with_capacity(p.face_step_ids.len())
+    let fbs: Map<u64, u32> = Map.new()
+    for i in 0..p.face_step_ids.len() {
+        let sid = p.face_step_ids[i]
+        fids.push(sid)
+        fbs.insert(sid, i.to_u32())
+    }
+    let eids: Vec<u64> = Vec.with_capacity(p.edge_step_ids.len())
+    let ebs: Map<u64, u32> = Map.new()
+    for i in 0..p.edge_step_ids.len() {
+        let sid = p.edge_step_ids[i]
+        eids.push(sid)
+        ebs.insert(sid, i.to_u32())
+    }
+    StepProvenance {
+        face_step_ids: fids,
+        edge_step_ids: eids,
+        face_by_step: fbs,
+        edge_by_step: ebs,
+    }
+}
+
+/// Records a `face_idx -> step_entity_id` mapping.
+pub fn StepProvenance.record_face(mut p: StepProvenance, face_idx: u32, step_id: u64) {
+    let fi = face_idx.to_u64()
+    if p.face_step_ids.len() <= fi {
+        p.face_step_ids.reserve(fi + 1 - p.face_step_ids.len())
+        while p.face_step_ids.len() <= fi {
+            p.face_step_ids.push(0u64)
+        }
+    }
+    p.face_step_ids[fi] = step_id
+    p.face_by_step.insert(step_id, face_idx)
+}
+
+/// Records an `edge_idx -> step_entity_id` mapping.
+pub fn StepProvenance.record_edge(mut p: StepProvenance, edge_idx: u32, step_id: u64) {
+    let ei = edge_idx.to_u64()
+    if p.edge_step_ids.len() <= ei {
+        p.edge_step_ids.reserve(ei + 1 - p.edge_step_ids.len())
+        while p.edge_step_ids.len() <= ei {
+            p.edge_step_ids.push(0u64)
+        }
+    }
+    p.edge_step_ids[ei] = step_id
+    p.edge_by_step.insert(step_id, edge_idx)
+}
+
+/// Returns the STEP `#entity_id` for a `FaceId`, if recorded.
+pub fn StepProvenance.face_step_id(p: StepProvenance, face_id: d2cnc_brep_core.topo.FaceId) -> Option<u64> {
+    let fi = face_id.idx.to_u64()
+    if fi >= p.face_step_ids.len() {
+        return .None
+    }
+    let sid = p.face_step_ids[fi]
+    if sid == 0u64 { .None } else { .Some(sid) }
+}
+
+/// Returns the STEP `#entity_id` for an `EdgeId`, if recorded.
+pub fn StepProvenance.edge_step_id(p: StepProvenance, edge_id: d2cnc_brep_core.topo.EdgeId) -> Option<u64> {
+    let ei = edge_id.idx.to_u64()
+    if ei >= p.edge_step_ids.len() {
+        return .None
+    }
+    let sid = p.edge_step_ids[ei]
+    if sid == 0u64 { .None } else { .Some(sid) }
+}
+
+/// Reverse lookup from STEP `#entity_id` to `FaceId`.
+pub fn StepProvenance.find_face_by_step_id(
+    p: StepProvenance,
+    step_id: u64,
+) -> Option<d2cnc_brep_core.topo.FaceId> {
+    let .Some(idx) = p.face_by_step.lookup(step_id) else {
+        return .None
+    }
+    .Some(d2cnc_brep_core.topo.FaceId { idx })
+}
+
+/// Reverse lookup from STEP `#entity_id` to `EdgeId`.
+pub fn StepProvenance.find_edge_by_step_id(
+    p: StepProvenance,
+    step_id: u64,
+) -> Option<d2cnc_brep_core.topo.EdgeId> {
+    let .Some(idx) = p.edge_by_step.lookup(step_id) else {
+        return .None
+    }
+    .Some(d2cnc_brep_core.topo.EdgeId { idx })
+}
+
+/// An AP242 PMI annotation resolved against a built B-Rep's face and edge indices.
+@derive(Eq, Show)
+pub struct LinkedPmi {
+    pub annotation: d2cnc_step_core.pmi.PmiAnnotation
+    pub face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub edge_ids: Vec<d2cnc_brep_core.topo.EdgeId>
+}
+
+/// Links AP242 PMI annotations to B-Rep `FaceId` / `EdgeId` targets via `StepProvenance`.
+pub fn link_pmi_to_brep(
+    pmi: Vec<d2cnc_step_core.pmi.PmiAnnotation>,
+    prov: StepProvenance,
+) -> Vec<LinkedPmi> {
+    let out: Vec<LinkedPmi> = Vec.with_capacity(pmi.len())
+    for i in 0..pmi.len() {
+        let anno = pmi[i].clone()
+        let fids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let eids: Vec<d2cnc_brep_core.topo.EdgeId> = []
+        for j in 0..anno.target_entity_ids.len() {
+            let tid = anno.target_entity_ids[j]
+            if prov.find_face_by_step_id(tid) is .Some(fid) {
+                if !fids.contains(fid) {
+                    fids.push(fid)
+                }
+            }
+            if prov.find_edge_by_step_id(tid) is .Some(eid) {
+                if !eids.contains(eid) {
+                    eids.push(eid)
+                }
+            }
+        }
+        out.push(LinkedPmi {
+            annotation: move anno,
+            face_ids: move fids,
+            edge_ids: move eids,
+        })
+    }
+    out
+}
+
+/// A validated B-Rep body placed in world millimetres with assembly and STEP provenance metadata.
+@derive(Eq, Show)
+pub struct PlacedStepBody {
+    pub product_name: str
+    pub occurrence_path: str
+    pub step_solid_id: u64
+    pub transform: d2cnc_brep_core.geom.RigidTrsf
+    pub brep: d2cnc_brep_core.validate.ValidatedBrep
+    pub provenance: StepProvenance
+}
+
+priv fn step_err_to_cad_err(err: d2cnc_step_core.p21.StepError) -> d2cnc_brep_core.error.CadError {
+    match err {
+        .SyntaxError { line, msg } => .StepSyntaxError { line, msg: msg.clone() }
+        .MissingSection(s) => .StepSyntaxError { line: 0, msg: "missing section: $s" }
+        .InvalidEntityRef(id) => .StepSyntaxError { line: 0, msg: "invalid entity ref #$id" }
+        .DepthExceeded(d) => .FuelExhausted("STEP depth exceeded: $d")
+    }
+}
+
+priv fn require_entity(
+    ex: d2cnc_step_core.p21.StepExchange,
+    id: u64,
+    what: str,
+) -> Result<d2cnc_step_core.p21.StepEntity, d2cnc_brep_core.error.CadError> {
+    match d2cnc_step_core.p21.find_entity(ex, id) {
+        .Some(ent) => .Ok(move ent)
+        .None => .Err(.StepSyntaxError { line: 0, msg: "missing $what entity #$id" })
+    }
+}
+
+priv fn require_params(
+    ent: d2cnc_step_core.p21.StepEntity,
+    keyword: str,
+) -> Result<Vec<d2cnc_step_core.p21.StepValue>, d2cnc_brep_core.error.CadError> {
+    match d2cnc_step_core.p21.entity_params_for(ent, keyword) {
+        .Some(params) => .Ok(move params)
+        .None => .Err(.StepSyntaxError { line: 0, msg: "entity #${ent.id} is not $keyword" })
+    }
+}
+
+priv fn decode_bool_param(
+    val: d2cnc_step_core.p21.StepValue,
+    what: str,
+) -> Result<bool, d2cnc_brep_core.error.CadError> {
+    let .Some(en) = d2cnc_step_core.p21.as_enum(val) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "expected boolean enum for $what" })
+    }
+    if en == "T" || en == "TRUE" {
+        return .Ok(true)
+    }
+    if en == "F" || en == "FALSE" {
+        return .Ok(false)
+    }
+    .Err(.StepSyntaxError { line: 0, msg: "invalid boolean enum .$en. for $what" })
+}
+
+priv fn decode_ref_param(
+    val: d2cnc_step_core.p21.StepValue,
+    what: str,
+) -> Result<u64, d2cnc_brep_core.error.CadError> {
+    match d2cnc_step_core.p21.as_ref(val) {
+        .Some(id) => .Ok(id)
+        .None => .Err(.StepSyntaxError { line: 0, msg: "expected #ref for $what" })
+    }
+}
+
+priv fn decode_f64_param(
+    val: d2cnc_step_core.p21.StepValue,
+    what: str,
+) -> Result<f64, d2cnc_brep_core.error.CadError> {
+    match d2cnc_step_core.p21.as_measure_f64(val) {
+        .Some(x) => {
+            if !x.is_finite() {
+                .Err(.DegenerateGeometry("non-finite $what"))
+            } else {
+                .Ok(x)
+            }
+        }
+        .None => .Err(.StepSyntaxError { line: 0, msg: "expected numeric value for $what" })
+    }
+}
+
+priv fn decode_three_coords(
+    val: d2cnc_step_core.p21.StepValue,
+    what: str,
+) -> Result<(f64, f64, f64), d2cnc_brep_core.error.CadError> {
+    let .Some(list) = d2cnc_step_core.p21.as_list(val) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "expected coordinate list for $what" })
+    }
+    if list.len() < 3 {
+        return .Err(.StepSyntaxError { line: 0, msg: "expected 3 coordinates for $what" })
+    }
+    let x = decode_f64_param(list[0].clone(), "$what.x")?
+    let y = decode_f64_param(list[1].clone(), "$what.y")?
+    let z = decode_f64_param(list[2].clone(), "$what.z")?
+    .Ok((x, y, z))
+}
+
+/// Decodes a `CARTESIAN_POINT` scaled into millimetres.
+pub fn decode_cartesian_point(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    id: u64,
+) -> Result<d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.error.CadError> {
+    let ent = require_entity(ex, id, "CARTESIAN_POINT")?
+    let params = require_params(ent, "CARTESIAN_POINT")?
+    if params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "CARTESIAN_POINT #$id missing coordinates" })
+    }
+    let (x, y, z) = decode_three_coords(params[1].clone(), "CARTESIAN_POINT #$id")?
+    let s = ctx.length_scale_to_mm
+    .Ok(d2cnc_brep_core.geom.Pt3.new(x * s, y * s, z * s))
+}
+
+/// Decodes a `DIRECTION` as a unit `Vec3`.
+pub fn decode_direction(
+    ex: d2cnc_step_core.p21.StepExchange,
+    id: u64,
+) -> Result<d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.error.CadError> {
+    let ent = require_entity(ex, id, "DIRECTION")?
+    let params = require_params(ent, "DIRECTION")?
+    if params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "DIRECTION #$id missing ratios" })
+    }
+    let (x, y, z) = decode_three_coords(params[1].clone(), "DIRECTION #$id")?
+    d2cnc_brep_core.geom.Vec3.new(x, y, z).normalize()
+}
+
+/// Decodes a `VECTOR` as `(unit_dir, magnitude_mm)`.
+pub fn decode_vector(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    id: u64,
+) -> Result<(d2cnc_brep_core.geom.Vec3, f64), d2cnc_brep_core.error.CadError> {
+    let ent = require_entity(ex, id, "VECTOR")?
+    let params = require_params(ent, "VECTOR")?
+    if params.len() < 3 {
+        return .Err(.StepSyntaxError { line: 0, msg: "VECTOR #$id missing parameters" })
+    }
+    let dir_id = decode_ref_param(params[1].clone(), "VECTOR #$id.orientation")?
+    let dir = decode_direction(ex, dir_id)?
+    let mag = decode_f64_param(params[2].clone(), "VECTOR #$id.magnitude")? * ctx.length_scale_to_mm
+    .Ok((dir, mag))
+}
+
+/// Decodes an `AXIS1_PLACEMENT` as an oriented `Axis3` in millimetres.
+pub fn decode_axis1_placement(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    id: u64,
+) -> Result<d2cnc_brep_core.geom.Axis3, d2cnc_brep_core.error.CadError> {
+    let ent = require_entity(ex, id, "AXIS1_PLACEMENT")?
+    let params = require_params(ent, "AXIS1_PLACEMENT")?
+    if params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "AXIS1_PLACEMENT #$id missing location" })
+    }
+    let pt_id = decode_ref_param(params[1].clone(), "AXIS1_PLACEMENT #$id.location")?
+    let origin = decode_cartesian_point(ex, ctx, pt_id)?
+    let z_dir = if params.len() >= 3 {
+        if d2cnc_step_core.p21.as_ref(params[2].clone()) is .Some(zid) {
+            decode_direction(ex, zid)?
+        } else {
+            d2cnc_brep_core.geom.Vec3.unit_z()
+        }
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    d2cnc_brep_core.geom.Axis3.from_origin_dir(origin, z_dir)
+}
+
+/// Decodes an `AXIS2_PLACEMENT_3D` as a right-handed orthonormal `Frame3` in millimetres.
+/// Handles omitted (`$`) `axis` (defaults to `+Z`) and omitted `ref_direction` cleanly via `Frame3.from_origin_z`.
+pub fn decode_axis2_placement_3d(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    id: u64,
+) -> Result<d2cnc_brep_core.geom.Frame3, d2cnc_brep_core.error.CadError> {
+    let ent = require_entity(ex, id, "AXIS2_PLACEMENT_3D")?
+    let params = require_params(ent, "AXIS2_PLACEMENT_3D")?
+    if params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "AXIS2_PLACEMENT_3D #$id missing location" })
+    }
+    let pt_id = decode_ref_param(params[1].clone(), "AXIS2_PLACEMENT_3D #$id.location")?
+    let origin = decode_cartesian_point(ex, ctx, pt_id)?
+    let z_opt: Option<u64> = if params.len() >= 3 {
+        d2cnc_step_core.p21.as_ref(params[2].clone())
+    } else {
+        .None
+    }
+    let x_opt: Option<u64> = if params.len() >= 4 {
+        d2cnc_step_core.p21.as_ref(params[3].clone())
+    } else {
+        .None
+    }
+    let z_dir = match z_opt {
+        .Some(zid) => decode_direction(ex, zid)?
+        .None => d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    match x_opt {
+        .Some(xid) => {
+            let x_hint = decode_direction(ex, xid)?
+            match d2cnc_brep_core.geom.Frame3.from_origin_z_x(origin, z_dir, x_hint) {
+                .Ok(frame) => .Ok(frame)
+                .Err(_) => d2cnc_brep_core.geom.Frame3.from_origin_z(origin, z_dir)
+            }
+        }
+        .None => d2cnc_brep_core.geom.Frame3.from_origin_z(origin, z_dir)
+    }
+}
+
+/// Computes the proper rigid transform mapping `from_ax_id` into `to_ax_id`
+/// (`compose(from_frame_to_world(to), from_world_to_frame(from))`).
+pub fn decode_item_defined_transform(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    from_ax_id: u64,
+    to_ax_id: u64,
+) -> Result<d2cnc_brep_core.geom.RigidTrsf, d2cnc_brep_core.error.CadError> {
+    let f_from = decode_axis2_placement_3d(ex, ctx, from_ax_id)?
+    let f_to = decode_axis2_placement_3d(ex, ctx, to_ax_id)?
+    let to_world = d2cnc_brep_core.geom.RigidTrsf.from_frame_to_world(f_to)
+    let to_local = d2cnc_brep_core.geom.RigidTrsf.from_world_to_frame(f_from)
+    .Ok(d2cnc_brep_core.geom.RigidTrsf.compose(to_world, to_local))
+}
+
+priv fn is_identity_trsf(t: d2cnc_brep_core.geom.RigidTrsf) -> bool {
+    t.rot.max_abs_diff_identity() < 1e-12
+        && t.trans.norm() < 1e-12
+        && (t.scale - 1.0).abs() < 1e-12
+        && !t.is_mirrored
+}
+
+priv fn expand_knots(
+    mults_val: d2cnc_step_core.p21.StepValue,
+    knots_val: d2cnc_step_core.p21.StepValue,
+    what: str,
+) -> Result<Vec<f64>, d2cnc_brep_core.error.CadError> {
+    let .Some(mults) = d2cnc_step_core.p21.as_list(mults_val) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "expected knot multiplicities list for $what" })
+    }
+    let .Some(knots) = d2cnc_step_core.p21.as_list(knots_val) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "expected knots list for $what" })
+    }
+    if mults.len() != knots.len() || knots.is_empty() {
+        return .Err(.DegenerateGeometry("knot/multiplicity length mismatch for $what"))
+    }
+    let flat: Vec<f64> = []
+    for i in 0..knots.len() {
+        let .Some(m_raw) = d2cnc_step_core.p21.as_i64(mults[i].clone()) else {
+            return .Err(.StepSyntaxError { line: 0, msg: "non-integer knot multiplicity for $what" })
+        }
+        if m_raw < 1 {
+            return .Err(.DegenerateGeometry("invalid knot multiplicity $m_raw for $what"))
+        }
+        let k = decode_f64_param(knots[i].clone(), "$what.knot")?
+        let m = m_raw.to_u64()
+        for _ in 0..m {
+            flat.push(k)
+        }
+    }
+    .Ok(move flat)
+}
+
+priv fn make_uniform_knots(n_poles: u64, degree: u64, quasi_uniform: bool) -> Vec<f64> {
+    let flat: Vec<f64> = []
+    if quasi_uniform {
+        let n_int = if n_poles > degree + 1 { n_poles - degree - 1 } else { 0 }
+        let n_spans = n_int + 1
+        for _ in 0..(degree + 1) {
+            flat.push(0.0)
+        }
+        for i in 1..n_spans {
+            flat.push(i.to_f64())
+        }
+        let k_end = n_spans.to_f64()
+        for _ in 0..(degree + 1) {
+            flat.push(k_end)
+        }
+    } else {
+        let total = n_poles + degree + 1
+        for i in 0..total {
+            flat.push(i.to_f64())
+        }
+    }
+    flat
+}
+
+priv fn make_bezier_knots(n_poles: u64, degree: u64) -> Vec<f64> {
+    let flat: Vec<f64> = []
+    if degree == 0 {
+        for i in 0..(n_poles + 1) {
+            flat.push(i.to_f64())
+        }
+        return flat
+    }
+    let n_seg = if n_poles > 1 { (n_poles - 1) / degree } else { 1 }
+    for _ in 0..(degree + 1) {
+        flat.push(0.0)
+    }
+    for s in 1..n_seg {
+        let kv = s.to_f64()
+        for _ in 0..degree {
+            flat.push(kv)
+        }
+    }
+    let k_end = n_seg.to_f64()
+    for _ in 0..(degree + 1) {
+        flat.push(k_end)
+    }
+    flat
+}
+
+priv fn decode_bspline_curve(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    ent: d2cnc_step_core.p21.StepEntity,
+) -> Result<d2cnc_brep_core.curves_surfs.Curve3Geom, d2cnc_brep_core.error.CadError> {
+    let bsc: Vec<d2cnc_step_core.p21.StepValue> = if d2cnc_step_core.p21.entity_params_for(ent, "B_SPLINE_CURVE") is .Some(p) {
+        move p
+    } else if d2cnc_step_core.p21.entity_params_for(ent, "B_SPLINE_CURVE_WITH_KNOTS") is .Some(p) {
+        move p
+    } else {
+        return .Err(.StepSyntaxError { line: 0, msg: "entity #${ent.id} missing B_SPLINE_CURVE" })
+    }
+    // Simple B_SPLINE_CURVE_WITH_KNOTS carries (name, degree, pts, form, closed, self_int, mults, knots, knot_spec).
+    // Complex B_SPLINE_CURVE part omits `name` and starts at `degree`.
+    let is_simple = !ent.keyword.is_empty() && ent.keyword == "B_SPLINE_CURVE_WITH_KNOTS"
+    let off: u64 = if is_simple { 1 } else { 0 }
+    if bsc.len() < off + 4 {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_CURVE #${ent.id} truncated" })
+    }
+    let .Some(deg_i) = d2cnc_step_core.p21.as_i64(bsc[off].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_CURVE #${ent.id} invalid degree" })
+    }
+    if deg_i < 0 || deg_i > 255 {
+        return .Err(.DegenerateGeometry("B_SPLINE_CURVE #${ent.id} unsupported degree $deg_i"))
+    }
+    let degree = deg_i.to_u8()
+    let p_u64 = deg_i.to_u64()
+    let .Some(cp_list) = d2cnc_step_core.p21.as_list(bsc[off + 1].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_CURVE #${ent.id} missing control points" })
+    }
+    let poles: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(cp_list.len())
+    for i in 0..cp_list.len() {
+        let pid = decode_ref_param(cp_list[i].clone(), "B_SPLINE_CURVE #${ent.id}.pole")?
+        poles.push(decode_cartesian_point(ex, ctx, pid)?)
+    }
+    let closed = match d2cnc_step_core.p21.as_enum(bsc[off + 3].clone()) {
+        .Some(en) => en == "T" || en == "TRUE"
+        .None => false
+    }
+
+    let n_poles = poles.len()
+    let knots: Vec<f64> = if is_simple {
+        if bsc.len() < off + 7 {
+            return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_CURVE_WITH_KNOTS #${ent.id} missing knots" })
+        }
+        expand_knots(bsc[off + 5].clone(), bsc[off + 6].clone(), "B_SPLINE_CURVE #${ent.id}")?
+    } else if d2cnc_step_core.p21.entity_params_for(ent, "B_SPLINE_CURVE_WITH_KNOTS") is .Some(kw) {
+        if kw.len() < 2 {
+            return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_CURVE_WITH_KNOTS #${ent.id} missing knots" })
+        }
+        expand_knots(kw[0].clone(), kw[1].clone(), "B_SPLINE_CURVE #${ent.id}")?
+    } else if d2cnc_step_core.p21.entity_has_keyword(ent, "QUASI_UNIFORM_CURVE") {
+        make_uniform_knots(n_poles, p_u64, true)
+    } else if d2cnc_step_core.p21.entity_has_keyword(ent, "UNIFORM_CURVE") {
+        make_uniform_knots(n_poles, p_u64, false)
+    } else if d2cnc_step_core.p21.entity_has_keyword(ent, "BEZIER_CURVE") {
+        make_bezier_knots(n_poles, p_u64)
+    } else {
+        make_uniform_knots(n_poles, p_u64, true)
+    }
+
+    let rational = false
+    let weights: Vec<f64> = []
+    if d2cnc_step_core.p21.entity_params_for(ent, "RATIONAL_B_SPLINE_CURVE") is .Some(rat) {
+        if !rat.is_empty() {
+            if d2cnc_step_core.p21.as_list(rat[0].clone()) is .Some(wlist) {
+                if wlist.len() != n_poles {
+                    return .Err(.DegenerateGeometry("RATIONAL_B_SPLINE_CURVE #${ent.id} weights mismatch"))
+                }
+                rational = true
+                for i in 0..wlist.len() {
+                    weights.push(decode_f64_param(wlist[i].clone(), "weight")?)
+                }
+            }
+        }
+    }
+
+    if knots.len() != n_poles + p_u64 + 1 {
+        return .Err(.DegenerateGeometry("B_SPLINE_CURVE #${ent.id} knot length ${knots.len()} != ${n_poles + p_u64 + 1}"))
+    }
+
+    .Ok(.Nurbs3 {
+        degree,
+        rational,
+        closed,
+        knots,
+        weights,
+        poles,
+    })
+}
+
+priv fn unwrap_surface_curve_id(
+    ex: d2cnc_step_core.p21.StepExchange,
+    curve_id: u64,
+) -> Result<u64, d2cnc_brep_core.error.CadError> {
+    let cur = curve_id
+    for _ in 0..8u64 {
+        let ent = require_entity(ex, cur, "CURVE")?
+        if d2cnc_step_core.p21.entity_params_for(ent, "SURFACE_CURVE") is .Some(sp) {
+            if sp.len() >= 2 {
+                cur = decode_ref_param(sp[1].clone(), "SURFACE_CURVE #$cur.curve_3d")?
+                continue
+            }
+        }
+        if d2cnc_step_core.p21.entity_params_for(ent, "SEAM_CURVE") is .Some(sp) {
+            if sp.len() >= 2 {
+                cur = decode_ref_param(sp[1].clone(), "SEAM_CURVE #$cur.curve_3d")?
+                continue
+            }
+        }
+        if d2cnc_step_core.p21.entity_params_for(ent, "BOUNDARY_CURVE") is .Some(sp) {
+            if sp.len() >= 2 {
+                cur = decode_ref_param(sp[1].clone(), "BOUNDARY_CURVE #$cur.curve_3d")?
+                continue
+            }
+        }
+        if d2cnc_step_core.p21.entity_params_for(ent, "OUTER_BOUNDARY_CURVE") is .Some(sp) {
+            if sp.len() >= 2 {
+                cur = decode_ref_param(sp[1].clone(), "OUTER_BOUNDARY_CURVE #$cur.curve_3d")?
+                continue
+            }
+        }
+        return .Ok(cur)
+    }
+    .Err(.FuelExhausted("excessive SURFACE_CURVE nesting at #$curve_id"))
+}
+
+/// Decodes a 3D STEP curve entity (`LINE`, `CIRCLE`, `ELLIPSE`, `B_SPLINE_CURVE_WITH_KNOTS`,
+/// complex rational B-spline curves, and `SURFACE_CURVE`/`SEAM_CURVE` wrappers) into `Curve3Geom`.
+pub fn decode_curve3(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    id: u64,
+) -> Result<d2cnc_brep_core.curves_surfs.Curve3Geom, d2cnc_brep_core.error.CadError> {
+    let resolved_id = unwrap_surface_curve_id(ex, id)?
+    let ent = require_entity(ex, resolved_id, "CURVE")?
+    let s = ctx.length_scale_to_mm
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "LINE") is .Some(lp) {
+        if lp.len() < 3 {
+            return .Err(.StepSyntaxError { line: 0, msg: "LINE #$resolved_id missing parameters" })
+        }
+        let pt_id = decode_ref_param(lp[1].clone(), "LINE #$resolved_id.pnt")?
+        let vec_id = decode_ref_param(lp[2].clone(), "LINE #$resolved_id.dir")?
+        let origin = decode_cartesian_point(ex, ctx, pt_id)?
+        let (unit_dir, mag) = decode_vector(ex, ctx, vec_id)?
+        let dir = if mag.abs() > d2cnc_brep_core.geom.ZERO_TOL {
+            unit_dir.scale(mag)
+        } else {
+            unit_dir
+        }
+        return .Ok(.Line { origin, dir })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "CIRCLE") is .Some(cp) {
+        if cp.len() < 3 {
+            return .Err(.StepSyntaxError { line: 0, msg: "CIRCLE #$resolved_id missing parameters" })
+        }
+        let ax_id = decode_ref_param(cp[1].clone(), "CIRCLE #$resolved_id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        let radius = decode_f64_param(cp[2].clone(), "CIRCLE #$resolved_id.radius")? * s
+        return .Ok(.Circle { frame, radius })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "ELLIPSE") is .Some(ep) {
+        if ep.len() < 4 {
+            return .Err(.StepSyntaxError { line: 0, msg: "ELLIPSE #$resolved_id missing parameters" })
+        }
+        let ax_id = decode_ref_param(ep[1].clone(), "ELLIPSE #$resolved_id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        let major_r = decode_f64_param(ep[2].clone(), "ELLIPSE #$resolved_id.semi_axis_1")? * s
+        let minor_r = decode_f64_param(ep[3].clone(), "ELLIPSE #$resolved_id.semi_axis_2")? * s
+        return .Ok(.Ellipse { frame, major_r, minor_r })
+    }
+
+    if d2cnc_step_core.p21.entity_has_keyword(ent, "B_SPLINE_CURVE")
+        || d2cnc_step_core.p21.entity_has_keyword(ent, "B_SPLINE_CURVE_WITH_KNOTS")
+    {
+        return decode_bspline_curve(ex, ctx, ent)
+    }
+
+    .Err(.UnsupportedFeature("unsupported STEP curve #${ent.id} (${ent.keyword})"))
+}
+
+priv fn decode_bspline_surface(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    ent: d2cnc_step_core.p21.StepEntity,
+) -> Result<d2cnc_brep_core.curves_surfs.SurfaceGeom, d2cnc_brep_core.error.CadError> {
+    let bss: Vec<d2cnc_step_core.p21.StepValue> = if d2cnc_step_core.p21.entity_params_for(ent, "B_SPLINE_SURFACE") is .Some(p) {
+        move p
+    } else if d2cnc_step_core.p21.entity_params_for(ent, "B_SPLINE_SURFACE_WITH_KNOTS") is .Some(p) {
+        move p
+    } else {
+        return .Err(.StepSyntaxError { line: 0, msg: "entity #${ent.id} missing B_SPLINE_SURFACE" })
+    }
+    let is_simple = !ent.keyword.is_empty() && ent.keyword == "B_SPLINE_SURFACE_WITH_KNOTS"
+    let off: u64 = if is_simple { 1 } else { 0 }
+    if bss.len() < off + 3 {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE #${ent.id} truncated" })
+    }
+    let .Some(u_deg_i) = d2cnc_step_core.p21.as_i64(bss[off].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE #${ent.id} invalid u_degree" })
+    }
+    let .Some(v_deg_i) = d2cnc_step_core.p21.as_i64(bss[off + 1].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE #${ent.id} invalid v_degree" })
+    }
+    if u_deg_i < 0 || u_deg_i > 255 || v_deg_i < 0 || v_deg_i > 255 {
+        return .Err(.DegenerateGeometry("B_SPLINE_SURFACE #${ent.id} invalid degree"))
+    }
+    let u_deg = u_deg_i.to_u8()
+    let v_deg = v_deg_i.to_u8()
+    let pu = u_deg_i.to_u64()
+    let pv = v_deg_i.to_u64()
+
+    let .Some(rows) = d2cnc_step_core.p21.as_list(bss[off + 2].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE #${ent.id} missing control_points_list" })
+    }
+    let nu = rows.len()
+    if nu == 0 {
+        return .Err(.DegenerateGeometry("B_SPLINE_SURFACE #${ent.id} empty control point grid"))
+    }
+    let nv: u64 = 0
+    let poles: Vec<d2cnc_brep_core.geom.Pt3> = []
+    for iu in 0..nu {
+        let .Some(row) = d2cnc_step_core.p21.as_list(rows[iu].clone()) else {
+            return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE #${ent.id} invalid pole row" })
+        }
+        if iu == 0 {
+            nv = row.len()
+            if nv == 0 {
+                return .Err(.DegenerateGeometry("B_SPLINE_SURFACE #${ent.id} empty pole row"))
+            }
+        } else if row.len() != nv {
+            return .Err(.DegenerateGeometry("B_SPLINE_SURFACE #${ent.id} ragged pole grid"))
+        }
+        for iv in 0..nv {
+            let pid = decode_ref_param(row[iv].clone(), "B_SPLINE_SURFACE #${ent.id}.pole")?
+            poles.push(decode_cartesian_point(ex, ctx, pid)?)
+        }
+    }
+
+    let u_knots: Vec<f64> = []
+    let v_knots: Vec<f64> = []
+    if is_simple {
+        if bss.len() < off + 11 {
+            return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE_WITH_KNOTS #${ent.id} missing knots" })
+        }
+        u_knots = expand_knots(bss[off + 7].clone(), bss[off + 9].clone(), "B_SPLINE_SURFACE #${ent.id}.u")?
+        v_knots = expand_knots(bss[off + 8].clone(), bss[off + 10].clone(), "B_SPLINE_SURFACE #${ent.id}.v")?
+    } else if d2cnc_step_core.p21.entity_params_for(ent, "B_SPLINE_SURFACE_WITH_KNOTS") is .Some(kw) {
+        if kw.len() < 4 {
+            return .Err(.StepSyntaxError { line: 0, msg: "B_SPLINE_SURFACE_WITH_KNOTS #${ent.id} missing knots" })
+        }
+        u_knots = expand_knots(kw[0].clone(), kw[2].clone(), "B_SPLINE_SURFACE #${ent.id}.u")?
+        v_knots = expand_knots(kw[1].clone(), kw[3].clone(), "B_SPLINE_SURFACE #${ent.id}.v")?
+    } else if d2cnc_step_core.p21.entity_has_keyword(ent, "QUASI_UNIFORM_SURFACE") {
+        u_knots = make_uniform_knots(nu, pu, true)
+        v_knots = make_uniform_knots(nv, pv, true)
+    } else if d2cnc_step_core.p21.entity_has_keyword(ent, "UNIFORM_SURFACE") {
+        u_knots = make_uniform_knots(nu, pu, false)
+        v_knots = make_uniform_knots(nv, pv, false)
+    } else if d2cnc_step_core.p21.entity_has_keyword(ent, "BEZIER_SURFACE") {
+        u_knots = make_bezier_knots(nu, pu)
+        v_knots = make_bezier_knots(nv, pv)
+    } else {
+        u_knots = make_uniform_knots(nu, pu, true)
+        v_knots = make_uniform_knots(nv, pv, true)
+    }
+
+    let is_rat = false
+    let weights: Vec<f64> = []
+    if d2cnc_step_core.p21.entity_params_for(ent, "RATIONAL_B_SPLINE_SURFACE") is .Some(rat) {
+        if !rat.is_empty() {
+            if d2cnc_step_core.p21.as_list(rat[0].clone()) is .Some(wrows) {
+                if wrows.len() != nu {
+                    return .Err(.DegenerateGeometry("RATIONAL_B_SPLINE_SURFACE #${ent.id} u weight mismatch"))
+                }
+                is_rat = true
+                for iu in 0..nu {
+                    let .Some(wr) = d2cnc_step_core.p21.as_list(wrows[iu].clone()) else {
+                        return .Err(.StepSyntaxError { line: 0, msg: "RATIONAL_B_SPLINE_SURFACE #${ent.id} invalid weight row" })
+                    }
+                    if wr.len() != nv {
+                        return .Err(.DegenerateGeometry("RATIONAL_B_SPLINE_SURFACE #${ent.id} v weight mismatch"))
+                    }
+                    for iv in 0..nv {
+                        weights.push(decode_f64_param(wr[iv].clone(), "surface weight")?)
+                    }
+                }
+            }
+        }
+    }
+
+    if u_knots.len() != nu + pu + 1 || v_knots.len() != nv + pv + 1 {
+        return .Err(.DegenerateGeometry("B_SPLINE_SURFACE #${ent.id} knot length mismatch"))
+    }
+
+    .Ok(.NurbsSurf {
+        u_deg,
+        v_deg,
+        u_rational: is_rat,
+        v_rational: is_rat,
+        u_knots,
+        v_knots,
+        weights,
+        poles,
+        nu: nu.to_u32(),
+        nv: nv.to_u32(),
+    })
+}
+
+/// Decodes a 3D STEP surface entity into `SurfaceGeom`.
+/// For procedural sweeps (`SURFACE_OF_LINEAR_EXTRUSION`, `SURFACE_OF_REVOLUTION`),
+/// appends the decoded profile curve into `builder.curves3`.
+pub fn decode_surface(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    id: u64,
+    mut builder: d2cnc_brep_core.topo.BrepBuilder,
+) -> Result<d2cnc_brep_core.curves_surfs.SurfaceGeom, d2cnc_brep_core.error.CadError> {
+    let ent = require_entity(ex, id, "SURFACE")?
+    let ls = ctx.length_scale_to_mm
+    let ang_s = ctx.angle_scale_to_rad
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "PLANE") is .Some(p) {
+        if p.len() < 2 {
+            return .Err(.StepSyntaxError { line: 0, msg: "PLANE #$id missing position" })
+        }
+        let ax_id = decode_ref_param(p[1].clone(), "PLANE #$id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        return .Ok(.Plane { frame })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "CYLINDRICAL_SURFACE") is .Some(p) {
+        if p.len() < 3 {
+            return .Err(.StepSyntaxError { line: 0, msg: "CYLINDRICAL_SURFACE #$id missing parameters" })
+        }
+        let ax_id = decode_ref_param(p[1].clone(), "CYLINDRICAL_SURFACE #$id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        let radius = decode_f64_param(p[2].clone(), "CYLINDRICAL_SURFACE #$id.radius")? * ls
+        return .Ok(.Cylinder { frame, radius })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "CONICAL_SURFACE") is .Some(p) {
+        if p.len() < 4 {
+            return .Err(.StepSyntaxError { line: 0, msg: "CONICAL_SURFACE #$id missing parameters" })
+        }
+        let ax_id = decode_ref_param(p[1].clone(), "CONICAL_SURFACE #$id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        let ref_radius = decode_f64_param(p[2].clone(), "CONICAL_SURFACE #$id.radius")? * ls
+        let semi_angle_rad = decode_f64_param(p[3].clone(), "CONICAL_SURFACE #$id.semi_angle")? * ang_s
+        return .Ok(.Cone { frame, semi_angle_rad, ref_radius })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "SPHERICAL_SURFACE") is .Some(p) {
+        if p.len() < 3 {
+            return .Err(.StepSyntaxError { line: 0, msg: "SPHERICAL_SURFACE #$id missing parameters" })
+        }
+        let ax_id = decode_ref_param(p[1].clone(), "SPHERICAL_SURFACE #$id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        let radius = decode_f64_param(p[2].clone(), "SPHERICAL_SURFACE #$id.radius")? * ls
+        return .Ok(.Sphere { frame, radius })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "TOROIDAL_SURFACE") is .Some(p) {
+        if p.len() < 4 {
+            return .Err(.StepSyntaxError { line: 0, msg: "TOROIDAL_SURFACE #$id missing parameters" })
+        }
+        let ax_id = decode_ref_param(p[1].clone(), "TOROIDAL_SURFACE #$id.position")?
+        let frame = decode_axis2_placement_3d(ex, ctx, ax_id)?
+        let major_r = decode_f64_param(p[2].clone(), "TOROIDAL_SURFACE #$id.major_radius")? * ls
+        let minor_r = decode_f64_param(p[3].clone(), "TOROIDAL_SURFACE #$id.minor_radius")? * ls
+        return .Ok(.Torus { frame, major_r, minor_r })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "SURFACE_OF_LINEAR_EXTRUSION") is .Some(p) {
+        if p.len() < 3 {
+            return .Err(.StepSyntaxError { line: 0, msg: "SURFACE_OF_LINEAR_EXTRUSION #$id missing parameters" })
+        }
+        let prof_id = decode_ref_param(p[1].clone(), "EXTRUSION #$id.swept_curve")?
+        let vec_id = decode_ref_param(p[2].clone(), "EXTRUSION #$id.extrusion_axis")?
+        let prof = decode_curve3(ex, ctx, prof_id)?
+        let (unit_dir, mag) = decode_vector(ex, ctx, vec_id)?
+        let dir = if mag.abs() > d2cnc_brep_core.geom.ZERO_TOL {
+            unit_dir.scale(mag)
+        } else {
+            unit_dir
+        }
+        let prof_idx = builder.add_curve3(move prof)
+        return .Ok(.Extrusion { profile_curve3: prof_idx, dir })
+    }
+
+    if d2cnc_step_core.p21.entity_params_for(ent, "SURFACE_OF_REVOLUTION") is .Some(p) {
+        if p.len() < 3 {
+            return .Err(.StepSyntaxError { line: 0, msg: "SURFACE_OF_REVOLUTION #$id missing parameters" })
+        }
+        let prof_id = decode_ref_param(p[1].clone(), "REVOLUTION #$id.swept_curve")?
+        let ax_id = decode_ref_param(p[2].clone(), "REVOLUTION #$id.axis_position")?
+        let prof = decode_curve3(ex, ctx, prof_id)?
+        let axis = decode_axis1_placement(ex, ctx, ax_id)?
+        let prof_idx = builder.add_curve3(move prof)
+        return .Ok(.Revolution { profile_curve3: prof_idx, axis })
+    }
+
+    if d2cnc_step_core.p21.entity_has_keyword(ent, "B_SPLINE_SURFACE")
+        || d2cnc_step_core.p21.entity_has_keyword(ent, "B_SPLINE_SURFACE_WITH_KNOTS")
+    {
+        return decode_bspline_surface(ex, ctx, ent)
+    }
+
+    .Err(.UnsupportedFeature("unsupported STEP surface #${ent.id} (${ent.keyword})"))
+}
+
+priv fn reverse_nurbs3(
+    move curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
+) -> d2cnc_brep_core.curves_surfs.Curve3Geom {
+    match curve {
+        .Nurbs3 { degree, rational, closed, knots, weights, poles } => {
+            let n = poles.len()
+            let r_poles: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n)
+            for i in 0..n {
+                r_poles.push(poles[n - 1 - i])
+            }
+            let r_weights: Vec<f64> = Vec.with_capacity(weights.len())
+            if rational {
+                for i in 0..weights.len() {
+                    r_weights.push(weights[weights.len() - 1 - i])
+                }
+            }
+            let kn = knots.len()
+            let k_sum = if kn > 0 { knots[0] + knots[kn - 1] } else { 0.0 }
+            let r_knots: Vec<f64> = Vec.with_capacity(kn)
+            for i in 0..kn {
+                r_knots.push(k_sum - knots[kn - 1 - i])
+            }
+            .Nurbs3 { degree, rational, closed, knots: r_knots, weights: r_weights, poles: r_poles }
+        }
+        other => other
+    }
+}
+
+priv fn project_point_onto_nurbs3(
+    curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    target: d2cnc_brep_core.geom.Pt3,
+    u_min: f64,
+    u_max: f64,
+) -> f64 {
+    let samples: u64 = 64
+    let best_t = u_min
+    let best_d2 = std.f64.INFINITY
+    for i in 0..=samples {
+        let t = u_min + (u_max - u_min) * (i.to_f64() / samples.to_f64())
+        if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t) is .Ok(pt) {
+            let d2 = pt.distance_sq(target)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_t = t
+            }
+        }
+    }
+    let step = (u_max - u_min) / samples.to_f64()
+    let lo = std.f64.max(u_min, best_t - step)
+    let hi = std.f64.min(u_max, best_t + step)
+    // Golden-section local refinement on [lo, hi].
+    let inv_phi: f64 = 0.6180339887498949
+    for _ in 0..24u64 {
+        let m1 = hi - inv_phi * (hi - lo)
+        let m2 = lo + inv_phi * (hi - lo)
+        let d1 = match d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, m1) {
+            .Ok(pt) => pt.distance_sq(target)
+            .Err(_) => std.f64.INFINITY
+        }
+        let d2 = match d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, m2) {
+            .Ok(pt) => pt.distance_sq(target)
+            .Err(_) => std.f64.INFINITY
+        }
+        if d1 < d2 {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+priv fn orient_curve_and_domain(
+    move raw_curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    p_start: d2cnc_brep_core.geom.Pt3,
+    p_end: d2cnc_brep_core.geom.Pt3,
+    same_vertex: bool,
+    same_sense: bool,
+) -> (d2cnc_brep_core.curves_surfs.Curve3Geom, f64, f64, bool, bool) {
+    match raw_curve {
+        .Line { origin, dir } => {
+            let eff_dir = if same_sense { dir } else { dir.neg() }
+            let d2 = eff_dir.norm_sq()
+            if d2 < d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL {
+                return (.Line { origin, dir: eff_dir }, 0.0, 0.0, true, false)
+            }
+            let t0 = p_start.sub_pt(origin).dot(eff_dir) / d2
+            let t1 = p_end.sub_pt(origin).dot(eff_dir) / d2
+            let degen = same_vertex && (t1 - t0).abs() < d2cnc_brep_core.geom.ZERO_TOL
+            (.Line { origin, dir: eff_dir }, t0, t1, degen, false)
+        }
+        .Circle { frame, radius } => {
+            let eff_frame = if same_sense {
+                frame
+            } else {
+                d2cnc_brep_core.geom.Frame3 {
+                    origin: frame.origin,
+                    x_dir: frame.x_dir,
+                    y_dir: frame.y_dir.neg(),
+                    z_dir: frame.z_dir.neg(),
+                }
+            }
+            if same_vertex {
+                return (.Circle { frame: eff_frame, radius }, 0.0, std.f64.TAU, false, true)
+            }
+            let ls = eff_frame.to_local_point(p_start)
+            let le = eff_frame.to_local_point(p_end)
+            let t0 = std.f64.rem_euclid(std.f64.atan2(ls.y, ls.x), std.f64.TAU)
+            let t1 = std.f64.rem_euclid(std.f64.atan2(le.y, le.x), std.f64.TAU)
+            if t1 <= t0 + 1e-10 {
+                t1 += std.f64.TAU
+            }
+            (.Circle { frame: eff_frame, radius }, t0, t1, false, false)
+        }
+        .Ellipse { frame, major_r, minor_r } => {
+            let eff_frame = if same_sense {
+                frame
+            } else {
+                d2cnc_brep_core.geom.Frame3 {
+                    origin: frame.origin,
+                    x_dir: frame.x_dir,
+                    y_dir: frame.y_dir.neg(),
+                    z_dir: frame.z_dir.neg(),
+                }
+            }
+            if same_vertex {
+                return (.Ellipse { frame: eff_frame, major_r, minor_r }, 0.0, std.f64.TAU, false, true)
+            }
+            let ls = eff_frame.to_local_point(p_start)
+            let le = eff_frame.to_local_point(p_end)
+            let th_s = std.f64.atan2(ls.y / minor_r, ls.x / major_r)
+            let th_e = std.f64.atan2(le.y / minor_r, le.x / major_r)
+            let t0 = std.f64.rem_euclid(th_s, std.f64.TAU)
+            let t1 = std.f64.rem_euclid(th_e, std.f64.TAU)
+            if t1 <= t0 + 1e-10 {
+                t1 += std.f64.TAU
+            }
+            (.Ellipse { frame: eff_frame, major_r, minor_r }, t0, t1, false, false)
+        }
+        .Nurbs3 { degree, rational, closed, knots, weights, poles } => {
+            let n_in = d2cnc_brep_core.curves_surfs.Curve3Geom.Nurbs3 { degree, rational, closed, knots, weights, poles }
+            let eff = if same_sense { move n_in } else { reverse_nurbs3(move n_in) }
+            let (u_min, u_max): (f64, f64) = match eff {
+                .Nurbs3 { degree: d, knots: ks, poles: ps, .. } => {
+                    let p = d.to_u64()
+                    let np = ps.len()
+                    (ks[p], ks[np])
+                }
+                _ => (0.0, 1.0)
+            }
+            if same_vertex {
+                return (eff, u_min, u_max, false, true)
+            }
+            let t0 = project_point_onto_nurbs3(eff, p_start, u_min, u_max)
+            let t1 = project_point_onto_nurbs3(eff, p_end, u_min, u_max)
+            if closed && t1 <= t0 + 1e-10 {
+                t1 += u_max - u_min
+            }
+            (eff, t0, t1, false, false)
+        }
+    }
+}
+
+priv fn get_or_add_vertex(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    vp_id: u64,
+    tol_mm: f64,
+    mut builder: d2cnc_brep_core.topo.BrepBuilder,
+    mut vmap: Map<u64, (d2cnc_brep_core.topo.VertexId, d2cnc_brep_core.geom.Pt3)>,
+) -> Result<(d2cnc_brep_core.topo.VertexId, d2cnc_brep_core.geom.Pt3), d2cnc_brep_core.error.CadError> {
+    if vmap.lookup(vp_id) is .Some(entry) {
+        return .Ok(entry)
+    }
+    let ent = require_entity(ex, vp_id, "VERTEX_POINT")?
+    let params = require_params(ent, "VERTEX_POINT")?
+    if params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "VERTEX_POINT #$vp_id missing vertex_geometry" })
+    }
+    let cp_id = decode_ref_param(params[1].clone(), "VERTEX_POINT #$vp_id.vertex_geometry")?
+    let pt = decode_cartesian_point(ex, ctx, cp_id)?
+    let vid = builder.add_vertex(pt, tol_mm)
+    vmap.insert(vp_id, (vid, pt))
+    .Ok((vid, pt))
+}
+
+priv fn get_or_add_edge(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    ec_id: u64,
+    tol_mm: f64,
+    mut builder: d2cnc_brep_core.topo.BrepBuilder,
+    mut prov: StepProvenance,
+    mut vmap: Map<u64, (d2cnc_brep_core.topo.VertexId, d2cnc_brep_core.geom.Pt3)>,
+    mut emap: Map<u64, d2cnc_brep_core.topo.EdgeId>,
+) -> Result<d2cnc_brep_core.topo.EdgeId, d2cnc_brep_core.error.CadError> {
+    if emap.lookup(ec_id) is .Some(eid) {
+        return .Ok(eid)
+    }
+    let ent = require_entity(ex, ec_id, "EDGE_CURVE")?
+    let params = require_params(ent, "EDGE_CURVE")?
+    if params.len() < 5 {
+        return .Err(.StepSyntaxError { line: 0, msg: "EDGE_CURVE #$ec_id missing parameters" })
+    }
+    let vs_id = decode_ref_param(params[1].clone(), "EDGE_CURVE #$ec_id.edge_start")?
+    let ve_id = decode_ref_param(params[2].clone(), "EDGE_CURVE #$ec_id.edge_end")?
+    let curve_id = decode_ref_param(params[3].clone(), "EDGE_CURVE #$ec_id.edge_geometry")?
+    let same_sense = decode_bool_param(params[4].clone(), "EDGE_CURVE #$ec_id.same_sense")?
+
+    let (v_start, p_start) = get_or_add_vertex(ex, ctx, vs_id, tol_mm, mut builder, mut vmap)?
+    let (v_end, p_end) = get_or_add_vertex(ex, ctx, ve_id, tol_mm, mut builder, mut vmap)?
+    let raw_curve = decode_curve3(ex, ctx, curve_id)?
+    let same_vertex = v_start.idx == v_end.idx
+    let (oriented_curve, t_min, t_max, degenerated, closed) = orient_curve_and_domain(
+        move raw_curve,
+        p_start,
+        p_end,
+        same_vertex,
+        same_sense,
+    )
+    let curve3_id = builder.add_curve3(move oriented_curve)
+    let eid = builder.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id,
+        t_min,
+        t_max,
+        v_start: v_start.idx,
+        v_end: v_end.idx,
+        tol_mm,
+        degenerated,
+        closed,
+    })
+    let ei = eid.idx.to_u64()
+    if builder.edge_step_ids.len() <= ei {
+        builder.edge_step_ids.reserve(ei + 1 - builder.edge_step_ids.len())
+        while builder.edge_step_ids.len() <= ei {
+            builder.edge_step_ids.push(0u64)
+        }
+    }
+    builder.edge_step_ids[ei] = ec_id
+    prov.record_edge(eid.idx, ec_id)
+    emap.insert(ec_id, eid)
+    .Ok(eid)
+}
+
+@derive(Copy)
+priv struct BoundEdgeSpec {
+    edge_id: u32
+    forward: bool
+}
+
+/// Builds an `UncheckedBrep` and `StepProvenance` from a single `MANIFOLD_SOLID_BREP` entity ID.
+///
+/// Orientation convention mapping (ISO 10303-42 `ADVANCED_FACE` -> `d2cnc_brep_core` Model B):
+/// - `FaceRow.forward = step_same_sense` (preserves inward normals on internal holes!).
+/// - In STEP, face loops (after applying `FACE_BOUND.orientation`) are already oriented
+///   relative to the outward solid normal; in `d2cnc_brep_core`, loops are oriented relative
+///   to the geometric surface normal so `compose(face.forward, eu.forward)` matches outward order.
+///   Therefore when `bound_orientation != step_same_sense`, we reverse the loop edge order and
+///   flip each edge-use's `forward` flag.
+pub fn build_solid_from_step(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    solid_id: u64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(d2cnc_brep_core.validate.UncheckedBrep, StepProvenance), d2cnc_brep_core.error.CadError> {
+    let solid_ent = require_entity(ex, solid_id, "MANIFOLD_SOLID_BREP")?
+    let solid_params = require_params(solid_ent, "MANIFOLD_SOLID_BREP")?
+    if solid_params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "MANIFOLD_SOLID_BREP #$solid_id missing shell ref" })
+    }
+    let shell_id = decode_ref_param(solid_params[1].clone(), "MANIFOLD_SOLID_BREP #$solid_id.outer")?
+    let shell_ent = require_entity(ex, shell_id, "CLOSED_SHELL")?
+    let is_closed = d2cnc_step_core.p21.entity_has_keyword(shell_ent, "CLOSED_SHELL")
+    let shell_params = d2cnc_step_core.p21.entity_params_for(shell_ent, "CLOSED_SHELL")
+        ?? d2cnc_step_core.p21.entity_params_for(shell_ent, "OPEN_SHELL")
+        ?? []
+    if shell_params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$shell_id missing face list" })
+    }
+    let .Some(face_refs) = d2cnc_step_core.p21.as_list(shell_params[1].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$shell_id invalid face list" })
+    }
+
+    let tol_mm = if ctx.uncertainty_mm > 0.0 && ctx.uncertainty_mm.is_finite() {
+        std.f64.max(ctx.uncertainty_mm, 1e-7)
+    } else {
+        1e-4
+    }
+
+    let builder = d2cnc_brep_core.topo.BrepBuilder.new()
+    let prov = StepProvenance.new()
+    let vmap: Map<u64, (d2cnc_brep_core.topo.VertexId, d2cnc_brep_core.geom.Pt3)> = Map.new()
+    let emap: Map<u64, d2cnc_brep_core.topo.EdgeId> = Map.new()
+
+    let shell_face_start = builder.faces.len().to_u32()
+
+    for fi_idx in 0..face_refs.len() {
+        fuel.consume(1, "build_solid_from_step")?
+        let face_step_id = decode_ref_param(face_refs[fi_idx].clone(), "SHELL #$shell_id.face")?
+        let face_ent = require_entity(ex, face_step_id, "ADVANCED_FACE")?
+        let face_params = require_params(face_ent, "ADVANCED_FACE")?
+        if face_params.len() < 4 {
+            return .Err(.StepSyntaxError { line: 0, msg: "ADVANCED_FACE #$face_step_id missing parameters" })
+        }
+        let .Some(bound_refs) = d2cnc_step_core.p21.as_list(face_params[1].clone()) else {
+            return .Err(.StepSyntaxError { line: 0, msg: "ADVANCED_FACE #$face_step_id invalid bounds" })
+        }
+        let surf_step_id = decode_ref_param(face_params[2].clone(), "ADVANCED_FACE #$face_step_id.face_geometry")?
+        let face_same_sense = decode_bool_param(face_params[3].clone(), "ADVANCED_FACE #$face_step_id.same_sense")?
+
+        let surf = decode_surface(ex, ctx, surf_step_id, mut builder)?
+        let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+        let surf_id = builder.add_surface(move surf)
+
+        let face_id_u32 = builder.faces.len().to_u32()
+        let loop_start = builder.loops.len().to_u32()
+        let has_explicit_outer = false
+        for bi in 0..bound_refs.len() {
+            let b_step_id = decode_ref_param(bound_refs[bi].clone(), "ADVANCED_FACE #$face_step_id.bound")?
+            let b_ent = require_entity(ex, b_step_id, "FACE_BOUND")?
+            if d2cnc_step_core.p21.entity_has_keyword(b_ent, "FACE_OUTER_BOUND") {
+                has_explicit_outer = true
+            }
+        }
+
+        let outer_loop_id = loop_start
+        let added_loops: u32 = 0u32
+
+        for bi in 0..bound_refs.len() {
+            let b_step_id = decode_ref_param(bound_refs[bi].clone(), "ADVANCED_FACE #$face_step_id.bound")?
+            let b_ent = require_entity(ex, b_step_id, "FACE_BOUND")?
+            let is_outer_kw = d2cnc_step_core.p21.entity_has_keyword(b_ent, "FACE_OUTER_BOUND")
+            let b_params = d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_OUTER_BOUND")
+                ?? d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_BOUND")
+                ?? []
+            if b_params.len() < 3 {
+                return .Err(.StepSyntaxError { line: 0, msg: "FACE_BOUND #$b_step_id missing parameters" })
+            }
+            let loop_step_id = decode_ref_param(b_params[1].clone(), "FACE_BOUND #$b_step_id.bound")?
+            let bound_ori = decode_bool_param(b_params[2].clone(), "FACE_BOUND #$b_step_id.orientation")?
+
+            let loop_ent = require_entity(ex, loop_step_id, "EDGE_LOOP")?
+            let loop_params = require_params(loop_ent, "EDGE_LOOP")?
+            if loop_params.len() < 2 {
+                return .Err(.StepSyntaxError { line: 0, msg: "EDGE_LOOP #$loop_step_id missing edge_list" })
+            }
+            let .Some(oe_refs) = d2cnc_step_core.p21.as_list(loop_params[1].clone()) else {
+                return .Err(.StepSyntaxError { line: 0, msg: "EDGE_LOOP #$loop_step_id invalid edge_list" })
+            }
+            if oe_refs.is_empty() {
+                continue
+            }
+
+            let specs: Vec<BoundEdgeSpec> = Vec.with_capacity(oe_refs.len())
+            for oei in 0..oe_refs.len() {
+                fuel.consume(1, "build_solid_from_step_edge")?
+                let oe_step_id = decode_ref_param(oe_refs[oei].clone(), "EDGE_LOOP #$loop_step_id.edge")?
+                let oe_ent = require_entity(ex, oe_step_id, "ORIENTED_EDGE")?
+                let oe_params = require_params(oe_ent, "ORIENTED_EDGE")?
+                if oe_params.len() < 5 {
+                    return .Err(.StepSyntaxError { line: 0, msg: "ORIENTED_EDGE #$oe_step_id missing parameters" })
+                }
+                let ec_step_id = decode_ref_param(oe_params[3].clone(), "ORIENTED_EDGE #$oe_step_id.edge_element")?
+                let oe_ori = decode_bool_param(oe_params[4].clone(), "ORIENTED_EDGE #$oe_step_id.orientation")?
+                let eid = get_or_add_edge(
+                    ex,
+                    ctx,
+                    ec_step_id,
+                    tol_mm,
+                    mut builder,
+                    mut prov,
+                    mut vmap,
+                    mut emap,
+                )?
+                specs.push(BoundEdgeSpec { edge_id: eid.idx, forward: oe_ori })
+            }
+
+            // First align with bound_ori (outward-normal winding), then convert to surface-normal
+            // winding by comparing against face_same_sense.
+            let keep_order = bound_ori == face_same_sense
+            let use_start = builder.edge_uses.len().to_u32()
+            let n_specs = specs.len()
+            for k in 0..n_specs {
+                let sp = if keep_order {
+                    specs[k]
+                } else {
+                    let rev = specs[n_specs - 1 - k]
+                    BoundEdgeSpec { edge_id: rev.edge_id, forward: !rev.forward }
+                }
+                builder.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: sp.edge_id,
+                    face_id: face_id_u32,
+                    has_pcurve: false,
+                    pcurve_id: 0u32,
+                    p_t_min: 0.0,
+                    p_t_max: 0.0,
+                    forward: sp.forward,
+                })
+            }
+
+            let is_outer = if has_explicit_outer { is_outer_kw } else { added_loops == 0u32 }
+            let lid = builder.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: face_id_u32,
+                use_start,
+                use_count: n_specs.to_u32(),
+                is_outer,
+            })
+            if is_outer {
+                outer_loop_id = lid.idx
+            }
+            added_loops += 1u32
+        }
+
+        let u_max_init = if u_per { std.f64.TAU } else { 1.0 }
+        let v_max_init = if v_per { std.f64.TAU } else { 1.0 }
+        let fid = builder.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id,
+            has_nurbs_fallback: false,
+            nurbs_fallback_id: 0u32,
+            u_min: 0.0,
+            u_max: u_max_init,
+            v_min: 0.0,
+            v_max: v_max_init,
+            outer_loop: outer_loop_id,
+            loop_start,
+            loop_count: added_loops,
+            forward: face_same_sense,
+            tol_mm,
+        })
+        let fi = fid.idx.to_u64()
+        if builder.face_step_ids.len() <= fi {
+            builder.face_step_ids.reserve(fi + 1 - builder.face_step_ids.len())
+            while builder.face_step_ids.len() <= fi {
+                builder.face_step_ids.push(0u64)
+            }
+        }
+        builder.face_step_ids[fi] = face_step_id
+        prov.record_face(fid.idx, face_step_id)
+    }
+
+    let shell_face_count = builder.faces.len().to_u32() - shell_face_start
+    builder.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: shell_face_start,
+        face_count: shell_face_count,
+        is_closed,
+    })
+
+    .Ok((builder.build(), prov))
+}
+
+priv fn compose_placement_chain(
+    ex: d2cnc_step_core.p21.StepExchange,
+    ctx: d2cnc_step_core.units.StepContext,
+    chain: [(u64, u64)],
+) -> Result<d2cnc_brep_core.geom.RigidTrsf, d2cnc_brep_core.error.CadError> {
+    let acc = d2cnc_brep_core.geom.RigidTrsf.identity()
+    for i in 0..chain.len() {
+        let (from_id, to_id) = chain[i]
+        let step_trsf = decode_item_defined_transform(ex, ctx, from_id, to_id)?
+        acc = d2cnc_brep_core.geom.RigidTrsf.compose(acc, step_trsf)
+    }
+    .Ok(acc)
+}
+
+/// Top-level pure STEP importer:
+/// 1. Parses Part-21 ASCII text.
+/// 2. Extracts unit & uncertainty context.
+/// 3. Resolves product assembly DAG and placement chains.
+/// 4. Builds each `MANIFOLD_SOLID_BREP`, reconstructs missing UV pcurves, applies world
+///    assembly transform if non-identity, and validates at `CheckLevel.Full`.
+/// 5. Extracts AP242 PMI annotations.
+pub fn import_step_bodies(
+    src: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(Vec<PlacedStepBody>, Vec<d2cnc_step_core.pmi.PmiAnnotation>, d2cnc_step_core.units.StepContext), d2cnc_brep_core.error.CadError> {
+    let ex = match d2cnc_step_core.p21.parse_step(src) {
+        .Ok(parsed) => move parsed
+        .Err(err) => {
+            return .Err(step_err_to_cad_err(err))
+        }
+    }
+    let ctx = d2cnc_step_core.units.extract_step_context(ex)
+    let occs = match d2cnc_step_core.assembly.resolve_assemblies(ex) {
+        .Ok(o) => move o
+        .Err(err) => {
+            return .Err(step_err_to_cad_err(err))
+        }
+    }
+
+    let bodies: Vec<PlacedStepBody> = []
+    for oi in 0..occs.len() {
+        let occ = occs[oi].clone()
+        let trsf = compose_placement_chain(ex, ctx, occ.placement_chain_ids.view_of())?
+        let needs_trsf = !is_identity_trsf(trsf)
+
+        for si in 0..occ.solid_entity_ids.len() {
+            let solid_id = occ.solid_entity_ids[si]
+            let (raw, prov) = build_solid_from_step(ex, ctx, solid_id, mut fuel)?
+            let with_uv = d2cnc_brep_core.validate.reconstruct_missing_uv_pcurves(move raw, mut fuel)?
+            let ready = if needs_trsf {
+                let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move with_uv)
+                let moved = d2cnc_brep_core.topo.transform_brep(snap, trsf)?
+                d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move moved)
+            } else {
+                move with_uv
+            }
+            let validated = match d2cnc_brep_core.validate.validate_brep(move ready, .Full, mut fuel) {
+                .Ok(v) => move v
+                .Err((bad_raw, failure)) => {
+                    let _discard = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad_raw)
+                    return .Err(.TopologyInvalid(failure))
+                }
+            }
+            bodies.push(PlacedStepBody {
+                product_name: occ.product_name.clone(),
+                occurrence_path: occ.occurrence_path.clone(),
+                step_solid_id: solid_id,
+                transform: trsf,
+                brep: move validated,
+                provenance: move prov,
+            })
+        }
+    }
+
+    let pmi = d2cnc_step_core.pmi.extract_pmi(ex)
+    .Ok((move bodies, move pmi, move ctx))
+}
