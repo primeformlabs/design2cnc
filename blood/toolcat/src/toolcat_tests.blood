@@ -1,0 +1,376 @@
+/// Native pure-Blood test suite for `d2cnc_toolcat` (`caps: []`, `test_caps: []`).
+/// Verifies ISO/metric tool geometry invariants, DIN338 drill point length, deep-hole
+/// drill reach, relieved long-neck monotonicity matching `crates/d2cnc-toolcat/src/lib.rs`,
+/// shop crib integrity, and deterministic tool selection queries.
+namespace d2cnc_toolcat.toolcat_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "d2cnc_toolcat: every tool in standard catalog passes geometry invariants" {
+    let cat = d2cnc_toolcat.catalog.standard_catalog()
+    assert cat.len() > 250
+    for t in cat.tools {
+        assert d2cnc_toolcat.families.validate_geometry(t) is .Ok(_)
+        assert t.id.len() > 0
+        assert t.cost_index > 0.0
+    }
+}
+
+test "d2cnc_toolcat: ball end mill catalog includes 11 standard and 16 long-neck 4d 6d" {
+    let cat = d2cnc_toolcat.catalog.standard_vmc_catalog()
+    assert cat.count_family(.BallEndMill) == 27
+
+    let std_dias: [f64; 11] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+    for d in std_dias {
+        let dg = d2cnc_toolcat.catalog.fmt_dia_slug(d)
+        let .Some(row) = cat.find_by_id("ball_end_mill:2f-${dg}") else {
+            assert false
+            return
+        }
+        assert approx_eq(row.diameter_mm, d, 1e-6)
+        assert approx_eq(row.corner_radius_mm, d * 0.5, 1e-6)
+        assert approx_eq(row.max_depth_mm, 2.0 * d, 1e-6)
+        assert d2cnc_toolcat.families.supports_material(row, .N)
+        assert !row.neck.has_neck
+    }
+
+    let ln_dias: [f64; 8] = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
+    let mults: [u8; 2] = [4u8, 6u8]
+    for d in ln_dias {
+        let dg = d2cnc_toolcat.catalog.fmt_dia_slug(d)
+        let .Some(std_row) = cat.find_by_id("ball_end_mill:2f-${dg}") else {
+            assert false
+            return
+        }
+        let prev_cost = std_row.cost_index
+        for mult in mults {
+            let .Some(row) = cat.find_by_id("ball_end_mill:long-neck-${dg}-${mult}d") else {
+                assert false
+                return
+            }
+            assert approx_eq(row.diameter_mm, d, 1e-6)
+            assert row.flutes == 2u8
+            assert approx_eq(row.corner_radius_mm, d * 0.5, 1e-6)
+            assert approx_eq(row.max_depth_mm, mult.to_f64() * d, 1e-6)
+            assert approx_eq(row.overall_length_mm, mult.to_f64() * d + 50.0, 1e-6)
+            assert d2cnc_toolcat.families.is_relieved_neck(row)
+            assert row.neck.neck_diameter_mm < d
+            assert d2cnc_toolcat.families.supports_material(row, .N)
+            assert row.cost_index > prev_cost
+            prev_cost = row.cost_index
+        }
+    }
+}
+
+test "d2cnc_toolcat: din338 twist drill point length and stainless 118 support" {
+    // Verify analytical point length D / (2 * tan(59°)) for D10.0.
+    let expected_10 = 10.0 / (2.0 * d2cnc_toolcat.families.tan_deg(59.0))
+    let got_10 = d2cnc_toolcat.families.drill_point_length_mm(10.0, 118.0)
+    assert approx_eq(got_10, expected_10, 1e-9)
+    // Standard engineering ratio for 118° drill point is ~0.3004 * D.
+    assert approx_eq(got_10, 3.0043, 0.001)
+
+    let cat = d2cnc_toolcat.catalog.standard_vmc_catalog()
+    let .Some(d63) = cat.find_by_id("twist_drill:din338-hss-co-118-6-3") else {
+        assert false
+        return
+    }
+    assert d63.family == .TwistDrill
+    assert approx_eq(d63.diameter_mm, 6.3, 1e-6)
+    assert approx_eq(d63.point_angle_deg, 118.0, 1e-6)
+    assert d2cnc_toolcat.families.supports_material(d63, .M)
+    assert approx_eq(d63.max_depth_mm, d63.flute_length_mm - 6.3, 1e-6)
+    assert approx_eq(
+        d2cnc_toolcat.families.spec_point_length_mm(d63),
+        6.3 / (2.0 * d2cnc_toolcat.families.tan_deg(59.0)),
+        1e-9,
+    )
+}
+
+test "d2cnc_toolcat: deep hole drills and heavy plate long neck end mill reach" {
+    let cat = d2cnc_toolcat.catalog.standard_vmc_catalog()
+    let .Some(din1869) = cat.find_by_id("twist_drill:din1869-s1-hss-co-5-8") else {
+        assert false
+        return
+    }
+    assert din1869.family == .DeepHoleDrill
+    assert approx_eq(din1869.flute_length_mm, 140.0, 1e-6)
+    assert approx_eq(din1869.overall_length_mm, 205.0, 1e-6)
+    assert din1869.shank_type == .Straight
+    assert d2cnc_toolcat.families.can_drill_depth(din1869, 130.0)
+    assert !d2cnc_toolcat.families.can_drill_depth(din1869, 145.0)
+
+    let .Some(ln20) = cat.find_by_id("end_mill:long-neck-20-8d") else {
+        assert false
+        return
+    }
+    assert approx_eq(d2cnc_toolcat.families.effective_reach_mm(ln20), 160.0, 1e-6)
+    assert ln20.neck.neck_diameter_mm < 19.0
+    assert d2cnc_toolcat.families.is_relieved_neck(ln20)
+}
+
+test "d2cnc_toolcat: relieved long neck end mills are strictly monotonic 3d to 10d" {
+    let cat = d2cnc_toolcat.catalog.standard_vmc_catalog()
+    let dias: [f64; 7] = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
+    let mults: [u8; 5] = [3u8, 4u8, 6u8, 8u8, 10u8]
+    for d in dias {
+        let dg = d2cnc_toolcat.catalog.fmt_dia_slug(d)
+        let prev_cost = 0.0
+        let prev_reach = 0.0
+        for mult in mults {
+            let .Some(row) = cat.find_by_id("end_mill:long-neck-${dg}-${mult}d") else {
+                assert false
+                return
+            }
+            assert approx_eq(row.diameter_mm, d, 1e-6)
+            assert approx_eq(d2cnc_toolcat.families.effective_reach_mm(row), mult.to_f64() * d, 1e-6)
+            assert row.neck.neck_diameter_mm < d - 0.1
+            assert row.center_cutting
+            assert row.cost_index > prev_cost
+            assert row.max_depth_mm > prev_reach
+            prev_cost = row.cost_index
+            prev_reach = row.max_depth_mm
+        }
+    }
+
+    let micro: [f64; 4] = [1.0, 1.5, 2.0, 2.5]
+    for d in micro {
+        let dg = d2cnc_toolcat.catalog.fmt_dia_slug(d)
+        assert cat.find_by_id("end_mill:long-neck-${dg}-4d") is .Some(_)
+    }
+}
+
+test "d2cnc_toolcat: holder clearance envelope and assembly length" {
+    let em = d2cnc_toolcat.catalog.make_flat_end_mill(6.0, 2u8, .Carbide, false, 6u8)
+    assert approx_eq(d2cnc_toolcat.families.clearance_diameter_at_height(em, 5.0), 6.0, 1e-6)
+    assert approx_eq(d2cnc_toolcat.families.clearance_diameter_at_height(em, 20.0), em.neck.neck_diameter_mm, 1e-6)
+    assert approx_eq(d2cnc_toolcat.families.clearance_diameter_at_height(em, 40.0), 6.0, 1e-6)
+    assert approx_eq(d2cnc_toolcat.families.clearance_diameter_at_height(em, 55.0), 28.0, 1e-6)
+    assert approx_eq(d2cnc_toolcat.families.clearance_diameter_at_height(em, 90.0), 63.0, 1e-6)
+    assert d2cnc_toolcat.families.total_assembly_length_mm(em) > em.stickout_mm
+}
+
+test "d2cnc_toolcat: shop crib presets have valid unique stations and complete coverage" {
+    let vmc24 = d2cnc_toolcat.cribs.default_vmc_24_crib()
+    assert vmc24.len() == 24
+    for i in 0..vmc24.slots.len() {
+        assert vmc24.slots[i].station == (i + 1).to_u32()
+        assert d2cnc_toolcat.families.validate_geometry(vmc24.slots[i].spec) is .Ok(_)
+    }
+
+    let m80 = d2cnc_toolcat.cribs.m80_physical_shop_crib()
+    assert m80.len() == 28
+    for sl in m80.slots {
+        assert d2cnc_toolcat.families.validate_geometry(sl.spec) is .Ok(_)
+    }
+
+    let lathe = d2cnc_toolcat.cribs.default_lathe_turret_crib()
+    assert lathe.len() == 12
+    for sl in lathe.slots {
+        assert d2cnc_toolcat.families.validate_geometry(sl.spec) is .Ok(_)
+    }
+}
+
+test "d2cnc_toolcat: deterministic tool selection for pockets holes ball chamfer tap" {
+    let m80 = d2cnc_toolcat.cribs.m80_physical_shop_crib()
+
+    // Pocket requiring <=6.5mm tool and 40mm depth must pick 6mm 8D relieved long-neck (not 4D!).
+    let .Some(em_deep) = d2cnc_toolcat.cribs.select_end_mill(m80, d2cnc_toolcat.cribs.EndMillQuery {
+        min_diameter_mm: 5.0,
+        max_diameter_mm: 6.5,
+        min_reach_mm: 40.0,
+        max_corner_radius_mm: 0.0,
+        min_flutes: 2u8,
+        material_group: .P,
+        require_center_cutting: true,
+        require_relieved_neck: true,
+    }) else {
+        assert false
+        return
+    }
+    assert em_deep.spec.id == "end_mill:long-neck-6-8d"
+
+    // Shallow relieved pocket (20mm) must pick shorter 4D over 8D for rigidity!
+    let .Some(em_shallow) = d2cnc_toolcat.cribs.select_end_mill(m80, d2cnc_toolcat.cribs.EndMillQuery {
+        min_diameter_mm: 5.0,
+        max_diameter_mm: 6.5,
+        min_reach_mm: 20.0,
+        max_corner_radius_mm: 0.0,
+        min_flutes: 2u8,
+        material_group: .P,
+        require_center_cutting: true,
+        require_relieved_neck: true,
+    }) else {
+        assert false
+        return
+    }
+    assert em_shallow.spec.id == "end_mill:long-neck-6-4d"
+
+    // Stainless 6.3mm drill picks DIN 338 HSS-Co 118°.
+    let .Some(dr_ss) = d2cnc_toolcat.cribs.select_drill(m80, d2cnc_toolcat.cribs.DrillQuery {
+        target_diameter_mm: 6.3,
+        diameter_tol_mm: 0.05,
+        min_depth_mm: 25.0,
+        material_group: .M,
+        prefer_point_angle_deg: 118.0,
+        allow_u_drill: false,
+        require_coolant_through: false,
+    }) else {
+        assert false
+        return
+    }
+    assert dr_ss.spec.id == "twist_drill:din338-hss-co-118-6-3"
+
+    // Deep 5.8mm hole (120mm) picks DIN 1869 S1 deep-hole drill.
+    let .Some(dr_deep) = d2cnc_toolcat.cribs.select_drill(m80, d2cnc_toolcat.cribs.DrillQuery {
+        target_diameter_mm: 5.8,
+        diameter_tol_mm: 0.05,
+        min_depth_mm: 120.0,
+        material_group: .P,
+        prefer_point_angle_deg: 135.0,
+        allow_u_drill: false,
+        require_coolant_through: false,
+    }) else {
+        assert false
+        return
+    }
+    assert dr_deep.spec.id == "twist_drill:din1869-s1-hss-co-5-8"
+
+    // Ball mill for 20mm-deep aluminium mould cavity picks D6 4D long-neck.
+    let .Some(ball) = d2cnc_toolcat.cribs.select_ball_mill(m80, d2cnc_toolcat.cribs.BallMillQuery {
+        min_diameter_mm: 4.0,
+        max_diameter_mm: 8.0,
+        min_reach_mm: 20.0,
+        material_group: .N,
+    }) else {
+        assert false
+        return
+    }
+    assert ball.spec.id == "ball_end_mill:long-neck-6-4d"
+
+    // 90° chamfer mill supporting 2.0mm chamfer leg.
+    let .Some(ch) = d2cnc_toolcat.cribs.select_chamfer_mill(m80, d2cnc_toolcat.cribs.ChamferMillQuery {
+        angle_deg: 90.0,
+        min_chamfer_mm: 2.0,
+        material_group: .P,
+    }) else {
+        assert false
+        return
+    }
+    assert ch.spec.id == "chamfer_mill:12-90"
+
+    // Blind M6x1.0 tap selects spiral-flute tap.
+    let .Some(tap) = d2cnc_toolcat.cribs.select_tap(m80, d2cnc_toolcat.cribs.TapQuery {
+        thread_diameter_mm: 6.0,
+        pitch_mm: 1.0,
+        hole_type: .Blind,
+        material_group: .P,
+    }) else {
+        assert false
+        return
+    }
+    assert tap.spec.id == "tap:m6-spiral-flute"
+
+    // Impossible deep drill query cleanly returns .None.
+    let impossible = d2cnc_toolcat.cribs.select_drill(m80, d2cnc_toolcat.cribs.DrillQuery {
+        target_diameter_mm: 6.3,
+        diameter_tol_mm: 0.05,
+        min_depth_mm: 500.0,
+        material_group: .P,
+        prefer_point_angle_deg: 0.0,
+        allow_u_drill: false,
+        require_coolant_through: false,
+    })
+    assert impossible is .None
+}
+
+test "d2cnc_toolcat: deterministic lathe turret selection and catalog coverage" {
+    let lathe = d2cnc_toolcat.cribs.default_lathe_turret_crib()
+
+    // Roughing turning insert (max nose radius 0.8mm) picks CNMG120408 over 0.4mm finish inserts.
+    let .Some(rough) = d2cnc_toolcat.cribs.select_turning_tool(lathe, d2cnc_toolcat.cribs.TurningToolQuery {
+        family: .TurningInsert,
+        max_nose_radius_mm: 0.8,
+        min_bore_mm: 0.0,
+        min_overhang_mm: 0.0,
+        min_groove_width_mm: 0.0,
+        max_groove_width_mm: 0.0,
+        thread_pitch_mm: 0.0,
+        require_internal: false,
+        material_group: .P,
+    }) else {
+        assert false
+        return
+    }
+    assert approx_eq(rough.spec.corner_radius_mm, 0.8, 1e-6)
+
+    // Boring bar for 22mm bore and 70mm depth selects carbide E16-SDUCR11 (96mm overhang).
+    let .Some(bar) = d2cnc_toolcat.cribs.select_turning_tool(lathe, d2cnc_toolcat.cribs.TurningToolQuery {
+        family: .BoringBar,
+        max_nose_radius_mm: 1.0,
+        min_bore_mm: 22.0,
+        min_overhang_mm: 70.0,
+        min_groove_width_mm: 0.0,
+        max_groove_width_mm: 0.0,
+        thread_pitch_mm: 0.0,
+        require_internal: true,
+        material_group: .P,
+    }) else {
+        assert false
+        return
+    }
+    assert bar.spec.id == "boring_bar:E16-SDUCR11"
+
+    // 3.0mm external grooving tool.
+    let .Some(grv) = d2cnc_toolcat.cribs.select_turning_tool(lathe, d2cnc_toolcat.cribs.TurningToolQuery {
+        family: .GroovingTool,
+        max_nose_radius_mm: 1.0,
+        min_bore_mm: 0.0,
+        min_overhang_mm: 0.0,
+        min_groove_width_mm: 2.9,
+        max_groove_width_mm: 3.1,
+        thread_pitch_mm: 0.0,
+        require_internal: false,
+        material_group: .P,
+    }) else {
+        assert false
+        return
+    }
+    assert grv.spec.id == "grooving_tool:MGMN300-w3"
+
+    // Internal M-thread pitch 1.5mm selects 16IR-AG60.
+    let .Some(thr) = d2cnc_toolcat.cribs.select_turning_tool(lathe, d2cnc_toolcat.cribs.TurningToolQuery {
+        family: .ThreadingInsert,
+        max_nose_radius_mm: 1.0,
+        min_bore_mm: 0.0,
+        min_overhang_mm: 0.0,
+        min_groove_width_mm: 0.0,
+        max_groove_width_mm: 0.0,
+        thread_pitch_mm: 1.5,
+        require_internal: true,
+        material_group: .P,
+    }) else {
+        assert false
+        return
+    }
+    assert thr.spec.id == "threading_insert:16IR-AG60"
+
+    // Full catalog end-mill query picks shortest sufficient relieved reach for 30mm-deep 6mm slot.
+    let cat = d2cnc_toolcat.catalog.standard_vmc_catalog()
+    let .Some(picked) = d2cnc_toolcat.cribs.select_end_mill_from_catalog(cat, d2cnc_toolcat.cribs.EndMillQuery {
+        min_diameter_mm: 6.0,
+        max_diameter_mm: 6.0,
+        min_reach_mm: 30.0,
+        max_corner_radius_mm: 0.0,
+        min_flutes: 2u8,
+        material_group: .P,
+        require_center_cutting: true,
+        require_relieved_neck: true,
+    }) else {
+        assert false
+        return
+    }
+    assert picked.id == "end_mill:long-neck-6-6d"
+}

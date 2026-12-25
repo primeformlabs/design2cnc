@@ -1,0 +1,465 @@
+/// Pure-Blood roughing engagement planning, balanced stepdown passes, scallop finish stepover,
+/// polygon geometry helpers, purchase-rule comparison, and cycle-time estimation (`caps: []`).
+namespace d2cnc_milling_math.roughing_time
+
+pub const ROUGHING_END_MILL_DEPTH_RATIO: f64 = 1.5
+pub const FACING_STEP_RATIO: f64 = 0.7
+pub const FINISH_STEP_RATIO: f64 = 0.5
+pub const APPROACH_MM: f64 = 50.0
+pub const SCALLOP_MM: f64 = 0.0125
+
+/// Tool-purchase decision rule when comparing owned vs catalogue cutters.
+@derive(Copy, Eq, Show)
+pub enum PurchaseRule {
+    LowestPrice,
+    Payback,
+    WhenNeeded,
+}
+
+/// Default radial engagement ratios (`ae / D`) for roughing and facing (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct EngagementRatios {
+    pub has_roughing: bool = false
+    pub rough_ae_ratio: f64 = 0.0
+    pub face_ae_ratio: f64 = 0.0
+}
+
+/// Multi-pass axial/radial roughing plan (>64B; omits `Copy`).
+@derive(Eq, Show)
+pub struct RoughingPassPlan {
+    pub ap_mm: f64
+    pub ae_mm: f64
+    pub pass_count: u32
+    pub pass_depths: Vec<f64>
+    pub mrr_mm3_min: f64
+    pub feed_mm_min: f64
+    pub rpm: f64
+    pub power_limited: bool
+    pub held: bool
+}
+
+/// Complete CNC cycle-time breakdown in seconds (48 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct CycleTimeBreakdown {
+    pub rapid_seconds: f64 = 0.0
+    pub approach_seconds: f64 = 0.0
+    pub cutting_seconds: f64 = 0.0
+    pub retract_seconds: f64 = 0.0
+    pub tool_change_seconds: f64 = 0.0
+    pub total_seconds: f64 = 0.0
+}
+
+/// Timed pocket/slot result including deflection relaxation signal (40 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct PocketTimeResult {
+    pub valid: bool = false
+    pub cutting_seconds: f64 = 0.0
+    pub roughing_seconds: f64 = 0.0
+    pub finishing_seconds: f64 = 0.0
+    pub volume_mm3: f64 = 0.0
+    pub passes: u32 = 0u32
+    pub held: bool = true
+    pub deflection_warning: bool = false
+}
+
+/// Default roughing and facing radial engagement ratios (`ae / D`) by cutter category.
+pub fn engagement_for_category(cat: d2cnc_milling_math.cutting_data.CutterCategory) -> EngagementRatios {
+    match cat {
+        .EndMill => EngagementRatios { has_roughing: true, rough_ae_ratio: 0.5, face_ae_ratio: 0.7 }
+        .CornerRadiusEndMill => EngagementRatios { has_roughing: true, rough_ae_ratio: 0.5, face_ae_ratio: 0.7 }
+        .RoughingEndMill => EngagementRatios { has_roughing: true, rough_ae_ratio: 0.3, face_ae_ratio: 0.5 }
+        .IndexableEndMill => EngagementRatios { has_roughing: true, rough_ae_ratio: 0.5, face_ae_ratio: 0.7 }
+        .FaceMill => EngagementRatios { has_roughing: false, rough_ae_ratio: 0.0, face_ae_ratio: 0.75 }
+        .HighFeedMill => EngagementRatios { has_roughing: true, rough_ae_ratio: 0.6, face_ae_ratio: 0.6 }
+        _ => EngagementRatios {}
+    }
+}
+
+/// Optimal axial depth of cut `ap` (mm) capped by cutter flute length and target depth.
+pub fn optimal_roughing_ap_mm(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    depth_ratio: f64,
+    target_depth_mm: f64,
+) -> f64 {
+    let diam = tool.diameter_mm
+    if !(diam > 0.0) {
+        return 0.0
+    }
+    let flute = d2cnc_milling_math.deflection_relief.tool_flute_mm(tool)
+    let cap = if flute > 0.0 { flute } else { diam }
+    let raw = match tool.category {
+        .EndMill => {
+            let r = if depth_ratio > 0.0 { depth_ratio } else { 1.0 }
+            std.f64.max(std.f64.min(r * diam, cap), 0.1)
+        }
+        .CornerRadiusEndMill => {
+            let r = if depth_ratio > 0.0 { depth_ratio } else { 1.0 }
+            std.f64.max(std.f64.min(r * diam, cap), 0.1)
+        }
+        .RoughingEndMill => {
+            std.f64.max(std.f64.min(ROUGHING_END_MILL_DEPTH_RATIO * diam, cap), 0.1)
+        }
+        _ => std.f64.max(cap, 0.1)
+    }
+    if target_depth_mm > 0.0 {
+        std.f64.min(raw, target_depth_mm)
+    } else {
+        raw
+    }
+}
+
+/// Optimal radial width of cut `ae` (mm) for roughing or facing.
+pub fn optimal_roughing_ae_mm(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    width_ratio: f64,
+    facing: bool,
+) -> f64 {
+    let eng = engagement_for_category(tool.category)
+    let ratio = if facing {
+        eng.face_ae_ratio
+    } else if tool.category == .EndMill && width_ratio > 0.0 {
+        width_ratio
+    } else {
+        eng.rough_ae_ratio
+    }
+    ratio * tool.diameter_mm
+}
+
+/// Splits `total_depth_mm` into equal balanced stepdown depths each `<= max_ap_mm`.
+pub fn plan_stepdown_passes(total_depth_mm: f64, max_ap_mm: f64) -> Vec<f64> {
+    if !(total_depth_mm > 0.0 && max_ap_mm > 0.0) {
+        return []
+    }
+    let count = std.f64.max((total_depth_mm / max_ap_mm - 1e-9).ceil(), 1.0).to_u64()
+    let step = total_depth_mm / count.to_f64()
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(step)
+    }
+    out
+}
+
+/// Plans power- and deflection-budgeted roughing/facing engagement and balanced stepdowns.
+pub fn plan_roughing_engagement(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    target_depth_mm: f64,
+    width_ratio: f64,
+    depth_ratio: f64,
+    facing: bool,
+    cutting: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    deflection_limit_mm: f64,
+) -> Option<RoughingPassPlan> {
+    let ap_init = optimal_roughing_ap_mm(tool, depth_ratio, target_depth_mm)
+    let ae_init = optimal_roughing_ae_mm(tool, width_ratio, facing)
+    if !(ap_init > 0.0 && ae_init > 0.0) {
+        return .None
+    }
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group,
+        ae_mm: ae_init,
+        ap_mm: ap_init,
+        section_mm2: 0.0,
+        deflection_limit_mm,
+        tolerance_mm: 0.0,
+        reach_mm: target_depth_mm,
+        chip_thinning: true,
+        finishing: false,
+    }
+    let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(tool, cutting, ins, machine, req) else {
+        return .None
+    }
+    let eff_ap = if sol.ap_mm > 0.0 { sol.ap_mm } else { ap_init }
+    let eff_ae = if sol.ae_mm > 0.0 { sol.ae_mm } else { ae_init }
+    let total_d = if target_depth_mm > 0.0 { target_depth_mm } else { eff_ap }
+    let pass_depths = plan_stepdown_passes(total_d, eff_ap)
+    let power_limited = for lim in sol.limits {
+        if lim == .SpindlePower || lim == .SpindleTorque {
+            break true
+        }
+    } else {
+        false
+    }
+    let (rem_limit, _) = d2cnc_milling_math.cutting_data.power_removal_limit(machine, group)
+    let eff_mrr = std.f64.min(eff_ae * eff_ap * sol.feed_mm_min, rem_limit)
+    .Some(RoughingPassPlan {
+        ap_mm: eff_ap,
+        ae_mm: eff_ae,
+        pass_count: pass_depths.len().to_u32(),
+        pass_depths,
+        mrr_mm3_min: eff_mrr,
+        feed_mm_min: sol.feed_mm_min,
+        rpm: sol.rpm,
+        power_limited,
+        held: sol.held,
+    })
+}
+
+/// Ball-end-mill step-over that leaves target cusp/scallop height: `2 * sqrt(s * (2R - s))`.
+pub fn scallop_step_mm(ball_radius_mm: f64, scallop_mm: f64) -> f64 {
+    if !(ball_radius_mm > 0.0 && scallop_mm > 0.0) {
+        return 0.0
+    }
+    let s = std.f64.min(scallop_mm, ball_radius_mm)
+    2.0 * std.f64.max(s * (2.0 * ball_radius_mm - s), 0.0).sqrt()
+}
+
+/// Cutting seconds to face a rectangular stock surface with `FACING_STEP_RATIO` stepover.
+pub fn facing_time_seconds(
+    stock_length_mm: f64,
+    stock_width_mm: f64,
+    tool_diameter_mm: f64,
+    feed_mm_min: f64,
+) -> f64 {
+    if !(stock_length_mm > 0.0 && stock_width_mm > 0.0 && tool_diameter_mm > 0.0 && feed_mm_min > 0.0) {
+        return 0.0
+    }
+    let path_mm = stock_length_mm * stock_width_mm / (FACING_STEP_RATIO * tool_diameter_mm) + tool_diameter_mm
+    path_mm / feed_mm_min * 60.0
+}
+
+/// Rapid approach + retract seconds for facing a stock of height `stock_height_mm`.
+pub fn facing_rapid_seconds(stock_height_mm: f64, rapid_rate_mm_min: f64) -> f64 {
+    if !(rapid_rate_mm_min > 0.0) {
+        return 0.0
+    }
+    2.0 * (APPROACH_MM + std.f64.max(stock_height_mm, 0.0)) / rapid_rate_mm_min * 60.0
+}
+
+/// Computes total CNC cycle time from rapid, approach, cutting, retract, and tool-change overhead.
+pub fn estimate_cycle_time(
+    rapid_dist_mm: f64,
+    approach_dist_mm: f64,
+    cutting_seconds: f64,
+    retract_dist_mm: f64,
+    tool_changes: u32,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+) -> CycleTimeBreakdown {
+    let rapid = if machine.rapid_rate_mm_min > 0.0 { machine.rapid_rate_mm_min } else { 24000.0 }
+    let tc_each = std.f64.max(machine.tool_change_seconds, 0.0)
+    let rapid_s = std.f64.max(rapid_dist_mm, 0.0) / rapid * 60.0
+    let approach_s = std.f64.max(approach_dist_mm, 0.0) / rapid * 60.0
+    let retract_s = std.f64.max(retract_dist_mm, 0.0) / rapid * 60.0
+    let cut_s = std.f64.max(cutting_seconds, 0.0)
+    let tc_s = tool_changes.to_f64() * tc_each
+    CycleTimeBreakdown {
+        rapid_seconds: rapid_s,
+        approach_seconds: approach_s,
+        cutting_seconds: cut_s,
+        retract_seconds: retract_s,
+        tool_change_seconds: tc_s,
+        total_seconds: rapid_s + approach_s + cut_s + retract_s + tc_s,
+    }
+}
+
+/// Perimeter of a closed 2D polygon.
+pub fn polygon_perimeter_mm(xs: [f64], ys: [f64]) -> f64 {
+    let n = xs.len()
+    if n < 2 || ys.len() != n {
+        return 0.0
+    }
+    let sum = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        sum += std.f64.hypot(xs[j] - xs[i], ys[j] - ys[i])
+    }
+    sum
+}
+
+/// Area of a closed 2D polygon using the shoelace formula.
+pub fn polygon_area_mm2(xs: [f64], ys: [f64]) -> f64 {
+    let n = xs.len()
+    if n < 3 || ys.len() != n {
+        return 0.0
+    }
+    let sum = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        sum += xs[i] * ys[j] - xs[j] * ys[i]
+    }
+    sum.abs() * 0.5
+}
+
+/// Times a rectangular/polygonal pocket (roughing + wall finishing) with deflection checking.
+pub fn time_pocket_operation(
+    length_mm: f64,
+    width_mm: f64,
+    depth_mm: f64,
+    outline_mm: f64,
+    area_mm2: f64,
+    is_rest: bool,
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    cutting: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    width_ratio: f64,
+    depth_ratio: f64,
+    deflection_limit_mm: f64,
+) -> PocketTimeResult {
+    let eff_area = if area_mm2 > 0.0 { area_mm2 } else { length_mm * width_mm }
+    let narrow = if length_mm > 0.0 && width_mm > 0.0 {
+        std.f64.min(length_mm, width_mm)
+    } else if length_mm > 0.0 {
+        length_mm
+    } else {
+        width_mm
+    }
+    if !(eff_area > 0.0 && depth_mm > 0.0 && narrow > 0.0 && tool.diameter_mm > 0.0) {
+        return PocketTimeResult {}
+    }
+    let eff_outline = if outline_mm > 0.0 { outline_mm } else { 2.0 * (length_mm + width_mm) }
+    let step = optimal_roughing_ap_mm(tool, depth_ratio, depth_mm)
+    let finish_req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group,
+        ae_mm: std.f64.min(d2cnc_milling_math.cutting_data.FINISH_ALLOWANCE_MM, tool.diameter_mm),
+        ap_mm: std.f64.max(step, 0.01),
+        section_mm2: 0.0,
+        deflection_limit_mm,
+        tolerance_mm: 0.0,
+        reach_mm: depth_mm,
+        chip_thinning: false,
+        finishing: true,
+    }
+    let .Some(fin_sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(tool, cutting, ins, machine, finish_req) else {
+        return PocketTimeResult {}
+    }
+    let fin_step = std.f64.min(if fin_sol.ap_mm > 0.0 { fin_sol.ap_mm } else { step }, step)
+    let fin_passes = std.f64.max((depth_mm / fin_step - 1e-9).ceil(), 1.0)
+    if is_rest {
+        let fin_s = eff_outline * fin_passes / fin_sol.feed_mm_min * 60.0
+        return PocketTimeResult {
+            valid: true,
+            cutting_seconds: fin_s,
+            roughing_seconds: 0.0,
+            finishing_seconds: fin_s,
+            volume_mm3: 0.0,
+            passes: fin_passes.to_u32(),
+            held: fin_sol.held,
+            deflection_warning: !fin_sol.held,
+        }
+    }
+    let engaged = if tool.diameter_mm >= narrow - 1e-6 {
+        std.f64.min(narrow, tool.diameter_mm)
+    } else {
+        optimal_roughing_ae_mm(tool, width_ratio, false)
+    }
+    let rough_req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group,
+        ae_mm: engaged,
+        ap_mm: step,
+        section_mm2: 0.0,
+        deflection_limit_mm,
+        tolerance_mm: 0.0,
+        reach_mm: depth_mm,
+        chip_thinning: true,
+        finishing: false,
+    }
+    let .Some(r_sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(tool, cutting, ins, machine, rough_req) else {
+        return PocketTimeResult {}
+    }
+    let eff_ap = if r_sol.ap_mm > 0.0 { r_sol.ap_mm } else { step }
+    let eff_ae = if r_sol.ae_mm > 0.0 { r_sol.ae_mm } else { engaged }
+    let passes = std.f64.max(std.f64.max((depth_mm / eff_ap - 1e-9).ceil(), 1.0), fin_passes)
+    let volume = eff_area * depth_mm
+    let rough_s = volume / (eff_ae * eff_ap * r_sol.feed_mm_min) * 60.0
+    let fin_s = eff_outline * passes / fin_sol.feed_mm_min * 60.0
+    let held = fin_sol.held && r_sol.held
+    PocketTimeResult {
+        valid: true,
+        cutting_seconds: rough_s + fin_s,
+        roughing_seconds: rough_s,
+        finishing_seconds: fin_s,
+        volume_mm3: volume,
+        passes: passes.to_u32(),
+        held,
+        deflection_warning: !held,
+    }
+}
+
+/// Evaluates whether buying a catalogue cutter beats an owned cutter under the active rule.
+/// Returns `(pick_bought, saving_per_part)`.
+pub fn choose_roughing_candidate(
+    owned_seconds: f64,
+    owned_wear_per_min: f64,
+    bought_seconds: f64,
+    bought_wear_per_min: f64,
+    bought_price_inr: f64,
+    hourly_rate: f64,
+    rule: PurchaseRule,
+    quantity: u32,
+) -> (bool, f64) {
+    if hourly_rate <= 0.0 {
+        return (false, 0.0)
+    }
+    let owned_cost = owned_seconds / 60.0 * (hourly_rate / 60.0 + owned_wear_per_min)
+    let bought_cost = bought_seconds / 60.0 * (hourly_rate / 60.0 + bought_wear_per_min)
+    let saving = owned_cost - bought_cost
+    match rule {
+        .WhenNeeded => (false, saving)
+        .LowestPrice => (saving > 1e-9, saving)
+        .Payback => {
+            let qty = if quantity > 0u32 { quantity.to_f64() } else { 1.0 }
+            (saving > 1e-9 && saving * qty >= bought_price_inr, saving)
+        }
+    }
+}
+
+/// Bulk roughing removal rate (cm^3/hour) using the largest owned solid end mill
+/// (keeps first maximum on equal diameter).
+pub fn bulk_roughing_rate_cm3_hr(
+    cutters: [d2cnc_milling_math.cutting_data.ToolSpec],
+    cutting: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    width_ratio: f64,
+    depth_ratio: f64,
+    deflection_limit_mm: f64,
+) -> Option<(u64, f64)> {
+    let found = false
+    let best_i: u64 = 0
+    let best_d: f64 = std.f64.NEG_INFINITY
+    for i in 0..cutters.len() {
+        let c = cutters[i]
+        if c.category == .EndMill && !c.is_catalogue && c.diameter_mm > 0.0 && c.flutes > 0u32 {
+            if !found || c.diameter_mm > best_d {
+                best_i = i
+                best_d = c.diameter_mm
+                found = true
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    let tool = cutters[best_i]
+    let wr = if width_ratio > 0.0 { width_ratio } else { 0.5 }
+    let dr = if depth_ratio > 0.0 { depth_ratio } else { 1.0 }
+    let flute = d2cnc_milling_math.deflection_relief.tool_flute_mm(tool)
+    let width = wr * tool.diameter_mm
+    let depth = if flute > 0.0 { std.f64.min(dr * tool.diameter_mm, flute) } else { dr * tool.diameter_mm }
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group,
+        ae_mm: width,
+        ap_mm: depth,
+        section_mm2: 0.0,
+        deflection_limit_mm,
+        tolerance_mm: 0.0,
+        reach_mm: 0.0,
+        chip_thinning: true,
+        finishing: false,
+    }
+    let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(tool, cutting, ins, machine, req) else {
+        return .None
+    }
+    let eff_w = if sol.ae_mm > 0.0 { sol.ae_mm } else { width }
+    let eff_d = if sol.ap_mm > 0.0 { sol.ap_mm } else { depth }
+    .Some((best_i, sol.feed_mm_min * eff_w * eff_d * 60.0 / 1000.0))
+}

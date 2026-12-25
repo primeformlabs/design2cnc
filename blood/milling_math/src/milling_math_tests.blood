@@ -1,0 +1,626 @@
+/// Comprehensive pure-Blood test suite for `d2cnc_milling_math` (`test_caps: []`).
+/// Verifies cutting data, radial chip thinning, spindle power/torque clamping, Taylor tool life,
+/// cantilever deflection, L/D stability & chatter guards, end-mill reach/relief rules, designer
+/// relief DP chain, hole method selection, tap-drill sizing, ISO 6H minor bands, rigid tapping,
+/// blind tip clearance, roughing pass planning, purchase rules, and cycle-time formulas.
+namespace d2cnc_milling_math.milling_math_tests
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn std_cutting() -> d2cnc_milling_math.cutting_data.CuttingSeed {
+    d2cnc_milling_math.cutting_data.CuttingSeed {
+        vc_end_mill: 120.0,
+        fpt_ratio: 0.005,
+        helix_pitch_ratio: 0.1,
+        vc_drill: 30.0,
+        fpr_ratio: 0.02,
+        kc_n_mm2: 2000.0,
+    }
+}
+
+priv fn std_inserts() -> d2cnc_milling_math.cutting_data.InsertSeed {
+    d2cnc_milling_math.cutting_data.insert_seed_for_group(.CnSt)
+}
+
+priv fn std_machine() -> d2cnc_milling_math.cutting_data.MachineSpec {
+    d2cnc_milling_math.cutting_data.MachineSpec {
+        max_rpm: 10000.0,
+        max_feed_mm_min: 0.0,
+        spindle_power_kw: 0.0,
+        max_torque_nm: 0.0,
+        rapid_rate_mm_min: 24000.0,
+        tool_change_seconds: 4.0,
+    }
+}
+
+priv fn make_end_mill(
+    diam: f64,
+    flutes: u32,
+    flute_mm: f64,
+    reach_mm: f64,
+    stickout_mm: f64,
+    substrate: d2cnc_milling_math.cutting_data.ToolSubstrate,
+) -> d2cnc_milling_math.cutting_data.ToolSpec {
+    d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .EndMill,
+        substrate,
+        diameter_mm: diam,
+        flutes,
+        flute_mm,
+        reach_mm,
+        stickout_mm,
+        shank_diameter_mm: diam,
+        neck_diameter_mm: 0.0,
+        neck_length_mm: 0.0,
+        holder_diameter_mm: 0.0,
+        tip_angle_deg: 0.0,
+        tip_diameter_mm: 0.0,
+        max_rpm: 0.0,
+        is_catalogue: false,
+    }
+}
+
+test "hss_vs_carbide_speed_and_rpm_limits" {
+    let cutting = std_cutting()
+    let ins = std_inserts()
+    let mach = std_machine()
+    let hss = make_end_mill(10.0, 4u32, 20.0, 30.0, 30.0, .Hss)
+    let carb = make_end_mill(10.0, 4u32, 20.0, 30.0, 30.0, .Carbide)
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group: .CnSt,
+        chip_thinning: true,
+        ..d2cnc_milling_math.cutting_data.CutRequest {}
+    }
+
+    let .Some(f_hss) = d2cnc_milling_math.cutting_data.resolve_cutting_data(hss, cutting, ins, mach, req) else {
+        assert false
+        return
+    }
+    let .Some(f_carb) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, mach, req) else {
+        assert false
+        return
+    }
+    let expected_hss = 1000.0 * 40.0 / (std.f64.PI * 10.0) * 0.05 * 4.0
+    assert approx(f_hss.feed_mm_min, expected_hss, 1e-6)
+    assert approx(f_carb.feed_mm_min, 3.0 * f_hss.feed_mm_min, 1e-6)
+
+    // HSS-Co is 1.25x HSS speed
+    let hssco_vc = d2cnc_milling_math.cutting_data.effective_tool_speed(120.0, false, .HssCo)
+    assert approx(hssco_vc, 50.0, 1e-9)
+    let carb_drill_vc = d2cnc_milling_math.cutting_data.effective_tool_speed(30.0, true, .Carbide)
+    assert approx(carb_drill_vc, 90.0, 1e-9)
+
+    // Machine RPM cap
+    let slow = d2cnc_milling_math.cutting_data.MachineSpec { max_rpm: 2000.0, ..mach }
+    let .Some(capped) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, slow, req) else {
+        assert false
+        return
+    }
+    assert approx(capped.rpm, 2000.0, 1e-9)
+    assert capped.limits.len() == 1
+    assert capped.limits[0] == .MachineRpm
+
+    // Tool RPM cap
+    let lim_carb = d2cnc_milling_math.cutting_data.ToolSpec { max_rpm: 1000.0, ..carb }
+    let .Some(tcapped) = d2cnc_milling_math.cutting_data.resolve_cutting_data(lim_carb, cutting, ins, mach, req) else {
+        assert false
+        return
+    }
+    assert approx(tcapped.rpm, 1000.0, 1e-9)
+    assert tcapped.limits.len() == 1
+    assert tcapped.limits[0] == .ToolRpm
+}
+
+test "radial_chip_thinning_and_assumed_max_feed" {
+    let cutting = std_cutting()
+    let ins = std_inserts()
+    let mach = std_machine()
+    let carb = make_end_mill(10.0, 4u32, 20.0, 30.0, 30.0, .Carbide)
+
+    let base_req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group: .CnSt,
+        chip_thinning: true,
+        ..d2cnc_milling_math.cutting_data.CutRequest {}
+    }
+    let .Some(base) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, mach, base_req) else {
+        assert false
+        return
+    }
+    let half_req = d2cnc_milling_math.cutting_data.CutRequest { ae_mm: 5.0, ..base_req }
+    let .Some(half) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, mach, half_req) else {
+        assert false
+        return
+    }
+    assert approx(half.feed_mm_min, base.feed_mm_min, 1e-9)
+    assert approx(half.thinning, 1.0, 1e-9)
+
+    let narrow_req = d2cnc_milling_math.cutting_data.CutRequest { ae_mm: 1.0, ..base_req }
+    let .Some(narrow) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, mach, narrow_req) else {
+        assert false
+        return
+    }
+    let expected_thin = 1.0 / (2.0 * std.f64.sqrt(0.1 * 0.9))
+    assert approx(narrow.thinning, expected_thin, 1e-9)
+    assert approx(narrow.feed_mm_min, base.feed_mm_min * expected_thin, 1e-6)
+
+    // Assumed max cutting feed cap (10000 mm/min) when machine feed limit is unset
+    let fast_cut = d2cnc_milling_math.cutting_data.CuttingSeed { vc_end_mill: 900.0, fpt_ratio: 0.02, ..cutting }
+    let open_mach = d2cnc_milling_math.cutting_data.MachineSpec {}
+    let fast_req = d2cnc_milling_math.cutting_data.CutRequest { ae_mm: 0.5, ..base_req }
+    let .Some(fast) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, fast_cut, ins, open_mach, fast_req) else {
+        assert false
+        return
+    }
+    assert approx(fast.feed_mm_min, d2cnc_milling_math.cutting_data.ASSUMED_MAX_FEED_MM_MIN, 1e-9)
+    assert fast.assumed.len() == 1
+    assert fast.assumed[0] == .MaxCuttingFeed
+}
+
+test "spindle_power_and_torque_clamping" {
+    let cutting = std_cutting()
+    let ins = std_inserts()
+    let carb = make_end_mill(10.0, 4u32, 20.0, 30.0, 30.0, .Carbide)
+    let low_kw = d2cnc_milling_math.cutting_data.MachineSpec {
+        max_rpm: 10000.0,
+        spindle_power_kw: 0.5,
+        ..std_machine()
+    }
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group: .CnSt,
+        ae_mm: 5.0,
+        ap_mm: 10.0,
+        chip_thinning: true,
+        ..d2cnc_milling_math.cutting_data.CutRequest {}
+    }
+    let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, low_kw, req) else {
+        assert false
+        return
+    }
+    let (cap, assumed) = d2cnc_milling_math.cutting_data.power_removal_limit(low_kw, .CnSt)
+    assert !assumed
+    let saw_power = false
+    for l in sol.limits {
+        if l == .SpindlePower { saw_power = true }
+    }
+    assert saw_power
+    assert approx(5.0 * sol.ap_mm * sol.feed_mm_min, cap, 1e-3)
+    assert sol.ap_mm < 10.0
+
+    // Torque limit binds at low torque envelope
+    let low_tq = d2cnc_milling_math.cutting_data.MachineSpec {
+        max_rpm: 10000.0,
+        spindle_power_kw: 15.0,
+        max_torque_nm: 1.0,
+        ..std_machine()
+    }
+    let .Some(tq_sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(carb, cutting, ins, low_tq, req) else {
+        assert false
+        return
+    }
+    let saw_torque = false
+    for l in tq_sol.limits {
+        if l == .SpindleTorque { saw_torque = true }
+    }
+    assert saw_torque
+    assert tq_sol.torque_nm <= 1.0 + 1e-6
+
+    // Material groups & power formula parity
+    let (ss_cap, ss_assumed) = d2cnc_milling_math.cutting_data.power_removal_limit(
+        d2cnc_milling_math.cutting_data.MachineSpec { spindle_power_kw: 10.0 },
+        .CnSs,
+    )
+    assert approx(ss_cap, 10.0 * 0.8 * 60000000.0 / 2300.0, 1e-6)
+    assert !ss_assumed
+    let (_, empty_assumed) = d2cnc_milling_math.cutting_data.power_removal_limit(
+        d2cnc_milling_math.cutting_data.MachineSpec {},
+        .CnSs,
+    )
+    assert empty_assumed
+}
+
+test "taylor_tool_life_roundtrip_and_material_mapping" {
+    assert approx(d2cnc_milling_math.cutting_data.ln_f64(1.0), 0.0, 1e-12)
+    assert approx(d2cnc_milling_math.cutting_data.ln_f64(std.f64.E), 1.0, 1e-12)
+    assert approx(d2cnc_milling_math.cutting_data.pow_f64(16.0, 0.25), 2.0, 1e-10)
+    assert approx(d2cnc_milling_math.cutting_data.pow_f64(2.0, 10.0), 1024.0, 1e-9)
+
+    let tp = d2cnc_milling_math.cutting_data.default_taylor_params(.P, .Carbide)
+    let life_at_120 = d2cnc_milling_math.cutting_data.taylor_tool_life_min(120.0, tp.exponent_n, tp.c_const)
+    assert approx(life_at_120, 60.0, 1e-6)
+    let vc_for_30 = d2cnc_milling_math.cutting_data.taylor_vc_for_life(30.0, tp.exponent_n, tp.c_const)
+    assert vc_for_30 > 120.0
+    let life_back = d2cnc_milling_math.cutting_data.taylor_tool_life_min(vc_for_30, tp.exponent_n, tp.c_const)
+    assert approx(life_back, 30.0, 1e-6)
+
+    // Material group mappings
+    assert d2cnc_milling_math.cutting_data.material_to_cnc_group(.Aluminum) == .CnAl
+    assert d2cnc_milling_math.cutting_data.material_to_cnc_group(.Brass) == .CnCu
+    assert d2cnc_milling_math.cutting_data.material_to_cnc_group(.Titanium) == .CnHd
+    assert d2cnc_milling_math.cutting_data.material_to_iso_group(.Stainless) == .M
+    assert d2cnc_milling_math.cutting_data.material_to_iso_group(.CastIron) == .K
+    assert d2cnc_milling_math.cutting_data.material_to_iso_group(.Titanium) == .S
+
+    // Tightest tolerance ignores holes, bores, threads, angles, stale
+    let entries: [d2cnc_milling_math.cutting_data.ToleranceEntry] = [
+        d2cnc_milling_math.cutting_data.ToleranceEntry { kind: .Hole, band_mm: 0.01, stale: false },
+        d2cnc_milling_math.cutting_data.ToleranceEntry { kind: .WallOrFace, band_mm: 0.01, stale: true },
+        d2cnc_milling_math.cutting_data.ToleranceEntry { kind: .WallOrFace, band_mm: 0.04, stale: false },
+        d2cnc_milling_math.cutting_data.ToleranceEntry { kind: .WallOrFace, band_mm: 0.03, stale: false },
+        d2cnc_milling_math.cutting_data.ToleranceEntry { kind: .Thread, band_mm: 0.005, stale: false },
+    ]
+    assert approx(d2cnc_milling_math.cutting_data.tightest_tolerance_band(entries), 0.03, 1e-9)
+}
+
+test "cantilever_deflection_stickout_monotonicity_and_stability" {
+    // Analytic uniform cylinder cantilever: delta = F * L^3 / (3 * E * I)
+    let i10 = d2cnc_milling_math.deflection_relief.second_moment_of_area(10.0)
+    assert approx(i10, std.f64.PI * 10000.0 / 64.0, 1e-9)
+    let d_calc = d2cnc_milling_math.deflection_relief.cantilever_deflection_mm(100.0, 40.0, 600000.0, 10.0)
+    let d_exp = 100.0 * 64000.0 / (3.0 * 600000.0 * i10)
+    assert approx(d_calc, d_exp, 1e-12)
+
+    // L/D stickout stability & chatter guards
+    assert d2cnc_milling_math.deflection_relief.assess_ld_stability(30.0, 10.0, .Carbide) == .Stable
+    assert d2cnc_milling_math.deflection_relief.assess_ld_stability(50.0, 10.0, .Carbide) == .Caution
+    assert d2cnc_milling_math.deflection_relief.assess_ld_stability(70.0, 10.0, .Carbide) == .HighRisk
+    assert d2cnc_milling_math.deflection_relief.assess_ld_stability(90.0, 10.0, .Carbide) == .Critical
+    assert d2cnc_milling_math.deflection_relief.assess_ld_stability(40.0, 10.0, .Hss) == .Caution
+    assert !d2cnc_milling_math.deflection_relief.chatter_guard_ok(90.0, 10.0, 0.01, 0.05, .Carbide)
+    assert d2cnc_milling_math.deflection_relief.chatter_guard_ok(30.0, 10.0, 0.02, 0.05, .Carbide)
+
+    // Stickout monotonicity on pocket cutting time
+    let cutting = std_cutting()
+    let ins = std_inserts()
+    let mach = d2cnc_milling_math.cutting_data.MachineSpec {
+        max_rpm: 10000.0,
+        spindle_power_kw: 7.5,
+        ..std_machine()
+    }
+    let stickouts: [f64] = [18.0, 24.0, 40.0, 60.0, 80.0]
+    let prev_sec = 0.0
+    for so in stickouts {
+        let six = make_end_mill(6.0, 4u32, 18.0, 0.0, so, .Carbide)
+        let req = d2cnc_milling_math.cutting_data.CutRequest {
+            operation: .Mill,
+            group: .CnSt,
+            ae_mm: 3.0,
+            ap_mm: 6.0,
+            chip_thinning: true,
+            ..d2cnc_milling_math.cutting_data.CutRequest {}
+        }
+        let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(six, cutting, ins, mach, req) else {
+            assert false
+            return
+        }
+        assert sol.held
+        assert sol.deflection_mm <= sol.deflection_limit_mm + 1e-9
+
+        let pt = d2cnc_milling_math.roughing_time.time_pocket_operation(
+            40.0, 30.0, 6.0, 0.0, 0.0, false, six, cutting, ins, mach, .CnSt, 0.5, 1.0, 0.0,
+        )
+        assert pt.valid
+        assert pt.cutting_seconds >= prev_sec - 1e-9
+        prev_sec = pt.cutting_seconds
+    }
+
+    // Over-limit relaxation on slender long-reach 2mm end mill
+    let long2 = make_end_mill(2.0, 4u32, 6.0, 0.0, 60.0, .Carbide)
+    let pt_long = d2cnc_milling_math.roughing_time.time_pocket_operation(
+        6.0, 5.0, 3.0, 0.0, 0.0, false, long2, cutting, ins, mach, .CnSt, 0.5, 1.0, 0.001,
+    )
+    assert pt_long.valid
+    assert pt_long.cutting_seconds > 0.0
+    assert pt_long.deflection_warning
+}
+
+test "end_mill_rule_relief_and_designer_relief_chain" {
+    let em12 = make_end_mill(12.0, 4u32, 30.0, 120.0, 0.0, .Carbide)
+    let idx32 = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .IndexableEndMill,
+        substrate: .Indexable,
+        diameter_mm: 32.0,
+        flutes: 3u32,
+        flute_mm: 15.0,
+        reach_mm: 100.0,
+        ..d2cnc_milling_math.cutting_data.ToolSpec {}
+    }
+    let key6 = make_end_mill(6.0, 4u32, 15.0, 0.0, 0.0, .Carbide)
+    let em20_long = make_end_mill(20.0, 4u32, 80.0, 0.0, 0.0, .Carbide)
+
+    assert !d2cnc_milling_math.deflection_relief.end_mill_fits(em12, 102.0, 0.0, 0.0)
+    assert d2cnc_milling_math.deflection_relief.end_mill_fits(em12, 25.0, 110.0, 0.0)
+    assert d2cnc_milling_math.deflection_relief.end_mill_fits(idx32, 75.0, 0.0, 0.0)
+    assert !d2cnc_milling_math.deflection_relief.end_mill_fits(idx32, 101.0, 0.0, 0.0)
+    assert d2cnc_milling_math.deflection_relief.pocket_fits(em12, 15.0, 10.0, 0.0, false, 0.0)
+    assert !d2cnc_milling_math.deflection_relief.pocket_fits(em12, 14.0, 10.0, 0.0, false, 0.0)
+    assert d2cnc_milling_math.deflection_relief.pocket_fits(key6, 6.0, 3.5, 0.0, false, 0.0)
+    assert !d2cnc_milling_math.deflection_relief.pocket_fits(key6, 6.0, 8.0, 0.0, false, 0.0)
+
+    // Relieved neck enables deeper wall reach
+    let necked = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .EndMill,
+        substrate: .Carbide,
+        diameter_mm: 10.0,
+        flutes: 4u32,
+        flute_mm: 12.0,
+        reach_mm: 50.0,
+        neck_diameter_mm: 9.5,
+        neck_length_mm: 35.0,
+        ..d2cnc_milling_math.cutting_data.ToolSpec {}
+    }
+    assert approx(d2cnc_milling_math.deflection_relief.wall_reach_mm(necked), 35.0, 1e-9)
+
+    let mills: [d2cnc_milling_math.cutting_data.ToolSpec] = [em12, em20_long]
+    assert approx(d2cnc_milling_math.deflection_relief.two_sided_depth_mm(102.0, mills, 32.0, 0.5), 51.5, 1e-9)
+
+    // Designer relief DP chain parity with relief.rs test (111.7s, 89.7s, 546.0mm, 150.0mm2, 2 passes)
+    let r_tools: [d2cnc_milling_math.deflection_relief.ReliefTool] = [
+        d2cnc_milling_math.deflection_relief.ReliefTool { cutter_mm: 5.0, flutes: 3u32, area_mm2: 750.0, ring_mm: 68.0, pockets: 1 },
+        d2cnc_milling_math.deflection_relief.ReliefTool { cutter_mm: 2.0, flutes: 2u32, area_mm2: 900.0, ring_mm: 102.0, pockets: 2 },
+    ]
+    let .Some(rt) = d2cnc_milling_math.deflection_relief.relief_milling_time(2.0, 1.8, 80.0, 0.01, 6000.0, 12.0, 2.0, r_tools, true) else {
+        assert false
+        return
+    }
+    assert approx(rt.seconds, 111.7, 0.05)
+    assert approx(rt.cutting_seconds, 89.7, 0.05)
+    assert approx(rt.path_mm, 546.0, 0.05)
+    assert approx(rt.tools[1].area_mm2, 150.0, 1e-9)
+    assert rt.tools[1].passes == 2u32
+    assert rt.tool_changes == 1
+}
+
+test "hole_methods_floor_and_hole_seconds" {
+    assert approx(d2cnc_milling_math.holes_tapping.assumed_holder_diameter_mm(6.0), 19.0, 1e-9)
+    assert approx(d2cnc_milling_math.holes_tapping.assumed_holder_diameter_mm(12.0), 34.0, 1e-9)
+    assert approx(d2cnc_milling_math.holes_tapping.assumed_holder_diameter_mm(25.0), 63.0, 1e-9)
+
+    let em8 = make_end_mill(8.0, 4u32, 25.0, 35.0, 0.0, .Carbide)
+    let dr10 = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .DrillBit,
+        substrate: .Hss,
+        diameter_mm: 10.0,
+        flutes: 2u32,
+        flute_mm: 50.0,
+        reach_mm: 60.0,
+        tip_angle_deg: 118.0,
+        ..d2cnc_milling_math.cutting_data.ToolSpec {}
+    }
+    assert d2cnc_milling_math.holes_tapping.local_reach_region_mm(em8, 12.0) > 0.0
+
+    let inv: [d2cnc_milling_math.cutting_data.ToolSpec] = [em8, dr10]
+    let d1 = d2cnc_milling_math.holes_tapping.select_hole_method(10.0, 20.0, 0.0, inv, false)
+    assert d1.method == .TwistDrill
+    assert d1.tool_index == 1
+
+    let d2 = d2cnc_milling_math.holes_tapping.select_hole_method(12.0, 20.0, 0.0, inv, false)
+    assert d2.method == .CircularInterpolation
+    assert d2.tool_index == 0
+
+    let d3 = d2cnc_milling_math.holes_tapping.select_hole_method(10.0, 80.0, 0.0, inv, false)
+    assert d3.method == .MissingTool
+    assert d3.reach == .Short
+
+    // Floor cone and flat-bottom tool selection
+    let cone = d2cnc_milling_math.holes_tapping.floor_cone_mm(10.0, 118.0)
+    assert approx(cone, 5.0 / (59.0 * std.f64.PI / 180.0).tan(), 1e-6)
+    let (has_fl, fl_idx, floor_mm) = d2cnc_milling_math.holes_tapping.select_floor_tool(10.0, 20.0, 118.0, inv)
+    assert has_fl
+    assert fl_idx == 0
+    assert floor_mm > cone
+
+    // General method recommendation rules
+    assert d2cnc_milling_math.holes_tapping.recommend_hole_method(8.0, 50.0, 0.0, d2cnc_milling_math.holes_tapping.HoleToolingAvail {}) == .DeepHoleDrill
+    assert d2cnc_milling_math.holes_tapping.recommend_hole_method(20.0, 40.0, 0.0, d2cnc_milling_math.holes_tapping.HoleToolingAvail { has_u_drill: true }) == .UDrill
+    assert d2cnc_milling_math.holes_tapping.recommend_hole_method(10.0, 15.0, 0.02, d2cnc_milling_math.holes_tapping.HoleToolingAvail { has_reamer: true }) == .Reaming
+    assert d2cnc_milling_math.holes_tapping.recommend_hole_method(24.0, 30.0, 0.015, d2cnc_milling_math.holes_tapping.HoleToolingAvail { has_reamer: true, has_boring_head: true }) == .Boring
+    assert d2cnc_milling_math.holes_tapping.recommend_hole_method(6.0, 2.0, 0.0, d2cnc_milling_math.holes_tapping.HoleToolingAvail { has_spot_drill: true }) == .CenterSpotDrill
+
+    // Drill peck timing + helical + countersink + oversized end mill refusal
+    let cutting = std_cutting()
+    let ins = std_inserts()
+    let mach = std_machine()
+    let dr5 = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .DrillBit,
+        substrate: .Hss,
+        diameter_mm: 5.0,
+        flutes: 2u32,
+        ..d2cnc_milling_math.cutting_data.ToolSpec {}
+    }
+    let hs_drill = d2cnc_milling_math.holes_tapping.drill_hole_seconds(5.0, 20.0, dr5, cutting, ins, mach, .CnSt, 3.0, 1.0)
+    assert hs_drill.valid
+    assert hs_drill.pecks == 4u32
+    assert hs_drill.seconds > hs_drill.cutting_seconds + 6.0
+
+    let hs_circ = d2cnc_milling_math.holes_tapping.helical_hole_seconds(20.0, 10.0, true, inv[0], cutting, ins, mach, .CnSt, 2.0)
+    assert hs_circ.valid
+    assert hs_circ.passes >= 1u32
+    assert hs_circ.turns >= 2u32
+
+    let hs_over = d2cnc_milling_math.holes_tapping.helical_hole_seconds(5.808, 9.5, false, make_end_mill(6.0, 4u32, 15.0, 20.0, 0.0, .Carbide), cutting, ins, mach, .CnSt, 0.0)
+    assert !hs_over.valid
+
+    let ch20 = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .ChamferMill,
+        substrate: .Carbide,
+        diameter_mm: 20.0,
+        flutes: 3u32,
+        tip_angle_deg: 90.0,
+        ..d2cnc_milling_math.cutting_data.ToolSpec {}
+    }
+    let hs_cs = d2cnc_milling_math.holes_tapping.countersink_seconds(16.0, 3.0, 10.0, ch20, false, cutting, ins, mach, .CnSt, 0.0)
+    assert hs_cs.valid
+    assert hs_cs.seconds > 0.0
+}
+
+test "tapping_specs_minor_bands_clearance_and_rigid_cycle" {
+    let .Some(m10) = d2cnc_milling_math.holes_tapping.metric_coarse_spec("M10") else {
+        assert false
+        return
+    }
+    assert approx(m10.major_mm, 10.0, 1e-6)
+    assert approx(m10.pitch_mm, 1.5, 1e-6)
+    assert approx(m10.tap_drill_mm, 8.5, 1e-6)
+
+    let .Some(unc) = d2cnc_milling_math.holes_tapping.imperial_thread_spec("1/4-20 UNC") else {
+        assert false
+        return
+    }
+    assert approx(unc.major_mm, 6.35, 1e-3)
+    assert approx(unc.pitch_mm, 1.27, 1e-3)
+    assert approx(unc.tap_drill_mm, 5.10, 1e-3)
+
+    let .Some(npt) = d2cnc_milling_math.holes_tapping.npt_thread_spec("1/4 NPT") else {
+        assert false
+        return
+    }
+    assert npt.tapered
+    assert approx(npt.tap_drill_mm, 11.10, 1e-3)
+
+    let .Some(bsp) = d2cnc_milling_math.holes_tapping.bsp_thread_spec("G1/2", false) else {
+        assert false
+        return
+    }
+    assert !bsp.tapered
+    assert approx(bsp.tap_drill_mm, 19.00, 1e-3)
+
+    // ISO 6H minor diameter band for M8 x 1.25: 6.6468 .. 6.9118
+    let band = d2cnc_milling_math.holes_tapping.iso_minor_band(8.0, 1.25, 6u32, false)
+    assert approx(band.min_mm, 6.6468, 1e-3)
+    assert approx(band.max_mm, 6.9118, 1e-3)
+    assert approx(d2cnc_milling_math.holes_tapping.standard_tap_drill_mm(8.0, 1.25, .SpiralFlute), 6.8, 1e-6)
+    assert approx(d2cnc_milling_math.holes_tapping.standard_tap_drill_mm(8.0, 1.25, .Forming), 7.44, 1e-2)
+    assert d2cnc_milling_math.holes_tapping.check_pilot_hole(8.0, 1.25, 6.8, .SpiralFlute, 6u32, false)
+    assert !d2cnc_milling_math.holes_tapping.check_pilot_hole(8.0, 1.25, 6.0, .SpiralFlute, 6u32, false)
+
+    // Blind thread depth & clearance refusal
+    let btd = d2cnc_milling_math.holes_tapping.blind_thread_depth_mm(15.0, 1.25, 8.0, 0.0)
+    assert approx(btd, 15.0 - 2.5 * 1.25 - 1.25, 1e-3)
+    let sp_m8 = d2cnc_milling_math.holes_tapping.TapGeometry {
+        major_mm: 8.0, pitch_mm: 1.25, kind: .SpiralPoint, right_hand: true,
+        lead_mm: 5.625, flute_mm: 24.0, reach_mm: 30.0,
+    }
+    let blind_m8 = d2cnc_milling_math.holes_tapping.TappedHoleSpec {
+        major_mm: 8.0, pitch_mm: 1.25, right_hand: true, starts: 1u32,
+        open_exit: false, hole_depth_mm: 15.0, thread_depth_mm: btd,
+        drill_mm: 6.8, far_clearance_mm: 0.0,
+    }
+    assert d2cnc_milling_math.holes_tapping.validate_tap_for_hole(sp_m8, blind_m8) == .SpiralPointInBlindHole
+    assert d2cnc_milling_math.holes_tapping.check_blind_tip_clearance(10.0, 9.0, 1.25, 3.125, false, 0.0) == .BlindHoleTooShort
+    // Open-bore cross-hole with ample vs tight cavity clearance
+    assert d2cnc_milling_math.holes_tapping.check_blind_tip_clearance(11.03, 11.0625, 0.7, 3.15, true, 21.876) == .None
+    assert d2cnc_milling_math.holes_tapping.check_blind_tip_clearance(10.0, 9.0, 0.7, 3.15, true, 0.5) == .CavityClearanceExceeded
+
+    // Rigid tapping RPM, synchronized pitch feed, and peck cycle time
+    let stroke = d2cnc_milling_math.holes_tapping.tap_stroke_mm(8.0, 12.0, 2.0)
+    assert approx(stroke, 18.0, 1e-9)
+    let ts_single = d2cnc_milling_math.holes_tapping.rigid_tapping_timing(8.0, 1.25, stroke, 12.0, 8000.0, 500.0, 0.0)
+    assert ts_single.rpm == 400
+    assert approx(ts_single.feed_mm_min, 500.0, 1e-9)
+    assert approx(ts_single.seconds, 2.0 * stroke / 500.0 * 60.0, 1e-6)
+    let ts_peck = d2cnc_milling_math.holes_tapping.rigid_tapping_timing(8.0, 1.25, stroke, 12.0, 8000.0, 500.0, 4.0)
+    assert ts_peck.seconds > ts_single.seconds
+}
+
+test "roughing_passes_facing_scallop_purchase_rules_and_cycle_time" {
+    let cutting = d2cnc_milling_math.cutting_data.CuttingSeed {
+        vc_end_mill: 120.0,
+        fpt_ratio: 0.005,
+        helix_pitch_ratio: 0.1,
+        vc_drill: 25.0,
+        fpr_ratio: 0.015,
+        kc_n_mm2: 2000.0,
+    }
+    let ins = std_inserts()
+    let mach = d2cnc_milling_math.cutting_data.MachineSpec {
+        max_rpm: 8000.0,
+        rapid_rate_mm_min: 24000.0,
+        tool_change_seconds: 4.0,
+        ..std_machine()
+    }
+    let em16 = make_end_mill(16.0, 4u32, 30.0, 0.0, 0.0, .Carbide)
+
+    // Balanced stepdowns summing to total depth
+    let steps = d2cnc_milling_math.roughing_time.plan_stepdown_passes(25.0, 10.0)
+    assert steps.len() == 3
+    let sum = 0.0
+    for s in steps {
+        assert s <= 10.0 + 1e-9
+        sum += s
+    }
+    assert approx(sum, 25.0, 1e-9)
+
+    // Roughing engagement plan
+    let .Some(rp) = d2cnc_milling_math.roughing_time.plan_roughing_engagement(
+        em16, 25.0, 0.5, 1.0, false, cutting, ins, mach, .CnSt, 0.0,
+    ) else {
+        assert false
+        return
+    }
+    assert rp.pass_count >= 2u32
+    assert rp.mrr_mm3_min > 0.0
+    assert rp.held
+
+    // Facing time & rapid parity with milling_math_tests.rs
+    let feed16 = 0.005 * 16.0 * 4.0 * (1000.0 * 120.0 / (std.f64.PI * 16.0))
+    let expected_path = 100.0 * 80.0 / (d2cnc_milling_math.roughing_time.FACING_STEP_RATIO * 16.0) + 16.0
+    assert approx(
+        d2cnc_milling_math.roughing_time.facing_time_seconds(100.0, 80.0, 16.0, feed16),
+        expected_path / feed16 * 60.0,
+        1e-6,
+    )
+    assert approx(
+        d2cnc_milling_math.roughing_time.facing_rapid_seconds(10.0, 24000.0),
+        2.0 * (50.0 + 10.0) / 24000.0 * 60.0,
+        1e-6,
+    )
+
+    // Cycle time breakdown: rapid + approach + cutting + retract + tool changes
+    let ct = d2cnc_milling_math.roughing_time.estimate_cycle_time(400.0, 100.0, 45.0, 100.0, 3u32, mach)
+    assert approx(ct.rapid_seconds, 1.0, 1e-9)
+    assert approx(ct.approach_seconds, 0.25, 1e-9)
+    assert approx(ct.retract_seconds, 0.25, 1e-9)
+    assert approx(ct.tool_change_seconds, 12.0, 1e-9)
+    assert approx(ct.total_seconds, 58.5, 1e-9)
+
+    // Scallop stepover formula
+    assert approx(
+        d2cnc_milling_math.roughing_time.scallop_step_mm(5.0, 0.0125),
+        2.0 * std.f64.sqrt(0.0125 * (10.0 - 0.0125)),
+        1e-9,
+    )
+
+    // Polygon area & perimeter
+    let xs: [f64] = [-50.0, 50.0, 50.0, -50.0]
+    let ys: [f64] = [-40.0, -40.0, 40.0, 40.0]
+    assert approx(d2cnc_milling_math.roughing_time.polygon_area_mm2(xs, ys), 8000.0, 1e-9)
+    assert approx(d2cnc_milling_math.roughing_time.polygon_perimeter_mm(xs, ys), 360.0, 1e-9)
+
+    // Purchase rules: lowest_price vs when_needed vs payback
+    let (low_pick, _) = d2cnc_milling_math.roughing_time.choose_roughing_candidate(120.0, 12.5, 30.0, 15.0, 1500.0, 900.0, .LowestPrice, 1u32)
+    let (when_pick, _) = d2cnc_milling_math.roughing_time.choose_roughing_candidate(120.0, 12.5, 30.0, 15.0, 1500.0, 900.0, .WhenNeeded, 1u32)
+    let (pay1_pick, _) = d2cnc_milling_math.roughing_time.choose_roughing_candidate(120.0, 12.5, 30.0, 15.0, 1500.0, 900.0, .Payback, 1u32)
+    let (pay100_pick, _) = d2cnc_milling_math.roughing_time.choose_roughing_candidate(120.0, 12.5, 30.0, 15.0, 1500.0, 900.0, .Payback, 100u32)
+    assert low_pick
+    assert !when_pick
+    assert !pay1_pick
+    assert pay100_pick
+
+    // Bulk roughing rate keeps first maximum on equal diameter
+    let em10_a = make_end_mill(10.0, 2u32, 25.0, 0.0, 0.0, .Carbide)
+    let em10_b = make_end_mill(10.0, 4u32, 25.0, 0.0, 0.0, .Carbide)
+    let ems: [d2cnc_milling_math.cutting_data.ToolSpec] = [em10_a, em10_b]
+    let .Some((pick_idx, rate)) = d2cnc_milling_math.roughing_time.bulk_roughing_rate_cm3_hr(
+        ems, std_cutting(), ins, std_machine(), .CnSt, 0.5, 1.0, 0.0,
+    ) else {
+        assert false
+        return
+    }
+    assert pick_idx == 0
+    assert rate > 0.0
+}

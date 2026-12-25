@@ -52,7 +52,8 @@ pub struct StepExchange {
     pub header_schema: str
     pub entities: Vec<StepEntity>
     priv id_index: Map<u64, u64>
-    priv kw_index: Map<str, Vec<u64>>
+    priv kw_id: Map<str, u64>
+    priv kw_buckets: Vec<Vec<u64>>
 }
 
 /// Returns true if `entity` is a complex entity record `(PART1(...) PART2(...))`.
@@ -100,9 +101,10 @@ pub fn find_entity(ex: StepExchange, id: u64) -> Option<StepEntity> {
 pub fn entities_by_keyword(ex: StepExchange, kw: str) -> Vec<StepEntity> {
     let upper = to_ascii_upper(kw)
     let out: Vec<StepEntity> = []
-    let .Some(indices) = ex.kw_index.lookup_str(upper) else {
+    let .Some(bid) = ex.kw_id.lookup_str(upper) else {
         return out
     }
+    let indices = ex.kw_buckets[bid]
     for i in 0..indices.len() {
         let idx = indices[i]
         if ex.entities.get_cloned(idx) is .Some(ent) {
@@ -115,19 +117,19 @@ pub fn entities_by_keyword(ex: StepExchange, kw: str) -> Vec<StepEntity> {
 /// Returns the indices into `ex.entities` matching `keyword` (simple or complex part), in file order.
 pub fn entity_indices_by_keyword(ex: StepExchange, kw: str) -> Vec<u64> {
     let upper = to_ascii_upper(kw)
-    let .Some(indices) = ex.kw_index.lookup_str(upper) else {
+    let .Some(bid) = ex.kw_id.lookup_str(upper) else {
         return []
     }
-    indices
+    ex.kw_buckets[bid].clone()
 }
 
 /// Counts how many entities match `keyword` (simple entity or containing a matching complex part).
 pub fn count_keyword(ex: StepExchange, kw: str) -> u64 {
     let upper = to_ascii_upper(kw)
-    let .Some(indices) = ex.kw_index.lookup_str(upper) else {
+    let .Some(bid) = ex.kw_id.lookup_str(upper) else {
         return 0
     }
-    indices.len()
+    ex.kw_buckets[bid].len()
 }
 
 /// Extracts a `#id` entity reference from a `StepValue`.
@@ -712,26 +714,37 @@ priv fn parse_value(bytes: [u8], mut c: Cursor, depth: u64) -> StepValue fails {
     fail .SyntaxError { line: c.line, msg: "unexpected character in value" }
 }
 
+priv fn push_kw_bucket(
+    mut kw_id: Map<str, u64>,
+    mut kw_buckets: Vec<Vec<u64>>,
+    kw: str,
+    idx: u64,
+) {
+    if kw_id.lookup_str(kw) is .Some(bid) {
+        let bucket = kw_buckets[bid]
+        if bucket.is_empty() || bucket[bucket.len() - 1] != idx {
+            kw_buckets[bid].push(idx)
+        }
+    } else {
+        let bid = kw_buckets.len()
+        kw_buckets.push([idx])
+        kw_id.insert(kw.clone(), bid)
+    }
+}
+
 priv fn index_entity(
     mut id_index: Map<u64, u64>,
-    mut kw_index: Map<str, Vec<u64>>,
+    mut kw_id: Map<str, u64>,
+    mut kw_buckets: Vec<Vec<u64>>,
     ent: StepEntity,
     idx: u64,
 ) {
     id_index.insert(ent.id, idx)
     if !ent.keyword.is_empty() {
-        let list = kw_index.lookup_str(ent.keyword) ?? []
-        list.push(idx)
-        kw_index.insert(ent.keyword.clone(), move list)
+        push_kw_bucket(mut kw_id, mut kw_buckets, ent.keyword, idx)
     }
     for i in 0..ent.complex_parts.len() {
-        let kw = ent.complex_parts[i].keyword.clone()
-        let list = kw_index.lookup_str(kw) ?? []
-        // Avoid duplicating the same entity index if a keyword appears twice in one complex instance.
-        if list.is_empty() || list[list.len() - 1] != idx {
-            list.push(idx)
-            kw_index.insert(move kw, move list)
-        }
+        push_kw_bucket(mut kw_id, mut kw_buckets, ent.complex_parts[i].keyword, idx)
     }
 }
 
@@ -775,7 +788,8 @@ priv fn parse_data_section(
     mut c: Cursor,
     mut entities: Vec<StepEntity>,
     mut id_index: Map<u64, u64>,
-    mut kw_index: Map<str, Vec<u64>>,
+    mut kw_id: Map<str, u64>,
+    mut kw_buckets: Vec<Vec<u64>>,
 ) fails { StepError } {
     while true {
         skip_ws_and_comments(bytes, mut c)?
@@ -823,7 +837,7 @@ priv fn parse_data_section(
                 StepEntity { id, keyword: ekw, params: move eparams, complex_parts: [] }
             }
             let idx = entities.len()
-            index_entity(mut id_index, mut kw_index, ent, idx)
+            index_entity(mut id_index, mut kw_id, mut kw_buckets, ent, idx)
             entities.push(move ent)
         } else {
             let kw = read_upper_word(bytes, mut c)
@@ -851,7 +865,8 @@ priv fn parse_step_inner(bytes: [u8]) -> StepExchange fails { StepError } {
     let header_schema: str = ""
     let entities: Vec<StepEntity> = []
     let id_index: Map<u64, u64> = Map.new()
-    let kw_index: Map<str, Vec<u64>> = Map.new()
+    let kw_id: Map<str, u64> = Map.new()
+    let kw_buckets: Vec<Vec<u64>> = []
 
     while true {
         skip_ws_and_comments(bytes, mut c)?
@@ -872,7 +887,7 @@ priv fn parse_step_inner(bytes: [u8]) -> StepExchange fails { StepError } {
                 let _ignored = parse_param_list(bytes, mut c, 0)?
             }
             expect_byte(bytes, mut c, ';', "';' after DATA")?
-            parse_data_section(bytes, mut c, mut entities, mut id_index, mut kw_index)?
+            parse_data_section(bytes, mut c, mut entities, mut id_index, mut kw_id, mut kw_buckets)?
             saw_data = true
         } else if tag == "END-ISO-10303-21" {
             expect_byte(bytes, mut c, ';', "';' after END-ISO-10303-21")?
@@ -887,7 +902,8 @@ priv fn parse_step_inner(bytes: [u8]) -> StepExchange fails { StepError } {
                 header_schema,
                 entities: move entities,
                 id_index: move id_index,
-                kw_index: move kw_index,
+                kw_id: move kw_id,
+                kw_buckets: move kw_buckets,
             }
         } else {
             fail .SyntaxError { line: c.line, msg: "unexpected section tag '$tag'" }

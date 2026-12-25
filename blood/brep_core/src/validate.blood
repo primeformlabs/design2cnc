@@ -248,27 +248,18 @@ pub fn is_manifold_solid(snap: d2cnc_brep_core.topo.BrepSnapshot) -> Result<bool
     .Ok(has_closed)
 }
 
-priv fn point_to_line_dist_2d(
-    p: d2cnc_brep_core.geom.Pt2,
-    a: d2cnc_brep_core.geom.Pt2,
-    b: d2cnc_brep_core.geom.Pt2,
-) -> f64 {
-    let ab = b.sub_pt(a)
-    let len = ab.norm()
-    if len < d2cnc_brep_core.geom.ZERO_TOL {
-        return p.distance(a)
-    }
-    ab.cross(p.sub_pt(a)).abs() / len
-}
-
 priv fn fit_uv_pcurve(
     uv_pts: [d2cnc_brep_core.geom.Pt2],
 ) -> d2cnc_brep_core.curves_surfs.Curve2Geom {
     let n = uv_pts.len()
     let p0 = uv_pts[0]
     let p1 = uv_pts[n - 1]
+    let denom = (n - 1).to_f64()
+    // Require parametric linearity (not merely collinearity!) so non-uniformly parameterized
+    // iso-curves on NURBS/Extrusion/Revolution surfaces do not suffer huge chord-parameter drift.
     let is_line = for i in 1..(n - 1) {
-        if point_to_line_dist_2d(uv_pts[i], p0, p1) > 1e-9 {
+        let expected = d2cnc_brep_core.geom.Pt2.lerp(p0, p1, i.to_f64() / denom)
+        if uv_pts[i].distance(expected) > 1e-9 {
             break false
         }
     } else {
@@ -280,7 +271,6 @@ priv fn fit_uv_pcurve(
     // Degree-1 clamped uniform B-spline interpolating all unwrapped UV samples.
     let knots: Vec<f64> = Vec.with_capacity(n + 2)
     knots.push(0.0)
-    let denom = (n - 1).to_f64()
     for i in 0..n {
         knots.push(i.to_f64() / denom)
     }
@@ -335,13 +325,19 @@ pub fn reconstruct_missing_uv_pcurves(
         let curve3 = d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[e.curve3_id.to_u64()])
         let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
         let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+        let eff_steps: u64 = match surf {
+            .NurbsSurf { .. } => 24
+            .Extrusion { .. } => 24
+            .Revolution { .. } => 24
+            _ => sample_steps
+        }
 
-        let uv_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(sample_steps + 1)
-        for s in 0..=sample_steps {
-            let alpha = s.to_f64() / sample_steps.to_f64()
+        let uv_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(eff_steps + 1)
+        for s in 0..=eff_steps {
+            let alpha = s.to_f64() / eff_steps.to_f64()
             let t = e.t_min + (e.t_max - e.t_min) * alpha
             let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve3, t)?
-            let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p3)?
+            let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), p3)?
             if s > 0 {
                 let prev = uv_pts[s - 1]
                 if u_per {

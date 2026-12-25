@@ -353,7 +353,7 @@ priv fn eval_edge_use_uv_at(
     }
     let t3 = edge.t_min + alpha * (edge.t_max - edge.t_min)
     let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(snap.curves3[ci], t3)?
-    d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p3)
+    d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), p3)
 }
 
 priv fn edge_uv_sample_count(
@@ -691,7 +691,75 @@ priv fn detect_periodic_band(
             _ => {}
         }
     }
+    // Single-loop seam-closed band or pole cap (e.g. STEP SEAM_CURVE on a cone apex or sphere pole).
+    // Allow intermediate seam-meridian samples that share a nearly constant `u` with a ring seam.
+    for li in 0..loops.len() {
+        let lp = loops[li]
+        if lp.pts.len() < 4 { continue }
+        let v_span = lp.v_max - lp.v_min
+        if v_span <= 1e-6 { continue }
+        let v_tol = std.f64.max(1e-3, 1e-3 * v_span)
+        let lo_us: Vec<f64> = []
+        let hi_us: Vec<f64> = []
+        let mid_us: Vec<f64> = []
+        for p in lp.pts {
+            if (p.y - lp.v_min).abs() <= v_tol {
+                lo_us.push(wrap_into_range(p.x, 0.0))
+            } else if (p.y - lp.v_max).abs() <= v_tol {
+                hi_us.push(wrap_into_range(p.x, 0.0))
+            } else {
+                mid_us.push(wrap_into_range(p.x, 0.0))
+            }
+        }
+        // Any intermediate points must cluster along a single seam meridian `u_seam`.
+        if !mid_us.is_empty() {
+            let u_ref = mid_us[0]
+            let all_seam = true
+            for mu in mid_us {
+                if (wrap_to_ref(mu, u_ref) - u_ref).abs() > 0.05 {
+                    all_seam = false
+                    break
+                }
+            }
+            if !all_seam { continue }
+        }
+        let n_lo = lo_us.len()
+        let n_hi = hi_us.len()
+        let lo_full = fn_check_full(lo_us.view_of())
+        let hi_full = fn_check_full(hi_us.view_of())
+        let is_band = n_lo >= 3 && n_hi >= 3 && lo_full && hi_full
+        let is_cap = (lo_full && n_hi >= 1 && !hi_full) || (hi_full && n_lo >= 1 && !lo_full)
+        if is_band || is_cap {
+            let rem: Vec<LoopUvInfo> = []
+            for lj in 0..loops.len() {
+                if lj != li { rem.push(clone_loop_info(loops[lj])) }
+            }
+            return .Some((lp.v_min, lp.v_max, rem))
+        }
+    }
     .None
+}
+
+priv fn fn_check_full(us_in: [f64]) -> bool {
+    let n = us_in.len()
+    if n < 3 { return false }
+    let us: Vec<f64> = Vec.with_capacity(n)
+    for x in us_in { us.push(x) }
+    for i in 1..n {
+        let key = us[i]
+        let j = i
+        while j > 0 && us[j - 1] > key {
+            us[j] = us[j - 1]
+            j -= 1
+        }
+        us[j] = key
+    }
+    let max_gap = (us[0] + std.f64.TAU) - us[n - 1]
+    for i in 1..n {
+        let g = us[i] - us[i - 1]
+        if g > max_gap { max_gap = g }
+    }
+    max_gap < std.f64.PI
 }
 
 priv fn shift_hole_into_u_range(hole: LoopUvInfo, u_lo: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
@@ -755,13 +823,27 @@ priv fn triangulate_from_loops(
         let lp = loops[i]
         if lp.pts.len() < 3 { continue }
         let a = lp.signed_area.abs()
-        if a <= 1e-12 { continue }
+        if a <= 1e-18 { continue }
         if outer_idx is .None {
             outer_idx = .Some(i)
             best_area = a
         } else if a > best_area {
             outer_idx = .Some(i)
             best_area = a
+        }
+    }
+    // Fallback: if all loops had wraps_u/wraps_v flagged (e.g. a seam loop with a curved end
+    // or a cone apex whose atan2 jumped across 0/2*PI), pick the largest non-zero shoelace area.
+    if outer_idx is .None {
+        for i in 0..loops.len() {
+            let lp = loops[i]
+            if lp.pts.len() < 3 { continue }
+            let a = d2cnc_brep_core.quadrature.polygon_signed_area_2d(lp.pts.view_of()).abs()
+            if a <= 1e-18 { continue }
+            if outer_idx is .None || a > best_area {
+                outer_idx = .Some(i)
+                best_area = a
+            }
         }
     }
     let .Some(oi) = outer_idx else {
@@ -772,7 +854,7 @@ priv fn triangulate_from_loops(
     for i in 0..loops.len() {
         if i == oi { continue }
         let lp = loops[i]
-        if lp.pts.len() < 3 || lp.signed_area.abs() <= 1e-12 { continue }
+        if lp.pts.len() < 3 || lp.signed_area.abs() <= 1e-18 { continue }
         let h_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(lp.pts.len())
         let du: f64 = 0.0
         let dv: f64 = 0.0
@@ -1002,7 +1084,7 @@ pub fn compute_face_bbox(
                 for i in 0..6u64 {
                     let pt = frame.origin.add_vec(dirs[i].scale(radius))
                     if tri_opt is .Some(tri) {
-                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), pt) is .Ok(uv) {
                             if uv_point_in_triangulation(tri, uv, u_per, v_per) {
                                 bb = bb.extend_point(pt)
                             }

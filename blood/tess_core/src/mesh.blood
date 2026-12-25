@@ -332,7 +332,7 @@ priv fn eval_edge_use_uv_at_t(
         _ => false
     }
     if is_analytic {
-        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pos3) is .Ok(uv) {
+        if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), pos3) is .Ok(uv) {
             return .Ok(uv)
         }
     }
@@ -351,7 +351,7 @@ priv fn eval_edge_use_uv_at_t(
             }
         }
     }
-    d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pos3)
+    d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), pos3)
 }
 
 /// Extracts an ordered loop of shared global vertex IDs and unwrapped 2D UV coordinates.
@@ -789,12 +789,18 @@ priv fn detect_seam_band(
         let all_on_rings = true
         let n_lo: u64 = 0
         let n_hi: u64 = 0
-        for p in lp.uvs {
+        let vid_cnt: Map<u32, u32> = Map.new()
+        for vid in lp.vids {
+            let prev = vid_cnt.lookup(vid) ?? 0u32
+            vid_cnt.insert(vid, prev + 1u32)
+        }
+        for i in 0..lp.uvs.len() {
+            let p = lp.uvs[i]
             if (p.y - v_min).abs() <= v_tol {
                 n_lo += 1
             } else if (p.y - v_max).abs() <= v_tol {
                 n_hi += 1
-            } else {
+            } else if (vid_cnt.lookup(lp.vids[i]) ?? 0u32) < 2u32 {
                 all_on_rings = false
                 break
             }
@@ -843,7 +849,7 @@ priv fn detect_seam_band(
                 lo_vids_raw.push(vid)
                 lo_uvs_raw.push(p)
             }
-        } else {
+        } else if (p.y - v_max).abs() <= v_tol {
             if seen_hi.lookup(vid) is .None {
                 seen_hi.insert(vid, true)
                 hi_vids_raw.push(vid)
@@ -883,6 +889,87 @@ priv fn detect_seam_band(
         }
     }
     (true, a_vids, a_us, va, b_vids, b_us, vb, holes)
+}
+
+/// Detects a single-loop seam-closed cap on a periodic surface (e.g. a cone apex or sphere pole
+/// with a repeated `SEAM_CURVE` connecting a full 2*PI circular ring to a single pole vertex).
+/// Returns `(true, ring_vids, ring_us, v_ring, pole_vid, v_pole, other_loops)`.
+priv fn detect_seam_cap(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    loops: [LoopChain],
+) -> (bool, Vec<u32>, Vec<f64>, f64, u32, f64, Vec<LoopChain>) {
+    let (u_per, _) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    if !u_per || loops.is_empty() {
+        return (false, [], [], 0.0, 0u32, 0.0, [])
+    }
+    for li in 0..loops.len() {
+        let lp = loops[li]
+        if lp.uvs.len() < 4 { continue }
+        let v_span = lp.v_max - lp.v_min
+        if v_span <= 1e-6 { continue }
+        let v_tol = std.f64.max(1e-3, 1e-3 * v_span)
+
+        let seen_lo: Map<u32, bool> = Map.new()
+        let seen_hi: Map<u32, bool> = Map.new()
+        let vid_cnt: Map<u32, u32> = Map.new()
+        for vid in lp.vids {
+            let prev = vid_cnt.lookup(vid) ?? 0u32
+            vid_cnt.insert(vid, prev + 1u32)
+        }
+        let lo_vids: Vec<u32> = []
+        let lo_uvs: Vec<d2cnc_brep_core.geom.Pt2> = []
+        let hi_vids: Vec<u32> = []
+        let hi_uvs: Vec<d2cnc_brep_core.geom.Pt2> = []
+        let all_on = true
+
+        for i in 0..lp.vids.len() {
+            let vid = lp.vids[i]
+            let p = lp.uvs[i]
+            if (p.y - lp.v_min).abs() <= v_tol {
+                if seen_lo.lookup(vid) is .None {
+                    seen_lo.insert(vid, true)
+                    lo_vids.push(vid)
+                    lo_uvs.push(p)
+                }
+            } else if (p.y - lp.v_max).abs() <= v_tol {
+                if seen_hi.lookup(vid) is .None {
+                    seen_hi.insert(vid, true)
+                    hi_vids.push(vid)
+                    hi_uvs.push(p)
+                }
+            } else {
+                // Allow interior vertices that lie on a repeated SEAM_CURVE (appear >= 2 times in loop).
+                let c = vid_cnt.lookup(vid) ?? 0u32
+                if c < 2u32 {
+                    all_on = false
+                    break
+                }
+            }
+        }
+        if !all_on { continue }
+
+        let is_lo_cap = lo_vids.len() == 1 && hi_vids.len() >= 3
+        let is_hi_cap = hi_vids.len() == 1 && lo_vids.len() >= 3
+        if !is_lo_cap && !is_hi_cap { continue }
+
+        let pole_vid = if is_lo_cap { lo_vids[0] } else { hi_vids[0] }
+        let v_pole = if is_lo_cap { lp.v_min } else { lp.v_max }
+        let r_raw_v = if is_lo_cap { hi_vids } else { lo_vids }
+        let r_raw_uv = if is_lo_cap { hi_uvs } else { lo_uvs }
+        let (r_vids, r_us, v_ring) = sort_ring_by_u(r_raw_v.view_of(), r_raw_uv.view_of())
+        let max_gap = (r_us[0] + std.f64.TAU) - r_us[r_us.len() - 1]
+        for i in 1..r_us.len() {
+            let g = r_us[i] - r_us[i - 1]
+            if g > max_gap { max_gap = g }
+        }
+        if max_gap >= std.f64.PI { continue }
+        let rem: Vec<LoopChain> = []
+        for lj in 0..loops.len() {
+            if lj != li { rem.push(clone_loop_chain(loops[lj])) }
+        }
+        return (true, r_vids, r_us, v_ring, pole_vid, v_pole, rem)
+    }
+    (false, [], [], 0.0, 0u32, 0.0, [])
 }
 
 /// Unwrapped 2D UV coordinates stored per triangle corner so curved refinement never confuses
@@ -1016,7 +1103,7 @@ priv fn child_tris_preserve_outward_normal(
             if gn.dot(fnv) < -1e-6 * gnorm * fnv.norm() {
                 return false
             }
-        } else if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, cent) is .Ok(cuv) {
+        } else if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), cent) is .Ok(cuv) {
             if d2cnc_brep_core.eval.face_normal_at(snap, face_idx, cuv.x, cuv.y) is .Ok(fnv) {
                 if gn.dot(fnv) < -1e-6 * gnorm {
                     return false
@@ -1267,7 +1354,7 @@ priv fn orient_face_tris_consistently(
             (p0.y + p1.y + p2.y) / 3.0,
             (p0.z + p1.z + p2.z) / 3.0,
         )
-        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = match d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, centroid) {
+        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = match d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), centroid) {
             .Ok(uv) => d2cnc_brep_core.eval.face_normal_at(snap, face_idx, uv.x, uv.y).ok()
             .Err(_) => {
                 if uv_by_vid.lookup(t.v0.to_u64()) is .Some(uv0) {
@@ -1316,7 +1403,7 @@ priv fn orient_face_tris_consistently(
             (p0.y + p1.y + p2.y) / 3.0,
             (p0.z + p1.z + p2.z) / 3.0,
         )
-        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = match d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, centroid) {
+        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = match d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), centroid) {
             .Ok(uv) => d2cnc_brep_core.eval.face_normal_at(snap, face_idx, uv.x, uv.y).ok()
             .Err(_) => .None
         }
@@ -1371,6 +1458,19 @@ priv fn triangulate_explicit_uv_face(
             best_area = a
         }
     }
+    // Fallback for seam-wrapped loops with curved ends or cone apexes where wraps_u suppressed signed_area.
+    if outer_idx is .None {
+        for i in 0..loops.len() {
+            let lp = loops[i]
+            if lp.vids.len() < 3 { continue }
+            let a = d2cnc_brep_core.quadrature.polygon_signed_area_2d(lp.uvs.view_of()).abs()
+            if a <= 1e-18 { continue }
+            if outer_idx is .None || a > best_area {
+                outer_idx = .Some(i)
+                best_area = a
+            }
+        }
+    }
     let .Some(oi) = outer_idx else {
         return .Err(.DegenerateGeometry("face has no valid non-degenerate UV outer loop"))
     }
@@ -1412,6 +1512,7 @@ priv fn triangulate_explicit_uv_face(
         let (hv, huv) = dedup_loop_pair(lp.vids.view_of(), lp.uvs.view_of())
         if hv.len() < 3 { continue }
         let h_area = d2cnc_brep_core.quadrature.polygon_signed_area_2d(huv.view_of())
+        if h_area.abs() <= 1e-24 { continue }
         if h_area > 0.0 {
             reverse_loop_pair(mut hv, mut huv)
         }
@@ -1560,6 +1661,7 @@ priv fn triangulate_periodic_band_with_holes(
         let (hv, huv) = dedup_loop_pair(lp.vids.view_of(), lp.uvs.view_of())
         if hv.len() < 3 { continue }
         let h_area = d2cnc_brep_core.quadrature.polygon_signed_area_2d(huv.view_of())
+        if h_area.abs() <= 1e-24 { continue }
         if h_area > 0.0 {
             reverse_loop_pair(mut hv, mut huv)
         }
@@ -1835,6 +1937,46 @@ pub fn evaluate_tessellation(
                     let v1 = prev_vids[(k + 1) % rn]
                     if v0 != v1 {
                         face_tris.push(MeshTri { v0, v1, v2: pole_vid })
+                    }
+                }
+                did_periodic = true
+            }
+        }
+
+        if !did_periodic {
+            let (has_cap, cap_vids, cap_us, cap_vr, cap_pole_vid, cap_vp, cap_holes) = detect_seam_cap(surf, loops.view_of())
+            if has_cap && cap_holes.is_empty() {
+                let v_segs = estimate_axial_v_segments(surf, cap_vr, cap_vp, eff_deflection_mm, eff_angle_rad)
+                let prev_vids = cap_vids
+                let prev_us = cap_us
+                if v_segs > 1 {
+                    let ring_n = if prev_vids.len() >= MIN_CLOSED_CIRCLE_SEGS { prev_vids.len() } else { MIN_CLOSED_CIRCLE_SEGS }
+                    for s in 1..v_segs {
+                        let alpha = s.to_f64() / v_segs.to_f64()
+                        let v_mid = cap_vr + alpha * (cap_vp - cap_vr)
+                        let mid_vids: Vec<u32> = Vec.with_capacity(ring_n)
+                        let mid_us: Vec<f64> = Vec.with_capacity(ring_n)
+                        for k in 0..ring_n {
+                            let u_val = k.to_f64() * std.f64.TAU / ring_n.to_f64()
+                            let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(
+                                surf, u_val, v_mid, snap.curves3.view_of(),
+                            )?
+                            let vid = positions.len().to_u32()
+                            positions.push(pt)
+                            mid_vids.push(vid)
+                            mid_us.push(u_val)
+                        }
+                        stitch_two_rings(prev_vids.view_of(), prev_us.view_of(), mid_vids.view_of(), mid_us.view_of(), mut face_tris)
+                        prev_vids = mid_vids
+                        prev_us = mid_us
+                    }
+                }
+                let rn = prev_vids.len()
+                for k in 0..rn {
+                    let v0 = prev_vids[k]
+                    let v1 = prev_vids[(k + 1) % rn]
+                    if v0 != v1 && v0 != cap_pole_vid && v1 != cap_pole_vid {
+                        face_tris.push(MeshTri { v0, v1, v2: cap_pole_vid })
                     }
                 }
                 did_periodic = true

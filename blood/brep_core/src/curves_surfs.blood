@@ -596,6 +596,493 @@ pub fn inverse_surface_uv(
     }
 }
 
+/// Computes `degree + 1` B-spline basis values and first derivatives at knot span `span`.
+priv fn cox_de_boor_basis_d1(span: u64, u: f64, degree: u64, knots: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let vals = cox_de_boor_basis(span, u, degree, knots)
+    let len = degree + 1
+    let ders: Vec<f64> = Vec.with_capacity(len)
+    if degree == 0 {
+        ders.push(0.0)
+        return (vals, ders)
+    }
+    let pm1 = degree - 1
+    let b_prev = cox_de_boor_basis(span, u, pm1, knots)
+    let p_f = degree.to_f64()
+    for j in 0..len {
+        let i = span - degree + j
+        let d_left: f64 = 0.0
+        if j > 0 {
+            let denom_l = knots[i + degree] - knots[i]
+            if denom_l.abs() > 0.0 {
+                d_left = b_prev[j - 1] / denom_l
+            }
+        }
+        let d_right: f64 = 0.0
+        if j < degree {
+            let denom_r = knots[i + degree + 1] - knots[i + 1]
+            if denom_r.abs() > 0.0 {
+                d_right = b_prev[j] / denom_r
+            }
+        }
+        ders.push(p_f * (d_left - d_right))
+    }
+    (vals, ders)
+}
+
+/// Evaluates position and exact first partial derivatives `(S, Su, Sv)` of a `NurbsSurf`.
+priv fn eval_nurbs_surf_d1(
+    u_deg: u8,
+    v_deg: u8,
+    u_rational: bool,
+    v_rational: bool,
+    u_knots: [f64],
+    v_knots: [f64],
+    weights: [f64],
+    poles: [d2cnc_brep_core.geom.Pt3],
+    nu: u32,
+    nv: u32,
+    u: f64,
+    v: f64,
+) -> Result<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3), d2cnc_brep_core.error.CadError> {
+    let pu = u_deg.to_u64()
+    let pv = v_deg.to_u64()
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    let is_rat = u_rational || v_rational
+    let uc = std.f64.clamp(u, u_knots[pu], u_knots[n_u])
+    let vc = std.f64.clamp(v, v_knots[pv], v_knots[n_v])
+    let u_span = find_knot_span(n_u, pu, u_knots, uc)
+    let v_span = find_knot_span(n_v, pv, v_knots, vc)
+    let (bu, dbu) = cox_de_boor_basis_d1(u_span, uc, pu, u_knots)
+    let (bv, dbv) = cox_de_boor_basis_d1(v_span, vc, pv, v_knots)
+
+    let ax: f64 = 0.0
+    let ay: f64 = 0.0
+    let az: f64 = 0.0
+    let sw: f64 = 0.0
+    let aux: f64 = 0.0
+    let auy: f64 = 0.0
+    let auz: f64 = 0.0
+    let swu: f64 = 0.0
+    let avx: f64 = 0.0
+    let avy: f64 = 0.0
+    let avz: f64 = 0.0
+    let swv: f64 = 0.0
+
+    for ku in 0..(pu + 1) {
+        let iu = u_span - pu + ku
+        let nu0 = bu[ku]
+        let nu1 = dbu[ku]
+        for kv in 0..(pv + 1) {
+            let iv = v_span - pv + kv
+            let idx = iu * n_v + iv
+            let pole = poles[idx]
+            let w = if is_rat { weights[idx] } else { 1.0 }
+            let c0 = nu0 * bv[kv] * w
+            let cu = nu1 * bv[kv] * w
+            let cv = nu0 * dbv[kv] * w
+            ax += c0 * pole.x
+            ay += c0 * pole.y
+            az += c0 * pole.z
+            sw += c0
+            aux += cu * pole.x
+            auy += cu * pole.y
+            auz += cu * pole.z
+            swu += cu
+            avx += cv * pole.x
+            avy += cv * pole.y
+            avz += cv * pole.z
+            swv += cv
+        }
+    }
+    if !sw.is_finite() || sw.abs() < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("zero NurbsSurf homogeneous weight sum"))
+    }
+    let inv = 1.0 / sw
+    let sx = ax * inv
+    let sy = ay * inv
+    let sz = az * inv
+    let su = d2cnc_brep_core.geom.Vec3.new((aux - swu * sx) * inv, (auy - swu * sy) * inv, (auz - swu * sz) * inv)
+    let sv = d2cnc_brep_core.geom.Vec3.new((avx - swv * sx) * inv, (avy - swv * sy) * inv, (avz - swv * sz) * inv)
+    .Ok((d2cnc_brep_core.geom.Pt3.new(sx, sy, sz), su, sv))
+}
+
+priv fn curve3_param_range(curve: Curve3Geom) -> (f64, f64) {
+    match curve {
+        .Line { .. } => (0.0, 1.0)
+        .Circle { .. } => (0.0, std.f64.TAU)
+        .Ellipse { .. } => (0.0, std.f64.TAU)
+        .Nurbs3 { degree, knots, poles, .. } => {
+            let p = degree.to_u64()
+            let n = poles.len()
+            if n > 0 && knots.len() > n && p < knots.len() {
+                (knots[p], knots[n])
+            } else {
+                (0.0, 1.0)
+            }
+        }
+    }
+}
+
+priv fn invert_extrusion_uv(
+    curve: Curve3Geom,
+    dir: d2cnc_brep_core.geom.Vec3,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    let d2 = dir.norm_sq()
+    if !dir.is_finite() || d2 <= d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("invalid Extrusion direction"))
+    }
+    let d_hat = dir.scale(1.0 / d2.sqrt())
+
+    // Fast exact closed-form for extruded Line.
+    if curve is .Line { origin, dir: ldir } {
+        let ld = ldir.sub(d_hat.scale(ldir.dot(d_hat)))
+        let rp = p.sub_pt(origin)
+        let r = rp.sub(d_hat.scale(rp.dot(d_hat)))
+        let aa = ld.norm_sq()
+        let u = if aa > d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL {
+            r.dot(ld) / aa
+        } else {
+            0.0
+        }
+        let cu = origin.add_vec(ldir.scale(u))
+        let v = p.sub_pt(cu).dot(dir) / d2
+        return .Ok(d2cnc_brep_core.geom.Pt2.new(u, v))
+    }
+
+    // Fast exact closed-form when extruded Circle axis aligns with extrusion direction.
+    if curve is .Circle { frame, radius } {
+        if frame.z_dir.dot(d_hat).abs() > 0.999999 {
+            let _ = radius
+            let loc = frame.to_local_point(p)
+            let u = std.f64.rem_euclid(std.f64.atan2(loc.y, loc.x), std.f64.TAU)
+            let cu = eval_curve3_point(curve, u)?
+            let v = p.sub_pt(cu).dot(dir) / d2
+            return .Ok(d2cnc_brep_core.geom.Pt2.new(u, v))
+        }
+    }
+
+    // General profile curve (Ellipse / Nurbs3 / skew Circle): minimize ||perp(C(u) - p)||^2.
+    let (u_min, u_max) = curve3_param_range(curve)
+    let samples: u64 = match curve {
+        .Nurbs3 { poles, .. } => {
+            let n = poles.len()
+            if n < 32 { 32 } else if n > 192 { 192 } else { n }
+        }
+        _ => 32
+    }
+    let best_u = u_min
+    let best_err2 = std.f64.INFINITY
+    for i in 0..=samples {
+        let u = u_min + (u_max - u_min) * (i.to_f64() / samples.to_f64())
+        if eval_curve3_point(curve, u) is .Ok(cu) {
+            let diff = cu.sub_pt(p)
+            let perp = diff.sub(d_hat.scale(diff.dot(d_hat)))
+            let e2 = perp.norm_sq()
+            if e2 < best_err2 {
+                best_err2 = e2
+                best_u = u
+            }
+        }
+    }
+    let step = (u_max - u_min) / samples.to_f64()
+    let lo = std.f64.max(u_min, best_u - step)
+    let hi = std.f64.min(u_max, best_u + step)
+    let inv_phi: f64 = 0.6180339887498949
+    for _ in 0..24u64 {
+        let m1 = hi - inv_phi * (hi - lo)
+        let m2 = lo + inv_phi * (hi - lo)
+        let e1 = match eval_curve3_point(curve, m1) {
+            .Ok(cu) => {
+                let diff = cu.sub_pt(p)
+                diff.sub(d_hat.scale(diff.dot(d_hat))).norm_sq()
+            }
+            .Err(_) => std.f64.INFINITY
+        }
+        let e2 = match eval_curve3_point(curve, m2) {
+            .Ok(cu) => {
+                let diff = cu.sub_pt(p)
+                diff.sub(d_hat.scale(diff.dot(d_hat))).norm_sq()
+            }
+            .Err(_) => std.f64.INFINITY
+        }
+        if e1 < e2 {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    let u_opt = 0.5 * (lo + hi)
+    let cu_opt = eval_curve3_point(curve, u_opt)?
+    let v_opt = p.sub_pt(cu_opt).dot(dir) / d2
+    .Ok(d2cnc_brep_core.geom.Pt2.new(u_opt, v_opt))
+}
+
+priv fn invert_revolution_uv(
+    curve: Curve3Geom,
+    axis: d2cnc_brep_core.geom.Axis3,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    if !axis.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite Revolution axis"))
+    }
+    let k = axis.dir.normalize()?
+    let frame = d2cnc_brep_core.geom.Frame3.from_origin_z(axis.origin, k)?
+    let loc_p = frame.to_local_point(p)
+    let r_p = std.f64.hypot(loc_p.x, loc_p.y)
+    let z_p = loc_p.z
+    let ang_p = std.f64.atan2(loc_p.y, loc_p.x)
+
+    let (v_min, v_max) = curve3_param_range(curve)
+    let samples: u64 = match curve {
+        .Nurbs3 { poles, .. } => {
+            let n = poles.len()
+            if n < 32 { 32 } else if n > 192 { 192 } else { n }
+        }
+        _ => 32
+    }
+    let best_v = v_min
+    let best_err2 = std.f64.INFINITY
+    for i in 0..=samples {
+        let v = v_min + (v_max - v_min) * (i.to_f64() / samples.to_f64())
+        if eval_curve3_point(curve, v) is .Ok(cv) {
+            let loc_c = frame.to_local_point(cv)
+            let dr = std.f64.hypot(loc_c.x, loc_c.y) - r_p
+            let dz = loc_c.z - z_p
+            let e2 = dr * dr + dz * dz
+            if e2 < best_err2 {
+                best_err2 = e2
+                best_v = v
+            }
+        }
+    }
+    let step = (v_max - v_min) / samples.to_f64()
+    let lo = std.f64.max(v_min, best_v - step)
+    let hi = std.f64.min(v_max, best_v + step)
+    let inv_phi: f64 = 0.6180339887498949
+    for _ in 0..20u64 {
+        let m1 = hi - inv_phi * (hi - lo)
+        let m2 = lo + inv_phi * (hi - lo)
+        let e1 = match eval_curve3_point(curve, m1) {
+            .Ok(cv) => {
+                let lc = frame.to_local_point(cv)
+                let dr = std.f64.hypot(lc.x, lc.y) - r_p
+                let dz = lc.z - z_p
+                dr * dr + dz * dz
+            }
+            .Err(_) => std.f64.INFINITY
+        }
+        let e2 = match eval_curve3_point(curve, m2) {
+            .Ok(cv) => {
+                let lc = frame.to_local_point(cv)
+                let dr = std.f64.hypot(lc.x, lc.y) - r_p
+                let dz = lc.z - z_p
+                dr * dr + dz * dz
+            }
+            .Err(_) => std.f64.INFINITY
+        }
+        if e1 < e2 {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    let v_opt = 0.5 * (lo + hi)
+    let c0 = eval_curve3_point(curve, v_opt)?
+    let lc0 = frame.to_local_point(c0)
+    let ang0 = std.f64.atan2(lc0.y, lc0.x)
+    let u_opt = std.f64.rem_euclid(ang_p - ang0, std.f64.TAU)
+    .Ok(d2cnc_brep_core.geom.Pt2.new(u_opt, v_opt))
+}
+
+priv fn invert_nurbs_surf_uv(
+    u_deg: u8,
+    v_deg: u8,
+    u_rational: bool,
+    v_rational: bool,
+    u_knots: [f64],
+    v_knots: [f64],
+    weights: [f64],
+    poles: [d2cnc_brep_core.geom.Pt3],
+    nu: u32,
+    nv: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    let pu = u_deg.to_u64()
+    let pv = v_deg.to_u64()
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    if n_u == 0 || n_v == 0 || poles.len() != n_u * n_v {
+        return .Err(.DegenerateGeometry("invalid NurbsSurf pole grid"))
+    }
+    let is_rat = u_rational || v_rational
+    validate_bspline_basis(n_u, pu, u_knots, false, [])?
+    validate_bspline_basis(n_v, pv, v_knots, false, [])?
+    if is_rat && weights.len() != n_u * n_v {
+        return .Err(.DegenerateGeometry("NurbsSurf weights grid mismatch"))
+    }
+    let u_min = u_knots[pu]
+    let u_max = u_knots[n_u]
+    let v_min = v_knots[pv]
+    let v_max = v_knots[n_v]
+    let surf_tmp: SurfaceGeom = .NurbsSurf {
+        u_deg, v_deg, u_rational, v_rational,
+        u_knots: {
+            let ks: Vec<f64> = Vec.with_capacity(u_knots.len())
+            for k in u_knots { ks.push(k) }
+            ks
+        },
+        v_knots: {
+            let ks: Vec<f64> = Vec.with_capacity(v_knots.len())
+            for k in v_knots { ks.push(k) }
+            ks
+        },
+        weights: {
+            let ws: Vec<f64> = Vec.with_capacity(weights.len())
+            for w in weights { ws.push(w) }
+            ws
+        },
+        poles: {
+            let ps: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(poles.len())
+            for pt in poles { ps.push(pt) }
+            ps
+        },
+        nu, nv,
+    }
+
+    // Adaptive seed grid sized for pole counts (critical for multi-turn helical NURBS threads).
+    let u_grid: u64 = if pu == 1 && n_u == 2 {
+        2
+    } else if n_u * 2 < 6 {
+        6
+    } else if n_u * 2 > 24 {
+        24
+    } else {
+        n_u * 2
+    }
+    let v_max_grid: u64 = if n_u <= 3 { 160 } else { 64 }
+    let v_grid: u64 = if pv == 1 && n_v == 2 {
+        2
+    } else if n_v * 2 < 6 {
+        6
+    } else if n_v * 2 > v_max_grid {
+        v_max_grid
+    } else {
+        n_v * 2
+    }
+    if n_u > 3 && u_grid * v_grid > 384 {
+        let cap_u: u64 = 16
+        let cap_v: u64 = 24
+        if u_grid > cap_u { u_grid = cap_u }
+        if v_grid > cap_v { v_grid = cap_v }
+    }
+    let u = 0.5 * (u_min + u_max)
+    let v = 0.5 * (v_min + v_max)
+    let best_d2 = std.f64.INFINITY
+    for iu in 0..=u_grid {
+        let cu = u_min + (u_max - u_min) * (iu.to_f64() / u_grid.to_f64())
+        for iv in 0..=v_grid {
+            let cv = v_min + (v_max - v_min) * (iv.to_f64() / v_grid.to_f64())
+            if eval_surface_point(surf_tmp, cu, cv, []) is .Ok(pt) {
+                let d2 = pt.distance_sq(p)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    u = cu
+                    v = cv
+                }
+            }
+        }
+    }
+
+    // Damped Gauss-Newton (Levenberg-Marquardt) up to 24 iterations minimizing ||S(u,v) - p||^2.
+    let damp: f64 = 1e-6
+    for _ in 0..24u64 {
+        if best_d2 <= 1e-20 {
+            break
+        }
+        let (pt, su, sv) = eval_nurbs_surf_d1(
+            u_deg, v_deg, u_rational, v_rational,
+            u_knots, v_knots, weights, poles, nu, nv, u, v,
+        )?
+        let r = pt.sub_pt(p)
+        let cur_d2 = r.norm_sq()
+        let gu = su.dot(r)
+        let gv = sv.dot(r)
+        let huu = su.dot(su)
+        let huv = su.dot(sv)
+        let hvv = sv.dot(sv)
+        let reg = damp * std.f64.max(huu + hvv, 1e-12)
+        let a = huu + reg
+        let c = hvv + reg
+        let det = a * c - huv * huv
+        if det.abs() <= 1e-30 {
+            damp *= 10.0
+            continue
+        }
+        let du = -(c * gu - huv * gv) / det
+        let dv = -(-huv * gu + a * gv) / det
+        let u_new = std.f64.clamp(u + du, u_min, u_max)
+        let v_new = std.f64.clamp(v + dv, v_min, v_max)
+        if eval_surface_point(surf_tmp, u_new, v_new, []) is .Ok(pt_new) {
+            let new_d2 = pt_new.distance_sq(p)
+            if new_d2 < cur_d2 {
+                let moved = (u_new - u).abs() + (v_new - v).abs()
+                u = u_new
+                v = v_new
+                best_d2 = new_d2
+                damp = std.f64.max(damp * 0.25, 1e-12)
+                if moved < 1e-12 * std.f64.max(1.0, (u_max - u_min) + (v_max - v_min)) {
+                    break
+                }
+            } else {
+                damp *= 10.0
+            }
+        } else {
+            damp *= 10.0
+        }
+    }
+
+    .Ok(d2cnc_brep_core.geom.Pt2.new(u, v))
+}
+
+/// Inverse surface parameterization `(u, v) = S^{-1}(p)` supporting all analytic surfaces
+/// plus `Extrusion`, `Revolution` (using `curves3`), and `NurbsSurf` (6x6 seed + damped Gauss-Newton).
+pub fn inverse_surface_uv_with_curves(
+    surf: SurfaceGeom,
+    curves3: [Curve3Geom],
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    if !p.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite point for inverse_surface_uv_with_curves"))
+    }
+    match surf {
+        .Extrusion { profile_curve3, dir } => {
+            let ci = profile_curve3.to_u64()
+            if ci >= curves3.len() {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "Extrusion profile_curve3 out of range" }))
+            }
+            invert_extrusion_uv(curves3[ci], dir, p)
+        }
+        .Revolution { profile_curve3, axis } => {
+            let ci = profile_curve3.to_u64()
+            if ci >= curves3.len() {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "Revolution profile_curve3 out of range" }))
+            }
+            invert_revolution_uv(curves3[ci], axis, p)
+        }
+        .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv } => {
+            invert_nurbs_surf_uv(
+                u_deg, v_deg, u_rational, v_rational,
+                u_knots.view_of(), v_knots.view_of(),
+                weights.view_of(), poles.view_of(),
+                nu, nv, p,
+            )
+        }
+        _ => inverse_surface_uv(surf, p)
+    }
+}
+
 /// Transforms a `Frame3` preserving the exact `(u, v)` plane parameterization `origin + u*x + v*y`
 /// even under improper (mirrored) transforms by flipping `z_dir = tx x ty` when `det < 0`.
 priv fn transform_plane_frame(
