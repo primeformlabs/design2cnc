@@ -518,3 +518,44 @@ test "writer_rejects_non_finite_coordinates_and_empty_bodies" {
     }
     assert is_nf_err
 }
+
+// ---------------------------------------------------------------------------
+// 9. Native Full Export -> Re-Import Round-Trip Across All 10 Committed STEP Parts
+// ---------------------------------------------------------------------------
+
+priv fn assert_real_step_roundtrip(
+    path: str,
+    label: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            if path.starts_with("../") {
+                std.sys.Fs.read_text(path[3..path.len()].clone())?
+            } else {
+                std.sys.Fs.read_text(path)?
+            }
+        }
+        _ => ?
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((bodies, _, _)) = d2cnc_step_core.step_brep.import_step_bodies(text, mut fuel) else {
+        assert false; return
+    }
+    assert bodies.len() == 1
+    let _rt = roundtrip_verify_single(label, bodies[0].brep, .Ap214, 1e-5, 1e-5)
+}
+
+test "all 10 committed step fixtures full round-trip native" {
+    provide { std.sys.SystemFs } {
+        assert_real_step_roundtrip("../../examples/step/stepped_shaft_20_14.step", "stepped_shaft")?
+        assert_real_step_roundtrip("../../examples/step/11_poppet_valve.step", "poppet_valve")?
+        assert_real_step_roundtrip("../../examples/step/04_flanged_plain_bearing.step", "flanged_bearing")?
+        assert_real_step_roundtrip("../../examples/step/hard_jaw_pocket_plate.step", "pocket_plate")?
+        assert_real_step_roundtrip("../../examples/step/turnmill_cross_drilled_sleeve.step", "cross_drilled_sleeve")?
+        assert_real_step_roundtrip("../../examples/arc_flip_check/arc_flip_part.step", "arc_flip_part")?
+        assert_real_step_roundtrip("../../crates/d2cnc-classifier/testdata/eccentric_shaft/input_shaft.step", "input_shaft")?
+        assert_real_step_roundtrip("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00060.stp", "part_00060")?
+        assert_real_step_roundtrip("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00086.stp", "part_00086")?
+        assert_real_step_roundtrip("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00168.stp", "part_00168")?
+    }
+}
