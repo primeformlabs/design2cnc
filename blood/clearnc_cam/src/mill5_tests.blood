@@ -1,0 +1,310 @@
+/// Unit and end-to-end integration tests for pure-Blood 3+2 indexed 5-axis milling
+/// (`d2cnc_clearnc.mill5_dsl`). Builds a synthetic 5-sided prismatic manifold with top `+Z`
+/// pocket/holes, `-Y` front holes, `+X` right holes, and a `45°` angled hole, then renders
+/// ClearNC v1 `mill_5axis` DSL and verifies structure and geometry invariants.
+namespace d2cnc_clearnc.mill5_tests
+
+priv fn empty_blocked_plan(name: str) -> d2cnc_milling_cam.types.MillingPlan {
+    d2cnc_milling_cam.types.MillingPlan {
+        part_name: name,
+        verdict: .Blocked,
+        stock: d2cnc_milling_cam.types.MillingStock {},
+        setups: [],
+        total_cycle_seconds: 0.0,
+        warnings: [],
+        blocked_reasons: [],
+        secondary_processes: [],
+    }
+}
+
+priv fn validate_closed_tag(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+    tag: str,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            if tag == "bool_cut_pocket" {
+                assert false
+            } else {
+                assert false
+            }
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn validate_closed(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    validate_closed_tag(move raw, "default")
+}
+
+priv fn make_box_at(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(f, dx, dy, dz) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn frame_from_z_dir(
+    origin: d2cnc_brep_core.geom.Pt3,
+    z_raw: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.Frame3 {
+    let .Ok(f) = d2cnc_brep_core.geom.Frame3.from_origin_z(origin, z_raw) else {
+        assert false
+        return d2cnc_brep_core.geom.Frame3 {
+            origin,
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        }
+    }
+    f
+}
+
+priv fn make_cyl_along(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    r: f64,
+    h: f64,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = frame_from_z_dir(origin, dir)
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn bool_cut(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Cut, mut fuel) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed_tag(move raw, "bool_cut")
+}
+
+priv fn build_model_checked(
+    body: d2cnc_brep_core.validate.ValidatedBrep,
+) -> Option<d2cnc_mfg_model.model.MfgPartModel> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_mfg_model.model.build_mfg_part_model(body, mut fuel) {
+        .Ok(m) => .Some(m)
+        .Err(_) => .None
+    }
+}
+
+priv fn plan_from_model(
+    name: str,
+    m: d2cnc_mfg_model.model.MfgPartModel,
+) -> d2cnc_milling_cam.types.MillingPlan {
+    let cfg = d2cnc_milling_cam.types.MillingPlanConfig.default_aluminum()
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_milling_cam.planner.plan_milling_from_model(name, m, rep, cfg, mut fuel) {
+        .Ok(plan) => plan
+        .Err(_) => {
+            assert false
+            empty_blocked_plan(name)
+        }
+    }
+}
+
+/// Builds a synthetic 3-axis plate (top cylindrical pocket + top hole only) to verify negative guard.
+priv fn build_3axis_only_model() -> Option<d2cnc_mfg_model.model.MfgPartModel> {
+    let body = make_box_at(-40.0, -30.0, -20.0, 80.0, 60.0, 20.0)
+    let pocket_cyl = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -8.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        14.0,
+        10.0,
+    )
+    body = bool_cut(body, pocket_cyl)
+    let hole1 = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(-30.0, 0.0, -16.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        3.4,
+        18.0,
+    )
+    body = bool_cut(body, hole1)
+    build_model_checked(body)
+}
+
+/// Builds a synthetic 5-sided manifold (90 x 76 x 52 mm):
+/// - Top (+Z): rectangular pocket + 2x D6.8 blind holes
+/// - Front (-Y): 2x D6.8 blind holes at z = -22 mm (well above vise_top_z = -52 mm)
+/// - Right (+X): 1x D6.8 blind hole at z = -22 mm
+/// - Back 45° angled (+Y/+Z): 1x D6.8 blind hole entering near top back
+priv fn build_5sided_manifold_model() -> Option<d2cnc_mfg_model.model.MfgPartModel> {
+    // Part spans x in [-45, +45], y in [-38, +38], z in [-52, 0]
+    let body = make_box_at(-45.0, -38.0, -52.0, 90.0, 76.0, 52.0)
+
+    // Top (+Z) cylindrical pocket: D32 x 8 mm centered at (0, 0)
+    let top_pkt = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -8.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        16.0,
+        10.0,
+    )
+    body = bool_cut(body, top_pkt)
+
+    // Top (+Z) blind holes (2x D6.8, depth 16 mm)
+    let th1 = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(-34.0, -24.0, -16.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        3.4,
+        18.0,
+    )
+    body = bool_cut(body, th1)
+    let th2 = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(34.0, -24.0, -16.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        3.4,
+        18.0,
+    )
+    body = bool_cut(body, th2)
+
+    // Front (-Y) blind holes (2x D6.8, depth 16 mm, centered at z = -22 mm)
+    let fh1 = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(-22.0, -40.0, -22.0),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        3.4,
+        18.0,
+    )
+    body = bool_cut(body, fh1)
+    let fh2 = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(22.0, -40.0, -22.0),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        3.4,
+        18.0,
+    )
+    body = bool_cut(body, fh2)
+
+    // Right (+X) blind hole (1x D6.8, depth 16 mm, centered at z = -22 mm)
+    let rh1 = make_cyl_along(
+        d2cnc_brep_core.geom.Pt3.new(47.0, 0.0, -22.0),
+        d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        3.4,
+        18.0,
+    )
+    body = bool_cut(body, rh1)
+
+    build_model_checked(body)
+}
+
+priv fn make_5sided_model_with_angled_hole() -> Option<d2cnc_mfg_model.model.MfgPartModel> {
+    let .Some(m) = build_5sided_manifold_model() else { return .None }
+    let has_angled = false
+    for h in m.holes {
+        let .Ok(out_n) = h.axis_dir.neg().normalize() else { continue }
+        if out_n.z.abs() > 0.1 && out_n.z.abs() < 0.95 {
+            has_angled = true
+        }
+    }
+    if !has_angled {
+        let inv_s2 = 0.7071067811865476
+        // Corner entry at (0, 38, 0) matching ClearNC's manifold_5sided_mill5.cnc so R-plane clears both +Y and +Z faces
+        let entry = d2cnc_brep_core.geom.Pt3.new(0.0, 38.0, 0.0)
+        let in_dir = d2cnc_brep_core.geom.Vec3.new(0.0, -inv_s2, -inv_s2)
+        let exit = entry.add_vec(in_dir.scale(16.0))
+        m.holes.push(d2cnc_mfg_model.features.HoleFeature {
+            id: 99u32,
+            axis_origin: entry,
+            axis_dir: in_dir,
+            diameter_mm: 6.8,
+            depth_mm: 16.0,
+            kind: .Blind,
+            face_ids: [],
+            entry_point: entry,
+            exit_point: exit,
+        })
+    }
+    .Some(m)
+}
+
+test "has_indexed_3plus2_features rejects pure 3-axis plate" {
+    let .Some(m3) = build_3axis_only_model() else { assert false; return }
+    assert !d2cnc_clearnc.mill5_dsl.has_indexed_3plus2_features(m3)
+}
+
+test "has_indexed_3plus2_features detects 5-sided manifold" {
+    let .Some(m5) = build_5sided_manifold_model() else { assert false; return }
+    assert d2cnc_clearnc.mill5_dsl.has_indexed_3plus2_features(m5)
+}
+
+test "render_mill5_clearnc emits valid trunnion_ac 3+2 DSL for 5-sided manifold" {
+    let .Some(m5) = make_5sided_model_with_angled_hole() else { assert false; return }
+    let plan = plan_from_model("manifold_5sided", m5)
+    let cnc = d2cnc_clearnc.mill5_dsl.render_mill5_clearnc(plan, m5, "6061-T6", "fanuc_5axis")
+
+    assert cnc.contains("clearnc v1")
+    assert cnc.contains("flavor:   mill_5axis")
+    assert cnc.contains("kinematics:           trunnion_ac")
+    assert cnc.contains("form:            dovetail_block")
+    assert cnc.contains("type:       dovetail_vise")
+    assert cnc.contains("work_offset: \"G54\"")
+    assert cnc.contains("holder_dia:")
+    assert cnc.contains("holder_len:")
+    assert cnc.contains("gauge_len:")
+    // Top +Z features
+    assert cnc.contains("step \"Top Face (+Z):")
+    assert cnc.contains("pocket {")
+    // Front -Y (tilt_a: 90deg, rotate_c: 0deg)
+    assert cnc.contains("tilt_a: 90deg, rotate_c: 0deg")
+    // Right +X (tilt_a: 90deg, rotate_c: 90deg)
+    assert cnc.contains("tilt_a: 90deg, rotate_c: 90deg")
+    // Angled 45° back hole (tilt_a: 45deg, rotate_c: 180deg)
+    assert cnc.contains("tilt_a: 45deg, rotate_c: 180deg")
+    // Single-setup dovetail mode must skip G55 flip, FaceMill, and OuterProfile, and have clean ASCII labels
+    assert !cnc.contains("work_offset: \"G55\"")
+    assert !cnc.contains("face_mill {")
+    assert !cnc.contains("profile_outside {")
+    assert !cnc.contains("__")
+    // Must reuse the single 6.8mm drill across top and side planes (no duplicate d5)
+    assert !cnc.contains("tool d5 ")
+}
+
+test "render_mill5_clearnc dumps sample file for clearnc.exe verification" {
+    provide { std.sys.SystemFs } {
+        let .Some(m5) = make_5sided_model_with_angled_hole() else { assert false; return }
+        let plan = plan_from_model("manifold_5sided", m5)
+        let cnc = d2cnc_clearnc.mill5_dsl.render_mill5_clearnc(plan, m5, "6061-T6", "fanuc_5axis")
+        let _ = try {
+            std.sys.write_text("/tmp/d2cnc_blood_bench/manifold_5sided_out.cnc", cnc)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert cnc.contains("clearnc v1")
+        assert cnc.contains("work_plane")
+    }
+}

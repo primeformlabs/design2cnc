@@ -108,6 +108,7 @@ priv fn infer_tool_decl(
     op_kind: d2cnc_milling_cam.types.MillingOpKind,
     dia_mm: f64,
     max_cut_depth: f64,
+    thread_spec: str,
     spec_opt: Option<d2cnc_toolcat.families.ToolSpec>,
 ) -> str {
     let safe_dia = std.f64.max(dia_mm, 0.5)
@@ -145,6 +146,18 @@ priv fn infer_tool_decl(
         .SpotDrill => "  tool ${dsl_name} { pocket: ${pocket}, type: spot_drill, dia: ${fmt_num(safe_dia)}mm, angle: 90deg, reach: ${fmt_num(std.f64.max(min_reach, 30.0))}mm }\n"
         .Drill | .PeckDrill => "  tool ${dsl_name} { pocket: ${pocket}, type: twist_drill, dia: ${fmt_num(safe_dia)}mm, max_depth: ${fmt_num(std.f64.max(max_cut_depth + 4.0, 30.0))}mm }\n"
         .Chamfer | .Countersink => "  tool ${dsl_name} { pocket: ${pocket}, type: chamfer_mill, dia: ${fmt_num(safe_dia)}mm, angle: 90deg, tip_rad: 0.2mm, reach: ${fmt_num(std.f64.max(min_reach, 25.0))}mm }\n"
+        .Tap => {
+            let eff_spec = if !thread_spec.trim().is_empty() {
+                thread_spec.trim()
+            } else {
+                match d2cnc_clearnc.threading.match_external_thread_diameter(safe_dia) {
+                    .Some(th) => th.spec
+                    .None => "M${fmt_int_num(safe_dia)}"
+                }
+            }
+            let max_d = std.f64.max(max_cut_depth + 4.0, 20.0)
+            "  tool ${dsl_name} { pocket: ${pocket}, type: rigid_tap, spec: \"${escape_cnc_str(eff_spec)}\", lead_threads: 2.5, max_depth: ${fmt_num(max_d)}mm }\n"
+        }
         _ => "  tool ${dsl_name} { pocket: ${pocket}, type: flat_end_mill, dia: ${fmt_num(safe_dia)}mm, flutes: 3, flute_len: ${fmt_num(std.f64.max(max_cut_depth + 4.0, 25.0))}mm, reach: ${fmt_num(std.f64.max(min_reach, 35.0))}mm, center_cutting: true, comp_mode: cam }\n"
     }
 }
@@ -207,6 +220,7 @@ pub fn render_milling_clearnc_with_crib(
     let tool_max_depths: Vec<f64> = []
     let tool_first_kind: Vec<d2cnc_milling_cam.types.MillingOpKind> = []
     let tool_dias: Vec<f64> = []
+    let tool_specs: Vec<str> = []
     let used_pockets: Vec<u32> = []
 
     for st in plan.setups {
@@ -217,6 +231,9 @@ pub fn render_milling_clearnc_with_crib(
                     if depth > tool_max_depths[idx] {
                         tool_max_depths[idx] = depth
                     }
+                    if tool_specs[idx].is_empty() && !op.thread_spec.is_empty() {
+                        tool_specs[idx] = op.thread_spec.clone()
+                    }
                 }
                 .None => {
                     let t_num = tool_keys.len() + 1
@@ -225,6 +242,7 @@ pub fn render_milling_clearnc_with_crib(
                     tool_max_depths.push(depth)
                     tool_first_kind.push(op.kind)
                     tool_dias.push(op.tool_diameter_mm)
+                    tool_specs.push(op.thread_spec.clone())
                 }
             }
         }
@@ -262,6 +280,7 @@ pub fn render_milling_clearnc_with_crib(
             tool_first_kind[i],
             tool_dias[i],
             tool_max_depths[i],
+            tool_specs[i],
             spec_opt,
         )
         tool_decls.push(decl)
@@ -722,6 +741,21 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("      speed:     ${rpm_s} rpm\n")
                     out.push("      feed:      ${feed_s} mm/min\n")
                     out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .Tap => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    out.push("    tap {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      at:      ${pts_s}\n")
+                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    out.push("      depth:   ${fmt_num(depth)}mm\n")
+                    out.push("      speed:   ${rpm_s} rpm\n")
+                    out.push("      coolant: flood\n")
                     out.push("    }\n")
                 }
             }

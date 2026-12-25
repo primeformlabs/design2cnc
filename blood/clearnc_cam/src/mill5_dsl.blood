@@ -1,0 +1,1388 @@
+/// Pure-Blood 3+2 indexed 5-axis milling plan -> ClearNC v1 DSL translator (`caps: []`).
+/// Emits deterministic, ClearNC v1-validated `mill_5axis` `.cnc` programs using a single
+/// `G54` `dovetail_block` / `dovetail_vise` setup, `trunnion_ac` kinematics, stepped 5-axis
+/// tool holders, top `+Z` operations, and quantized `work_plane(tilt_a, rotate_c, origin)`
+/// steps for side and angled holes and pockets.
+namespace d2cnc_clearnc.mill5_dsl
+
+priv const DEG_TO_RAD: f64 = 0.017453292519943295
+priv const RAD_TO_DEG: f64 = 57.29577951308232
+priv const MAX_TRUNNION_TILT_DEG: f64 = 115.0
+priv const SIDE_NORMAL_MAX_ABS_Z: f64 = 0.96
+priv const SIDE_NORMAL_MIN_Z: f64 = -0.25
+priv const SIDE_FEATURE_MIN_Z: f64 = -0.1
+priv const ORIENT_BUCKET_TOL_DEG: f64 = 3.0
+priv const HOLE_DIA_TOL_MM: f64 = 0.05
+priv const Z_TOP_GROUP_TOL_MM: f64 = 0.1
+priv const CONTOUR_DEDUP_TOL_MM: f64 = 1e-4
+priv const CURVE_DEFLECTION_MM: f64 = 0.05
+priv const CURVE_MAX_ANGLE_RAD: f64 = 0.25
+
+@derive(Copy, Default, Eq, Show)
+priv struct IndexedHole {
+    entry_datum: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    out_normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    dia_mm: f64 = 0.0
+    depth_mm: f64 = 0.0
+    tilt_a_deg: f64 = 0.0
+    rotate_c_deg: f64 = 0.0
+    is_through: bool = false
+}
+
+priv struct IndexedPocket {
+    floor_face_idx: u64
+    out_normal: d2cnc_brep_core.geom.Vec3
+    depth_mm: f64
+    floor_area_mm2: f64
+    min_corner_r_mm: Option<f64>
+    tilt_a_deg: f64
+    rotate_c_deg: f64
+    world_pts: Vec<d2cnc_brep_core.geom.Pt3>
+    anchor_datum: d2cnc_brep_core.geom.Pt3
+}
+
+priv struct LocalHoleGroup {
+    tool_name: str
+    dia_mm: f64
+    z_top: f64
+    depth_mm: f64
+    pts: Vec<d2cnc_brep_core.geom.Pt2>
+}
+
+priv struct LocalPocketOp {
+    contour_name: str
+    tool_name: str
+    tool_dia_mm: f64
+    z_top: f64
+    z_bottom: f64
+    step_down: f64
+    rpm: f64
+    feed: f64
+}
+
+priv struct WorkPlaneGroup {
+    tilt_a_deg: f64
+    rotate_c_deg: f64
+    u_dir: d2cnc_brep_core.geom.Vec3
+    v_dir: d2cnc_brep_core.geom.Vec3
+    w_dir: d2cnc_brep_core.geom.Vec3
+    origin: d2cnc_brep_core.geom.Pt3
+    holes: Vec<IndexedHole>
+    pockets: Vec<IndexedPocket>
+}
+
+priv struct Mill5ToolEntry {
+    key: str
+    dsl_name: str
+    kind_tag: str
+    dia_mm: f64
+    flutes: u32
+    max_depth_mm: f64
+    flute_len_mm: f64
+    reach_mm: f64
+    shank_dia_mm: f64
+    holder_dia_mm: f64
+    holder_len_mm: f64
+    gauge_len_mm: f64
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & String Helpers
+// ---------------------------------------------------------------------------
+
+priv fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+priv fn fmt_num(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.0005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 1000.0 + 0.5).floor().to_u64()
+    if scaled == 0 {
+        return "0"
+    }
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0 {
+        return s
+    }
+    let d1 = frac / 100
+    let d2 = (frac / 10) % 10
+    let d3 = frac % 10
+    if d3 != 0 {
+        "${s}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${s}.${d1}${d2}"
+    } else {
+        "${s}.${d1}"
+    }
+}
+
+priv fn fmt_int_num(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.5 { 0.0 } else { v }
+    let rounded = clean.abs().round().to_u64()
+    if clean < 0.0 && rounded > 0 { "-${rounded}" } else { "${rounded}" }
+}
+
+priv fn escape_cnc_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' {
+            out.push("\\\\")
+        } else if ch == '"' {
+            out.push("\\\"")
+        } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(" ")
+        } else {
+            let b = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(ch)
+            let piece = try { b.to_str()? } catch { std.Malformed { .. } => "_" }
+            out.push(piece)
+        }
+    }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let ch_lo = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(ch_lo)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn find_str_index(list: [str], target: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn render_polygon_points(pts: [d2cnc_brep_core.geom.Pt2]) -> str {
+    let out = "["
+    for i in 0..pts.len() {
+        if i > 0 { out.push(", ") }
+        out.push("(${fmt_num(pts[i].x)}mm, ${fmt_num(pts[i].y)}mm)")
+    }
+    out.push("]")
+    out
+}
+
+priv fn contour_signature(c: d2cnc_milling_cam.types.Contour2D) -> str {
+    let sig = if c.closed { "C:" } else { "O:" }
+    for i in 0..c.points.len() {
+        if i > 0 { sig.push(";") }
+        sig.push("${fmt_num(c.points[i].x)},${fmt_num(c.points[i].y)}")
+    }
+    sig
+}
+
+priv fn step_over_pct(stepover_mm: f64, tool_dia_mm: f64) -> f64 {
+    if tool_dia_mm <= 1e-6 || stepover_mm <= 1e-6 {
+        return 50.0
+    }
+    std.f64.clamp((stepover_mm / tool_dia_mm) * 100.0, 5.0, 85.0)
+}
+
+// ---------------------------------------------------------------------------
+// Exact ClearNC `trunnion_ac` Kinematics & Orientation Bucketing
+// ---------------------------------------------------------------------------
+
+/// Computes right-handed orthonormal work-plane basis `(u, v, w)` for
+/// `R = Rz(C) * Rx(A)` matching ClearNC's `compiler_mill5::work_plane_basis(a, 0, c)`.
+/// `w` is the unit tool-axis vector in global workpiece coordinates (tip -> spindle).
+priv fn work_plane_basis_ac(
+    tilt_a_deg: f64,
+    rotate_c_deg: f64,
+) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let a = tilt_a_deg * DEG_TO_RAD
+    let c = rotate_c_deg * DEG_TO_RAD
+    let sa = a.sin()
+    let ca = a.cos()
+    let sc = c.sin()
+    let cc = c.cos()
+    let u = d2cnc_brep_core.geom.Vec3.new(clean_zero(cc), clean_zero(sc), 0.0)
+    let v = d2cnc_brep_core.geom.Vec3.new(clean_zero(-sc * ca), clean_zero(cc * ca), clean_zero(sa))
+    let w = d2cnc_brep_core.geom.Vec3.new(clean_zero(sc * sa), clean_zero(-cc * sa), clean_zero(ca))
+    (u, v, w)
+}
+
+priv fn normalize_deg_180(deg: f64) -> f64 {
+    let r = std.f64.rem_euclid(deg + 180.0, 360.0) - 180.0
+    if r <= -179.999 {
+        180.0
+    } else if r.abs() < 1e-4 {
+        0.0
+    } else {
+        r
+    }
+}
+
+priv fn snap_cardinal_deg(deg: f64, tol: f64) -> f64 {
+    let targets: [f64; 7] = [-180.0, -90.0, -45.0, 0.0, 45.0, 90.0, 180.0]
+    for t in targets {
+        if (deg - t).abs() <= tol {
+            return if t == -180.0 { 180.0 } else { t }
+        }
+    }
+    clean_zero(deg)
+}
+
+priv fn angle_diff_deg(a: f64, b: f64) -> f64 {
+    let d = (normalize_deg_180(a - b)).abs()
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+/// Maps a unit outward access normal `n` (pointing from part face toward spindle)
+/// to ClearNC `trunnion_ac` `(tilt_a_deg, rotate_c_deg)` angles.
+/// Uses `atan2(hypot(nx, ny), nz)` for full numerical accuracy near 0° and 180°.
+priv fn normal_to_ac_deg(n: d2cnc_brep_core.geom.Vec3) -> Option<(f64, f64)> {
+    let .Ok(u) = n.normalize() else { return .None }
+    let rxy = std.f64.hypot(u.x, u.y)
+    let tilt_a = std.f64.atan2(rxy, u.z) * RAD_TO_DEG
+    let rot_c = if rxy < 1e-6 {
+        0.0
+    } else {
+        normalize_deg_180(std.f64.atan2(u.x, -u.y) * RAD_TO_DEG)
+    }
+    .Some((snap_cardinal_deg(tilt_a, 0.25), snap_cardinal_deg(rot_c, 0.25)))
+}
+
+priv fn plane_label_for_ac(tilt_a: f64, rotate_c: f64, idx: u64) -> (str, str) {
+    if (tilt_a - 90.0).abs() <= 1.5 {
+        if angle_diff_deg(rotate_c, 0.0) <= 1.5 {
+            return ("Front Face (-Y, A=90deg)", "Front_NegY_${idx}")
+        } else if angle_diff_deg(rotate_c, 90.0) <= 1.5 {
+            return ("Right Face (+X, A=90deg, C=90deg)", "Right_PosX_${idx}")
+        } else if angle_diff_deg(rotate_c, -90.0) <= 1.5 {
+            return ("Left Face (-X, A=90deg, C=-90deg)", "Left_NegX_${idx}")
+        } else if angle_diff_deg(rotate_c, 180.0) <= 1.5 {
+            return ("Back Face (+Y, A=90deg, C=180deg)", "Back_PosY_${idx}")
+        }
+    }
+    let a_s = fmt_num(tilt_a)
+    let c_s = fmt_num(rotate_c)
+    ("Indexed Plane (A=${a_s}deg, C=${c_s}deg)", "WP_${idx}_A${fmt_int_num(tilt_a)}_C${fmt_int_num(rotate_c)}")
+}
+
+// ---------------------------------------------------------------------------
+// Public Feature Detection Guard
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `model` contains at least one side or angled hole, pocket,
+/// or full-wrap concave cylindrical bore reachable by 3+2 trunnion indexing
+/// (`|n.z| < 0.96` and `n.z >= -0.25`).
+pub fn has_indexed_3plus2_features(model: d2cnc_mfg_model.model.MfgPartModel) -> bool {
+    for h in model.holes {
+        if h.kind == .Through {
+            let .Ok(u) = h.axis_dir.normalize() else { continue }
+            if u.z.abs() < SIDE_NORMAL_MAX_ABS_Z {
+                return true
+            }
+        } else {
+            // HoleFeature.axis_dir points INTO the hole; outward access normal is -axis_dir.
+            let .Ok(out_n) = h.axis_dir.neg().normalize() else { continue }
+            if out_n.z.abs() < SIDE_NORMAL_MAX_ABS_Z && out_n.z >= SIDE_NORMAL_MIN_Z {
+                return true
+            }
+        }
+    }
+    for p in model.pockets {
+        let .Ok(n) = p.normal.normalize() else { continue }
+        if n.z.abs() < SIDE_NORMAL_MAX_ABS_Z && n.z >= SIDE_NORMAL_MIN_Z {
+            return true
+        }
+    }
+    for f in model.tier0.faces {
+        if f.kind != .Cylinder || !f.is_concave || f.radius_mm <= 0.0 {
+            continue
+        }
+        if f.angular_span_deg < 175.0 {
+            continue
+        }
+        let .Ok(ax) = f.axis_dir.normalize() else { continue }
+        if ax.z.abs() < SIDE_NORMAL_MAX_ABS_Z {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Cutting Data Helpers (Material-Aware Conservative 3+2 Defaults)
+// ---------------------------------------------------------------------------
+
+priv fn material_base_vc_m_min(material_name: str) -> f64 {
+    let m = ascii_lower(material_name.trim())
+    if m.contains("al") || m.contains("6061") || m.contains("7075") || m.contains("6082") || m.contains("5052") {
+        160.0
+    } else if m.contains("ss") || m.contains("304") || m.contains("316") || m.contains("17-4") || m.contains("stainless") {
+        45.0
+    } else if m.contains("ti") || m.contains("inconel") {
+        30.0
+    } else if m.contains("brass") || m.contains("c360") || m.contains("copper") {
+        120.0
+    } else {
+        70.0
+    }
+}
+
+priv fn drill_speed_feed(material_name: str, dia_mm: f64) -> (f64, f64) {
+    let vc = material_base_vc_m_min(material_name) * 0.75
+    let safe_d = std.f64.max(dia_mm, 0.5)
+    let rpm = std.f64.clamp(d2cnc_milling_math.cutting_data.spindle_rpm(vc, safe_d), 400.0, 6000.0)
+    let f_rev = std.f64.clamp(safe_d * 0.015, 0.04, 0.22)
+    let feed = std.f64.clamp(rpm * f_rev, 80.0, 600.0)
+    (rpm, feed)
+}
+
+priv fn pocket_speed_feed(material_name: str, dia_mm: f64) -> (f64, f64) {
+    let vc = material_base_vc_m_min(material_name) * 1.25
+    let safe_d = std.f64.max(dia_mm, 1.0)
+    let rpm = std.f64.clamp(d2cnc_milling_math.cutting_data.spindle_rpm(vc, safe_d), 1200.0, 11000.0)
+    let fz = std.f64.clamp(safe_d * 0.0045, 0.015, 0.065)
+    let feed = std.f64.clamp(rpm * fz * 3.0, 200.0, 1600.0)
+    (rpm, feed)
+}
+
+// ---------------------------------------------------------------------------
+// Tool Registry (with 5-Axis Holder Geometry)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_crib_tool(
+    crib: d2cnc_toolcat.cribs.ShopCrib,
+    tool_id: str,
+) -> Option<d2cnc_toolcat.cribs.CribSlot> {
+    for sl in crib.slots {
+        if sl.spec.id == tool_id {
+            return .Some(sl.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_tool_entry_idx(tools: [Mill5ToolEntry], key: str) -> Option<u64> {
+    for i in 0..tools.len() {
+        if tools[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn register_tool(
+    mut tools: Vec<Mill5ToolEntry>,
+    key: str,
+    prefix: str,
+    kind_tag: str,
+    dia_mm: f64,
+    flutes: u32,
+    cut_depth: f64,
+) -> str {
+    let safe_d = std.f64.max(dia_mm, 0.5)
+    let req_flute = std.f64.max(cut_depth + 4.0, safe_d * 2.5)
+    let req_reach = std.f64.max(req_flute + 8.0, safe_d * 3.5)
+    let req_holder_d = if safe_d >= 12.0 { std.f64.max(38.0, safe_d + 16.0) } else { 32.0 }
+    let req_holder_l = if kind_tag == "spot_drill" { 40.0 } else { 42.0 }
+    let req_gauge = std.f64.max(req_reach + req_holder_l + 6.0, 90.0)
+
+    if find_tool_entry_idx(tools.view_of(), key) is .Some(idx) {
+        if cut_depth > tools[idx].max_depth_mm {
+            tools[idx].max_depth_mm = cut_depth
+        }
+        if req_flute > tools[idx].flute_len_mm {
+            tools[idx].flute_len_mm = req_flute
+        }
+        if req_reach > tools[idx].reach_mm {
+            tools[idx].reach_mm = req_reach
+        }
+        if req_holder_d > tools[idx].holder_dia_mm {
+            tools[idx].holder_dia_mm = req_holder_d
+        }
+        if req_gauge > tools[idx].gauge_len_mm {
+            tools[idx].gauge_len_mm = req_gauge
+        }
+        return tools[idx].dsl_name.clone()
+    }
+
+    let dsl_name = "${prefix}${tools.len() + 1}"
+    let fl_cnt = if flutes > 0u32 { flutes } else { 3u32 }
+    let h_dia = if kind_tag == "chamfer_mill" { 28.0 } else { req_holder_d }
+    let h_len = if kind_tag == "chamfer_mill" { 40.0 } else { req_holder_l }
+    tools.push(Mill5ToolEntry {
+        key: key.clone(),
+        dsl_name: dsl_name.clone(),
+        kind_tag: kind_tag.clone(),
+        dia_mm: safe_d,
+        flutes: fl_cnt,
+        max_depth_mm: std.f64.max(cut_depth, 1.0),
+        flute_len_mm: req_flute,
+        reach_mm: req_reach,
+        shank_dia_mm: safe_d,
+        holder_dia_mm: h_dia,
+        holder_len_mm: h_len,
+        gauge_len_mm: req_gauge,
+    })
+    dsl_name
+}
+
+priv fn render_tool_decl(t: Mill5ToolEntry) -> str {
+    let d_s = fmt_num(t.dia_mm)
+    let fl_s = fmt_num(t.flute_len_mm)
+    let rc_s = fmt_num(t.reach_mm)
+    let sh_s = fmt_num(t.shank_dia_mm)
+    let hd_s = fmt_num(t.holder_dia_mm)
+    let hl_s = fmt_num(t.holder_len_mm)
+    let gl_s = fmt_num(t.gauge_len_mm)
+    if t.kind_tag == "spot_drill" {
+        "  tool ${t.dsl_name} { type: spot_drill, dia: ${d_s}mm, flute_len: ${fl_s}mm, reach: ${rc_s}mm, shank_dia: ${sh_s}mm, holder_dia: ${hd_s}mm, holder_len: ${hl_s}mm }\n"
+    } else if t.kind_tag == "twist_drill" {
+        let md_s = fmt_num(std.f64.max(t.max_depth_mm + 4.0, t.flute_len_mm))
+        "  tool ${t.dsl_name} { type: twist_drill, dia: ${d_s}mm, flute_len: ${fl_s}mm, reach: ${rc_s}mm, max_depth: ${md_s}mm, shank_dia: ${sh_s}mm, holder_dia: ${hd_s}mm, holder_len: ${hl_s}mm }\n"
+    } else if t.kind_tag == "chamfer_mill" {
+        "  tool ${t.dsl_name} { type: chamfer_mill, dia: ${d_s}mm, flute_len: ${fl_s}mm, reach: ${rc_s}mm, shank_dia: ${sh_s}mm, holder_dia: ${hd_s}mm, holder_len: ${hl_s}mm }\n"
+    } else {
+        "  tool ${t.dsl_name} { type: flat_end_mill, dia: ${d_s}mm, flutes: ${t.flutes}, flute_len: ${fl_s}mm, reach: ${rc_s}mm, shank_dia: ${sh_s}mm, holder_dia: ${hd_s}mm, holder_len: ${hl_s}mm, gauge_len: ${gl_s}mm, center_cutting: true }\n"
+    }
+}
+
+priv fn op_kind_to_tool_tag(op_kind: d2cnc_milling_cam.types.MillingOpKind) -> (str, str) {
+    match op_kind {
+        .SpotDrill => ("spot", "spot_drill")
+        .Drill | .PeckDrill => ("d", "twist_drill")
+        .Chamfer | .Countersink => ("ch", "chamfer_mill")
+        _ => ("em", "flat_end_mill")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D -> Local Work-Plane Contour Projection Helpers
+// ---------------------------------------------------------------------------
+
+priv fn dedup_closed_pts2(pts: [d2cnc_brep_core.geom.Pt2], tol: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for p in pts {
+        if !p.is_finite() { continue }
+        if out.is_empty() || out[out.len() - 1].distance(p) > tol {
+            out.push(p)
+        }
+    }
+    let valid = out.len()
+    while valid > 1 && out[valid - 1].distance(out[0]) <= tol {
+        valid -= 1
+    }
+    if valid < out.len() {
+        let trimmed: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid)
+        for i in 0..valid {
+            trimmed.push(out[i])
+        }
+        return trimmed
+    }
+    out
+}
+
+priv fn extract_face_outer_world_pts(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u64,
+) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let raw: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let .Some(fr) = snap.get_face(face_idx) else { return raw }
+    let li = fr.outer_loop.to_u64()
+    if li >= snap.loops.len() { return raw }
+    let lp = snap.loops[li]
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc == 0 || u0 + uc > snap.edge_uses.len() { return raw }
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+        let ci = edge.curve3_id.to_u64()
+        if ci >= snap.curves3.len() { continue }
+        let curve = snap.curves3[ci]
+        let is_line = curve is .Line { .. }
+        let (t0, t1) = if eu.forward {
+            (edge.t_min, edge.t_max)
+        } else {
+            (edge.t_max, edge.t_min)
+        }
+        if is_line {
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
+                raw.push(p0)
+            }
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
+                raw.push(p1)
+            }
+        } else {
+            let (da, db) = if edge.t_min <= edge.t_max {
+                (edge.t_min, edge.t_max)
+            } else {
+                (edge.t_max, edge.t_min)
+            }
+            if d2cnc_brep_core.eval.discretize_curve_deflection(
+                curve, da, db, CURVE_DEFLECTION_MM, CURVE_MAX_ANGLE_RAD,
+            ) is .Ok(samples) {
+                let ns = samples.len()
+                if eu.forward {
+                    for si in 0..ns {
+                        raw.push(samples[si].point)
+                    }
+                } else {
+                    for si in 0..ns {
+                        raw.push(samples[ns - 1 - si].point)
+                    }
+                }
+            } else {
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
+                    raw.push(p0)
+                }
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
+                    raw.push(p1)
+                }
+            }
+        }
+    }
+    raw
+}
+
+priv fn world_to_datum_pt3(
+    p: d2cnc_brep_core.geom.Pt3,
+    cx: f64,
+    cy: f64,
+    z_top_world: f64,
+) -> d2cnc_brep_core.geom.Pt3 {
+    d2cnc_brep_core.geom.Pt3.new(p.x - cx, p.y - cy, p.z - z_top_world)
+}
+
+priv fn datum_to_local_pt3(
+    p: d2cnc_brep_core.geom.Pt3,
+    origin: d2cnc_brep_core.geom.Pt3,
+    u_dir: d2cnc_brep_core.geom.Vec3,
+    v_dir: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let rel = p.sub_pt(origin)
+    d2cnc_brep_core.geom.Pt3.new(rel.dot(u_dir), rel.dot(v_dir), rel.dot(w_dir))
+}
+
+priv fn pick_pocket_end_mill_dia(
+    min_corner_r: Option<f64>,
+    span_min: f64,
+) -> f64 {
+    let candidates: [f64; 5] = [12.0, 8.0, 6.0, 4.0, 3.0]
+    let max_d = span_min * 0.65
+    if min_corner_r is .Some(r) {
+        if r > 0.5 && r * 1.8 < max_d {
+            max_d = r * 1.8
+        }
+    }
+    for c in candidates {
+        if c <= max_d + 0.05 {
+            return c
+        }
+    }
+    3.0
+}
+
+priv fn choose_through_hole_side(
+    entry_w: d2cnc_brep_core.geom.Pt3,
+    exit_w: d2cnc_brep_core.geom.Pt3,
+    axis_in_dir: d2cnc_brep_core.geom.Vec3,
+) -> Option<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)> {
+    let .Ok(n1) = axis_in_dir.neg().normalize() else { return .None }
+    let n2 = n1.neg()
+    // Prefer higher outward n.z; for horizontal holes prefer -Y then +X then -X then +Y.
+    let choose_n1 = if (n1.z - n2.z).abs() > 0.05 {
+        n1.z > n2.z
+    } else if (n1.y - n2.y).abs() > 0.05 {
+        n1.y < n2.y
+    } else {
+        n1.x > n2.x
+    }
+    if choose_n1 {
+        .Some((entry_w, n1))
+    } else {
+        .Some((exit_w, n2))
+    }
+}
+
+priv fn find_or_add_wp_group(
+    mut groups: Vec<WorkPlaneGroup>,
+    tilt_a: f64,
+    rotate_c: f64,
+) -> u64 {
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        if (g.tilt_a_deg - tilt_a).abs() <= ORIENT_BUCKET_TOL_DEG
+            && angle_diff_deg(g.rotate_c_deg, rotate_c) <= ORIENT_BUCKET_TOL_DEG
+        {
+            return gi
+        }
+    }
+    let (u, v, w) = work_plane_basis_ac(tilt_a, rotate_c)
+    let idx = groups.len()
+    groups.push(WorkPlaneGroup {
+        tilt_a_deg: tilt_a,
+        rotate_c_deg: rotate_c,
+        u_dir: u,
+        v_dir: v,
+        w_dir: w,
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        holes: [],
+        pockets: [],
+    })
+    idx
+}
+
+priv fn sort_wp_group_indices(groups: [WorkPlaneGroup]) -> Vec<u64> {
+    let idxs: Vec<u64> = Vec.with_capacity(groups.len())
+    for i in 0..groups.len() {
+        idxs.push(i)
+    }
+    // Deterministic insertion sort: ascending tilt_a, then front (-Y, 0), right (+X, 90), left (-X, -90), back (+Y, 180)
+    for i in 1..idxs.len() {
+        let key_idx = idxs[i]
+        let key_a = groups[key_idx].tilt_a_deg
+        let key_c = groups[key_idx].rotate_c_deg
+        let j: u64 = i
+        while j > 0 {
+            let prev_idx = idxs[j - 1]
+            let pa = groups[prev_idx].tilt_a_deg
+            let pc = groups[prev_idx].rotate_c_deg
+            let swap = if (pa - key_a).abs() > 0.5 {
+                pa > key_a
+            } else {
+                pc > key_c
+            }
+            if !swap { break }
+            idxs[j] = idxs[j - 1]
+            j -= 1
+        }
+        idxs[j] = key_idx
+    }
+    idxs
+}
+
+priv fn compute_wp_origin(g: WorkPlaneGroup) -> d2cnc_brep_core.geom.Pt3 {
+    let sum_u = 0.0
+    let sum_v = 0.0
+    let max_w = std.f64.NEG_INFINITY
+    let count: u64 = 0
+
+    for h in g.holes {
+        let pu = h.entry_datum.to_vec().dot(g.u_dir)
+        let pv = h.entry_datum.to_vec().dot(g.v_dir)
+        let pw = h.entry_datum.to_vec().dot(g.w_dir)
+        sum_u += pu
+        sum_v += pv
+        if pw > max_w { max_w = pw }
+        count += 1
+    }
+    for p in g.pockets {
+        let pu = p.anchor_datum.to_vec().dot(g.u_dir)
+        let pv = p.anchor_datum.to_vec().dot(g.v_dir)
+        let pw = p.anchor_datum.to_vec().dot(g.w_dir)
+        sum_u += pu
+        sum_v += pv
+        if pw > max_w { max_w = pw }
+        count += 1
+    }
+    if count == 0 || !max_w.is_finite() {
+        return d2cnc_brep_core.geom.Pt3.origin()
+    }
+    let avg_u = sum_u / count.to_f64()
+    let avg_v = sum_v / count.to_f64()
+    let pos = g.u_dir.scale(avg_u).add(g.v_dir.scale(avg_v)).add(g.w_dir.scale(max_w))
+    d2cnc_brep_core.geom.Pt3.from_vec(pos)
+}
+
+// ---------------------------------------------------------------------------
+// Main Pure-Blood ClearNC v1 `mill_5axis` Renderer
+// ---------------------------------------------------------------------------
+
+/// Renders a 3+2 indexed `mill_5axis` ClearNC v1 program from `plan` and `model`
+/// in a single `G54` `dovetail_block` / `dovetail_vise` setup with `trunnion_ac`
+/// kinematics and quantized `work_plane` steps for side and angled features.
+pub fn render_mill5_clearnc(
+    plan: d2cnc_milling_cam.types.MillingPlan,
+    model: d2cnc_mfg_model.model.MfgPartModel,
+    material_name: str,
+    controller_id: str,
+) -> str {
+    let part_label = if plan.part_name.trim().is_empty() { "part_5axis" } else { plan.part_name.trim() }
+    let mat_label = if material_name.trim().is_empty() { "6061-T6" } else { material_name.trim() }
+    let ctrl_label = if controller_id.trim().is_empty() { "fanuc_5axis" } else { controller_id.trim() }
+
+    // 1. Datum coordinate convention (`mill_op1_workpiece`): X/Y centered, part top at Z=0
+    let bbox = model.tier0.bbox
+    let ext = bbox.extents()
+    let cx = 0.5 * (bbox.min.x + bbox.max.x)
+    let cy = 0.5 * (bbox.min.y + bbox.max.y)
+    let z_top_world = bbox.max.z
+
+    let part_dx = std.f64.max(ext.x, 1.0)
+    let part_dy = std.f64.max(ext.y, 1.0)
+    let part_h = std.f64.max(ext.z, 1.0)
+
+    // Match dovetail stock XY to the finished part envelope so every side hole/pocket
+    // entry point lies directly on the stock outer surface (zero buried entry gap).
+    let sx = part_dx
+    let sy = part_dy
+    let top_allow = 0.0
+    let dt_h = if part_h < 25.0 { 8.0 } else { 10.0 }
+    let sz_total = part_h + top_allow + dt_h
+    let vise_top_z = -(part_h + top_allow)
+    let clear_sphere = std.f64.max(std.f64.hypot(sx, sy) * 0.75 + sz_total, 130.0)
+
+    let crib_default = d2cnc_toolcat.cribs.default_vmc_24_crib()
+    let crib_m80 = d2cnc_toolcat.cribs.m80_physical_shop_crib()
+    let std_cat_opt: Option<d2cnc_toolcat.catalog.ToolCatalog> = .None
+
+    let tools: Vec<Mill5ToolEntry> = []
+    let contour_sigs: Vec<str> = []
+    let contour_names: Vec<str> = []
+    let contour_decls: Vec<str> = []
+
+    // 2. Collect top (+Z) ops from plan.setups[0], skipping FaceMill & OuterProfile
+    let top_op_steps: Vec<str> = []
+    let min_top_drill_dia: f64 = 1000.0
+    if !plan.setups.is_empty() && plan.setups[0].access_dir.z >= 0.0 {
+        let st = plan.setups[0]
+        // Pass 1: register top tools & find min drill dia for safe spot depth
+        let top_tool_names: Vec<str> = []
+        for op in st.ops {
+            match op.kind {
+                .FaceMill | .OuterProfile => {
+                    top_tool_names.push("")
+                    continue
+                }
+                .Drill | .PeckDrill => {
+                    if op.tool_diameter_mm > 0.0 && op.tool_diameter_mm < min_top_drill_dia {
+                        min_top_drill_dia = op.tool_diameter_mm
+                    }
+                }
+                _ => {}
+            }
+            let (prefix, tag) = op_kind_to_tool_tag(op.kind)
+            let depth = std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), 0.5)
+            let fl_cnt: u32 = 3u32
+            let dia = std.f64.max(op.tool_diameter_mm, 0.5)
+            let sl_opt = lookup_crib_tool(crib_default, op.tool_id)
+            if sl_opt.is_none() {
+                sl_opt = lookup_crib_tool(crib_m80, op.tool_id)
+            }
+            if sl_opt is .Some(sl) {
+                dia = std.f64.max(sl.spec.diameter_mm, 0.5)
+                if sl.spec.flutes > 0u8 { fl_cnt = sl.spec.flutes.to_u32() }
+            } else {
+                if std_cat_opt.is_none() {
+                    std_cat_opt = .Some(d2cnc_toolcat.catalog.standard_vmc_catalog())
+                }
+                if std_cat_opt is .Some(cat) {
+                    if cat.find_by_id(op.tool_id) is .Some(sp) {
+                        dia = std.f64.max(sp.diameter_mm, 0.5)
+                        if sp.flutes > 0u8 { fl_cnt = sp.flutes.to_u32() }
+                    }
+                }
+            }
+            let t_key = "${tag}:${fmt_num(dia)}"
+            let t_name = register_tool(mut tools, t_key, prefix, tag, dia, fl_cnt, depth)
+            top_tool_names.push(t_name)
+        }
+
+        // Pass 2: emit top operations cleanly above vise_top_z
+        let has_pocket_finish = false
+        for op in st.ops {
+            if op.kind == .PocketFinish {
+                has_pocket_finish = true
+            }
+        }
+        let max_safe_top_z_bot = vise_top_z + 2.0
+        for oi in 0..st.ops.len() {
+            let op = st.ops[oi]
+            let t_name = top_tool_names[oi]
+            if t_name.is_empty() {
+                continue
+            }
+            let z_top = std.f64.min(op.z_top_mm, 0.0)
+            let raw_bot = if op.z_bottom_mm < z_top { op.z_bottom_mm } else { z_top - 0.1 }
+            let z_bot = std.f64.max(raw_bot, max_safe_top_z_bot)
+            if z_bot >= z_top - 0.05 {
+                continue
+            }
+            let depth = std.f64.max(z_top - z_bot, 0.1)
+            let sd = std.f64.clamp(std.f64.max(op.stepdown_mm, 0.1), 0.1, depth)
+            let so_pct = step_over_pct(op.stepover_mm, op.tool_diameter_mm)
+            let rpm_s = fmt_int_num(std.f64.max(op.rpm, 100.0))
+            let feed_s = fmt_int_num(std.f64.max(op.feed_mm_min, 10.0))
+
+            let primary_contour = ""
+            let needs_c = match op.kind {
+                .LevelRough | .PocketRough | .PocketFinish | .SlotMill | .Chamfer => true
+                _ => false
+            }
+            if needs_c {
+                if !op.contours.is_empty() && op.contours[0].points.len() >= 3 {
+                    let c = op.contours[0]
+                    let sig = contour_signature(c)
+                    primary_contour = match find_str_index(contour_sigs.view_of(), sig) {
+                        .Some(cidx) => contour_names[cidx].clone()
+                        .None => {
+                            let c_name = "top_c_${contour_sigs.len() + 1}"
+                            contour_sigs.push(sig)
+                            contour_names.push(c_name.clone())
+                            contour_decls.push(
+                                "contour ${c_name} {\n  polygon points: ${render_polygon_points(c.points.view_of())}\n}\n"
+                            )
+                            c_name
+                        }
+                    }
+                } else {
+                    continue
+                }
+            }
+
+            let op_s = ""
+            match op.kind {
+                .LevelRough | .PocketRough | .SlotMill => {
+                    op_s.push("    pocket {\n")
+                    op_s.push("      tool:      ${t_name}\n")
+                    op_s.push("      boundary:  ${primary_contour}\n")
+                    op_s.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    op_s.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                    op_s.push("      step_down: ${fmt_num(sd)}mm\n")
+                    op_s.push("      step_over: ${fmt_int_num(so_pct)}%\n")
+                    op_s.push("      entry:     helix\n")
+                    if op.kind == .PocketRough && has_pocket_finish {
+                        op_s.push("      leave_wall: 0.2mm\n")
+                    }
+                    op_s.push("      speed:     ${rpm_s} rpm\n")
+                    op_s.push("      feed:      ${feed_s} mm/min\n")
+                    op_s.push("      coolant:   flood\n")
+                    op_s.push("    }\n")
+                }
+                .PocketFinish => {
+                    op_s.push("    profile_inside {\n")
+                    op_s.push("      tool:      ${t_name}\n")
+                    op_s.push("      contour:   ${primary_contour}\n")
+                    op_s.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    op_s.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                    op_s.push("      step_down: ${fmt_num(sd)}mm\n")
+                    op_s.push("      comp_mode: cam\n")
+                    op_s.push("      speed:     ${rpm_s} rpm\n")
+                    op_s.push("      feed:      ${feed_s} mm/min\n")
+                    op_s.push("      coolant:   flood\n")
+                    op_s.push("    }\n")
+                }
+                .SpotDrill => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let spot_depth = if min_top_drill_dia < 500.0 {
+                        std.f64.min(depth, std.f64.clamp(min_top_drill_dia * 0.35, 0.4, 2.5))
+                    } else {
+                        std.f64.min(depth, 2.5)
+                    }
+                    op_s.push("    spot_drill {\n")
+                    op_s.push("      tool:    ${t_name}\n")
+                    op_s.push("      at:      ${pts_s}\n")
+                    op_s.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    op_s.push("      depth:   ${fmt_num(spot_depth)}mm\n")
+                    op_s.push("      speed:   ${rpm_s} rpm\n")
+                    op_s.push("      feed:    ${feed_s} mm/min\n")
+                    op_s.push("      coolant: flood\n")
+                    op_s.push("    }\n")
+                }
+                .Drill => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    op_s.push("    drill {\n")
+                    op_s.push("      tool:    ${t_name}\n")
+                    op_s.push("      at:      ${pts_s}\n")
+                    op_s.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    op_s.push("      depth:   ${fmt_num(depth)}mm\n")
+                    op_s.push("      speed:   ${rpm_s} rpm\n")
+                    op_s.push("      feed:    ${feed_s} mm/min\n")
+                    op_s.push("      coolant: flood\n")
+                    op_s.push("    }\n")
+                }
+                .PeckDrill => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let peck = std.f64.clamp(op.stepdown_mm, 1.0, std.f64.max(op.tool_diameter_mm * 1.5, 2.0))
+                    op_s.push("    drill {\n")
+                    op_s.push("      tool:    ${t_name}\n")
+                    op_s.push("      at:      ${pts_s}\n")
+                    op_s.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    op_s.push("      depth:   ${fmt_num(depth)}mm\n")
+                    op_s.push("      peck:    ${fmt_num(peck)}mm\n")
+                    op_s.push("      speed:   ${rpm_s} rpm\n")
+                    op_s.push("      feed:    ${feed_s} mm/min\n")
+                    op_s.push("      coolant: flood\n")
+                    op_s.push("    }\n")
+                }
+                .HelicalBore => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let target_dia = std.f64.max(op.hole_diameter_mm, op.tool_diameter_mm + 0.5)
+                    let step_d = std.f64.clamp(op.stepdown_mm, 0.25, std.f64.max(op.tool_diameter_mm * 0.5, 0.5))
+                    op_s.push("    circle_mill {\n")
+                    op_s.push("      tool:      ${t_name}\n")
+                    op_s.push("      at:        ${pts_s}\n")
+                    op_s.push("      dia:       ${fmt_num(target_dia)}mm\n")
+                    op_s.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    op_s.push("      depth:     ${fmt_num(depth)}mm\n")
+                    op_s.push("      step_down: ${fmt_num(step_d)}mm\n")
+                    op_s.push("      comp_mode: cam\n")
+                    op_s.push("      speed:     ${rpm_s} rpm\n")
+                    op_s.push("      feed:      ${feed_s} mm/min\n")
+                    op_s.push("      coolant:   flood\n")
+                    op_s.push("    }\n")
+                }
+                .Chamfer => {
+                    op_s.push("    edge_break {\n")
+                    op_s.push("      tool:    ${t_name}\n")
+                    op_s.push("      contour: ${primary_contour}\n")
+                    op_s.push("      side:    inside\n")
+                    op_s.push("      z_face:  ${fmt_num(z_top)}mm\n")
+                    op_s.push("      size:    0.5mm\n")
+                    op_s.push("      speed:   ${rpm_s} rpm\n")
+                    op_s.push("      feed:    ${feed_s} mm/min\n")
+                    op_s.push("      coolant: flood\n")
+                    op_s.push("    }\n")
+                }
+                .Countersink => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let h_dia = std.f64.max(op.hole_diameter_mm, 0.5)
+                    let cs_dia = if op.hole_secondary_dia_mm > h_dia + 0.3 {
+                        op.hole_secondary_dia_mm
+                    } else {
+                        h_dia + 1.0
+                    }
+                    op_s.push("    countersink {\n")
+                    op_s.push("      tool:     ${t_name}\n")
+                    op_s.push("      at:       ${pts_s}\n")
+                    op_s.push("      z_top:    ${fmt_num(z_top)}mm\n")
+                    op_s.push("      dia:      ${fmt_num(cs_dia)}mm\n")
+                    op_s.push("      hole_dia: ${fmt_num(h_dia)}mm\n")
+                    op_s.push("      speed:    ${rpm_s} rpm\n")
+                    op_s.push("      feed:     ${feed_s} mm/min\n")
+                    op_s.push("      coolant:  flood\n")
+                    op_s.push("    }\n")
+                }
+                .Counterbore => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let cb_dia = std.f64.max(
+                        if op.hole_secondary_dia_mm > 0.0 { op.hole_secondary_dia_mm } else { op.hole_diameter_mm },
+                        op.tool_diameter_mm + 0.5,
+                    )
+                    let step_d = std.f64.clamp(op.stepdown_mm, 0.25, std.f64.max(op.tool_diameter_mm * 0.5, 0.5))
+                    op_s.push("    circle_mill {\n")
+                    op_s.push("      tool:      ${t_name}\n")
+                    op_s.push("      at:        ${pts_s}\n")
+                    op_s.push("      dia:       ${fmt_num(cb_dia)}mm\n")
+                    op_s.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    op_s.push("      depth:     ${fmt_num(depth)}mm\n")
+                    op_s.push("      step_down: ${fmt_num(step_d)}mm\n")
+                    op_s.push("      comp_mode: cam\n")
+                    op_s.push("      speed:     ${rpm_s} rpm\n")
+                    op_s.push("      feed:      ${feed_s} mm/min\n")
+                    op_s.push("      coolant:   flood\n")
+                    op_s.push("    }\n")
+                }
+                _ => {}
+            }
+            if !op_s.is_empty() {
+                top_op_steps.push(op_s)
+            }
+        }
+    }
+
+    // 3. Collect & quantize side/angled holes and pockets into trunnion_ac work_plane groups
+    let wp_groups: Vec<WorkPlaneGroup> = []
+    let spot_tool_name = ""
+
+    for h in model.holes {
+        let dia = std.f64.max(h.diameter_mm, 0.5)
+        let tool_rad = dia * 0.5
+        let selected: Option<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)> = if h.kind == .Through {
+            choose_through_hole_side(h.entry_point, h.exit_point, h.axis_dir)
+        } else {
+            match h.axis_dir.neg().normalize() {
+                .Ok(out_n) => .Some((h.entry_point, out_n))
+                .Err(_) => .None
+            }
+        }
+        let .Some((entry_w, out_n)) = selected else { continue }
+        if out_n.z.abs() >= SIDE_NORMAL_MAX_ABS_Z || out_n.z < SIDE_FEATURE_MIN_Z {
+            continue
+        }
+        let .Some((tilt_a, rot_c)) = normal_to_ac_deg(out_n) else { continue }
+        if tilt_a > MAX_TRUNNION_TILT_DEG {
+            continue
+        }
+        let entry_d = world_to_datum_pt3(entry_w, cx, cy, z_top_world)
+        // Keep entry point safely above dovetail vise top so tool + flute never collide with jaws
+        if entry_d.z <= vise_top_z + tool_rad + 4.0 {
+            continue
+        }
+        let depth = std.f64.clamp(h.depth_mm, 1.0, std.f64.max(dia * 8.0, 2.0))
+        // Prevent downward-angled drills from punching into the vise
+        let end_z = entry_d.z - out_n.z * depth
+        if end_z < vise_top_z + 2.0 && out_n.z > 0.05 {
+            let safe_d = (entry_d.z - (vise_top_z + 2.0)) / out_n.z
+            if safe_d < 1.0 {
+                continue
+            }
+            depth = std.f64.min(depth, safe_d)
+        }
+        let gi = find_or_add_wp_group(mut wp_groups, tilt_a, rot_c)
+        wp_groups[gi].holes.push(IndexedHole {
+            entry_datum: entry_d,
+            out_normal: out_n,
+            dia_mm: dia,
+            depth_mm: depth,
+            tilt_a_deg: wp_groups[gi].tilt_a_deg,
+            rotate_c_deg: wp_groups[gi].rotate_c_deg,
+            is_through: h.kind == .Through,
+        })
+    }
+
+    let snap = model.tier0.brep.snap
+    for p in model.pockets {
+        let .Ok(out_n) = p.normal.normalize() else { continue }
+        if out_n.z.abs() >= SIDE_NORMAL_MAX_ABS_Z || out_n.z < SIDE_FEATURE_MIN_Z {
+            continue
+        }
+        let .Some((tilt_a, rot_c)) = normal_to_ac_deg(out_n) else { continue }
+        if tilt_a > MAX_TRUNNION_TILT_DEG {
+            continue
+        }
+        let f_idx = p.floor_face.idx.to_u64()
+        let wpts = extract_face_outer_world_pts(snap, f_idx)
+        if wpts.len() < 3 {
+            continue
+        }
+        // Compute centroid of floor points in datum coords and shift to top opening face along +out_n
+        let sum_x = 0.0
+        let sum_y = 0.0
+        let sum_z = 0.0
+        let min_datum_z = std.f64.INFINITY
+        for wp in wpts {
+            let dp = world_to_datum_pt3(wp, cx, cy, z_top_world)
+            sum_x += dp.x
+            sum_y += dp.y
+            sum_z += dp.z
+            if dp.z < min_datum_z { min_datum_z = dp.z }
+        }
+        let nf = wpts.len().to_f64()
+        let floor_c = d2cnc_brep_core.geom.Pt3.new(sum_x / nf, sum_y / nf, sum_z / nf)
+        let depth = std.f64.max(p.depth_mm, 0.5)
+        let opening_c = floor_c.add_vec(out_n.scale(depth))
+        let part_center_d = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -part_h * 0.5)
+        let half_ext_n = 0.5 * (out_n.x.abs() * part_dx + out_n.y.abs() * part_dy + out_n.z.abs() * part_h)
+        let opening_proj = opening_c.sub_pt(part_center_d).dot(out_n)
+        if opening_proj < half_ext_n - 2.0 {
+            continue
+        }
+        if min_datum_z <= vise_top_z + 5.5 {
+            continue
+        }
+        let gi = find_or_add_wp_group(mut wp_groups, tilt_a, rot_c)
+        wp_groups[gi].pockets.push(IndexedPocket {
+            floor_face_idx: f_idx,
+            out_normal: out_n,
+            depth_mm: depth,
+            floor_area_mm2: p.floor_area_mm2,
+            min_corner_r_mm: p.min_corner_radius_mm,
+            tilt_a_deg: wp_groups[gi].tilt_a_deg,
+            rotate_c_deg: wp_groups[gi].rotate_c_deg,
+            world_pts: wpts,
+            anchor_datum: opening_c,
+        })
+    }
+
+    // 4. Compute origins, register side tools & contours, build work_plane step bodies
+    let sorted_idxs = sort_wp_group_indices(wp_groups.view_of())
+    let wp_steps: Vec<str> = []
+    let wp_counter: u64 = 0
+
+    for si in 0..sorted_idxs.len() {
+        let gi = sorted_idxs[si]
+        if wp_groups[gi].holes.is_empty() && wp_groups[gi].pockets.is_empty() {
+            continue
+        }
+        wp_counter += 1
+        let origin = compute_wp_origin(wp_groups[gi])
+        wp_groups[gi].origin = origin
+        let u_dir = wp_groups[gi].u_dir
+        let v_dir = wp_groups[gi].v_dir
+        let w_dir = wp_groups[gi].w_dir
+        let tilt_a = wp_groups[gi].tilt_a_deg
+        let rot_c = wp_groups[gi].rotate_c_deg
+
+        let local_pockets: Vec<LocalPocketOp> = []
+        for pi in 0..wp_groups[gi].pockets.len() {
+            let pk = wp_groups[gi].pockets[pi]
+            let proj_raw: Vec<d2cnc_brep_core.geom.Pt2> = []
+            let min_u = std.f64.INFINITY
+            let max_u = std.f64.NEG_INFINITY
+            let min_v = std.f64.INFINITY
+            let max_v = std.f64.NEG_INFINITY
+            let floor_lw = 0.0
+            for wp in pk.world_pts {
+                let dp = world_to_datum_pt3(wp, cx, cy, z_top_world)
+                let lp = datum_to_local_pt3(dp, origin, u_dir, v_dir, w_dir)
+                proj_raw.push(d2cnc_brep_core.geom.Pt2.new(lp.x, lp.y))
+                if lp.x < min_u { min_u = lp.x }
+                if lp.x > max_u { max_u = lp.x }
+                if lp.y < min_v { min_v = lp.y }
+                if lp.y > max_v { max_v = lp.y }
+                floor_lw += lp.z
+            }
+            let clean_pts = dedup_closed_pts2(proj_raw.view_of(), CONTOUR_DEDUP_TOL_MM)
+            if clean_pts.len() < 3 {
+                continue
+            }
+            floor_lw = floor_lw / pk.world_pts.len().to_f64()
+            let lz_top = floor_lw + pk.depth_mm
+            if lz_top.abs() < 0.05 { lz_top = 0.0 }
+            let lz_bot = floor_lw
+            if lz_bot >= lz_top - 0.1 {
+                lz_bot = lz_top - std.f64.max(pk.depth_mm, 0.5)
+            }
+            let span_min = std.f64.min(max_u - min_u, max_v - min_v)
+            let em_dia = pick_pocket_end_mill_dia(pk.min_corner_r_mm, span_min)
+            let em_key = "flat_end_mill:${fmt_num(em_dia)}"
+            let em_name = register_tool(mut tools, em_key, "em", "flat_end_mill", em_dia, 3u32, pk.depth_mm)
+            let (rpm, feed) = pocket_speed_feed(mat_label, em_dia)
+            let sd = std.f64.clamp(em_dia * 0.45, 0.5, std.f64.max(lz_top - lz_bot, 0.5))
+
+            let c_name = "wp_pocket_${contour_decls.len() + 1}"
+            contour_sigs.push("wp:${c_name}")
+            contour_names.push(c_name.clone())
+            contour_decls.push(
+                "contour ${c_name} {\n  polygon points: ${render_polygon_points(clean_pts.view_of())}\n}\n"
+            )
+            local_pockets.push(LocalPocketOp {
+                contour_name: c_name,
+                tool_name: em_name,
+                tool_dia_mm: em_dia,
+                z_top: lz_top,
+                z_bottom: lz_bot,
+                step_down: sd,
+                rpm,
+                feed,
+            })
+        }
+
+        // Group local holes by (dia, z_top)
+        let local_holes: Vec<LocalHoleGroup> = []
+        for hi in 0..wp_groups[gi].holes.len() {
+            let h = wp_groups[gi].holes[hi]
+            let lp = datum_to_local_pt3(h.entry_datum, origin, u_dir, v_dir, w_dir)
+            let lz_top = if lp.z.abs() < 0.05 { 0.0 } else { lp.z }
+            let d_key = "twist_drill:${fmt_num(h.dia_mm)}"
+            let d_name = register_tool(mut tools, d_key, "d", "twist_drill", h.dia_mm, 2u32, h.depth_mm)
+            let pt2 = d2cnc_brep_core.geom.Pt2.new(lp.x, lp.y)
+            let matched: Option<u64> = .None
+            for lhi in 0..local_holes.len() {
+                if (local_holes[lhi].dia_mm - h.dia_mm).abs() <= HOLE_DIA_TOL_MM
+                    && (local_holes[lhi].z_top - lz_top).abs() <= Z_TOP_GROUP_TOL_MM
+                {
+                    matched = .Some(lhi)
+                    break
+                }
+            }
+            if matched is .Some(lhi) {
+                local_holes[lhi].pts.push(pt2)
+                if h.depth_mm > local_holes[lhi].depth_mm {
+                    local_holes[lhi].depth_mm = h.depth_mm
+                }
+            } else {
+                local_holes.push(LocalHoleGroup {
+                    tool_name: d_name,
+                    dia_mm: h.dia_mm,
+                    z_top: lz_top,
+                    depth_mm: h.depth_mm,
+                    pts: [pt2],
+                })
+            }
+        }
+
+        if local_pockets.is_empty() && local_holes.is_empty() {
+            continue
+        }
+
+        // Register shared spot drill if any hole group is deep enough
+        let needs_spot = false
+        for lhg in local_holes {
+            if lhg.depth_mm >= 1.5 {
+                needs_spot = true
+            }
+        }
+        if needs_spot && spot_tool_name.is_empty() {
+            // Reuse any already-registered spot drill (e.g. from top ops) to avoid duplicate tools
+            for te in tools {
+                if te.kind_tag == "spot_drill" {
+                    spot_tool_name = te.dsl_name.clone()
+                    break
+                }
+            }
+            if spot_tool_name.is_empty() {
+                spot_tool_name = register_tool(mut tools, "spot_drill:8", "spot", "spot_drill", 8.0, 2u32, 3.0)
+            }
+        }
+
+        let (step_title, wp_name) = plane_label_for_ac(tilt_a, rot_c, wp_counter)
+        let sb = "\n  step \"${escape_cnc_str(step_title)}\" {\n"
+        sb.push("    work_plane \"${escape_cnc_str(wp_name)}\" (tilt_a: ${fmt_num(tilt_a)}deg, rotate_c: ${fmt_num(rot_c)}deg, origin: (${fmt_num(origin.x)}mm, ${fmt_num(origin.y)}mm, ${fmt_num(origin.z)}mm)) {\n")
+
+        for lp in local_pockets {
+            sb.push("      pocket {\n")
+            sb.push("        tool:      ${lp.tool_name}\n")
+            sb.push("        boundary:  ${lp.contour_name}\n")
+            sb.push("        z_top:     ${fmt_num(lp.z_top)}mm\n")
+            sb.push("        z_bottom:  ${fmt_num(lp.z_bottom)}mm\n")
+            sb.push("        step_down: ${fmt_num(lp.step_down)}mm\n")
+            sb.push("        entry:     helix\n")
+            sb.push("        speed:     ${fmt_int_num(lp.rpm)} rpm\n")
+            sb.push("        feed:      ${fmt_int_num(lp.feed)} mm/min\n")
+            sb.push("        coolant:   flood\n")
+            sb.push("      }\n")
+        }
+
+        for lhg in local_holes {
+            let pts_s = render_polygon_points(lhg.pts.view_of())
+            let (rpm, feed) = drill_speed_feed(mat_label, lhg.dia_mm)
+            if lhg.depth_mm >= 1.5 && !spot_tool_name.is_empty() {
+                let spot_d = std.f64.clamp(lhg.dia_mm * 0.35, 0.5, 2.5)
+                let (srpm, sfeed) = drill_speed_feed(mat_label, 8.0)
+                sb.push("      spot_drill { tool: ${spot_tool_name}, at: ${pts_s}, z_top: ${fmt_num(lhg.z_top)}mm, depth: ${fmt_num(spot_d)}mm, speed: ${fmt_int_num(srpm)} rpm, feed: ${fmt_int_num(sfeed)} mm/min, coolant: flood }\n")
+            }
+            sb.push("      drill { tool: ${lhg.tool_name}, at: ${pts_s}, z_top: ${fmt_num(lhg.z_top)}mm, depth: ${fmt_num(lhg.depth_mm)}mm")
+            if lhg.depth_mm > lhg.dia_mm * 2.5 {
+                let peck = std.f64.clamp(lhg.dia_mm * 0.8, 1.5, 6.0)
+                sb.push(", peck: ${fmt_num(peck)}mm")
+            }
+            sb.push(", speed: ${fmt_int_num(rpm)} rpm, feed: ${fmt_int_num(feed)} mm/min, coolant: flood }\n")
+        }
+
+        sb.push("    }\n")
+        sb.push("  }\n")
+        wp_steps.push(sb)
+    }
+
+    // 5. Emit complete ClearNC v1 `mill_5axis` program
+    let out = "clearnc v1\n"
+    out.push("// Generated by Design2CNC Blood 3+2 Indexed (controller: ${escape_cnc_str(ctrl_label)})\n\n")
+    out.push("program \"${escape_cnc_str(part_label)}\" {\n")
+    out.push("  flavor:   mill_5axis\n")
+    out.push("  units:    metric\n")
+    out.push("  material: \"${escape_cnc_str(mat_label)}\"\n")
+    out.push("  author:   design2cnc_blood\n")
+    out.push("}\n\n")
+
+    out.push("machine {\n")
+    out.push("  kinematics:           trunnion_ac\n")
+    out.push("  a_limits:             -120deg..120deg\n")
+    out.push("  b_limits:             -30deg..30deg\n")
+    out.push("  c_limits:             -360deg..360deg\n")
+    out.push("  clearance_sphere_rad: ${fmt_num(clear_sphere)}mm\n")
+    out.push("}\n\n")
+
+    out.push("stock {\n")
+    out.push("  form:            dovetail_block\n")
+    out.push("  size:            (${fmt_num(sx)}mm, ${fmt_num(sy)}mm, ${fmt_num(sz_total)}mm)\n")
+    out.push("  dovetail_height: ${fmt_num(dt_h)}mm\n")
+    out.push("  dovetail_angle:  45deg\n")
+    out.push("}\n")
+
+    if !tools.is_empty() {
+        out.push("\ntools {\n")
+        for t in tools {
+            out.push(render_tool_decl(t))
+        }
+        out.push("}\n")
+    }
+
+    if !contour_decls.is_empty() {
+        out.push("\n")
+        for i in 0..contour_decls.len() {
+            out.push(contour_decls[i])
+            if i + 1 < contour_decls.len() {
+                out.push("\n")
+            }
+        }
+    }
+
+    let datum_code = if !plan.setups.is_empty() && !plan.setups[0].datum_code.trim().is_empty() {
+        plan.setups[0].datum_code.trim()
+    } else {
+        "G54"
+    }
+
+    out.push("\nsetup \"Single Setup — 3+2 Indexed (${escape_cnc_str(datum_code)})\" (axis: +Z) {\n")
+    out.push("  workholding {\n")
+    out.push("    type:       dovetail_vise\n")
+    out.push("    grip_z:     ${fmt_num(vise_top_z)}mm\n")
+    out.push("    vise_top_z: ${fmt_num(vise_top_z)}mm\n")
+    out.push("  }\n")
+    out.push("  datum {\n")
+    out.push("    work_offset: \"${escape_cnc_str(datum_code)}\"\n")
+    out.push("    x_zero:      stock_center\n")
+    out.push("    y_zero:      stock_center\n")
+    out.push("    z_zero:      stock_top\n")
+    out.push("  }\n")
+    out.push("  safety {\n")
+    out.push("    retract_z:            30mm\n")
+    out.push("    clearance_z:          2mm\n")
+    out.push("    clearance_sphere_rad: ${fmt_num(clear_sphere)}mm\n")
+    out.push("    cut_direction:        climb\n")
+    out.push("  }\n")
+
+    if !top_op_steps.is_empty() {
+        out.push("\n  step \"Top Face (+Z): Primary Features\" {\n")
+        for s in top_op_steps {
+            out.push(s)
+        }
+        out.push("  }\n")
+    }
+
+    for ws in wp_steps {
+        out.push(ws)
+    }
+
+    out.push("}\n")
+    out
+}
