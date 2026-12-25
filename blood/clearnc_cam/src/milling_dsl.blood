@@ -331,7 +331,11 @@ pub fn render_milling_clearnc(
         let min_drill_dia: f64 = 1000.0
         let has_pocket_finish = false
         for op in st.ops {
-            if op.z_bottom_mm < min_cut_z {
+            let is_perimeter_op = match op.kind {
+                .OuterProfile | .LevelRough => true
+                _ => false
+            }
+            if is_perimeter_op && op.z_bottom_mm < min_cut_z {
                 min_cut_z = op.z_bottom_mm
             }
             if op.kind == .PocketFinish {
@@ -347,7 +351,25 @@ pub fn render_milling_clearnc(
             }
         }
         let grip_z = std.f64.max(st.workholding.grip_height_mm, 3.0)
-        let jaw_top_z = -(std.f64.max(std.f64.max(part_h - grip_z * 0.5, grip_z), -min_cut_z + 1.0))
+        let jaw_top_z = if is_flip {
+            let safe_jaw_top = -(-min_cut_z + 2.0)
+            let j = std.f64.min(-4.0, safe_jaw_top)
+            let min_jaw_top = -(part_h - 4.0)
+            if j < min_jaw_top {
+                min_jaw_top
+            } else {
+                j
+            }
+        } else {
+            let raw_j = -(std.f64.max(part_h - grip_z * 0.5, -min_cut_z + 1.5))
+            let deepest_allowed = -(sz - plan.stock.top_allowance_mm - 3.0)
+            std.f64.max(raw_j, deepest_allowed)
+        }
+        let eff_grip_z = if is_flip {
+            std.f64.max(part_h + jaw_top_z, 4.0)
+        } else {
+            grip_z
+        }
         let retract_z = std.f64.max(st.workholding.z_clearance_mm + 12.0, 25.0)
         let clearance_z = std.f64.max(std.f64.min(st.workholding.z_clearance_mm, 5.0), 2.0)
 
@@ -360,27 +382,29 @@ pub fn render_milling_clearnc(
             }
             .SoftJaws => {
                 if is_flip {
-                    out.push("    type:       vise\n")
-                    out.push("    from_setup: 1\n")
-                    out.push("    flip:       \"180deg_about_x\"\n")
-                    out.push("    grip_z:     ${fmt_num(grip_z)}mm\n")
-                    out.push("    jaw_top_z:  ${fmt_num(jaw_top_z)}mm\n")
+                    out.push("    type:            vise\n")
+                    out.push("    from_setup:      1\n")
+                    out.push("    flip:            \"180deg_about_x\"\n")
+                    out.push("    parallels_top_z: ${fmt_num(-part_h)}mm\n")
+                    out.push("    grip_z:          ${fmt_num(eff_grip_z)}mm\n")
+                    out.push("    jaw_top_z:       ${fmt_num(jaw_top_z)}mm\n")
                 } else {
                     out.push("    type:      vise\n")
-                    out.push("    grip_z:    ${fmt_num(grip_z)}mm\n")
+                    out.push("    grip_z:    ${fmt_num(eff_grip_z)}mm\n")
                     out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
                 }
             }
             .HardJaws => {
                 if is_flip {
-                    out.push("    type:       vise\n")
-                    out.push("    from_setup: 1\n")
-                    out.push("    flip:       \"180deg_about_x\"\n")
-                    out.push("    grip_z:     ${fmt_num(grip_z)}mm\n")
-                    out.push("    jaw_top_z:  ${fmt_num(jaw_top_z)}mm\n")
+                    out.push("    type:            vise\n")
+                    out.push("    from_setup:      1\n")
+                    out.push("    flip:            \"180deg_about_x\"\n")
+                    out.push("    parallels_top_z: ${fmt_num(-part_h)}mm\n")
+                    out.push("    grip_z:          ${fmt_num(eff_grip_z)}mm\n")
+                    out.push("    jaw_top_z:       ${fmt_num(jaw_top_z)}mm\n")
                 } else {
                     out.push("    type:      vise\n")
-                    out.push("    grip_z:    ${fmt_num(grip_z)}mm\n")
+                    out.push("    grip_z:    ${fmt_num(eff_grip_z)}mm\n")
                     out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
                 }
             }
@@ -389,6 +413,9 @@ pub fn render_milling_clearnc(
 
         out.push("  datum {\n")
         out.push("    work_offset: \"${st.datum_code}\"\n")
+        if is_flip {
+            out.push("    part_thickness: ${fmt_num(part_h)}mm\n")
+        }
         out.push("    x_zero:      stock_center\n")
         out.push("    y_zero:      stock_center\n")
         out.push("    z_zero:      part_top\n")
@@ -555,11 +582,12 @@ pub fn render_milling_clearnc(
                     out.push("    }\n")
                 }
                 .Chamfer => {
-                    out.push("    chamfer {\n")
+                    out.push("    edge_break {\n")
                     out.push("      tool:    ${t_name}\n")
                     out.push("      contour: ${primary_contour}\n")
-                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
-                    out.push("      width:   0.5mm\n")
+                    out.push("      side:    outside\n")
+                    out.push("      z_face:  ${fmt_num(z_top)}mm\n")
+                    out.push("      size:    0.5mm\n")
                     out.push("      speed:   ${rpm_s} rpm\n")
                     out.push("      feed:    ${feed_s} mm/min\n")
                     out.push("      coolant: flood\n")

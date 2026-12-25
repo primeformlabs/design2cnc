@@ -32,6 +32,25 @@ priv fn fmt_num(v: f64) -> str {
     }
 }
 
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let ch_lo = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(ch_lo)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn controller_lathe_max_rpm(ctrl_label: str) -> f64 {
+    let c_lo = ascii_lower(ctrl_label.trim())
+    if c_lo.is_empty() || c_lo.contains("syntec") || c_lo.contains("22ta") || c_lo.contains("0i_tf") || c_lo.contains("0itf") {
+        4000.0
+    } else {
+        4000.0
+    }
+}
+
 priv fn fmt_int_num(v: f64) -> str {
     if v.is_nan() || v.is_infinite() {
         return "0"
@@ -506,10 +525,12 @@ pub fn render_lathe_clearnc(
         } else {
             2.0
         }
+        let ctrl_max_rpm = controller_lathe_max_rpm(ctrl_label)
         let max_rpm_val: f64 = 3000.0
         if !st.ops.is_empty() && st.ops[0].max_rpm > 100.0 {
             max_rpm_val = st.ops[0].max_rpm
         }
+        max_rpm_val = std.f64.min(max_rpm_val, ctrl_max_rpm)
         let active_od_prof = if is_flip { "od_op2" } else { "od_main" }
         let has_part_off = false
         for op in st.ops {
@@ -613,7 +634,10 @@ pub fn render_lathe_clearnc(
                     let raw_depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 2.0)
                     let drill_depth = if raw_depth >= part_len - 0.5 { raw_depth + 3.0 } else { raw_depth }
                     let drill_rpm = d2cnc_milling_math.cutting_data.spindle_rpm(vc, std.f64.max(op.start_dia_mm, 2.0))
-                    let eff_rpm = if drill_rpm > op.max_rpm { op.max_rpm } else { drill_rpm }
+                    let eff_rpm = std.f64.min(
+                        if drill_rpm > op.max_rpm { op.max_rpm } else { drill_rpm },
+                        ctrl_max_rpm,
+                    )
                     out.push("    drill {\n")
                     out.push("      tool:    ${t_name}\n")
                     out.push("      depth:   ${fmt_num(drill_depth)}mm\n")

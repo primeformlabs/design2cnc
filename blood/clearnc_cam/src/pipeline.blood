@@ -2,6 +2,15 @@
 /// Matches ClearNC Studio's `docs/step-provider-abi.md` `StepToNcResult` contract.
 namespace d2cnc_clearnc.pipeline
 
+/// Optional machine profile metadata supplied by ClearNC Studio.
+@derive(Default, Eq, Show, std.Json)
+pub struct MachineProfileReq {
+    pub id: str = ""
+    pub flavor: str = ""
+    pub controller: str = ""
+    pub maximum_spindle_speed_rpm: f64 = 0.0
+}
+
 /// Optional request envelope accepted by `eval_step_to_nc_json` (all fields default cleanly).
 @derive(Default, Eq, Show, std.Json)
 pub struct StepToNcRequest {
@@ -15,6 +24,7 @@ pub struct StepToNcRequest {
     pub use_m80_crib: bool = false
     pub include_cad_mesh: bool = false
     pub mesh_deflection_mm: f64 = 0.0
+    pub machine_profile: Option<MachineProfileReq> = .None
 }
 
 /// Compact classification summary matching ClearNC Studio's `classification_summary` object.
@@ -47,8 +57,10 @@ pub struct CadMeshJson {
     pub positions_f32_b64: str = ""
     pub normals_f32_b64: str = ""
     pub indices_u32_b64: str = ""
+    pub edges_f32_b64: str = ""
     pub vertex_count: u64 = 0
     pub triangle_count: u64 = 0
+    pub edge_segment_count: u64 = 0
     pub bbox_mm: BBoxMmJson = BBoxMmJson {}
     pub dimensions_mm: DimsMmJson = DimsMmJson {}
     pub frame: str = "raw_step"
@@ -187,40 +199,338 @@ priv fn encode_base64(data: [u8]) -> str {
     try { b.to_str()? } catch { std.Malformed { .. } => "base64_utf8_error" }
 }
 
+priv fn clone_face_ranges(
+    src: [d2cnc_tess_core.mesh.TriangleRange],
+) -> Vec<d2cnc_tess_core.mesh.TriangleRange> {
+    let out: Vec<d2cnc_tess_core.mesh.TriangleRange> = Vec.with_capacity(src.len())
+    for r in src {
+        out.push(r)
+    }
+    out
+}
+
+priv fn clone_edge_polylines(
+    src: [d2cnc_tess_core.mesh.EdgePolyline],
+) -> Vec<d2cnc_tess_core.mesh.EdgePolyline> {
+    let out: Vec<d2cnc_tess_core.mesh.EdgePolyline> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let ep = src[i]
+        let vids: Vec<u32> = Vec.with_capacity(ep.vertex_indices.len())
+        for v in ep.vertex_indices {
+            vids.push(v)
+        }
+        let ts: Vec<f64> = Vec.with_capacity(ep.params_t.len())
+        for t in ep.params_t {
+            ts.push(t)
+        }
+        out.push(d2cnc_tess_core.mesh.EdgePolyline {
+            edge_id: ep.edge_id,
+            vertex_indices: vids,
+            params_t: ts,
+        })
+    }
+    out
+}
+
+priv fn transform_mesh_mill_op1(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    bbox: d2cnc_brep_core.geom.BBox3,
+) -> (d2cnc_tess_core.mesh.MeshOutput, d2cnc_brep_core.geom.BBox3) {
+    let cx = 0.5 * (bbox.min.x + bbox.max.x)
+    let cy = 0.5 * (bbox.min.y + bbox.max.y)
+    let z_top = bbox.max.z
+    let pos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
+    let out_bb = d2cnc_brep_core.geom.BBox3.empty()
+    for p in mesh.positions {
+        let tp = d2cnc_brep_core.geom.Pt3.new(p.x - cx, p.y - cy, p.z - z_top)
+        pos.push(tp)
+        out_bb = out_bb.extend_point(tp)
+    }
+    let norms: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(mesh.normals.len())
+    for n in mesh.normals {
+        norms.push(n)
+    }
+    let tris: Vec<d2cnc_tess_core.mesh.MeshTri> = Vec.with_capacity(mesh.triangles.len())
+    for t in mesh.triangles {
+        tris.push(t)
+    }
+    let ranges = clone_face_ranges(mesh.face_triangle_ranges.view_of())
+    let edges = clone_edge_polylines(mesh.edge_polylines.view_of())
+    if out_bb.is_empty() {
+        out_bb = bbox
+    }
+    let tx_mesh = d2cnc_tess_core.mesh.MeshOutput {
+        positions: pos,
+        normals: norms,
+        triangles: tris,
+        tri_face: [],
+        face_triangle_ranges: ranges,
+        edge_polylines: edges,
+    }
+    (tx_mesh, out_bb)
+}
+
+priv fn transform_mesh_lathe_op1(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    front_axis_dir: d2cnc_brep_core.geom.Vec3,
+    s_front_mm: f64,
+    fallback_bbox: d2cnc_brep_core.geom.BBox3,
+) -> (d2cnc_tess_core.mesh.MeshOutput, d2cnc_brep_core.geom.BBox3) {
+    let w_dir = match front_axis_dir.normalize() {
+        .Ok(w) => w
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    let ax = w_dir.x.abs()
+    let ay = w_dir.y.abs()
+    let az = w_dir.z.abs()
+    let hint = if ax <= ay && ax <= az {
+        d2cnc_brep_core.geom.Vec3.unit_x()
+    } else if ay <= az {
+        d2cnc_brep_core.geom.Vec3.unit_y()
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    let u_raw = hint.sub(w_dir.scale(hint.dot(w_dir)))
+    let u_dir = match u_raw.normalize() {
+        .Ok(u) => u
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_x()
+    }
+    let v_dir = match w_dir.cross(u_dir).normalize() {
+        .Ok(v) => v
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_y()
+    }
+
+    let pos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
+    let out_bb = d2cnc_brep_core.geom.BBox3.empty()
+    for p in mesh.positions {
+        let rel = p.sub_pt(axis_origin)
+        let tp = d2cnc_brep_core.geom.Pt3.new(
+            rel.dot(u_dir),
+            rel.dot(v_dir),
+            rel.dot(w_dir) - s_front_mm,
+        )
+        pos.push(tp)
+        out_bb = out_bb.extend_point(tp)
+    }
+    let norms: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(mesh.normals.len())
+    for n in mesh.normals {
+        norms.push(d2cnc_brep_core.geom.Vec3.new(
+            n.dot(u_dir),
+            n.dot(v_dir),
+            n.dot(w_dir),
+        ))
+    }
+    let tris: Vec<d2cnc_tess_core.mesh.MeshTri> = Vec.with_capacity(mesh.triangles.len())
+    for t in mesh.triangles {
+        tris.push(t)
+    }
+    let ranges = clone_face_ranges(mesh.face_triangle_ranges.view_of())
+    let edges = clone_edge_polylines(mesh.edge_polylines.view_of())
+    if out_bb.is_empty() {
+        out_bb = fallback_bbox
+    }
+    let tx_mesh = d2cnc_tess_core.mesh.MeshOutput {
+        positions: pos,
+        normals: norms,
+        triangles: tris,
+        tri_face: [],
+        face_triangle_ranges: ranges,
+        edge_polylines: edges,
+    }
+    (tx_mesh, out_bb)
+}
+
+priv fn find_u32_local(list: [u32], target: u32) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn build_cad_mesh_json(
     mesh: d2cnc_tess_core.mesh.MeshOutput,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
     bbox: d2cnc_brep_core.geom.BBox3,
     frame_name: str,
     coord_conv: str,
 ) -> CadMeshJson {
-    let nv = mesh.positions.len()
-    let nt = mesh.triangles.len()
+    // 1. Emit per-face split vertices with face-local area-weighted normals so flat planes
+    //    stay razor-sharp across 90° B-Rep corners while cylinders/fillets stay silky smooth.
+    let split_pos: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let split_norm: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let split_tris: Vec<d2cnc_tess_core.mesh.MeshTri> = []
+
+    if !mesh.face_triangle_ranges.is_empty() {
+        let total_tris = mesh.triangles.len()
+        let total_pos = mesh.positions.len()
+        for r in mesh.face_triangle_ranges {
+            let t_start = r.start.to_u64()
+            let t_count = r.count.to_u64()
+            if t_count == 0 || t_start + t_count > total_tris {
+                continue
+            }
+            let base_v = split_pos.len().to_u32()
+            let face_orig_vids: Vec<u32> = []
+            let face_acc_n: Vec<d2cnc_brep_core.geom.Vec3> = []
+            let face_local_tris: Vec<d2cnc_tess_core.mesh.MeshTri> = Vec.with_capacity(t_count)
+
+            for ti in t_start..(t_start + t_count) {
+                let t = mesh.triangles[ti]
+                let i0 = t.v0.to_u64()
+                let i1 = t.v1.to_u64()
+                let i2 = t.v2.to_u64()
+                if i0 >= total_pos || i1 >= total_pos || i2 >= total_pos {
+                    continue
+                }
+                let p0 = mesh.positions[i0]
+                let p1 = mesh.positions[i1]
+                let p2 = mesh.positions[i2]
+                let fn_vec = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+
+                let l0: u64 = match find_u32_local(face_orig_vids.view_of(), t.v0) {
+                    .Some(idx) => idx
+                    .None => {
+                        let idx = face_orig_vids.len()
+                        face_orig_vids.push(t.v0)
+                        face_acc_n.push(d2cnc_brep_core.geom.Vec3.zero())
+                        idx
+                    }
+                }
+                let l1: u64 = match find_u32_local(face_orig_vids.view_of(), t.v1) {
+                    .Some(idx) => idx
+                    .None => {
+                        let idx = face_orig_vids.len()
+                        face_orig_vids.push(t.v1)
+                        face_acc_n.push(d2cnc_brep_core.geom.Vec3.zero())
+                        idx
+                    }
+                }
+                let l2: u64 = match find_u32_local(face_orig_vids.view_of(), t.v2) {
+                    .Some(idx) => idx
+                    .None => {
+                        let idx = face_orig_vids.len()
+                        face_orig_vids.push(t.v2)
+                        face_acc_n.push(d2cnc_brep_core.geom.Vec3.zero())
+                        idx
+                    }
+                }
+                face_acc_n[l0] = face_acc_n[l0].add(fn_vec)
+                face_acc_n[l1] = face_acc_n[l1].add(fn_vec)
+                face_acc_n[l2] = face_acc_n[l2].add(fn_vec)
+                face_local_tris.push(d2cnc_tess_core.mesh.MeshTri {
+                    v0: base_v + l0.to_u32(),
+                    v1: base_v + l1.to_u32(),
+                    v2: base_v + l2.to_u32(),
+                })
+            }
+
+            for li in 0..face_orig_vids.len() {
+                let ov = face_orig_vids[li].to_u64()
+                split_pos.push(mesh.positions[ov])
+                let n_unit = match face_acc_n[li].normalize() {
+                    .Ok(u) => u
+                    .Err(_) => {
+                        if ov < mesh.normals.len() {
+                            mesh.normals[ov]
+                        } else {
+                            d2cnc_brep_core.geom.Vec3.unit_z()
+                        }
+                    }
+                }
+                split_norm.push(n_unit)
+            }
+            for lt in face_local_tris {
+                split_tris.push(lt)
+            }
+        }
+    }
+
+    let use_split = !split_pos.is_empty() && !split_tris.is_empty()
+    let nv = if use_split { split_pos.len() } else { mesh.positions.len() }
+    let nt = if use_split { split_tris.len() } else { mesh.triangles.len() }
     let pos_b = std.bytes.Bytes.with_capacity(nv * 12)
-    for p in mesh.positions {
-        push_f32_le(mut pos_b, p.x)
-        push_f32_le(mut pos_b, p.y)
-        push_f32_le(mut pos_b, p.z)
-    }
     let norm_b = std.bytes.Bytes.with_capacity(nv * 12)
-    for n in mesh.normals {
-        push_f32_le(mut norm_b, n.x)
-        push_f32_le(mut norm_b, n.y)
-        push_f32_le(mut norm_b, n.z)
-    }
     let idx_b = std.bytes.Bytes.with_capacity(nt * 12)
-    for t in mesh.triangles {
-        idx_b.push_u32_le(t.v0)
-        idx_b.push_u32_le(t.v1)
-        idx_b.push_u32_le(t.v2)
+
+    if use_split {
+        for p in split_pos {
+            push_f32_le(mut pos_b, p.x)
+            push_f32_le(mut pos_b, p.y)
+            push_f32_le(mut pos_b, p.z)
+        }
+        for n in split_norm {
+            push_f32_le(mut norm_b, n.x)
+            push_f32_le(mut norm_b, n.y)
+            push_f32_le(mut norm_b, n.z)
+        }
+        for t in split_tris {
+            idx_b.push_u32_le(t.v0)
+            idx_b.push_u32_le(t.v1)
+            idx_b.push_u32_le(t.v2)
+        }
+    } else {
+        for p in mesh.positions {
+            push_f32_le(mut pos_b, p.x)
+            push_f32_le(mut pos_b, p.y)
+            push_f32_le(mut pos_b, p.z)
+        }
+        for n in mesh.normals {
+            push_f32_le(mut norm_b, n.x)
+            push_f32_le(mut norm_b, n.y)
+            push_f32_le(mut norm_b, n.z)
+        }
+        for t in mesh.triangles {
+            idx_b.push_u32_le(t.v0)
+            idx_b.push_u32_le(t.v1)
+            idx_b.push_u32_le(t.v2)
+        }
     }
+
+    // 2. Emit crisp B-Rep topological feature edge segments (`edges_f32_b64`, 6 f32 LE per segment)
+    //    skipping interior closed-surface seam edges (single incident face).
+    let edge_b = std.bytes.Bytes.new()
+    let edge_seg_count: u64 = 0
+    let pos_len = mesh.positions.len()
+    for ei in 0..mesh.edge_polylines.len() {
+        let ep = mesh.edge_polylines[ei]
+        if ep.vertex_indices.len() < 2 {
+            continue
+        }
+        let efaces = d2cnc_brep_core.adjacency.edge_faces(adj, ep.edge_id.idx)
+        if efaces.len() < 2 {
+            continue
+        }
+        for k in 0..(ep.vertex_indices.len() - 1) {
+            let v0 = ep.vertex_indices[k].to_u64()
+            let v1 = ep.vertex_indices[k + 1].to_u64()
+            if v0 >= pos_len || v1 >= pos_len || v0 == v1 {
+                continue
+            }
+            let p0 = mesh.positions[v0]
+            let p1 = mesh.positions[v1]
+            push_f32_le(mut edge_b, p0.x)
+            push_f32_le(mut edge_b, p0.y)
+            push_f32_le(mut edge_b, p0.z)
+            push_f32_le(mut edge_b, p1.x)
+            push_f32_le(mut edge_b, p1.y)
+            push_f32_le(mut edge_b, p1.z)
+            edge_seg_count += 1
+        }
+    }
+
     let ext = bbox.extents()
     CadMeshJson {
         format: "indexed_f32_le_b64",
         positions_f32_b64: encode_base64(pos_b.view_of()),
         normals_f32_b64: encode_base64(norm_b.view_of()),
         indices_u32_b64: encode_base64(idx_b.view_of()),
+        edges_f32_b64: encode_base64(edge_b.view_of()),
         vertex_count: nv,
         triangle_count: nt,
+        edge_segment_count: edge_seg_count,
         bbox_mm: BBoxMmJson {
             min: [bbox.min.x, bbox.min.y, bbox.min.z],
             max: [bbox.max.x, bbox.max.y, bbox.max.z],
@@ -300,6 +610,59 @@ priv fn resolve_material(
     }
 }
 
+priv fn resolve_controller(req_ctrl: str, is_lathe: bool) -> str {
+    let c = req_ctrl.trim()
+    let c_lo = ascii_lower(c)
+    if is_lathe {
+        let has_turn = c_lo.contains("turn") || c_lo.contains("lathe")
+        let is_mill_ctrl = !has_turn && (
+            c_lo.contains("m80")
+            || c_lo.contains("mitsubishi")
+            || c_lo.contains("21ma")
+            || c_lo.contains("haas_ngc")
+            || c_lo.contains("brother")
+            || c_lo.contains("vmc")
+            || c_lo.contains("mill")
+        )
+        if c.is_empty() || is_mill_ctrl {
+            "syntec_22ta"
+        } else {
+            c.clone()
+        }
+    } else {
+        let is_lathe_ctrl = c_lo.contains("22ta")
+            || c_lo.contains("0i_tf")
+            || c_lo.contains("0itf")
+            || c_lo.contains("lathe")
+            || c_lo.contains("turn")
+            || c_lo.contains("st_")
+            || c_lo.contains("st10")
+            || c_lo.contains("st20")
+            || c_lo.contains("qt")
+        if c.is_empty() || is_lathe_ctrl {
+            "mitsubishi_m80"
+        } else {
+            c.clone()
+        }
+    }
+}
+
+priv fn resolve_lathe_max_rpm(controller: str, mp_opt: Option<MachineProfileReq>) -> f64 {
+    let c_lo = ascii_lower(controller)
+    let is_syntec_or_22ta = c_lo.contains("syntec") || c_lo.contains("22ta")
+    if mp_opt is .Some(mp) {
+        if ascii_lower(mp.flavor.trim()) == "lathe" && mp.maximum_spindle_speed_rpm >= 500.0 {
+            let capped = std.f64.min(mp.maximum_spindle_speed_rpm, 6000.0)
+            return if is_syntec_or_22ta {
+                std.f64.min(capped, 4000.0)
+            } else {
+                capped
+            }
+        }
+    }
+    4000.0
+}
+
 priv fn select_target_process(
     req: StepToNcRequest,
     classified: d2cnc_classifier.types.ProcessFamily,
@@ -376,13 +739,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
     let target_process = select_target_process(req, rep.family)
     let is_lathe = target_process == "lathe"
     let (mat_family, mat_label) = resolve_material(req.material_family, req.material_grade, is_lathe)
-    let controller = if !req.controller.trim().is_empty() {
-        req.controller.trim()
-    } else if is_lathe {
-        "syntec_22ta"
-    } else {
-        "mitsubishi_m80"
-    }
+    let controller = resolve_controller(req.controller, is_lathe)
 
     // Watertight preview mesh summary via `d2cnc_tess_core`
     let bbox = model.tier0.bbox
@@ -394,7 +751,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
     }
     let mesh_verts: u64 = 0
     let mesh_tris: u64 = 0
-    let cad_mesh_opt: Option<CadMeshJson> = .None
+    let cad_mesh_raw_opt: Option<d2cnc_tess_core.mesh.MeshOutput> = .None
     let warnings: Vec<str> = []
 
     let want_mesh = req.preview_only || req.include_cad_mesh
@@ -403,15 +760,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             mesh_verts = cert.mesh.positions.len()
             mesh_tris = cert.mesh.triangles.len()
             if want_mesh {
-                let conv = if req.preview_only {
-                    "raw_step_mm"
-                } else if is_lathe {
-                    "lathe_op1_spindle_z"
-                } else {
-                    "mill_op1_workpiece"
-                }
-                let frame_name = if req.preview_only { "raw_step" } else { "op1_datum" }
-                cad_mesh_opt = .Some(build_cad_mesh_json(cert.mesh, bbox, frame_name, conv))
+                cad_mesh_raw_opt = .Some(cert.mesh)
             }
         } else {
             warnings.push("preview mesh evaluation skipped")
@@ -421,7 +770,11 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
     }
 
     if req.preview_only {
-        return std.json.encode(StepToNcResponse {
+        let preview_mesh_opt: Option<CadMeshJson> = match cad_mesh_raw_opt {
+            .Some(raw_m) => .Some(build_cad_mesh_json(raw_m, model.tier0.adj, bbox, "raw_step", "raw_step_mm"))
+            .None => .None
+        }
+        std.json.encode(StepToNcResponse {
             ok: true,
             process_family: target_process,
             part_name: part_name.clone(),
@@ -434,21 +787,37 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             estimated_cycle_seconds: 0.0,
             warnings,
             errors: [],
-            cad_mesh: cad_mesh_opt,
+            cad_mesh: preview_mesh_opt,
         })
-    }
-
-    if is_lathe {
+    } else if is_lathe {
+        let lathe_max_rpm = resolve_lathe_max_rpm(controller, req.machine_profile)
         let l_cfg = d2cnc_lathe_cam.types.LathePlanConfig {
             material: mat_family,
             radial_allowance_mm: 1.0,
             face_allowance_mm: 1.0,
-            max_spindle_rpm: if mat_family == .Aluminum { 6000.0 } else { 4000.0 },
+            max_spindle_rpm: lathe_max_rpm,
             tailstock_ld_threshold: 3.5,
         }
         let l_plan = match d2cnc_lathe_cam.planner.plan_lathe_from_model(part_name, model, rep, l_cfg, mut fuel) {
             .Ok(p) => move p
             .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
+        }
+        let cad_mesh_opt: Option<CadMeshJson> = if req.include_cad_mesh {
+            match cad_mesh_raw_opt {
+                .Some(raw_m) => {
+                    let (tx_m, tx_bb) = transform_mesh_lathe_op1(
+                        raw_m,
+                        l_plan.meridian.axis_origin,
+                        l_plan.meridian.front_axis_dir,
+                        l_plan.meridian.s_front_mm,
+                        bbox,
+                    )
+                    .Some(build_cad_mesh_json(tx_m, model.tier0.adj, tx_bb, "op1_datum", "lathe_op1_spindle_z"))
+                }
+                .None => .None
+            }
+        } else {
+            .None
         }
         for w in l_plan.warnings {
             warnings.push(w.clone())
@@ -457,7 +826,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             warnings.push("turn_mill_handoff: ${hr}")
         }
         if l_plan.verdict == .Blocked {
-            return std.json.encode(StepToNcResponse {
+            std.json.encode(StepToNcResponse {
                 ok: false,
                 process_family: "lathe",
                 part_name: part_name.clone(),
@@ -472,23 +841,24 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
                 errors: ["lathe CAM planning blocked"],
                 cad_mesh: cad_mesh_opt,
             })
+        } else {
+            let cnc = d2cnc_clearnc.lathe_dsl.render_lathe_clearnc(l_plan, mat_label, controller)
+            std.json.encode(StepToNcResponse {
+                ok: true,
+                process_family: "lathe",
+                part_name: part_name.clone(),
+                material: mat_label,
+                controller,
+                classification_summary: cls_summary,
+                clearnc_source: cnc,
+                cad_mesh_vertex_count: mesh_verts,
+                cad_mesh_triangle_count: mesh_tris,
+                estimated_cycle_seconds: l_plan.total_cycle_seconds,
+                warnings,
+                errors: [],
+                cad_mesh: cad_mesh_opt,
+            })
         }
-        let cnc = d2cnc_clearnc.lathe_dsl.render_lathe_clearnc(l_plan, mat_label, controller)
-        std.json.encode(StepToNcResponse {
-            ok: true,
-            process_family: "lathe",
-            part_name: part_name.clone(),
-            material: mat_label,
-            controller,
-            classification_summary: cls_summary,
-            clearnc_source: cnc,
-            cad_mesh_vertex_count: mesh_verts,
-            cad_mesh_triangle_count: mesh_tris,
-            estimated_cycle_seconds: l_plan.total_cycle_seconds,
-            warnings,
-            errors: [],
-            cad_mesh: cad_mesh_opt,
-        })
     } else {
         let m_cfg = d2cnc_milling_cam.types.MillingPlanConfig {
             material: mat_family,
@@ -502,6 +872,17 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             .Ok(p) => move p
             .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
         }
+        let cad_mesh_opt: Option<CadMeshJson> = if req.include_cad_mesh {
+            match cad_mesh_raw_opt {
+                .Some(raw_m) => {
+                    let (tx_m, tx_bb) = transform_mesh_mill_op1(raw_m, bbox)
+                    .Some(build_cad_mesh_json(tx_m, model.tier0.adj, tx_bb, "op1_datum", "mill_op1_workpiece"))
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
         for w in m_plan.warnings {
             warnings.push(w.clone())
         }
@@ -513,7 +894,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             if errs.is_empty() {
                 errs.push("milling CAM planning blocked")
             }
-            return std.json.encode(StepToNcResponse {
+            std.json.encode(StepToNcResponse {
                 ok: false,
                 process_family: "mill_3axis",
                 part_name: part_name.clone(),
@@ -528,22 +909,23 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
                 errors: errs,
                 cad_mesh: cad_mesh_opt,
             })
+        } else {
+            let cnc = d2cnc_clearnc.milling_dsl.render_milling_clearnc(m_plan, mat_label, controller)
+            std.json.encode(StepToNcResponse {
+                ok: true,
+                process_family: "mill_3axis",
+                part_name: part_name.clone(),
+                material: mat_label,
+                controller,
+                classification_summary: cls_summary,
+                clearnc_source: cnc,
+                cad_mesh_vertex_count: mesh_verts,
+                cad_mesh_triangle_count: mesh_tris,
+                estimated_cycle_seconds: m_plan.total_cycle_seconds,
+                warnings,
+                errors: [],
+                cad_mesh: cad_mesh_opt,
+            })
         }
-        let cnc = d2cnc_clearnc.milling_dsl.render_milling_clearnc(m_plan, mat_label, controller)
-        std.json.encode(StepToNcResponse {
-            ok: true,
-            process_family: "mill_3axis",
-            part_name: part_name.clone(),
-            material: mat_label,
-            controller,
-            classification_summary: cls_summary,
-            clearnc_source: cnc,
-            cad_mesh_vertex_count: mesh_verts,
-            cad_mesh_triangle_count: mesh_tris,
-            estimated_cycle_seconds: m_plan.total_cycle_seconds,
-            warnings,
-            errors: [],
-            cad_mesh: cad_mesh_opt,
-        })
     }
 }
