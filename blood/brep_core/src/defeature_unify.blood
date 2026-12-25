@@ -1,0 +1,2272 @@
+/// Defeaturing (patch-rim removal) and same-domain face/edge unification with `ShapeHistory` (`CAP-09`).
+/// Strictly pure (`caps: []`, zero I/O, zero globals, deterministic arena ordering).
+namespace d2cnc_brep_core.defeature_unify
+
+priv const DIST_TOL: f64 = 1e-7
+priv const ZERO_TOL: f64 = 1e-12
+priv const PARAM_TOL: f64 = 1e-9
+
+// ---------------------------------------------------------------------------
+// Public History Types
+// ---------------------------------------------------------------------------
+
+/// Maps one input face ID to the output face ID(s) derived from it.
+/// Intentionally omits `Copy` to avoid large-struct copy lint warnings.
+@derive(Eq, Show, std.Json)
+pub struct FaceHistoryEntry {
+    pub input_face: d2cnc_brep_core.topo.FaceId
+    pub output_faces: Vec<d2cnc_brep_core.topo.FaceId>
+}
+
+/// Deterministic provenance record produced by unification and defeaturing operations.
+/// Intentionally omits `Copy` to avoid large-struct copy lint warnings.
+@derive(Eq, Show, std.Json)
+pub struct ShapeHistory {
+    pub modified: Vec<FaceHistoryEntry>
+    pub deleted: Vec<d2cnc_brep_core.topo.FaceId>
+}
+
+/// Constructs an empty `ShapeHistory`.
+pub fn ShapeHistory.new() -> ShapeHistory {
+    ShapeHistory { modified: [], deleted: [] }
+}
+
+/// Returns `true` iff `f` was deleted without any surviving descendant face.
+pub fn ShapeHistory.is_deleted(hist: ShapeHistory, f: d2cnc_brep_core.topo.FaceId) -> bool {
+    for d in hist.deleted {
+        if d.idx == f.idx {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns all output face IDs mapped from input face `f` in deterministic order.
+pub fn ShapeHistory.mapped_faces(
+    hist: ShapeHistory,
+    f: d2cnc_brep_core.topo.FaceId,
+) -> Vec<d2cnc_brep_core.topo.FaceId> {
+    let out: Vec<d2cnc_brep_core.topo.FaceId> = []
+    for i in 0..hist.modified.len() {
+        let ent = hist.modified[i]
+        if ent.input_face.idx == f.idx {
+            for of in ent.output_faces {
+                push_unique_fid(mut out, of)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_unique_fid(
+    mut list: Vec<d2cnc_brep_core.topo.FaceId>,
+    fid: d2cnc_brep_core.topo.FaceId,
+) {
+    for x in list {
+        if x.idx == fid.idx {
+            return
+        }
+    }
+    list.push(fid)
+}
+
+priv fn push_unique_u32(mut list: Vec<u32>, val: u32) {
+    for x in list {
+        if x == val {
+            return
+        }
+    }
+    list.push(val)
+}
+
+priv fn history_record_modified(
+    mut hist: ShapeHistory,
+    inp: d2cnc_brep_core.topo.FaceId,
+    out: d2cnc_brep_core.topo.FaceId,
+) {
+    for i in 0..hist.modified.len() {
+        if hist.modified[i].input_face.idx == inp.idx {
+            push_unique_fid(mut hist.modified[i].output_faces, out)
+            return
+        }
+    }
+    hist.modified.push(FaceHistoryEntry {
+        input_face: inp,
+        output_faces: [out],
+    })
+}
+
+priv fn history_record_deleted(
+    mut hist: ShapeHistory,
+    inp: d2cnc_brep_core.topo.FaceId,
+) {
+    push_unique_fid(mut hist.deleted, inp)
+}
+
+priv fn sort_u32_asc(mut vals: Vec<u32>) -> Vec<u32> {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for x in vals { out.push(x) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Surface Equivalence & Pcurve Construction Helpers
+// ---------------------------------------------------------------------------
+
+priv fn point_axis_dist(
+    p: d2cnc_brep_core.geom.Pt3,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> f64 {
+    let d = p.sub_pt(axis_origin)
+    let perp = d.sub(axis_dir.scale(d.dot(axis_dir)))
+    perp.norm()
+}
+
+/// Checks whether two oriented face surfaces lie on the exact same canonical oriented surface
+/// within `(lin_tol, ang_tol)`.
+priv fn same_canonical_oriented_surface(
+    s1: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    f1_fwd: bool,
+    s2: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    f2_fwd: bool,
+    lin_tol: f64,
+    ang_tol: f64,
+) -> bool {
+    let cos_tol = ang_tol.cos()
+    match (s1, s2) {
+        (.Plane { frame: fr1 }, .Plane { frame: fr2 }) => {
+            let n1 = if f1_fwd { fr1.z_dir } else { fr1.z_dir.neg() }
+            let n2 = if f2_fwd { fr2.z_dir } else { fr2.z_dir.neg() }
+            if n1.dot(n2) < cos_tol {
+                return false
+            }
+            let dist = fr2.origin.sub_pt(fr1.origin).dot(n1).abs()
+            dist <= lin_tol
+        }
+        (.Cylinder { frame: fr1, radius: r1 }, .Cylinder { frame: fr2, radius: r2 }) => {
+            if f1_fwd != f2_fwd { return false }
+            if (r1 - r2).abs() > lin_tol { return false }
+            if fr1.z_dir.dot(fr2.z_dir).abs() < cos_tol { return false }
+            point_axis_dist(fr2.origin, fr1.origin, fr1.z_dir) <= lin_tol
+        }
+        (
+            .Cone { frame: fr1, semi_angle_rad: a1, ref_radius: r1 },
+            .Cone { frame: fr2, semi_angle_rad: a2, ref_radius: r2 },
+        ) => {
+            if f1_fwd != f2_fwd { return false }
+            let dot_a = fr1.z_dir.dot(fr2.z_dir)
+            if dot_a.abs() < cos_tol { return false }
+            if point_axis_dist(fr2.origin, fr1.origin, fr1.z_dir) > lin_tol { return false }
+            let z_rel = fr2.origin.sub_pt(fr1.origin).dot(fr1.z_dir)
+            let r_at_fr2 = r1 + z_rel * a1.tan()
+            if dot_a > 0.0 {
+                (a1 - a2).abs() <= ang_tol && (r_at_fr2 - r2).abs() <= lin_tol
+            } else {
+                (a1 + a2).abs() <= ang_tol && (r_at_fr2 - r2).abs() <= lin_tol
+            }
+        }
+        (.Sphere { frame: fr1, radius: r1 }, .Sphere { frame: fr2, radius: r2 }) => {
+            if f1_fwd != f2_fwd { return false }
+            fr1.origin.distance(fr2.origin) <= lin_tol && (r1 - r2).abs() <= lin_tol
+        }
+        (
+            .Torus { frame: fr1, major_r: mr1, minor_r: nr1 },
+            .Torus { frame: fr2, major_r: mr2, minor_r: nr2 },
+        ) => {
+            if f1_fwd != f2_fwd { return false }
+            if fr1.z_dir.dot(fr2.z_dir).abs() < cos_tol { return false }
+            if fr1.origin.distance(fr2.origin) > lin_tol { return false }
+            (mr1 - mr2).abs() <= lin_tol && (nr1 - nr2).abs() <= lin_tol
+        }
+        _ => false
+    }
+}
+
+priv fn unwrap_u_near(u: f64, u_ref: f64) -> f64 {
+    let out = u
+    while out - u_ref > std.f64.PI { out -= std.f64.TAU }
+    while out - u_ref < -std.f64.PI { out += std.f64.TAU }
+    out
+}
+
+priv fn unwrap_v_near(v: f64, v_ref: f64) -> f64 {
+    let out = v
+    while out - v_ref > std.f64.PI { out -= std.f64.TAU }
+    while out - v_ref < -std.f64.PI { out += std.f64.TAU }
+    out
+}
+
+priv fn point_to_line_dist_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let ab = b.sub_pt(a)
+    let len = ab.norm()
+    if len < ZERO_TOL {
+        return p.distance(a)
+    }
+    ab.cross(p.sub_pt(a)).abs() / len
+}
+
+priv fn fit_uv_pcurve_from_samples(
+    uv_pts: [d2cnc_brep_core.geom.Pt2],
+) -> d2cnc_brep_core.curves_surfs.Curve2Geom {
+    let n = uv_pts.len()
+    let p0 = uv_pts[0]
+    let p1 = uv_pts[n - 1]
+    let is_line = for i in 1..(n - 1) {
+        if point_to_line_dist_2d(uv_pts[i], p0, p1) > 1e-8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_line {
+        return .Line2 { origin: p0, dir: p1.sub_pt(p0) }
+    }
+    let knots: Vec<f64> = Vec.with_capacity(n + 2)
+    knots.push(0.0)
+    let denom = (n - 1).to_f64()
+    for i in 0..n {
+        knots.push(i.to_f64() / denom)
+    }
+    knots.push(1.0)
+    let poles: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for p in uv_pts { poles.push(p) }
+    .Nurbs2 { degree: 1u8, rational: false, knots, weights: [], poles }
+}
+
+/// Computes an exact 2D UV pcurve on `surf` matching `curve3` along `[t_min, t_max]`
+/// in the exact forward direction `t_min -> t_max` (independent of edge-use `forward` flag).
+priv fn build_pcurve_on_surface(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curve3: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    t_min: f64,
+    t_max: f64,
+    closed: bool,
+) -> Result<(d2cnc_brep_core.curves_surfs.Curve2Geom, f64, f64), d2cnc_brep_core.error.CadError> {
+    match (surf, curve3) {
+        (.Plane { frame }, .Line { origin, dir }) => {
+            let p0 = origin.add_vec(dir.scale(t_min))
+            let p1 = origin.add_vec(dir.scale(t_max))
+            let l0 = frame.to_local_point(p0)
+            let l1 = frame.to_local_point(p1)
+            let uv0 = d2cnc_brep_core.geom.Pt2.new(l0.x, l0.y)
+            let uv1 = d2cnc_brep_core.geom.Pt2.new(l1.x, l1.y)
+            return .Ok((.Line2 { origin: uv0, dir: uv1.sub_pt(uv0) }, 0.0, 1.0))
+        }
+        (.Plane { frame }, .Circle { frame: cf, radius }) => {
+            let lc = frame.to_local_point(cf.origin)
+            let center = d2cnc_brep_core.geom.Pt2.new(lc.x, lc.y)
+            let lx = frame.to_local_dir(cf.x_dir)
+            let x_axis = d2cnc_brep_core.geom.Vec2.new(lx.x, lx.y).normalize()?
+            let ccw = cf.z_dir.dot(frame.z_dir) >= 0.0
+            return .Ok((.Circle2 { center, x_axis, radius, ccw }, t_min, t_max))
+        }
+        (.Cylinder { frame, .. }, .Line { origin, dir }) => {
+            let p0 = origin.add_vec(dir.scale(t_min))
+            let p1 = origin.add_vec(dir.scale(t_max))
+            let uv0 = d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p0)?
+            let l1 = frame.to_local_point(p1)
+            return .Ok((.Line2 { origin: uv0, dir: d2cnc_brep_core.geom.Vec2.new(0.0, l1.z - uv0.y) }, 0.0, 1.0))
+        }
+        (.Cylinder { frame, .. }, .Circle { frame: cf, .. }) => {
+            let dot_z = cf.z_dir.dot(frame.z_dir)
+            if dot_z.abs() > 1.0 - 1e-9 {
+                let p0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve3, t_min)?
+                let l0 = frame.to_local_point(p0)
+                let u0 = std.f64.rem_euclid(std.f64.atan2(l0.y, l0.x), std.f64.TAU)
+                let span = t_max - t_min
+                let du = if dot_z >= 0.0 { span } else { -span }
+                return .Ok((
+                    .Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(u0, l0.z),
+                        dir: d2cnc_brep_core.geom.Vec2.new(du, 0.0),
+                    },
+                    0.0,
+                    1.0,
+                ))
+            }
+        }
+        _ => {}
+    }
+
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let n_steps: u64 = if closed { 32u64 } else { 16u64 }
+    let uv_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n_steps + 1)
+    for s in 0..=n_steps {
+        let alpha = s.to_f64() / n_steps.to_f64()
+        let t = t_min + (t_max - t_min) * alpha
+        let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve3, t)?
+        let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p3)?
+        if s > 0 {
+            let prev = uv_pts[s - 1]
+            if u_per { uv.x = unwrap_u_near(uv.x, prev.x) }
+            if v_per { uv.y = unwrap_v_near(uv.y, prev.y) }
+        }
+        uv_pts.push(uv)
+    }
+    .Ok((fit_uv_pcurve_from_samples(uv_pts.view_of()), 0.0, 1.0))
+}
+
+priv fn compute_loop_uv_bounds(
+    curves2: [d2cnc_brep_core.curves_surfs.Curve2Geom],
+    edge_uses: [d2cnc_brep_core.topo.EdgeUseEntry],
+    loops: [d2cnc_brep_core.topo.LoopEntry],
+    loop_start: u64,
+    loop_count: u64,
+) -> (f64, f64, f64, f64) {
+    let u_min = std.f64.INFINITY
+    let u_max = std.f64.NEG_INFINITY
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+    for li in loop_start..(loop_start + loop_count) {
+        let lp = loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = edge_uses[u0 + k]
+            if !eu.has_pcurve { continue }
+            let pc = curves2[eu.pcurve_id.to_u64()]
+            for s in 0..=8u64 {
+                let a = s.to_f64() / 8.0
+                let t = eu.p_t_min + (eu.p_t_max - eu.p_t_min) * a
+                if d2cnc_brep_core.curves_surfs.eval_curve2_point(pc, t) is .Ok(uv) {
+                    u_min = std.f64.min(u_min, uv.x)
+                    u_max = std.f64.max(u_max, uv.x)
+                    v_min = std.f64.min(v_min, uv.y)
+                    v_max = std.f64.max(v_max, uv.y)
+                }
+            }
+        }
+    }
+    if u_min > u_max {
+        return (0.0, 1.0, 0.0, 1.0)
+    }
+    (u_min, u_max, v_min, v_max)
+}
+
+/// Computes signed 2D area of a chain of oriented edges projected into `frame`.
+priv fn signed_area_of_chain_on_plane(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    edge_ids: [u32],
+    edge_fwds: [bool],
+) -> Result<f64, d2cnc_brep_core.error.CadError> {
+    let origin = d2cnc_brep_core.geom.Pt2.origin()
+    let area2: f64 = 0.0
+    for k in 0..edge_ids.len() {
+        let .Some(e) = snap.get_edge(edge_ids[k].to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "edge out of bounds in area calc" }))
+        }
+        let c3 = snap.curves3[e.curve3_id.to_u64()]
+        if e.closed {
+            match c3 {
+                .Circle { frame: cf, radius } => {
+                    let sign = if (cf.z_dir.dot(frame.z_dir) >= 0.0) == edge_fwds[k] { 1.0 } else { -1.0 }
+                    area2 += sign * 2.0 * std.f64.PI * radius * radius
+                    continue
+                }
+                _ => {}
+            }
+        }
+        let n_seg: u64 = match c3 {
+            .Line { .. } => 1u64
+            _ => 16u64
+        }
+        let t0 = if edge_fwds[k] { e.t_min } else { e.t_max }
+        let t1 = if edge_fwds[k] { e.t_max } else { e.t_min }
+        for s in 0..n_seg {
+            let a0 = s.to_f64() / n_seg.to_f64()
+            let a1 = (s + 1).to_f64() / n_seg.to_f64()
+            let pa3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t0 + (t1 - t0) * a0)?
+            let pb3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t0 + (t1 - t0) * a1)?
+            let la = frame.to_local_point(pa3)
+            let lb = frame.to_local_point(pb3)
+            area2 += d2cnc_brep_core.robust_pred.orient2d(
+                origin,
+                d2cnc_brep_core.geom.Pt2.new(la.x, la.y),
+                d2cnc_brep_core.geom.Pt2.new(lb.x, lb.y),
+            )
+        }
+    }
+    .Ok(0.5 * area2)
+}
+
+// ---------------------------------------------------------------------------
+// Compact Snapshot Rebuild Helper
+// ---------------------------------------------------------------------------
+
+/// Intermediate face descriptor used to rebuild a clean compact `BrepSnapshot` with exact
+/// UV pcurves and zero dead vertices/edges/curves/surfaces.
+priv struct DraftLoop {
+    edge_ids: Vec<u32>
+    edge_fwds: Vec<bool>
+    is_outer: bool
+}
+
+priv struct DraftFace {
+    orig_input_faces: Vec<d2cnc_brep_core.topo.FaceId>
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom
+    forward: bool
+    tol_mm: f64
+    loops: Vec<DraftLoop>
+}
+
+priv fn build_snapshot_from_draft(
+    src_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    draft_faces: Vec<DraftFace>,
+    sew_tol_mm: f64,
+) -> Result<(d2cnc_brep_core.topo.BrepSnapshot, Vec<Vec<d2cnc_brep_core.topo.FaceId>>), d2cnc_brep_core.error.CadError> {
+    if draft_faces.is_empty() {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+
+    let nv_src = src_snap.vertex_count()
+    let ne_src = src_snap.edge_count()
+    let v_remap: Vec<Option<u32>> = Vec.with_capacity(nv_src)
+    for _ in 0..nv_src { v_remap.push(.None) }
+    let e_remap: Vec<Option<u32>> = Vec.with_capacity(ne_src)
+    for _ in 0..ne_src { e_remap.push(.None) }
+
+    let orig_lists: Vec<Vec<d2cnc_brep_core.topo.FaceId>> = Vec.with_capacity(draft_faces.len())
+
+    for fi in 0..draft_faces.len() {
+        let df = draft_faces[fi]
+        let out_fid = fi.to_u32()
+        let surf_id = b.add_surface(d2cnc_brep_core.curves_surfs.clone_surface(df.surf))
+        let l_start = b.loops.len().to_u32()
+        let outer_lp_id = l_start
+
+        for li in 0..df.loops.len() {
+            let dlp = df.loops[li]
+            let u_start = b.edge_uses.len().to_u32()
+            for k in 0..dlp.edge_ids.len() {
+                let old_ei = dlp.edge_ids[k].to_u64()
+                let fwd = dlp.edge_fwds[k]
+                let .Some(oe) = src_snap.get_edge(old_ei) else {
+                    return .Err(.TopologyInvalid(.DanglingIndex { msg: "draft edge out of bounds" }))
+                }
+                let new_e_idx = match e_remap[old_ei] {
+                    .Some(id) => id
+                    .None => {
+                        let vs_old = oe.v_start.to_u64()
+                        let ve_old = oe.v_end.to_u64()
+                        let vs_new = match v_remap[vs_old] {
+                            .Some(id) => id
+                            .None => {
+                                let .Some(vr) = src_snap.get_vertex(vs_old) else {
+                                    return .Err(.TopologyInvalid(.DanglingIndex { msg: "draft v_start out of bounds" }))
+                                }
+                                let vid = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+                                v_remap[vs_old] = .Some(vid.idx)
+                                vid.idx
+                            }
+                        }
+                        let ve_new = match v_remap[ve_old] {
+                            .Some(id) => id
+                            .None => {
+                                let .Some(vr) = src_snap.get_vertex(ve_old) else {
+                                    return .Err(.TopologyInvalid(.DanglingIndex { msg: "draft v_end out of bounds" }))
+                                }
+                                let vid = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+                                v_remap[ve_old] = .Some(vid.idx)
+                                vid.idx
+                            }
+                        }
+                        let c3_copy = d2cnc_brep_core.curves_surfs.clone_curve3(src_snap.curves3[oe.curve3_id.to_u64()])
+                        let new_c3_id = b.add_curve3(move c3_copy)
+                        let ne_id = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                            curve3_id: new_c3_id,
+                            t_min: oe.t_min,
+                            t_max: oe.t_max,
+                            v_start: vs_new,
+                            v_end: ve_new,
+                            tol_mm: oe.tol_mm,
+                            degenerated: oe.degenerated,
+                            closed: oe.closed,
+                        })
+                        e_remap[old_ei] = .Some(ne_id.idx)
+                        ne_id.idx
+                    }
+                }
+                let c3_for_pc = src_snap.curves3[oe.curve3_id.to_u64()]
+                let (pc, pt0, pt1) = build_pcurve_on_surface(df.surf, c3_for_pc, oe.t_min, oe.t_max, oe.closed)?
+                let pc_id = b.add_curve2(move pc)
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: new_e_idx,
+                    face_id: out_fid,
+                    has_pcurve: true,
+                    pcurve_id: pc_id,
+                    p_t_min: pt0,
+                    p_t_max: pt1,
+                    forward: fwd,
+                })
+            }
+            let lp_id = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: out_fid,
+                use_start: u_start,
+                use_count: dlp.edge_ids.len().to_u32(),
+                is_outer: dlp.is_outer,
+            })
+            if dlp.is_outer {
+                outer_lp_id = lp_id.idx
+            }
+        }
+
+        let l_count = df.loops.len().to_u32()
+        let (u_min, u_max, v_min, v_max) = compute_loop_uv_bounds(
+            b.curves2.view_of(),
+            b.edge_uses.view_of(),
+            b.loops.view_of(),
+            l_start.to_u64(),
+            l_count.to_u64(),
+        )
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id,
+            has_nurbs_fallback: false,
+            nurbs_fallback_id: 0u32,
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            outer_loop: outer_lp_id,
+            loop_start: l_start,
+            loop_count: l_count,
+            forward: df.forward,
+            tol_mm: df.tol_mm,
+        })
+        let olist: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(df.orig_input_faces.len())
+        for fid in df.orig_input_faces { olist.push(fid) }
+        orig_lists.push(olist)
+    }
+
+    let nf_out = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32,
+        face_count: nf_out,
+        is_closed: true,
+    })
+    let raw = b.build()
+    let raw_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let sewn = d2cnc_brep_core.build.sew_faces([raw_snap], sew_tol_mm)?
+    let out_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move sewn)
+    .Ok((out_snap, orig_lists))
+}
+
+priv fn snapshot_to_draft_faces(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    orig_fids: [d2cnc_brep_core.topo.FaceId],
+) -> Result<Vec<DraftFace>, d2cnc_brep_core.error.CadError> {
+    let nf = snap.face_count()
+    let out: Vec<DraftFace> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "face out of bounds" }))
+        }
+        let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        let dloops: Vec<DraftLoop> = Vec.with_capacity(lc)
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let eids: Vec<u32> = Vec.with_capacity(uc)
+            let efwds: Vec<bool> = Vec.with_capacity(uc)
+            for k in 0..uc {
+                let eu = snap.edge_uses[u0 + k]
+                eids.push(eu.edge_id)
+                efwds.push(eu.forward)
+            }
+            dloops.push(DraftLoop { edge_ids: eids, edge_fwds: efwds, is_outer: lp.is_outer })
+        }
+        out.push(DraftFace {
+            orig_input_faces: [orig_fids[fi]],
+            surf,
+            forward: f.forward,
+            tol_mm: f.tol_mm,
+            loops: dloops,
+        })
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Same-Domain Face Merging
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DirectedHalfEdge {
+    edge_id: u32
+    forward: bool
+    v_from: u32
+    v_to: u32
+    closed: bool
+}
+
+priv fn merge_face_component(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    comp: [u32],
+) -> Result<DraftFace, d2cnc_brep_core.error.CadError> {
+    let ref_fi = comp[0]
+    let .Some(ref_face) = snap.get_face(ref_fi.to_u64()) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "ref face out of bounds" }))
+    }
+    let ref_surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[ref_face.surf_id.to_u64()])
+    let ref_fwd = ref_face.forward
+    let max_tol = ref_face.tol_mm
+
+    let raw_hes: Vec<DirectedHalfEdge> = []
+    let orig_fids: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(comp.len())
+
+    for ci in 0..comp.len() {
+        let fi = comp[ci]
+        orig_fids.push(d2cnc_brep_core.topo.FaceId { idx: fi })
+        let .Some(f) = snap.get_face(fi.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "comp face out of bounds" }))
+        }
+        if f.tol_mm > max_tol { max_tol = f.tol_mm }
+        let flip_face = f.forward != ref_fwd
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let eu = snap.edge_uses[u0 + k]
+                let .Some(e) = snap.get_edge(eu.edge_id.to_u64()) else {
+                    return .Err(.TopologyInvalid(.DanglingIndex { msg: "comp edge out of bounds" }))
+                }
+                let fwd = if flip_face { !eu.forward } else { eu.forward }
+                let vf = if fwd { e.v_start } else { e.v_end }
+                let vt = if fwd { e.v_end } else { e.v_start }
+                raw_hes.push(DirectedHalfEdge {
+                    edge_id: eu.edge_id,
+                    forward: fwd,
+                    v_from: vf,
+                    v_to: vt,
+                    closed: e.closed,
+                })
+            }
+        }
+    }
+
+    // Cancel shared interior edges appearing with opposite traversal senses inside `comp`.
+    let n_he = raw_hes.len()
+    let alive: Vec<bool> = Vec.with_capacity(n_he)
+    for _ in 0..n_he { alive.push(true) }
+    for i in 0..n_he {
+        if !alive[i] { continue }
+        for j in (i + 1)..n_he {
+            if !alive[j] { continue }
+            if raw_hes[i].edge_id == raw_hes[j].edge_id && raw_hes[i].forward != raw_hes[j].forward {
+                alive[i] = false
+                alive[j] = false
+                break
+            }
+        }
+    }
+
+    let kept: Vec<DirectedHalfEdge> = []
+    for i in 0..n_he {
+        if alive[i] { kept.push(raw_hes[i]) }
+    }
+    if kept.is_empty() {
+        return .Err(.UnsupportedFeature("merged same-domain face group has empty boundary"))
+    }
+
+    // Chain surviving directed half-edges into closed loops.
+    let nk = kept.len()
+    let used: Vec<bool> = Vec.with_capacity(nk)
+    for _ in 0..nk { used.push(false) }
+
+    let dloops: Vec<DraftLoop> = []
+    for start in 0..nk {
+        if used[start] { continue }
+        used[start] = true
+        let h0 = kept[start]
+        let eids: Vec<u32> = [h0.edge_id]
+        let efwds: Vec<bool> = [h0.forward]
+        if h0.closed && h0.v_from == h0.v_to {
+            dloops.push(DraftLoop { edge_ids: eids, edge_fwds: efwds, is_outer: false })
+            continue
+        }
+        let v_begin = h0.v_from
+        let v_cur = h0.v_to
+        let guard = 0u64
+        while v_cur != v_begin && guard <= nk {
+            guard += 1
+            let nxt_opt: Option<u64> = .None
+            for j in 0..nk {
+                if !used[j] && kept[j].v_from == v_cur {
+                    nxt_opt = .Some(j)
+                    break
+                }
+            }
+            let .Some(j) = nxt_opt else {
+                return .Err(.TopologyInvalid(.OpenLoop { loop_idx: ref_fi }))
+            }
+            used[j] = true
+            eids.push(kept[j].edge_id)
+            efwds.push(kept[j].forward)
+            v_cur = kept[j].v_to
+        }
+        if v_cur != v_begin {
+            return .Err(.TopologyInvalid(.OpenLoop { loop_idx: ref_fi }))
+        }
+        dloops.push(DraftLoop { edge_ids: eids, edge_fwds: efwds, is_outer: false })
+    }
+
+    // Mark outer loop: for Plane, pick largest |signed_area|; otherwise mark loop 0 as outer.
+    let outer_idx = 0u64
+    match ref_surf {
+        .Plane { frame } => {
+            let best_abs: f64 = -1.0
+            for li in 0..dloops.len() {
+                let area = signed_area_of_chain_on_plane(
+                    snap,
+                    frame,
+                    dloops[li].edge_ids.view_of(),
+                    dloops[li].edge_fwds.view_of(),
+                )?
+                if area.abs() > best_abs {
+                    best_abs = area.abs()
+                    outer_idx = li
+                }
+            }
+        }
+        _ => {}
+    }
+    dloops[outer_idx].is_outer = true
+
+    .Ok(DraftFace {
+        orig_input_faces: orig_fids,
+        surf: ref_surf,
+        forward: ref_fwd,
+        tol_mm: max_tol,
+        loops: dloops,
+    })
+}
+
+priv fn unify_faces_pass(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    lin_tol: f64,
+    ang_tol: f64,
+) -> Result<(d2cnc_brep_core.topo.BrepSnapshot, Vec<Vec<d2cnc_brep_core.topo.FaceId>>, bool), d2cnc_brep_core.error.CadError> {
+    let nf = snap.face_count()
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
+
+    // BFS connected components over faces sharing a manifold edge and same canonical surface.
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { visited.push(false) }
+
+    let components: Vec<Vec<u32>> = []
+    let any_merged = false
+
+    for start in 0..nf {
+        if visited[start] { continue }
+        visited[start] = true
+        let comp: Vec<u32> = [start.to_u32()]
+        let head = 0u64
+        while head < comp.len() {
+            let cur = comp[head]
+            head += 1
+            let .Some(cf) = snap.get_face(cur.to_u64()) else { continue }
+            let cs = snap.surfaces[cf.surf_id.to_u64()]
+            let nbs = d2cnc_brep_core.adjacency.face_neighbors(adj, cur)
+            for nb in nbs {
+                if visited[nb.to_u64()] { continue }
+                let .Some(nbf) = snap.get_face(nb.to_u64()) else { continue }
+                let nbs_surf = snap.surfaces[nbf.surf_id.to_u64()]
+                if same_canonical_oriented_surface(cs, cf.forward, nbs_surf, nbf.forward, lin_tol, ang_tol) {
+                    visited[nb.to_u64()] = true
+                    comp.push(nb)
+                }
+            }
+        }
+        let sorted_comp = sort_u32_asc(mut comp)
+        if sorted_comp.len() > 1 {
+            any_merged = true
+        }
+        components.push(sorted_comp)
+    }
+
+    if !any_merged {
+        let orig_lists: Vec<Vec<d2cnc_brep_core.topo.FaceId>> = Vec.with_capacity(nf)
+        for fi in 0..nf {
+            orig_lists.push([d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() }])
+        }
+        return .Ok((snap.deep_copy(), orig_lists, false))
+    }
+
+    let draft_faces: Vec<DraftFace> = Vec.with_capacity(components.len())
+    for ci in 0..components.len() {
+        let df = merge_face_component(snap, components[ci].view_of())?
+        draft_faces.push(df)
+    }
+    let (out_snap, orig_lists) = build_snapshot_from_draft(snap, draft_faces, lin_tol)?
+    .Ok((out_snap, orig_lists, true))
+}
+
+// ---------------------------------------------------------------------------
+// Collinear Line & Co-Circular Arc Edge Merging
+// ---------------------------------------------------------------------------
+
+priv fn same_u32_slice(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv struct MergedEdgeSpec {
+    curve3: d2cnc_brep_core.curves_surfs.Curve3Geom
+    t_min: f64
+    t_max: f64
+    v_start: u32
+    v_end: u32
+    closed: bool
+    tol_mm: f64
+    e1_id: u32
+    e2_id: u32
+    e1_fwd_in_merged: bool
+}
+
+priv fn point_to_line_dist_3d(
+    p: d2cnc_brep_core.geom.Pt3,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    let ab = b.sub_pt(a)
+    let len = ab.norm()
+    if len < ZERO_TOL {
+        return p.distance(a)
+    }
+    ab.cross(p.sub_pt(a)).norm() / len
+}
+
+priv fn try_merge_edge_pair_at_vertex(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    v_idx: u32,
+    e1_id: u32,
+    e2_id: u32,
+    lin_tol: f64,
+    ang_tol: f64,
+) -> Option<MergedEdgeSpec> {
+    let .Some(e1) = snap.get_edge(e1_id.to_u64()) else { return .None }
+    let .Some(e2) = snap.get_edge(e2_id.to_u64()) else { return .None }
+    if e1.degenerated || e2.degenerated || e1.closed || e2.closed { return .None }
+
+    let v_other1 = if e1.v_end == v_idx {
+        e1.v_start
+    } else if e1.v_start == v_idx {
+        e1.v_end
+    } else {
+        return .None
+    }
+    let v_other2 = if e2.v_start == v_idx {
+        e2.v_end
+    } else if e2.v_end == v_idx {
+        e2.v_start
+    } else {
+        return .None
+    }
+
+    // e1 traverses v_other1 -> v_idx with flag `e1_to_v`, e2 traverses v_idx -> v_other2 with `e2_from_v`.
+    let e1_to_v = e1.v_end == v_idx
+    let e2_from_v = e2.v_start == v_idx
+
+    let .Some(p_v) = snap.vertex_pt3(v_idx.to_u64()) else { return .None }
+    let .Some(p_a) = snap.vertex_pt3(v_other1.to_u64()) else { return .None }
+    let .Some(p_b) = snap.vertex_pt3(v_other2.to_u64()) else { return .None }
+    let c1 = snap.curves3[e1.curve3_id.to_u64()]
+    let c2 = snap.curves3[e2.curve3_id.to_u64()]
+    let cos_tol = ang_tol.cos()
+    let tol = std.f64.max(e1.tol_mm, std.f64.max(e2.tol_mm, lin_tol))
+
+    match (c1, c2) {
+        (.Line { .. }, .Line { .. }) => {
+            if v_other1 == v_other2 { return .None }
+            let d1 = p_v.sub_pt(p_a).normalize()
+            let d2 = p_b.sub_pt(p_v).normalize()
+            let .Ok(u1) = d1 else { return .None }
+            let .Ok(u2) = d2 else { return .None }
+            if u1.dot(u2) < cos_tol { return .None }
+            if point_to_line_dist_3d(p_v, p_a, p_b) > lin_tol { return .None }
+            .Some(MergedEdgeSpec {
+                curve3: .Line { origin: p_a, dir: p_b.sub_pt(p_a) },
+                t_min: 0.0,
+                t_max: 1.0,
+                v_start: v_other1,
+                v_end: v_other2,
+                closed: false,
+                tol_mm: tol,
+                e1_id,
+                e2_id,
+                e1_fwd_in_merged: e1_to_v,
+            })
+        }
+        (.Circle { frame: f1, radius: r1 }, .Circle { frame: f2, radius: r2 }) => {
+            if f1.origin.distance(f2.origin) > lin_tol { return .None }
+            if (r1 - r2).abs() > lin_tol { return .None }
+            let dot_z = f1.z_dir.dot(f2.z_dir)
+            if dot_z.abs() < cos_tol { return .None }
+
+            let span1 = (e1.t_max - e1.t_min).abs()
+            let span2 = (e2.t_max - e2.t_min).abs()
+            let total_span = span1 + span2
+            if total_span > std.f64.TAU + 1e-5 { return .None }
+
+            // Parameterize merged circle in f1's frame starting from p_a (if open) or 0.0 (if full circle).
+            let is_closed = v_other1 == v_other2 && (total_span - std.f64.TAU).abs() <= 1e-4
+            if is_closed {
+                // Choose axis direction matching e1's traversal toward v_idx.
+                let eff_z = if e1_to_v { f1.z_dir } else { f1.z_dir.neg() }
+                let lv = f1.to_local_point(p_a)
+                let x_dir = f1.origin.add_vec(f1.x_dir.scale(lv.x).add(f1.y_dir.scale(lv.y))).sub_pt(f1.origin)
+                let .Ok(x_hat) = x_dir.normalize() else { return .None }
+                let .Ok(circ_f) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(f1.origin, eff_z, x_hat) else {
+                    return .None
+                }
+                return .Some(MergedEdgeSpec {
+                    curve3: .Circle { frame: circ_f, radius: r1 },
+                    t_min: 0.0,
+                    t_max: std.f64.TAU,
+                    v_start: v_other1,
+                    v_end: v_other1,
+                    closed: true,
+                    tol_mm: tol,
+                    e1_id,
+                    e2_id,
+                    e1_fwd_in_merged: e1_to_v,
+                })
+            }
+
+            // Open merged arc from p_a -> p_v -> p_b.
+            let _ = e2_from_v
+            let eff_z = if e1_to_v { f1.z_dir } else { f1.z_dir.neg() }
+            let la = f1.to_local_point(p_a)
+            let x_vec = f1.x_dir.scale(la.x).add(f1.y_dir.scale(la.y))
+            let .Ok(x_hat) = x_vec.normalize() else { return .None }
+            let .Ok(circ_f) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(f1.origin, eff_z, x_hat) else {
+                return .None
+            }
+            .Some(MergedEdgeSpec {
+                curve3: .Circle { frame: circ_f, radius: r1 },
+                t_min: 0.0,
+                t_max: total_span,
+                v_start: v_other1,
+                v_end: v_other2,
+                closed: false,
+                tol_mm: tol,
+                e1_id,
+                e2_id,
+                e1_fwd_in_merged: e1_to_v,
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Replaces consecutive `(e1, e2)` (or `(e2, e1)`) occurrences in every loop of `snap` with `spec`.
+priv fn apply_single_edge_merge(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    spec: MergedEdgeSpec,
+    orig_fids: [d2cnc_brep_core.topo.FaceId],
+    lin_tol: f64,
+) -> Result<(d2cnc_brep_core.topo.BrepSnapshot, Vec<d2cnc_brep_core.topo.FaceId>), d2cnc_brep_core.error.CadError> {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let nv = snap.vertex_count()
+    let ne = snap.edge_count()
+    let v_remap: Vec<Option<u32>> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_remap.push(.None) }
+    let e_remap: Vec<Option<u32>> = Vec.with_capacity(ne)
+    for _ in 0..ne { e_remap.push(.None) }
+
+    // Create merged edge vertices + edge first.
+    let .Some(pa) = snap.vertex_pt3(spec.v_start.to_u64()) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "merge edge v_start out of bounds" }))
+    }
+    let .Some(va_row) = snap.get_vertex(spec.v_start.to_u64()) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "merge edge va out of bounds" }))
+    }
+    let va_new = b.add_vertex(pa, va_row.tol_mm)
+    v_remap[spec.v_start.to_u64()] = .Some(va_new.idx)
+    let vb_new = if spec.v_end == spec.v_start {
+        va_new
+    } else {
+        let .Some(pb) = snap.vertex_pt3(spec.v_end.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "merge edge v_end out of bounds" }))
+        }
+        let .Some(vb_row) = snap.get_vertex(spec.v_end.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "merge edge vb out of bounds" }))
+        }
+        let vbn = b.add_vertex(pb, vb_row.tol_mm)
+        v_remap[spec.v_end.to_u64()] = .Some(vbn.idx)
+        vbn
+    }
+    let c3_merged_copy = d2cnc_brep_core.curves_surfs.clone_curve3(spec.curve3)
+    let c3_merged_id = b.add_curve3(move c3_merged_copy)
+    let e_merged = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c3_merged_id,
+        t_min: spec.t_min,
+        t_max: spec.t_max,
+        v_start: va_new.idx,
+        v_end: vb_new.idx,
+        tol_mm: spec.tol_mm,
+        degenerated: false,
+        closed: spec.closed,
+    })
+
+    let nf = snap.face_count()
+    let out_orig: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(nf)
+
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "face out of bounds in edge merge" }))
+        }
+        let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
+        let surf_id = b.add_surface(d2cnc_brep_core.curves_surfs.clone_surface(surf))
+        let l_start = b.loops.len().to_u32()
+        let outer_lp_id = l_start
+        let out_fid = fi.to_u32()
+
+        let fl0 = f.loop_start.to_u64()
+        let flc = f.loop_count.to_u64()
+        for li in fl0..(fl0 + flc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+
+            // Find if `(e1, e2)` appears consecutively (including cyclic wrap).
+            let pair_pos: Option<u64> = .None
+            for k in 0..uc {
+                let ea = snap.edge_uses[u0 + k].edge_id
+                let eb = snap.edge_uses[u0 + ((k + 1) % uc)].edge_id
+                if (ea == spec.e1_id && eb == spec.e2_id) || (ea == spec.e2_id && eb == spec.e1_id) {
+                    pair_pos = .Some(k)
+                    break
+                }
+            }
+
+            let new_u_start = b.edge_uses.len().to_u32()
+            let new_uc: u32 = 0u32
+
+            if pair_pos is .Some(pos) {
+                let skip_pos = (pos + 1) % uc
+                for k in 0..uc {
+                    if k == skip_pos { continue }
+                    let eu = snap.edge_uses[u0 + k]
+                    if k == pos {
+                        // Traversal sense of merged edge matches first edge's traversal sense.
+                        let merged_fwd = if eu.edge_id == spec.e1_id {
+                            eu.forward == spec.e1_fwd_in_merged
+                        } else {
+                            !(eu.forward == (spec.v_start == snap.edges.v_end[spec.e2_id.to_u64()]))
+                        }
+                        // Compute sense directly from vertex endpoints!
+                        let .Some(first_e) = snap.get_edge(eu.edge_id.to_u64()) else {
+                            return .Err(.TopologyInvalid(.DanglingIndex { msg: "first_e out of bounds" }))
+                        }
+                        let trav_start = if eu.forward { first_e.v_start } else { first_e.v_end }
+                        let eff_fwd = if spec.closed {
+                            merged_fwd
+                        } else {
+                            trav_start == spec.v_start
+                        }
+                        let (pc, pt0, pt1) = build_pcurve_on_surface(surf, spec.curve3, spec.t_min, spec.t_max, spec.closed)?
+                        let pc_id = b.add_curve2(move pc)
+                        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                            edge_id: e_merged.idx,
+                            face_id: out_fid,
+                            has_pcurve: true,
+                            pcurve_id: pc_id,
+                            p_t_min: pt0,
+                            p_t_max: pt1,
+                            forward: eff_fwd,
+                        })
+                        new_uc += 1u32
+                    } else {
+                        let old_ei = eu.edge_id.to_u64()
+                        let .Some(oe) = snap.get_edge(old_ei) else {
+                            return .Err(.TopologyInvalid(.DanglingIndex { msg: "oe out of bounds" }))
+                        }
+                        let new_e_idx = match e_remap[old_ei] {
+                            .Some(id) => id
+                            .None => {
+                                let vs_new = match v_remap[oe.v_start.to_u64()] {
+                                    .Some(id) => id
+                                    .None => {
+                                        let .Some(vr) = snap.get_vertex(oe.v_start.to_u64()) else {
+                                            return .Err(.TopologyInvalid(.DanglingIndex { msg: "vr s out of bounds" }))
+                                        }
+                                        let vid = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+                                        v_remap[oe.v_start.to_u64()] = .Some(vid.idx)
+                                        vid.idx
+                                    }
+                                }
+                                let ve_new = match v_remap[oe.v_end.to_u64()] {
+                                    .Some(id) => id
+                                    .None => {
+                                        let .Some(vr) = snap.get_vertex(oe.v_end.to_u64()) else {
+                                            return .Err(.TopologyInvalid(.DanglingIndex { msg: "vr e out of bounds" }))
+                                        }
+                                        let vid = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+                                        v_remap[oe.v_end.to_u64()] = .Some(vid.idx)
+                                        vid.idx
+                                    }
+                                }
+                                let c3c = d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[oe.curve3_id.to_u64()])
+                                let nc3 = b.add_curve3(move c3c)
+                                let ne_id = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                                    curve3_id: nc3,
+                                    t_min: oe.t_min,
+                                    t_max: oe.t_max,
+                                    v_start: vs_new,
+                                    v_end: ve_new,
+                                    tol_mm: oe.tol_mm,
+                                    degenerated: oe.degenerated,
+                                    closed: oe.closed,
+                                })
+                                e_remap[old_ei] = .Some(ne_id.idx)
+                                ne_id.idx
+                            }
+                        }
+                        let c3_ref = snap.curves3[oe.curve3_id.to_u64()]
+                        let (pc, pt0, pt1) = build_pcurve_on_surface(surf, c3_ref, oe.t_min, oe.t_max, oe.closed)?
+                        let pc_id = b.add_curve2(move pc)
+                        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                            edge_id: new_e_idx,
+                            face_id: out_fid,
+                            has_pcurve: true,
+                            pcurve_id: pc_id,
+                            p_t_min: pt0,
+                            p_t_max: pt1,
+                            forward: eu.forward,
+                        })
+                        new_uc += 1u32
+                    }
+                }
+            } else {
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    let old_ei = eu.edge_id.to_u64()
+                    let .Some(oe) = snap.get_edge(old_ei) else {
+                        return .Err(.TopologyInvalid(.DanglingIndex { msg: "oe out of bounds" }))
+                    }
+                    let new_e_idx = match e_remap[old_ei] {
+                        .Some(id) => id
+                        .None => {
+                            let vs_new = match v_remap[oe.v_start.to_u64()] {
+                                .Some(id) => id
+                                .None => {
+                                    let .Some(vr) = snap.get_vertex(oe.v_start.to_u64()) else {
+                                        return .Err(.TopologyInvalid(.DanglingIndex { msg: "vr s out of bounds" }))
+                                    }
+                                    let vid = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+                                    v_remap[oe.v_start.to_u64()] = .Some(vid.idx)
+                                    vid.idx
+                                }
+                            }
+                            let ve_new = match v_remap[oe.v_end.to_u64()] {
+                                .Some(id) => id
+                                .None => {
+                                    let .Some(vr) = snap.get_vertex(oe.v_end.to_u64()) else {
+                                        return .Err(.TopologyInvalid(.DanglingIndex { msg: "vr e out of bounds" }))
+                                    }
+                                    let vid = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+                                    v_remap[oe.v_end.to_u64()] = .Some(vid.idx)
+                                    vid.idx
+                                }
+                            }
+                            let c3c = d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[oe.curve3_id.to_u64()])
+                            let nc3 = b.add_curve3(move c3c)
+                            let ne_id = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                                curve3_id: nc3,
+                                t_min: oe.t_min,
+                                t_max: oe.t_max,
+                                v_start: vs_new,
+                                v_end: ve_new,
+                                tol_mm: oe.tol_mm,
+                                degenerated: oe.degenerated,
+                                closed: oe.closed,
+                            })
+                            e_remap[old_ei] = .Some(ne_id.idx)
+                            ne_id.idx
+                        }
+                    }
+                    let c3_ref = snap.curves3[oe.curve3_id.to_u64()]
+                    let (pc, pt0, pt1) = build_pcurve_on_surface(surf, c3_ref, oe.t_min, oe.t_max, oe.closed)?
+                    let pc_id = b.add_curve2(move pc)
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: new_e_idx,
+                        face_id: out_fid,
+                        has_pcurve: true,
+                        pcurve_id: pc_id,
+                        p_t_min: pt0,
+                        p_t_max: pt1,
+                        forward: eu.forward,
+                    })
+                    new_uc += 1u32
+                }
+            }
+
+            let lp_id = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: out_fid,
+                use_start: new_u_start,
+                use_count: new_uc,
+                is_outer: lp.is_outer,
+            })
+            if lp.is_outer {
+                outer_lp_id = lp_id.idx
+            }
+        }
+
+        let (u_min, u_max, v_min, v_max) = compute_loop_uv_bounds(
+            b.curves2.view_of(),
+            b.edge_uses.view_of(),
+            b.loops.view_of(),
+            l_start.to_u64(),
+            flc,
+        )
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id,
+            has_nurbs_fallback: false,
+            nurbs_fallback_id: 0u32,
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            outer_loop: outer_lp_id,
+            loop_start: l_start,
+            loop_count: flc.to_u32(),
+            forward: f.forward,
+            tol_mm: f.tol_mm,
+        })
+        out_orig.push(orig_fids[fi])
+    }
+
+    let nf_out = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32,
+        face_count: nf_out,
+        is_closed: true,
+    })
+    let raw = b.build()
+    let raw_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let sewn = d2cnc_brep_core.build.sew_faces([raw_snap], lin_tol)?
+    let out_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move sewn)
+    .Ok((out_snap, out_orig))
+}
+
+priv fn loops_have_consecutive_pair(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    faces: [u32],
+    e1_id: u32,
+    e2_id: u32,
+) -> bool {
+    for fi in faces {
+        let .Some(f) = snap.get_face(fi.to_u64()) else { return false }
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        let found = false
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            if uc < 2 { continue }
+            for k in 0..uc {
+                let ea = snap.edge_uses[u0 + k].edge_id
+                let eb = snap.edge_uses[u0 + ((k + 1) % uc)].edge_id
+                if (ea == e1_id && eb == e2_id) || (ea == e2_id && eb == e1_id) {
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn unify_edges_pass(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    lin_tol: f64,
+    ang_tol: f64,
+) -> Result<(d2cnc_brep_core.topo.BrepSnapshot, bool), d2cnc_brep_core.error.CadError> {
+    let cur = snap.deep_copy()
+    let max_iters = cur.vertex_count() + 1
+    let any_changed = false
+    let dummy_orig: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(cur.face_count())
+    for fi in 0..cur.face_count() {
+        dummy_orig.push(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+    }
+
+    for _ in 0..max_iters {
+        let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(cur)
+        let merged_one = false
+        for vi in 0..cur.vertex_count() {
+            let ves = d2cnc_brep_core.adjacency.vertex_edges(adj, vi.to_u32())
+            if ves.len() != 2 { continue }
+            let e1_id = ves[0]
+            let e2_id = ves[1]
+            let f1 = d2cnc_brep_core.adjacency.edge_faces(adj, e1_id)
+            let f2 = d2cnc_brep_core.adjacency.edge_faces(adj, e2_id)
+            if f1.is_empty() || !same_u32_slice(f1.view_of(), f2.view_of()) { continue }
+            if !loops_have_consecutive_pair(cur, f1.view_of(), e1_id, e2_id) { continue }
+            let .Some(spec) = try_merge_edge_pair_at_vertex(cur, vi.to_u32(), e1_id, e2_id, lin_tol, ang_tol) else {
+                continue
+            }
+            let (next_snap, next_orig) = apply_single_edge_merge(cur, spec, dummy_orig.view_of(), lin_tol)?
+            cur = next_snap
+            dummy_orig = next_orig
+            merged_one = true
+            any_changed = true
+            break
+        }
+        if !merged_one { break }
+    }
+    .Ok((cur, any_changed))
+}
+
+/// Unifies edge-adjacent faces sharing the same canonical oriented surface and/or merges
+/// degree-2 collinear `Line` and co-circular `Circle` edges across adjacent faces.
+pub fn unify_same_domain(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    unify_edges: bool,
+    unify_faces: bool,
+    lin_tol: f64,
+    ang_tol: f64,
+) -> Result<(d2cnc_brep_core.validate.UncheckedBrep, ShapeHistory), d2cnc_brep_core.error.CadError> {
+    let eff_lin = if lin_tol.is_finite() && lin_tol > 0.0 { lin_tol } else { 1e-6 }
+    let eff_ang = if ang_tol.is_finite() && ang_tol > 0.0 { ang_tol } else { 1e-3 }
+
+    let snap = brep.snap.deep_copy()
+    let nf_in = snap.face_count()
+    let hist = ShapeHistory.new()
+
+    let cur_snap = snap
+    let orig_lists: Vec<Vec<d2cnc_brep_core.topo.FaceId>> = Vec.with_capacity(nf_in)
+    for fi in 0..nf_in {
+        orig_lists.push([d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() }])
+    }
+
+    let faces_merged = false
+    if unify_faces {
+        let (msnap, molists, did_merge) = unify_faces_pass(cur_snap, eff_lin, eff_ang)?
+        cur_snap = msnap
+        orig_lists = molists
+        faces_merged = did_merge
+    }
+
+    let edges_merged = false
+    if unify_edges {
+        let (esnap, did_edge) = unify_edges_pass(cur_snap, eff_lin, eff_ang)?
+        cur_snap = esnap
+        edges_merged = did_edge
+    }
+
+    if faces_merged || edges_merged {
+        for out_fi in 0..orig_lists.len() {
+            let srcs = orig_lists[out_fi]
+            if srcs.len() > 1 || edges_merged {
+                for src_fid in srcs {
+                    history_record_modified(mut hist, src_fid, d2cnc_brep_core.topo.FaceId { idx: out_fi.to_u32() })
+                }
+            }
+        }
+    }
+
+    .Ok((d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move cur_snap), hist))
+}
+
+// ---------------------------------------------------------------------------
+// Defeaturing / Patch-Rim Removal
+// ---------------------------------------------------------------------------
+
+priv fn line_plane_intersection(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    plane: d2cnc_brep_core.geom.Frame3,
+) -> Option<d2cnc_brep_core.geom.Pt3> {
+    let denom = dir.dot(plane.z_dir)
+    if denom.abs() <= 1e-12 {
+        return .None
+    }
+    let t = plane.origin.sub_pt(origin).dot(plane.z_dir) / denom
+    if !t.is_finite() {
+        return .None
+    }
+    .Some(origin.add_vec(dir.scale(t)))
+}
+
+priv fn intersect_two_plane_faces_expanded(
+    s1: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    bb1: d2cnc_brep_core.geom.BBox3,
+    s2: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    bb2: d2cnc_brep_core.geom.BBox3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)>, d2cnc_brep_core.error.CadError> {
+    let union_bb = bb1.union(bb2)
+    let pad = std.f64.max(union_bb.diagonal() * 4.0, 100.0)
+    let exp_bb = d2cnc_brep_core.geom.BBox3 {
+        min: d2cnc_brep_core.geom.Pt3.new(union_bb.min.x - pad, union_bb.min.y - pad, union_bb.min.z - pad),
+        max: d2cnc_brep_core.geom.Pt3.new(union_bb.max.x + pad, union_bb.max.y + pad, union_bb.max.z + pad),
+    }
+    let res = d2cnc_brep_core.ssi.intersect_surfaces(s1, [], exp_bb, s2, [], exp_bb, 1e-6, mut fuel)?
+    match res {
+        .Curves(curves) => {
+            if curves.is_empty() { return .Ok(.None) }
+            match curves[0].curve3 {
+                .Line { origin, dir } => {
+                    match dir.normalize() {
+                        .Ok(unit_dir) => .Ok(.Some((origin, unit_dir)))
+                        .Err(_) => .Ok(.None)
+                    }
+                }
+                _ => .Ok(.None)
+            }
+        }
+        _ => .Ok(.None)
+    }
+}
+
+priv fn vec_contains_u32(xs: [u32], val: u32) -> bool {
+    for x in xs {
+        if x == val { return true }
+    }
+    false
+}
+
+/// Checks if a single connected removed component satisfies Case A (interior hole loop removal).
+priv fn try_defeature_case_a(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    in_comp: [bool],
+    is_rim_edge: [bool],
+    neighbor_faces: [u32],
+    orig_fids: [d2cnc_brep_core.topo.FaceId],
+    mut hist: ShapeHistory,
+) -> Result<Option<(d2cnc_brep_core.topo.BrepSnapshot, Vec<d2cnc_brep_core.topo.FaceId>)>, d2cnc_brep_core.error.CadError> {
+    // Verify every rim edge on every neighbor face lies strictly in a 100%-rim inner hole loop.
+    for nb in neighbor_faces {
+        let .Some(f) = snap.get_face(nb.to_u64()) else { return .Ok(.None) }
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let any_rim = false
+            let all_rim = true
+            for k in 0..uc {
+                let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                if is_rim_edge[ei] {
+                    any_rim = true
+                } else {
+                    all_rim = false
+                }
+            }
+            if any_rim {
+                if lp.is_outer || !all_rim {
+                    return .Ok(.None)
+                }
+            }
+        }
+    }
+
+    // Strip pure-rim inner hole loops from neighbor faces and drop faces in `comp`.
+    let draft_faces: Vec<DraftFace> = []
+    for fi in 0..snap.face_count() {
+        if in_comp[fi] {
+            history_record_deleted(mut hist, orig_fids[fi])
+            continue
+        }
+        let .Some(f) = snap.get_face(fi) else { continue }
+        let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        let dloops: Vec<DraftLoop> = []
+        let modified_face = false
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let all_rim = for k in 0..uc {
+                if !is_rim_edge[snap.edge_uses[u0 + k].edge_id.to_u64()] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !lp.is_outer && all_rim {
+                modified_face = true
+                continue
+            }
+            let eids: Vec<u32> = Vec.with_capacity(uc)
+            let efwds: Vec<bool> = Vec.with_capacity(uc)
+            for k in 0..uc {
+                let eu = snap.edge_uses[u0 + k]
+                eids.push(eu.edge_id)
+                efwds.push(eu.forward)
+            }
+            dloops.push(DraftLoop { edge_ids: eids, edge_fwds: efwds, is_outer: lp.is_outer })
+        }
+        draft_faces.push(DraftFace {
+            orig_input_faces: [orig_fids[fi]],
+            surf,
+            forward: f.forward,
+            tol_mm: f.tol_mm,
+            loops: dloops,
+        })
+        let _ = modified_face
+    }
+
+    let (out_snap, orig_lists) = build_snapshot_from_draft(snap, draft_faces, DIST_TOL)?
+    let out_orig: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(orig_lists.len())
+    for out_fi in 0..orig_lists.len() {
+        let src_fid = orig_lists[out_fi][0]
+        out_orig.push(src_fid)
+        for nb in neighbor_faces {
+            if orig_fids[nb.to_u64()].idx == src_fid.idx {
+                history_record_modified(mut hist, src_fid, d2cnc_brep_core.topo.FaceId { idx: out_fi.to_u32() })
+                break
+            }
+        }
+    }
+    .Ok(.Some((out_snap, out_orig)))
+}
+
+/// Ordered rim cycle info around a removed component boundary.
+priv struct RimCycle {
+    edges: Vec<u32>
+    verts: Vec<u32>
+    kept_faces: Vec<u32>
+}
+
+/// Extracts a single simple closed rim cycle separating `in_comp` from kept faces.
+priv fn extract_single_rim_cycle(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    in_comp: [bool],
+    rim_edges: [u32],
+) -> Option<RimCycle> {
+    let n = rim_edges.len()
+    if n < 3 { return .None }
+
+    // Map each rim edge to its unique kept neighbor face.
+    let kept_of: Vec<u32> = Vec.with_capacity(n)
+    for ei in rim_edges {
+        let faces = d2cnc_brep_core.adjacency.edge_faces(adj, ei)
+        let kf: Option<u32> = .None
+        for fi in faces {
+            if !in_comp[fi.to_u64()] {
+                if kf is .Some(_) { return .None }
+                kf = .Some(fi)
+            }
+        }
+        let .Some(k) = kf else { return .None }
+        kept_of.push(k)
+    }
+
+    // Order rim edges into a cycle by shared endpoint vertex.
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { used.push(false) }
+
+    let ord_edges: Vec<u32> = Vec.with_capacity(n)
+    let ord_verts: Vec<u32> = Vec.with_capacity(n)
+    let ord_faces: Vec<u32> = Vec.with_capacity(n)
+
+    let .Some(e0) = snap.get_edge(rim_edges[0].to_u64()) else { return .None }
+    if e0.closed { return .None }
+    used[0] = true
+    ord_edges.push(rim_edges[0])
+    ord_faces.push(kept_of[0])
+    ord_verts.push(e0.v_start)
+    let v_begin = e0.v_start
+    let v_cur = e0.v_end
+
+    for _ in 1..n {
+        let nxt_opt: Option<(u64, u32)> = .None
+        for j in 0..n {
+            if used[j] { continue }
+            let .Some(ej) = snap.get_edge(rim_edges[j].to_u64()) else { return .None }
+            if ej.closed { return .None }
+            if ej.v_start == v_cur {
+                nxt_opt = .Some((j, ej.v_end))
+                break
+            } else if ej.v_end == v_cur {
+                nxt_opt = .Some((j, ej.v_start))
+                break
+            }
+        }
+        let .Some((j, v_next)) = nxt_opt else { return .None }
+        used[j] = true
+        ord_edges.push(rim_edges[j])
+        ord_faces.push(kept_of[j])
+        ord_verts.push(v_cur)
+        v_cur = v_next
+    }
+    if v_cur != v_begin { return .None }
+
+    .Some(RimCycle { edges: ord_edges, verts: ord_verts, kept_faces: ord_faces })
+}
+
+priv fn resolve_v_key(vertex_remap: [Option<u32>], old_v: u32) -> u32 {
+    match vertex_remap[old_v.to_u64()] {
+        .Some(target) => target
+        .None => old_v
+    }
+}
+
+priv fn ensure_v_in_builder(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    mut builder: d2cnc_brep_core.topo.BrepBuilder,
+    mut mapped_v_to_new: Vec<Option<u32>>,
+    v_key: u32,
+) -> Result<u32, d2cnc_brep_core.error.CadError> {
+    let vk = v_key.to_u64()
+    if mapped_v_to_new[vk] is .Some(id) {
+        return .Ok(id)
+    }
+    let .Some(vr) = snap.get_vertex(vk) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "ensure_v out of bounds" }))
+    }
+    let vid = builder.add_vertex(d2cnc_brep_core.geom.Pt3.new(vr.px, vr.py, vr.pz), vr.tol_mm)
+    mapped_v_to_new[vk] = .Some(vid.idx)
+    .Ok(vid.idx)
+}
+
+priv fn make_rebuilt_line_snap(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    in_comp: [bool],
+    remove_edges: [u32],
+    vertex_remap: [Option<u32>],
+    extra_pts: [d2cnc_brep_core.geom.Pt3],
+    extra_edges: [(u32, u32, d2cnc_brep_core.curves_surfs.Curve3Geom, f64, f64)],
+    inject_edge_on_faces: [(u32, u32, u32, bool)],
+    orig_fids: [d2cnc_brep_core.topo.FaceId],
+    neighbor_faces: [u32],
+    mut hist: ShapeHistory,
+) -> Result<(d2cnc_brep_core.topo.BrepSnapshot, Vec<d2cnc_brep_core.topo.FaceId>), d2cnc_brep_core.error.CadError> {
+    let nv = snap.vertex_count()
+    let ne = snap.edge_count()
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+
+    // Base index for newly synthesized vertices lies at `nv + idx`.
+    let mapped_v_to_new: Vec<Option<u32>> = Vec.with_capacity(nv + extra_pts.len())
+    for _ in 0..(nv + extra_pts.len()) { mapped_v_to_new.push(.None) }
+
+    // Pre-allocate newly synthesized vertices so indices are deterministic.
+    for xi in 0..extra_pts.len() {
+        let vid = b.add_vertex(extra_pts[xi], DIST_TOL)
+        mapped_v_to_new[nv + xi] = .Some(vid.idx)
+    }
+
+    // Create extra (restored sharp) edges first.
+    let extra_e_ids: Vec<u32> = Vec.with_capacity(extra_edges.len())
+    for xi in 0..extra_edges.len() {
+        let (vk_a, vk_b, c3, t0, t1) = extra_edges[xi]
+        let va_id = ensure_v_in_builder(snap, mut b, mut mapped_v_to_new, vk_a)?
+        let vb_id = ensure_v_in_builder(snap, mut b, mut mapped_v_to_new, vk_b)?
+        let c3c = d2cnc_brep_core.curves_surfs.clone_curve3(c3)
+        let c3_id = b.add_curve3(move c3c)
+        let e_id = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+            curve3_id: c3_id,
+            t_min: t0,
+            t_max: t1,
+            v_start: va_id,
+            v_end: vb_id,
+            tol_mm: DIST_TOL,
+            degenerated: false,
+            closed: false,
+        })
+        extra_e_ids.push(e_id.idx)
+    }
+
+    let e_remap: Vec<Option<u32>> = Vec.with_capacity(ne)
+    for _ in 0..ne { e_remap.push(.None) }
+
+    let out_orig: Vec<d2cnc_brep_core.topo.FaceId> = []
+    let out_fi_counter: u32 = 0u32
+
+    for fi in 0..snap.face_count() {
+        if in_comp[fi] {
+            history_record_deleted(mut hist, orig_fids[fi])
+            continue
+        }
+        let .Some(f) = snap.get_face(fi) else { continue }
+        let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
+        let surf_id = b.add_surface(d2cnc_brep_core.curves_surfs.clone_surface(surf))
+        let l_start = b.loops.len().to_u32()
+        let outer_lp_id = l_start
+
+        let fl0 = f.loop_start.to_u64()
+        let flc = f.loop_count.to_u64()
+        for li in fl0..(fl0 + flc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let new_u_start = b.edge_uses.len().to_u32()
+            let new_uc: u32 = 0u32
+
+            for k in 0..uc {
+                let eu = snap.edge_uses[u0 + k]
+                let old_ei = eu.edge_id
+
+                // Check if this rim edge is replaced by an injected restored sharp edge on this face.
+                let inj_opt: Option<(u32, bool)> = .None
+                for ii in 0..inject_edge_on_faces.len() {
+                    let (tgt_f, tgt_rim_e, x_idx, x_fwd) = inject_edge_on_faces[ii]
+                    if tgt_f == fi.to_u32() && tgt_rim_e == old_ei {
+                        inj_opt = .Some((extra_e_ids[x_idx.to_u64()], x_fwd))
+                        break
+                    }
+                }
+                if inj_opt is .Some((xe_id, x_fwd)) {
+                    let c3_x = b.curves3[b.edges.curve3_id[xe_id.to_u64()].to_u64()]
+                    let t0_x = b.edges.t_min[xe_id.to_u64()]
+                    let t1_x = b.edges.t_max[xe_id.to_u64()]
+                    let (pc, pt0, pt1) = build_pcurve_on_surface(surf, c3_x, t0_x, t1_x, false)?
+                    let pc_id = b.add_curve2(move pc)
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: xe_id,
+                        face_id: out_fi_counter,
+                        has_pcurve: true,
+                        pcurve_id: pc_id,
+                        p_t_min: pt0,
+                        p_t_max: pt1,
+                        forward: x_fwd,
+                    })
+                    new_uc += 1u32
+                    continue
+                }
+
+                // Skip removed rim edges.
+                if vec_contains_u32(remove_edges, old_ei) {
+                    continue
+                }
+
+                let oe_u64 = old_ei.to_u64()
+                let .Some(oe) = snap.get_edge(oe_u64) else {
+                    return .Err(.TopologyInvalid(.DanglingIndex { msg: "oe out of bounds" }))
+                }
+                let vk_s = resolve_v_key(vertex_remap, oe.v_start)
+                let vk_e = resolve_v_key(vertex_remap, oe.v_end)
+                let moved = (vk_s != oe.v_start) || (vk_e != oe.v_end)
+
+                let new_e_idx = match e_remap[oe_u64] {
+                    .Some(id) => id
+                    .None => {
+                        let vs_new = ensure_v_in_builder(snap, mut b, mut mapped_v_to_new, vk_s)?
+                        let ve_new = ensure_v_in_builder(snap, mut b, mut mapped_v_to_new, vk_e)?
+                        let (new_c3_geom, nt0, nt1): (d2cnc_brep_core.curves_surfs.Curve3Geom, f64, f64) = if moved {
+                            let ps = d2cnc_brep_core.geom.Pt3.new(
+                                b.vertices.px[vs_new.to_u64()],
+                                b.vertices.py[vs_new.to_u64()],
+                                b.vertices.pz[vs_new.to_u64()],
+                            )
+                            let pe = d2cnc_brep_core.geom.Pt3.new(
+                                b.vertices.px[ve_new.to_u64()],
+                                b.vertices.py[ve_new.to_u64()],
+                                b.vertices.pz[ve_new.to_u64()],
+                            )
+                            (.Line { origin: ps, dir: pe.sub_pt(ps) }, 0.0, 1.0)
+                        } else {
+                            (
+                                d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[oe.curve3_id.to_u64()]),
+                                oe.t_min,
+                                oe.t_max,
+                            )
+                        }
+                        let nc3 = b.add_curve3(move new_c3_geom)
+                        let ne_id = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                            curve3_id: nc3,
+                            t_min: nt0,
+                            t_max: nt1,
+                            v_start: vs_new,
+                            v_end: ve_new,
+                            tol_mm: oe.tol_mm,
+                            degenerated: oe.degenerated,
+                            closed: oe.closed,
+                        })
+                        e_remap[oe_u64] = .Some(ne_id.idx)
+                        ne_id.idx
+                    }
+                }
+                let c3_for_pc = b.curves3[b.edges.curve3_id[new_e_idx.to_u64()].to_u64()]
+                let t0_pc = b.edges.t_min[new_e_idx.to_u64()]
+                let t1_pc = b.edges.t_max[new_e_idx.to_u64()]
+                let (pc, pt0, pt1) = build_pcurve_on_surface(surf, c3_for_pc, t0_pc, t1_pc, oe.closed)?
+                let pc_id = b.add_curve2(move pc)
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: new_e_idx,
+                    face_id: out_fi_counter,
+                    has_pcurve: true,
+                    pcurve_id: pc_id,
+                    p_t_min: pt0,
+                    p_t_max: pt1,
+                    forward: eu.forward,
+                })
+                new_uc += 1u32
+            }
+
+            let lp_id = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: out_fi_counter,
+                use_start: new_u_start,
+                use_count: new_uc,
+                is_outer: lp.is_outer,
+            })
+            if lp.is_outer {
+                outer_lp_id = lp_id.idx
+            }
+        }
+
+        let (u_min, u_max, v_min, v_max) = compute_loop_uv_bounds(
+            b.curves2.view_of(),
+            b.edge_uses.view_of(),
+            b.loops.view_of(),
+            l_start.to_u64(),
+            flc,
+        )
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id,
+            has_nurbs_fallback: false,
+            nurbs_fallback_id: 0u32,
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            outer_loop: outer_lp_id,
+            loop_start: l_start,
+            loop_count: flc.to_u32(),
+            forward: f.forward,
+            tol_mm: f.tol_mm,
+        })
+        let src_fid = orig_fids[fi]
+        out_orig.push(src_fid)
+        for nb in neighbor_faces {
+            if nb == fi.to_u32() {
+                history_record_modified(mut hist, src_fid, d2cnc_brep_core.topo.FaceId { idx: out_fi_counter })
+                break
+            }
+        }
+        out_fi_counter += 1u32
+    }
+
+    let nf_out = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32,
+        face_count: nf_out,
+        is_closed: true,
+    })
+    let raw = b.build()
+    let raw_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let sewn = d2cnc_brep_core.build.sew_faces([raw_snap], DIST_TOL)?
+    let out_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move sewn)
+    .Ok((out_snap, out_orig))
+}
+
+/// Checks whether a face's traversal along edge `e_id` goes from `v_a` to `v_b`.
+priv fn face_edge_trav_forward(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    edge_id: u32,
+    v_a: u32,
+) -> Option<bool> {
+    let .Some(f) = snap.get_face(face_idx.to_u64()) else { return .None }
+    let .Some(e) = snap.get_edge(edge_id.to_u64()) else { return .None }
+    let l0 = f.loop_start.to_u64()
+    let lc = f.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            if eu.edge_id == edge_id {
+                let trav_s = if eu.forward { e.v_start } else { e.v_end }
+                return .Some(trav_s == v_a)
+            }
+        }
+    }
+    .None
+}
+
+/// Case B2: 3-face corner bevel removal (solves 3-plane intersection vertex and closes void).
+priv fn try_defeature_corner_bevel(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    in_comp: [bool],
+    cycle: RimCycle,
+    neighbor_faces: [u32],
+    orig_fids: [d2cnc_brep_core.topo.FaceId],
+    mut hist: ShapeHistory,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(d2cnc_brep_core.topo.BrepSnapshot, Vec<d2cnc_brep_core.topo.FaceId>), d2cnc_brep_core.error.CadError> {
+    let f0 = cycle.kept_faces[0]
+    let f1 = cycle.kept_faces[1]
+    let f2 = cycle.kept_faces[2]
+    let .Some(rf0) = snap.get_face(f0.to_u64()) else {
+        return .Err(.UnsupportedFeature("defeature corner face out of bounds"))
+    }
+    let .Some(rf1) = snap.get_face(f1.to_u64()) else {
+        return .Err(.UnsupportedFeature("defeature corner face out of bounds"))
+    }
+    let .Some(rf2) = snap.get_face(f2.to_u64()) else {
+        return .Err(.UnsupportedFeature("defeature corner face out of bounds"))
+    }
+    let s0 = snap.surfaces[rf0.surf_id.to_u64()]
+    let s1 = snap.surfaces[rf1.surf_id.to_u64()]
+    let s2 = snap.surfaces[rf2.surf_id.to_u64()]
+    let p2_frame = match s2 {
+        .Plane { frame } => frame
+        _ => {
+            return .Err(.UnsupportedFeature("defeature 3-face corner requires planar neighbor faces"))
+        }
+    }
+    let bb0 = d2cnc_brep_core.measure.compute_face_bbox(snap, f0, true)?
+    let bb1 = d2cnc_brep_core.measure.compute_face_bbox(snap, f1, true)?
+    let .Some((line_o, line_d)) = intersect_two_plane_faces_expanded(s0, bb0, s1, bb1, mut fuel)? else {
+        return .Err(.UnsupportedFeature("defeature corner planes are parallel or do not intersect"))
+    }
+    let .Some(p_corner) = line_plane_intersection(line_o, line_d, p2_frame) else {
+        return .Err(.UnsupportedFeature("defeature corner planes do not meet at a single vertex"))
+    }
+
+    let nv = snap.vertex_count()
+    let v_corner_key = nv.to_u32()
+    let v_remap: Vec<Option<u32>> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_remap.push(.None) }
+    for rv in cycle.verts {
+        v_remap[rv.to_u64()] = .Some(v_corner_key)
+    }
+
+    make_rebuilt_line_snap(
+        snap,
+        in_comp,
+        cycle.edges.view_of(),
+        v_remap.view_of(),
+        [p_corner],
+        [],
+        [],
+        orig_fids,
+        neighbor_faces,
+        mut hist,
+    )
+}
+
+/// Tests whether `(idx_a, idx_b)` form a valid opposite intersecting pair for Case B1 edge chamfer.
+priv fn try_edge_chamfer_pair(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    in_comp: [bool],
+    cycle: RimCycle,
+    idx_a: u64,
+    idx_c1: u64,
+    idx_b: u64,
+    idx_c2: u64,
+    neighbor_faces: [u32],
+    orig_fids: [d2cnc_brep_core.topo.FaceId],
+    mut hist: ShapeHistory,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(d2cnc_brep_core.topo.BrepSnapshot, Vec<d2cnc_brep_core.topo.FaceId>)>, d2cnc_brep_core.error.CadError> {
+    let f_a = cycle.kept_faces[idx_a]
+    let f_b = cycle.kept_faces[idx_b]
+    let f_c1 = cycle.kept_faces[idx_c1]
+    let f_c2 = cycle.kept_faces[idx_c2]
+
+    let .Some(rfa) = snap.get_face(f_a.to_u64()) else { return .Ok(.None) }
+    let .Some(rfb) = snap.get_face(f_b.to_u64()) else { return .Ok(.None) }
+    let .Some(rfc1) = snap.get_face(f_c1.to_u64()) else { return .Ok(.None) }
+    let .Some(rfc2) = snap.get_face(f_c2.to_u64()) else { return .Ok(.None) }
+
+    let s_a = snap.surfaces[rfa.surf_id.to_u64()]
+    let s_b = snap.surfaces[rfb.surf_id.to_u64()]
+    let s_c1 = snap.surfaces[rfc1.surf_id.to_u64()]
+    let s_c2 = snap.surfaces[rfc2.surf_id.to_u64()]
+
+    let fr_c1 = match s_c1 {
+        .Plane { frame } => frame
+        _ => { return .Ok(.None) }
+    }
+    let fr_c2 = match s_c2 {
+        .Plane { frame } => frame
+        _ => { return .Ok(.None) }
+    }
+
+    let bb_a = d2cnc_brep_core.measure.compute_face_bbox(snap, f_a, true)?
+    let bb_b = d2cnc_brep_core.measure.compute_face_bbox(snap, f_b, true)?
+    let .Some((line_o, line_d)) = intersect_two_plane_faces_expanded(s_a, bb_a, s_b, bb_b, mut fuel)? else {
+        return .Ok(.None)
+    }
+    let .Some(p1) = line_plane_intersection(line_o, line_d, fr_c1) else { return .Ok(.None) }
+    let .Some(p2) = line_plane_intersection(line_o, line_d, fr_c2) else { return .Ok(.None) }
+    if p1.distance(p2) <= 1e-7 { return .Ok(.None) }
+
+    // Identify the two rim vertices on cap1 and the two rim vertices on cap2.
+    let e_c1 = cycle.edges[idx_c1]
+    let e_c2 = cycle.edges[idx_c2]
+    let e_a = cycle.edges[idx_a]
+    let e_b = cycle.edges[idx_b]
+    let .Some(re_c1) = snap.get_edge(e_c1.to_u64()) else { return .Ok(.None) }
+    let .Some(re_c2) = snap.get_edge(e_c2.to_u64()) else { return .Ok(.None) }
+
+    // Which endpoint of `e_a` touches `e_c1`?
+    let .Some(re_a) = snap.get_edge(e_a.to_u64()) else { return .Ok(.None) }
+    let v_a_on_c1 = if re_a.v_start == re_c1.v_start || re_a.v_start == re_c1.v_end {
+        re_a.v_start
+    } else {
+        re_a.v_end
+    }
+    let .Some(a_trav_c1_to_c2) = face_edge_trav_forward(snap, f_a, e_a, v_a_on_c1) else {
+        return .Ok(.None)
+    }
+    // Check edge `e_b` orientation from `c1` to `c2` on face `f_b`!
+    let .Some(re_b) = snap.get_edge(e_b.to_u64()) else { return .Ok(.None) }
+    let v_b_on_c1 = if re_b.v_start == re_c1.v_start || re_b.v_start == re_c1.v_end {
+        re_b.v_start
+    } else {
+        re_b.v_end
+    }
+    let .Some(b_trav_c1_to_c2) = face_edge_trav_forward(snap, f_b, e_b, v_b_on_c1) else {
+        return .Ok(.None)
+    }
+
+    let nv = snap.vertex_count()
+    let vk_1 = nv.to_u32()
+    let vk_2 = (nv + 1).to_u32()
+
+    let v_remap: Vec<Option<u32>> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_remap.push(.None) }
+    v_remap[re_c1.v_start.to_u64()] = .Some(vk_1)
+    v_remap[re_c1.v_end.to_u64()] = .Some(vk_1)
+    v_remap[re_c2.v_start.to_u64()] = .Some(vk_2)
+    v_remap[re_c2.v_end.to_u64()] = .Some(vk_2)
+
+    let sharp_c3: d2cnc_brep_core.curves_surfs.Curve3Geom = .Line { origin: p1, dir: p2.sub_pt(p1) }
+    let extra_edges: Vec<(u32, u32, d2cnc_brep_core.curves_surfs.Curve3Geom, f64, f64)> = [
+        (vk_1, vk_2, sharp_c3, 0.0, 1.0),
+    ]
+    let inject: Vec<(u32, u32, u32, bool)> = [
+        (f_a, e_a, 0u32, a_trav_c1_to_c2),
+        (f_b, e_b, 0u32, b_trav_c1_to_c2),
+    ]
+    let remove_edges: Vec<u32> = [e_c1, e_c2]
+
+    let (out_snap, out_orig) = make_rebuilt_line_snap(
+        snap,
+        in_comp,
+        remove_edges.view_of(),
+        v_remap.view_of(),
+        [p1, p2],
+        extra_edges.view_of(),
+        inject.view_of(),
+        orig_fids,
+        neighbor_faces,
+        mut hist,
+    )?
+    .Ok(.Some((out_snap, out_orig)))
+}
+
+/// Removes one or more faces from `brep`, healing interior loops (Case A: holes/pockets/bosses)
+/// and edge/corner-breaking patch rims (Case B1: edge chamfers, Case B2: 3-face corner bevels),
+/// returning `(UncheckedBrep, ShapeHistory)`.
+pub fn defeature_faces(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    remove: [d2cnc_brep_core.topo.FaceId],
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(d2cnc_brep_core.validate.UncheckedBrep, ShapeHistory), d2cnc_brep_core.error.CadError> {
+    fuel.consume(1, "defeature_faces")?
+    let snap = brep.snap.deep_copy()
+    let nf_in = snap.face_count()
+
+    if remove.is_empty() {
+        return .Ok((d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move snap), ShapeHistory.new()))
+    }
+
+    let remove_flags: Vec<bool> = Vec.with_capacity(nf_in)
+    for _ in 0..nf_in { remove_flags.push(false) }
+    let remove_count: u64 = 0
+    for fid in remove {
+        let idx = fid.idx.to_u64()
+        if idx >= nf_in {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "defeature_faces FaceId out of bounds" }))
+        }
+        if !remove_flags[idx] {
+            remove_flags[idx] = true
+            remove_count += 1
+        }
+    }
+    if remove_count == nf_in {
+        return .Err(.UnsupportedFeature("cannot remove all faces"))
+    }
+
+    let cur_snap = snap
+    let orig_fids: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(nf_in)
+    let cur_remove: Vec<bool> = Vec.with_capacity(nf_in)
+    for fi in 0..nf_in {
+        orig_fids.push(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+        cur_remove.push(remove_flags[fi])
+    }
+
+    let hist = ShapeHistory.new()
+
+    // Iteratively remove connected components of faces marked for defeaturing.
+    while true {
+        fuel.consume(1, "defeature_component_loop")?
+        let nf = cur_snap.face_count()
+        let seed_opt: Option<u64> = .None
+        for fi in 0..nf {
+            if cur_remove[fi] {
+                seed_opt = .Some(fi)
+                break
+            }
+        }
+        let .Some(seed) = seed_opt else { break }
+
+        let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(cur_snap)
+        let in_comp: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { in_comp.push(false) }
+        in_comp[seed] = true
+        let queue: Vec<u32> = [seed.to_u32()]
+        let qhead = 0u64
+        while qhead < queue.len() {
+            fuel.consume(1, "defeature_bfs")?
+            let cur_f = queue[qhead]
+            qhead += 1
+            let nbs = d2cnc_brep_core.adjacency.face_neighbors(adj, cur_f)
+            for nb in nbs {
+                let nbi = nb.to_u64()
+                if cur_remove[nbi] && !in_comp[nbi] {
+                    in_comp[nbi] = true
+                    queue.push(nb)
+                }
+            }
+        }
+
+        // Compute rim edges and kept neighbor faces.
+        let ne = cur_snap.edge_count()
+        let is_rim: Vec<bool> = Vec.with_capacity(ne)
+        for _ in 0..ne { is_rim.push(false) }
+        let rim_edges: Vec<u32> = []
+        let neighbor_faces: Vec<u32> = []
+        for ei in 0..ne {
+            let faces = d2cnc_brep_core.adjacency.edge_faces(adj, ei.to_u32())
+            let has_in = false
+            let has_out = false
+            for fi in faces {
+                if in_comp[fi.to_u64()] { has_in = true } else { has_out = true }
+            }
+            if has_in && has_out {
+                is_rim[ei] = true
+                rim_edges.push(ei.to_u32())
+                for fi in faces {
+                    if !in_comp[fi.to_u64()] {
+                        push_unique_u32(mut neighbor_faces, fi)
+                    }
+                }
+            }
+        }
+        let sorted_nbs = sort_u32_asc(mut neighbor_faces)
+
+        // Try Case A: interior hole loop removal.
+        if try_defeature_case_a(cur_snap, in_comp.view_of(), is_rim.view_of(), sorted_nbs.view_of(), orig_fids.view_of(), mut hist)? is .Some((next_snap, next_orig)) {
+            let next_rem: Vec<bool> = Vec.with_capacity(next_orig.len())
+            for of in next_orig {
+                next_rem.push(remove_flags[of.idx.to_u64()])
+            }
+            cur_snap = next_snap
+            orig_fids = next_orig
+            cur_remove = next_rem
+            continue
+        }
+
+        // Case B: extract single simple rim cycle separating the removed patch from kept faces.
+        let .Some(cycle) = extract_single_rim_cycle(cur_snap, adj, in_comp.view_of(), rim_edges.view_of()) else {
+            return .Err(.UnsupportedFeature("defeature rim topology cannot be closed"))
+        }
+
+        if cycle.edges.len() == 3 {
+            let (next_snap, next_orig) = try_defeature_corner_bevel(
+                cur_snap,
+                in_comp.view_of(),
+                cycle,
+                sorted_nbs.view_of(),
+                orig_fids.view_of(),
+                mut hist,
+                mut fuel,
+            )?
+            let next_rem: Vec<bool> = Vec.with_capacity(next_orig.len())
+            for of in next_orig {
+                next_rem.push(remove_flags[of.idx.to_u64()])
+            }
+            cur_snap = next_snap
+            orig_fids = next_orig
+            cur_remove = next_rem
+            continue
+        }
+
+        if cycle.edges.len() == 4 {
+            let res_a = try_edge_chamfer_pair(
+                cur_snap,
+                in_comp.view_of(),
+                cycle,
+                0u64, 1u64, 2u64, 3u64,
+                sorted_nbs.view_of(),
+                orig_fids.view_of(),
+                mut hist,
+                mut fuel,
+            )?
+            if res_a is .Some((next_snap, next_orig)) {
+                let next_rem: Vec<bool> = Vec.with_capacity(next_orig.len())
+                for of in next_orig {
+                    next_rem.push(remove_flags[of.idx.to_u64()])
+                }
+                cur_snap = next_snap
+                orig_fids = next_orig
+                cur_remove = next_rem
+                continue
+            }
+            let res_b = try_edge_chamfer_pair(
+                cur_snap,
+                in_comp.view_of(),
+                cycle,
+                1u64, 2u64, 3u64, 0u64,
+                sorted_nbs.view_of(),
+                orig_fids.view_of(),
+                mut hist,
+                mut fuel,
+            )?
+            if res_b is .Some((next_snap, next_orig)) {
+                let next_rem: Vec<bool> = Vec.with_capacity(next_orig.len())
+                for of in next_orig {
+                    next_rem.push(remove_flags[of.idx.to_u64()])
+                }
+                cur_snap = next_snap
+                orig_fids = next_orig
+                cur_remove = next_rem
+                continue
+            }
+            return .Err(.UnsupportedFeature("defeature neighbor surfaces do not close void"))
+        }
+
+        return .Err(.UnsupportedFeature("defeature rim cycle size unsupported"))
+    }
+
+    .Ok((d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move cur_snap), hist))
+}

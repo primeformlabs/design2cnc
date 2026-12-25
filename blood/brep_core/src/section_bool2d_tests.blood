@@ -1,0 +1,388 @@
+/// Pure unit tests for `d2cnc_brep_core.section_bool2d`:
+/// exact 2D polygon booleans (`Union`, `Difference`, `Intersection`, `Xor`, holes, disjoint, corner-touch),
+/// planar UV face splitting (`split_uv_face_by_polylines` vertical, cross, hole-splitting, uncut hole),
+/// and exact 3D planar sectioning (`section_plane` box, cylinder horizontal/axial/oblique, stepped lathe shaft).
+namespace d2cnc_brep_core.section_bool2d_tests
+
+priv fn approx_abs(got: f64, want: f64, tol: f64) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn rect_ccw(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    [
+        d2cnc_brep_core.geom.Pt2.new(x0, y0),
+        d2cnc_brep_core.geom.Pt2.new(x1, y0),
+        d2cnc_brep_core.geom.Pt2.new(x1, y1),
+        d2cnc_brep_core.geom.Pt2.new(x0, y1),
+    ]
+}
+
+priv fn rect_cw(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    [
+        d2cnc_brep_core.geom.Pt2.new(x0, y0),
+        d2cnc_brep_core.geom.Pt2.new(x0, y1),
+        d2cnc_brep_core.geom.Pt2.new(x1, y1),
+        d2cnc_brep_core.geom.Pt2.new(x1, y0),
+    ]
+}
+
+priv fn total_regions_area(regions: [d2cnc_brep_core.section_bool2d.PolyRegion2D]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..regions.len() {
+        sum += d2cnc_brep_core.section_bool2d.region_net_area_2d(regions[i])
+    }
+    sum
+}
+
+priv fn validate_closed_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2D Polygon Booleans (`boolean_2d`)
+// ---------------------------------------------------------------------------
+
+test "point_in_poly_set_2d handles outer ring, hole ring, and boundary" {
+    let outer = rect_ccw(0.0, 0.0, 20.0, 20.0)
+    let hole = rect_cw(5.0, 5.0, 15.0, 15.0)
+    let loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [outer, hole]
+
+    assert d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(2.0, 2.0),
+        loops,
+        1e-9,
+    ) is .Inside
+    assert d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+        loops,
+        1e-9,
+    ) is .Outside
+    assert d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(25.0, 10.0),
+        loops,
+        1e-9,
+    ) is .Outside
+    assert d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(5.0, 10.0),
+        loops,
+        1e-9,
+    ) is .OnBoundary
+}
+
+test "boolean_2d overlapping 10x10 squares with collinear top and bottom edges" {
+    let a: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(0.0, 0.0, 10.0, 10.0)]
+    let b: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(5.0, 0.0, 15.0, 10.0)]
+
+    let .Ok(u) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Union) else { assert false; return }
+    assert u.len() == 1
+    assert u[0].holes.is_empty()
+    assert approx_abs(total_regions_area(u.view_of()), 150.0, 1e-9)
+
+    let .Ok(inter) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Intersection) else { assert false; return }
+    assert inter.len() == 1
+    assert inter[0].holes.is_empty()
+    assert approx_abs(total_regions_area(inter.view_of()), 50.0, 1e-9)
+
+    let .Ok(diff) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Difference) else { assert false; return }
+    assert diff.len() == 1
+    assert diff[0].holes.is_empty()
+    assert approx_abs(total_regions_area(diff.view_of()), 50.0, 1e-9)
+
+    let .Ok(xr) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Xor) else { assert false; return }
+    assert xr.len() == 2
+    assert approx_abs(total_regions_area(xr.view_of()), 100.0, 1e-9)
+}
+
+test "boolean_2d diagonal overlapping 10x10 squares" {
+    let a: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(0.0, 0.0, 10.0, 10.0)]
+    let b: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(5.0, 5.0, 15.0, 15.0)]
+
+    let .Ok(u) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Union) else { assert false; return }
+    assert u.len() == 1
+    assert approx_abs(total_regions_area(u.view_of()), 175.0, 1e-9)
+
+    let .Ok(inter) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Intersection) else { assert false; return }
+    assert inter.len() == 1
+    assert approx_abs(total_regions_area(inter.view_of()), 25.0, 1e-9)
+
+    let .Ok(diff) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Difference) else { assert false; return }
+    assert diff.len() == 1
+    assert approx_abs(total_regions_area(diff.view_of()), 75.0, 1e-9)
+
+    let .Ok(xr) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Xor) else { assert false; return }
+    assert xr.len() == 2
+    assert approx_abs(total_regions_area(xr.view_of()), 150.0, 1e-9)
+}
+
+test "boolean_2d square minus inner square produces CCW outer and CW hole" {
+    let outer: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(0.0, 0.0, 20.0, 20.0)]
+    let inner: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(5.0, 5.0, 15.0, 15.0)]
+
+    let .Ok(res) = d2cnc_brep_core.section_bool2d.boolean_2d(outer, inner, .Difference) else {
+        assert false
+        return
+    }
+    assert res.len() == 1
+    assert res[0].holes.len() == 1
+    let outer_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(res[0].outer.view_of())
+    let hole_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(res[0].holes[0].view_of())
+    assert approx_abs(outer_a, 400.0, 1e-9)
+    assert approx_abs(hole_a, -100.0, 1e-9)
+    assert approx_abs(d2cnc_brep_core.section_bool2d.region_net_area_2d(res[0]), 300.0, 1e-9)
+}
+
+test "boolean_2d disjoint squares and identical difference" {
+    let a: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(0.0, 0.0, 10.0, 10.0)]
+    let b: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(20.0, 0.0, 30.0, 10.0)]
+
+    let .Ok(u) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Union) else { assert false; return }
+    assert u.len() == 2
+    assert approx_abs(total_regions_area(u.view_of()), 200.0, 1e-9)
+
+    let .Ok(inter) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Intersection) else { assert false; return }
+    assert inter.is_empty()
+
+    let .Ok(self_diff) = d2cnc_brep_core.section_bool2d.boolean_2d(a, a, .Difference) else { assert false; return }
+    assert self_diff.is_empty()
+}
+
+test "boolean_2d corner-touching squares form 2 simple regions without bowtie" {
+    let a: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(0.0, 0.0, 5.0, 5.0)]
+    let b: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_ccw(5.0, 5.0, 10.0, 10.0)]
+
+    let .Ok(u) = d2cnc_brep_core.section_bool2d.boolean_2d(a, b, .Union) else { assert false; return }
+    assert u.len() == 2
+    assert approx_abs(total_regions_area(u.view_of()), 50.0, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// Planar UV Face Splitting (`split_uv_face_by_polylines`)
+// ---------------------------------------------------------------------------
+
+test "split_uv_face_by_polylines vertical line yields 40 and 60" {
+    let outer = rect_ccw(0.0, 0.0, 10.0, 10.0)
+    let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let cutters: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [
+        [d2cnc_brep_core.geom.Pt2.new(4.0, 0.0), d2cnc_brep_core.geom.Pt2.new(4.0, 10.0)],
+    ]
+    let .Ok(faces) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(outer, holes, cutters) else {
+        assert false
+        return
+    }
+    assert faces.len() == 2
+    let a0 = d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[0])
+    let a1 = d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[1])
+    let lo = std.f64.min(a0, a1)
+    let hi = std.f64.max(a0, a1)
+    assert approx_abs(lo, 40.0, 1e-9)
+    assert approx_abs(hi, 60.0, 1e-9)
+}
+
+test "split_uv_face_by_polylines cross yields 4 quadrants of area 25" {
+    let outer = rect_ccw(0.0, 0.0, 10.0, 10.0)
+    let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let cutters: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [
+        [d2cnc_brep_core.geom.Pt2.new(5.0, -2.0), d2cnc_brep_core.geom.Pt2.new(5.0, 12.0)],
+        [d2cnc_brep_core.geom.Pt2.new(-2.0, 5.0), d2cnc_brep_core.geom.Pt2.new(12.0, 5.0)],
+    ]
+    let .Ok(faces) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(outer, holes, cutters) else {
+        assert false
+        return
+    }
+    assert faces.len() == 4
+    for i in 0..4u64 {
+        assert approx_abs(d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[i]), 25.0, 1e-9)
+    }
+}
+
+test "split_uv_face_by_polylines splits square with centered hole into 2 U-shapes" {
+    let outer = rect_ccw(0.0, 0.0, 20.0, 20.0)
+    let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_cw(6.0, 6.0, 14.0, 14.0)]
+    let cutters: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [
+        [d2cnc_brep_core.geom.Pt2.new(0.0, 10.0), d2cnc_brep_core.geom.Pt2.new(20.0, 10.0)],
+    ]
+    let .Ok(faces) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(outer, holes, cutters) else {
+        assert false
+        return
+    }
+    assert faces.len() == 2
+    assert approx_abs(d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[0]), 168.0, 1e-9)
+    assert approx_abs(d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[1]), 168.0, 1e-9)
+    assert approx_abs(total_regions_area(faces.view_of()), 336.0, 1e-9)
+}
+
+test "split_uv_face_by_polylines preserves uncut hole nested inside sub-face" {
+    let outer = rect_ccw(0.0, 0.0, 20.0, 20.0)
+    let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rect_cw(2.0, 2.0, 6.0, 6.0)]
+    let cutters: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [
+        [d2cnc_brep_core.geom.Pt2.new(10.0, 0.0), d2cnc_brep_core.geom.Pt2.new(10.0, 20.0)],
+    ]
+    let .Ok(faces) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(outer, holes, cutters) else {
+        assert false
+        return
+    }
+    assert faces.len() == 2
+    let a0 = d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[0])
+    let a1 = d2cnc_brep_core.section_bool2d.region_net_area_2d(faces[1])
+    assert approx_abs(std.f64.min(a0, a1), 184.0, 1e-9)
+    assert approx_abs(std.f64.max(a0, a1), 200.0, 1e-9)
+    assert approx_abs(a0 + a1, 384.0, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// 3D Planar Sectioning (`section_plane`)
+// ---------------------------------------------------------------------------
+
+test "section_plane slices 10x20x30 box at z=15 to exact area 200" {
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(d2cnc_brep_core.geom.Frame3.world(), 10.0, 20.0, 30.0) else {
+        assert false
+        return
+    }
+    let box_b = validate_closed_full(move raw)
+    let .Ok(plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 15.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(loops) = d2cnc_brep_core.section_bool2d.section_plane(box_b, plane, 0.01, mut fuel) else {
+        assert false
+        return
+    }
+    assert loops.len() == 1
+    assert loops[0].closed
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(loops[0].points.view_of()).abs()
+    assert approx_abs(area, 200.0, 1e-9)
+
+    // Miss plane outside box
+    let .Ok(miss_plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 100.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let fuel2 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(miss_loops) = d2cnc_brep_core.section_bool2d.section_plane(box_b, miss_plane, 0.01, mut fuel2) else {
+        assert false
+        return
+    }
+    assert miss_loops.is_empty()
+}
+
+test "section_plane slices R=10 H=25 cylinder horizontally and axially" {
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(
+        d2cnc_brep_core.geom.Frame3.world(),
+        10.0,
+        25.0,
+        std.f64.TAU,
+    ) else {
+        assert false
+        return
+    }
+    let cyl = validate_closed_full(move raw)
+
+    // Horizontal slice at z = 12 -> circle of area 100 * PI
+    let .Ok(h_plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 12.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let fuel1 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(h_loops) = d2cnc_brep_core.section_bool2d.section_plane(cyl, h_plane, 0.01, mut fuel1) else {
+        assert false
+        return
+    }
+    assert h_loops.len() == 1
+    assert h_loops[0].closed
+    let h_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(h_loops[0].points.view_of()).abs()
+    assert approx_abs(h_area, 100.0 * std.f64.PI, 1.0)
+
+    // Axial XZ meridian slice (y = 0) -> 20x25 rectangle of area 500.0
+    let .Ok(a_plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let fuel2 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(a_loops) = d2cnc_brep_core.section_bool2d.section_plane(cyl, a_plane, 0.01, mut fuel2) else {
+        assert false
+        return
+    }
+    assert a_loops.len() == 1
+    assert a_loops[0].closed
+    let a_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(a_loops[0].points.view_of()).abs()
+    assert approx_abs(a_area, 500.0, 1e-6)
+}
+
+test "section_plane slices 2-stepped lathe shaft along axial meridian plane to area 780" {
+    // Ø20x25 (r=10, z=0..25) + Ø14x20 (r=7, z=25..45)
+    let pts: [d2cnc_brep_core.geom.Pt2; 6] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 45.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 45.0),
+    ]
+    let .Ok(prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(pts) else {
+        assert false
+        return
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        prof,
+        std.f64.TAU,
+    ) else {
+        assert false
+        return
+    }
+    let shaft = validate_closed_full(move raw)
+
+    let .Ok(xz_plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(loops) = d2cnc_brep_core.section_bool2d.section_plane(shaft, xz_plane, 0.01, mut fuel) else {
+        assert false
+        return
+    }
+    assert loops.len() == 1
+    assert loops[0].closed
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(loops[0].points.view_of()).abs()
+    assert approx_abs(area, 780.0, 1e-4)
+}

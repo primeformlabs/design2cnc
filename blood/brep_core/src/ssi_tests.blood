@@ -1,0 +1,367 @@
+/// Unit tests for `d2cnc_brep_core.ssi`:
+/// Plane-Plane, Plane-Cylinder (axial, horizontal, 45° oblique), Plane-Cone (horizontal,
+/// oblique elliptic), Plane-Sphere, Cylinder-Cylinder (coaxial, parallel, 90° cross-drilled
+/// bore), and trimmed `intersect_face_pair` on overlapping boxes.
+namespace d2cnc_brep_core.ssi_tests
+
+priv fn approx(got: f64, want: f64, tol: f64) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn plane_residual(f: d2cnc_brep_core.geom.Frame3, p: d2cnc_brep_core.geom.Pt3) -> f64 {
+    f.z_dir.dot(p.sub_pt(f.origin)).abs()
+}
+
+priv fn cyl_residual(f: d2cnc_brep_core.geom.Frame3, r: f64, p: d2cnc_brep_core.geom.Pt3) -> f64 {
+    let lp = f.to_local_point(p)
+    (std.f64.hypot(lp.x, lp.y) - r).abs()
+}
+
+priv fn cone_residual(
+    f: d2cnc_brep_core.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    let lp = f.to_local_point(p)
+    let r_expected = (ref_radius + lp.z * semi_angle_rad.tan()).abs()
+    (std.f64.hypot(lp.x, lp.y) - r_expected).abs()
+}
+
+priv fn sphere_residual(f: d2cnc_brep_core.geom.Frame3, r: f64, p: d2cnc_brep_core.geom.Pt3) -> f64 {
+    (p.distance(f.origin) - r).abs()
+}
+
+priv fn cube_bbox(lo: f64, hi: f64) -> d2cnc_brep_core.geom.BBox3 {
+    d2cnc_brep_core.geom.BBox3 {
+        min: d2cnc_brep_core.geom.Pt3.new(lo, lo, lo),
+        max: d2cnc_brep_core.geom.Pt3.new(hi, hi, hi),
+    }
+}
+
+priv fn curve_length_line(c: d2cnc_brep_core.ssi.SsiCurve) -> f64 {
+    let .Line { dir, .. } = c.curve3 else { return -1.0 }
+    (c.t_max - c.t_min) * dir.norm()
+}
+
+test "ssi_plane_plane_cases" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let bb = cube_bbox(-20.0, 20.0)
+
+    let xy = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(xz) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+    ) else { assert false; return }
+
+    // Orthogonal planes -> exact X-axis line clipped to [-20, 20].
+    let .Ok(.Curves(cs)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: xy }, [], bb,
+        .Plane { frame: xz }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert cs.len() == 1
+    assert !cs[0].closed
+    assert approx(curve_length_line(cs[0]), 40.0, 1e-6)
+    for p in cs[0].sample_pts {
+        assert plane_residual(xy, p) < 1e-12
+        assert plane_residual(xz, p) < 1e-12
+    }
+
+    // Coplanar same orientation.
+    let .Ok(.Overlap(.CoplanarSame)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: xy }, [], bb,
+        .Plane { frame: xy }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+
+    // Coplanar opposite orientation.
+    let .Ok(xy_neg) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(3.0, -4.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+    ) else { assert false; return }
+    let .Ok(.Overlap(.CoplanarOpposite)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: xy }, [], bb,
+        .Plane { frame: xy_neg }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+
+    // Parallel offset -> Empty.
+    let .Ok(xy_off) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 5.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+    let .Ok(.Empty) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: xy }, [], bb,
+        .Plane { frame: xy_off }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+}
+
+test "ssi_plane_cylinder_lines_circle_ellipse" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let bb = cube_bbox(-30.0, 30.0)
+    let cyl_f = d2cnc_brep_core.geom.Frame3.world()
+    let r = 10.0
+
+    // 1. Axial plane x = 6 -> 2 exact axial generator lines at (6, +/-8, z).
+    let .Ok(ax_p) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(6.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else { assert false; return }
+    let .Ok(.Curves(lines)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: ax_p }, [], bb,
+        .Cylinder { frame: cyl_f, radius: r }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert lines.len() == 2
+    for c in lines {
+        assert !c.closed
+        assert approx(curve_length_line(c), 60.0, 1e-5)
+        for p in c.sample_pts {
+            assert plane_residual(ax_p, p) < 1e-12
+            assert cyl_residual(cyl_f, r, p) < 1e-12
+        }
+    }
+
+    // 2. Horizontal plane z = 7 -> exact Circle R = 10.
+    let .Ok(hz_p) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 7.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+    let .Ok(.Curves(circ)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: hz_p }, [], bb,
+        .Cylinder { frame: cyl_f, radius: r }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert circ.len() == 1
+    assert circ[0].closed
+    let .Circle { radius: rc, .. } = circ[0].curve3 else { assert false; return }
+    assert approx(rc, 10.0, 1e-12)
+    for p in circ[0].sample_pts {
+        assert plane_residual(hz_p, p) < 1e-12
+        assert cyl_residual(cyl_f, r, p) < 1e-12
+    }
+
+    // 3. 45° oblique plane -> exact Ellipse (minor_r = 10, major_r = 10*sqrt(2)).
+    let .Ok(obl_p) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 5.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 1.0),
+    ) else { assert false; return }
+    let .Ok(.Curves(ell)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: obl_p }, [], bb,
+        .Cylinder { frame: cyl_f, radius: r }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert ell.len() == 1
+    assert ell[0].closed
+    let .Ellipse { major_r, minor_r, .. } = ell[0].curve3 else { assert false; return }
+    assert approx(minor_r, 10.0, 1e-11)
+    assert approx(major_r, 10.0 * 2.0f64.sqrt(), 1e-11)
+    for k in 0..64u64 {
+        let t = (k.to_f64() / 64.0) * std.f64.TAU
+        let .Ok(p) = d2cnc_brep_core.curves_surfs.eval_curve3_point(ell[0].curve3, t) else { assert false; return }
+        assert plane_residual(obl_p, p) < 1e-11
+        assert cyl_residual(cyl_f, r, p) < 1e-11
+    }
+}
+
+test "ssi_plane_cone_circle_and_ellipse" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let bb = cube_bbox(-40.0, 40.0)
+    let cone_f = d2cnc_brep_core.geom.Frame3.world()
+    let semi_angle = std.f64.PI / 6.0 // 30 degrees
+    let ref_r = 5.0
+
+    // 1. Horizontal plane z = 10 -> exact Circle R = 5 + 10*tan(30°).
+    let .Ok(hz_p) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 10.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+    let .Ok(.Curves(cs)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: hz_p }, [], bb,
+        .Cone { frame: cone_f, semi_angle_rad: semi_angle, ref_radius: ref_r }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert cs.len() == 1
+    assert cs[0].closed
+    let .Circle { radius: rc, .. } = cs[0].curve3 else { assert false; return }
+    assert approx(rc, ref_r + 10.0 * semi_angle.tan(), 1e-11)
+    for p in cs[0].sample_pts {
+        assert plane_residual(hz_p, p) < 1e-11
+        assert cone_residual(cone_f, semi_angle, ref_r, p) < 1e-11
+    }
+
+    // 2. Oblique elliptic plane (normal tilt < 60° so |nz| > sin(30°) = 0.5).
+    let .Ok(obl_p) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 10.0),
+        d2cnc_brep_core.geom.Vec3.new(0.3, 0.2, 1.0),
+    ) else { assert false; return }
+    let .Ok(.Curves(ell)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: obl_p }, [], bb,
+        .Cone { frame: cone_f, semi_angle_rad: semi_angle, ref_radius: ref_r }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert ell.len() == 1
+    assert ell[0].closed
+    assert ell[0].curve3 is .Ellipse { .. }
+    for k in 0..64u64 {
+        let t = (k.to_f64() / 64.0) * std.f64.TAU
+        let .Ok(p) = d2cnc_brep_core.curves_surfs.eval_curve3_point(ell[0].curve3, t) else { assert false; return }
+        assert plane_residual(obl_p, p) < 1e-10
+        assert cone_residual(cone_f, semi_angle, ref_r, p) < 1e-10
+    }
+}
+
+test "ssi_plane_sphere_circle" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let bb = cube_bbox(-20.0, 20.0)
+    let sph_f = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(cut_p) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 6.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+
+    let .Ok(.Curves(cs)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Plane { frame: cut_p }, [], bb,
+        .Sphere { frame: sph_f, radius: 10.0 }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert cs.len() == 1
+    assert cs[0].closed
+    let .Circle { frame, radius } = cs[0].curve3 else { assert false; return }
+    assert approx(radius, 8.0, 1e-12)
+    assert approx(frame.origin.z, 6.0, 1e-12)
+    for p in cs[0].sample_pts {
+        assert plane_residual(cut_p, p) < 1e-12
+        assert sphere_residual(sph_f, 10.0, p) < 1e-12
+    }
+}
+
+test "ssi_cylinder_cylinder_coaxial_parallel_and_cross_bore" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let bb = cube_bbox(-30.0, 30.0)
+
+    let shaft_f = d2cnc_brep_core.geom.Frame3.world()
+    // 1. Coaxial overlap (same and opposite axis direction).
+    let .Ok(.Overlap(.CoaxialSame)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Cylinder { frame: shaft_f, radius: 15.0 }, [], bb,
+        .Cylinder { frame: shaft_f, radius: 15.0 }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+
+    let .Ok(rev_f) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 5.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+    ) else { assert false; return }
+    let .Ok(.Overlap(.CoaxialOpposite)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Cylinder { frame: shaft_f, radius: 15.0 }, [], bb,
+        .Cylinder { frame: rev_f, radius: 15.0 }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+
+    // 2. Parallel cylinders (both R=10, offset X=12) -> 2 axial lines.
+    let .Ok(par_f) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(12.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+    let .Ok(.Curves(plines)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Cylinder { frame: shaft_f, radius: 10.0 }, [], bb,
+        .Cylinder { frame: par_f, radius: 10.0 }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert plines.len() == 2
+    for c in plines {
+        assert !c.closed
+        for p in c.sample_pts {
+            assert cyl_residual(shaft_f, 10.0, p) < 1e-12
+            assert cyl_residual(par_f, 10.0, p) < 1e-12
+        }
+    }
+
+    // 3. 90° cross-drilled bore: R1=15 shaft along Z intersected by R2=6 bore along X.
+    let .Ok(bore_f) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else { assert false; return }
+    let .Ok(.Curves(loops)) = d2cnc_brep_core.ssi.intersect_surfaces(
+        .Cylinder { frame: shaft_f, radius: 15.0 }, [], bb,
+        .Cylinder { frame: bore_f, radius: 6.0 }, [], bb,
+        1e-7, mut fuel,
+    ) else { assert false; return }
+    assert loops.len() == 2
+    let saw_neg_x = false
+    let saw_pos_x = false
+    for lp in loops {
+        assert lp.closed
+        assert lp.sample_pts.len() >= 64
+        let sum_x = 0.0
+        for p in lp.sample_pts {
+            assert cyl_residual(shaft_f, 15.0, p) < 1e-11
+            assert cyl_residual(bore_f, 6.0, p) < 1e-11
+            sum_x += p.x
+        }
+        if sum_x < 0.0 { saw_neg_x = true }
+        if sum_x > 0.0 { saw_pos_x = true }
+    }
+    assert saw_neg_x && saw_pos_x
+}
+
+test "ssi_intersect_face_pair_overlapping_boxes" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let raw_a = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 10.0, 10.0)
+    let snap_a = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw_a)
+
+    let raw_b = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 10.0, 10.0)
+    let snap_b0 = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw_b)
+    let trsf = d2cnc_brep_core.geom.RigidTrsf.from_translation(
+        d2cnc_brep_core.geom.Vec3.new(5.0, 0.0, 0.0),
+    )
+    let .Ok(snap_b) = d2cnc_brep_core.topo.transform_brep(snap_b0, trsf) else { assert false; return }
+
+    // Box face indices from `topo.make_box_unchecked`:
+    // 0: -Z bottom, 1: +Z top, 2: -Y front, 3: +Y back, 4: -X left, 5: +X right.
+
+    // Top (+Z) of A vs Left (-X, x=5) of B -> exact trimmed line segment x=5, z=10, y in [0,10], len=10.0!
+    let .Ok(.Curves(seg1)) = d2cnc_brep_core.ssi.intersect_face_pair(snap_a, 1u32, snap_b, 4u32, 1e-7, mut fuel) else {
+        assert false
+        return
+    }
+    assert seg1.len() == 1
+    assert !seg1[0].closed
+    assert approx(curve_length_line(seg1[0]), 10.0, 1e-8)
+
+    // Bottom (-Z) of A vs Left (-X, x=5) of B -> exact trimmed line segment x=5, z=0, y in [0,10], len=10.0!
+    let .Ok(.Curves(seg2)) = d2cnc_brep_core.ssi.intersect_face_pair(snap_a, 0u32, snap_b, 4u32, 1e-7, mut fuel) else {
+        assert false
+        return
+    }
+    assert seg2.len() == 1
+    assert approx(curve_length_line(seg2[0]), 10.0, 1e-8)
+
+    // Right (+X, x=10) of A vs Front (-Y, y=0) of B -> trimmed line segment x=10, y=0, z in [0,10], len=10.0!
+    let .Ok(.Curves(seg3)) = d2cnc_brep_core.ssi.intersect_face_pair(snap_a, 5u32, snap_b, 2u32, 1e-7, mut fuel) else {
+        assert false
+        return
+    }
+    assert seg3.len() == 1
+    assert approx(curve_length_line(seg3[0]), 10.0, 1e-8)
+
+    // Coplanar top (+Z) of A and top (+Z) of B -> Overlap(CoplanarSame).
+    let .Ok(.Overlap(.CoplanarSame)) = d2cnc_brep_core.ssi.intersect_face_pair(snap_a, 1u32, snap_b, 1u32, 1e-7, mut fuel) else {
+        assert false
+        return
+    }
+
+    // Coplanar bottom (-Z) of A and bottom (-Z) of B -> Overlap(CoplanarSame).
+    let .Ok(.Overlap(.CoplanarSame)) = d2cnc_brep_core.ssi.intersect_face_pair(snap_a, 0u32, snap_b, 0u32, 1e-7, mut fuel) else {
+        assert false
+        return
+    }
+
+    // Disjoint faces: Left (-X, x=0) of A vs Right (+X, x=15) of B -> Empty.
+    let .Ok(.Empty) = d2cnc_brep_core.ssi.intersect_face_pair(snap_a, 4u32, snap_b, 5u32, 1e-7, mut fuel) else {
+        assert false
+        return
+    }
+}
