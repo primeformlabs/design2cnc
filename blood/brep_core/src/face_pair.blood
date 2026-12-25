@@ -1,0 +1,194 @@
+/// Sheet-metal opposing face-pair feature queries: anti-parallel outward planar pairs
+/// (flat plate thickness) and coaxial opposing-material cylindrical pairs (bend walls).
+namespace d2cnc_brep_core.face_pair
+
+/// Minimum anti-parallelism dot product threshold (`cos(angle) <= -0.99`).
+pub const PLANE_ANTIPARALLEL_COS: f64 = -0.99
+
+/// Minimum coaxiality absolute dot product threshold (`|dot(a, b)| >= 0.995`).
+pub const CYLINDER_COAXIAL_COS: f64 = 0.995
+
+/// Maximum perpendicular axis offset (mm) for two cylinders to be treated as coaxial.
+pub const CYLINDER_AXIS_OFFSET_MM: f64 = 0.25
+
+/// Minimum separation / radius delta threshold (mm) to reject degenerate zero-thickness pairs.
+pub const MIN_SEPARATION_MM: f64 = 1e-6
+
+/// Planar face descriptor carrying its outward-pointing unit normal.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct OutwardPlane {
+    pub face_id: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+}
+
+/// Cylindrical face descriptor carrying its axis, radius, and solid-material side.
+/// `material_toward_axis == true` denotes an outer bend / external cylinder (`FaceRow.forward == true`);
+/// `material_toward_axis == false` denotes an inner bend / internal bore (`FaceRow.forward == false`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct CylinderFace {
+    pub face_id: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub axis_origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub axis_dir: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+    pub radius: f64 = 0.0
+    pub material_toward_axis: bool = true
+}
+
+/// Matched pair of anti-parallel outward-facing planes bounding a sheet-metal wall.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct FacingPlanePair {
+    pub face_a: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub face_b: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub thickness_mm: f64 = 0.0
+    pub mid_point: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub toward_first: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+}
+
+/// Matched pair of coaxial opposing-material cylindrical faces bounding a sheet-metal bend.
+@derive(Default, Eq, Show, std.Json)
+pub struct FacingCylinderPair {
+    pub outer_face: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub inner_face: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub outer_radius_mm: f64 = 0.0
+    pub inner_radius_mm: f64 = 0.0
+    pub thickness_mm: f64 = 0.0
+    pub axis_origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub axis_dir: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+}
+
+/// Tests whether two outward-facing planes are anti-parallel (`dot(n_a, n_b) <= -0.99`)
+/// and enclose strictly positive material thickness (`dot(a.origin - b.origin, n_a) > 1e-6`).
+pub fn query_facing_planes(a: OutwardPlane, b: OutwardPlane) -> Option<FacingPlanePair> {
+    if !a.origin.is_finite() || !b.origin.is_finite() {
+        return .None
+    }
+    let .Ok(n_a) = a.normal.normalize() else { return .None }
+    let .Ok(n_b) = b.normal.normalize() else { return .None }
+    if n_a.dot(n_b) > PLANE_ANTIPARALLEL_COS {
+        return .None
+    }
+    let t = a.origin.sub_pt(b.origin).dot(n_a)
+    if !t.is_finite() || t <= MIN_SEPARATION_MM {
+        return .None
+    }
+    let mid_point = d2cnc_brep_core.geom.Pt3.lerp(a.origin, b.origin, 0.5)
+    .Some(FacingPlanePair {
+        face_a: a.face_id,
+        face_b: b.face_id,
+        thickness_mm: t,
+        mid_point,
+        toward_first: n_a,
+    })
+}
+
+/// Tests whether two cylindrical faces are coaxial (`|dot(d_a, d_b)| >= 0.995` and axis
+/// offset `<= 0.25 mm`) with opposing material sides and `R_ext > R_int + 1e-6`.
+pub fn query_facing_cylinders(a: CylinderFace, b: CylinderFace) -> Option<FacingCylinderPair> {
+    if !a.axis_origin.is_finite() || !b.axis_origin.is_finite() {
+        return .None
+    }
+    if !a.radius.is_finite() || !b.radius.is_finite() || a.radius <= 0.0 || b.radius <= 0.0 {
+        return .None
+    }
+    if a.material_toward_axis == b.material_toward_axis {
+        return .None
+    }
+    let .Ok(d_a) = a.axis_dir.normalize() else { return .None }
+    let .Ok(d_b) = b.axis_dir.normalize() else { return .None }
+    if d_a.dot(d_b).abs() < CYLINDER_COAXIAL_COS {
+        return .None
+    }
+    let delta = b.axis_origin.sub_pt(a.axis_origin)
+    let perp = delta.sub(d_a.scale(delta.dot(d_a)))
+    if !perp.is_finite() || perp.norm() > CYLINDER_AXIS_OFFSET_MM {
+        return .None
+    }
+
+    let outer = if a.material_toward_axis { a } else { b }
+    let inner = if a.material_toward_axis { b } else { a }
+    let thickness = outer.radius - inner.radius
+    if thickness <= MIN_SEPARATION_MM {
+        return .None
+    }
+    let .Ok(outer_dir) = outer.axis_dir.normalize() else { return .None }
+    .Some(FacingCylinderPair {
+        outer_face: outer.face_id,
+        inner_face: inner.face_id,
+        outer_radius_mm: outer.radius,
+        inner_radius_mm: inner.radius,
+        thickness_mm: thickness,
+        axis_origin: outer.axis_origin,
+        axis_dir: outer_dir,
+    })
+}
+
+/// Scans all `Plane` faces in `brep` (respecting `FaceRow.forward` for outward normals)
+/// and returns every unique anti-parallel facing plane pair.
+pub fn extract_facing_plane_pairs(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+) -> Vec<FacingPlanePair> {
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let planes: Vec<OutwardPlane> = []
+    for fi in 0..nf {
+        let .Some(face) = snap.get_face(fi) else { continue }
+        let si = face.surf_id.to_u64()
+        if si >= snap.surfaces.len() { continue }
+        if snap.surfaces[si] is .Plane { frame } {
+            let outward = if face.forward { frame.z_dir } else { frame.z_dir.neg() }
+            if outward.normalize() is .Ok(n_hat) {
+                planes.push(OutwardPlane {
+                    face_id: d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() },
+                    origin: frame.origin,
+                    normal: n_hat,
+                })
+            }
+        }
+    }
+    let pairs: Vec<FacingPlanePair> = []
+    let np = planes.len()
+    for i in 0..np {
+        for j in (i + 1)..np {
+            if query_facing_planes(planes[i], planes[j]) is .Some(pair) {
+                pairs.push(pair)
+            }
+        }
+    }
+    pairs
+}
+
+/// Scans all `Cylinder` faces in `brep` (respecting `FaceRow.forward` as `material_toward_axis`)
+/// and returns every unique coaxial opposing-material cylinder pair.
+pub fn extract_facing_cylinder_pairs(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+) -> Vec<FacingCylinderPair> {
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let cyls: Vec<CylinderFace> = []
+    for fi in 0..nf {
+        let .Some(face) = snap.get_face(fi) else { continue }
+        let si = face.surf_id.to_u64()
+        if si >= snap.surfaces.len() { continue }
+        if snap.surfaces[si] is .Cylinder { frame, radius } {
+            if frame.z_dir.normalize() is .Ok(d_hat) {
+                cyls.push(CylinderFace {
+                    face_id: d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() },
+                    axis_origin: frame.origin,
+                    axis_dir: d_hat,
+                    radius,
+                    material_toward_axis: face.forward,
+                })
+            }
+        }
+    }
+    let pairs: Vec<FacingCylinderPair> = []
+    let nc = cyls.len()
+    for i in 0..nc {
+        for j in (i + 1)..nc {
+            if query_facing_cylinders(cyls[i], cyls[j]) is .Some(pair) {
+                pairs.push(pair)
+            }
+        }
+    }
+    pairs
+}

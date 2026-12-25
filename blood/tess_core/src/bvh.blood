@@ -1,0 +1,854 @@
+/// Pure, deterministic face-indexed `Bvh3D`, raycast, closest-point proximity,
+/// exact flat & ball-nose drop-cutter, and covariance/Jacobi oriented bounding box (`caps: []`).
+namespace d2cnc_tess_core.bvh
+
+priv const LEAF_SIZE: u64 = 8
+priv const EPS_RAY: f64 = 1e-12
+
+/// Closest ray-mesh intersection attributed to its source triangle and B-Rep `FaceId`.
+@derive(Copy, Default, Eq, Show)
+pub struct BvhHit {
+    pub t: f64 = 0.0
+    pub tri_idx: u32 = 0u32
+    pub face_id: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub point: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+}
+
+/// Nearest point on mesh surface attributed to its source triangle and B-Rep `FaceId`.
+@derive(Copy, Default, Eq, Show)
+pub struct ProximityQueryResult {
+    pub distance_mm: f64 = 0.0
+    pub tri_idx: u32 = 0u32
+    pub face_id: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub closest_point: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+}
+
+/// Oriented bounding box computed from principal covariance axes (`eigen_symmetric_3x3`).
+/// Intentionally omits `Copy` (> 64 bytes) to avoid large-copy lint advice.
+@derive(Default, Eq, Show)
+pub struct Obb3 {
+    pub center: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub axes: [d2cnc_brep_core.geom.Vec3; 3] = [
+        d2cnc_brep_core.geom.Vec3 { x: 1.0 },
+        d2cnc_brep_core.geom.Vec3 { y: 1.0 },
+        d2cnc_brep_core.geom.Vec3 { z: 1.0 },
+    ]
+    pub half_extents: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub volume_mm3: f64 = 0.0
+}
+
+/// Flat BVH node. For leaves, `left_or_first` indexes `tri_indices` with `count` entries.
+/// For internal nodes, `left_or_first` is the left child node index and `left_or_first + 1` is right.
+@derive(Copy, Default, Eq, Show)
+pub struct BvhNode {
+    pub bbox: d2cnc_brep_core.geom.BBox3 = d2cnc_brep_core.geom.BBox3 {}
+    pub left_or_first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub is_leaf: bool = false
+}
+
+/// Flat bounding volume hierarchy over mesh triangles.
+/// Intentionally omits `Copy` because it owns heap arrays.
+@derive(Eq, Show)
+pub struct Bvh3D {
+    pub nodes: Vec<BvhNode>
+    pub tri_indices: Vec<u32>
+}
+
+priv fn tri_bbox(mesh: d2cnc_tess_core.mesh.MeshOutput, ti: u32) -> d2cnc_brep_core.geom.BBox3 {
+    let t = mesh.triangles[ti.to_u64()]
+    let p0 = mesh.positions[t.v0.to_u64()]
+    let p1 = mesh.positions[t.v1.to_u64()]
+    let p2 = mesh.positions[t.v2.to_u64()]
+    d2cnc_brep_core.geom.BBox3.from_point(p0).extend_point(p1).extend_point(p2)
+}
+
+priv fn tri_centroid(mesh: d2cnc_tess_core.mesh.MeshOutput, ti: u32) -> d2cnc_brep_core.geom.Pt3 {
+    let t = mesh.triangles[ti.to_u64()]
+    let p0 = mesh.positions[t.v0.to_u64()]
+    let p1 = mesh.positions[t.v1.to_u64()]
+    let p2 = mesh.positions[t.v2.to_u64()]
+    d2cnc_brep_core.geom.Pt3.new(
+        (p0.x + p1.x + p2.x) / 3.0,
+        (p0.y + p1.y + p2.y) / 3.0,
+        (p0.z + p1.z + p2.z) / 3.0,
+    )
+}
+
+priv fn pt3_axis(p: d2cnc_brep_core.geom.Pt3, axis: u64) -> f64 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+priv fn build_node_rec(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    centroids: [d2cnc_brep_core.geom.Pt3],
+    bboxes: [d2cnc_brep_core.geom.BBox3],
+    mut tri_indices: Vec<u32>,
+    mut nodes: Vec<BvhNode>,
+    node_idx: u64,
+    start: u64,
+    end: u64,
+) {
+    let count = end - start
+    let bb = d2cnc_brep_core.geom.BBox3.empty()
+    let cbb = d2cnc_brep_core.geom.BBox3.empty()
+    for i in start..end {
+        let ti = tri_indices[i].to_u64()
+        bb = bb.union(bboxes[ti])
+        cbb = cbb.extend_point(centroids[ti])
+    }
+
+    if count <= LEAF_SIZE {
+        nodes[node_idx] = BvhNode {
+            bbox: bb,
+            left_or_first: start.to_u32(),
+            count: count.to_u32(),
+            is_leaf: true,
+        }
+        return
+    }
+
+    let ext = cbb.extents()
+    let axis: u64 = if ext.x >= ext.y && ext.x >= ext.z {
+        0
+    } else if ext.y >= ext.z {
+        1
+    } else {
+        2
+    }
+    let split_val = 0.5 * (pt3_axis(cbb.min, axis) + pt3_axis(cbb.max, axis))
+
+    // In-place Hoare partition around centroid midpoint.
+    let i = start
+    let j = end
+    while i < j {
+        let val = pt3_axis(centroids[tri_indices[i].to_u64()], axis)
+        if val < split_val {
+            i += 1
+        } else {
+            j -= 1
+            let tmp = tri_indices[i]
+            tri_indices[i] = tri_indices[j]
+            tri_indices[j] = tmp
+        }
+    }
+
+    // Degenerate centroid tie fallback: split evenly in half.
+    let mid = if i <= start || i >= end {
+        start + count / 2
+    } else {
+        i
+    }
+
+    let left_idx = nodes.len()
+    nodes.push(BvhNode {})
+    nodes.push(BvhNode {})
+    nodes[node_idx] = BvhNode {
+        bbox: bb,
+        left_or_first: left_idx.to_u32(),
+        count: 0u32,
+        is_leaf: false,
+    }
+    build_node_rec(mesh, centroids, bboxes, mut tri_indices, mut nodes, left_idx, start, mid)
+    build_node_rec(mesh, centroids, bboxes, mut tri_indices, mut nodes, left_idx + 1, mid, end)
+}
+
+/// Builds a flat `Bvh3D` directly over a `MeshOutput`.
+pub fn build_bvh3d_from_mesh(mesh: d2cnc_tess_core.mesh.MeshOutput) -> Bvh3D {
+    let nt = mesh.triangles.len()
+    if nt == 0 {
+        return Bvh3D { nodes: [], tri_indices: [] }
+    }
+    let tri_indices: Vec<u32> = Vec.with_capacity(nt)
+    let centroids: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nt)
+    let bboxes: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        let ti = i.to_u32()
+        tri_indices.push(ti)
+        centroids.push(tri_centroid(mesh, ti))
+        bboxes.push(tri_bbox(mesh, ti))
+    }
+    let nodes: Vec<BvhNode> = Vec.with_capacity(nt * 2)
+    nodes.push(BvhNode {})
+    build_node_rec(mesh, centroids.view_of(), bboxes.view_of(), mut tri_indices, mut nodes, 0, 0, nt)
+    Bvh3D { nodes, tri_indices }
+}
+
+/// Builds a flat `Bvh3D` from a `CertifiedMesh`.
+pub fn build_bvh3d(cert: d2cnc_tess_core.mesh.CertifiedMesh) -> Bvh3D {
+    build_bvh3d_from_mesh(cert.mesh)
+}
+
+/// Ray-AABB slab test returning entry parameter `t_enter >= 0` when hit within `[0, max_t]`.
+priv fn ray_bbox_hit(
+    bb: d2cnc_brep_core.geom.BBox3,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    max_t: f64,
+) -> Option<f64> {
+    let t_min: f64 = 0.0
+    let t_max = max_t
+
+    // X slab
+    if dir.x.abs() < EPS_RAY {
+        if origin.x < bb.min.x || origin.x > bb.max.x { return .None }
+    } else {
+        let inv = 1.0 / dir.x
+        let t1 = (bb.min.x - origin.x) * inv
+        let t2 = (bb.max.x - origin.x) * inv
+        let lo = if t1 <= t2 { t1 } else { t2 }
+        let hi = if t1 <= t2 { t2 } else { t1 }
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return .None }
+    }
+
+    // Y slab
+    if dir.y.abs() < EPS_RAY {
+        if origin.y < bb.min.y || origin.y > bb.max.y { return .None }
+    } else {
+        let inv = 1.0 / dir.y
+        let t1 = (bb.min.y - origin.y) * inv
+        let t2 = (bb.max.y - origin.y) * inv
+        let lo = if t1 <= t2 { t1 } else { t2 }
+        let hi = if t1 <= t2 { t2 } else { t1 }
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return .None }
+    }
+
+    // Z slab
+    if dir.z.abs() < EPS_RAY {
+        if origin.z < bb.min.z || origin.z > bb.max.z { return .None }
+    } else {
+        let inv = 1.0 / dir.z
+        let t1 = (bb.min.z - origin.z) * inv
+        let t2 = (bb.max.z - origin.z) * inv
+        let lo = if t1 <= t2 { t1 } else { t2 }
+        let hi = if t1 <= t2 { t2 } else { t1 }
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return .None }
+    }
+
+    .Some(t_min)
+}
+
+/// Möller-Trumbore ray-triangle intersection (two-sided, returning `t >= 0.0`).
+priv fn ray_triangle_hit(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> Option<(f64, d2cnc_brep_core.geom.Vec3)> {
+    let e1 = b.sub_pt(a)
+    let e2 = c.sub_pt(a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if det.abs() < EPS_RAY {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let tvec = origin.sub_pt(a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < -1e-12 || u > 1.0 + 1e-12 {
+        return .None
+    }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv_det
+    if v < -1e-12 || u + v > 1.0 + 1e-12 {
+        return .None
+    }
+    let t = e2.dot(qvec) * inv_det
+    if t < 0.0 {
+        return .None
+    }
+    let gn = e1.cross(e2)
+    let l = gn.norm()
+    let normal = if l > EPS_RAY { gn.scale(1.0 / l) } else { d2cnc_brep_core.geom.Vec3.unit_z() }
+    .Some((t, normal))
+}
+
+/// Finds the closest intersection of ray `origin + t * dir` (`t >= 0`) with the mesh via
+/// near-child-first ordered BVH slab traversal.
+pub fn bvh_raycast(
+    bvh: Bvh3D,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+) -> Option<BvhHit> {
+    if bvh.nodes.is_empty() || mesh.triangles.is_empty() {
+        return .None
+    }
+    if !origin.is_finite() || !dir.is_finite() || dir.norm_sq() < EPS_RAY * EPS_RAY {
+        return .None
+    }
+    let best_t = std.f64.INFINITY
+    let best_hit: Option<BvhHit> = .None
+    let stack: Vec<u32> = [0u32]
+
+    while !stack.is_empty() {
+        let ni = (stack.pop() ?? 0u32).to_u64()
+        let node = bvh.nodes[ni]
+        if ray_bbox_hit(node.bbox, origin, dir, best_t) is .None {
+            continue
+        }
+        if node.is_leaf {
+            let s = node.left_or_first.to_u64()
+            let e = s + node.count.to_u64()
+            for k in s..e {
+                let ti = bvh.tri_indices[k]
+                let tri = mesh.triangles[ti.to_u64()]
+                let a = mesh.positions[tri.v0.to_u64()]
+                let b = mesh.positions[tri.v1.to_u64()]
+                let c = mesh.positions[tri.v2.to_u64()]
+                if ray_triangle_hit(origin, dir, a, b, c) is .Some((t, normal)) {
+                    if t < best_t {
+                        best_t = t
+                        best_hit = .Some(BvhHit {
+                            t,
+                            tri_idx: ti,
+                            face_id: mesh.tri_face[ti.to_u64()],
+                            point: origin.add_vec(dir.scale(t)),
+                            normal,
+                        })
+                    }
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1u32
+            let dl = ray_bbox_hit(bvh.nodes[li.to_u64()].bbox, origin, dir, best_t)
+            let dr = ray_bbox_hit(bvh.nodes[ri.to_u64()].bbox, origin, dir, best_t)
+            match (dl, dr) {
+                (.Some(tl), .Some(tr)) => {
+                    // Push farther child first so nearer child is popped first.
+                    if tl <= tr {
+                        stack.push(ri)
+                        stack.push(li)
+                    } else {
+                        stack.push(li)
+                        stack.push(ri)
+                    }
+                }
+                (.Some(_), .None) => stack.push(li)
+                (.None, .Some(_)) => stack.push(ri)
+                (.None, .None) => {}
+            }
+        }
+    }
+    best_hit
+}
+
+priv fn bbox_dist_sq(bb: d2cnc_brep_core.geom.BBox3, p: d2cnc_brep_core.geom.Pt3) -> f64 {
+    let dx = if p.x < bb.min.x { bb.min.x - p.x } else if p.x > bb.max.x { p.x - bb.max.x } else { 0.0 }
+    let dy = if p.y < bb.min.y { bb.min.y - p.y } else if p.y > bb.max.y { p.y - bb.max.y } else { 0.0 }
+    let dz = if p.z < bb.min.z { bb.min.z - p.z } else if p.z > bb.max.z { p.z - bb.max.z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Exact Ericson (RTCD §5.1.5) closest point on triangle `(a, b, c)` to query point `p`.
+priv fn closest_point_on_triangle(
+    p: d2cnc_brep_core.geom.Pt3,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let ab = b.sub_pt(a)
+    let ac = c.sub_pt(a)
+    let ap = p.sub_pt(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a
+    }
+
+    let bp = p.sub_pt(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return b
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return a.add_vec(ab.scale(v))
+    }
+
+    let cp = p.sub_pt(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return c
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return a.add_vec(ac.scale(w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add_vec(c.sub_pt(b).scale(w))
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add_vec(ab.scale(v)).add_vec(ac.scale(w))
+}
+
+/// Finds the nearest point on the mesh to `p` via branch-and-bound BVH traversal.
+pub fn bvh_closest_point(
+    bvh: Bvh3D,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Option<ProximityQueryResult> {
+    if bvh.nodes.is_empty() || mesh.triangles.is_empty() || !p.is_finite() {
+        return .None
+    }
+    let best_d2 = std.f64.INFINITY
+    let best_res: Option<ProximityQueryResult> = .None
+    let stack: Vec<u32> = [0u32]
+
+    while !stack.is_empty() {
+        let ni = (stack.pop() ?? 0u32).to_u64()
+        let node = bvh.nodes[ni]
+        if bbox_dist_sq(node.bbox, p) > best_d2 {
+            continue
+        }
+        if node.is_leaf {
+            let s = node.left_or_first.to_u64()
+            let e = s + node.count.to_u64()
+            for k in s..e {
+                let ti = bvh.tri_indices[k]
+                let tri = mesh.triangles[ti.to_u64()]
+                let a = mesh.positions[tri.v0.to_u64()]
+                let b = mesh.positions[tri.v1.to_u64()]
+                let c = mesh.positions[tri.v2.to_u64()]
+                let q = closest_point_on_triangle(p, a, b, c)
+                let d2 = p.distance_sq(q)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_res = .Some(ProximityQueryResult {
+                        distance_mm: d2.sqrt(),
+                        tri_idx: ti,
+                        face_id: mesh.tri_face[ti.to_u64()],
+                        closest_point: q,
+                    })
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1u32
+            let dl = bbox_dist_sq(bvh.nodes[li.to_u64()].bbox, p)
+            let dr = bbox_dist_sq(bvh.nodes[ri.to_u64()].bbox, p)
+            if dl <= dr {
+                if dr <= best_d2 { stack.push(ri) }
+                if dl <= best_d2 { stack.push(li) }
+            } else {
+                if dl <= best_d2 { stack.push(li) }
+                if dr <= best_d2 { stack.push(ri) }
+            }
+        }
+    }
+    best_res
+}
+
+priv fn point_in_tri_xy(
+    qx: f64,
+    qy: f64,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> bool {
+    let v0x = b.x - a.x
+    let v0y = b.y - a.y
+    let v1x = c.x - a.x
+    let v1y = c.y - a.y
+    let det = v0x * v1y - v0y * v1x
+    if det.abs() < 1e-18 {
+        return false
+    }
+    let inv = 1.0 / det
+    let px = qx - a.x
+    let py = qy - a.y
+    let u = (px * v1y - py * v1x) * inv
+    let v = (v0x * py - v0y * px) * inv
+    u >= -1e-12 && v >= -1e-12 && u + v <= 1.0 + 1e-12
+}
+
+priv fn drop_flat_tri(
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    r2: f64,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> Option<f64> {
+    let best = std.f64.NEG_INFINITY
+    let hit = false
+
+    // 1. Vertices inside the cutter disk.
+    let vs: [d2cnc_brep_core.geom.Pt3; 3] = [a, b, c]
+    for i in 0..3u64 {
+        let p = vs[i]
+        let dx = p.x - cx
+        let dy = p.y - cy
+        if dx * dx + dy * dy <= r2 {
+            if !hit || p.z > best {
+                best = p.z
+                hit = true
+            }
+        }
+    }
+
+    // 2. Edges intersecting the vertical cylinder boundary |P.xy - c|^2 = R^2.
+    for i in 0..3u64 {
+        let p0 = vs[i]
+        let p1 = vs[(i + 1) % 3]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let rx = p0.x - cx
+        let ry = p0.y - cy
+        let qa = dx * dx + dy * dy
+        if qa > 1e-18 {
+            let qb = 2.0 * (rx * dx + ry * dy)
+            let qc = rx * rx + ry * ry - r2
+            let disc = qb * qb - 4.0 * qa * qc
+            if disc >= 0.0 {
+                let sd = disc.sqrt()
+                let t0 = (-qb - sd) / (2.0 * qa)
+                let t1 = (-qb + sd) / (2.0 * qa)
+                if t0 >= 0.0 && t0 <= 1.0 {
+                    let z0 = p0.z + t0 * (p1.z - p0.z)
+                    if !hit || z0 > best { best = z0; hit = true }
+                }
+                if t1 >= 0.0 && t1 <= 1.0 {
+                    let z1 = p0.z + t1 * (p1.z - p0.z)
+                    if !hit || z1 > best { best = z1; hit = true }
+                }
+            }
+        }
+    }
+
+    // 3. Triangle plane maximum over the disk (either at disk center if flat, or steepest rim point).
+    let n = b.sub_pt(a).cross(c.sub_pt(a))
+    if n.z.abs() > 1e-12 {
+        let gx = -n.x / n.z
+        let gy = -n.y / n.z
+        let gnorm = (gx * gx + gy * gy).sqrt()
+        let qx = cx
+        let qy = cy
+        if gnorm > 1e-12 {
+            qx = cx + radius * gx / gnorm
+            qy = cy + radius * gy / gnorm
+        }
+        if point_in_tri_xy(qx, qy, a, b, c) {
+            let zq = a.z + gx * (qx - a.x) + gy * (qy - a.y)
+            if !hit || zq > best {
+                best = zq
+                hit = true
+            }
+        }
+    }
+
+    if hit { .Some(best) } else { .None }
+}
+
+/// Exact maximum safe tip Z for a flat-end cutter of `radius` at `(xy.x, xy.y)` dropped along `-Z`.
+pub fn bvh_drop_cutter_flat(
+    bvh: Bvh3D,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    xy: d2cnc_brep_core.geom.Pt2,
+    radius: f64,
+) -> Option<f64> {
+    if bvh.nodes.is_empty() || mesh.triangles.is_empty() || !xy.is_finite() || !radius.is_finite() || radius < 0.0 {
+        return .None
+    }
+    let cx = xy.x
+    let cy = xy.y
+    let r2 = radius * radius
+    let best_z = std.f64.NEG_INFINITY
+    let found = false
+    let stack: Vec<u32> = [0u32]
+
+    while !stack.is_empty() {
+        let ni = (stack.pop() ?? 0u32).to_u64()
+        let node = bvh.nodes[ni]
+        let bb = node.bbox
+        if bb.max.x < cx - radius || bb.min.x > cx + radius
+            || bb.max.y < cy - radius || bb.min.y > cy + radius
+            || (found && bb.max.z < best_z)
+        {
+            continue
+        }
+        if node.is_leaf {
+            let s = node.left_or_first.to_u64()
+            let e = s + node.count.to_u64()
+            for k in s..e {
+                let ti = bvh.tri_indices[k]
+                let tri = mesh.triangles[ti.to_u64()]
+                let a = mesh.positions[tri.v0.to_u64()]
+                let b = mesh.positions[tri.v1.to_u64()]
+                let c = mesh.positions[tri.v2.to_u64()]
+                if drop_flat_tri(cx, cy, radius, r2, a, b, c) is .Some(z) {
+                    if !found || z > best_z {
+                        best_z = z
+                        found = true
+                    }
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1u32
+            if bvh.nodes[li.to_u64()].bbox.max.z >= bvh.nodes[ri.to_u64()].bbox.max.z {
+                stack.push(ri)
+                stack.push(li)
+            } else {
+                stack.push(li)
+                stack.push(ri)
+            }
+        }
+    }
+    if found { .Some(best_z) } else { .None }
+}
+
+priv fn drop_ball_tri(
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    r2: f64,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> Option<f64> {
+    let best_zc = std.f64.NEG_INFINITY
+    let hit = false
+
+    // 1. Vertex contacts.
+    let vs: [d2cnc_brep_core.geom.Pt3; 3] = [a, b, c]
+    for i in 0..3u64 {
+        let p = vs[i]
+        let dx = p.x - cx
+        let dy = p.y - cy
+        let d2 = dx * dx + dy * dy
+        if d2 <= r2 {
+            let rem = r2 - d2
+            let zc = p.z + (if rem > 0.0 { rem.sqrt() } else { 0.0 })
+            if !hit || zc > best_zc {
+                best_zc = zc
+                hit = true
+            }
+        }
+    }
+
+    // 2. Edge contacts via exact vertical slice plane tangent formula.
+    for i in 0..3u64 {
+        let p0 = vs[i]
+        let p1 = vs[(i + 1) % 3]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let dz = p1.z - p0.z
+        let d_xy2 = dx * dx + dy * dy
+        if d_xy2 <= 1e-18 {
+            continue
+        }
+        let d_xy = d_xy2.sqrt()
+        let rx = p0.x - cx
+        let ry = p0.y - cy
+        let ux = dx / d_xy
+        let uy = dy / d_xy
+        let p_perp = (rx * uy - ry * ux).abs()
+        if p_perp > radius {
+            continue
+        }
+        let rho_sq = r2 - p_perp * p_perp
+        let rho = if rho_sq > 0.0 { rho_sq.sqrt() } else { 0.0 }
+        let m = dz / d_xy
+        let inv_hypot = 1.0 / (1.0 + m * m).sqrt()
+        let t_closest = -(rx * dx + ry * dy) / d_xy2
+        let t_tan = t_closest + (rho * m * inv_hypot) / d_xy
+        if t_tan > 0.0 && t_tan < 1.0 {
+            let qx = p0.x + t_tan * dx - cx
+            let qy = p0.y + t_tan * dy - cy
+            let qd2 = qx * qx + qy * qy
+            if qd2 <= r2 + 1e-12 {
+                let rem = r2 - qd2
+                let zc = p0.z + t_tan * dz + (if rem > 0.0 { rem.sqrt() } else { 0.0 })
+                if !hit || zc > best_zc {
+                    best_zc = zc
+                    hit = true
+                }
+            }
+        }
+    }
+
+    // 3. Triangle interior facet contact (sphere tangent to plane).
+    let n_raw = b.sub_pt(a).cross(c.sub_pt(a))
+    let n_len = n_raw.norm()
+    if n_len > 1e-15 {
+        let n = n_raw.scale(1.0 / n_len)
+        if n.z < 0.0 {
+            n = n.neg()
+        }
+        if n.z > 1e-12 {
+            let zc = (n.dot(a.to_vec()) + radius - n.x * cx - n.y * cy) / n.z
+            let qx = cx - radius * n.x
+            let qy = cy - radius * n.y
+            if point_in_tri_xy(qx, qy, a, b, c) {
+                if !hit || zc > best_zc {
+                    best_zc = zc
+                    hit = true
+                }
+            }
+        }
+    }
+
+    if hit { .Some(best_zc - radius) } else { .None }
+}
+
+/// Exact maximum safe tip Z for a ball-nose cutter of `radius` at `(xy.x, xy.y)` dropped along `-Z`.
+pub fn bvh_drop_cutter_ball(
+    bvh: Bvh3D,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    xy: d2cnc_brep_core.geom.Pt2,
+    radius: f64,
+) -> Option<f64> {
+    if bvh.nodes.is_empty() || mesh.triangles.is_empty() || !xy.is_finite() || !radius.is_finite() || radius < 0.0 {
+        return .None
+    }
+    let cx = xy.x
+    let cy = xy.y
+    let r2 = radius * radius
+    let best_z = std.f64.NEG_INFINITY
+    let found = false
+    let stack: Vec<u32> = [0u32]
+
+    while !stack.is_empty() {
+        let ni = (stack.pop() ?? 0u32).to_u64()
+        let node = bvh.nodes[ni]
+        let bb = node.bbox
+        if bb.max.x < cx - radius || bb.min.x > cx + radius
+            || bb.max.y < cy - radius || bb.min.y > cy + radius
+            || (found && bb.max.z < best_z)
+        {
+            continue
+        }
+        if node.is_leaf {
+            let s = node.left_or_first.to_u64()
+            let e = s + node.count.to_u64()
+            for k in s..e {
+                let ti = bvh.tri_indices[k]
+                let tri = mesh.triangles[ti.to_u64()]
+                let a = mesh.positions[tri.v0.to_u64()]
+                let b = mesh.positions[tri.v1.to_u64()]
+                let c = mesh.positions[tri.v2.to_u64()]
+                if drop_ball_tri(cx, cy, radius, r2, a, b, c) is .Some(z) {
+                    if !found || z > best_z {
+                        best_z = z
+                        found = true
+                    }
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1u32
+            if bvh.nodes[li.to_u64()].bbox.max.z >= bvh.nodes[ri.to_u64()].bbox.max.z {
+                stack.push(ri)
+                stack.push(li)
+            } else {
+                stack.push(li)
+                stack.push(ri)
+            }
+        }
+    }
+    if found { .Some(best_z) } else { .None }
+}
+
+/// Computes an oriented bounding box via vertex covariance matrix and cyclic Jacobi
+/// eigensolver (`d2cnc_brep_core.geom.eigen_symmetric_3x3`), then projects all vertices
+/// onto the resulting right-handed principal axes.
+pub fn compute_obb(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+) -> Result<Obb3, d2cnc_brep_core.error.CadError> {
+    let np = mesh.positions.len()
+    if np == 0 {
+        return .Err(.DegenerateGeometry("cannot compute OBB of empty mesh"))
+    }
+    let sx = d2cnc_brep_core.quadrature.CompSum.new()
+    let sy = d2cnc_brep_core.quadrature.CompSum.new()
+    let sz = d2cnc_brep_core.quadrature.CompSum.new()
+    for p in mesh.positions {
+        if !p.is_finite() {
+            return .Err(.DegenerateGeometry("non-finite vertex in compute_obb"))
+        }
+        sx.add(p.x)
+        sy.add(p.y)
+        sz.add(p.z)
+    }
+    let inv_n = 1.0 / np.to_f64()
+    let mean = d2cnc_brep_core.geom.Pt3.new(sx.value() * inv_n, sy.value() * inv_n, sz.value() * inv_n)
+
+    let cxx = d2cnc_brep_core.quadrature.CompSum.new()
+    let cxy = d2cnc_brep_core.quadrature.CompSum.new()
+    let cxz = d2cnc_brep_core.quadrature.CompSum.new()
+    let cyy = d2cnc_brep_core.quadrature.CompSum.new()
+    let cyz = d2cnc_brep_core.quadrature.CompSum.new()
+    let czz = d2cnc_brep_core.quadrature.CompSum.new()
+    for p in mesh.positions {
+        let d = p.sub_pt(mean)
+        cxx.add(d.x * d.x)
+        cxy.add(d.x * d.y)
+        cxz.add(d.x * d.z)
+        cyy.add(d.y * d.y)
+        cyz.add(d.y * d.z)
+        czz.add(d.z * d.z)
+    }
+
+    let cov = d2cnc_brep_core.geom.Mat3 {
+        m00: cxx.value() * inv_n,
+        m01: cxy.value() * inv_n,
+        m02: cxz.value() * inv_n,
+        m10: cxy.value() * inv_n,
+        m11: cyy.value() * inv_n,
+        m12: cyz.value() * inv_n,
+        m20: cxz.value() * inv_n,
+        m21: cyz.value() * inv_n,
+        m22: czz.value() * inv_n,
+    }
+    let eig = d2cnc_brep_core.geom.eigen_symmetric_3x3(cov)
+    let axes = eig.vectors
+
+    let lo: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for p in mesh.positions {
+        let d = p.sub_pt(mean)
+        for k in 0..3u64 {
+            let proj = d.dot(axes[k])
+            if proj < lo[k] { lo[k] = proj }
+            if proj > hi[k] { hi[k] = proj }
+        }
+    }
+
+    let hx = 0.5 * (hi[0] - lo[0])
+    let hy = 0.5 * (hi[1] - lo[1])
+    let hz = 0.5 * (hi[2] - lo[2])
+    let center = mean
+        .add_vec(axes[0].scale(0.5 * (lo[0] + hi[0])))
+        .add_vec(axes[1].scale(0.5 * (lo[1] + hi[1])))
+        .add_vec(axes[2].scale(0.5 * (lo[2] + hi[2])))
+
+    .Ok(Obb3 {
+        center,
+        axes,
+        half_extents: d2cnc_brep_core.geom.Vec3.new(hx, hy, hz),
+        volume_mm3: 8.0 * hx * hy * hz,
+    })
+}
