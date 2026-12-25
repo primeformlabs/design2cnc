@@ -33,6 +33,9 @@ pub struct HoleFeature {
     pub face_ids: Vec<d2cnc_brep_core.topo.FaceId>
     pub entry_point: d2cnc_brep_core.geom.Pt3
     pub exit_point: d2cnc_brep_core.geom.Pt3
+    pub countersink_dia_mm: f64 = 0.0
+    pub counterbore_dia_mm: f64 = 0.0
+    pub counterbore_depth_mm: f64 = 0.0
 }
 
 /// Recognized recessed milling pocket or closed non-circular through-cutout.
@@ -276,6 +279,73 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
             .Through
         }
 
+        let countersink_dia_mm = 0.0
+        if g.has_cone {
+            let max_cone_r = 0.0
+            let snap = t0.brep.snap
+            for fi_u64 in g.face_indices {
+                let f = faces[fi_u64]
+                if f.kind != .Cone { continue }
+                let eids = d2cnc_brep_core.adjacency.face_edges(t0.adj, f.face_id.idx)
+                for ei in eids {
+                    let .Some(edge) = snap.get_edge(ei.to_u64()) else { continue }
+                    let ci = edge.curve3_id.to_u64()
+                    if ci < snap.curves3.len() {
+                        match snap.curves3[ci] {
+                            .Circle { frame, radius } => {
+                                if frame.z_dir.dot(g.axis_dir).abs() >= HOLE_AXIS_DOT
+                                    && d2cnc_mfg_model.tier0.point_to_line_distance(frame.origin, g.axis_origin, g.axis_dir) <= HOLE_AXIS_TOL_MM
+                                    && radius > max_cone_r
+                                {
+                                    max_cone_r = radius
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if snap.vertex_pt3(edge.v_start.to_u64()) is .Some(pv0) {
+                        let r0 = d2cnc_mfg_model.tier0.point_to_line_distance(pv0, g.axis_origin, g.axis_dir)
+                        if r0.is_finite() && r0 > max_cone_r {
+                            max_cone_r = r0
+                        }
+                    }
+                    if snap.vertex_pt3(edge.v_end.to_u64()) is .Some(pv1) {
+                        let r1 = d2cnc_mfg_model.tier0.point_to_line_distance(pv1, g.axis_origin, g.axis_dir)
+                        if r1.is_finite() && r1 > max_cone_r {
+                            max_cone_r = r1
+                        }
+                    }
+                }
+            }
+            if max_cone_r * 2.0 > min_r * 2.0 + 0.3 {
+                countersink_dia_mm = max_cone_r * 2.0
+            }
+        }
+
+        let counterbore_dia_mm = 0.0
+        let counterbore_depth_mm = 0.0
+        if g.cyl_radii.len() >= 2 {
+            let max_r = 0.0
+            for r in g.cyl_radii {
+                if r > max_r { max_r = r }
+            }
+            counterbore_dia_mm = max_r * 2.0
+            let cb_lo = std.f64.INFINITY
+            let cb_hi = std.f64.NEG_INFINITY
+            for fi_u64 in g.face_indices {
+                let f = faces[fi_u64]
+                if f.kind != .Cylinder { continue }
+                if (f.radius_mm - max_r).abs() <= 0.05 {
+                    let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, g.axis_origin, g.axis_dir)
+                    if flo < cb_lo { cb_lo = flo }
+                    if fhi > cb_hi { cb_hi = fhi }
+                }
+            }
+            if cb_lo.is_finite() && cb_hi.is_finite() && cb_hi > cb_lo {
+                counterbore_depth_mm = cb_hi - cb_lo
+            }
+        }
+
         let p_lo = g.axis_origin.add_vec(g.axis_dir.scale(ax_lo))
         let p_hi = g.axis_origin.add_vec(g.axis_dir.scale(ax_hi))
         let (entry_pt, exit_pt, oriented_dir) = if min_capped && !max_capped {
@@ -294,6 +364,9 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
             face_ids: fids,
             entry_point: entry_pt,
             exit_point: exit_pt,
+            countersink_dia_mm,
+            counterbore_dia_mm,
+            counterbore_depth_mm,
         })
         next_id += 1u32
     }

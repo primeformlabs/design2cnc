@@ -89,6 +89,15 @@ priv fn find_str_index(list: [str], target: str) -> Option<u64> {
     .None
 }
 
+priv fn contains_u32(list: [u32], target: u32) -> bool {
+    for x in list {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
 priv fn lookup_turret_tool(
     crib: d2cnc_toolcat.cribs.ShopCrib,
     tool_id: str,
@@ -146,6 +155,7 @@ priv fn render_turret_tool_decl(
     max_depth_mm: f64,
     min_id_mm: f64,
     min_front_od_mm: f64,
+    pilot_drill_dia: f64,
     slot_opt: Option<d2cnc_toolcat.cribs.CribSlot>,
 ) -> str {
     let safe_bar = std.f64.max(bar_dia_mm, 10.0)
@@ -189,7 +199,12 @@ priv fn render_turret_tool_decl(
                 return "  tool ${dsl_name} { station: ${station}, type: twist_drill, dia: ${fmt_num(d)}mm, max_depth: ${fmt_num(md)}mm }\n"
             }
             .IdRough | .IdFinish => {
-                let mb = if sp.min_bore_mm > 1.0 { sp.min_bore_mm } else { 12.0 }
+                let raw_mb = if sp.min_bore_mm > 1.0 { sp.min_bore_mm } else { 12.0 }
+                let mb = if pilot_drill_dia > 6.5 {
+                    std.f64.clamp(raw_mb, 6.0, std.f64.max(pilot_drill_dia - 0.5, 6.0))
+                } else {
+                    raw_mb
+                }
                 let reach = std.f64.max(sp.stickout_mm, safe_depth)
                 return "  tool ${dsl_name} { station: ${station}, type: id_bore, insert: \"VBMT160404\", hand: left, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(reach)}mm, nose_rad: ${fmt_num(nr)}mm, tip_direction: 1 }\n"
             }
@@ -210,7 +225,14 @@ priv fn render_turret_tool_decl(
         .PartOff => "  tool ${dsl_name} { station: ${station}, type: part_off, width: 3.0mm, max_dia: ${fmt_num(safe_bar + 10.0)}mm }\n"
         .CenterDrill => "  tool ${dsl_name} { station: ${station}, type: center_drill, dia: 2.5mm, body_dia: 6mm, angle: 60deg, max_depth: 12mm }\n"
         .IdDrill => "  tool ${dsl_name} { station: ${station}, type: twist_drill, dia: 10.2mm, max_depth: ${fmt_num(safe_depth)}mm }\n"
-        .IdRough | .IdFinish => "  tool ${dsl_name} { station: ${station}, type: id_bore, insert: \"VBMT160404\", hand: left, min_bore: 10mm, max_reach: ${fmt_num(safe_depth)}mm, nose_rad: 0.4mm, tip_direction: 1 }\n"
+        .IdRough | .IdFinish => {
+            let mb = if pilot_drill_dia > 6.5 {
+                std.f64.clamp(10.0, 6.0, std.f64.max(pilot_drill_dia - 0.5, 6.0))
+            } else {
+                10.0
+            }
+            "  tool ${dsl_name} { station: ${station}, type: id_bore, insert: \"VBMT160404\", hand: left, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm, nose_rad: 0.4mm, tip_direction: 1 }\n"
+        }
     }
 }
 
@@ -295,12 +317,14 @@ priv fn emit_monotonic_od_profile(
 }
 
 /// Emits a monotonic non-increasing ID boring profile, bridging across recessed
-/// `is_groove` segments and omitting back-side ID chamfers that expand near the exit.
+/// `is_groove` segments, clamping against `max_safe_id_dia`, and stopping before
+/// expanding back-angles or overly steep cones that would cause back-edge clash.
 priv fn emit_monotonic_id_profile(
     name: str,
     segs: [d2cnc_lathe_cam.types.MeridianSegment],
     fallback_dia: f64,
     fallback_len: f64,
+    max_safe_id_dia: f64,
 ) -> str {
     let raw_z: Vec<f64> = []
     let raw_d: Vec<f64> = []
@@ -315,8 +339,25 @@ priv fn emit_monotonic_id_profile(
         let z1 = s.z1_mm
         let d1 = std.f64.max(s.r1_mm * 2.0, 0.0)
 
+        if d0 >= max_safe_id_dia || d1 >= max_safe_id_dia {
+            if raw_z.is_empty() {
+                continue
+            } else {
+                break
+            }
+        }
         if min_d.is_finite() && d0 > min_d + 0.05 {
             break
+        }
+        let dz = (z0 - z1).abs()
+        let dr = (d0 - d1) * 0.5
+        if dz > 0.05 && dr > 0.5 && (dr / dz) > 1.2 {
+            // Steep inward conical drop risks insert back-edge clash (CNC-L15).
+            if raw_z.is_empty() {
+                continue
+            } else {
+                break
+            }
         }
         if min_d.is_finite() && d1 > min_d + 0.05 {
             if raw_z.is_empty() || (z0 - raw_z[raw_z.len() - 1]).abs() > 0.005 {
@@ -338,10 +379,11 @@ priv fn emit_monotonic_id_profile(
         }
     }
 
+    let safe_fb = std.f64.min(fallback_dia, std.f64.max(max_safe_id_dia - 0.1, 1.0))
     let out = "profile ${name} (side: id) {\n"
     if raw_z.is_empty() {
-        out.push("  start dia ${fmt_num(fallback_dia)}mm, z 0mm\n")
-        out.push("  line  dia ${fmt_num(fallback_dia)}mm, z ${fmt_num(-std.f64.max(fallback_len, 1.0))}mm\n")
+        out.push("  start dia ${fmt_num(safe_fb)}mm, z 0mm\n")
+        out.push("  line  dia ${fmt_num(safe_fb)}mm, z ${fmt_num(-std.f64.max(fallback_len, 1.0))}mm\n")
         out.push("}\n")
         return out
     }
@@ -353,16 +395,18 @@ priv fn emit_monotonic_id_profile(
     out
 }
 
-/// Renders a complete `LathePlan` into deterministic, valid ClearNC v1 (`lathe`) source.
-pub fn render_lathe_clearnc(
+/// Renders a complete `LathePlan` into deterministic, valid ClearNC v1 (`lathe`) source
+/// using an optional custom turret `ShopCrib`.
+pub fn render_lathe_clearnc_with_crib(
     plan: d2cnc_lathe_cam.types.LathePlan,
     material_name: str,
     controller_id: str,
+    custom_crib: Option<d2cnc_toolcat.cribs.ShopCrib>,
 ) -> str {
     let part_label = if plan.part_name.trim().is_empty() { "part" } else { plan.part_name.trim() }
     let mat_label = if material_name.trim().is_empty() { "EN8" } else { material_name.trim() }
     let ctrl_label = if controller_id.trim().is_empty() { "syntec_22ta" } else { controller_id.trim() }
-    let crib = d2cnc_toolcat.cribs.default_lathe_turret_crib()
+    let default_crib = d2cnc_toolcat.cribs.default_lathe_turret_crib()
 
     let bar_dia = std.f64.max(plan.stock.bar_diameter_mm, plan.meridian.max_od_mm + 2.0)
     let part_len = std.f64.max(plan.meridian.part_length_mm, 5.0)
@@ -372,15 +416,23 @@ pub fn render_lathe_clearnc(
         part_len + plan.stock.face_allowance_mm + po_w + 6.0,
     )
 
-    // 1. Deduplicate turret tools into deterministic T1..TN identifiers
+    // 1. Deduplicate turret tools into deterministic T1..TN identifiers with unique stations
     let tool_keys: Vec<str> = []
     let tool_names: Vec<str> = []
     let tool_stations: Vec<u32> = []
+    let used_stations: Vec<u32> = []
     let tool_kinds: Vec<d2cnc_lathe_cam.types.LatheOpKind> = []
     let tool_depths: Vec<f64> = []
+    let pilot_drill_dia: f64 = 0.0
 
     for st in plan.setups {
         for op in st.ops {
+            if op.kind == .IdDrill {
+                let d_p = std.f64.max(op.start_dia_mm, op.end_dia_mm)
+                if d_p > pilot_drill_dia {
+                    pilot_drill_dia = d_p
+                }
+            }
             let depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 5.0)
             match find_str_index(tool_keys.view_of(), op.tool_id) {
                 .Some(idx) => {
@@ -390,9 +442,19 @@ pub fn render_lathe_clearnc(
                 }
                 .None => {
                     let t_num = tool_keys.len() + 1
+                    let req_st = if op.station > 0u32 { op.station } else { t_num.to_u32() }
+                    let final_st = req_st
+                    if contains_u32(used_stations.view_of(), final_st) {
+                        let cand: u32 = 1u32
+                        while contains_u32(used_stations.view_of(), cand) {
+                            cand += 1u32
+                        }
+                        final_st = cand
+                    }
+                    used_stations.push(final_st)
                     tool_keys.push(op.tool_id.clone())
                     tool_names.push("T${t_num}")
-                    tool_stations.push(if op.station > 0u32 { op.station } else { t_num.to_u32() })
+                    tool_stations.push(final_st)
                     tool_kinds.push(op.kind)
                     tool_depths.push(depth)
                 }
@@ -435,7 +497,10 @@ pub fn render_lathe_clearnc(
     if !tool_keys.is_empty() {
         out.push("\ntools {\n")
         for i in 0..tool_keys.len() {
-            let slot_opt = lookup_turret_tool(crib, tool_keys[i])
+            let slot_opt: Option<d2cnc_toolcat.cribs.CribSlot> = match custom_crib {
+                .Some(cc) => lookup_turret_tool(cc, tool_keys[i])
+                .None => lookup_turret_tool(default_crib, tool_keys[i])
+            }
             out.push(render_turret_tool_decl(
                 tool_names[i],
                 tool_stations[i],
@@ -445,6 +510,7 @@ pub fn render_lathe_clearnc(
                 tool_depths[i],
                 min_id_val,
                 min_front_od,
+                pilot_drill_dia,
                 slot_opt,
             ))
         }
@@ -489,12 +555,14 @@ pub fn render_lathe_clearnc(
     }
     if !plan.meridian.id_segments.is_empty() || has_id_ops {
         let bore_len = std.f64.max(plan.meridian.axial_bore_depth_mm, 5.0)
+        let max_safe_id_dia = std.f64.min(bar_dia - 1.0, std.f64.max(plan.meridian.max_od_mm - 0.4, 2.0))
         out.push("\n")
         out.push(emit_monotonic_id_profile(
             "id_bore",
             plan.meridian.id_segments.view_of(),
             min_id_val,
             bore_len,
+            max_safe_id_dia,
         ))
     }
 
@@ -520,7 +588,7 @@ pub fn render_lathe_clearnc(
             -(std.f64.max(wh.stickout_mm, part_len + po_w + 4.0))
         }
         let safe_dia = std.f64.max(bar_dia * 3.0, 120.0)
-        let eff_clear_rad = if !is_flip && wh.use_tailstock {
+        let eff_clear_rad = if wh.use_tailstock {
             std.f64.max(2.0, (42.0 - bar_dia) * 0.5)
         } else {
             2.0
@@ -733,4 +801,14 @@ pub fn render_lathe_clearnc(
     }
 
     out
+}
+
+/// Renders a complete `LathePlan` into deterministic, valid ClearNC v1 (`lathe`) source
+/// using the default 12-station lathe turret crib.
+pub fn render_lathe_clearnc(
+    plan: d2cnc_lathe_cam.types.LathePlan,
+    material_name: str,
+    controller_id: str,
+) -> str {
+    render_lathe_clearnc_with_crib(plan, material_name, controller_id, .None)
 }
