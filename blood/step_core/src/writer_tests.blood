@@ -1,0 +1,520 @@
+/// Pure VM round-trip tests for the ISO 10303-21 STEP AP203/AP214 exporter (`CAP-10`).
+namespace d2cnc_step_core.writer_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn rel_eq(a: f64, b: f64, rel_tol: f64) -> bool {
+    let denom = std.f64.max(1.0, std.f64.max(a.abs(), b.abs()))
+    (a - b).abs() <= rel_tol * denom
+}
+
+priv fn validate_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn assert_bbox_close(
+    a: d2cnc_brep_core.geom.BBox3,
+    b: d2cnc_brep_core.geom.BBox3,
+    tol: f64,
+) {
+    assert approx_eq(a.min.x, b.min.x, tol)
+    assert approx_eq(a.min.y, b.min.y, tol)
+    assert approx_eq(a.min.z, b.min.z, tol)
+    assert approx_eq(a.max.x, b.max.x, tol)
+    assert approx_eq(a.max.y, b.max.y, tol)
+    assert approx_eq(a.max.z, b.max.z, tol)
+}
+
+priv fn roundtrip_verify_single(
+    name: str,
+    orig: d2cnc_brep_core.validate.ValidatedBrep,
+    schema: d2cnc_step_core.writer.StepSchema,
+    bbox_tol: f64,
+    mass_rel_tol: f64,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let body = d2cnc_step_core.writer.ExportBody {
+        name: name.clone(),
+        brep: orig.clone(),
+        color_rgba: .None,
+        layer: "",
+    }
+    let header = d2cnc_step_core.writer.ExportHeader {
+        file_name: "$name.step",
+        originating_system: "Design2CNC Blood CAD Kernel",
+        schema,
+    }
+    let exp_res = d2cnc_step_core.writer.export_step_string([body], header)
+    assert exp_res.is_ok()
+    let .Ok(step_txt) = exp_res else { return orig.clone() }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let imp_res = d2cnc_step_core.step_brep.import_step_bodies(step_txt, mut fuel)
+    assert imp_res.is_ok()
+    let .Ok((bodies, _, ctx)) = imp_res else { return orig.clone() }
+    assert bodies.len() == 1
+    assert approx_eq(ctx.length_scale_to_mm, 1.0, 1e-12)
+
+    let rt = bodies[0].brep.clone()
+    assert rt.level == .Full
+    assert rt.is_manifold_closed
+    assert rt.max_trim_gap_mm <= 1e-6
+    assert rt.snap.vertex_count() == orig.snap.vertex_count()
+    assert rt.snap.edge_count() == orig.snap.edge_count()
+    assert rt.snap.face_count() == orig.snap.face_count()
+    assert rt.snap.euler_characteristic() == orig.snap.euler_characteristic()
+
+    let .Ok(bb_orig) = d2cnc_brep_core.measure.compute_bbox(orig, true) else {
+        assert false
+        return rt
+    }
+    let .Ok(bb_rt) = d2cnc_brep_core.measure.compute_bbox(rt, true) else {
+        assert false
+        return rt
+    }
+    assert_bbox_close(bb_orig, bb_rt, bbox_tol)
+
+    let .Ok(mp_orig) = d2cnc_brep_core.measure.compute_mass_properties(orig, 1e-6) else {
+        assert false
+        return rt
+    }
+    let .Ok(mp_rt) = d2cnc_brep_core.measure.compute_mass_properties(rt, 1e-6) else {
+        assert false
+        return rt
+    }
+    assert rel_eq(mp_orig.volume_mm3, mp_rt.volume_mm3, mass_rel_tol)
+    assert rel_eq(mp_orig.area_mm2, mp_rt.area_mm2, mass_rel_tol)
+    rt
+}
+
+// ---------------------------------------------------------------------------
+// 1. Rotated/Translated Box in AP214 + AP203 + Byte-for-Byte Determinism
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_box_ap214_ap203_and_determinism" {
+    let .Ok(z_dir) = d2cnc_brep_core.geom.Vec3.new(0.2, -0.3, 1.0).normalize() else {
+        assert false; return
+    }
+    let .Ok(frame) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(12.5, -7.25, 33.75),
+        z_dir,
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.4, -0.1),
+    ) else { assert false; return }
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(frame, 30.0, 20.0, 15.0) else {
+        assert false; return
+    }
+    let box_v = validate_full(move raw)
+
+    let rt214 = roundtrip_verify_single("rot_box_214", box_v, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp214) = d2cnc_brep_core.measure.compute_mass_properties(rt214, 1e-6) else {
+        assert false; return
+    }
+    assert rel_eq(mp214.volume_mm3, 9000.0, 1e-5)
+
+    let rt203 = roundtrip_verify_single("rot_box_203", box_v, .Ap203, 1e-6, 1e-5)
+    let .Ok(mp203) = d2cnc_brep_core.measure.compute_mass_properties(rt203, 1e-6) else {
+        assert false; return
+    }
+    assert rel_eq(mp203.volume_mm3, 9000.0, 1e-5)
+
+    // Determinism check: identical inputs emit byte-for-byte identical STEP strings.
+    let h_ap214 = d2cnc_step_core.writer.ExportHeader {
+        file_name: "det.step",
+        originating_system: "Design2CNC Blood CAD Kernel",
+        schema: .Ap214,
+    }
+    let b1 = d2cnc_step_core.writer.ExportBody { name: "B", brep: box_v.clone(), color_rgba: .None, layer: "" }
+    let b2 = d2cnc_step_core.writer.ExportBody { name: "B", brep: box_v.clone(), color_rgba: .None, layer: "" }
+    let .Ok(s1) = d2cnc_step_core.writer.export_step_string([b1], h_ap214) else {
+        assert false; return
+    }
+    let .Ok(s2) = d2cnc_step_core.writer.export_step_string([b2], h_ap214) else {
+        assert false; return
+    }
+    assert s1 == s2
+    assert s1.contains("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }")
+
+    let h_ap203 = d2cnc_step_core.writer.ExportHeader {
+        file_name: "det203.step",
+        originating_system: "Design2CNC Blood CAD Kernel",
+        schema: .Ap203,
+    }
+    let b3 = d2cnc_step_core.writer.ExportBody { name: "B", brep: box_v, color_rgba: .None, layer: "" }
+    let .Ok(bytes_203) = d2cnc_step_core.writer.export_step_bytes([b3], h_ap203) else {
+        assert false; return
+    }
+    let .Ok(txt_203) = try { std.text.from_utf8(bytes_203)? } else {
+        assert false; return
+    }
+    assert txt_203.contains("CONFIG_CONTROL_DESIGN")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Closed Cylinder, Frustum Cone, and Sphere
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_cylinder_cone_sphere" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+
+    let .Ok(cyl_raw) = d2cnc_brep_core.build.make_cylinder(wf, 12.0, 35.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let cyl = validate_full(move cyl_raw)
+    let cyl_rt = roundtrip_verify_single("cyl", cyl, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp_c) = d2cnc_brep_core.measure.compute_mass_properties(cyl_rt, 1e-6) else {
+        assert false; return
+    }
+    assert rel_eq(mp_c.volume_mm3, std.f64.PI * 144.0 * 35.0, 1e-5)
+
+    let .Ok(cone_raw) = d2cnc_brep_core.build.make_cone(wf, 15.0, 8.0, 25.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let cone = validate_full(move cone_raw)
+    let cone_rt = roundtrip_verify_single("cone_frustum", cone, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp_k) = d2cnc_brep_core.measure.compute_mass_properties(cone_rt, 1e-6) else {
+        assert false; return
+    }
+    let want_cone_v = (std.f64.PI * 25.0 / 3.0) * (225.0 + 120.0 + 64.0)
+    assert rel_eq(mp_k.volume_mm3, want_cone_v, 1e-5)
+
+    let .Ok(sph_raw) = d2cnc_brep_core.build.make_sphere(wf, 10.0) else {
+        assert false; return
+    }
+    let sph = validate_full(move sph_raw)
+    let sph_rt = roundtrip_verify_single("sphere", sph, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp_s) = d2cnc_brep_core.measure.compute_mass_properties(sph_rt, 1e-6) else {
+        assert false; return
+    }
+    let want_sph_v = (4.0 / 3.0) * std.f64.PI * 1000.0
+    assert rel_eq(mp_s.volume_mm3, want_sph_v, 1e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Perforated Prism Plate (100x60x20 with Ø20 Through-Hole)
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_perforated_prism_plate" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 100.0, 60.0) else {
+        assert false; return
+    }
+    let .Ok(hole) = d2cnc_brep_core.build.ProfileWire2.circle(
+        d2cnc_brep_core.geom.Pt2.new(50.0, 30.0),
+        10.0,
+    ) else { assert false; return }
+    let .Ok(plate_raw) = d2cnc_brep_core.build.make_prism(
+        wf,
+        outer,
+        [hole],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 20.0),
+    ) else { assert false; return }
+    let plate = validate_full(move plate_raw)
+    let plate_rt = roundtrip_verify_single("plate", plate, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(plate_rt, 1e-6) else {
+        assert false; return
+    }
+    let want_v = (100.0 * 60.0 - std.f64.PI * 100.0) * 20.0
+    assert rel_eq(mp.volume_mm3, want_v, 1e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Revolved Stepped Lathe Shaft & Toroidal O-Ring Groove Shaft
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_revolved_stepped_and_toroidal_shafts" {
+    // Stepped shaft: Ø20 x 25 + Ø14 x 20
+    let shaft_pts: [d2cnc_brep_core.geom.Pt2; 6] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 45.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 45.0),
+    ]
+    let .Ok(shaft_prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(shaft_pts) else {
+        assert false; return
+    }
+    let .Ok(shaft_raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        shaft_prof,
+        std.f64.TAU,
+    ) else { assert false; return }
+    let shaft = validate_full(move shaft_raw)
+    let shaft_rt = roundtrip_verify_single("stepped_shaft", shaft, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp_sh) = d2cnc_brep_core.measure.compute_mass_properties(shaft_rt, 1e-6) else {
+        assert false; return
+    }
+    assert rel_eq(mp_sh.volume_mm3, std.f64.PI * (100.0 * 25.0 + 49.0 * 20.0), 1e-5)
+
+    // Toroidal O-ring groove shaft: R=20, H=40, inward semicircle groove r=3 centered at (20, 20)
+    let groove_segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = [
+        .LineSeg2 {
+            p0: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+            p1: d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        },
+        .LineSeg2 {
+            p0: d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+            p1: d2cnc_brep_core.geom.Pt2.new(20.0, 17.0),
+        },
+        .ArcSeg2 {
+            center: d2cnc_brep_core.geom.Pt2.new(20.0, 20.0),
+            radius: 3.0,
+            a0: 1.5 * std.f64.PI,
+            a1: 0.5 * std.f64.PI,
+        },
+        .LineSeg2 {
+            p0: d2cnc_brep_core.geom.Pt2.new(20.0, 23.0),
+            p1: d2cnc_brep_core.geom.Pt2.new(20.0, 40.0),
+        },
+        .LineSeg2 {
+            p0: d2cnc_brep_core.geom.Pt2.new(20.0, 40.0),
+            p1: d2cnc_brep_core.geom.Pt2.new(0.0, 40.0),
+        },
+        .LineSeg2 {
+            p0: d2cnc_brep_core.geom.Pt2.new(0.0, 40.0),
+            p1: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        },
+    ]
+    let groove_prof = d2cnc_brep_core.build.ProfileWire2 { segments: groove_segs, closed: true }
+    let .Ok(tor_raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        groove_prof,
+        std.f64.TAU,
+    ) else { assert false; return }
+    let tor = validate_full(move tor_raw)
+    let tor_rt = roundtrip_verify_single("toroid_shaft", tor, .Ap214, 1e-6, 1e-5)
+    let .Ok(mp_tor) = d2cnc_brep_core.measure.compute_mass_properties(tor_rt, 1e-6) else {
+        assert false; return
+    }
+    let want_tor_v = 16000.0 * std.f64.PI - 9.0 * std.f64.PI * std.f64.PI * (20.0 - 4.0 / std.f64.PI)
+    assert rel_eq(mp_tor.volume_mm3, want_tor_v, 1e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Full Modeling Round-Trip: Box Cut Cylinder -> Export -> Import
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_boolean_box_cut_cylinder_and_curvature" {
+    let f_box = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(-20.0, -20.0, 0.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let f_cyl = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -5.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(box_raw) = d2cnc_brep_core.build.make_box(f_box, 40.0, 40.0, 20.0) else {
+        assert false; return
+    }
+    let .Ok(cyl_raw) = d2cnc_brep_core.build.make_cylinder(f_cyl, 8.0, 30.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let box_v = validate_full(move box_raw)
+    let cyl_v = validate_full(move cyl_raw)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(cut_raw) = d2cnc_brep_core.boolean3d.boolean_3d(box_v, cyl_v, .Cut, mut fuel) else {
+        assert false; return
+    }
+    let cut_v = validate_full(move cut_raw)
+    let cut_rt = roundtrip_verify_single("box_cut_cyl", cut_v, .Ap214, 1e-6, 1e-5)
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(cut_rt, 1e-6) else {
+        assert false; return
+    }
+    let want_v = 32000.0 - 64.0 * std.f64.PI * 20.0
+    assert rel_eq(mp.volume_mm3, want_v, 1e-5)
+
+    let found_cyl = false
+    for fi in 0..cut_rt.snap.face_count() {
+        let .Some(face) = cut_rt.snap.get_face(fi) else { continue }
+        if cut_rt.snap.surfaces[face.surf_id.to_u64()] is .Cylinder { radius, .. } {
+            found_cyl = true
+            assert approx_eq(radius, 8.0, 1e-9)
+            let .Ok(props) = d2cnc_brep_core.eval.face_props_at(cut_rt.snap, fi.to_u32(), 0.5, 10.0) else {
+                assert false; return
+            }
+            assert approx_eq(props.k_max, 0.125, 1e-9)
+            assert approx_eq(props.k_min, 0.0, 1e-9)
+        }
+    }
+    assert found_cyl
+}
+
+// ---------------------------------------------------------------------------
+// 6. Defeature Round-Trip: 45-Deg Chamfered Block -> Defeature -> Export -> Import
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_defeatured_chamfer_block" {
+    let .Ok(yz) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+    ) else { assert false; return }
+    let prof_pts: [d2cnc_brep_core.geom.Pt2; 5] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 16.0),
+    ]
+    let .Ok(wire) = d2cnc_brep_core.build.ProfileWire2.from_polygon(prof_pts) else {
+        assert false; return
+    }
+    let .Ok(block_raw) = d2cnc_brep_core.build.make_prism(
+        yz,
+        wire,
+        [],
+        d2cnc_brep_core.geom.Vec3.new(20.0, 0.0, 0.0),
+    ) else { assert false; return }
+    let block = validate_full(move block_raw)
+
+    let ch_opt: Option<d2cnc_brep_core.topo.FaceId> = .None
+    for fi in 0..block.snap.face_count() {
+        let .Some(f) = block.snap.get_face(fi) else { continue }
+        let s = block.snap.surfaces[f.surf_id.to_u64()]
+        if s is .Plane { frame } {
+            let n = frame.z_dir
+            let max_c = std.f64.max(n.x.abs(), std.f64.max(n.y.abs(), n.z.abs()))
+            if max_c < 0.99 {
+                ch_opt = .Some(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+                break
+            }
+        }
+    }
+    let .Some(chamfer_fid) = ch_opt else { assert false; return }
+
+    let tok = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((def_raw, _)) = d2cnc_brep_core.defeature_unify.defeature_faces(block, [chamfer_fid], mut tok) else {
+        assert false; return
+    }
+    let def_v = validate_full(move def_raw)
+    let def_rt = roundtrip_verify_single("defeatured_cube", def_v, .Ap214, 1e-6, 1e-5)
+    assert def_rt.snap.face_count() == 6
+    assert def_rt.snap.edge_count() == 12
+    assert def_rt.snap.vertex_count() == 8
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(def_rt, 1e-6) else {
+        assert false; return
+    }
+    assert rel_eq(mp.volume_mm3, 8000.0, 1e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Multi-Body Colored & Layered Export
+// ---------------------------------------------------------------------------
+
+test "writer_multibody_ap214_colors_and_layers" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(b1_raw) = d2cnc_brep_core.build.make_box(wf, 10.0, 10.0, 10.0) else {
+        assert false; return
+    }
+    let f2 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(30.0, 0.0, 0.0),
+        x_dir: wf.x_dir,
+        y_dir: wf.y_dir,
+        z_dir: wf.z_dir,
+    }
+    let .Ok(b2_raw) = d2cnc_brep_core.build.make_cylinder(f2, 5.0, 15.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let v1 = validate_full(move b1_raw)
+    let v2 = validate_full(move b2_raw)
+
+    let bodies: Vec<d2cnc_step_core.writer.ExportBody> = [
+        d2cnc_step_core.writer.ExportBody {
+            name: "Block",
+            brep: v1,
+            color_rgba: .Some(d2cnc_step_core.writer.ExportColorRgba { r: 0.2, g: 0.5, b: 0.8, a: 1.0 }),
+            layer: "STOCK",
+        },
+        d2cnc_step_core.writer.ExportBody {
+            name: "Pin",
+            brep: v2,
+            color_rgba: .Some(d2cnc_step_core.writer.ExportColorRgba { r: 0.9, g: 0.3, b: 0.1, a: 1.0 }),
+            layer: "FIXTURE",
+        },
+    ]
+    let header = d2cnc_step_core.writer.ExportHeader {
+        file_name: "multi.step",
+        originating_system: "Design2CNC Blood CAD Kernel",
+        schema: .Ap214,
+    }
+    let .Ok(step_txt) = d2cnc_step_core.writer.export_step_string(bodies, header) else {
+        assert false; return
+    }
+    assert step_txt.contains("COLOUR_RGB")
+    assert step_txt.contains("STYLED_ITEM")
+    assert step_txt.contains("PRESENTATION_STYLE_ASSIGNMENT")
+    assert step_txt.contains("PRESENTATION_LAYER_ASSIGNMENT")
+    assert step_txt.contains("'STOCK'")
+    assert step_txt.contains("'FIXTURE'")
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((imp_bodies, _, _)) = d2cnc_step_core.step_brep.import_step_bodies(step_txt, mut fuel) else {
+        assert false; return
+    }
+    assert imp_bodies.len() == 2
+    assert imp_bodies[0].brep.is_manifold_closed
+    assert imp_bodies[1].brep.is_manifold_closed
+    assert imp_bodies[0].brep.snap.face_count() == 6
+    assert imp_bodies[1].brep.snap.face_count() == 3
+}
+
+// ---------------------------------------------------------------------------
+// 8. Negative Control: Non-Finite Coordinate & Empty Export Rejected Cleanly
+// ---------------------------------------------------------------------------
+
+test "writer_rejects_non_finite_coordinates_and_empty_bodies" {
+    let header = d2cnc_step_core.writer.ExportHeader {}
+    let empty_res = d2cnc_step_core.writer.export_step_string([], header)
+    let is_empty_err = match empty_res {
+        .Err(.StepSyntaxError { .. }) => true
+        _ => false
+    }
+    assert is_empty_err
+
+    let bad_raw = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 10.0, 10.0)
+    let bad_v = validate_full(move bad_raw)
+    let bad_pt = d2cnc_brep_core.topo.VertexRow { px: std.f64.NAN, py: 0.0, pz: 0.0, tol_mm: 1e-7 }
+    let .Ok(()) = bad_v.snap.set_vertex(0, bad_pt) else {
+        assert false; return
+    }
+    let bad_body = d2cnc_step_core.writer.ExportBody {
+        name: "Bad",
+        brep: bad_v,
+        color_rgba: .None,
+        layer: "",
+    }
+    let nf_res = d2cnc_step_core.writer.export_step_string([bad_body], header)
+    let is_nf_err = match nf_res {
+        .Err(.StepSyntaxError { .. }) => true
+        _ => false
+    }
+    assert is_nf_err
+}

@@ -1,0 +1,965 @@
+/// Zero-dependency pure-Blood WebAssembly (`wasm32-unknown-unknown`) CAD kernel JSON ABI (`caps: []`).
+///
+/// Exported C/WASM entry points:
+/// - `d2cnc_version(mut out: [u8]) -> i32`
+/// - `d2cnc_inspect_step(input: [u8], mut out: [u8]) -> i32`
+/// - `d2cnc_tessellate_step(input: [u8], mut out: [u8]) -> i32`
+/// - `d2cnc_section_step(input: [u8], mut out: [u8]) -> i32`
+/// - `d2cnc_boolean_demo(input: [u8], mut out: [u8]) -> i32`
+///
+/// Buffer calling convention:
+/// - Writes UTF-8 JSON into `out[0..written]` and returns `written >= 0`.
+/// - If `out.len() < needed`, writes nothing and returns `-(needed as i32)`.
+namespace d2cnc_wasm
+
+/// Structured JSON error envelope returned on invalid requests or kernel failures.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmErrorResponse {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+/// Response payload for `version_json` / `d2cnc_version`.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmVersionResponse {
+    pub ok: bool = true
+    pub kernel_version: str = ""
+    pub caps: Vec<str> = []
+    pub capabilities: Vec<str> = []
+    pub full_3d_sim: bool = true
+}
+
+/// Request payload for `inspect_step_json` / `d2cnc_inspect_step`.
+@derive(Default, Eq, Show, std.Json)
+pub struct InspectStepRequest {
+    pub step_source: str = ""
+}
+
+/// Per-edge dihedral convexity counts for an inspected B-Rep body.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct EdgeConvexityCounts {
+    pub convex_edges: u64 = 0
+    pub concave_edges: u64 = 0
+    pub tangential_edges: u64 = 0
+    pub free_edges: u64 = 0
+    pub mixed_edges: u64 = 0
+}
+
+/// Divergence-theorem mass properties serialized for JSON consumers.
+@derive(Default, Eq, Show, std.Json)
+pub struct MassPropsJson {
+    pub volume_mm3: f64 = 0.0
+    pub area_mm2: f64 = 0.0
+    pub centroid_mm: Vec<f64> = []
+    pub principal_moments: Vec<f64> = []
+    pub achieved_rel_err: f64 = 0.0
+}
+
+/// AP242 PMI annotation linked to B-Rep face and edge IDs.
+@derive(Default, Eq, Show, std.Json)
+pub struct LinkedPmiJson {
+    pub entity_id: u64 = 0
+    pub kind: str = ""
+    pub keyword: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub face_ids: Vec<u32> = []
+    pub edge_ids: Vec<u32> = []
+}
+
+/// Complete inspection summary for one placed STEP solid body.
+@derive(Default, Eq, Show, std.Json)
+pub struct InspectedBodyJson {
+    pub product_name: str = ""
+    pub occurrence_path: str = ""
+    pub step_solid_id: u64 = 0
+    pub faces: u64 = 0
+    pub edges: u64 = 0
+    pub vertices: u64 = 0
+    pub shells: u64 = 0
+    pub euler_characteristic: i64 = 0
+    pub is_manifold_closed: bool = false
+    pub max_trim_gap_mm: f64 = 0.0
+    pub bbox_min_mm: Vec<f64> = []
+    pub bbox_max_mm: Vec<f64> = []
+    pub volume_mm3: f64 = 0.0
+    pub area_mm2: f64 = 0.0
+    pub mass_properties: MassPropsJson = MassPropsJson {}
+    pub convex_edges: u64 = 0
+    pub concave_edges: u64 = 0
+    pub tangential_edges: u64 = 0
+    pub free_edges: u64 = 0
+    pub mixed_edges: u64 = 0
+    pub convexity: EdgeConvexityCounts = EdgeConvexityCounts {}
+    pub facing_plane_pairs: Vec<d2cnc_brep_core.face_pair.FacingPlanePair> = []
+    pub facing_cylinder_pairs: Vec<d2cnc_brep_core.face_pair.FacingCylinderPair> = []
+    pub linked_pmi: Vec<LinkedPmiJson> = []
+}
+
+/// Response payload for `inspect_step_json` / `d2cnc_inspect_step`.
+@derive(Default, Eq, Show, std.Json)
+pub struct InspectStepResponse {
+    pub ok: bool = true
+    pub body_count: u64 = 0
+    pub length_scale_to_mm: f64 = 1.0
+    pub angle_scale_to_rad: f64 = 1.0
+    pub uncertainty_mm: f64 = 0.0
+    pub schema: str = ""
+    pub pmi_count: u64 = 0
+    pub faces: u64 = 0
+    pub edges: u64 = 0
+    pub vertices: u64 = 0
+    pub volume_mm3: f64 = 0.0
+    pub convex_edges: u64 = 0
+    pub concave_edges: u64 = 0
+    pub tangential_edges: u64 = 0
+    pub free_edges: u64 = 0
+    pub bodies: Vec<InspectedBodyJson> = []
+}
+
+/// Request payload for `tessellate_step_json` / `d2cnc_tessellate_step`.
+@derive(Default, Eq, Show, std.Json)
+pub struct TessellateStepRequest {
+    pub step_source: str = ""
+    pub linear_deflection_mm: f64 = 0.05
+    pub angular_deflection_rad: f64 = 0.25
+}
+
+/// Triangle index slice corresponding to one B-Rep face.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct FaceRangeJson {
+    pub face_id: u32 = 0
+    pub start: u32 = 0
+    pub count: u32 = 0
+}
+
+/// Certified mesh and spatial index payload for one placed STEP solid body.
+@derive(Default, Eq, Show, std.Json)
+pub struct TessellateBodyJson {
+    pub product_name: str = ""
+    pub vertex_count: u64 = 0
+    pub triangle_count: u64 = 0
+    pub open_boundary_edges: u32 = 0
+    pub inverted_triangles: u32 = 0
+    pub mesh_volume_mm3: f64 = 0.0
+    pub bvh_node_count: u64 = 0
+    pub obb_extents_mm: Vec<f64> = []
+    pub obb_volume_mm3: f64 = 0.0
+    pub positions: Vec<f64> = []
+    pub normals: Vec<f64> = []
+    pub triangles: Vec<u32> = []
+    pub face_ranges: Vec<FaceRangeJson> = []
+}
+
+/// Response payload for `tessellate_step_json` / `d2cnc_tessellate_step`.
+@derive(Default, Eq, Show, std.Json)
+pub struct TessellateStepResponse {
+    pub ok: bool = true
+    pub body_count: u64 = 0
+    pub open_boundary_edges: u32 = 0
+    pub inverted_triangles: u32 = 0
+    pub mesh_volume_mm3: f64 = 0.0
+    pub bodies: Vec<TessellateBodyJson> = []
+}
+
+/// Section request payload accepting `{x,y,z}` objects for origin and normal.
+@derive(Default, Eq, Show, std.Json)
+priv struct SectionReqObj {
+    pub step_source: str = ""
+    pub plane_origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub plane_normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+    pub deflection_mm: f64 = 0.05
+}
+
+/// Section request payload accepting `[x,y,z]` arrays for origin and normal.
+@derive(Default, Eq, Show, std.Json)
+priv struct SectionReqArr {
+    pub step_source: str = ""
+    pub plane_origin: Vec<f64> = []
+    pub plane_normal: Vec<f64> = []
+    pub deflection_mm: f64 = 0.05
+}
+
+/// Section request payload accepting `[x,y,z]` origin array and `{x,y,z}` normal object.
+@derive(Default, Eq, Show, std.Json)
+priv struct SectionReqArrObj {
+    pub step_source: str = ""
+    pub plane_origin: Vec<f64> = []
+    pub plane_normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+    pub deflection_mm: f64 = 0.05
+}
+
+/// Single 2D planar section contour.
+@derive(Default, Eq, Show, std.Json)
+pub struct SectionLoopJson {
+    pub closed: bool = false
+    pub area_mm2: f64 = 0.0
+    pub source_faces: Vec<u32> = []
+    pub points: Vec<Vec<f64>> = []
+}
+
+/// Response payload for `section_step_json` / `d2cnc_section_step`.
+@derive(Default, Eq, Show, std.Json)
+pub struct SectionStepResponse {
+    pub ok: bool = true
+    pub body_count: u64 = 0
+    pub loop_count: u64 = 0
+    pub closed_loop_count: u64 = 0
+    pub loops: Vec<SectionLoopJson> = []
+}
+
+/// Request payload for `boolean_demo_json` / `d2cnc_boolean_demo`.
+@derive(Default, Eq, Show, std.Json)
+pub struct BooleanDemoRequest {
+    pub op: str = "box_cut_cylinder"
+    pub box_dx: f64 = 0.0
+    pub box_dy: f64 = 0.0
+    pub box_dz: f64 = 0.0
+    pub cyl_radius: f64 = 0.0
+    pub cyl_height: f64 = 0.0
+    pub offset_x: f64 = 0.0
+    pub offset_y: f64 = 0.0
+    pub offset_z: f64 = 0.0
+}
+
+/// Response payload for `boolean_demo_json` / `d2cnc_boolean_demo`.
+@derive(Default, Eq, Show, std.Json)
+pub struct BooleanDemoResponse {
+    pub ok: bool = true
+    pub op: str = ""
+    pub faces: u64 = 0
+    pub edges: u64 = 0
+    pub vertices: u64 = 0
+    pub shells: u64 = 0
+    pub is_manifold_closed: bool = false
+    pub volume_mm3: f64 = 0.0
+    pub area_mm2: f64 = 0.0
+    pub deleted_face_count: u64 = 0
+}
+
+priv fn error_json(msg: str) -> str {
+    std.json.encode(WasmErrorResponse { ok: false, error: msg.clone() })
+}
+
+priv fn format_cad_error(err: d2cnc_brep_core.error.CadError) -> str {
+    match err {
+        .TopologyInvalid(f) => "topology invalid: ${f}",
+        .DegenerateGeometry(msg) => "degenerate geometry: ${msg}",
+        .StepSyntaxError { line, msg } => "STEP syntax error at line ${line}: ${msg}",
+        .FuelExhausted(msg) => "fuel exhausted: ${msg}",
+        .UnsupportedFeature(msg) => "unsupported feature: ${msg}",
+    }
+}
+
+priv fn pmi_kind_str(kind: d2cnc_step_core.pmi.PmiKind) -> str {
+    match kind {
+        .Datum => "datum",
+        .DatumFeature => "datum_feature",
+        .GeometricTolerance => "geometric_tolerance",
+        .DimensionalSize => "dimensional_size",
+        .DimensionalLocation => "dimensional_location",
+        .DraughtingCallout => "draughting_callout",
+    }
+}
+
+priv fn write_json_out(payload: str, mut out: [u8]) -> i32 {
+    let n = payload.len()
+    if n > out.len() {
+        return -(n.to_i64().to_i32())
+    }
+    for i in 0..n {
+        out[i] = payload.byte(i)
+    }
+    n.to_i64().to_i32()
+}
+
+priv fn decode_utf8_input(input: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        b.push_byte(input[i])
+    }
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn validate_closed_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, str> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => .Ok(v),
+        .Err((bad, failure)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            .Err("validation failed: ${failure}")
+        }
+    }
+}
+
+priv fn classify_edge_counts(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+) -> EdgeConvexityCounts {
+    let counts = EdgeConvexityCounts {}
+    let ne = snap.edge_count()
+    for ei in 0..ne {
+        let e_u32 = ei.to_u32()
+        if d2cnc_brep_core.adjacency.is_free_edge(adj, e_u32) {
+            counts.free_edges += 1
+            continue
+        }
+        let ivs = match d2cnc_brep_core.eval.classify_edge_convexity(snap, adj, e_u32, 1e-4) {
+            .Ok(v) => move v,
+            .Err(_) => {
+                counts.free_edges += 1
+                continue
+            }
+        }
+        if ivs.is_empty() {
+            counts.free_edges += 1
+            continue
+        }
+        let saw_convex = false
+        let saw_concave = false
+        let saw_tan = false
+        let saw_free = false
+        let saw_mixed = false
+        for iv in ivs {
+            match iv.kind {
+                .Convex => { saw_convex = true },
+                .Concave => { saw_concave = true },
+                .Tangential => { saw_tan = true },
+                .FreeBound => { saw_free = true },
+                .Mixed => { saw_mixed = true },
+            }
+        }
+        if saw_mixed {
+            counts.mixed_edges += 1
+        } else if saw_free {
+            counts.free_edges += 1
+        } else if saw_convex && !saw_concave && !saw_tan {
+            counts.convex_edges += 1
+        } else if saw_concave && !saw_convex && !saw_tan {
+            counts.concave_edges += 1
+        } else if saw_tan && !saw_convex && !saw_concave {
+            counts.tangential_edges += 1
+        } else {
+            counts.mixed_edges += 1
+        }
+    }
+    counts
+}
+
+priv fn clone_pmi_vec(
+    src: [d2cnc_step_core.pmi.PmiAnnotation],
+) -> Vec<d2cnc_step_core.pmi.PmiAnnotation> {
+    let out: Vec<d2cnc_step_core.pmi.PmiAnnotation> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+/// Returns kernel version, capability list, purity status (`caps: []`), and `full_3d_sim: true`.
+pub fn version_json() -> str {
+    let capabilities: Vec<str> = [
+        "step_import",
+        "brep_validate",
+        "mass_properties",
+        "edge_convexity",
+        "face_pairs",
+        "ap242_pmi",
+        "tessellate_watertight",
+        "bvh3d_obb",
+        "section_plane",
+        "boolean_3d",
+        "defeature_faces",
+    ]
+    std.json.encode(WasmVersionResponse {
+        ok: true,
+        kernel_version: d2cnc_brep_core.KERNEL_VERSION.clone(),
+        caps: [],
+        capabilities,
+        full_3d_sim: true,
+    })
+}
+
+/// Parses a STEP AP214/AP242 source and returns topology, tight bbox, mass properties,
+/// edge convexity counts, sheet-metal face pairs, and linked AP242 PMI annotations.
+pub fn inspect_step_json(req_json: str) -> str {
+    let req_opt: Option<InspectStepRequest> = try {
+        .Some(std.json.decode<InspectStepRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid inspect_step request JSON")
+    }
+    if req.step_source.trim().is_empty() {
+        return error_json("step_source must not be empty")
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, pmi_all, ctx) = match d2cnc_step_core.step_brep.import_step_bodies(req.step_source, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return error_json(format_cad_error(err)) },
+    }
+    let bodies: Vec<InspectedBodyJson> = Vec.with_capacity(placed.len())
+    let total_faces: u64 = 0
+    let total_edges: u64 = 0
+    let total_vertices: u64 = 0
+    let total_vol: f64 = 0.0
+    let total_convex: u64 = 0
+    let total_concave: u64 = 0
+    let total_tan: u64 = 0
+    let total_free: u64 = 0
+
+    for bi in 0..placed.len() {
+        let body = placed[bi]
+        let nf = body.brep.snap.face_count()
+        let ne = body.brep.snap.edge_count()
+        let nv = body.brep.snap.vertex_count()
+        let ns = body.brep.snap.shell_count()
+        let euler = body.brep.snap.euler_characteristic()
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        let mp = match d2cnc_brep_core.measure.compute_mass_properties(body.brep, 1e-5) {
+            .Ok(m) => move m,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(body.brep.snap)
+        let conv = classify_edge_counts(body.brep.snap, adj)
+        let plane_pairs = d2cnc_brep_core.face_pair.extract_facing_plane_pairs(body.brep)
+        let cyl_pairs = d2cnc_brep_core.face_pair.extract_facing_cylinder_pairs(body.brep)
+        let linked = d2cnc_step_core.step_brep.link_pmi_to_brep(clone_pmi_vec(pmi_all.view_of()), body.provenance)
+        let linked_json: Vec<LinkedPmiJson> = []
+        for li in 0..linked.len() {
+            let item = linked[li]
+            let fids: Vec<u32> = Vec.with_capacity(item.face_ids.len())
+            for fid in item.face_ids { fids.push(fid.idx) }
+            let eids: Vec<u32> = Vec.with_capacity(item.edge_ids.len())
+            for eid in item.edge_ids { eids.push(eid.idx) }
+            if !fids.is_empty() || !eids.is_empty() {
+                linked_json.push(LinkedPmiJson {
+                    entity_id: item.annotation.entity_id,
+                    kind: pmi_kind_str(item.annotation.kind),
+                    keyword: item.annotation.keyword.clone(),
+                    name: item.annotation.name.clone(),
+                    description: item.annotation.description.clone(),
+                    face_ids: move fids,
+                    edge_ids: move eids,
+                })
+            }
+        }
+        total_faces += nf
+        total_edges += ne
+        total_vertices += nv
+        total_vol += mp.volume_mm3
+        total_convex += conv.convex_edges
+        total_concave += conv.concave_edges
+        total_tan += conv.tangential_edges
+        total_free += conv.free_edges
+
+        let mp_json = MassPropsJson {
+            volume_mm3: mp.volume_mm3,
+            area_mm2: mp.area_mm2,
+            centroid_mm: [mp.centroid_mm.x, mp.centroid_mm.y, mp.centroid_mm.z],
+            principal_moments: [mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2]],
+            achieved_rel_err: mp.achieved_rel_err,
+        }
+        bodies.push(InspectedBodyJson {
+            product_name: body.product_name.clone(),
+            occurrence_path: body.occurrence_path.clone(),
+            step_solid_id: body.step_solid_id,
+            faces: nf,
+            edges: ne,
+            vertices: nv,
+            shells: ns,
+            euler_characteristic: euler,
+            is_manifold_closed: body.brep.is_manifold_closed,
+            max_trim_gap_mm: body.brep.max_trim_gap_mm,
+            bbox_min_mm: [bb.min.x, bb.min.y, bb.min.z],
+            bbox_max_mm: [bb.max.x, bb.max.y, bb.max.z],
+            volume_mm3: mp.volume_mm3,
+            area_mm2: mp.area_mm2,
+            mass_properties: move mp_json,
+            convex_edges: conv.convex_edges,
+            concave_edges: conv.concave_edges,
+            tangential_edges: conv.tangential_edges,
+            free_edges: conv.free_edges,
+            mixed_edges: conv.mixed_edges,
+            convexity: conv,
+            facing_plane_pairs: move plane_pairs,
+            facing_cylinder_pairs: move cyl_pairs,
+            linked_pmi: move linked_json,
+        })
+    }
+
+    let body_count = bodies.len()
+    let pmi_count = pmi_all.len()
+    std.json.encode(InspectStepResponse {
+        ok: true,
+        body_count,
+        length_scale_to_mm: ctx.length_scale_to_mm,
+        angle_scale_to_rad: ctx.angle_scale_to_rad,
+        uncertainty_mm: ctx.uncertainty_mm,
+        schema: ctx.schema,
+        pmi_count,
+        faces: total_faces,
+        edges: total_edges,
+        vertices: total_vertices,
+        volume_mm3: total_vol,
+        convex_edges: total_convex,
+        concave_edges: total_concave,
+        tangential_edges: total_tan,
+        free_edges: total_free,
+        bodies,
+    })
+}
+
+/// Imports a STEP file and emits certified watertight triangle meshes, BVH stats, and OBB extents.
+pub fn tessellate_step_json(req_json: str) -> str {
+    let req_opt: Option<TessellateStepRequest> = try {
+        .Some(std.json.decode<TessellateStepRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid tessellate_step request JSON")
+    }
+    if req.step_source.trim().is_empty() {
+        return error_json("step_source must not be empty")
+    }
+    let lin = if req.linear_deflection_mm > 0.0 { req.linear_deflection_mm } else { 0.05 }
+    let ang = if req.angular_deflection_rad > 0.0 { req.angular_deflection_rad } else { 0.25 }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: lin,
+        angular_deflection_rad: ang,
+        relative: false,
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(req.step_source, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return error_json(format_cad_error(err)) },
+    }
+    let bodies: Vec<TessellateBodyJson> = Vec.with_capacity(placed.len())
+    let total_open: u32 = 0u32
+    let total_inv: u32 = 0u32
+    let total_vol: f64 = 0.0
+
+    for bi in 0..placed.len() {
+        let body = placed[bi]
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        let diag = bb.diagonal()
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, diag) {
+            .Ok(p) => move p,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+            .Ok(c) => move c,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        let mvol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+        let bvh = d2cnc_tess_core.bvh.build_bvh3d(cert)
+        let obb = match d2cnc_tess_core.bvh.compute_obb(cert.mesh) {
+            .Ok(o) => move o,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        let pos_flat: Vec<f64> = Vec.with_capacity(cert.mesh.positions.len() * 3)
+        for p in cert.mesh.positions {
+            pos_flat.push(p.x)
+            pos_flat.push(p.y)
+            pos_flat.push(p.z)
+        }
+        let norm_flat: Vec<f64> = Vec.with_capacity(cert.mesh.normals.len() * 3)
+        for n in cert.mesh.normals {
+            norm_flat.push(n.x)
+            norm_flat.push(n.y)
+            norm_flat.push(n.z)
+        }
+        let tri_flat: Vec<u32> = Vec.with_capacity(cert.mesh.triangles.len() * 3)
+        for t in cert.mesh.triangles {
+            tri_flat.push(t.v0)
+            tri_flat.push(t.v1)
+            tri_flat.push(t.v2)
+        }
+        let ranges: Vec<FaceRangeJson> = Vec.with_capacity(cert.mesh.face_triangle_ranges.len())
+        for r in cert.mesh.face_triangle_ranges {
+            ranges.push(FaceRangeJson {
+                face_id: r.face_id.idx,
+                start: r.start,
+                count: r.count,
+            })
+        }
+        total_open += cert.open_boundary_edges
+        total_inv += cert.inverted_triangles
+        total_vol += mvol
+        bodies.push(TessellateBodyJson {
+            product_name: body.product_name.clone(),
+            vertex_count: cert.mesh.positions.len(),
+            triangle_count: cert.mesh.triangles.len(),
+            open_boundary_edges: cert.open_boundary_edges,
+            inverted_triangles: cert.inverted_triangles,
+            mesh_volume_mm3: mvol,
+            bvh_node_count: bvh.nodes.len(),
+            obb_extents_mm: [obb.half_extents.x * 2.0, obb.half_extents.y * 2.0, obb.half_extents.z * 2.0],
+            obb_volume_mm3: obb.volume_mm3,
+            positions: move pos_flat,
+            normals: move norm_flat,
+            triangles: move tri_flat,
+            face_ranges: move ranges,
+        })
+    }
+
+    let body_count = bodies.len()
+    std.json.encode(TessellateStepResponse {
+        ok: true,
+        body_count,
+        open_boundary_edges: total_open,
+        inverted_triangles: total_inv,
+        mesh_volume_mm3: total_vol,
+        bodies,
+    })
+}
+
+priv fn decode_section_request(
+    req_json: str,
+) -> Result<(str, d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3, f64), str> {
+    let obj_opt: Option<SectionReqObj> = try {
+        .Some(std.json.decode<SectionReqObj>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if obj_opt is .Some(r) {
+        return .Ok((r.step_source, r.plane_origin, r.plane_normal, r.deflection_mm))
+    }
+
+    let arr_opt: Option<SectionReqArr> = try {
+        .Some(std.json.decode<SectionReqArr>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if arr_opt is .Some(r) {
+        if r.plane_origin.len() != 3 || r.plane_normal.len() != 3 {
+            return .Err("plane_origin and plane_normal arrays must have length 3")
+        }
+        return .Ok((
+            r.step_source,
+            d2cnc_brep_core.geom.Pt3.new(r.plane_origin[0], r.plane_origin[1], r.plane_origin[2]),
+            d2cnc_brep_core.geom.Vec3.new(r.plane_normal[0], r.plane_normal[1], r.plane_normal[2]),
+            r.deflection_mm,
+        ))
+    }
+
+    let mix_opt: Option<SectionReqArrObj> = try {
+        .Some(std.json.decode<SectionReqArrObj>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if mix_opt is .Some(r) {
+        if r.plane_origin.len() != 3 {
+            return .Err("plane_origin array must have length 3")
+        }
+        return .Ok((
+            r.step_source,
+            d2cnc_brep_core.geom.Pt3.new(r.plane_origin[0], r.plane_origin[1], r.plane_origin[2]),
+            r.plane_normal,
+            r.deflection_mm,
+        ))
+    }
+
+    .Err("Invalid section_step request JSON")
+}
+
+/// Slices imported STEP solids with an arbitrary 3D plane and returns 2D contours in JSON.
+pub fn section_step_json(req_json: str) -> str {
+    let (step_source, origin, normal, raw_defl) = match decode_section_request(req_json) {
+        .Ok(parsed) => move parsed,
+        .Err(msg) => { return error_json(msg) },
+    }
+    if step_source.trim().is_empty() {
+        return error_json("step_source must not be empty")
+    }
+    let defl = if raw_defl > 0.0 { raw_defl } else { 0.05 }
+    let plane = match d2cnc_brep_core.geom.Frame3.from_origin_z(origin, normal) {
+        .Ok(f) => f,
+        .Err(err) => { return error_json(format_cad_error(err)) },
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_source, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return error_json(format_cad_error(err)) },
+    }
+
+    let out_loops: Vec<SectionLoopJson> = []
+    let closed_count: u64 = 0
+    for bi in 0..placed.len() {
+        let loops = match d2cnc_brep_core.section_bool2d.section_plane(placed[bi].brep, plane, defl, mut fuel) {
+            .Ok(ls) => move ls,
+            .Err(err) => { return error_json(format_cad_error(err)) },
+        }
+        for lp in loops {
+            let area = if lp.closed {
+                d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp.points.view_of()).abs()
+            } else {
+                0.0
+            }
+            if lp.closed {
+                closed_count += 1
+            }
+            let sfaces: Vec<u32> = Vec.with_capacity(lp.source_faces.len())
+            for sf in lp.source_faces { sfaces.push(sf.idx) }
+            let pts: Vec<Vec<f64>> = Vec.with_capacity(lp.points.len())
+            for p in lp.points { pts.push([p.x, p.y]) }
+            out_loops.push(SectionLoopJson {
+                closed: lp.closed,
+                area_mm2: area,
+                source_faces: move sfaces,
+                points: move pts,
+            })
+        }
+    }
+
+    let body_count = placed.len()
+    let loop_count = out_loops.len()
+    std.json.encode(SectionStepResponse {
+        ok: true,
+        body_count,
+        loop_count,
+        closed_loop_count: closed_count,
+        loops: out_loops,
+    })
+}
+
+priv fn make_box_validated(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, str> {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let raw = match d2cnc_brep_core.build.make_box(f, dx, dy, dz) {
+        .Ok(b) => move b,
+        .Err(err) => { return .Err(format_cad_error(err)) },
+    }
+    validate_closed_full(move raw)
+}
+
+priv fn make_cyl_validated(
+    cx: f64,
+    cy: f64,
+    z0: f64,
+    radius: f64,
+    height: f64,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, str> {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(cx, cy, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let raw = match d2cnc_brep_core.build.make_cylinder(f, radius, height, std.f64.TAU) {
+        .Ok(c) => move c,
+        .Err(err) => { return .Err(format_cad_error(err)) },
+    }
+    validate_closed_full(move raw)
+}
+
+/// Runs pure-Blood 3D constructive solid modeling, booleans, and defeaturing inside `d2cnc_wasm`.
+pub fn boolean_demo_json(req_json: str) -> str {
+    let req_opt: Option<BooleanDemoRequest> = try {
+        .Some(std.json.decode<BooleanDemoRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid boolean_demo request JSON")
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let deleted_count: u64 = 0
+    let result_brep: Result<d2cnc_brep_core.validate.ValidatedBrep, str> = match req.op {
+        "box_cut_cylinder" => {
+            let dx = if req.box_dx > 0.0 { req.box_dx } else { 20.0 }
+            let dy = if req.box_dy > 0.0 { req.box_dy } else { 20.0 }
+            let dz = if req.box_dz > 0.0 { req.box_dz } else { 10.0 }
+            let r = if req.cyl_radius > 0.0 { req.cyl_radius } else { 4.0 }
+            let h = if req.cyl_height > 0.0 { req.cyl_height } else { dz + 4.0 }
+            let z0 = if req.cyl_height > 0.0 { req.offset_z } else { -2.0 }
+            let a = match make_box_validated(0.0, 0.0, 0.0, dx, dy, dz) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            let b = match make_cyl_validated(dx * 0.5 + req.offset_x, dy * 0.5 + req.offset_y, z0, r, h) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            match d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Cut, mut fuel) {
+                .Ok(raw) => validate_closed_full(move raw),
+                .Err(err) => .Err(format_cad_error(err)),
+            }
+        }
+        "box_common_box" => {
+            let dx = if req.box_dx > 0.0 { req.box_dx } else { 10.0 }
+            let dy = if req.box_dy > 0.0 { req.box_dy } else { 10.0 }
+            let dz = if req.box_dz > 0.0 { req.box_dz } else { 10.0 }
+            let ox = if req.offset_x != 0.0 || req.offset_y != 0.0 || req.offset_z != 0.0 { req.offset_x } else { dx * 0.5 }
+            let a = match make_box_validated(0.0, 0.0, 0.0, dx, dy, dz) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            let b = match make_box_validated(ox, req.offset_y, req.offset_z, dx, dy, dz) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            match d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Common, mut fuel) {
+                .Ok(raw) => validate_closed_full(move raw),
+                .Err(err) => .Err(format_cad_error(err)),
+            }
+        }
+        "box_fuse_box" => {
+            let dx = if req.box_dx > 0.0 { req.box_dx } else { 10.0 }
+            let dy = if req.box_dy > 0.0 { req.box_dy } else { 10.0 }
+            let dz = if req.box_dz > 0.0 { req.box_dz } else { 10.0 }
+            let ox = if req.offset_x != 0.0 || req.offset_y != 0.0 || req.offset_z != 0.0 { req.offset_x } else { dx * 0.5 }
+            let a = match make_box_validated(0.0, 0.0, 0.0, dx, dy, dz) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            let b = match make_box_validated(ox, req.offset_y, req.offset_z, dx, dy, dz) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            match d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Fuse, mut fuel) {
+                .Ok(raw) => validate_closed_full(move raw),
+                .Err(err) => .Err(format_cad_error(err)),
+            }
+        }
+        "defeature_hole" => {
+            let dx = if req.box_dx > 0.0 { req.box_dx } else { 100.0 }
+            let dy = if req.box_dy > 0.0 { req.box_dy } else { 60.0 }
+            let dz = if req.box_dz > 0.0 { req.box_dz } else { 20.0 }
+            let r = if req.cyl_radius > 0.0 { req.cyl_radius } else { 10.0 }
+            let wf = d2cnc_brep_core.geom.Frame3.world()
+            let outer = match d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, dx, dy) {
+                .Ok(w) => move w,
+                .Err(err) => { return error_json(format_cad_error(err)) },
+            }
+            let hole = match d2cnc_brep_core.build.ProfileWire2.circle(
+                d2cnc_brep_core.geom.Pt2.new(dx * 0.5, dy * 0.5),
+                r,
+            ) {
+                .Ok(w) => move w,
+                .Err(err) => { return error_json(format_cad_error(err)) },
+            }
+            let plate_raw = match d2cnc_brep_core.build.make_prism(
+                wf,
+                outer,
+                [hole],
+                d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, dz),
+            ) {
+                .Ok(p) => move p,
+                .Err(err) => { return error_json(format_cad_error(err)) },
+            }
+            let plate = match validate_closed_full(move plate_raw) {
+                .Ok(v) => move v,
+                .Err(e) => { return error_json(e) },
+            }
+            let cyl_id: Option<d2cnc_brep_core.topo.FaceId> = .None
+            for fi in 0..plate.snap.face_count() {
+                if plate.snap.get_face(fi) is .Some(face) {
+                    if plate.snap.surfaces[face.surf_id.to_u64()] is .Cylinder { .. } {
+                        cyl_id = .Some(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+                    }
+                }
+            }
+            let .Some(hole_fid) = cyl_id else {
+                return error_json("Failed to locate cylindrical hole face")
+            }
+            match d2cnc_brep_core.defeature_unify.defeature_faces(plate, [hole_fid], mut fuel) {
+                .Ok((def_raw, hist)) => {
+                    if hist.is_deleted(hole_fid) {
+                        deleted_count = 1
+                    }
+                    validate_closed_full(move def_raw)
+                }
+                .Err(err) => .Err(format_cad_error(err)),
+            }
+        }
+        other => .Err("Unsupported boolean_demo op '${other}'"),
+    }
+
+    let out_brep = match result_brep {
+        .Ok(v) => move v,
+        .Err(e) => { return error_json(e) },
+    }
+    let mp = match d2cnc_brep_core.measure.compute_mass_properties(out_brep, 1e-6) {
+        .Ok(m) => move m,
+        .Err(err) => { return error_json(format_cad_error(err)) },
+    }
+    std.json.encode(BooleanDemoResponse {
+        ok: true,
+        op: req.op,
+        faces: out_brep.snap.face_count(),
+        edges: out_brep.snap.edge_count(),
+        vertices: out_brep.snap.vertex_count(),
+        shells: out_brep.snap.shell_count(),
+        is_manifold_closed: out_brep.is_manifold_closed,
+        volume_mm3: mp.volume_mm3,
+        area_mm2: mp.area_mm2,
+        deleted_face_count: deleted_count,
+    })
+}
+
+// ============================================================================
+// WASM32 / C-ABI `@export` Entry Points
+// ============================================================================
+
+@export("d2cnc_version")
+pub fn d2cnc_version(mut out: [u8]) -> i32 {
+    write_json_out(version_json(), mut out)
+}
+
+@export("d2cnc_inspect_step")
+pub fn d2cnc_inspect_step(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => inspect_step_json(s),
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("d2cnc_tessellate_step")
+pub fn d2cnc_tessellate_step(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => tessellate_step_json(s),
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("d2cnc_section_step")
+pub fn d2cnc_section_step(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => section_step_json(s),
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("d2cnc_boolean_demo")
+pub fn d2cnc_boolean_demo(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => boolean_demo_json(s),
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
