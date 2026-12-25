@@ -181,14 +181,75 @@ priv fn select_center_drill_tool(crib: d2cnc_toolcat.cribs.ShopCrib) -> (str, u3
     ("spot_drill:10-90", 8u32)
 }
 
+priv fn select_groove_tool_for_width(
+    crib: d2cnc_toolcat.cribs.ShopCrib,
+    is_internal: bool,
+    max_width_mm: f64,
+    min_bore_mm: f64,
+    iso: d2cnc_toolcat.families.IsoMaterialGroup,
+) -> (str, u32) {
+    let eff_max_w = std.f64.max(max_width_mm + 0.05, 1.5)
+    let best_crib: Option<(str, u32, f64)> = .None
+    for sl in crib.slots {
+        if !sl.owned || sl.spec.family != .GroovingTool { continue }
+        if sl.spec.is_internal != is_internal { continue }
+        let w = sl.spec.turning.groove_width_mm
+        if w <= 0.1 || w > eff_max_w { continue }
+        if is_internal && sl.spec.min_bore_mm > min_bore_mm + 1e-6 { continue }
+        if !d2cnc_toolcat.families.supports_material(sl.spec, iso)
+            && !d2cnc_toolcat.families.supports_material(sl.spec, .P)
+        {
+            continue
+        }
+        let take = match best_crib {
+            .None => true
+            .Some((_, _, bw)) => w > bw
+        }
+        if take {
+            best_crib = .Some((sl.spec.id.clone(), sl.station, w))
+        }
+    }
+    if best_crib is .Some((tid, st, _)) {
+        return (tid, st)
+    }
+    let cat = d2cnc_toolcat.catalog.standard_lathe_catalog()
+    let best_cat: Option<(str, f64)> = .None
+    for t in cat.tools {
+        if t.family != .GroovingTool || t.is_internal != is_internal { continue }
+        let w = t.turning.groove_width_mm
+        if w <= 0.1 || w > eff_max_w { continue }
+        if is_internal && t.min_bore_mm > min_bore_mm + 1e-6 { continue }
+        let take = match best_cat {
+            .None => true
+            .Some((_, bw)) => w > bw
+        }
+        if take {
+            best_cat = .Some((t.id.clone(), w))
+        }
+    }
+    if best_cat is .Some((tid, _)) {
+        return (tid, if is_internal { 12u32 } else { 5u32 })
+    }
+    if is_internal {
+        ("grooving_tool:TTIR12-3C-w3", 12u32)
+    } else {
+        ("grooving_tool:MGMN200-w2", 5u32)
+    }
+}
+
 priv fn select_bore_drill_tool(crib: d2cnc_toolcat.cribs.ShopCrib, bore_dia_mm: f64) -> (str, u32, f64) {
-    // Prefer U-drill for bores >= 19 mm, twist drill for smaller bores.
+    // Leave ~0.75-1.5mm radial stock for boring (target <= bore_dia - 1.5mm when possible).
+    let target_max = if bore_dia_mm >= 4.0 {
+        bore_dia_mm - 1.5
+    } else {
+        std.f64.max(bore_dia_mm - 0.5, 1.0)
+    }
     let best: Option<(str, u32, f64)> = .None
     for sl in crib.slots {
         if !sl.owned { continue }
         let ok_fam = sl.spec.family == .TwistDrill || sl.spec.family == .UDrill
         if !ok_fam { continue }
-        if sl.spec.diameter_mm > bore_dia_mm + 0.05 { continue }
+        if sl.spec.diameter_mm > target_max + 0.05 { continue }
         let take = match best {
             .None => true
             .Some((_, _, bd)) => sl.spec.diameter_mm > bd
@@ -197,10 +258,33 @@ priv fn select_bore_drill_tool(crib: d2cnc_toolcat.cribs.ShopCrib, bore_dia_mm: 
             best = .Some((sl.spec.id.clone(), sl.station, sl.spec.diameter_mm))
         }
     }
+    // Check standard ISO DIN 338 drills for a closer pilot size (e.g. 16mm for 18mm bore).
+    let vmc_cat = d2cnc_toolcat.catalog.standard_vmc_catalog()
+    let best_cat: Option<(str, f64)> = .None
+    for t in vmc_cat.tools {
+        if t.family != .TwistDrill { continue }
+        if t.diameter_mm > target_max + 0.05 { continue }
+        let take = match best_cat {
+            .None => true
+            .Some((_, bd)) => t.diameter_mm > bd
+        }
+        if take {
+            best_cat = .Some((t.id.clone(), t.diameter_mm))
+        }
+    }
+    if best_cat is .Some((cat_id, cat_d)) {
+        let crib_d = match best {
+            .Some((_, _, bd)) => bd
+            .None => 0.0
+        }
+        if cat_d > crib_d + 0.5 {
+            return (cat_id, 9u32, cat_d)
+        }
+    }
     if best is .Some((tid, st, d)) {
         return (tid, st, d)
     }
-    // Fallback to smallest drill in turret if bore is smaller than 10.2 mm.
+    // Fallback to smallest drill in turret if bore is very small.
     for sl in crib.slots {
         if sl.owned && sl.spec.family == .TwistDrill {
             return (sl.spec.id.clone(), sl.station, std.f64.min(sl.spec.diameter_mm, bore_dia_mm))
@@ -211,16 +295,17 @@ priv fn select_bore_drill_tool(crib: d2cnc_toolcat.cribs.ShopCrib, bore_dia_mm: 
 
 priv fn select_boring_bar_tool(
     crib: d2cnc_toolcat.cribs.ShopCrib,
-    bore_dia_mm: f64,
+    pilot_dia_mm: f64,
     depth_mm: f64,
     iso: d2cnc_toolcat.families.IsoMaterialGroup,
     mut warnings: Vec<str>,
 ) -> (str, u32) {
+    let min_reach = depth_mm + 2.0
     let q = d2cnc_toolcat.cribs.TurningToolQuery {
         family: .BoringBar,
         max_nose_radius_mm: 10.0,
-        min_bore_mm: bore_dia_mm,
-        min_overhang_mm: depth_mm,
+        min_bore_mm: pilot_dia_mm,
+        min_overhang_mm: min_reach,
         min_groove_width_mm: 0.0,
         max_groove_width_mm: 100.0,
         thread_pitch_mm: 0.0,
@@ -230,14 +315,39 @@ priv fn select_boring_bar_tool(
     if d2cnc_toolcat.cribs.select_turning_tool(crib, q) is .Some(sl) {
         return (sl.spec.id.clone(), sl.station)
     }
-    // Retry ignoring material group if turret uses universal boring bar.
-    for sl in crib.slots {
-        if sl.owned && sl.spec.family == .BoringBar && bore_dia_mm >= sl.spec.min_bore_mm {
-            return (sl.spec.id.clone(), sl.station)
+    // Check full ISO 6261 lathe catalog for smaller/damped bars (e.g. E10, E12, D12).
+    let cat = d2cnc_toolcat.catalog.standard_lathe_catalog()
+    let best_cat: Option<(str, f64, f64)> = .None
+    for t in cat.tools {
+        if t.family != .BoringBar || !t.is_internal { continue }
+        if t.min_bore_mm > pilot_dia_mm + 1e-6 { continue }
+        if t.max_overhang_mm + 1e-6 < min_reach { continue }
+        let take = match best_cat {
+            .None => true
+            .Some((_, bo, bc)) => {
+                if (t.max_overhang_mm - bo).abs() > 1e-6 {
+                    t.max_overhang_mm < bo
+                } else {
+                    t.cost_index < bc
+                }
+            }
+        }
+        if take {
+            best_cat = .Some((t.id.clone(), t.max_overhang_mm, t.cost_index))
         }
     }
-    warnings.push("selected bore diameter is smaller than standard turret boring bar min_bore_mm; micro boring bar recommended")
-    ("boring_bar:E16-SDUCR11", 11u32)
+    if best_cat is .Some((tid, _, _)) {
+        return (tid, 11u32)
+    }
+    // Relax overhang constraint if bore clearance itself matches.
+    for t in cat.tools {
+        if t.family == .BoringBar && t.is_internal && t.min_bore_mm <= pilot_dia_mm + 1e-6 {
+            warnings.push("boring bar ${t.id} reach ${t.max_overhang_mm}mm is shorter than bore depth ${depth_mm}mm; anti-vibration bar recommended")
+            return (t.id.clone(), 11u32)
+        }
+    }
+    warnings.push("selected pilot bore diameter is smaller than standard boring bar min_bore_mm; micro boring bar recommended")
+    ("boring_bar:E10-SDUCR07", 11u32)
 }
 
 priv fn meridian_to_profile_zr(segs: [d2cnc_lathe_cam.types.MeridianSegment]) -> Vec<d2cnc_brep_core.geom.Pt2> {
@@ -373,9 +483,17 @@ pub fn plan_lathe_from_model(
         part_off_width_mm: PART_OFF_WIDTH_MM,
     }
 
-    // 2. Workholding & tailstock slenderness safety check
+    // 2. Workholding & tailstock slenderness safety check (against live minimum turned OD)
     let stickout = meridian.part_length_mm + cfg.face_allowance_mm + PART_OFF_WIDTH_MM + JAW_CLEARANCE_MM
-    let ld_ratio = stickout / bar_dia
+    let min_live_od = bar_dia
+    for s in meridian.od_segments {
+        if s.is_groove { continue }
+        let d = std.f64.min(s.r0_mm, s.r1_mm) * 2.0
+        if d > 1.0 && d < min_live_od {
+            min_live_od = d
+        }
+    }
+    let ld_ratio = stickout / std.f64.max(min_live_od, 2.0)
     let bore_blocks_center = is_bore_blocking_center(meridian)
     let use_tailstock = ld_ratio > cfg.tailstock_ld_threshold && !bore_blocks_center
     if ld_ratio > cfg.tailstock_ld_threshold && bore_blocks_center {
@@ -569,7 +687,7 @@ pub fn plan_lathe_from_model(
                 let d = std.f64.max(s.r0_mm, s.r1_mm) * 2.0
                 if d > max_id { max_id = d }
             }
-            let (bar_tid, bar_st) = select_boring_bar_tool(crib, min_id, bore_depth, iso, mut warnings)
+            let (bar_tid, bar_st) = select_boring_bar_tool(crib, drill_dia, bore_depth, iso, mut warnings)
             let id_profile = meridian_to_profile_zr(meridian.id_segments.view_of())
             let radial_bore_stock = std.f64.max((max_id - drill_dia) * 0.5, 0.5)
             let bore_passes = std.f64.max((radial_bore_stock / 1.0).ceil(), 1.0)
@@ -614,6 +732,40 @@ pub fn plan_lathe_from_model(
                 estimated_seconds: id_fin_s,
             })
             next_op_id += 1u32
+
+            // Internal ID grooves (e.g. bearing oil grooves / circlip grooves)
+            for ig in meridian.id_segments {
+                if !ig.is_groove || (ig.z0_mm - ig.z1_mm).abs() <= 0.2 {
+                    continue
+                }
+                let ig_w = (ig.z0_mm - ig.z1_mm).abs()
+                let ig_dia = std.f64.max(ig.r0_mm, ig.r1_mm) * 2.0
+                let (ig_tid, ig_st) = select_groove_tool_for_width(crib, true, ig_w, min_id, iso)
+                let ig_depth = std.f64.max((ig_dia - min_id) * 0.5, 0.3)
+                let ig_rpm = clamped_rpm(vc_groove, ig_dia, cfg.max_spindle_rpm)
+                let ig_s = estimate_turn_seconds(ig_depth, 1.0, 0.06, ig_rpm)
+                op1_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                    id: next_op_id,
+                    kind: .IdGroove,
+                    label: "ID groove",
+                    tool_id: ig_tid,
+                    station: ig_st,
+                    vc_m_min: vc_groove,
+                    max_rpm: cfg.max_spindle_rpm,
+                    feed_mm_rev: 0.06,
+                    doc_mm: ig_depth,
+                    profile_zr: [
+                        d2cnc_brep_core.geom.Pt2.new(ig.z0_mm, ig.r0_mm),
+                        d2cnc_brep_core.geom.Pt2.new(ig.z1_mm, ig.r1_mm),
+                    ],
+                    start_z_mm: ig.z0_mm,
+                    end_z_mm: ig.z1_mm,
+                    start_dia_mm: min_id,
+                    end_dia_mm: ig_dia,
+                    estimated_seconds: ig_s,
+                })
+                next_op_id += 1u32
+            }
         }
     }
 
@@ -623,7 +775,11 @@ pub fn plan_lathe_from_model(
         if has_back_steps && g_mid_z < op1_back_z - 0.1 {
             continue
         }
+        let g_w = (g.z0_mm - g.z1_mm).abs()
         let g_dia = std.f64.min(g.r0_mm, g.r1_mm) * 2.0
+        let (sel_g_tid, sel_g_st) = select_groove_tool_for_width(crib, false, g_w, 0.0, iso)
+        let _ = groove_tid
+        let _ = groove_st
         let g_depth = std.f64.max((meridian.max_od_mm - g_dia) * 0.5, 0.5)
         let g_rpm = clamped_rpm(vc_groove, g_dia, cfg.max_spindle_rpm)
         let g_s = estimate_turn_seconds(g_depth, 1.0, 0.08, g_rpm)
@@ -631,8 +787,8 @@ pub fn plan_lathe_from_model(
             id: next_op_id,
             kind: .OdGroove,
             label: "OD groove",
-            tool_id: groove_tid.clone(),
-            station: groove_st,
+            tool_id: sel_g_tid,
+            station: sel_g_st,
             vc_m_min: vc_groove,
             max_rpm: cfg.max_spindle_rpm,
             feed_mm_rev: 0.08,
@@ -780,6 +936,8 @@ pub fn plan_lathe_from_model(
             if g_mid_z >= op1_back_z - 0.1 {
                 continue
             }
+            let g_w = (g.z0_mm - g.z1_mm).abs()
+            let (sel_g2_tid, sel_g2_st) = select_groove_tool_for_width(crib, false, g_w, 0.0, iso)
             let g_dia = std.f64.min(g.r0_mm, g.r1_mm) * 2.0
             let g_depth = std.f64.max((meridian.max_od_mm - g_dia) * 0.5, 0.5)
             let g_rpm = clamped_rpm(vc_groove, g_dia, cfg.max_spindle_rpm)
@@ -788,8 +946,8 @@ pub fn plan_lathe_from_model(
                 id: next_op_id,
                 kind: .OdGroove,
                 label: "Op 2 back OD groove",
-                tool_id: groove_tid.clone(),
-                station: groove_st,
+                tool_id: sel_g2_tid,
+                station: sel_g2_st,
                 vc_m_min: vc_groove,
                 max_rpm: cfg.max_spindle_rpm,
                 feed_mm_rev: 0.08,

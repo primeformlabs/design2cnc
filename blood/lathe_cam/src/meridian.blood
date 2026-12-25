@@ -568,6 +568,72 @@ priv fn mark_od_grooves(mut slabs: Vec<MeridianSlab>, part_length_mm: f64) {
     }
 }
 
+/// Detects recessed radial ID grooves (contiguous slab run bounded by smaller bore walls).
+priv fn mark_id_grooves(mut slabs: Vec<MeridianSlab>, part_length_mm: f64) {
+    let n = slabs.len()
+    if n < 3 {
+        return
+    }
+    let max_gw = std.f64.max(GROOVE_MAX_WIDTH_MM, part_length_mm * GROOVE_MAX_LEN_FRAC)
+    let i: u64 = 1
+    while i + 1 < n {
+        let left_r = slabs[i - 1].r_back
+        let cur_r = slab_avg_r(slabs[i])
+        if cur_r > left_r + GROOVE_MIN_DEPTH_MM {
+            let j = i
+            let max_r = cur_r
+            let total_w = slabs[i].z_front - slabs[i].z_back
+            let closed = false
+            while j + 1 < n {
+                let next_r = slab_avg_r(slabs[j + 1])
+                if next_r + GROOVE_MIN_DEPTH_MM < max_r && next_r <= left_r + 0.1 {
+                    closed = true
+                    break
+                }
+                if total_w > max_gw {
+                    break
+                }
+                j += 1
+                let nr = slab_avg_r(slabs[j])
+                if nr > max_r { max_r = nr }
+                total_w += slabs[j].z_front - slabs[j].z_back
+            }
+            if closed && total_w > 0.2 && total_w <= max_gw {
+                let right_r = slabs[j + 1].r_front
+                let depth = max_r - std.f64.max(left_r, right_r)
+                if depth >= GROOVE_MIN_DEPTH_MM {
+                    for k in i..=j {
+                        slabs[k].is_groove = true
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Counts non-groove ID radial expansions when moving from front (`z = 0`) toward chuck (`z = -L`).
+priv fn count_id_back_steps(slabs: [MeridianSlab]) -> u32 {
+    let count: u32 = 0u32
+    let min_seen: f64 = std.f64.INFINITY
+    for s in slabs {
+        if !s.has_data || s.is_groove {
+            continue
+        }
+        let r_min = std.f64.min(s.r_front, s.r_back)
+        let r_max = std.f64.max(s.r_front, s.r_back)
+        if min_seen.is_finite() && r_max > min_seen + BACK_STEP_TOL_MM {
+            count += 1u32
+        }
+        if r_min > 0.05 && r_min < min_seen {
+            min_seen = r_min
+        }
+    }
+    count
+}
+
 /// Counts non-groove OD radial drops when moving from front (`z = 0`) toward chuck (`z = -L`).
 priv fn count_back_steps(slabs: [MeridianSlab]) -> u32 {
     let count: u32 = 0u32
@@ -608,7 +674,7 @@ priv fn slabs_to_segments(slabs: [MeridianSlab], is_od: bool) -> Vec<d2cnc_lathe
                     z1_mm: s.z_front,
                     r1_mm: s.r_front,
                     is_od,
-                    is_groove: s.is_groove && prev.is_groove,
+                    is_groove: s.is_groove || prev.is_groove,
                     is_arc: false,
                     arc_radius_mm: 0.0,
                 })
@@ -723,9 +789,21 @@ pub fn extract_turning_meridian(
     mark_od_grooves(mut slabs_rev, part_length_mm)
     let bs_rev = count_back_steps(slabs_rev.view_of())
 
+    let id_slabs_fwd = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_max, true)
+    mark_id_grooves(mut id_slabs_fwd, part_length_mm)
+    let id_bs_fwd = count_id_back_steps(id_slabs_fwd.view_of())
+
+    let id_slabs_rev = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_min, false)
+    mark_id_grooves(mut id_slabs_rev, part_length_mm)
+    let id_bs_rev = count_id_back_steps(id_slabs_rev.view_of())
+
     let use_fwd = if bs_fwd < bs_rev {
         true
     } else if bs_rev < bs_fwd {
+        false
+    } else if id_bs_fwd < id_bs_rev {
+        true
+    } else if id_bs_rev < id_bs_fwd {
         false
     } else {
         // Tie-break: put the larger OD end toward the chuck (`z = -L`).
@@ -735,8 +813,7 @@ pub fn extract_turning_meridian(
     }
 
     let od_slabs = if use_fwd { slabs_fwd } else { slabs_rev }
-    let s_front = if use_fwd { s_max } else { s_min }
-    let id_slabs = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_front, use_fwd)
+    let id_slabs = if use_fwd { id_slabs_fwd } else { id_slabs_rev }
 
     let has_back_steps = count_back_steps(od_slabs.view_of()) > 0u32
     let od_segments = slabs_to_segments(od_slabs.view_of(), true)
