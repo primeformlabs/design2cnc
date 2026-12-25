@@ -1,0 +1,52 @@
+/// Unified Layer-2 manufacturing part model (`MfgPartModel`) combining Tier 0
+/// topology/mass/coaxial/symmetry with Tier 1 holes, pockets, sheet-metal model,
+/// and hole patterns — constructed lazily without forcing tessellation or BVH.
+namespace d2cnc_mfg_model.model
+
+/// Unified pure-Blood manufacturing part model.
+@derive(Eq, Show)
+pub struct MfgPartModel {
+    pub tier0: d2cnc_mfg_model.tier0.Tier0Model
+    pub holes: Vec<d2cnc_mfg_model.features.HoleFeature>
+    pub pockets: Vec<d2cnc_mfg_model.features.PocketFeature>
+    pub sheet: d2cnc_mfg_model.features.SheetModel
+    pub hole_patterns: Vec<d2cnc_mfg_model.features.FeaturePattern>
+    pub has_mesh: bool
+}
+
+/// Builds a complete `MfgPartModel` from a `ValidatedBrep` without tessellating or building a BVH.
+pub fn build_mfg_part_model(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<MfgPartModel, d2cnc_brep_core.error.CadError> {
+    fuel.consume(1, "build_mfg_part_model")?
+    let tier0 = d2cnc_mfg_model.tier0.build_tier0(brep, mut fuel)?
+    let holes = d2cnc_mfg_model.features.extract_holes(tier0)
+    let pockets = d2cnc_mfg_model.features.extract_pockets(tier0)
+    let sheet = d2cnc_mfg_model.features.extract_sheet_model(tier0)
+    let hole_patterns = d2cnc_mfg_model.features.cluster_hole_patterns(holes.view_of())
+
+    .Ok(MfgPartModel {
+        tier0,
+        holes,
+        pockets,
+        sheet,
+        hole_patterns,
+        has_mesh: false,
+    })
+}
+
+/// Convenience end-to-end pure-Blood pipeline: parses STEP text, imports validated B-Rep bodies,
+/// and constructs one `MfgPartModel` per solid body.
+pub fn build_mfg_model_from_step(
+    step_src: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<MfgPartModel>, d2cnc_brep_core.error.CadError> {
+    let (bodies, _, _) = d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel)?
+    let out: Vec<MfgPartModel> = Vec.with_capacity(bodies.len())
+    for i in 0..bodies.len() {
+        let model = build_mfg_part_model(bodies[i].brep, mut fuel)?
+        out.push(model)
+    }
+    .Ok(out)
+}

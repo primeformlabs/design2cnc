@@ -1,0 +1,943 @@
+/// Tier 1 manufacturing feature recognition: holes (through/blind/counterbore/countersink),
+/// recessed pockets & through-cutouts, sheet-metal panels & concentric bends, and
+/// hole pattern clustering (linear grids, circular bolt-hole circles, mirror pairs).
+namespace d2cnc_mfg_model.features
+
+priv const MIN_HOLE_SPAN_DEG: f64 = 175.0
+priv const HOLE_AXIS_DOT: f64 = 0.999
+priv const HOLE_AXIS_TOL_MM: f64 = 0.05
+priv const CAP_NORMAL_DOT: f64 = 0.995
+priv const CAP_AXIAL_TOL_MM: f64 = 0.15
+priv const MIN_SHEET_THICKNESS_MM: f64 = 0.05
+priv const MAX_SHEET_THICKNESS_MM: f64 = 20.0
+priv const THICKNESS_BUCKET_TOL_MM: f64 = 0.08
+
+/// Classification of a recognized cylindrical hole feature.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HoleKind {
+    Through
+    Blind
+    Counterbore
+    Countersink
+}
+
+/// Recognized cylindrical hole / bore feature.
+@derive(Eq, Show)
+pub struct HoleFeature {
+    pub id: u32
+    pub axis_origin: d2cnc_brep_core.geom.Pt3
+    pub axis_dir: d2cnc_brep_core.geom.Vec3
+    pub diameter_mm: f64
+    pub depth_mm: f64
+    pub kind: HoleKind
+    pub face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub entry_point: d2cnc_brep_core.geom.Pt3
+    pub exit_point: d2cnc_brep_core.geom.Pt3
+}
+
+/// Recognized recessed milling pocket or closed non-circular through-cutout.
+@derive(Eq, Show)
+pub struct PocketFeature {
+    pub id: u32
+    pub floor_face: d2cnc_brep_core.topo.FaceId
+    pub wall_faces: Vec<d2cnc_brep_core.topo.FaceId>
+    pub normal: d2cnc_brep_core.geom.Vec3
+    pub depth_mm: f64
+    pub floor_area_mm2: f64
+    pub min_corner_radius_mm: Option<f64>
+    pub is_open: bool
+    pub is_through_cutout: bool
+}
+
+/// Concentric cylindrical sheet-metal bend pair.
+@derive(Eq, Show)
+pub struct SheetBend {
+    pub outer_face: d2cnc_brep_core.topo.FaceId
+    pub inner_face: d2cnc_brep_core.topo.FaceId
+    pub inner_radius_mm: f64
+    pub outer_radius_mm: f64
+    pub thickness_mm: f64
+    pub bend_angle_deg: f64
+    pub axis_origin: d2cnc_brep_core.geom.Pt3
+    pub axis_dir: d2cnc_brep_core.geom.Vec3
+}
+
+/// Structural sheet-metal model extracted directly from `d2cnc_brep_core.face_pair`.
+@derive(Eq, Show)
+pub struct SheetModel {
+    pub is_sheet_candidate: bool
+    pub thickness_mm: Option<f64>
+    pub panel_pairs: Vec<d2cnc_brep_core.face_pair.FacingPlanePair>
+    pub bends: Vec<SheetBend>
+    pub uniform_thickness_area_fraction: f64
+}
+
+/// Recognized spatial pattern among identical holes.
+@derive(Eq, Show)
+pub enum FeaturePattern {
+    LinearGrid {
+        rows: u32
+        cols: u32
+        pitch_x_mm: f64
+        pitch_y_mm: f64
+        hole_ids: Vec<u32>
+    }
+    CircularPattern {
+        count: u32
+        bcd_mm: f64
+        center_mm: d2cnc_brep_core.geom.Pt3
+        axis_dir: d2cnc_brep_core.geom.Vec3
+        hole_ids: Vec<u32>
+    }
+    MirrorPair {
+        hole_a: u32
+        hole_b: u32
+        normal: d2cnc_brep_core.geom.Vec3
+    }
+}
+
+priv fn vec_contains_u32(list: [u32], val: u32) -> bool {
+    for item in list {
+        if item == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_f64_asc(vals: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(vals.len())
+    for v in vals { out.push(v) }
+    for i in 1..out.len() {
+        let key = out[i]
+        let j: u64 = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    out
+}
+
+priv fn face_list_contains(
+    list: [d2cnc_brep_core.topo.FaceId],
+    target: d2cnc_brep_core.topo.FaceId,
+) -> bool {
+    for f in list {
+        if f.idx == target.idx {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Hole Recognition (Through, Blind, Counterbore, Countersink)
+// ---------------------------------------------------------------------------
+
+priv struct HoleGroup {
+    axis_origin: d2cnc_brep_core.geom.Pt3
+    axis_dir: d2cnc_brep_core.geom.Vec3
+    face_indices: Vec<u64>
+    cyl_radii: Vec<f64>
+    has_cone: bool
+    combined_span_deg: f64
+}
+
+priv fn push_unique_radius(mut radii: Vec<f64>, r: f64) {
+    for existing in radii {
+        if (existing - r).abs() <= 0.05 {
+            return
+        }
+    }
+    radii.push(r)
+}
+
+/// Extracts cylindrical hole features (through, blind, counterbore, countersink)
+/// by grouping coaxial concave cylindrical/conical walls and inspecting axial end-caps.
+pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
+    let faces = t0.faces.view_of()
+    let groups: Vec<HoleGroup> = []
+
+    // 1. Group coaxial concave cylindrical faces.
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if f.kind != .Cylinder || !f.is_concave || f.radius_mm <= 0.0 {
+            continue
+        }
+        let .Some(dir) = d2cnc_mfg_model.tier0.canonical_axis(f.axis_dir) else {
+            continue
+        }
+        let canon_o = d2cnc_mfg_model.tier0.canonical_line_origin(f.axis_origin, dir)
+        let matched: Option<u64> = .None
+        for gi in 0..groups.len() {
+            let g = groups[gi]
+            if g.axis_dir.dot(dir).abs() >= HOLE_AXIS_DOT
+                && d2cnc_mfg_model.tier0.point_to_line_distance(canon_o, g.axis_origin, g.axis_dir) <= HOLE_AXIS_TOL_MM
+            {
+                matched = .Some(gi)
+                break
+            }
+        }
+        if matched is .Some(gi) {
+            groups[gi].face_indices.push(i)
+            push_unique_radius(mut groups[gi].cyl_radii, f.radius_mm)
+            groups[gi].combined_span_deg += f.angular_span_deg
+        } else {
+            groups.push(HoleGroup {
+                axis_origin: canon_o,
+                axis_dir: dir,
+                face_indices: [i],
+                cyl_radii: [f.radius_mm],
+                has_cone: false,
+                combined_span_deg: f.angular_span_deg,
+            })
+        }
+    }
+
+    // 2. Attach coaxial concave cones (countersinks / drill-point bottoms).
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if f.kind != .Cone || !f.is_concave {
+            continue
+        }
+        let .Some(dir) = d2cnc_mfg_model.tier0.canonical_axis(f.axis_dir) else {
+            continue
+        }
+        let canon_o = d2cnc_mfg_model.tier0.canonical_line_origin(f.axis_origin, dir)
+        for gi in 0..groups.len() {
+            let g = groups[gi]
+            if g.axis_dir.dot(dir).abs() >= HOLE_AXIS_DOT
+                && d2cnc_mfg_model.tier0.point_to_line_distance(canon_o, g.axis_origin, g.axis_dir) <= HOLE_AXIS_TOL_MM
+            {
+                groups[gi].face_indices.push(i)
+                groups[gi].has_cone = true
+                break
+            }
+        }
+    }
+
+    // 3. Emit HoleFeatures for groups with sufficient angular wrap (>= 175 deg).
+    let holes: Vec<HoleFeature> = []
+    let next_id: u32 = 0u32
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        if g.combined_span_deg < MIN_HOLE_SPAN_DEG {
+            continue
+        }
+        let ax_lo = std.f64.INFINITY
+        let ax_hi = std.f64.NEG_INFINITY
+        let fids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let min_r = std.f64.INFINITY
+        for r in g.cyl_radii {
+            if r < min_r { min_r = r }
+        }
+        for fi_u64 in g.face_indices {
+            let f = faces[fi_u64]
+            fids.push(f.face_id)
+            let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, g.axis_origin, g.axis_dir)
+            if flo < ax_lo { ax_lo = flo }
+            if fhi > ax_hi { ax_hi = fhi }
+        }
+        if !(ax_lo.is_finite() && ax_hi.is_finite()) || ax_hi <= ax_lo + 1e-6 {
+            continue
+        }
+
+        // Check axial ends for planar bottom caps vs open entrances.
+        let min_capped = false
+        let max_capped = false
+        for fi_u64 in g.face_indices {
+            let f = faces[fi_u64]
+            for nfid in f.incident_face_ids {
+                let ni = nfid.idx.to_u64()
+                if ni >= faces.len() { continue }
+                let nf = faces[ni]
+                if nf.kind != .Plane { continue }
+                let nd = nf.outward_normal.dot(g.axis_dir)
+                if nd.abs() < CAP_NORMAL_DOT { continue }
+                let nf_ax = nf.centroid_mm.sub_pt(g.axis_origin).dot(g.axis_dir)
+                if (nf_ax - ax_lo).abs() <= CAP_AXIAL_TOL_MM && nd > 0.0 {
+                    min_capped = true
+                } else if (nf_ax - ax_hi).abs() <= CAP_AXIAL_TOL_MM && nd < 0.0 {
+                    max_capped = true
+                }
+            }
+        }
+
+        let is_blind = min_capped || max_capped
+        let kind: HoleKind = if g.cyl_radii.len() >= 2 {
+            .Counterbore
+        } else if g.has_cone {
+            .Countersink
+        } else if is_blind {
+            .Blind
+        } else {
+            .Through
+        }
+
+        let p_lo = g.axis_origin.add_vec(g.axis_dir.scale(ax_lo))
+        let p_hi = g.axis_origin.add_vec(g.axis_dir.scale(ax_hi))
+        let (entry_pt, exit_pt, oriented_dir) = if min_capped && !max_capped {
+            (p_hi, p_lo, g.axis_dir.neg())
+        } else {
+            (p_lo, p_hi, g.axis_dir)
+        }
+
+        holes.push(HoleFeature {
+            id: next_id,
+            axis_origin: g.axis_origin,
+            axis_dir: oriented_dir,
+            diameter_mm: min_r * 2.0,
+            depth_mm: ax_hi - ax_lo,
+            kind,
+            face_ids: fids,
+            entry_point: entry_pt,
+            exit_point: exit_pt,
+        })
+        next_id += 1u32
+    }
+
+    holes
+}
+
+// ---------------------------------------------------------------------------
+// Pocket & Through-Cutout Recognition
+// ---------------------------------------------------------------------------
+
+priv fn edge_is_concave_between(
+    t0: d2cnc_mfg_model.tier0.Tier0Model,
+    fa_idx: u32,
+    fb_idx: u32,
+) -> bool {
+    let edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, fa_idx)
+    for ei in edges {
+        let efaces = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
+        if efaces.len() < 2 { continue }
+        let has_b = false
+        for ef in efaces {
+            if ef == fb_idx { has_b = true }
+        }
+        if !has_b { continue }
+        if d2cnc_brep_core.eval.classify_edge_convexity(
+            t0.brep.snap,
+            t0.adj,
+            ei,
+            d2cnc_brep_core.eval.TANGENT_ANGLE_RAD,
+        ) is .Ok(intervals) {
+            for iv in intervals {
+                if iv.kind == .Concave {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn edge_is_convex_between(
+    t0: d2cnc_mfg_model.tier0.Tier0Model,
+    fa_idx: u32,
+    fb_idx: u32,
+) -> bool {
+    let edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, fa_idx)
+    for ei in edges {
+        let efaces = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
+        if efaces.len() < 2 { continue }
+        let has_b = false
+        for ef in efaces {
+            if ef == fb_idx { has_b = true }
+        }
+        if !has_b { continue }
+        if d2cnc_brep_core.eval.classify_edge_convexity(
+            t0.brep.snap,
+            t0.adj,
+            ei,
+            d2cnc_brep_core.eval.TANGENT_ANGLE_RAD,
+        ) is .Ok(intervals) {
+            for iv in intervals {
+                if iv.kind == .Convex {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Identifies recessed planar pockets (with corner fillet radius and open/closed classification)
+/// and non-circular through-cutout closed loops.
+pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeature> {
+    let faces = t0.faces.view_of()
+    let pockets: Vec<PocketFeature> = []
+    let next_id: u32 = 0u32
+
+    // 1. Recessed planar floors bordered by concave edges to vertical rising walls.
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        if f.kind != .Plane || f.area_mm2 <= 1e-4 {
+            continue
+        }
+        let n = f.outward_normal
+        if n.norm() < 0.9 { continue }
+        let f_level = f.centroid_mm.to_vec().dot(n)
+        let walls: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let min_r: Option<f64> = .None
+        let max_depth = 0.0
+        let has_open_edge = false
+        let cyl_wall_span = 0.0
+        let all_walls_cyl = true
+
+        for nfid in f.incident_face_ids {
+            let ni = nfid.idx.to_u64()
+            if ni >= faces.len() { continue }
+            let nf = faces[ni]
+            let is_vert = match nf.kind {
+                .Plane => nf.outward_normal.dot(n).abs() <= 0.25
+                .Cylinder => nf.axis_dir.dot(n).abs() >= 0.9
+                _ => false
+            }
+            if !is_vert { continue }
+            let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(nf.bbox, n)
+            let rise = w_hi - f_level
+            let drop = f_level - w_lo
+            if edge_is_concave_between(t0, f.face_id.idx, nf.face_id.idx) && rise > 0.1 {
+                walls.push(nf.face_id)
+                if rise > max_depth { max_depth = rise }
+                if nf.kind == .Cylinder && nf.is_concave {
+                    cyl_wall_span += nf.angular_span_deg
+                    if min_r is .Some(prev) {
+                        if nf.radius_mm < prev { min_r = .Some(nf.radius_mm) }
+                    } else {
+                        min_r = .Some(nf.radius_mm)
+                    }
+                } else {
+                    all_walls_cyl = false
+                }
+            } else if edge_is_convex_between(t0, f.face_id.idx, nf.face_id.idx) && drop > 0.1 {
+                has_open_edge = true
+            }
+        }
+
+        // Skip blind circular holes (single/merged concave cylinder wrapping >= 175 deg).
+        if walls.is_empty() || (all_walls_cyl && cyl_wall_span >= MIN_HOLE_SPAN_DEG) {
+            continue
+        }
+        // Require at least 2 walls for a pocket/slot (ignores single-wall flange steps with huge area).
+        if walls.len() < 2 {
+            continue
+        }
+
+        pockets.push(PocketFeature {
+            id: next_id,
+            floor_face: f.face_id,
+            wall_faces: walls,
+            normal: n,
+            depth_mm: max_depth,
+            floor_area_mm2: f.area_mm2,
+            min_corner_radius_mm: min_r,
+            is_open: has_open_edge,
+            is_through_cutout: false,
+        })
+        next_id += 1u32
+    }
+
+    // 2. Non-circular through-cutouts from inner loops on planar faces.
+    let snap = t0.brep.snap
+    let seen_walls: Vec<u32> = []
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        if f.kind != .Plane || f.loop_count <= 1u32 {
+            continue
+        }
+        let .Some(face_row) = snap.get_face(fi) else { continue }
+        let l0 = face_row.loop_start.to_u64()
+        let lc = face_row.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            if li == face_row.outer_loop.to_u64() || li >= snap.loops.len() {
+                continue
+            }
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            if uc < 2 { continue }
+            let walls: Vec<d2cnc_brep_core.topo.FaceId> = []
+            let min_r: Option<f64> = .None
+            let all_cyl = true
+            let total_cyl_span = 0.0
+            let max_depth = 0.0
+            let already_seen = false
+            for k in 0..uc {
+                if u0 + k >= snap.edge_uses.len() { continue }
+                let eu = snap.edge_uses[u0 + k]
+                let efaces = d2cnc_brep_core.adjacency.edge_faces(t0.adj, eu.edge_id)
+                for ef in efaces {
+                    if ef == f.face_id.idx || ef.to_u64() >= faces.len() { continue }
+                    let wf = faces[ef.to_u64()]
+                    if !face_list_contains(walls.view_of(), wf.face_id) {
+                        if vec_contains_u32(seen_walls.view_of(), ef) {
+                            already_seen = true
+                        }
+                        walls.push(wf.face_id)
+                        let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(wf.bbox, f.outward_normal)
+                        let span = w_hi - w_lo
+                        if span > max_depth { max_depth = span }
+                        if wf.kind == .Cylinder && wf.is_concave {
+                            total_cyl_span += wf.angular_span_deg
+                            if min_r is .Some(prev) {
+                                if wf.radius_mm < prev { min_r = .Some(wf.radius_mm) }
+                            } else {
+                                min_r = .Some(wf.radius_mm)
+                            }
+                        } else {
+                            all_cyl = false
+                        }
+                    }
+                }
+            }
+            // Skip pure circular holes and already-recorded cutouts.
+            if already_seen || walls.len() < 2 || (all_cyl && total_cyl_span >= MIN_HOLE_SPAN_DEG) {
+                continue
+            }
+            // Verify walls actually recess into material (-normal side) rather than protruding as a boss.
+            let f_level = f.centroid_mm.to_vec().dot(f.outward_normal)
+            let recesses_in = for wf_id in walls {
+                let wf = faces[wf_id.idx.to_u64()]
+                let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(wf.bbox, f.outward_normal)
+                if w_hi > f_level + 0.1 || w_lo >= f_level - 0.1 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !recesses_in {
+                continue
+            }
+            for wf_id in walls {
+                seen_walls.push(wf_id.idx)
+            }
+            pockets.push(PocketFeature {
+                id: next_id,
+                floor_face: f.face_id,
+                wall_faces: walls,
+                normal: f.outward_normal,
+                depth_mm: max_depth,
+                floor_area_mm2: 0.0,
+                min_corner_radius_mm: min_r,
+                is_open: true,
+                is_through_cutout: true,
+            })
+            next_id += 1u32
+        }
+    }
+
+    pockets
+}
+
+// ---------------------------------------------------------------------------
+// Sheet-Metal Panel & Concentric Bend Extraction
+// ---------------------------------------------------------------------------
+
+priv fn orthonormal_basis(axis: d2cnc_brep_core.geom.Vec3) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let hint = if axis.x.abs() <= axis.y.abs() && axis.x.abs() <= axis.z.abs() {
+        d2cnc_brep_core.geom.Vec3.unit_x()
+    } else if axis.y.abs() <= axis.z.abs() {
+        d2cnc_brep_core.geom.Vec3.unit_y()
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    let u = match hint.sub(axis.scale(hint.dot(axis))).normalize() {
+        .Ok(vu) => vu
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_x()
+    }
+    let v = match axis.cross(u).normalize() {
+        .Ok(vv) => vv
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_y()
+    }
+    (u, v)
+}
+
+priv fn projected_bbox_overlap_area(
+    a: d2cnc_brep_core.geom.BBox3,
+    b: d2cnc_brep_core.geom.BBox3,
+    normal: d2cnc_brep_core.geom.Vec3,
+) -> f64 {
+    let (u, v) = orthonormal_basis(normal)
+    let (au0, au1) = d2cnc_mfg_model.tier0.project_bbox(a, u)
+    let (bu0, bu1) = d2cnc_mfg_model.tier0.project_bbox(b, u)
+    let (av0, av1) = d2cnc_mfg_model.tier0.project_bbox(a, v)
+    let (bv0, bv1) = d2cnc_mfg_model.tier0.project_bbox(b, v)
+    let du = std.f64.max(std.f64.min(au1, bu1) - std.f64.max(au0, bu0), 0.0)
+    let dv = std.f64.max(std.f64.min(av1, bv1) - std.f64.max(av0, bv0), 0.0)
+    du * dv
+}
+
+priv fn sort_plane_pairs_desc(
+    pairs: [d2cnc_brep_core.face_pair.FacingPlanePair],
+    overlaps: [f64],
+) -> Vec<d2cnc_brep_core.face_pair.FacingPlanePair> {
+    let out_p: Vec<d2cnc_brep_core.face_pair.FacingPlanePair> = Vec.with_capacity(pairs.len())
+    let out_o: Vec<f64> = Vec.with_capacity(overlaps.len())
+    for p in pairs { out_p.push(p) }
+    for o in overlaps { out_o.push(o) }
+    let n = out_p.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 && out_o[j] > out_o[j - 1] {
+            let tp = out_p[j - 1]
+            out_p[j - 1] = out_p[j]
+            out_p[j] = tp
+            let to = out_o[j - 1]
+            out_o[j - 1] = out_o[j]
+            out_o[j] = to
+            j -= 1
+        }
+    }
+    out_p
+}
+
+/// Extracts sheet-metal uniform thickness, parallel panel pairs, and concentric bends
+/// directly via `d2cnc_brep_core.face_pair`.
+pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
+    let faces = t0.faces.view_of()
+    let raw_planes = d2cnc_brep_core.face_pair.extract_facing_plane_pairs(t0.brep)
+    let raw_cyls = d2cnc_brep_core.face_pair.extract_facing_cylinder_pairs(t0.brep)
+
+    let cand_planes: Vec<d2cnc_brep_core.face_pair.FacingPlanePair> = []
+    let cand_overlaps: Vec<f64> = []
+    for p in raw_planes {
+        if p.thickness_mm < MIN_SHEET_THICKNESS_MM || p.thickness_mm > MAX_SHEET_THICKNESS_MM {
+            continue
+        }
+        let fa_i = p.face_a.idx.to_u64()
+        let fb_i = p.face_b.idx.to_u64()
+        if fa_i >= faces.len() || fb_i >= faces.len() { continue }
+        let fa = faces[fa_i]
+        let fb = faces[fb_i]
+        if fa.area_mm2 <= 1.0 || fb.area_mm2 <= 1.0 { continue }
+        let overlap = projected_bbox_overlap_area(fa.bbox, fb.bbox, fa.outward_normal)
+        let min_area = std.f64.min(fa.area_mm2, fb.area_mm2)
+        if overlap < 0.25 * min_area {
+            continue
+        }
+        cand_planes.push(p)
+        cand_overlaps.push(overlap)
+    }
+
+    let cand_bends: Vec<SheetBend> = []
+    for cp in raw_cyls {
+        if cp.thickness_mm < MIN_SHEET_THICKNESS_MM || cp.thickness_mm > MAX_SHEET_THICKNESS_MM {
+            continue
+        }
+        let oi = cp.outer_face.idx.to_u64()
+        let ii = cp.inner_face.idx.to_u64()
+        if oi >= faces.len() || ii >= faces.len() { continue }
+        let fo = faces[oi]
+        let fi = faces[ii]
+        let (a0, a1) = d2cnc_mfg_model.tier0.project_bbox(fo.bbox, cp.axis_dir)
+        let (b0, b1) = d2cnc_mfg_model.tier0.project_bbox(fi.bbox, cp.axis_dir)
+        let ax_overlap = std.f64.max(std.f64.min(a1, b1) - std.f64.max(a0, b0), 0.0)
+        let min_len = std.f64.max(std.f64.min(a1 - a0, b1 - b0), 1e-6)
+        if ax_overlap < 0.5 * min_len {
+            continue
+        }
+        let angle = if fi.angular_span_deg > 1.0 {
+            fi.angular_span_deg
+        } else if fo.angular_span_deg > 1.0 {
+            fo.angular_span_deg
+        } else {
+            90.0
+        }
+        cand_bends.push(SheetBend {
+            outer_face: cp.outer_face,
+            inner_face: cp.inner_face,
+            inner_radius_mm: cp.inner_radius_mm,
+            outer_radius_mm: cp.outer_radius_mm,
+            thickness_mm: cp.thickness_mm,
+            bend_angle_deg: angle,
+            axis_origin: cp.axis_origin,
+            axis_dir: cp.axis_dir,
+        })
+    }
+
+    if cand_planes.is_empty() && cand_bends.is_empty() {
+        return SheetModel {
+            is_sheet_candidate: false,
+            thickness_mm: .None,
+            panel_pairs: [],
+            bends: [],
+            uniform_thickness_area_fraction: 0.0,
+        }
+    }
+
+    // Weighted-area thickness voting.
+    let vote_t: Vec<f64> = []
+    let vote_w: Vec<f64> = []
+    for p in cand_planes {
+        let w = faces[p.face_a.idx.to_u64()].area_mm2 + faces[p.face_b.idx.to_u64()].area_mm2
+        vote_t.push(p.thickness_mm)
+        vote_w.push(w)
+    }
+    for b in cand_bends {
+        let w = faces[b.inner_face.idx.to_u64()].area_mm2 + faces[b.outer_face.idx.to_u64()].area_mm2
+        vote_t.push(b.thickness_mm)
+        vote_w.push(w)
+    }
+
+    let best_t = 0.0
+    let best_w = 0.0
+    for i in 0..vote_t.len() {
+        let t = vote_t[i]
+        let tol = std.f64.max(t * 0.05, THICKNESS_BUCKET_TOL_MM)
+        let w_sum = 0.0
+        let t_sum = 0.0
+        for j in 0..vote_t.len() {
+            if (vote_t[j] - t).abs() <= tol {
+                w_sum += vote_w[j]
+                t_sum += vote_t[j] * vote_w[j]
+            }
+        }
+        if w_sum > best_w {
+            best_w = w_sum
+            best_t = t_sum / w_sum
+        }
+    }
+
+    if best_t <= MIN_SHEET_THICKNESS_MM {
+        return SheetModel {
+            is_sheet_candidate: false,
+            thickness_mm: .None,
+            panel_pairs: [],
+            bends: [],
+            uniform_thickness_area_fraction: 0.0,
+        }
+    }
+
+    // Thinness aspect check.
+    let ext = t0.bbox.extents()
+    let ext_v: Vec<f64> = [ext.x, ext.y, ext.z]
+    let sorted_ext = sort_f64_asc(ext_v.view_of())
+    let mid_span = sorted_ext[1]
+    let max_span = sorted_ext[2]
+    if max_span < best_t * 3.0 || mid_span < best_t * 2.0 {
+        return SheetModel {
+            is_sheet_candidate: false,
+            thickness_mm: .None,
+            panel_pairs: [],
+            bends: [],
+            uniform_thickness_area_fraction: 0.0,
+        }
+    }
+
+    let sel_tol = std.f64.max(best_t * 0.08, 0.15)
+    let ordered_planes = sort_plane_pairs_desc(cand_planes.view_of(), cand_overlaps.view_of())
+    let used_faces: Vec<u32> = []
+    let panel_pairs: Vec<d2cnc_brep_core.face_pair.FacingPlanePair> = []
+    let matched_area = 0.0
+
+    for p in ordered_planes {
+        if (p.thickness_mm - best_t).abs() > sel_tol {
+            continue
+        }
+        if vec_contains_u32(used_faces.view_of(), p.face_a.idx)
+            || vec_contains_u32(used_faces.view_of(), p.face_b.idx)
+        {
+            continue
+        }
+        used_faces.push(p.face_a.idx)
+        used_faces.push(p.face_b.idx)
+        matched_area += faces[p.face_a.idx.to_u64()].area_mm2 + faces[p.face_b.idx.to_u64()].area_mm2
+        panel_pairs.push(p)
+    }
+
+    let bends: Vec<SheetBend> = []
+    for b in cand_bends {
+        if (b.thickness_mm - best_t).abs() > sel_tol {
+            continue
+        }
+        if !vec_contains_u32(used_faces.view_of(), b.inner_face.idx) {
+            used_faces.push(b.inner_face.idx)
+            matched_area += faces[b.inner_face.idx.to_u64()].area_mm2
+        }
+        if !vec_contains_u32(used_faces.view_of(), b.outer_face.idx) {
+            used_faces.push(b.outer_face.idx)
+            matched_area += faces[b.outer_face.idx.to_u64()].area_mm2
+        }
+        bends.push(SheetBend {
+            outer_face: b.outer_face,
+            inner_face: b.inner_face,
+            inner_radius_mm: b.inner_radius_mm,
+            outer_radius_mm: b.outer_radius_mm,
+            thickness_mm: b.thickness_mm,
+            bend_angle_deg: b.bend_angle_deg,
+            axis_origin: b.axis_origin,
+            axis_dir: b.axis_dir,
+        })
+    }
+
+    let total_area = if t0.mass.area_mm2 > 1e-6 { t0.mass.area_mm2 } else { 1.0 }
+    let frac = std.f64.clamp(matched_area / total_area, 0.0, 1.0)
+    let is_sheet = (!panel_pairs.is_empty() || !bends.is_empty()) && frac >= 0.40
+
+    SheetModel {
+        is_sheet_candidate: is_sheet,
+        thickness_mm: if is_sheet { .Some(best_t) } else { .None },
+        panel_pairs,
+        bends,
+        uniform_thickness_area_fraction: frac,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hole Pattern Clustering (LinearGrid, CircularPattern, MirrorPair)
+// ---------------------------------------------------------------------------
+
+priv fn unique_sorted_coords(coords: [f64], tol: f64) -> Vec<f64> {
+    if coords.is_empty() { return [] }
+    let sorted = sort_f64_asc(coords)
+    let uniq: Vec<f64> = [sorted[0]]
+    for i in 1..sorted.len() {
+        let prev = uniq[uniq.len() - 1]
+        if (sorted[i] - prev).abs() > tol {
+            uniq.push(sorted[i])
+        }
+    }
+    uniq
+}
+
+priv fn uniform_pitch(coords: [f64], tol: f64) -> Option<f64> {
+    if coords.len() < 2 {
+        return .None
+    }
+    let pitch = coords[1] - coords[0]
+    if pitch <= tol {
+        return .None
+    }
+    for i in 2..coords.len() {
+        if ((coords[i] - coords[i - 1]) - pitch).abs() > tol {
+            return .None
+        }
+    }
+    .Some(pitch)
+}
+
+/// Clusters identical holes (same diameter & axis direction) into `LinearGrid`,
+/// `CircularPattern` (bolt-hole circle), and `MirrorPair` patterns.
+pub fn cluster_hole_patterns(holes: [HoleFeature]) -> Vec<FeaturePattern> {
+    let patterns: Vec<FeaturePattern> = []
+    let nh = holes.len()
+    if nh < 2 {
+        return patterns
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(nh)
+    for _ in 0..nh { visited.push(false) }
+
+    for i in 0..nh {
+        if visited[i] { continue }
+        let seed = holes[i]
+        let .Some(axis) = d2cnc_mfg_model.tier0.canonical_axis(seed.axis_dir) else {
+            continue
+        }
+        let cluster_idx: Vec<u64> = [i]
+        visited[i] = true
+        for j in (i + 1)..nh {
+            if visited[j] { continue }
+            let hj = holes[j]
+            if (hj.diameter_mm - seed.diameter_mm).abs() <= 0.1
+                && hj.axis_dir.dot(axis).abs() >= 0.995
+            {
+                cluster_idx.push(j)
+                visited[j] = true
+            }
+        }
+        let count = cluster_idx.len()
+        if count < 2 { continue }
+
+        let hole_ids: Vec<u32> = Vec.with_capacity(count)
+        let (u, v) = orthonormal_basis(axis)
+        let us: Vec<f64> = Vec.with_capacity(count)
+        let vs: Vec<f64> = Vec.with_capacity(count)
+        let sum_pt = d2cnc_brep_core.geom.Vec3.zero()
+        for ci in cluster_idx {
+            let h = holes[ci]
+            hole_ids.push(h.id)
+            let mid = d2cnc_brep_core.geom.Pt3.lerp(h.entry_point, h.exit_point, 0.5)
+            us.push(mid.to_vec().dot(u))
+            vs.push(mid.to_vec().dot(v))
+            sum_pt = sum_pt.add(mid.to_vec())
+        }
+        let center = d2cnc_brep_core.geom.Pt3.from_vec(sum_pt.scale(1.0 / count.to_f64()))
+
+        // 1. Check 1D / 2D linear grid.
+        let uniq_u = unique_sorted_coords(us.view_of(), 0.25)
+        let uniq_v = unique_sorted_coords(vs.view_of(), 0.25)
+        let nu = uniq_u.len()
+        let nv = uniq_v.len()
+        if nu * nv == count && count >= 2 {
+            let pu_opt = uniform_pitch(uniq_u.view_of(), 0.25)
+            let pv_opt = uniform_pitch(uniq_v.view_of(), 0.25)
+            if (nu == 1 || pu_opt.is_some()) && (nv == 1 || pv_opt.is_some()) {
+                let pu = pu_opt ?? 0.0
+                let pv = pv_opt ?? 0.0
+                if count == 2 {
+                    let h0 = holes[cluster_idx[0]]
+                    let h1 = holes[cluster_idx[1]]
+                    let p0 = d2cnc_brep_core.geom.Pt3.lerp(h0.entry_point, h0.exit_point, 0.5)
+                    let p1 = d2cnc_brep_core.geom.Pt3.lerp(h1.entry_point, h1.exit_point, 0.5)
+                    if p1.sub_pt(p0).normalize() is .Ok(mn) {
+                        patterns.push(.MirrorPair { hole_a: h0.id, hole_b: h1.id, normal: mn })
+                    }
+                } else {
+                    patterns.push(.LinearGrid {
+                        rows: nv.to_u32(),
+                        cols: nu.to_u32(),
+                        pitch_x_mm: pu,
+                        pitch_y_mm: pv,
+                        hole_ids,
+                    })
+                }
+                continue
+            }
+        }
+
+        // 2. Check circular bolt-hole pattern (count >= 3 lying on a common circle).
+        if count >= 3 {
+            let cu = center.to_vec().dot(u)
+            let cv = center.to_vec().dot(v)
+            let rs: Vec<f64> = Vec.with_capacity(count)
+            let r_sum = 0.0
+            for ci in cluster_idx {
+                let h = holes[ci]
+                let mid = d2cnc_brep_core.geom.Pt3.lerp(h.entry_point, h.exit_point, 0.5)
+                let du = mid.to_vec().dot(u) - cu
+                let dv = mid.to_vec().dot(v) - cv
+                let r = std.f64.hypot(du, dv)
+                rs.push(r)
+                r_sum += r
+            }
+            let r_mean = r_sum / count.to_f64()
+            if r_mean > 0.5 {
+                let on_circle = for r in rs {
+                    if (r - r_mean).abs() > 0.25 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if on_circle {
+                    patterns.push(.CircularPattern {
+                        count: count.to_u32(),
+                        bcd_mm: r_mean * 2.0,
+                        center_mm: center,
+                        axis_dir: axis,
+                        hole_ids,
+                    })
+                    continue
+                }
+            }
+        }
+    }
+
+    patterns
+}

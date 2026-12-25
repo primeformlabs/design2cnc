@@ -1,0 +1,1153 @@
+/// Pure-Blood manufacturing process classifier: turning/eccentric analysis,
+/// milled shape & EDM feature register extraction, and deterministic routing.
+namespace d2cnc_classifier.classify
+
+priv const RAD_TO_DEG: f64 = 57.29577951308232
+priv const PARALLEL_DOT: f64 = 0.999
+priv const PERP_DOT_TOL: f64 = 0.01
+priv const AXIS_COLLINEAR_TOL_MM: f64 = 0.05
+priv const ECC_MIN_OFFSET_MM: f64 = 0.2
+priv const ECC_MAX_OFFSET_MM: f64 = 25.0
+priv const ECC_MAX_OFFSET_RATIO: f64 = 0.5
+priv const FLAT_DISC_ASPECT_LIMIT: f64 = 0.12
+priv const SHEET_MIN_AREA_FRACTION: f64 = 0.45
+priv const SHEET_MAX_THICKNESS_MM: f64 = 12.0
+priv const PURE_TURNING_COAX_MIN: f64 = 0.92
+priv const TURN_MILL_COAX_MIN: f64 = 0.50
+priv const DEEP_CAVITY_RATIO: f64 = 6.0
+priv const NARROW_CORNER_RADIUS_MM: f64 = 0.5
+priv const CHAMFER_COS_MIN: f64 = 0.20
+priv const CHAMFER_COS_MAX: f64 = 0.98
+priv const CHAMFER_SQUARE_TOL: f64 = 0.05
+
+// ---------------------------------------------------------------------------
+// Shared Helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_surface_of_revolution(kind: d2cnc_mfg_model.tier0.SurfaceKind) -> bool {
+    match kind {
+        .Cylinder | .Cone | .Torus | .Revolution => true
+        _ => false
+    }
+}
+
+priv fn vec_contains_face(list: [d2cnc_brep_core.topo.FaceId], target: d2cnc_brep_core.topo.FaceId) -> bool {
+    for item in list {
+        if item.idx == target.idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_face_ids(src: [d2cnc_brep_core.topo.FaceId]) -> Vec<d2cnc_brep_core.topo.FaceId> {
+    let out: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(src.len())
+    for item in src {
+        out.push(item)
+    }
+    out
+}
+
+priv fn vec_contains_u32(list: [u32], target: u32) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds an orthonormal radial basis `(u, v)` orthogonal to `dir` with phase 0
+/// aligned to world X when possible (matching `eccentric_turning.rs`).
+priv fn radial_frame(dir: d2cnc_brep_core.geom.Vec3) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let sx = d2cnc_brep_core.geom.Vec3.unit_x()
+    let px = sx.sub(dir.scale(sx.dot(dir)))
+    let seed = if px.norm() > 0.5 { px } else {
+        let sy = d2cnc_brep_core.geom.Vec3.unit_y()
+        sy.sub(dir.scale(sy.dot(dir)))
+    }
+    let u = match seed.normalize() {
+        .Ok(vu) => vu
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_x()
+    }
+    let v = match dir.cross(u).normalize() {
+        .Ok(vv) => vv
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_y()
+    }
+    (u, v)
+}
+
+priv fn collect_face_vertices(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    face_idx: u32,
+) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let eids = d2cnc_brep_core.adjacency.face_edges(adj, face_idx)
+    let seen_v: Vec<u32> = []
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    for ei in eids {
+        let .Some(e) = snap.get_edge(ei.to_u64()) else { continue }
+        if !vec_contains_u32(seen_v.view_of(), e.v_start) {
+            seen_v.push(e.v_start)
+            if snap.vertex_pt3(e.v_start.to_u64()) is .Some(p) {
+                pts.push(p)
+            }
+        }
+        if !vec_contains_u32(seen_v.view_of(), e.v_end) {
+            seen_v.push(e.v_end)
+            if snap.vertex_pt3(e.v_end.to_u64()) is .Some(p) {
+                pts.push(p)
+            }
+        }
+    }
+    pts
+}
+
+priv fn linear_tolerance(bbox: d2cnc_brep_core.geom.BBox3) -> f64 {
+    let diag = bbox.diagonal()
+    if diag.is_finite() && diag > 0.0 {
+        std.f64.max(diag * 1e-5, 1e-3)
+    } else {
+        1e-3
+    }
+}
+
+priv fn empty_turning_summary() -> d2cnc_classifier.types.TurningSummary {
+    d2cnc_classifier.types.TurningSummary {
+        is_turning_dominant: false,
+        coaxial_area_fraction: 0.0,
+        stock_diameter_min_mm: 0.0,
+        part_length_mm: 0.0,
+        primary_axis: d2cnc_brep_core.geom.Vec3.zero(),
+        eccentric_setups: [],
+        has_non_turning_features: false,
+    }
+}
+
+priv fn clone_eccentric_setup(s: d2cnc_classifier.types.EccentricSetup) -> d2cnc_classifier.types.EccentricSetup {
+    d2cnc_classifier.types.EccentricSetup {
+        axis_origin: s.axis_origin,
+        axis_dir: s.axis_dir,
+        offset_mm: s.offset_mm,
+        angle_deg: s.angle_deg,
+        max_diameter_mm: s.max_diameter_mm,
+        face_ids: clone_face_ids(s.face_ids.view_of()),
+    }
+}
+
+priv fn sort_eccentric_setups(mut setups: Vec<d2cnc_classifier.types.EccentricSetup>) {
+    let n = setups.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 {
+            let a = setups[j - 1]
+            let b = setups[j]
+            let swap = a.angle_deg > b.angle_deg + 1e-6
+                || ((a.angle_deg - b.angle_deg).abs() <= 1e-6 && a.offset_mm > b.offset_mm)
+            if swap {
+                let tmp = clone_eccentric_setup(a)
+                setups[j - 1] = clone_eccentric_setup(b)
+                setups[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turning & Eccentric Lobe Analysis
+// ---------------------------------------------------------------------------
+
+/// Analyzes coaxial turning geometry, exact minimum enclosing bar stock diameter,
+/// eccentric parallel-axis turning lobes, and presence of non-turning features.
+pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifier.types.TurningSummary {
+    let faces = m.tier0.faces.view_of()
+    if faces.is_empty() {
+        return empty_turning_summary()
+    }
+    let .Some(dom) = m.tier0.coaxial.dominant_axis() else {
+        return empty_turning_summary()
+    }
+    let primary_origin = dom.origin
+    let primary_dir = match d2cnc_mfg_model.tier0.canonical_axis(dom.dir) {
+        .Some(u) => u
+        .None => return empty_turning_summary()
+    }
+
+    // 1. Axial length & exact minimum enclosing bar stock diameter around primary axis.
+    let snap = m.tier0.brep.snap
+    let nv = snap.vertex_count()
+    let ax_min = std.f64.INFINITY
+    let ax_max = std.f64.NEG_INFINITY
+    let max_r = 0.0
+
+    for vi in 0..nv {
+        if snap.vertex_pt3(vi) is .Some(p) {
+            let rel = p.sub_pt(primary_origin)
+            let z = rel.dot(primary_dir)
+            if z < ax_min { ax_min = z }
+            if z > ax_max { ax_max = z }
+            let r = rel.sub(primary_dir.scale(z)).norm()
+            if r > max_r { max_r = r }
+        }
+    }
+    if !(ax_min.is_finite() && ax_max.is_finite()) {
+        let (blo, bhi) = d2cnc_mfg_model.tier0.project_bbox_rel(m.tier0.bbox, primary_origin, primary_dir)
+        ax_min = blo
+        ax_max = bhi
+    }
+
+    // Include analytic outer extrema of parallel cylindrical/conical/toroidal surfaces
+    // so seamless full/partial cylinders yield exact stock diameter.
+    for f in faces {
+        if !is_surface_of_revolution(f.kind) || f.is_concave {
+            continue
+        }
+        if f.axis_dir.dot(primary_dir).abs() < PARALLEL_DOT {
+            continue
+        }
+        let d_axis = d2cnc_mfg_model.tier0.point_to_line_distance(f.axis_origin, primary_origin, primary_dir)
+        if f.kind == .Cylinder && f.radius_mm > 0.0 {
+            let r_outer = d_axis + f.radius_mm
+            if r_outer > max_r { max_r = r_outer }
+        } else if f.kind == .Torus && f.major_r_mm > 0.0 {
+            let r_outer = d_axis + f.major_r_mm + f.minor_r_mm.abs()
+            if r_outer > max_r { max_r = r_outer }
+        } else if f.kind == .Cone {
+            let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, primary_origin, primary_dir)
+            if flo < ax_min { ax_min = flo }
+            if fhi > ax_max { ax_max = fhi }
+        }
+    }
+
+    let part_length_mm = if ax_max > ax_min { ax_max - ax_min } else { 0.0 }
+    let stock_diameter_min_mm = max_r * 2.0
+
+    // 2. Detect eccentric parallel-axis turning setups (cam lobes).
+    let (u_ax, v_ax) = radial_frame(primary_dir)
+    let ecc_setups: Vec<d2cnc_classifier.types.EccentricSetup> = []
+    let ecc_face_ids: Vec<d2cnc_brep_core.topo.FaceId> = []
+    let ecc_area = 0.0
+    let dom_id = dom.id
+
+    for ai in 0..m.tier0.coaxial.axes.len() {
+        let ax = m.tier0.coaxial.axes[ai]
+        if ax.id == dom_id {
+            continue
+        }
+        if ax.dir.dot(primary_dir).abs() < PARALLEL_DOT {
+            continue
+        }
+        // Eccentric turned lobes must have external (OD) surfaces and no internal bores.
+        if ax.od_face_ids.is_empty() || !ax.id_face_ids.is_empty() {
+            continue
+        }
+        let delta = ax.origin.sub_pt(primary_origin)
+        let du = delta.dot(u_ax)
+        let dv = delta.dot(v_ax)
+        let offset_mm = std.f64.hypot(du, dv)
+        if offset_mm < ECC_MIN_OFFSET_MM || offset_mm > ECC_MAX_OFFSET_MM {
+            continue
+        }
+        let max_lobe_r = 0.0
+        let lobe_area = 0.0
+        let fids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        for fid in ax.od_face_ids {
+            let fi = fid.idx.to_u64()
+            if fi >= faces.len() { continue }
+            let f = faces[fi]
+            if f.kind == .Cylinder && f.radius_mm > max_lobe_r {
+                max_lobe_r = f.radius_mm
+            }
+            lobe_area += f.area_mm2
+            fids.push(fid)
+        }
+        if max_lobe_r <= 0.0 || offset_mm > max_lobe_r * ECC_MAX_OFFSET_RATIO {
+            continue
+        }
+        let angle_deg = std.f64.rem_euclid(std.f64.atan2(dv, du) * RAD_TO_DEG, 360.0)
+        for fid in fids {
+            if !vec_contains_face(ecc_face_ids.view_of(), fid) {
+                ecc_face_ids.push(fid)
+            }
+        }
+        ecc_area += lobe_area
+        ecc_setups.push(d2cnc_classifier.types.EccentricSetup {
+            axis_origin: ax.origin,
+            axis_dir: ax.dir,
+            offset_mm,
+            angle_deg,
+            max_diameter_mm: max_lobe_r * 2.0,
+            face_ids: fids,
+        })
+    }
+    sort_eccentric_setups(mut ecc_setups)
+
+    // 3. Measure effective coaxial + perpendicular turned face area share
+    //    and detect any non-turning features (cross-holes, D-bore flats, pockets, etc.).
+    let total_area = if m.tier0.mass.area_mm2 > 1e-6 {
+        m.tier0.mass.area_mm2
+    } else {
+        let s = 0.0
+        for f in faces { s += f.area_mm2 }
+        if s > 1e-6 { s } else { 1.0 }
+    }
+
+    let has_primary_od = !dom.od_face_ids.is_empty()
+    let turning_area = ecc_area
+    let has_non_turning = false
+
+    for f in faces {
+        if vec_contains_face(dom.member_face_ids.view_of(), f.face_id) {
+            turning_area += f.area_mm2
+            continue
+        }
+        if vec_contains_face(ecc_face_ids.view_of(), f.face_id) {
+            continue
+        }
+        if f.kind == .Plane && f.outward_normal.dot(primary_dir).abs() >= 1.0 - PERP_DOT_TOL {
+            // Perpendicular end-face / shoulder on a solid with coaxial OD geometry.
+            if has_primary_od {
+                turning_area += f.area_mm2
+            }
+            continue
+        }
+        // Any remaining face is non-turning (flat, cross-hole, keyway, D-bore wall, pocket, etc.).
+        has_non_turning = true
+    }
+
+    // Also flag non-coaxial drilled holes explicitly.
+    for h in m.holes {
+        let parallel = h.axis_dir.dot(primary_dir).abs() >= PARALLEL_DOT
+        let dist = d2cnc_mfg_model.tier0.point_to_line_distance(h.axis_origin, primary_origin, primary_dir)
+        if !parallel || dist > AXIS_COLLINEAR_TOL_MM {
+            has_non_turning = true
+        }
+    }
+
+    let effective_coax_frac = if has_primary_od {
+        std.f64.clamp(turning_area / total_area, 0.0, 1.0)
+    } else {
+        dom.coaxial_area_fraction
+    }
+    let reported_coax_frac = std.f64.max(dom.coaxial_area_fraction, effective_coax_frac)
+
+    // Flat sheet disc guard: thin wide disc should not be forced onto a lathe.
+    let aspect_ratio = if stock_diameter_min_mm > 1e-6 {
+        part_length_mm / stock_diameter_min_mm
+    } else {
+        0.0
+    }
+    let is_flat_disc = aspect_ratio < FLAT_DISC_ASPECT_LIMIT && m.sheet.is_sheet_candidate
+    let is_dominant = !is_flat_disc && has_primary_od && effective_coax_frac >= TURN_MILL_COAX_MIN
+
+    d2cnc_classifier.types.TurningSummary {
+        is_turning_dominant: is_dominant,
+        coaxial_area_fraction: reported_coax_frac,
+        stock_diameter_min_mm,
+        part_length_mm,
+        primary_axis: primary_dir,
+        eccentric_setups: ecc_setups,
+        has_non_turning_features: has_non_turning,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature Register (Holes, Pockets, Bends, Slots, Steps, Chamfers) & EDM
+// ---------------------------------------------------------------------------
+
+priv fn outer_planar_face_ids(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    faces: [d2cnc_mfg_model.tier0.FaceSummary],
+    bbox: d2cnc_brep_core.geom.BBox3,
+    tol: f64,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if bbox.is_empty() {
+        return out
+    }
+    for f in faces {
+        if f.kind != .Plane {
+            continue
+        }
+        let n = f.outward_normal
+        // Match faces aligned with one of the 6 world bbox boundary planes.
+        let ax = n.x.abs()
+        let ay = n.y.abs()
+        let az = n.z.abs()
+        let is_outer = false
+        if ax >= 0.999 {
+            let p_x = f.centroid_mm.x
+            if (n.x > 0.0 && (p_x - bbox.max.x).abs() <= tol)
+                || (n.x < 0.0 && (p_x - bbox.min.x).abs() <= tol)
+            {
+                is_outer = true
+            }
+        } else if ay >= 0.999 {
+            let p_y = f.centroid_mm.y
+            if (n.y > 0.0 && (p_y - bbox.max.y).abs() <= tol)
+                || (n.y < 0.0 && (p_y - bbox.min.y).abs() <= tol)
+            {
+                is_outer = true
+            }
+        } else if az >= 0.999 {
+            let p_z = f.centroid_mm.z
+            if (n.z > 0.0 && (p_z - bbox.max.z).abs() <= tol)
+                || (n.z < 0.0 && (p_z - bbox.min.z).abs() <= tol)
+            {
+                is_outer = true
+            }
+        }
+        if is_outer {
+            out.push(f.face_id.idx)
+        }
+    }
+    let _ = snap
+    out
+}
+
+priv fn plane_height_of(
+    a_pts: [d2cnc_brep_core.geom.Pt3],
+    a_out: d2cnc_brep_core.geom.Vec3,
+    b_pts: [d2cnc_brep_core.geom.Pt3],
+) -> f64 {
+    if a_pts.is_empty() || b_pts.is_empty() {
+        return 0.0
+    }
+    let o = a_pts[0]
+    let far = 0.0
+    for p in b_pts {
+        let h = p.sub_pt(o).dot(a_out)
+        if h.abs() > far.abs() {
+            far = h
+        }
+    }
+    far
+}
+
+priv fn wall_direction_count(
+    faces: [d2cnc_mfg_model.tier0.FaceSummary],
+    walls: [u32],
+) -> u64 {
+    let dirs: Vec<d2cnc_brep_core.geom.Vec3> = []
+    for wi in walls {
+        let n = faces[wi.to_u64()].outward_normal
+        let seen = for d in dirs {
+            if d.dot(n) > 0.999 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            dirs.push(n)
+        }
+    }
+    dirs.len()
+}
+
+priv fn facing_wall_pair_gap(
+    faces: [d2cnc_mfg_model.tier0.FaceSummary],
+    face_pts: [Vec<d2cnc_brep_core.geom.Pt3>],
+    walls: [u32],
+    tol: f64,
+) -> Option<f64> {
+    let best: Option<f64> = .None
+    let nw = walls.len()
+    for i in 0..nw {
+        let a = walls[i].to_u64()
+        let na = faces[a].outward_normal
+        if face_pts[a].is_empty() { continue }
+        let pa = face_pts[a][0]
+        for j in (i + 1)..nw {
+            let b = walls[j].to_u64()
+            let nb = faces[b].outward_normal
+            if na.dot(nb) > -0.999 {
+                continue
+            }
+            if face_pts[b].is_empty() { continue }
+            let pb = face_pts[b][0]
+            let gap = pb.sub_pt(pa).dot(na)
+            if gap > tol {
+                if best is .Some(prev) {
+                    if gap < prev { best = .Some(gap) }
+                } else {
+                    best = .Some(gap)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv struct ShapeCandidate {
+    floor_idx: u32
+    walls: Vec<u32>
+    dir_count: u64
+    area: f64
+}
+
+priv fn clone_shape_candidate(c: ShapeCandidate) -> ShapeCandidate {
+    let ws: Vec<u32> = Vec.with_capacity(c.walls.len())
+    for w in c.walls { ws.push(w) }
+    ShapeCandidate {
+        floor_idx: c.floor_idx,
+        walls: ws,
+        dir_count: c.dir_count,
+        area: c.area,
+    }
+}
+
+priv fn sort_shape_candidates(mut cands: Vec<ShapeCandidate>) {
+    let n = cands.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 {
+            let a = cands[j - 1]
+            let b = cands[j]
+            let swap = b.dir_count > a.dir_count
+                || (b.dir_count == a.dir_count && b.area > a.area + 1e-6)
+                || (b.dir_count == a.dir_count && (b.area - a.area).abs() <= 1e-6 && b.floor_idx < a.floor_idx)
+            if swap {
+                let tmp = clone_shape_candidate(a)
+                cands[j - 1] = clone_shape_candidate(b)
+                cands[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn estimate_pocket_min_width(
+    pocket: d2cnc_mfg_model.features.PocketFeature,
+    faces: [d2cnc_mfg_model.tier0.FaceSummary],
+) -> f64 {
+    let fi = pocket.floor_face.idx.to_u64()
+    if fi < faces.len() && !pocket.is_through_cutout && pocket.floor_area_mm2 > 1e-6 {
+        let bb = faces[fi].bbox
+        let (u_ax, v_ax) = radial_frame(pocket.normal)
+        let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(bb, u_ax)
+        let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(bb, v_ax)
+        let du = std.f64.max(u1 - u0, 0.0)
+        let dv = std.f64.max(v1 - v0, 0.0)
+        let min_span = std.f64.min(du, dv)
+        if min_span > 1e-4 {
+            return min_span
+        }
+        return pocket.floor_area_mm2.sqrt()
+    }
+    if pocket.wall_faces.len() >= 2 {
+        let union_bb = d2cnc_brep_core.geom.BBox3.empty()
+        for wf in pocket.wall_faces {
+            let wi = wf.idx.to_u64()
+            if wi < faces.len() {
+                union_bb = union_bb.union(faces[wi].bbox)
+            }
+        }
+        let (u_ax, v_ax) = radial_frame(pocket.normal)
+        let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(union_bb, u_ax)
+        let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(union_bb, v_ax)
+        return std.f64.min(u1 - u0, v1 - v0)
+    }
+    0.0
+}
+
+priv fn detect_milled_shapes(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+) -> Vec<d2cnc_classifier.types.FeatureRegisterEntry> {
+    let entries: Vec<d2cnc_classifier.types.FeatureRegisterEntry> = []
+    let snap = m.tier0.brep.snap
+    let adj = m.tier0.adj
+    let faces = m.tier0.faces.view_of()
+    let nf = faces.len()
+    let tol = linear_tolerance(m.tier0.bbox)
+    let outer = outer_planar_face_ids(snap, faces, m.tier0.bbox, tol)
+
+    // Cache planar vertex sets once for O(1) lookup.
+    let face_pts: Vec<Vec<d2cnc_brep_core.geom.Pt3>> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        if faces[fi].kind == .Plane {
+            face_pts.push(collect_face_vertices(snap, adj, fi.to_u32()))
+        } else {
+            face_pts.push([])
+        }
+    }
+
+    // 1. Candidate floors for Slots and Steps (matching `milled_shapes.rs`).
+    let cands: Vec<ShapeCandidate> = []
+    for fi in 0..nf {
+        let f = faces[fi]
+        if f.kind != .Plane || vec_contains_u32(outer.view_of(), f.face_id.idx) {
+            continue
+        }
+        if face_pts[fi].is_empty() { continue }
+        let n_f = f.outward_normal
+        let walls: Vec<u32> = []
+        for nfid in f.incident_face_ids {
+            let ni = nfid.idx.to_u64()
+            if ni >= nf { continue }
+            let nf_s = faces[ni]
+            if nf_s.kind != .Plane || vec_contains_u32(outer.view_of(), nfid.idx) {
+                continue
+            }
+            if face_pts[ni].is_empty() { continue }
+            if n_f.dot(nf_s.outward_normal).abs() < 1e-3 {
+                let h_fw = plane_height_of(face_pts[fi].view_of(), n_f, face_pts[ni].view_of())
+                let h_wf = plane_height_of(face_pts[ni].view_of(), nf_s.outward_normal, face_pts[fi].view_of())
+                if h_fw > tol && h_wf > tol {
+                    walls.push(nfid.idx)
+                }
+            }
+        }
+        if walls.is_empty() {
+            continue
+        }
+        // Reject side walls of an opening where another adjacent face looks back at this face.
+        let faced = false
+        for wi in walls {
+            let wf = faces[wi.to_u64()]
+            for nfid in wf.incident_face_ids {
+                let oi = nfid.idx.to_u64()
+                if oi >= nf { continue }
+                let of = faces[oi]
+                if of.kind != .Plane || face_pts[oi].is_empty() { continue }
+                if n_f.dot(of.outward_normal) < -0.999
+                    && plane_height_of(face_pts[fi].view_of(), n_f, face_pts[oi].view_of()) > tol
+                {
+                    faced = true
+                    break
+                }
+            }
+            if faced { break }
+        }
+        if !faced {
+            let dc = wall_direction_count(faces, walls.view_of())
+            cands.push(ShapeCandidate {
+                floor_idx: f.face_id.idx,
+                walls,
+                dir_count: dc,
+                area: f.area_mm2,
+            })
+        }
+    }
+    sort_shape_candidates(mut cands)
+
+    // Reserve faces belonging to closed pockets (not touching an outer boundary plane).
+    let used: Vec<u32> = []
+    for p in m.pockets {
+        if p.is_through_cutout { continue }
+        let fi = p.floor_face.idx.to_u64()
+        if fi >= nf { continue }
+        let touches_outer = for nfid in faces[fi].incident_face_ids {
+            if vec_contains_u32(outer.view_of(), nfid.idx) {
+                break true
+            }
+        } else {
+            false
+        }
+        if touches_outer { continue }
+        if !vec_contains_u32(used.view_of(), p.floor_face.idx) {
+            used.push(p.floor_face.idx)
+        }
+        for wf in p.wall_faces {
+            if !vec_contains_u32(used.view_of(), wf.idx) {
+                used.push(wf.idx)
+            }
+        }
+    }
+    // Also reserve closed 4-wall floors (pockets or boss bases).
+    for c in cands {
+        if c.dir_count >= 4 && !vec_contains_u32(used.view_of(), c.floor_idx) {
+            used.push(c.floor_idx)
+            for w in c.walls {
+                if !vec_contains_u32(used.view_of(), w) {
+                    used.push(w)
+                }
+            }
+        }
+    }
+
+    // Emit Slots first, then Steps.
+    for pass in 0..2u32 {
+        let want_slot = pass == 0u32
+        for c in cands {
+            if vec_contains_u32(used.view_of(), c.floor_idx) {
+                continue
+            }
+            let gap = facing_wall_pair_gap(faces, face_pts.view_of(), c.walls.view_of(), tol)
+            let matches = if want_slot {
+                gap.is_some()
+            } else {
+                gap.is_none() && c.dir_count <= 2
+            }
+            if !matches {
+                continue
+            }
+            let floor_u = c.floor_idx.to_u64()
+            let n_f = faces[floor_u].outward_normal
+            let depth = 0.0
+            for wi in c.walls {
+                let h = plane_height_of(face_pts[floor_u].view_of(), n_f, face_pts[wi.to_u64()].view_of())
+                if h > depth { depth = h }
+            }
+            let fids: Vec<d2cnc_brep_core.topo.FaceId> = [d2cnc_brep_core.topo.FaceId { idx: c.floor_idx }]
+            if !vec_contains_u32(used.view_of(), c.floor_idx) {
+                used.push(c.floor_idx)
+            }
+            for wi in c.walls {
+                fids.push(d2cnc_brep_core.topo.FaceId { idx: wi })
+                if !vec_contains_u32(used.view_of(), wi) {
+                    used.push(wi)
+                }
+            }
+            let kind: d2cnc_classifier.types.FeatureKind = if want_slot { .Slot } else { .Step }
+            let width_val = gap ?? 0.0
+            entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+                kind,
+                label: kind.code(),
+                face_ids: fids,
+                depth_mm: depth,
+                diameter_or_width_mm: width_val,
+            })
+        }
+    }
+
+    // 2. Planar Chamfers: oblique planar bevel between two nearly perpendicular adjacent planes.
+    for fi in 0..nf {
+        let f = faces[fi]
+        if f.kind != .Plane || face_pts[fi].is_empty() {
+            continue
+        }
+        let n_f = f.outward_normal
+        let sides: Vec<u32> = []
+        for nfid in f.incident_face_ids {
+            let ni = nfid.idx.to_u64()
+            if ni >= nf || faces[ni].kind != .Plane || face_pts[ni].is_empty() {
+                continue
+            }
+            let cos_a = n_f.dot(faces[ni].outward_normal)
+            if cos_a > CHAMFER_COS_MIN && cos_a < CHAMFER_COS_MAX {
+                let h = plane_height_of(face_pts[fi].view_of(), n_f, face_pts[ni].view_of())
+                if h < tol {
+                    sides.push(nfid.idx)
+                }
+            }
+        }
+        let found_pair: Option<(u32, u32)> = .None
+        let ns = sides.len()
+        for i in 0..ns {
+            let a = sides[i].to_u64()
+            let n1 = faces[a].outward_normal
+            let c1 = n_f.dot(n1)
+            for j in (i + 1)..ns {
+                let b = sides[j].to_u64()
+                let n2 = faces[b].outward_normal
+                let c2 = n_f.dot(n2)
+                let square = n1.dot(n2).abs() < CHAMFER_SQUARE_TOL && (c1 * c1 + c2 * c2) > 0.98
+                let max_side_area = std.f64.max(faces[a].area_mm2, faces[b].area_mm2)
+                let small = f.area_mm2 < 0.9 * max_side_area
+                if square && small {
+                    found_pair = .Some((sides[i], sides[j]))
+                    break
+                }
+            }
+            if found_pair.is_some() { break }
+        }
+        if found_pair is .Some((sa, sb)) {
+            let n1 = faces[sa.to_u64()].outward_normal
+            let n2 = faces[sb.to_u64()].outward_normal
+            let c1 = n_f.dot(n1)
+            let c2 = n_f.dot(n2)
+            let across_raw = n1.scale(c2).sub(n2.scale(c1))
+            let width = match across_raw.normalize() {
+                .Ok(across) => {
+                    let lo = std.f64.INFINITY
+                    let hi = std.f64.NEG_INFINITY
+                    for p in face_pts[fi] {
+                        let d = p.to_vec().dot(across)
+                        if d < lo { lo = d }
+                        if d > hi { hi = d }
+                    }
+                    if hi > lo { hi - lo } else { 0.0 }
+                }
+                .Err(_) => 0.0
+            }
+            entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+                kind: .Chamfer,
+                label: "chamfer",
+                face_ids: [f.face_id, d2cnc_brep_core.topo.FaceId { idx: sa }, d2cnc_brep_core.topo.FaceId { idx: sb }],
+                depth_mm: 0.0,
+                diameter_or_width_mm: width,
+            })
+        }
+    }
+
+    entries
+}
+
+/// Extracts the full feature register and EDM requirement summary from a `MfgPartModel`.
+pub fn analyze_features_and_edm(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+) -> (Vec<d2cnc_classifier.types.FeatureRegisterEntry>, d2cnc_classifier.types.EdmSummary) {
+    let entries: Vec<d2cnc_classifier.types.FeatureRegisterEntry> = []
+    let faces = m.tier0.faces.view_of()
+    let snap = m.tier0.brep.snap
+    let adj = m.tier0.adj
+
+    // 1. Holes
+    for h in m.holes {
+        let kind: d2cnc_classifier.types.FeatureKind = match h.kind {
+            .Through => .ThroughHole
+            .Blind => .BlindHole
+            .Counterbore => .Counterbore
+            .Countersink => .Countersink
+        }
+        entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+            kind,
+            label: kind.code(),
+            face_ids: clone_face_ids(h.face_ids.view_of()),
+            depth_mm: h.depth_mm,
+            diameter_or_width_mm: h.diameter_mm,
+        })
+    }
+
+    // 2. Pockets, Through-Cutouts & Deep Narrow Cavity EDM checks
+    let deep_narrow_count: u32 = 0u32
+    let needs_sinker = false
+    let needs_wire = false
+    let sharp_corner_count: u32 = 0u32
+    let seen_corner_edges: Vec<u32> = []
+
+    for p in m.pockets {
+        let fids: Vec<d2cnc_brep_core.topo.FaceId> = [p.floor_face]
+        for wf in p.wall_faces {
+            fids.push(wf)
+        }
+        let kind: d2cnc_classifier.types.FeatureKind = if p.is_through_cutout {
+            .ThroughCutout
+        } else if p.is_open {
+            .OpenPocket
+        } else {
+            .Pocket
+        }
+        let min_w = estimate_pocket_min_width(p, faces)
+        entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+            kind,
+            label: kind.code(),
+            face_ids: fids,
+            depth_mm: p.depth_mm,
+            diameter_or_width_mm: min_w,
+        })
+
+        // Check deep narrow closed cavity / unmillable small internal corner radius.
+        // Open side steps/flats and through-cutouts are accessible from open sides/ends.
+        let is_deep_narrow = !p.is_open && !p.is_through_cutout
+            && ((min_w > 1e-4 && p.depth_mm / min_w > DEEP_CAVITY_RATIO)
+                || match p.min_corner_radius_mm {
+                    .Some(r) => r > 0.0 && r < NARROW_CORNER_RADIUS_MM && p.depth_mm > 1.0
+                    .None => false
+                })
+        if is_deep_narrow {
+            deep_narrow_count += 1u32
+            needs_sinker = true
+            let dfids: Vec<d2cnc_brep_core.topo.FaceId> = [p.floor_face]
+            for wf in p.wall_faces { dfids.push(wf) }
+            entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+                kind: .DeepNarrowCavity,
+                label: "deep_narrow_cavity",
+                face_ids: dfids,
+                depth_mm: p.depth_mm,
+                diameter_or_width_mm: min_w,
+            })
+        }
+
+        // Check wall-to-wall sharp internal concave plane-plane corners (zero fillet)
+        // on closed blind pockets and closed through-cutouts. Open flats/steps are excluded
+        // because they are reachable from open sides and would double-count outer walls.
+        if !p.is_open || p.is_through_cutout {
+            let n_walls = p.wall_faces.len()
+            for i in 0..n_walls {
+                let wa = p.wall_faces[i].idx
+                if wa.to_u64() >= faces.len() || faces[wa.to_u64()].kind != .Plane {
+                    continue
+                }
+                let na = faces[wa.to_u64()].outward_normal
+                for j in (i + 1)..n_walls {
+                    let wb = p.wall_faces[j].idx
+                    if wb.to_u64() >= faces.len() || faces[wb.to_u64()].kind != .Plane {
+                        continue
+                    }
+                    let nb = faces[wb.to_u64()].outward_normal
+                    if na.dot(nb).abs() > 0.25 {
+                        continue
+                    }
+                    let wa_edges = d2cnc_brep_core.adjacency.face_edges(adj, wa)
+                    for ei in wa_edges {
+                        let efaces = d2cnc_brep_core.adjacency.edge_faces(adj, ei)
+                        let shares_wb = for ef in efaces {
+                            if ef == wb { break true }
+                        } else {
+                            false
+                        }
+                        if !shares_wb { continue }
+                        let .Some(edge_row) = snap.get_edge(ei.to_u64()) else { continue }
+                        let ci = edge_row.curve3_id.to_u64()
+                        if ci >= snap.curves3.len() { continue }
+                        let is_vertical_line = match snap.curves3[ci] {
+                            .Line { dir, .. } => match dir.normalize() {
+                                .Ok(ud) => ud.dot(p.normal).abs() >= 0.85
+                                .Err(_) => false
+                            }
+                            _ => false
+                        }
+                        if !is_vertical_line { continue }
+                        if d2cnc_brep_core.eval.classify_edge_convexity(
+                            snap,
+                            adj,
+                            ei,
+                            d2cnc_brep_core.eval.TANGENT_ANGLE_RAD,
+                        ) is .Ok(intervals) {
+                            let is_concave = for iv in intervals {
+                                if iv.kind == .Concave {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if is_concave && !vec_contains_u32(seen_corner_edges.view_of(), ei) {
+                                seen_corner_edges.push(ei)
+                                sharp_corner_count += 1u32
+                                if p.is_through_cutout {
+                                    needs_wire = true
+                                } else {
+                                    needs_sinker = true
+                                }
+                                entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+                                    kind: .SharpInternalCorner,
+                                    label: "sharp_internal_corner",
+                                    face_ids: [p.wall_faces[i], p.wall_faces[j]],
+                                    depth_mm: p.depth_mm,
+                                    diameter_or_width_mm: 0.0,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Sheet bends are emitted in `classify_mfg_model` only when the part qualifies as sheet metal.
+
+    // 4. Slots, Steps & Chamfers
+    let milled = detect_milled_shapes(m)
+    for i in 0..milled.len() {
+        let e = milled[i]
+        entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
+            kind: e.kind,
+            label: e.label.clone(),
+            face_ids: clone_face_ids(e.face_ids.view_of()),
+            depth_mm: e.depth_mm,
+            diameter_or_width_mm: e.diameter_or_width_mm,
+        })
+    }
+
+    let edm = d2cnc_classifier.types.EdmSummary {
+        sharp_internal_corner_count: sharp_corner_count,
+        deep_narrow_cavity_count: deep_narrow_count,
+        needs_wire_edm: needs_wire,
+        needs_sinker_edm: needs_sinker,
+    }
+    (entries, edm)
+}
+
+// ---------------------------------------------------------------------------
+// Process Classification Decision Tree
+// ---------------------------------------------------------------------------
+
+priv fn push_unique_axis(mut axes: Vec<d2cnc_brep_core.geom.Vec3>, dir: d2cnc_brep_core.geom.Vec3) {
+    let .Some(c) = d2cnc_mfg_model.tier0.canonical_axis(dir) else { return }
+    for existing in axes {
+        if existing.dot(c).abs() >= 0.995 {
+            return
+        }
+    }
+    axes.push(c)
+}
+
+priv fn needs_five_axis(m: d2cnc_mfg_model.model.MfgPartModel) -> bool {
+    let setup_axes: Vec<d2cnc_brep_core.geom.Vec3> = []
+    for h in m.holes {
+        push_unique_axis(mut setup_axes, h.axis_dir)
+    }
+    for p in m.pockets {
+        push_unique_axis(mut setup_axes, p.normal)
+    }
+    // Check if any setup direction is significantly oblique to the world orthogonal frame
+    // (pure 3+2 / 5-axis indexing rather than standard 3-axis / flipped orthogonal faces).
+    for ax in setup_axes {
+        let max_c = std.f64.max(ax.x.abs(), std.f64.max(ax.y.abs(), ax.z.abs()))
+        if max_c < 0.995 {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the deterministic pure-Blood manufacturing process classifier on an `MfgPartModel`.
+pub fn classify_mfg_model(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifier.types.ClassificationReport {
+    let turning = analyze_turning(m)
+    let (features, edm) = analyze_features_and_edm(m)
+
+    // Append eccentric lobes into the feature register for full traceability.
+    for s in turning.eccentric_setups {
+        features.push(d2cnc_classifier.types.FeatureRegisterEntry {
+            kind: .EccentricLobe,
+            label: "eccentric_lobe",
+            face_ids: clone_face_ids(s.face_ids.view_of()),
+            depth_mm: s.offset_mm,
+            diameter_or_width_mm: s.max_diameter_mm,
+        })
+    }
+
+    let ext = m.tier0.bbox.extents()
+    let bbox_dims: Vec<f64> = [ext.x, ext.y, ext.z]
+    let raw_bend_count = m.sheet.bends.len().to_u32()
+    let raw_sheet_t = m.sheet.thickness_mm
+
+    let family: d2cnc_classifier.types.ProcessFamily = .CncMilling3Axis
+    let confidence: f64 = 0.85
+    let route: Vec<str> = []
+    let reasons: Vec<str> = []
+
+    // 1. Sheet Metal / Laser Cutting
+    let is_qualified_sheet = m.sheet.is_sheet_candidate
+        && m.sheet.uniform_thickness_area_fraction >= SHEET_MIN_AREA_FRACTION
+        && match raw_sheet_t {
+            .Some(t) => t > 0.0 && t <= SHEET_MAX_THICKNESS_MM
+            .None => false
+        }
+        && (!turning.is_turning_dominant || (turning.stock_diameter_min_mm > 1e-6
+            && turning.part_length_mm / turning.stock_diameter_min_mm < 0.25))
+
+    let sheet_t: Option<f64> = if is_qualified_sheet { raw_sheet_t } else { .None }
+    let bend_count: u32 = if is_qualified_sheet { raw_bend_count } else { 0u32 }
+    if is_qualified_sheet {
+        for b in m.sheet.bends {
+            features.push(d2cnc_classifier.types.FeatureRegisterEntry {
+                kind: .SheetBend,
+                label: "sheet_bend",
+                face_ids: [b.inner_face, b.outer_face],
+                depth_mm: b.thickness_mm,
+                diameter_or_width_mm: b.inner_radius_mm * 2.0,
+            })
+        }
+    }
+
+    if is_qualified_sheet {
+        if bend_count >= 1u32 {
+            family = .SheetMetal
+            confidence = 0.92
+            route.push("laser_cutting")
+            route.push("sheet_metal_bending")
+            reasons.push("uniform thin wall sheet candidate with concentric bend pair(s)")
+        } else {
+            family = .LaserCutting
+            confidence = 0.90
+            route.push("laser_cutting")
+            reasons.push("uniform thin flat sheet candidate with zero bends")
+        }
+    } else if turning.coaxial_area_fraction >= PURE_TURNING_COAX_MIN
+        && !turning.has_non_turning_features
+        && turning.eccentric_setups.is_empty()
+    {
+        // 2a. Pure CNC Turning
+        family = .CncTurning
+        confidence = 0.95
+        route.push("cnc_turning")
+        reasons.push("coaxial surfaces of revolution dominate >= 92% of total area with no non-turning features")
+    } else if turning.is_turning_dominant
+        && !turning.has_non_turning_features
+        && !turning.eccentric_setups.is_empty()
+    {
+        // 2b. Multi-lobe eccentric turned shaft (no milling features)
+        family = .CncTurning
+        confidence = 0.90
+        route.push("cnc_turning")
+        reasons.push("dominant coaxial shaft with parallel-axis eccentric lobes and no non-turning features")
+    } else if turning.is_turning_dominant
+        && (turning.has_non_turning_features || !turning.eccentric_setups.is_empty())
+    {
+        // 2c. Turn-Mill
+        family = .TurnMill
+        confidence = 0.90
+        route.push("cnc_turning")
+        route.push("cnc_milling")
+        if !turning.eccentric_setups.is_empty() {
+            reasons.push("dominant coaxial shaft with eccentric lobe setup(s) and non-turning feature(s)")
+        } else {
+            reasons.push("dominant coaxial turning body with non-turning feature(s)")
+        }
+        if edm.needs_wire_edm {
+            route.push("wire_edm")
+            reasons.push("sharp through-cutout corner(s) require wire EDM handoff")
+        }
+        if edm.needs_sinker_edm {
+            route.push("sinker_edm")
+            reasons.push("sharp internal corner(s) or deep narrow cavity require sinker EDM handoff")
+        }
+    } else {
+        // 3. CNC Milling (3-axis / 5-axis) with optional EDM handoff
+        if needs_five_axis(m) {
+            family = .CncMilling5Axis
+            confidence = 0.85
+            reasons.push("non-orthogonal hole or pocket setup axis requires 5-axis indexing")
+        } else {
+            family = .CncMilling3Axis
+            confidence = if !m.holes.is_empty() || !m.pockets.is_empty() { 0.88 } else { 0.82 }
+            reasons.push("prismatic solid routed to 3-axis CNC milling")
+        }
+        route.push("cnc_milling")
+        if edm.needs_wire_edm {
+            route.push("wire_edm")
+            reasons.push("sharp through-cutout corner(s) require wire EDM handoff")
+        }
+        if edm.needs_sinker_edm {
+            route.push("sinker_edm")
+            reasons.push("sharp internal corner(s) or deep narrow cavity require sinker EDM handoff")
+        }
+    }
+
+    d2cnc_classifier.types.ClassificationReport {
+        family,
+        confidence,
+        process_route: route,
+        reasons,
+        turning,
+        sheet_thickness_mm: sheet_t,
+        sheet_bend_count: bend_count,
+        edm,
+        feature_register: features,
+        bbox_dims_mm: bbox_dims,
+        volume_mm3: m.tier0.mass.volume_mm3,
+        surface_area_mm2: m.tier0.mass.area_mm2,
+        face_count: m.tier0.faces.len().to_u32(),
+    }
+}
+
+/// Pure end-to-end STEP -> `MfgPartModel` -> `ClassificationReport` pipeline (`caps: []`).
+pub fn classify_step(
+    step_src: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<d2cnc_classifier.types.ClassificationReport>, d2cnc_brep_core.error.CadError> {
+    let models = d2cnc_mfg_model.model.build_mfg_model_from_step(step_src, mut fuel)?
+    let out: Vec<d2cnc_classifier.types.ClassificationReport> = Vec.with_capacity(models.len())
+    for i in 0..models.len() {
+        out.push(classify_mfg_model(models[i]))
+    }
+    .Ok(out)
+}
