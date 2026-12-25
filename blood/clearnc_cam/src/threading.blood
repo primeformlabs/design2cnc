@@ -1,0 +1,773 @@
+/// Pure-Blood ISO metric threading & tapping support for Design2CNC (`caps: []`).
+/// Provides standard ISO 261/262 metric thread tables, STEP annotation scanning,
+/// milling rigid-tap injection (with bottom-clearance safety), and lathe OD/ID
+/// single-point threading injection.
+namespace d2cnc_clearnc.threading
+
+/// Standard ISO metric thread specification with coarse/fine tap-drill sizing.
+@derive(Eq, Show)
+pub struct IsoMetricThread {
+    pub spec: str
+    pub major_dia_mm: f64
+    pub pitch_mm: f64
+    pub tap_drill_mm: f64
+    pub od_class: str
+    pub id_class: str
+}
+
+priv fn mk_thread(spec: str, major: f64, pitch: f64, tap_drill: f64) -> IsoMetricThread {
+    IsoMetricThread {
+        spec: spec.clone(),
+        major_dia_mm: major,
+        pitch_mm: pitch,
+        tap_drill_mm: tap_drill,
+        od_class: "6g",
+        id_class: "6H",
+    }
+}
+
+/// Returns the standard ISO 261/262 metric thread lookup table (coarse pitches first).
+pub fn iso_metric_table() -> Vec<IsoMetricThread> {
+    [
+        // Coarse series (listed first so bare M<dia> lookups resolve to coarse pitch)
+        mk_thread("M3x0.5", 3.0, 0.5, 2.5),
+        mk_thread("M4x0.7", 4.0, 0.7, 3.3),
+        mk_thread("M5x0.8", 5.0, 0.8, 4.2),
+        mk_thread("M6x1.0", 6.0, 1.0, 5.0),
+        mk_thread("M8x1.25", 8.0, 1.25, 6.8),
+        mk_thread("M10x1.5", 10.0, 1.5, 8.5),
+        mk_thread("M12x1.75", 12.0, 1.75, 10.2),
+        mk_thread("M14x2.0", 14.0, 2.0, 12.0),
+        mk_thread("M16x2.0", 16.0, 2.0, 14.0),
+        mk_thread("M20x2.5", 20.0, 2.5, 17.5),
+        mk_thread("M24x3.0", 24.0, 3.0, 21.0),
+        mk_thread("M30x3.5", 30.0, 3.5, 26.5),
+        // Fine series
+        mk_thread("M24x1.5", 24.0, 1.5, 22.5),
+        mk_thread("M24x2.0", 24.0, 2.0, 22.0),
+        mk_thread("M30x2.0", 30.0, 2.0, 28.0),
+    ]
+}
+
+priv fn is_coarse_thread(th: IsoMetricThread) -> bool {
+    if th.spec == "M24x1.5" || th.spec == "M24x2.0" || th.spec == "M30x2.0" {
+        false
+    } else {
+        true
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let up = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+        b.push_byte(up)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_pos_float_at(s: str, start: u64) -> Option<(f64, u64)> {
+    let n = s.len()
+    let i = start
+    let int_val: f64 = 0.0
+    let int_digits = 0u64
+    while i < n && is_digit(s.byte(i)) {
+        int_val = int_val * 10.0 + (s.byte(i) - 48u8).to_f64()
+        int_digits += 1u64
+        i += 1u64
+    }
+    if int_digits == 0u64 {
+        return .None
+    }
+    let val = int_val
+    if i < n && s.byte(i) == 46u8 {
+        if i + 1u64 < n && is_digit(s.byte(i + 1u64)) {
+            i += 1u64
+            let frac_scale = 0.1
+            while i < n && is_digit(s.byte(i)) {
+                val += (s.byte(i) - 48u8).to_f64() * frac_scale
+                frac_scale *= 0.1
+                i += 1u64
+            }
+        }
+    }
+    .Some((val, i))
+}
+
+priv fn parse_uint_at(s: str, start: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    let i = start
+    let val: u32 = 0u32
+    let digits = 0u64
+    while i < n && is_digit(s.byte(i)) {
+        if val > 100000u32 {
+            return .None
+        }
+        val = val * 10u32 + (s.byte(i) - 48u8).to_u32()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    .Some((val, i))
+}
+
+priv fn fmt_pitch(v: f64) -> str {
+    let scaled = (v * 100.0 + 0.5).floor().to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if frac == 0 {
+        return "${whole}.0"
+    }
+    let d1 = frac / 10
+    let d2 = frac % 10
+    if d2 != 0 {
+        "${whole}.${d1}${d2}"
+    } else {
+        "${whole}.${d1}"
+    }
+}
+
+/// Normalizes and looks up an ISO metric thread designation (e.g. `"M6"`, `"M6x1.0"`,
+/// `"M6X1"`, `"M8x1.25"`, `"M24x1.5"`, `"M24x1.5-6g"`).
+pub fn lookup_iso_metric_by_spec(spec: str) -> Option<IsoMetricThread> {
+    let t = spec.trim()
+    if t.len() < 2u64 {
+        return .None
+    }
+    let c0 = t.byte(0u64)
+    if c0 != 77u8 && c0 != 109u8 {
+        return .None
+    }
+    // Strip internal whitespace around 'x'/'X'
+    let compact = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if ch != 32u8 && ch != 9u8 {
+            compact.push_byte(ch)
+        }
+    }
+    let cs = try { compact.to_str()? } catch { std.Malformed { .. } => return .None }
+    let (major, pos_after_maj) = match parse_pos_float_at(cs, 1u64) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let pitch_opt: Option<f64> = .None
+    if pos_after_maj < cs.len() {
+        let sep = cs.byte(pos_after_maj)
+        if sep == 120u8 || sep == 88u8 {
+            match parse_pos_float_at(cs, pos_after_maj + 1u64) {
+                .Some((pv, pos_after_p)) => {
+                    if pos_after_p < cs.len() {
+                        let tail = cs.byte(pos_after_p)
+                        // Allow trailing tolerance class suffix like "-6g", "-6H", "RH", "LH"
+                        if tail != 45u8 && tail != 47u8 && tail != 82u8 && tail != 114u8 && tail != 76u8 && tail != 108u8 {
+                            return .None
+                        }
+                    }
+                    pitch_opt = .Some(pv)
+                }
+                .None => return .None
+            }
+        } else if sep != 45u8 && sep != 47u8 {
+            return .None
+        }
+    }
+
+    let tbl = iso_metric_table()
+    if pitch_opt is .Some(pitch) {
+        for th in tbl {
+            if (th.major_dia_mm - major).abs() <= 0.02 && (th.pitch_mm - pitch).abs() <= 0.02 {
+                return .Some(th.clone())
+            }
+        }
+        return .None
+    }
+    // Bare "M<major>": return first matching entry (coarse series is ordered first).
+    for th in tbl {
+        if (th.major_dia_mm - major).abs() <= 0.02 {
+            return .Some(th.clone())
+        }
+    }
+    .None
+}
+
+/// Matches a drilled hole diameter against standard ISO metric coarse tap-drill diameters
+/// within `±0.08 mm`.
+pub fn match_tap_drill_diameter(dia_mm: f64) -> Option<IsoMetricThread> {
+    if dia_mm <= 0.0 || dia_mm.is_nan() {
+        return .None
+    }
+    let tbl = iso_metric_table()
+    let best_idx: Option<u64> = .None
+    let best_err: f64 = 0.0801
+    for i in 0..tbl.len() {
+        let th = tbl[i]
+        if !is_coarse_thread(th) {
+            continue
+        }
+        let err = (th.tap_drill_mm - dia_mm).abs()
+        if err <= 0.08 && err < best_err {
+            best_err = err
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(tbl[idx].clone())
+        .None => .None
+    }
+}
+
+/// Matches an external cylindrical diameter against standard ISO metric major diameters
+/// (M6..M30) within `±0.10 mm`, preferring coarse pitch.
+pub fn match_external_thread_diameter(dia_mm: f64) -> Option<IsoMetricThread> {
+    if dia_mm < 5.9 || dia_mm > 30.1 || dia_mm.is_nan() {
+        return .None
+    }
+    let tbl = iso_metric_table()
+    let best_idx: Option<u64> = .None
+    let best_err: f64 = 0.1001
+    for i in 0..tbl.len() {
+        let th = tbl[i]
+        if th.major_dia_mm < 6.0 || th.major_dia_mm > 30.0 {
+            continue
+        }
+        if !is_coarse_thread(th) {
+            continue
+        }
+        let err = (th.major_dia_mm - dia_mm).abs()
+        if err <= 0.10 && err < best_err {
+            best_err = err
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(tbl[idx].clone())
+        .None => .None
+    }
+}
+
+priv fn push_unique_str(mut out: Vec<str>, candidate: str) {
+    for existing in out {
+        if existing == candidate {
+            return
+        }
+    }
+    out.push(candidate.clone())
+}
+
+priv fn ascii_window(s: str, lo: u64, hi: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        b.push_byte(s.byte(i))
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn has_nearby_thread_keyword(upper_src: str, start: u64, end_pos: u64) -> bool {
+    let win_lo = if start > 12u64 { start - 12u64 } else { 0u64 }
+    let win_hi = if end_pos + 12u64 < upper_src.len() { end_pos + 12u64 } else { upper_src.len() }
+    let win = ascii_window(upper_src, win_lo, win_hi)
+    win.contains("THREAD") || win.contains("TAP")
+}
+
+/// Scans raw STEP ASCII text for explicit ISO metric thread designations such as
+/// `M3x0.5`, `M6x1.0`, `M6x1`, `M8x1.25`, `M24x1.5`, or `THREAD M8` / `TAP_M6`,
+/// returning deduplicated canonical spec strings without false-matching STEP keywords
+/// like `MANIFOLD` or `MILLIMETER`.
+pub fn scan_step_thread_specs(step_src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if step_src.is_empty() {
+        return out
+    }
+    let n = step_src.len()
+    let upper_cache = ""
+    let upper_built = false
+
+    let i = 0u64
+    while i < n {
+        let ch = step_src.byte(i)
+        if ch == 77u8 || ch == 109u8 {
+            // Require non-alphanumeric before 'M' so words like MM6, KM8x1, MANIFOLD never match.
+            let prev_ok = if i == 0u64 { true } else { !is_alnum(step_src.byte(i - 1u64)) }
+            if prev_ok && i + 1u64 < n && is_digit(step_src.byte(i + 1u64)) {
+                if parse_uint_at(step_src, i + 1u64) is .Some((maj, after_maj)) {
+                    if maj >= 3u32 && maj <= 48u32 {
+                        // Form 1: explicit pitch M<3..48>x<pitch> or M<3..48>X<pitch>
+                        if after_maj < n && (step_src.byte(after_maj) == 120u8 || step_src.byte(after_maj) == 88u8) {
+                            if parse_pos_float_at(step_src, after_maj + 1u64) is .Some((pitch, after_p)) {
+                                let next_ok = if after_p >= n {
+                                    true
+                                } else {
+                                    let nb = step_src.byte(after_p)
+                                    // Stop on digit or unrelated alpha (allow '-'/'/'/'_' or whitespace/punct)
+                                    !is_alnum(nb)
+                                }
+                                if next_ok && pitch >= 0.25 && pitch <= 6.0 {
+                                    let raw_spec = "M${maj}x${fmt_pitch(pitch)}"
+                                    match lookup_iso_metric_by_spec(raw_spec) {
+                                        .Some(th) => push_unique_str(mut out, th.spec.clone())
+                                        .None => push_unique_str(mut out, raw_spec)
+                                    }
+                                    i = after_p
+                                    continue
+                                }
+                            }
+                        } else {
+                            // Form 2: bare M<3..48> strictly bounded by non-alnum AND adjacent to THREAD/TAP
+                            let next_ok = if after_maj >= n { true } else { !is_alnum(step_src.byte(after_maj)) }
+                            if next_ok {
+                                if !upper_built {
+                                    upper_cache = ascii_upper(step_src)
+                                    upper_built = true
+                                }
+                                if has_nearby_thread_keyword(upper_cache, i, after_maj) {
+                                    let raw_spec = "M${maj}"
+                                    if lookup_iso_metric_by_spec(raw_spec) is .Some(th) {
+                                        push_unique_str(mut out, th.spec.clone())
+                                        i = after_maj
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let lo = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(lo)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_aluminum(material_name: str) -> bool {
+    let m = ascii_lower(material_name.trim())
+    m.contains("al") || m.contains("6061") || m.contains("7075") || m.contains("6082") || m.contains("5052")
+}
+
+priv fn is_stainless(material_name: str) -> bool {
+    let m = ascii_lower(material_name.trim())
+    m.contains("ss") || m.contains("304") || m.contains("316") || m.contains("17-4") || m.contains("stainless")
+}
+
+priv fn is_titanium(material_name: str) -> bool {
+    let m = ascii_lower(material_name.trim())
+    m.contains("ti") && !m.contains("cast")
+}
+
+priv fn tap_rpm(material_name: str, major_dia_mm: f64) -> f64 {
+    let scale = if major_dia_mm <= 6.0 {
+        1.0
+    } else if major_dia_mm <= 12.0 {
+        0.8
+    } else {
+        0.65
+    }
+    if is_aluminum(material_name) {
+        std.f64.clamp(900.0 * scale, 600.0, 900.0)
+    } else if is_stainless(material_name) || is_titanium(material_name) {
+        std.f64.clamp(350.0 * scale, 200.0, 350.0)
+    } else {
+        std.f64.clamp(500.0 * scale, 300.0, 500.0)
+    }
+}
+
+priv fn lathe_thread_rpm(material_name: str) -> f64 {
+    if is_aluminum(material_name) {
+        900.0
+    } else if is_stainless(material_name) || is_titanium(material_name) {
+        450.0
+    } else {
+        650.0
+    }
+}
+
+priv fn match_step_spec_tap_drill(resolved: [IsoMetricThread], dia_mm: f64) -> Option<IsoMetricThread> {
+    let best_idx: Option<u64> = .None
+    let best_err: f64 = 0.1501
+    for i in 0..resolved.len() {
+        let err = (resolved[i].tap_drill_mm - dia_mm).abs()
+        if err <= 0.15 && err < best_err {
+            best_err = err
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(resolved[idx].clone())
+        .None => .None
+    }
+}
+
+/// Injects `MillingOpKind.Tap` rigid-tapping ops into every setup whose drilled holes
+/// match ISO metric tap-drill diameters (either automatically when `auto_tap_minor_holes`
+/// is true, or restricted to `step_thread_specs` otherwise).
+pub fn inject_milling_tap_ops(
+    plan: d2cnc_milling_cam.types.MillingPlan,
+    step_thread_specs: [str],
+    auto_tap_minor_holes: bool,
+    material_name: str,
+) -> d2cnc_milling_cam.types.MillingPlan {
+    if !auto_tap_minor_holes && step_thread_specs.is_empty() {
+        return plan.clone()
+    }
+
+    let resolved: Vec<IsoMetricThread> = []
+    for sp in step_thread_specs {
+        if lookup_iso_metric_by_spec(sp) is .Some(th) {
+            resolved.push(th)
+        }
+    }
+    if !auto_tap_minor_holes && resolved.is_empty() {
+        return plan.clone()
+    }
+
+    let out = plan.clone()
+    let max_op_id: u32 = 0u32
+    for st in out.setups {
+        for op in st.ops {
+            if op.id > max_op_id {
+                max_op_id = op.id
+            }
+        }
+    }
+    let next_id: u32 = max_op_id + 1u32
+    let total_added_sec: f64 = 0.0
+
+    for si in 0..out.setups.len() {
+        let st = out.setups[si]
+        let tap_ops: Vec<d2cnc_milling_cam.types.MillingOp> = []
+        let last_hole_idx: Option<u64> = .None
+
+        for oi in 0..st.ops.len() {
+            let op = st.ops[oi]
+            match op.kind {
+                .SpotDrill | .Drill | .PeckDrill | .HelicalBore | .Countersink | .Counterbore => {
+                    last_hole_idx = .Some(oi)
+                }
+                _ => {}
+            }
+            if op.kind != .Drill && op.kind != .PeckDrill {
+                continue
+            }
+            let h_dia = if op.hole_diameter_mm > 0.0 { op.hole_diameter_mm } else { op.tool_diameter_mm }
+            let matched: Option<IsoMetricThread> = if auto_tap_minor_holes {
+                match_tap_drill_diameter(h_dia)
+            } else {
+                match_step_spec_tap_drill(resolved.view_of(), h_dia)
+            }
+            let .Some(th) = matched else {
+                continue
+            }
+            let drill_depth = (op.z_top_mm - op.z_bottom_mm).abs()
+            if drill_depth < 4.0 * th.pitch_mm {
+                continue
+            }
+            // Account for 118-degree drill point cone + 2.5 lead threads + 1.0mm safety margin
+            // so both ClearNC CNC-M03 and CNC-M11 blind-hole rigid-tapping checks pass cleanly.
+            let drill_cone = th.tap_drill_mm * 0.3004
+            let lead_len = 2.5 * th.pitch_mm
+            let clearance = std.f64.max(lead_len + drill_cone + 1.0, std.f64.max(3.0 * th.pitch_mm, 3.0))
+            if drill_depth < clearance + 2.0 * th.pitch_mm {
+                continue
+            }
+            let tap_depth = std.f64.max(
+                std.f64.min(drill_depth - clearance, drill_depth * 0.78),
+                2.0 * th.pitch_mm,
+            )
+            let rpm = tap_rpm(material_name, th.major_dia_mm)
+            let feed = rpm * th.pitch_mm
+            let count = if op.hole_centers.is_empty() { 1.0 } else { op.hole_centers.len().to_f64() }
+            let est_sec = count * ((tap_depth * 2.0 / std.f64.max(feed, 10.0)) * 60.0 + 1.5)
+            let lbl = if count > 1.5 {
+                "Rigid tap ${th.spec} (${op.hole_centers.len()}x)"
+            } else {
+                "Rigid tap ${th.spec}"
+            }
+            tap_ops.push(d2cnc_milling_cam.types.MillingOp {
+                id: next_id,
+                kind: .Tap,
+                label: lbl,
+                tool_id: "TAP-${th.spec}",
+                tool_diameter_mm: th.major_dia_mm,
+                rpm,
+                feed_mm_min: feed,
+                plunge_mm_min: feed,
+                stepdown_mm: tap_depth,
+                stepover_mm: 0.0,
+                z_top_mm: op.z_top_mm,
+                z_bottom_mm: op.z_top_mm - tap_depth,
+                contours: [],
+                hole_centers: op.hole_centers.clone(),
+                hole_diameter_mm: th.major_dia_mm,
+                estimated_seconds: est_sec,
+                hole_secondary_dia_mm: 0.0,
+                thread_spec: th.spec.clone(),
+                thread_pitch_mm: th.pitch_mm,
+            })
+            next_id += 1u32
+            total_added_sec += est_sec
+        }
+
+        if !tap_ops.is_empty() {
+            let insert_at = match last_hole_idx {
+                .Some(idx) => idx + 1u64
+                .None => st.ops.len()
+            }
+            let new_ops: Vec<d2cnc_milling_cam.types.MillingOp> = []
+            let added_sec_setup: f64 = 0.0
+            for oi in 0..st.ops.len() {
+                if oi == insert_at {
+                    for top in tap_ops {
+                        added_sec_setup += top.estimated_seconds
+                        new_ops.push(top.clone())
+                    }
+                }
+                new_ops.push(st.ops[oi].clone())
+            }
+            if insert_at >= st.ops.len() {
+                for top in tap_ops {
+                    added_sec_setup += top.estimated_seconds
+                    new_ops.push(top.clone())
+                }
+            }
+            out.setups[si].ops = move new_ops
+            out.setups[si].estimated_seconds += added_sec_setup
+        }
+    }
+
+    out.total_cycle_seconds += total_added_sec
+    out
+}
+
+priv fn insert_lathe_op_at(
+    ops: [d2cnc_lathe_cam.types.LatheOp],
+    insert_idx: u64,
+    new_op: d2cnc_lathe_cam.types.LatheOp,
+) -> Vec<d2cnc_lathe_cam.types.LatheOp> {
+    let out: Vec<d2cnc_lathe_cam.types.LatheOp> = []
+    let inserted = false
+    for i in 0..ops.len() {
+        if i == insert_idx {
+            out.push(new_op.clone())
+            inserted = true
+        }
+        out.push(ops[i].clone())
+    }
+    if !inserted {
+        out.push(new_op.clone())
+    }
+    out
+}
+
+priv fn has_thread_op(keys: [str], key: str) -> bool {
+    for k in keys {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Injects `LatheOpKind.OdThread` / `LatheOpKind.IdThread` single-point threading ops into
+/// Setup 1 strictly when explicit `step_thread_specs` are provided.
+pub fn inject_lathe_thread_ops(
+    plan: d2cnc_lathe_cam.types.LathePlan,
+    step_thread_specs: [str],
+    material_name: str,
+) -> d2cnc_lathe_cam.types.LathePlan {
+    if step_thread_specs.is_empty() || plan.setups.is_empty() {
+        return plan.clone()
+    }
+
+    let out = plan.clone()
+    let max_op_id: u32 = 0u32
+    for st in out.setups {
+        for op in st.ops {
+            if op.id > max_op_id {
+                max_op_id = op.id
+            }
+        }
+    }
+    let next_id: u32 = max_op_id + 1u32
+    let rpm = lathe_thread_rpm(material_name)
+    let injected_keys: Vec<str> = []
+    let total_added_sec: f64 = 0.0
+
+    for raw_spec in step_thread_specs {
+        let .Some(th) = lookup_iso_metric_by_spec(raw_spec) else {
+            continue
+        }
+        // 1. Try matching a cylindrical OD segment (`2*r0 == major_dia_mm ± 0.35 mm`)
+        let od_match: Option<(f64, f64)> = .None
+        for s in out.meridian.od_segments {
+            if s.is_groove || (s.r0_mm - s.r1_mm).abs() >= 0.1 {
+                continue
+            }
+            let z_hi = std.f64.max(s.z0_mm, s.z1_mm)
+            let z_lo = std.f64.min(s.z0_mm, s.z1_mm)
+            let seg_len = z_hi - z_lo
+            if seg_len < 4.0 * th.pitch_mm {
+                continue
+            }
+            let dia = 2.0 * s.r0_mm
+            if (dia - th.major_dia_mm).abs() <= 0.35 {
+                let z_start = std.f64.min(z_hi - 0.5, -0.5)
+                // Reserve leading-tip runout (~1.5*pitch + 0.5mm, min 2.5mm) ahead of OD shoulder
+                // so ClearNC CNC-SIM02 simulation collision check passes.
+                let tip_runout = std.f64.max(1.5 * th.pitch_mm + 0.5, 2.5)
+                let z_end = z_lo + tip_runout
+                if z_start > z_end + 3.0 * th.pitch_mm {
+                    od_match = .Some((z_start, z_end))
+                    break
+                }
+            }
+        }
+
+        if od_match is .Some((z_start, z_end)) {
+            let dedup_key = "OD:${th.spec}"
+            if !has_thread_op(injected_keys.view_of(), dedup_key) {
+                injected_keys.push(dedup_key)
+                let ops = out.setups[0].ops.view_of()
+                let insert_idx = ops.len()
+                for oi in 0..ops.len() {
+                    if ops[oi].kind == .PartOff {
+                        insert_idx = oi
+                        break
+                    }
+                }
+                let est_sec = 12.0
+                let new_op = d2cnc_lathe_cam.types.LatheOp {
+                    id: next_id,
+                    kind: .OdThread,
+                    label: "Thread ${th.spec} OD (${th.od_class})",
+                    tool_id: "OD-THREAD-ISO60",
+                    station: 11u32,
+                    vc_m_min: 0.0,
+                    max_rpm: rpm,
+                    feed_mm_rev: th.pitch_mm,
+                    doc_mm: 0.25,
+                    profile_zr: [],
+                    start_z_mm: z_start,
+                    end_z_mm: z_end,
+                    start_dia_mm: th.major_dia_mm,
+                    end_dia_mm: th.major_dia_mm,
+                    estimated_seconds: est_sec,
+                    thread_spec: th.spec.clone(),
+                    thread_pitch_mm: th.pitch_mm,
+                }
+                out.setups[0].ops = insert_lathe_op_at(ops, insert_idx, new_op)
+                out.setups[0].estimated_seconds += est_sec
+                total_added_sec += est_sec
+                next_id += 1u32
+            }
+            continue
+        }
+
+        // 2. Otherwise try matching a cylindrical ID bore segment (`2*r0 == tap_drill_mm ± 0.45 mm`, >= 10 mm)
+        let id_match: Option<(f64, f64, f64)> = .None
+        for s in out.meridian.id_segments {
+            if s.is_groove || (s.r0_mm - s.r1_mm).abs() >= 0.1 {
+                continue
+            }
+            let z_hi = std.f64.max(s.z0_mm, s.z1_mm)
+            let z_lo = std.f64.min(s.z0_mm, s.z1_mm)
+            let seg_len = z_hi - z_lo
+            if seg_len < 4.0 * th.pitch_mm {
+                continue
+            }
+            let dia = 2.0 * s.r0_mm
+            if dia >= 10.0 && (dia - th.tap_drill_mm).abs() <= 0.45 {
+                let z_start = std.f64.min(z_hi, 0.0)
+                // Reserve ID threading bar tip_offset (4.0mm) + 0.5mm clearance ahead of blind bore bottom
+                // so ClearNC CNC-SIM02 simulation collision check passes.
+                let id_tip_runout = 4.5
+                let z_end = z_lo + id_tip_runout
+                if z_start > z_end + 3.0 * th.pitch_mm {
+                    id_match = .Some((z_start, z_end, dia))
+                    break
+                }
+            }
+        }
+
+        if id_match is .Some((z_start, z_end, bore_dia)) {
+            let dedup_key = "ID:${th.spec}"
+            if !has_thread_op(injected_keys.view_of(), dedup_key) {
+                injected_keys.push(dedup_key)
+                let ops = out.setups[0].ops.view_of()
+                let insert_idx = ops.len()
+                let after_id_finish: Option<u64> = .None
+                let part_off_idx: Option<u64> = .None
+                for oi in 0..ops.len() {
+                    if ops[oi].kind == .IdFinish {
+                        after_id_finish = .Some(oi + 1u64)
+                    } else if ops[oi].kind == .PartOff && part_off_idx.is_none() {
+                        part_off_idx = .Some(oi)
+                    }
+                }
+                if after_id_finish is .Some(idx) {
+                    insert_idx = idx
+                    if part_off_idx is .Some(po_i) {
+                        if insert_idx > po_i {
+                            insert_idx = po_i
+                        }
+                    }
+                } else if part_off_idx is .Some(po_i) {
+                    insert_idx = po_i
+                }
+                let est_sec = 15.0
+                let new_op = d2cnc_lathe_cam.types.LatheOp {
+                    id: next_id,
+                    kind: .IdThread,
+                    label: "Thread ${th.spec} ID (${th.id_class})",
+                    tool_id: "ID-THREAD-ISO60",
+                    station: 12u32,
+                    vc_m_min: 0.0,
+                    max_rpm: rpm,
+                    feed_mm_rev: th.pitch_mm,
+                    doc_mm: 0.25,
+                    profile_zr: [],
+                    start_z_mm: z_start,
+                    end_z_mm: z_end,
+                    start_dia_mm: bore_dia,
+                    end_dia_mm: bore_dia,
+                    estimated_seconds: est_sec,
+                    thread_spec: th.spec.clone(),
+                    thread_pitch_mm: th.pitch_mm,
+                }
+                out.setups[0].ops = insert_lathe_op_at(ops, insert_idx, new_op)
+                out.setups[0].estimated_seconds += est_sec
+                total_added_sec += est_sec
+                next_id += 1u32
+            }
+        }
+    }
+
+    out.total_cycle_seconds += total_added_sec
+    out
+}

@@ -145,6 +145,8 @@ priv fn canonical_turning_tool_name(kind: d2cnc_lathe_cam.types.LatheOpKind) -> 
         .IdDrill => "id_drill"
         .IdRough | .IdFinish => "id_bore"
         .PartOff => "cutoff"
+        .OdThread => "od_thread"
+        .IdThread => "id_thread"
     }
 }
 
@@ -260,6 +262,13 @@ priv fn render_mt_turning_tool_decl(
                 let reach = std.f64.max(sp.stickout_mm, safe_depth)
                 return "  tool ${dsl_name} { type: id_bore, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(reach)}mm }\n"
             }
+            .OdThread => {
+                return "  tool ${dsl_name} { type: od_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm }\n"
+            }
+            .IdThread => {
+                let mb = std.f64.clamp(min_id_mm - 4.0, 6.0, std.f64.max(min_id_mm - 1.0, 6.0))
+                return "  tool ${dsl_name} { type: id_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm, tip_offset: 4mm, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm, hand: right }\n"
+            }
         }
     }
 
@@ -284,6 +293,11 @@ priv fn render_mt_turning_tool_decl(
                 10.0
             }
             "  tool ${dsl_name} { type: id_bore, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm }\n"
+        }
+        .OdThread => "  tool ${dsl_name} { type: od_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm }\n"
+        .IdThread => {
+            let mb = std.f64.clamp(min_id_mm - 4.0, 6.0, std.f64.max(min_id_mm - 1.0, 6.0))
+            "  tool ${dsl_name} { type: id_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm, tip_offset: 4mm, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm, hand: right }\n"
         }
     }
 }
@@ -560,6 +574,54 @@ priv fn emit_turning_op_step(
             out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
             out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
             out.push("      coolant: flood\n")
+            out.push("    }\n")
+        }
+        .OdThread => {
+            let th_spec = if !op.thread_spec.trim().is_empty() {
+                op.thread_spec.trim()
+            } else {
+                "M${fmt_int_num(op.start_dia_mm)}x${fmt_num(std.f64.max(op.thread_pitch_mm, 1.0))}"
+            }
+            let z_s = std.f64.max(op.start_z_mm, op.end_z_mm)
+            let z_e = std.f64.min(op.start_z_mm, op.end_z_mm)
+            let rpm_v = std.f64.min(std.f64.max(op.max_rpm, 200.0), ctrl_max_rpm)
+            out.push("    thread {\n")
+            out.push("      tool:          ${t_name}\n")
+            out.push("      side:          od\n")
+            out.push("      spec:          \"${escape_cnc_str(th_spec)}\"\n")
+            out.push("      class:         \"6g\"\n")
+            out.push("      z_start:       ${fmt_num(z_s)}mm\n")
+            out.push("      z_end:         ${fmt_num(z_e)}mm\n")
+            out.push("      infeed:        flank_29deg\n")
+            out.push("      first_pass:    0.25mm\n")
+            out.push("      min_pass:      0.05mm\n")
+            out.push("      spring_passes: 2\n")
+            out.push("      speed:         ${fmt_int_num(rpm_v)} rpm\n")
+            out.push("      coolant:       flood\n")
+            out.push("    }\n")
+        }
+        .IdThread => {
+            let th_spec = if !op.thread_spec.trim().is_empty() {
+                op.thread_spec.trim()
+            } else {
+                "M${fmt_int_num(op.start_dia_mm)}x${fmt_num(std.f64.max(op.thread_pitch_mm, 1.0))}"
+            }
+            let z_s = std.f64.max(op.start_z_mm, op.end_z_mm)
+            let z_e = std.f64.min(op.start_z_mm, op.end_z_mm)
+            let rpm_v = std.f64.min(std.f64.max(op.max_rpm, 200.0), ctrl_max_rpm)
+            out.push("    thread {\n")
+            out.push("      tool:          ${t_name}\n")
+            out.push("      side:          id\n")
+            out.push("      spec:          \"${escape_cnc_str(th_spec)}\"\n")
+            out.push("      class:         \"6H\"\n")
+            out.push("      z_start:       ${fmt_num(z_s)}mm\n")
+            out.push("      z_end:         ${fmt_num(z_e)}mm\n")
+            out.push("      infeed:        flank_29deg\n")
+            out.push("      first_pass:    0.25mm\n")
+            out.push("      min_pass:      0.05mm\n")
+            out.push("      spring_passes: 2\n")
+            out.push("      speed:         ${fmt_int_num(rpm_v)} rpm\n")
+            out.push("      coolant:       flood\n")
             out.push("    }\n")
         }
     }

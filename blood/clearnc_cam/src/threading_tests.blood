@@ -1,0 +1,531 @@
+/// Unit tests for `d2cnc_clearnc.threading`, milling rigid tapping DSL, and lathe OD/ID threading DSL.
+namespace d2cnc_clearnc.threading_tests
+
+priv fn sample_milling_plan() -> d2cnc_milling_cam.types.MillingPlan {
+    let hole_pts_m6: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+    ]
+    let hole_pts_m8: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 18.0),
+    ]
+    let ops: Vec<d2cnc_milling_cam.types.MillingOp> = [
+        d2cnc_milling_cam.types.MillingOp {
+            id: 1u32,
+            kind: .FaceMill,
+            label: "Face top",
+            tool_id: "FM-50",
+            tool_diameter_mm: 50.0,
+            rpm: 2400.0,
+            feed_mm_min: 960.0,
+            plunge_mm_min: 200.0,
+            stepdown_mm: 1.0,
+            stepover_mm: 30.0,
+            z_top_mm: 1.0,
+            z_bottom_mm: 0.0,
+            contours: [],
+            hole_centers: [],
+            hole_diameter_mm: 0.0,
+            estimated_seconds: 10.0,
+        },
+        d2cnc_milling_cam.types.MillingOp {
+            id: 2u32,
+            kind: .SpotDrill,
+            label: "Spot holes",
+            tool_id: "SPOT-10",
+            tool_diameter_mm: 10.0,
+            rpm: 3000.0,
+            feed_mm_min: 300.0,
+            plunge_mm_min: 150.0,
+            stepdown_mm: 1.5,
+            stepover_mm: 0.0,
+            z_top_mm: 0.0,
+            z_bottom_mm: -1.5,
+            contours: [],
+            hole_centers: [
+                d2cnc_brep_core.geom.Pt2.new(-20.0, 0.0),
+                d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+                d2cnc_brep_core.geom.Pt2.new(0.0, 18.0),
+            ],
+            hole_diameter_mm: 5.0,
+            estimated_seconds: 6.0,
+        },
+        d2cnc_milling_cam.types.MillingOp {
+            id: 3u32,
+            kind: .PeckDrill,
+            label: "Drill 5.0mm",
+            tool_id: "DR-5.0",
+            tool_diameter_mm: 5.0,
+            rpm: 4000.0,
+            feed_mm_min: 360.0,
+            plunge_mm_min: 360.0,
+            stepdown_mm: 4.0,
+            stepover_mm: 0.0,
+            z_top_mm: 0.0,
+            z_bottom_mm: -15.0,
+            contours: [],
+            hole_centers: hole_pts_m6,
+            hole_diameter_mm: 5.0,
+            estimated_seconds: 12.0,
+        },
+        d2cnc_milling_cam.types.MillingOp {
+            id: 4u32,
+            kind: .Drill,
+            label: "Drill 6.8mm",
+            tool_id: "DR-6.8",
+            tool_diameter_mm: 6.8,
+            rpm: 3200.0,
+            feed_mm_min: 320.0,
+            plunge_mm_min: 320.0,
+            stepdown_mm: 18.0,
+            stepover_mm: 0.0,
+            z_top_mm: 0.0,
+            z_bottom_mm: -18.0,
+            contours: [],
+            hole_centers: hole_pts_m8,
+            hole_diameter_mm: 6.8,
+            estimated_seconds: 9.0,
+        },
+    ]
+    let setup = d2cnc_milling_cam.types.MillingSetup {
+        setup_index: 1u32,
+        datum_code: "G54",
+        access_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        workholding: d2cnc_milling_cam.types.WorkholdingSetup {
+            kind: .HardJaws,
+            jaw_width_mm: 150.0,
+            opening_mm: 60.0,
+            grip_height_mm: 6.0,
+            z_clearance_mm: 5.0,
+        },
+        ops,
+        estimated_seconds: 37.0,
+    }
+    d2cnc_milling_cam.types.MillingPlan {
+        part_name: "tap_test_plate",
+        verdict: .Manufacturable,
+        stock: d2cnc_milling_cam.types.MillingStock {
+            dx_mm: 80.0,
+            dy_mm: 60.0,
+            dz_mm: 26.0,
+            top_allowance_mm: 1.0,
+            side_allowance_mm: 1.5,
+            bottom_grip_mm: 0.0,
+        },
+        setups: [setup],
+        total_cycle_seconds: 37.0,
+        warnings: [],
+        blocked_reasons: [],
+        secondary_processes: [],
+    }
+}
+
+priv fn sample_lathe_od_plan() -> d2cnc_lathe_cam.types.LathePlan {
+    let od_segs: Vec<d2cnc_lathe_cam.types.MeridianSegment> = [
+        d2cnc_lathe_cam.types.MeridianSegment { z0_mm: 0.0, r0_mm: 12.0, z1_mm: -26.0, r1_mm: 12.0, is_od: true },
+        d2cnc_lathe_cam.types.MeridianSegment { z0_mm: -26.0, r0_mm: 12.0, z1_mm: -26.0, r1_mm: 17.0, is_od: true },
+        d2cnc_lathe_cam.types.MeridianSegment { z0_mm: -26.0, r0_mm: 17.0, z1_mm: -50.0, r1_mm: 17.0, is_od: true },
+    ]
+    let ops: Vec<d2cnc_lathe_cam.types.LatheOp> = [
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 1u32,
+            kind: .Face,
+            label: "Face front",
+            tool_id: "OD-CNMG-120408",
+            station: 1u32,
+            vc_m_min: 180.0,
+            max_rpm: 3000.0,
+            feed_mm_rev: 0.2,
+            doc_mm: 1.0,
+            profile_zr: [],
+            start_z_mm: 1.0,
+            end_z_mm: 0.0,
+            start_dia_mm: 38.0,
+            end_dia_mm: 0.0,
+            estimated_seconds: 6.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 2u32,
+            kind: .OdRough,
+            label: "OD rough",
+            tool_id: "OD-CNMG-120408",
+            station: 1u32,
+            vc_m_min: 180.0,
+            max_rpm: 3000.0,
+            feed_mm_rev: 0.25,
+            doc_mm: 2.0,
+            profile_zr: [],
+            start_z_mm: 0.0,
+            end_z_mm: -50.0,
+            start_dia_mm: 38.0,
+            end_dia_mm: 24.0,
+            estimated_seconds: 20.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 3u32,
+            kind: .OdFinish,
+            label: "OD finish",
+            tool_id: "OD-DNMG-150404",
+            station: 2u32,
+            vc_m_min: 220.0,
+            max_rpm: 3000.0,
+            feed_mm_rev: 0.12,
+            doc_mm: 0.4,
+            profile_zr: [],
+            start_z_mm: 0.0,
+            end_z_mm: -50.0,
+            start_dia_mm: 34.0,
+            end_dia_mm: 24.0,
+            estimated_seconds: 12.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 4u32,
+            kind: .PartOff,
+            label: "Part off",
+            tool_id: "PART-OFF-3MM",
+            station: 6u32,
+            vc_m_min: 120.0,
+            max_rpm: 2000.0,
+            feed_mm_rev: 0.08,
+            doc_mm: 3.0,
+            profile_zr: [],
+            start_z_mm: -50.0,
+            end_z_mm: -50.0,
+            start_dia_mm: 38.0,
+            end_dia_mm: 0.0,
+            estimated_seconds: 10.0,
+        },
+    ]
+    d2cnc_lathe_cam.types.LathePlan {
+        part_name: "od_thread_shaft",
+        verdict: .Manufacturable,
+        stock: d2cnc_lathe_cam.types.LatheStock {
+            bar_diameter_mm: 38.0,
+            stock_length_mm: 90.0,
+            face_allowance_mm: 1.0,
+            radial_allowance_mm: 2.0,
+            grip_length_mm: 25.0,
+            part_off_width_mm: 3.0,
+        },
+        meridian: d2cnc_lathe_cam.types.MeridianProfile {
+            part_length_mm: 50.0,
+            max_od_mm: 34.0,
+            min_id_mm: .None,
+            od_segments: od_segs,
+            id_segments: [],
+            od_grooves: [],
+            has_back_steps: false,
+            axial_bore_depth_mm: 0.0,
+        },
+        setups: [
+            d2cnc_lathe_cam.types.LatheSetup {
+                setup_index: 1u32,
+                datum_code: "G54",
+                flipped: false,
+                workholding: d2cnc_lathe_cam.types.LatheWorkholding {
+                    chuck_grip_diameter_mm: 38.0,
+                    chuck_grip_length_mm: 25.0,
+                    stickout_mm: 60.0,
+                    ld_ratio: 1.58,
+                    use_tailstock: false,
+                    soft_jaws: false,
+                },
+                ops,
+                estimated_seconds: 48.0,
+            },
+        ],
+        total_cycle_seconds: 48.0,
+        warnings: [],
+        handoff_reasons: [],
+    }
+}
+
+priv fn sample_lathe_id_plan() -> d2cnc_lathe_cam.types.LathePlan {
+    let od_segs: Vec<d2cnc_lathe_cam.types.MeridianSegment> = [
+        d2cnc_lathe_cam.types.MeridianSegment { z0_mm: 0.0, r0_mm: 22.0, z1_mm: -40.0, r1_mm: 22.0, is_od: true },
+    ]
+    let id_segs: Vec<d2cnc_lathe_cam.types.MeridianSegment> = [
+        d2cnc_lathe_cam.types.MeridianSegment { z0_mm: 0.0, r0_mm: 11.0, z1_mm: -28.0, r1_mm: 11.0, is_od: false },
+    ]
+    let ops: Vec<d2cnc_lathe_cam.types.LatheOp> = [
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 1u32,
+            kind: .Face,
+            label: "Face front",
+            tool_id: "OD-CNMG-120408",
+            station: 1u32,
+            vc_m_min: 180.0,
+            max_rpm: 3000.0,
+            feed_mm_rev: 0.2,
+            doc_mm: 1.0,
+            profile_zr: [],
+            start_z_mm: 1.0,
+            end_z_mm: 0.0,
+            start_dia_mm: 48.0,
+            end_dia_mm: 0.0,
+            estimated_seconds: 6.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 2u32,
+            kind: .OdFinish,
+            label: "OD finish",
+            tool_id: "OD-DNMG-150404",
+            station: 2u32,
+            vc_m_min: 200.0,
+            max_rpm: 3000.0,
+            feed_mm_rev: 0.12,
+            doc_mm: 0.4,
+            profile_zr: [],
+            start_z_mm: 0.0,
+            end_z_mm: -40.0,
+            start_dia_mm: 44.0,
+            end_dia_mm: 44.0,
+            estimated_seconds: 10.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 3u32,
+            kind: .IdDrill,
+            label: "Pilot drill 16mm",
+            tool_id: "DR-16.0",
+            station: 9u32,
+            vc_m_min: 60.0,
+            max_rpm: 1500.0,
+            feed_mm_rev: 0.15,
+            doc_mm: 28.0,
+            profile_zr: [],
+            start_z_mm: 0.0,
+            end_z_mm: -28.0,
+            start_dia_mm: 16.0,
+            end_dia_mm: 16.0,
+            estimated_seconds: 12.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 4u32,
+            kind: .IdRough,
+            label: "Bore rough",
+            tool_id: "ID-BORE-12",
+            station: 10u32,
+            vc_m_min: 140.0,
+            max_rpm: 2500.0,
+            feed_mm_rev: 0.15,
+            doc_mm: 0.8,
+            profile_zr: [],
+            start_z_mm: 0.0,
+            end_z_mm: -28.0,
+            start_dia_mm: 16.0,
+            end_dia_mm: 22.0,
+            estimated_seconds: 14.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 5u32,
+            kind: .IdFinish,
+            label: "Bore finish",
+            tool_id: "ID-BORE-12",
+            station: 10u32,
+            vc_m_min: 160.0,
+            max_rpm: 2500.0,
+            feed_mm_rev: 0.08,
+            doc_mm: 0.3,
+            profile_zr: [],
+            start_z_mm: 0.0,
+            end_z_mm: -28.0,
+            start_dia_mm: 22.0,
+            end_dia_mm: 22.0,
+            estimated_seconds: 9.0,
+        },
+        d2cnc_lathe_cam.types.LatheOp {
+            id: 6u32,
+            kind: .PartOff,
+            label: "Part off",
+            tool_id: "PART-OFF-3MM",
+            station: 6u32,
+            vc_m_min: 120.0,
+            max_rpm: 2000.0,
+            feed_mm_rev: 0.08,
+            doc_mm: 3.0,
+            profile_zr: [],
+            start_z_mm: -40.0,
+            end_z_mm: -40.0,
+            start_dia_mm: 48.0,
+            end_dia_mm: 0.0,
+            estimated_seconds: 11.0,
+        },
+    ]
+    d2cnc_lathe_cam.types.LathePlan {
+        part_name: "id_thread_nut",
+        verdict: .Manufacturable,
+        stock: d2cnc_lathe_cam.types.LatheStock {
+            bar_diameter_mm: 48.0,
+            stock_length_mm: 80.0,
+            face_allowance_mm: 1.0,
+            radial_allowance_mm: 2.0,
+            grip_length_mm: 25.0,
+            part_off_width_mm: 3.0,
+        },
+        meridian: d2cnc_lathe_cam.types.MeridianProfile {
+            part_length_mm: 40.0,
+            max_od_mm: 44.0,
+            min_id_mm: .Some(22.0),
+            od_segments: od_segs,
+            id_segments: id_segs,
+            od_grooves: [],
+            has_back_steps: false,
+            axial_bore_depth_mm: 28.0,
+        },
+        setups: [
+            d2cnc_lathe_cam.types.LatheSetup {
+                setup_index: 1u32,
+                datum_code: "G54",
+                flipped: false,
+                workholding: d2cnc_lathe_cam.types.LatheWorkholding {
+                    chuck_grip_diameter_mm: 48.0,
+                    chuck_grip_length_mm: 25.0,
+                    stickout_mm: 52.0,
+                    ld_ratio: 1.08,
+                    use_tailstock: false,
+                    soft_jaws: false,
+                },
+                ops,
+                estimated_seconds: 62.0,
+            },
+        ],
+        total_cycle_seconds: 62.0,
+        warnings: [],
+        handoff_reasons: [],
+    }
+}
+
+test "iso metric thread lookup and matching" {
+    assert d2cnc_clearnc.threading.iso_metric_table().len() == 15
+
+    let .Some(m6a) = d2cnc_clearnc.threading.lookup_iso_metric_by_spec("M6") else { assert false; return }
+    assert m6a.spec == "M6x1.0"
+    assert (m6a.tap_drill_mm - 5.0).abs() < 0.001
+
+    let .Some(m6b) = d2cnc_clearnc.threading.lookup_iso_metric_by_spec("M6X1") else { assert false; return }
+    assert m6b.spec == "M6x1.0"
+
+    let .Some(m8) = d2cnc_clearnc.threading.lookup_iso_metric_by_spec(" m8x1.25 ") else { assert false; return }
+    assert m8.spec == "M8x1.25"
+    assert (m8.tap_drill_mm - 6.8).abs() < 0.001
+
+    let .Some(m24f) = d2cnc_clearnc.threading.lookup_iso_metric_by_spec("M24x1.5-6g") else { assert false; return }
+    assert m24f.spec == "M24x1.5"
+    assert (m24f.tap_drill_mm - 22.5).abs() < 0.001
+
+    let .Some(m24c) = d2cnc_clearnc.threading.lookup_iso_metric_by_spec("M24") else { assert false; return }
+    assert m24c.spec == "M24x3.0"
+
+    assert d2cnc_clearnc.threading.lookup_iso_metric_by_spec("M99x1.0").is_none()
+    assert d2cnc_clearnc.threading.lookup_iso_metric_by_spec("M6x2.0").is_none()
+
+    let .Some(td6) = d2cnc_clearnc.threading.match_tap_drill_diameter(5.05) else { assert false; return }
+    assert td6.spec == "M6x1.0"
+    assert d2cnc_clearnc.threading.match_tap_drill_diameter(5.2).is_none()
+    // Fine tap drill M24x1.5 (22.5mm) is not auto-matched by coarse-only tap drill matcher.
+    assert d2cnc_clearnc.threading.match_tap_drill_diameter(22.5).is_none()
+
+    let .Some(od16) = d2cnc_clearnc.threading.match_external_thread_diameter(15.95) else { assert false; return }
+    assert od16.spec == "M16x2.0"
+    assert d2cnc_clearnc.threading.match_external_thread_diameter(4.0).is_none()
+}
+
+test "scan_step_thread_specs extracts ISO designations without false positives" {
+    let step_txt = "ISO-10303-21;\n#10=MANIFOLD_SOLID_BREP('SHAFT_M24x1.5',#11);\n#12=SI_UNIT(.MILLI.,.METRE.);\n/* MILLIMETER M30 M08 M3 notes */\n#13=PRODUCT('plate_m6x1_and_M8X1.25_M6x1.0_end','','',(#14));\n#15=ANNOTATION('TAP_M10 hole');\n"
+    let specs = d2cnc_clearnc.threading.scan_step_thread_specs(step_txt)
+    assert specs.len() == 4
+    assert specs[0] == "M24x1.5"
+    assert specs[1] == "M6x1.0"
+    assert specs[2] == "M8x1.25"
+    assert specs[3] == "M10x1.5"
+
+    let noisy = "ISO-10303-21;\n#1=MANIFOLD_SOLID_BREP('BODY_MM12',#2);\n#3=MEASURE_WITH_UNIT('MILLIMETER',#4);\n#5=G_CODE('M30 M08 M03');\n"
+    assert d2cnc_clearnc.threading.scan_step_thread_specs(noisy).is_empty()
+}
+
+test "inject_milling_tap_ops and render rigid_tap ClearNC DSL" {
+    let base = sample_milling_plan()
+    let empty_specs: Vec<str> = []
+
+    // Off & no specs => unchanged
+    let unchanged = d2cnc_clearnc.threading.inject_milling_tap_ops(base, empty_specs.view_of(), false, "6061-T6")
+    assert unchanged.setups[0].ops.len() == 4
+
+    // Explicit spec filter => taps only M6
+    let only_m6: Vec<str> = ["M6x1.0"]
+    let tapped_m6 = d2cnc_clearnc.threading.inject_milling_tap_ops(sample_milling_plan(), only_m6.view_of(), false, "6061-T6")
+    assert tapped_m6.setups[0].ops.len() == 5
+    assert tapped_m6.setups[0].ops[4].kind == .Tap
+    assert tapped_m6.setups[0].ops[4].thread_spec == "M6x1.0"
+    assert (tapped_m6.setups[0].ops[4].feed_mm_min - tapped_m6.setups[0].ops[4].rpm * 1.0).abs() < 0.01
+
+    // Auto-tap minor holes => taps M6 and M8 with blind-hole clearance
+    let tapped_all = d2cnc_clearnc.threading.inject_milling_tap_ops(sample_milling_plan(), empty_specs.view_of(), true, "6061-T6")
+    assert tapped_all.setups[0].ops.len() == 6
+    let tap6 = tapped_all.setups[0].ops[4]
+    let tap8 = tapped_all.setups[0].ops[5]
+    assert tap6.kind == .Tap && tap6.thread_spec == "M6x1.0"
+    assert tap8.kind == .Tap && tap8.thread_spec == "M8x1.25"
+    assert 15.0 >= (tap6.z_top_mm - tap6.z_bottom_mm) + 5.0
+    assert 18.0 >= (tap8.z_top_mm - tap8.z_bottom_mm) + 6.1
+
+    let cnc = d2cnc_clearnc.milling_dsl.render_milling_clearnc(tapped_all, "6061-T6", "mitsubishi_m80")
+    assert cnc.contains("type: rigid_tap")
+    assert cnc.contains("spec: \"M6x1.0\"")
+    assert cnc.contains("spec: \"M8x1.25\"")
+    assert cnc.contains("tap {")
+    assert cnc.contains("lead_threads: 2.5")
+
+    provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/tmp/d2cnc_thread_verify")?
+            std.sys.Fs.write("/tmp/d2cnc_thread_verify/mill_tap.cnc", std.bytes.of_str(cnc))?
+        } catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+    }
+}
+
+test "inject_lathe_thread_ops OD and ID and render ClearNC DSL" {
+    let empty_specs: Vec<str> = []
+    let unchanged = d2cnc_clearnc.threading.inject_lathe_thread_ops(sample_lathe_od_plan(), empty_specs.view_of(), "EN8")
+    assert unchanged.setups[0].ops.len() == 4
+
+    // OD M24x1.5
+    let od_specs: Vec<str> = ["M24x1.5"]
+    let od_plan = d2cnc_clearnc.threading.inject_lathe_thread_ops(sample_lathe_od_plan(), od_specs.view_of(), "EN8")
+    assert od_plan.setups[0].ops.len() == 5
+    assert od_plan.setups[0].ops[3].kind == .OdThread
+    assert od_plan.setups[0].ops[4].kind == .PartOff
+    assert od_plan.setups[0].ops[3].thread_spec == "M24x1.5"
+    let od_cnc = d2cnc_clearnc.lathe_dsl.render_lathe_clearnc(od_plan, "EN8", "syntec_22ta")
+    assert od_cnc.contains("type: od_thread")
+    assert od_cnc.contains("side:          od")
+    assert od_cnc.contains("spec:          \"M24x1.5\"")
+    assert od_cnc.contains("class:         \"6g\"")
+    assert od_cnc.contains("thread {")
+
+    // ID M24x2.0
+    let id_specs: Vec<str> = ["M24x2.0"]
+    let id_plan = d2cnc_clearnc.threading.inject_lathe_thread_ops(sample_lathe_id_plan(), id_specs.view_of(), "EN8")
+    assert id_plan.setups[0].ops.len() == 7
+    assert id_plan.setups[0].ops[5].kind == .IdThread
+    assert id_plan.setups[0].ops[6].kind == .PartOff
+    assert id_plan.setups[0].ops[5].thread_spec == "M24x2.0"
+    let id_cnc = d2cnc_clearnc.lathe_dsl.render_lathe_clearnc(id_plan, "EN8", "syntec_22ta")
+    assert id_cnc.contains("type: id_thread")
+    assert id_cnc.contains("side:          id")
+    assert id_cnc.contains("spec:          \"M24x2.0\"")
+    assert id_cnc.contains("class:         \"6H\"")
+    assert id_cnc.contains("min_bore:")
+
+    provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/tmp/d2cnc_thread_verify")?
+            std.sys.Fs.write("/tmp/d2cnc_thread_verify/lathe_od_thread.cnc", std.bytes.of_str(od_cnc))?
+            std.sys.Fs.write("/tmp/d2cnc_thread_verify/lathe_id_thread.cnc", std.bytes.of_str(id_cnc))?
+        } catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+    }
+}

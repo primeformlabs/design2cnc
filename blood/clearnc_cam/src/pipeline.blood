@@ -80,6 +80,8 @@ pub struct StepToNcRequest {
     pub stock_allowance_mm: f64 = 0.0
     pub workholding: Option<WorkholdingReq> = .None
     pub split_lathe_setups: bool = false
+    pub auto_tap: bool = false
+    pub thread_specs: Vec<str> = []
 }
 
 /// Compact classification summary matching ClearNC Studio's `classification_summary` object.
@@ -128,7 +130,7 @@ pub struct CadMeshJson {
 @derive(Default, Eq, Show, std.Json)
 pub struct StepToNcResponse {
     pub ok: bool = false
-    pub provider_version: str = "0.6.1-blood"
+    pub provider_version: str = "0.7.0-blood"
     pub process_family: str = ""
     pub part_name: str = ""
     pub material: str = ""
@@ -666,20 +668,46 @@ priv fn resolve_material(
     }
 }
 
+priv fn is_mill_turn_controller_name(s: str) -> bool {
+    let c_lo = ascii_lower(s.trim())
+    c_lo.contains("mazak")
+        || c_lo.contains("integrex")
+        || c_lo.contains("mill_turn")
+        || c_lo.contains("millturn")
+        || c_lo.contains("turn_mill")
+        || c_lo.contains("turnmill")
+        || c_lo.contains("multus")
+        || c_lo.contains("ntx")
+        || c_lo.contains("ctx")
+}
+
+priv fn is_mill5_controller_name(s: str) -> bool {
+    let c_lo = ascii_lower(s.trim())
+    c_lo.contains("5axis")
+        || c_lo.contains("5_axis")
+        || c_lo.contains("mill_5")
+        || c_lo.contains("mill5")
+        || c_lo.contains("umc")
+        || c_lo.contains("variaxis")
+        || c_lo.contains("dmu")
+        || c_lo.contains("trunnion")
+        || c_lo.contains("3plus2")
+        || c_lo.contains("heidenhain")
+        || c_lo.contains("840d")
+}
+
 priv fn resolve_controller(req_ctrl: str, target_process: str) -> str {
     let c = req_ctrl.trim()
     let c_lo = ascii_lower(c)
     if target_process == "mill_turn" {
-        let is_mt_ctrl = c_lo.contains("mazak")
-            || c_lo.contains("integrex")
-            || c_lo.contains("mill_turn")
-            || c_lo.contains("millturn")
-            || c_lo.contains("turn_mill")
-            || c_lo.contains("turnmill")
-            || c_lo.contains("multus")
-            || c_lo.contains("ctx")
-        if c.is_empty() || !is_mt_ctrl {
+        if c.is_empty() || !is_mill_turn_controller_name(c) {
             "mazak_integrex_i200st"
+        } else {
+            c.clone()
+        }
+    } else if target_process == "mill_5axis" {
+        if c.is_empty() || !is_mill5_controller_name(c) {
+            "fanuc_5axis"
         } else {
             c.clone()
         }
@@ -745,15 +773,36 @@ priv fn select_target_process(
     if raw == "mill_turn" || raw == "turn_mill" || raw == "millturn" || raw == "turnmill" {
         return "mill_turn"
     }
+    if raw == "mill_5axis" || raw == "mill5axis" || raw == "5axis" || raw == "mill_3plus2" || raw == "3plus2" {
+        return "mill_5axis"
+    }
     if raw == "lathe" || raw == "turning" || raw == "cnc_turning" {
         return "lathe"
     }
     if raw == "mill_3axis" || raw == "mill3axis" || raw == "milling" || raw == "cnc_milling" {
         return "mill_3axis"
     }
+
+    // Automatic machine-capability routing when ClearNC Studio selects a multi-tasking or 5-axis machine
+    let wants_mill_turn = is_mill_turn_controller_name(req.controller)
+    let wants_mill5 = is_mill5_controller_name(req.controller)
+    if req.machine_profile is .Some(mp) {
+        let mp_fl = ascii_lower(mp.flavor.trim())
+        if mp_fl == "mill_turn" || mp_fl == "turn_mill" || is_mill_turn_controller_name(mp.controller) || is_mill_turn_controller_name(mp.id) {
+            wants_mill_turn = true
+        }
+        if mp_fl == "mill_5axis" || mp_fl == "5axis" || is_mill5_controller_name(mp.controller) || is_mill5_controller_name(mp.id) {
+            wants_mill5 = true
+        }
+    }
+
     match classified {
-        .CncTurning | .TurnMill => "lathe"
-        _ => "mill_3axis"
+        .CncTurning | .TurnMill => {
+            if wants_mill_turn { "mill_turn" } else { "lathe" }
+        }
+        _ => {
+            if wants_mill5 { "mill_5axis" } else { "mill_3axis" }
+        }
     }
 }
 
@@ -1158,10 +1207,20 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
     }
     let target_process = select_target_process(req, rep.family)
     let is_mill_turn = target_process == "mill_turn"
+    let is_mill5 = target_process == "mill_5axis"
     let is_lathe = target_process == "lathe"
     let is_turn_family = is_lathe || is_mill_turn
     let (mat_family, mat_label) = resolve_material(req.material_family, req.material_grade, is_turn_family)
     let controller = resolve_controller(req.controller, target_process)
+
+    // Collect explicit STEP thread annotations + optional request thread specs
+    let thread_specs = d2cnc_clearnc.threading.scan_step_thread_specs(step_src)
+    for ts in req.thread_specs {
+        let trimmed_ts = ts.trim()
+        if !trimmed_ts.is_empty() {
+            thread_specs.push(trimmed_ts)
+        }
+    }
 
     // Watertight preview mesh summary via `d2cnc_tess_core`
     let bbox = model.tier0.bbox
@@ -1248,6 +1307,13 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
         let l_plan = match l_plan_res {
             .Ok(p) => move p
             .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
+        }
+        if !thread_specs.is_empty() {
+            l_plan = d2cnc_clearnc.threading.inject_lathe_thread_ops(
+                l_plan,
+                thread_specs.view_of(),
+                mat_label,
+            )
         }
         let cad_mesh_opt: Option<CadMeshJson> = if req.include_cad_mesh {
             match cad_mesh_raw_opt {
@@ -1374,6 +1440,14 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             .Ok(p) => move p
             .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
         }
+        if !thread_specs.is_empty() || req.auto_tap {
+            m_plan = d2cnc_clearnc.threading.inject_milling_tap_ops(
+                m_plan,
+                thread_specs.view_of(),
+                req.auto_tap,
+                mat_label,
+            )
+        }
         let cad_mesh_opt: Option<CadMeshJson> = if req.include_cad_mesh {
             match cad_mesh_raw_opt {
                 .Some(raw_m) => {
@@ -1398,7 +1472,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             }
             std.json.encode(StepToNcResponse {
                 ok: false,
-                process_family: "mill_3axis",
+                process_family: target_process,
                 part_name: part_name.clone(),
                 material: mat_label,
                 controller,
@@ -1412,7 +1486,9 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
                 cad_mesh: cad_mesh_opt,
             })
         } else {
-            let cnc = if has_custom_tools {
+            let cnc = if is_mill5 {
+                d2cnc_clearnc.mill5_dsl.render_mill5_clearnc(m_plan, model, mat_label, controller)
+            } else if has_custom_tools {
                 let base_m_crib_r = if req.use_m80_crib {
                     d2cnc_toolcat.cribs.m80_physical_shop_crib()
                 } else {
@@ -1425,7 +1501,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             }
             std.json.encode(StepToNcResponse {
                 ok: true,
-                process_family: "mill_3axis",
+                process_family: target_process,
                 part_name: part_name.clone(),
                 material: mat_label,
                 controller,

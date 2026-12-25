@@ -212,6 +212,13 @@ priv fn render_turret_tool_decl(
                 let ins = insert_code_from_id(tool_id, "CNMG120408")
                 return "  tool ${dsl_name} { station: ${station}, type: od_turn, insert: \"${ins}\", hand: left, nose_rad: ${fmt_num(nr)}mm, approach: 95deg }\n"
             }
+            .OdThread => {
+                return "  tool ${dsl_name} { station: ${station}, type: od_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm }\n"
+            }
+            .IdThread => {
+                let mb = std.f64.clamp(min_id_mm - 4.0, 6.0, std.f64.max(min_id_mm - 1.0, 6.0))
+                return "  tool ${dsl_name} { station: ${station}, type: id_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm, tip_offset: 4mm, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm, hand: right }\n"
+            }
         }
     }
     match op_kind {
@@ -232,6 +239,11 @@ priv fn render_turret_tool_decl(
                 10.0
             }
             "  tool ${dsl_name} { station: ${station}, type: id_bore, insert: \"VBMT160404\", hand: left, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm, nose_rad: 0.4mm, tip_direction: 1 }\n"
+        }
+        .OdThread => "  tool ${dsl_name} { station: ${station}, type: od_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm }\n"
+        .IdThread => {
+            let mb = std.f64.clamp(min_id_mm - 4.0, 6.0, std.f64.max(min_id_mm - 1.0, 6.0))
+            "  tool ${dsl_name} { station: ${station}, type: id_thread, form: \"ISO_60\", pitch_range: 0.5mm..3.5mm, tip_offset: 4mm, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(safe_depth)}mm, hand: right }\n"
         }
     }
 }
@@ -566,7 +578,7 @@ pub fn render_lathe_clearnc_with_crib(
             } else {
                 8.0
             }
-            let depth = if op.kind == .IdDrill || op.kind == .IdRough || op.kind == .IdFinish {
+            let depth = if op.kind == .IdDrill || op.kind == .IdRough || op.kind == .IdFinish || op.kind == .IdThread {
                 std.f64.max(base_depth, max_id_end_z + drill_tip_margin)
             } else {
                 base_depth
@@ -889,6 +901,54 @@ pub fn render_lathe_clearnc_with_crib(
                     out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
                     out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
                     out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .OdThread => {
+                    let th_spec = if !op.thread_spec.trim().is_empty() {
+                        op.thread_spec.trim()
+                    } else {
+                        "M${fmt_int_num(op.start_dia_mm)}x${fmt_num(std.f64.max(op.thread_pitch_mm, 1.0))}"
+                    }
+                    let z_s = std.f64.max(op.start_z_mm, op.end_z_mm)
+                    let z_e = std.f64.min(op.start_z_mm, op.end_z_mm)
+                    let rpm_v = std.f64.min(std.f64.max(op.max_rpm, 200.0), max_rpm_val)
+                    out.push("    thread {\n")
+                    out.push("      tool:          ${t_name}\n")
+                    out.push("      side:          od\n")
+                    out.push("      spec:          \"${escape_cnc_str(th_spec)}\"\n")
+                    out.push("      class:         \"6g\"\n")
+                    out.push("      z_start:       ${fmt_num(z_s)}mm\n")
+                    out.push("      z_end:         ${fmt_num(z_e)}mm\n")
+                    out.push("      infeed:        flank_29deg\n")
+                    out.push("      first_pass:    0.25mm\n")
+                    out.push("      min_pass:      0.05mm\n")
+                    out.push("      spring_passes: 2\n")
+                    out.push("      speed:         ${fmt_int_num(rpm_v)} rpm\n")
+                    out.push("      coolant:       flood\n")
+                    out.push("    }\n")
+                }
+                .IdThread => {
+                    let th_spec = if !op.thread_spec.trim().is_empty() {
+                        op.thread_spec.trim()
+                    } else {
+                        "M${fmt_int_num(op.start_dia_mm)}x${fmt_num(std.f64.max(op.thread_pitch_mm, 1.0))}"
+                    }
+                    let z_s = std.f64.max(op.start_z_mm, op.end_z_mm)
+                    let z_e = std.f64.min(op.start_z_mm, op.end_z_mm)
+                    let rpm_v = std.f64.min(std.f64.max(op.max_rpm, 200.0), max_rpm_val)
+                    out.push("    thread {\n")
+                    out.push("      tool:          ${t_name}\n")
+                    out.push("      side:          id\n")
+                    out.push("      spec:          \"${escape_cnc_str(th_spec)}\"\n")
+                    out.push("      class:         \"6H\"\n")
+                    out.push("      z_start:       ${fmt_num(z_s)}mm\n")
+                    out.push("      z_end:         ${fmt_num(z_e)}mm\n")
+                    out.push("      infeed:        flank_29deg\n")
+                    out.push("      first_pass:    0.25mm\n")
+                    out.push("      min_pass:      0.05mm\n")
+                    out.push("      spring_passes: 2\n")
+                    out.push("      speed:         ${fmt_int_num(rpm_v)} rpm\n")
+                    out.push("      coolant:       flood\n")
                     out.push("    }\n")
                 }
             }
