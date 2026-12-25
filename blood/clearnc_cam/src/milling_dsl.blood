@@ -489,6 +489,7 @@ pub fn render_milling_clearnc_with_crib(
         out.push("    cut_direction: climb\n")
         out.push("  }\n")
 
+        let cleared_z_min: f64 = 0.0
         for oi in 0..st.ops.len() {
             let op = st.ops[oi]
             let t_name = match find_tool_name(tool_keys.view_of(), tool_names.view_of(), op.tool_id) {
@@ -511,9 +512,16 @@ pub fn render_milling_clearnc_with_crib(
                 }
             }
 
+            if op.kind == .OuterProfile && jaw_top_z + 2.1 >= z_top - 0.1 {
+                continue
+            }
+
             out.push("\n  step \"${escape_cnc_str(op.label)}\" {\n")
             match op.kind {
                 .FaceMill => {
+                    if z_bot < cleared_z_min {
+                        cleared_z_min = z_bot
+                    }
                     out.push("    face_mill {\n")
                     out.push("      tool:      ${t_name}\n")
                     out.push("      from_z:    ${fmt_num(z_top)}mm\n")
@@ -526,12 +534,21 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .LevelRough | .PocketRough | .SlotMill => {
+                    let eff_z_top = if op.kind == .LevelRough {
+                        z_top
+                    } else {
+                        std.f64.max(z_top, cleared_z_min)
+                    }
+                    let eff_sd = std.f64.clamp(sd, 0.1, std.f64.max(eff_z_top - z_bot, 0.1))
+                    if op.kind == .LevelRough && z_bot < cleared_z_min {
+                        cleared_z_min = z_bot
+                    }
                     out.push("    pocket {\n")
                     out.push("      tool:      ${t_name}\n")
                     out.push("      boundary:  ${primary_contour}\n")
-                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    out.push("      z_top:     ${fmt_num(eff_z_top)}mm\n")
                     out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
-                    out.push("      step_down: ${fmt_num(sd)}mm\n")
+                    out.push("      step_down: ${fmt_num(eff_sd)}mm\n")
                     out.push("      step_over: ${fmt_int_num(so_pct)}%\n")
                     if op.kind == .PocketRough && has_pocket_finish {
                         out.push("      leave_wall: 0.2mm\n")
@@ -542,12 +559,14 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .PocketFinish => {
+                    let eff_z_top = std.f64.max(z_top, cleared_z_min)
+                    let eff_sd = std.f64.clamp(sd, 0.1, std.f64.max(eff_z_top - z_bot, 0.1))
                     out.push("    profile_inside {\n")
                     out.push("      tool:      ${t_name}\n")
                     out.push("      contour:   ${primary_contour}\n")
-                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    out.push("      z_top:     ${fmt_num(eff_z_top)}mm\n")
                     out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
-                    out.push("      step_down: ${fmt_num(sd)}mm\n")
+                    out.push("      step_down: ${fmt_num(eff_sd)}mm\n")
                     out.push("      comp_mode: cam\n")
                     out.push("      speed:     ${rpm_s} rpm\n")
                     out.push("      feed:      ${feed_s} mm/min\n")
@@ -555,11 +574,7 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .OuterProfile => {
-                    let safe_prof_bot = if !thin_part && st.workholding.kind != .StrapClamps {
-                        std.f64.max(z_bot, jaw_top_z + 0.5)
-                    } else {
-                        z_bot
-                    }
+                    let safe_prof_bot = std.f64.max(z_bot, jaw_top_z + 2.1)
                     let eff_bot = if safe_prof_bot < z_top - 0.05 { safe_prof_bot } else { z_top - 0.1 }
                     let eff_sd = std.f64.clamp(sd, 0.1, std.f64.max(z_top - eff_bot, 0.1))
                     out.push("    profile_outside {\n")
