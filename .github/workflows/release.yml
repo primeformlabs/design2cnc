@@ -7,9 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional version tag to publish to CDN (e.g. v0.2.0). Leave empty for build-only dry run."
+        description: "Optional version tag to publish to CDN (e.g. v0.6.0). Leave empty for build-only dry run."
         required: false
         type: string
+      wasm_engine:
+        description: "Browser WebAssembly provider engine to build and publish"
+        required: false
+        default: "blood"
+        type: choice
+        options:
+          - blood
+          - rust
 
 permissions:
   contents: read
@@ -82,18 +90,52 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   build-wasm:
-    name: Build Browser WASM
-    runs-on: ubuntu-latest
+    name: Build Browser WASM (${{ inputs.wasm_engine || 'blood' }})
+    runs-on: ubuntu-24.04
+    env:
+      WASM_ENGINE: ${{ inputs.wasm_engine || 'blood' }}
+      BLOOD_CC: clang-19
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Clang 19 & LLD 19 (Blood WASM)
+        if: env.WASM_ENGINE != 'rust'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+
+      - name: Install Blood toolchain
+        if: env.WASM_ENGINE != 'rust'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Run pure-Blood release gate tests
+        if: env.WASM_ENGINE != 'rust'
+        working-directory: blood
+        run: blood test --engine native
+
+      - name: Build pure-Blood zero-import WebAssembly provider (-Oz)
+        if: env.WASM_ENGINE != 'rust'
+        working-directory: blood
+        run: |
+          mkdir -p ../dist
+          blood build d2cnc_wasm --release --opt z --emit cdylib --target wasm32-unknown-unknown -o ../dist/design2cnc.wasm
+          ls -lh ../dist/design2cnc.wasm
+
       - uses: dtolnay/rust-toolchain@stable
+        if: env.WASM_ENGINE == 'rust'
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        if: env.WASM_ENGINE == 'rust'
         with:
           key: release-wasm32
 
-      - name: Build size-optimized WebAssembly provider
+      - name: Build Rust WebAssembly provider (fallback)
+        if: env.WASM_ENGINE == 'rust'
         env:
           CARGO_BUILD_JOBS: "1"
           CARGO_PROFILE_RELEASE_WASM_LTO: "thin"
@@ -103,11 +145,51 @@ jobs:
           --target wasm32-unknown-unknown
           -p design2cnc --no-default-features --features wasm
 
-      - name: Prepare WASM artifact
+      - name: Prepare Rust WASM artifact
+        if: env.WASM_ENGINE == 'rust'
         run: |
           mkdir -p dist
           cp target/wasm32-unknown-unknown/release-wasm/design2cnc.wasm dist/design2cnc.wasm
           ls -lh dist/design2cnc.wasm
+
+      - name: Verify ClearNC Studio zero-import C-ABI & real STEP fixtures
+        run: |
+          node -e '
+            const fs = require("fs");
+            const wasmBytes = fs.readFileSync("dist/design2cnc.wasm");
+            const mod = new WebAssembly.Module(wasmBytes);
+            if (WebAssembly.Module.imports(mod).length !== 0) {
+              throw new Error("Expected zero WASM imports");
+            }
+            const inst = new WebAssembly.Instance(mod, {});
+            const ex = inst.exports;
+            for (const fn of ["memory", "alloc", "free", "result_ptr", "result_len", "step_to_nc_eval"]) {
+              if (!(fn in ex)) throw new Error("Missing export: " + fn);
+            }
+            const enc = new TextEncoder();
+            const dec = new TextDecoder("utf-8");
+            function evalStep(stepPath, reqObj) {
+              const stepU8 = fs.readFileSync(stepPath);
+              const reqU8 = enc.encode(JSON.stringify(reqObj));
+              const sp = ex.alloc(stepU8.length) >>> 0;
+              new Uint8Array(ex.memory.buffer, sp, stepU8.length).set(stepU8);
+              const rp = ex.alloc(reqU8.length) >>> 0;
+              new Uint8Array(ex.memory.buffer, rp, reqU8.length).set(reqU8);
+              const rc = ex.step_to_nc_eval(sp, stepU8.length, rp, reqU8.length) | 0;
+              const outPtr = ex.result_ptr() >>> 0;
+              const outLen = ex.result_len() >>> 0;
+              const json = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen)));
+              ex.free(rp, reqU8.length);
+              ex.free(sp, stepU8.length);
+              if (rc !== 0 || !json.ok || !json.clearnc_source) {
+                throw new Error("STEP eval failed for " + stepPath + ": " + JSON.stringify(json.errors || json));
+              }
+              return json;
+            }
+            const mill = evalStep("examples/step/hard_jaw_pocket_plate.step", { part_name: "plate", include_cad_mesh: true });
+            const lathe = evalStep("examples/step/stepped_shaft_20_14.step", { part_name: "shaft", include_cad_mesh: true });
+            console.log("Verified ClearNC Studio WASM:", wasmBytes.length, "bytes | mill:", mill.process_family, mill.provider_version || "", "| lathe:", lathe.process_family);
+          '
 
       - uses: actions/upload-artifact@v4
         with:
