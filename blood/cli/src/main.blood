@@ -662,6 +662,14 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
     }
 }
 
+/// Decode raw STEP file bytes, preserving valid UTF-8 and falling back to Windows-1252 / Latin-1
+/// so legacy CAD symbols such as `0xD8` (`Ø`), `0xB0` (`°`), and `0xB1` (`±`) load cleanly.
+pub fn decode_step_bytes(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => std.text.from_windows_1252(raw),
+    }
+}
+
 /// Thin effectful native CLI entrypoint bridging `Host` I/O into `dispatch_pure`.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
@@ -671,10 +679,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" {
             let path = args[1]
             let read_res: Result<str, str> = try {
-                .Ok(std.sys.Fs.read_text(path)?)
+                let raw = std.sys.Fs.read(path)?
+                .Ok(decode_step_bytes(raw.view_of()))
             } catch {
                 std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
-                std.Malformed { .. } => .Err("file '${path}' is not valid UTF-8"),
             }
             match read_res {
                 .Ok(s) => { step_src = .Some(s) },

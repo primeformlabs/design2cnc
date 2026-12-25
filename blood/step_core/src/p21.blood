@@ -748,6 +748,16 @@ priv fn index_entity(
     }
 }
 
+priv fn is_header_recovery_keyword(kw: str) -> bool {
+    kw == "FILE_DESCRIPTION"
+        || kw == "FILE_NAME"
+        || kw == "FILE_SCHEMA"
+        || kw == "FILE_POPULATION"
+        || kw == "SECTION_LANGUAGE"
+        || kw == "SECTION_CONTEXT"
+        || kw == "ENDSEC"
+}
+
 priv fn parse_header_section(bytes: [u8], mut c: Cursor) -> (str, str) fails { StepError } {
     let file_name: str = ""
     let schema: str = ""
@@ -765,7 +775,18 @@ priv fn parse_header_section(bytes: [u8], mut c: Cursor) -> (str, str) fails { S
             fail .SyntaxError { line: c.line, msg: "expected header entity keyword or ENDSEC" }
         }
         let params = parse_param_list(bytes, mut c, 0)?
-        expect_byte(bytes, mut c, ';', "';' after header entity")?
+        skip_ws_and_comments(bytes, mut c)?
+        if c.pos < bytes.len() && bytes[c.pos] == ';' {
+            c.pos += 1
+        } else {
+            // Tolerate missing trailing ';' when immediately followed by another known HEADER
+            // keyword or ENDSEC (seen in third-party generators such as meta-matic-generator 1.0).
+            let peek = c
+            let next_kw = read_upper_word(bytes, mut peek)
+            if !is_header_recovery_keyword(next_kw) {
+                fail .SyntaxError { line: c.line, msg: "expected ';' after header entity" }
+            }
+        }
         if kw == "FILE_NAME" && !params.is_empty() {
             if as_str(params[0].clone()) is .Some(name) {
                 file_name = name

@@ -630,10 +630,11 @@ priv fn splice_hole(ring: [u32], bridge_pos: u64, hole: [u32], m_pos: u64) -> Ve
     out
 }
 
-priv fn is_valid_ear(
+priv fn is_valid_ear_with_reflex(
     ring: [u32],
     pos: u64,
     points: [d2cnc_brep_core.geom.Pt2],
+    reflex_ids: [u32],
     allow_collinear: bool,
 ) -> (bool, f64) {
     let n = ring.len()
@@ -667,24 +668,32 @@ priv fn is_valid_ear(
     }
 
     // Bounding-box filter before exact `orient2d` point-in-triangle check.
+    // A strictly convex ear triangle contains a ring vertex iff it contains a
+    // reflex (or duplicate-bridge) vertex, turning O(N) checks into O(|reflex|).
     let min_x = std.f64.min(a.x, std.f64.min(b.x, c.x))
     let max_x = std.f64.max(a.x, std.f64.max(b.x, c.x))
     let min_y = std.f64.min(a.y, std.f64.min(b.y, c.y))
     let max_y = std.f64.max(a.y, std.f64.max(b.y, c.y))
 
-    for k in 0..n {
-        let vk = ring[k]
-        if vk == ia || vk == ib || vk == ic { continue }
-        let p = points[vk.to_u64()]
-        if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
-            continue
-        }
-        if o > 0.0 {
+    if o > 0.0 {
+        for vk in reflex_ids {
+            if vk == ia || vk == ib || vk == ic { continue }
+            let p = points[vk.to_u64()]
+            if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+                continue
+            }
             if point_in_triangle_2d(p, a, b, c) {
                 return (false, 0.0)
             }
-        } else {
-            // Collinear fallback: reject if another vertex sits on the open segment between a, b, c.
+        }
+    } else {
+        // Collinear fallback: reject if another vertex sits on the open segment between a, b, c.
+        for vk in ring {
+            if vk == ia || vk == ib || vk == ic { continue }
+            let p = points[vk.to_u64()]
+            if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+                continue
+            }
             if d2cnc_brep_core.robust_pred.orient2d_sign(a, c, p) == 0i8 {
                 let d_ac = d2cnc_brep_core.geom.Pt2.distance_sq(a, c)
                 let d_ap = d2cnc_brep_core.geom.Pt2.distance_sq(a, p)
@@ -705,15 +714,37 @@ priv fn is_valid_ear(
     (true, quality)
 }
 
-priv fn remove_at_u32(ring: [u32], pos: u64) -> Vec<u32> {
+priv fn remove_at_u32_in_place(mut ring: Vec<u32>, pos: u64) {
     let n = ring.len()
-    let out: Vec<u32> = Vec.with_capacity(n - 1)
-    for i in 0..n {
-        if i != pos {
-            out.push(ring[i])
-        }
+    for i in (pos + 1)..n {
+        ring[i - 1] = ring[i]
     }
-    out
+    let _ = ring.pop() ?? 0u32
+}
+
+priv fn mark_reflex_if_needed(
+    ring: [u32],
+    pos: u64,
+    points: [d2cnc_brep_core.geom.Pt2],
+    mut in_reflex: Vec<bool>,
+    mut reflex_ids: Vec<u32>,
+) {
+    let n = ring.len()
+    if n < 3 { return }
+    let vid = ring[pos]
+    let v_idx = vid.to_u64()
+    if in_reflex[v_idx] { return }
+    let prev_pos = if pos == 0 { n - 1 } else { pos - 1 }
+    let next_pos = if pos + 1 < n { pos + 1 } else { 0 }
+    let o = d2cnc_brep_core.robust_pred.orient2d_sign(
+        points[ring[prev_pos].to_u64()],
+        points[v_idx],
+        points[ring[next_pos].to_u64()],
+    )
+    if o <= 0i8 {
+        in_reflex[v_idx] = true
+        reflex_ids.push(vid)
+    }
 }
 
 /// Triangulates a simple 2D UV polygon with zero or more interior hole loops using
@@ -843,25 +874,66 @@ pub fn triangulate_uv_polygon(
     let bb_span = std.f64.max(1.0, std.f64.max(bb_max_x - bb_min_x, bb_max_y - bb_min_y))
     let near_zero_area = 1e-8 * bb_span * bb_span
 
+    // Initialize reflex/duplicate blocker set (exact conservative filter for ear checks).
+    let np = points.len()
+    let seen_count: Vec<u32> = Vec.with_capacity(np)
+    let in_reflex: Vec<bool> = Vec.with_capacity(np)
+    for _ in 0..np {
+        seen_count.push(0u32)
+        in_reflex.push(false)
+    }
+    for vid in ring {
+        seen_count[vid.to_u64()] += 1u32
+    }
+    let reflex_ids: Vec<u32> = []
+    for pos in 0..ring.len() {
+        let vid = ring[pos]
+        let vi = vid.to_u64()
+        if seen_count[vi] > 1u32 && !in_reflex[vi] {
+            in_reflex[vi] = true
+            reflex_ids.push(vid)
+        } else {
+            mark_reflex_if_needed(ring.view_of(), pos, points.view_of(), mut in_reflex, mut reflex_ids)
+        }
+    }
+
+    let scan_cursor: u64 = 0
     while ring.len() > 3 {
         let n = ring.len()
         let found_ear = false
         let best_pos: u64 = 0
         let best_q = -1.0
 
-        for pos in 0..n {
-            let (ok, q) = is_valid_ear(ring.view_of(), pos, points.view_of(), false)
-            if ok && (!found_ear || q > best_q) {
-                found_ear = true
-                best_pos = pos
-                best_q = q
+        // For small rings (<= 48), pick the globally best-conditioned ear.
+        // For large rings (> 48), rotate round-robin and take the first valid ear
+        // so complexity drops from O(N^3) to O(N * |reflex|).
+        if n <= 48 {
+            for pos in 0..n {
+                let (ok, q) = is_valid_ear_with_reflex(ring.view_of(), pos, points.view_of(), reflex_ids.view_of(), false)
+                if ok && (!found_ear || q > best_q) {
+                    found_ear = true
+                    best_pos = pos
+                    best_q = q
+                }
+            }
+        } else {
+            let start = scan_cursor % n
+            for step in 0..n {
+                let pos = (start + step) % n
+                let (ok, q) = is_valid_ear_with_reflex(ring.view_of(), pos, points.view_of(), reflex_ids.view_of(), false)
+                if ok {
+                    found_ear = true
+                    best_pos = pos
+                    best_q = q
+                    break
+                }
             }
         }
 
         // Graceful collinear-ear fallback so sliver boundary spans never stall.
         if !found_ear {
             for pos in 0..n {
-                let (ok, q) = is_valid_ear(ring.view_of(), pos, points.view_of(), true)
+                let (ok, q) = is_valid_ear_with_reflex(ring.view_of(), pos, points.view_of(), reflex_ids.view_of(), true)
                 if ok {
                     found_ear = true
                     best_pos = pos
@@ -976,7 +1048,15 @@ pub fn triangulate_uv_polygon(
                 triangles.push(UvTri { i0: ia, i1: ib, i2: ic })
             }
         }
-        ring = remove_at_u32(ring.view_of(), best_pos)
+        remove_at_u32_in_place(mut ring, best_pos)
+        let rem_n = ring.len()
+        if rem_n >= 3 {
+            let new_next = best_pos % rem_n
+            let new_prev = if new_next == 0 { rem_n - 1 } else { new_next - 1 }
+            mark_reflex_if_needed(ring.view_of(), new_prev, points.view_of(), mut in_reflex, mut reflex_ids)
+            mark_reflex_if_needed(ring.view_of(), new_next, points.view_of(), mut in_reflex, mut reflex_ids)
+            scan_cursor = new_next
+        }
     }
 
     if ring.len() == 3 {
