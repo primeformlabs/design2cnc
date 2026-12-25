@@ -665,10 +665,24 @@ priv fn resolve_material(
     }
 }
 
-priv fn resolve_controller(req_ctrl: str, is_lathe: bool) -> str {
+priv fn resolve_controller(req_ctrl: str, target_process: str) -> str {
     let c = req_ctrl.trim()
     let c_lo = ascii_lower(c)
-    if is_lathe {
+    if target_process == "mill_turn" {
+        let is_mt_ctrl = c_lo.contains("mazak")
+            || c_lo.contains("integrex")
+            || c_lo.contains("mill_turn")
+            || c_lo.contains("millturn")
+            || c_lo.contains("turn_mill")
+            || c_lo.contains("turnmill")
+            || c_lo.contains("multus")
+            || c_lo.contains("ctx")
+        if c.is_empty() || !is_mt_ctrl {
+            "mazak_integrex_i200st"
+        } else {
+            c.clone()
+        }
+    } else if target_process == "lathe" {
         let has_turn = c_lo.contains("turn") || c_lo.contains("lathe")
         let is_mill_ctrl = !has_turn && (
             c_lo.contains("m80")
@@ -726,6 +740,9 @@ priv fn select_target_process(
         ascii_lower(req.process_override.trim())
     } else {
         ascii_lower(req.process.trim())
+    }
+    if raw == "mill_turn" || raw == "turn_mill" || raw == "millturn" || raw == "turnmill" {
+        return "mill_turn"
     }
     if raw == "lathe" || raw == "turning" || raw == "cnc_turning" {
         return "lathe"
@@ -1139,9 +1156,11 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
         confidence: rep.confidence,
     }
     let target_process = select_target_process(req, rep.family)
+    let is_mill_turn = target_process == "mill_turn"
     let is_lathe = target_process == "lathe"
-    let (mat_family, mat_label) = resolve_material(req.material_family, req.material_grade, is_lathe)
-    let controller = resolve_controller(req.controller, is_lathe)
+    let is_turn_family = is_lathe || is_mill_turn
+    let (mat_family, mat_label) = resolve_material(req.material_family, req.material_grade, is_turn_family)
+    let controller = resolve_controller(req.controller, target_process)
 
     // Watertight preview mesh summary via `d2cnc_tess_core`
     let bbox = model.tier0.bbox
@@ -1191,7 +1210,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             errors: [],
             cad_mesh: preview_mesh_opt,
         })
-    } else if is_lathe {
+    } else if is_turn_family {
         let has_custom_tools = !req.tools.is_empty()
         let lathe_max_rpm = resolve_lathe_max_rpm(controller, req.machine_profile)
         let eff_radial_allow = if req.stock_allowance_mm > 0.0 { req.stock_allowance_mm } else { 1.0 }
@@ -1249,13 +1268,15 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
         for w in l_plan.warnings {
             warnings.push(w.clone())
         }
-        for hr in l_plan.handoff_reasons {
-            warnings.push("turn_mill_handoff: ${hr}")
+        if !is_mill_turn {
+            for hr in l_plan.handoff_reasons {
+                warnings.push("turn_mill_handoff: ${hr}")
+            }
         }
         if l_plan.verdict == .Blocked {
             std.json.encode(StepToNcResponse {
                 ok: false,
-                process_family: "lathe",
+                process_family: target_process,
                 part_name: part_name.clone(),
                 material: mat_label,
                 controller,
@@ -1269,7 +1290,9 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
                 cad_mesh: cad_mesh_opt,
             })
         } else {
-            let cnc = if has_custom_tools {
+            let cnc = if is_mill_turn {
+                d2cnc_clearnc.mill_turn_dsl.render_mill_turn_clearnc(l_plan, model, mat_label, controller)
+            } else if has_custom_tools {
                 let crib_l_render = build_custom_lathe_crib(
                     req.tools.view_of(),
                     d2cnc_toolcat.cribs.default_lathe_turret_crib(),
@@ -1280,7 +1303,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             }
             std.json.encode(StepToNcResponse {
                 ok: true,
-                process_family: "lathe",
+                process_family: target_process,
                 part_name: part_name.clone(),
                 material: mat_label,
                 controller,

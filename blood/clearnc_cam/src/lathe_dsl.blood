@@ -246,7 +246,7 @@ priv fn emit_monotonic_od_profile(
     is_op2: bool,
     fallback_dia: f64,
     fallback_len: f64,
-) -> (str, f64) {
+) -> (str, f64, f64) {
     let pts_z: Vec<f64> = []
     let pts_d: Vec<f64> = []
     let max_d: f64 = -1.0
@@ -291,7 +291,7 @@ priv fn emit_monotonic_od_profile(
         out.push("  line  dia ${fmt_num(fallback_dia)}mm, z 0mm\n")
         out.push("  line  dia ${fmt_num(fallback_dia)}mm, z ${fmt_num(-std.f64.max(fallback_len, 1.0))}mm\n")
         out.push("}\n")
-        return (out, -std.f64.max(fallback_len, 1.0))
+        return (out, -std.f64.max(fallback_len, 1.0), fallback_dia)
     }
 
     // Ensure profile ends with a small flat shoulder at max OD for clean runout
@@ -313,19 +313,60 @@ priv fn emit_monotonic_od_profile(
         out.push("  line  dia ${fmt_num(last_d)}mm, z ${fmt_num(last_z)}mm\n")
     }
     out.push("}\n")
-    (out, last_z)
+    (out, last_z, std.f64.max(max_d, 0.0))
+}
+
+/// Returns the interpolated OD diameter of the part at axial coordinate `z`
+/// (falling back to `fallback_dia` outside the segment span).
+priv fn od_dia_at_z(
+    od_segs: [d2cnc_lathe_cam.types.MeridianSegment],
+    z: f64,
+    fallback_dia: f64,
+) -> f64 {
+    let best_d = fallback_dia
+    let best_dist: f64 = std.f64.INFINITY
+    for s in od_segs {
+        if s.is_groove {
+            continue
+        }
+        let zlo = std.f64.min(s.z0_mm, s.z1_mm)
+        let zhi = std.f64.max(s.z0_mm, s.z1_mm)
+        let d0 = std.f64.max(s.r0_mm * 2.0, 0.0)
+        let d1 = std.f64.max(s.r1_mm * 2.0, 0.0)
+        if z >= zlo - 0.05 && z <= zhi + 0.05 {
+            let span = (s.z1_mm - s.z0_mm).abs()
+            let d_interp = if span > 1.0e-5 {
+                let t = std.f64.clamp((z - s.z0_mm) / (s.z1_mm - s.z0_mm), 0.0, 1.0)
+                d0 + (d1 - d0) * t
+            } else {
+                std.f64.min(d0, d1)
+            }
+            if d_interp < best_d || best_dist > 0.0 {
+                best_d = d_interp
+                best_dist = 0.0
+            }
+        } else if best_dist > 0.0 {
+            let dist = if z < zlo { zlo - z } else { z - zhi }
+            if dist < best_dist {
+                best_dist = dist
+                best_d = if (z - s.z0_mm).abs() <= (z - s.z1_mm).abs() { d0 } else { d1 }
+            }
+        }
+    }
+    best_d
 }
 
 /// Emits a monotonic non-increasing ID boring profile, bridging across recessed
-/// `is_groove` segments, clamping against `max_safe_id_dia`, and stopping before
+/// `is_groove` segments, clamping against local OD wall thickness, and stopping before
 /// expanding back-angles or overly steep cones that would cause back-edge clash.
 priv fn emit_monotonic_id_profile(
     name: str,
     segs: [d2cnc_lathe_cam.types.MeridianSegment],
+    od_segs: [d2cnc_lathe_cam.types.MeridianSegment],
     fallback_dia: f64,
     fallback_len: f64,
     max_safe_id_dia: f64,
-) -> str {
+) -> (str, bool) {
     let raw_z: Vec<f64> = []
     let raw_d: Vec<f64> = []
     let min_d: f64 = std.f64.INFINITY
@@ -339,7 +380,9 @@ priv fn emit_monotonic_id_profile(
         let z1 = s.z1_mm
         let d1 = std.f64.max(s.r1_mm * 2.0, 0.0)
 
-        if d0 >= max_safe_id_dia || d1 >= max_safe_id_dia {
+        let cap0 = std.f64.min(max_safe_id_dia, od_dia_at_z(od_segs, z0, max_safe_id_dia) - 1.0)
+        let cap1 = std.f64.min(max_safe_id_dia, od_dia_at_z(od_segs, z1, max_safe_id_dia) - 1.0)
+        if d0 >= cap0 || d1 >= cap1 || cap0 <= 1.0 || cap1 <= 1.0 {
             if raw_z.is_empty() {
                 continue
             } else {
@@ -351,8 +394,8 @@ priv fn emit_monotonic_id_profile(
         }
         let dz = (z0 - z1).abs()
         let dr = (d0 - d1) * 0.5
-        if dz > 0.05 && dr > 0.5 && (dr / dz) > 1.2 {
-            // Steep inward conical drop risks insert back-edge clash (CNC-L15).
+        if dz > 0.05 && dr > 0.5 && (dr / dz) > 0.40 {
+            // Steep inward conical drop risks VBMT insert back-edge clash (CNC-L15).
             if raw_z.is_empty() {
                 continue
             } else {
@@ -379,20 +422,18 @@ priv fn emit_monotonic_id_profile(
         }
     }
 
-    let safe_fb = std.f64.min(fallback_dia, std.f64.max(max_safe_id_dia - 0.1, 1.0))
-    let out = "profile ${name} (side: id) {\n"
-    if raw_z.is_empty() {
-        out.push("  start dia ${fmt_num(safe_fb)}mm, z 0mm\n")
-        out.push("  line  dia ${fmt_num(safe_fb)}mm, z ${fmt_num(-std.f64.max(fallback_len, 1.0))}mm\n")
-        out.push("}\n")
-        return out
+    let _ = fallback_dia
+    let _ = fallback_len
+    if raw_z.len() < 2 {
+        return ("", false)
     }
+    let out = "profile ${name} (side: id) {\n"
     out.push("  start dia ${fmt_num(raw_d[0])}mm, z ${fmt_num(raw_z[0])}mm\n")
     for i in 1..raw_z.len() {
         out.push("  line  dia ${fmt_num(raw_d[i])}mm, z ${fmt_num(raw_z[i])}mm\n")
     }
     out.push("}\n")
-    out
+    (out, true)
 }
 
 /// Renders a complete `LathePlan` into deterministic, valid ClearNC v1 (`lathe`) source
@@ -415,6 +456,81 @@ pub fn render_lathe_clearnc_with_crib(
         if !plan.setups.is_empty() { plan.setups[0].workholding.stickout_mm } else { 0.0 },
         part_len + plan.stock.face_allowance_mm + po_w + 6.0,
     )
+    let min_id_val = match plan.meridian.min_id_mm {
+        .Some(d) => std.f64.max(d, 4.0)
+        .None => std.f64.max(bar_dia * 0.3, 6.0)
+    }
+    let min_front_od: f64 = if !plan.meridian.od_segments.is_empty() {
+        std.f64.max(plan.meridian.od_segments[0].r0_mm * 2.0, 4.0)
+    } else {
+        std.f64.max(plan.meridian.max_od_mm, 8.0)
+    }
+
+    // Precompute monotonic OD (Op 1 + optional flipped Op 2) and ID meridian profiles
+    let (od_main_block, _op1_end_z, od_max_dia) = emit_monotonic_od_profile(
+        "od_main",
+        plan.meridian.od_segments.view_of(),
+        part_len,
+        false,
+        std.f64.max(plan.meridian.max_od_mm, 1.0),
+        part_len,
+    )
+
+    let has_op2 = plan.setups.len() > 1
+    let op2_block = ""
+    let op2_min_cut_z: f64 = -4.0
+    if has_op2 {
+        let (od_op2_block, end2_z, _op2_max_dia) = emit_monotonic_od_profile(
+            "od_op2",
+            plan.meridian.od_segments.view_of(),
+            part_len,
+            true,
+            std.f64.max(plan.meridian.max_od_mm, 1.0),
+            part_len,
+        )
+        op2_block = od_op2_block
+        op2_min_cut_z = end2_z
+    }
+
+    let has_id_ops = false
+    for st in plan.setups {
+        for op in st.ops {
+            if op.kind == .IdRough || op.kind == .IdFinish {
+                has_id_ops = true
+            }
+        }
+    }
+    let id_bore_block = ""
+    let has_valid_id = false
+    if !plan.meridian.id_segments.is_empty() || has_id_ops {
+        let bore_len = std.f64.max(plan.meridian.axial_bore_depth_mm, 5.0)
+        let max_safe_id_dia = std.f64.min(bar_dia - 1.0, std.f64.max(od_max_dia - 1.0, 2.0))
+        let (ib_block, ib_valid) = emit_monotonic_id_profile(
+            "id_bore",
+            plan.meridian.id_segments.view_of(),
+            plan.meridian.od_segments.view_of(),
+            min_id_val,
+            bore_len,
+            max_safe_id_dia,
+        )
+        id_bore_block = ib_block
+        has_valid_id = ib_valid
+    }
+
+    // Compute deepest ID bore axial extent so pilot drill reaches the bottom of id_bore (CNC-L04 / CNC-SIM03)
+    let max_id_end_z: f64 = 0.0
+    if has_valid_id {
+        for s in plan.meridian.id_segments {
+            if s.is_groove {
+                continue
+            }
+            let end_z = std.f64.max(s.z0_mm.abs(), s.z1_mm.abs())
+            if end_z > max_id_end_z {
+                max_id_end_z = end_z
+            }
+        }
+        max_id_end_z = std.f64.min(max_id_end_z, part_len + 3.0)
+    }
 
     // 1. Deduplicate turret tools into deterministic T1..TN identifiers with unique stations
     let tool_keys: Vec<str> = []
@@ -427,13 +543,26 @@ pub fn render_lathe_clearnc_with_crib(
 
     for st in plan.setups {
         for op in st.ops {
+            if !has_valid_id && (op.kind == .IdRough || op.kind == .IdFinish) {
+                continue
+            }
             if op.kind == .IdDrill {
                 let d_p = std.f64.max(op.start_dia_mm, op.end_dia_mm)
                 if d_p > pilot_drill_dia {
                     pilot_drill_dia = d_p
                 }
             }
-            let depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 5.0)
+            let base_depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 5.0)
+            let drill_tip_margin = if op.kind == .IdDrill {
+                std.f64.max(std.f64.max(op.start_dia_mm, op.end_dia_mm) * 0.4 + 4.0, 8.0)
+            } else {
+                8.0
+            }
+            let depth = if op.kind == .IdDrill || op.kind == .IdRough || op.kind == .IdFinish {
+                std.f64.max(base_depth, max_id_end_z + drill_tip_margin)
+            } else {
+                base_depth
+            }
             match find_str_index(tool_keys.view_of(), op.tool_id) {
                 .Some(idx) => {
                     if depth > tool_depths[idx] {
@@ -484,16 +613,6 @@ pub fn render_lathe_clearnc_with_crib(
     out.push("  stick_out: ${fmt_num(stickout)}mm\n")
     out.push("}\n")
 
-    let min_id_val = match plan.meridian.min_id_mm {
-        .Some(d) => std.f64.max(d, 4.0)
-        .None => std.f64.max(bar_dia * 0.3, 6.0)
-    }
-    let min_front_od: f64 = if !plan.meridian.od_segments.is_empty() {
-        std.f64.max(plan.meridian.od_segments[0].r0_mm * 2.0, 4.0)
-    } else {
-        std.f64.max(plan.meridian.max_od_mm, 8.0)
-    }
-
     if !tool_keys.is_empty() {
         out.push("\ntools {\n")
         for i in 0..tool_keys.len() {
@@ -517,53 +636,18 @@ pub fn render_lathe_clearnc_with_crib(
         out.push("}\n")
     }
 
-    // 3. Emit monotonic OD (Op 1 + optional flipped Op 2) and ID meridian profiles
-    let (od_main_block, _op1_end_z) = emit_monotonic_od_profile(
-        "od_main",
-        plan.meridian.od_segments.view_of(),
-        part_len,
-        false,
-        std.f64.max(plan.meridian.max_od_mm, 1.0),
-        part_len,
-    )
+    // 3. Emit precomputed monotonic OD (Op 1 + optional flipped Op 2) and valid ID meridian profiles
     out.push("\n")
     out.push(od_main_block)
 
-    let has_op2 = plan.setups.len() > 1
-    let op2_min_cut_z: f64 = -4.0
     if has_op2 {
-        let (od_op2_block, end2_z) = emit_monotonic_od_profile(
-            "od_op2",
-            plan.meridian.od_segments.view_of(),
-            part_len,
-            true,
-            std.f64.max(plan.meridian.max_od_mm, 1.0),
-            part_len,
-        )
-        op2_min_cut_z = end2_z
         out.push("\n")
-        out.push(od_op2_block)
+        out.push(op2_block)
     }
 
-    let has_id_ops = false
-    for st in plan.setups {
-        for op in st.ops {
-            if op.kind == .IdRough || op.kind == .IdFinish {
-                has_id_ops = true
-            }
-        }
-    }
-    if !plan.meridian.id_segments.is_empty() || has_id_ops {
-        let bore_len = std.f64.max(plan.meridian.axial_bore_depth_mm, 5.0)
-        let max_safe_id_dia = std.f64.min(bar_dia - 1.0, std.f64.max(plan.meridian.max_od_mm - 0.4, 2.0))
+    if has_valid_id {
         out.push("\n")
-        out.push(emit_monotonic_id_profile(
-            "id_bore",
-            plan.meridian.id_segments.view_of(),
-            min_id_val,
-            bore_len,
-            max_safe_id_dia,
-        ))
+        out.push(id_bore_block)
     }
 
     // 4. Emit ordered chucking setups (G54, optional G55 soft-jaw flip)
@@ -608,6 +692,15 @@ pub fn render_lathe_clearnc_with_crib(
         }
         let tailstock_engaged = false
 
+        let ovh_len = jaw_face_z.abs()
+        let live_dia = std.f64.max(std.f64.min(bar_dia, plan.meridian.max_od_mm), 4.0)
+        let eff_ld = ovh_len / std.f64.max(std.f64.min(live_dia, min_front_od), 4.0)
+        let use_steady_rest = (
+            (!wh.use_tailstock && (eff_ld > 2.8 || (ovh_len > 100.0 && ovh_len / live_dia > 2.2)))
+            || eff_ld > 5.0
+            || (is_flip && (ovh_len / live_dia > 2.5 || eff_ld > 3.0))
+        )
+
         out.push("\nsetup \"${setup_title}\" {\n")
         out.push("  workholding {\n")
         if is_flip {
@@ -620,6 +713,9 @@ pub fn render_lathe_clearnc_with_crib(
             out.push("    chuck:      hard_3jaw\n")
             out.push("    grip_len:   ${fmt_num(grip_len)}mm\n")
             out.push("    jaw_face_z: ${fmt_num(jaw_face_z)}mm\n")
+        }
+        if use_steady_rest {
+            out.push("    steady_rest: true\n")
         }
         out.push("  }\n\n")
 
@@ -636,6 +732,9 @@ pub fn render_lathe_clearnc_with_crib(
 
         for oi in 0..st.ops.len() {
             let op = st.ops[oi]
+            if !has_valid_id && (op.kind == .IdRough || op.kind == .IdFinish) {
+                continue
+            }
             let t_name = match find_str_index(tool_keys.view_of(), op.tool_id) {
                 .Some(idx) => tool_names[idx].clone()
                 .None => "T1"
@@ -700,7 +799,13 @@ pub fn render_lathe_clearnc_with_crib(
                 }
                 .IdDrill => {
                     let raw_depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 2.0)
+                    let tip_allow = std.f64.min(std.f64.max(std.f64.max(op.start_dia_mm, op.end_dia_mm) * 0.32, 2.0), 4.5)
                     let drill_depth = if raw_depth >= part_len - 0.5 { raw_depth + 3.0 } else { raw_depth }
+                    drill_depth = std.f64.max(drill_depth, max_id_end_z + tip_allow)
+                    let max_jaw_safe = std.f64.max(jaw_face_z.abs() - 2.5, 2.0)
+                    if drill_depth > max_jaw_safe {
+                        drill_depth = max_jaw_safe
+                    }
                     let drill_rpm = d2cnc_milling_math.cutting_data.spindle_rpm(vc, std.f64.max(op.start_dia_mm, 2.0))
                     let eff_rpm = std.f64.min(
                         if drill_rpm > op.max_rpm { op.max_rpm } else { drill_rpm },
