@@ -1,0 +1,554 @@
+/// Pure-Blood 3-axis CNC milling plan -> ClearNC v1 DSL translator (`caps: []`).
+/// Emits deterministic, human-readable, ClearNC v1-validated `mill_3axis` `.cnc` programs
+/// with deduplicated crib tool definitions, 2D polygon contours, G54/G55 flip setups,
+/// and exact feeds, speeds, step-downs, step-overs, and Z ranges.
+namespace d2cnc_clearnc.milling_dsl
+
+priv fn fmt_num(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.0005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 1000.0 + 0.5).floor().to_u64()
+    if scaled == 0 {
+        return "0"
+    }
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0 {
+        return s
+    }
+    let d1 = frac / 100
+    let d2 = (frac / 10) % 10
+    let d3 = frac % 10
+    if d3 != 0 {
+        "${s}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${s}.${d1}${d2}"
+    } else {
+        "${s}.${d1}"
+    }
+}
+
+priv fn fmt_int_num(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.5 { 0.0 } else { v }
+    let rounded = clean.abs().round().to_u64()
+    if clean < 0.0 && rounded > 0 { "-${rounded}" } else { "${rounded}" }
+}
+
+priv fn escape_cnc_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' {
+            out.push("\\\\")
+        } else if ch == '"' {
+            out.push("\\\"")
+        } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(" ")
+        } else {
+            let b = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(ch)
+            let piece = try { b.to_str()? } catch { std.Malformed { .. } => "_" }
+            out.push(piece)
+        }
+    }
+    out
+}
+
+priv fn lookup_crib_tool(
+    crib: d2cnc_toolcat.cribs.ShopCrib,
+    tool_id: str,
+) -> Option<d2cnc_toolcat.cribs.CribSlot> {
+    for sl in crib.slots {
+        if sl.spec.id == tool_id {
+            return .Some(sl.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_tool_name(keys: [str], names: [str], key: str) -> Option<str> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(names[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn infer_tool_decl(
+    dsl_name: str,
+    pocket: u32,
+    op_kind: d2cnc_milling_cam.types.MillingOpKind,
+    dia_mm: f64,
+    max_cut_depth: f64,
+    slot_opt: Option<d2cnc_toolcat.cribs.CribSlot>,
+) -> str {
+    let safe_dia = std.f64.max(dia_mm, 0.5)
+    let min_reach = std.f64.max(max_cut_depth + 4.0, safe_dia * 2.0)
+    if slot_opt is .Some(sl) {
+        let sp = sl.spec
+        let fl = std.f64.max(sp.flute_length_mm, max_cut_depth + 1.0)
+        let rc = std.f64.max(d2cnc_toolcat.families.effective_reach_mm(sp), min_reach)
+        let flutes: u32 = if sp.flutes > 0u8 { sp.flutes.to_u32() } else { 3u32 }
+        match sp.family {
+            .FaceMill => {
+                let fm_fl = if sp.flutes > 0u8 { sp.flutes.to_u32() } else { 5u32 }
+                return "  tool ${dsl_name} { pocket: ${sl.station}, type: face_mill, dia: ${fmt_num(sp.diameter_mm)}mm, flutes: ${fm_fl}, reach: ${fmt_num(rc)}mm, max_step_over: 75% }\n"
+            }
+            .SpotDrill => {
+                let ang = if sp.point_angle_deg >= 60.0 && sp.point_angle_deg <= 150.0 { sp.point_angle_deg } else { 90.0 }
+                return "  tool ${dsl_name} { pocket: ${sl.station}, type: spot_drill, dia: ${fmt_num(sp.diameter_mm)}mm, angle: ${fmt_num(ang)}deg, reach: ${fmt_num(rc)}mm }\n"
+            }
+            .TwistDrill | .DeepHoleDrill | .UDrill => {
+                let md = std.f64.max(sp.flute_length_mm, max_cut_depth + 4.0)
+                return "  tool ${dsl_name} { pocket: ${sl.station}, type: twist_drill, dia: ${fmt_num(sp.diameter_mm)}mm, max_depth: ${fmt_num(md)}mm }\n"
+            }
+            .ChamferMill => {
+                let ang = if sp.point_angle_deg >= 45.0 && sp.point_angle_deg <= 140.0 { sp.point_angle_deg } else { 90.0 }
+                let tip_r = std.f64.max(sp.tip_diameter_mm * 0.5, 0.2)
+                return "  tool ${dsl_name} { pocket: ${sl.station}, type: chamfer_mill, dia: ${fmt_num(sp.diameter_mm)}mm, angle: ${fmt_num(ang)}deg, tip_rad: ${fmt_num(tip_r)}mm, reach: ${fmt_num(rc)}mm }\n"
+            }
+            _ => {
+                let cc = if sp.center_cutting { "true" } else { "true" }
+                return "  tool ${dsl_name} { pocket: ${sl.station}, type: flat_end_mill, dia: ${fmt_num(sp.diameter_mm)}mm, flutes: ${flutes}, flute_len: ${fmt_num(fl)}mm, reach: ${fmt_num(rc)}mm, center_cutting: ${cc}, comp_mode: cam }\n"
+            }
+        }
+    }
+    match op_kind {
+        .FaceMill => "  tool ${dsl_name} { pocket: ${pocket}, type: face_mill, dia: ${fmt_num(safe_dia)}mm, flutes: 5, reach: ${fmt_num(std.f64.max(min_reach, 35.0))}mm, max_step_over: 75% }\n"
+        .SpotDrill => "  tool ${dsl_name} { pocket: ${pocket}, type: spot_drill, dia: ${fmt_num(safe_dia)}mm, angle: 90deg, reach: ${fmt_num(std.f64.max(min_reach, 30.0))}mm }\n"
+        .Drill | .PeckDrill => "  tool ${dsl_name} { pocket: ${pocket}, type: twist_drill, dia: ${fmt_num(safe_dia)}mm, max_depth: ${fmt_num(std.f64.max(max_cut_depth + 4.0, 30.0))}mm }\n"
+        .Chamfer => "  tool ${dsl_name} { pocket: ${pocket}, type: chamfer_mill, dia: ${fmt_num(safe_dia)}mm, angle: 90deg, tip_rad: 0.2mm, reach: ${fmt_num(std.f64.max(min_reach, 25.0))}mm }\n"
+        _ => "  tool ${dsl_name} { pocket: ${pocket}, type: flat_end_mill, dia: ${fmt_num(safe_dia)}mm, flutes: 3, flute_len: ${fmt_num(std.f64.max(max_cut_depth + 4.0, 25.0))}mm, reach: ${fmt_num(std.f64.max(min_reach, 35.0))}mm, center_cutting: true, comp_mode: cam }\n"
+    }
+}
+
+priv fn contour_signature(c: d2cnc_milling_cam.types.Contour2D) -> str {
+    let sig = if c.closed { "C:" } else { "O:" }
+    for i in 0..c.points.len() {
+        if i > 0 { sig.push(";") }
+        sig.push("${fmt_num(c.points[i].x)},${fmt_num(c.points[i].y)}")
+    }
+    sig
+}
+
+priv fn render_polygon_points(pts: [d2cnc_brep_core.geom.Pt2]) -> str {
+    let out = "["
+    for i in 0..pts.len() {
+        if i > 0 { out.push(", ") }
+        out.push("(${fmt_num(pts[i].x)}mm, ${fmt_num(pts[i].y)}mm)")
+    }
+    out.push("]")
+    out
+}
+
+priv fn find_str_index(list: [str], target: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn step_over_pct(stepover_mm: f64, tool_dia_mm: f64) -> f64 {
+    if tool_dia_mm <= 1e-6 || stepover_mm <= 1e-6 {
+        return 50.0
+    }
+    std.f64.clamp((stepover_mm / tool_dia_mm) * 100.0, 5.0, 85.0)
+}
+
+/// Renders a complete `MillingPlan` into deterministic, valid ClearNC v1 (`mill_3axis`) source.
+pub fn render_milling_clearnc(
+    plan: d2cnc_milling_cam.types.MillingPlan,
+    material_name: str,
+    controller_id: str,
+) -> str {
+    let part_label = if plan.part_name.trim().is_empty() { "part" } else { plan.part_name.trim() }
+    let mat_label = if material_name.trim().is_empty() { "6061-T6" } else { material_name.trim() }
+    let ctrl_label = if controller_id.trim().is_empty() { "mitsubishi_m80" } else { controller_id.trim() }
+
+    let crib_default = d2cnc_toolcat.cribs.default_vmc_24_crib()
+    let crib_m80 = d2cnc_toolcat.cribs.m80_physical_shop_crib()
+
+    // 1. Deduplicate tools across all setups into deterministic T1..TN identifiers
+    let tool_keys: Vec<str> = []
+    let tool_names: Vec<str> = []
+    let tool_decls: Vec<str> = []
+    let tool_max_depths: Vec<f64> = []
+    let tool_first_kind: Vec<d2cnc_milling_cam.types.MillingOpKind> = []
+    let tool_dias: Vec<f64> = []
+
+    for st in plan.setups {
+        for op in st.ops {
+            let depth = std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), 0.5)
+            match find_str_index(tool_keys.view_of(), op.tool_id) {
+                .Some(idx) => {
+                    if depth > tool_max_depths[idx] {
+                        tool_max_depths[idx] = depth
+                    }
+                }
+                .None => {
+                    let t_num = tool_keys.len() + 1
+                    tool_keys.push(op.tool_id.clone())
+                    tool_names.push("T${t_num}")
+                    tool_max_depths.push(depth)
+                    tool_first_kind.push(op.kind)
+                    tool_dias.push(op.tool_diameter_mm)
+                }
+            }
+        }
+    }
+
+    for i in 0..tool_keys.len() {
+        let slot_opt: Option<d2cnc_toolcat.cribs.CribSlot> = match lookup_crib_tool(crib_default, tool_keys[i]) {
+            .Some(sl) => .Some(sl)
+            .None => lookup_crib_tool(crib_m80, tool_keys[i])
+        }
+        let decl = infer_tool_decl(
+            tool_names[i],
+            (i + 1).to_u32(),
+            tool_first_kind[i],
+            tool_dias[i],
+            tool_max_depths[i],
+            slot_opt,
+        )
+        tool_decls.push(decl)
+    }
+
+    // 2. Deduplicate 2D contours across all setups (only for ops that reference contours)
+    let contour_sigs: Vec<str> = []
+    let contour_names: Vec<str> = []
+    let contour_decls: Vec<str> = []
+
+    let stock_hx = std.f64.max(plan.stock.dx_mm * 0.5, 1.0)
+    let stock_hy = std.f64.max(plan.stock.dy_mm * 0.5, 1.0)
+
+    for st in plan.setups {
+        for op in st.ops {
+            let needs_contour = match op.kind {
+                .LevelRough | .PocketRough | .PocketFinish | .OuterProfile | .SlotMill | .Chamfer => true
+                _ => false
+            }
+            if !needs_contour { continue }
+            for ci in 0..op.contours.len() {
+                let c = op.contours[ci]
+                if c.points.len() < 3 { continue }
+                let sig = contour_signature(c)
+                if find_str_index(contour_sigs.view_of(), sig).is_none() {
+                    let c_name = "c_${contour_sigs.len() + 1}"
+                    contour_sigs.push(sig)
+                    contour_names.push(c_name.clone())
+                    contour_decls.push(
+                        "contour ${c_name} {\n  polygon points: ${render_polygon_points(c.points.view_of())}\n}\n"
+                    )
+                }
+            }
+        }
+    }
+
+    // Ensure a fallback stock rectangle contour exists if any contour-based op had no contour points
+    let fallback_contour_name = "c_stock_outer"
+    let needs_fallback = false
+    for st in plan.setups {
+        for op in st.ops {
+            let needs_c = match op.kind {
+                .LevelRough | .PocketRough | .PocketFinish | .OuterProfile | .SlotMill | .Chamfer => true
+                _ => false
+            }
+            if needs_c && op.contours.is_empty() {
+                needs_fallback = true
+            }
+        }
+    }
+    if needs_fallback {
+        let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+            d2cnc_brep_core.geom.Pt2.new(-stock_hx, -stock_hy),
+            d2cnc_brep_core.geom.Pt2.new(stock_hx, -stock_hy),
+            d2cnc_brep_core.geom.Pt2.new(stock_hx, stock_hy),
+            d2cnc_brep_core.geom.Pt2.new(-stock_hx, stock_hy),
+        ]
+        contour_decls.push(
+            "contour ${fallback_contour_name} {\n  polygon points: ${render_polygon_points(rect_pts.view_of())}\n}\n"
+        )
+    }
+
+    // 3. Emit ClearNC v1 header, stock, tools, contours
+    let out = "clearnc v1\n"
+    out.push("// Generated by Design2CNC Blood (controller: ${escape_cnc_str(ctrl_label)})\n\n")
+    out.push("program \"${escape_cnc_str(part_label)}\" {\n")
+    out.push("  flavor:   mill_3axis\n")
+    out.push("  units:    metric\n")
+    out.push("  material: \"${escape_cnc_str(mat_label)}\"\n")
+    out.push("  author:   design2cnc_blood\n")
+    out.push("}\n\n")
+
+    let sx = std.f64.max(plan.stock.dx_mm, 1.0)
+    let sy = std.f64.max(plan.stock.dy_mm, 1.0)
+    let sz = std.f64.max(plan.stock.dz_mm, 1.0)
+    out.push("stock {\n")
+    out.push("  form: block\n")
+    out.push("  size: (${fmt_num(sx)}mm, ${fmt_num(sy)}mm, ${fmt_num(sz)}mm)\n")
+    out.push("}\n")
+
+    if !tool_decls.is_empty() {
+        out.push("\ntools {\n")
+        for d in tool_decls {
+            out.push(d)
+        }
+        out.push("}\n")
+    }
+
+    if !contour_decls.is_empty() {
+        out.push("\n")
+        for i in 0..contour_decls.len() {
+            out.push(contour_decls[i])
+            if i + 1 < contour_decls.len() {
+                out.push("\n")
+            }
+        }
+    }
+
+    // 4. Emit ordered setups (G54 +Z, optional G55 -Z flip)
+    let part_h = std.f64.max(sz - plan.stock.top_allowance_mm - plan.stock.bottom_grip_mm, 1.0)
+    for si in 0..plan.setups.len() {
+        let st = plan.setups[si]
+        let is_flip = st.access_dir.z < 0.0 || si > 0
+        let axis_tok = if is_flip { "-Z" } else { "+Z" }
+        let setup_title = if is_flip {
+            "Op ${si + 1} - Flipped (${st.datum_code})"
+        } else {
+            "Op ${si + 1} - Primary (${st.datum_code})"
+        }
+        let min_cut_z: f64 = 0.0
+        let min_drill_dia: f64 = 1000.0
+        let has_pocket_finish = false
+        for op in st.ops {
+            if op.z_bottom_mm < min_cut_z {
+                min_cut_z = op.z_bottom_mm
+            }
+            if op.kind == .PocketFinish {
+                has_pocket_finish = true
+            }
+            match op.kind {
+                .Drill | .PeckDrill | .HelicalBore => {
+                    if op.tool_diameter_mm > 0.0 && op.tool_diameter_mm < min_drill_dia {
+                        min_drill_dia = op.tool_diameter_mm
+                    }
+                }
+                _ => {}
+            }
+        }
+        let grip_z = std.f64.max(st.workholding.grip_height_mm, 3.0)
+        let jaw_top_z = -(std.f64.max(std.f64.max(part_h - grip_z * 0.5, grip_z), -min_cut_z + 1.0))
+        let retract_z = std.f64.max(st.workholding.z_clearance_mm + 12.0, 25.0)
+        let clearance_z = std.f64.max(std.f64.min(st.workholding.z_clearance_mm, 5.0), 2.0)
+
+        out.push("\nsetup \"${setup_title}\" (axis: ${axis_tok}) {\n")
+        out.push("  workholding {\n")
+        match st.workholding.kind {
+            .StrapClamps => {
+                out.push("    type:      strap_clamps\n")
+                out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
+            }
+            .SoftJaws => {
+                if is_flip {
+                    out.push("    type:       vise\n")
+                    out.push("    from_setup: 1\n")
+                    out.push("    flip:       \"180deg_about_x\"\n")
+                    out.push("    grip_z:     ${fmt_num(grip_z)}mm\n")
+                    out.push("    jaw_top_z:  ${fmt_num(jaw_top_z)}mm\n")
+                } else {
+                    out.push("    type:      vise\n")
+                    out.push("    grip_z:    ${fmt_num(grip_z)}mm\n")
+                    out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
+                }
+            }
+            .HardJaws => {
+                if is_flip {
+                    out.push("    type:       vise\n")
+                    out.push("    from_setup: 1\n")
+                    out.push("    flip:       \"180deg_about_x\"\n")
+                    out.push("    grip_z:     ${fmt_num(grip_z)}mm\n")
+                    out.push("    jaw_top_z:  ${fmt_num(jaw_top_z)}mm\n")
+                } else {
+                    out.push("    type:      vise\n")
+                    out.push("    grip_z:    ${fmt_num(grip_z)}mm\n")
+                    out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
+                }
+            }
+        }
+        out.push("  }\n\n")
+
+        out.push("  datum {\n")
+        out.push("    work_offset: \"${st.datum_code}\"\n")
+        out.push("    x_zero:      stock_center\n")
+        out.push("    y_zero:      stock_center\n")
+        out.push("    z_zero:      part_top\n")
+        out.push("  }\n\n")
+
+        out.push("  safety {\n")
+        out.push("    retract_z:     ${fmt_num(retract_z)}mm\n")
+        out.push("    clearance_z:   ${fmt_num(clearance_z)}mm\n")
+        out.push("    cut_direction: climb\n")
+        out.push("  }\n")
+
+        for oi in 0..st.ops.len() {
+            let op = st.ops[oi]
+            let t_name = match find_tool_name(tool_keys.view_of(), tool_names.view_of(), op.tool_id) {
+                .Some(n) => n
+                .None => "T1"
+            }
+            let z_top = op.z_top_mm
+            let z_bot = if op.z_bottom_mm < z_top { op.z_bottom_mm } else { z_top - 0.1 }
+            let depth = std.f64.max(z_top - z_bot, 0.1)
+            let sd = std.f64.clamp(std.f64.max(op.stepdown_mm, 0.1), 0.1, depth)
+            let so_pct = step_over_pct(op.stepover_mm, op.tool_diameter_mm)
+            let rpm_s = fmt_int_num(std.f64.max(op.rpm, 100.0))
+            let feed_s = fmt_int_num(std.f64.max(op.feed_mm_min, 10.0))
+
+            let primary_contour = fallback_contour_name.clone()
+            if !op.contours.is_empty() && op.contours[0].points.len() >= 3 {
+                let sig = contour_signature(op.contours[0])
+                if find_str_index(contour_sigs.view_of(), sig) is .Some(cidx) {
+                    primary_contour = contour_names[cidx].clone()
+                }
+            }
+
+            out.push("\n  step \"${escape_cnc_str(op.label)}\" {\n")
+            match op.kind {
+                .FaceMill => {
+                    out.push("    face_mill {\n")
+                    out.push("      tool:      ${t_name}\n")
+                    out.push("      from_z:    ${fmt_num(z_top)}mm\n")
+                    out.push("      to_z:      ${fmt_num(z_bot)}mm\n")
+                    out.push("      step_down: ${fmt_num(sd)}mm\n")
+                    out.push("      step_over: ${fmt_int_num(so_pct)}%\n")
+                    out.push("      speed:     ${rpm_s} rpm\n")
+                    out.push("      feed:      ${feed_s} mm/min\n")
+                    out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .LevelRough | .PocketRough | .SlotMill => {
+                    out.push("    pocket {\n")
+                    out.push("      tool:      ${t_name}\n")
+                    out.push("      boundary:  ${primary_contour}\n")
+                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                    out.push("      step_down: ${fmt_num(sd)}mm\n")
+                    out.push("      step_over: ${fmt_int_num(so_pct)}%\n")
+                    if op.kind == .PocketRough && has_pocket_finish {
+                        out.push("      leave_wall: 0.2mm\n")
+                    }
+                    out.push("      speed:     ${rpm_s} rpm\n")
+                    out.push("      feed:      ${feed_s} mm/min\n")
+                    out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .PocketFinish => {
+                    out.push("    profile_inside {\n")
+                    out.push("      tool:      ${t_name}\n")
+                    out.push("      contour:   ${primary_contour}\n")
+                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                    out.push("      step_down: ${fmt_num(sd)}mm\n")
+                    out.push("      comp_mode: cam\n")
+                    out.push("      speed:     ${rpm_s} rpm\n")
+                    out.push("      feed:      ${feed_s} mm/min\n")
+                    out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .OuterProfile => {
+                    out.push("    profile_outside {\n")
+                    out.push("      tool:      ${t_name}\n")
+                    out.push("      contour:   ${primary_contour}\n")
+                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                    out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                    out.push("      step_down: ${fmt_num(sd)}mm\n")
+                    out.push("      comp_mode: cam\n")
+                    out.push("      speed:     ${rpm_s} rpm\n")
+                    out.push("      feed:      ${feed_s} mm/min\n")
+                    out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .SpotDrill => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let spot_depth = if min_drill_dia < 500.0 {
+                        std.f64.min(depth, std.f64.max(min_drill_dia * 0.35, 0.4))
+                    } else {
+                        depth
+                    }
+                    out.push("    spot_drill {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      at:      ${pts_s}\n")
+                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    out.push("      depth:   ${fmt_num(spot_depth)}mm\n")
+                    out.push("      speed:   ${rpm_s} rpm\n")
+                    out.push("      feed:    ${feed_s} mm/min\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .Drill => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    out.push("    drill {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      at:      ${pts_s}\n")
+                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    out.push("      depth:   ${fmt_num(depth)}mm\n")
+                    out.push("      speed:   ${rpm_s} rpm\n")
+                    out.push("      feed:    ${feed_s} mm/min\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .PeckDrill | .HelicalBore => {
+                    let pts_s = if op.hole_centers.is_empty() {
+                        "[(0mm, 0mm)]"
+                    } else {
+                        render_polygon_points(op.hole_centers.view_of())
+                    }
+                    let peck = std.f64.clamp(op.stepdown_mm, 1.0, std.f64.max(op.tool_diameter_mm * 1.5, 2.0))
+                    out.push("    drill {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      at:      ${pts_s}\n")
+                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    out.push("      depth:   ${fmt_num(depth)}mm\n")
+                    out.push("      peck:    ${fmt_num(peck)}mm\n")
+                    out.push("      speed:   ${rpm_s} rpm\n")
+                    out.push("      feed:    ${feed_s} mm/min\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .Chamfer => {
+                    out.push("    chamfer {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      contour: ${primary_contour}\n")
+                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
+                    out.push("      width:   0.5mm\n")
+                    out.push("      speed:   ${rpm_s} rpm\n")
+                    out.push("      feed:    ${feed_s} mm/min\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+            }
+            out.push("  }\n")
+        }
+        out.push("}\n")
+    }
+
+    out
+}

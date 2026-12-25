@@ -1,0 +1,306 @@
+/// Synthetic unit tests and native disk STEP integration tests for `d2cnc_lathe_cam`.
+namespace d2cnc_lathe_cam.lathe_cam_tests
+
+priv fn approx(got: f64, want: f64, tol: f64) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn validate_closed(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn make_cyl_z(cx: f64, cy: f64, z0: f64, r: f64, h: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(cx, cy, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn bool_op(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+    op: d2cnc_brep_core.boolean3d.BooleanOp,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.boolean_3d(a, b, op, mut fuel) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn has_op_kind(
+    plan: d2cnc_lathe_cam.types.LathePlan,
+    kind: d2cnc_lathe_cam.types.LatheOpKind,
+) -> bool {
+    for st in plan.setups {
+        for op in st.ops {
+            if op.kind == kind {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn find_op_tool(
+    plan: d2cnc_lathe_cam.types.LathePlan,
+    kind: d2cnc_lathe_cam.types.LatheOpKind,
+) -> Option<str> {
+    for st in plan.setups {
+        for op in st.ops {
+            if op.kind == kind {
+                return .Some(op.tool_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_step_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            if path.starts_with("../") {
+                std.sys.Fs.read_text(path[3..path.len()].clone())?
+            } else {
+                std.sys.Fs.read_text(path)?
+            }
+        }
+        _ => ?
+    }
+}
+
+priv fn plan_step_file(
+    part_name: str,
+    path: str,
+    cfg: d2cnc_lathe_cam.types.LathePlanConfig,
+) -> Option<d2cnc_lathe_cam.types.LathePlan> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = read_step_text(path)?
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(plan) = d2cnc_lathe_cam.planner.plan_lathe_from_step(part_name, text, cfg, mut fuel) else {
+        assert false
+        return .None
+    }
+    .Some(plan)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Pure Unit Tests
+// ---------------------------------------------------------------------------
+
+test "synthetic_stepped_shaft_zero_radial_allowance_exact_bar" {
+    let s1 = make_cyl_z(0.0, 0.0, 0.0, 15.0, 30.0)
+    let s2 = make_cyl_z(0.0, 0.0, 28.0, 10.0, 22.0)
+    let shaft = bool_op(s1, s2, .Fuse)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m) = d2cnc_mfg_model.model.build_mfg_part_model(shaft, mut fuel) else {
+        assert false; return
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let cfg = d2cnc_lathe_cam.types.LathePlanConfig {
+        material: .Steel,
+        radial_allowance_mm: 0.0,
+        face_allowance_mm: 1.0,
+        max_spindle_rpm: 4000.0,
+        tailstock_ld_threshold: 3.5,
+    }
+    let .Ok(plan) = d2cnc_lathe_cam.planner.plan_lathe_from_model("synthetic_stepped_shaft", m, rep, cfg, mut fuel) else {
+        assert false; return
+    }
+
+    assert plan.verdict == .Manufacturable
+    assert approx(plan.meridian.max_od_mm, 30.0, 0.1)
+    assert approx(plan.meridian.part_length_mm, 50.0, 0.1)
+    assert approx(plan.stock.bar_diameter_mm, 30.0, 0.01)
+    assert !plan.meridian.has_back_steps
+    assert plan.setups.len() == 1
+    assert plan.setups[0].datum_code == "G54"
+    assert plan.total_cycle_seconds > 0.0
+    assert has_op_kind(plan, .Face)
+    assert has_op_kind(plan, .OdRough)
+    assert has_op_kind(plan, .OdFinish)
+    assert has_op_kind(plan, .PartOff)
+}
+
+test "synthetic_slender_shaft_enables_tailstock_and_center_drill" {
+    let shaft = make_cyl_z(0.0, 0.0, 0.0, 8.0, 80.0)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m) = d2cnc_mfg_model.model.build_mfg_part_model(shaft, mut fuel) else {
+        assert false; return
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let cfg = d2cnc_lathe_cam.types.LathePlanConfig.default_steel()
+    let .Ok(plan) = d2cnc_lathe_cam.planner.plan_lathe_from_model("slender_shaft", m, rep, cfg, mut fuel) else {
+        assert false; return
+    }
+    assert plan.verdict == .Manufacturable
+    assert plan.setups[0].workholding.ld_ratio > cfg.tailstock_ld_threshold
+    assert plan.setups[0].workholding.use_tailstock
+    assert has_op_kind(plan, .CenterDrill)
+    assert plan.total_cycle_seconds > 0.0
+}
+
+priv fn setup_has_op_kind(
+    st: d2cnc_lathe_cam.types.LatheSetup,
+    kind: d2cnc_lathe_cam.types.LatheOpKind,
+) -> bool {
+    for op in st.ops {
+        if op.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+test "synthetic_mid_flange_triggers_two_setup_soft_jaw_flip" {
+    let s1 = make_cyl_z(0.0, 0.0, 0.0, 10.0, 17.0)
+    let s2 = make_cyl_z(0.0, 0.0, 15.0, 18.0, 15.0)
+    let s3 = make_cyl_z(0.0, 0.0, 28.0, 10.0, 22.0)
+    let part = bool_op(bool_op(s1, s2, .Fuse), s3, .Fuse)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false; return
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let cfg = d2cnc_lathe_cam.types.LathePlanConfig.default_steel()
+    let .Ok(plan) = d2cnc_lathe_cam.planner.plan_lathe_from_model("mid_flange_shaft", m, rep, cfg, mut fuel) else {
+        assert false; return
+    }
+    assert plan.verdict == .Manufacturable
+    assert approx(plan.meridian.max_od_mm, 36.0, 0.1)
+    assert approx(plan.meridian.part_length_mm, 50.0, 0.1)
+    assert plan.meridian.has_back_steps
+    assert plan.setups.len() == 2
+    assert plan.setups[0].datum_code == "G54"
+    assert !plan.setups[0].flipped
+    assert plan.setups[1].datum_code == "G55"
+    assert plan.setups[1].flipped
+    assert plan.setups[1].workholding.soft_jaws
+    assert !has_op_kind(plan, .PartOff)
+    assert plan.total_cycle_seconds > 0.0
+}
+
+test "synthetic_grooved_shaft_detects_od_groove" {
+    let s1 = make_cyl_z(0.0, 0.0, 0.0, 15.0, 20.0)
+    let s2 = make_cyl_z(0.0, 0.0, 19.0, 12.0, 6.0)
+    let s3 = make_cyl_z(0.0, 0.0, 24.0, 15.0, 26.0)
+    let part = bool_op(bool_op(s1, s2, .Fuse), s3, .Fuse)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false; return
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let cfg = d2cnc_lathe_cam.types.LathePlanConfig.default_steel()
+    let .Ok(plan) = d2cnc_lathe_cam.planner.plan_lathe_from_model("grooved_shaft", m, rep, cfg, mut fuel) else {
+        assert false; return
+    }
+    assert plan.verdict == .Manufacturable
+    assert approx(plan.meridian.max_od_mm, 30.0, 0.1)
+    assert approx(plan.meridian.part_length_mm, 50.0, 0.1)
+    assert plan.meridian.od_grooves.len() == 1
+    assert !plan.meridian.has_back_steps
+    assert has_op_kind(plan, .OdGroove)
+    assert plan.total_cycle_seconds > 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Native Disk STEP Integration Tests on Real Turning & Turn-Mill Parts
+// ---------------------------------------------------------------------------
+
+test "step_integration_turning_and_turnmill_parts" {
+    provide { std.sys.SystemFs } {
+        let cfg = d2cnc_lathe_cam.types.LathePlanConfig.default_steel()
+
+        // 1. stepped_shaft_20_14.step: OD 20.0, L 45.0, Manufacturable, distinct OD tools
+        let .Some(p1) = plan_step_file("stepped_shaft_20_14", "../../examples/step/stepped_shaft_20_14.step", cfg)? else {
+            assert false; return
+        }
+        assert p1.verdict == .Manufacturable
+        assert approx(p1.meridian.max_od_mm, 20.0, 0.1)
+        assert approx(p1.meridian.part_length_mm, 45.0, 0.1)
+        assert has_op_kind(p1, .Face)
+        assert has_op_kind(p1, .OdRough)
+        assert has_op_kind(p1, .OdFinish)
+        let .Some(r_tid) = find_op_tool(p1, .OdRough) else { assert false; return }
+        let .Some(f_tid) = find_op_tool(p1, .OdFinish) else { assert false; return }
+        assert r_tid != f_tid
+        assert p1.total_cycle_seconds > 0.0
+
+        // 2. 11_poppet_valve.step: OD 32.0, L 96.8, clean turning plan with keeper groove in G54
+        let .Some(p2) = plan_step_file("11_poppet_valve", "../../examples/step/11_poppet_valve.step", cfg)? else {
+            assert false; return
+        }
+        assert p2.verdict == .Manufacturable
+        assert approx(p2.meridian.max_od_mm, 32.0, 0.1)
+        assert approx(p2.meridian.part_length_mm, 96.8, 0.2)
+        assert has_op_kind(p2, .Face)
+        assert has_op_kind(p2, .OdRough)
+        assert has_op_kind(p2, .OdFinish)
+        assert p2.meridian.od_grooves.len() == 1
+        assert setup_has_op_kind(p2.setups[0], .OdGroove)
+        assert p2.total_cycle_seconds > 0.0
+
+        // 3. 04_flanged_plain_bearing.step: OD 42.0, L 30.0, axial bore -> ID ops
+        let .Some(p3) = plan_step_file("04_flanged_plain_bearing", "../../examples/step/04_flanged_plain_bearing.step", cfg)? else {
+            assert false; return
+        }
+        assert p3.verdict == .Manufacturable
+        assert approx(p3.meridian.max_od_mm, 42.0, 0.1)
+        assert approx(p3.meridian.part_length_mm, 30.0, 0.1)
+        assert p3.meridian.min_id_mm.is_some()
+        assert has_op_kind(p3, .IdDrill)
+        assert has_op_kind(p3, .IdRough)
+        assert has_op_kind(p3, .IdFinish)
+        assert p3.total_cycle_seconds > 0.0
+
+        // 4. turnmill_cross_drilled_sleeve.step: OD 34.0, L 74.0, TurnMillHandoff
+        let .Some(p4) = plan_step_file("turnmill_cross_drilled_sleeve", "../../examples/step/turnmill_cross_drilled_sleeve.step", cfg)? else {
+            assert false; return
+        }
+        assert p4.verdict == .TurnMillHandoff
+        assert !p4.handoff_reasons.is_empty()
+        assert approx(p4.meridian.max_od_mm, 34.0, 0.1)
+        assert approx(p4.meridian.part_length_mm, 74.0, 0.1)
+        assert has_op_kind(p4, .Face)
+        assert has_op_kind(p4, .OdRough)
+        assert has_op_kind(p4, .OdFinish)
+        assert has_op_kind(p4, .IdDrill)
+        assert p4.total_cycle_seconds > 0.0
+
+        // Quick aluminum config sanity check (no panic, uses fallback warning cleanly)
+        let cfg_al = d2cnc_lathe_cam.types.LathePlanConfig.default_aluminum()
+        let .Some(p1_al) = plan_step_file("stepped_shaft_20_14_al", "../../examples/step/stepped_shaft_20_14.step", cfg_al)? else {
+            assert false; return
+        }
+        assert p1_al.verdict == .Manufacturable
+        assert p1_al.total_cycle_seconds > 0.0
+    }
+}

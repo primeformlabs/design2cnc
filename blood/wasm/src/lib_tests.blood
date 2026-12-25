@@ -298,3 +298,29 @@ test "d2cnc_wasm rejects malformed JSON without trapping" {
     let e2 = std.json.decode<d2cnc_wasm.WasmErrorResponse>(bytes_to_str(out.view_of(), w2.to_u64())?)?
     assert !e2.ok
 }
+
+test "d2cnc_step_to_nc_eval generates ClearNC v1 DSL and handles sizing" {
+    let step_bytes = std.bytes.of_str(make_box_step_10())
+    let req_bytes = std.bytes.of_str("{\"part_name\":\"unit_box\",\"material_grade\":\"6061-T6\",\"controller\":\"mitsubishi_m80\"}")
+    let tiny = make_buf(8)
+    let neg = d2cnc_wasm.d2cnc_step_to_nc_eval(step_bytes.view_of(), req_bytes.view_of(), mut tiny)
+    assert neg < 0
+    let needed = (-neg).to_u64()
+    assert needed > 100
+
+    let out = make_buf(needed)
+    let written = d2cnc_wasm.d2cnc_step_to_nc_eval(step_bytes.view_of(), req_bytes.view_of(), mut out)
+    assert written == needed.to_i64().to_i32()
+    let json = bytes_to_str(out.view_of(), needed)?
+    assert json.contains("\"ok\":true")
+    assert json.contains("\"process_family\":\"mill_3axis\"")
+    assert json.contains("clearnc v1")
+    assert json.contains("face_mill")
+
+    let empty_req = std.bytes.of_str("")
+    let out_bad = make_buf(512)
+    let wb = d2cnc_wasm.d2cnc_step_to_nc_eval(empty_req.view_of(), empty_req.view_of(), mut out_bad)
+    assert wb > 0
+    let bad_json = bytes_to_str(out_bad.view_of(), wb.to_u64())?
+    assert bad_json.contains("\"ok\":false")
+}

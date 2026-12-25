@@ -1,0 +1,333 @@
+/// Synthetic unit tests and native STEP integration tests for `d2cnc_milling_cam`.
+namespace d2cnc_milling_cam.milling_cam_tests
+
+priv fn validate_closed(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn make_box_at(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(f, dx, dy, dz) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn make_cyl_z(cx: f64, cy: f64, z0: f64, r: f64, h: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(cx, cy, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn bool_cut(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Cut, mut fuel) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn has_op_kind(
+    setup: d2cnc_milling_cam.types.MillingSetup,
+    kind: d2cnc_milling_cam.types.MillingOpKind,
+) -> bool {
+    for op in setup.ops {
+        if op.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_hole_op(setup: d2cnc_milling_cam.types.MillingSetup) -> bool {
+    for op in setup.ops {
+        match op.kind {
+            .Drill | .PeckDrill | .HelicalBore => { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn max_hole_centers_in_drill_op(setup: d2cnc_milling_cam.types.MillingSetup) -> u64 {
+    let best: u64 = 0
+    for op in setup.ops {
+        match op.kind {
+            .Drill | .PeckDrill | .HelicalBore => {
+                if op.hole_centers.len() > best {
+                    best = op.hole_centers.len()
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+priv fn plan_from_brep(
+    name: str,
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    cfg: d2cnc_milling_cam.types.MillingPlanConfig,
+) -> d2cnc_milling_cam.types.MillingPlan {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(brep, mut fuel) else {
+        assert false
+        return d2cnc_milling_cam.types.MillingPlan {
+            part_name: name,
+            verdict: .Blocked,
+            stock: d2cnc_milling_cam.types.MillingStock {},
+            setups: [],
+            total_cycle_seconds: 0.0,
+            warnings: [],
+            blocked_reasons: [],
+            secondary_processes: [],
+        }
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(model)
+    let .Ok(plan) = d2cnc_milling_cam.planner.plan_milling_from_model(name, model, rep, cfg, mut fuel) else {
+        assert false
+        return d2cnc_milling_cam.types.MillingPlan {
+            part_name: name,
+            verdict: .Blocked,
+            stock: d2cnc_milling_cam.types.MillingStock {},
+            setups: [],
+            total_cycle_seconds: 0.0,
+            warnings: [],
+            blocked_reasons: [],
+            secondary_processes: [],
+        }
+    }
+    plan
+}
+
+priv fn plan_step_file(
+    part_name: str,
+    rel_path: str,
+    cfg: d2cnc_milling_cam.types.MillingPlanConfig,
+) -> Option<d2cnc_milling_cam.types.MillingPlan> needs { std.sys.Fs } {
+    let up1_path = "../${rel_path}"
+    let alt_path = "../../${rel_path}"
+    let path = try {
+        if std.sys.Fs.exists(rel_path)? {
+            rel_path
+        } else if std.sys.Fs.exists(up1_path)? {
+            up1_path
+        } else if std.sys.Fs.exists(alt_path)? {
+            alt_path
+        } else {
+            return .None
+        }
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let src = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_milling_cam.planner.plan_milling_from_step(part_name, src, cfg, mut fuel) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+priv fn assert_plan_sane(plan: d2cnc_milling_cam.types.MillingPlan) {
+    assert !plan.setups.is_empty()
+    assert plan.total_cycle_seconds > 0.0
+    for st in plan.setups {
+        assert !st.ops.is_empty()
+        assert st.estimated_seconds > 0.0
+        for op in st.ops {
+            assert op.rpm > 0.0
+            assert op.feed_mm_min > 0.0
+            assert op.tool_diameter_mm > 0.0
+            assert op.estimated_seconds > 0.0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Pure Unit Tests
+// ---------------------------------------------------------------------------
+
+test "synthetic_100x60x20_plate_6_holes_single_setup_hard_jaws" {
+    let part = make_box_at(0.0, 0.0, 0.0, 100.0, 60.0, 20.0)
+    let xs: [f64; 3] = [18.0, 50.0, 82.0]
+    let ys: [f64; 2] = [15.0, 45.0]
+    for xi in 0..3 {
+        for yi in 0..2 {
+            let hole = make_cyl_z(xs[xi], ys[yi], -2.0, 3.0, 24.0)
+            part = bool_cut(part, hole)
+        }
+    }
+    let cfg = d2cnc_milling_cam.types.MillingPlanConfig.default_aluminum()
+    let plan = plan_from_brep("plate_6_holes", part, cfg)
+    assert plan.verdict == .Manufacturable
+    assert plan.setups.len() == 1
+    let s0 = plan.setups[0]
+    assert s0.datum_code == "G54"
+    assert s0.workholding.kind == .HardJaws
+    assert has_op_kind(s0, .FaceMill)
+    assert has_op_kind(s0, .SpotDrill)
+    assert has_hole_op(s0)
+    assert max_hole_centers_in_drill_op(s0) == 6
+    assert_plan_sane(plan)
+}
+
+test "synthetic_oversized_320x220x25_plate_uses_strap_clamps" {
+    let part = make_box_at(0.0, 0.0, 0.0, 320.0, 220.0, 25.0)
+    let cfg = d2cnc_milling_cam.types.MillingPlanConfig.default_aluminum()
+    let plan = plan_from_brep("oversized_plate", part, cfg)
+    assert plan.verdict == .Manufacturable
+    assert plan.setups.len() == 1
+    assert plan.setups[0].workholding.kind == .StrapClamps
+    assert_plan_sane(plan)
+}
+
+// ---------------------------------------------------------------------------
+// Native Disk Integration Tests on Committed Real STEP Parts
+// ---------------------------------------------------------------------------
+
+test "step_hard_jaw_pocket_plate_has_pocket_and_4_holes" {
+    provide { std.sys.SystemFs } {
+        let cfg = d2cnc_milling_cam.types.MillingPlanConfig.default_aluminum()
+        let .Some(plan) = plan_step_file(
+            "hard_jaw_pocket_plate",
+            "examples/step/hard_jaw_pocket_plate.step",
+            cfg,
+        ) else {
+            assert false
+            return
+        }
+        assert_plan_sane(plan)
+        let s0 = plan.setups[0]
+        assert s0.datum_code == "G54"
+        assert s0.workholding.kind == .HardJaws
+        assert has_op_kind(s0, .FaceMill)
+        assert has_op_kind(s0, .PocketRough)
+        assert has_op_kind(s0, .PocketFinish)
+        let found_pocket_contour = for op in s0.ops {
+            if op.kind == .PocketRough && !op.contours.is_empty() && op.contours[0].points.len() >= 3 {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_pocket_contour
+        assert has_hole_op(s0)
+        assert max_hole_centers_in_drill_op(s0) == 4
+    }
+}
+
+test "step_arc_flip_part_two_setups_level_rough_both_sides" {
+    provide { std.sys.SystemFs } {
+        let cfg = d2cnc_milling_cam.types.MillingPlanConfig.default_aluminum()
+        let .Some(plan) = plan_step_file(
+            "arc_flip_part",
+            "examples/arc_flip_check/arc_flip_part.step",
+            cfg,
+        ) else {
+            assert false
+            return
+        }
+        assert_plan_sane(plan)
+        assert plan.setups.len() == 2
+        let s0 = plan.setups[0]
+        let s1 = plan.setups[1]
+        assert s0.datum_code == "G54"
+        assert s1.datum_code == "G55"
+        assert s0.access_dir.z > 0.99
+        assert s1.access_dir.z < -0.99
+        assert s0.workholding.kind == .HardJaws
+        assert s1.workholding.kind == .SoftJaws
+        assert has_op_kind(s0, .LevelRough)
+        assert has_op_kind(s1, .LevelRough)
+    }
+}
+
+test "step_featured_parts_plan_cleanly" {
+    provide { std.sys.SystemFs } {
+        let cfg = d2cnc_milling_cam.types.MillingPlanConfig {
+            material: .Aluminum,
+            use_m80_crib: true,
+            vise_jaw_width_mm: 150.0,
+            vise_max_opening_mm: 200.0,
+            top_allowance_mm: 1.0,
+            side_allowance_mm: 1.5,
+        }
+        let .Some(p60) = plan_step_file(
+            "featured_part_00060",
+            "crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00060.stp",
+            cfg,
+        ) else {
+            assert false
+            return
+        }
+        assert_plan_sane(p60)
+
+        let .Some(p86) = plan_step_file(
+            "featured_part_00086",
+            "crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00086.stp",
+            cfg,
+        ) else {
+            assert false
+            return
+        }
+        assert_plan_sane(p86)
+
+        let .Some(p168) = plan_step_file(
+            "featured_part_00168",
+            "crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00168.stp",
+            cfg,
+        ) else {
+            assert false
+            return
+        }
+        assert_plan_sane(p168)
+    }
+}

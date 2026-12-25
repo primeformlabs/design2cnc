@@ -1,0 +1,549 @@
+/// Pure-Blood end-to-end STEP -> Classify -> Plan -> ClearNC v1 DSL -> Studio JSON pipeline (`caps: []`).
+/// Matches ClearNC Studio's `docs/step-provider-abi.md` `StepToNcResult` contract.
+namespace d2cnc_clearnc.pipeline
+
+/// Optional request envelope accepted by `eval_step_to_nc_json` (all fields default cleanly).
+@derive(Default, Eq, Show, std.Json)
+pub struct StepToNcRequest {
+    pub process: str = "auto"
+    pub process_override: str = ""
+    pub material_family: str = ""
+    pub material_grade: str = ""
+    pub controller: str = ""
+    pub part_name: str = ""
+    pub preview_only: bool = false
+    pub use_m80_crib: bool = false
+    pub include_cad_mesh: bool = false
+    pub mesh_deflection_mm: f64 = 0.0
+}
+
+/// Compact classification summary matching ClearNC Studio's `classification_summary` object.
+@derive(Default, Eq, Show, std.Json)
+pub struct ClassificationSummaryJson {
+    pub status: str = "classified"
+    pub family: str = ""
+    pub confidence: f64 = 0.0
+}
+
+/// Bounding box bounds payload (mm) for `cad_mesh`.
+@derive(Default, Eq, Show, std.Json)
+pub struct BBoxMmJson {
+    pub min: Vec<f64> = []
+    pub max: Vec<f64> = []
+}
+
+/// Bounding box dimensions payload (mm) for `cad_mesh`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct DimsMmJson {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+/// Indexed float32/uint32 little-endian base64 preview mesh matching `docs/step-provider-abi.md`.
+@derive(Default, Eq, Show, std.Json)
+pub struct CadMeshJson {
+    pub format: str = "indexed_f32_le_b64"
+    pub positions_f32_b64: str = ""
+    pub normals_f32_b64: str = ""
+    pub indices_u32_b64: str = ""
+    pub vertex_count: u64 = 0
+    pub triangle_count: u64 = 0
+    pub bbox_mm: BBoxMmJson = BBoxMmJson {}
+    pub dimensions_mm: DimsMmJson = DimsMmJson {}
+    pub frame: str = "raw_step"
+    pub units: str = "mm"
+    pub coordinate_convention: str = "raw_step_mm"
+}
+
+/// Complete response payload matching ClearNC Studio's `StepToNcResult` contract.
+/// Intentionally omits `Copy` because it owns strings and vectors.
+@derive(Default, Eq, Show, std.Json)
+pub struct StepToNcResponse {
+    pub ok: bool = false
+    pub process_family: str = ""
+    pub part_name: str = ""
+    pub material: str = ""
+    pub controller: str = ""
+    pub classification_summary: ClassificationSummaryJson = ClassificationSummaryJson {}
+    pub clearnc_source: str = ""
+    pub cad_mesh_vertex_count: u64 = 0
+    pub cad_mesh_triangle_count: u64 = 0
+    pub estimated_cycle_seconds: f64 = 0.0
+    pub warnings: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub cad_mesh: Option<CadMeshJson> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood IEEE-754 f32 LE & Base64 Encoding (for optional `cad_mesh`)
+// ---------------------------------------------------------------------------
+
+priv fn f64_to_f32_bits(val: f64) -> u32 {
+    if val.is_nan() {
+        return 0x7FC00000u32
+    }
+    let sign_bit: u32 = if val < 0.0 { 0x80000000u32 } else { 0u32 }
+    let a = val.abs()
+    if a == 0.0 {
+        return sign_bit
+    }
+    if a.is_infinite() {
+        return sign_bit | 0x7F800000u32
+    }
+    let e: i64 = 0
+    let m = a
+    while m >= 2.0 && e < 128 {
+        m = m * 0.5
+        e += 1
+    }
+    while m < 1.0 && e > -150 {
+        m = m * 2.0
+        e -= 1
+    }
+    let exp_biased = e + 127
+    if exp_biased >= 255 {
+        return sign_bit | 0x7F800000u32
+    }
+    if exp_biased <= 0 {
+        let sub_shift = 1 - exp_biased
+        if sub_shift > 24 {
+            return sign_bit
+        }
+        let scale: f64 = 8388608.0
+        let k: i64 = 0
+        while k < sub_shift {
+            scale = scale * 0.5
+            k += 1
+        }
+        let mant = (m * scale + 0.5).floor().to_u64()
+        if mant >= 0x800000 {
+            return sign_bit | 0x00800000u32
+        }
+        return sign_bit | mant.to_u32()
+    }
+    let mant = ((m - 1.0) * 8388608.0 + 0.5).floor().to_u64()
+    let eff_exp = exp_biased
+    let eff_mant = mant
+    if eff_mant >= 0x800000 {
+        eff_mant = 0
+        eff_exp += 1
+        if eff_exp >= 255 {
+            return sign_bit | 0x7F800000u32
+        }
+    }
+    sign_bit | (eff_exp.to_u64().to_u32() << 23u32) | eff_mant.to_u32()
+}
+
+priv fn push_f32_le(mut buf: std.bytes.Bytes, v: f64) {
+    buf.push_u32_le(f64_to_f32_bits(v))
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let ch_lo = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(ch_lo)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn b64_char(idx: u32) -> u8 {
+    if idx < 26u32 {
+        (65u32 + idx).to_u8()
+    } else if idx < 52u32 {
+        (97u32 + (idx - 26u32)).to_u8()
+    } else if idx < 62u32 {
+        (48u32 + (idx - 52u32)).to_u8()
+    } else if idx == 62u32 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+priv fn encode_base64(data: [u8]) -> str {
+    let n = data.len()
+    if n == 0 {
+        return ""
+    }
+    let out_cap = ((n + 2) / 3) * 4
+    let b = std.bytes.Bytes.with_capacity(out_cap)
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { data[i + 1].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        b.push_byte(b64_char((triple >> 18u32) & 0x3Fu32))
+        b.push_byte(b64_char((triple >> 12u32) & 0x3Fu32))
+        b.push_byte(if has1 { b64_char((triple >> 6u32) & 0x3Fu32) } else { '=' })
+        b.push_byte(if has2 { b64_char(triple & 0x3Fu32) } else { '=' })
+        i += 3
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "base64_utf8_error" }
+}
+
+priv fn build_cad_mesh_json(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    bbox: d2cnc_brep_core.geom.BBox3,
+    frame_name: str,
+    coord_conv: str,
+) -> CadMeshJson {
+    let nv = mesh.positions.len()
+    let nt = mesh.triangles.len()
+    let pos_b = std.bytes.Bytes.with_capacity(nv * 12)
+    for p in mesh.positions {
+        push_f32_le(mut pos_b, p.x)
+        push_f32_le(mut pos_b, p.y)
+        push_f32_le(mut pos_b, p.z)
+    }
+    let norm_b = std.bytes.Bytes.with_capacity(nv * 12)
+    for n in mesh.normals {
+        push_f32_le(mut norm_b, n.x)
+        push_f32_le(mut norm_b, n.y)
+        push_f32_le(mut norm_b, n.z)
+    }
+    let idx_b = std.bytes.Bytes.with_capacity(nt * 12)
+    for t in mesh.triangles {
+        idx_b.push_u32_le(t.v0)
+        idx_b.push_u32_le(t.v1)
+        idx_b.push_u32_le(t.v2)
+    }
+    let ext = bbox.extents()
+    CadMeshJson {
+        format: "indexed_f32_le_b64",
+        positions_f32_b64: encode_base64(pos_b.view_of()),
+        normals_f32_b64: encode_base64(norm_b.view_of()),
+        indices_u32_b64: encode_base64(idx_b.view_of()),
+        vertex_count: nv,
+        triangle_count: nt,
+        bbox_mm: BBoxMmJson {
+            min: [bbox.min.x, bbox.min.y, bbox.min.z],
+            max: [bbox.max.x, bbox.max.y, bbox.max.z],
+        },
+        dimensions_mm: DimsMmJson {
+            x: ext.x,
+            y: ext.y,
+            z: ext.z,
+        },
+        frame: frame_name.clone(),
+        units: "mm",
+        coordinate_convention: coord_conv.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request Normalization & Material / Process Resolution
+// ---------------------------------------------------------------------------
+
+priv fn error_response_json(part_name: str, msg: str) -> str {
+    std.json.encode(StepToNcResponse {
+        ok: false,
+        part_name: part_name.clone(),
+        errors: [msg.clone()],
+    })
+}
+
+priv fn format_cad_error(err: d2cnc_brep_core.error.CadError) -> str {
+    match err {
+        .TopologyInvalid(f) => "topology invalid: ${f}",
+        .DegenerateGeometry(msg) => "degenerate geometry: ${msg}",
+        .StepSyntaxError { line, msg } => "STEP syntax error at line ${line}: ${msg}",
+        .FuelExhausted(msg) => "fuel exhausted: ${msg}",
+        .UnsupportedFeature(msg) => "unsupported feature: ${msg}",
+    }
+}
+
+priv fn resolve_material(
+    family_raw: str,
+    grade_raw: str,
+    is_lathe: bool,
+) -> (d2cnc_milling_math.cutting_data.MaterialFamily, str) {
+    let f = ascii_lower(family_raw.trim())
+    let g = grade_raw.trim()
+    let g_lo = ascii_lower(g)
+
+    let is_steel = f.contains("steel") || f.contains("carbon") || f.contains("alloy")
+        || g_lo.contains("en8") || g_lo.contains("4140") || g_lo.contains("1018")
+        || g_lo.contains("1045") || g_lo.contains("c45") || g_lo.contains("ms")
+        || g_lo.contains("steel")
+    let is_ss = f.contains("stainless") || g_lo.contains("304") || g_lo.contains("316")
+        || g_lo.contains("ss") || g_lo.contains("17-4")
+    let is_al = f.contains("alum") || g_lo.contains("6061") || g_lo.contains("7075")
+        || g_lo.contains("6082") || g_lo.contains("5052") || g_lo.contains("al")
+    let is_brass = f.contains("brass") || f.contains("copper") || g_lo.contains("c360")
+    let is_ti = f.contains("titanium") || g_lo.contains("ti-6al")
+
+    if is_ss {
+        return (.Stainless, if !g.is_empty() { g.clone() } else { "SS304" })
+    }
+    if is_ti {
+        return (.Titanium, if !g.is_empty() { g.clone() } else { "Ti-6Al-4V" })
+    }
+    if is_brass {
+        return (.Brass, if !g.is_empty() { g.clone() } else { "C36000" })
+    }
+    if is_al {
+        return (.Aluminum, if !g.is_empty() { g.clone() } else { "AL6061-T6" })
+    }
+    if is_steel {
+        return (.Steel, if !g.is_empty() { g.clone() } else { "EN8" })
+    }
+    if is_lathe {
+        (.Steel, if !g.is_empty() { g.clone() } else { "EN8" })
+    } else {
+        (.Aluminum, if !g.is_empty() { g.clone() } else { "AL6061-T6" })
+    }
+}
+
+priv fn select_target_process(
+    req: StepToNcRequest,
+    classified: d2cnc_classifier.types.ProcessFamily,
+) -> str {
+    let raw = if !req.process_override.trim().is_empty() {
+        ascii_lower(req.process_override.trim())
+    } else {
+        ascii_lower(req.process.trim())
+    }
+    if raw == "lathe" || raw == "turning" || raw == "cnc_turning" {
+        return "lathe"
+    }
+    if raw == "mill_3axis" || raw == "mill3axis" || raw == "milling" || raw == "cnc_milling" {
+        return "mill_3axis"
+    }
+    match classified {
+        .CncTurning | .TurnMill => "lathe"
+        _ => "mill_3axis"
+    }
+}
+
+priv fn parse_request(req_json: str) -> Result<StepToNcRequest, str> {
+    let trimmed = req_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return .Ok(StepToNcRequest {})
+    }
+    try {
+        .Ok(std.json.decode<StepToNcRequest>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .Err("Invalid request JSON"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public One-Shot Pipeline Entry Point
+// ---------------------------------------------------------------------------
+
+/// Runs the complete pure-Blood STEP -> B-Rep -> MfgPartModel -> Classifier -> CAM -> ClearNC v1 DSL
+/// pipeline and returns a UTF-8 JSON string matching ClearNC Studio's `StepToNcResult` contract.
+pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
+    let req = match parse_request(req_json) {
+        .Ok(r) => move r
+        .Err(msg) => { return error_response_json("", msg) }
+    }
+    let part_name = if req.part_name.trim().is_empty() {
+        "part"
+    } else {
+        req.part_name.trim()
+    }
+    if step_src.trim().is_empty() {
+        return error_response_json(part_name, "STEP input must not be empty")
+    }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res
+        .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
+    }
+    if placed.is_empty() {
+        return error_response_json(part_name, "STEP input contains no solid bodies")
+    }
+    let body = placed[0]
+    let model = match d2cnc_mfg_model.model.build_mfg_part_model(body.brep, mut fuel) {
+        .Ok(m) => move m
+        .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
+    }
+
+    let rep = d2cnc_classifier.classify.classify_mfg_model(model)
+    let cls_summary = ClassificationSummaryJson {
+        status: "classified",
+        family: rep.family.code(),
+        confidence: rep.confidence,
+    }
+    let target_process = select_target_process(req, rep.family)
+    let is_lathe = target_process == "lathe"
+    let (mat_family, mat_label) = resolve_material(req.material_family, req.material_grade, is_lathe)
+    let controller = if !req.controller.trim().is_empty() {
+        req.controller.trim()
+    } else if is_lathe {
+        "syntec_22ta"
+    } else {
+        "mitsubishi_m80"
+    }
+
+    // Watertight preview mesh summary via `d2cnc_tess_core`
+    let bbox = model.tier0.bbox
+    let defl = if req.mesh_deflection_mm > 0.01 { req.mesh_deflection_mm } else { 0.25 }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: defl,
+        angular_deflection_rad: 0.35,
+        relative: false,
+    }
+    let mesh_verts: u64 = 0
+    let mesh_tris: u64 = 0
+    let cad_mesh_opt: Option<CadMeshJson> = .None
+    let warnings: Vec<str> = []
+
+    let want_mesh = req.preview_only || req.include_cad_mesh
+    if d2cnc_tess_core.mesh.plan_tessellation(model.tier0.brep, tol, bbox.diagonal()) is .Ok(tplan) {
+        if d2cnc_tess_core.mesh.evaluate_tessellation(move tplan, mut fuel) is .Ok(cert) {
+            mesh_verts = cert.mesh.positions.len()
+            mesh_tris = cert.mesh.triangles.len()
+            if want_mesh {
+                let conv = if req.preview_only {
+                    "raw_step_mm"
+                } else if is_lathe {
+                    "lathe_op1_spindle_z"
+                } else {
+                    "mill_op1_workpiece"
+                }
+                let frame_name = if req.preview_only { "raw_step" } else { "op1_datum" }
+                cad_mesh_opt = .Some(build_cad_mesh_json(cert.mesh, bbox, frame_name, conv))
+            }
+        } else {
+            warnings.push("preview mesh evaluation skipped")
+        }
+    } else {
+        warnings.push("preview mesh planning skipped")
+    }
+
+    if req.preview_only {
+        return std.json.encode(StepToNcResponse {
+            ok: true,
+            process_family: target_process,
+            part_name: part_name.clone(),
+            material: mat_label,
+            controller,
+            classification_summary: cls_summary,
+            clearnc_source: "",
+            cad_mesh_vertex_count: mesh_verts,
+            cad_mesh_triangle_count: mesh_tris,
+            estimated_cycle_seconds: 0.0,
+            warnings,
+            errors: [],
+            cad_mesh: cad_mesh_opt,
+        })
+    }
+
+    if is_lathe {
+        let l_cfg = d2cnc_lathe_cam.types.LathePlanConfig {
+            material: mat_family,
+            radial_allowance_mm: 1.0,
+            face_allowance_mm: 1.0,
+            max_spindle_rpm: if mat_family == .Aluminum { 6000.0 } else { 4000.0 },
+            tailstock_ld_threshold: 3.5,
+        }
+        let l_plan = match d2cnc_lathe_cam.planner.plan_lathe_from_model(part_name, model, rep, l_cfg, mut fuel) {
+            .Ok(p) => move p
+            .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
+        }
+        for w in l_plan.warnings {
+            warnings.push(w.clone())
+        }
+        for hr in l_plan.handoff_reasons {
+            warnings.push("turn_mill_handoff: ${hr}")
+        }
+        if l_plan.verdict == .Blocked {
+            return std.json.encode(StepToNcResponse {
+                ok: false,
+                process_family: "lathe",
+                part_name: part_name.clone(),
+                material: mat_label,
+                controller,
+                classification_summary: cls_summary,
+                clearnc_source: "",
+                cad_mesh_vertex_count: mesh_verts,
+                cad_mesh_triangle_count: mesh_tris,
+                estimated_cycle_seconds: 0.0,
+                warnings,
+                errors: ["lathe CAM planning blocked"],
+                cad_mesh: cad_mesh_opt,
+            })
+        }
+        let cnc = d2cnc_clearnc.lathe_dsl.render_lathe_clearnc(l_plan, mat_label, controller)
+        std.json.encode(StepToNcResponse {
+            ok: true,
+            process_family: "lathe",
+            part_name: part_name.clone(),
+            material: mat_label,
+            controller,
+            classification_summary: cls_summary,
+            clearnc_source: cnc,
+            cad_mesh_vertex_count: mesh_verts,
+            cad_mesh_triangle_count: mesh_tris,
+            estimated_cycle_seconds: l_plan.total_cycle_seconds,
+            warnings,
+            errors: [],
+            cad_mesh: cad_mesh_opt,
+        })
+    } else {
+        let m_cfg = d2cnc_milling_cam.types.MillingPlanConfig {
+            material: mat_family,
+            use_m80_crib: req.use_m80_crib,
+            vise_jaw_width_mm: 150.0,
+            vise_max_opening_mm: 200.0,
+            top_allowance_mm: 1.0,
+            side_allowance_mm: 1.5,
+        }
+        let m_plan = match d2cnc_milling_cam.planner.plan_milling_from_model(part_name, model, rep, m_cfg, mut fuel) {
+            .Ok(p) => move p
+            .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
+        }
+        for w in m_plan.warnings {
+            warnings.push(w.clone())
+        }
+        if m_plan.verdict == .Blocked {
+            let errs: Vec<str> = []
+            for br in m_plan.blocked_reasons {
+                errs.push(br.clone())
+            }
+            if errs.is_empty() {
+                errs.push("milling CAM planning blocked")
+            }
+            return std.json.encode(StepToNcResponse {
+                ok: false,
+                process_family: "mill_3axis",
+                part_name: part_name.clone(),
+                material: mat_label,
+                controller,
+                classification_summary: cls_summary,
+                clearnc_source: "",
+                cad_mesh_vertex_count: mesh_verts,
+                cad_mesh_triangle_count: mesh_tris,
+                estimated_cycle_seconds: 0.0,
+                warnings,
+                errors: errs,
+                cad_mesh: cad_mesh_opt,
+            })
+        }
+        let cnc = d2cnc_clearnc.milling_dsl.render_milling_clearnc(m_plan, mat_label, controller)
+        std.json.encode(StepToNcResponse {
+            ok: true,
+            process_family: "mill_3axis",
+            part_name: part_name.clone(),
+            material: mat_label,
+            controller,
+            classification_summary: cls_summary,
+            clearnc_source: cnc,
+            cad_mesh_vertex_count: mesh_verts,
+            cad_mesh_triangle_count: mesh_tris,
+            estimated_cycle_seconds: m_plan.total_cycle_seconds,
+            warnings,
+            errors: [],
+            cad_mesh: cad_mesh_opt,
+        })
+    }
+}

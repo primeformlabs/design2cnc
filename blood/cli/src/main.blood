@@ -103,12 +103,13 @@ priv struct CliBoolDemoJson {
 
 pub fn usage_text() -> str {
     """
-Design2CNC Blood CAD Kernel CLI (${d2cnc_brep_core.KERNEL_VERSION})
+Design2CNC Blood CAD & CAM CLI (${d2cnc_brep_core.KERNEL_VERSION})
 Usage:
   d2cnc_cli version
   d2cnc_cli inspect <file.step>
   d2cnc_cli mesh <file.step> [--deflection <mm>]
   d2cnc_cli section <file.step> [--z <mm>]
+  d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--cnc-only]
   d2cnc_cli demo-boolean
   d2cnc_cli help
 """
@@ -358,6 +359,70 @@ priv fn run_section(step_src: str, z_mm: f64) -> (u8, str) {
     (0u8, "${std.json.encode(CliSectionJson { ok: true, z_mm, loop_count, closed_loop_count: closed_count, loops: out_loops })}\n")
 }
 
+priv fn basename_stem(path: str) -> str {
+    let last_sep: u64 = 0
+    let found_sep = false
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            last_sep = i + 1
+            found_sep = true
+        }
+    }
+    let start = if found_sep { last_sep } else { 0 }
+    let base = path[start..path.len()]
+    let last_dot: u64 = base.len()
+    for i in 0..base.len() {
+        if base.byte(i) == '.' {
+            last_dot = i
+        }
+    }
+    let stem = if last_dot > 0 { base[0..last_dot] } else { base }
+    if stem.is_empty() { "part" } else { stem.clone() }
+}
+
+priv struct CompileOpts {
+    path: str
+    step_src: str
+    material: str
+    controller: str
+    process: str
+    cnc_only: bool
+}
+
+priv fn run_compile(opts: CompileOpts) -> (u8, str) {
+    let req = d2cnc_clearnc.pipeline.StepToNcRequest {
+        process: opts.process.clone(),
+        material_family: opts.material.clone(),
+        controller: opts.controller.clone(),
+        part_name: basename_stem(opts.path),
+        preview_only: false,
+        use_m80_crib: false,
+        include_cad_mesh: false,
+        mesh_deflection_mm: 0.25,
+    }
+    let req_json = std.json.encode(req)
+    let resp_json = d2cnc_clearnc.pipeline.eval_step_to_nc_json(opts.step_src, req_json)
+    let resp_opt: Option<d2cnc_clearnc.pipeline.StepToNcResponse> = try {
+        .Some(std.json.decode<d2cnc_clearnc.pipeline.StepToNcResponse>(resp_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let ok = match resp_opt {
+        .Some(r) => {
+            if opts.cnc_only {
+                if r.ok {
+                    return (0u8, "${r.clearnc_source}\n")
+                }
+                return (1u8, "${resp_json}\n")
+            }
+            r.ok
+        }
+        .None => false,
+    }
+    (if ok { 0u8 } else { 1u8 }, "${resp_json}\n")
+}
+
 priv fn run_demo_boolean() -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let checks: Vec<CliBoolCheck> = []
@@ -539,6 +604,59 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             }
             run_section(src, z_mm)
         }
+        "compile" => {
+            if args.len() < 2 {
+                return err_out(2u8, "compile requires <file.step> [--material <name>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--cnc-only]")
+            }
+            let material = ""
+            let controller = ""
+            let process = "auto"
+            let cnc_only = false
+            let i: u64 = 2
+            while i < args.len() {
+                match args[i] {
+                    "--material" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--material requires a value")
+                        }
+                        material = args[i + 1].clone()
+                        i += 2
+                    }
+                    "--controller" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--controller requires a value")
+                        }
+                        controller = args[i + 1].clone()
+                        i += 2
+                    }
+                    "--process" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--process requires a value")
+                        }
+                        process = args[i + 1].clone()
+                        i += 2
+                    }
+                    "--cnc-only" => {
+                        cnc_only = true
+                        i += 1
+                    }
+                    other => {
+                        return err_out(2u8, "unknown flag '${other}'")
+                    }
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for compile")
+            }
+            run_compile(CompileOpts {
+                path: args[1].clone(),
+                step_src: src.clone(),
+                material,
+                controller,
+                process,
+                cnc_only,
+            })
+        }
         "demo-boolean" => run_demo_boolean(),
         other => (2u8, "unknown command '${other}'\n${usage_text()}"),
     }
@@ -550,7 +668,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "mesh" || cmd == "section" {
+        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 .Ok(std.sys.Fs.read_text(path)?)

@@ -1,0 +1,99 @@
+/// Milling stock billet sizing and deterministic workholding selection (`caps: []`).
+namespace d2cnc_milling_cam.workholding
+
+pub const MIN_VISE_GRIP_MM: f64 = 3.0
+pub const DEFAULT_BOTTOM_GRIP_MM: f64 = 5.0
+pub const DEFAULT_VISE_JAW_WIDTH_MM: f64 = 150.0
+pub const DEFAULT_VISE_MAX_OPENING_MM: f64 = 200.0
+pub const VISE_Z_CLEARANCE_MM: f64 = 5.0
+pub const STRAP_CLAMP_Z_CLEARANCE_MM: f64 = 15.0
+
+/// Sizes rectangular saw-cut billet stock around the finished part bounding box,
+/// adding top facing allowance, side perimeter allowance, and bottom vise-grip stock.
+pub fn size_milling_stock(
+    bbox: d2cnc_brep_core.geom.BBox3,
+    cfg: d2cnc_milling_cam.types.MillingPlanConfig,
+) -> d2cnc_milling_cam.types.MillingStock {
+    if bbox.is_empty() {
+        return d2cnc_milling_cam.types.MillingStock {}
+    }
+    let ext = bbox.extents()
+    let top_allow = std.f64.max(cfg.top_allowance_mm, 0.0)
+    let side_allow = std.f64.max(cfg.side_allowance_mm, 0.0)
+    let bottom_grip = if ext.z > 0.0 { DEFAULT_BOTTOM_GRIP_MM } else { 0.0 }
+    d2cnc_milling_cam.types.MillingStock {
+        dx_mm: std.f64.max(ext.x, 0.0) + 2.0 * side_allow,
+        dy_mm: std.f64.max(ext.y, 0.0) + 2.0 * side_allow,
+        dz_mm: std.f64.max(ext.z, 0.0) + top_allow + bottom_grip,
+        top_allowance_mm: top_allow,
+        side_allowance_mm: side_allow,
+        bottom_grip_mm: bottom_grip,
+    }
+}
+
+/// Selects deterministic workholding for a setup:
+/// - `StrapClamps` when stock exceeds `vise_max_opening_mm` (or grip height < `3.0 mm` when clamping).
+/// - `SoftJaws` for Op 2+ flip setups on contoured parts that fit within the vise.
+/// - `HardJaws` for Op 1 when stock fits `vise_max_opening_mm` and `grip_height >= 3.0 mm`.
+pub fn plan_workholding(
+    stock: d2cnc_milling_cam.types.MillingStock,
+    setup_index: u32,
+    needs_full_perimeter_through: bool,
+    cfg: d2cnc_milling_cam.types.MillingPlanConfig,
+) -> d2cnc_milling_cam.types.WorkholdingSetup {
+    let jaw_w = if cfg.vise_jaw_width_mm > 0.0 {
+        cfg.vise_jaw_width_mm
+    } else {
+        DEFAULT_VISE_JAW_WIDTH_MM
+    }
+    let max_open = if cfg.vise_max_opening_mm > 0.0 {
+        cfg.vise_max_opening_mm
+    } else {
+        DEFAULT_VISE_MAX_OPENING_MM
+    }
+    let opening = std.f64.min(stock.dx_mm, stock.dy_mm)
+    let grip = if stock.bottom_grip_mm > 0.0 {
+        stock.bottom_grip_mm
+    } else {
+        0.0
+    }
+
+    if opening > max_open + 1e-6 {
+        return d2cnc_milling_cam.types.WorkholdingSetup {
+            kind: .StrapClamps,
+            jaw_width_mm: jaw_w,
+            opening_mm: opening,
+            grip_height_mm: 0.0,
+            z_clearance_mm: STRAP_CLAMP_Z_CLEARANCE_MM,
+        }
+    }
+
+    if grip < MIN_VISE_GRIP_MM - 1e-6 {
+        return d2cnc_milling_cam.types.WorkholdingSetup {
+            kind: .StrapClamps,
+            jaw_width_mm: jaw_w,
+            opening_mm: opening,
+            grip_height_mm: grip,
+            z_clearance_mm: STRAP_CLAMP_Z_CLEARANCE_MM,
+        }
+    }
+
+    if setup_index > 0u32 {
+        return d2cnc_milling_cam.types.WorkholdingSetup {
+            kind: .SoftJaws,
+            jaw_width_mm: jaw_w,
+            opening_mm: opening,
+            grip_height_mm: grip,
+            z_clearance_mm: VISE_Z_CLEARANCE_MM,
+        }
+    }
+
+    let _ = needs_full_perimeter_through
+    d2cnc_milling_cam.types.WorkholdingSetup {
+        kind: .HardJaws,
+        jaw_width_mm: jaw_w,
+        opening_mm: opening,
+        grip_height_mm: grip,
+        z_clearance_mm: VISE_Z_CLEARANCE_MM,
+    }
+}

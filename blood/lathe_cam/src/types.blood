@@ -1,0 +1,184 @@
+/// Public data types for the pure-Blood 2-axis CNC lathe CAM planner (`caps: []`).
+namespace d2cnc_lathe_cam.types
+
+/// Canonical 2-axis CNC lathe operation kinds.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum LatheOpKind {
+    Face
+    OdRough
+    OdFinish
+    IdDrill
+    IdRough
+    IdFinish
+    OdGroove
+    IdGroove
+    CenterDrill
+    PartOff
+}
+
+/// Returns the stable snake_case name of a lathe operation kind.
+pub fn LatheOpKind.code(kind: LatheOpKind) -> str {
+    match kind {
+        .Face => "face"
+        .OdRough => "od_rough"
+        .OdFinish => "od_finish"
+        .IdDrill => "id_drill"
+        .IdRough => "id_rough"
+        .IdFinish => "id_finish"
+        .OdGroove => "od_groove"
+        .IdGroove => "id_groove"
+        .CenterDrill => "center_drill"
+        .PartOff => "part_off"
+    }
+}
+
+/// High-level manufacturability verdict for a 2-axis lathe plan.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum LatheVerdict {
+    Manufacturable
+    TurnMillHandoff
+    Blocked
+}
+
+/// Returns the stable snake_case code of a lathe verdict.
+pub fn LatheVerdict.code(verdict: LatheVerdict) -> str {
+    match verdict {
+        .Manufacturable => "manufacturable"
+        .TurnMillHandoff => "turn_mill_handoff"
+        .Blocked => "blocked"
+    }
+}
+
+/// Single segment of a canonical turning meridian profile in `(z, r)` coordinates.
+/// `z = 0.0` is the front finished face; `z < 0.0` extends toward the chuck.
+/// Size: 48 bytes (safe for `Copy`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct MeridianSegment {
+    pub z0_mm: f64 = 0.0
+    pub r0_mm: f64 = 0.0
+    pub z1_mm: f64 = 0.0
+    pub r1_mm: f64 = 0.0
+    pub is_od: bool = true
+    pub is_groove: bool = false
+    pub is_arc: bool = false
+    pub arc_radius_mm: f64 = 0.0
+}
+
+/// Extracted revolved turning meridian profile for OD, ID, grooves, and back-step detection.
+/// Intentionally omits `Copy` because it owns `Vec<MeridianSegment>`.
+@derive(Eq, Show, std.Json)
+pub struct MeridianProfile {
+    pub part_length_mm: f64
+    pub max_od_mm: f64
+    pub min_id_mm: Option<f64>
+    pub od_segments: Vec<MeridianSegment>
+    pub id_segments: Vec<MeridianSegment>
+    pub od_grooves: Vec<MeridianSegment>
+    pub has_back_steps: bool
+    pub axial_bore_depth_mm: f64
+}
+
+/// Round bar stock sizing and allowances for a 2-axis lathe plan.
+/// Size: 48 bytes (safe for `Copy`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct LatheStock {
+    pub bar_diameter_mm: f64 = 0.0
+    pub stock_length_mm: f64 = 0.0
+    pub face_allowance_mm: f64 = 0.0
+    pub radial_allowance_mm: f64 = 0.0
+    pub grip_length_mm: f64 = 0.0
+    pub part_off_width_mm: f64 = 0.0
+}
+
+/// Chuck grip, stickout, slenderness ratio, and tailstock/soft-jaw workholding state.
+/// Size: 40 bytes (safe for `Copy`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct LatheWorkholding {
+    pub chuck_grip_diameter_mm: f64 = 0.0
+    pub chuck_grip_length_mm: f64 = 0.0
+    pub stickout_mm: f64 = 0.0
+    pub ld_ratio: f64 = 0.0
+    pub use_tailstock: bool = false
+    pub soft_jaws: bool = false
+}
+
+/// One planned CNC lathe operation with turret station, cutting parameters, and `(z, r)` profile.
+/// Intentionally omits `Copy` because it exceeds 64 bytes and owns `str`/`Vec`.
+@derive(Eq, Show, std.Json)
+pub struct LatheOp {
+    pub id: u32
+    pub kind: LatheOpKind
+    pub label: str
+    pub tool_id: str
+    pub station: u32
+    pub vc_m_min: f64
+    pub max_rpm: f64
+    pub feed_mm_rev: f64
+    pub doc_mm: f64
+    pub profile_zr: Vec<d2cnc_brep_core.geom.Pt2>
+    pub start_z_mm: f64
+    pub end_z_mm: f64
+    pub start_dia_mm: f64
+    pub end_dia_mm: f64
+    pub estimated_seconds: f64
+}
+
+/// One chucking setup (`G54`, `G55`, ...) grouping workholding and ordered operations.
+/// Intentionally omits `Copy` because it owns `str` and `Vec<LatheOp>`.
+@derive(Eq, Show, std.Json)
+pub struct LatheSetup {
+    pub setup_index: u32
+    pub datum_code: str
+    pub flipped: bool
+    pub workholding: LatheWorkholding
+    pub ops: Vec<LatheOp>
+    pub estimated_seconds: f64
+}
+
+/// Configuration knobs for deterministic lathe CAM planning.
+/// Intentionally omits `std.Json` because `MaterialFamily` does not derive `std.Json`.
+/// Size: 40 bytes (safe for `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LathePlanConfig {
+    pub material: d2cnc_milling_math.cutting_data.MaterialFamily
+    pub radial_allowance_mm: f64
+    pub face_allowance_mm: f64
+    pub max_spindle_rpm: f64
+    pub tailstock_ld_threshold: f64
+}
+
+/// Default configuration for carbon/alloy steel (ISO P).
+pub fn LathePlanConfig.default_steel() -> LathePlanConfig {
+    LathePlanConfig {
+        material: .Steel,
+        radial_allowance_mm: 1.0,
+        face_allowance_mm: 1.0,
+        max_spindle_rpm: 4000.0,
+        tailstock_ld_threshold: 3.5,
+    }
+}
+
+/// Default configuration for aluminum alloys (ISO N).
+pub fn LathePlanConfig.default_aluminum() -> LathePlanConfig {
+    LathePlanConfig {
+        material: .Aluminum,
+        radial_allowance_mm: 1.0,
+        face_allowance_mm: 1.0,
+        max_spindle_rpm: 6000.0,
+        tailstock_ld_threshold: 3.5,
+    }
+}
+
+/// Complete deterministic 2-axis CNC lathe CAM plan.
+/// Intentionally omits `Copy` because it owns `str`, `MeridianProfile`, and `Vec`s.
+@derive(Eq, Show, std.Json)
+pub struct LathePlan {
+    pub part_name: str
+    pub verdict: LatheVerdict
+    pub stock: LatheStock
+    pub meridian: MeridianProfile
+    pub setups: Vec<LatheSetup>
+    pub total_cycle_seconds: f64
+    pub warnings: Vec<str>
+    pub handoff_reasons: Vec<str>
+}

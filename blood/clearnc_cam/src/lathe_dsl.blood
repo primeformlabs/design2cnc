@@ -1,0 +1,522 @@
+/// Pure-Blood 2-axis CNC lathe plan -> ClearNC v1 DSL translator (`caps: []`).
+/// Emits deterministic, ClearNC v1-validated `lathe` `.cnc` programs with deduplicated
+/// turret tool definitions, OD/ID meridian profiles, chuck/tailstock setup blocks,
+/// optional G55 soft-jaw flip setups, and ordered turning operations.
+namespace d2cnc_clearnc.lathe_dsl
+
+priv fn fmt_num(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.0005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 1000.0 + 0.5).floor().to_u64()
+    if scaled == 0 {
+        return "0"
+    }
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0 {
+        return s
+    }
+    let d1 = frac / 100
+    let d2 = (frac / 10) % 10
+    let d3 = frac % 10
+    if d3 != 0 {
+        "${s}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${s}.${d1}${d2}"
+    } else {
+        "${s}.${d1}"
+    }
+}
+
+priv fn fmt_int_num(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.5 { 0.0 } else { v }
+    let rounded = clean.abs().round().to_u64()
+    if clean < 0.0 && rounded > 0 { "-${rounded}" } else { "${rounded}" }
+}
+
+priv fn escape_cnc_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' {
+            out.push("\\\\")
+        } else if ch == '"' {
+            out.push("\\\"")
+        } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(" ")
+        } else {
+            let b = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(ch)
+            let piece = try { b.to_str()? } catch { std.Malformed { .. } => "_" }
+            out.push(piece)
+        }
+    }
+    out
+}
+
+priv fn find_str_index(list: [str], target: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lookup_turret_tool(
+    crib: d2cnc_toolcat.cribs.ShopCrib,
+    tool_id: str,
+) -> Option<d2cnc_toolcat.cribs.CribSlot> {
+    for sl in crib.slots {
+        if sl.spec.id == tool_id {
+            return .Some(sl.clone())
+        }
+    }
+    .None
+}
+
+priv fn insert_code_from_id(tool_id: str, fallback: str) -> str {
+    if tool_id.contains("CNMG") {
+        "CNMG120408"
+    } else if tool_id.contains("DNMG") {
+        "DNMG150408"
+    } else if tool_id.contains("VNMG") {
+        "VNMG160404"
+    } else if tool_id.contains("WNMG") {
+        "WNMG080408"
+    } else if tool_id.contains("TNMG") {
+        "TNMG160404"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn render_turret_tool_decl(
+    dsl_name: str,
+    station: u32,
+    op_kind: d2cnc_lathe_cam.types.LatheOpKind,
+    tool_id: str,
+    bar_dia_mm: f64,
+    max_depth_mm: f64,
+    slot_opt: Option<d2cnc_toolcat.cribs.CribSlot>,
+) -> str {
+    let safe_bar = std.f64.max(bar_dia_mm, 10.0)
+    let safe_depth = std.f64.max(max_depth_mm + 4.0, 12.0)
+    let groove_max_d = std.f64.max(safe_bar * 0.5, 10.0)
+    if slot_opt is .Some(sl) {
+        let sp = sl.spec
+        let nr = if sp.corner_radius_mm > 0.0 { sp.corner_radius_mm } else { 0.4 }
+        match op_kind {
+            .OdRough | .OdFinish => {
+                let ins = insert_code_from_id(tool_id, "CNMG120408")
+                let app = if sp.turning.approach_angle_deg >= 30.0 && sp.turning.approach_angle_deg <= 120.0 {
+                    sp.turning.approach_angle_deg
+                } else {
+                    95.0
+                }
+                return "  tool ${dsl_name} { station: ${station}, type: od_turn, insert: \"${ins}\", hand: left, nose_rad: ${fmt_num(nr)}mm, approach: ${fmt_num(app)}deg }\n"
+            }
+            .OdGroove => {
+                let w = if sp.turning.groove_width_mm > 0.2 { sp.turning.groove_width_mm } else { 3.0 }
+                return "  tool ${dsl_name} { station: ${station}, type: od_groove, width: ${fmt_num(w)}mm, max_depth: ${fmt_num(groove_max_d)}mm }\n"
+            }
+            .IdGroove => {
+                let w = if sp.turning.groove_width_mm > 0.2 { sp.turning.groove_width_mm } else { 3.0 }
+                return "  tool ${dsl_name} { station: ${station}, type: id_groove, width: ${fmt_num(w)}mm, max_depth: ${fmt_num(groove_max_d)}mm }\n"
+            }
+            .PartOff => {
+                let w = if sp.turning.groove_width_mm > 0.2 { sp.turning.groove_width_mm } else if sp.turning.blade_thickness_mm > 0.2 { sp.turning.blade_thickness_mm } else { 3.0 }
+                return "  tool ${dsl_name} { station: ${station}, type: part_off, width: ${fmt_num(w)}mm, max_dia: ${fmt_num(safe_bar + 10.0)}mm }\n"
+            }
+            .CenterDrill => {
+                let d = if sp.diameter_mm > 0.5 { std.f64.min(sp.diameter_mm, 6.0) } else { 3.15 }
+                return "  tool ${dsl_name} { station: ${station}, type: center_drill, dia: ${fmt_num(d)}mm, body_dia: ${fmt_num(std.f64.max(d * 2.5, 8.0))}mm, angle: 60deg, max_depth: 12mm }\n"
+            }
+            .IdDrill => {
+                let d = if sp.diameter_mm > 0.5 { sp.diameter_mm } else { 10.2 }
+                let md = std.f64.max(sp.flute_length_mm, safe_depth)
+                return "  tool ${dsl_name} { station: ${station}, type: twist_drill, dia: ${fmt_num(d)}mm, max_depth: ${fmt_num(md)}mm }\n"
+            }
+            .IdRough | .IdFinish => {
+                let mb = if sp.min_bore_mm > 1.0 { sp.min_bore_mm } else { 12.0 }
+                let reach = std.f64.max(sp.stickout_mm, safe_depth)
+                return "  tool ${dsl_name} { station: ${station}, type: id_bore, min_bore: ${fmt_num(mb)}mm, max_reach: ${fmt_num(reach)}mm, nose_rad: ${fmt_num(nr)}mm }\n"
+            }
+            .Face => {
+                let ins = insert_code_from_id(tool_id, "CNMG120408")
+                return "  tool ${dsl_name} { station: ${station}, type: od_turn, insert: \"${ins}\", hand: left, nose_rad: ${fmt_num(nr)}mm, approach: 95deg }\n"
+            }
+        }
+    }
+    match op_kind {
+        .Face | .OdRough | .OdFinish => {
+            let ins = insert_code_from_id(tool_id, "CNMG120408")
+            let nr = if op_kind == .OdFinish { 0.4 } else { 0.8 }
+            "  tool ${dsl_name} { station: ${station}, type: od_turn, insert: \"${ins}\", hand: left, nose_rad: ${fmt_num(nr)}mm, approach: 95deg }\n"
+        }
+        .OdGroove => "  tool ${dsl_name} { station: ${station}, type: od_groove, width: 3.0mm, max_depth: ${fmt_num(groove_max_d)}mm }\n"
+        .IdGroove => "  tool ${dsl_name} { station: ${station}, type: id_groove, width: 3.0mm, max_depth: ${fmt_num(groove_max_d)}mm }\n"
+        .PartOff => "  tool ${dsl_name} { station: ${station}, type: part_off, width: 3.0mm, max_dia: ${fmt_num(safe_bar + 10.0)}mm }\n"
+        .CenterDrill => "  tool ${dsl_name} { station: ${station}, type: center_drill, dia: 3.15mm, body_dia: 8mm, angle: 60deg, max_depth: 12mm }\n"
+        .IdDrill => "  tool ${dsl_name} { station: ${station}, type: twist_drill, dia: 10.2mm, max_depth: ${fmt_num(safe_depth)}mm }\n"
+        .IdRough | .IdFinish => "  tool ${dsl_name} { station: ${station}, type: id_bore, min_bore: 10mm, max_reach: ${fmt_num(safe_depth)}mm, nose_rad: 0.4mm }\n"
+    }
+}
+
+priv fn emit_profile_block(
+    name: str,
+    side: str,
+    segs: [d2cnc_lathe_cam.types.MeridianSegment],
+    fallback_dia: f64,
+    fallback_len: f64,
+) -> str {
+    let out = "profile ${name} (side: ${side}) {\n"
+    if segs.is_empty() {
+        out.push("  start dia ${fmt_num(if side == "od" { 0.0 } else { fallback_dia })}mm, z 0mm\n")
+        out.push("  line  dia ${fmt_num(fallback_dia)}mm, z 0mm\n")
+        out.push("  line  dia ${fmt_num(fallback_dia)}mm, z ${fmt_num(-std.f64.max(fallback_len, 1.0))}mm\n")
+        out.push("}\n")
+        return out
+    }
+    let last_d = -1.0
+    let last_z = 1.0e9
+    let first = segs[0]
+    let d0 = std.f64.max(first.r0_mm * 2.0, 0.0)
+    let z0 = first.z0_mm
+    if side == "od" && d0 > 0.01 {
+        out.push("  start dia 0mm, z ${fmt_num(z0)}mm\n")
+        out.push("  line  dia ${fmt_num(d0)}mm, z ${fmt_num(z0)}mm\n")
+    } else {
+        out.push("  start dia ${fmt_num(d0)}mm, z ${fmt_num(z0)}mm\n")
+    }
+    last_d = d0
+    last_z = z0
+
+    for s in segs {
+        let sd0 = std.f64.max(s.r0_mm * 2.0, 0.0)
+        let sz0 = s.z0_mm
+        let sd1 = std.f64.max(s.r1_mm * 2.0, 0.0)
+        let sz1 = s.z1_mm
+        if (sd0 - last_d).abs() > 0.005 || (sz0 - last_z).abs() > 0.005 {
+            out.push("  line  dia ${fmt_num(sd0)}mm, z ${fmt_num(sz0)}mm\n")
+            last_d = sd0
+            last_z = sz0
+        }
+        if (sd1 - last_d).abs() > 0.005 || (sz1 - last_z).abs() > 0.005 {
+            out.push("  line  dia ${fmt_num(sd1)}mm, z ${fmt_num(sz1)}mm\n")
+            last_d = sd1
+            last_z = sz1
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+/// Renders a complete `LathePlan` into deterministic, valid ClearNC v1 (`lathe`) source.
+pub fn render_lathe_clearnc(
+    plan: d2cnc_lathe_cam.types.LathePlan,
+    material_name: str,
+    controller_id: str,
+) -> str {
+    let part_label = if plan.part_name.trim().is_empty() { "part" } else { plan.part_name.trim() }
+    let mat_label = if material_name.trim().is_empty() { "EN8" } else { material_name.trim() }
+    let ctrl_label = if controller_id.trim().is_empty() { "syntec_22ta" } else { controller_id.trim() }
+    let crib = d2cnc_toolcat.cribs.default_lathe_turret_crib()
+
+    let bar_dia = std.f64.max(plan.stock.bar_diameter_mm, plan.meridian.max_od_mm + 2.0)
+    let part_len = std.f64.max(plan.meridian.part_length_mm, 5.0)
+    let po_w = std.f64.max(plan.stock.part_off_width_mm, 3.0)
+    let stickout = std.f64.max(
+        if !plan.setups.is_empty() { plan.setups[0].workholding.stickout_mm } else { 0.0 },
+        part_len + plan.stock.face_allowance_mm + po_w + 6.0,
+    )
+
+    // 1. Deduplicate turret tools into deterministic T1..TN identifiers
+    let tool_keys: Vec<str> = []
+    let tool_names: Vec<str> = []
+    let tool_stations: Vec<u32> = []
+    let tool_kinds: Vec<d2cnc_lathe_cam.types.LatheOpKind> = []
+    let tool_depths: Vec<f64> = []
+
+    for st in plan.setups {
+        for op in st.ops {
+            let depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 5.0)
+            match find_str_index(tool_keys.view_of(), op.tool_id) {
+                .Some(idx) => {
+                    if depth > tool_depths[idx] {
+                        tool_depths[idx] = depth
+                    }
+                }
+                .None => {
+                    let t_num = tool_keys.len() + 1
+                    tool_keys.push(op.tool_id.clone())
+                    tool_names.push("T${t_num}")
+                    tool_stations.push(if op.station > 0u32 { op.station } else { t_num.to_u32() })
+                    tool_kinds.push(op.kind)
+                    tool_depths.push(depth)
+                }
+            }
+        }
+    }
+
+    // 2. Header, machine, stock, tools
+    let out = "clearnc v1\n"
+    out.push("// Generated by Design2CNC Blood (controller: ${escape_cnc_str(ctrl_label)})\n\n")
+    out.push("program \"${escape_cnc_str(part_label)}\" {\n")
+    out.push("  flavor:   lathe\n")
+    out.push("  units:    metric\n")
+    out.push("  material: \"${escape_cnc_str(mat_label)}\"\n")
+    out.push("  author:   design2cnc_blood\n")
+    out.push("}\n\n")
+
+    out.push("machine {\n")
+    out.push("  turret:        rear_slant\n")
+    out.push("  tool_mounting: upright\n")
+    out.push("  headstock:     left\n")
+    out.push("}\n\n")
+
+    out.push("stock {\n")
+    out.push("  form:      round_bar\n")
+    out.push("  dia:       ${fmt_num(bar_dia)}mm\n")
+    out.push("  stick_out: ${fmt_num(stickout)}mm\n")
+    out.push("}\n")
+
+    if !tool_keys.is_empty() {
+        out.push("\ntools {\n")
+        for i in 0..tool_keys.len() {
+            let slot_opt = lookup_turret_tool(crib, tool_keys[i])
+            out.push(render_turret_tool_decl(
+                tool_names[i],
+                tool_stations[i],
+                tool_kinds[i],
+                tool_keys[i],
+                bar_dia,
+                tool_depths[i],
+                slot_opt,
+            ))
+        }
+        out.push("}\n")
+    }
+
+    // 3. Emit OD and optional ID meridian profiles
+    out.push("\n")
+    out.push(emit_profile_block(
+        "od_main",
+        "od",
+        plan.meridian.od_segments.view_of(),
+        std.f64.max(plan.meridian.max_od_mm, 1.0),
+        part_len,
+    ))
+    let has_id_ops = false
+    for st in plan.setups {
+        for op in st.ops {
+            if op.kind == .IdRough || op.kind == .IdFinish {
+                has_id_ops = true
+            }
+        }
+    }
+    if !plan.meridian.id_segments.is_empty() || has_id_ops {
+        let min_id = match plan.meridian.min_id_mm {
+            .Some(d) => std.f64.max(d, 4.0)
+            .None => std.f64.max(bar_dia * 0.3, 6.0)
+        }
+        let bore_len = std.f64.max(plan.meridian.axial_bore_depth_mm, 5.0)
+        out.push("\n")
+        out.push(emit_profile_block(
+            "id_bore",
+            "id",
+            plan.meridian.id_segments.view_of(),
+            min_id,
+            bore_len,
+        ))
+    }
+
+    // 4. Emit ordered chucking setups (G54, optional G55 soft-jaw flip)
+    for si in 0..plan.setups.len() {
+        let st = plan.setups[si]
+        let wh = st.workholding
+        let is_flip = st.flipped || si > 0
+        let setup_title = if is_flip {
+            "Op ${si + 1} - Soft-Jaw Flip (${st.datum_code})"
+        } else {
+            "Op ${si + 1} - Main Turning (${st.datum_code})"
+        }
+        let grip_len = std.f64.max(wh.chuck_grip_length_mm, 10.0)
+        let jaw_face_z = -(std.f64.max(wh.stickout_mm, part_len + po_w + 4.0))
+        let safe_dia = std.f64.max(bar_dia * 3.0, 120.0)
+        let max_rpm_val: f64 = 3000.0
+        if !st.ops.is_empty() && st.ops[0].max_rpm > 100.0 {
+            max_rpm_val = st.ops[0].max_rpm
+        }
+
+        out.push("\nsetup \"${setup_title}\" {\n")
+        out.push("  workholding {\n")
+        if is_flip {
+            out.push("    chuck:      soft_3jaw\n")
+            out.push("    from_setup: 1\n")
+            out.push("    flip:       \"180deg\"\n")
+            out.push("    grip_len:   ${fmt_num(grip_len)}mm\n")
+            out.push("    jaw_face_z: ${fmt_num(jaw_face_z)}mm\n")
+        } else {
+            out.push("    chuck:      hard_3jaw\n")
+            out.push("    grip_len:   ${fmt_num(grip_len)}mm\n")
+            out.push("    jaw_face_z: ${fmt_num(jaw_face_z)}mm\n")
+        }
+        out.push("  }\n\n")
+
+        out.push("  datum {\n")
+        out.push("    z_zero: finished_front_face\n")
+        out.push("  }\n\n")
+
+        out.push("  safety {\n")
+        out.push("    safe_index:    (dia ${fmt_num(safe_dia)}mm, z 50mm)\n")
+        out.push("    clearance_rad: 2mm\n")
+        out.push("    clearance_z:   2mm\n")
+        out.push("    max_spindle:   ${fmt_int_num(max_rpm_val)} rpm\n")
+        out.push("  }\n")
+
+        for oi in 0..st.ops.len() {
+            let op = st.ops[oi]
+            let t_name = match find_str_index(tool_keys.view_of(), op.tool_id) {
+                .Some(idx) => tool_names[idx].clone()
+                .None => "T1"
+            }
+            let vc = std.f64.max(op.vc_m_min, 30.0)
+            let feed = std.f64.max(op.feed_mm_rev, 0.04)
+            let doc = std.f64.max(op.doc_mm, 0.2)
+
+            out.push("\n  step \"${escape_cnc_str(op.label)}\" {\n")
+            match op.kind {
+                .Face => {
+                    let from_z = std.f64.max(op.start_z_mm, 0.2)
+                    out.push("    face {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      from_z:  ${fmt_num(from_z)}mm\n")
+                    out.push("      to_z:    0mm\n")
+                    out.push("      doc:     ${fmt_num(std.f64.min(doc, from_z))}mm\n")
+                    out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .CenterDrill => {
+                    let cd_d = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 3.0)
+                    out.push("    center_drill {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      depth:   ${fmt_num(cd_d)}mm\n")
+                    out.push("      speed:   ${fmt_int_num(std.f64.min(op.max_rpm, 1200.0))} rpm\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .OdRough => {
+                    out.push("    turn_rough {\n")
+                    out.push("      tool:      ${t_name}\n")
+                    out.push("      profile:   od_main\n")
+                    out.push("      doc:       ${fmt_num(doc)}mm\n")
+                    out.push("      leave_dia: 0.4mm\n")
+                    out.push("      leave_z:   0.1mm\n")
+                    out.push("      speed:     ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:      ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .OdFinish => {
+                    out.push("    turn_finish {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      profile: od_main\n")
+                    out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .IdDrill => {
+                    let drill_depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 2.0)
+                    let drill_rpm = d2cnc_milling_math.cutting_data.spindle_rpm(vc, std.f64.max(op.start_dia_mm, 2.0))
+                    let eff_rpm = if drill_rpm > op.max_rpm { op.max_rpm } else { drill_rpm }
+                    out.push("    drill {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      depth:   ${fmt_num(drill_depth)}mm\n")
+                    out.push("      peck:    5mm\n")
+                    out.push("      speed:   ${fmt_int_num(std.f64.max(eff_rpm, 200.0))} rpm\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .IdRough => {
+                    out.push("    bore_rough {\n")
+                    out.push("      tool:      ${t_name}\n")
+                    out.push("      profile:   id_bore\n")
+                    out.push("      doc:       ${fmt_num(doc)}mm\n")
+                    out.push("      leave_dia: 0.3mm\n")
+                    out.push("      speed:     ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:      ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant:   flood\n")
+                    out.push("    }\n")
+                }
+                .IdFinish => {
+                    out.push("    bore_finish {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      profile: id_bore\n")
+                    out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .OdGroove => {
+                    let z_hi = std.f64.max(op.start_z_mm, op.end_z_mm)
+                    let g_width = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 3.0)
+                    let root_d = std.f64.max(std.f64.min(op.start_dia_mm, op.end_dia_mm), 1.0)
+                    out.push("    groove {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      side:    od\n")
+                    out.push("      z_start: ${fmt_num(z_hi)}mm\n")
+                    out.push("      width:   ${fmt_num(g_width)}mm\n")
+                    out.push("      to_dia:  dia ${fmt_num(root_d)}mm\n")
+                    out.push("      peck:    1.5mm\n")
+                    out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .IdGroove => {
+                    let z_hi = std.f64.max(op.start_z_mm, op.end_z_mm)
+                    let g_width = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 3.0)
+                    let root_d = std.f64.max(std.f64.max(op.start_dia_mm, op.end_dia_mm), 2.0)
+                    out.push("    groove {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      side:    id\n")
+                    out.push("      z_start: ${fmt_num(z_hi)}mm\n")
+                    out.push("      width:   ${fmt_num(g_width)}mm\n")
+                    out.push("      to_dia:  dia ${fmt_num(root_d)}mm\n")
+                    out.push("      peck:    1.5mm\n")
+                    out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+                .PartOff => {
+                    out.push("    part_off {\n")
+                    out.push("      tool:    ${t_name}\n")
+                    out.push("      at_z:    ${fmt_num(op.end_z_mm)}mm\n")
+                    out.push("      to_dia:  dia 0mm\n")
+                    out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
+                    out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
+                    out.push("      coolant: flood\n")
+                    out.push("    }\n")
+                }
+            }
+            out.push("  }\n")
+        }
+        out.push("}\n")
+    }
+
+    out
+}
