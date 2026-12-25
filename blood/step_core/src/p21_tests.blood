@@ -258,3 +258,61 @@ test "all 10 committed step fixtures parse with exact counts" {
         assert_fixture("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00168.stp", 1, 20, 51, 15, 5, 0, 0)?
     }
 }
+
+test "header recovers from missing semicolon before known header entity" {
+    let src = """
+ISO-10303-21;
+HEADER;
+/* META-MATIC-ID: dc005cf09c88 */
+FILE_DESCRIPTION(('WormGear - meta-matic-generator 1.0'),'2;1')
+FILE_NAME('WormGear_dc005cf09c88','2026-05-24T22:28:13',('a'),('b'),'g','Open CASCADE','id');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('origin', (0., 0., 0.));
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let res = d2cnc_step_core.p21.parse_step(src)
+    assert res.is_ok()
+    let .Ok(ex) = res else { return }
+    assert ex.header_file_name == "WormGear_dc005cf09c88"
+    assert ex.header_schema.starts_with("AUTOMOTIVE_DESIGN")
+    assert ex.entities.len() == 1
+
+    // Unknown garbage without ';' must still fail cleanly.
+    let bad = """
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('x'),'2;1')
+BOGUS_TOKEN;
+ENDSEC;
+DATA;
+ENDSEC;
+END-ISO-10303-21;
+"""
+    assert d2cnc_step_core.p21.parse_step(bad).is_err()
+}
+
+test "parse_step_bytes decodes raw latin1 diameter byte in string literal" {
+    let prefix = "ISO-10303-21;\nHEADER;\nFILE_NAME('lat1','2026',(''),(''),'','','');\nFILE_SCHEMA(('AP203'));\nENDSEC;\nDATA;\n#1 = MANIFOLD_SOLID_BREP('"
+    let suffix = "6.5 Diameter',#2);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let raw: Vec<u8> = []
+    for i in 0..prefix.len() { raw.push(prefix.byte(i)) }
+    raw.push(0xD8u8)
+    for i in 0..suffix.len() { raw.push(suffix.byte(i)) }
+
+    let res = d2cnc_step_core.p21.parse_step_bytes(raw.view_of())
+    assert res.is_ok()
+    let .Ok(ex) = res else { return }
+    assert ex.entities.len() == 1
+    let .Some(ent) = d2cnc_step_core.p21.find_entity(ex, 1) else {
+        assert false
+        return
+    }
+    let .Some(name) = d2cnc_step_core.p21.as_str(ent.params[0].clone()) else {
+        assert false
+        return
+    }
+    assert name == "Ø6.5 Diameter"
+}
