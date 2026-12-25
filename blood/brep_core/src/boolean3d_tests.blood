@@ -1,0 +1,295 @@
+/// Pure unit tests for `d2cnc_brep_core.boolean3d` (`CAP-09` 3D Curved Solid Booleans):
+/// overlapping & diagonal boxes, disjoint boxes, box minus through/blind cylinder (checking
+/// concave principal curvature `k_max == +1/8`), coaxial stepped shaft, concentric hollow tube,
+/// 90° orthogonal cross-drilled shaft, box minus conical countersink, and `union_all`.
+namespace d2cnc_brep_core.boolean3d_tests
+
+priv fn approx(got: f64, want: f64, tol: f64) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn validate_closed_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn make_box_at(x0: f64, y0: f64, z0: f64, dx: f64, dy: f64, dz: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(f, dx, dy, dz) else {
+        assert false
+        return validate_closed_full(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed_full(move raw)
+}
+
+priv fn make_cyl_z(cx: f64, cy: f64, z0: f64, r: f64, h: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(cx, cy, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed_full(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed_full(move raw)
+}
+
+priv fn make_cyl_x(x0: f64, cy: f64, cz: f64, r: f64, h: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let .Ok(f) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(x0, cy, cz),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return validate_closed_full(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed_full(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed_full(move raw)
+}
+
+priv fn make_cone_z(cx: f64, cy: f64, z0: f64, r1: f64, r2: f64, h: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(cx, cy, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cone(f, r1, r2, h, std.f64.TAU) else {
+        assert false
+        return validate_closed_full(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed_full(move raw)
+}
+
+priv fn run_bool_and_validate(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+    op: d2cnc_brep_core.boolean3d.BooleanOp,
+) -> (d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.measure.MassProperties) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.boolean_3d(a, b, op, mut fuel) else {
+        assert false
+        let dummy = validate_closed_full(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+        return (dummy, d2cnc_brep_core.measure.MassProperties {})
+    }
+    let val = validate_closed_full(move raw)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(val, 1e-6) else {
+        assert false
+        return (val, d2cnc_brep_core.measure.MassProperties {})
+    }
+    (val, mp)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Overlapping Boxes ([0,10]^3 and [5,15]x[0,10]x[0,10])
+// ---------------------------------------------------------------------------
+
+test "boolean3d_overlapping_boxes_common_fuse_cut" {
+    let a = make_box_at(0.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+    let b = make_box_at(5.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+
+    let (_, mp_common) = run_bool_and_validate(a, b, .Common)
+    assert approx(mp_common.volume_mm3, 500.0, 1e-6)
+    assert approx(mp_common.area_mm2, 400.0, 1e-6)
+
+    let (_, mp_fuse) = run_bool_and_validate(a, b, .Fuse)
+    assert approx(mp_fuse.volume_mm3, 1500.0, 1e-6)
+    assert approx(mp_fuse.area_mm2, 800.0, 1e-6)
+
+    let (_, mp_cut) = run_bool_and_validate(a, b, .Cut)
+    assert approx(mp_cut.volume_mm3, 500.0, 1e-6)
+    assert approx(mp_cut.area_mm2, 400.0, 1e-6)
+
+    // Inclusion-exclusion law: V(A U B) + V(A n B) == V(A) + V(B).
+    assert approx(mp_fuse.volume_mm3 + mp_common.volume_mm3, 2000.0, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Diagonal Overlapping Boxes ([0,10]^3 and [5,15]^3)
+// ---------------------------------------------------------------------------
+
+test "boolean3d_diagonal_overlapping_boxes" {
+    let a = make_box_at(0.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+    let b = make_box_at(5.0, 5.0, 5.0, 10.0, 10.0, 10.0)
+
+    let (_, mp_common) = run_bool_and_validate(a, b, .Common)
+    assert approx(mp_common.volume_mm3, 125.0, 1e-6)
+
+    let (_, mp_fuse) = run_bool_and_validate(a, b, .Fuse)
+    assert approx(mp_fuse.volume_mm3, 1875.0, 1e-6)
+
+    let (_, mp_cut) = run_bool_and_validate(a, b, .Cut)
+    assert approx(mp_cut.volume_mm3, 875.0, 1e-6)
+
+    assert approx(mp_fuse.volume_mm3 + mp_common.volume_mm3, 2000.0, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Disjoint Boxes Fast Path
+// ---------------------------------------------------------------------------
+
+test "boolean3d_disjoint_boxes" {
+    let a = make_box_at(0.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+    let b = make_box_at(50.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Common, mut fuel) {
+        .Ok(bad) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+        }
+        .Err(_) => {}
+    }
+
+    let (_, mp_cut) = run_bool_and_validate(a, b, .Cut)
+    assert approx(mp_cut.volume_mm3, 1000.0, 1e-6)
+
+    let (val_fuse, mp_fuse) = run_bool_and_validate(a, b, .Fuse)
+    assert val_fuse.snap.shell_count() == 2
+    assert approx(mp_fuse.volume_mm3, 2000.0, 1e-6)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Box Cut Cylinder (Through-Hole & Blind Pocket)
+// ---------------------------------------------------------------------------
+
+test "boolean3d_box_cut_through_cylinder_and_curvature" {
+    let box_s = make_box_at(-20.0, -20.0, 0.0, 40.0, 40.0, 20.0)
+    let cyl_s = make_cyl_z(0.0, 0.0, -5.0, 8.0, 30.0)
+
+    let (res, mp) = run_bool_and_validate(box_s, cyl_s, .Cut)
+    let want_v = 32000.0 - 64.0 * std.f64.PI * 20.0
+    assert approx(mp.volume_mm3, want_v, 1e-6)
+
+    // Verify internal cylindrical bore wall is concave with k_max == +1/8 = +0.125.
+    let found_cyl = false
+    for fi in 0..res.snap.face_count() {
+        let .Some(face) = res.snap.get_face(fi) else { continue }
+        if res.snap.surfaces[face.surf_id.to_u64()] is .Cylinder { radius, .. } {
+            found_cyl = true
+            assert approx(radius, 8.0, 1e-9)
+            let .Ok(props) = d2cnc_brep_core.eval.face_props_at(res.snap, fi.to_u32(), 0.5, 10.0) else {
+                assert false
+                return
+            }
+            assert approx(props.k_max, 0.125, 1e-9)
+            assert approx(props.k_min, 0.0, 1e-9)
+        }
+    }
+    assert found_cyl
+}
+
+test "boolean3d_box_cut_blind_cylinder_pocket" {
+    let box_s = make_box_at(-20.0, -20.0, 0.0, 40.0, 40.0, 20.0)
+    let cyl_s = make_cyl_z(0.0, 0.0, 8.0, 8.0, 12.0)
+
+    let (_, mp) = run_bool_and_validate(box_s, cyl_s, .Cut)
+    let want_v = 32000.0 - 64.0 * std.f64.PI * 12.0
+    assert approx(mp.volume_mm3, want_v, 1e-6)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cylinder Fuse & Cut Cylinder (Stepped Shaft, Hollow Tube, Cross-Drilled Shaft)
+// ---------------------------------------------------------------------------
+
+test "boolean3d_coaxial_stepped_shaft_fuse" {
+    let c1 = make_cyl_z(0.0, 0.0, 0.0, 10.0, 20.0)
+    let c2 = make_cyl_z(0.0, 0.0, 20.0, 7.0, 20.0)
+
+    let (_, mp) = run_bool_and_validate(c1, c2, .Fuse)
+    let want_v = (100.0 * 20.0 + 49.0 * 20.0) * std.f64.PI
+    assert approx(mp.volume_mm3, want_v, 1e-6)
+}
+
+test "boolean3d_concentric_hollow_tube_cut" {
+    let outer = make_cyl_z(0.0, 0.0, 0.0, 15.0, 30.0)
+    let inner = make_cyl_z(0.0, 0.0, -5.0, 8.0, 40.0)
+
+    let (_, mp) = run_bool_and_validate(outer, inner, .Cut)
+    let want_v = (225.0 - 64.0) * 30.0 * std.f64.PI
+    assert approx(mp.volume_mm3, want_v, 1e-6)
+}
+
+test "boolean3d_orthogonal_cross_drilled_shaft" {
+    let shaft = make_cyl_z(0.0, 0.0, 0.0, 15.0, 40.0)
+    let bore = make_cyl_x(-25.0, 0.0, 20.0, 5.0, 50.0)
+
+    let (_, mp) = run_bool_and_validate(shaft, bore, .Cut)
+
+    // Exact cross-bore removed volume: 8 * int_0^r sqrt(r^2 - y^2) * sqrt(R^2 - y^2) dy.
+    let r_s = 15.0
+    let r_b = 5.0
+    let v_removed = 8.0 * d2cnc_brep_core.quadrature.integrate_1d_adaptive(
+        0.0, r_b, 1e-10, 1e-10, 16u32,
+    ) { y => (r_b * r_b - y * y).sqrt() * (r_s * r_s - y * y).sqrt() }
+    let want_v = std.f64.PI * r_s * r_s * 40.0 - v_removed
+    let got_v = mp.volume_mm3
+    let rel_err = (got_v - want_v).abs() / want_v
+    assert rel_err < 0.01
+}
+
+// ---------------------------------------------------------------------------
+// 6. Box Cut Cone (Conical Countersink)
+// ---------------------------------------------------------------------------
+
+test "boolean3d_box_cut_conical_countersink" {
+    let box_s = make_box_at(-20.0, -20.0, 0.0, 40.0, 40.0, 20.0)
+    // Frustum from R2=4 at z=12 up to R1=10 at top z=20.
+    let cone_s = make_cone_z(0.0, 0.0, 12.0, 4.0, 10.0, 8.0)
+
+    let (_, mp) = run_bool_and_validate(box_s, cone_s, .Cut)
+    let want_v = 32000.0 - (std.f64.PI * 8.0 / 3.0) * (100.0 + 40.0 + 16.0)
+    assert approx(mp.volume_mm3, want_v, 1e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 7. union_all (3 Overlapping Boxes Forming U-Channel)
+// ---------------------------------------------------------------------------
+
+test "boolean3d_union_all_u_channel" {
+    // Base plate: [0,30] x [0,10] x [0,5] -> V = 1500
+    // Left wall:  [0,5]  x [0,10] x [0,20] -> adds [0,5]x[0,10]x[5,20] -> +750
+    // Right wall: [25,30] x [0,10] x [0,20] -> adds [25,30]x[0,10]x[5,20] -> +750
+    // Total V = 3000.0
+    let base = make_box_at(0.0, 0.0, 0.0, 30.0, 10.0, 5.0)
+    let left_wall = make_box_at(0.0, 0.0, 0.0, 5.0, 10.0, 20.0)
+    let right_wall = make_box_at(25.0, 0.0, 0.0, 5.0, 10.0, 20.0)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.union_all([base, left_wall, right_wall], mut fuel) else {
+        assert false
+        return
+    }
+    let val = validate_closed_full(move raw)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(val, 1e-6) else {
+        assert false
+        return
+    }
+    assert approx(mp.volume_mm3, 3000.0, 1e-6)
+}

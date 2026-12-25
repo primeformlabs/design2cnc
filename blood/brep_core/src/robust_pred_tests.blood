@@ -1,0 +1,173 @@
+/// Unit tests for Shewchuk adaptive-precision floating-point arithmetic and exact predicates.
+namespace d2cnc_brep_core.robust_pred_tests
+
+test "two_sum recovers exact rounding residual" {
+    let a = 1.0
+    let b = 1e-16
+    let (s, e) = d2cnc_brep_core.robust_pred.two_sum(a, b)
+    assert s == 1.0
+    assert e == 1e-16
+
+    let c = 1e20
+    let d = 1.0
+    let (s2, e2) = d2cnc_brep_core.robust_pred.two_sum(c, d)
+    assert s2 == 1e20
+    assert e2 == 1.0
+}
+
+test "fast_two_sum and two_diff are exact" {
+    let (s, e) = d2cnc_brep_core.robust_pred.fast_two_sum(1e16, 1.0)
+    assert s == 1e16
+    assert e == 1.0
+
+    // Below 1.0, IEEE-754 ulp halves to 2^-53 (~1.1102e-16), so 1.0 - 1e-16 rounds down to 1 - 2^-53
+    // and the exact residual recovers +(2^-53 - 1e-16).
+    let (d, er) = d2cnc_brep_core.robust_pred.two_diff(1.0, 1e-16)
+    let (rec_s, rec_e) = d2cnc_brep_core.robust_pred.two_sum(d - 1.0, er)
+    assert rec_s + rec_e == -1e-16
+
+    // At 2.0, ulp is 2^-51, so 2.0 - 1e-16 rounds to 2.0 and residual is exactly -1e-16.
+    let (d2, er2) = d2cnc_brep_core.robust_pred.two_diff(2.0, 1e-16)
+    assert d2 == 2.0
+    assert er2 == -1e-16
+}
+
+test "split and two_product recover lost tail bits" {
+    let a = 1.0 + 1e-10
+    let (hi, lo) = d2cnc_brep_core.robust_pred.split(a)
+    assert hi + lo == a
+
+    let x = 1.0 + 1e-10
+    let y = 1.0 + 3e-10
+    let (p, e) = d2cnc_brep_core.robust_pred.two_product(x, y)
+    assert p == x * y
+    assert e != 0.0
+    let (p2, e2) = d2cnc_brep_core.robust_pred.two_product(134217729.0, 134217729.0)
+    // (2^27 + 1)^2 = 2^54 + 2^28 + 1; 2^54 + 1 loses the +1 in f64!
+    assert e2 == 1.0
+    let _ = p2
+}
+
+test "expansion arithmetic preserves exact sum across huge scales" {
+    let e0: [f64; 1] = [1e20]
+    let e1 = d2cnc_brep_core.robust_pred.grow_expansion_zeroelim(e0, 1.0)
+    let e2 = d2cnc_brep_core.robust_pred.grow_expansion_zeroelim(e1.view_of(), -1e20)
+    assert d2cnc_brep_core.robust_pred.estimate(e2.view_of()) == 1.0
+
+    let s = d2cnc_brep_core.robust_pred.scale_expansion_zeroelim(e1.view_of(), 3.0)
+    let neg_big: [f64; 1] = [-3e20]
+    let diff = d2cnc_brep_core.robust_pred.expansion_sum_zeroelim(s.view_of(), neg_big)
+    assert d2cnc_brep_core.robust_pred.estimate(diff.view_of()) == 3.0
+    assert d2cnc_brep_core.robust_pred.expansion_sign(diff.view_of()) == 1i8
+}
+
+test "orient2d basic CCW CW and collinear" {
+    let a = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let b = d2cnc_brep_core.geom.Pt2.new(10.0, 0.0)
+    let c_ccw = d2cnc_brep_core.geom.Pt2.new(5.0, 2.0)
+    let c_cw = d2cnc_brep_core.geom.Pt2.new(5.0, -2.0)
+    let c_col = d2cnc_brep_core.geom.Pt2.new(5.0, 0.0)
+    assert d2cnc_brep_core.robust_pred.orient2d(a, b, c_ccw) > 0.0
+    assert d2cnc_brep_core.robust_pred.orient2d(a, b, c_cw) < 0.0
+    assert d2cnc_brep_core.robust_pred.orient2d(a, b, c_col) == 0.0
+}
+
+test "orient2d resolves nearly collinear 1e-15 perturbation accurately" {
+    // Line y = x with exact f64 perturbations of 1e-15 (and ulp-level Shewchuk torture test).
+    let pa = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let pb = d2cnc_brep_core.geom.Pt2.new(1.0, 1.0)
+    let eps = 1e-15
+    assert d2cnc_brep_core.robust_pred.orient2d_sign(pa, pb, d2cnc_brep_core.geom.Pt2.new(0.5, 0.5 + eps)) == 1i8
+    assert d2cnc_brep_core.robust_pred.orient2d_sign(pa, pb, d2cnc_brep_core.geom.Pt2.new(0.5, 0.5 - eps)) == -1i8
+    assert d2cnc_brep_core.robust_pred.orient2d_sign(pa, pb, d2cnc_brep_core.geom.Pt2.new(0.5, 0.5)) == 0i8
+
+    // Classic Shewchuk non-trivial diagonal cancellation case:
+    let p0 = d2cnc_brep_core.geom.Pt2.new(0.5, 0.5)
+    let p1 = d2cnc_brep_core.geom.Pt2.new(12.0, 12.0)
+    let p2_left = d2cnc_brep_core.geom.Pt2.new(24.0, 24.0 + 1e-14)
+    let p2_right = d2cnc_brep_core.geom.Pt2.new(24.0, 24.0 - 1e-14)
+    let p2_exact = d2cnc_brep_core.geom.Pt2.new(24.0, 24.0)
+    assert d2cnc_brep_core.robust_pred.orient2d_sign(p0, p1, p2_left) == 1i8
+    assert d2cnc_brep_core.robust_pred.orient2d_sign(p0, p1, p2_right) == -1i8
+    assert d2cnc_brep_core.robust_pred.orient2d_sign(p0, p1, p2_exact) == 0i8
+
+    // Verify exact matches direct call on near-collinear large offset.
+    let q0 = d2cnc_brep_core.geom.Pt2.new(1e7, 1e7)
+    let q1 = d2cnc_brep_core.geom.Pt2.new(1e7 + 3.0, 1e7 + 3.0)
+    let q2 = d2cnc_brep_core.geom.Pt2.new(1e7 + 1.0, 1e7 + 1.0)
+    assert d2cnc_brep_core.robust_pred.orient2d(q0, q1, q2) == 0.0
+}
+
+test "orient2d resolves classic Shewchuk cancellation where naive det fails" {
+    let pa = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let pb = d2cnc_brep_core.geom.Pt2.new(1.0 + 1e-12, 1.0)
+    let pc = d2cnc_brep_core.geom.Pt2.new(2.0 + 2e-12, 2.0)
+    // Exact check agrees with exact expansion sign.
+    let s1 = d2cnc_brep_core.robust_pred.orient2d_sign(pa, pb, pc)
+    let s2 = d2cnc_brep_core.robust_pred.orient2d_sign(pa, pc, pb)
+    assert s1 == -s2
+    // Verify sign flip across exact rational midpoint of pb and pc is exact:
+    let d1 = d2cnc_brep_core.robust_pred.orient2d_exact(pa, pb, pc)
+    let d2 = d2cnc_brep_core.robust_pred.orient2d(pa, pb, pc)
+    assert (d1 > 0.0) == (d2 > 0.0)
+    assert (d1 < 0.0) == (d2 < 0.0)
+    assert (d1 == 0.0) == (d2 == 0.0)
+}
+
+test "orient3d coplanar and tetrahedral sign flips" {
+    let a = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
+    let b = d2cnc_brep_core.geom.Pt3.new(1.0, 0.0, 0.0)
+    let c = d2cnc_brep_core.geom.Pt3.new(0.0, 1.0, 0.0)
+    assert d2cnc_brep_core.robust_pred.orient3d_sign(a, b, c, d2cnc_brep_core.geom.Pt3.new(0.25, 0.25, 0.0)) == 0i8
+    assert d2cnc_brep_core.robust_pred.orient3d_sign(a, b, c, d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 1.0)) == -1i8
+    assert d2cnc_brep_core.robust_pred.orient3d_sign(a, b, c, d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0)) == 1i8
+
+    // Tiny perturbation across tilted plane x + y + z = 1
+    let p0 = d2cnc_brep_core.geom.Pt3.new(1.0, 0.0, 0.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(0.0, 1.0, 0.0)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 1.0)
+    assert d2cnc_brep_core.robust_pred.orient3d_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt3.new(0.5, 0.5, 0.0)) == 0i8
+    assert d2cnc_brep_core.robust_pred.orient3d_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt3.new(0.5, 0.5, 1e-15)) == -1i8
+    assert d2cnc_brep_core.robust_pred.orient3d_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt3.new(0.5, 0.5, -1e-15)) == 1i8
+
+    // Antisymmetry under swapping two vertices
+    let d_orig = d2cnc_brep_core.robust_pred.orient3d(p0, p1, p2, d2cnc_brep_core.geom.Pt3.new(2.0, 3.0, 4.0))
+    let d_swap = d2cnc_brep_core.robust_pred.orient3d(p1, p0, p2, d2cnc_brep_core.geom.Pt3.new(2.0, 3.0, 4.0))
+    assert d_orig == -d_swap
+}
+
+test "incircle cocircular inside outside and tiny perturbation" {
+    let a = d2cnc_brep_core.geom.Pt2.new(1.0, 0.0)
+    let b = d2cnc_brep_core.geom.Pt2.new(0.0, 1.0)
+    let c = d2cnc_brep_core.geom.Pt2.new(-1.0, 0.0)
+    // Exact cocircular point (0, -1)
+    assert d2cnc_brep_core.robust_pred.incircle_sign(a, b, c, d2cnc_brep_core.geom.Pt2.new(0.0, -1.0)) == 0i8
+    // Clearly inside / outside
+    assert d2cnc_brep_core.robust_pred.incircle_sign(a, b, c, d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)) == 1i8
+    assert d2cnc_brep_core.robust_pred.incircle_sign(a, b, c, d2cnc_brep_core.geom.Pt2.new(2.0, 0.0)) == -1i8
+    // Tiny 1e-15 perturbation across circle boundary at (0, -1)
+    assert d2cnc_brep_core.robust_pred.incircle_sign(a, b, c, d2cnc_brep_core.geom.Pt2.new(0.0, -1.0 + 1e-15)) == 1i8
+    assert d2cnc_brep_core.robust_pred.incircle_sign(a, b, c, d2cnc_brep_core.geom.Pt2.new(0.0, -1.0 - 1e-15)) == -1i8
+    // Pythagorean cocircular points on circle radius 5 centered at origin
+    let p0 = d2cnc_brep_core.geom.Pt2.new(5.0, 0.0)
+    let p1 = d2cnc_brep_core.geom.Pt2.new(3.0, 4.0)
+    let p2 = d2cnc_brep_core.geom.Pt2.new(-4.0, 3.0)
+    assert d2cnc_brep_core.robust_pred.incircle_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt2.new(-3.0, -4.0)) == 0i8
+    assert d2cnc_brep_core.robust_pred.incircle_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt2.new(4.0, -3.0)) == 0i8
+    assert d2cnc_brep_core.robust_pred.incircle_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt2.new(4.0, -3.0 + 1e-14)) == 1i8
+    assert d2cnc_brep_core.robust_pred.incircle_sign(p0, p1, p2, d2cnc_brep_core.geom.Pt2.new(4.0, -3.0 - 1e-14)) == -1i8
+}
+
+test "segments_properly_intersect_2d" {
+    let a = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let b = d2cnc_brep_core.geom.Pt2.new(2.0, 2.0)
+    let c = d2cnc_brep_core.geom.Pt2.new(0.0, 2.0)
+    let d = d2cnc_brep_core.geom.Pt2.new(2.0, 0.0)
+    assert d2cnc_brep_core.robust_pred.segments_properly_intersect_2d(a, b, c, d)
+    // Touching at endpoint is NOT proper interior intersection
+    assert !d2cnc_brep_core.robust_pred.segments_properly_intersect_2d(a, b, b, d)
+    // Disjoint parallel segments
+    let e = d2cnc_brep_core.geom.Pt2.new(0.0, 1.0)
+    let f = d2cnc_brep_core.geom.Pt2.new(2.0, 3.0)
+    assert !d2cnc_brep_core.robust_pred.segments_properly_intersect_2d(a, b, e, f)
+}

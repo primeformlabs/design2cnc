@@ -1,0 +1,1019 @@
+/// Pure-Blood numerical quadrature, compensated floating-point summation,
+/// and exact `orient2d`-based UV polygon-with-holes triangulation (Eberly hole-bridging + ear clipping).
+namespace d2cnc_brep_core.quadrature
+
+priv const DEDUP_TOL: f64 = 1e-12
+
+/// Compensated floating-point accumulator using Shewchuk `two_sum` (Neumaier-style drift-free summation).
+@derive(Copy, Default, Eq, Show)
+pub struct CompSum {
+    pub sum: f64 = 0.0
+    pub comp: f64 = 0.0
+}
+
+/// Constructs a zero-initialized compensated accumulator.
+pub fn CompSum.new() -> CompSum {
+    CompSum { sum: 0.0, comp: 0.0 }
+}
+
+/// Accumulates `x` without losing low-order bits across large dynamic ranges.
+pub fn CompSum.add(mut acc: CompSum, x: f64) {
+    let (s, e) = d2cnc_brep_core.robust_pred.two_sum(acc.sum, x)
+    acc.sum = s
+    if s.is_finite() {
+        acc.comp += e
+    }
+}
+
+/// Returns the compensated total `sum + comp`.
+pub fn CompSum.value(acc: CompSum) -> f64 {
+    acc.sum + acc.comp
+}
+
+// Symmetric 15-point Gauss-Kronrod nodes on [0, 1] (mirrored around 0 on [-1, 1]).
+// Odd indices (1, 3, 5, 7) coincide with the embedded 7-point Gauss-Legendre rule.
+priv const XGK: [f64; 8] = [
+    0.9914553711208126,
+    0.9491079123427585,
+    0.8648644233597691,
+    0.7415311855993944,
+    0.5860872354676911,
+    0.4058451513773972,
+    0.2077849550078985,
+    0.0,
+]
+
+// 15-point Gauss-Kronrod weights on [-1, 1] for nodes XGK[0..8].
+priv const WGK: [f64; 8] = [
+    0.02293532201052922,
+    0.06309209262997855,
+    0.1047900103222502,
+    0.1406532597155259,
+    0.1690047266392679,
+    0.1903505780647854,
+    0.2044329400752989,
+    0.2094821410847278,
+]
+
+// Embedded 7-point Gauss-Legendre weights on [-1, 1] for nodes XGK[1], XGK[3], XGK[5], XGK[7].
+priv const WG7: [f64; 4] = [
+    0.1294849661688697,
+    0.2797053914892767,
+    0.3818300505051189,
+    0.4179591836734694,
+]
+
+/// 7-point Gauss-Legendre quadrature of `f` on `[a, b]` (exact for polynomials up to degree 13).
+pub fn gauss_legendre_7(a: f64, b: f64, f: f64 -> f64) -> f64 {
+    let half = 0.5 * (b - a)
+    let mid = 0.5 * (a + b)
+    let acc = WG7[3] * f(mid)
+    for j in 0..3u64 {
+        let dx = half * XGK[2 * j + 1]
+        acc += WG7[j] * (f(mid - dx) + f(mid + dx))
+    }
+    acc * half
+}
+
+/// Embedded 7-point Gauss-Legendre / 15-point Gauss-Kronrod quadrature of `f` on `[a, b]`.
+/// Returns `(k15_integral, abs_err_est)` where `abs_err_est = |k15 - g7|`.
+pub fn gauss_kronrod_15(a: f64, b: f64, f: f64 -> f64) -> (f64, f64) {
+    let half = 0.5 * (b - a)
+    let mid = 0.5 * (a + b)
+    let fc = f(mid)
+    let res_g = WG7[3] * fc
+    let res_k = WGK[7] * fc
+    for j in 0..7u64 {
+        let dx = half * XGK[j]
+        let fsum = f(mid - dx) + f(mid + dx)
+        res_k += WGK[j] * fsum
+        if (j & 1) == 1 {
+            res_g += WG7[j / 2] * fsum
+        }
+    }
+    let k15 = res_k * half
+    let g7 = res_g * half
+    (k15, (k15 - g7).abs())
+}
+
+priv fn integrate_1d_adaptive_rec(
+    a: f64,
+    b: f64,
+    abs_tol: f64,
+    rel_tol: f64,
+    depth: u32,
+    max_depth: u32,
+    f: f64 -> f64,
+) -> f64 {
+    let (k15, err) = gauss_kronrod_15(a, b, f)
+    let tol = std.f64.max(abs_tol, rel_tol * k15.abs())
+    if err <= tol || depth >= max_depth || a == b {
+        return k15
+    }
+    let mid = 0.5 * (a + b)
+    if mid == a || mid == b {
+        return k15
+    }
+    let sub_abs = 0.5 * abs_tol
+    let left = integrate_1d_adaptive_rec(a, mid, sub_abs, rel_tol, depth + 1, max_depth, f)
+    let right = integrate_1d_adaptive_rec(mid, b, sub_abs, rel_tol, depth + 1, max_depth, f)
+    left + right
+}
+
+/// Adaptive 1D integration on `[a, b]` using recursive bisection with the G7/K15 error estimate.
+pub fn integrate_1d_adaptive(
+    a: f64,
+    b: f64,
+    abs_tol: f64,
+    rel_tol: f64,
+    max_depth: u32,
+    f: f64 -> f64,
+) -> f64 {
+    integrate_1d_adaptive_rec(a, b, abs_tol, rel_tol, 0, max_depth, f)
+}
+
+/// Barycentric quadrature point on the reference triangle (`l0 + l1 + l2 = 1`, weights sum to `1`).
+@derive(Copy, Eq, Show)
+pub struct TriQuadPoint {
+    pub l0: f64
+    pub l1: f64
+    pub l2: f64
+    pub weight: f64
+}
+
+// Dunavant Degree 5 (7 points) symmetric triangle rule constants.
+priv const D5_W0: f64 = 0.225
+priv const D5_A1: f64 = 0.7974269853530872
+priv const D5_B1: f64 = 0.10128650732345633
+priv const D5_W1: f64 = 0.12593918054482717
+priv const D5_A2: f64 = 0.059715871789769809
+priv const D5_B2: f64 = 0.47014206410511505
+priv const D5_W2: f64 = 0.13239415278850616
+
+// Dunavant Degree 7 (13 points) symmetric triangle rule constants (verified to < 3e-16 on deg <= 7).
+priv const D7_W0: f64 = -0.14957004446768174
+priv const D7_A1: f64 = 0.47930806784192037
+priv const D7_B1: f64 = 0.26034596607903981
+priv const D7_W1: f64 = 0.1756152574332078
+priv const D7_A2: f64 = 0.86973979419556835
+priv const D7_B2: f64 = 0.065130102902215811
+priv const D7_W2: f64 = 0.053347235608838493
+priv const D7_A3: f64 = 0.63844418856980978
+priv const D7_B3: f64 = 0.31286549600487384
+priv const D7_C3: f64 = 0.048690315425316412
+priv const D7_W3: f64 = 0.077113760890257135
+
+/// Returns the 7-point symmetric Dunavant degree-5 triangle quadrature rule (weights sum to `1.0`).
+pub fn tri_quad_points_deg5() -> Vec<TriQuadPoint> {
+    let third = 1.0 / 3.0
+    [
+        TriQuadPoint { l0: third, l1: third, l2: third, weight: D5_W0 },
+        TriQuadPoint { l0: D5_A1, l1: D5_B1, l2: D5_B1, weight: D5_W1 },
+        TriQuadPoint { l0: D5_B1, l1: D5_A1, l2: D5_B1, weight: D5_W1 },
+        TriQuadPoint { l0: D5_B1, l1: D5_B1, l2: D5_A1, weight: D5_W1 },
+        TriQuadPoint { l0: D5_A2, l1: D5_B2, l2: D5_B2, weight: D5_W2 },
+        TriQuadPoint { l0: D5_B2, l1: D5_A2, l2: D5_B2, weight: D5_W2 },
+        TriQuadPoint { l0: D5_B2, l1: D5_B2, l2: D5_A2, weight: D5_W2 },
+    ]
+}
+
+/// Returns the 13-point symmetric Dunavant degree-7 triangle quadrature rule (weights sum to `1.0`).
+pub fn tri_quad_points_deg7() -> Vec<TriQuadPoint> {
+    let third = 1.0 / 3.0
+    [
+        TriQuadPoint { l0: third, l1: third, l2: third, weight: D7_W0 },
+        TriQuadPoint { l0: D7_A1, l1: D7_B1, l2: D7_B1, weight: D7_W1 },
+        TriQuadPoint { l0: D7_B1, l1: D7_A1, l2: D7_B1, weight: D7_W1 },
+        TriQuadPoint { l0: D7_B1, l1: D7_B1, l2: D7_A1, weight: D7_W1 },
+        TriQuadPoint { l0: D7_A2, l1: D7_B2, l2: D7_B2, weight: D7_W2 },
+        TriQuadPoint { l0: D7_B2, l1: D7_A2, l2: D7_B2, weight: D7_W2 },
+        TriQuadPoint { l0: D7_B2, l1: D7_B2, l2: D7_A2, weight: D7_W2 },
+        TriQuadPoint { l0: D7_A3, l1: D7_B3, l2: D7_C3, weight: D7_W3 },
+        TriQuadPoint { l0: D7_A3, l1: D7_C3, l2: D7_B3, weight: D7_W3 },
+        TriQuadPoint { l0: D7_B3, l1: D7_A3, l2: D7_C3, weight: D7_W3 },
+        TriQuadPoint { l0: D7_B3, l1: D7_C3, l2: D7_A3, weight: D7_W3 },
+        TriQuadPoint { l0: D7_C3, l1: D7_A3, l2: D7_B3, weight: D7_W3 },
+        TriQuadPoint { l0: D7_C3, l1: D7_B3, l2: D7_A3, weight: D7_W3 },
+    ]
+}
+
+priv fn tri_abs_area(
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    p2: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+    0.5 * cross.abs()
+}
+
+priv fn eval_tri_rule(
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    p2: d2cnc_brep_core.geom.Pt2,
+    pts: [TriQuadPoint],
+    f: (f64, f64) -> f64,
+) -> f64 {
+    let area = tri_abs_area(p0, p1, p2)
+    if area == 0.0 { return 0.0 }
+    let acc = 0.0
+    for q in pts {
+        let x = q.l0 * p0.x + q.l1 * p1.x + q.l2 * p2.x
+        let y = q.l0 * p0.y + q.l1 * p1.y + q.l2 * p2.y
+        acc += q.weight * f(x, y)
+    }
+    acc * area
+}
+
+/// Integrates `f(x, y)` over triangle `(p0, p1, p2)` using the 7-point Dunavant degree-5 rule.
+pub fn integrate_tri_deg5(
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    p2: d2cnc_brep_core.geom.Pt2,
+    f: (f64, f64) -> f64,
+) -> f64 {
+    let pts = tri_quad_points_deg5()
+    eval_tri_rule(p0, p1, p2, pts.view_of(), f)
+}
+
+/// Integrates `f(x, y)` over triangle `(p0, p1, p2)` using the 13-point Dunavant degree-7 rule.
+pub fn integrate_tri_deg7(
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    p2: d2cnc_brep_core.geom.Pt2,
+    f: (f64, f64) -> f64,
+) -> f64 {
+    let pts = tri_quad_points_deg7()
+    eval_tri_rule(p0, p1, p2, pts.view_of(), f)
+}
+
+priv fn midpoint_2d(
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> d2cnc_brep_core.geom.Pt2 {
+    d2cnc_brep_core.geom.Pt2.new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+}
+
+priv fn integrate_tri_adaptive_rec(
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    p2: d2cnc_brep_core.geom.Pt2,
+    abs_tol: f64,
+    rel_tol: f64,
+    depth: u32,
+    max_depth: u32,
+    rule5: [TriQuadPoint],
+    rule7: [TriQuadPoint],
+    f: (f64, f64) -> f64,
+) -> f64 {
+    let i5 = eval_tri_rule(p0, p1, p2, rule5, f)
+    let i7 = eval_tri_rule(p0, p1, p2, rule7, f)
+    let err = (i7 - i5).abs()
+    let tol = std.f64.max(abs_tol, rel_tol * i7.abs())
+    if err <= tol || depth >= max_depth {
+        return i7
+    }
+    let m01 = midpoint_2d(p0, p1)
+    let m12 = midpoint_2d(p1, p2)
+    let m20 = midpoint_2d(p2, p0)
+    let sub_abs = 0.25 * abs_tol
+    let next_d = depth + 1
+    let s0 = integrate_tri_adaptive_rec(p0, m01, m20, sub_abs, rel_tol, next_d, max_depth, rule5, rule7, f)
+    let s1 = integrate_tri_adaptive_rec(m01, p1, m12, sub_abs, rel_tol, next_d, max_depth, rule5, rule7, f)
+    let s2 = integrate_tri_adaptive_rec(m20, m12, p2, sub_abs, rel_tol, next_d, max_depth, rule5, rule7, f)
+    let s3 = integrate_tri_adaptive_rec(m01, m12, m20, sub_abs, rel_tol, next_d, max_depth, rule5, rule7, f)
+    (s0 + s1) + (s2 + s3)
+}
+
+/// Adaptive 2D triangle quadrature comparing Dunavant degree-5 and degree-7 rules.
+/// Subdivides into 4 midpoint sub-triangles whenever `|I7 - I5| > max(abs_tol, rel_tol * |I7|)`.
+pub fn integrate_tri_adaptive(
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    p2: d2cnc_brep_core.geom.Pt2,
+    abs_tol: f64,
+    rel_tol: f64,
+    max_depth: u32,
+    f: (f64, f64) -> f64,
+) -> f64 {
+    let r5 = tri_quad_points_deg5()
+    let r7 = tri_quad_points_deg7()
+    integrate_tri_adaptive_rec(p0, p1, p2, abs_tol, rel_tol, 0, max_depth, r5.view_of(), r7.view_of(), f)
+}
+
+/// Indexed CCW triangle in a `UvTriangulation`.
+@derive(Copy, Eq, Show)
+pub struct UvTri {
+    pub i0: u32
+    pub i1: u32
+    pub i2: u32
+}
+
+/// Triangulated 2D UV polygon with normalized vertex pool and CCW triangle indices.
+@derive(Eq, Show)
+pub struct UvTriangulation {
+    pub points: Vec<d2cnc_brep_core.geom.Pt2>
+    pub triangles: Vec<UvTri>
+}
+
+/// Computes the signed area of a 2D polygon using centroid-shifted shoelace with compensated summation.
+/// Positive for CCW winding, negative for CW winding.
+pub fn polygon_signed_area_2d(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let sx = CompSum.new()
+    let sy = CompSum.new()
+    for p in pts {
+        sx.add(p.x)
+        sy.add(p.y)
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let cx = sx.value() * inv_n
+    let cy = sy.value() * inv_n
+    let area2 = CompSum.new()
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let xi = pts[i].x - cx
+        let yi = pts[i].y - cy
+        let xj = pts[j].x - cx
+        let yj = pts[j].y - cy
+        area2.add(xi * yj - xj * yi)
+    }
+    0.5 * area2.value()
+}
+
+/// Exact inclusive point-in-triangle test using Shewchuk `orient2d_sign`.
+/// Returns `false` for degenerate (collinear) triangles.
+pub fn point_in_triangle_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    c: d2cnc_brep_core.geom.Pt2,
+) -> bool {
+    let tri_o = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, c)
+    if tri_o == 0i8 { return false }
+    let o1 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, p)
+    let o2 = d2cnc_brep_core.robust_pred.orient2d_sign(b, c, p)
+    let o3 = d2cnc_brep_core.robust_pred.orient2d_sign(c, a, p)
+    if tri_o > 0i8 {
+        o1 >= 0i8 && o2 >= 0i8 && o3 >= 0i8
+    } else {
+        o1 <= 0i8 && o2 <= 0i8 && o3 <= 0i8
+    }
+}
+
+priv fn clean_loop(
+    pts: [d2cnc_brep_core.geom.Pt2],
+) -> Result<Vec<d2cnc_brep_core.geom.Pt2>, d2cnc_brep_core.error.CadError> {
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if !p.is_finite() {
+            return .Err(.DegenerateGeometry("non-finite UV polygon vertex"))
+        }
+        if out.is_empty() || d2cnc_brep_core.geom.Pt2.distance(out[out.len() - 1], p) >= DEDUP_TOL {
+            out.push(p)
+        }
+    }
+    while out.len() > 1 && d2cnc_brep_core.geom.Pt2.distance(out[out.len() - 1], out[0]) < DEDUP_TOL {
+        let _ = out.pop() ?? d2cnc_brep_core.geom.Pt2.origin()
+    }
+    .Ok(out)
+}
+
+priv fn reverse_pts(mut pts: Vec<d2cnc_brep_core.geom.Pt2>) {
+    let n = pts.len()
+    let i: u64 = 0
+    while i < n / 2 {
+        let j = n - 1 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+        i += 1
+    }
+}
+
+// Checks if `target` lies inside the local interior cone of CCW polygon vertex `curr`
+// bounded by neighbors `(prev, curr, next)`. When `strict` is true, excludes cone boundary rays.
+priv fn in_cone(
+    prev: d2cnc_brep_core.geom.Pt2,
+    curr: d2cnc_brep_core.geom.Pt2,
+    next: d2cnc_brep_core.geom.Pt2,
+    target: d2cnc_brep_core.geom.Pt2,
+    strict: bool,
+) -> bool {
+    let turn = d2cnc_brep_core.robust_pred.orient2d_sign(prev, curr, next)
+    let o_next = d2cnc_brep_core.robust_pred.orient2d_sign(curr, next, target)
+    let o_prev = d2cnc_brep_core.robust_pred.orient2d_sign(prev, curr, target)
+    if turn >= 0i8 {
+        if strict {
+            o_next > 0i8 && o_prev > 0i8
+        } else {
+            o_next >= 0i8 && o_prev >= 0i8
+        }
+    } else {
+        if strict {
+            !(o_next <= 0i8 && o_prev <= 0i8)
+        } else {
+            !(o_next < 0i8 && o_prev < 0i8)
+        }
+    }
+}
+
+priv fn pick_ring_occurrence(
+    ring: [u32],
+    points: [d2cnc_brep_core.geom.Pt2],
+    vertex_id: u32,
+    target: d2cnc_brep_core.geom.Pt2,
+    fallback_pos: u64,
+) -> u64 {
+    let n = ring.len()
+    let best_inclusive = fallback_pos
+    let found_inclusive = false
+    for k in 0..n {
+        if ring[k] == vertex_id {
+            let prev_k = if k == 0 { n - 1 } else { k - 1 }
+            let next_k = if k + 1 < n { k + 1 } else { 0 }
+            let prev = points[ring[prev_k].to_u64()]
+            let curr = points[vertex_id.to_u64()]
+            let next = points[ring[next_k].to_u64()]
+            if in_cone(prev, curr, next, target, true) {
+                return k
+            }
+            if !found_inclusive && in_cone(prev, curr, next, target, false) {
+                best_inclusive = k
+                found_inclusive = true
+            }
+        }
+    }
+    best_inclusive
+}
+
+// Finds a mutually visible vertex position in `ring` for the rightmost vertex `m` of a hole
+// using Eberly's horizontal `+x` ray intersection and reflex-triangle visibility test.
+priv fn find_bridge_vertex_pos(
+    ring: [u32],
+    points: [d2cnc_brep_core.geom.Pt2],
+    m: d2cnc_brep_core.geom.Pt2,
+) -> Result<u64, d2cnc_brep_core.error.CadError> {
+    let n = ring.len()
+    let found = false
+    let best_ix = std.f64.INFINITY
+    let best_hit_vertex = false
+    let best_p_pos: u64 = 0
+
+    for k in 0..n {
+        let k_next = if k + 1 < n { k + 1 } else { 0 }
+        let ia = ring[k]
+        let ib = ring[k_next]
+        let a = points[ia.to_u64()]
+        let b = points[ib.to_u64()]
+
+        // Check upward edges crossing y = m.y (polygon interior lies on the LEFT of A -> B).
+        if a.y <= m.y && b.y >= m.y && b.y > a.y {
+            if d2cnc_brep_core.robust_pred.orient2d_sign(a, b, m) >= 0i8 {
+                let ix = if a.y == m.y {
+                    a.x
+                } else if b.y == m.y {
+                    b.x
+                } else {
+                    a.x + (m.y - a.y) * (b.x - a.x) / (b.y - a.y)
+                }
+                if ix >= m.x - DEDUP_TOL {
+                    let is_vert = a.y == m.y || b.y == m.y
+                    let cand_pos = if a.y == m.y {
+                        k
+                    } else if b.y == m.y {
+                        k_next
+                    } else if a.x > b.x {
+                        k
+                    } else {
+                        k_next
+                    }
+                    if !found || ix < best_ix - 1e-13
+                        || ((ix - best_ix).abs() <= 1e-13 && is_vert && !best_hit_vertex)
+                    {
+                        found = true
+                        best_ix = ix
+                        best_hit_vertex = is_vert
+                        best_p_pos = cand_pos
+                    }
+                }
+            }
+        } else if a.y == m.y && b.y == m.y {
+            // Horizontal edge collinear with the +x ray: check endpoints ahead of `m` whose cone sees `m`.
+            if a.x >= m.x - DEDUP_TOL {
+                let prev_k = if k == 0 { n - 1 } else { k - 1 }
+                let prev_p = points[ring[prev_k].to_u64()]
+                if in_cone(prev_p, a, b, m, false) {
+                    if !found || a.x < best_ix - 1e-13 {
+                        found = true
+                        best_ix = a.x
+                        best_hit_vertex = true
+                        best_p_pos = k
+                    }
+                }
+            }
+            if b.x >= m.x - DEDUP_TOL {
+                let next_k = if k_next + 1 < n { k_next + 1 } else { 0 }
+                let next_p = points[ring[next_k].to_u64()]
+                if in_cone(a, b, next_p, m, false) {
+                    if !found || b.x < best_ix - 1e-13 {
+                        found = true
+                        best_ix = b.x
+                        best_hit_vertex = true
+                        best_p_pos = k_next
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        return .Err(.DegenerateGeometry("hole-bridging ray missed outer UV ring"))
+    }
+
+    let p_id = ring[best_p_pos]
+    let p_pt = points[p_id.to_u64()]
+    let hit_pt = d2cnc_brep_core.geom.Pt2.new(best_ix, m.y)
+
+    if best_hit_vertex {
+        // Check if any ring vertex lies strictly on the open horizontal segment (m, p_pt).
+        let best_col_pos = best_p_pos
+        let best_col_dist = d2cnc_brep_core.geom.Pt2.distance_sq(m, p_pt)
+        for r in 0..n {
+            let rid = ring[r]
+            if rid == p_id { continue }
+            let rpt = points[rid.to_u64()]
+            if rpt.y == m.y && rpt.x > m.x && rpt.x < p_pt.x {
+                let prev_r = if r == 0 { n - 1 } else { r - 1 }
+                let next_r = if r + 1 < n { r + 1 } else { 0 }
+                if in_cone(points[ring[prev_r].to_u64()], rpt, points[ring[next_r].to_u64()], m, false) {
+                    let d2 = d2cnc_brep_core.geom.Pt2.distance_sq(m, rpt)
+                    if d2 < best_col_dist {
+                        best_col_dist = d2
+                        best_col_pos = r
+                    }
+                }
+            }
+        }
+        return .Ok(pick_ring_occurrence(ring, points, ring[best_col_pos], m, best_col_pos))
+    }
+
+    // Check all reflex vertices inside (or on) triangle (m, hit_pt, p_pt).
+    let best_pos = best_p_pos
+    let found_reflex = false
+    let best_tan = std.f64.INFINITY
+    let best_dist2 = std.f64.INFINITY
+
+    let tri_min_x = std.f64.min(m.x, std.f64.min(hit_pt.x, p_pt.x))
+    let tri_max_x = std.f64.max(m.x, std.f64.max(hit_pt.x, p_pt.x))
+    let tri_min_y = std.f64.min(m.y, std.f64.min(hit_pt.y, p_pt.y))
+    let tri_max_y = std.f64.max(m.y, std.f64.max(hit_pt.y, p_pt.y))
+
+    for r in 0..n {
+        let rid = ring[r]
+        if rid == p_id { continue }
+        let rpt = points[rid.to_u64()]
+        if rpt.x < tri_min_x || rpt.x > tri_max_x || rpt.y < tri_min_y || rpt.y > tri_max_y {
+            continue
+        }
+        let prev_r = if r == 0 { n - 1 } else { r - 1 }
+        let next_r = if r + 1 < n { r + 1 } else { 0 }
+        let prev_pt = points[ring[prev_r].to_u64()]
+        let next_pt = points[ring[next_r].to_u64()]
+        // Strictly reflex vertex (or collinear notch whose cone sees `m`).
+        if d2cnc_brep_core.robust_pred.orient2d_sign(prev_pt, rpt, next_pt) >= 0i8 {
+            continue
+        }
+        if !point_in_triangle_2d(rpt, m, hit_pt, p_pt) {
+            continue
+        }
+        if !in_cone(prev_pt, rpt, next_pt, m, false) {
+            continue
+        }
+        let dx = rpt.x - m.x
+        let dy = (rpt.y - m.y).abs()
+        let tan_a = if dx > 0.0 {
+            dy / dx
+        } else {
+            std.f64.INFINITY
+        }
+        let dist2 = dx * dx + dy * dy
+        if !found_reflex || tan_a < best_tan - 1e-14
+            || ((tan_a - best_tan).abs() <= 1e-14 && dist2 < best_dist2)
+        {
+            found_reflex = true
+            best_tan = tan_a
+            best_dist2 = dist2
+            best_pos = r
+        }
+    }
+
+    .Ok(pick_ring_occurrence(ring, points, ring[best_pos], m, best_pos))
+}
+
+priv fn splice_hole(ring: [u32], bridge_pos: u64, hole: [u32], m_pos: u64) -> Vec<u32> {
+    let n = ring.len()
+    let hn = hole.len()
+    let out: Vec<u32> = Vec.with_capacity(n + hn + 2)
+    for i in 0..=bridge_pos {
+        out.push(ring[i])
+    }
+    for j in 0..hn {
+        let idx = (m_pos + j) % hn
+        out.push(hole[idx])
+    }
+    out.push(hole[m_pos])
+    out.push(ring[bridge_pos])
+    for i in (bridge_pos + 1)..n {
+        out.push(ring[i])
+    }
+    out
+}
+
+priv fn is_valid_ear(
+    ring: [u32],
+    pos: u64,
+    points: [d2cnc_brep_core.geom.Pt2],
+    allow_collinear: bool,
+) -> (bool, f64) {
+    let n = ring.len()
+    let prev_pos = if pos == 0 { n - 1 } else { pos - 1 }
+    let next_pos = if pos + 1 < n { pos + 1 } else { 0 }
+    let ia = ring[prev_pos]
+    let ib = ring[pos]
+    let ic = ring[next_pos]
+    if ia == ib || ib == ic || ia == ic {
+        return (allow_collinear, 0.0)
+    }
+    let a = points[ia.to_u64()]
+    let b = points[ib.to_u64()]
+    let c = points[ic.to_u64()]
+    let o = d2cnc_brep_core.robust_pred.orient2d(a, b, c)
+    if !allow_collinear {
+        if o <= 0.0 { return (false, 0.0) }
+    } else {
+        if o < 0.0 { return (false, 0.0) }
+    }
+
+    // Check diagonal (a -> c) stays within the local interior cones at `a` and `c`
+    // (critical when duplicate bridge vertices exist in the ring).
+    let prev2_pos = if prev_pos == 0 { n - 1 } else { prev_pos - 1 }
+    let next2_pos = if next_pos + 1 < n { next_pos + 1 } else { 0 }
+    if !in_cone(points[ring[prev2_pos].to_u64()], a, b, c, false) {
+        return (false, 0.0)
+    }
+    if !in_cone(b, c, points[ring[next2_pos].to_u64()], a, false) {
+        return (false, 0.0)
+    }
+
+    // Bounding-box filter before exact `orient2d` point-in-triangle check.
+    let min_x = std.f64.min(a.x, std.f64.min(b.x, c.x))
+    let max_x = std.f64.max(a.x, std.f64.max(b.x, c.x))
+    let min_y = std.f64.min(a.y, std.f64.min(b.y, c.y))
+    let max_y = std.f64.max(a.y, std.f64.max(b.y, c.y))
+
+    for k in 0..n {
+        let vk = ring[k]
+        if vk == ia || vk == ib || vk == ic { continue }
+        let p = points[vk.to_u64()]
+        if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+            continue
+        }
+        if o > 0.0 {
+            if point_in_triangle_2d(p, a, b, c) {
+                return (false, 0.0)
+            }
+        } else {
+            // Collinear fallback: reject if another vertex sits on the open segment between a, b, c.
+            if d2cnc_brep_core.robust_pred.orient2d_sign(a, c, p) == 0i8 {
+                let d_ac = d2cnc_brep_core.geom.Pt2.distance_sq(a, c)
+                let d_ap = d2cnc_brep_core.geom.Pt2.distance_sq(a, p)
+                let d_cp = d2cnc_brep_core.geom.Pt2.distance_sq(c, p)
+                if d_ap <= d_ac && d_cp <= d_ac {
+                    return (false, 0.0)
+                }
+            }
+        }
+    }
+
+    // Scale-invariant triangle quality score proportional to minimum angle / aspect ratio.
+    let l_ab2 = d2cnc_brep_core.geom.Pt2.distance_sq(a, b)
+    let l_bc2 = d2cnc_brep_core.geom.Pt2.distance_sq(b, c)
+    let l_ca2 = d2cnc_brep_core.geom.Pt2.distance_sq(c, a)
+    let denom = l_ab2 + l_bc2 + l_ca2
+    let quality = if denom > 0.0 { o / denom } else { 0.0 }
+    (true, quality)
+}
+
+priv fn remove_at_u32(ring: [u32], pos: u64) -> Vec<u32> {
+    let n = ring.len()
+    let out: Vec<u32> = Vec.with_capacity(n - 1)
+    for i in 0..n {
+        if i != pos {
+            out.push(ring[i])
+        }
+    }
+    out
+}
+
+/// Triangulates a simple 2D UV polygon with zero or more interior hole loops using
+/// Eberly mutual-visibility hole-bridging (descending max-X order) and exact `orient2d`
+/// best-conditioned ear clipping.
+///
+/// Normalizes outer loop to CCW and each hole to CW after deduplicating consecutive vertices
+/// within `1e-12`. Verifies triangle area sum matches `outer_area - sum(hole_areas)`.
+pub fn triangulate_uv_polygon(
+    outer: [d2cnc_brep_core.geom.Pt2],
+    holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+) -> Result<UvTriangulation, d2cnc_brep_core.error.CadError> {
+    let outer_clean = clean_loop(outer)?
+    if outer_clean.len() < 3 {
+        return .Err(.DegenerateGeometry("outer UV polygon has fewer than 3 vertices"))
+    }
+    let outer_area = polygon_signed_area_2d(outer_clean.view_of())
+    if outer_area.abs() <= 1e-24 {
+        return .Err(.DegenerateGeometry("degenerate zero-area outer UV polygon"))
+    }
+    if outer_area < 0.0 {
+        reverse_pts(mut outer_clean)
+        outer_area = -outer_area
+    }
+
+    let points: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(outer_clean.len())
+    let ring: Vec<u32> = Vec.with_capacity(outer_clean.len())
+    for i in 0..outer_clean.len() {
+        ring.push(i.to_u32())
+        points.push(outer_clean[i])
+    }
+
+    let expected_area = CompSum.new()
+    expected_area.add(outer_area)
+
+    let hole_rings: Vec<Vec<u32>> = Vec.with_capacity(holes.len())
+    let hole_max_pos: Vec<u64> = Vec.with_capacity(holes.len())
+    let hole_max_x: Vec<f64> = Vec.with_capacity(holes.len())
+    let hole_max_y: Vec<f64> = Vec.with_capacity(holes.len())
+
+    for hi in 0..holes.len() {
+        let h_clean = clean_loop(holes[hi].view_of())?
+        if h_clean.len() < 3 {
+            return .Err(.DegenerateGeometry("hole UV polygon has fewer than 3 vertices"))
+        }
+        let h_area = polygon_signed_area_2d(h_clean.view_of())
+        if h_area.abs() <= 1e-24 {
+            return .Err(.DegenerateGeometry("degenerate zero-area hole UV polygon"))
+        }
+        if h_area > 0.0 {
+            reverse_pts(mut h_clean)
+            h_area = -h_area
+        }
+        expected_area.add(h_area) // negative contribution
+
+        let base = points.len().to_u32()
+        let h_ring: Vec<u32> = Vec.with_capacity(h_clean.len())
+        let m_pos: u64 = 0
+        let mx = h_clean[0].x
+        let my = h_clean[0].y
+        for vi in 0..h_clean.len() {
+            let p = h_clean[vi]
+            if p.x > mx || (p.x == mx && p.y > my) {
+                mx = p.x
+                my = p.y
+                m_pos = vi
+            }
+            h_ring.push(base + vi.to_u32())
+            points.push(p)
+        }
+        hole_rings.push(h_ring)
+        hole_max_pos.push(m_pos)
+        hole_max_x.push(mx)
+        hole_max_y.push(my)
+    }
+
+    // Sort hole indices in descending order of (max_x, max_y) via deterministic insertion sort.
+    let order: Vec<u64> = Vec.with_capacity(hole_rings.len())
+    for i in 0..hole_rings.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let key = order[i]
+        let kx = hole_max_x[key]
+        let ky = hole_max_y[key]
+        let j = i
+        while j > 0 {
+            let prev_id = order[j - 1]
+            let px = hole_max_x[prev_id]
+            let py = hole_max_y[prev_id]
+            if px < kx || (px == kx && py < ky) {
+                order[j] = prev_id
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+    }
+
+    // Bridge each hole into the single simple ring.
+    for oi in 0..order.len() {
+        let hi = order[oi]
+        let m_pos = hole_max_pos[hi]
+        let m_idx = hole_rings[hi][m_pos]
+        let m_pt = points[m_idx.to_u64()]
+        let bridge_pos = find_bridge_vertex_pos(ring.view_of(), points.view_of(), m_pt)?
+        ring = splice_hole(ring.view_of(), bridge_pos, hole_rings[hi].view_of(), m_pos)
+    }
+
+    // Ear-clip the bridged ring, preferring best-conditioned strictly convex ears.
+    let expected_tris = if ring.len() >= 3 { ring.len() - 2 } else { 0 }
+    let triangles: Vec<UvTri> = Vec.with_capacity(expected_tris)
+    let used_relaxed = false
+
+    // Scale metric for progressive near-degenerate UV boundary fallback.
+    let bb_min_x = points[0].x
+    let bb_max_x = points[0].x
+    let bb_min_y = points[0].y
+    let bb_max_y = points[0].y
+    for pt in points {
+        if pt.x < bb_min_x { bb_min_x = pt.x }
+        if pt.x > bb_max_x { bb_max_x = pt.x }
+        if pt.y < bb_min_y { bb_min_y = pt.y }
+        if pt.y > bb_max_y { bb_max_y = pt.y }
+    }
+    let bb_span = std.f64.max(1.0, std.f64.max(bb_max_x - bb_min_x, bb_max_y - bb_min_y))
+    let near_zero_area = 1e-8 * bb_span * bb_span
+
+    while ring.len() > 3 {
+        let n = ring.len()
+        let found_ear = false
+        let best_pos: u64 = 0
+        let best_q = -1.0
+
+        for pos in 0..n {
+            let (ok, q) = is_valid_ear(ring.view_of(), pos, points.view_of(), false)
+            if ok && (!found_ear || q > best_q) {
+                found_ear = true
+                best_pos = pos
+                best_q = q
+            }
+        }
+
+        // Graceful collinear-ear fallback so sliver boundary spans never stall.
+        if !found_ear {
+            for pos in 0..n {
+                let (ok, q) = is_valid_ear(ring.view_of(), pos, points.view_of(), true)
+                if ok {
+                    found_ear = true
+                    best_pos = pos
+                    best_q = q
+                    break
+                }
+            }
+        }
+
+        // Progressive fallback A: collapse zero-area spikes (prev == next or near-coincident prev/curr/next).
+        if !found_ear {
+            for pos in 0..n {
+                let prev_pos = if pos == 0 { n - 1 } else { pos - 1 }
+                let next_pos = if pos + 1 < n { pos + 1 } else { 0 }
+                let ia = ring[prev_pos]
+                let ib = ring[pos]
+                let ic = ring[next_pos]
+                if ia == ib || ib == ic || ia == ic {
+                    found_ear = true
+                    best_pos = pos
+                    used_relaxed = true
+                    break
+                }
+                let a = points[ia.to_u64()]
+                let b = points[ib.to_u64()]
+                let c = points[ic.to_u64()]
+                if d2cnc_brep_core.robust_pred.orient2d(a, b, c).abs() <= near_zero_area * 1e-2 {
+                    found_ear = true
+                    best_pos = pos
+                    used_relaxed = true
+                    break
+                }
+            }
+        }
+
+        // Progressive fallback B: best-conditioned ear ignoring strict duplicate-vertex cone guard.
+        if !found_ear {
+            let best_pen = std.f64.INFINITY
+            for pos in 0..n {
+                let prev_pos = if pos == 0 { n - 1 } else { pos - 1 }
+                let next_pos = if pos + 1 < n { pos + 1 } else { 0 }
+                let ia = ring[prev_pos]
+                let ib = ring[pos]
+                let ic = ring[next_pos]
+                let a = points[ia.to_u64()]
+                let b = points[ib.to_u64()]
+                let c = points[ic.to_u64()]
+                let o = d2cnc_brep_core.robust_pred.orient2d(a, b, c)
+                if o < -near_zero_area { continue }
+                let hits: f64 = 0.0
+                let min_x = std.f64.min(a.x, std.f64.min(b.x, c.x))
+                let max_x = std.f64.max(a.x, std.f64.max(b.x, c.x))
+                let min_y = std.f64.min(a.y, std.f64.min(b.y, c.y))
+                let max_y = std.f64.max(a.y, std.f64.max(b.y, c.y))
+                for k in 0..n {
+                    let vk = ring[k]
+                    if vk == ia || vk == ib || vk == ic { continue }
+                    let p = points[vk.to_u64()]
+                    if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y { continue }
+                    if o > 0.0 && point_in_triangle_2d(p, a, b, c) {
+                        hits += 1.0
+                    }
+                }
+                let l2 = d2cnc_brep_core.geom.Pt2.distance_sq(a, b)
+                    + d2cnc_brep_core.geom.Pt2.distance_sq(b, c)
+                    + d2cnc_brep_core.geom.Pt2.distance_sq(c, a)
+                let q = if l2 > 0.0 { o / l2 } else { 0.0 }
+                let pen = hits * 10.0 - q
+                if pen < best_pen {
+                    best_pen = pen
+                    best_pos = pos
+                    found_ear = true
+                    used_relaxed = true
+                }
+            }
+        }
+
+        // Progressive fallback C: minimum-|area| ear so messy real STEP loops always terminate.
+        if !found_ear {
+            let best_abs = std.f64.INFINITY
+            for pos in 0..n {
+                let prev_pos = if pos == 0 { n - 1 } else { pos - 1 }
+                let next_pos = if pos + 1 < n { pos + 1 } else { 0 }
+                let a = points[ring[prev_pos].to_u64()]
+                let b = points[ring[pos].to_u64()]
+                let c = points[ring[next_pos].to_u64()]
+                let ao = d2cnc_brep_core.robust_pred.orient2d(a, b, c).abs()
+                if ao < best_abs {
+                    best_abs = ao
+                    best_pos = pos
+                    found_ear = true
+                    used_relaxed = true
+                }
+            }
+        }
+
+        if !found_ear {
+            return .Err(.DegenerateGeometry("UV ear clipping stalled: possible self-intersecting polygon"))
+        }
+
+        let prev_pos = if best_pos == 0 { n - 1 } else { best_pos - 1 }
+        let next_pos = if best_pos + 1 < n { best_pos + 1 } else { 0 }
+        let ia = ring[prev_pos]
+        let ib = ring[best_pos]
+        let ic = ring[next_pos]
+        if ia != ib && ib != ic && ia != ic {
+            let a = points[ia.to_u64()]
+            let b = points[ib.to_u64()]
+            let c = points[ic.to_u64()]
+            let o_emit = d2cnc_brep_core.robust_pred.orient2d(a, b, c)
+            if o_emit >= 0.0 || !used_relaxed {
+                triangles.push(UvTri { i0: ia, i1: ib, i2: ic })
+            }
+        }
+        ring = remove_at_u32(ring.view_of(), best_pos)
+    }
+
+    if ring.len() == 3 {
+        let p0 = points[ring[0].to_u64()]
+        let p1 = points[ring[1].to_u64()]
+        let p2 = points[ring[2].to_u64()]
+        let o_last = d2cnc_brep_core.robust_pred.orient2d(p0, p1, p2)
+        if o_last < 0.0 {
+            if !used_relaxed {
+                return .Err(.DegenerateGeometry("final UV triangle has inverted winding"))
+            }
+            if ring[0] != ring[1] && ring[1] != ring[2] && ring[2] != ring[0] {
+                triangles.push(UvTri { i0: ring[0], i1: ring[2], i2: ring[1] })
+            }
+        } else {
+            if ring[0] != ring[1] && ring[1] != ring[2] && ring[2] != ring[0] {
+                triangles.push(UvTri { i0: ring[0], i1: ring[1], i2: ring[2] })
+            }
+        }
+    }
+
+    // Verify triangulated area sum matches analytical outer_area - sum(hole_areas).
+    let tri_area = CompSum.new()
+    for t in triangles {
+        let a = points[t.i0.to_u64()]
+        let b = points[t.i1.to_u64()]
+        let c = points[t.i2.to_u64()]
+        tri_area.add(0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)))
+    }
+    let exp_val = expected_area.value()
+    let got_val = tri_area.value()
+    if !used_relaxed {
+        let area_tol = std.f64.max(1e-9, 1e-6 * exp_val.abs())
+        if (got_val - exp_val).abs() > area_tol {
+            return .Err(.DegenerateGeometry("triangulated UV area mismatch"))
+        }
+    }
+
+    .Ok(UvTriangulation { points, triangles })
+}

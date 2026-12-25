@@ -1,0 +1,180 @@
+/// Public data types for the pure-Blood 3-axis CNC milling CAM planner (`caps: []`).
+namespace d2cnc_milling_cam.types
+
+/// Workholding method selected for a 3-axis milling setup.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WorkholdingKind {
+    HardJaws
+    SoftJaws
+    StrapClamps
+}
+
+/// Returns the stable snake_case code for a workholding kind.
+pub fn WorkholdingKind.code(kind: WorkholdingKind) -> str {
+    match kind {
+        .HardJaws => "hard_jaws"
+        .SoftJaws => "soft_jaws"
+        .StrapClamps => "strap_clamps"
+    }
+}
+
+/// Operation kind planned inside a 3-axis CNC milling setup.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MillingOpKind {
+    FaceMill
+    OuterProfile
+    LevelRough
+    PocketRough
+    PocketFinish
+    SlotMill
+    SpotDrill
+    Drill
+    PeckDrill
+    HelicalBore
+    Chamfer
+    Countersink
+    Counterbore
+}
+
+/// Returns the stable snake_case code for a milling operation kind.
+pub fn MillingOpKind.code(kind: MillingOpKind) -> str {
+    match kind {
+        .FaceMill => "face_mill"
+        .OuterProfile => "outer_profile"
+        .LevelRough => "level_rough"
+        .PocketRough => "pocket_rough"
+        .PocketFinish => "pocket_finish"
+        .SlotMill => "slot_mill"
+        .SpotDrill => "spot_drill"
+        .Drill => "drill"
+        .PeckDrill => "peck_drill"
+        .HelicalBore => "helical_bore"
+        .Chamfer => "chamfer"
+        .Countersink => "countersink"
+        .Counterbore => "counterbore"
+    }
+}
+
+/// Overall manufacturability verdict for a 3-axis CNC milling plan.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MillingVerdict {
+    Manufacturable
+    NeedsSecondaryProcess
+    Blocked
+}
+
+/// Returns the stable snake_case code for a manufacturability verdict.
+pub fn MillingVerdict.code(verdict: MillingVerdict) -> str {
+    match verdict {
+        .Manufacturable => "manufacturable"
+        .NeedsSecondaryProcess => "needs_secondary_process"
+        .Blocked => "blocked"
+    }
+}
+
+/// 2D contour polyline in setup datum XY coordinates (`z = 0` at finished part top).
+/// Intentionally omits `Copy` because it owns `Vec<Pt2>`.
+@derive(Eq, Show, std.Json)
+pub struct Contour2D {
+    pub points: Vec<d2cnc_brep_core.geom.Pt2>
+    pub closed: bool
+}
+
+/// Sized rectangular milling billet stock envelope (48 bytes).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct MillingStock {
+    pub dx_mm: f64 = 0.0
+    pub dy_mm: f64 = 0.0
+    pub dz_mm: f64 = 0.0
+    pub top_allowance_mm: f64 = 0.0
+    pub side_allowance_mm: f64 = 0.0
+    pub bottom_grip_mm: f64 = 0.0
+}
+
+/// Planned workholding configuration for a single milling setup (40 bytes).
+@derive(Copy, Eq, Show, std.Json)
+pub struct WorkholdingSetup {
+    pub kind: WorkholdingKind
+    pub jaw_width_mm: f64
+    pub opening_mm: f64
+    pub grip_height_mm: f64
+    pub z_clearance_mm: f64
+}
+
+/// Single ordered CNC milling operation with tool, feeds/speeds, Z range, and geometry.
+/// Intentionally omits `Copy` because it owns `str` and `Vec` fields.
+@derive(Eq, Show, std.Json)
+pub struct MillingOp {
+    pub id: u32
+    pub kind: MillingOpKind
+    pub label: str
+    pub tool_id: str
+    pub tool_diameter_mm: f64
+    pub rpm: f64
+    pub feed_mm_min: f64
+    pub plunge_mm_min: f64
+    pub stepdown_mm: f64
+    pub stepover_mm: f64
+    pub z_top_mm: f64
+    pub z_bottom_mm: f64
+    pub contours: Vec<Contour2D>
+    pub hole_centers: Vec<d2cnc_brep_core.geom.Pt2>
+    pub hole_diameter_mm: f64
+    pub estimated_seconds: f64
+    pub hole_secondary_dia_mm: f64 = 0.0
+}
+
+/// One fixture setup (`G54`, `G55`, ...) with workholding, access direction, and ordered ops.
+/// Intentionally omits `Copy` because it owns `str` and `Vec<MillingOp>`.
+@derive(Eq, Show, std.Json)
+pub struct MillingSetup {
+    pub setup_index: u32
+    pub datum_code: str
+    pub access_dir: d2cnc_brep_core.geom.Vec3
+    pub workholding: WorkholdingSetup
+    pub ops: Vec<MillingOp>
+    pub estimated_seconds: f64
+}
+
+/// Planner configuration specifying material, tool crib, vise envelope, and stock allowances.
+@derive(Copy, Eq, Show)
+pub struct MillingPlanConfig {
+    pub material: d2cnc_milling_math.cutting_data.MaterialFamily
+    pub use_m80_crib: bool
+    pub vise_jaw_width_mm: f64
+    pub vise_max_opening_mm: f64
+    pub top_allowance_mm: f64
+    pub side_allowance_mm: f64
+    pub override_stock_dx_mm: f64 = 0.0
+    pub override_stock_dy_mm: f64 = 0.0
+    pub override_stock_dz_mm: f64 = 0.0
+    pub override_jaw_grip_mm: f64 = 0.0
+    pub override_clamp_clearance_mm: f64 = 0.0
+    pub force_strap_clamps: bool = false
+}
+
+/// Standard aluminum 6061-T6 VMC planning preset with 150 mm / 200 mm opening vise.
+pub fn MillingPlanConfig.default_aluminum() -> MillingPlanConfig {
+    MillingPlanConfig {
+        material: .Aluminum,
+        use_m80_crib: false,
+        vise_jaw_width_mm: 150.0,
+        vise_max_opening_mm: 200.0,
+        top_allowance_mm: 1.0,
+        side_allowance_mm: 1.5,
+    }
+}
+
+/// Complete deterministic 3-axis CNC milling CAM plan.
+/// Intentionally omits `Copy` because it owns `str` and `Vec` fields.
+@derive(Eq, Show, std.Json)
+pub struct MillingPlan {
+    pub part_name: str
+    pub verdict: MillingVerdict
+    pub stock: MillingStock
+    pub setups: Vec<MillingSetup>
+    pub total_cycle_seconds: f64
+    pub warnings: Vec<str>
+    pub blocked_reasons: Vec<str>
+    pub secondary_processes: Vec<str>
+}

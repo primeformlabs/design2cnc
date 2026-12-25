@@ -1,0 +1,698 @@
+/// Pure unit tests for defeaturing (patch-rim removal) and same-domain unification (`CAP-09`).
+namespace d2cnc_brep_core.defeature_unify_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn validate_full_res(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.error.CadError> {
+    let tok = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut tok) {
+        .Ok(v) => .Ok(v)
+        .Err((r, f)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move r)
+            .Err(.TopologyInvalid(f))
+        }
+    }
+}
+
+priv fn add_planar_face_from_edges(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    frame: d2cnc_brep_core.geom.Frame3,
+    pts: [d2cnc_brep_core.geom.Pt3],
+    e_ids: [u32],
+    e_fwds: [bool],
+    face_id: u32,
+) {
+    let surf_id = b.add_surface(.Plane { frame })
+    let u_start = b.edge_uses.len().to_u32()
+    let u_min = std.f64.INFINITY
+    let u_max = std.f64.NEG_INFINITY
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+    for i in 0..e_ids.len() {
+        let ei = e_ids[i].to_u64()
+        let pa = pts[b.edges.v_start[ei].to_u64()]
+        let pb = pts[b.edges.v_end[ei].to_u64()]
+        let la = frame.to_local_point(pa)
+        let lb = frame.to_local_point(pb)
+        let uva = d2cnc_brep_core.geom.Pt2.new(la.x, la.y)
+        let uvb = d2cnc_brep_core.geom.Pt2.new(lb.x, lb.y)
+        u_min = std.f64.min(u_min, std.f64.min(uva.x, uvb.x))
+        u_max = std.f64.max(u_max, std.f64.max(uva.x, uvb.x))
+        v_min = std.f64.min(v_min, std.f64.min(uva.y, uvb.y))
+        v_max = std.f64.max(v_max, std.f64.max(uva.y, uvb.y))
+        let pc_id = b.add_curve2(.Line2 { origin: uva, dir: uvb.sub_pt(uva) })
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_ids[i],
+            face_id,
+            has_pcurve: true,
+            pcurve_id: pc_id,
+            p_t_min: 0.0,
+            p_t_max: 1.0,
+            forward: e_fwds[i],
+        })
+    }
+    let lp = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id,
+        use_start: u_start,
+        use_count: e_ids.len().to_u32(),
+        is_outer: true,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id,
+        has_nurbs_fallback: false,
+        nurbs_fallback_id: 0u32,
+        u_min,
+        u_max,
+        v_min,
+        v_max,
+        outer_loop: lp.idx,
+        loop_start: lp.idx,
+        loop_count: 1u32,
+        forward: true,
+        tol_mm: 1e-7,
+    })
+}
+
+priv fn add_line_edge(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    pts: [d2cnc_brep_core.geom.Pt3],
+    va: u32,
+    vb: u32,
+) -> u32 {
+    let p0 = pts[va.to_u64()]
+    let p1 = pts[vb.to_u64()]
+    let c3 = b.add_curve3(.Line { origin: p0, dir: p1.sub_pt(p0) })
+    let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c3,
+        t_min: 0.0,
+        t_max: 1.0,
+        v_start: va,
+        v_end: vb,
+        tol_mm: 1e-7,
+        degenerated: false,
+        closed: false,
+    })
+    e.idx
+}
+
+/// Builds a closed manifold 20x10x10 box whose top face (`z = 10`) is split into two 10x10
+/// coplanar half-faces (`x in [0,10]` and `x in [10,20]`), yielding 10V, 15E, 7F.
+priv fn make_split_top_box() -> Result<d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.error.CadError> {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),   // 0
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 0.0),  // 1
+        d2cnc_brep_core.geom.Pt3.new(20.0, 10.0, 0.0), // 2
+        d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 0.0),  // 3
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 10.0),  // 4
+        d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 10.0), // 5 (mid front top)
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 10.0), // 6
+        d2cnc_brep_core.geom.Pt3.new(20.0, 10.0, 10.0),// 7
+        d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 10.0),// 8 (mid back top)
+        d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 10.0), // 9
+    ]
+    for p in pts { b.add_vertex(p, 1e-7) }
+
+    let e0 = add_line_edge(mut b, pts.view_of(), 0, 1) // bot front
+    let e1 = add_line_edge(mut b, pts.view_of(), 1, 2) // bot right
+    let e2 = add_line_edge(mut b, pts.view_of(), 2, 3) // bot back
+    let e3 = add_line_edge(mut b, pts.view_of(), 3, 0) // bot left
+    let e4 = add_line_edge(mut b, pts.view_of(), 4, 5) // top front left
+    let e5 = add_line_edge(mut b, pts.view_of(), 5, 6) // top front right
+    let e6 = add_line_edge(mut b, pts.view_of(), 6, 7) // top right
+    let e7 = add_line_edge(mut b, pts.view_of(), 7, 8) // top back right
+    let e8 = add_line_edge(mut b, pts.view_of(), 8, 9) // top back left
+    let e9 = add_line_edge(mut b, pts.view_of(), 9, 4) // top left
+    let e10 = add_line_edge(mut b, pts.view_of(), 5, 8)// top split seam
+    let e11 = add_line_edge(mut b, pts.view_of(), 0, 4)// pillar 0
+    let e12 = add_line_edge(mut b, pts.view_of(), 1, 6)// pillar 1
+    let e13 = add_line_edge(mut b, pts.view_of(), 2, 7)// pillar 2
+    let e14 = add_line_edge(mut b, pts.view_of(), 3, 9)// pillar 3
+
+    // Face 0: bottom (-Z)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+        },
+        pts.view_of(), [e3, e2, e1, e0], [false, false, false, false], 0u32,
+    )
+    // Face 1: top left half (+Z)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[4],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        },
+        pts.view_of(), [e4, e10, e8, e9], [true, true, true, true], 1u32,
+    )
+    // Face 2: top right half (+Z)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[5],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        },
+        pts.view_of(), [e5, e6, e7, e10], [true, true, true, false], 2u32,
+    )
+    // Face 3: front (-Y)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+        },
+        pts.view_of(), [e0, e12, e5, e4, e11], [true, true, false, false, false], 3u32,
+    )
+    // Face 4: back (+Y)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[3],
+            x_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        },
+        pts.view_of(), [e2, e14, e8, e7, e13], [true, true, false, false, false], 4u32,
+    )
+    // Face 5: left (-X)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        },
+        pts.view_of(), [e3, e11, e9, e14], [true, true, false, false], 5u32,
+    )
+    // Face 6: right (+X)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[1],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        },
+        pts.view_of(), [e1, e13, e6, e12], [true, true, false, false], 6u32,
+    )
+
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 7u32, is_closed: true })
+    validate_full_res(b.build())
+}
+
+/// Builds a subset snapshot containing only the selected `keep` face indices.
+priv fn extract_faces_snap(
+    src: d2cnc_brep_core.topo.BrepSnapshot,
+    keep: [u32],
+) -> d2cnc_brep_core.topo.BrepSnapshot {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    for fi_out in 0..keep.len() {
+        let fi = keep[fi_out].to_u64()
+        let .Some(f) = src.get_face(fi) else { continue }
+        let surf_id = b.add_surface(d2cnc_brep_core.curves_surfs.clone_surface(src.surfaces[f.surf_id.to_u64()]))
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        let l_start = b.loops.len().to_u32()
+        let outer_lp = l_start
+        for li in l0..(l0 + lc) {
+            let lp = src.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let us_new = b.edge_uses.len().to_u32()
+            for k in 0..uc {
+                let eu = src.edge_uses[u0 + k]
+                let .Some(oe) = src.get_edge(eu.edge_id.to_u64()) else { continue }
+                let .Some(vs_r) = src.get_vertex(oe.v_start.to_u64()) else { continue }
+                let .Some(ve_r) = src.get_vertex(oe.v_end.to_u64()) else { continue }
+                let vs_new = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(vs_r.px, vs_r.py, vs_r.pz), vs_r.tol_mm)
+                let ve_new = if oe.v_end == oe.v_start {
+                    vs_new
+                } else {
+                    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(ve_r.px, ve_r.py, ve_r.pz), ve_r.tol_mm)
+                }
+                let c3_copy = d2cnc_brep_core.curves_surfs.clone_curve3(src.curves3[oe.curve3_id.to_u64()])
+                let c3_id = b.add_curve3(move c3_copy)
+                let ne_id = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c3_id,
+                    t_min: oe.t_min,
+                    t_max: oe.t_max,
+                    v_start: vs_new.idx,
+                    v_end: ve_new.idx,
+                    tol_mm: oe.tol_mm,
+                    degenerated: oe.degenerated,
+                    closed: oe.closed,
+                })
+                let pc_id = if eu.has_pcurve {
+                    let c2_copy = d2cnc_brep_core.curves_surfs.clone_curve2(src.curves2[eu.pcurve_id.to_u64()])
+                    b.add_curve2(move c2_copy)
+                } else {
+                    0u32
+                }
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: ne_id.idx,
+                    face_id: fi_out.to_u32(),
+                    has_pcurve: eu.has_pcurve,
+                    pcurve_id: pc_id,
+                    p_t_min: eu.p_t_min,
+                    p_t_max: eu.p_t_max,
+                    forward: eu.forward,
+                })
+            }
+            let nlp = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: fi_out.to_u32(),
+                use_start: us_new,
+                use_count: uc.to_u32(),
+                is_outer: lp.is_outer,
+            })
+            if lp.is_outer { outer_lp = nlp.idx }
+        }
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id,
+            has_nurbs_fallback: false,
+            nurbs_fallback_id: 0u32,
+            u_min: f.u_min,
+            u_max: f.u_max,
+            v_min: f.v_min,
+            v_max: f.v_max,
+            outer_loop: outer_lp,
+            loop_start: l_start,
+            loop_count: lc.to_u32(),
+            forward: f.forward,
+            tol_mm: f.tol_mm,
+        })
+    }
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32,
+        face_count: keep.len().to_u32(),
+        is_closed: false,
+    })
+    let raw = b.build()
+    d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+}
+
+/// Builds a closed manifold 20x20x20 cube with a triangular corner bevel cutting `x + y + z <= 56`
+/// (10V, 15E, 7F, exact volume `8000 - 4^3/6`).
+priv fn make_corner_bevel_cube() -> Result<(d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.topo.FaceId), d2cnc_brep_core.error.CadError> {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),   // 0
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 0.0),  // 1
+        d2cnc_brep_core.geom.Pt3.new(20.0, 20.0, 0.0), // 2
+        d2cnc_brep_core.geom.Pt3.new(0.0, 20.0, 0.0),  // 3
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 20.0),  // 4
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 20.0), // 5
+        d2cnc_brep_core.geom.Pt3.new(0.0, 20.0, 20.0), // 6
+        d2cnc_brep_core.geom.Pt3.new(16.0, 20.0, 20.0),// 7 (on top/back)
+        d2cnc_brep_core.geom.Pt3.new(20.0, 16.0, 20.0),// 8 (on top/right)
+        d2cnc_brep_core.geom.Pt3.new(20.0, 20.0, 16.0),// 9 (on back/right)
+    ]
+    for p in pts { b.add_vertex(p, 1e-7) }
+
+    let e0 = add_line_edge(mut b, pts.view_of(), 0, 1)
+    let e1 = add_line_edge(mut b, pts.view_of(), 1, 2)
+    let e2 = add_line_edge(mut b, pts.view_of(), 2, 3)
+    let e3 = add_line_edge(mut b, pts.view_of(), 3, 0)
+    let e4 = add_line_edge(mut b, pts.view_of(), 0, 4)
+    let e5 = add_line_edge(mut b, pts.view_of(), 1, 5)
+    let e6 = add_line_edge(mut b, pts.view_of(), 2, 9) // truncated right-back pillar
+    let e7 = add_line_edge(mut b, pts.view_of(), 3, 6)
+    let e8 = add_line_edge(mut b, pts.view_of(), 4, 5)
+    let e9 = add_line_edge(mut b, pts.view_of(), 5, 8) // truncated right-top edge
+    let e10 = add_line_edge(mut b, pts.view_of(), 7, 6)// truncated back-top edge
+    let e11 = add_line_edge(mut b, pts.view_of(), 6, 4)
+    // Triangular bevel rim edges:
+    let e12 = add_line_edge(mut b, pts.view_of(), 7, 8)// on top (+Z)
+    let e13 = add_line_edge(mut b, pts.view_of(), 8, 9)// on right (+X)
+    let e14 = add_line_edge(mut b, pts.view_of(), 9, 7)// on back (+Y)
+
+    // Face 0: bottom (-Z)
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+        },
+        pts.view_of(), [e3, e2, e1, e0], [false, false, false, false], 0u32,
+    )
+    // Face 1: top (+Z): 4 -> 5 -> 8 -> 7 -> 6 -> 4
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[4],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        },
+        pts.view_of(), [e8, e9, e12, e10, e11], [true, true, false, true, true], 1u32,
+    )
+    // Face 2: front (-Y): 0 -> 1 -> 5 -> 4 -> 0
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+        },
+        pts.view_of(), [e0, e5, e8, e4], [true, true, false, false], 2u32,
+    )
+    // Face 3: back (+Y): 2 -> 3 -> 6 -> 7 -> 9 -> 2
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[3],
+            x_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        },
+        pts.view_of(), [e2, e7, e10, e14, e6], [true, true, false, false, false], 3u32,
+    )
+    // Face 4: left (-X): 3 -> 0 -> 4 -> 6 -> 3
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        },
+        pts.view_of(), [e3, e4, e11, e7], [true, true, false, false], 4u32,
+    )
+    // Face 5: right (+X): 1 -> 2 -> 9 -> 8 -> 5 -> 1
+    add_planar_face_from_edges(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[1],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        },
+        pts.view_of(), [e1, e6, e13, e9, e5], [true, true, false, false, false], 5u32,
+    )
+    // Face 6: triangular corner bevel (+X+Y+Z): 7 -> 8 -> 9 -> 7
+    let bn = d2cnc_brep_core.geom.Vec3.new(1.0, 1.0, 1.0).normalize()?
+    let bx = pts[8].sub_pt(pts[7]).normalize()?
+    let bframe = d2cnc_brep_core.geom.Frame3.from_origin_z_x(pts[7], bn, bx)?
+    add_planar_face_from_edges(
+        mut b, bframe, pts.view_of(), [e12, e13, e14], [true, true, true], 6u32,
+    )
+
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 7u32, is_closed: true })
+    let v = validate_full_res(b.build())?
+    .Ok((v, d2cnc_brep_core.topo.FaceId { idx: 6u32 }))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "unify_same_domain merges split-face box to 6F 12E 8V with history" {
+    let .Ok(brep) = make_split_top_box() else { assert false; return }
+    assert brep.snap.face_count() == 7
+    assert brep.snap.edge_count() == 15
+    assert brep.snap.vertex_count() == 10
+
+    let .Ok((raw, hist)) = d2cnc_brep_core.defeature_unify.unify_same_domain(brep, true, true, 1e-6, 1e-3) else {
+        assert false; return
+    }
+    let .Ok(out) = validate_full_res(move raw) else { assert false; return }
+    assert out.is_manifold_closed
+    assert out.snap.face_count() == 6
+    assert out.snap.edge_count() == 12
+    assert out.snap.vertex_count() == 8
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(out, 1e-8) else {
+        assert false; return
+    }
+    assert approx_eq(mp.volume_mm3, 2000.0, 1e-9)
+    assert approx_eq(mp.area_mm2, 1000.0, 1e-9)
+
+    let m1 = hist.mapped_faces(d2cnc_brep_core.topo.FaceId { idx: 1u32 })
+    let m2 = hist.mapped_faces(d2cnc_brep_core.topo.FaceId { idx: 2u32 })
+    assert m1.len() == 1
+    assert m2.len() == 1
+    assert m1[0].idx == m2[0].idx
+}
+
+test "unify_same_domain merges stacked coaxial cylinders from 4F to 3F" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(c_lo_raw) = d2cnc_brep_core.build.make_cylinder(wf, 10.0, 10.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let .Ok(c_lo) = validate_full_res(move c_lo_raw) else { assert false; return }
+    let f_hi = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 10.0),
+        x_dir: wf.x_dir,
+        y_dir: wf.y_dir,
+        z_dir: wf.z_dir,
+    }
+    let .Ok(c_hi_raw) = d2cnc_brep_core.build.make_cylinder(f_hi, 10.0, 10.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let .Ok(c_hi) = validate_full_res(move c_hi_raw) else { assert false; return }
+
+    // Keep bottom cap + lower wall from c_lo (exclude z=10 top cap) and upper wall + top cap from c_hi (exclude z=10 bottom cap).
+    let lo_keep: Vec<u32> = []
+    for fi in 0..c_lo.snap.face_count() {
+        let s = c_lo.snap.surfaces[c_lo.snap.faces.surf_id[fi].to_u64()]
+        let drop = match s {
+            .Plane { frame } => (frame.origin.z - 10.0).abs() < 1e-6
+            _ => false
+        }
+        if !drop { lo_keep.push(fi.to_u32()) }
+    }
+    let hi_keep: Vec<u32> = []
+    for fi in 0..c_hi.snap.face_count() {
+        let s = c_hi.snap.surfaces[c_hi.snap.faces.surf_id[fi].to_u64()]
+        let drop = match s {
+            .Plane { frame } => (frame.origin.z - 10.0).abs() < 1e-6
+            _ => false
+        }
+        if !drop { hi_keep.push(fi.to_u32()) }
+    }
+    let p_lo = extract_faces_snap(c_lo.snap, lo_keep.view_of())
+    let p_hi = extract_faces_snap(c_hi.snap, hi_keep.view_of())
+    let .Ok(stacked_raw) = d2cnc_brep_core.build.sew_faces([p_lo, p_hi], 1e-6) else {
+        assert false; return
+    }
+    let .Ok(stacked) = validate_full_res(move stacked_raw) else { assert false; return }
+    assert stacked.is_manifold_closed
+    assert stacked.snap.face_count() == 4
+
+    let cyl_ids: Vec<d2cnc_brep_core.topo.FaceId> = []
+    for fi in 0..stacked.snap.face_count() {
+        if stacked.snap.surfaces[stacked.snap.faces.surf_id[fi].to_u64()] is .Cylinder { .. } {
+            cyl_ids.push(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+        }
+    }
+    assert cyl_ids.len() == 2
+
+    let .Ok((unif_raw, hist)) = d2cnc_brep_core.defeature_unify.unify_same_domain(stacked, true, true, 1e-6, 1e-3) else {
+        assert false; return
+    }
+    let .Ok(out) = validate_full_res(move unif_raw) else { assert false; return }
+    assert out.is_manifold_closed
+    assert out.snap.face_count() == 3
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(out, 1e-7) else {
+        assert false; return
+    }
+    assert approx_eq(mp.volume_mm3, 2000.0 * std.f64.PI, 1e-3)
+
+    let m0 = hist.mapped_faces(cyl_ids[0])
+    let m1 = hist.mapped_faces(cyl_ids[1])
+    assert m0.len() == 1
+    assert m1.len() == 1
+    assert m0[0].idx == m1[0].idx
+}
+
+test "defeature_faces case A removes cylindrical through-hole from 100x60x20 plate" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 100.0, 60.0) else {
+        assert false; return
+    }
+    let .Ok(hole) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.new(50.0, 30.0), 10.0) else {
+        assert false; return
+    }
+    let .Ok(plate_raw) = d2cnc_brep_core.build.make_prism(wf, outer, [hole], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 20.0)) else {
+        assert false; return
+    }
+    let .Ok(plate) = validate_full_res(move plate_raw) else { assert false; return }
+    assert plate.snap.face_count() == 7
+
+    let cyl_id: Option<d2cnc_brep_core.topo.FaceId> = .None
+    for fi in 0..plate.snap.face_count() {
+        if plate.snap.surfaces[plate.snap.faces.surf_id[fi].to_u64()] is .Cylinder { .. } {
+            cyl_id = .Some(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+        }
+    }
+    let .Some(hole_fid) = cyl_id else { assert false; return }
+
+    let tok = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((def_raw, hist)) = d2cnc_brep_core.defeature_unify.defeature_faces(plate, [hole_fid], mut tok) else {
+        assert false; return
+    }
+    let .Ok(out) = validate_full_res(move def_raw) else { assert false; return }
+    assert out.is_manifold_closed
+    assert out.snap.face_count() == 6
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(out, 1e-8) else {
+        assert false; return
+    }
+    assert approx_eq(mp.volume_mm3, 120000.0, 1e-9)
+    assert hist.is_deleted(hole_fid)
+    assert !hist.mapped_faces(d2cnc_brep_core.topo.FaceId { idx: 0u32 }).is_empty()
+    assert !hist.mapped_faces(d2cnc_brep_core.topo.FaceId { idx: 1u32 }).is_empty()
+}
+
+test "defeature_faces case B1 removes 45 deg edge chamfer from 20x20x20 block" {
+    let .Ok(yz) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+    ) else { assert false; return }
+    let prof_pts: [d2cnc_brep_core.geom.Pt2; 5] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 16.0),
+    ]
+    let .Ok(wire) = d2cnc_brep_core.build.ProfileWire2.from_polygon(prof_pts) else {
+        assert false; return
+    }
+    let .Ok(block_raw) = d2cnc_brep_core.build.make_prism(yz, wire, [], d2cnc_brep_core.geom.Vec3.new(20.0, 0.0, 0.0)) else {
+        assert false; return
+    }
+    let .Ok(block) = validate_full_res(move block_raw) else { assert false; return }
+    assert block.snap.face_count() == 7
+    let .Ok(mp0) = d2cnc_brep_core.measure.compute_mass_properties(block, 1e-8) else {
+        assert false; return
+    }
+    assert approx_eq(mp0.volume_mm3, 7840.0, 1e-9)
+
+    // Find the diagonal chamfer face (plane normal not axis-aligned).
+    let ch_opt: Option<d2cnc_brep_core.topo.FaceId> = .None
+    for fi in 0..block.snap.face_count() {
+        let s = block.snap.surfaces[block.snap.faces.surf_id[fi].to_u64()]
+        if s is .Plane { frame } {
+            let n = frame.z_dir
+            let max_c = std.f64.max(n.x.abs(), std.f64.max(n.y.abs(), n.z.abs()))
+            if max_c < 0.99 {
+                ch_opt = .Some(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+                break
+            }
+        }
+    }
+    let .Some(chamfer_fid) = ch_opt else { assert false; return }
+
+    let tok = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((def_raw, hist)) = d2cnc_brep_core.defeature_unify.defeature_faces(block, [chamfer_fid], mut tok) else {
+        assert false; return
+    }
+    let .Ok(out) = validate_full_res(move def_raw) else { assert false; return }
+    assert out.is_manifold_closed
+    assert out.snap.face_count() == 6
+    assert out.snap.edge_count() == 12
+    assert out.snap.vertex_count() == 8
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(out, 1e-8) else {
+        assert false; return
+    }
+    assert approx_eq(mp.volume_mm3, 8000.0, 1e-9)
+    assert hist.is_deleted(chamfer_fid)
+}
+
+test "defeature_faces case B2 removes 3-face corner bevel from 20x20x20 cube" {
+    let .Ok((cube, bevel_fid)) = make_corner_bevel_cube() else { assert false; return }
+    assert cube.snap.face_count() == 7
+    let .Ok(mp0) = d2cnc_brep_core.measure.compute_mass_properties(cube, 1e-8) else {
+        assert false; return
+    }
+    let expected_bevel_vol = 8000.0 - (64.0 / 6.0)
+    assert approx_eq(mp0.volume_mm3, expected_bevel_vol, 1e-9)
+
+    let tok = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((def_raw, hist)) = d2cnc_brep_core.defeature_unify.defeature_faces(cube, [bevel_fid], mut tok) else {
+        assert false; return
+    }
+    let .Ok(out) = validate_full_res(move def_raw) else { assert false; return }
+    assert out.is_manifold_closed
+    assert out.snap.face_count() == 6
+    assert out.snap.edge_count() == 12
+    assert out.snap.vertex_count() == 8
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(out, 1e-8) else {
+        assert false; return
+    }
+    assert approx_eq(mp.volume_mm3, 8000.0, 1e-9)
+    assert hist.is_deleted(bevel_fid)
+}
+
+test "defeature_faces negative controls: all faces, zero fuel, empty, oob" {
+    let box_raw = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 10.0, 10.0)
+    let .Ok(box) = validate_full_res(move box_raw) else { assert false; return }
+
+    let all_f: Vec<d2cnc_brep_core.topo.FaceId> = []
+    for fi in 0..box.snap.face_count() {
+        all_f.push(d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() })
+    }
+    let tok1 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let got_all_err = match d2cnc_brep_core.defeature_unify.defeature_faces(box, all_f.view_of(), mut tok1) {
+        .Err(.UnsupportedFeature(_)) => true
+        .Err(_) => false
+        .Ok((r, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move r)
+            false
+        }
+    }
+    assert got_all_err
+
+    let tok0 = d2cnc_brep_core.error.CancelToken.new(0)
+    let got_fuel_err = match d2cnc_brep_core.defeature_unify.defeature_faces(box, [d2cnc_brep_core.topo.FaceId { idx: 0u32 }], mut tok0) {
+        .Err(.FuelExhausted(_)) => true
+        .Err(_) => false
+        .Ok((r, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move r)
+            false
+        }
+    }
+    assert got_fuel_err
+
+    let tok2 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((empty_raw, empty_hist)) = d2cnc_brep_core.defeature_unify.defeature_faces(box, [], mut tok2) else {
+        assert false; return
+    }
+    let .Ok(empty_out) = validate_full_res(move empty_raw) else { assert false; return }
+    assert empty_out.snap.face_count() == 6
+    assert empty_hist.deleted.is_empty()
+    assert empty_hist.modified.is_empty()
+
+    let tok3 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let got_oob_err = match d2cnc_brep_core.defeature_unify.defeature_faces(box, [d2cnc_brep_core.topo.FaceId { idx: 99u32 }], mut tok3) {
+        .Err(.TopologyInvalid(_)) => true
+        .Err(_) => false
+        .Ok((r, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move r)
+            false
+        }
+    }
+    assert got_oob_err
+}

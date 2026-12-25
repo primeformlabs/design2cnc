@@ -1,0 +1,74 @@
+name: Blood CAD/CAM CI
+
+on:
+  push:
+    branches: [main, port_design2cnc_to_blood]
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-ci.yml'
+  pull_request:
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-ci.yml'
+
+jobs:
+  blood-test-and-wasm:
+    name: Pure-Blood Tests, CLI & Browser WASM
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_CC: clang-19
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 19 & LLD 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Run full pure-Blood native test suite (197 tests)
+        working-directory: blood
+        run: blood test --engine native
+
+      - name: Build release native CLI (d2cnc-blood)
+        working-directory: blood
+        run: |
+          mkdir -p ../dist-blood
+          blood build d2cnc_cli.main.main --release -o ../dist-blood/d2cnc-blood
+          ls -lh ../dist-blood/d2cnc-blood
+
+      - name: Build zero-import browser WebAssembly provider (-Oz)
+        working-directory: blood
+        run: |
+          mkdir -p ../dist-blood
+          blood build d2cnc_wasm --release --opt z --emit cdylib --target wasm32-unknown-unknown -o ../dist-blood/design2cnc_blood.wasm
+          ls -lh ../dist-blood/design2cnc_blood.wasm
+
+      - name: Smoke test zero-import WASM ABI in Node.js
+        run: |
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync("dist-blood/design2cnc_blood.wasm");
+            const mod = new WebAssembly.Module(bytes);
+            if (WebAssembly.Module.imports(mod).length !== 0) {
+              throw new Error("Expected zero WASM imports");
+            }
+            const inst = new WebAssembly.Instance(mod, {});
+            for (const fn of ["memory", "alloc", "free", "result_ptr", "result_len", "step_to_nc_eval"]) {
+              if (!(fn in inst.exports)) throw new Error("Missing export: " + fn);
+            }
+            console.log("Verified zero-import ClearNC Studio WASM provider:", bytes.length, "bytes");
+          '
+
+      - name: Upload design2cnc_blood.wasm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: design2cnc-blood-wasm
+          path: dist-blood/design2cnc_blood.wasm
+          retention-days: 14

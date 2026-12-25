@@ -1,0 +1,2055 @@
+/// Exact 2D polygon booleans, planar UV face splitting via DCEL half-edge arrangements,
+/// and 3D planar B-Rep sectioning (`CAP-09` 2D & section foundation).
+/// Strictly pure (`caps: []`, zero globals, deterministic entity ordering).
+namespace d2cnc_brep_core.section_bool2d
+
+/// 2D polygon boolean operation kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Bool2DOp {
+    Union
+    Difference
+    Intersection
+    Xor
+}
+
+/// 2D region consisting of one CCW outer ring (`area > 0`) and zero or more CW hole rings (`area < 0`).
+/// Intentionally omits `Copy` to keep callers lint-clean.
+@derive(Eq, Show, std.Json)
+pub struct PolyRegion2D {
+    pub outer: Vec<d2cnc_brep_core.geom.Pt2>
+    pub holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>>
+}
+
+/// Single 2D section segment in the slicing plane's `(x, y)` coordinates with source face attribution.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SectionSegment2D {
+    pub p0: d2cnc_brep_core.geom.Pt2
+    pub p1: d2cnc_brep_core.geom.Pt2
+    pub source_face: d2cnc_brep_core.topo.FaceId
+}
+
+/// Chained 2D planar section contour (closed or open) with contributing face IDs.
+@derive(Eq, Show, std.Json)
+pub struct SectionLoop2D {
+    pub points: Vec<d2cnc_brep_core.geom.Pt2>
+    pub closed: bool
+    pub source_faces: Vec<d2cnc_brep_core.topo.FaceId>
+}
+
+// ---------------------------------------------------------------------------
+// Constants & Small Clones
+// ---------------------------------------------------------------------------
+
+priv const BASE_SNAP_EPS: f64 = 1e-9
+priv const AREA_EPS: f64 = 1e-13
+priv const PLANE_PARALLEL_TOL: f64 = 1e-9
+priv const SECTION_CHAIN_TOL: f64 = 1e-5
+priv const SECTION_DEDUP_TOL: f64 = 1e-5
+
+priv fn clone_pt2_vec(src: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(src.len())
+    for p in src {
+        out.push(p)
+    }
+    out
+}
+
+priv fn clone_pt2_loops(src: [Vec<d2cnc_brep_core.geom.Pt2>]) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(clone_pt2_vec(src[i].view_of()))
+    }
+    out
+}
+
+priv fn reverse_pt2_vec(src: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let n = src.len()
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(src[n - 1 - i])
+    }
+    out
+}
+
+priv fn wrap_into_range(val: f64, lo: f64) -> f64 {
+    lo + std.f64.rem_euclid(val - lo, std.f64.TAU)
+}
+
+// ---------------------------------------------------------------------------
+// 2D Polygon Area, Cleaning, Orientation & Exact Point-in-Polygon
+// ---------------------------------------------------------------------------
+
+/// Signed area of a closed 2D polygon using adaptive-precision `robust_pred.orient2d`.
+/// Positive for CCW winding, negative for CW winding.
+pub fn polygon_signed_area_2d(loop_pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    let n = loop_pts.len()
+    if n < 3 {
+        return 0.0
+    }
+    let origin = loop_pts[0]
+    let sum: f64 = 0.0
+    for i in 1..(n - 1) {
+        sum += d2cnc_brep_core.robust_pred.orient2d(origin, loop_pts[i], loop_pts[i + 1])
+    }
+    0.5 * sum
+}
+
+/// Net signed area of a `PolyRegion2D` (`area(outer) + sum(area(hole))`).
+pub fn region_net_area_2d(reg: PolyRegion2D) -> f64 {
+    let total = polygon_signed_area_2d(reg.outer.view_of())
+    for i in 0..reg.holes.len() {
+        total += polygon_signed_area_2d(reg.holes[i].view_of())
+    }
+    total
+}
+
+priv fn clean_closed_loop_2d(loop_pts: [d2cnc_brep_core.geom.Pt2], eps: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for p in loop_pts {
+        if !p.is_finite() {
+            continue
+        }
+        if out.is_empty() || out[out.len() - 1].distance(p) > eps {
+            out.push(p)
+        }
+    }
+    let valid_len = out.len()
+    while valid_len > 1 && out[valid_len - 1].distance(out[0]) <= eps {
+        valid_len -= 1
+    }
+    if valid_len < 3 {
+        return []
+    }
+    if valid_len < out.len() {
+        let trimmed: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid_len)
+        for i in 0..valid_len {
+            trimmed.push(out[i])
+        }
+        return trimmed
+    }
+    out
+}
+
+priv fn point_to_seg_dist_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let ab = b.sub_pt(a)
+    let len_sq = ab.norm_sq()
+    if len_sq <= 1e-30 {
+        return p.distance(a)
+    }
+    let t = std.f64.clamp(p.sub_pt(a).dot(ab) / len_sq, 0.0, 1.0)
+    p.distance(a.add_vec(ab.scale(t)))
+}
+
+priv fn loop_boundary_and_crossings_exact(
+    loop_pts: [d2cnc_brep_core.geom.Pt2],
+    p: d2cnc_brep_core.geom.Pt2,
+    tol: f64,
+) -> (bool, i64) {
+    let n = loop_pts.len()
+    if n < 3 {
+        return (false, 0i64)
+    }
+    let crossings: i64 = 0
+    for i in 0..n {
+        let a = loop_pts[i]
+        let b = loop_pts[(i + 1) % n]
+        if tol > 0.0 && point_to_seg_dist_2d(p, a, b) <= tol {
+            return (true, 0i64)
+        }
+        let a_le = a.y <= p.y
+        let b_le = b.y <= p.y
+        if a_le != b_le {
+            if a.y < b.y {
+                if d2cnc_brep_core.robust_pred.orient2d_sign(a, b, p) > 0i8 {
+                    crossings += 1
+                }
+            } else {
+                if d2cnc_brep_core.robust_pred.orient2d_sign(b, a, p) > 0i8 {
+                    crossings += 1
+                }
+            }
+        }
+    }
+    (false, crossings)
+}
+
+priv fn point_in_single_loop_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    loop_pts: [d2cnc_brep_core.geom.Pt2],
+    tol: f64,
+) -> d2cnc_brep_core.query.PointClass {
+    let (on_b, cross) = loop_boundary_and_crossings_exact(loop_pts, p, tol)
+    if on_b {
+        return .OnBoundary
+    }
+    if (cross & 1) == 1 {
+        .Inside
+    } else {
+        .Outside
+    }
+}
+
+/// Exact `robust_pred.orient2d` ray-crossing point-in-polygon-set test.
+/// Supports multiple outer CCW rings and CW hole rings via exact even-odd parity.
+pub fn point_in_poly_set_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    tol: f64,
+) -> d2cnc_brep_core.query.PointClass {
+    if !p.is_finite() {
+        return .Outside
+    }
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 0.0 }
+    let total_cross: i64 = 0
+    for i in 0..loops.len() {
+        let (on_b, cross) = loop_boundary_and_crossings_exact(loops[i].view_of(), p, eff_tol)
+        if on_b {
+            return .OnBoundary
+        }
+        total_cross += cross
+    }
+    if (total_cross & 1) == 1 {
+        .Inside
+    } else {
+        .Outside
+    }
+}
+
+priv fn point_in_poly_set_slice_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    loops: [Vec<d2cnc_brep_core.geom.Pt2>],
+    tol: f64,
+) -> d2cnc_brep_core.query.PointClass {
+    if !p.is_finite() {
+        return .Outside
+    }
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 0.0 }
+    let total_cross: i64 = 0
+    for i in 0..loops.len() {
+        let (on_b, cross) = loop_boundary_and_crossings_exact(loops[i].view_of(), p, eff_tol)
+        if on_b {
+            return .OnBoundary
+        }
+        total_cross += cross
+    }
+    if (total_cross & 1) == 1 {
+        .Inside
+    } else {
+        .Outside
+    }
+}
+
+/// Finds a guaranteed strictly interior witness point of a simple polygon (CCW or CW)
+/// by locating a strictly convex empty ear triangle and returning its centroid.
+priv fn interior_witness_point_2d(
+    loop_pts: [d2cnc_brep_core.geom.Pt2],
+) -> Option<d2cnc_brep_core.geom.Pt2> {
+    let n = loop_pts.len()
+    if n < 3 {
+        return .None
+    }
+    let area = polygon_signed_area_2d(loop_pts)
+    if area.abs() <= AREA_EPS {
+        return .None
+    }
+    let is_ccw = area > 0.0
+    let best_area: f64 = -1.0
+    let best_pt: Option<d2cnc_brep_core.geom.Pt2> = .None
+
+    for i in 0..n {
+        let prev = loop_pts[(i + n - 1) % n]
+        let curr = loop_pts[i]
+        let next = loop_pts[(i + 1) % n]
+        let o = d2cnc_brep_core.robust_pred.orient2d(prev, curr, next)
+        let convex = if is_ccw { o > 0.0 } else { o < 0.0 }
+        if !convex {
+            continue
+        }
+        let a = if is_ccw { prev } else { next }
+        let b = curr
+        let c = if is_ccw { next } else { prev }
+        // Verify no other polygon vertex lies inside or on triangle (a, b, c).
+        let blocked = for j in 0..n {
+            if j == i || j == (i + n - 1) % n || j == (i + 1) % n {
+                continue
+            }
+            let q = loop_pts[j]
+            let s1 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, q)
+            let s2 = d2cnc_brep_core.robust_pred.orient2d_sign(b, c, q)
+            let s3 = d2cnc_brep_core.robust_pred.orient2d_sign(c, a, q)
+            let inside = if is_ccw {
+                s1 >= 0i8 && s2 >= 0i8 && s3 >= 0i8
+            } else {
+                s1 <= 0i8 && s2 <= 0i8 && s3 <= 0i8
+            }
+            if inside {
+                break true
+            }
+        } else {
+            false
+        }
+        if !blocked {
+            let tri_a = o.abs()
+            if tri_a > best_area {
+                best_area = tri_a
+                best_pt = .Some(d2cnc_brep_core.geom.Pt2.new(
+                    (prev.x + curr.x + next.x) / 3.0,
+                    (prev.y + curr.y + next.y) / 3.0,
+                ))
+            }
+        }
+    }
+    if best_pt is .Some(w) {
+        return .Some(w)
+    }
+    // Fallback: simple edge midpoint nudged slightly inward along the interior normal.
+    let p0 = loop_pts[0]
+    let p1 = loop_pts[1]
+    let dir = p1.sub_pt(p0)
+    let len = dir.norm()
+    if len <= 1e-12 {
+        return .None
+    }
+    let mid = d2cnc_brep_core.geom.Pt2.lerp(p0, p1, 0.5)
+    let nrm = if is_ccw {
+        d2cnc_brep_core.geom.Vec2.new(-dir.y / len, dir.x / len)
+    } else {
+        d2cnc_brep_core.geom.Vec2.new(dir.y / len, -dir.x / len)
+    }
+    let step = std.f64.min(len * 0.01, (area.abs().sqrt()) * 0.01)
+    let cand = mid.add_vec(nrm.scale(step))
+    if point_in_single_loop_2d(cand, loop_pts, 0.0) is .Inside {
+        .Some(cand)
+    } else {
+        .None
+    }
+}
+
+/// Normalizes a collection of simple loops by nesting depth:
+/// even depth -> CCW (`area > 0`), odd depth -> CW (`area < 0`).
+priv fn normalize_loop_set_winding(
+    raw_loops: [Vec<d2cnc_brep_core.geom.Pt2>],
+    eps: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let cleaned: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let areas: Vec<f64> = []
+    for i in 0..raw_loops.len() {
+        let lp = clean_closed_loop_2d(raw_loops[i].view_of(), eps)
+        if lp.len() < 3 {
+            continue
+        }
+        let a = polygon_signed_area_2d(lp.view_of())
+        if a.abs() <= AREA_EPS {
+            continue
+        }
+        cleaned.push(lp)
+        areas.push(a)
+    }
+    let m = cleaned.len()
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(m)
+    for i in 0..m {
+        let sample = match interior_witness_point_2d(cleaned[i].view_of()) {
+            .Some(w) => w
+            .None => cleaned[i][0]
+        }
+        let depth: i64 = 0
+        let abs_i = areas[i].abs()
+        for j in 0..m {
+            if i == j {
+                continue
+            }
+            if areas[j].abs() <= abs_i {
+                continue
+            }
+            if point_in_single_loop_2d(sample, cleaned[j].view_of(), 0.0) is .Inside {
+                depth += 1
+            }
+        }
+        let want_ccw = (depth & 1) == 0
+        let is_ccw = areas[i] > 0.0
+        if want_ccw == is_ccw {
+            out.push(clone_pt2_vec(cleaned[i].view_of()))
+        } else {
+            out.push(reverse_pt2_vec(cleaned[i].view_of()))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exact 2D Arrangement Splitting & Planar Half-Edge Traversal
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RawSeg2D {
+    p0: d2cnc_brep_core.geom.Pt2
+    p1: d2cnc_brep_core.geom.Pt2
+    tag: u8 // 0 = subj, 1 = clip, 2 = boundary, 3 = cutter (bidirectional)
+}
+
+@derive(Copy)
+priv struct CanonicalEdge2D {
+    v_lo: u32
+    v_hi: u32
+    subj_dir: i32
+    clip_dir: i32
+}
+
+@derive(Copy)
+priv struct DirectedEdge2D {
+    from_v: u32
+    to_v: u32
+}
+
+priv fn compute_snap_eps_from_segs(segs: [RawSeg2D]) -> f64 {
+    let bb = d2cnc_brep_core.geom.BBox2.empty()
+    for s in segs {
+        bb = bb.extend_point(s.p0)
+        bb = bb.extend_point(s.p1)
+    }
+    let diag = bb.diagonal()
+    if !diag.is_finite() || diag <= 1.0 {
+        return BASE_SNAP_EPS
+    }
+    std.f64.clamp(diag * 1e-10, BASE_SNAP_EPS, 1e-7)
+}
+
+priv fn get_or_insert_vertex(
+    mut verts: Vec<d2cnc_brep_core.geom.Pt2>,
+    p: d2cnc_brep_core.geom.Pt2,
+    snap_eps: f64,
+) -> u32 {
+    let eps_sq = snap_eps * snap_eps
+    for i in 0..verts.len() {
+        if verts[i].distance_sq(p) <= eps_sq {
+            return i.to_u32()
+        }
+    }
+    let idx = verts.len().to_u32()
+    verts.push(p)
+    idx
+}
+
+priv fn seg_param_clamped(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let ab = b.sub_pt(a)
+    let denom = ab.norm_sq()
+    if denom <= 1e-30 {
+        return 0.0
+    }
+    std.f64.clamp(p.sub_pt(a).dot(ab) / denom, 0.0, 1.0)
+}
+
+priv fn sort_and_dedup_params(
+    mut ts: Vec<f64>,
+    seg_len: f64,
+    snap_eps: f64,
+) -> Vec<f64> {
+    let n = ts.len()
+    for i in 1..n {
+        let key = ts[i]
+        let j = i
+        while j > 0 && ts[j - 1] > key {
+            ts[j] = ts[j - 1]
+            j -= 1
+        }
+        ts[j] = key
+    }
+    let dt_tol = if seg_len > 1e-15 { snap_eps / seg_len } else { 1e-9 }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for t in ts {
+        if out.is_empty() || (t - out[out.len() - 1]) > dt_tol {
+            out.push(t)
+        }
+    }
+    if !out.is_empty() {
+        out[0] = 0.0
+        let last = out.len() - 1
+        if last > 0 {
+            out[last] = 1.0
+        }
+    }
+    out
+}
+
+/// Splits all segments in `segs` at every exact intersection, T-junction, and collinear overlap
+/// using `robust_pred.orient2d` + tolerance-guarded projections.
+/// Returns `(vertices, canonical_undirected_edges)`.
+priv fn build_split_arrangement(
+    segs: [RawSeg2D],
+    snap_eps: f64,
+) -> (Vec<d2cnc_brep_core.geom.Pt2>, Vec<CanonicalEdge2D>) {
+    let n = segs.len()
+    let split_params: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let ts: Vec<f64> = [0.0, 1.0]
+        split_params.push(ts)
+    }
+
+    for i in 0..n {
+        let a = segs[i].p0
+        let b = segs[i].p1
+        let min_ax = std.f64.min(a.x, b.x) - snap_eps
+        let max_ax = std.f64.max(a.x, b.x) + snap_eps
+        let min_ay = std.f64.min(a.y, b.y) - snap_eps
+        let max_ay = std.f64.max(a.y, b.y) + snap_eps
+
+        for j in (i + 1)..n {
+            let c = segs[j].p0
+            let d = segs[j].p1
+            if std.f64.max(c.x, d.x) < min_ax || std.f64.min(c.x, d.x) > max_ax {
+                continue
+            }
+            if std.f64.max(c.y, d.y) < min_ay || std.f64.min(c.y, d.y) > max_ay {
+                continue
+            }
+
+            let o1 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, c)
+            let o2 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, d)
+            let o3 = d2cnc_brep_core.robust_pred.orient2d_sign(c, d, a)
+            let o4 = d2cnc_brep_core.robust_pred.orient2d_sign(c, d, b)
+
+            if o1 * o2 < 0i8 && o3 * o4 < 0i8 {
+                let ab = b.sub_pt(a)
+                let cd = d.sub_pt(c)
+                let denom = ab.cross(cd)
+                if denom.abs() > 1e-30 {
+                    let ac = c.sub_pt(a)
+                    let ta = std.f64.clamp(ac.cross(cd) / denom, 0.0, 1.0)
+                    let tb = std.f64.clamp(ac.cross(ab) / denom, 0.0, 1.0)
+                    split_params[i].push(ta)
+                    split_params[j].push(tb)
+                }
+            } else {
+                // Endpoint-on-segment, T-junction, collinear overlap, or near-touch within snap_eps.
+                if o1 == 0i8 || point_to_seg_dist_2d(c, a, b) <= snap_eps {
+                    if point_to_seg_dist_2d(c, a, b) <= snap_eps {
+                        split_params[i].push(seg_param_clamped(c, a, b))
+                    }
+                }
+                if o2 == 0i8 || point_to_seg_dist_2d(d, a, b) <= snap_eps {
+                    if point_to_seg_dist_2d(d, a, b) <= snap_eps {
+                        split_params[i].push(seg_param_clamped(d, a, b))
+                    }
+                }
+                if o3 == 0i8 || point_to_seg_dist_2d(a, c, d) <= snap_eps {
+                    if point_to_seg_dist_2d(a, c, d) <= snap_eps {
+                        split_params[j].push(seg_param_clamped(a, c, d))
+                    }
+                }
+                if o4 == 0i8 || point_to_seg_dist_2d(b, c, d) <= snap_eps {
+                    if point_to_seg_dist_2d(b, c, d) <= snap_eps {
+                        split_params[j].push(seg_param_clamped(b, c, d))
+                    }
+                }
+            }
+        }
+    }
+
+    let verts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let edges: Vec<CanonicalEdge2D> = []
+
+    for i in 0..n {
+        let s = segs[i]
+        let seg_len = s.p0.distance(s.p1)
+        if seg_len <= snap_eps {
+            continue
+        }
+        let sorted_ts = sort_and_dedup_params(mut split_params[i], seg_len, snap_eps)
+        if sorted_ts.len() < 2 {
+            continue
+        }
+        for k in 0..(sorted_ts.len() - 1) {
+            let p0 = d2cnc_brep_core.geom.Pt2.lerp(s.p0, s.p1, sorted_ts[k])
+            let p1 = d2cnc_brep_core.geom.Pt2.lerp(s.p0, s.p1, sorted_ts[k + 1])
+            let va = get_or_insert_vertex(mut verts, p0, snap_eps)
+            let vb = get_or_insert_vertex(mut verts, p1, snap_eps)
+            if va == vb {
+                continue
+            }
+            let v_lo = if va < vb { va } else { vb }
+            let v_hi = if va < vb { vb } else { va }
+            let sgn = if va < vb { 1i32 } else { -1i32 }
+
+            let found: Option<u64> = .None
+            for ei in 0..edges.len() {
+                if edges[ei].v_lo == v_lo && edges[ei].v_hi == v_hi {
+                    found = .Some(ei)
+                    break
+                }
+            }
+            match found {
+                .Some(ei) => {
+                    if s.tag == 0u8 {
+                        edges[ei].subj_dir += sgn
+                    } else if s.tag == 1u8 {
+                        edges[ei].clip_dir += sgn
+                    } else if s.tag == 2u8 {
+                        edges[ei].subj_dir += sgn
+                    } else {
+                        edges[ei].clip_dir = 1i32
+                    }
+                }
+                .None => {
+                    let sd = if s.tag == 0u8 || s.tag == 2u8 { sgn } else { 0i32 }
+                    let cd = if s.tag == 1u8 {
+                        sgn
+                    } else if s.tag == 3u8 {
+                        1i32
+                    } else {
+                        0i32
+                    }
+                    edges.push(CanonicalEdge2D {
+                        v_lo,
+                        v_hi,
+                        subj_dir: sd,
+                        clip_dir: cd,
+                    })
+                }
+            }
+        }
+    }
+    (verts, edges)
+}
+
+/// Builds adjacency outgoing edge lists indexed by vertex.
+priv fn build_outgoing_map(n_verts: u64, dir_edges: [DirectedEdge2D]) -> Vec<Vec<u64>> {
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n_verts)
+    for _ in 0..n_verts {
+        adj.push([])
+    }
+    for i in 0..dir_edges.len() {
+        let u = dir_edges[i].from_v.to_u64()
+        if u < n_verts {
+            adj[u].push(i)
+        }
+    }
+    adj
+}
+
+/// Picks the unused outgoing half-edge at vertex `v` that makes the sharpest LEFT interior turn
+/// relative to incoming edge `(u -> v)` (i.e. immediately clockwise from backward vector `u - v`).
+priv fn pick_next_left_interior_edge(
+    verts: [d2cnc_brep_core.geom.Pt2],
+    dir_edges: [DirectedEdge2D],
+    outgoing: [Vec<u64>],
+    used: [bool],
+    start_edge: u64,
+    u: u32,
+    v: u32,
+) -> Option<u64> {
+    let candidates = outgoing[v.to_u64()].view_of()
+    if candidates.is_empty() {
+        return .None
+    }
+    let pv = verts[v.to_u64()]
+    let pu = verts[u.to_u64()]
+    let back = pu.sub_pt(pv)
+    let back_ang = std.f64.atan2(back.y, back.x)
+
+    let best: Option<u64> = .None
+    let best_cw = std.f64.INFINITY
+    for ci in 0..candidates.len() {
+        let e_idx = candidates[ci]
+        if used[e_idx] && e_idx != start_edge {
+            continue
+        }
+        let w = dir_edges[e_idx].to_v
+        let pw = verts[w.to_u64()]
+        let out_v = pw.sub_pt(pv)
+        let out_ang = std.f64.atan2(out_v.y, out_v.x)
+        // Clockwise angle sweep from `back` to `out_v`; exact 0 (backtrack) maps to TAU.
+        let cw = std.f64.rem_euclid(back_ang - out_ang, std.f64.TAU)
+        if cw <= 1e-12 {
+            cw = std.f64.TAU
+        }
+        if cw < best_cw {
+            best_cw = cw
+            best = .Some(e_idx)
+        }
+    }
+    best
+}
+
+/// Extracts all closed simple cycles from a set of directed half-edges whose interior lies on the LEFT.
+priv fn trace_directed_cycles(
+    verts: [d2cnc_brep_core.geom.Pt2],
+    dir_edges: [DirectedEdge2D],
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let ne = dir_edges.len()
+    if ne == 0 {
+        return []
+    }
+    let outgoing = build_outgoing_map(verts.len(), dir_edges)
+    let used: Vec<bool> = Vec.with_capacity(ne)
+    for _ in 0..ne {
+        used.push(false)
+    }
+
+    let cycles: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for start in 0..ne {
+        if used[start] {
+            continue
+        }
+        let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+        let cur = start
+        let closed = false
+        for _ in 0..(ne + 1) {
+            if used[cur] {
+                if cur == start {
+                    closed = true
+                }
+                break
+            }
+            used[cur] = true
+            let e = dir_edges[cur]
+            pts.push(verts[e.from_v.to_u64()])
+            let .Some(nxt) = pick_next_left_interior_edge(
+                verts,
+                dir_edges,
+                outgoing.view_of(),
+                used.view_of(),
+                start,
+                e.from_v,
+                e.to_v,
+            ) else {
+                if e.to_v == dir_edges[start].from_v {
+                    closed = true
+                }
+                break
+            }
+            cur = nxt
+            if cur == start {
+                closed = true
+                break
+            }
+        }
+        if closed && pts.len() >= 3 {
+            cycles.push(pts)
+        }
+    }
+    cycles
+}
+
+/// Nests CW hole loops into their tightest enclosing CCW outer loop.
+priv fn nest_holes_into_regions(
+    outers: [Vec<d2cnc_brep_core.geom.Pt2>],
+    holes: [Vec<d2cnc_brep_core.geom.Pt2>],
+) -> Vec<PolyRegion2D> {
+    let regions: Vec<PolyRegion2D> = Vec.with_capacity(outers.len())
+    let outer_areas: Vec<f64> = Vec.with_capacity(outers.len())
+    for i in 0..outers.len() {
+        regions.push(PolyRegion2D {
+            outer: clone_pt2_vec(outers[i].view_of()),
+            holes: [],
+        })
+        outer_areas.push(polygon_signed_area_2d(outers[i].view_of()))
+    }
+    for hi in 0..holes.len() {
+        let h_pts = holes[hi].view_of()
+        let h_area = polygon_signed_area_2d(h_pts).abs()
+        let witness = match interior_witness_point_2d(h_pts) {
+            .Some(w) => w
+            .None => h_pts[0]
+        }
+        let best_oi: Option<u64> = .None
+        let best_area = std.f64.INFINITY
+        for oi in 0..outers.len() {
+            if outer_areas[oi] <= h_area + AREA_EPS {
+                continue
+            }
+            if point_in_single_loop_2d(witness, outers[oi].view_of(), 0.0) is .Inside {
+                if outer_areas[oi] < best_area {
+                    best_area = outer_areas[oi]
+                    best_oi = .Some(oi)
+                }
+            }
+        }
+        if best_oi is .Some(oi) {
+            regions[oi].holes.push(clone_pt2_vec(h_pts))
+        }
+    }
+    regions
+}
+
+// ---------------------------------------------------------------------------
+// Public API 1: Exact 2D Polygon Boolean Engine
+// ---------------------------------------------------------------------------
+
+/// Computes the exact 2D polygon boolean `op(subj, clip)` returning normalized `PolyRegion2D`s
+/// (CCW outer ring + nested CW hole rings).
+pub fn boolean_2d(
+    subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    clip: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    op: Bool2DOp,
+) -> Result<Vec<PolyRegion2D>, d2cnc_brep_core.error.CadError> {
+    let seg_probe: Vec<RawSeg2D> = []
+    for i in 0..subj.len() {
+        let lp = subj[i].view_of()
+        for k in 0..lp.len() {
+            if lp[k].is_finite() {
+                seg_probe.push(RawSeg2D { p0: lp[k], p1: lp[k], tag: 0u8 })
+            }
+        }
+    }
+    for i in 0..clip.len() {
+        let lp = clip[i].view_of()
+        for k in 0..lp.len() {
+            if lp[k].is_finite() {
+                seg_probe.push(RawSeg2D { p0: lp[k], p1: lp[k], tag: 1u8 })
+            }
+        }
+    }
+    let snap_eps = compute_snap_eps_from_segs(seg_probe.view_of())
+
+    let subj_norm = normalize_loop_set_winding(subj.view_of(), snap_eps)
+    let clip_norm = normalize_loop_set_winding(clip.view_of(), snap_eps)
+
+    // Fast paths for empty operand sets.
+    if subj_norm.is_empty() && clip_norm.is_empty() {
+        return .Ok([])
+    }
+    if subj_norm.is_empty() {
+        return match op {
+            .Union | .Xor => {
+                let outers: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                for i in 0..clip_norm.len() {
+                    if polygon_signed_area_2d(clip_norm[i].view_of()) > 0.0 {
+                        outers.push(clone_pt2_vec(clip_norm[i].view_of()))
+                    } else {
+                        holes.push(clone_pt2_vec(clip_norm[i].view_of()))
+                    }
+                }
+                .Ok(nest_holes_into_regions(outers.view_of(), holes.view_of()))
+            }
+            .Difference | .Intersection => .Ok([])
+        }
+    }
+    if clip_norm.is_empty() {
+        return match op {
+            .Union | .Difference | .Xor => {
+                let outers: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                for i in 0..subj_norm.len() {
+                    if polygon_signed_area_2d(subj_norm[i].view_of()) > 0.0 {
+                        outers.push(clone_pt2_vec(subj_norm[i].view_of()))
+                    } else {
+                        holes.push(clone_pt2_vec(subj_norm[i].view_of()))
+                    }
+                }
+                .Ok(nest_holes_into_regions(outers.view_of(), holes.view_of()))
+            }
+            .Intersection => .Ok([])
+        }
+    }
+
+    let raw_segs: Vec<RawSeg2D> = []
+    for i in 0..subj_norm.len() {
+        let lp = subj_norm[i].view_of()
+        let n = lp.len()
+        for k in 0..n {
+            raw_segs.push(RawSeg2D { p0: lp[k], p1: lp[(k + 1) % n], tag: 0u8 })
+        }
+    }
+    for i in 0..clip_norm.len() {
+        let lp = clip_norm[i].view_of()
+        let n = lp.len()
+        for k in 0..n {
+            raw_segs.push(RawSeg2D { p0: lp[k], p1: lp[(k + 1) % n], tag: 1u8 })
+        }
+    }
+
+    let (verts, edges) = build_split_arrangement(raw_segs.view_of(), snap_eps)
+    let surviving: Vec<DirectedEdge2D> = []
+
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        let s_on = e.subj_dir != 0i32
+        let c_on = e.clip_dir != 0i32
+        if !s_on && !c_on {
+            continue
+        }
+        let pa = verts[e.v_lo.to_u64()]
+        let pb = verts[e.v_hi.to_u64()]
+        let mid = d2cnc_brep_core.geom.Pt2.lerp(pa, pb, 0.5)
+
+        if s_on && c_on {
+            let s_sgn = if e.subj_dir > 0i32 { 1i32 } else { -1i32 }
+            let c_sgn = if e.clip_dir > 0i32 { 1i32 } else { -1i32 }
+            let same_dir = s_sgn == c_sgn
+            let keep_dir = match op {
+                .Union => if same_dir { s_sgn } else { 0i32 }
+                .Intersection => if same_dir { s_sgn } else { 0i32 }
+                .Difference => if same_dir { 0i32 } else { s_sgn }
+                .Xor => 0i32
+            }
+            if keep_dir > 0i32 {
+                surviving.push(DirectedEdge2D { from_v: e.v_lo, to_v: e.v_hi })
+            } else if keep_dir < 0i32 {
+                surviving.push(DirectedEdge2D { from_v: e.v_hi, to_v: e.v_lo })
+            }
+        } else if s_on {
+            let s_sgn = if e.subj_dir > 0i32 { 1i32 } else { -1i32 }
+            let c_cls = point_in_poly_set_slice_2d(mid, clip_norm.view_of(), 0.0)
+            let c_in = c_cls is .Inside
+            let keep_dir = match op {
+                .Union => if c_in { 0i32 } else { s_sgn }
+                .Intersection => if c_in { s_sgn } else { 0i32 }
+                .Difference => if c_in { 0i32 } else { s_sgn }
+                .Xor => if c_in { -s_sgn } else { s_sgn }
+            }
+            if keep_dir > 0i32 {
+                surviving.push(DirectedEdge2D { from_v: e.v_lo, to_v: e.v_hi })
+            } else if keep_dir < 0i32 {
+                surviving.push(DirectedEdge2D { from_v: e.v_hi, to_v: e.v_lo })
+            }
+        } else {
+            let c_sgn = if e.clip_dir > 0i32 { 1i32 } else { -1i32 }
+            let s_cls = point_in_poly_set_slice_2d(mid, subj_norm.view_of(), 0.0)
+            let s_in = s_cls is .Inside
+            let keep_dir = match op {
+                .Union => if s_in { 0i32 } else { c_sgn }
+                .Intersection => if s_in { c_sgn } else { 0i32 }
+                .Difference => if s_in { -c_sgn } else { 0i32 }
+                .Xor => if s_in { -c_sgn } else { c_sgn }
+            }
+            if keep_dir > 0i32 {
+                surviving.push(DirectedEdge2D { from_v: e.v_lo, to_v: e.v_hi })
+            } else if keep_dir < 0i32 {
+                surviving.push(DirectedEdge2D { from_v: e.v_hi, to_v: e.v_lo })
+            }
+        }
+    }
+
+    let cycles = trace_directed_cycles(verts.view_of(), surviving.view_of())
+    let outers: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for i in 0..cycles.len() {
+        let a = polygon_signed_area_2d(cycles[i].view_of())
+        if a > AREA_EPS {
+            outers.push(clone_pt2_vec(cycles[i].view_of()))
+        } else if a < -AREA_EPS {
+            holes.push(clone_pt2_vec(cycles[i].view_of()))
+        }
+    }
+    .Ok(nest_holes_into_regions(outers.view_of(), holes.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Public API 2: Planar UV Face Splitting via DCEL Arrangement
+// ---------------------------------------------------------------------------
+
+/// Splits a planar UV face `(outer, holes)` by an arbitrary list of cutter polylines.
+/// Builds a full bidirectional half-edge arrangement split at every exact intersection/T-junction,
+/// extracts all minimal bounded CCW faces, filters out faces outside `(outer, holes)`, and nests
+/// any uncut CW hole loops back into their tightest enclosing sub-face.
+pub fn split_uv_face_by_polylines(
+    outer: Vec<d2cnc_brep_core.geom.Pt2>,
+    holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    cutters: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+) -> Result<Vec<PolyRegion2D>, d2cnc_brep_core.error.CadError> {
+    let probe: Vec<RawSeg2D> = []
+    for p in outer {
+        if p.is_finite() {
+            probe.push(RawSeg2D { p0: p, p1: p, tag: 2u8 })
+        }
+    }
+    for i in 0..holes.len() {
+        for p in holes[i].view_of() {
+            if p.is_finite() {
+                probe.push(RawSeg2D { p0: p, p1: p, tag: 2u8 })
+            }
+        }
+    }
+    for i in 0..cutters.len() {
+        for p in cutters[i].view_of() {
+            if p.is_finite() {
+                probe.push(RawSeg2D { p0: p, p1: p, tag: 3u8 })
+            }
+        }
+    }
+    let snap_eps = compute_snap_eps_from_segs(probe.view_of())
+
+    let outer_clean = clean_closed_loop_2d(outer.view_of(), snap_eps)
+    if outer_clean.len() < 3 {
+        return .Err(.DegenerateGeometry("split_uv_face_by_polylines outer loop has < 3 vertices"))
+    }
+    let outer_ccw = if polygon_signed_area_2d(outer_clean.view_of()) >= 0.0 {
+        outer_clean
+    } else {
+        reverse_pt2_vec(outer_clean.view_of())
+    }
+    let outer_area = polygon_signed_area_2d(outer_ccw.view_of())
+    if outer_area <= AREA_EPS {
+        return .Err(.DegenerateGeometry("split_uv_face_by_polylines outer loop has zero area"))
+    }
+
+    let holes_cw: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for i in 0..holes.len() {
+        let h_clean = clean_closed_loop_2d(holes[i].view_of(), snap_eps)
+        if h_clean.len() < 3 {
+            continue
+        }
+        let ha = polygon_signed_area_2d(h_clean.view_of())
+        if ha.abs() <= AREA_EPS {
+            continue
+        }
+        if ha < 0.0 {
+            holes_cw.push(h_clean)
+        } else {
+            holes_cw.push(reverse_pt2_vec(h_clean.view_of()))
+        }
+    }
+
+    let orig_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [clone_pt2_vec(outer_ccw.view_of())]
+    for i in 0..holes_cw.len() {
+        orig_loops.push(clone_pt2_vec(holes_cw[i].view_of()))
+    }
+
+    // Build bidirectional arrangement edges from outer, holes, and cutters.
+    let raw_segs: Vec<RawSeg2D> = []
+    let no = outer_ccw.len()
+    for k in 0..no {
+        raw_segs.push(RawSeg2D { p0: outer_ccw[k], p1: outer_ccw[(k + 1) % no], tag: 3u8 })
+    }
+    for i in 0..holes_cw.len() {
+        let h = holes_cw[i].view_of()
+        let nh = h.len()
+        for k in 0..nh {
+            raw_segs.push(RawSeg2D { p0: h[k], p1: h[(k + 1) % nh], tag: 3u8 })
+        }
+    }
+    for i in 0..cutters.len() {
+        let c = cutters[i].view_of()
+        if c.len() < 2 {
+            continue
+        }
+        for k in 0..(c.len() - 1) {
+            if c[k].is_finite() && c[k + 1].is_finite() && c[k].distance(c[k + 1]) > snap_eps {
+                raw_segs.push(RawSeg2D { p0: c[k], p1: c[k + 1], tag: 3u8 })
+            }
+        }
+    }
+
+    let (verts, edges) = build_split_arrangement(raw_segs.view_of(), snap_eps)
+    let dir_edges: Vec<DirectedEdge2D> = Vec.with_capacity(edges.len() * 2)
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        dir_edges.push(DirectedEdge2D { from_v: e.v_lo, to_v: e.v_hi })
+        dir_edges.push(DirectedEdge2D { from_v: e.v_hi, to_v: e.v_lo })
+    }
+
+    let all_cycles = trace_directed_cycles(verts.view_of(), dir_edges.view_of())
+    let kept_outers: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let cand_holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+
+    for i in 0..all_cycles.len() {
+        let cyc = all_cycles[i].view_of()
+        let a = polygon_signed_area_2d(cyc)
+        if a > AREA_EPS {
+            let .Some(w) = interior_witness_point_2d(cyc) else {
+                continue
+            }
+            if point_in_poly_set_slice_2d(w, orig_loops.view_of(), 0.0) is .Inside {
+                kept_outers.push(clone_pt2_vec(cyc))
+            }
+        } else if a < -AREA_EPS {
+            let .Some(w) = interior_witness_point_2d(cyc) else {
+                continue
+            }
+            // Keep CW cycles whose interior lies inside the original outer (rejects unbounded exterior).
+            if point_in_single_loop_2d(w, outer_ccw.view_of(), 0.0) is .Inside {
+                if point_in_poly_set_slice_2d(w, orig_loops.view_of(), 0.0) is .Outside {
+                    cand_holes.push(clone_pt2_vec(cyc))
+                }
+            }
+        }
+    }
+
+    .Ok(nest_holes_into_regions(kept_outers.view_of(), cand_holes.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Public API 3: Exact 3D Planar Sectioning (`section_plane`)
+// ---------------------------------------------------------------------------
+
+priv fn push_unique_t(mut ts: Vec<f64>, t: f64, tol: f64) {
+    if !t.is_finite() {
+        return
+    }
+    for i in 0..ts.len() {
+        if (ts[i] - t).abs() <= tol {
+            return
+        }
+    }
+    ts.push(t)
+}
+
+priv fn sort_f64_vec(mut ts: Vec<f64>) {
+    for i in 1..ts.len() {
+        let key = ts[i]
+        let j = i
+        while j > 0 && ts[j - 1] > key {
+            ts[j] = ts[j - 1]
+            j -= 1
+        }
+        ts[j] = key
+    }
+}
+
+priv fn angle_in_arc(theta: f64, a0: f64, a1: f64) -> bool {
+    let lo = std.f64.min(a0, a1)
+    let hi = std.f64.max(a0, a1)
+    if hi - lo >= std.f64.TAU - 1e-9 {
+        return true
+    }
+    let m = ((lo - theta) / std.f64.TAU).floor()
+    for dk in -1i64..=2i64 {
+        let cand = theta + (m + dk.to_f64()) * std.f64.TAU
+        if cand >= lo - 1e-9 && cand <= hi + 1e-9 {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes exact intersections between infinite 2D line `p(t) = uv0 + t * dir` (unit `dir`)
+/// and a circular arc `(center, radius, a0, a1, full)`.
+priv fn intersect_line2_circle2(
+    uv0: d2cnc_brep_core.geom.Pt2,
+    dir: d2cnc_brep_core.geom.Vec2,
+    center: d2cnc_brep_core.geom.Pt2,
+    radius: f64,
+    a0: f64,
+    a1: f64,
+    full: bool,
+    mut ts: Vec<f64>,
+) {
+    let oc = uv0.sub_pt(center)
+    let b = oc.dot(dir)
+    let c = oc.norm_sq() - radius * radius
+    let disc = b * b - c
+    if disc < -1e-9 {
+        return
+    }
+    let sd = if disc <= 0.0 { 0.0 } else { disc.sqrt() }
+    let t_roots: [f64; 2] = [-b - sd, -b + sd]
+    for k in 0..2u64 {
+        let t = t_roots[k]
+        if full {
+            push_unique_t(mut ts, t, 1e-8)
+        } else {
+            let pt = uv0.add_vec(dir.scale(t))
+            let ang = std.f64.atan2(pt.y - center.y, pt.x - center.x)
+            if angle_in_arc(ang, a0, a1) {
+                push_unique_t(mut ts, t, 1e-8)
+            }
+        }
+    }
+}
+
+/// Computes intersections between infinite 2D line `p(t) = uv0 + t * dir` and segment `(a, b)`.
+priv fn intersect_line2_seg2(
+    uv0: d2cnc_brep_core.geom.Pt2,
+    dir: d2cnc_brep_core.geom.Vec2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    mut ts: Vec<f64>,
+) {
+    let ab = b.sub_pt(a)
+    let denom = dir.cross(ab)
+    if denom.abs() <= 1e-12 {
+        // Collinear check: add endpoint projections if on line.
+        let dist = (a.sub_pt(uv0)).cross(dir).abs()
+        if dist <= 1e-7 {
+            push_unique_t(mut ts, a.sub_pt(uv0).dot(dir), 1e-8)
+            push_unique_t(mut ts, b.sub_pt(uv0).dot(dir), 1e-8)
+        }
+        return
+    }
+    let w = a.sub_pt(uv0)
+    let t = w.cross(ab) / denom
+    let s = w.cross(dir) / denom
+    if s >= -1e-9 && s <= 1.0 + 1e-9 {
+        push_unique_t(mut ts, t, 1e-8)
+    }
+}
+
+priv fn eval_eu_uv_local(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    eu: d2cnc_brep_core.topo.EdgeUseEntry,
+    edge: d2cnc_brep_core.topo.EdgeRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    alpha: f64,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    if eu.has_pcurve {
+        let pci = eu.pcurve_id.to_u64()
+        let t2 = eu.p_t_min + alpha * (eu.p_t_max - eu.p_t_min)
+        return d2cnc_brep_core.curves_surfs.eval_curve2_point(snap.curves2[pci], t2)
+    }
+    let ci = edge.curve3_id.to_u64()
+    let t3 = edge.t_min + alpha * (edge.t_max - edge.t_min)
+    let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(snap.curves3[ci], t3)?
+    d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p3)
+}
+
+/// Extracts a planar face's UV boundary loops keeping exact analytic circles for accurate clipping.
+priv fn section_plane_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    face_frame: d2cnc_brep_core.geom.Frame3,
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    mut out_segs: Vec<SectionSegment2D>,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let n_s = slice_plane.z_dir
+    let n_f = face_frame.z_dir
+    let line_dir_raw = n_s.cross(n_f)
+    let d_norm = line_dir_raw.norm()
+    if d_norm < PLANE_PARALLEL_TOL {
+        // Coplanar or parallel; skip to avoid double-counting shared boundary edges.
+        return .Ok(())
+    }
+    let d_hat = line_dir_raw.scale(1.0 / d_norm)
+    let d_s = n_s.dot(slice_plane.origin.to_vec())
+    let d_f = n_f.dot(face_frame.origin.to_vec())
+    // Exact point on intersection line: ((d_s * n_f - d_f * n_s) x d_hat) / d_norm
+    let p0_v = n_f.scale(d_s).sub(n_s.scale(d_f)).cross(d_hat).scale(1.0 / d_norm)
+    let p0 = d2cnc_brep_core.geom.Pt3.from_vec(p0_v)
+
+    let rel0 = p0.sub_pt(face_frame.origin)
+    let uv0 = d2cnc_brep_core.geom.Pt2.new(rel0.dot(face_frame.x_dir), rel0.dot(face_frame.y_dir))
+    let duv = d2cnc_brep_core.geom.Vec2.new(d_hat.dot(face_frame.x_dir), d_hat.dot(face_frame.y_dir))
+    let duv_len = duv.norm()
+    if duv_len < 1e-12 {
+        return .Ok(())
+    }
+    let duv_hat = duv.scale(1.0 / duv_len)
+
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else {
+        return .Ok(())
+    }
+    let surf = snap.surfaces[face.surf_id.to_u64()]
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+
+    let ts: Vec<f64> = []
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if edge.degenerated { continue }
+
+            // Check analytic Circle2 or Circle3 fast paths for exact plane-circle intersection.
+            let handled_circle = false
+            if eu.has_pcurve {
+                let pci = eu.pcurve_id.to_u64()
+                if pci < snap.curves2.len() {
+                    if snap.curves2[pci] is .Circle2 { center, x_axis, radius, ccw } {
+                        let base_ang = std.f64.atan2(x_axis.y, x_axis.x)
+                        let sgn = if ccw { 1.0 } else { -1.0 }
+                        let a0 = base_ang + sgn * eu.p_t_min
+                        let a1 = base_ang + sgn * eu.p_t_max
+                        let full = (eu.p_t_max - eu.p_t_min).abs() >= std.f64.TAU - 1e-7
+                        intersect_line2_circle2(uv0, duv_hat, center, radius, a0, a1, full, mut ts)
+                        handled_circle = true
+                    }
+                }
+            }
+            if !handled_circle && edge.curve3_id.to_u64() < snap.curves3.len() {
+                if snap.curves3[edge.curve3_id.to_u64()] is .Circle { frame: cf, radius } {
+                    // Check circle lies in face plane.
+                    if cf.z_dir.cross(face_frame.z_dir).norm() < 1e-7 {
+                        let dc = cf.origin.sub_pt(face_frame.origin)
+                        let center = d2cnc_brep_core.geom.Pt2.new(dc.dot(face_frame.x_dir), dc.dot(face_frame.y_dir))
+                        let x_uv = d2cnc_brep_core.geom.Vec2.new(cf.x_dir.dot(face_frame.x_dir), cf.x_dir.dot(face_frame.y_dir))
+                        let y_uv = d2cnc_brep_core.geom.Vec2.new(cf.y_dir.dot(face_frame.x_dir), cf.y_dir.dot(face_frame.y_dir))
+                        let base_ang = std.f64.atan2(x_uv.y, x_uv.x)
+                        let sgn = if x_uv.cross(y_uv) >= 0.0 { 1.0 } else { -1.0 }
+                        let a0 = base_ang + sgn * edge.t_min
+                        let a1 = base_ang + sgn * edge.t_max
+                        let full = (edge.t_max - edge.t_min).abs() >= std.f64.TAU - 1e-7
+                        intersect_line2_circle2(uv0, duv_hat, center, radius, a0, a1, full, mut ts)
+                        handled_circle = true
+                    }
+                }
+            }
+
+            if !handled_circle {
+                let steps: u64 = if eu.has_pcurve && snap.curves2[eu.pcurve_id.to_u64()] is .Line2 { .. } {
+                    1
+                } else if edge.curve3_id.to_u64() < snap.curves3.len() && snap.curves3[edge.curve3_id.to_u64()] is .Line { .. } {
+                    1
+                } else {
+                    24
+                }
+                let prev = eval_eu_uv_local(snap, eu, edge, surf, 0.0)?
+                for s in 1..=steps {
+                    let cur = eval_eu_uv_local(snap, eu, edge, surf, s.to_f64() / steps.to_f64())?
+                    intersect_line2_seg2(uv0, duv_hat, prev, cur, mut ts)
+                    prev = cur
+                }
+            }
+        }
+    }
+
+    if ts.len() < 2 {
+        return .Ok(())
+    }
+    sort_f64_vec(mut ts)
+    for k in 0..(ts.len() - 1) {
+        let t0 = ts[k]
+        let t1 = ts[k + 1]
+        if t1 - t0 <= 1e-7 {
+            continue
+        }
+        let uvm = uv0.add_vec(duv_hat.scale(0.5 * (t0 + t1)))
+        let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uvm, 1e-5)
+        if cls is .Inside || cls is .OnBoundary {
+            let p3_0 = p0.add_vec(d_hat.scale(t0))
+            let p3_1 = p0.add_vec(d_hat.scale(t1))
+            let l0_p = slice_plane.to_local_point(p3_0)
+            let l1_p = slice_plane.to_local_point(p3_1)
+            out_segs.push(SectionSegment2D {
+                p0: d2cnc_brep_core.geom.Pt2.new(l0_p.x, l0_p.y),
+                p1: d2cnc_brep_core.geom.Pt2.new(l1_p.x, l1_p.y),
+                source_face: d2cnc_brep_core.topo.FaceId { idx: face_idx },
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Extracts the `[v_lo, v_hi]` UV range of a face by sampling all its loops.
+priv fn face_uv_range(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+) -> (f64, f64, f64, f64) {
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let surf = snap.surfaces[face.surf_id.to_u64()]
+    let (u_per, _) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let u_lo = face.u_min
+    let u_hi = face.u_max
+    let v_lo = face.v_min
+    let v_hi = face.v_max
+    if v_hi <= v_lo || u_hi <= u_lo {
+        let su_lo = std.f64.INFINITY
+        let su_hi = std.f64.NEG_INFINITY
+        let sv_lo = std.f64.INFINITY
+        let sv_hi = std.f64.NEG_INFINITY
+        let l0 = face.loop_start.to_u64()
+        let lc = face.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let e0 = lp.use_start.to_u64()
+            let ec = lp.use_count.to_u64()
+            for k in 0..ec {
+                let eu = snap.edge_uses[e0 + k]
+                let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                if edge.degenerated { continue }
+                for s in 0..=8u64 {
+                    if eval_eu_uv_local(snap, eu, edge, surf, s.to_f64() / 8.0) is .Ok(uv) {
+                        if uv.x < su_lo { su_lo = uv.x }
+                        if uv.x > su_hi { su_hi = uv.x }
+                        if uv.y < sv_lo { sv_lo = uv.y }
+                        if uv.y > sv_hi { sv_hi = uv.y }
+                    }
+                }
+            }
+        }
+        if su_hi >= su_lo {
+            u_lo = if u_per && su_hi - su_lo > std.f64.PI { 0.0 } else { su_lo }
+            u_hi = if u_per && su_hi - su_lo > std.f64.PI { std.f64.TAU } else { su_hi }
+        }
+        if sv_hi >= sv_lo {
+            v_lo = sv_lo
+            v_hi = sv_hi
+        }
+    }
+    (u_lo, u_hi, v_lo, v_hi)
+}
+
+priv fn push_section_seg_3d(
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    p3_0: d2cnc_brep_core.geom.Pt3,
+    p3_1: d2cnc_brep_core.geom.Pt3,
+    face_idx: u32,
+    mut out_segs: Vec<SectionSegment2D>,
+) {
+    let l0 = slice_plane.to_local_point(p3_0)
+    let l1 = slice_plane.to_local_point(p3_1)
+    let q0 = d2cnc_brep_core.geom.Pt2.new(l0.x, l0.y)
+    let q1 = d2cnc_brep_core.geom.Pt2.new(l1.x, l1.y)
+    if q0.distance(q1) > 1e-7 {
+        out_segs.push(SectionSegment2D {
+            p0: q0,
+            p1: q1,
+            source_face: d2cnc_brep_core.topo.FaceId { idx: face_idx },
+        })
+    }
+}
+
+priv fn circle_steps_for_deflection(radius: f64, deflection_mm: f64) -> u64 {
+    if radius <= 1e-9 {
+        return 32
+    }
+    let ratio = std.f64.clamp(1.0 - deflection_mm / radius, -1.0, 1.0)
+    let dth = 2.0 * std.f64.acos(ratio)
+    if !dth.is_finite() || dth <= 1e-4 {
+        return 720
+    }
+    let n = (std.f64.TAU / dth).ceil().to_u64()
+    if n < 32 { 32 } else if n > 720 { 720 } else { n }
+}
+
+/// Clips an axial iso-`u` generator line `v ∈ [v_lo, v_hi]` against the face's UV domain
+/// and emits surviving segments projected onto `slice_plane`.
+priv fn emit_clipped_axial_line(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    u_val: f64,
+    v_lo: f64,
+    v_hi: f64,
+    mut out_segs: Vec<SectionSegment2D>,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if v_hi <= v_lo + 1e-9 {
+        return .Ok(())
+    }
+    let n_samples: u64 = 32
+    let in_run = false
+    let run_v0 = v_lo
+    let dv = (v_hi - v_lo) / n_samples.to_f64()
+
+    for s in 0..n_samples {
+        let va = v_lo + s.to_f64() * dv
+        let vb = va + dv
+        let vm = 0.5 * (va + vb)
+        let cls = d2cnc_brep_core.query.classify_uv_in_face(
+            snap,
+            face_idx,
+            d2cnc_brep_core.geom.Pt2.new(u_val, vm),
+            1e-5,
+        )
+        let active = cls is .Inside || cls is .OnBoundary
+        if active && !in_run {
+            in_run = true
+            run_v0 = va
+        } else if !active && in_run {
+            let p0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_val, run_v0, snap.curves3.view_of())?
+            let p1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_val, va, snap.curves3.view_of())?
+            push_section_seg_3d(slice_plane, p0, p1, face_idx, mut out_segs)
+            in_run = false
+        }
+    }
+    if in_run {
+        let p0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_val, run_v0, snap.curves3.view_of())?
+        let p1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_val, v_hi, snap.curves3.view_of())?
+        push_section_seg_3d(slice_plane, p0, p1, face_idx, mut out_segs)
+    }
+    .Ok(())
+}
+
+/// Exact plane-cylinder intersection (axial line pair, circle, or oblique ellipse).
+priv fn section_cylinder_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    cyl_frame: d2cnc_brep_core.geom.Frame3,
+    radius: f64,
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    deflection_mm: f64,
+    mut out_segs: Vec<SectionSegment2D>,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let n = cyl_frame.to_local_dir(slice_plane.z_dir)
+    let o_loc = cyl_frame.to_local_point(slice_plane.origin)
+    let d = n.dot(o_loc.to_vec())
+    let n_perp = std.f64.hypot(n.x, n.y)
+    let (_, _, v_lo, v_hi) = face_uv_range(snap, face_idx)
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else { return .Ok(()) }
+    let surf = snap.surfaces[face.surf_id.to_u64()]
+
+    if n.z.abs() < PLANE_PARALLEL_TOL {
+        // Plane parallel to cylinder axis -> up to 2 axial generator lines.
+        if n_perp < 1e-12 {
+            return .Ok(())
+        }
+        let h = d / n_perp
+        if h.abs() > radius + 1e-7 {
+            return .Ok(())
+        }
+        let phi = std.f64.atan2(n.y, n.x)
+        if h.abs() >= radius - 1e-7 {
+            let u = if h >= 0.0 { phi } else { phi + std.f64.PI }
+            emit_clipped_axial_line(snap, face_idx, surf, slice_plane, wrap_into_range(u, 0.0), v_lo, v_hi, mut out_segs)?
+        } else {
+            let delta = std.f64.acos(std.f64.clamp(h / radius, -1.0, 1.0))
+            emit_clipped_axial_line(snap, face_idx, surf, slice_plane, wrap_into_range(phi + delta, 0.0), v_lo, v_hi, mut out_segs)?
+            emit_clipped_axial_line(snap, face_idx, surf, slice_plane, wrap_into_range(phi - delta, 0.0), v_lo, v_hi, mut out_segs)?
+        }
+        return .Ok(())
+    }
+
+    // Plane oblique or perpendicular to cylinder axis -> exact circle or ellipse:
+    // v(u) = (d - radius * (nx cos u + ny sin u)) / nz
+    let major_r = radius / n.z.abs()
+    let steps = circle_steps_for_deflection(major_r, deflection_mm)
+    let du = std.f64.TAU / steps.to_f64()
+
+    for s in 0..steps {
+        let u0 = s.to_f64() * du
+        let u1 = (s + 1).to_f64() * du
+        let v0 = (d - radius * (n.x * u0.cos() + n.y * u0.sin())) / n.z
+        let v1 = (d - radius * (n.x * u1.cos() + n.y * u1.sin())) / n.z
+        let um = 0.5 * (u0 + u1)
+        let vm = (d - radius * (n.x * um.cos() + n.y * um.sin())) / n.z
+        if (v0 < v_lo - 1e-5 && v1 < v_lo - 1e-5) || (v0 > v_hi + 1e-5 && v1 > v_hi + 1e-5) {
+            continue
+        }
+        let cls = d2cnc_brep_core.query.classify_uv_in_face(
+            snap,
+            face_idx,
+            d2cnc_brep_core.geom.Pt2.new(um, vm),
+            1e-5,
+        )
+        if cls is .Inside || cls is .OnBoundary {
+            let p0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u0, v0, snap.curves3.view_of())?
+            let p1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u1, v1, snap.curves3.view_of())?
+            push_section_seg_3d(slice_plane, p0, p1, face_idx, mut out_segs)
+        }
+    }
+    .Ok(())
+}
+
+/// Exact plane-cone intersection (horizontal circle, axial 2 generator lines, or general conic).
+priv fn section_cone_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    cone_frame: d2cnc_brep_core.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    deflection_mm: f64,
+    mut out_segs: Vec<SectionSegment2D>,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let n = cone_frame.to_local_dir(slice_plane.z_dir)
+    let o_loc = cone_frame.to_local_point(slice_plane.origin)
+    let d = n.dot(o_loc.to_vec())
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    let n_perp = std.f64.hypot(n.x, n.y)
+    let (_, _, v_lo, v_hi) = face_uv_range(snap, face_idx)
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else { return .Ok(()) }
+    let surf = snap.surfaces[face.surf_id.to_u64()]
+
+    // Horizontal plane perpendicular to cone axis -> exact circle.
+    if n_perp < PLANE_PARALLEL_TOL {
+        if (n.z * ca).abs() < 1e-12 {
+            return .Ok(())
+        }
+        let v = d / (n.z * ca)
+        let r = ref_radius + v * sa
+        if r <= 1e-7 {
+            return .Ok(())
+        }
+        let steps = circle_steps_for_deflection(r, deflection_mm)
+        let du = std.f64.TAU / steps.to_f64()
+        for s in 0..steps {
+            let u0 = s.to_f64() * du
+            let u1 = (s + 1).to_f64() * du
+            let um = 0.5 * (u0 + u1)
+            let cls = d2cnc_brep_core.query.classify_uv_in_face(
+                snap,
+                face_idx,
+                d2cnc_brep_core.geom.Pt2.new(um, v),
+                1e-5,
+            )
+            if cls is .Inside || cls is .OnBoundary {
+                let p0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u0, v, snap.curves3.view_of())?
+                let p1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u1, v, snap.curves3.view_of())?
+                push_section_seg_3d(slice_plane, p0, p1, face_idx, mut out_segs)
+            }
+        }
+        return .Ok(())
+    }
+
+    // Plane passing through cone apex -> up to 2 exact generator lines.
+    if (d * sa + n.z * ref_radius * ca).abs() < 1e-7 {
+        let rhs = if sa.abs() > 1e-12 { -n.z * ca / (sa * n_perp) } else { 0.0 }
+        if rhs.abs() <= 1.0 + 1e-7 {
+            let phi = std.f64.atan2(n.y, n.x)
+            let delta = std.f64.acos(std.f64.clamp(rhs, -1.0, 1.0))
+            emit_clipped_axial_line(snap, face_idx, surf, slice_plane, wrap_into_range(phi + delta, 0.0), v_lo, v_hi, mut out_segs)?
+            if delta > 1e-6 {
+                emit_clipped_axial_line(snap, face_idx, surf, slice_plane, wrap_into_range(phi - delta, 0.0), v_lo, v_hi, mut out_segs)?
+            }
+        }
+        return .Ok(())
+    }
+
+    // General oblique conic: v(u) = (d - c_u * ref_radius) / (c_u * sin(a) + nz * cos(a)).
+    let r_est = std.f64.max(
+        (ref_radius + v_lo * sa).abs(),
+        (ref_radius + v_hi * sa).abs(),
+    )
+    let steps = circle_steps_for_deflection(std.f64.max(r_est, 1.0), deflection_mm)
+    let du = std.f64.TAU / steps.to_f64()
+
+    for s in 0..steps {
+        let u0 = s.to_f64() * du
+        let u1 = (s + 1).to_f64() * du
+        let c0 = n.x * u0.cos() + n.y * u0.sin()
+        let c1 = n.x * u1.cos() + n.y * u1.sin()
+        let den0 = c0 * sa + n.z * ca
+        let den1 = c1 * sa + n.z * ca
+        if den0.abs() < 1e-7 || den1.abs() < 1e-7 || (den0 * den1 < 0.0) {
+            continue
+        }
+        let v0 = (d - c0 * ref_radius) / den0
+        let v1 = (d - c1 * ref_radius) / den1
+        if ref_radius + v0 * sa < -1e-6 || ref_radius + v1 * sa < -1e-6 {
+            continue
+        }
+        if (v0 < v_lo - 1e-5 && v1 < v_lo - 1e-5) || (v0 > v_hi + 1e-5 && v1 > v_hi + 1e-5) {
+            continue
+        }
+        let um = 0.5 * (u0 + u1)
+        let vm = 0.5 * (v0 + v1)
+        let cls = d2cnc_brep_core.query.classify_uv_in_face(
+            snap,
+            face_idx,
+            d2cnc_brep_core.geom.Pt2.new(um, vm),
+            1e-5,
+        )
+        if cls is .Inside || cls is .OnBoundary {
+            let p0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u0, v0, snap.curves3.view_of())?
+            let p1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u1, v1, snap.curves3.view_of())?
+            push_section_seg_3d(slice_plane, p0, p1, face_idx, mut out_segs)
+        }
+    }
+    .Ok(())
+}
+
+/// Exact plane-sphere intersection (circle).
+priv fn section_sphere_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    sp_frame: d2cnc_brep_core.geom.Frame3,
+    radius: f64,
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    deflection_mm: f64,
+    mut out_segs: Vec<SectionSegment2D>,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let n = slice_plane.z_dir
+    let d = n.dot(sp_frame.origin.sub_pt(slice_plane.origin))
+    // Distance from sphere center to plane is `-d`.
+    let dist = -d
+    if dist.abs() >= radius - 1e-7 {
+        return .Ok(())
+    }
+    let r_c = (radius * radius - dist * dist).sqrt()
+    let center = sp_frame.origin.add_vec(n.scale(dist))
+    let .Ok(c_frame) = d2cnc_brep_core.geom.Frame3.from_origin_z(center, n) else {
+        return .Ok(())
+    }
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else { return .Ok(()) }
+    let surf = snap.surfaces[face.surf_id.to_u64()]
+    let steps = circle_steps_for_deflection(r_c, deflection_mm)
+    let du = std.f64.TAU / steps.to_f64()
+
+    for s in 0..steps {
+        let t0 = s.to_f64() * du
+        let t1 = (s + 1).to_f64() * du
+        let tm = 0.5 * (t0 + t1)
+        let p0 = c_frame.origin.add_vec(c_frame.x_dir.scale(r_c * t0.cos()).add(c_frame.y_dir.scale(r_c * t0.sin())))
+        let p1 = c_frame.origin.add_vec(c_frame.x_dir.scale(r_c * t1.cos()).add(c_frame.y_dir.scale(r_c * t1.sin())))
+        let pm = c_frame.origin.add_vec(c_frame.x_dir.scale(r_c * tm.cos()).add(c_frame.y_dir.scale(r_c * tm.sin())))
+        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pm) is .Ok(uvm) {
+            let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uvm, 1e-5)
+            if cls is .Inside || cls is .OnBoundary {
+                push_section_seg_3d(slice_plane, p0, p1, face_idx, mut out_segs)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Linearly interpolates the zero-crossing of signed height `z_local` along UV edge `(u0, v0) -> (u1, v1)`,
+/// with 4 steps of bisection root polish for tight plane adherence.
+priv fn refine_uv_zero_crossing(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    uv_a: d2cnc_brep_core.geom.Pt2,
+    za: f64,
+    uv_b: d2cnc_brep_core.geom.Pt2,
+    zb: f64,
+) -> Result<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3), d2cnc_brep_core.error.CadError> {
+    let lo_uv = uv_a
+    let lo_z = za
+    let hi_uv = uv_b
+    let hi_z = zb
+    for _ in 0..4u64 {
+        let denom = hi_z - lo_z
+        let t = if denom.abs() > 1e-30 {
+            std.f64.clamp(-lo_z / denom, 0.0, 1.0)
+        } else {
+            0.5
+        }
+        let m_uv = d2cnc_brep_core.geom.Pt2.lerp(lo_uv, hi_uv, t)
+        let m_p3 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, m_uv.x, m_uv.y, curves3)?
+        let m_z = slice_plane.to_local_point(m_p3).z
+        if m_z.abs() <= 1e-9 {
+            return .Ok((m_uv, m_p3))
+        }
+        if (lo_z <= 0.0 && m_z <= 0.0) || (lo_z >= 0.0 && m_z >= 0.0) {
+            lo_uv = m_uv
+            lo_z = m_z
+        } else {
+            hi_uv = m_uv
+            hi_z = m_z
+        }
+    }
+    let denom = hi_z - lo_z
+    let t = if denom.abs() > 1e-30 { std.f64.clamp(-lo_z / denom, 0.0, 1.0) } else { 0.5 }
+    let uv = d2cnc_brep_core.geom.Pt2.lerp(lo_uv, hi_uv, t)
+    let p3 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, curves3)?
+    .Ok((uv, p3))
+}
+
+/// General UV marching-squares contour extractor for `Torus`, `Extrusion`, `Revolution`, and `NurbsSurf`.
+priv fn section_general_uv_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    slice_plane: d2cnc_brep_core.geom.Frame3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+    mut out_segs: Vec<SectionSegment2D>,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let (u_lo, u_hi, v_lo, v_hi) = face_uv_range(snap, face_idx)
+    if u_hi <= u_lo + 1e-9 || v_hi <= v_lo + 1e-9 {
+        return .Ok(())
+    }
+    let nu: u64 = 48
+    let nv: u64 = 32
+    let cols = nu + 1
+    let rows = nv + 1
+    let z_grid: Vec<f64> = Vec.with_capacity(cols * rows)
+    let du = (u_hi - u_lo) / nu.to_f64()
+    let dv = (v_hi - v_lo) / nv.to_f64()
+
+    for j in 0..rows {
+        let v = v_lo + j.to_f64() * dv
+        for i in 0..cols {
+            fuel.consume(1, "section_general_uv_grid")?
+            let u = u_lo + i.to_f64() * du
+            let p3 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, snap.curves3.view_of())?
+            z_grid.push(slice_plane.to_local_point(p3).z)
+        }
+    }
+
+    for j in 0..nv {
+        let v0 = v_lo + j.to_f64() * dv
+        let v1 = v0 + dv
+        for i in 0..nu {
+            let u0 = u_lo + i.to_f64() * du
+            let u1 = u0 + du
+            let z00 = z_grid[j * cols + i]
+            let z10 = z_grid[j * cols + (i + 1)]
+            let z11 = z_grid[(j + 1) * cols + (i + 1)]
+            let z01 = z_grid[(j + 1) * cols + i]
+
+            let all_pos = z00 > 0.0 && z10 > 0.0 && z11 > 0.0 && z01 > 0.0
+            let all_neg = z00 < 0.0 && z10 < 0.0 && z11 < 0.0 && z01 < 0.0
+            if all_pos || all_neg {
+                continue
+            }
+            let c_uv: [d2cnc_brep_core.geom.Pt2; 4] = [
+                d2cnc_brep_core.geom.Pt2.new(u0, v0),
+                d2cnc_brep_core.geom.Pt2.new(u1, v0),
+                d2cnc_brep_core.geom.Pt2.new(u1, v1),
+                d2cnc_brep_core.geom.Pt2.new(u0, v1),
+            ]
+            let c_z: [f64; 4] = [z00, z10, z11, z01]
+            let hit_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
+            let hit_p3: Vec<d2cnc_brep_core.geom.Pt3> = []
+            for e in 0..4u64 {
+                let en = (e + 1) % 4
+                let za = c_z[e]
+                let zb = c_z[en]
+                if (za <= 0.0 && zb > 0.0) || (za >= 0.0 && zb < 0.0) {
+                    let (uv, p3) = refine_uv_zero_crossing(
+                        surf,
+                        snap.curves3.view_of(),
+                        slice_plane,
+                        c_uv[e],
+                        za,
+                        c_uv[en],
+                        zb,
+                    )?
+                    hit_uv.push(uv)
+                    hit_p3.push(p3)
+                }
+            }
+            if hit_uv.len() >= 2 {
+                let uvm = d2cnc_brep_core.geom.Pt2.lerp(hit_uv[0], hit_uv[1], 0.5)
+                let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uvm, 1e-4)
+                if cls is .Inside || cls is .OnBoundary {
+                    push_section_seg_3d(slice_plane, hit_p3[0], hit_p3[1], face_idx, mut out_segs)
+                }
+                if hit_uv.len() >= 4 {
+                    let uvm2 = d2cnc_brep_core.geom.Pt2.lerp(hit_uv[2], hit_uv[3], 0.5)
+                    let cls2 = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uvm2, 1e-4)
+                    if cls2 is .Inside || cls2 is .OnBoundary {
+                        push_section_seg_3d(slice_plane, hit_p3[2], hit_p3[3], face_idx, mut out_segs)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether a face's 3D AABB crosses `plane` (`z_local == 0`).
+priv fn bbox_crosses_plane(bb: d2cnc_brep_core.geom.BBox3, plane: d2cnc_brep_core.geom.Frame3, tol: f64) -> bool {
+    if bb.is_empty() {
+        return true
+    }
+    let xs: [f64; 2] = [bb.min.x, bb.max.x]
+    let ys: [f64; 2] = [bb.min.y, bb.max.y]
+    let zs: [f64; 2] = [bb.min.z, bb.max.z]
+    let z_lo = std.f64.INFINITY
+    let z_hi = std.f64.NEG_INFINITY
+    for xi in 0..2 {
+        for yi in 0..2 {
+            for zi in 0..2 {
+                let z = plane.to_local_point(d2cnc_brep_core.geom.Pt3.new(xs[xi], ys[yi], zs[zi])).z
+                if z < z_lo { z_lo = z }
+                if z > z_hi { z_hi = z }
+            }
+        }
+    }
+    !(z_lo > tol || z_hi < -tol)
+}
+
+/// Deduplicates coincident undirected 2D section segments within `tol`.
+priv fn dedup_section_segments(segs: [SectionSegment2D], tol: f64) -> Vec<SectionSegment2D> {
+    let out: Vec<SectionSegment2D> = []
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.p0.distance(s.p1) <= 1e-7 {
+            continue
+        }
+        let dup = for j in 0..out.len() {
+            let t = out[j]
+            let same = s.p0.distance(t.p0) <= tol && s.p1.distance(t.p1) <= tol
+            let rev = s.p0.distance(t.p1) <= tol && s.p1.distance(t.p0) <= tol
+            if same || rev {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(SectionSegment2D {
+                p0: s.p0,
+                p1: s.p1,
+                source_face: s.source_face,
+            })
+        }
+    }
+    out
+}
+
+priv fn push_unique_face_id(mut ids: Vec<d2cnc_brep_core.topo.FaceId>, fid: d2cnc_brep_core.topo.FaceId) {
+    for i in 0..ids.len() {
+        if ids[i].idx == fid.idx {
+            return
+        }
+    }
+    ids.push(fid)
+}
+
+/// Chains undirected 2D section segments into closed and open `SectionLoop2D` contours.
+priv fn chain_section_segments(segs: [SectionSegment2D], tol: f64) -> Vec<SectionLoop2D> {
+    let n = segs.len()
+    if n == 0 {
+        return []
+    }
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        used.push(false)
+    }
+
+    let loops: Vec<SectionLoop2D> = []
+    for start in 0..n {
+        if used[start] {
+            continue
+        }
+        used[start] = true
+        let chain: Vec<d2cnc_brep_core.geom.Pt2> = [segs[start].p0, segs[start].p1]
+        let faces: Vec<d2cnc_brep_core.topo.FaceId> = [segs[start].source_face]
+        let closed = false
+
+        // Extend forward from chain tail.
+        for _ in 0..n {
+            let tail = chain[chain.len() - 1]
+            let best: Option<(u64, bool, f64)> = .None
+            for j in 0..n {
+                if used[j] {
+                    continue
+                }
+                let d0 = tail.distance(segs[j].p0)
+                let d1 = tail.distance(segs[j].p1)
+                let (use_p0, d) = if d0 <= d1 { (true, d0) } else { (false, d1) }
+                if d <= tol {
+                    let take = match best {
+                        .None => true
+                        .Some((_, _, bd)) => d < bd
+                    }
+                    if take {
+                        best = .Some((j, use_p0, d))
+                    }
+                }
+            }
+            let .Some((j, use_p0, _)) = best else {
+                break
+            }
+            used[j] = true
+            push_unique_face_id(mut faces, segs[j].source_face)
+            let next_pt = if use_p0 { segs[j].p1 } else { segs[j].p0 }
+            if chain.len() >= 3 && next_pt.distance(chain[0]) <= tol {
+                closed = true
+                break
+            }
+            chain.push(next_pt)
+        }
+
+        // Extend backward from chain head if not yet closed.
+        if !closed {
+            for _ in 0..n {
+                let head = chain[0]
+                let best: Option<(u64, bool, f64)> = .None
+                for j in 0..n {
+                    if used[j] {
+                        continue
+                    }
+                    let d0 = head.distance(segs[j].p0)
+                    let d1 = head.distance(segs[j].p1)
+                    let (use_p0, d) = if d0 <= d1 { (true, d0) } else { (false, d1) }
+                    if d <= tol {
+                        let take = match best {
+                            .None => true
+                            .Some((_, _, bd)) => d < bd
+                        }
+                        if take {
+                            best = .Some((j, use_p0, d))
+                        }
+                    }
+                }
+                let .Some((j, use_p0, _)) = best else {
+                    break
+                }
+                used[j] = true
+                push_unique_face_id(mut faces, segs[j].source_face)
+                let prev_pt = if use_p0 { segs[j].p1 } else { segs[j].p0 }
+                if chain.len() >= 3 && prev_pt.distance(chain[chain.len() - 1]) <= tol {
+                    closed = true
+                    break
+                }
+                let rev: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(chain.len() + 1)
+                rev.push(prev_pt)
+                for p in chain.view_of() {
+                    rev.push(p)
+                }
+                chain = rev
+            }
+        }
+
+        if !closed && chain.len() >= 3 && chain[chain.len() - 1].distance(chain[0]) <= tol {
+            let trimmed: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(chain.len() - 1)
+            for i in 0..(chain.len() - 1) {
+                trimmed.push(chain[i])
+            }
+            chain = trimmed
+            closed = true
+        }
+
+        if chain.len() >= 2 {
+            loops.push(SectionLoop2D {
+                points: chain,
+                closed,
+                source_faces: faces,
+            })
+        }
+    }
+    loops
+}
+
+/// Computes exact 3D planar section contours of `brep` sliced by `plane` (`z_local == 0`).
+/// Supports closed-form Plane, Cylinder, Cone, and Sphere intersections plus fuel-bounded
+/// marching-squares extraction with bisection polish for Torus, Extrusion, Revolution, and NURBS faces.
+pub fn section_plane(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    plane: d2cnc_brep_core.geom.Frame3,
+    deflection_mm: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<SectionLoop2D>, d2cnc_brep_core.error.CadError> {
+    if !plane.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite section plane frame"))
+    }
+    let eff_defl = if deflection_mm.is_finite() && deflection_mm > 1e-6 {
+        deflection_mm
+    } else {
+        0.05
+    }
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let raw_segs: Vec<SectionSegment2D> = []
+
+    for fi in 0..nf {
+        fuel.consume(1, "section_plane_face")?
+        let .Some(face) = snap.get_face(fi) else { continue }
+        let si = face.surf_id.to_u64()
+        if si >= snap.surfaces.len() { continue }
+
+        if d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), true) is .Ok(bb) {
+            if !bbox_crosses_plane(bb, plane, 1e-4) {
+                continue
+            }
+        }
+
+        let surf = snap.surfaces[si]
+        match surf {
+            .Plane { frame } => {
+                section_plane_face(snap, fi.to_u32(), frame, plane, mut raw_segs)?
+            }
+            .Cylinder { frame, radius } => {
+                section_cylinder_face(snap, fi.to_u32(), frame, radius, plane, eff_defl, mut raw_segs)?
+            }
+            .Cone { frame, semi_angle_rad, ref_radius } => {
+                section_cone_face(snap, fi.to_u32(), frame, semi_angle_rad, ref_radius, plane, eff_defl, mut raw_segs)?
+            }
+            .Sphere { frame, radius } => {
+                section_sphere_face(snap, fi.to_u32(), frame, radius, plane, eff_defl, mut raw_segs)?
+            }
+            .Torus { .. } | .Extrusion { .. } | .Revolution { .. } | .NurbsSurf { .. } => {
+                section_general_uv_face(snap, fi.to_u32(), surf, plane, mut fuel, mut raw_segs)?
+            }
+        }
+    }
+
+    let unique = dedup_section_segments(raw_segs.view_of(), SECTION_DEDUP_TOL)
+    .Ok(chain_section_segments(unique.view_of(), SECTION_CHAIN_TOL))
+}

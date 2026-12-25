@@ -1,0 +1,617 @@
+/// Unit tests for `curves_surfs`, `topo`, and `validate` (`CAP-02` & `CAP-03` kernel half).
+namespace d2cnc_brep_core.topo_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() < tol
+}
+
+priv fn approx_pt2(a: d2cnc_brep_core.geom.Pt2, b: d2cnc_brep_core.geom.Pt2, tol: f64) -> bool {
+    approx_eq(a.x, b.x, tol) && approx_eq(a.y, b.y, tol)
+}
+
+priv fn approx_pt3(a: d2cnc_brep_core.geom.Pt3, b: d2cnc_brep_core.geom.Pt3, tol: f64) -> bool {
+    approx_eq(a.x, b.x, tol) && approx_eq(a.y, b.y, tol) && approx_eq(a.z, b.z, tol)
+}
+
+priv fn consume_unchecked(move raw: d2cnc_brep_core.validate.UncheckedBrep) {
+    let _s = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+}
+
+test "analytic curves3 and curves2 evaluation" {
+    let f = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(2.0, -3.0, 5.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+    ).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+
+    let line = d2cnc_brep_core.curves_surfs.Curve3Geom.Line {
+        origin: d2cnc_brep_core.geom.Pt3.new(1.0, 2.0, 3.0),
+        dir: d2cnc_brep_core.geom.Vec3.new(4.0, -2.0, 6.0),
+    }
+    let lp = d2cnc_brep_core.curves_surfs.eval_curve3_point(line, 0.5).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert approx_pt3(lp, d2cnc_brep_core.geom.Pt3.new(3.0, 1.0, 6.0), 1e-12)
+
+    let circ = d2cnc_brep_core.curves_surfs.Curve3Geom.Circle { frame: f, radius: 10.0 }
+    let cp0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(circ, 0.0).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let cp1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(circ, std.f64.HALF_PI).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert approx_pt3(cp0, d2cnc_brep_core.geom.Pt3.new(12.0, -3.0, 5.0), 1e-12)
+    assert approx_pt3(cp1, d2cnc_brep_core.geom.Pt3.new(2.0, 7.0, 5.0), 1e-12)
+
+    let ell = d2cnc_brep_core.curves_surfs.Curve3Geom.Ellipse { frame: f, major_r: 8.0, minor_r: 4.0 }
+    let ep0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(ell, 0.0).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let ep1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(ell, std.f64.HALF_PI).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert approx_pt3(ep0, d2cnc_brep_core.geom.Pt3.new(10.0, -3.0, 5.0), 1e-12)
+    assert approx_pt3(ep1, d2cnc_brep_core.geom.Pt3.new(2.0, 1.0, 5.0), 1e-12)
+
+    let line2 = d2cnc_brep_core.curves_surfs.Curve2Geom.Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(1.0, 2.0),
+        dir: d2cnc_brep_core.geom.Vec2.new(3.0, -4.0),
+    }
+    let l2p = d2cnc_brep_core.curves_surfs.eval_curve2_point(line2, 2.0).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(l2p, d2cnc_brep_core.geom.Pt2.new(7.0, -6.0), 1e-12)
+
+    let c2_ccw = d2cnc_brep_core.curves_surfs.Curve2Geom.Circle2 {
+        center: d2cnc_brep_core.geom.Pt2.new(1.0, 1.0),
+        x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+        radius: 5.0,
+        ccw: true,
+    }
+    let c2p = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2_ccw, std.f64.HALF_PI).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(c2p, d2cnc_brep_core.geom.Pt2.new(1.0, 6.0), 1e-12)
+
+    let c2_cw = d2cnc_brep_core.curves_surfs.Curve2Geom.Circle2 {
+        center: d2cnc_brep_core.geom.Pt2.new(1.0, 1.0),
+        x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+        radius: 5.0,
+        ccw: false,
+    }
+    let c2wp = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2_cw, std.f64.HALF_PI).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(c2wp, d2cnc_brep_core.geom.Pt2.new(1.0, -4.0), 1e-12)
+}
+
+test "rational NURBS3 and NURBS2 quarter circle exact evaluation" {
+    // Exact rational quadratic Bezier quarter-circle of radius 10 centered at origin.
+    let two: f64 = 2.0
+    let w_mid = 1.0 / two.sqrt()
+    let nurbs3 = d2cnc_brep_core.curves_surfs.Curve3Geom.Nurbs3 {
+        degree: 2u8,
+        rational: true,
+        closed: false,
+        knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        weights: [1.0, w_mid, 1.0],
+        poles: [
+            d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 2.0),
+            d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 2.0),
+            d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 2.0),
+        ],
+    }
+    for i in 0..=8u64 {
+        let t = i.to_f64() / 8.0
+        let p = d2cnc_brep_core.curves_surfs.eval_curve3_point(nurbs3, t).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+        let r = std.f64.hypot(p.x, p.y)
+        assert approx_eq(r, 10.0, 1e-12)
+        assert approx_eq(p.z, 2.0, 1e-12)
+    }
+
+    let nurbs2 = d2cnc_brep_core.curves_surfs.Curve2Geom.Nurbs2 {
+        degree: 2u8,
+        rational: true,
+        knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        weights: [1.0, w_mid, 1.0],
+        poles: [
+            d2cnc_brep_core.geom.Pt2.new(5.0, 0.0),
+            d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+            d2cnc_brep_core.geom.Pt2.new(0.0, 5.0),
+        ],
+    }
+    let mid = d2cnc_brep_core.curves_surfs.eval_curve2_point(nurbs2, 0.5).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    let expected = 5.0 * w_mid
+    assert approx_eq(mid.x, expected, 1e-12)
+    assert approx_eq(mid.y, expected, 1e-12)
+}
+
+test "analytic surfaces evaluation and inverse_surface_uv round trip" {
+    let f = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(3.0, -4.0, 7.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 2.0, -1.0),
+        d2cnc_brep_core.geom.Vec3.new(2.0, -1.0, 0.0),
+    ).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+
+    let empty_c3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom> = []
+
+    // Plane
+    let plane = d2cnc_brep_core.curves_surfs.SurfaceGeom.Plane { frame: f }
+    let p_pl = d2cnc_brep_core.curves_surfs.eval_surface_point(plane, 12.5, -7.25, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let uv_pl = d2cnc_brep_core.curves_surfs.inverse_surface_uv(plane, p_pl).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(uv_pl, d2cnc_brep_core.geom.Pt2.new(12.5, -7.25), 1e-11)
+
+    // Cylinder
+    let cyl = d2cnc_brep_core.curves_surfs.SurfaceGeom.Cylinder { frame: f, radius: 15.0 }
+    let p_cy = d2cnc_brep_core.curves_surfs.eval_surface_point(cyl, 1.85, 22.0, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let uv_cy = d2cnc_brep_core.curves_surfs.inverse_surface_uv(cyl, p_cy).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(uv_cy, d2cnc_brep_core.geom.Pt2.new(1.85, 22.0), 1e-11)
+    let p_cy2 = d2cnc_brep_core.curves_surfs.eval_surface_point(cyl, uv_cy.x, uv_cy.y, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert p_cy.distance(p_cy2) < 1e-11
+
+    // Cone
+    let cone = d2cnc_brep_core.curves_surfs.SurfaceGeom.Cone { frame: f, semi_angle_rad: 0.4, ref_radius: 5.0 }
+    let p_co = d2cnc_brep_core.curves_surfs.eval_surface_point(cone, 4.1, 9.0, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let uv_co = d2cnc_brep_core.curves_surfs.inverse_surface_uv(cone, p_co).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(uv_co, d2cnc_brep_core.geom.Pt2.new(4.1, 9.0), 1e-11)
+    let p_co2 = d2cnc_brep_core.curves_surfs.eval_surface_point(cone, uv_co.x, uv_co.y, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert p_co.distance(p_co2) < 1e-11
+
+    // Sphere
+    let sph = d2cnc_brep_core.curves_surfs.SurfaceGeom.Sphere { frame: f, radius: 12.0 }
+    let p_sp = d2cnc_brep_core.curves_surfs.eval_surface_point(sph, 2.3, -0.55, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let uv_sp = d2cnc_brep_core.curves_surfs.inverse_surface_uv(sph, p_sp).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(uv_sp, d2cnc_brep_core.geom.Pt2.new(2.3, -0.55), 1e-11)
+
+    // Torus
+    let tor = d2cnc_brep_core.curves_surfs.SurfaceGeom.Torus { frame: f, major_r: 20.0, minor_r: 4.5 }
+    let p_to = d2cnc_brep_core.curves_surfs.eval_surface_point(tor, 5.2, 2.7, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    let uv_to = d2cnc_brep_core.curves_surfs.inverse_surface_uv(tor, p_to).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+    assert approx_pt2(uv_to, d2cnc_brep_core.geom.Pt2.new(5.2, 2.7), 1e-11)
+
+    // Extrusion & Revolution
+    let prof_c3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom> = [
+        .Line {
+            origin: d2cnc_brep_core.geom.Pt3.new(5.0, 0.0, 0.0),
+            dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 10.0),
+        },
+    ]
+    let ext = d2cnc_brep_core.curves_surfs.SurfaceGeom.Extrusion {
+        profile_curve3: 0u32,
+        dir: d2cnc_brep_core.geom.Vec3.new(2.0, 0.0, 0.0),
+    }
+    let p_ex = d2cnc_brep_core.curves_surfs.eval_surface_point(ext, 0.5, 3.0, prof_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert approx_pt3(p_ex, d2cnc_brep_core.geom.Pt3.new(11.0, 0.0, 5.0), 1e-12)
+    assert d2cnc_brep_core.curves_surfs.inverse_surface_uv(ext, p_ex).is_err()
+
+    let rev = d2cnc_brep_core.curves_surfs.SurfaceGeom.Revolution {
+        profile_curve3: 0u32,
+        axis: d2cnc_brep_core.geom.Axis3.world_z(),
+    }
+    let p_rv = d2cnc_brep_core.curves_surfs.eval_surface_point(rev, std.f64.HALF_PI, 0.4, prof_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert approx_pt3(p_rv, d2cnc_brep_core.geom.Pt3.new(0.0, 5.0, 4.0), 1e-12)
+
+    // Bilinear NurbsSurf
+    let ns = d2cnc_brep_core.curves_surfs.SurfaceGeom.NurbsSurf {
+        u_deg: 1u8,
+        v_deg: 1u8,
+        u_rational: false,
+        v_rational: false,
+        u_knots: [0.0, 0.0, 1.0, 1.0],
+        v_knots: [0.0, 0.0, 1.0, 1.0],
+        weights: [],
+        poles: [
+            d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+            d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 2.0),
+            d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 0.0),
+            d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 4.0),
+        ],
+        nu: 2u32,
+        nv: 2u32,
+    }
+    let p_ns = d2cnc_brep_core.curves_surfs.eval_surface_point(ns, 0.5, 0.5, empty_c3.view_of()).ok() ?? d2cnc_brep_core.geom.Pt3.origin()
+    assert approx_pt3(p_ns, d2cnc_brep_core.geom.Pt3.new(5.0, 5.0, 1.5), 1e-12)
+    assert d2cnc_brep_core.curves_surfs.inverse_surface_uv(ns, p_ns).is_err()
+}
+
+test "unit box passes Level0 and Full validation and JSON round trip" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let raw0 = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 20.0, 30.0)
+    let res0 = d2cnc_brep_core.validate.validate_brep(
+        move raw0,
+        .Level0,
+        mut fuel,
+    )
+    match res0 {
+        .Ok(val) => {
+            assert val.snap.vertex_count() == 8
+            assert val.snap.edge_count() == 12
+            assert val.snap.face_count() == 6
+            assert val.snap.shell_count() == 1
+            assert val.snap.euler_characteristic() == 2
+            assert val.is_manifold_closed
+        }
+        .Err((r, _)) => {
+            consume_unchecked(move r)
+            assert false
+        }
+    }
+
+    let raw_full = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 20.0, 30.0)
+    let res_full = d2cnc_brep_core.validate.validate_brep(
+        move raw_full,
+        .Full,
+        mut fuel,
+    )
+    match res_full {
+        .Ok(val) => {
+            assert val.is_manifold_closed
+            assert val.max_trim_gap_mm < 1e-9
+
+            // JSON round trip preserves counts, Euler characteristic, and Full validity.
+            let json = val.snap.to_json()
+            let rt_raw = d2cnc_brep_core.topo.BrepSnapshot.from_json(json)
+            match rt_raw {
+                .Ok(raw2) => {
+                    match d2cnc_brep_core.validate.validate_brep(
+                        move raw2,
+                        .Full,
+                        mut fuel,
+                    ) {
+                        .Ok(val2) => {
+                            assert val2.snap.vertex_count() == 8
+                            assert val2.snap.edge_count() == 12
+                            assert val2.snap.face_count() == 6
+                            assert val2.snap.euler_characteristic() == 2
+                            assert val2.is_manifold_closed
+                            assert val2.max_trim_gap_mm < 1e-9
+                        }
+                        .Err((r2, _)) => {
+                            consume_unchecked(move r2)
+                            assert false
+                        }
+                    }
+                }
+                .Err(_) => { assert false }
+            }
+        }
+        .Err((r, _)) => {
+            consume_unchecked(move r)
+            assert false
+        }
+    }
+}
+
+test "reconstruct_missing_uv_pcurves rebuilds exact pcurves for box" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let raw = d2cnc_brep_core.topo.make_box_unchecked(15.0, 8.0, 12.0, false)
+    let rebuilt = d2cnc_brep_core.validate.reconstruct_missing_uv_pcurves(
+        move raw,
+        mut fuel,
+    )
+    match rebuilt {
+        .Ok(raw_ok) => {
+            match d2cnc_brep_core.validate.validate_brep(
+                move raw_ok,
+                .Full,
+                mut fuel,
+            ) {
+                .Ok(val) => {
+                    assert val.is_manifold_closed
+                    assert val.max_trim_gap_mm < 1e-9
+                    assert val.snap.curves2.len() == 24
+                }
+                .Err((r, _)) => {
+                    consume_unchecked(move r)
+                    assert false
+                }
+            }
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "reconstruct_missing_uv_pcurves unwraps periodic cylinder seam" {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let r = 10.0
+    let f = d2cnc_brep_core.geom.Frame3.world()
+    let a_seam: f64 = 0.3
+    let p0 = d2cnc_brep_core.geom.Pt3.new(r * (std.f64.TAU - a_seam).cos(), r * (std.f64.TAU - a_seam).sin(), 0.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(r * a_seam.cos(), r * a_seam.sin(), 0.0)
+    b.add_vertex(p0, 1e-7)
+    b.add_vertex(p1, 1e-7)
+    // Circular arc crossing u = 2*pi -> 0 seam.
+    let c3 = b.add_curve3(.Circle { frame: f, radius: r })
+    b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c3,
+        t_min: std.f64.TAU - 0.3,
+        t_max: std.f64.TAU + 0.3,
+        v_start: 0u32,
+        v_end: 1u32,
+        tol_mm: 1e-7,
+        degenerated: false,
+        closed: false,
+    })
+    let s0 = b.add_surface(.Cylinder { frame: f, radius: r })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: 0u32,
+        face_id: 0u32,
+        has_pcurve: false,
+        pcurve_id: 0u32,
+        p_t_min: 0.0,
+        p_t_max: 0.0,
+        forward: true,
+    })
+    b.add_loop(d2cnc_brep_core.topo.LoopEntry { face_id: 0u32, use_start: 0u32, use_count: 1u32, is_outer: true })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s0,
+        has_nurbs_fallback: false,
+        nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: -1.0, v_max: 1.0,
+        outer_loop: 0u32, loop_start: 0u32, loop_count: 1u32,
+        forward: true, tol_mm: 1e-7,
+    })
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let rebuilt = d2cnc_brep_core.validate.reconstruct_missing_uv_pcurves(
+        b.build(),
+        mut fuel,
+    )
+    match rebuilt {
+        .Ok(raw_ok) => {
+            let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw_ok)
+            assert snap.edge_uses[0].has_pcurve
+            let c2 = snap.curves2[0]
+            let uv_a = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, 0.0).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+            let uv_b = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, 1.0).ok() ?? d2cnc_brep_core.geom.Pt2.origin()
+            // Unwrapped span must be ~0.6 rad, NOT ~5.68 rad across the seam.
+            assert approx_eq(uv_b.x - uv_a.x, 0.6, 1e-9)
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "negative validation: OpenLoop NonManifoldEdge OppositeSenseViolation TrimGapExceeded DanglingIndex" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    // 1. OpenLoop: flip one edge use's forward flag so consecutive vertices disconnect.
+    let s_open = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(
+        d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0),
+    )
+    let eu0 = s_open.edge_uses[0]
+    s_open.edge_uses[0] = d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: eu0.edge_id,
+        face_id: eu0.face_id,
+        has_pcurve: eu0.has_pcurve,
+        pcurve_id: eu0.pcurve_id,
+        p_t_min: eu0.p_t_min,
+        p_t_max: eu0.p_t_max,
+        forward: !eu0.forward,
+    }
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move s_open),
+        .Level0,
+        mut fuel,
+    ) {
+        .Ok(_) => { assert false }
+        .Err((r, fail)) => {
+            consume_unchecked(move r)
+            assert fail is .OpenLoop { .. }
+        }
+    }
+
+    // 2. NonManifoldEdge (3 uses on edge 0 in closed shell via extra loop on face 0).
+    let s_nm = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(
+        d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0),
+    )
+    let extra_start = s_nm.edge_uses.len().to_u32()
+    // Closed 2-use loop reusing edge 0 (F) then edge 0 (R) -> valid vertex chaining, 4 uses on edge 0.
+    s_nm.edge_uses.push(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: 0u32, face_id: 0u32, has_pcurve: true, pcurve_id: 0u32,
+        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+    })
+    s_nm.edge_uses.push(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: 0u32, face_id: 0u32, has_pcurve: true, pcurve_id: 0u32,
+        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+    })
+    s_nm.loops.push(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: extra_start, use_count: 2u32, is_outer: false,
+    })
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move s_nm),
+        .Level0,
+        mut fuel,
+    ) {
+        .Ok(_) => { assert false }
+        .Err((r, fail)) => {
+            consume_unchecked(move r)
+            assert fail is .NonManifoldEdge { .. }
+        }
+    }
+
+    // 3. OppositeSenseViolation: flip face 0's `forward` flag (valid loop chaining, 2 same-sense uses on e0..e3).
+    let s_sense = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(
+        d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0),
+    )
+    let .Some(f0) = s_sense.get_face(0) else { assert false; return }
+    let _ = s_sense.set_face(0, d2cnc_brep_core.topo.FaceRow {
+        surf_id: f0.surf_id,
+        has_nurbs_fallback: f0.has_nurbs_fallback,
+        nurbs_fallback_id: f0.nurbs_fallback_id,
+        u_min: f0.u_min, u_max: f0.u_max, v_min: f0.v_min, v_max: f0.v_max,
+        outer_loop: f0.outer_loop, loop_start: f0.loop_start, loop_count: f0.loop_count,
+        forward: !f0.forward,
+        tol_mm: f0.tol_mm,
+    })
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move s_sense),
+        .Level0,
+        mut fuel,
+    ) {
+        .Ok(_) => { assert false }
+        .Err((r, fail)) => {
+            consume_unchecked(move r)
+            assert fail is .OppositeSenseViolation { .. }
+        }
+    }
+
+    // 4. TrimGapExceeded: shift pcurve 0 by 5.0 mm (> MAX_FIT_TOLERANCE_MM = 1.0 mm).
+    let s_gap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(
+        d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 10.0, 10.0),
+    )
+    s_gap.curves2[0] = .Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+        dir: d2cnc_brep_core.geom.Vec2.new(10.0, 0.0),
+    }
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move s_gap),
+        .Full,
+        mut fuel,
+    ) {
+        .Ok(_) => { assert false }
+        .Err((r, fail)) => {
+            consume_unchecked(move r)
+            assert fail is .TrimGapExceeded { .. }
+        }
+    }
+
+    // 5. DanglingIndex: point edge 0's curve3_id out of bounds.
+    let s_dang = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(
+        d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0),
+    )
+    let .Some(e0) = s_dang.get_edge(0) else { assert false; return }
+    let _ = s_dang.set_edge(0, d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: 999u32,
+        t_min: e0.t_min, t_max: e0.t_max,
+        v_start: e0.v_start, v_end: e0.v_end,
+        tol_mm: e0.tol_mm, degenerated: e0.degenerated, closed: e0.closed,
+    })
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move s_dang),
+        .Level0,
+        mut fuel,
+    ) {
+        .Ok(_) => { assert false }
+        .Err((r, fail)) => {
+            consume_unchecked(move r)
+            assert fail is .DanglingIndex { .. }
+        }
+    }
+}
+
+test "fix_planar_face_orientation fixes CW outer loop and CCW hole loop" {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    // Outer square [0, 10] x [0, 10] on XY plane.
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), 1e-7)   // 0
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 0.0), 1e-7)  // 1
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 0.0), 1e-7) // 2
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 0.0), 1e-7)  // 3
+    // Inner hole [3, 7] x [3, 7] on XY plane.
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(3.0, 3.0, 0.0), 1e-7)   // 4
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(7.0, 3.0, 0.0), 1e-7)   // 5
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(7.0, 7.0, 0.0), 1e-7)   // 6
+    b.add_vertex(d2cnc_brep_core.geom.Pt3.new(3.0, 7.0, 0.0), 1e-7)   // 7
+
+    let evs: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let eve: [u32; 8] = [1, 2, 3, 0, 5, 6, 7, 4]
+    for i in 0..8u64 {
+        let c3 = b.add_curve3(.Line {
+            origin: d2cnc_brep_core.geom.Pt3.origin(),
+            dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        })
+        b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+            curve3_id: c3, t_min: 0.0, t_max: 1.0,
+            v_start: evs[i], v_end: eve[i],
+            tol_mm: 1e-7, degenerated: false, closed: false,
+        })
+    }
+
+    let s0 = b.add_surface(.Plane { frame: d2cnc_brep_core.geom.Frame3.world() })
+    // Intentionally CW outer loop: 0 -> 3 -> 2 -> 1 -> 0 (edges 3R, 2R, 1R, 0R)
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 3u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: false })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 2u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: false })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 1u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: false })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 0u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: false })
+    b.add_loop(d2cnc_brep_core.topo.LoopEntry { face_id: 0u32, use_start: 0u32, use_count: 4u32, is_outer: true })
+
+    // Intentionally CCW hole loop: 4 -> 5 -> 6 -> 7 -> 4 (edges 4F, 5F, 6F, 7F)
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 4u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: true })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 5u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: true })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 6u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: true })
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry { edge_id: 7u32, face_id: 0u32, has_pcurve: false, pcurve_id: 0u32, p_t_min: 0.0, p_t_max: 1.0, forward: true })
+    b.add_loop(d2cnc_brep_core.topo.LoopEntry { face_id: 0u32, use_start: 4u32, use_count: 4u32, is_outer: false })
+
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s0, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: 10.0, v_min: 0.0, v_max: 10.0,
+        outer_loop: 0u32, loop_start: 0u32, loop_count: 2u32,
+        forward: true, tol_mm: 1e-7,
+    })
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+
+    let fixed_res = d2cnc_brep_core.validate.fix_planar_face_orientation(b.build(), 0u32)
+    match fixed_res {
+        .Ok(raw_fixed) => {
+            let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw_fixed)
+            // Outer loop reversed to 0F, 1F, 2F, 3F (CCW)
+            assert snap.edge_uses[0].edge_id == 0u32 && snap.edge_uses[0].forward
+            assert snap.edge_uses[1].edge_id == 1u32 && snap.edge_uses[1].forward
+            assert snap.edge_uses[2].edge_id == 2u32 && snap.edge_uses[2].forward
+            assert snap.edge_uses[3].edge_id == 3u32 && snap.edge_uses[3].forward
+            // Hole loop reversed to 7R, 6R, 5R, 4R (CW)
+            assert snap.edge_uses[4].edge_id == 7u32 && !snap.edge_uses[4].forward
+            assert snap.edge_uses[5].edge_id == 6u32 && !snap.edge_uses[5].forward
+            assert snap.edge_uses[6].edge_id == 5u32 && !snap.edge_uses[6].forward
+            assert snap.edge_uses[7].edge_id == 4u32 && !snap.edge_uses[7].forward
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "transform_brep rigid and mirror preserve validity and flip orientation on mirror" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let base = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(
+        d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 20.0, 30.0),
+    )
+    let rot = d2cnc_brep_core.geom.RigidTrsf.from_rotation_axis_angle(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 1.0, 1.0),
+        0.65,
+    ).ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    let tr = d2cnc_brep_core.geom.RigidTrsf.from_translation(d2cnc_brep_core.geom.Vec3.new(50.0, -25.0, 12.0))
+    let rigid = d2cnc_brep_core.geom.RigidTrsf.compose(tr, rot)
+
+    let tr_snap = d2cnc_brep_core.topo.transform_brep(base, rigid).ok() ?? d2cnc_brep_core.topo.BrepSnapshot.deep_copy(base)
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move tr_snap),
+        .Full,
+        mut fuel,
+    ) {
+        .Ok(val) => {
+            assert val.snap.vertex_count() == 8
+            assert val.snap.edge_count() == 12
+            assert val.snap.face_count() == 6
+            assert val.snap.euler_characteristic() == 2
+            assert val.is_manifold_closed
+            assert val.max_trim_gap_mm < 1e-9
+            let .Some(f0) = val.snap.get_face(0) else { assert false; return }
+            assert f0.forward
+        }
+        .Err((r, _)) => {
+            consume_unchecked(move r)
+            assert false
+        }
+    }
+
+    // Mirror across X = 0 plane: flips face.forward flags and remains Fully valid!
+    let mirror = d2cnc_brep_core.geom.RigidTrsf.from_mirror_plane(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ).ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    let m_snap = d2cnc_brep_core.topo.transform_brep(base, mirror).ok() ?? d2cnc_brep_core.topo.BrepSnapshot.deep_copy(base)
+    match d2cnc_brep_core.validate.validate_brep(
+        d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move m_snap),
+        .Full,
+        mut fuel,
+    ) {
+        .Ok(val) => {
+            assert val.snap.euler_characteristic() == 2
+            assert val.is_manifold_closed
+            assert val.max_trim_gap_mm < 1e-9
+            for i in 0..val.snap.face_count() {
+                let .Some(fi) = val.snap.get_face(i) else { assert false; return }
+                assert !fi.forward
+            }
+            let .Some(v1) = val.snap.vertex_pt3(1) else { assert false; return }
+            assert approx_pt3(v1, d2cnc_brep_core.geom.Pt3.new(-10.0, 0.0, 0.0), 1e-12)
+        }
+        .Err((r, _)) => {
+            consume_unchecked(move r)
+            assert false
+        }
+    }
+}

@@ -1,0 +1,701 @@
+/// Pure unit tests for `d2cnc_tess_core`: watertight tessellation on box, seam-less cylinder,
+/// and frustum cone; exact `Bvh3D` vs brute-force parity for raycast, closest point, flat & ball
+/// drop-cutter; and Jacobi covariance `compute_obb` recovery on an arbitrarily rotated box.
+namespace d2cnc_tess_core.tess_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn validate_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => move v
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn tessellate_certified(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    tol: d2cnc_tess_core.mesh.MeshTolerance,
+    diag_mm: f64,
+) -> d2cnc_tess_core.mesh.CertifiedMesh {
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, diag_mm) {
+        .Ok(p) => move p
+        .Err(_) => {
+            assert false
+            return d2cnc_tess_core.mesh.CertifiedMesh {
+                mesh: d2cnc_tess_core.mesh.MeshOutput {
+                    positions: [], normals: [], triangles: [],
+                    tri_face: [], face_triangle_ranges: [], edge_polylines: [],
+                },
+                open_boundary_edges: 999u32,
+                inverted_triangles: 999u32,
+            }
+        }
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => {
+            assert false
+            d2cnc_tess_core.mesh.CertifiedMesh {
+                mesh: d2cnc_tess_core.mesh.MeshOutput {
+                    positions: [], normals: [], triangles: [],
+                    tri_face: [], face_triangle_ranges: [], edge_polylines: [],
+                },
+                open_boundary_edges: 999u32,
+                inverted_triangles: 999u32,
+            }
+        }
+    }
+}
+
+/// Builds a closed seam-less cylinder (`R`, height `H` along `+Z` from `0` to `H`).
+priv fn make_seamless_cylinder(radius: f64, height: f64) -> d2cnc_brep_core.validate.UncheckedBrep {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let p_bot = d2cnc_brep_core.geom.Pt3.new(radius, 0.0, 0.0)
+    let p_top = d2cnc_brep_core.geom.Pt3.new(radius, 0.0, height)
+    let vb = b.add_vertex(p_bot, 1e-7)
+    let vt = b.add_vertex(p_top, 1e-7)
+
+    let f_bot = d2cnc_brep_core.geom.Frame3.world()
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, height),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+
+    let c_bot = b.add_curve3(.Circle { frame: f_bot, radius })
+    let c_top = b.add_curve3(.Circle { frame: f_top, radius })
+    let e_bot = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_bot, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: vb.idx, v_end: vb.idx, tol_mm: 1e-7, degenerated: false, closed: true,
+    })
+    let e_top = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_top, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: vt.idx, v_end: vt.idx, tol_mm: 1e-7, degenerated: false, closed: true,
+    })
+
+    let s_cyl = b.add_surface(.Cylinder { frame: f_bot, radius })
+    let s_top = b.add_surface(.Plane { frame: f_top })
+    let s_bot = b.add_surface(.Plane { frame: f_bot })
+
+    let pc_bot_cyl = b.add_curve2(.Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+    })
+    let pc_top_cyl = b.add_curve2(.Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(0.0, height),
+        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+    })
+    let pc_cap = b.add_curve2(.Circle2 {
+        center: d2cnc_brep_core.geom.Pt2.origin(),
+        x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+        radius,
+        ccw: true,
+    })
+
+    // Face 0: cylindrical side wall (2 full-circle loops, NO seam edge!)
+    let u0 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_bot.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_bot_cyl,
+        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+    })
+    let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: u0, use_count: 1u32, is_outer: true,
+    })
+    let u1 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_top.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_top_cyl,
+        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+    })
+    let _ = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: u1, use_count: 1u32, is_outer: false,
+    })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: height,
+        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 2u32, forward: true, tol_mm: 1e-7,
+    })
+
+    // Face 1: top planar cap (+Z normal)
+    let u2 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_top.idx, face_id: 1u32, has_pcurve: true, pcurve_id: pc_cap,
+        p_t_min: 0.0, p_t_max: std.f64.TAU, forward: true,
+    })
+    let l2 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 1u32, use_start: u2, use_count: 1u32, is_outer: true,
+    })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_top, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: -radius, u_max: radius, v_min: -radius, v_max: radius,
+        outer_loop: l2.idx, loop_start: l2.idx, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+
+    // Face 2: bottom planar cap (-Z normal, forward = false)
+    let u3 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_bot.idx, face_id: 2u32, has_pcurve: true, pcurve_id: pc_cap,
+        p_t_min: 0.0, p_t_max: std.f64.TAU, forward: true,
+    })
+    let l3 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 2u32, use_start: u3, use_count: 1u32, is_outer: true,
+    })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_bot, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: -radius, u_max: radius, v_min: -radius, v_max: radius,
+        outer_loop: l3.idx, loop_start: l3.idx, loop_count: 1u32, forward: false, tol_mm: 1e-7,
+    })
+
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 3u32, is_closed: true })
+    b.build()
+}
+
+/// Builds a closed seam-less frustum cone (`r_bot`, `r_top`, height `H` along `+Z`).
+priv fn make_seamless_frustum(r_bot: f64, r_top: f64, height: f64) -> d2cnc_brep_core.validate.UncheckedBrep {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let vb = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(r_bot, 0.0, 0.0), 1e-7)
+    let vt = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(r_top, 0.0, height), 1e-7)
+
+    let f_bot = d2cnc_brep_core.geom.Frame3.world()
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, height),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let semi = std.f64.atan2(r_top - r_bot, height)
+    let v_top = std.f64.hypot(r_top - r_bot, height)
+
+    let c_bot = b.add_curve3(.Circle { frame: f_bot, radius: r_bot })
+    let c_top = b.add_curve3(.Circle { frame: f_top, radius: r_top })
+    let e_bot = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_bot, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: vb.idx, v_end: vb.idx, tol_mm: 1e-7, degenerated: false, closed: true,
+    })
+    let e_top = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_top, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: vt.idx, v_end: vt.idx, tol_mm: 1e-7, degenerated: false, closed: true,
+    })
+
+    let s_cone = b.add_surface(.Cone { frame: f_bot, semi_angle_rad: semi, ref_radius: r_bot })
+    let s_top = b.add_surface(.Plane { frame: f_top })
+    let s_bot = b.add_surface(.Plane { frame: f_bot })
+
+    let pc_bot_c = b.add_curve2(.Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+    })
+    let pc_top_c = b.add_curve2(.Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(0.0, v_top),
+        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+    })
+    let pc_top_cap = b.add_curve2(.Circle2 {
+        center: d2cnc_brep_core.geom.Pt2.origin(),
+        x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+        radius: r_top,
+        ccw: true,
+    })
+    let pc_bot_cap = b.add_curve2(.Circle2 {
+        center: d2cnc_brep_core.geom.Pt2.origin(),
+        x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+        radius: r_bot,
+        ccw: true,
+    })
+
+    let u0 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_bot.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_bot_c,
+        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+    })
+    let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: u0, use_count: 1u32, is_outer: true,
+    })
+    let u1 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_top.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_top_c,
+        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+    })
+    let _ = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: u1, use_count: 1u32, is_outer: false,
+    })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_cone, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: v_top,
+        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 2u32, forward: true, tol_mm: 1e-7,
+    })
+
+    let u2 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_top.idx, face_id: 1u32, has_pcurve: true, pcurve_id: pc_top_cap,
+        p_t_min: 0.0, p_t_max: std.f64.TAU, forward: true,
+    })
+    let l2 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 1u32, use_start: u2, use_count: 1u32, is_outer: true,
+    })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_top, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: -r_top, u_max: r_top, v_min: -r_top, v_max: r_top,
+        outer_loop: l2.idx, loop_start: l2.idx, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+
+    let u3 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_bot.idx, face_id: 2u32, has_pcurve: true, pcurve_id: pc_bot_cap,
+        p_t_min: 0.0, p_t_max: std.f64.TAU, forward: true,
+    })
+    let l3 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 2u32, use_start: u3, use_count: 1u32, is_outer: true,
+    })
+    b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_bot, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: -r_bot, u_max: r_bot, v_min: -r_bot, v_max: r_bot,
+        outer_loop: l3.idx, loop_start: l3.idx, loop_count: 1u32, forward: false, tol_mm: 1e-7,
+    })
+
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 3u32, is_closed: true })
+    b.build()
+}
+
+priv fn brute_raycast(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+) -> Option<f64> {
+    let best = std.f64.INFINITY
+    let found = false
+    for ti in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[ti]
+        let a = mesh.positions[tri.v0.to_u64()]
+        let b = mesh.positions[tri.v1.to_u64()]
+        let c = mesh.positions[tri.v2.to_u64()]
+        let e1 = b.sub_pt(a)
+        let e2 = c.sub_pt(a)
+        let pvec = dir.cross(e2)
+        let det = e1.dot(pvec)
+        if det.abs() < 1e-12 { continue }
+        let inv = 1.0 / det
+        let tvec = origin.sub_pt(a)
+        let u = tvec.dot(pvec) * inv
+        if u < -1e-12 || u > 1.0 + 1e-12 { continue }
+        let qvec = tvec.cross(e1)
+        let v = dir.dot(qvec) * inv
+        if v < -1e-12 || u + v > 1.0 + 1e-12 { continue }
+        let t = e2.dot(qvec) * inv
+        if t >= 0.0 && t < best {
+            best = t
+            found = true
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn ref_closest_point_on_tri(
+    p: d2cnc_brep_core.geom.Pt3,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let ab = b.sub_pt(a)
+    let ac = c.sub_pt(a)
+    let ap = p.sub_pt(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = p.sub_pt(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a.add_vec(ab.scale(d1 / (d1 - d3)))
+    }
+    let cp = p.sub_pt(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a.add_vec(ac.scale(d2 / (d2 - d6)))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b.add_vec(c.sub_pt(b).scale((d4 - d3) / ((d4 - d3) + (d5 - d6))))
+    }
+    let denom = 1.0 / (va + vb + vc)
+    a.add_vec(ab.scale(vb * denom)).add_vec(ac.scale(vc * denom))
+}
+
+priv fn ref_pt_in_tri_xy(
+    qx: f64,
+    qy: f64,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+    c: d2cnc_brep_core.geom.Pt3,
+) -> bool {
+    let v0x = b.x - a.x
+    let v0y = b.y - a.y
+    let v1x = c.x - a.x
+    let v1y = c.y - a.y
+    let det = v0x * v1y - v0y * v1x
+    if det.abs() < 1e-18 { return false }
+    let inv = 1.0 / det
+    let u = ((qx - a.x) * v1y - (qy - a.y) * v1x) * inv
+    let v = (v0x * (qy - a.y) - v0y * (qx - a.x)) * inv
+    u >= -1e-12 && v >= -1e-12 && u + v <= 1.0 + 1e-12
+}
+
+priv fn brute_closest_dist(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    let best_d2 = std.f64.INFINITY
+    for ti in 0..mesh.triangles.len() {
+        let t = mesh.triangles[ti]
+        let q = ref_closest_point_on_tri(
+            p,
+            mesh.positions[t.v0.to_u64()],
+            mesh.positions[t.v1.to_u64()],
+            mesh.positions[t.v2.to_u64()],
+        )
+        let d2 = p.distance_sq(q)
+        if d2 < best_d2 { best_d2 = d2 }
+    }
+    best_d2.sqrt()
+}
+
+priv fn brute_drop_flat(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    xy: d2cnc_brep_core.geom.Pt2,
+    radius: f64,
+) -> Option<f64> {
+    let cx = xy.x
+    let cy = xy.y
+    let r2 = radius * radius
+    let best = std.f64.NEG_INFINITY
+    let found = false
+    for ti in 0..mesh.triangles.len() {
+        let t = mesh.triangles[ti]
+        let a = mesh.positions[t.v0.to_u64()]
+        let b = mesh.positions[t.v1.to_u64()]
+        let c = mesh.positions[t.v2.to_u64()]
+        let vs: [d2cnc_brep_core.geom.Pt3; 3] = [a, b, c]
+        for i in 0..3u64 {
+            let p = vs[i]
+            let dx = p.x - cx
+            let dy = p.y - cy
+            if dx * dx + dy * dy <= r2 && (!found || p.z > best) {
+                best = p.z
+                found = true
+            }
+        }
+        for i in 0..3u64 {
+            let p0 = vs[i]
+            let p1 = vs[(i + 1) % 3]
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let rx = p0.x - cx
+            let ry = p0.y - cy
+            let qa = dx * dx + dy * dy
+            if qa > 1e-18 {
+                let qb = 2.0 * (rx * dx + ry * dy)
+                let qc = rx * rx + ry * ry - r2
+                let disc = qb * qb - 4.0 * qa * qc
+                if disc >= 0.0 {
+                    let sd = disc.sqrt()
+                    let t0 = (-qb - sd) / (2.0 * qa)
+                    let t1 = (-qb + sd) / (2.0 * qa)
+                    if t0 >= 0.0 && t0 <= 1.0 {
+                        let z0 = p0.z + t0 * (p1.z - p0.z)
+                        if !found || z0 > best { best = z0; found = true }
+                    }
+                    if t1 >= 0.0 && t1 <= 1.0 {
+                        let z1 = p0.z + t1 * (p1.z - p0.z)
+                        if !found || z1 > best { best = z1; found = true }
+                    }
+                }
+            }
+        }
+        let n = b.sub_pt(a).cross(c.sub_pt(a))
+        if n.z.abs() > 1e-12 {
+            let gx = -n.x / n.z
+            let gy = -n.y / n.z
+            let gn = (gx * gx + gy * gy).sqrt()
+            let qx = if gn > 1e-12 { cx + radius * gx / gn } else { cx }
+            let qy = if gn > 1e-12 { cy + radius * gy / gn } else { cy }
+            if ref_pt_in_tri_xy(qx, qy, a, b, c) {
+                let zq = a.z + gx * (qx - a.x) + gy * (qy - a.y)
+                if !found || zq > best { best = zq; found = true }
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn brute_drop_ball(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    xy: d2cnc_brep_core.geom.Pt2,
+    radius: f64,
+) -> Option<f64> {
+    let cx = xy.x
+    let cy = xy.y
+    let r2 = radius * radius
+    let best_zc = std.f64.NEG_INFINITY
+    let found = false
+    for ti in 0..mesh.triangles.len() {
+        let t = mesh.triangles[ti]
+        let a = mesh.positions[t.v0.to_u64()]
+        let b = mesh.positions[t.v1.to_u64()]
+        let c = mesh.positions[t.v2.to_u64()]
+        let vs: [d2cnc_brep_core.geom.Pt3; 3] = [a, b, c]
+        for i in 0..3u64 {
+            let p = vs[i]
+            let dx = p.x - cx
+            let dy = p.y - cy
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 {
+                let zc = p.z + (if r2 - d2 > 0.0 { (r2 - d2).sqrt() } else { 0.0 })
+                if !found || zc > best_zc { best_zc = zc; found = true }
+            }
+        }
+        for i in 0..3u64 {
+            let p0 = vs[i]
+            let p1 = vs[(i + 1) % 3]
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let dz = p1.z - p0.z
+            let d_xy2 = dx * dx + dy * dy
+            if d_xy2 <= 1e-18 { continue }
+            let d_xy = d_xy2.sqrt()
+            let rx = p0.x - cx
+            let ry = p0.y - cy
+            let p_perp = (rx * (dy / d_xy) - ry * (dx / d_xy)).abs()
+            if p_perp > radius { continue }
+            let rho = if r2 - p_perp * p_perp > 0.0 { (r2 - p_perp * p_perp).sqrt() } else { 0.0 }
+            let m = dz / d_xy
+            let t_tan = -(rx * dx + ry * dy) / d_xy2 + (rho * m / (1.0 + m * m).sqrt()) / d_xy
+            if t_tan > 0.0 && t_tan < 1.0 {
+                let qx = p0.x + t_tan * dx - cx
+                let qy = p0.y + t_tan * dy - cy
+                let qd2 = qx * qx + qy * qy
+                if qd2 <= r2 + 1e-12 {
+                    let zc = p0.z + t_tan * dz + (if r2 - qd2 > 0.0 { (r2 - qd2).sqrt() } else { 0.0 })
+                    if !found || zc > best_zc { best_zc = zc; found = true }
+                }
+            }
+        }
+        let n_raw = b.sub_pt(a).cross(c.sub_pt(a))
+        let n_len = n_raw.norm()
+        if n_len > 1e-15 {
+            let n = n_raw.scale(1.0 / n_len)
+            if n.z < 0.0 { n = n.neg() }
+            if n.z > 1e-12 {
+                let zc = (n.dot(a.to_vec()) + radius - n.x * cx - n.y * cy) / n.z
+                if ref_pt_in_tri_xy(cx - radius * n.x, cy - radius * n.y, a, b, c) {
+                    if !found || zc > best_zc { best_zc = zc; found = true }
+                }
+            }
+        }
+    }
+    if found { .Some(best_zc - radius) } else { .None }
+}
+
+test "tess_box_watertight_and_exact_volume" {
+    let brep = validate_full(d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 20.0, 30.0))
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.05,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 37.4)
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+    assert cert.mesh.face_triangle_ranges.len() == 6
+    assert cert.mesh.triangles.len() == 12
+    let vol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+    assert approx_eq(vol, 6000.0, 1e-9)
+}
+
+test "tess_seamless_cylinder_watertight_and_volume" {
+    let r = 10.0
+    let h = 25.0
+    let brep = validate_full(make_seamless_cylinder(r, h))
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.05,
+        angular_deflection_rad: 0.2,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 32.0)
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+    assert cert.mesh.face_triangle_ranges.len() == 3
+    let exact_vol = std.f64.PI * r * r * h
+    let mesh_vol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+    // Chordal approximation underestimates cylinder volume slightly (< 1% at 0.05mm deflection).
+    let rel_err = (mesh_vol - exact_vol).abs() / exact_vol
+    assert rel_err < 0.01
+}
+
+test "tess_seamless_frustum_cone_watertight_and_volume" {
+    let r1 = 12.0
+    let r2 = 5.0
+    let h = 18.0
+    let brep = validate_full(make_seamless_frustum(r1, r2, h))
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.05,
+        angular_deflection_rad: 0.2,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 30.0)
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+    assert cert.mesh.face_triangle_ranges.len() == 3
+    let exact_vol = (std.f64.PI * h / 3.0) * (r1 * r1 + r1 * r2 + r2 * r2)
+    let mesh_vol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+    let rel_err = (mesh_vol - exact_vol).abs() / exact_vol
+    assert rel_err < 0.01
+}
+
+test "bvh_exact_parity_raycast_closest_and_drop_cutters" {
+    let brep = validate_full(make_seamless_cylinder(10.0, 20.0))
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.1,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 28.0)
+    let bvh = d2cnc_tess_core.bvh.build_bvh3d(cert)
+
+    // 1. 120 raycast parity checks
+    for i in 0..120u64 {
+        let a = i.to_f64() * 0.37
+        let z = -2.0 + (i % 12).to_f64() * 2.2
+        let ox = 25.0 * a.cos()
+        let oy = 25.0 * a.sin()
+        let origin = d2cnc_brep_core.geom.Pt3.new(ox, oy, z)
+        let dir = d2cnc_brep_core.geom.Vec3.new(-a.cos(), -a.sin(), 0.0)
+        let got = d2cnc_tess_core.bvh.bvh_raycast(bvh, cert.mesh, origin, dir)
+        let want = brute_raycast(cert.mesh, origin, dir)
+        match (got, want) {
+            (.Some(h), .Some(wt)) => assert approx_eq(h.t, wt, 1e-12)
+            (.None, .None) => {}
+            _ => assert false
+        }
+    }
+
+    // 2. 100 closest-point parity checks
+    for i in 0..100u64 {
+        let a = i.to_f64() * 0.41
+        let rad = 3.0 + (i % 10).to_f64() * 1.8
+        let z = -5.0 + (i % 15).to_f64() * 2.1
+        let p = d2cnc_brep_core.geom.Pt3.new(rad * a.cos(), rad * a.sin(), z)
+        let .Some(got) = d2cnc_tess_core.bvh.bvh_closest_point(bvh, cert.mesh, p) else {
+            assert false
+            return
+        }
+        let want = brute_closest_dist(cert.mesh, p)
+        assert approx_eq(got.distance_mm, want, 1e-12)
+    }
+
+    // 3. 100 flat & ball drop-cutter parity checks across rim, interior, and miss regions
+    for i in 0..100u64 {
+        let a = i.to_f64() * 0.53
+        let rad = (i % 20).to_f64() * 0.8
+        let xy = d2cnc_brep_core.geom.Pt2.new(rad * a.cos(), rad * a.sin())
+        let cutter_r = 2.0
+
+        let gf = d2cnc_tess_core.bvh.bvh_drop_cutter_flat(bvh, cert.mesh, xy, cutter_r)
+        let wf = brute_drop_flat(cert.mesh, xy, cutter_r)
+        match (gf, wf) {
+            (.Some(gz), .Some(wz)) => assert approx_eq(gz, wz, 1e-12)
+            (.None, .None) => {}
+            _ => assert false
+        }
+
+        let gb = d2cnc_tess_core.bvh.bvh_drop_cutter_ball(bvh, cert.mesh, xy, cutter_r)
+        let wb = brute_drop_ball(cert.mesh, xy, cutter_r)
+        match (gb, wb) {
+            (.Some(gz), .Some(wz)) => assert approx_eq(gz, wz, 1e-12)
+            (.None, .None) => {}
+            _ => assert false
+        }
+    }
+
+    // Analytical sanity check on top flat face z = 20.0 at center (0, 0)
+    let .Some(zf) = d2cnc_tess_core.bvh.bvh_drop_cutter_flat(bvh, cert.mesh, d2cnc_brep_core.geom.Pt2.origin(), 2.0) else {
+        assert false
+        return
+    }
+    assert approx_eq(zf, 20.0, 1e-9)
+    let .Some(zb) = d2cnc_tess_core.bvh.bvh_drop_cutter_ball(bvh, cert.mesh, d2cnc_brep_core.geom.Pt2.origin(), 2.0) else {
+        assert false
+        return
+    }
+    assert approx_eq(zb, 20.0, 1e-9)
+}
+
+test "compute_obb_rotated_box_exact_extents" {
+    let raw = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 20.0, 30.0)
+    let trsf1 = match d2cnc_brep_core.geom.RigidTrsf.from_rotation_axis_angle(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 2.0, 3.0),
+        0.73,
+    ) {
+        .Ok(t) => t
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let trsf2 = d2cnc_brep_core.geom.RigidTrsf.from_translation(
+        d2cnc_brep_core.geom.Vec3.new(42.0, -17.0, 9.5),
+    )
+    let combined = d2cnc_brep_core.geom.RigidTrsf.compose(trsf2, trsf1)
+    let raw_snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let moved_snap = match d2cnc_brep_core.topo.transform_brep(raw_snap, combined) {
+        .Ok(s) => move s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let brep = validate_full(d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move moved_snap))
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.05,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 37.4)
+    let obb = match d2cnc_tess_core.bvh.compute_obb(cert.mesh) {
+        .Ok(o) => move o
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    // Sort half-extents ascending and verify exact (5, 10, 15) and volume 6000.0.
+    let es: [f64; 3] = [obb.half_extents.x, obb.half_extents.y, obb.half_extents.z]
+    if es[0] > es[1] { let tmp = es[0]; es[0] = es[1]; es[1] = tmp }
+    if es[1] > es[2] { let tmp = es[1]; es[1] = es[2]; es[2] = tmp }
+    if es[0] > es[1] { let tmp = es[0]; es[0] = es[1]; es[1] = tmp }
+
+    assert approx_eq(es[0], 5.0, 1e-6)
+    assert approx_eq(es[1], 10.0, 1e-6)
+    assert approx_eq(es[2], 15.0, 1e-6)
+    assert approx_eq(obb.volume_mm3, 6000.0, 1e-4)
+}

@@ -1,0 +1,1197 @@
+/// Standard ISO/metric industrial VMC & lathe cutting tool catalog generator (`caps: []`).
+///
+/// Dimensions follow DIN 338, DIN 340, DIN 1869 S1, DIN 6537, DIN 371/374/376,
+/// DIN 212, ISO 1832, ISO 5608, ISO 6261, and ISO 6987 conventions matching
+/// `crates/d2cnc-toolcat/src/data.rs`.
+namespace d2cnc_toolcat.catalog
+
+/// Immutable-by-convention collection of ISO/metric `ToolSpec` entries.
+/// Intentionally omits `Copy` because it wraps `Vec<ToolSpec>`.
+@derive(Eq, Show)
+pub struct ToolCatalog {
+    pub schema_version: str
+    pub tools: Vec<d2cnc_toolcat.families.ToolSpec>
+}
+
+pub fn ToolCatalog.len(cat: ToolCatalog) -> u64 {
+    cat.tools.len()
+}
+
+pub fn ToolCatalog.find_by_id(cat: ToolCatalog, id: str) -> Option<d2cnc_toolcat.families.ToolSpec> {
+    for t in cat.tools {
+        if t.id == id {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn ToolCatalog.count_family(cat: ToolCatalog, family: d2cnc_toolcat.families.ToolFamily) -> u64 {
+    let n: u64 = 0
+    for t in cat.tools {
+        if t.family == family {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Formats a metric diameter in tenths into a clean slug token (e.g. `6.0 -> "6"`, `6.3 -> "6-3"`).
+pub fn fmt_dia_slug(d: f64) -> str {
+    let tenths = (d * 10.0 + 0.5).floor().to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        "${whole}"
+    } else {
+        "${whole}-${frac}"
+    }
+}
+
+/// Formats a metric diameter cleanly for human-readable designations (e.g. `6.0 -> "6"`, `6.3 -> "6.3"`).
+pub fn fmt_dia_label(d: f64) -> str {
+    let tenths = (d * 10.0 + 0.5).floor().to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        "${whole}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Formats a corner radius / pitch with up to 2 decimals (e.g. `0.2 -> "0-2"`, `1.25 -> "1-25"`).
+pub fn fmt_num_slug(v: f64) -> str {
+    let hundredths = (v * 100.0 + 0.5).floor().to_i64()
+    let whole = hundredths / 100
+    let rem = hundredths % 100
+    if rem == 0 {
+        "${whole}"
+    } else if rem % 10 == 0 {
+        let t = rem / 10
+        "${whole}-${t}"
+    } else {
+        "${whole}-${rem}"
+    }
+}
+
+/// Monotonic size scaling factor approximating carbide tool cost without `powf`.
+priv fn carbide_size_base(d: f64) -> f64 {
+    let eff = std.f64.max(d, 2.0)
+    30.0 * eff * eff.sqrt() * 1.15
+}
+
+/// Monotonic HSS drill cost index scaled by diameter.
+priv fn hss_drill_cost(d: f64, is_cobalt: bool) -> f64 {
+    let base = 15.0 + 10.0 * d * d.sqrt() * 0.85
+    if is_cobalt { base * 2.2 } else { base }
+}
+
+/// Exact DIN 338 jobber twist drill table lookup `(overall_length_mm, flute_length_mm)`.
+pub fn din338_dimensions(d: f64) -> (f64, f64) {
+    if d <= 1.06 + 1e-9 { (34.0, 12.0) }
+    else if d <= 1.18 + 1e-9 { (36.0, 14.0) }
+    else if d <= 1.32 + 1e-9 { (38.0, 16.0) }
+    else if d <= 1.5 + 1e-9 { (40.0, 18.0) }
+    else if d <= 1.7 + 1e-9 { (43.0, 20.0) }
+    else if d <= 1.9 + 1e-9 { (46.0, 22.0) }
+    else if d <= 2.12 + 1e-9 { (49.0, 24.0) }
+    else if d <= 2.36 + 1e-9 { (53.0, 27.0) }
+    else if d <= 2.65 + 1e-9 { (57.0, 30.0) }
+    else if d <= 3.0 + 1e-9 { (61.0, 33.0) }
+    else if d <= 3.35 + 1e-9 { (65.0, 36.0) }
+    else if d <= 3.75 + 1e-9 { (70.0, 39.0) }
+    else if d <= 4.25 + 1e-9 { (75.0, 43.0) }
+    else if d <= 4.75 + 1e-9 { (80.0, 47.0) }
+    else if d <= 5.3 + 1e-9 { (86.0, 52.0) }
+    else if d <= 6.0 + 1e-9 { (93.0, 57.0) }
+    else if d <= 6.7 + 1e-9 { (101.0, 63.0) }
+    else if d <= 7.5 + 1e-9 { (109.0, 69.0) }
+    else if d <= 8.5 + 1e-9 { (117.0, 75.0) }
+    else if d <= 9.5 + 1e-9 { (125.0, 81.0) }
+    else if d <= 10.6 + 1e-9 { (133.0, 87.0) }
+    else if d <= 11.8 + 1e-9 { (142.0, 94.0) }
+    else if d <= 13.2 + 1e-9 { (151.0, 101.0) }
+    else if d <= 14.0 + 1e-9 { (160.0, 108.0) }
+    else if d <= 15.0 + 1e-9 { (169.0, 114.0) }
+    else if d <= 16.0 + 1e-9 { (178.0, 120.0) }
+    else if d <= 17.0 + 1e-9 { (184.0, 125.0) }
+    else if d <= 18.0 + 1e-9 { (191.0, 130.0) }
+    else if d <= 19.0 + 1e-9 { (198.0, 135.0) }
+    else { (205.0, 140.0) }
+}
+
+/// Exact DIN 1869 Series 1 extra-long deep-hole twist drill table `(overall_length_mm, flute_length_mm)`.
+pub fn din1869_s1_dimensions(d: f64) -> (f64, f64) {
+    if d <= 3.35 + 1e-9 { (160.0, 110.0) }
+    else if d <= 3.75 + 1e-9 { (165.0, 115.0) }
+    else if d <= 4.25 + 1e-9 { (175.0, 120.0) }
+    else if d <= 4.75 + 1e-9 { (185.0, 125.0) }
+    else if d <= 5.3 + 1e-9 { (195.0, 135.0) }
+    else if d <= 6.0 + 1e-9 { (205.0, 140.0) }
+    else if d <= 6.7 + 1e-9 { (215.0, 150.0) }
+    else if d <= 7.5 + 1e-9 { (225.0, 155.0) }
+    else if d <= 8.5 + 1e-9 { (240.0, 165.0) }
+    else if d <= 9.5 + 1e-9 { (250.0, 175.0) }
+    else if d <= 10.6 + 1e-9 { (265.0, 185.0) }
+    else if d <= 11.8 + 1e-9 { (280.0, 195.0) }
+    else if d <= 13.2 + 1e-9 { (295.0, 205.0) }
+    else if d <= 14.0 + 1e-9 { (310.0, 215.0) }
+    else if d <= 15.0 + 1e-9 { (320.0, 220.0) }
+    else { (330.0, 225.0) }
+}
+
+/// Linearly interpolated DIN 6537 solid carbide drill table `(oal_3d, flute_3d, oal_5d, flute_5d)`.
+pub fn din6537_dimensions(d: f64, is_5d: bool) -> (f64, f64) {
+    let pts: [f64; 9] = [3.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0]
+    let oal3: [f64; 9] = [62.0, 66.0, 79.0, 89.0, 102.0, 107.0, 115.0, 123.0, 131.0]
+    let flu3: [f64; 9] = [20.0, 28.0, 41.0, 47.0, 55.0, 60.0, 65.0, 73.0, 79.0]
+    let oal5: [f64; 9] = [66.0, 82.0, 91.0, 103.0, 118.0, 124.0, 133.0, 143.0, 153.0]
+    let flu5: [f64; 9] = [28.0, 44.0, 53.0, 61.0, 71.0, 77.0, 83.0, 93.0, 101.0]
+    if d <= pts[0] {
+        return if is_5d { (oal5[0], flu5[0]) } else { (oal3[0], flu3[0]) }
+    }
+    for i in 0..8 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        if a <= d && d <= b {
+            let t = (d - a) / (b - a)
+            let oa = if is_5d { oal5[i] } else { oal3[i] }
+            let ob = if is_5d { oal5[i + 1] } else { oal3[i + 1] }
+            let fa = if is_5d { flu5[i] } else { flu3[i] }
+            let fb = if is_5d { flu5[i + 1] } else { flu3[i + 1] }
+            return (
+                d2cnc_toolcat.families.round_dec(oa + t * (ob - oa), 0),
+                d2cnc_toolcat.families.round_dec(fa + t * (fb - fa), 0),
+            )
+        }
+    }
+    if is_5d { (oal5[8], flu5[8]) } else { (oal3[8], flu3[8]) }
+}
+
+/// Builds a single standard or long-neck flat end mill spec.
+pub fn make_flat_end_mill(
+    d: f64,
+    flutes: u8,
+    substrate: d2cnc_toolcat.families.Substrate,
+    is_long_series: bool,
+    neck_reach_d: u8,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let shank = d2cnc_toolcat.families.standard_end_mill_shank_mm(d)
+    let holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank, false)
+
+    if neck_reach_d > 0u8 {
+        let nr = neck_reach_d.to_f64()
+        let is_heavy = d >= 14.0
+        let loc = if is_heavy {
+            d2cnc_toolcat.families.round_dec(2.0 * d, 1)
+        } else {
+            d2cnc_toolcat.families.round_dec(1.5 * d, 1)
+        }
+        let reach = d2cnc_toolcat.families.round_dec(nr * d, 1)
+        let oal = d2cnc_toolcat.families.round_dec(nr * d + if is_heavy { 55.0 } else { 50.0 }, 0)
+        let neck_d = d2cnc_toolcat.families.round_dec(0.92 * d, 2)
+        let mult_cost = if is_heavy {
+            if neck_reach_d <= 5u8 { 2.3 } else { 3.1 }
+        } else if neck_reach_d <= 3u8 {
+            1.9
+        } else if neck_reach_d == 4u8 {
+            2.1
+        } else if neck_reach_d <= 6u8 {
+            2.4
+        } else if neck_reach_d <= 8u8 {
+            2.9
+        } else {
+            3.5
+        }
+        let s = d2cnc_toolcat.families.blank_tool_spec("end_mill:long-neck-${dg}-${neck_reach_d}d", .FlatEndMill)
+        s.designation = "Long-neck end mill ${flutes}F D${dl} reach ${neck_reach_d}D"
+        s.standard = "ISO 1641"
+        s.substrate = .Carbide
+        s.coating = .AlTiN
+        s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKNH
+        s.flutes = flutes
+        s.diameter_mm = d
+        s.flute_length_mm = loc
+        s.max_depth_mm = reach
+        s.shank_diameter_mm = std.f64.max(shank, 4.0)
+        s.overall_length_mm = oal
+        s.stickout_mm = std.f64.min(reach + 12.0, oal - 20.0)
+        s.neck = d2cnc_toolcat.families.NeckGeometry {
+            has_neck: true,
+            neck_diameter_mm: neck_d,
+            neck_reach_mm: reach,
+        }
+        s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(s.shank_diameter_mm, false)
+        s.helix_angle_deg = if flutes >= 4u8 { 40.0 } else { 35.0 }
+        s.center_cutting = true
+        s.is_long_neck = true
+        s.reach_mult_d = neck_reach_d
+        s.max_hardness_hrc = if is_heavy { 58u8 } else { 60u8 }
+        s.ramp_angle_deg = if flutes <= 2u8 { 15.0 } else { 5.0 }
+        s.cost_index = mult_cost * carbide_size_base(d)
+        return s
+    }
+
+    match substrate {
+        .HssCo => {
+            let loc = d2cnc_toolcat.families.round_dec(2.0 * d + 5.0, 1)
+            let oal = d2cnc_toolcat.families.round_dec(4.0 * d + 50.0, 0)
+            let s = d2cnc_toolcat.families.blank_tool_spec("end_mill:hss-4f-${dg}", .FlatEndMill)
+            s.designation = "HSS-Co end mill 4F D${dl}"
+            s.standard = "DIN 844"
+            s.substrate = .HssCo
+            s.coating = .Uncoated
+            s.material_mask = d2cnc_toolcat.families.ISO_MASK_PKN
+            s.flutes = 4u8
+            s.diameter_mm = d
+            s.flute_length_mm = loc
+            s.max_depth_mm = loc
+            s.shank_diameter_mm = shank
+            s.overall_length_mm = oal
+            s.stickout_mm = std.f64.min(loc + 10.0, oal - 20.0)
+            s.holder = holder
+            s.helix_angle_deg = 30.0
+            s.center_cutting = true
+            s.ramp_angle_deg = 5.0
+            s.cost_index = 150.0 + 30.0 * d
+            s
+        }
+        _ => {
+            let reach_tag = if is_long_series { "long" } else { "standard" }
+            let loc = if is_long_series {
+                d2cnc_toolcat.families.round_dec(4.0 * d, 1)
+            } else {
+                d2cnc_toolcat.families.round_dec(2.5 * d, 1)
+            }
+            let oal = d2cnc_toolcat.families.round_dec(std.f64.max(loc + 2.5 * shank + 20.0, 50.0), 0)
+            let factor = if is_long_series { 1.6 } else { 1.0 }
+            let s = d2cnc_toolcat.families.blank_tool_spec("end_mill:carbide-${flutes}f-${dg}-${reach_tag}", .FlatEndMill)
+            s.designation = if is_long_series {
+                "Carbide end mill ${flutes}F D${dl} long"
+            } else {
+                "Carbide end mill ${flutes}F D${dl}"
+            }
+            s.standard = "DIN 6527"
+            s.substrate = .Carbide
+            s.coating = if flutes > 2u8 { .AlTiN } else { .Uncoated }
+            s.material_mask = if flutes > 2u8 {
+                d2cnc_toolcat.families.ISO_MASK_PMKNH
+            } else {
+                d2cnc_toolcat.families.ISO_MASK_NP
+            }
+            s.flutes = flutes
+            s.diameter_mm = d
+            s.flute_length_mm = loc
+            s.max_depth_mm = loc
+            s.shank_diameter_mm = shank
+            s.overall_length_mm = oal
+            s.stickout_mm = std.f64.min(loc + 10.0, oal - 18.0)
+            s.holder = holder
+            s.helix_angle_deg = if flutes < 4u8 { 35.0 } else { 40.0 }
+            s.center_cutting = true
+            s.reach_mult_d = if is_long_series { 4u8 } else { 2u8 }
+            s.max_hardness_hrc = 55u8
+            s.ramp_angle_deg = if flutes == 2u8 { 15.0 } else { 5.0 }
+            s.cost_index = factor * carbide_size_base(d)
+            s
+        }
+    }
+}
+
+/// Builds a standard 2D stub or relieved long-neck (4D/6D) ball-end mill spec.
+pub fn make_ball_end_mill(d: f64, neck_reach_d: u8) -> d2cnc_toolcat.families.ToolSpec {
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let r = d * 0.5
+    let rl = fmt_dia_label(r)
+    let shank = d2cnc_toolcat.families.standard_end_mill_shank_mm(d)
+    let loc = d2cnc_toolcat.families.round_dec(1.5 * d, 1)
+
+    if neck_reach_d > 0u8 {
+        let nr = neck_reach_d.to_f64()
+        let reach = d2cnc_toolcat.families.round_dec(nr * d, 1)
+        let oal = d2cnc_toolcat.families.round_dec(nr * d + 50.0, 0)
+        let neck_d = d2cnc_toolcat.families.round_dec(0.92 * d, 2)
+        let factor = if neck_reach_d <= 4u8 { 1.8 } else { 2.4 }
+        let s = d2cnc_toolcat.families.blank_tool_spec("ball_end_mill:long-neck-${dg}-${neck_reach_d}d", .BallEndMill)
+        s.designation = "Long-neck ball nose 2F R${rl} reach ${neck_reach_d}D"
+        s.standard = "ISO 1641"
+        s.substrate = .Carbide
+        s.coating = .AlTiN
+        s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKNH
+        s.flutes = 2u8
+        s.diameter_mm = d
+        s.corner_radius_mm = r
+        s.flute_length_mm = loc
+        s.max_depth_mm = reach
+        s.shank_diameter_mm = std.f64.max(shank, 4.0)
+        s.overall_length_mm = oal
+        s.stickout_mm = std.f64.min(reach + 10.0, oal - 20.0)
+        s.neck = d2cnc_toolcat.families.NeckGeometry {
+            has_neck: true,
+            neck_diameter_mm: neck_d,
+            neck_reach_mm: reach,
+        }
+        s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(s.shank_diameter_mm, false)
+        s.helix_angle_deg = 30.0
+        s.center_cutting = true
+        s.is_long_neck = true
+        s.reach_mult_d = neck_reach_d
+        s.max_hardness_hrc = 60u8
+        s.cost_index = factor * carbide_size_base(d)
+        return s
+    }
+
+    let reach = d2cnc_toolcat.families.round_dec(2.0 * d, 1)
+    let oal = d2cnc_toolcat.families.round_dec(std.f64.max(4.0 * d + 40.0, 50.0), 0)
+    let s = d2cnc_toolcat.families.blank_tool_spec("ball_end_mill:2f-${dg}", .BallEndMill)
+    s.designation = "Ball nose 2F D${dl} R${rl}"
+    s.standard = "DIN 6527"
+    s.substrate = .Carbide
+    s.coating = .AlTiN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKNH
+    s.flutes = 2u8
+    s.diameter_mm = d
+    s.corner_radius_mm = r
+    s.flute_length_mm = loc
+    s.max_depth_mm = reach
+    s.shank_diameter_mm = shank
+    s.overall_length_mm = oal
+    s.stickout_mm = std.f64.min(reach + 10.0, oal - 18.0)
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank, false)
+    s.helix_angle_deg = 30.0
+    s.center_cutting = true
+    s.reach_mult_d = 2u8
+    s.max_hardness_hrc = 55u8
+    s.cost_index = 1.2 * carbide_size_base(d)
+    s
+}
+
+/// Builds a bull-nose (corner-radius) 4-flute carbide end mill spec.
+pub fn make_bull_nose_end_mill(d: f64, corner_r: f64, is_long_series: bool) -> d2cnc_toolcat.families.ToolSpec {
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let rs = fmt_num_slug(corner_r)
+    let shank = d2cnc_toolcat.families.standard_end_mill_shank_mm(d)
+    let loc = if is_long_series {
+        d2cnc_toolcat.families.round_dec(4.0 * d, 1)
+    } else {
+        d2cnc_toolcat.families.round_dec(2.5 * d, 1)
+    }
+    let oal = if is_long_series {
+        d2cnc_toolcat.families.round_dec(std.f64.max(loc + 2.5 * shank + 20.0, 55.0), 0)
+    } else {
+        d2cnc_toolcat.families.round_dec(std.f64.max(5.0 * d + 30.0, 50.0), 0)
+    }
+    let suffix = if is_long_series { "-long" } else { "" }
+    let factor = if is_long_series { 1.6 } else { 1.0 }
+    let s = d2cnc_toolcat.families.blank_tool_spec("corner_radius_end_mill:4f-${dg}-r${rs}${suffix}", .BullNoseEndMill)
+    s.designation = if is_long_series {
+        "Corner radius 4F D${dl} R${corner_r} long"
+    } else {
+        "Corner radius 4F D${dl} R${corner_r}"
+    }
+    s.standard = "DIN 6527"
+    s.substrate = .Carbide
+    s.coating = .AlTiN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKH
+    s.flutes = 4u8
+    s.diameter_mm = d
+    s.corner_radius_mm = corner_r
+    s.flute_length_mm = loc
+    s.max_depth_mm = loc
+    s.shank_diameter_mm = shank
+    s.overall_length_mm = oal
+    s.stickout_mm = std.f64.min(loc + 10.0, oal - 20.0)
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank, false)
+    s.helix_angle_deg = 38.0
+    s.center_cutting = true
+    s.reach_mult_d = if is_long_series { 4u8 } else { 2u8 }
+    s.max_hardness_hrc = 55u8
+    s.cost_index = factor * 1.15 * carbide_size_base(d)
+    s
+}
+
+/// Builds a DIN 338 jobber twist drill spec (HSS 118°, HSS-Co 135°, or HSS-Co 118°).
+pub fn make_din338_drill(d: f64, is_cobalt: bool, point_angle_deg: f64) -> d2cnc_toolcat.families.ToolSpec {
+    let (oal, flute) = din338_dimensions(d)
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let angle_i = (point_angle_deg + 0.5).floor().to_i64()
+    let mat_slug = if is_cobalt { "hss-co" } else { "hss" }
+    let mat_label = if is_cobalt { "HSS-Co" } else { "HSS" }
+    let id_suffix = if is_cobalt && angle_i == 118 { "-118" } else { "" }
+    let code_suffix = if is_cobalt && angle_i == 118 { " 118" } else { "" }
+    let s = d2cnc_toolcat.families.blank_tool_spec("twist_drill:din338-${mat_slug}${id_suffix}-${dg}", .TwistDrill)
+    s.designation = "DIN338 ${mat_label}${code_suffix} D${dl}"
+    s.standard = "DIN 338"
+    s.substrate = if is_cobalt { .HssCo } else { .Hss }
+    s.coating = if is_cobalt { .Uncoated } else { .Steam }
+    s.material_mask = if is_cobalt {
+        d2cnc_toolcat.families.ISO_MASK_PMKN
+    } else {
+        d2cnc_toolcat.families.ISO_MASK_PKN
+    }
+    s.flutes = 2u8
+    s.diameter_mm = d
+    s.point_angle_deg = point_angle_deg
+    s.helix_angle_deg = 30.0
+    s.flute_length_mm = flute
+    s.max_depth_mm = std.f64.max(flute - d, 0.0)
+    s.shank_diameter_mm = d
+    s.overall_length_mm = oal
+    s.stickout_mm = std.f64.min(flute + 8.0, oal - 16.0)
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(d, false)
+    s.center_cutting = true
+    s.cost_index = hss_drill_cost(d, is_cobalt)
+    s
+}
+
+/// Builds a DIN 1869 Series 1 extra-long straight-shank HSS-Co deep-hole drill spec.
+pub fn make_din1869_deep_drill(d: f64) -> d2cnc_toolcat.families.ToolSpec {
+    let (oal, flute) = din1869_s1_dimensions(d)
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let s = d2cnc_toolcat.families.blank_tool_spec("twist_drill:din1869-s1-hss-co-${dg}", .DeepHoleDrill)
+    s.designation = "DIN1869 S1 HSS-Co D${dl}"
+    s.standard = "DIN 1869"
+    s.substrate = .HssCo
+    s.coating = .Uncoated
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKN
+    s.flutes = 2u8
+    s.diameter_mm = d
+    s.point_angle_deg = 135.0
+    s.helix_angle_deg = 38.0
+    s.flute_length_mm = flute
+    s.max_depth_mm = std.f64.max(flute - d, 0.0)
+    s.shank_diameter_mm = d
+    s.overall_length_mm = oal
+    s.stickout_mm = std.f64.min(flute + 12.0, oal - 25.0)
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(d, false)
+    s.center_cutting = true
+    s.cost_index = 2.6 * hss_drill_cost(d, true)
+    s
+}
+
+/// Builds a DIN 6537 solid-carbide 3xD or 5xD twist drill spec.
+pub fn make_din6537_drill(d: f64, is_5d: bool) -> d2cnc_toolcat.families.ToolSpec {
+    let (oal, flute) = din6537_dimensions(d, is_5d)
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let cls = if is_5d { "5xD" } else { "3xD" }
+    let shank = if d <= 6.0 {
+        6.0
+    } else if d <= 8.0 {
+        8.0
+    } else if d <= 10.0 {
+        10.0
+    } else if d <= 12.0 {
+        12.0
+    } else if d <= 14.0 {
+        14.0
+    } else if d <= 16.0 {
+        16.0
+    } else if d <= 18.0 {
+        18.0
+    } else {
+        20.0
+    }
+    let factor = if is_5d { 1.25 } else { 1.0 }
+    let s = d2cnc_toolcat.families.blank_tool_spec("twist_drill:din6537-${cls}-${dg}", .TwistDrill)
+    s.designation = if is_5d { "DIN6537L SC ${dl}" } else { "DIN6537K SC ${dl}" }
+    s.standard = "DIN 6537"
+    s.substrate = .Carbide
+    s.coating = .TiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKNH
+    s.flutes = 2u8
+    s.diameter_mm = d
+    s.point_angle_deg = 140.0
+    s.helix_angle_deg = 30.0
+    s.flute_length_mm = flute
+    s.max_depth_mm = if is_5d { 5.0 * d } else { 3.0 * d }
+    s.shank_diameter_mm = shank
+    s.overall_length_mm = oal
+    s.stickout_mm = std.f64.min(flute + 10.0, oal - 20.0)
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank, false)
+    s.center_cutting = true
+    s.coolant_through = d >= 6.0 && is_5d
+    s.reach_mult_d = if is_5d { 5u8 } else { 3u8 }
+    s.cost_index = factor * (600.0 + 45.0 * d * d.sqrt())
+    s
+}
+
+/// Builds a 90°/60°/120° solid-carbide chamfer mill spec.
+pub fn make_chamfer_mill(d: f64, angle_deg: f64) -> d2cnc_toolcat.families.ToolSpec {
+    let dl = fmt_dia_label(d)
+    let angle_i = (angle_deg + 0.5).floor().to_i64()
+    let tip = d2cnc_toolcat.families.round_dec(d * 0.1, 1)
+    let oal = if d < 12.0 { 60.0 } else { 75.0 }
+    let loc = d2cnc_toolcat.families.round_dec((d - tip) * 0.5, 2)
+    let s = d2cnc_toolcat.families.blank_tool_spec("chamfer_mill:${dl}-${angle_i}", .ChamferMill)
+    s.designation = "Chamfer mill D${dl} ${angle_i}deg"
+    s.standard = "ISO 1641"
+    s.substrate = .Carbide
+    s.coating = .TiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKN
+    s.flutes = 4u8
+    s.diameter_mm = d
+    s.tip_diameter_mm = tip
+    s.point_angle_deg = angle_deg
+    s.flute_length_mm = loc
+    s.max_depth_mm = loc
+    s.shank_diameter_mm = d
+    s.overall_length_mm = oal
+    s.stickout_mm = oal - 24.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(d, false)
+    s.center_cutting = true
+    s.cost_index = 600.0 + 70.0 * d
+    s
+}
+
+/// Builds an NC carbide spot drill spec.
+pub fn make_spot_drill(d: f64, oal: f64, angle_deg: f64) -> d2cnc_toolcat.families.ToolSpec {
+    let dl = fmt_dia_label(d)
+    let angle_i = (angle_deg + 0.5).floor().to_i64()
+    let s = d2cnc_toolcat.families.blank_tool_spec("spot_drill:${dl}-${angle_i}", .SpotDrill)
+    s.designation = "NC spot drill D${dl} x ${angle_i}deg"
+    s.standard = "DIN 6537"
+    s.substrate = .Carbide
+    s.coating = .TiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKNH
+    s.flutes = 2u8
+    s.diameter_mm = d
+    s.point_angle_deg = angle_deg
+    s.flute_length_mm = 2.0 * d
+    s.max_depth_mm = 2.0 * d
+    s.shank_diameter_mm = d
+    s.overall_length_mm = oal
+    s.stickout_mm = oal - 22.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(d, false)
+    s.center_cutting = true
+    s.cost_index = 400.0 + 60.0 * d
+    s
+}
+
+/// Builds an ISO metric HSS-E machine tap spec.
+pub fn make_metric_tap(
+    nom_d: f64,
+    pitch: f64,
+    is_fine: bool,
+    shank_d: f64,
+    oal: f64,
+    tap_type: d2cnc_toolcat.families.TapType,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let dl = fmt_dia_label(nom_d)
+    let pl = fmt_num_slug(pitch)
+    let thread_label = if is_fine { "M${dl}x${pitch}" } else { "M${dl}" }
+    let thread_slug = if is_fine { "m${dl}x${pl}" } else { "m${dl}" }
+    let std_name = if is_fine && nom_d >= 10.0 {
+        "DIN 374"
+    } else if nom_d <= 10.0 {
+        "DIN 371"
+    } else {
+        "DIN 376"
+    }
+    let (tt_slug, hole_type, coating, mult, drill): (
+        str,
+        d2cnc_toolcat.families.HoleType,
+        d2cnc_toolcat.families.Coating,
+        f64,
+        f64,
+    ) = match tap_type {
+        .SpiralPoint => (
+            "spiral-point",
+            d2cnc_toolcat.families.HoleType.Through,
+            d2cnc_toolcat.families.Coating.TiN,
+            1.0,
+            d2cnc_toolcat.families.round_dec(nom_d - pitch, 2),
+        )
+        .SpiralFlute => (
+            "spiral-flute",
+            d2cnc_toolcat.families.HoleType.Blind,
+            d2cnc_toolcat.families.Coating.TiN,
+            1.05,
+            d2cnc_toolcat.families.round_dec(nom_d - pitch, 2),
+        )
+        _ => (
+            "forming",
+            d2cnc_toolcat.families.HoleType.Through,
+            d2cnc_toolcat.families.Coating.TiCN,
+            1.4,
+            d2cnc_toolcat.families.round_dec(nom_d - 0.45 * pitch, 2),
+        )
+    }
+    let tlen = d2cnc_toolcat.families.round_dec(2.5 * pitch + nom_d * 0.6, 1)
+    let s = d2cnc_toolcat.families.blank_tool_spec("tap:${thread_slug}-${tt_slug}", .Tap)
+    s.designation = "${std_name} ${thread_label} 6H ${tt_slug}"
+    s.standard = std_name
+    s.substrate = .HssCo
+    s.coating = coating
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKN
+    s.flutes = 3u8
+    s.diameter_mm = nom_d
+    s.flute_length_mm = tlen
+    s.max_depth_mm = tlen
+    s.shank_diameter_mm = shank_d
+    s.overall_length_mm = oal
+    s.stickout_mm = oal - 24.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank_d, false)
+    s.tap_type = tap_type
+    s.hole_type = hole_type
+    s.thread_profile = .Metric60
+    s.pitch_mm = pitch
+    s.pitch_min_mm = pitch
+    s.pitch_max_mm = pitch
+    s.tap_drill_mm = drill
+    s.cost_index = (250.0 + 45.0 * nom_d) * mult
+    s
+}
+
+/// Builds a DIN 212 H7 straight-shank reamer spec.
+pub fn make_reamer(d: f64) -> d2cnc_toolcat.families.ToolSpec {
+    let (oal, drill_flute) = din338_dimensions(d)
+    let dg = fmt_dia_slug(d)
+    let dl = fmt_dia_label(d)
+    let flu = d2cnc_toolcat.families.round_dec(drill_flute * 0.4, 0)
+    let s = d2cnc_toolcat.families.blank_tool_spec("reamer:din212-h7-${dg}", .Reamer)
+    s.designation = "DIN212 H7 D${dl}"
+    s.standard = "DIN 212"
+    s.substrate = .HssCo
+    s.coating = .Uncoated
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKN
+    s.flutes = 6u8
+    s.diameter_mm = d
+    s.point_angle_deg = 90.0
+    s.flute_length_mm = flu
+    s.max_depth_mm = flu
+    s.shank_diameter_mm = d
+    s.overall_length_mm = oal
+    s.stickout_mm = oal - 24.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(d, false)
+    s.cost_index = 300.0 + 40.0 * d
+    s
+}
+
+/// Builds an indexable face mill spec (45° approach angle, SE12 inserts).
+pub fn make_face_mill(d: f64, pockets: u8, arbor_bore: f64) -> d2cnc_toolcat.families.ToolSpec {
+    let dl = fmt_dia_label(d)
+    let s = d2cnc_toolcat.families.blank_tool_spec("face_mill:km12-d${dl}", .FaceMill)
+    s.designation = "KM12 face mill 45deg D${dl}"
+    s.standard = "ISO 6462"
+    s.item_kind = .IndexableBody
+    s.substrate = .Indexable
+    s.coating = .PvdTiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_ALL
+    s.shank_type = .ShellArbor
+    s.flutes = pockets
+    s.diameter_mm = d
+    s.corner_radius_mm = 1.2
+    s.flute_length_mm = 6.0
+    s.max_depth_mm = 6.0
+    s.shank_diameter_mm = arbor_bore
+    s.overall_length_mm = 50.0
+    s.stickout_mm = 42.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(arbor_bore, true)
+    s.turning.approach_angle_deg = 45.0
+    s.cost_index = 3000.0 + 60.0 * d
+    s
+}
+
+/// Builds an indexable WCMX U-drill spec.
+pub fn make_u_drill(d: f64, ratio_d: u8) -> d2cnc_toolcat.families.ToolSpec {
+    let dl = fmt_dia_label(d)
+    let shank = if d <= 17.0 {
+        20.0
+    } else if d <= 25.0 {
+        25.0
+    } else {
+        32.0
+    }
+    let max_d = d * ratio_d.to_f64()
+    let oal = max_d + 2.0 * shank + 30.0
+    let s = d2cnc_toolcat.families.blank_tool_spec("u_drill:wc${dl}-${ratio_d}d", .UDrill)
+    s.designation = "U-drill WC${dl}-${ratio_d}D-C${shank}"
+    s.standard = "ISO WCMX"
+    s.item_kind = .IndexableBody
+    s.machine = .Both
+    s.substrate = .Indexable
+    s.coating = .PvdTiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_ALL
+    s.flutes = 2u8
+    s.diameter_mm = d
+    s.corner_radius_mm = 0.8
+    s.point_angle_deg = 179.0
+    s.flute_length_mm = max_d
+    s.max_depth_mm = max_d
+    s.shank_diameter_mm = shank
+    s.overall_length_mm = oal
+    s.stickout_mm = max_d + 16.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank, false)
+    s.center_cutting = true
+    s.coolant_through = true
+    s.reach_mult_d = ratio_d
+    s.cost_index = 2500.0 + 120.0 * d + 400.0 * ratio_d.to_f64()
+    s
+}
+
+/// Builds a single-tooth or full-profile solid-carbide thread mill spec.
+pub fn make_thread_mill(
+    id_slug: str,
+    designation: str,
+    d: f64,
+    cut_len: f64,
+    pitch: f64,
+    p_min: f64,
+    p_max: f64,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let shank = d2cnc_toolcat.families.standard_end_mill_shank_mm(d)
+    let oal = if d < 8.0 { 60.0 } else { 75.0 }
+    let s = d2cnc_toolcat.families.blank_tool_spec("thread_mill:${id_slug}", .ThreadMill)
+    s.designation = designation.clone()
+    s.standard = "ISO 6987"
+    s.substrate = .Carbide
+    s.coating = .TiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMKNH
+    s.flutes = 3u8
+    s.diameter_mm = d
+    s.flute_length_mm = cut_len
+    s.max_depth_mm = cut_len
+    s.shank_diameter_mm = shank
+    s.overall_length_mm = oal
+    s.stickout_mm = oal - 24.0
+    s.holder = d2cnc_toolcat.families.bt40_holder_for_shank(shank, false)
+    s.thread_profile = .Metric60
+    s.pitch_mm = pitch
+    s.pitch_min_mm = p_min
+    s.pitch_max_mm = p_max
+    s.cost_index = 2500.0 + 250.0 * d
+    s
+}
+
+/// Builds an ISO 1832 indexable turning insert spec.
+pub fn make_turning_insert(
+    code: str,
+    shape: d2cnc_toolcat.families.InsertShape,
+    included_angle_deg: f64,
+    clearance_deg: f64,
+    ic_mm: f64,
+    corner_r_mm: f64,
+    approach_angle_deg: f64,
+    material_mask: u8,
+    coating: d2cnc_toolcat.families.Coating,
+    is_internal: bool,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let rs = fmt_num_slug(corner_r_mm)
+    let s = d2cnc_toolcat.families.blank_tool_spec("turning_insert:${code}-r${rs}", .TurningInsert)
+    s.designation = "${code}"
+    s.standard = "ISO 1832"
+    s.item_kind = .Insert
+    s.machine = .Lathe2Axis
+    s.substrate = .Indexable
+    s.coating = coating
+    s.material_mask = material_mask
+    s.shank_type = .InsertSeat
+    s.diameter_mm = ic_mm
+    s.corner_radius_mm = corner_r_mm
+    s.shank_diameter_mm = 25.0
+    s.overall_length_mm = 150.0
+    s.stickout_mm = 40.0
+    s.is_internal = is_internal
+    s.holder = d2cnc_toolcat.families.HolderEnvelope {
+        kind: .LatheSquare25,
+        body_diameter_mm: 25.0,
+        body_length_mm: 150.0,
+        nose_diameter_mm: 25.0,
+        nose_length_mm: 20.0,
+    }
+    s.turning = d2cnc_toolcat.families.TurningGeometry {
+        shape,
+        included_angle_deg,
+        clearance_deg,
+        inscribed_circle_mm: ic_mm,
+        approach_angle_deg,
+        groove_width_mm: 0.0,
+        blade_thickness_mm: 0.0,
+    }
+    s.cost_index = 1700.0 + 100.0 * ic_mm
+    s
+}
+
+/// Builds an ISO 6261 boring bar spec.
+pub fn make_boring_bar(
+    code: str,
+    shank_d: f64,
+    min_bore: f64,
+    bar_shank: d2cnc_toolcat.families.BoringBarShank,
+    corner_r_mm: f64,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let (ratio, sub, cool, mult): (f64, d2cnc_toolcat.families.Substrate, bool, f64) = match bar_shank {
+        .SteelS => (3.0, d2cnc_toolcat.families.Substrate.Steel, false, 1.0)
+        .SteelCoolantA => (3.0, d2cnc_toolcat.families.Substrate.Steel, true, 1.3)
+        .CarbideE => (if shank_d <= 16.0 { 6.0 } else { 5.0 }, d2cnc_toolcat.families.Substrate.Carbide, false, 3.0)
+        .Damped => (10.0, d2cnc_toolcat.families.Substrate.Steel, true, 7.0)
+        .None => (3.0, d2cnc_toolcat.families.Substrate.Steel, false, 1.0)
+    }
+    let overhang = ratio * shank_d
+    let oal = overhang + 4.0 * shank_d
+    let s = d2cnc_toolcat.families.blank_tool_spec("boring_bar:${code}", .BoringBar)
+    s.designation = "${code}"
+    s.standard = "ISO 6261"
+    s.item_kind = .IndexableBody
+    s.machine = .Lathe2Axis
+    s.substrate = sub
+    s.coating = .PvdTiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_ALL
+    s.diameter_mm = shank_d
+    s.corner_radius_mm = corner_r_mm
+    s.flute_length_mm = overhang
+    s.max_depth_mm = overhang
+    s.shank_diameter_mm = shank_d
+    s.overall_length_mm = oal
+    s.stickout_mm = overhang
+    s.is_internal = true
+    s.boring_shank = bar_shank
+    s.min_bore_mm = min_bore
+    s.max_overhang_mm = overhang
+    s.tip_offset_mm = min_bore * 0.5 + 1.0
+    s.coolant_through = cool
+    s.holder = d2cnc_toolcat.families.HolderEnvelope {
+        kind: .LatheBoringSleeve,
+        body_diameter_mm: 40.0,
+        body_length_mm: 80.0,
+        nose_diameter_mm: shank_d,
+        nose_length_mm: 0.0,
+    }
+    s.turning.approach_angle_deg = 95.0
+    s.cost_index = mult * (700.0 + 40.0 * shank_d)
+    s
+}
+
+/// Builds a lathe grooving or parting tool spec.
+pub fn make_grooving_tool(
+    code: str,
+    width_mm: f64,
+    corner_r_mm: f64,
+    max_depth_mm: f64,
+    op: d2cnc_toolcat.families.GrooveOp,
+    min_bore_mm: f64,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let is_parting = op == .PartOff
+    let is_internal = op == .InternalGroove
+    let family = if is_parting {
+        d2cnc_toolcat.families.ToolFamily.PartingTool
+    } else {
+        d2cnc_toolcat.families.ToolFamily.GroovingTool
+    }
+    let blade = d2cnc_toolcat.families.round_dec(0.8 * width_mm, 2)
+    let ws = fmt_num_slug(width_mm)
+    let prefix = if is_parting { "parting_tool" } else { "grooving_tool" }
+    let s = d2cnc_toolcat.families.blank_tool_spec("${prefix}:${code}-w${ws}", family)
+    s.designation = "${code} W${width_mm}"
+    s.standard = "ISO Grooving"
+    s.item_kind = .Insert
+    s.machine = .Lathe2Axis
+    s.substrate = .Indexable
+    s.coating = .PvdTiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_ALL
+    s.diameter_mm = width_mm
+    s.corner_radius_mm = corner_r_mm
+    s.flute_length_mm = max_depth_mm
+    s.max_depth_mm = max_depth_mm
+    s.shank_diameter_mm = if is_internal { 20.0 } else { 25.0 }
+    s.overall_length_mm = 150.0
+    s.stickout_mm = max_depth_mm + 10.0
+    s.is_internal = is_internal
+    s.min_bore_mm = min_bore_mm
+    s.max_overhang_mm = if is_internal { 60.0 } else { max_depth_mm }
+    s.holder = d2cnc_toolcat.families.HolderEnvelope {
+        kind: if is_internal { .LatheBoringSleeve } else { .LathePartingBlock },
+        body_diameter_mm: 25.0,
+        body_length_mm: 120.0,
+        nose_diameter_mm: 25.0,
+        nose_length_mm: 15.0,
+    }
+    s.turning = d2cnc_toolcat.families.TurningGeometry {
+        shape: .None,
+        included_angle_deg: 0.0,
+        clearance_deg: 7.0,
+        inscribed_circle_mm: width_mm,
+        approach_angle_deg: 90.0,
+        groove_width_mm: width_mm,
+        blade_thickness_mm: blade,
+    }
+    s.cost_index = 1800.0 + 250.0 * width_mm + if is_parting { 300.0 } else { 0.0 }
+    s
+}
+
+/// Builds an ISO 6987 lathe threading insert spec.
+pub fn make_threading_insert(
+    code: str,
+    profile: d2cnc_toolcat.families.ThreadProfile,
+    angle_deg: f64,
+    pitch_mm: f64,
+    p_min: f64,
+    p_max: f64,
+    is_internal: bool,
+) -> d2cnc_toolcat.families.ToolSpec {
+    let s = d2cnc_toolcat.families.blank_tool_spec("threading_insert:${code}", .ThreadingInsert)
+    s.designation = "${code}"
+    s.standard = "ISO 6987"
+    s.item_kind = .Insert
+    s.machine = .Lathe2Axis
+    s.substrate = .Indexable
+    s.coating = .PvdTiAlN
+    s.material_mask = d2cnc_toolcat.families.ISO_MASK_PMK
+    s.diameter_mm = 16.0
+    s.shank_diameter_mm = if is_internal { 16.0 } else { 25.0 }
+    s.overall_length_mm = 150.0
+    s.stickout_mm = 40.0
+    s.is_internal = is_internal
+    s.min_bore_mm = if is_internal { 20.0 } else { 0.0 }
+    s.max_overhang_mm = if is_internal { 48.0 } else { 0.0 }
+    s.thread_profile = profile
+    s.pitch_mm = pitch_mm
+    s.pitch_min_mm = p_min
+    s.pitch_max_mm = p_max
+    s.turning.included_angle_deg = angle_deg
+    s.cost_index = 2200.0 + if is_internal { 400.0 } else { 0.0 }
+    s
+}
+
+/// Generates the standard ISO/metric VMC milling, holemaking, and threading tool catalog.
+pub fn standard_vmc_catalog() -> ToolCatalog {
+    let tools: Vec<d2cnc_toolcat.families.ToolSpec> = Vec.with_capacity(480)
+
+    // 1. Standard & relieved long-neck flat end mills (D1..D25).
+    let em_sizes: [f64; 16] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 25.0]
+    let em_flutes: [u8; 3] = [2u8, 3u8, 4u8]
+    for d in em_sizes {
+        for fl in em_flutes {
+            tools.push(make_flat_end_mill(d, fl, .Carbide, false, 0u8))
+            tools.push(make_flat_end_mill(d, fl, .Carbide, true, 0u8))
+        }
+        if d >= 3.0 {
+            tools.push(make_flat_end_mill(d, 4u8, .HssCo, false, 0u8))
+        }
+        if d <= 2.5 {
+            let micro_reaches: [u8; 3] = [3u8, 4u8, 6u8]
+            for nr in micro_reaches {
+                tools.push(make_flat_end_mill(d, 2u8, .Carbide, false, nr))
+            }
+        } else if d <= 12.0 {
+            let mid_reaches: [u8; 5] = [3u8, 4u8, 6u8, 8u8, 10u8]
+            for nr in mid_reaches {
+                tools.push(make_flat_end_mill(d, 2u8, .Carbide, false, nr))
+            }
+        } else {
+            let heavy_reaches: [u8; 2] = [5u8, 8u8]
+            for nr in heavy_reaches {
+                tools.push(make_flat_end_mill(d, 4u8, .Carbide, false, nr))
+            }
+        }
+    }
+
+    // 2. Ball end mills: 11 standard 2D stub (D1..D20) + 16 long-neck 4D/6D (D2..D12) = 27 exact rows.
+    let ball_sizes: [f64; 11] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+    for d in ball_sizes {
+        tools.push(make_ball_end_mill(d, 0u8))
+        if d >= 2.0 && d <= 12.0 {
+            tools.push(make_ball_end_mill(d, 4u8))
+            tools.push(make_ball_end_mill(d, 6u8))
+        }
+    }
+
+    // 3. Bull-nose (corner-radius) end mills (D4..D20, R0.2/R0.5/R1.0/R2.0 where R < D/4).
+    let bull_sizes: [f64; 7] = [4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+    let bull_radii: [f64; 4] = [0.2, 0.5, 1.0, 2.0]
+    for d in bull_sizes {
+        for r in bull_radii {
+            if r < d * 0.25 {
+                tools.push(make_bull_nose_end_mill(d, r, false))
+                tools.push(make_bull_nose_end_mill(d, r, true))
+            }
+        }
+    }
+
+    // 4. Face mills (D50..D125, 45° SE12).
+    tools.push(make_face_mill(50.0, 4u8, 22.0))
+    tools.push(make_face_mill(63.0, 5u8, 22.0))
+    tools.push(make_face_mill(80.0, 6u8, 27.0))
+    tools.push(make_face_mill(100.0, 7u8, 32.0))
+    tools.push(make_face_mill(125.0, 8u8, 40.0))
+
+    // 5. DIN 338 twist drills (key metric diameters + tap drills + D6.3 stainless).
+    let drill_dias: [f64; 34] = [
+        1.0, 1.5, 2.0, 2.5, 3.0, 3.3, 3.5, 4.0, 4.2, 4.5, 5.0, 5.5,
+        6.0, 6.3, 6.5, 6.8, 7.0, 7.5, 8.0, 8.5, 8.8, 9.0, 9.5, 10.0,
+        10.2, 10.5, 11.0, 12.0, 12.5, 14.0, 15.5, 16.0, 17.5, 20.0,
+    ]
+    for d in drill_dias {
+        tools.push(make_din338_drill(d, false, 118.0))
+        tools.push(make_din338_drill(d, true, 135.0))
+        tools.push(make_din338_drill(d, true, 118.0))
+    }
+
+    // 6. DIN 1869 S1 deep-hole parabolic HSS-Co drills (includes D5.8 -> flute 140mm, OAL 205mm).
+    let deep_dias: [f64; 13] = [3.0, 4.0, 5.0, 5.8, 6.0, 6.8, 8.0, 8.5, 10.0, 10.2, 12.0, 14.0, 16.0]
+    for d in deep_dias {
+        tools.push(make_din1869_deep_drill(d))
+    }
+
+    // 7. DIN 6537 solid-carbide 3xD & 5xD drills.
+    let sc_dias: [f64; 11] = [3.0, 4.0, 5.0, 6.0, 6.8, 8.0, 8.5, 10.0, 12.0, 16.0, 20.0]
+    for d in sc_dias {
+        tools.push(make_din6537_drill(d, false))
+        tools.push(make_din6537_drill(d, true))
+    }
+
+    // 8. Indexable U-drills (D13..D40, 2D..5D).
+    let u_dias: [f64; 9] = [14.0, 16.0, 18.0, 20.0, 22.0, 25.0, 28.0, 32.0, 40.0]
+    let u_ratios: [u8; 4] = [2u8, 3u8, 4u8, 5u8]
+    for d in u_dias {
+        for r in u_ratios {
+            tools.push(make_u_drill(d, r))
+        }
+    }
+
+    // 9. NC spot drills (D3..D20, 90°/120°/142°).
+    let spot_dias: [f64; 9] = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+    let spot_oals: [f64; 9] = [50.0, 50.0, 50.0, 50.0, 60.0, 70.0, 75.0, 100.0, 100.0]
+    let spot_angles: [f64; 3] = [90.0, 120.0, 142.0]
+    for i in 0..9 {
+        for ang in spot_angles {
+            tools.push(make_spot_drill(spot_dias[i], spot_oals[i], ang))
+        }
+    }
+
+    // 10. Chamfer mills (D6..D16, 60°/90°/120°).
+    let chamfer_dias: [f64; 5] = [6.0, 8.0, 10.0, 12.0, 16.0]
+    let chamfer_angles: [f64; 3] = [60.0, 90.0, 120.0]
+    for d in chamfer_dias {
+        for ang in chamfer_angles {
+            tools.push(make_chamfer_mill(d, ang))
+        }
+    }
+
+    // 11. ISO metric taps (coarse M3..M20 + common fine M8x1, M10x1.25, M12x1.25, M12x1.5, M16x1.5).
+    let tap_noms: [f64; 10] = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0]
+    let tap_pitches: [f64; 10] = [0.5, 0.7, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 2.0, 2.5]
+    let tap_shanks: [f64; 10] = [3.5, 4.5, 6.0, 6.0, 8.0, 10.0, 9.0, 11.0, 12.0, 16.0]
+    let tap_oals: [f64; 10] = [56.0, 63.0, 70.0, 80.0, 90.0, 100.0, 110.0, 110.0, 110.0, 140.0]
+    let tap_styles: [d2cnc_toolcat.families.TapType; 3] = [.SpiralPoint, .SpiralFlute, .Forming]
+    for i in 0..10 {
+        for tt in tap_styles {
+            tools.push(make_metric_tap(tap_noms[i], tap_pitches[i], false, tap_shanks[i], tap_oals[i], tt))
+        }
+    }
+    tools.push(make_metric_tap(8.0, 1.0, true, 8.0, 90.0, .SpiralPoint))
+    tools.push(make_metric_tap(8.0, 1.0, true, 8.0, 90.0, .SpiralFlute))
+    tools.push(make_metric_tap(10.0, 1.25, true, 10.0, 100.0, .SpiralPoint))
+    tools.push(make_metric_tap(10.0, 1.25, true, 10.0, 100.0, .SpiralFlute))
+    tools.push(make_metric_tap(12.0, 1.25, true, 9.0, 110.0, .SpiralPoint))
+    tools.push(make_metric_tap(12.0, 1.5, true, 9.0, 110.0, .SpiralPoint))
+    tools.push(make_metric_tap(16.0, 1.5, true, 12.0, 110.0, .SpiralPoint))
+
+    // 12. Solid-carbide thread mills (single-tooth + full-profile).
+    tools.push(make_thread_mill("single-3-8", "Thread mill single tooth D3.8", 3.8, 10.0, 0.0, 0.5, 1.0))
+    tools.push(make_thread_mill("single-5-8", "Thread mill single tooth D5.8", 5.8, 15.0, 0.0, 0.75, 1.5))
+    tools.push(make_thread_mill("single-9-6", "Thread mill single tooth D9.6", 9.6, 24.0, 0.0, 1.0, 2.0))
+    tools.push(make_thread_mill("single-12-6", "Thread mill single tooth D12.6", 12.6, 32.0, 0.0, 1.5, 3.0))
+    tools.push(make_thread_mill("full-m6", "Thread mill full profile M6", 4.8, 12.0, 1.0, 1.0, 1.0))
+    tools.push(make_thread_mill("full-m8", "Thread mill full profile M8", 6.0, 16.0, 1.25, 1.25, 1.25))
+    tools.push(make_thread_mill("full-m10", "Thread mill full profile M10", 8.0, 20.0, 1.5, 1.5, 1.5))
+    tools.push(make_thread_mill("full-m12", "Thread mill full profile M12", 9.5, 24.0, 1.75, 1.75, 1.75))
+    tools.push(make_thread_mill("full-m16", "Thread mill full profile M16", 12.0, 32.0, 2.0, 2.0, 2.0))
+
+    // 13. DIN 212 H7 straight-shank reamers.
+    let reamer_dias: [f64; 10] = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0]
+    for d in reamer_dias {
+        tools.push(make_reamer(d))
+    }
+
+    ToolCatalog { schema_version: "tool-catalogue/v1", tools }
+}
+
+/// Generates the standard ISO lathe turning, boring, grooving, parting, and threading catalog.
+pub fn standard_lathe_catalog() -> ToolCatalog {
+    let tools: Vec<d2cnc_toolcat.families.ToolSpec> = Vec.with_capacity(64)
+
+    // 1. Turning inserts (CNMG, DNMG, VNMG, DCMT, CCMT, VBMT, WNMG).
+    let mask_p = d2cnc_toolcat.families.ISO_MASK_P
+    let mask_pmk = d2cnc_toolcat.families.ISO_MASK_PMK
+    let mask_n = d2cnc_toolcat.families.ISO_MASK_N
+
+    tools.push(make_turning_insert("CNMG120404-P", .C, 80.0, 0.0, 12.7, 0.4, 95.0, mask_p, .CvdTiCnAl2O3, false))
+    tools.push(make_turning_insert("CNMG120408-P", .C, 80.0, 0.0, 12.7, 0.8, 95.0, mask_pmk, .CvdTiCnAl2O3, false))
+    tools.push(make_turning_insert("CNMG120412-P", .C, 80.0, 0.0, 12.7, 1.2, 95.0, mask_p, .CvdAl2O3, false))
+    tools.push(make_turning_insert("CNMG090404-P", .C, 80.0, 0.0, 9.525, 0.4, 95.0, mask_pmk, .CvdTiCnAl2O3, false))
+    tools.push(make_turning_insert("CNMG090408-P", .C, 80.0, 0.0, 9.525, 0.8, 95.0, mask_pmk, .CvdTiCnAl2O3, false))
+
+    tools.push(make_turning_insert("DNMG150404-P", .D, 55.0, 0.0, 12.7, 0.4, 93.0, mask_pmk, .CvdTiCnAl2O3, false))
+    tools.push(make_turning_insert("DNMG150408-P", .D, 55.0, 0.0, 12.7, 0.8, 93.0, mask_pmk, .CvdTiCnAl2O3, false))
+
+    tools.push(make_turning_insert("VNMG160404-P", .V, 35.0, 0.0, 9.525, 0.4, 93.0, mask_pmk, .PvdTiAlN, false))
+    tools.push(make_turning_insert("VNMG160408-P", .V, 35.0, 0.0, 9.525, 0.8, 93.0, mask_pmk, .PvdTiAlN, false))
+    tools.push(make_turning_insert("VBMT160402-P", .V, 35.0, 5.0, 9.525, 0.2, 93.0, mask_pmk, .PvdTiAlN, false))
+
+    tools.push(make_turning_insert("DCMT070204-P", .D, 55.0, 7.0, 6.35, 0.4, 93.0, mask_pmk, .PvdTiAlN, true))
+    tools.push(make_turning_insert("DCMT11T304-P", .D, 55.0, 7.0, 9.525, 0.4, 93.0, mask_pmk, .PvdTiAlN, true))
+    tools.push(make_turning_insert("DCMT11T308-P", .D, 55.0, 7.0, 9.525, 0.8, 93.0, mask_pmk, .PvdTiAlN, true))
+    tools.push(make_turning_insert("DCGT11T304-N", .D, 55.0, 7.0, 9.525, 0.4, 93.0, mask_n, .Uncoated, true))
+    tools.push(make_turning_insert("CCMT060204-P", .C, 80.0, 7.0, 6.35, 0.4, 95.0, mask_pmk, .PvdTiAlN, true))
+    tools.push(make_turning_insert("CCGT09T304-N", .C, 80.0, 7.0, 9.525, 0.4, 95.0, mask_n, .Uncoated, true))
+    tools.push(make_turning_insert("WNMG080408-P", .W, 80.0, 0.0, 12.7, 0.8, 95.0, mask_pmk, .CvdTiCnAl2O3, false))
+
+    // 2. ISO 6261 boring bars (S steel 3D, A steel coolant 3D, E carbide 5-6D, damped 10D).
+    tools.push(make_boring_bar("S10-SDUCR07", 10.0, 13.0, .SteelS, 0.4))
+    tools.push(make_boring_bar("E10-SDUCR07", 10.0, 13.0, .CarbideE, 0.4))
+    tools.push(make_boring_bar("S12-SDUCR07", 12.0, 16.0, .SteelS, 0.4))
+    tools.push(make_boring_bar("E12-SDUCR07", 12.0, 16.0, .CarbideE, 0.4))
+    tools.push(make_boring_bar("D12-SDUCR07", 12.0, 16.0, .Damped, 0.4))
+    tools.push(make_boring_bar("S16-SDUCR11", 16.0, 20.0, .SteelS, 0.4))
+    tools.push(make_boring_bar("A16-SDUCR11", 16.0, 20.0, .SteelCoolantA, 0.4))
+    tools.push(make_boring_bar("E16-SDUCR11", 16.0, 20.0, .CarbideE, 0.4))
+    tools.push(make_boring_bar("S20-SDUCR11", 20.0, 25.0, .SteelS, 0.4))
+    tools.push(make_boring_bar("E20-SDUCR11", 20.0, 25.0, .CarbideE, 0.4))
+    tools.push(make_boring_bar("D20-SDUCR11", 20.0, 25.0, .Damped, 0.4))
+    tools.push(make_boring_bar("S25-SCLCR12", 25.0, 32.0, .SteelS, 0.4))
+    tools.push(make_boring_bar("E25-SCLCR12", 25.0, 32.0, .CarbideE, 0.4))
+
+    // 3. Grooving & parting tools.
+    tools.push(make_grooving_tool("MGMN150", 1.5, 0.1, 10.0, .ExternalGroove, 0.0))
+    tools.push(make_grooving_tool("MGMN200", 2.0, 0.2, 14.0, .ExternalGroove, 0.0))
+    tools.push(make_grooving_tool("MGMN300", 3.0, 0.2, 20.0, .ExternalGroove, 0.0))
+    tools.push(make_grooving_tool("MGMN400", 4.0, 0.4, 22.0, .ExternalGroove, 0.0))
+    tools.push(make_grooving_tool("TTIR12-3C", 3.0, 0.2, 4.0, .InternalGroove, 14.0))
+    tools.push(make_grooving_tool("TTIR20-3C", 3.0, 0.2, 6.0, .InternalGroove, 25.0))
+    tools.push(make_grooving_tool("N151-200", 2.0, 0.2, 20.0, .PartOff, 0.0))
+    tools.push(make_grooving_tool("TDC3-PART", 3.0, 0.2, 26.0, .PartOff, 0.0))
+    tools.push(make_grooving_tool("N151-400", 4.0, 0.4, 32.0, .PartOff, 0.0))
+
+    // 4. Threading inserts (external & internal).
+    tools.push(make_threading_insert("16ER-AG60", .Metric60, 60.0, 0.0, 0.5, 3.0, false))
+    tools.push(make_threading_insert("16ER-1.5ISO", .Metric60, 60.0, 1.5, 1.5, 1.5, false))
+    tools.push(make_threading_insert("16ER-2.0ISO", .Metric60, 60.0, 2.0, 2.0, 2.0, false))
+    tools.push(make_threading_insert("16ER-G55", .Bsp55, 55.0, 1.814, 1.814, 1.814, false))
+    tools.push(make_threading_insert("16IR-AG60", .Metric60, 60.0, 0.0, 0.5, 3.0, true))
+    tools.push(make_threading_insert("16IR-1.5ISO", .Metric60, 60.0, 1.5, 1.5, 1.5, true))
+
+    ToolCatalog { schema_version: "tool-catalogue/v1", tools }
+}
+
+/// Generates the full combined VMC + lathe ISO/metric standard tool catalog.
+pub fn standard_catalog() -> ToolCatalog {
+    let vmc = standard_vmc_catalog()
+    let lathe = standard_lathe_catalog()
+    let tools: Vec<d2cnc_toolcat.families.ToolSpec> = Vec.with_capacity(vmc.tools.len() + lathe.tools.len())
+    for t in vmc.tools {
+        tools.push(t.clone())
+    }
+    for t in lathe.tools {
+        tools.push(t.clone())
+    }
+    ToolCatalog { schema_version: "tool-catalogue/v1", tools }
+}

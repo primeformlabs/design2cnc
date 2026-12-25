@@ -1,0 +1,575 @@
+/// Linear B-Rep safety tokens, topological/geometric validation, missing UV pcurve reconstruction,
+/// and planar face loop orientation repair.
+namespace d2cnc_brep_core.validate
+
+/// Maximum allowable 3D-to-UV trim gap tolerance (mm).
+pub const MAX_FIT_TOLERANCE_MM: f64 = 1.0
+
+/// Maximum allowable number of shells in a validated body.
+pub const MAX_SHELLS: u32 = 10_000u32
+
+/// Linear unvalidated B-Rep token; must be consumed by `validate_brep` (or explicitly extracted).
+pub linear struct UncheckedBrep {
+    pub snap: d2cnc_brep_core.topo.BrepSnapshot
+}
+
+/// Validated B-Rep token minted only after passing `validate_brep`.
+@derive(Eq, Show)
+pub struct ValidatedBrep {
+    pub snap: d2cnc_brep_core.topo.BrepSnapshot
+    pub level: d2cnc_brep_core.error.CheckLevel
+    pub max_trim_gap_mm: f64
+    pub is_manifold_closed: bool
+}
+
+/// Wraps a `BrepSnapshot` into a linear `UncheckedBrep` token requiring validation.
+pub fn UncheckedBrep.from_snapshot(move snap: d2cnc_brep_core.topo.BrepSnapshot) -> UncheckedBrep {
+    UncheckedBrep { snap }
+}
+
+/// Explicit escape hatch consuming an `UncheckedBrep` into its raw `BrepSnapshot` for repair.
+pub fn UncheckedBrep.into_snapshot(move raw: UncheckedBrep) -> d2cnc_brep_core.topo.BrepSnapshot {
+    let UncheckedBrep { snap } = raw
+    snap
+}
+
+priv fn check_bounds(snap: d2cnc_brep_core.topo.BrepSnapshot) -> Result<(), d2cnc_brep_core.error.CheckFailure> {
+    let nv = snap.vertex_count()
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+    let nl = snap.loops.len()
+    let neu = snap.edge_uses.len()
+    let nc3 = snap.curves3.len()
+    let nc2 = snap.curves2.len()
+    let ns = snap.surfaces.len()
+
+    if nf == 0 || snap.shells.is_empty() {
+        return .Err(.EmptyBody)
+    }
+    if snap.shells.len() > MAX_SHELLS.to_u64() {
+        return .Err(.BudgetExceeded { msg: "shell count exceeds MAX_SHELLS" })
+    }
+
+    for i in 0..snap.shells.len() {
+        let sh = snap.shells[i]
+        let f0 = sh.face_start.to_u64()
+        let fc = sh.face_count.to_u64()
+        if f0 > nf || fc > nf - f0 {
+            return .Err(.DanglingIndex { msg: "shell face range out of bounds" })
+        }
+    }
+
+    for i in 0..ne {
+        let .Some(e) = snap.get_edge(i) else {
+            return .Err(.DanglingIndex { msg: "edge index out of bounds" })
+        }
+        if e.v_start.to_u64() >= nv || e.v_end.to_u64() >= nv {
+            return .Err(.DanglingIndex { msg: "edge vertex index out of bounds" })
+        }
+        if e.curve3_id.to_u64() >= nc3 {
+            return .Err(.DanglingIndex { msg: "edge curve3_id out of bounds" })
+        }
+    }
+
+    for i in 0..nf {
+        let .Some(f) = snap.get_face(i) else {
+            return .Err(.DanglingIndex { msg: "face index out of bounds" })
+        }
+        if f.surf_id.to_u64() >= ns {
+            return .Err(.DanglingIndex { msg: "face surf_id out of bounds" })
+        }
+        if f.has_nurbs_fallback && f.nurbs_fallback_id.to_u64() >= ns {
+            return .Err(.DanglingIndex { msg: "face nurbs_fallback_id out of bounds" })
+        }
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        if lc == 0 || l0 > nl || lc > nl - l0 {
+            return .Err(.DanglingIndex { msg: "face loop range out of bounds" })
+        }
+        if f.outer_loop.to_u64() < l0 || f.outer_loop.to_u64() >= l0 + lc {
+            return .Err(.DanglingIndex { msg: "face outer_loop outside loop range" })
+        }
+    }
+
+    for i in 0..nl {
+        let lp = snap.loops[i]
+        if lp.face_id.to_u64() >= nf {
+            return .Err(.DanglingIndex { msg: "loop face_id out of bounds" })
+        }
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        if uc == 0 || u0 > neu || uc > neu - u0 {
+            return .Err(.DanglingIndex { msg: "loop edge_use range out of bounds" })
+        }
+    }
+
+    for i in 0..neu {
+        let eu = snap.edge_uses[i]
+        if eu.edge_id.to_u64() >= ne {
+            return .Err(.DanglingIndex { msg: "edge_use edge_id out of bounds" })
+        }
+        if eu.face_id.to_u64() >= nf {
+            return .Err(.DanglingIndex { msg: "edge_use face_id out of bounds" })
+        }
+        if eu.has_pcurve && eu.pcurve_id.to_u64() >= nc2 {
+            return .Err(.DanglingIndex { msg: "edge_use pcurve_id out of bounds" })
+        }
+    }
+
+    .Ok(())
+}
+
+/// Checks loop vertex chaining: each consecutive oriented edge use meets at the same vertex.
+priv fn check_loop_chaining(snap: d2cnc_brep_core.topo.BrepSnapshot) -> Result<(), d2cnc_brep_core.error.CheckFailure> {
+    for li in 0..snap.loops.len() {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        if uc == 0 {
+            return .Err(.OpenLoop { loop_idx: li.to_u32() })
+        }
+        let first_eu = snap.edge_uses[u0]
+        let .Some(first_e) = snap.get_edge(first_eu.edge_id.to_u64()) else {
+            return .Err(.DanglingIndex { msg: "loop first edge out of bounds" })
+        }
+        let first_start = if first_eu.forward { first_e.v_start } else { first_e.v_end }
+        let prev_end = if first_eu.forward { first_e.v_end } else { first_e.v_start }
+
+        for k in 1..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(e) = snap.get_edge(eu.edge_id.to_u64()) else {
+                return .Err(.DanglingIndex { msg: "loop edge out of bounds" })
+            }
+            let cur_start = if eu.forward { e.v_start } else { e.v_end }
+            let cur_end = if eu.forward { e.v_end } else { e.v_start }
+            if cur_start != prev_end {
+                return .Err(.OpenLoop { loop_idx: li.to_u32() })
+            }
+            prev_end = cur_end
+        }
+        if prev_end != first_start {
+            return .Err(.OpenLoop { loop_idx: li.to_u32() })
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether closed shells form a manifold solid: every non-degenerated edge in closed shells
+/// has exactly 2 edge uses with opposite senses relative to their faces' orientations.
+pub fn is_manifold_solid(snap: d2cnc_brep_core.topo.BrepSnapshot) -> Result<bool, d2cnc_brep_core.error.CheckFailure> {
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+    if nf == 0 || snap.shells.is_empty() {
+        return .Err(.EmptyBody)
+    }
+
+    let face_in_closed: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { face_in_closed.push(false) }
+
+    let has_closed = false
+    for si in 0..snap.shells.len() {
+        let sh = snap.shells[si]
+        if sh.is_closed {
+            has_closed = true
+            let f0 = sh.face_start.to_u64()
+            let fc = sh.face_count.to_u64()
+            for fi in f0..(f0 + fc) {
+                if fi < nf {
+                    face_in_closed[fi] = true
+                }
+            }
+        }
+    }
+
+    let counts: Vec<u32> = Vec.with_capacity(ne)
+    let fwd_counts: Vec<u32> = Vec.with_capacity(ne)
+    let rev_counts: Vec<u32> = Vec.with_capacity(ne)
+    for _ in 0..ne {
+        counts.push(0u32)
+        fwd_counts.push(0u32)
+        rev_counts.push(0u32)
+    }
+
+    for ui in 0..snap.edge_uses.len() {
+        let eu = snap.edge_uses[ui]
+        let ei = eu.edge_id.to_u64()
+        let fi = eu.face_id.to_u64()
+        if ei >= ne || fi >= nf {
+            return .Err(.DanglingIndex { msg: "edge_use index out of bounds in is_manifold_solid" })
+        }
+        let .Some(e) = snap.get_edge(ei) else {
+            return .Err(.DanglingIndex { msg: "edge out of bounds in is_manifold_solid" })
+        }
+        if e.degenerated {
+            continue
+        }
+        let .Some(f) = snap.get_face(fi) else {
+            return .Err(.DanglingIndex { msg: "face out of bounds in is_manifold_solid" })
+        }
+        if has_closed && !face_in_closed[fi] {
+            continue
+        }
+        counts[ei] += 1u32
+        let face_ori = d2cnc_brep_core.topo.Orientation.from_bool(f.forward)
+        let use_ori = d2cnc_brep_core.topo.Orientation.from_bool(eu.forward)
+        let eff = d2cnc_brep_core.topo.Orientation.compose(face_ori, use_ori)
+        if eff.is_forward() {
+            fwd_counts[ei] += 1u32
+        } else {
+            rev_counts[ei] += 1u32
+        }
+    }
+
+    for ei in 0..ne {
+        let .Some(e) = snap.get_edge(ei) else {
+            return .Err(.DanglingIndex { msg: "edge out of bounds" })
+        }
+        if e.degenerated {
+            continue
+        }
+        let c = counts[ei]
+        if has_closed {
+            if c == 0u32 {
+                continue
+            }
+            if c != 2u32 {
+                return .Err(.NonManifoldEdge { edge_idx: ei.to_u32(), use_count: c })
+            }
+            if fwd_counts[ei] != 1u32 || rev_counts[ei] != 1u32 {
+                return .Err(.OppositeSenseViolation { edge_idx: ei.to_u32() })
+            }
+        } else {
+            if c > 2u32 {
+                return .Err(.NonManifoldEdge { edge_idx: ei.to_u32(), use_count: c })
+            }
+        }
+    }
+
+    .Ok(has_closed)
+}
+
+priv fn fit_uv_pcurve(
+    uv_pts: [d2cnc_brep_core.geom.Pt2],
+) -> d2cnc_brep_core.curves_surfs.Curve2Geom {
+    let n = uv_pts.len()
+    let p0 = uv_pts[0]
+    let p1 = uv_pts[n - 1]
+    let denom = (n - 1).to_f64()
+    // Require parametric linearity (not merely collinearity!) so non-uniformly parameterized
+    // iso-curves on NURBS/Extrusion/Revolution surfaces do not suffer huge chord-parameter drift.
+    let is_line = for i in 1..(n - 1) {
+        let expected = d2cnc_brep_core.geom.Pt2.lerp(p0, p1, i.to_f64() / denom)
+        if uv_pts[i].distance(expected) > 1e-9 {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_line {
+        return .Line2 { origin: p0, dir: p1.sub_pt(p0) }
+    }
+    // Degree-1 clamped uniform B-spline interpolating all unwrapped UV samples.
+    let knots: Vec<f64> = Vec.with_capacity(n + 2)
+    knots.push(0.0)
+    for i in 0..n {
+        knots.push(i.to_f64() / denom)
+    }
+    knots.push(1.0)
+    let poles: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for p in uv_pts { poles.push(p) }
+    .Nurbs2 {
+        degree: 1u8,
+        rational: false,
+        knots,
+        weights: [],
+        poles,
+    }
+}
+
+/// Reconstructs missing 2D UV pcurves (`has_pcurve == false`) by sampling each 3D edge curve,
+/// projecting onto the face surface via `inverse_surface_uv`, unwrapping periodic seams, and
+/// storing a `Line2` (when straight in UV) or clamped `Nurbs2` pcurve.
+pub fn reconstruct_missing_uv_pcurves(
+    move raw: UncheckedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let snap = UncheckedBrep.into_snapshot(move raw)
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+    let nc3 = snap.curves3.len()
+    let ns = snap.surfaces.len()
+
+    let sample_steps: u64 = 16
+    for ui in 0..snap.edge_uses.len() {
+        let eu = snap.edge_uses[ui]
+        if eu.has_pcurve {
+            continue
+        }
+        fuel.consume(1, "reconstruct_missing_uv_pcurves")?
+
+        let ei = eu.edge_id.to_u64()
+        let fi = eu.face_id.to_u64()
+        if ei >= ne || fi >= nf {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "edge_use out of bounds during pcurve rebuild" }))
+        }
+        let .Some(e) = snap.get_edge(ei) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "edge out of bounds" }))
+        }
+        let .Some(f) = snap.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "face out of bounds" }))
+        }
+        if e.curve3_id.to_u64() >= nc3 || f.surf_id.to_u64() >= ns {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "curve3 or surf out of bounds" }))
+        }
+
+        let curve3 = d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[e.curve3_id.to_u64()])
+        let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
+        let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+        let eff_steps: u64 = match surf {
+            .NurbsSurf { .. } => 24
+            .Extrusion { .. } => 24
+            .Revolution { .. } => 24
+            _ => sample_steps
+        }
+
+        let uv_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(eff_steps + 1)
+        for s in 0..=eff_steps {
+            let alpha = s.to_f64() / eff_steps.to_f64()
+            let t = e.t_min + (e.t_max - e.t_min) * alpha
+            let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve3, t)?
+            let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), p3)?
+            if s > 0 {
+                let prev = uv_pts[s - 1]
+                if u_per {
+                    while uv.x - prev.x > std.f64.PI { uv.x -= std.f64.TAU }
+                    while uv.x - prev.x < -std.f64.PI { uv.x += std.f64.TAU }
+                }
+                if v_per {
+                    while uv.y - prev.y > std.f64.PI { uv.y -= std.f64.TAU }
+                    while uv.y - prev.y < -std.f64.PI { uv.y += std.f64.TAU }
+                }
+            }
+            uv_pts.push(uv)
+        }
+
+        let pc = fit_uv_pcurve(uv_pts.view_of())
+        let pc_id = snap.curves2.len().to_u32()
+        snap.curves2.push(pc)
+        snap.edge_uses[ui] = d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: eu.edge_id,
+            face_id: eu.face_id,
+            has_pcurve: true,
+            pcurve_id: pc_id,
+            p_t_min: 0.0,
+            p_t_max: 1.0,
+            forward: eu.forward,
+        }
+    }
+
+    .Ok(UncheckedBrep { snap })
+}
+
+priv fn planar_loop_signed_area_2d(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    lp: d2cnc_brep_core.topo.LoopEntry,
+) -> Result<f64, d2cnc_brep_core.error.CadError> {
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc < 2 {
+        return .Ok(0.0)
+    }
+    let origin = d2cnc_brep_core.geom.Pt2.origin()
+    let area2: f64 = 0.0
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(e) = snap.get_edge(eu.edge_id.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "edge out of bounds in area check" }))
+        }
+        let va = if eu.forward { e.v_start } else { e.v_end }
+        let vb = if eu.forward { e.v_end } else { e.v_start }
+        let .Some(pa3) = snap.vertex_pt3(va.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "vertex out of bounds in area check" }))
+        }
+        let .Some(pb3) = snap.vertex_pt3(vb.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "vertex out of bounds in area check" }))
+        }
+        let la = frame.to_local_point(pa3)
+        let lb = frame.to_local_point(pb3)
+        let pa = d2cnc_brep_core.geom.Pt2.new(la.x, la.y)
+        let pb = d2cnc_brep_core.geom.Pt2.new(lb.x, lb.y)
+        // Exact adaptive-precision signed triangle area sum via Shewchuk orient2d.
+        area2 += d2cnc_brep_core.robust_pred.orient2d(origin, pa, pb)
+    }
+    .Ok(0.5 * area2)
+}
+
+/// Repairs loop winding on a planar face so outer loops are CCW (`area > 0`) and inner hole loops
+/// are CW (`area < 0`) in the plane's UV frame using adaptive-precision `orient2d`.
+pub fn fix_planar_face_orientation(
+    move raw: UncheckedBrep,
+    face_idx: u32,
+) -> Result<UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let snap = UncheckedBrep.into_snapshot(move raw)
+    let fi = face_idx.to_u64()
+    let .Some(f) = snap.get_face(fi) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "face_idx out of bounds" }))
+    }
+    if f.surf_id.to_u64() >= snap.surfaces.len() {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "face surf_id out of bounds" }))
+    }
+    let frame = match snap.surfaces[f.surf_id.to_u64()] {
+        .Plane { frame } => frame
+        _ => {
+            return .Err(.UnsupportedFeature("fix_planar_face_orientation requires a Plane face"))
+        }
+    }
+
+    let l0 = f.loop_start.to_u64()
+    let lc = f.loop_count.to_u64()
+    if l0 > snap.loops.len() || lc > snap.loops.len() - l0 {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "face loop range out of bounds" }))
+    }
+
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        if u0 > snap.edge_uses.len() || uc > snap.edge_uses.len() - u0 {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "loop edge_use range out of bounds" }))
+        }
+        let area = planar_loop_signed_area_2d(snap, frame, lp)?
+        let needs_flip = if lp.is_outer {
+            area < 0.0
+        } else {
+            area > 0.0
+        }
+        if needs_flip && uc > 0 {
+            // Reverse edge-use order in place and invert each use's forward flag.
+            let lo: u64 = 0
+            let hi = uc - 1
+            while lo < hi {
+                let a = snap.edge_uses[u0 + lo]
+                let b = snap.edge_uses[u0 + hi]
+                snap.edge_uses[u0 + lo] = d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: b.edge_id,
+                    face_id: b.face_id,
+                    has_pcurve: b.has_pcurve,
+                    pcurve_id: b.pcurve_id,
+                    p_t_min: b.p_t_min,
+                    p_t_max: b.p_t_max,
+                    forward: !b.forward,
+                }
+                snap.edge_uses[u0 + hi] = d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: a.edge_id,
+                    face_id: a.face_id,
+                    has_pcurve: a.has_pcurve,
+                    pcurve_id: a.pcurve_id,
+                    p_t_min: a.p_t_min,
+                    p_t_max: a.p_t_max,
+                    forward: !a.forward,
+                }
+                lo += 1
+                hi -= 1
+            }
+            if lo == hi {
+                let mid = snap.edge_uses[u0 + lo]
+                snap.edge_uses[u0 + lo] = d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: mid.edge_id,
+                    face_id: mid.face_id,
+                    has_pcurve: mid.has_pcurve,
+                    pcurve_id: mid.pcurve_id,
+                    p_t_min: mid.p_t_min,
+                    p_t_max: mid.p_t_max,
+                    forward: !mid.forward,
+                }
+            }
+        }
+    }
+
+    .Ok(UncheckedBrep { snap })
+}
+
+/// Validates an `UncheckedBrep` linear token and mints `ValidatedBrep` on success.
+/// Returns `(raw, failure)` on failure so the caller retains ownership for repair/reporting.
+pub fn validate_brep(
+    move raw: UncheckedBrep,
+    level: d2cnc_brep_core.error.CheckLevel,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<ValidatedBrep, (UncheckedBrep, d2cnc_brep_core.error.CheckFailure)> {
+    let UncheckedBrep { snap } = raw
+
+    if check_bounds(snap) is .Err(fail_b) {
+        return .Err((UncheckedBrep { snap }, fail_b))
+    }
+
+    if check_loop_chaining(snap) is .Err(fail_l) {
+        return .Err((UncheckedBrep { snap }, fail_l))
+    }
+
+    let is_closed = match is_manifold_solid(snap) {
+        .Ok(c) => c
+        .Err(fail_m) => {
+            return .Err((UncheckedBrep { snap }, fail_m))
+        }
+    }
+
+    let max_gap: f64 = 0.0
+    if level is .Full {
+        let stations: u64 = 8
+        for ui in 0..snap.edge_uses.len() {
+            if fuel.consume(1, "validate_brep_trim_gap") is .Err(_) {
+                return .Err((UncheckedBrep { snap }, .BudgetExceeded { msg: "fuel exhausted during trim-gap check" }))
+            }
+            let eu = snap.edge_uses[ui]
+            let .Some(e) = snap.get_edge(eu.edge_id.to_u64()) else {
+                return .Err((UncheckedBrep { snap }, .DanglingIndex { msg: "edge out of bounds" }))
+            }
+            if e.degenerated {
+                continue
+            }
+            if !eu.has_pcurve {
+                return .Err((UncheckedBrep { snap }, .DanglingIndex { msg: "missing UV pcurve in Full check" }))
+            }
+            let .Some(f) = snap.get_face(eu.face_id.to_u64()) else {
+                return .Err((UncheckedBrep { snap }, .DanglingIndex { msg: "face out of bounds" }))
+            }
+            let curve3 = snap.curves3[e.curve3_id.to_u64()]
+            let curve2 = snap.curves2[eu.pcurve_id.to_u64()]
+            let surf = snap.surfaces[f.surf_id.to_u64()]
+            let tol_limit = std.f64.max(e.tol_mm, MAX_FIT_TOLERANCE_MM)
+
+            for s in 0..=stations {
+                let alpha = s.to_f64() / stations.to_f64()
+                let t3 = e.t_min + (e.t_max - e.t_min) * alpha
+                let t2 = eu.p_t_min + (eu.p_t_max - eu.p_t_min) * alpha
+                let p3_res = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve3, t3)
+                let .Ok(p3) = p3_res else {
+                    return .Err((UncheckedBrep { snap }, .TrimGapExceeded { edge_idx: eu.edge_id, gap_mm: std.f64.INFINITY }))
+                }
+                let uv_res = d2cnc_brep_core.curves_surfs.eval_curve2_point(curve2, t2)
+                let .Ok(uv) = uv_res else {
+                    return .Err((UncheckedBrep { snap }, .TrimGapExceeded { edge_idx: eu.edge_id, gap_mm: std.f64.INFINITY }))
+                }
+                let ps_res = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, snap.curves3.view_of())
+                let .Ok(ps) = ps_res else {
+                    return .Err((UncheckedBrep { snap }, .TrimGapExceeded { edge_idx: eu.edge_id, gap_mm: std.f64.INFINITY }))
+                }
+                let gap = p3.distance(ps)
+                if !gap.is_finite() || gap > tol_limit {
+                    return .Err((UncheckedBrep { snap }, .TrimGapExceeded { edge_idx: eu.edge_id, gap_mm: gap }))
+                }
+                if gap > max_gap {
+                    max_gap = gap
+                }
+            }
+        }
+    }
+
+    .Ok(ValidatedBrep {
+        snap,
+        level,
+        max_trim_gap_mm: max_gap,
+        is_manifold_closed: is_closed,
+    })
+}

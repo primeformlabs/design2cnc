@@ -1,0 +1,1258 @@
+/// Pure-Blood multi-section lofts (`make_thru_sections` — `BRepOffsetAPI_ThruSections`),
+/// exact analytical helical spines, and rail / helical pipe sweeps (`make_pipe_shell` /
+/// `make_helical_thread_sweep` — `BRepOffsetAPI_MakePipeShell` with `SetModeBinormal` and
+/// rotation-minimizing Bishop frames).
+namespace d2cnc_brep_core.sweep
+
+/// Moving-frame orientation law along a pipe sweep spine.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SweepFrameMode {
+    /// Rotation-minimizing Bishop frame (Wang et al. 2008 double reflection).
+    CorrectedFrenet
+    /// Fixed binormal reference direction (`SetModeBinormal`): zero twist about the reference axis.
+    FixedBinormal(d2cnc_brep_core.geom.Vec3)
+}
+
+/// Exact analytical circular helix specification expressed in `frame`.
+/// Intentionally omits `Copy` because `Frame3` exceeds 64 bytes.
+@derive(Default, Eq, Show, std.Json)
+pub struct HelixSpec {
+    pub frame: d2cnc_brep_core.geom.Frame3 = d2cnc_brep_core.geom.Frame3 {}
+    pub radius: f64 = 1.0
+    pub pitch_mm: f64 = 1.0
+    pub turns: f64 = 1.0
+    pub right_handed: bool = true
+}
+
+/// Options controlling `make_pipe_shell`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PipeShellOptions {
+    pub frame_mode: SweepFrameMode
+    pub make_solid: bool
+    pub tol_mm: f64
+    pub max_angle_step_rad: f64
+}
+
+/// Default closed-solid pipe shell options using rotation-minimizing Bishop framing.
+pub fn PipeShellOptions.default_solid() -> PipeShellOptions {
+    PipeShellOptions {
+        frame_mode: .CorrectedFrenet,
+        make_solid: true,
+        tol_mm: 1e-4,
+        max_angle_step_rad: std.f64.PI / 12.0,
+    }
+}
+
+/// Options controlling `make_thru_sections`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ThruSectionsOptions {
+    pub is_solid: bool = true
+    pub is_ruled: bool = true
+    pub tol_mm: f64 = 1e-7
+}
+
+/// Closed-solid ruled loft options (`is_solid = true, is_ruled = true, tol_mm = 1e-7`).
+pub fn ThruSectionsOptions.ruled_solid() -> ThruSectionsOptions {
+    ThruSectionsOptions { is_solid: true, is_ruled: true, tol_mm: 1e-7 }
+}
+
+/// Closed-solid smooth B-spline loft options (`is_solid = true, is_ruled = false, tol_mm = 1e-7`).
+pub fn ThruSectionsOptions.smooth_solid() -> ThruSectionsOptions {
+    ThruSectionsOptions { is_solid: true, is_ruled: false, tol_mm: 1e-7 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal B-spline Basis & Global Interpolation (Piegl & Tiller A2.1, A2.2, A9.1)
+// ---------------------------------------------------------------------------
+
+priv fn find_knot_span(n_poles: u64, degree: u64, knots: [f64], u: f64) -> u64 {
+    let n = n_poles - 1
+    if u >= knots[n + 1] {
+        return n
+    }
+    if u <= knots[degree] {
+        return degree
+    }
+    let low = degree
+    let high = n + 1
+    let mid = (low + high) / 2
+    while u < knots[mid] || u >= knots[mid + 1] {
+        if u < knots[mid] {
+            high = mid
+        } else {
+            low = mid
+        }
+        let next_mid = (low + high) / 2
+        if next_mid == mid {
+            break
+        }
+        mid = next_mid
+    }
+    mid
+}
+
+priv fn cox_de_boor_basis(span: u64, u: f64, degree: u64, knots: [f64]) -> Vec<f64> {
+    let len = degree + 1
+    let basis: Vec<f64> = Vec.with_capacity(len)
+    let left: Vec<f64> = Vec.with_capacity(len)
+    let right: Vec<f64> = Vec.with_capacity(len)
+    for _ in 0..len {
+        basis.push(0.0)
+        left.push(0.0)
+        right.push(0.0)
+    }
+    basis[0] = 1.0
+    for j in 1..len {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if denom.abs() > 0.0 {
+                basis[r] / denom
+            } else {
+                0.0
+            }
+            basis[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        basis[j] = saved
+    }
+    basis
+}
+
+/// Computes averaged clamped knot vector (Piegl & Tiller Eq. 9.8) for `params` of length `k`
+/// and spline degree `degree`.
+priv fn build_averaged_knots(params: [f64], degree: u64) -> Vec<f64> {
+    let k = params.len()
+    let n = k - 1
+    let n_knots = k + degree + 1
+    let knots: Vec<f64> = Vec.with_capacity(n_knots)
+    for _ in 0..(degree + 1) {
+        knots.push(0.0)
+    }
+    if n > degree {
+        let inv_p = 1.0 / degree.to_f64()
+        for j in 1..=(n - degree) {
+            let sum: f64 = 0.0
+            for i in j..(j + degree) {
+                sum += params[i]
+            }
+            knots.push(sum * inv_p)
+        }
+    }
+    for _ in 0..(degree + 1) {
+        knots.push(1.0)
+    }
+    knots
+}
+
+/// Solves a dense `k x k` linear system `A * X = B` for `rhs_count` 3D point trajectories
+/// using Gaussian elimination with partial pivoting. Returns `X` indexed `[rhs_idx * k + row]`.
+priv fn solve_bspline_interpolation_matrix(
+    params: [f64],
+    knots: [f64],
+    degree: u64,
+    rhs_pts: [d2cnc_brep_core.geom.Pt3],
+    rhs_count: u64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<d2cnc_brep_core.geom.Pt3>, d2cnc_brep_core.error.CadError> {
+    let k = params.len()
+    if rhs_pts.len() != rhs_count * k {
+        return .Err(.DegenerateGeometry("B-spline interpolation RHS size mismatch"))
+    }
+    let a: Vec<f64> = Vec.with_capacity(k * k)
+    for _ in 0..(k * k) { a.push(0.0) }
+    for r in 0..k {
+        let span = find_knot_span(k, degree, knots, params[r])
+        let basis = cox_de_boor_basis(span, params[r], degree, knots)
+        for j in 0..(degree + 1) {
+            let c = span - degree + j
+            a[r * k + c] = basis[j]
+        }
+    }
+
+    let bx: Vec<f64> = Vec.with_capacity(rhs_count * k)
+    let by: Vec<f64> = Vec.with_capacity(rhs_count * k)
+    let bz: Vec<f64> = Vec.with_capacity(rhs_count * k)
+    for idx in 0..(rhs_count * k) {
+        bx.push(rhs_pts[idx].x)
+        by.push(rhs_pts[idx].y)
+        bz.push(rhs_pts[idx].z)
+    }
+
+    // Forward elimination with partial pivoting.
+    for col in 0..k {
+        fuel.consume(k, "bspline_interp_elim")?
+        let pivot_row = col
+        let pivot_abs = a[col * k + col].abs()
+        for r in (col + 1)..k {
+            let v = a[r * k + col].abs()
+            if v > pivot_abs {
+                pivot_abs = v
+                pivot_row = r
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs < d2cnc_brep_core.geom.ZERO_TOL {
+            return .Err(.DegenerateGeometry("singular B-spline interpolation matrix"))
+        }
+        if pivot_row != col {
+            for c in col..k {
+                let tmp = a[col * k + c]
+                a[col * k + c] = a[pivot_row * k + c]
+                a[pivot_row * k + c] = tmp
+            }
+            for s in 0..rhs_count {
+                let i0 = s * k + col
+                let i1 = s * k + pivot_row
+                let tx = bx[i0]
+                bx[i0] = bx[i1]
+                bx[i1] = tx
+                let ty = by[i0]
+                by[i0] = by[i1]
+                by[i1] = ty
+                let tz = bz[i0]
+                bz[i0] = bz[i1]
+                bz[i1] = tz
+            }
+        }
+        let diag = a[col * k + col]
+        for r in (col + 1)..k {
+            let lead = a[r * k + col]
+            if lead.abs() == 0.0 {
+                continue
+            }
+            let factor = lead / diag
+            a[r * k + col] = 0.0
+            for c in (col + 1)..k {
+                a[r * k + c] -= factor * a[col * k + c]
+            }
+            for s in 0..rhs_count {
+                let ir = s * k + r
+                let ic = s * k + col
+                bx[ir] -= factor * bx[ic]
+                by[ir] -= factor * by[ic]
+                bz[ir] -= factor * bz[ic]
+            }
+        }
+    }
+
+    // Back substitution.
+    let ri = k
+    while ri > 0 {
+        ri -= 1
+        let diag = a[ri * k + ri]
+        let inv_diag = 1.0 / diag
+        for s in 0..rhs_count {
+            let base = s * k
+            let sx = bx[base + ri]
+            let sy = by[base + ri]
+            let sz = bz[base + ri]
+            for c in (ri + 1)..k {
+                let coef = a[ri * k + c]
+                if coef != 0.0 {
+                    sx -= coef * bx[base + c]
+                    sy -= coef * by[base + c]
+                    sz -= coef * bz[base + c]
+                }
+            }
+            bx[base + ri] = sx * inv_diag
+            by[base + ri] = sy * inv_diag
+            bz[base + ri] = sz * inv_diag
+        }
+    }
+
+    let out: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(rhs_count * k)
+    for idx in 0..(rhs_count * k) {
+        let p = d2cnc_brep_core.geom.Pt3.new(bx[idx], by[idx], bz[idx])
+        if !p.is_finite() {
+            return .Err(.DegenerateGeometry("non-finite pole from B-spline interpolation"))
+        }
+        out.push(p)
+    }
+    .Ok(out)
+}
+
+/// Computes centripetal (`alpha = 0.5`) normalized parameters in `[0, 1]` for a 3D point sequence.
+priv fn centripetal_params_curve(pts: [d2cnc_brep_core.geom.Pt3]) -> Result<Vec<f64>, d2cnc_brep_core.error.CadError> {
+    let k = pts.len()
+    if k < 2 {
+        return .Err(.DegenerateGeometry("need at least 2 points for curve interpolation"))
+    }
+    let params: Vec<f64> = Vec.with_capacity(k)
+    params.push(0.0)
+    let total: f64 = 0.0
+    for i in 1..k {
+        let d = pts[i].distance(pts[i - 1])
+        if !d.is_finite() || d < d2cnc_brep_core.geom.ZERO_TOL {
+            return .Err(.DegenerateGeometry("duplicate consecutive points in curve interpolation"))
+        }
+        total += d.sqrt()
+        params.push(total)
+    }
+    if total < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("zero total length in curve interpolation"))
+    }
+    for i in 1..(k - 1) {
+        params[i] /= total
+    }
+    params[k - 1] = 1.0
+    .Ok(params)
+}
+
+/// Computes shared centripetal parameters in `[0, 1]` across all loft station trajectories.
+priv fn centripetal_params_sections(
+    sections: [Vec<d2cnc_brep_core.geom.Pt3>],
+    n_verts: u64,
+) -> Result<Vec<f64>, d2cnc_brep_core.error.CadError> {
+    let k = sections.len()
+    let params: Vec<f64> = Vec.with_capacity(k)
+    params.push(0.0)
+    let total: f64 = 0.0
+    let inv_n = 1.0 / n_verts.to_f64()
+    for s in 1..k {
+        let sum_d: f64 = 0.0
+        for i in 0..n_verts {
+            sum_d += sections[s][i].distance(sections[s - 1][i])
+        }
+        let avg_d = sum_d * inv_n
+        if !avg_d.is_finite() || avg_d < d2cnc_brep_core.geom.ZERO_TOL {
+            return .Err(.DegenerateGeometry("coincident consecutive loft sections"))
+        }
+        total += avg_d.sqrt()
+        params.push(total)
+    }
+    if total < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("degenerate loft section span"))
+    }
+    for s in 1..(k - 1) {
+        params[s] /= total
+    }
+    params[k - 1] = 1.0
+    .Ok(params)
+}
+
+// ---------------------------------------------------------------------------
+// Exact Analytical Helical Spine Helpers
+// ---------------------------------------------------------------------------
+
+/// Evaluates the exact point and unit tangent vector of `spec` at angular parameter `theta` (rad).
+pub fn eval_helix_point_and_tangent(
+    spec: HelixSpec,
+    theta: f64,
+) -> (d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3) {
+    let sign = if spec.right_handed { 1.0 } else { -1.0 }
+    let phi = sign * theta
+    let (sp, cp) = phi.sin_cos()
+    let z_per_rad = spec.pitch_mm / std.f64.TAU
+    let local_p = d2cnc_brep_core.geom.Pt3.new(
+        spec.radius * cp,
+        spec.radius * sp,
+        z_per_rad * theta,
+    )
+    let dp_local = d2cnc_brep_core.geom.Vec3.new(
+        -sign * spec.radius * sp,
+        sign * spec.radius * cp,
+        z_per_rad,
+    )
+    let speed = dp_local.norm()
+    let tan_local = if speed > d2cnc_brep_core.geom.ZERO_TOL {
+        dp_local.scale(1.0 / speed)
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    (spec.frame.to_world_point(local_p), spec.frame.to_world_dir(tan_local))
+}
+
+/// Constructs a cubic B-spline `Curve3Geom.Nurbs3` interpolating exact sample stations of `spec`
+/// using Piegl & Tiller A9.1 global interpolation with centripetal parameters and averaged knots.
+pub fn make_helix_nurbs3(
+    spec: HelixSpec,
+    samples_per_turn: u32,
+) -> Result<d2cnc_brep_core.curves_surfs.Curve3Geom, d2cnc_brep_core.error.CadError> {
+    if !spec.frame.is_finite()
+        || !spec.radius.is_finite()
+        || !spec.pitch_mm.is_finite()
+        || !spec.turns.is_finite()
+        || spec.radius <= d2cnc_brep_core.geom.ZERO_TOL
+        || spec.turns <= 0.0
+    {
+        return .Err(.DegenerateGeometry("invalid HelixSpec parameters"))
+    }
+    let spt = if samples_per_turn < 4u32 { 4u32 } else { samples_per_turn }
+    let raw_segs = (spec.turns * spt.to_f64()).ceil().to_u64()
+    let n_segs = if raw_segs < 4 { 4 } else { raw_segs }
+    let k = n_segs + 1
+    let theta_total = spec.turns * std.f64.TAU
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(k)
+    for i in 0..k {
+        let theta = theta_total * (i.to_f64() / n_segs.to_f64())
+        let (p, _) = eval_helix_point_and_tangent(spec, theta)
+        pts.push(p)
+    }
+    let params = centripetal_params_curve(pts.view_of())?
+    let deg: u64 = 3
+    let knots = build_averaged_knots(params.view_of(), deg)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let poles = solve_bspline_interpolation_matrix(
+        params.view_of(),
+        knots.view_of(),
+        deg,
+        pts.view_of(),
+        1,
+        mut fuel,
+    )?
+    .Ok(.Nurbs3 {
+        degree: 3u8,
+        rational: false,
+        closed: false,
+        knots,
+        weights: [],
+        poles,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Polygon / Plane Helpers
+// ---------------------------------------------------------------------------
+
+priv fn polygon_centroid_3d(pts: [d2cnc_brep_core.geom.Pt3]) -> d2cnc_brep_core.geom.Pt3 {
+    let sum = d2cnc_brep_core.geom.Vec3.zero()
+    for p in pts {
+        sum = sum.add(p.to_vec())
+    }
+    d2cnc_brep_core.geom.Pt3.from_vec(sum.scale(1.0 / pts.len().to_f64()))
+}
+
+priv fn polygon_newell_normal(pts: [d2cnc_brep_core.geom.Pt3]) -> d2cnc_brep_core.geom.Vec3 {
+    let n = pts.len()
+    let acc = d2cnc_brep_core.geom.Vec3.zero()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        acc.x += (a.y - b.y) * (a.z + b.z)
+        acc.y += (a.z - b.z) * (a.x + b.x)
+        acc.z += (a.x - b.x) * (a.y + b.y)
+    }
+    acc
+}
+
+priv fn signed_area_2d(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    let n = pts.len()
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    0.5 * sum
+}
+
+priv fn fit_plane_oriented(
+    pts: [d2cnc_brep_core.geom.Pt3],
+    target_normal: d2cnc_brep_core.geom.Vec3,
+    tol_mm: f64,
+) -> Result<d2cnc_brep_core.geom.Frame3, d2cnc_brep_core.error.CadError> {
+    let n = pts.len()
+    if n < 3 {
+        return .Err(.DegenerateGeometry("cap polygon requires at least 3 vertices"))
+    }
+    let centroid = polygon_centroid_3d(pts)
+    let cxx: f64 = 0.0
+    let cxy: f64 = 0.0
+    let cxz: f64 = 0.0
+    let cyy: f64 = 0.0
+    let cyz: f64 = 0.0
+    let czz: f64 = 0.0
+    for p in pts {
+        let d = p.sub_pt(centroid)
+        cxx += d.x * d.x
+        cxy += d.x * d.y
+        cxz += d.x * d.z
+        cyy += d.y * d.y
+        cyz += d.y * d.z
+        czz += d.z * d.z
+    }
+    let cov = d2cnc_brep_core.geom.Mat3 {
+        m00: cxx, m01: cxy, m02: cxz,
+        m10: cxy, m11: cyy, m12: cyz,
+        m20: cxz, m21: cyz, m22: czz,
+    }
+    let eig = d2cnc_brep_core.geom.eigen_symmetric_3x3(cov)
+    let spread_tol = d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL
+    if eig.values[1] <= spread_tol {
+        return .Err(.DegenerateGeometry("collinear cap polygon vertices"))
+    }
+    let z_dir = eig.vectors[0]
+    if z_dir.dot(target_normal) < 0.0 {
+        z_dir = z_dir.neg()
+    }
+    let max_dev: f64 = 0.0
+    for p in pts {
+        let dev = p.sub_pt(centroid).dot(z_dir).abs()
+        if dev > max_dev {
+            max_dev = dev
+        }
+    }
+    let limit = std.f64.max(tol_mm, 1e-3)
+    if max_dev > limit {
+        return .Err(.DegenerateGeometry("end cap section is not planar within tolerance"))
+    }
+    let x_hint = eig.vectors[2]
+    d2cnc_brep_core.geom.Frame3.from_origin_z_x(centroid, z_dir, x_hint)
+}
+
+/// Tests if a quad `(p00, p10, p01, p11)` is planar within `tol_mm` and returns an exact
+/// right-handed `Frame3` whose `z_dir` matches `normalize((p10 - p00) x (p01 - p00))`.
+priv fn quad_plane_frame(
+    p00: d2cnc_brep_core.geom.Pt3,
+    p10: d2cnc_brep_core.geom.Pt3,
+    p01: d2cnc_brep_core.geom.Pt3,
+    p11: d2cnc_brep_core.geom.Pt3,
+    tol_mm: f64,
+) -> Option<d2cnc_brep_core.geom.Frame3> {
+    let du = p10.sub_pt(p00)
+    let dv = p01.sub_pt(p00)
+    let n_raw = du.cross(dv)
+    let n_len = n_raw.norm()
+    let scale = std.f64.max(1.0, du.norm() * dv.norm())
+    if n_len <= d2cnc_brep_core.geom.ZERO_TOL * scale {
+        return .None
+    }
+    let z_dir = n_raw.scale(1.0 / n_len)
+    let dev = p11.sub_pt(p00).dot(z_dir).abs()
+    if dev > tol_mm {
+        return .None
+    }
+    // Also verify all 4 edges agree with natural normal side (no bowtie).
+    let n2 = p11.sub_pt(p10).cross(p01.sub_pt(p10))
+    if n2.dot(z_dir) <= d2cnc_brep_core.geom.ZERO_TOL * scale {
+        return .None
+    }
+    d2cnc_brep_core.geom.Frame3.from_origin_z_x(p00, z_dir, du).ok()
+}
+
+priv fn add_line_edge(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    v_start: u32,
+    v_end: u32,
+    p_start: d2cnc_brep_core.geom.Pt3,
+    p_end: d2cnc_brep_core.geom.Pt3,
+    tol_mm: f64,
+) -> u32 {
+    let c3 = b.add_curve3(.Line { origin: p_start, dir: p_end.sub_pt(p_start) })
+    let eid = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c3,
+        t_min: 0.0,
+        t_max: 1.0,
+        v_start,
+        v_end,
+        tol_mm,
+        degenerated: false,
+        closed: false,
+    })
+    eid.idx
+}
+
+priv fn add_line2_pcurve(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    uv_start: d2cnc_brep_core.geom.Pt2,
+    uv_end: d2cnc_brep_core.geom.Pt2,
+) -> u32 {
+    b.add_curve2(.Line2 { origin: uv_start, dir: uv_end.sub_pt(uv_start) })
+}
+
+priv fn add_planar_cap_face(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    ring_pts: [d2cnc_brep_core.geom.Pt3],
+    ring_edges: [u32],
+    target_normal: d2cnc_brep_core.geom.Vec3,
+    reverse_loop: bool,
+    tol_mm: f64,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let n = ring_pts.len()
+    let frame = fit_plane_oriented(ring_pts, target_normal, tol_mm)?
+    let surf_id = b.add_surface(.Plane { frame })
+    let face_id = b.faces.len().to_u32()
+
+    let u_min = std.f64.INFINITY
+    let u_max = std.f64.NEG_INFINITY
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+    let uvs: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let loc = frame.to_local_point(ring_pts[i])
+        let uv = d2cnc_brep_core.geom.Pt2.new(loc.x, loc.y)
+        if uv.x < u_min { u_min = uv.x }
+        if uv.x > u_max { u_max = uv.x }
+        if uv.y < v_min { v_min = uv.y }
+        if uv.y > v_max { v_max = uv.y }
+        uvs.push(uv)
+    }
+
+    let use_start = b.edge_uses.len().to_u32()
+    for step in 0..n {
+        let i = if reverse_loop { n - 1 - step } else { step }
+        let j = (i + 1) % n
+        // Pcurve is always parameterized in the edge's own forward direction (i -> j).
+        let pc_id = add_line2_pcurve(mut b, uvs[i], uvs[j])
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: ring_edges[i],
+            face_id,
+            has_pcurve: true,
+            pcurve_id: pc_id,
+            p_t_min: 0.0,
+            p_t_max: 1.0,
+            forward: !reverse_loop,
+        })
+    }
+    let loop_id = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id,
+        use_start,
+        use_count: n.to_u32(),
+        is_outer: true,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id,
+        has_nurbs_fallback: false,
+        nurbs_fallback_id: 0u32,
+        u_min,
+        u_max,
+        v_min,
+        v_max,
+        outer_loop: loop_id.idx,
+        loop_start: loop_id.idx,
+        loop_count: 1u32,
+        forward: true,
+        tol_mm,
+    })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Section Loft (`make_thru_sections` — BRepOffsetAPI_ThruSections)
+// ---------------------------------------------------------------------------
+
+priv fn build_ruled_thru_sections(
+    sections: [Vec<d2cnc_brep_core.geom.Pt3>],
+    opts: ThruSectionsOptions,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let k = sections.len()
+    let n = sections[0].len()
+    let tol = std.f64.max(opts.tol_mm, 1e-9)
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+
+    // Create vertices: vertex(s, i) at index s * n + i.
+    for s in 0..k {
+        for i in 0..n {
+            let _ = b.add_vertex(sections[s][i], tol)
+        }
+    }
+
+    // Create ring edges: ring_edge(s, i) connecting v(s, i) -> v(s, (i+1)%n).
+    let ring_edges: Vec<u32> = Vec.with_capacity(k * n)
+    for s in 0..k {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let vs = (s * n + i).to_u32()
+            let ve = (s * n + j).to_u32()
+            let eid = add_line_edge(mut b, vs, ve, sections[s][i], sections[s][j], tol)
+            ring_edges.push(eid)
+        }
+    }
+
+    // Create longitudinal edges: long_edge(s, i) connecting v(s, i) -> v(s+1, i).
+    let long_edges: Vec<u32> = Vec.with_capacity((k - 1) * n)
+    for s in 0..(k - 1) {
+        for i in 0..n {
+            let vs = (s * n + i).to_u32()
+            let ve = ((s + 1) * n + i).to_u32()
+            let eid = add_line_edge(mut b, vs, ve, sections[s][i], sections[s + 1][i], tol)
+            long_edges.push(eid)
+        }
+    }
+
+    // Create ruled side faces for every strip s in 0..k-1 and profile edge i in 0..n.
+    for s in 0..(k - 1) {
+        fuel.consume(n, "thru_sections_ruled_strip")?
+        for i in 0..n {
+            let j = (i + 1) % n
+            let p00 = sections[s][i]
+            let p10 = sections[s][j]
+            let p01 = sections[s + 1][i]
+            let p11 = sections[s + 1][j]
+            let face_id = b.faces.len().to_u32()
+
+            let e_bot = ring_edges[s * n + i]
+            let e_right = long_edges[s * n + j]
+            let e_top = ring_edges[(s + 1) * n + i]
+            let e_left = long_edges[s * n + i]
+
+            let surf_id: u32 = 0u32
+            let u_min = 0.0
+            let u_max = 1.0
+            let v_min = 0.0
+            let v_max = 1.0
+            let uv00 = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+            let uv10 = d2cnc_brep_core.geom.Pt2.new(1.0, 0.0)
+            let uv01 = d2cnc_brep_core.geom.Pt2.new(0.0, 1.0)
+            let uv11 = d2cnc_brep_core.geom.Pt2.new(1.0, 1.0)
+
+            if quad_plane_frame(p00, p10, p01, p11, tol) is .Some(frame) {
+                surf_id = b.add_surface(.Plane { frame })
+                let l00 = frame.to_local_point(p00)
+                let l10 = frame.to_local_point(p10)
+                let l01 = frame.to_local_point(p01)
+                let l11 = frame.to_local_point(p11)
+                uv00 = d2cnc_brep_core.geom.Pt2.new(l00.x, l00.y)
+                uv10 = d2cnc_brep_core.geom.Pt2.new(l10.x, l10.y)
+                uv01 = d2cnc_brep_core.geom.Pt2.new(l01.x, l01.y)
+                uv11 = d2cnc_brep_core.geom.Pt2.new(l11.x, l11.y)
+                u_min = std.f64.min(std.f64.min(uv00.x, uv10.x), std.f64.min(uv01.x, uv11.x))
+                u_max = std.f64.max(std.f64.max(uv00.x, uv10.x), std.f64.max(uv01.x, uv11.x))
+                v_min = std.f64.min(std.f64.min(uv00.y, uv10.y), std.f64.min(uv01.y, uv11.y))
+                v_max = std.f64.max(std.f64.max(uv00.y, uv10.y), std.f64.max(uv01.y, uv11.y))
+            } else {
+                // Exact bilinear ruled surface (u_deg=1, v_deg=1, nu=2, nv=2).
+                surf_id = b.add_surface(.NurbsSurf {
+                    u_deg: 1u8,
+                    v_deg: 1u8,
+                    u_rational: false,
+                    v_rational: false,
+                    u_knots: [0.0, 0.0, 1.0, 1.0],
+                    v_knots: [0.0, 0.0, 1.0, 1.0],
+                    weights: [],
+                    poles: [p00, p01, p10, p11],
+                    nu: 2u32,
+                    nv: 2u32,
+                })
+            }
+
+            // Pcurves are always oriented along each edge's own forward direction (v_start -> v_end).
+            let pc_bot = add_line2_pcurve(mut b, uv00, uv10)
+            let pc_right = add_line2_pcurve(mut b, uv10, uv11)
+            let pc_top = add_line2_pcurve(mut b, uv01, uv11)
+            let pc_left = add_line2_pcurve(mut b, uv00, uv01)
+
+            let use_start = b.edge_uses.len().to_u32()
+            b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                edge_id: e_bot, face_id, has_pcurve: true, pcurve_id: pc_bot,
+                p_t_min: 0.0, p_t_max: 1.0, forward: true,
+            })
+            b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                edge_id: e_right, face_id, has_pcurve: true, pcurve_id: pc_right,
+                p_t_min: 0.0, p_t_max: 1.0, forward: true,
+            })
+            b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                edge_id: e_top, face_id, has_pcurve: true, pcurve_id: pc_top,
+                p_t_min: 0.0, p_t_max: 1.0, forward: false,
+            })
+            b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                edge_id: e_left, face_id, has_pcurve: true, pcurve_id: pc_left,
+                p_t_min: 0.0, p_t_max: 1.0, forward: false,
+            })
+            let loop_id = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id, use_start, use_count: 4u32, is_outer: true,
+            })
+            let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                u_min, u_max, v_min, v_max,
+                outer_loop: loop_id.idx, loop_start: loop_id.idx, loop_count: 1u32,
+                forward: true, tol_mm: tol,
+            })
+        }
+    }
+
+    if opts.is_solid {
+        let c0 = polygon_centroid_3d(sections[0].view_of())
+        let c1 = polygon_centroid_3d(sections[1].view_of())
+        let c_last = polygon_centroid_3d(sections[k - 1].view_of())
+        let c_prev = polygon_centroid_3d(sections[k - 2].view_of())
+        let n_start = c0.sub_pt(c1)
+        let n_end = c_last.sub_pt(c_prev)
+
+        let bot_edges: Vec<u32> = Vec.with_capacity(n)
+        let top_edges: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            bot_edges.push(ring_edges[i])
+            top_edges.push(ring_edges[(k - 1) * n + i])
+        }
+        add_planar_cap_face(mut b, sections[0].view_of(), bot_edges.view_of(), n_start, true, tol)?
+        add_planar_cap_face(mut b, sections[k - 1].view_of(), top_edges.view_of(), n_end, false, tol)?
+    }
+
+    let n_faces = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32,
+        face_count: n_faces,
+        is_closed: opts.is_solid,
+    })
+    .Ok(b.build())
+}
+
+priv fn build_smooth_thru_sections(
+    sections: [Vec<d2cnc_brep_core.geom.Pt3>],
+    opts: ThruSectionsOptions,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let k = sections.len()
+    let n = sections[0].len()
+    let tol = std.f64.max(opts.tol_mm, 1e-9)
+    let v_deg: u64 = if k - 1 < 3 { k - 1 } else { 3 }
+
+    let params = centripetal_params_sections(sections, n)?
+    let v_knots = build_averaged_knots(params.view_of(), v_deg)
+
+    // Pack all N vertex trajectories row-major: [i * k + s].
+    let rhs: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n * k)
+    for i in 0..n {
+        for s in 0..k {
+            rhs.push(sections[s][i])
+        }
+    }
+    let all_poles = solve_bspline_interpolation_matrix(
+        params.view_of(),
+        v_knots.view_of(),
+        v_deg,
+        rhs.view_of(),
+        n,
+        mut fuel,
+    )?
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    // Vertices: bottom ring (0..n), top ring (n..2*n).
+    for i in 0..n {
+        let _ = b.add_vertex(sections[0][i], tol)
+    }
+    for i in 0..n {
+        let _ = b.add_vertex(sections[k - 1][i], tol)
+    }
+
+    // Bottom and top ring edges (exact straight lines matching v=0 and v=1 boundaries).
+    let bot_edges: Vec<u32> = Vec.with_capacity(n)
+    let top_edges: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let e_bot = add_line_edge(mut b, i.to_u32(), j.to_u32(), sections[0][i], sections[0][j], tol)
+        bot_edges.push(e_bot)
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let vs = (n + i).to_u32()
+        let ve = (n + j).to_u32()
+        let e_top = add_line_edge(mut b, vs, ve, sections[k - 1][i], sections[k - 1][j], tol)
+        top_edges.push(e_top)
+    }
+
+    // Longitudinal smooth Nurbs3 edges sharing exact pole columns with adjacent NurbsSurf faces.
+    let long_edges: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ks: Vec<f64> = Vec.with_capacity(v_knots.len())
+        for kv in v_knots { ks.push(kv) }
+        let ps: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(k)
+        for s in 0..k { ps.push(all_poles[i * k + s]) }
+        let c3 = b.add_curve3(.Nurbs3 {
+            degree: v_deg.to_u8(),
+            rational: false,
+            closed: false,
+            knots: ks,
+            weights: [],
+            poles: ps,
+        })
+        let eid = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+            curve3_id: c3,
+            t_min: 0.0,
+            t_max: 1.0,
+            v_start: i.to_u32(),
+            v_end: (n + i).to_u32(),
+            tol_mm: tol,
+            degenerated: false,
+            closed: false,
+        })
+        long_edges.push(eid.idx)
+    }
+
+    // Tensor-product smooth NurbsSurf faces (u_deg = 1, v_deg = min(3, k - 1), zero trim gap).
+    let uv00 = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let uv10 = d2cnc_brep_core.geom.Pt2.new(1.0, 0.0)
+    let uv01 = d2cnc_brep_core.geom.Pt2.new(0.0, 1.0)
+    let uv11 = d2cnc_brep_core.geom.Pt2.new(1.0, 1.0)
+
+    for i in 0..n {
+        fuel.consume(k, "thru_sections_smooth_face")?
+        let j = (i + 1) % n
+        let face_id = b.faces.len().to_u32()
+
+        let vks: Vec<f64> = Vec.with_capacity(v_knots.len())
+        for kv in v_knots { vks.push(kv) }
+        let surf_poles: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(2 * k)
+        for s in 0..k { surf_poles.push(all_poles[i * k + s]) }
+        for s in 0..k { surf_poles.push(all_poles[j * k + s]) }
+
+        let surf_id = b.add_surface(.NurbsSurf {
+            u_deg: 1u8,
+            v_deg: v_deg.to_u8(),
+            u_rational: false,
+            v_rational: false,
+            u_knots: [0.0, 0.0, 1.0, 1.0],
+            v_knots: vks,
+            weights: [],
+            poles: surf_poles,
+            nu: 2u32,
+            nv: k.to_u32(),
+        })
+
+        let pc_bot = add_line2_pcurve(mut b, uv00, uv10)
+        let pc_right = add_line2_pcurve(mut b, uv10, uv11)
+        let pc_top = add_line2_pcurve(mut b, uv01, uv11)
+        let pc_left = add_line2_pcurve(mut b, uv00, uv01)
+
+        let use_start = b.edge_uses.len().to_u32()
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: bot_edges[i], face_id, has_pcurve: true, pcurve_id: pc_bot,
+            p_t_min: 0.0, p_t_max: 1.0, forward: true,
+        })
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: long_edges[j], face_id, has_pcurve: true, pcurve_id: pc_right,
+            p_t_min: 0.0, p_t_max: 1.0, forward: true,
+        })
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: top_edges[i], face_id, has_pcurve: true, pcurve_id: pc_top,
+            p_t_min: 0.0, p_t_max: 1.0, forward: false,
+        })
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: long_edges[i], face_id, has_pcurve: true, pcurve_id: pc_left,
+            p_t_min: 0.0, p_t_max: 1.0, forward: false,
+        })
+        let loop_id = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+            face_id, use_start, use_count: 4u32, is_outer: true,
+        })
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: 0.0, u_max: 1.0, v_min: 0.0, v_max: 1.0,
+            outer_loop: loop_id.idx, loop_start: loop_id.idx, loop_count: 1u32,
+            forward: true, tol_mm: tol,
+        })
+    }
+
+    if opts.is_solid {
+        let c0 = polygon_centroid_3d(sections[0].view_of())
+        let c1 = polygon_centroid_3d(sections[1].view_of())
+        let c_last = polygon_centroid_3d(sections[k - 1].view_of())
+        let c_prev = polygon_centroid_3d(sections[k - 2].view_of())
+        let n_start = c0.sub_pt(c1)
+        let n_end = c_last.sub_pt(c_prev)
+        add_planar_cap_face(mut b, sections[0].view_of(), bot_edges.view_of(), n_start, true, tol)?
+        add_planar_cap_face(mut b, sections[k - 1].view_of(), top_edges.view_of(), n_end, false, tol)?
+    }
+
+    let n_faces = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32,
+        face_count: n_faces,
+        is_closed: opts.is_solid,
+    })
+    .Ok(b.build())
+}
+
+/// Builds a closed or open multi-section loft (`BRepOffsetAPI_ThruSections`) through ordered
+/// closed polygon cross-sections `sections`.
+/// Automatically normalizes winding so outward face normals point away from the enclosed solid.
+pub fn make_thru_sections(
+    sections: Vec<Vec<d2cnc_brep_core.geom.Pt3>>,
+    opts: ThruSectionsOptions,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let k = sections.len()
+    if k < 2 {
+        return .Err(.DegenerateGeometry("make_thru_sections requires at least 2 sections"))
+    }
+    let n = sections[0].len()
+    if n < 3 {
+        return .Err(.DegenerateGeometry("each loft section requires at least 3 vertices"))
+    }
+    for s in 0..k {
+        if sections[s].len() != n {
+            return .Err(.DegenerateGeometry("all loft sections must have the same vertex count"))
+        }
+        for i in 0..n {
+            if !sections[s][i].is_finite() {
+                return .Err(.DegenerateGeometry("non-finite vertex in loft section"))
+            }
+        }
+    }
+    for s in 1..k {
+        let c_prev = polygon_centroid_3d(sections[s - 1].view_of())
+        let c_cur = polygon_centroid_3d(sections[s].view_of())
+        if c_cur.distance(c_prev) < d2cnc_brep_core.geom.ZERO_TOL {
+            return .Err(.DegenerateGeometry("consecutive loft sections are not separated"))
+        }
+    }
+
+    // Normalize section winding so Newell normal of section 0 aligns with initial loft direction.
+    let c0 = polygon_centroid_3d(sections[0].view_of())
+    let c1 = polygon_centroid_3d(sections[1].view_of())
+    let loft_dir = c1.sub_pt(c0)
+    let n0 = polygon_newell_normal(sections[0].view_of())
+    if n0.norm() < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("degenerate zero-area loft section 0"))
+    }
+    let reverse_all = n0.dot(loft_dir) < 0.0
+
+    let norm_sections: Vec<Vec<d2cnc_brep_core.geom.Pt3>> = Vec.with_capacity(k)
+    for s in 0..k {
+        let ring: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n)
+        if reverse_all {
+            for i in 0..n {
+                ring.push(sections[s][n - 1 - i])
+            }
+        } else {
+            for i in 0..n {
+                ring.push(sections[s][i])
+            }
+        }
+        norm_sections.push(ring)
+    }
+
+    if opts.is_ruled || k == 2 {
+        build_ruled_thru_sections(norm_sections.view_of(), opts, mut fuel)
+    } else {
+        build_smooth_thru_sections(norm_sections.view_of(), opts, mut fuel)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rail / Helical Pipe Shells (`make_pipe_shell` & `make_helical_thread_sweep`)
+// ---------------------------------------------------------------------------
+
+priv fn initial_bishop_normal(t0: d2cnc_brep_core.geom.Vec3) -> Result<d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.error.CadError> {
+    let ax = t0.x.abs()
+    let ay = t0.y.abs()
+    let az = t0.z.abs()
+    let hint = if ax <= ay && ax <= az {
+        d2cnc_brep_core.geom.Vec3.unit_x()
+    } else if ay <= az {
+        d2cnc_brep_core.geom.Vec3.unit_y()
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    let proj = hint.sub(t0.scale(hint.dot(t0)))
+    proj.normalize()
+}
+
+priv fn validate_and_normalize_profile_ccw(
+    profile: [d2cnc_brep_core.geom.Pt2],
+) -> Result<Vec<d2cnc_brep_core.geom.Pt2>, d2cnc_brep_core.error.CadError> {
+    let n = profile.len()
+    if n < 3 {
+        return .Err(.DegenerateGeometry("sweep profile requires at least 3 vertices"))
+    }
+    for p in profile {
+        if !p.is_finite() {
+            return .Err(.DegenerateGeometry("non-finite sweep profile vertex"))
+        }
+    }
+    let area = signed_area_2d(profile)
+    if !area.is_finite() || area.abs() < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("sweep profile has zero signed area"))
+    }
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    if area < 0.0 {
+        for i in 0..n {
+            out.push(profile[n - 1 - i])
+        }
+    } else {
+        for i in 0..n {
+            out.push(profile[i])
+        }
+    }
+    .Ok(out)
+}
+
+/// Sweeps a 2D closed polygon `profile_local` along `spine` on `[t0, t1]` (`BRepOffsetAPI_MakePipeShell`)
+/// with either a rotation-minimizing Bishop frame (`CorrectedFrenet`) or fixed binormal
+/// (`FixedBinormal`, equivalent to `SetModeBinormal`).
+/// Enforces a curvature self-intersection guard at every sampled station.
+pub fn make_pipe_shell(
+    spine: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    t0: f64,
+    t1: f64,
+    profile_local: Vec<d2cnc_brep_core.geom.Pt2>,
+    opts: PipeShellOptions,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return .Err(.DegenerateGeometry("make_pipe_shell requires finite t1 > t0"))
+    }
+    if !opts.tol_mm.is_finite() || opts.tol_mm <= 0.0 || !opts.max_angle_step_rad.is_finite() || opts.max_angle_step_rad <= 0.0 {
+        return .Err(.DegenerateGeometry("invalid PipeShellOptions tolerances"))
+    }
+    let prof = validate_and_normalize_profile_ccw(profile_local.view_of())?
+    let samples = d2cnc_brep_core.eval.discretize_curve_deflection(
+        spine,
+        t0,
+        t1,
+        opts.tol_mm,
+        opts.max_angle_step_rad,
+    )?
+    let m = samples.len()
+    if m < 2 {
+        return .Err(.DegenerateGeometry("spine discretization produced fewer than 2 stations"))
+    }
+
+    let sections: Vec<Vec<d2cnc_brep_core.geom.Pt3>> = Vec.with_capacity(m)
+    let prev_p = samples[0].point
+    let prev_t = d2cnc_brep_core.geom.Vec3.unit_z()
+    let prev_n = d2cnc_brep_core.geom.Vec3.unit_x()
+
+    for s in 0..m {
+        fuel.consume(prof.len(), "make_pipe_shell_station")?
+        let t_param = samples[s].t
+        let d = d2cnc_brep_core.eval.eval_curve3_d2(spine, t_param)?
+        let speed = d.d1.norm()
+        if !speed.is_finite() || speed < d2cnc_brep_core.geom.ZERO_TOL {
+            return .Err(.DegenerateGeometry("zero tangent speed along sweep spine"))
+        }
+        let t_hat = d.d1.scale(1.0 / speed)
+
+        let n_hat = d2cnc_brep_core.geom.Vec3.unit_x()
+        let b_hat = d2cnc_brep_core.geom.Vec3.unit_y()
+        match opts.frame_mode {
+            .FixedBinormal(b_fixed) => {
+                let b_norm = b_fixed.normalize()?
+                let bx = b_norm.cross(t_hat)
+                if bx.norm() < 1e-9 {
+                    return .Err(.DegenerateGeometry("fixed binormal parallel to spine tangent"))
+                }
+                n_hat = bx.normalize()?
+                b_hat = t_hat.cross(n_hat).normalize()?
+            }
+            .CorrectedFrenet => {
+                if s == 0 {
+                    n_hat = initial_bishop_normal(t_hat)?
+                } else {
+                    // Wang et al. (2008) double-reflection parallel transport frame.
+                    let v1 = d.point.sub_pt(prev_p)
+                    let c1 = v1.norm_sq()
+                    if c1 < d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL {
+                        n_hat = prev_n
+                    } else {
+                        let r_l = prev_n.sub(v1.scale(2.0 * v1.dot(prev_n) / c1))
+                        let t_l = prev_t.sub(v1.scale(2.0 * v1.dot(prev_t) / c1))
+                        let v2 = t_hat.sub(t_l)
+                        let c2 = v2.norm_sq()
+                        let n_raw = if c2 < d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL {
+                            r_l
+                        } else {
+                            r_l.sub(v2.scale(2.0 * v2.dot(r_l) / c2))
+                        }
+                        let n_orth = n_raw.sub(t_hat.scale(n_raw.dot(t_hat)))
+                        n_hat = n_orth.normalize()?
+                    }
+                }
+                b_hat = t_hat.cross(n_hat).normalize()?
+            }
+        }
+
+        // Curvature self-intersection guard: 1 - kappa * dot(offset, principal_normal) > 0.05.
+        let cross_12 = d.d1.cross(d.d2)
+        let kappa = cross_12.norm() / (speed * speed * speed)
+        if kappa > 1e-9 {
+            let d2_perp = d.d2.sub(t_hat.scale(d.d2.dot(t_hat)))
+            let p_norm_len = d2_perp.norm()
+            if p_norm_len > d2cnc_brep_core.geom.ZERO_TOL {
+                let principal_n = d2_perp.scale(1.0 / p_norm_len)
+                for p2 in prof {
+                    let offset = n_hat.scale(p2.x).add(b_hat.scale(p2.y))
+                    if 1.0 - kappa * offset.dot(principal_n) <= 0.05 {
+                        return .Err(.DegenerateGeometry("sweep self-intersection: profile exceeds spine curvature radius"))
+                    }
+                }
+            }
+        }
+
+        let ring: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(prof.len())
+        for p2 in prof {
+            let offset = n_hat.scale(p2.x).add(b_hat.scale(p2.y))
+            ring.push(d.point.add_vec(offset))
+        }
+        sections.push(ring)
+        prev_p = d.point
+        prev_t = t_hat
+        prev_n = n_hat
+    }
+
+    let thru_opts = ThruSectionsOptions {
+        is_solid: opts.make_solid,
+        is_ruled: true,
+        tol_mm: std.f64.min(opts.tol_mm, 1e-6),
+    }
+    make_thru_sections(sections, thru_opts, mut fuel)
+}
+
+/// Directly sweeps an axial-radial `(r, z)` polygon `profile_rz` along an exact analytical helix
+/// `helix` using `FixedBinormal(helix.frame.z_dir)` framing (zero spline error on the helix spine,
+/// zero twist). Rejects profiles crossing or touching the helix axis (`r_min <= 0`).
+pub fn make_helical_thread_sweep(
+    helix: HelixSpec,
+    profile_rz: Vec<d2cnc_brep_core.geom.Pt2>,
+    samples_per_turn: u32,
+    make_solid: bool,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    if !helix.frame.is_finite()
+        || !helix.radius.is_finite()
+        || !helix.pitch_mm.is_finite()
+        || !helix.turns.is_finite()
+        || helix.radius <= d2cnc_brep_core.geom.ZERO_TOL
+        || helix.turns <= 0.0
+    {
+        return .Err(.DegenerateGeometry("invalid HelixSpec in make_helical_thread_sweep"))
+    }
+    if samples_per_turn < 4u32 {
+        return .Err(.DegenerateGeometry("samples_per_turn must be at least 4"))
+    }
+    let prof = validate_and_normalize_profile_ccw(profile_rz.view_of())?
+    for p2 in prof {
+        if p2.x <= d2cnc_brep_core.geom.ZERO_TOL {
+            return .Err(.DegenerateGeometry("helical sweep self-intersection: profile crosses or touches helix axis (r_min <= 0)"))
+        }
+    }
+
+    let n_segs_raw = (helix.turns * samples_per_turn.to_f64()).ceil().to_u64()
+    let n_segs = if n_segs_raw < 2 { 2 } else { n_segs_raw }
+    let k = n_segs + 1
+    let theta_total = helix.turns * std.f64.TAU
+    let z_per_rad = helix.pitch_mm / std.f64.TAU
+    let b_fixed = helix.frame.z_dir.normalize()?
+
+    let sections: Vec<Vec<d2cnc_brep_core.geom.Pt3>> = Vec.with_capacity(k)
+    for s in 0..k {
+        fuel.consume(prof.len(), "make_helical_thread_sweep_station")?
+        let theta = theta_total * (s.to_f64() / n_segs.to_f64())
+        let (_, t_hat) = eval_helix_point_and_tangent(helix, theta)
+        let bx = b_fixed.cross(t_hat)
+        if bx.norm() < 1e-9 {
+            return .Err(.DegenerateGeometry("helix axis parallel to helix tangent"))
+        }
+        // Fixed-binormal radial unit vector lies strictly perpendicular to both axis and tangent.
+        let n_hat = bx.normalize()?
+        let e_r = if helix.right_handed { n_hat.neg() } else { n_hat }
+        let axis_pt = helix.frame.origin.add_vec(b_fixed.scale(z_per_rad * theta))
+
+        let ring: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(prof.len())
+        for p2 in prof {
+            let pt = axis_pt.add_vec(e_r.scale(p2.x)).add_vec(b_fixed.scale(p2.y))
+            ring.push(pt)
+        }
+        sections.push(ring)
+    }
+
+    let thru_opts = ThruSectionsOptions {
+        is_solid: make_solid,
+        is_ruled: true,
+        tol_mm: 1e-7,
+    }
+    make_thru_sections(sections, thru_opts, mut fuel)
+}

@@ -1,0 +1,671 @@
+/// ISO/metric CNC cutting tool family definitions, substrates, coatings, neck/relief
+/// geometry, holder envelopes, and pure geometric invariants (`caps: []`).
+namespace d2cnc_toolcat.families
+
+/// Target machine class supported by a tool or shop crib.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MachineKind {
+    Vmc3Axis
+    Lathe2Axis
+    Both
+}
+
+/// High-level catalog item category.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ItemKind {
+    Solid
+    IndexableBody
+    Insert
+    Holder
+}
+
+/// Industrial cutting tool family covering VMC milling, holemaking, and lathe turning.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ToolFamily {
+    FlatEndMill
+    BallEndMill
+    BullNoseEndMill
+    FaceMill
+    RoughingEndMill
+    ShoulderMill
+    TwistDrill
+    UDrill
+    DeepHoleDrill
+    SpotDrill
+    ChamferMill
+    ThreadMill
+    Tap
+    Reamer
+    BoringBar
+    TurningInsert
+    GroovingTool
+    PartingTool
+    ThreadingInsert
+}
+
+/// Cutting tool substrate / material class.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Substrate {
+    Carbide
+    Hss
+    HssCo
+    Indexable
+    Steel
+}
+
+/// Common industrial cutting tool coatings.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Coating {
+    Uncoated
+    Steam
+    TiN
+    TiCN
+    TiAlN
+    AlTiN
+    CvdTiCnAl2O3
+    CvdAl2O3
+    PvdTiAlN
+    Dlc
+}
+
+/// ISO 513 workpiece material groups.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum IsoMaterialGroup {
+    /// P: Steel (carbon, alloy, mild).
+    P
+    /// M: Stainless steel.
+    M
+    /// K: Cast iron.
+    K
+    /// N: Non-ferrous (aluminium, brass, copper).
+    N
+    /// S: Heat-resistant superalloys & titanium.
+    S
+    /// H: Hardened steel.
+    H
+}
+
+/// Cutting hand / handedness.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ToolHand {
+    Right
+    Left
+    Neutral
+}
+
+/// Shank interface type.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ShankType {
+    Straight
+    Mt1
+    Mt2
+    Mt3
+    Mt4
+    ShellArbor
+    SquareShank
+    InsertSeat
+}
+
+/// Tap flute geometry style.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TapType {
+    None
+    SpiralPoint
+    SpiralFlute
+    Forming
+}
+
+/// Hole geometry class for tapping / drilling.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HoleType {
+    Any
+    Through
+    Blind
+}
+
+/// ISO 1832 turning insert shape letter.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum InsertShape {
+    None
+    C
+    D
+    R
+    S
+    T
+    V
+    W
+}
+
+/// Thread profile standard.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ThreadProfile {
+    None
+    Metric60
+    Bsp55
+    Tr30
+    Un60
+    Npt60
+}
+
+/// Boring bar shank stiffness class per ISO 6261.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BoringBarShank {
+    None
+    SteelS
+    SteelCoolantA
+    CarbideE
+    Damped
+}
+
+/// Lathe grooving / parting operation kind (eliminates ambiguous boolean flags).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum GrooveOp {
+    ExternalGroove
+    InternalGroove
+    PartOff
+}
+
+/// Tool holding interface envelope class.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HolderKind {
+    None
+    Bt40Er16
+    Bt40Er20
+    Bt40Er32
+    Bt40SideLock
+    Bt40ShellArbor
+    LatheSquare25
+    LatheBoringSleeve
+    LathePartingBlock
+    TailstockMt
+}
+
+/// Compact bitmask for ISO 513 material groups (`P`, `M`, `K`, `N`, `S`, `H`).
+pub const ISO_MASK_P: u8 = 1u8
+pub const ISO_MASK_M: u8 = 2u8
+pub const ISO_MASK_K: u8 = 4u8
+pub const ISO_MASK_N: u8 = 8u8
+pub const ISO_MASK_S: u8 = 16u8
+pub const ISO_MASK_H: u8 = 32u8
+pub const ISO_MASK_ALL: u8 = 63u8
+pub const ISO_MASK_STEEL_ONLY: u8 = 7u8
+pub const ISO_MASK_PMKN: u8 = 15u8
+pub const ISO_MASK_PMKNH: u8 = 47u8
+pub const ISO_MASK_PMKH: u8 = 39u8
+pub const ISO_MASK_PKN: u8 = 13u8
+pub const ISO_MASK_PMK: u8 = 7u8
+pub const ISO_MASK_NP: u8 = 9u8
+
+/// Explicit error type for tool geometry validation failures.
+@derive(Eq, Show, std.Json)
+pub enum ToolcatError {
+    InvalidDiameter { id: str, diameter_mm: f64 }
+    InvalidLengthOrder { id: str, detail: str }
+    InvalidNeckGeometry { id: str, detail: str }
+    InvalidCornerRadius { id: str, detail: str }
+    InvalidPointAngle { id: str, angle_deg: f64 }
+    InvalidInsertGeometry { id: str, detail: str }
+}
+
+/// Reduced-neck relief geometry for long-reach end mills and ball nose cutters.
+/// Size: 24 bytes (<= 64B, safe for `Copy`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct NeckGeometry {
+    pub has_neck: bool = false
+    pub neck_diameter_mm: f64 = 0.0
+    pub neck_reach_mm: f64 = 0.0
+}
+
+/// Cylindrical / collet-nut collision envelope for a mounted tool holder.
+/// Size: 40 bytes (<= 64B, safe for `Copy`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct HolderEnvelope {
+    pub kind: HolderKind = .None
+    pub body_diameter_mm: f64 = 0.0
+    pub body_length_mm: f64 = 0.0
+    pub nose_diameter_mm: f64 = 0.0
+    pub nose_length_mm: f64 = 0.0
+}
+
+/// Turning / grooving / threading insert geometry parameters.
+/// Size: 48 bytes (<= 64B, safe for `Copy`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct TurningGeometry {
+    pub shape: InsertShape = .None
+    pub included_angle_deg: f64 = 0.0
+    pub clearance_deg: f64 = 0.0
+    pub inscribed_circle_mm: f64 = 0.0
+    pub approach_angle_deg: f64 = 0.0
+    pub groove_width_mm: f64 = 0.0
+    pub blade_thickness_mm: f64 = 0.0
+}
+
+/// Complete pure-geometry tool specification with zero pricing/vendor lock-in.
+/// Intentionally omits `Copy` because the struct exceeds 64 bytes and owns `str` fields.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub id: str
+    pub designation: str
+    pub standard: str
+    pub family: ToolFamily
+    pub item_kind: ItemKind
+    pub machine: MachineKind
+    pub substrate: Substrate
+    pub coating: Coating
+    pub material_mask: u8
+    pub hand: ToolHand
+    pub shank_type: ShankType
+    pub flutes: u8
+    pub diameter_mm: f64
+    pub corner_radius_mm: f64
+    pub tip_diameter_mm: f64
+    pub point_angle_deg: f64
+    pub helix_angle_deg: f64
+    pub flute_length_mm: f64
+    pub max_depth_mm: f64
+    pub shank_diameter_mm: f64
+    pub overall_length_mm: f64
+    pub stickout_mm: f64
+    pub neck: NeckGeometry
+    pub holder: HolderEnvelope
+    pub turning: TurningGeometry
+    pub tap_type: TapType
+    pub hole_type: HoleType
+    pub thread_profile: ThreadProfile
+    pub pitch_mm: f64
+    pub pitch_min_mm: f64
+    pub pitch_max_mm: f64
+    pub tap_drill_mm: f64
+    pub boring_shank: BoringBarShank
+    pub min_bore_mm: f64
+    pub max_overhang_mm: f64
+    pub tip_offset_mm: f64
+    pub center_cutting: bool
+    pub coolant_through: bool
+    pub is_long_neck: bool
+    pub is_internal: bool
+    pub reach_mult_d: u8
+    pub max_hardness_hrc: u8
+    pub ramp_angle_deg: f64
+    /// Deterministic monotonic cost/preference index (higher = costlier / less preferred).
+    pub cost_index: f64
+}
+
+/// Returns a bitmask bit for an ISO 513 material group.
+pub fn iso_group_bit(group: IsoMaterialGroup) -> u8 {
+    match group {
+        .P => ISO_MASK_P
+        .M => ISO_MASK_M
+        .K => ISO_MASK_K
+        .N => ISO_MASK_N
+        .S => ISO_MASK_S
+        .H => ISO_MASK_H
+    }
+}
+
+/// Checks whether a bitmask includes the requested ISO material group.
+pub fn mask_supports(mask: u8, group: IsoMaterialGroup) -> bool {
+    let bit = iso_group_bit(group)
+    (mask & bit) != 0u8
+}
+
+/// Checks whether a tool supports the requested ISO material group.
+pub fn supports_material(spec: ToolSpec, group: IsoMaterialGroup) -> bool {
+    mask_supports(spec.material_mask, group)
+}
+
+/// Computes `tan(angle_deg)` purely from `sin_cos`.
+pub fn tan_deg(angle_deg: f64) -> f64 {
+    let rad = angle_deg * (std.f64.PI / 180.0)
+    let (s, c) = rad.sin_cos()
+    s / c
+}
+
+/// Rounds `x` to `decimals` decimal digits (0..=4) deterministically.
+pub fn round_dec(x: f64, decimals: u8) -> f64 {
+    let scale = match decimals {
+        0u8 => 1.0
+        1u8 => 10.0
+        2u8 => 100.0
+        3u8 => 1000.0
+        _ => 10000.0
+    }
+    let scaled = x * scale
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    }
+    rounded / scale
+}
+
+/// Canonical standard shank diameter (mm) for solid end mills per `crates/d2cnc-toolcat/src/data.rs`.
+pub fn standard_end_mill_shank_mm(diameter_mm: f64) -> f64 {
+    if diameter_mm < 4.0 {
+        4.0
+    } else if diameter_mm <= 6.0 {
+        6.0
+    } else if diameter_mm <= 8.0 {
+        8.0
+    } else if diameter_mm <= 10.0 {
+        10.0
+    } else if diameter_mm <= 12.0 {
+        12.0
+    } else if diameter_mm <= 16.0 {
+        16.0
+    } else if diameter_mm <= 20.0 {
+        20.0
+    } else {
+        25.0
+    }
+}
+
+/// Constructs a standard BT40 holder collision envelope matched to `shank_dia_mm`.
+pub fn bt40_holder_for_shank(shank_dia_mm: f64, is_shell_arbor: bool) -> HolderEnvelope {
+    if is_shell_arbor {
+        HolderEnvelope {
+            kind: .Bt40ShellArbor,
+            body_diameter_mm: 63.0,
+            body_length_mm: 60.0,
+            nose_diameter_mm: 48.0,
+            nose_length_mm: 20.0,
+        }
+    } else if shank_dia_mm <= 6.0 {
+        HolderEnvelope {
+            kind: .Bt40Er16,
+            body_diameter_mm: 63.0,
+            body_length_mm: 45.0,
+            nose_diameter_mm: 28.0,
+            nose_length_mm: 28.0,
+        }
+    } else if shank_dia_mm <= 12.0 {
+        HolderEnvelope {
+            kind: .Bt40Er20,
+            body_diameter_mm: 63.0,
+            body_length_mm: 52.0,
+            nose_diameter_mm: 34.0,
+            nose_length_mm: 30.0,
+        }
+    } else if shank_dia_mm <= 20.0 {
+        HolderEnvelope {
+            kind: .Bt40Er32,
+            body_diameter_mm: 63.0,
+            body_length_mm: 58.0,
+            nose_diameter_mm: 50.0,
+            nose_length_mm: 35.0,
+        }
+    } else {
+        HolderEnvelope {
+            kind: .Bt40SideLock,
+            body_diameter_mm: 63.0,
+            body_length_mm: 68.0,
+            nose_diameter_mm: 58.0,
+            nose_length_mm: 42.0,
+        }
+    }
+}
+
+/// Drill cone point length `D / (2 * tan(point_angle / 2))` in mm.
+/// Returns `0.0` for flat-bottom (180°) or invalid point angles.
+pub fn drill_point_length_mm(diameter_mm: f64, point_angle_deg: f64) -> f64 {
+    if diameter_mm <= 0.0 || point_angle_deg <= 0.0 || point_angle_deg >= 179.9 {
+        return 0.0
+    }
+    diameter_mm / (2.0 * tan_deg(point_angle_deg * 0.5))
+}
+
+/// Effective point length for a `ToolSpec` (non-zero for drills and spot drills).
+pub fn spec_point_length_mm(spec: ToolSpec) -> f64 {
+    match spec.family {
+        .TwistDrill | .DeepHoleDrill | .SpotDrill => {
+            drill_point_length_mm(spec.diameter_mm, spec.point_angle_deg)
+        }
+        _ => 0.0
+    }
+}
+
+/// Returns true if the tool has a relieved neck strictly narrower than its cutting diameter.
+pub fn is_relieved_neck(spec: ToolSpec) -> bool {
+    spec.neck.has_neck && spec.neck.neck_diameter_mm > 0.0 && spec.neck.neck_diameter_mm < spec.diameter_mm
+}
+
+/// Returns the effective usable reach (mm) beneath the shank or holder gauge line.
+pub fn effective_reach_mm(spec: ToolSpec) -> f64 {
+    if spec.neck.has_neck && spec.neck.neck_reach_mm > 0.0 {
+        spec.neck.neck_reach_mm
+    } else if spec.max_depth_mm > 0.0 {
+        spec.max_depth_mm
+    } else {
+        spec.flute_length_mm
+    }
+}
+
+/// Returns the maximum achievable chamfer leg width (mm) for a chamfer mill.
+pub fn max_chamfer_width_mm(spec: ToolSpec) -> f64 {
+    match spec.family {
+        .ChamferMill => {
+            if spec.diameter_mm > spec.tip_diameter_mm {
+                round_dec((spec.diameter_mm - spec.tip_diameter_mm) * 0.5, 2)
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0
+    }
+}
+
+/// Effective corner radius (mm) for milling cutters and turning inserts.
+pub fn effective_corner_radius_mm(spec: ToolSpec) -> f64 {
+    match spec.family {
+        .BallEndMill => spec.diameter_mm * 0.5
+        _ => spec.corner_radius_mm
+    }
+}
+
+/// Returns whether a twist/deep-hole/U-drill can safely drill to `hole_depth_mm` full-diameter depth.
+pub fn can_drill_depth(spec: ToolSpec, hole_depth_mm: f64) -> bool {
+    if hole_depth_mm <= 0.0 {
+        return true
+    }
+    match spec.family {
+        .TwistDrill | .DeepHoleDrill | .UDrill => spec.max_depth_mm + 1e-6 >= hole_depth_mm
+        .SpotDrill => spec.flute_length_mm + 1e-6 >= hole_depth_mm
+        _ => false
+    }
+}
+
+/// Returns whether an internal lathe tool (boring bar / internal groover / internal threading)
+/// clears a bore of diameter `bore_dia_mm` and overhang `overhang_mm`.
+pub fn can_enter_bore(spec: ToolSpec, bore_dia_mm: f64, overhang_mm: f64) -> bool {
+    if !spec.is_internal {
+        return false
+    }
+    bore_dia_mm + 1e-6 >= spec.min_bore_mm && spec.max_overhang_mm + 1e-6 >= overhang_mm
+}
+
+/// Radial collision envelope diameter (mm) at axial distance `height_from_tip_mm` from tool tip.
+pub fn clearance_diameter_at_height(spec: ToolSpec, height_from_tip_mm: f64) -> f64 {
+    if height_from_tip_mm <= spec.flute_length_mm {
+        return spec.diameter_mm
+    }
+    if spec.neck.has_neck && height_from_tip_mm <= spec.neck.neck_reach_mm {
+        return spec.neck.neck_diameter_mm
+    }
+    let reach = effective_reach_mm(spec)
+    if height_from_tip_mm <= reach {
+        return spec.diameter_mm
+    }
+    if height_from_tip_mm <= spec.stickout_mm {
+        return spec.shank_diameter_mm
+    }
+    if spec.holder.nose_length_mm > 0.0 && height_from_tip_mm <= spec.stickout_mm + spec.holder.nose_length_mm {
+        return spec.holder.nose_diameter_mm
+    }
+    if spec.holder.body_diameter_mm > 0.0 {
+        return spec.holder.body_diameter_mm
+    }
+    spec.shank_diameter_mm
+}
+
+/// Total gauge-to-tip projection including holder nose & body length (mm).
+pub fn total_assembly_length_mm(spec: ToolSpec) -> f64 {
+    spec.stickout_mm + spec.holder.nose_length_mm + spec.holder.body_length_mm
+}
+
+/// Returns the D2O canonical category name string for a tool family.
+pub fn d2o_category(family: ToolFamily) -> str {
+    match family {
+        .FlatEndMill | .BallEndMill | .BullNoseEndMill | .RoughingEndMill => "end_mill"
+        .ShoulderMill => "indexable_end_mill"
+        .FaceMill => "face_mill"
+        .TwistDrill | .DeepHoleDrill => "drill_bit"
+        .UDrill => "lathe_drill"
+        .SpotDrill => "spot_drill"
+        .ChamferMill => "chamfer_mill"
+        .ThreadMill => "thread_mill"
+        .Tap => "tap"
+        .Reamer => "reamer"
+        .BoringBar => "boring_bar"
+        .TurningInsert => "turning_insert"
+        .GroovingTool | .PartingTool => "grooving_insert"
+        .ThreadingInsert => "threading_insert"
+    }
+}
+
+/// Validates physical and ISO geometry invariants for a `ToolSpec`.
+pub fn validate_geometry(spec: ToolSpec) -> Result<(), ToolcatError> {
+    if spec.diameter_mm <= 0.0 {
+        return .Err(.InvalidDiameter { id: spec.id.clone(), diameter_mm: spec.diameter_mm })
+    }
+    if spec.overall_length_mm > 0.0 {
+        if spec.flute_length_mm > spec.overall_length_mm + 1e-6 {
+            return .Err(.InvalidLengthOrder {
+                id: spec.id.clone(),
+                detail: "flute_length_mm exceeds overall_length_mm",
+            })
+        }
+        if spec.stickout_mm > spec.overall_length_mm + 1e-6 {
+            return .Err(.InvalidLengthOrder {
+                id: spec.id.clone(),
+                detail: "stickout_mm exceeds overall_length_mm",
+            })
+        }
+    }
+    if spec.neck.has_neck {
+        if spec.neck.neck_diameter_mm <= 0.0 || spec.neck.neck_diameter_mm >= spec.diameter_mm {
+            return .Err(.InvalidNeckGeometry {
+                id: spec.id.clone(),
+                detail: "neck_diameter_mm must be positive and strictly less than diameter_mm",
+            })
+        }
+        if spec.neck.neck_reach_mm < spec.flute_length_mm - 1e-6 {
+            return .Err(.InvalidNeckGeometry {
+                id: spec.id.clone(),
+                detail: "neck_reach_mm must be >= flute_length_mm",
+            })
+        }
+    }
+    match spec.family {
+        .BallEndMill => {
+            let expected_r = spec.diameter_mm * 0.5
+            if (spec.corner_radius_mm - expected_r).abs() > 1e-6 {
+                return .Err(.InvalidCornerRadius {
+                    id: spec.id.clone(),
+                    detail: "ball end mill corner_radius_mm must equal diameter_mm / 2",
+                })
+            }
+        }
+        .BullNoseEndMill => {
+            if spec.corner_radius_mm <= 0.0 || spec.corner_radius_mm >= spec.diameter_mm * 0.5 {
+                return .Err(.InvalidCornerRadius {
+                    id: spec.id.clone(),
+                    detail: "bull nose end mill corner_radius_mm must lie in (0, diameter_mm / 2)",
+                })
+            }
+        }
+        .TwistDrill | .DeepHoleDrill | .SpotDrill => {
+            if spec.point_angle_deg <= 0.0 || spec.point_angle_deg >= 180.0 {
+                return .Err(.InvalidPointAngle {
+                    id: spec.id.clone(),
+                    angle_deg: spec.point_angle_deg,
+                })
+            }
+        }
+        .BoringBar => {
+            if spec.min_bore_mm <= 0.0 || spec.max_overhang_mm <= 0.0 {
+                return .Err(.InvalidInsertGeometry {
+                    id: spec.id.clone(),
+                    detail: "boring bar requires positive min_bore_mm and max_overhang_mm",
+                })
+            }
+        }
+        .GroovingTool | .PartingTool => {
+            if spec.turning.groove_width_mm <= 0.0 {
+                return .Err(.InvalidInsertGeometry {
+                    id: spec.id.clone(),
+                    detail: "grooving/parting tool requires positive groove_width_mm",
+                })
+            }
+        }
+        .TurningInsert => {
+            if spec.turning.inscribed_circle_mm <= 0.0 {
+                return .Err(.InvalidInsertGeometry {
+                    id: spec.id.clone(),
+                    detail: "turning insert requires positive inscribed_circle_mm",
+                })
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+/// Default empty `ToolSpec` template helper for concise catalog construction.
+pub fn blank_tool_spec(id: str, family: ToolFamily) -> ToolSpec {
+    ToolSpec {
+        id: id.clone(),
+        designation: "",
+        standard: "",
+        family,
+        item_kind: .Solid,
+        machine: .Vmc3Axis,
+        substrate: .Carbide,
+        coating: .Uncoated,
+        material_mask: ISO_MASK_PMKNH,
+        hand: .Right,
+        shank_type: .Straight,
+        flutes: 0u8,
+        diameter_mm: 0.0,
+        corner_radius_mm: 0.0,
+        tip_diameter_mm: 0.0,
+        point_angle_deg: 0.0,
+        helix_angle_deg: 0.0,
+        flute_length_mm: 0.0,
+        max_depth_mm: 0.0,
+        shank_diameter_mm: 0.0,
+        overall_length_mm: 0.0,
+        stickout_mm: 0.0,
+        neck: NeckGeometry {},
+        holder: HolderEnvelope {},
+        turning: TurningGeometry {},
+        tap_type: .None,
+        hole_type: .Any,
+        thread_profile: .None,
+        pitch_mm: 0.0,
+        pitch_min_mm: 0.0,
+        pitch_max_mm: 0.0,
+        tap_drill_mm: 0.0,
+        boring_shank: .None,
+        min_bore_mm: 0.0,
+        max_overhang_mm: 0.0,
+        tip_offset_mm: 0.0,
+        center_cutting: false,
+        coolant_through: false,
+        is_long_neck: false,
+        is_internal: false,
+        reach_mult_d: 0u8,
+        max_hardness_hrc: 0u8,
+        ramp_angle_deg: 0.0,
+        cost_index: 0.0,
+    }
+}

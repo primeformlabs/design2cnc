@@ -1,0 +1,1880 @@
+/// Pure-Blood UV trim classification, 3D surface point-drop projection, ray-face intersection,
+/// 3D solid point classification (multi-ray consensus), and shape-shape closest-distance extrema.
+namespace d2cnc_brep_core.query
+
+/// Point containment classification relative to a 2D face domain or 3D solid boundary.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PointClass {
+    Inside
+    OnBoundary
+    Outside
+}
+
+/// Topological entity reference returned by shape-shape extrema queries.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TopoEntityRef {
+    Face(d2cnc_brep_core.topo.FaceId)
+    Edge(d2cnc_brep_core.topo.EdgeId)
+    Vertex(d2cnc_brep_core.topo.VertexId)
+}
+
+/// Ray-face intersection hit with parametric UV coordinates and outward oriented normal.
+@derive(Default, Eq, Show, std.Json)
+pub struct RayFaceHit {
+    pub face: d2cnc_brep_core.topo.FaceId = d2cnc_brep_core.topo.FaceId {}
+    pub t: f64 = 0.0
+    pub uv: d2cnc_brep_core.geom.Pt2 = d2cnc_brep_core.geom.Pt2 {}
+    pub point: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { z: 1.0 }
+}
+
+/// Closest-distance witness pair between two validated B-Rep shapes.
+@derive(Eq, Show, std.Json)
+pub struct ExtremaResult {
+    pub distance_mm: f64
+    pub point_a: d2cnc_brep_core.geom.Pt3
+    pub point_b: d2cnc_brep_core.geom.Pt3
+    pub entity_a: TopoEntityRef
+    pub entity_b: TopoEntityRef
+}
+
+priv const WRAP_TOL: f64 = 0.15
+priv const HIT_T_EPS: f64 = -1e-9
+priv const HIT_DEDUP_EPS: f64 = 1e-7
+priv const HIT_UV_TOL: f64 = 1e-6
+priv const GRAZE_COS_TOL: f64 = 1e-5
+
+// ---------------------------------------------------------------------------
+// Periodic parameter helpers
+// ---------------------------------------------------------------------------
+
+priv fn wrap_to_ref(val: f64, ref_val: f64) -> f64 {
+    let out = val
+    while out - ref_val > std.f64.PI { out -= std.f64.TAU }
+    while out - ref_val < -std.f64.PI { out += std.f64.TAU }
+    out
+}
+
+priv fn wrap_into_range(val: f64, lo: f64) -> f64 {
+    lo + std.f64.rem_euclid(val - lo, std.f64.TAU)
+}
+
+priv fn clamp_safe(x: f64, lo: f64, hi: f64) -> f64 {
+    if hi <= lo { return lo }
+    std.f64.clamp(x, lo, hi)
+}
+
+priv fn angle_dist(a: f64, b: f64) -> f64 {
+    let d = std.f64.rem_euclid(a - b + std.f64.PI, std.f64.TAU) - std.f64.PI
+    d.abs()
+}
+
+/// Wraps a periodic angle `raw` into `[lo, hi]` if reachable modulo `2*PI`; otherwise
+/// snaps to whichever endpoint (`lo` or `hi`) is closer on the circle.
+priv fn wrap_or_clamp_periodic(raw: f64, lo: f64, hi: f64) -> f64 {
+    if hi <= lo { return lo }
+    if hi - lo >= std.f64.TAU - 1e-9 {
+        return wrap_into_range(raw, lo)
+    }
+    let mid = 0.5 * (lo + hi)
+    let w = wrap_to_ref(raw, mid)
+    if w >= lo && w <= hi {
+        return w
+    }
+    if angle_dist(raw, lo) <= angle_dist(raw, hi) {
+        lo
+    } else {
+        hi
+    }
+}
+
+priv fn point_to_seg_dist_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let ab = b.sub_pt(a)
+    let len_sq = ab.norm_sq()
+    if len_sq <= 1e-30 {
+        return p.distance(a)
+    }
+    let t = std.f64.clamp(p.sub_pt(a).dot(ab) / len_sq, 0.0, 1.0)
+    let proj = a.add_vec(ab.scale(t))
+    p.distance(proj)
+}
+
+priv fn closest_pt_on_seg_3d(
+    p: d2cnc_brep_core.geom.Pt3,
+    a: d2cnc_brep_core.geom.Pt3,
+    b: d2cnc_brep_core.geom.Pt3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let ab = b.sub_pt(a)
+    let len_sq = ab.norm_sq()
+    if len_sq <= 1e-30 {
+        return a
+    }
+    let t = std.f64.clamp(p.sub_pt(a).dot(ab) / len_sq, 0.0, 1.0)
+    a.add_vec(ab.scale(t))
+}
+
+priv fn closest_pts_seg_seg_3d(
+    p1: d2cnc_brep_core.geom.Pt3,
+    q1: d2cnc_brep_core.geom.Pt3,
+    p2: d2cnc_brep_core.geom.Pt3,
+    q2: d2cnc_brep_core.geom.Pt3,
+) -> (d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Pt3) {
+    let d1 = q1.sub_pt(p1)
+    let d2 = q2.sub_pt(p2)
+    let r = p1.sub_pt(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let eps = 1e-18
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= eps && e <= eps {
+        return (p1, p2)
+    }
+    if a <= eps {
+        s = 0.0
+        t = std.f64.clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= eps {
+            t = 0.0
+            s = std.f64.clamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom.abs() > eps * std.f64.max(1.0, a * e) {
+                s = std.f64.clamp((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                s = 0.0
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = std.f64.clamp(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = std.f64.clamp((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    (p1.add_vec(d1.scale(s)), p2.add_vec(d2.scale(t)))
+}
+
+// ---------------------------------------------------------------------------
+// UV Loop Extraction & 2D Point-in-Face Classification
+// ---------------------------------------------------------------------------
+
+priv struct QueryLoopUv {
+    pts: Vec<d2cnc_brep_core.geom.Pt2>
+    is_outer: bool
+    du_net: f64
+    dv_net: f64
+    u_min: f64
+    u_max: f64
+    v_min: f64
+    v_max: f64
+    signed_area: f64
+    wraps_u: bool
+    wraps_v: bool
+}
+
+priv fn clone_query_loop(lp: QueryLoopUv) -> QueryLoopUv {
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(lp.pts.len())
+    for p in lp.pts { pts.push(p) }
+    QueryLoopUv {
+        pts,
+        is_outer: lp.is_outer,
+        du_net: lp.du_net,
+        dv_net: lp.dv_net,
+        u_min: lp.u_min,
+        u_max: lp.u_max,
+        v_min: lp.v_min,
+        v_max: lp.v_max,
+        signed_area: lp.signed_area,
+        wraps_u: lp.wraps_u,
+        wraps_v: lp.wraps_v,
+    }
+}
+
+priv fn eval_eu_uv(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    eu: d2cnc_brep_core.topo.EdgeUseEntry,
+    edge: d2cnc_brep_core.topo.EdgeRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    alpha: f64,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    if eu.has_pcurve {
+        let pci = eu.pcurve_id.to_u64()
+        if pci >= snap.curves2.len() {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "pcurve_id out of bounds" }))
+        }
+        let t2 = eu.p_t_min + alpha * (eu.p_t_max - eu.p_t_min)
+        return d2cnc_brep_core.curves_surfs.eval_curve2_point(snap.curves2[pci], t2)
+    }
+    let ci = edge.curve3_id.to_u64()
+    if ci >= snap.curves3.len() {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "curve3_id out of bounds" }))
+    }
+    let t3 = edge.t_min + alpha * (edge.t_max - edge.t_min)
+    let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(snap.curves3[ci], t3)?
+    d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p3)
+}
+
+priv fn edge_sample_count_uv(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    eu: d2cnc_brep_core.topo.EdgeUseEntry,
+    edge: d2cnc_brep_core.topo.EdgeRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+) -> u64 {
+    if eu.has_pcurve {
+        let pci = eu.pcurve_id.to_u64()
+        if pci < snap.curves2.len() {
+            match snap.curves2[pci] {
+                .Line2 { .. } => {
+                    if surf is .Plane { .. } {
+                        return 1
+                    }
+                    return 4
+                }
+                .Circle2 { .. } => {
+                    let span = (eu.p_t_max - eu.p_t_min).abs()
+                    let n = (span / (std.f64.TAU / 32.0)).ceil().to_u64()
+                    return if n < 16 { 16 } else if n > 64 { 64 } else { n }
+                }
+                .Nurbs2 { .. } => {
+                    return 24
+                }
+            }
+        }
+    }
+    let ci = edge.curve3_id.to_u64()
+    if ci >= snap.curves3.len() { return 12 }
+    match snap.curves3[ci] {
+        .Line { .. } => {
+            if surf is .Plane { .. } { 1 } else { 12 }
+        }
+        .Circle { .. } => {
+            let span = (edge.t_max - edge.t_min).abs()
+            let n = (span / (std.f64.TAU / 32.0)).ceil().to_u64()
+            if n < 16 { 16 } else if n > 64 { 64 } else { n }
+        }
+        .Ellipse { .. } => 32
+        .Nurbs3 { .. } => 24
+    }
+}
+
+priv fn extract_query_loop(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    lp: d2cnc_brep_core.topo.LoopEntry,
+) -> Result<QueryLoopUv, d2cnc_brep_core.error.CadError> {
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let du_net: f64 = 0.0
+    let dv_net: f64 = 0.0
+    let has_prev = false
+    let prev = d2cnc_brep_core.geom.Pt2.origin()
+
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "edge out of bounds in query UV loop" }))
+        }
+        if edge.degenerated { continue }
+        let steps = edge_sample_count_uv(snap, eu, edge, surf)
+        let is_line2 = eu.has_pcurve
+            && eu.pcurve_id.to_u64() < snap.curves2.len()
+            && (snap.curves2[eu.pcurve_id.to_u64()] is .Line2 { .. })
+        let edge_u_shift: f64 = 0.0
+        let edge_v_shift: f64 = 0.0
+        let prev_in_edge = d2cnc_brep_core.geom.Pt2.origin()
+        for s in 0..=steps {
+            let frac = s.to_f64() / steps.to_f64()
+            let alpha = if eu.forward { frac } else { 1.0 - frac }
+            let uv = eval_eu_uv(snap, eu, edge, surf, alpha)?
+            if s > 0 {
+                if !is_line2 {
+                    if u_per { uv.x = wrap_to_ref(uv.x, prev_in_edge.x) }
+                    if v_per { uv.y = wrap_to_ref(uv.y, prev_in_edge.y) }
+                } else {
+                    if u_per { uv.x += edge_u_shift }
+                    if v_per { uv.y += edge_v_shift }
+                }
+                du_net += uv.x - prev_in_edge.x
+                dv_net += uv.y - prev_in_edge.y
+                if has_prev {
+                    pts.push(uv)
+                    prev = uv
+                }
+            } else {
+                if has_prev {
+                    if u_per {
+                        let sh = wrap_to_ref(uv.x, prev.x)
+                        edge_u_shift = sh - uv.x
+                        uv.x = sh
+                    }
+                    if v_per {
+                        let sh = wrap_to_ref(uv.y, prev.y)
+                        edge_v_shift = sh - uv.y
+                        uv.y = sh
+                    }
+                } else {
+                    pts.push(uv)
+                    prev = uv
+                    has_prev = true
+                }
+            }
+            prev_in_edge = uv
+        }
+    }
+
+    if pts.is_empty() {
+        return .Ok(QueryLoopUv {
+            pts, is_outer: lp.is_outer,
+            du_net: 0.0, dv_net: 0.0,
+            u_min: 0.0, u_max: 0.0, v_min: 0.0, v_max: 0.0,
+            signed_area: 0.0, wraps_u: false, wraps_v: false,
+        })
+    }
+
+    let u_min = pts[0].x
+    let u_max = pts[0].x
+    let v_min = pts[0].y
+    let v_max = pts[0].y
+    for p in pts {
+        if p.x < u_min { u_min = p.x }
+        if p.x > u_max { u_max = p.x }
+        if p.y < v_min { v_min = p.y }
+        if p.y > v_max { v_max = p.y }
+    }
+    let wraps_u = u_per && (du_net.abs() - std.f64.TAU).abs() < WRAP_TOL
+    let wraps_v = v_per && (dv_net.abs() - std.f64.TAU).abs() < WRAP_TOL
+    if !wraps_u && !wraps_v && pts.len() > 2 {
+        if pts[pts.len() - 1].distance(pts[0]) < 1e-10 {
+            let _ = pts.pop() ?? d2cnc_brep_core.geom.Pt2.origin()
+        }
+    }
+    let area = if pts.len() >= 3 && !wraps_u && !wraps_v {
+        d2cnc_brep_core.quadrature.polygon_signed_area_2d(pts.view_of())
+    } else {
+        0.0
+    }
+    .Ok(QueryLoopUv {
+        pts, is_outer: lp.is_outer,
+        du_net, dv_net,
+        u_min, u_max, v_min, v_max,
+        signed_area: area, wraps_u, wraps_v,
+    })
+}
+
+priv fn detect_periodic_band_query(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    loops: [QueryLoopUv],
+) -> Option<(f64, f64, Vec<QueryLoopUv>)> {
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    if !u_per {
+        return .None
+    }
+    let wrap_loops: Vec<QueryLoopUv> = []
+    let other_loops: Vec<QueryLoopUv> = []
+    for lp in loops {
+        let v_span = lp.v_max - lp.v_min
+        if lp.wraps_u && v_span < WRAP_TOL {
+            wrap_loops.push(clone_query_loop(lp))
+        } else {
+            other_loops.push(clone_query_loop(lp))
+        }
+    }
+    if wrap_loops.len() == 2 {
+        let a = wrap_loops[0]
+        let b = wrap_loops[1]
+        let va = 0.5 * (a.v_min + a.v_max)
+        let vb = 0.5 * (b.v_min + b.v_max)
+        if !v_per {
+            let v_lo = std.f64.min(va, vb)
+            let v_hi = std.f64.max(va, vb)
+            if v_hi - v_lo > 1e-10 {
+                return .Some((v_lo, v_hi, other_loops))
+            }
+            return .None
+        }
+        let v_lo = if a.du_net > 0.0 { va } else { vb }
+        let v_hi = if a.du_net > 0.0 { vb } else { va }
+        while v_hi <= v_lo + 1e-10 { v_hi += std.f64.TAU }
+        if v_hi - v_lo < std.f64.TAU + 1e-6 {
+            return .Some((v_lo, v_hi, other_loops))
+        }
+        return .None
+    }
+    if wrap_loops.len() == 1 {
+        let a = wrap_loops[0]
+        let va = 0.5 * (a.v_min + a.v_max)
+        match surf {
+            .Sphere { .. } => {
+                if a.du_net > 0.0 {
+                    let v_hi = 0.5 * std.f64.PI
+                    if v_hi > va + 1e-10 { return .Some((va, v_hi, other_loops)) }
+                } else {
+                    let v_lo = -0.5 * std.f64.PI
+                    if va > v_lo + 1e-10 { return .Some((v_lo, va, other_loops)) }
+                }
+            }
+            .Cone { semi_angle_rad, ref_radius, .. } => {
+                let sa = semi_angle_rad.sin()
+                if sa.abs() > 1e-12 {
+                    let v_apex = -ref_radius / sa
+                    let v_lo = std.f64.min(va, v_apex)
+                    let v_hi = std.f64.max(va, v_apex)
+                    if v_hi - v_lo > 1e-10 {
+                        return .Some((v_lo, v_hi, other_loops))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Checks if point `p` lies on boundary of `loop_pts` (within `tol`), and counts exact
+/// `orient2d` horizontal `+u` ray crossings (half-open vertical straddle prevents vertex double-counting).
+priv fn loop_boundary_and_crossings(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    p: d2cnc_brep_core.geom.Pt2,
+    tol: f64,
+) -> (bool, u64) {
+    let n = pts.len()
+    if n < 2 {
+        return (false, 0)
+    }
+    let crossings: u64 = 0
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let a = pts[i]
+        let b = pts[j]
+        if point_to_seg_dist_2d(p, a, b) <= tol {
+            return (true, 0)
+        }
+        if a.y <= p.y && p.y < b.y {
+            if d2cnc_brep_core.robust_pred.orient2d(a, b, p) > 0.0 {
+                crossings += 1
+            }
+        } else if b.y <= p.y && p.y < a.y {
+            if d2cnc_brep_core.robust_pred.orient2d(b, a, p) > 0.0 {
+                crossings += 1
+            }
+        }
+    }
+    (false, crossings)
+}
+
+/// Exact-predicate 2D UV point-in-face classifier supporting periodic surfaces,
+/// seam-less full-revolution bands (2 full-circle loops at `v0..v1`), and interior hole loops.
+pub fn classify_uv_in_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    uv: d2cnc_brep_core.geom.Pt2,
+    tol: f64,
+) -> PointClass {
+    if !uv.is_finite() {
+        return .Outside
+    }
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 1e-6 }
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else {
+        return .Outside
+    }
+    let si = face.surf_id.to_u64()
+    if si >= snap.surfaces.len() {
+        return .Outside
+    }
+    let surf = snap.surfaces[si]
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    if lc == 0 || l0 > snap.loops.len() || lc > snap.loops.len() - l0 {
+        return .Outside
+    }
+
+    let loops: Vec<QueryLoopUv> = Vec.with_capacity(lc)
+    for li in l0..(l0 + lc) {
+        if extract_query_loop(snap, surf, snap.loops[li]) is .Ok(info) {
+            loops.push(info)
+        } else {
+            return .Outside
+        }
+    }
+
+    // Periodic full-revolution band (no explicit seam edge).
+    if detect_periodic_band_query(surf, loops.view_of()) is .Some((v_lo, v_hi, hole_loops)) {
+        let qv = uv.y
+        if v_per {
+            qv = wrap_into_range(qv, v_lo)
+            // Also check wrap distance across v_lo + TAU seam.
+            if (qv - (v_lo + std.f64.TAU)).abs() <= eff_tol || (qv - v_lo).abs() <= eff_tol {
+                if (v_hi - v_lo - std.f64.TAU).abs() > eff_tol {
+                    return .OnBoundary
+                }
+            }
+        }
+        if (qv - v_lo).abs() <= eff_tol || (qv - v_hi).abs() <= eff_tol {
+            return .OnBoundary
+        }
+        if qv < v_lo - eff_tol || qv > v_hi + eff_tol {
+            return .Outside
+        }
+        // Check interior hole loops inside the periodic band.
+        for hi in 0..hole_loops.len() {
+            let h = hole_loops[hi]
+            if h.pts.len() < 3 { continue }
+            let h_u_mid = 0.5 * (h.u_min + h.u_max)
+            let qh = d2cnc_brep_core.geom.Pt2.new(wrap_to_ref(uv.x, h_u_mid), qv)
+            let (on_b, cross) = loop_boundary_and_crossings(h.pts.view_of(), qh, eff_tol)
+            if on_b {
+                return .OnBoundary
+            }
+            if (cross & 1) == 1 {
+                return .Outside
+            }
+        }
+        return .Inside
+    }
+
+    // Standard explicit UV polygon with zero or more interior hole loops.
+    let outer_idx: Option<u64> = .None
+    let best_area = -1.0
+    for i in 0..loops.len() {
+        let lp = loops[i]
+        if lp.pts.len() < 3 { continue }
+        let a = lp.signed_area.abs()
+        if a <= 1e-18 { continue }
+        if outer_idx is .None || a > best_area {
+            outer_idx = .Some(i)
+            best_area = a
+        }
+    }
+    let .Some(oi) = outer_idx else {
+        return .Outside
+    }
+    let outer_lp = loops[oi]
+    let o_u_mid = 0.5 * (outer_lp.u_min + outer_lp.u_max)
+    let o_v_mid = 0.5 * (outer_lp.v_min + outer_lp.v_max)
+    let test_p = uv
+    if u_per { test_p.x = wrap_to_ref(test_p.x, o_u_mid) }
+    if v_per { test_p.y = wrap_to_ref(test_p.y, o_v_mid) }
+
+    // First check outer loop boundary & crossings.
+    let (on_outer, outer_cross) = loop_boundary_and_crossings(outer_lp.pts.view_of(), test_p, eff_tol)
+    if on_outer {
+        return .OnBoundary
+    }
+    let total_cross = outer_cross
+
+    // Check all remaining (hole) loops shifted into outer loop's periodic range.
+    for i in 0..loops.len() {
+        if i == oi { continue }
+        let h = loops[i]
+        if h.pts.len() < 3 { continue }
+        let qh = test_p
+        if u_per {
+            let h_u_mid = 0.5 * (h.u_min + h.u_max)
+            let du = wrap_to_ref(h_u_mid, o_u_mid) - h_u_mid
+            qh = d2cnc_brep_core.geom.Pt2.new(qh.x - du, qh.y)
+        }
+        if v_per {
+            let h_v_mid = 0.5 * (h.v_min + h.v_max)
+            let dv = wrap_to_ref(h_v_mid, o_v_mid) - h_v_mid
+            qh = d2cnc_brep_core.geom.Pt2.new(qh.x, qh.y - dv)
+        }
+        let (on_h, h_cross) = loop_boundary_and_crossings(h.pts.view_of(), qh, eff_tol)
+        if on_h {
+            return .OnBoundary
+        }
+        total_cross += h_cross
+    }
+
+    if (total_cross & 1) == 1 {
+        .Inside
+    } else {
+        .Outside
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D Surface Point-Drop Projection
+// ---------------------------------------------------------------------------
+
+priv fn run_lm_point_drop(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    p: d2cnc_brep_core.geom.Pt3,
+    u_init: f64,
+    v_init: f64,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    u_per: bool,
+    v_per: bool,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64), d2cnc_brep_core.error.CadError> {
+    let u = u_init
+    let v = v_init
+    let lam: f64 = 1e-6
+    let best_props = d2cnc_brep_core.eval.eval_surface_d2(surf, u, v, curves3)?
+    let r = best_props.point.sub_pt(p)
+    let best_f = r.norm_sq()
+
+    for _ in 0..60u64 {
+        fuel.consume(1, "drop_point_on_surface_lm")?
+        if best_f <= 1e-26 {
+            break
+        }
+        let su = best_props.du
+        let sv = best_props.dv
+        let g0 = su.dot(r)
+        let g1 = sv.dot(r)
+        let gn_h00 = su.dot(su)
+        let gn_h01 = su.dot(sv)
+        let gn_h11 = sv.dot(sv)
+        let diag_scale = std.f64.max(1.0, std.f64.max(gn_h00, gn_h11))
+        // Full exact Newton Hessian (includes second fundamental form term r . S_ij) for
+        // quadratic convergence even when projecting points far off curved NURBS surfaces.
+        let nt_h00 = gn_h00 + r.dot(best_props.duu)
+        let nt_h01 = gn_h01 + r.dot(best_props.duv)
+        let nt_h11 = gn_h11 + r.dot(best_props.dvv)
+        let nt_det = nt_h00 * nt_h11 - nt_h01 * nt_h01
+        let use_newton = nt_h00 > 1e-12 && nt_det > 1e-12 * diag_scale * diag_scale
+        let h00 = if use_newton { nt_h00 } else { gn_h00 + lam * diag_scale }
+        let h01 = if use_newton { nt_h01 } else { gn_h01 }
+        let h11 = if use_newton { nt_h11 } else { gn_h11 + lam * diag_scale }
+        let det = h00 * h11 - h01 * h01
+        if !det.is_finite() || det.abs() <= 1e-30 {
+            lam = std.f64.min(lam * 10.0, 1e12)
+            continue
+        }
+        let du = -(h11 * g0 - h01 * g1) / det
+        let dv = -(-h01 * g0 + h00 * g1) / det
+        if !du.is_finite() || !dv.is_finite() {
+            break
+        }
+        let nu = if u_per { wrap_or_clamp_periodic(u + du, u_min, u_max) } else { clamp_safe(u + du, u_min, u_max) }
+        let nv = if v_per { wrap_or_clamp_periodic(v + dv, v_min, v_max) } else { clamp_safe(v + dv, v_min, v_max) }
+        let step_norm = std.f64.hypot(nu - u, nv - v)
+        let cand_props = d2cnc_brep_core.eval.eval_surface_d2(surf, nu, nv, curves3)?
+        let cand_r = cand_props.point.sub_pt(p)
+        let cand_f = cand_r.norm_sq()
+        if cand_f < best_f {
+            u = nu
+            v = nv
+            best_props = cand_props
+            r = cand_r
+            best_f = cand_f
+            lam = std.f64.max(lam * 0.25, 1e-14)
+            if step_norm <= 1e-14 {
+                break
+            }
+        } else if use_newton {
+            // Fall back to damped Gauss-Newton on next iteration if exact Newton overshot.
+            let a00 = gn_h00 + lam * diag_scale
+            let a11 = gn_h11 + lam * diag_scale
+            let gdet = a00 * a11 - gn_h01 * gn_h01
+            if gdet.is_finite() && gdet.abs() > 1e-30 {
+                let gdu = -(a11 * g0 - gn_h01 * g1) / gdet
+                let gdv = -(-gn_h01 * g0 + a00 * g1) / gdet
+                let gnu = if u_per { wrap_or_clamp_periodic(u + gdu, u_min, u_max) } else { clamp_safe(u + gdu, u_min, u_max) }
+                let gnv = if v_per { wrap_or_clamp_periodic(v + gdv, v_min, v_max) } else { clamp_safe(v + gdv, v_min, v_max) }
+                let g_props = d2cnc_brep_core.eval.eval_surface_d2(surf, gnu, gnv, curves3)?
+                let g_r = g_props.point.sub_pt(p)
+                let g_f = g_r.norm_sq()
+                if g_f < best_f {
+                    u = gnu
+                    v = gnv
+                    best_props = g_props
+                    r = g_r
+                    best_f = g_f
+                    lam = std.f64.max(lam * 0.25, 1e-14)
+                    continue
+                }
+            }
+            lam = std.f64.min(lam * 5.0, 1e12)
+        } else {
+            lam = std.f64.min(lam * 5.0, 1e12)
+            if lam >= 1e12 || step_norm <= 1e-15 {
+                break
+            }
+        }
+    }
+    .Ok((d2cnc_brep_core.geom.Pt2.new(u, v), best_props.point, best_f.sqrt()))
+}
+
+/// Projects 3D point `p` onto parametric surface `surf` restricted to `[u_min, u_max] x [v_min, v_max]`.
+/// Uses closed-form analytic fast paths for `Plane`, `Cylinder`, `Cone`, `Sphere`, and `Torus`,
+/// and multi-start 5x5 grid seeding + damped Levenberg-Marquardt for `Extrusion`, `Revolution`, and `NurbsSurf`.
+pub fn drop_point_on_surface(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    p: d2cnc_brep_core.geom.Pt3,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64), d2cnc_brep_core.error.CadError> {
+    if !p.is_finite() || !u_min.is_finite() || !u_max.is_finite() || !v_min.is_finite() || !v_max.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite input in drop_point_on_surface"))
+    }
+    fuel.consume(1, "drop_point_on_surface")?
+
+    match surf {
+        .Plane { frame } => {
+            if !frame.is_finite() {
+                return .Err(.DegenerateGeometry("non-finite Plane frame"))
+            }
+            let loc = frame.to_local_point(p)
+            let u = clamp_safe(loc.x, u_min, u_max)
+            let v = clamp_safe(loc.y, v_min, v_max)
+            let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?
+            .Ok((d2cnc_brep_core.geom.Pt2.new(u, v), pt, p.distance(pt)))
+        }
+        .Cylinder { frame, radius } => {
+            if !frame.is_finite() || !radius.is_finite() || radius <= d2cnc_brep_core.geom.ZERO_TOL {
+                return .Err(.DegenerateGeometry("invalid Cylinder geometry"))
+            }
+            let loc = frame.to_local_point(p)
+            let rho = std.f64.hypot(loc.x, loc.y)
+            let u_raw = if rho > 1e-15 { std.f64.atan2(loc.y, loc.x) } else { u_min }
+            let u = wrap_or_clamp_periodic(u_raw, u_min, u_max)
+            let v = clamp_safe(loc.z, v_min, v_max)
+            let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?
+            .Ok((d2cnc_brep_core.geom.Pt2.new(u, v), pt, p.distance(pt)))
+        }
+        .Cone { frame, semi_angle_rad, ref_radius } => {
+            if !frame.is_finite() || !semi_angle_rad.is_finite() || !ref_radius.is_finite() {
+                return .Err(.DegenerateGeometry("invalid Cone geometry"))
+            }
+            let loc = frame.to_local_point(p)
+            let rho = std.f64.hypot(loc.x, loc.y)
+            let u_raw = if rho > 1e-15 { std.f64.atan2(loc.y, loc.x) } else { u_min }
+            let u = wrap_or_clamp_periodic(u_raw, u_min, u_max)
+            let (su, cu) = u.sin_cos()
+            let (sa, ca) = semi_angle_rad.sin_cos()
+            let rho_eff = loc.x * cu + loc.y * su
+            let v_raw = (rho_eff - ref_radius) * sa + loc.z * ca
+            let v = clamp_safe(v_raw, v_min, v_max)
+            let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?
+            let d = p.distance(pt)
+            // Also check cone apex when valid inside [v_min, v_max].
+            if sa.abs() > 1e-12 {
+                let v_apex = clamp_safe(-ref_radius / sa, v_min, v_max)
+                let pt_a = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v_apex, curves3)?
+                let d_a = p.distance(pt_a)
+                if d_a < d {
+                    return .Ok((d2cnc_brep_core.geom.Pt2.new(u, v_apex), pt_a, d_a))
+                }
+            }
+            .Ok((d2cnc_brep_core.geom.Pt2.new(u, v), pt, d))
+        }
+        .Sphere { frame, radius } => {
+            if !frame.is_finite() || !radius.is_finite() || radius <= d2cnc_brep_core.geom.ZERO_TOL {
+                return .Err(.DegenerateGeometry("invalid Sphere geometry"))
+            }
+            let loc = frame.to_local_point(p)
+            let rho = std.f64.hypot(loc.x, loc.y)
+            let u_raw = if rho > 1e-15 { std.f64.atan2(loc.y, loc.x) } else { u_min }
+            let u = wrap_or_clamp_periodic(u_raw, u_min, u_max)
+            let (su, cu) = u.sin_cos()
+            let rho_eff = loc.x * cu + loc.y * su
+            let v_raw = std.f64.atan2(loc.z, rho_eff)
+            let v = clamp_safe(v_raw, v_min, v_max)
+            let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?
+            .Ok((d2cnc_brep_core.geom.Pt2.new(u, v), pt, p.distance(pt)))
+        }
+        .Torus { frame, major_r, minor_r } => {
+            if !frame.is_finite()
+                || !major_r.is_finite()
+                || !minor_r.is_finite()
+                || major_r <= d2cnc_brep_core.geom.ZERO_TOL
+                || minor_r <= d2cnc_brep_core.geom.ZERO_TOL
+            {
+                return .Err(.DegenerateGeometry("invalid Torus geometry"))
+            }
+            let loc = frame.to_local_point(p)
+            let rho = std.f64.hypot(loc.x, loc.y)
+            let u_raw = if rho > 1e-15 { std.f64.atan2(loc.y, loc.x) } else { u_min }
+            let u = wrap_or_clamp_periodic(u_raw, u_min, u_max)
+            let (su, cu) = u.sin_cos()
+            let rho_eff = loc.x * cu + loc.y * su
+            let v_raw = std.f64.atan2(loc.z, rho_eff - major_r)
+            let v = wrap_or_clamp_periodic(v_raw, v_min, v_max)
+            let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?
+            .Ok((d2cnc_brep_core.geom.Pt2.new(u, v), pt, p.distance(pt)))
+        }
+        _ => {
+            let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+            let n_grid: u64 = 5
+            let seed_u: Vec<f64> = Vec.with_capacity(n_grid * n_grid)
+            let seed_v: Vec<f64> = Vec.with_capacity(n_grid * n_grid)
+            let seed_d2: Vec<f64> = Vec.with_capacity(n_grid * n_grid)
+
+            for iu in 0..n_grid {
+                let fu = if n_grid > 1 { iu.to_f64() / (n_grid - 1).to_f64() } else { 0.5 }
+                let u = u_min + fu * (u_max - u_min)
+                for iv in 0..n_grid {
+                    fuel.consume(1, "drop_point_on_surface_grid")?
+                    let fv = if n_grid > 1 { iv.to_f64() / (n_grid - 1).to_f64() } else { 0.5 }
+                    let v = v_min + fv * (v_max - v_min)
+                    let sp = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?
+                    seed_u.push(u)
+                    seed_v.push(v)
+                    seed_d2.push(sp.distance_sq(p))
+                }
+            }
+
+            // Pick top 3 closest grid seeds and polish each with damped Levenberg-Marquardt.
+            let n_seeds = seed_d2.len()
+            let order: Vec<u64> = Vec.with_capacity(n_seeds)
+            for i in 0..n_seeds { order.push(i) }
+            for i in 1..n_seeds {
+                let key = order[i]
+                let kd = seed_d2[key]
+                let j = i
+                while j > 0 && seed_d2[order[j - 1]] > kd {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = key
+            }
+
+            let tries = if n_seeds < 3 { n_seeds } else { 3 }
+            let best_uv = d2cnc_brep_core.geom.Pt2.new(seed_u[order[0]], seed_v[order[0]])
+            let best_pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, best_uv.x, best_uv.y, curves3)?
+            let best_dist = best_pt.distance(p)
+
+            for k in 0..tries {
+                let idx = order[k]
+                let (c_uv, c_pt, c_d) = run_lm_point_drop(
+                    surf, curves3, p,
+                    seed_u[idx], seed_v[idx],
+                    u_min, u_max, v_min, v_max,
+                    u_per, v_per,
+                    mut fuel,
+                )?
+                if c_d < best_dist {
+                    best_uv = c_uv
+                    best_pt = c_pt
+                    best_dist = c_d
+                }
+                if best_dist <= 1e-12 {
+                    break
+                }
+            }
+            .Ok((best_uv, best_pt, best_dist))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ray-AABB Slab Test & Ray-Face Intersection
+// ---------------------------------------------------------------------------
+
+priv fn ray_aabb_interval(
+    ro: d2cnc_brep_core.geom.Pt3,
+    rd: d2cnc_brep_core.geom.Vec3,
+    bb: d2cnc_brep_core.geom.BBox3,
+    pad: f64,
+) -> Option<(f64, f64)> {
+    if bb.is_empty() {
+        return .None
+    }
+    let t_min = std.f64.NEG_INFINITY
+    let t_max = std.f64.INFINITY
+
+    let ro_a: [f64; 3] = [ro.x, ro.y, ro.z]
+    let rd_a: [f64; 3] = [rd.x, rd.y, rd.z]
+    let bmin: [f64; 3] = [bb.min.x - pad, bb.min.y - pad, bb.min.z - pad]
+    let bmax: [f64; 3] = [bb.max.x + pad, bb.max.y + pad, bb.max.z + pad]
+
+    for axis in 0..3u64 {
+        let d = rd_a[axis]
+        if d.abs() < 1e-15 {
+            if ro_a[axis] < bmin[axis] || ro_a[axis] > bmax[axis] {
+                return .None
+            }
+        } else {
+            let inv = 1.0 / d
+            let t0 = (bmin[axis] - ro_a[axis]) * inv
+            let t1 = (bmax[axis] - ro_a[axis]) * inv
+            let lo = if t0 <= t1 { t0 } else { t1 }
+            let hi = if t0 <= t1 { t1 } else { t0 }
+            if lo > t_min { t_min = lo }
+            if hi < t_max { t_max = hi }
+            if t_max < t_min {
+                return .None
+            }
+        }
+    }
+    if t_max < HIT_T_EPS {
+        return .None
+    }
+    .Some((t_min, t_max))
+}
+
+priv fn solve_quadratic_real(a: f64, b: f64, c: f64) -> Vec<f64> {
+    if a.abs() < 1e-15 {
+        if b.abs() < 1e-15 {
+            return []
+        }
+        return [-c / b]
+    }
+    let disc = b * b - 4.0 * a * c
+    if disc < -1e-12 * std.f64.max(1.0, b * b) {
+        return []
+    }
+    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+    // Citardauq stable quadratic roots.
+    let q = if b >= 0.0 { -0.5 * (b + sd) } else { -0.5 * (b - sd) }
+    if q.abs() < 1e-30 {
+        return [-b / (2.0 * a)]
+    }
+    let r0 = q / a
+    let r1 = c / q
+    if (r1 - r0).abs() <= 1e-12 {
+        [r0]
+    } else if r0 < r1 {
+        [r0, r1]
+    } else {
+        [r1, r0]
+    }
+}
+
+priv fn torus_implicit(
+    ro_loc: d2cnc_brep_core.geom.Pt3,
+    rd_loc: d2cnc_brep_core.geom.Vec3,
+    major_r: f64,
+    minor_r: f64,
+    t: f64,
+) -> f64 {
+    let x = ro_loc.x + t * rd_loc.x
+    let y = ro_loc.y + t * rd_loc.y
+    let z = ro_loc.z + t * rd_loc.z
+    let dr = std.f64.hypot(x, y) - major_r
+    dr * dr + z * z - minor_r * minor_r
+}
+
+priv fn refine_torus_root(
+    ro_loc: d2cnc_brep_core.geom.Pt3,
+    rd_loc: d2cnc_brep_core.geom.Vec3,
+    major_r: f64,
+    minor_r: f64,
+    t_lo: f64,
+    t_hi: f64,
+) -> f64 {
+    let a = t_lo
+    let b = t_hi
+    let fa = torus_implicit(ro_loc, rd_loc, major_r, minor_r, a)
+    let fb = torus_implicit(ro_loc, rd_loc, major_r, minor_r, b)
+    if fa.abs() <= 1e-14 { return a }
+    if fb.abs() <= 1e-14 { return b }
+    for _ in 0..64u64 {
+        let m = 0.5 * (a + b)
+        let fm = torus_implicit(ro_loc, rd_loc, major_r, minor_r, m)
+        if fm.abs() <= 1e-13 || (b - a).abs() <= 1e-13 {
+            return m
+        }
+        if (fa < 0.0 && fm < 0.0) || (fa > 0.0 && fm > 0.0) {
+            a = m
+            fa = fm
+        } else {
+            b = m
+            fb = fm
+        }
+    }
+    0.5 * (a + b)
+}
+
+priv fn ray_surface_newton(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    ro: d2cnc_brep_core.geom.Pt3,
+    rd: d2cnc_brep_core.geom.Vec3,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<(f64, d2cnc_brep_core.geom.Pt2)>, d2cnc_brep_core.error.CadError> {
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let out: Vec<(f64, d2cnc_brep_core.geom.Pt2)> = []
+    let n_grid: u64 = 4
+    let neg_rd = rd.neg()
+    for iu in 0..n_grid {
+        let u0 = u_min + ((iu.to_f64() + 0.5) / n_grid.to_f64()) * (u_max - u_min)
+        for iv in 0..n_grid {
+            let v0 = v_min + ((iv.to_f64() + 0.5) / n_grid.to_f64()) * (v_max - v_min)
+            let u = u0
+            let v = v0
+            let sp0 = d2cnc_brep_core.eval.eval_surface_d2(surf, u, v, curves3)?
+            let t = sp0.point.sub_pt(ro).dot(rd)
+            let converged = false
+            for _ in 0..24u64 {
+                fuel.consume(1, "ray_surface_newton")?
+                let props = d2cnc_brep_core.eval.eval_surface_d2(surf, u, v, curves3)?
+                let ray_pt = ro.add_vec(rd.scale(t))
+                let res = props.point.sub_pt(ray_pt)
+                if res.norm() <= 1e-10 {
+                    converged = true
+                    break
+                }
+                let jac = d2cnc_brep_core.geom.Mat3.from_cols(props.du, props.dv, neg_rd)
+                let .Ok(inv_j) = jac.invert() else {
+                    break
+                }
+                let delta = inv_j.mul_vec(res)
+                if !delta.is_finite() {
+                    break
+                }
+                let u_next = if u_per {
+                    wrap_or_clamp_periodic(u - delta.x, u_min, u_max)
+                } else {
+                    clamp_safe(u - delta.x, u_min, u_max)
+                }
+                let v_next = if v_per {
+                    wrap_or_clamp_periodic(v - delta.y, v_min, v_max)
+                } else {
+                    clamp_safe(v - delta.y, v_min, v_max)
+                }
+                let t_next = t - delta.z
+                u = u_next
+                v = v_next
+                t = t_next
+            }
+            if converged && t >= HIT_T_EPS {
+                let dup = for ex in out {
+                    if (ex.0 - t).abs() <= HIT_DEDUP_EPS {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push((t, d2cnc_brep_core.geom.Pt2.new(u, v)))
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Computes all ray-face intersections for ray `origin + t * dir` (`t >= -1e-9`) against `brep`,
+/// culling via face AABBs, filtering by `classify_uv_in_face != .Outside`, deduplicating per face,
+/// and sorting ascending by `t`.
+pub fn ray_intersect_faces(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<RayFaceHit>, d2cnc_brep_core.error.CadError> {
+    if !origin.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite ray origin"))
+    }
+    let rd = dir.normalize()?
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let hits: Vec<RayFaceHit> = []
+
+    for fi in 0..nf {
+        fuel.consume(1, "ray_intersect_faces")?
+        let .Some(face) = snap.get_face(fi) else { continue }
+        let si = face.surf_id.to_u64()
+        if si >= snap.surfaces.len() { continue }
+        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        let .Some((t_enter, t_exit)) = ray_aabb_interval(origin, rd, fbb, 1e-4) else {
+            continue
+        }
+        let surf = snap.surfaces[si]
+        let face_cands: Vec<(f64, d2cnc_brep_core.geom.Pt2)> = []
+
+        match surf {
+            .Plane { frame } => {
+                let denom = rd.dot(frame.z_dir)
+                if denom.abs() > 1e-12 {
+                    let t = frame.origin.sub_pt(origin).dot(frame.z_dir) / denom
+                    if t >= HIT_T_EPS {
+                        let pt = origin.add_vec(rd.scale(t))
+                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                            face_cands.push((t, uv))
+                        }
+                    }
+                }
+            }
+            .Cylinder { frame, radius } => {
+                let ro_l = frame.to_local_point(origin)
+                let rd_l = frame.to_local_dir(rd)
+                let a = rd_l.x * rd_l.x + rd_l.y * rd_l.y
+                let b = 2.0 * (ro_l.x * rd_l.x + ro_l.y * rd_l.y)
+                let c = ro_l.x * ro_l.x + ro_l.y * ro_l.y - radius * radius
+                let roots = solve_quadratic_real(a, b, c)
+                for t in roots {
+                    if t >= HIT_T_EPS {
+                        let pt = origin.add_vec(rd.scale(t))
+                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                            face_cands.push((t, uv))
+                        }
+                    }
+                }
+            }
+            .Cone { frame, semi_angle_rad, ref_radius } => {
+                let ro_l = frame.to_local_point(origin)
+                let rd_l = frame.to_local_dir(rd)
+                let (sa, ca) = semi_angle_rad.sin_cos()
+                let roots: Vec<f64> = if ca.abs() < 1e-12 {
+                    if rd_l.z.abs() > 1e-12 { [-ro_l.z / rd_l.z] } else { [] }
+                } else {
+                    let k = sa / ca
+                    let r0 = ref_radius + k * ro_l.z
+                    let kr = k * rd_l.z
+                    let a = rd_l.x * rd_l.x + rd_l.y * rd_l.y - kr * kr
+                    let b = 2.0 * (ro_l.x * rd_l.x + ro_l.y * rd_l.y - r0 * kr)
+                    let c = ro_l.x * ro_l.x + ro_l.y * ro_l.y - r0 * r0
+                    solve_quadratic_real(a, b, c)
+                }
+                for t in roots {
+                    if t >= HIT_T_EPS {
+                        let pt = origin.add_vec(rd.scale(t))
+                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                            if ref_radius + uv.y * sa >= -1e-9 {
+                                face_cands.push((t, uv))
+                            }
+                        }
+                    }
+                }
+            }
+            .Sphere { frame, radius } => {
+                let ro_l = frame.to_local_point(origin)
+                let rd_l = frame.to_local_dir(rd)
+                let oc = ro_l.to_vec()
+                let a = rd_l.dot(rd_l)
+                let b = 2.0 * oc.dot(rd_l)
+                let c = oc.dot(oc) - radius * radius
+                let roots = solve_quadratic_real(a, b, c)
+                for t in roots {
+                    if t >= HIT_T_EPS {
+                        let pt = origin.add_vec(rd.scale(t))
+                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                            face_cands.push((t, uv))
+                        }
+                    }
+                }
+            }
+            .Torus { frame, major_r, minor_r } => {
+                let ro_l = frame.to_local_point(origin)
+                let rd_l = frame.to_local_dir(rd)
+                let t0 = std.f64.max(0.0, t_enter - 1e-4)
+                let t1 = t_exit + 1e-4
+                if t1 > t0 {
+                    let n_steps: u64 = 64
+                    let prev_t = t0
+                    let prev_f = torus_implicit(ro_l, rd_l, major_r, minor_r, prev_t)
+                    if prev_f.abs() <= 1e-10 {
+                        let pt = origin.add_vec(rd.scale(prev_t))
+                        if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                            face_cands.push((prev_t, uv))
+                        }
+                    }
+                    for s in 1..=n_steps {
+                        let cur_t = t0 + (t1 - t0) * (s.to_f64() / n_steps.to_f64())
+                        let cur_f = torus_implicit(ro_l, rd_l, major_r, minor_r, cur_t)
+                        if (prev_f < 0.0 && cur_f >= 0.0) || (prev_f > 0.0 && cur_f <= 0.0) {
+                            let r_t = refine_torus_root(ro_l, rd_l, major_r, minor_r, prev_t, cur_t)
+                            if r_t >= HIT_T_EPS {
+                                let pt = origin.add_vec(rd.scale(r_t))
+                                if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, pt) is .Ok(uv) {
+                                    face_cands.push((r_t, uv))
+                                }
+                            }
+                        }
+                        prev_t = cur_t
+                        prev_f = cur_f
+                    }
+                }
+            }
+            _ => {
+                let ns_cands = ray_surface_newton(
+                    surf, snap.curves3.view_of(), origin, rd,
+                    face.u_min, face.u_max, face.v_min, face.v_max,
+                    mut fuel,
+                )?
+                for c in ns_cands {
+                    face_cands.push(c)
+                }
+            }
+        }
+
+        // Filter candidates by UV trimming, compute outward normal, and deduplicate per face.
+        let added_for_face: Vec<f64> = []
+        for cand in face_cands {
+            let t = cand.0
+            let uv = cand.1
+            let dup = for prev_t in added_for_face {
+                if (t - prev_t).abs() <= HIT_DEDUP_EPS {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup { continue }
+            if classify_uv_in_face(snap, fi.to_u32(), uv, HIT_UV_TOL) is .Outside {
+                continue
+            }
+            let pt = origin.add_vec(rd.scale(t))
+            let normal = match d2cnc_brep_core.eval.face_normal_at(snap, fi.to_u32(), uv.x, uv.y) {
+                .Ok(n) => n
+                .Err(_) => { continue }
+            }
+            added_for_face.push(t)
+            hits.push(RayFaceHit {
+                face: d2cnc_brep_core.topo.FaceId { idx: fi.to_u32() },
+                t,
+                uv,
+                point: pt,
+                normal,
+            })
+        }
+    }
+
+    // Deterministic insertion sort ascending by (t, face.idx).
+    let n = hits.len()
+    for i in 1..n {
+        let key_t = hits[i].t
+        let key_f = hits[i].face.idx
+        let key = hits[i]
+        let j = i
+        while j > 0 && (hits[j - 1].t > key_t || (hits[j - 1].t == key_t && hits[j - 1].face.idx > key_f)) {
+            hits[j] = hits[j - 1]
+            j -= 1
+        }
+        hits[j] = key
+    }
+    .Ok(hits)
+}
+
+// ---------------------------------------------------------------------------
+// 3D Point-to-Edge Helper (used by solid classifier and shape extrema)
+// ---------------------------------------------------------------------------
+
+priv fn point_to_bbox_dist(p: d2cnc_brep_core.geom.Pt3, bb: d2cnc_brep_core.geom.BBox3) -> f64 {
+    if bb.is_empty() {
+        return std.f64.INFINITY
+    }
+    let dx = if p.x < bb.min.x { bb.min.x - p.x } else if p.x > bb.max.x { p.x - bb.max.x } else { 0.0 }
+    let dy = if p.y < bb.min.y { bb.min.y - p.y } else if p.y > bb.max.y { p.y - bb.max.y } else { 0.0 }
+    let dz = if p.z < bb.min.z { bb.min.z - p.z } else if p.z > bb.max.z { p.z - bb.max.z } else { 0.0 }
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+priv fn bbox_to_bbox_dist(a: d2cnc_brep_core.geom.BBox3, b: d2cnc_brep_core.geom.BBox3) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return std.f64.INFINITY
+    }
+    let dx = if a.max.x < b.min.x { b.min.x - a.max.x } else if b.max.x < a.min.x { a.min.x - b.max.x } else { 0.0 }
+    let dy = if a.max.y < b.min.y { b.min.y - a.max.y } else if b.max.y < a.min.y { a.min.y - b.max.y } else { 0.0 }
+    let dz = if a.max.z < b.min.z { b.min.z - a.max.z } else if b.max.z < a.min.z { a.min.z - b.max.z } else { 0.0 }
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+priv fn closest_point_on_edge(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    edge_idx: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Option<(d2cnc_brep_core.geom.Pt3, f64)> {
+    let edge = snap.get_edge(edge_idx.to_u64())?
+    let ci = edge.curve3_id.to_u64()
+    if ci >= snap.curves3.len() {
+        return .None
+    }
+    let curve = snap.curves3[ci]
+    if edge.degenerated {
+        let vp = snap.vertex_pt3(edge.v_start.to_u64())?
+        return .Some((vp, p.distance(vp)))
+    }
+    match curve {
+        .Line { origin, dir } => {
+            let p0 = origin.add_vec(dir.scale(edge.t_min))
+            let p1 = origin.add_vec(dir.scale(edge.t_max))
+            let cp = closest_pt_on_seg_3d(p, p0, p1)
+            .Some((cp, p.distance(cp)))
+        }
+        .Circle { frame, radius } => {
+            let loc = frame.to_local_point(p)
+            let rho = std.f64.hypot(loc.x, loc.y)
+            let t_raw = if rho > 1e-15 { std.f64.atan2(loc.y, loc.x) } else { edge.t_min }
+            let t = wrap_or_clamp_periodic(t_raw, edge.t_min, edge.t_max)
+            let cp = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t).ok()?
+            let _ = radius
+            .Some((cp, p.distance(cp)))
+        }
+        _ => {
+            let samples: u64 = 24
+            let best_t = edge.t_min
+            let best_pt = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, edge.t_min).ok()?
+            let best_d2 = best_pt.distance_sq(p)
+            for s in 1..=samples {
+                let t = edge.t_min + (edge.t_max - edge.t_min) * (s.to_f64() / samples.to_f64())
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t) is .Ok(cp) {
+                    let d2 = cp.distance_sq(p)
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_t = t
+                        best_pt = cp
+                    }
+                }
+            }
+            // Golden-section local polish around best sample.
+            let step = (edge.t_max - edge.t_min) / samples.to_f64()
+            let lo = std.f64.max(edge.t_min, best_t - step)
+            let hi = std.f64.min(edge.t_max, best_t + step)
+            let inv_phi: f64 = 0.6180339887498949
+            for _ in 0..24u64 {
+                let m1 = hi - inv_phi * (hi - lo)
+                let m2 = lo + inv_phi * (hi - lo)
+                let d1 = match d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, m1) {
+                    .Ok(cp) => cp.distance_sq(p)
+                    .Err(_) => std.f64.INFINITY
+                }
+                let d2 = match d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, m2) {
+                    .Ok(cp) => cp.distance_sq(p)
+                    .Err(_) => std.f64.INFINITY
+                }
+                if d1 < d2 { hi = m2 } else { lo = m1 }
+            }
+            let tm = 0.5 * (lo + hi)
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, tm) is .Ok(cp) {
+                let d2 = cp.distance_sq(p)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_pt = cp
+                }
+            }
+            .Some((best_pt, best_d2.sqrt()))
+        }
+    }
+}
+
+priv fn point_near_face_boundary(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+    tol: f64,
+) -> bool {
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else { return false }
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        if li >= snap.loops.len() { break }
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            if closest_point_on_edge(snap, eu.edge_id, p) is .Some((_, d)) {
+                if d <= tol { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Drops `p` onto face `face_idx`, using unconstrained analytic inverse for quadrics when
+/// `FaceRow` bounds may be loose, and clamping to domain bounds for NURBS/sweeps.
+priv fn drop_point_on_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64)>, d2cnc_brep_core.error.CadError> {
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else {
+        return .Ok(.None)
+    }
+    let si = face.surf_id.to_u64()
+    if si >= snap.surfaces.len() {
+        return .Ok(.None)
+    }
+    let surf = snap.surfaces[si]
+    // First try unconstrained analytic inverse when available so periodic wrap never misses.
+    if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p) is .Ok(uv) {
+        if !(classify_uv_in_face(snap, face_idx, uv, 1e-6) is .Outside) {
+            if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, snap.curves3.view_of()) is .Ok(pt) {
+                return .Ok(.Some((uv, pt, p.distance(pt))))
+            }
+        }
+        return .Ok(.None)
+    }
+    let (uv, pt, dist) = drop_point_on_surface(
+        surf, snap.curves3.view_of(), p,
+        face.u_min, face.u_max, face.v_min, face.v_max,
+        mut fuel,
+    )?
+    if !(classify_uv_in_face(snap, face_idx, uv, 1e-6) is .Outside) {
+        .Ok(.Some((uv, pt, dist)))
+    } else {
+        .Ok(.None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D Point-in-Solid Classification (Boundary Priority + 3-Ray Consensus)
+// ---------------------------------------------------------------------------
+
+/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep`.
+/// Prioritizes boundary proximity (`<= tol`), then casts 3 non-coplanar irrational/golden-ratio
+/// rays rejecting grazing or edge-hitting rays and taking majority crossing parity.
+pub fn classify_point_in_solid(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    p: d2cnc_brep_core.geom.Pt3,
+    tol: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<PointClass, d2cnc_brep_core.error.CadError> {
+    if !p.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite point in classify_point_in_solid"))
+    }
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 1e-6 }
+    let snap = brep.snap
+
+    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
+    if point_to_bbox_dist(p, bbox) > eff_tol {
+        return .Ok(.Outside)
+    }
+
+    // 1. Check vertex proximity.
+    let nv = snap.vertex_count()
+    for vi in 0..nv {
+        if snap.vertex_pt3(vi) is .Some(vp) {
+            if p.distance(vp) <= eff_tol {
+                return .Ok(.OnBoundary)
+            }
+        }
+    }
+
+    // 2. Check edge proximity.
+    let ne = snap.edge_count()
+    for ei in 0..ne {
+        let ebb = d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?
+        if point_to_bbox_dist(p, ebb) <= eff_tol {
+            if closest_point_on_edge(snap, ei.to_u32(), p) is .Some((_, d)) {
+                if d <= eff_tol {
+                    return .Ok(.OnBoundary)
+                }
+            }
+        }
+    }
+
+    // 3. Check face interior proximity.
+    let nf = snap.face_count()
+    for fi in 0..nf {
+        fuel.consume(1, "classify_point_in_solid_boundary")?
+        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        if point_to_bbox_dist(p, fbb) <= eff_tol {
+            if drop_point_on_face(snap, fi.to_u32(), p, mut fuel)? is .Some((_, _, d)) {
+                if d <= eff_tol {
+                    return .Ok(.OnBoundary)
+                }
+            }
+        }
+    }
+
+    // 4. Cast 3 non-coplanar irrational/golden-ratio deterministic rays (+2 backups if all graze).
+    let dirs: [d2cnc_brep_core.geom.Vec3; 5] = [
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.6180339887498949, 0.3819660112501051),
+        d2cnc_brep_core.geom.Vec3.new(-0.41421356237309505, 1.0, 0.7320508075688772),
+        d2cnc_brep_core.geom.Vec3.new(0.2360679774997897, -0.5773502691896257, 1.0),
+        d2cnc_brep_core.geom.Vec3.new(0.7071067811865476, 0.3141592653589793, -0.9045084971874737),
+        d2cnc_brep_core.geom.Vec3.new(-0.8660254037844386, -0.2718281828459045, 0.5257311121191336),
+    ]
+
+    let inside_votes: u32 = 0
+    let outside_votes: u32 = 0
+    let valid_rays: u32 = 0
+
+    for di in 0..5u64 {
+        if di >= 3 && valid_rays >= 3 {
+            break
+        }
+        let rd = dirs[di].normalize()?
+        let hits = ray_intersect_faces(brep, p, rd, mut fuel)?
+        let ambiguous = for h in hits {
+            if rd.dot(h.normal).abs() < GRAZE_COS_TOL {
+                break true
+            }
+            if classify_uv_in_face(snap, h.face.idx, h.uv, HIT_UV_TOL) is .OnBoundary {
+                break true
+            }
+            if point_near_face_boundary(snap, h.face.idx, h.point, 1e-6) {
+                break true
+            }
+        } else {
+            false
+        }
+        if ambiguous {
+            continue
+        }
+        // Check no duplicate hits at identical t (edge/corner coincidence).
+        let dup_hit = for hi in 1..hits.len() {
+            if (hits[hi].t - hits[hi - 1].t).abs() <= HIT_DEDUP_EPS {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup_hit {
+            continue
+        }
+        valid_rays += 1u32
+        if (hits.len() & 1) == 1 {
+            inside_votes += 1u32
+        } else {
+            outside_votes += 1u32
+        }
+    }
+
+    if inside_votes > outside_votes {
+        .Ok(.Inside)
+    } else {
+        .Ok(.Outside)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shape-Shape Closest Distance Extrema
+// ---------------------------------------------------------------------------
+
+priv fn update_best(
+    mut best: ExtremaResult,
+    pa: d2cnc_brep_core.geom.Pt3,
+    pb: d2cnc_brep_core.geom.Pt3,
+    ea: TopoEntityRef,
+    eb: TopoEntityRef,
+) {
+    let d = pa.distance(pb)
+    if d < best.distance_mm {
+        best = ExtremaResult {
+            distance_mm: d,
+            point_a: pa,
+            point_b: pb,
+            entity_a: ea,
+            entity_b: eb,
+        }
+    }
+}
+
+priv fn check_edges_pierce_faces(
+    src: d2cnc_brep_core.validate.ValidatedBrep,
+    dst: d2cnc_brep_core.validate.ValidatedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(d2cnc_brep_core.geom.Pt3, TopoEntityRef, TopoEntityRef)>, d2cnc_brep_core.error.CadError> {
+    let snap_s = src.snap
+    let ne = snap_s.edge_count()
+    for ei in 0..ne {
+        let .Some(edge) = snap_s.get_edge(ei) else { continue }
+        if edge.degenerated { continue }
+        let ci = edge.curve3_id.to_u64()
+        if ci >= snap_s.curves3.len() { continue }
+        if snap_s.curves3[ci] is .Line { origin, dir } {
+            let p0 = origin.add_vec(dir.scale(edge.t_min))
+            let p1 = origin.add_vec(dir.scale(edge.t_max))
+            let seg = p1.sub_pt(p0)
+            let len = seg.norm()
+            if len <= 1e-12 { continue }
+            let hits = ray_intersect_faces(dst, p0, seg, mut fuel)?
+            for h in hits {
+                if h.t >= -1e-9 && h.t <= len + 1e-9 {
+                    return .Ok(.Some((
+                        h.point,
+                        .Edge(d2cnc_brep_core.topo.EdgeId { idx: ei.to_u32() }),
+                        .Face(h.face),
+                    )))
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn sample_edge_points(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    edge_idx: u32,
+    n_samples: u64,
+) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let out: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let .Some(edge) = snap.get_edge(edge_idx.to_u64()) else { return out }
+    let ci = edge.curve3_id.to_u64()
+    if ci >= snap.curves3.len() { return out }
+    let curve = snap.curves3[ci]
+    if edge.degenerated {
+        if snap.vertex_pt3(edge.v_start.to_u64()) is .Some(vp) { out.push(vp) }
+        return out
+    }
+    let steps = if n_samples < 2 { 2 } else { n_samples }
+    for s in 0..=steps {
+        let t = edge.t_min + (edge.t_max - edge.t_min) * (s.to_f64() / steps.to_f64())
+        if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t) is .Ok(pt) {
+            out.push(pt)
+        }
+    }
+    out
+}
+
+/// Computes the symmetric closest Euclidean distance and witness points between two validated B-Rep shapes.
+/// Returns `distance_mm == 0.0` when solids overlap or touch; uses AABB branch-and-bound pruning
+/// over vertex-vertex, vertex-edge, vertex-face, edge-edge, and face-face pairs.
+pub fn closest_distance_shapes(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<ExtremaResult, d2cnc_brep_core.error.CadError> {
+    let sa = a.snap
+    let sb = b.snap
+    if sa.vertex_count() == 0 || sb.vertex_count() == 0 {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    let bb_a = d2cnc_brep_core.measure.compute_bbox(a, true)?
+    let bb_b = d2cnc_brep_core.measure.compute_bbox(b, true)?
+
+    // 1. Check solid overlap / containment if bounding boxes overlap.
+    if bbox_to_bbox_dist(bb_a, bb_b) <= 1e-9 {
+        for vi in 0..sb.vertex_count() {
+            if sb.vertex_pt3(vi) is .Some(vb) {
+                let cls = classify_point_in_solid(a, vb, 1e-7, mut fuel)?
+                if cls is .Inside {
+                    return .Ok(ExtremaResult {
+                        distance_mm: 0.0,
+                        point_a: vb,
+                        point_b: vb,
+                        entity_a: .Face(d2cnc_brep_core.topo.FaceId { idx: 0u32 }),
+                        entity_b: .Vertex(d2cnc_brep_core.topo.VertexId { idx: vi.to_u32() }),
+                    })
+                }
+            }
+        }
+        for vi in 0..sa.vertex_count() {
+            if sa.vertex_pt3(vi) is .Some(va) {
+                let cls = classify_point_in_solid(b, va, 1e-7, mut fuel)?
+                if cls is .Inside {
+                    return .Ok(ExtremaResult {
+                        distance_mm: 0.0,
+                        point_a: va,
+                        point_b: va,
+                        entity_a: .Vertex(d2cnc_brep_core.topo.VertexId { idx: vi.to_u32() }),
+                        entity_b: .Face(d2cnc_brep_core.topo.FaceId { idx: 0u32 }),
+                    })
+                }
+            }
+        }
+        if check_edges_pierce_faces(a, b, mut fuel)? is .Some((pt, ea, eb)) {
+            return .Ok(ExtremaResult { distance_mm: 0.0, point_a: pt, point_b: pt, entity_a: ea, entity_b: eb })
+        }
+        if check_edges_pierce_faces(b, a, mut fuel)? is .Some((pt, eb, ea)) {
+            return .Ok(ExtremaResult { distance_mm: 0.0, point_a: pt, point_b: pt, entity_a: ea, entity_b: eb })
+        }
+    }
+
+    // Precompute edge & face AABBs for pruning.
+    let e_bb_a: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(sa.edge_count())
+    for i in 0..sa.edge_count() { e_bb_a.push(d2cnc_brep_core.measure.compute_edge_bbox(sa, i.to_u32(), false)?) }
+    let e_bb_b: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(sb.edge_count())
+    for i in 0..sb.edge_count() { e_bb_b.push(d2cnc_brep_core.measure.compute_edge_bbox(sb, i.to_u32(), false)?) }
+    let f_bb_a: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(sa.face_count())
+    for i in 0..sa.face_count() { f_bb_a.push(d2cnc_brep_core.measure.compute_face_bbox(sa, i.to_u32(), false)?) }
+    let f_bb_b: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(sb.face_count())
+    for i in 0..sb.face_count() { f_bb_b.push(d2cnc_brep_core.measure.compute_face_bbox(sb, i.to_u32(), false)?) }
+
+    let va0 = sa.vertex_pt3(0) ?? d2cnc_brep_core.geom.Pt3.origin()
+    let vb0 = sb.vertex_pt3(0) ?? d2cnc_brep_core.geom.Pt3.origin()
+    let best = ExtremaResult {
+        distance_mm: va0.distance(vb0),
+        point_a: va0,
+        point_b: vb0,
+        entity_a: .Vertex(d2cnc_brep_core.topo.VertexId { idx: 0u32 }),
+        entity_b: .Vertex(d2cnc_brep_core.topo.VertexId { idx: 0u32 }),
+    }
+
+    // 2. Vertex-Vertex.
+    for ia in 0..sa.vertex_count() {
+        let .Some(pa) = sa.vertex_pt3(ia) else { continue }
+        for ib in 0..sb.vertex_count() {
+            let .Some(pb) = sb.vertex_pt3(ib) else { continue }
+            update_best(
+                mut best, pa, pb,
+                .Vertex(d2cnc_brep_core.topo.VertexId { idx: ia.to_u32() }),
+                .Vertex(d2cnc_brep_core.topo.VertexId { idx: ib.to_u32() }),
+            )
+        }
+    }
+
+    // 3. Vertex-Edge (A -> B and B -> A).
+    for ia in 0..sa.vertex_count() {
+        let .Some(pa) = sa.vertex_pt3(ia) else { continue }
+        for eb in 0..sb.edge_count() {
+            if point_to_bbox_dist(pa, e_bb_b[eb]) >= best.distance_mm { continue }
+            if closest_point_on_edge(sb, eb.to_u32(), pa) is .Some((pb, _)) {
+                update_best(
+                    mut best, pa, pb,
+                    .Vertex(d2cnc_brep_core.topo.VertexId { idx: ia.to_u32() }),
+                    .Edge(d2cnc_brep_core.topo.EdgeId { idx: eb.to_u32() }),
+                )
+            }
+        }
+    }
+    for ib in 0..sb.vertex_count() {
+        let .Some(pb) = sb.vertex_pt3(ib) else { continue }
+        for ea in 0..sa.edge_count() {
+            if point_to_bbox_dist(pb, e_bb_a[ea]) >= best.distance_mm { continue }
+            if closest_point_on_edge(sa, ea.to_u32(), pb) is .Some((pa, _)) {
+                update_best(
+                    mut best, pa, pb,
+                    .Edge(d2cnc_brep_core.topo.EdgeId { idx: ea.to_u32() }),
+                    .Vertex(d2cnc_brep_core.topo.VertexId { idx: ib.to_u32() }),
+                )
+            }
+        }
+    }
+
+    // 4. Vertex-Face (A -> B and B -> A).
+    for ia in 0..sa.vertex_count() {
+        let .Some(pa) = sa.vertex_pt3(ia) else { continue }
+        for fb in 0..sb.face_count() {
+            if point_to_bbox_dist(pa, f_bb_b[fb]) >= best.distance_mm { continue }
+            fuel.consume(1, "closest_distance_vf_ab")?
+            if drop_point_on_face(sb, fb.to_u32(), pa, mut fuel)? is .Some((_, pb, _)) {
+                update_best(
+                    mut best, pa, pb,
+                    .Vertex(d2cnc_brep_core.topo.VertexId { idx: ia.to_u32() }),
+                    .Face(d2cnc_brep_core.topo.FaceId { idx: fb.to_u32() }),
+                )
+            }
+        }
+    }
+    for ib in 0..sb.vertex_count() {
+        let .Some(pb) = sb.vertex_pt3(ib) else { continue }
+        for fa in 0..sa.face_count() {
+            if point_to_bbox_dist(pb, f_bb_a[fa]) >= best.distance_mm { continue }
+            fuel.consume(1, "closest_distance_vf_ba")?
+            if drop_point_on_face(sa, fa.to_u32(), pb, mut fuel)? is .Some((_, pa, _)) {
+                update_best(
+                    mut best, pa, pb,
+                    .Face(d2cnc_brep_core.topo.FaceId { idx: fa.to_u32() }),
+                    .Vertex(d2cnc_brep_core.topo.VertexId { idx: ib.to_u32() }),
+                )
+            }
+        }
+    }
+
+    // 5. Edge-Edge (exact segment-segment for Line-Line; sampled+local polish for curved).
+    for ea in 0..sa.edge_count() {
+        let .Some(edge_a) = sa.get_edge(ea) else { continue }
+        if edge_a.degenerated { continue }
+        let ca_idx = edge_a.curve3_id.to_u64()
+        if ca_idx >= sa.curves3.len() { continue }
+        for eb in 0..sb.edge_count() {
+            if bbox_to_bbox_dist(e_bb_a[ea], e_bb_b[eb]) >= best.distance_mm { continue }
+            fuel.consume(1, "closest_distance_ee")?
+            let .Some(edge_b) = sb.get_edge(eb) else { continue }
+            if edge_b.degenerated { continue }
+            let cb_idx = edge_b.curve3_id.to_u64()
+            if cb_idx >= sb.curves3.len() { continue }
+
+            let is_la = sa.curves3[ca_idx] is .Line { .. }
+            let is_lb = sb.curves3[cb_idx] is .Line { .. }
+            if is_la && is_lb {
+                let .Line { origin: oa, dir: da } = sa.curves3[ca_idx] else { continue }
+                let .Line { origin: ob, dir: db } = sb.curves3[cb_idx] else { continue }
+                let p1 = oa.add_vec(da.scale(edge_a.t_min))
+                let q1 = oa.add_vec(da.scale(edge_a.t_max))
+                let p2 = ob.add_vec(db.scale(edge_b.t_min))
+                let q2 = ob.add_vec(db.scale(edge_b.t_max))
+                let (pa, pb) = closest_pts_seg_seg_3d(p1, q1, p2, q2)
+                update_best(
+                    mut best, pa, pb,
+                    .Edge(d2cnc_brep_core.topo.EdgeId { idx: ea.to_u32() }),
+                    .Edge(d2cnc_brep_core.topo.EdgeId { idx: eb.to_u32() }),
+                )
+            } else {
+                let pts_a = sample_edge_points(sa, ea.to_u32(), 12)
+                for pa_s in pts_a {
+                    if closest_point_on_edge(sb, eb.to_u32(), pa_s) is .Some((pb_s, _)) {
+                        if closest_point_on_edge(sa, ea.to_u32(), pb_s) is .Some((pa_r, _)) {
+                            update_best(
+                                mut best, pa_r, pb_s,
+                                .Edge(d2cnc_brep_core.topo.EdgeId { idx: ea.to_u32() }),
+                                .Edge(d2cnc_brep_core.topo.EdgeId { idx: eb.to_u32() }),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Face-Face alternating projection refinement for curved faces.
+    for fa in 0..sa.face_count() {
+        let .Some(face_a) = sa.get_face(fa) else { continue }
+        let sia = face_a.surf_id.to_u64()
+        if sia >= sa.surfaces.len() { continue }
+        let is_pa = sa.surfaces[sia] is .Plane { .. }
+        for fb in 0..sb.face_count() {
+            if bbox_to_bbox_dist(f_bb_a[fa], f_bb_b[fb]) >= best.distance_mm { continue }
+            let .Some(face_b) = sb.get_face(fb) else { continue }
+            let sib = face_b.surf_id.to_u64()
+            if sib >= sb.surfaces.len() { continue }
+            let is_pb = sb.surfaces[sib] is .Plane { .. }
+            if is_pa && is_pb {
+                continue
+            }
+            for iu in 0..3u64 {
+                let u = face_a.u_min + ((iu.to_f64() + 0.5) / 3.0) * (face_a.u_max - face_a.u_min)
+                for iv in 0..3u64 {
+                    fuel.consume(1, "closest_distance_ff")?
+                    let v = face_a.v_min + ((iv.to_f64() + 0.5) / 3.0) * (face_a.v_max - face_a.v_min)
+                    if classify_uv_in_face(sa, fa.to_u32(), d2cnc_brep_core.geom.Pt2.new(u, v), 1e-6) is .Outside {
+                        continue
+                    }
+                    let .Ok(pa_cur) = d2cnc_brep_core.curves_surfs.eval_surface_point(sa.surfaces[sia], u, v, sa.curves3.view_of()) else {
+                        continue
+                    }
+                    for _ in 0..8u64 {
+                        let .Some((_, pb_cur, _)) = drop_point_on_face(sb, fb.to_u32(), pa_cur, mut fuel)? else {
+                            break
+                        }
+                        update_best(
+                            mut best, pa_cur, pb_cur,
+                            .Face(d2cnc_brep_core.topo.FaceId { idx: fa.to_u32() }),
+                            .Face(d2cnc_brep_core.topo.FaceId { idx: fb.to_u32() }),
+                        )
+                        let .Some((_, pa_next, _)) = drop_point_on_face(sa, fa.to_u32(), pb_cur, mut fuel)? else {
+                            break
+                        }
+                        let move_d = pa_next.distance(pa_cur)
+                        pa_cur = pa_next
+                        update_best(
+                            mut best, pa_cur, pb_cur,
+                            .Face(d2cnc_brep_core.topo.FaceId { idx: fa.to_u32() }),
+                            .Face(d2cnc_brep_core.topo.FaceId { idx: fb.to_u32() }),
+                        )
+                        if move_d <= 1e-11 {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best.distance_mm = best.point_a.distance(best.point_b)
+    .Ok(best)
+}

@@ -1,0 +1,302 @@
+/// Deterministic O(|V| + |E| + |F|) CSR topological incidence tables for B-Rep queries.
+namespace d2cnc_brep_core.adjacency
+
+/// Insert-sort and deduplicate a mutable slice of `u32` IDs in ascending order.
+priv fn sort_and_dedup(mut vals: Vec<u32>) -> Vec<u32> {
+    let n = vals.len()
+    if n == 0 {
+        return []
+    }
+    if n == 1 {
+        return [vals[0]]
+    }
+    // Insertion sort is deterministic, stable, and O(k) for typical small valence buckets.
+    for i in 1..n {
+        let key = vals[i]
+        let j: u64 = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let prev = vals[0]
+    out.push(prev)
+    for i in 1..n {
+        let cur = vals[i]
+        if cur != prev {
+            out.push(cur)
+            prev = cur
+        }
+    }
+    out
+}
+
+/// Build a compact CSR pair `(offsets, data)` from per-row raw ID lists sorted and deduplicated.
+priv fn finalize_csr_slice(
+    mut offsets: Vec<u32>,
+    mut data: Vec<u32>,
+    raw_offsets: [u32],
+    raw_data: [u32],
+    row_count: u64,
+) {
+    offsets.push(0u32)
+    for r in 0..row_count {
+        let s = raw_offsets[r].to_u64()
+        let e = raw_offsets[r + 1].to_u64()
+        let bucket: Vec<u32> = Vec.with_capacity(e - s)
+        for k in s..e {
+            bucket.push(raw_data[k])
+        }
+        let uniq = sort_and_dedup(mut bucket)
+        for item in uniq {
+            data.push(item)
+        }
+        offsets.push(data.len().to_u32())
+    }
+}
+
+/// Read a CSR row slice as a newly owned `Vec<u32>`.
+priv fn read_csr_row(offsets: [u32], data: [u32], row_idx: u32) -> Vec<u32> {
+    let r = row_idx.to_u64()
+    if r + 1 >= offsets.len() {
+        return []
+    }
+    let s = offsets[r].to_u64()
+    let e = offsets[r + 1].to_u64()
+    let out: Vec<u32> = Vec.with_capacity(e - s)
+    for k in s..e {
+        out.push(data[k])
+    }
+    out
+}
+
+/// Compressed sparse row (CSR) incidence index built from a `BrepSnapshot`.
+/// All returned slices are deterministic, deduplicated (except `edge_use_indices`, already unique),
+/// and sorted in ascending index order.
+@derive(Eq, Show)
+pub struct TopoAdjacency {
+    pub edge_count: u32
+    pub face_count: u32
+    pub vertex_count: u32
+    pub edge_use_offsets: Vec<u32>
+    pub edge_use_ids: Vec<u32>
+    pub edge_face_offsets: Vec<u32>
+    pub edge_face_ids: Vec<u32>
+    pub face_edge_offsets: Vec<u32>
+    pub face_edge_ids: Vec<u32>
+    pub vertex_edge_offsets: Vec<u32>
+    pub vertex_edge_ids: Vec<u32>
+}
+
+/// Constructs a `TopoAdjacency` CSR structure in O(|V| + |E| + |F| + |EU|) time.
+/// Out-of-range references inside `snap` are safely ignored rather than trapping.
+pub fn TopoAdjacency.build(snap: d2cnc_brep_core.topo.BrepSnapshot) -> TopoAdjacency {
+    let nv = snap.vertex_count()
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+    let neu = snap.edge_uses.len()
+
+    // 1. Edge -> EdgeUse CSR (filled in ascending ui order, so naturally sorted).
+    let eu_counts: Vec<u32> = Vec.with_capacity(ne)
+    let fe_counts: Vec<u32> = Vec.with_capacity(nf)
+    for _ in 0..ne { eu_counts.push(0u32) }
+    for _ in 0..nf { fe_counts.push(0u32) }
+
+    for ui in 0..neu {
+        let eu = snap.edge_uses[ui]
+        let ei = eu.edge_id.to_u64()
+        let fi = eu.face_id.to_u64()
+        if ei < ne {
+            eu_counts[ei] += 1u32
+        }
+        if ei < ne && fi < nf {
+            fe_counts[fi] += 1u32
+        }
+    }
+
+    let edge_use_offsets: Vec<u32> = Vec.with_capacity(ne + 1)
+    let eu_cursor: Vec<u32> = Vec.with_capacity(ne)
+    let acc: u32 = 0u32
+    edge_use_offsets.push(0u32)
+    for ei in 0..ne {
+        eu_cursor.push(acc)
+        acc += eu_counts[ei]
+        edge_use_offsets.push(acc)
+    }
+    let edge_use_ids: Vec<u32> = Vec.with_capacity(acc.to_u64())
+    for _ in 0..acc.to_u64() { edge_use_ids.push(0u32) }
+
+    let raw_fe_offsets: Vec<u32> = Vec.with_capacity(nf + 1)
+    let fe_cursor: Vec<u32> = Vec.with_capacity(nf)
+    let fe_acc: u32 = 0u32
+    raw_fe_offsets.push(0u32)
+    for fi in 0..nf {
+        fe_cursor.push(fe_acc)
+        fe_acc += fe_counts[fi]
+        raw_fe_offsets.push(fe_acc)
+    }
+    let raw_fe_ids: Vec<u32> = Vec.with_capacity(fe_acc.to_u64())
+    for _ in 0..fe_acc.to_u64() { raw_fe_ids.push(0u32) }
+
+    for ui in 0..neu {
+        let eu = snap.edge_uses[ui]
+        let ei = eu.edge_id.to_u64()
+        let fi = eu.face_id.to_u64()
+        if ei < ne {
+            let pos = eu_cursor[ei].to_u64()
+            edge_use_ids[pos] = ui.to_u32()
+            eu_cursor[ei] += 1u32
+        }
+        if ei < ne && fi < nf {
+            let pos = fe_cursor[fi].to_u64()
+            raw_fe_ids[pos] = eu.edge_id
+            fe_cursor[fi] += 1u32
+        }
+    }
+
+    // 2. Edge -> unique sorted Face IDs CSR (built directly from edge_use_ids).
+    let edge_face_offsets: Vec<u32> = Vec.with_capacity(ne + 1)
+    let edge_face_ids: Vec<u32> = Vec.with_capacity(acc.to_u64())
+    edge_face_offsets.push(0u32)
+    for ei in 0..ne {
+        let s = edge_use_offsets[ei].to_u64()
+        let e = edge_use_offsets[ei + 1].to_u64()
+        let bucket: Vec<u32> = Vec.with_capacity(e - s)
+        for k in s..e {
+            let fi = snap.edge_uses[edge_use_ids[k].to_u64()].face_id
+            if fi.to_u64() < nf {
+                bucket.push(fi)
+            }
+        }
+        let uniq = sort_and_dedup(mut bucket)
+        for fi in uniq {
+            edge_face_ids.push(fi)
+        }
+        edge_face_offsets.push(edge_face_ids.len().to_u32())
+    }
+
+    // 3. Face -> unique sorted Edge IDs CSR.
+    let face_edge_offsets: Vec<u32> = Vec.with_capacity(nf + 1)
+    let face_edge_ids: Vec<u32> = Vec.with_capacity(fe_acc.to_u64())
+    finalize_csr_slice(
+        mut face_edge_offsets,
+        mut face_edge_ids,
+        raw_fe_offsets.view_of(),
+        raw_fe_ids.view_of(),
+        nf,
+    )
+
+    // 4. Vertex -> unique sorted Edge IDs CSR.
+    let ve_counts: Vec<u32> = Vec.with_capacity(nv)
+    for _ in 0..nv { ve_counts.push(0u32) }
+    for ei in 0..ne {
+        let vs = snap.edges.v_start[ei].to_u64()
+        let ve = snap.edges.v_end[ei].to_u64()
+        if vs < nv {
+            ve_counts[vs] += 1u32
+        }
+        if ve < nv && ve != vs {
+            ve_counts[ve] += 1u32
+        }
+    }
+    let raw_ve_offsets: Vec<u32> = Vec.with_capacity(nv + 1)
+    let ve_cursor: Vec<u32> = Vec.with_capacity(nv)
+    let ve_acc: u32 = 0u32
+    raw_ve_offsets.push(0u32)
+    for vi in 0..nv {
+        ve_cursor.push(ve_acc)
+        ve_acc += ve_counts[vi]
+        raw_ve_offsets.push(ve_acc)
+    }
+    let raw_ve_ids: Vec<u32> = Vec.with_capacity(ve_acc.to_u64())
+    for _ in 0..ve_acc.to_u64() { raw_ve_ids.push(0u32) }
+
+    for ei in 0..ne {
+        let e_u32 = ei.to_u32()
+        let vs = snap.edges.v_start[ei].to_u64()
+        let ve = snap.edges.v_end[ei].to_u64()
+        if vs < nv {
+            let pos = ve_cursor[vs].to_u64()
+            raw_ve_ids[pos] = e_u32
+            ve_cursor[vs] += 1u32
+        }
+        if ve < nv && ve != vs {
+            let pos = ve_cursor[ve].to_u64()
+            raw_ve_ids[pos] = e_u32
+            ve_cursor[ve] += 1u32
+        }
+    }
+
+    let vertex_edge_offsets: Vec<u32> = Vec.with_capacity(nv + 1)
+    let vertex_edge_ids: Vec<u32> = Vec.with_capacity(ve_acc.to_u64())
+    finalize_csr_slice(
+        mut vertex_edge_offsets,
+        mut vertex_edge_ids,
+        raw_ve_offsets.view_of(),
+        raw_ve_ids.view_of(),
+        nv,
+    )
+
+    TopoAdjacency {
+        edge_count: ne.to_u32(),
+        face_count: nf.to_u32(),
+        vertex_count: nv.to_u32(),
+        edge_use_offsets,
+        edge_use_ids,
+        edge_face_offsets,
+        edge_face_ids,
+        face_edge_offsets,
+        face_edge_ids,
+        vertex_edge_offsets,
+        vertex_edge_ids,
+    }
+}
+
+/// Returns indices into `snap.edge_uses` incident to `edge_idx`, sorted ascending.
+pub fn edge_use_indices(adj: TopoAdjacency, edge_idx: u32) -> Vec<u32> {
+    read_csr_row(adj.edge_use_offsets.view_of(), adj.edge_use_ids.view_of(), edge_idx)
+}
+
+/// Returns unique face IDs incident to `edge_idx`, sorted ascending.
+pub fn edge_faces(adj: TopoAdjacency, edge_idx: u32) -> Vec<u32> {
+    read_csr_row(adj.edge_face_offsets.view_of(), adj.edge_face_ids.view_of(), edge_idx)
+}
+
+/// Returns unique edge IDs bounding `face_idx`, sorted ascending.
+pub fn face_edges(adj: TopoAdjacency, face_idx: u32) -> Vec<u32> {
+    read_csr_row(adj.face_edge_offsets.view_of(), adj.face_edge_ids.view_of(), face_idx)
+}
+
+/// Returns unique edge IDs incident to `vertex_idx`, sorted ascending.
+pub fn vertex_edges(adj: TopoAdjacency, vertex_idx: u32) -> Vec<u32> {
+    read_csr_row(adj.vertex_edge_offsets.view_of(), adj.vertex_edge_ids.view_of(), vertex_idx)
+}
+
+/// Returns unique adjacent face IDs sharing an edge with `face_idx`, sorted ascending, excluding `face_idx`.
+pub fn face_neighbors(adj: TopoAdjacency, face_idx: u32) -> Vec<u32> {
+    let edges = face_edges(adj, face_idx)
+    if edges.is_empty() {
+        return []
+    }
+    let raw: Vec<u32> = []
+    for ei in edges {
+        let faces = edge_faces(adj, ei)
+        for fi in faces {
+            if fi != face_idx {
+                raw.push(fi)
+            }
+        }
+    }
+    sort_and_dedup(mut raw)
+}
+
+/// Returns `true` iff `edge_idx` has exactly one incident edge use (free boundary edge).
+pub fn is_free_edge(adj: TopoAdjacency, edge_idx: u32) -> bool {
+    let e = edge_idx.to_u64()
+    if e + 1 >= adj.edge_use_offsets.len() {
+        return false
+    }
+    adj.edge_use_offsets[e + 1] - adj.edge_use_offsets[e] == 1u32
+}

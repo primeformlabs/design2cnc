@@ -1,0 +1,300 @@
+/// Unit tests for compensated summation, G7/K15 1D quadrature, Dunavant 2D triangle quadrature,
+/// and exact `orient2d`-based UV polygon-with-holes triangulation.
+namespace d2cnc_brep_core.quadrature_tests
+
+priv fn f64_pow_u32(x: f64, e: u32) -> f64 {
+    let acc = 1.0
+    for _ in 0..e {
+        acc *= x
+    }
+    acc
+}
+
+priv fn factorial_f64(n: u32) -> f64 {
+    let acc = 1.0
+    for k in 1..=n {
+        acc *= k.to_f64()
+    }
+    acc
+}
+
+priv fn verify_triangulation(
+    tri: d2cnc_brep_core.quadrature.UvTriangulation,
+    expected_tris: u64,
+    expected_area: f64,
+    area_tol: f64,
+) {
+    assert tri.triangles.len() == expected_tris
+    let area_sum = d2cnc_brep_core.quadrature.CompSum.new()
+    for t in tri.triangles {
+        let a = tri.points[t.i0.to_u64()]
+        let b = tri.points[t.i1.to_u64()]
+        let c = tri.points[t.i2.to_u64()]
+        let o = d2cnc_brep_core.robust_pred.orient2d(a, b, c)
+        assert o > 0.0
+        area_sum.add(0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)))
+    }
+    assert (area_sum.value() - expected_area).abs() < area_tol
+}
+
+test "CompSum cancels 1e16 + 10000*1.0 - 1e16 exactly" {
+    let acc = d2cnc_brep_core.quadrature.CompSum.new()
+    let naive: f64 = 0.0
+    acc.add(1e16)
+    naive += 1e16
+    for _ in 0..10000u64 {
+        acc.add(1.0)
+        naive += 1.0
+    }
+    acc.add(-1e16)
+    naive += -1e16
+    assert naive == 0.0
+    assert acc.value() == 10000.0
+
+    // Leading small value before huge spike and cancellation.
+    let acc2 = d2cnc_brep_core.quadrature.CompSum.new()
+    acc2.add(1.0)
+    acc2.add(1e16)
+    acc2.add(2.0)
+    acc2.add(-1e16)
+    assert acc2.value() == 3.0
+}
+
+test "gauss_legendre_7 and gauss_kronrod_15 exact on polynomials up to degree 13" {
+    for d in 0..=13u32 {
+        let exact = if (d % 2) == 0 {
+            2.0 / (d + 1).to_f64()
+        } else {
+            0.0
+        }
+        let g7 = d2cnc_brep_core.quadrature.gauss_legendre_7(-1.0, 1.0) { x => f64_pow_u32(x, d) }
+        let (k15, err) = d2cnc_brep_core.quadrature.gauss_kronrod_15(-1.0, 1.0) { x => f64_pow_u32(x, d) }
+        assert (g7 - exact).abs() < 1e-14
+        assert (k15 - exact).abs() < 1e-14
+        assert err < 1e-14
+    }
+}
+
+test "1D G7/K15 and adaptive integration on sin, exp, and peaked Lorentzian" {
+    let s = d2cnc_brep_core.quadrature.integrate_1d_adaptive(0.0, std.f64.PI, 1e-14, 1e-14, 12) { x => x.sin() }
+    assert (s - 2.0).abs() < 1e-14
+
+    let ex = d2cnc_brep_core.quadrature.integrate_1d_adaptive(0.0, 1.0, 1e-14, 1e-14, 12) { x => x.exp() }
+    let exact_ex = std.f64.E - 1.0
+    assert (ex - exact_ex).abs() < 1e-14
+
+    let peaked = d2cnc_brep_core.quadrature.integrate_1d_adaptive(-1.0, 1.0, 1e-13, 1e-12, 16) {
+        x => 1.0 / (1.0 + 100.0 * x * x)
+    }
+    let exact_peaked = 2.0 * std.f64.atan(10.0) / 10.0
+    assert (peaked - exact_peaked).abs() < 1e-11
+}
+
+test "Dunavant degree 5 and degree 7 exact on all monomials x^a * y^b" {
+    let r5 = d2cnc_brep_core.quadrature.tri_quad_points_deg5()
+    assert r5.len() == 7
+    let w5 = 0.0
+    for q in r5 {
+        assert (q.l0 + q.l1 + q.l2 - 1.0).abs() < 1e-15
+        w5 += q.weight
+    }
+    assert (w5 - 1.0).abs() < 1e-15
+
+    let r7 = d2cnc_brep_core.quadrature.tri_quad_points_deg7()
+    assert r7.len() == 13
+    let w7 = 0.0
+    for q in r7 {
+        assert (q.l0 + q.l1 + q.l2 - 1.0).abs() < 1e-15
+        w7 += q.weight
+    }
+    assert (w7 - 1.0).abs() < 1e-15
+
+    let p0 = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let p1 = d2cnc_brep_core.geom.Pt2.new(1.0, 0.0)
+    let p2 = d2cnc_brep_core.geom.Pt2.new(0.0, 1.0)
+
+    for a in 0..=5u32 {
+        for b in 0..=(5u32 - a) {
+            let exact = factorial_f64(a) * factorial_f64(b) / factorial_f64(a + b + 2)
+            let got = d2cnc_brep_core.quadrature.integrate_tri_deg5(p0, p1, p2) {
+                x, y => f64_pow_u32(x, a) * f64_pow_u32(y, b)
+            }
+            assert (got - exact).abs() < 1e-13
+        }
+    }
+
+    for a in 0..=7u32 {
+        for b in 0..=(7u32 - a) {
+            let exact = factorial_f64(a) * factorial_f64(b) / factorial_f64(a + b + 2)
+            let got = d2cnc_brep_core.quadrature.integrate_tri_deg7(p0, p1, p2) {
+                x, y => f64_pow_u32(x, a) * f64_pow_u32(y, b)
+            }
+            assert (got - exact).abs() < 1e-13
+        }
+    }
+}
+
+test "integrate_tri_adaptive integrates cos(x)*sin(y) over arbitrary triangle" {
+    // Exact integral of cos(x)*sin(y) over triangle (0,0)-(1,0)-(0,1):
+    // int_0^1 cos(x) * (1 - cos(1 - x)) dx = sin(1) - 0.5*(cos(1) + sin(1)*cos(1))?
+    // Compute directly: int_0^1 cos(x) dx = sin(1);
+    // int_0^1 cos(x)*cos(1 - x) dx = 0.5 * int_0^1 (cos(1) + cos(2x - 1)) dx = 0.5*(cos(1) + sin(1)).
+    let exact = std.f64.sin(1.0) - 0.5 * (std.f64.cos(1.0) + std.f64.sin(1.0))
+    let p0 = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let p1 = d2cnc_brep_core.geom.Pt2.new(1.0, 0.0)
+    let p2 = d2cnc_brep_core.geom.Pt2.new(0.0, 1.0)
+    let got = d2cnc_brep_core.quadrature.integrate_tri_adaptive(p0, p1, p2, 1e-14, 1e-14, 6) {
+        x, y => x.cos() * y.sin()
+    }
+    assert (got - exact).abs() < 1e-13
+
+    // Also test a skewed non-unit triangle against a high-resolution split reference.
+    let q0 = d2cnc_brep_core.geom.Pt2.new(0.3, -0.2)
+    let q1 = d2cnc_brep_core.geom.Pt2.new(2.1, 0.7)
+    let q2 = d2cnc_brep_core.geom.Pt2.new(0.8, 1.9)
+    let a = d2cnc_brep_core.quadrature.integrate_tri_adaptive(q0, q1, q2, 1e-12, 1e-12, 5) {
+        x, y => x.cos() * y.sin()
+    }
+    let b = d2cnc_brep_core.quadrature.integrate_tri_adaptive(q0, q2, q1, 1e-12, 1e-12, 5) {
+        x, y => x.cos() * y.sin()
+    }
+    // Orientation-independent unsigned area integral.
+    assert (a - b).abs() < 1e-13
+    // Verify against tighter tolerance.
+    let tight = d2cnc_brep_core.quadrature.integrate_tri_adaptive(q0, q1, q2, 1e-15, 1e-15, 7) {
+        x, y => x.cos() * y.sin()
+    }
+    assert (a - tight).abs() < 1e-11
+}
+
+test "polygon_signed_area_2d is shift-invariant at 1e9 offset" {
+    let shift = 1e9
+    let quad: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(shift, shift),
+        d2cnc_brep_core.geom.Pt2.new(shift + 3.0, shift),
+        d2cnc_brep_core.geom.Pt2.new(shift + 3.0, shift + 4.0),
+        d2cnc_brep_core.geom.Pt2.new(shift, shift + 4.0),
+    ]
+    assert (d2cnc_brep_core.quadrature.polygon_signed_area_2d(quad) - 12.0).abs() < 1e-12
+}
+
+test "point_in_triangle_2d exact inclusive check" {
+    let a = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let b = d2cnc_brep_core.geom.Pt2.new(2.0, 0.0)
+    let c = d2cnc_brep_core.geom.Pt2.new(0.0, 2.0)
+    assert d2cnc_brep_core.quadrature.point_in_triangle_2d(d2cnc_brep_core.geom.Pt2.new(0.5, 0.5), a, b, c)
+    assert d2cnc_brep_core.quadrature.point_in_triangle_2d(d2cnc_brep_core.geom.Pt2.new(1.0, 0.0), a, b, c)
+    assert d2cnc_brep_core.quadrature.point_in_triangle_2d(d2cnc_brep_core.geom.Pt2.new(1.0, 1.0), a, b, c)
+    assert !d2cnc_brep_core.quadrature.point_in_triangle_2d(d2cnc_brep_core.geom.Pt2.new(1.0 + 1e-14, 1.0), a, b, c)
+    // CW winding works identically.
+    assert d2cnc_brep_core.quadrature.point_in_triangle_2d(d2cnc_brep_core.geom.Pt2.new(0.5, 0.5), a, c, b)
+}
+
+test "triangulate_uv_polygon convex quad, L-shape, and 5-pointed star" {
+    let quad: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 3.0),
+    ]
+    let t_quad = d2cnc_brep_core.quadrature.triangulate_uv_polygon(quad, [])?
+    verify_triangulation(t_quad, 2, 12.0, 1e-12)
+
+    let lshape: [d2cnc_brep_core.geom.Pt2; 6] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 1.0),
+        d2cnc_brep_core.geom.Pt2.new(1.0, 1.0),
+        d2cnc_brep_core.geom.Pt2.new(1.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 3.0),
+    ]
+    let t_l = d2cnc_brep_core.quadrature.triangulate_uv_polygon(lshape, [])?
+    verify_triangulation(t_l, 4, 5.0, 1e-12)
+
+    // 5-pointed star (10 vertices), outer radius R=2.0, inner radius r=0.8.
+    let star: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(10)
+    let r_out = 2.0
+    let r_in = 0.8
+    for i in 0..10u64 {
+        let ang = i.to_f64() * std.f64.TAU / 10.0
+        let rad = if (i % 2) == 0 { r_out } else { r_in }
+        let (s, c) = ang.sin_cos()
+        star.push(d2cnc_brep_core.geom.Pt2.new(rad * c, rad * s))
+    }
+    let exact_star_area = 5.0 * r_out * r_in * (std.f64.TAU / 10.0).sin()
+    let t_star = d2cnc_brep_core.quadrature.triangulate_uv_polygon(star.view_of(), [])?
+    verify_triangulation(t_star, 8, exact_star_area, 1e-12)
+}
+
+test "triangulate_uv_polygon square with 1 centered hole and 2 holes (side-by-side and staggered)" {
+    let outer: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+
+    // 1 centered hole (passed CCW on purpose to test orientation normalization).
+    let hole_c: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(3.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 7.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 7.0),
+    ]
+    let t1 = d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, [hole_c])?
+    // N_total = 4 + 4 = 8, H = 1 -> 8 + 2 - 2 = 8 triangles, area = 100 - 16 = 84.
+    verify_triangulation(t1, 8, 84.0, 1e-12)
+
+    // 2 side-by-side holes (same Y band).
+    let h_left: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(1.0, 4.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 4.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 6.0),
+        d2cnc_brep_core.geom.Pt2.new(1.0, 6.0),
+    ]
+    let h_right: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(6.0, 4.0),
+        d2cnc_brep_core.geom.Pt2.new(8.0, 4.0),
+        d2cnc_brep_core.geom.Pt2.new(8.0, 6.0),
+        d2cnc_brep_core.geom.Pt2.new(6.0, 6.0),
+    ]
+    let t2s = d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, [h_left, h_right])?
+    // N_total = 12, H = 2 -> 12 + 4 - 2 = 14 triangles, area = 100 - 4 - 4 = 92.
+    verify_triangulation(t2s, 14, 92.0, 1e-12)
+
+    // 2 staggered holes (diagonal).
+    let h_lo: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(1.5, 1.5),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 1.5),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 4.5),
+        d2cnc_brep_core.geom.Pt2.new(1.5, 4.5),
+    ]
+    let h_hi: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(5.5, 5.5),
+        d2cnc_brep_core.geom.Pt2.new(8.5, 5.5),
+        d2cnc_brep_core.geom.Pt2.new(8.5, 8.0),
+        d2cnc_brep_core.geom.Pt2.new(5.5, 8.0),
+    ]
+    let t2d = d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, [h_lo, h_hi])?
+    // N_total = 12, H = 2 -> 14 triangles, area = 100 - 7.5 - 7.5 = 85.
+    verify_triangulation(t2d, 14, 85.0, 1e-12)
+}
+
+test "triangulate_uv_polygon 32-gon circular annulus" {
+    let n: u64 = 32
+    let r_out = 5.0
+    let r_in = 2.5
+    let outer: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let hole: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = i.to_f64() * std.f64.TAU / n.to_f64()
+        let (s, c) = ang.sin_cos()
+        outer.push(d2cnc_brep_core.geom.Pt2.new(r_out * c, r_out * s))
+        hole.push(d2cnc_brep_core.geom.Pt2.new(r_in * c, r_in * s))
+    }
+    let exact_outer = 0.5 * n.to_f64() * r_out * r_out * (std.f64.TAU / n.to_f64()).sin()
+    let exact_hole = 0.5 * n.to_f64() * r_in * r_in * (std.f64.TAU / n.to_f64()).sin()
+    let t = d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer.view_of(), [hole])?
+    // N_total = 64, H = 1 -> 64 + 2 - 2 = 64 triangles.
+    verify_triangulation(t, 64, exact_outer - exact_hole, 1e-12)
+}

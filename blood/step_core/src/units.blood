@@ -1,0 +1,333 @@
+/// Pure ISO 10303-21 unit & tolerance context extraction (`caps: []`, zero global state).
+namespace d2cnc_step_core.units
+
+/// Explicit unit and uncertainty context extracted from a STEP exchange file.
+@derive(Eq, Show)
+pub struct StepContext {
+    pub length_scale_to_mm: f64 = 1.0
+    pub angle_scale_to_rad: f64 = 1.0
+    pub uncertainty_mm: f64 = 0.0001
+    pub schema: str = ""
+}
+
+priv fn si_prefix_to_metres(prefix: str) -> f64 {
+    match prefix {
+        "EXA" => 1.0e18,
+        "PETA" => 1.0e15,
+        "TERA" => 1.0e12,
+        "GIGA" => 1.0e9,
+        "MEGA" => 1.0e6,
+        "KILO" => 1.0e3,
+        "HECTO" => 1.0e2,
+        "DECA" => 1.0e1,
+        "DECI" => 1.0e-1,
+        "CENTI" => 1.0e-2,
+        "MILLI" => 1.0e-3,
+        "MICRO" => 1.0e-6,
+        "NANO" => 1.0e-9,
+        "PICO" => 1.0e-12,
+        "FEMTO" => 1.0e-15,
+        "ATTO" => 1.0e-18,
+        _ => 1.0,
+    }
+}
+
+priv fn si_length_scale_to_mm(si_params: [d2cnc_step_core.p21.StepValue]) -> Option<f64> {
+    // SI_UNIT(prefix, name) — for NAMED_UNIT subtype complex parts, prefix may be at index 0, name at 1.
+    if si_params.len() < 2 {
+        return .None
+    }
+    let .Some(unit_name) = d2cnc_step_core.p21.as_enum(si_params[1].clone()) else {
+        return .None
+    }
+    if unit_name != "METRE" {
+        return .None
+    }
+    let metres = match si_params[0].clone() {
+        .Enum(prefix) => si_prefix_to_metres(prefix),
+        _ => 1.0,
+    }
+    .Some(metres * 1000.0)
+}
+
+priv fn si_angle_scale_to_rad(si_params: [d2cnc_step_core.p21.StepValue]) -> Option<f64> {
+    if si_params.len() < 2 {
+        return .None
+    }
+    let .Some(unit_name) = d2cnc_step_core.p21.as_enum(si_params[1].clone()) else {
+        return .None
+    }
+    if unit_name != "RADIAN" {
+        return .None
+    }
+    let scale = match si_params[0].clone() {
+        .Enum(prefix) => si_prefix_to_metres(prefix),
+        _ => 1.0,
+    }
+    .Some(scale)
+}
+
+priv fn conversion_length_to_mm(
+    ex: d2cnc_step_core.p21.StepExchange,
+    conv_params: [d2cnc_step_core.p21.StepValue],
+    depth: u64,
+) -> Option<f64> {
+    if depth > 8 || conv_params.is_empty() {
+        return .None
+    }
+    if d2cnc_step_core.p21.as_str(conv_params[0].clone()) is .Some(raw_name) {
+        let name = d2cnc_step_core.p21.to_ascii_upper(raw_name)
+        match name {
+            "INCH" => return .Some(25.4),
+            "FOOT" => return .Some(304.8),
+            "YARD" => return .Some(914.4),
+            "MILE" => return .Some(1609344.0),
+            "MIL" => return .Some(0.0254),
+            "MICRON" => return .Some(0.001),
+            "MILLIMETRE" => return .Some(1.0),
+            "MILLIMETER" => return .Some(1.0),
+            "CENTIMETRE" => return .Some(10.0),
+            "CENTIMETER" => return .Some(10.0),
+            "METRE" => return .Some(1000.0),
+            "METER" => return .Some(1000.0),
+            _ => (),
+        }
+    }
+    // Fallback: follow conversion factor `LENGTH_MEASURE_WITH_UNIT(factor, #base_unit)`.
+    if conv_params.len() >= 2 {
+        if d2cnc_step_core.p21.as_ref(conv_params[1].clone()) is .Some(mw_id) {
+            if d2cnc_step_core.p21.find_entity(ex, mw_id) is .Some(mw_ent) {
+                if d2cnc_step_core.p21.entity_params_for(mw_ent, "LENGTH_MEASURE_WITH_UNIT") is .Some(mwp) {
+                    if mwp.len() >= 2 {
+                        if d2cnc_step_core.p21.as_measure_f64(mwp[0].clone()) is .Some(factor) {
+                            if d2cnc_step_core.p21.as_ref(mwp[1].clone()) is .Some(base_id) {
+                                if resolve_length_unit_mm(ex, base_id, depth + 1) is .Some(base_mm) {
+                                    return .Some(factor * base_mm)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn conversion_angle_to_rad(
+    ex: d2cnc_step_core.p21.StepExchange,
+    conv_params: [d2cnc_step_core.p21.StepValue],
+    depth: u64,
+) -> Option<f64> {
+    if depth > 8 || conv_params.is_empty() {
+        return .None
+    }
+    if d2cnc_step_core.p21.as_str(conv_params[0].clone()) is .Some(raw_name) {
+        let name = d2cnc_step_core.p21.to_ascii_upper(raw_name)
+        match name {
+            "DEGREE" => return .Some(std.f64.PI / 180.0),
+            "RADIAN" => return .Some(1.0),
+            "GRAD" => return .Some(std.f64.PI / 200.0),
+            "GRADIAN" => return .Some(std.f64.PI / 200.0),
+            _ => (),
+        }
+    }
+    if conv_params.len() >= 2 {
+        if d2cnc_step_core.p21.as_ref(conv_params[1].clone()) is .Some(mw_id) {
+            if d2cnc_step_core.p21.find_entity(ex, mw_id) is .Some(mw_ent) {
+                if d2cnc_step_core.p21.entity_params_for(mw_ent, "PLANE_ANGLE_MEASURE_WITH_UNIT") is .Some(mwp) {
+                    if mwp.len() >= 2 {
+                        if d2cnc_step_core.p21.as_measure_f64(mwp[0].clone()) is .Some(factor) {
+                            if d2cnc_step_core.p21.as_ref(mwp[1].clone()) is .Some(base_id) {
+                                if resolve_angle_unit_rad(ex, base_id, depth + 1) is .Some(base_rad) {
+                                    return .Some(factor * base_rad)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_length_unit_mm(
+    ex: d2cnc_step_core.p21.StepExchange,
+    unit_id: u64,
+    depth: u64,
+) -> Option<f64> {
+    if depth > 8 {
+        return .None
+    }
+    let .Some(ent) = d2cnc_step_core.p21.find_entity(ex, unit_id) else {
+        return .None
+    }
+    if !d2cnc_step_core.p21.entity_has_keyword(ent, "LENGTH_UNIT") {
+        return .None
+    }
+    if d2cnc_step_core.p21.entity_params_for(ent, "CONVERSION_BASED_UNIT") is .Some(cp) {
+        if conversion_length_to_mm(ex, cp.view_of(), depth) is .Some(scale) {
+            return .Some(scale)
+        }
+    }
+    if d2cnc_step_core.p21.entity_params_for(ent, "SI_UNIT") is .Some(sp) {
+        return si_length_scale_to_mm(sp.view_of())
+    }
+    .None
+}
+
+priv fn resolve_angle_unit_rad(
+    ex: d2cnc_step_core.p21.StepExchange,
+    unit_id: u64,
+    depth: u64,
+) -> Option<f64> {
+    if depth > 8 {
+        return .None
+    }
+    let .Some(ent) = d2cnc_step_core.p21.find_entity(ex, unit_id) else {
+        return .None
+    }
+    if !d2cnc_step_core.p21.entity_has_keyword(ent, "PLANE_ANGLE_UNIT") {
+        return .None
+    }
+    if d2cnc_step_core.p21.entity_params_for(ent, "CONVERSION_BASED_UNIT") is .Some(cp) {
+        if conversion_angle_to_rad(ex, cp.view_of(), depth) is .Some(scale) {
+            return .Some(scale)
+        }
+    }
+    if d2cnc_step_core.p21.entity_params_for(ent, "SI_UNIT") is .Some(sp) {
+        return si_angle_scale_to_rad(sp.view_of())
+    }
+    .None
+}
+
+priv fn resolve_uncertainty_mm(
+    ex: d2cnc_step_core.p21.StepExchange,
+    unc_id: u64,
+    fallback_length_scale: f64,
+) -> Option<f64> {
+    let .Some(ent) = d2cnc_step_core.p21.find_entity(ex, unc_id) else {
+        return .None
+    }
+    let .Some(params) = d2cnc_step_core.p21.entity_params_for(ent, "UNCERTAINTY_MEASURE_WITH_UNIT") else {
+        return .None
+    }
+    if params.is_empty() {
+        return .None
+    }
+    let .Some(val) = d2cnc_step_core.p21.as_measure_f64(params[0].clone()) else {
+        return .None
+    }
+    let scale = fallback_length_scale
+    if params.len() >= 2 {
+        if d2cnc_step_core.p21.as_ref(params[1].clone()) is .Some(unit_id) {
+            if resolve_length_unit_mm(ex, unit_id, 0) is .Some(u_scale) {
+                scale = u_scale
+            }
+        }
+    }
+    .Some(val * scale)
+}
+
+/// Extracts unit scaling factors and length uncertainty from a parsed `StepExchange`.
+/// Prefers a 3D `GEOMETRIC_REPRESENTATION_CONTEXT` carrying `GLOBAL_UNIT_ASSIGNED_CONTEXT`.
+pub fn extract_step_context(ex: d2cnc_step_core.p21.StepExchange) -> StepContext {
+    let length_scale_to_mm: f64 = 1.0
+    let angle_scale_to_rad: f64 = 1.0
+    let uncertainty_mm: f64 = 0.0001
+    let found_length = false
+    let found_angle = false
+    let found_uncertainty = false
+
+    let contexts = d2cnc_step_core.p21.entities_by_keyword(ex, "GEOMETRIC_REPRESENTATION_CONTEXT")
+    // Pass 1: inspect 3D geometric contexts carrying global unit assignments.
+    for i in 0..contexts.len() {
+        let ent = contexts[i].clone()
+        let is_3d = match d2cnc_step_core.p21.entity_params_for(ent, "GEOMETRIC_REPRESENTATION_CONTEXT") {
+            .Some(gp) => !gp.is_empty() && (d2cnc_step_core.p21.as_i64(gp[0].clone()) ?? 0) == 3,
+            .None => false,
+        }
+        if !is_3d {
+            continue
+        }
+        if d2cnc_step_core.p21.entity_params_for(ent, "GLOBAL_UNIT_ASSIGNED_CONTEXT") is .Some(up) {
+            if !up.is_empty() {
+                if d2cnc_step_core.p21.as_list(up[0].clone()) is .Some(unit_refs) {
+                    for j in 0..unit_refs.len() {
+                        if d2cnc_step_core.p21.as_ref(unit_refs[j].clone()) is .Some(uid) {
+                            if !found_length {
+                                if resolve_length_unit_mm(ex, uid, 0) is .Some(s) {
+                                    length_scale_to_mm = s
+                                    found_length = true
+                                }
+                            }
+                            if !found_angle {
+                                if resolve_angle_unit_rad(ex, uid, 0) is .Some(s) {
+                                    angle_scale_to_rad = s
+                                    found_angle = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found_uncertainty {
+            if d2cnc_step_core.p21.entity_params_for(ent, "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT") is .Some(up) {
+                if !up.is_empty() {
+                    if d2cnc_step_core.p21.as_list(up[0].clone()) is .Some(unc_refs) {
+                        for j in 0..unc_refs.len() {
+                            if d2cnc_step_core.p21.as_ref(unc_refs[j].clone()) is .Some(uid) {
+                                if resolve_uncertainty_mm(ex, uid, length_scale_to_mm) is .Some(u) {
+                                    uncertainty_mm = u
+                                    found_uncertainty = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: fallback scan for unit entities when no 3D context attached them directly.
+    if !found_length {
+        let lunits = d2cnc_step_core.p21.entities_by_keyword(ex, "LENGTH_UNIT")
+        for i in 0..lunits.len() {
+            if resolve_length_unit_mm(ex, lunits[i].id, 0) is .Some(s) {
+                length_scale_to_mm = s
+                found_length = true
+                break
+            }
+        }
+    }
+    if !found_angle {
+        let aunits = d2cnc_step_core.p21.entities_by_keyword(ex, "PLANE_ANGLE_UNIT")
+        for i in 0..aunits.len() {
+            if resolve_angle_unit_rad(ex, aunits[i].id, 0) is .Some(s) {
+                angle_scale_to_rad = s
+                found_angle = true
+                break
+            }
+        }
+    }
+    if !found_uncertainty {
+        let uncs = d2cnc_step_core.p21.entities_by_keyword(ex, "UNCERTAINTY_MEASURE_WITH_UNIT")
+        for i in 0..uncs.len() {
+            if resolve_uncertainty_mm(ex, uncs[i].id, length_scale_to_mm) is .Some(u) {
+                uncertainty_mm = u
+                found_uncertainty = true
+                break
+            }
+        }
+    }
+
+    StepContext {
+        length_scale_to_mm,
+        angle_scale_to_rad,
+        uncertainty_mm,
+        schema: ex.header_schema.clone(),
+    }
+}

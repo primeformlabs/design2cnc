@@ -1,0 +1,246 @@
+/// Unit tests for `geom` primitives, frames, transforms, eigensolver, bounding boxes, and `CancelToken`.
+namespace d2cnc_brep_core.geom_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() < tol
+}
+
+priv fn approx_vec3(a: d2cnc_brep_core.geom.Vec3, b: d2cnc_brep_core.geom.Vec3, tol: f64) -> bool {
+    approx_eq(a.x, b.x, tol) && approx_eq(a.y, b.y, tol) && approx_eq(a.z, b.z, tol)
+}
+
+priv fn approx_pt3(a: d2cnc_brep_core.geom.Pt3, b: d2cnc_brep_core.geom.Pt3, tol: f64) -> bool {
+    approx_eq(a.x, b.x, tol) && approx_eq(a.y, b.y, tol) && approx_eq(a.z, b.z, tol)
+}
+
+test "vec and point algebra and zero guards" {
+    let u = d2cnc_brep_core.geom.Vec3.new(3.0, 4.0, 0.0)
+    assert approx_eq(u.norm(), 5.0, 1e-12)
+    let un = u.normalize().ok() ?? d2cnc_brep_core.geom.Vec3.zero()
+    assert approx_eq(un.norm(), 1.0, 1e-12)
+    assert approx_eq(un.x, 0.6, 1e-12)
+    assert approx_eq(un.y, 0.8, 1e-12)
+
+    assert d2cnc_brep_core.geom.Vec3.zero().normalize().is_err()
+    assert d2cnc_brep_core.geom.Vec2.zero().normalize().is_err()
+
+    let proj = d2cnc_brep_core.geom.Vec3.new(3.0, 4.0, 5.0).project_onto(d2cnc_brep_core.geom.Vec3.new(2.0, 0.0, 0.0))
+        .ok() ?? d2cnc_brep_core.geom.Vec3.zero()
+    assert approx_vec3(proj, d2cnc_brep_core.geom.Vec3.new(3.0, 0.0, 0.0), 1e-12)
+
+    let p = d2cnc_brep_core.geom.Pt3.new(1.0, 2.0, 3.0)
+    let q = p.add_vec(d2cnc_brep_core.geom.Vec3.new(3.0, 4.0, 0.0))
+    assert approx_eq(p.distance(q), 5.0, 1e-12)
+    assert approx_pt3(d2cnc_brep_core.geom.Pt3.lerp(p, q, 0.5), d2cnc_brep_core.geom.Pt3.new(2.5, 4.0, 3.0), 1e-12)
+}
+
+test "Frame3 orthonormality collinear guard and round trip" {
+    let origin = d2cnc_brep_core.geom.Pt3.new(10.0, -5.0, 3.25)
+    let z = d2cnc_brep_core.geom.Vec3.new(1.0, 2.0, 3.0)
+    let x_hint = d2cnc_brep_core.geom.Vec3.new(-2.0, 5.0, 1.0)
+    let f = d2cnc_brep_core.geom.Frame3.from_origin_z_x(origin, z, x_hint).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+    assert f.is_orthonormal(1e-12)
+
+    // Collinear hint must fail cleanly
+    assert d2cnc_brep_core.geom.Frame3.from_origin_z_x(origin, z, z.scale(2.5)).is_err()
+
+    // Canonical from_origin_z handles axes aligned with X, Y, Z
+    let fx = d2cnc_brep_core.geom.Frame3.from_origin_z(origin, d2cnc_brep_core.geom.Vec3.unit_x()).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+    let fy = d2cnc_brep_core.geom.Frame3.from_origin_z(origin, d2cnc_brep_core.geom.Vec3.unit_y()).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+    let fz = d2cnc_brep_core.geom.Frame3.from_origin_z(origin, d2cnc_brep_core.geom.Vec3.unit_z()).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+    assert fx.is_orthonormal(1e-12)
+    assert fy.is_orthonormal(1e-12)
+    assert fz.is_orthonormal(1e-12)
+
+    // Local/world point and direction round trip
+    let local_p = d2cnc_brep_core.geom.Pt3.new(12.3, -4.5, 6.7)
+    let world_p = f.to_world_point(local_p)
+    let back_p = f.to_local_point(world_p)
+    assert approx_pt3(back_p, local_p, 1e-12)
+
+    let local_d = d2cnc_brep_core.geom.Vec3.new(-3.0, 7.0, 2.0)
+    assert approx_vec3(f.to_local_dir(f.to_world_dir(local_d)), local_d, 1e-12)
+}
+
+test "Mat3 and RigidTrsf compose invert and rigid_proper checks" {
+    let pivot = d2cnc_brep_core.geom.Pt3.new(1.0, -2.0, 3.0)
+    let axis = d2cnc_brep_core.geom.Vec3.new(1.0, 1.0, 1.0)
+    let rot = d2cnc_brep_core.geom.RigidTrsf.from_rotation_axis_angle(pivot, axis, 0.73)
+        .ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    let tr = d2cnc_brep_core.geom.RigidTrsf.from_translation(d2cnc_brep_core.geom.Vec3.new(15.0, -8.5, 4.2))
+    let combined = d2cnc_brep_core.geom.RigidTrsf.compose(tr, rot)
+
+    assert combined.is_rigid_proper(d2cnc_brep_core.geom.RIGID_TOL)
+    assert combined.rot.is_orthogonal(1e-12)
+
+    let inv = combined.invert().ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    let prod = d2cnc_brep_core.geom.RigidTrsf.compose(combined, inv)
+    assert prod.rot.max_abs_diff_identity() < 1e-12
+    assert prod.trans.norm() < 1e-12
+
+    // Frame-to-world and world-to-frame are exact inverses
+    let f = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(4.0, 5.0, 6.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, -2.0, 2.0),
+    ).ok() ?? d2cnc_brep_core.geom.Frame3.world()
+    let f2w = d2cnc_brep_core.geom.RigidTrsf.from_frame_to_world(f)
+    let w2f = d2cnc_brep_core.geom.RigidTrsf.from_world_to_frame(f)
+    let fi = d2cnc_brep_core.geom.RigidTrsf.compose(f2w, w2f)
+    assert f2w.is_rigid_proper(d2cnc_brep_core.geom.RIGID_TOL)
+    assert fi.rot.max_abs_diff_identity() < 1e-12
+    assert fi.trans.norm() < 1e-12
+
+    // Mirror must be REJECTED by is_rigid_proper
+    let mirror = d2cnc_brep_core.geom.RigidTrsf.from_mirror_plane(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 1.0, 0.0),
+    ).ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    assert mirror.is_mirrored
+    assert mirror.rot.is_orthogonal(1e-12)
+    assert approx_eq(mirror.rot.det(), -1.0, 1e-12)
+    assert !mirror.is_rigid_proper(d2cnc_brep_core.geom.RIGID_TOL)
+
+    // Non-unit scale must be REJECTED by is_rigid_proper
+    let scaled = d2cnc_brep_core.geom.RigidTrsf.from_scale(d2cnc_brep_core.geom.Pt3.origin(), 1.5)
+        .ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    assert !scaled.is_rigid_proper(d2cnc_brep_core.geom.RIGID_TOL)
+
+    // Shear matrix must be REJECTED by is_rigid_proper
+    let shear = d2cnc_brep_core.geom.RigidTrsf {
+        rot: d2cnc_brep_core.geom.Mat3 {
+            m00: 1.0, m01: 0.25, m02: 0.0,
+            m10: 0.0, m11: 1.0, m12: 0.0,
+            m20: 0.0, m21: 0.0, m22: 1.0,
+        },
+        trans: d2cnc_brep_core.geom.Vec3.zero(),
+        scale: 1.0,
+        is_mirrored: false,
+    }
+    assert approx_eq(shear.rot.det(), 1.0, 1e-12)
+    assert !shear.is_rigid_proper(d2cnc_brep_core.geom.RIGID_TOL)
+
+    // Singular matrix invert must fail cleanly
+    assert d2cnc_brep_core.geom.Mat3.zero().invert().is_err()
+}
+
+priv fn assert_eigen_valid(m: d2cnc_brep_core.geom.Mat3, eig: d2cnc_brep_core.geom.Eigen3, tol: f64) {
+    assert eig.values[0] <= eig.values[1]
+    assert eig.values[1] <= eig.values[2]
+    for i in 0..3u64 {
+        let v = eig.vectors[i]
+        assert approx_eq(v.norm(), 1.0, tol)
+        let mv = m.mul_vec(v)
+        let lv = v.scale(eig.values[i])
+        assert approx_vec3(mv, lv, tol)
+    }
+    assert approx_eq(eig.vectors[0].dot(eig.vectors[1]), 0.0, tol)
+    assert approx_eq(eig.vectors[0].dot(eig.vectors[2]), 0.0, tol)
+    assert approx_eq(eig.vectors[1].dot(eig.vectors[2]), 0.0, tol)
+    assert approx_eq(eig.vectors[0].cross(eig.vectors[1]).dot(eig.vectors[2]), 1.0, tol)
+}
+
+test "eigen_symmetric_3x3 diagonal rotated repeated and anisotropic" {
+    // 1. Diagonal matrix (unsorted entries)
+    let diag = d2cnc_brep_core.geom.Mat3 {
+        m00: 7.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: -2.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 3.0,
+    }
+    let e_diag = d2cnc_brep_core.geom.eigen_symmetric_3x3(diag)
+    assert approx_eq(e_diag.values[0], -2.0, 1e-12)
+    assert approx_eq(e_diag.values[1], 3.0, 1e-12)
+    assert approx_eq(e_diag.values[2], 7.0, 1e-12)
+    assert_eigen_valid(diag, e_diag, 1e-12)
+
+    // 2. Rotated symmetric matrix: R * D * R^T
+    let r = d2cnc_brep_core.geom.RigidTrsf.from_rotation_axis_angle(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 2.0, -3.0),
+        1.1,
+    ).ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    let rot_sym = r.rot.mul(diag).mul(r.rot.transpose())
+    let e_rot = d2cnc_brep_core.geom.eigen_symmetric_3x3(rot_sym)
+    assert approx_eq(e_rot.values[0], -2.0, 1e-12)
+    assert approx_eq(e_rot.values[1], 3.0, 1e-12)
+    assert approx_eq(e_rot.values[2], 7.0, 1e-12)
+    assert_eigen_valid(rot_sym, e_rot, 1e-12)
+
+    // 3. Repeated eigenvalues (degenerate 2D eigenspace)
+    let rep = d2cnc_brep_core.geom.Mat3 {
+        m00: 5.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 5.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 12.0,
+    }
+    let e_rep = d2cnc_brep_core.geom.eigen_symmetric_3x3(rep)
+    assert approx_eq(e_rep.values[0], 5.0, 1e-12)
+    assert approx_eq(e_rep.values[1], 5.0, 1e-12)
+    assert approx_eq(e_rep.values[2], 12.0, 1e-12)
+    assert_eigen_valid(rep, e_rep, 1e-12)
+
+    // 4. Anisotropic covariance/inertia matrix
+    let aniso = d2cnc_brep_core.geom.Mat3 {
+        m00: 4.0, m01: 1.5, m02: -0.7,
+        m10: 1.5, m11: 9.0, m12: 2.3,
+        m20: -0.7, m21: 2.3, m22: 2.0,
+    }
+    let e_aniso = d2cnc_brep_core.geom.eigen_symmetric_3x3(aniso)
+    assert_eigen_valid(aniso, e_aniso, 1e-12)
+}
+
+test "BBox2 and BBox3 empty union containment and transform" {
+    let e3 = d2cnc_brep_core.geom.BBox3.empty()
+    assert e3.is_empty()
+    assert !e3.contains_point(d2cnc_brep_core.geom.Pt3.origin())
+    assert !e3.intersects(e3)
+
+    let b1 = e3
+        .extend_point(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0))
+        .extend_point(d2cnc_brep_core.geom.Pt3.new(2.0, 4.0, 6.0))
+    let b2 = d2cnc_brep_core.geom.BBox3.empty()
+        .extend_point(d2cnc_brep_core.geom.Pt3.new(1.0, 3.0, 5.0))
+        .extend_point(d2cnc_brep_core.geom.Pt3.new(5.0, 8.0, 10.0))
+
+    assert !b1.is_empty()
+    assert b1.contains_point(d2cnc_brep_core.geom.Pt3.new(1.0, 2.0, 3.0))
+    assert !b1.contains_point(d2cnc_brep_core.geom.Pt3.new(3.0, 2.0, 3.0))
+    assert b1.intersects(b2)
+    assert approx_pt3(b1.center(), d2cnc_brep_core.geom.Pt3.new(1.0, 2.0, 3.0), 1e-12)
+
+    let u = b1.union(b2)
+    assert approx_pt3(u.min, d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), 1e-12)
+    assert approx_pt3(u.max, d2cnc_brep_core.geom.Pt3.new(5.0, 8.0, 10.0), 1e-12)
+    assert approx_eq(u.diagonal(), 189.0f64.sqrt(), 1e-12)
+    assert b1.union(e3) == b1
+
+    // 90-degree rotation around Z maps [0,2]x[0,4]x[0,6] to [-4,0]x[0,2]x[0,6]
+    let rot90 = d2cnc_brep_core.geom.RigidTrsf.from_rotation_axis_angle(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        std.f64.HALF_PI,
+    ).ok() ?? d2cnc_brep_core.geom.RigidTrsf.identity()
+    let tb = rot90.transform_bbox(b1)
+    assert approx_pt3(tb.min, d2cnc_brep_core.geom.Pt3.new(-4.0, 0.0, 0.0), 1e-12)
+    assert approx_pt3(tb.max, d2cnc_brep_core.geom.Pt3.new(0.0, 2.0, 6.0), 1e-12)
+
+    // BBox2 checks
+    let e2 = d2cnc_brep_core.geom.BBox2.empty()
+    assert e2.is_empty()
+    let p2 = e2.extend_point(d2cnc_brep_core.geom.Pt2.new(1.0, 2.0)).extend_point(d2cnc_brep_core.geom.Pt2.new(4.0, 6.0))
+    assert approx_eq(p2.diagonal(), 5.0, 1e-12)
+    assert p2.contains_point(d2cnc_brep_core.geom.Pt2.new(2.0, 3.0))
+    assert !p2.contains_point(d2cnc_brep_core.geom.Pt2.new(5.0, 3.0))
+}
+
+test "CancelToken enforces deterministic fuel budget" {
+    let tok = d2cnc_brep_core.error.CancelToken.new(100)
+    assert tok.consume(40, "step1").is_ok()
+    assert tok.remaining_fuel == 60
+    assert tok.consume(60, "step2").is_ok()
+    assert tok.remaining_fuel == 0
+    let exhausted = tok.consume(1, "step3")
+    assert exhausted.is_err()
+    assert tok.remaining_fuel == 0
+
+    let def = d2cnc_brep_core.error.CancelToken.default_budget()
+    assert def.remaining_fuel == d2cnc_brep_core.error.DEFAULT_FUEL_BUDGET
+}

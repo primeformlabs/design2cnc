@@ -1,0 +1,1114 @@
+/// Tier 0 unified manufacturing interrogation model: attributed face summaries,
+/// exact coaxial turning-axis atlas (with OD steps, ID bores, and interrupted bands),
+/// and global mirror symmetry plane detection.
+namespace d2cnc_mfg_model.tier0
+
+priv const AXIS_PARALLEL_DOT: f64 = 0.999
+priv const AXIS_COLLINEAR_TOL_MM: f64 = 0.05
+priv const RADIUS_MERGE_TOL_MM: f64 = 0.02
+priv const PLANAR_ALIGN_DOT: f64 = 0.995
+priv const CAP_CENTROID_TOL_MM: f64 = 0.1
+priv const RAD_TO_DEG: f64 = 57.29577951308232
+
+/// Canonical analytic / procedural surface classification for manufacturing interrogation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SurfaceKind {
+    Plane
+    Cylinder
+    Cone
+    Sphere
+    Torus
+    Extrusion
+    Revolution
+    Freeform
+}
+
+/// Canonical per-face manufacturing summary anchored to `BrepSnapshot` face index.
+/// Intentionally omits `Copy` because the struct exceeds 64 bytes.
+@derive(Eq, Show)
+pub struct FaceSummary {
+    pub face_id: d2cnc_brep_core.topo.FaceId
+    pub kind: SurfaceKind
+    pub area_mm2: f64
+    pub centroid_mm: d2cnc_brep_core.geom.Pt3
+    pub outward_normal: d2cnc_brep_core.geom.Vec3
+    pub axis_origin: d2cnc_brep_core.geom.Pt3
+    pub axis_dir: d2cnc_brep_core.geom.Vec3
+    pub radius_mm: f64
+    pub semi_angle_rad: f64
+    pub major_r_mm: f64
+    pub minor_r_mm: f64
+    pub angular_span_deg: f64
+    pub is_concave: bool
+    pub bbox: d2cnc_brep_core.geom.BBox3
+    pub convex_edge_count: u32
+    pub concave_edge_count: u32
+    pub tangent_edge_count: u32
+    pub free_edge_count: u32
+    pub incident_edge_ids: Vec<d2cnc_brep_core.topo.EdgeId>
+    pub incident_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub loop_count: u32
+}
+
+/// Unified coaxial cylindrical band merging split/interrupted arcs at a common radius and axial span.
+@derive(Eq, Show)
+pub struct CoaxialBand {
+    pub radius_mm: f64
+    pub is_internal: bool
+    pub is_interrupted: bool
+    pub face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub axial_min_mm: f64
+    pub axial_max_mm: f64
+    pub combined_span_deg: f64
+    pub total_area_mm2: f64
+}
+
+/// One candidate turning axis clustering coaxial surfaces of revolution.
+@derive(Eq, Show)
+pub struct CoaxialAxisSummary {
+    pub id: u32
+    pub origin: d2cnc_brep_core.geom.Pt3
+    pub dir: d2cnc_brep_core.geom.Vec3
+    pub member_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub od_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub id_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub cap_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub bands: Vec<CoaxialBand>
+    pub axial_min_mm: f64
+    pub axial_max_mm: f64
+    pub total_area_mm2: f64
+    pub curved_area_fraction: f64
+    pub coaxial_area_fraction: f64
+}
+
+/// Complete coaxial axis atlas for a solid.
+@derive(Eq, Show)
+pub struct CoaxialAtlas {
+    pub axes: Vec<CoaxialAxisSummary>
+    pub dominant_axis_idx: Option<u32>
+    pub coaxial_area_fraction: f64
+    pub curved_area_fraction: f64
+    pub coaxial_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+    pub eccentric_face_ids: Vec<d2cnc_brep_core.topo.FaceId>
+}
+
+/// One verified global mirror symmetry plane of a solid.
+@derive(Eq, Show)
+pub struct MirrorPlaneSummary {
+    pub origin: d2cnc_brep_core.geom.Pt3
+    pub normal: d2cnc_brep_core.geom.Vec3
+    pub is_principal_plane: bool
+    pub max_face_error_mm: f64
+    pub mirrored_pairs: Vec<(d2cnc_brep_core.topo.FaceId, d2cnc_brep_core.topo.FaceId)>
+    pub self_symmetric_faces: Vec<d2cnc_brep_core.topo.FaceId>
+}
+
+/// Summary of all verified global mirror symmetry planes.
+@derive(Eq, Show)
+pub struct SymmetrySummary {
+    pub has_mirror_symmetry: bool
+    pub planes: Vec<MirrorPlaneSummary>
+}
+
+/// Tier 0 manufacturing interrogation model built upfront without forcing tessellation or BVH.
+@derive(Eq, Show)
+pub struct Tier0Model {
+    pub brep: d2cnc_brep_core.validate.ValidatedBrep
+    pub adj: d2cnc_brep_core.adjacency.TopoAdjacency
+    pub bbox: d2cnc_brep_core.geom.BBox3
+    pub mass: d2cnc_brep_core.measure.MassProperties
+    pub faces: Vec<FaceSummary>
+    pub coaxial: CoaxialAtlas
+    pub symmetry: SymmetrySummary
+}
+
+// ---------------------------------------------------------------------------
+// Shared Geometric Helpers
+// ---------------------------------------------------------------------------
+
+/// Canonicalizes a unit direction vector so antiparallel axes map to the same half-space.
+pub fn canonical_axis(v: d2cnc_brep_core.geom.Vec3) -> Option<d2cnc_brep_core.geom.Vec3> {
+    let .Ok(u) = v.normalize() else { return .None }
+    let ax = u.x.abs()
+    let ay = u.y.abs()
+    let az = u.z.abs()
+    let flip = if az >= ax && az >= ay {
+        u.z < 0.0
+    } else if ay >= ax {
+        u.y < 0.0
+    } else {
+        u.x < 0.0
+    }
+    if flip { .Some(u.neg()) } else { .Some(u) }
+}
+
+/// Projects a line origin to the point on the line closest to the world origin.
+pub fn canonical_line_origin(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let v = origin.to_vec()
+    let t = v.dot(dir)
+    d2cnc_brep_core.geom.Pt3.from_vec(v.sub(dir.scale(t)))
+}
+
+/// Shortest Euclidean distance from point `p` to infinite line `(origin, unit_dir)`.
+pub fn point_to_line_distance(
+    p: d2cnc_brep_core.geom.Pt3,
+    origin: d2cnc_brep_core.geom.Pt3,
+    unit_dir: d2cnc_brep_core.geom.Vec3,
+) -> f64 {
+    let rel = p.sub_pt(origin)
+    let perp = rel.sub(unit_dir.scale(rel.dot(unit_dir)))
+    perp.norm()
+}
+
+/// Projects an axis-aligned 3D bounding box onto unit vector `dir`, returning `(min, max)`.
+pub fn project_bbox(bb: d2cnc_brep_core.geom.BBox3, dir: d2cnc_brep_core.geom.Vec3) -> (f64, f64) {
+    if bb.is_empty() {
+        return (0.0, 0.0)
+    }
+    let xs: [f64; 2] = [bb.min.x, bb.max.x]
+    let ys: [f64; 2] = [bb.min.y, bb.max.y]
+    let zs: [f64; 2] = [bb.min.z, bb.max.z]
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for xi in 0..2 {
+        for yi in 0..2 {
+            for zi in 0..2 {
+                let d = xs[xi] * dir.x + ys[yi] * dir.y + zs[zi] * dir.z
+                if d < lo { lo = d }
+                if d > hi { hi = d }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Projects an axis-aligned 3D bounding box relative to `origin` onto unit vector `dir`.
+pub fn project_bbox_rel(
+    bb: d2cnc_brep_core.geom.BBox3,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+) -> (f64, f64) {
+    let (lo, hi) = project_bbox(bb, dir)
+    let off = origin.to_vec().dot(dir)
+    (lo - off, hi - off)
+}
+
+priv fn vec_contains_face(list: [d2cnc_brep_core.topo.FaceId], target: d2cnc_brep_core.topo.FaceId) -> bool {
+    for item in list {
+        if item.idx == target.idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_face_id_vec(src: [d2cnc_brep_core.topo.FaceId]) -> Vec<d2cnc_brep_core.topo.FaceId> {
+    let out: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(src.len())
+    for item in src {
+        out.push(item)
+    }
+    out
+}
+
+priv fn clone_band(b: CoaxialBand) -> CoaxialBand {
+    CoaxialBand {
+        radius_mm: b.radius_mm,
+        is_internal: b.is_internal,
+        is_interrupted: b.is_interrupted,
+        face_ids: clone_face_id_vec(b.face_ids.view_of()),
+        axial_min_mm: b.axial_min_mm,
+        axial_max_mm: b.axial_max_mm,
+        combined_span_deg: b.combined_span_deg,
+        total_area_mm2: b.total_area_mm2,
+    }
+}
+
+priv fn clone_axis_summary(a: CoaxialAxisSummary) -> CoaxialAxisSummary {
+    let bands: Vec<CoaxialBand> = Vec.with_capacity(a.bands.len())
+    for b in a.bands {
+        bands.push(clone_band(b))
+    }
+    CoaxialAxisSummary {
+        id: a.id,
+        origin: a.origin,
+        dir: a.dir,
+        member_face_ids: clone_face_id_vec(a.member_face_ids.view_of()),
+        od_face_ids: clone_face_id_vec(a.od_face_ids.view_of()),
+        id_face_ids: clone_face_id_vec(a.id_face_ids.view_of()),
+        cap_face_ids: clone_face_id_vec(a.cap_face_ids.view_of()),
+        bands,
+        axial_min_mm: a.axial_min_mm,
+        axial_max_mm: a.axial_max_mm,
+        total_area_mm2: a.total_area_mm2,
+        curved_area_fraction: a.curved_area_fraction,
+        coaxial_area_fraction: a.coaxial_area_fraction,
+    }
+}
+
+/// Returns the dominant coaxial turning axis summary, if present.
+pub fn CoaxialAtlas.dominant_axis(atlas: CoaxialAtlas) -> Option<CoaxialAxisSummary> {
+    let .Some(idx) = atlas.dominant_axis_idx else { return .None }
+    let i = idx.to_u64()
+    if i >= atlas.axes.len() {
+        return .None
+    }
+    .Some(clone_axis_summary(atlas.axes[i]))
+}
+
+/// Returns all external OD cylindrical bands on the dominant axis.
+pub fn CoaxialAtlas.od_steps(atlas: CoaxialAtlas) -> Vec<CoaxialBand> {
+    let out: Vec<CoaxialBand> = []
+    let .Some(dom) = atlas.dominant_axis() else { return out }
+    for b in dom.bands {
+        if !b.is_internal {
+            out.push(clone_band(b))
+        }
+    }
+    out
+}
+
+/// Returns all internal ID bore bands on the dominant axis.
+pub fn CoaxialAtlas.id_bores(atlas: CoaxialAtlas) -> Vec<CoaxialBand> {
+    let out: Vec<CoaxialBand> = []
+    let .Some(dom) = atlas.dominant_axis() else { return out }
+    for b in dom.bands {
+        if b.is_internal {
+            out.push(clone_band(b))
+        }
+    }
+    out
+}
+
+/// Returns all interrupted coaxial bands on the dominant axis (e.g. split arcs from flats or cross-holes).
+pub fn CoaxialAtlas.interrupted_bands(atlas: CoaxialAtlas) -> Vec<CoaxialBand> {
+    let out: Vec<CoaxialBand> = []
+    let .Some(dom) = atlas.dominant_axis() else { return out }
+    for b in dom.bands {
+        if b.is_interrupted {
+            out.push(clone_band(b))
+        }
+    }
+    out
+}
+
+/// Looks up a `FaceSummary` by its canonical `FaceId`.
+pub fn Tier0Model.face(t0: Tier0Model, id: d2cnc_brep_core.topo.FaceId) -> Option<FaceSummary> {
+    let idx = id.idx.to_u64()
+    if idx >= t0.faces.len() {
+        return .None
+    }
+    let f = t0.faces[idx]
+    .Some(clone_face_summary(f))
+}
+
+priv fn clone_face_summary(f: FaceSummary) -> FaceSummary {
+    let eids: Vec<d2cnc_brep_core.topo.EdgeId> = Vec.with_capacity(f.incident_edge_ids.len())
+    for e in f.incident_edge_ids { eids.push(e) }
+    FaceSummary {
+        face_id: f.face_id,
+        kind: f.kind,
+        area_mm2: f.area_mm2,
+        centroid_mm: f.centroid_mm,
+        outward_normal: f.outward_normal,
+        axis_origin: f.axis_origin,
+        axis_dir: f.axis_dir,
+        radius_mm: f.radius_mm,
+        semi_angle_rad: f.semi_angle_rad,
+        major_r_mm: f.major_r_mm,
+        minor_r_mm: f.minor_r_mm,
+        angular_span_deg: f.angular_span_deg,
+        is_concave: f.is_concave,
+        bbox: f.bbox,
+        convex_edge_count: f.convex_edge_count,
+        concave_edge_count: f.concave_edge_count,
+        tangent_edge_count: f.tangent_edge_count,
+        free_edge_count: f.free_edge_count,
+        incident_edge_ids: eids,
+        incident_face_ids: clone_face_id_vec(f.incident_face_ids.view_of()),
+        loop_count: f.loop_count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Face Summary Extraction
+// ---------------------------------------------------------------------------
+
+priv fn is_surface_of_revolution(kind: SurfaceKind) -> bool {
+    match kind {
+        .Cylinder | .Cone | .Torus | .Revolution => true
+        _ => false
+    }
+}
+
+priv fn estimate_face_angular_span_deg(
+    kind: SurfaceKind,
+    radius: f64,
+    area_mm2: f64,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    bbox: d2cnc_brep_core.geom.BBox3,
+) -> f64 {
+    if kind != .Cylinder || radius <= 1e-9 || area_mm2 <= 1e-9 {
+        return 0.0
+    }
+    let (ax_lo, ax_hi) = project_bbox_rel(bbox, axis_origin, axis_dir)
+    let ax_len = ax_hi - ax_lo
+    if ax_len <= 1e-6 {
+        return 0.0
+    }
+    let raw_deg = (area_mm2 / (radius * ax_len)) * RAD_TO_DEG
+    std.f64.clamp(raw_deg, 0.0, 360.0)
+}
+
+priv fn estimate_face_centroid(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    bbox: d2cnc_brep_core.geom.BBox3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let .Some(face) = snap.get_face(face_idx.to_u64()) else {
+        return bbox.center()
+    }
+    let si = face.surf_id.to_u64()
+    if si >= snap.surfaces.len() {
+        return bbox.center()
+    }
+    // For planes, compute vertex centroid over outer loop if available (fast & exact for symmetric loops).
+    if snap.surfaces[si] is .Plane { .. } {
+        let l_idx = face.outer_loop.to_u64()
+        if l_idx < snap.loops.len() {
+            let lp = snap.loops[l_idx]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            if uc > 0 && u0 + uc <= snap.edge_uses.len() {
+                let sum = d2cnc_brep_core.geom.Vec3.zero()
+                let count: u64 = 0
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    if snap.get_edge(eu.edge_id.to_u64()) is .Some(e) {
+                        if e.closed {
+                            let ci = e.curve3_id.to_u64()
+                            if ci < snap.curves3.len() && snap.curves3[ci] is .Circle { frame, .. } {
+                                sum = sum.add(frame.origin.to_vec())
+                                count += 1
+                            }
+                        } else {
+                            let vi = if eu.forward { e.v_start } else { e.v_end }
+                            if snap.vertex_pt3(vi.to_u64()) is .Some(pt) {
+                                sum = sum.add(pt.to_vec())
+                                count += 1
+                            }
+                        }
+                    }
+                }
+                if count > 0 {
+                    return d2cnc_brep_core.geom.Pt3.from_vec(sum.scale(1.0 / count.to_f64()))
+                }
+            }
+        }
+    }
+    bbox.center()
+}
+
+priv fn build_face_summaries(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<FaceSummary>, d2cnc_brep_core.error.CadError> {
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+
+    // Precompute edge convexity once per edge in O(|E|).
+    let edge_kinds: Vec<d2cnc_brep_core.eval.EdgeConvexity> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        fuel.consume(1, "tier0_edge_convexity")?
+        let kind: d2cnc_brep_core.eval.EdgeConvexity =
+            match d2cnc_brep_core.eval.classify_edge_convexity(
+                snap,
+                adj,
+                ei.to_u32(),
+                d2cnc_brep_core.eval.TANGENT_ANGLE_RAD,
+            ) {
+                .Ok(intervals) => {
+                    if intervals.is_empty() {
+                        .FreeBound
+                    } else if intervals.len() == 1 {
+                        intervals[0].kind
+                    } else {
+                        .Mixed
+                    }
+                }
+                .Err(_) => .FreeBound
+            }
+        edge_kinds.push(kind)
+    }
+
+    let faces: Vec<FaceSummary> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        fuel.consume(1, "tier0_face_summary")?
+        let fi_u32 = fi.to_u32()
+        let .Some(face) = snap.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "build_face_summaries face out of bounds" }))
+        }
+        let si = face.surf_id.to_u64()
+        if si >= snap.surfaces.len() {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "build_face_summaries surf_id out of bounds" }))
+        }
+        let surf = snap.surfaces[si]
+        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi_u32, true)?
+        let area = match d2cnc_brep_core.measure.compute_face_area(snap, fi_u32) {
+            .Ok(a) => a.abs()
+            .Err(_) => 0.0
+        }
+        let centroid = estimate_face_centroid(snap, fi_u32, fbb)
+
+        let kind: SurfaceKind = .Freeform
+        let outward_normal = d2cnc_brep_core.geom.Vec3.zero()
+        let axis_origin = centroid
+        let axis_dir = d2cnc_brep_core.geom.Vec3.zero()
+        let radius_mm = 0.0
+        let semi_angle_rad = 0.0
+        let major_r_mm = 0.0
+        let minor_r_mm = 0.0
+        let is_concave = false
+
+        match surf {
+            .Plane { frame } => {
+                kind = .Plane
+                let raw_n = if face.forward { frame.z_dir } else { frame.z_dir.neg() }
+                if raw_n.normalize() is .Ok(un) {
+                    outward_normal = un
+                }
+                axis_origin = frame.origin
+                axis_dir = outward_normal
+            }
+            .Cylinder { frame, radius } => {
+                kind = .Cylinder
+                axis_origin = frame.origin
+                if frame.z_dir.normalize() is .Ok(ud) {
+                    axis_dir = ud
+                }
+                radius_mm = radius
+                is_concave = !face.forward
+            }
+            .Cone { frame, semi_angle_rad: sa, ref_radius } => {
+                kind = .Cone
+                axis_origin = frame.origin
+                if frame.z_dir.normalize() is .Ok(ud) {
+                    axis_dir = ud
+                }
+                radius_mm = ref_radius
+                semi_angle_rad = sa
+                is_concave = !face.forward
+            }
+            .Sphere { frame, radius } => {
+                kind = .Sphere
+                axis_origin = frame.origin
+                radius_mm = radius
+                is_concave = !face.forward
+            }
+            .Torus { frame, major_r, minor_r } => {
+                kind = .Torus
+                axis_origin = frame.origin
+                if frame.z_dir.normalize() is .Ok(ud) {
+                    axis_dir = ud
+                }
+                major_r_mm = major_r
+                minor_r_mm = minor_r
+                is_concave = !face.forward
+            }
+            .Extrusion { dir, .. } => {
+                kind = .Extrusion
+                if dir.normalize() is .Ok(ud) {
+                    axis_dir = ud
+                }
+            }
+            .Revolution { axis, .. } => {
+                kind = .Revolution
+                axis_origin = axis.origin
+                axis_dir = axis.dir
+                is_concave = !face.forward
+            }
+            .NurbsSurf { .. } => {
+                kind = .Freeform
+            }
+        }
+
+        let span_deg = estimate_face_angular_span_deg(
+            kind,
+            radius_mm,
+            area,
+            axis_origin,
+            axis_dir,
+            fbb,
+        )
+
+        let raw_edges = d2cnc_brep_core.adjacency.face_edges(adj, fi_u32)
+        let eids: Vec<d2cnc_brep_core.topo.EdgeId> = Vec.with_capacity(raw_edges.len())
+        let c_conv: u32 = 0u32
+        let c_conc: u32 = 0u32
+        let c_tang: u32 = 0u32
+        let c_free: u32 = 0u32
+        for ei in raw_edges {
+            eids.push(d2cnc_brep_core.topo.EdgeId { idx: ei })
+            let ek = edge_kinds[ei.to_u64()]
+            match ek {
+                .Convex => { c_conv += 1u32 }
+                .Concave => { c_conc += 1u32 }
+                .Tangential => { c_tang += 1u32 }
+                .FreeBound => { c_free += 1u32 }
+                .Mixed => { c_conc += 1u32; c_conv += 1u32 }
+            }
+        }
+
+        let raw_nbrs = d2cnc_brep_core.adjacency.face_neighbors(adj, fi_u32)
+        let fids: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(raw_nbrs.len())
+        for nfi in raw_nbrs {
+            fids.push(d2cnc_brep_core.topo.FaceId { idx: nfi })
+        }
+
+        faces.push(FaceSummary {
+            face_id: d2cnc_brep_core.topo.FaceId { idx: fi_u32 },
+            kind,
+            area_mm2: area,
+            centroid_mm: centroid,
+            outward_normal,
+            axis_origin,
+            axis_dir,
+            radius_mm,
+            semi_angle_rad,
+            major_r_mm,
+            minor_r_mm,
+            angular_span_deg: span_deg,
+            is_concave,
+            bbox: fbb,
+            convex_edge_count: c_conv,
+            concave_edge_count: c_conc,
+            tangent_edge_count: c_tang,
+            free_edge_count: c_free,
+            incident_edge_ids: eids,
+            incident_face_ids: fids,
+            loop_count: face.loop_count,
+        })
+    }
+
+    .Ok(faces)
+}
+
+// ---------------------------------------------------------------------------
+// Coaxial Axis Atlas Extraction
+// ---------------------------------------------------------------------------
+
+priv struct DraftAxis {
+    origin: d2cnc_brep_core.geom.Pt3
+    dir: d2cnc_brep_core.geom.Vec3
+    member_indices: Vec<u64>
+}
+
+/// Checks whether a planar face is a coaxial turning shoulder/end-cap perpendicular to `(origin, dir)`.
+priv fn is_coaxial_planar_cap(
+    f: FaceSummary,
+    faces: [FaceSummary],
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> bool {
+    if f.kind != .Plane {
+        return false
+    }
+    if f.outward_normal.dot(axis_dir).abs() < PLANAR_ALIGN_DOT {
+        return false
+    }
+    // Centroid must lie close to the turning axis AND every neighboring curved face
+    // must be coaxial with this axis (rejects rectangular block faces pierced by a hole).
+    let d_axis = point_to_line_distance(f.centroid_mm, axis_origin, axis_dir)
+    if d_axis > CAP_CENTROID_TOL_MM {
+        return false
+    }
+    if f.incident_face_ids.is_empty() {
+        return false
+    }
+    let has_coax_nbr = false
+    for nfid in f.incident_face_ids {
+        let ni = nfid.idx.to_u64()
+        if ni >= faces.len() { continue }
+        let nf = faces[ni]
+        if is_surface_of_revolution(nf.kind) {
+            if nf.axis_dir.dot(axis_dir).abs() < AXIS_PARALLEL_DOT {
+                return false
+            }
+            if point_to_line_distance(nf.axis_origin, axis_origin, axis_dir) > AXIS_COLLINEAR_TOL_MM {
+                return false
+            }
+            has_coax_nbr = true
+        } else {
+            return false
+        }
+    }
+    has_coax_nbr
+}
+
+/// Detects candidate turning axes from cylindrical/conical/toroidal/revolved faces,
+/// computes coaxial area share, identifies OD steps, ID bores, and interrupted bands,
+/// and classifies coaxial vs eccentric/cross-drilled faces.
+pub fn extract_coaxial_atlas(faces: [FaceSummary], total_area_mm2: f64) -> CoaxialAtlas {
+    let drafts: Vec<DraftAxis> = []
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if !is_surface_of_revolution(f.kind) {
+            continue
+        }
+        let .Some(dir) = canonical_axis(f.axis_dir) else {
+            continue
+        }
+        let canon_o = canonical_line_origin(f.axis_origin, dir)
+        let matched: Option<u64> = .None
+        for di in 0..drafts.len() {
+            let d = drafts[di]
+            if d.dir.dot(dir).abs() >= AXIS_PARALLEL_DOT
+                && point_to_line_distance(canon_o, d.origin, d.dir) <= AXIS_COLLINEAR_TOL_MM
+            {
+                matched = .Some(di)
+                break
+            }
+        }
+        if matched is .Some(di) {
+            drafts[di].member_indices.push(i)
+        } else {
+            drafts.push(DraftAxis {
+                origin: canon_o,
+                dir,
+                member_indices: [i],
+            })
+        }
+    }
+
+    let safe_total_area = if total_area_mm2 > 1e-6 {
+        total_area_mm2
+    } else {
+        let sum = 0.0
+        for f in faces { sum += f.area_mm2 }
+        if sum > 1e-6 { sum } else { 1.0 }
+    }
+
+    let axes: Vec<CoaxialAxisSummary> = Vec.with_capacity(drafts.len())
+    for di in 0..drafts.len() {
+        let d = drafts[di]
+        let member_ids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let od_ids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let id_ids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let cap_ids: Vec<d2cnc_brep_core.topo.FaceId> = []
+        let bands: Vec<CoaxialBand> = []
+        let curved_area = 0.0
+        let ax_lo = std.f64.INFINITY
+        let ax_hi = std.f64.NEG_INFINITY
+
+        for fi_u64 in d.member_indices {
+            let f = faces[fi_u64]
+            member_ids.push(f.face_id)
+            curved_area += f.area_mm2
+            let (flo, fhi) = project_bbox_rel(f.bbox, d.origin, d.dir)
+            if flo < ax_lo { ax_lo = flo }
+            if fhi > ax_hi { ax_hi = fhi }
+            if f.is_concave {
+                id_ids.push(f.face_id)
+            } else {
+                od_ids.push(f.face_id)
+            }
+            if f.kind == .Cylinder && f.radius_mm > 0.0 {
+                let merged = for bi in 0..bands.len() {
+                    let b = bands[bi]
+                    if b.is_internal == f.is_concave
+                        && (b.radius_mm - f.radius_mm).abs() <= RADIUS_MERGE_TOL_MM
+                        && flo <= b.axial_max_mm + 0.1
+                        && fhi >= b.axial_min_mm - 0.1
+                    {
+                        bands[bi].face_ids.push(f.face_id)
+                        bands[bi].combined_span_deg = std.f64.min(
+                            bands[bi].combined_span_deg + f.angular_span_deg,
+                            360.0,
+                        )
+                        bands[bi].axial_min_mm = std.f64.min(bands[bi].axial_min_mm, flo)
+                        bands[bi].axial_max_mm = std.f64.max(bands[bi].axial_max_mm, fhi)
+                        bands[bi].total_area_mm2 += f.area_mm2
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !merged {
+                    bands.push(CoaxialBand {
+                        radius_mm: f.radius_mm,
+                        is_internal: f.is_concave,
+                        is_interrupted: false,
+                        face_ids: [f.face_id],
+                        axial_min_mm: flo,
+                        axial_max_mm: fhi,
+                        combined_span_deg: std.f64.min(f.angular_span_deg, 360.0),
+                        total_area_mm2: f.area_mm2,
+                    })
+                }
+            }
+        }
+
+        // Flag interrupted bands (split faces, partial arcs, or cross-hole/flat cutouts).
+        for bi in 0..bands.len() {
+            let b = bands[bi]
+            let ax_len = std.f64.max(b.axial_max_mm - b.axial_min_mm, 0.0)
+            let full_area = std.f64.TAU * b.radius_mm * ax_len
+            let area_interrupted = full_area > 1e-3 && b.total_area_mm2 < full_area * 0.96
+            if b.face_ids.len() > 1 || b.combined_span_deg < 355.0 || area_interrupted {
+                bands[bi].is_interrupted = true
+            }
+        }
+
+        // Deterministic sort of bands by radius ascending, then axial_min ascending.
+        let nb = bands.len()
+        for i in 1..nb {
+            let j: u64 = i
+            while j > 0 {
+                let a = bands[j - 1]
+                let b = bands[j]
+                let swap = a.radius_mm > b.radius_mm + 1e-9
+                    || ((a.radius_mm - b.radius_mm).abs() <= 1e-9 && a.axial_min_mm > b.axial_min_mm)
+                if swap {
+                    let tmp = clone_band(a)
+                    bands[j - 1] = clone_band(b)
+                    bands[j] = tmp
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        // Include coaxial planar shoulder/end-cap faces in coaxial area share.
+        let cap_area = 0.0
+        for fi in 0..faces.len() {
+            let f = faces[fi]
+            if is_coaxial_planar_cap(f, faces, d.origin, d.dir) {
+                cap_ids.push(f.face_id)
+                cap_area += f.area_mm2
+            }
+        }
+
+        let total_ax_area = curved_area + cap_area
+        let curved_frac = std.f64.clamp(curved_area / safe_total_area, 0.0, 1.0)
+        let coax_frac = std.f64.clamp(total_ax_area / safe_total_area, 0.0, 1.0)
+        let min_out = if ax_lo <= ax_hi { ax_lo } else { 0.0 }
+        let max_out = if ax_lo <= ax_hi { ax_hi } else { 0.0 }
+
+        axes.push(CoaxialAxisSummary {
+            id: di.to_u32(),
+            origin: d.origin,
+            dir: d.dir,
+            member_face_ids: member_ids,
+            od_face_ids: od_ids,
+            id_face_ids: id_ids,
+            cap_face_ids: cap_ids,
+            bands,
+            axial_min_mm: min_out,
+            axial_max_mm: max_out,
+            total_area_mm2: total_ax_area,
+            curved_area_fraction: curved_frac,
+            coaxial_area_fraction: coax_frac,
+        })
+    }
+
+    // Rank axes descending by (has_od_faces, coaxial_area_fraction, total_area_mm2, axial_span).
+    let na = axes.len()
+    for i in 1..na {
+        let j: u64 = i
+        while j > 0 {
+            let a = axes[j - 1]
+            let b = axes[j]
+            let a_od: i32 = if a.od_face_ids.is_empty() { 0i32 } else { 1i32 }
+            let b_od: i32 = if b.od_face_ids.is_empty() { 0i32 } else { 1i32 }
+            let a_span = a.axial_max_mm - a.axial_min_mm
+            let b_span = b.axial_max_mm - b.axial_min_mm
+            let swap = b_od > a_od
+                || (b_od == a_od && b.coaxial_area_fraction > a.coaxial_area_fraction + 1e-9)
+                || (b_od == a_od
+                    && (b.coaxial_area_fraction - a.coaxial_area_fraction).abs() <= 1e-9
+                    && b_span > a_span)
+            if swap {
+                let tmp = clone_axis_summary(a)
+                axes[j - 1] = clone_axis_summary(b)
+                axes[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    for i in 0..axes.len() {
+        axes[i].id = i.to_u32()
+    }
+
+    let dominant_idx: Option<u32> = .None
+    let dom_frac = 0.0
+    let dom_curved = 0.0
+    let coax_faces: Vec<d2cnc_brep_core.topo.FaceId> = []
+    let ecc_faces: Vec<d2cnc_brep_core.topo.FaceId> = []
+
+    if !axes.is_empty() {
+        let best = axes[0]
+        if !best.od_face_ids.is_empty() || best.curved_area_fraction >= 0.20 {
+            dominant_idx = .Some(0u32)
+            dom_frac = best.coaxial_area_fraction
+            dom_curved = best.curved_area_fraction
+            for fid in best.member_face_ids {
+                coax_faces.push(fid)
+            }
+            for fid in best.cap_face_ids {
+                if !vec_contains_face(coax_faces.view_of(), fid) {
+                    coax_faces.push(fid)
+                }
+            }
+            for f in faces {
+                if !vec_contains_face(coax_faces.view_of(), f.face_id) {
+                    ecc_faces.push(f.face_id)
+                }
+            }
+        }
+    }
+
+    CoaxialAtlas {
+        axes,
+        dominant_axis_idx: dominant_idx,
+        coaxial_area_fraction: dom_frac,
+        curved_area_fraction: dom_curved,
+        coaxial_face_ids: coax_faces,
+        eccentric_face_ids: ecc_faces,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Mirror Symmetry Detection
+// ---------------------------------------------------------------------------
+
+priv fn reflect_point(
+    p: d2cnc_brep_core.geom.Pt3,
+    origin: d2cnc_brep_core.geom.Pt3,
+    unit_normal: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let d = p.sub_pt(origin).dot(unit_normal)
+    p.sub_vec(unit_normal.scale(2.0 * d))
+}
+
+priv fn reflect_vector(
+    v: d2cnc_brep_core.geom.Vec3,
+    unit_normal: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.Vec3 {
+    let d = v.dot(unit_normal)
+    v.sub(unit_normal.scale(2.0 * d))
+}
+
+priv fn reflect_bbox(
+    bb: d2cnc_brep_core.geom.BBox3,
+    origin: d2cnc_brep_core.geom.Pt3,
+    unit_normal: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.BBox3 {
+    if bb.is_empty() {
+        return d2cnc_brep_core.geom.BBox3.empty()
+    }
+    let out = d2cnc_brep_core.geom.BBox3.empty()
+    let xs: [f64; 2] = [bb.min.x, bb.max.x]
+    let ys: [f64; 2] = [bb.min.y, bb.max.y]
+    let zs: [f64; 2] = [bb.min.z, bb.max.z]
+    for xi in 0..2 {
+        for yi in 0..2 {
+            for zi in 0..2 {
+                let pt = d2cnc_brep_core.geom.Pt3.new(xs[xi], ys[yi], zs[zi])
+                out = out.extend_point(reflect_point(pt, origin, unit_normal))
+            }
+        }
+    }
+    out
+}
+
+priv fn bbox_corner_error(a: d2cnc_brep_core.geom.BBox3, b: d2cnc_brep_core.geom.BBox3) -> f64 {
+    let d1 = a.min.distance(b.min)
+    let d2 = a.max.distance(b.max)
+    std.f64.max(d1, d2)
+}
+
+priv fn push_unique_normal(
+    mut list: Vec<d2cnc_brep_core.geom.Vec3>,
+    v: d2cnc_brep_core.geom.Vec3,
+) {
+    let .Some(c) = canonical_axis(v) else { return }
+    for existing in list {
+        if existing.dot(c).abs() >= 0.9999 {
+            return
+        }
+    }
+    list.push(c)
+}
+
+priv fn verify_mirror_plane(
+    origin: d2cnc_brep_core.geom.Pt3,
+    normal: d2cnc_brep_core.geom.Vec3,
+    faces: [FaceSummary],
+    principal_axes: [d2cnc_brep_core.geom.Vec3; 3],
+    pos_tol: f64,
+) -> Option<MirrorPlaneSummary> {
+    let nf = faces.len()
+    let matched: Vec<i64> = Vec.with_capacity(nf)
+    for _ in 0..nf { matched.push(-1i64) }
+    let max_err = 0.0
+
+    for i in 0..nf {
+        if matched[i] >= 0i64 { continue }
+        let fi = faces[i]
+        let refl_c = reflect_point(fi.centroid_mm, origin, normal)
+        let refl_bb = reflect_bbox(fi.bbox, origin, normal)
+        let refl_n = reflect_vector(fi.outward_normal, normal)
+        let refl_ax = reflect_vector(fi.axis_dir, normal)
+
+        let best_j: i64 = -1i64
+        let best_err = std.f64.INFINITY
+        for j in i..nf {
+            if j != i && matched[j] >= 0i64 { continue }
+            let fj = faces[j]
+            if fi.kind != fj.kind || fi.is_concave != fj.is_concave || fi.loop_count != fj.loop_count {
+                continue
+            }
+            let area_tol = std.f64.max(std.f64.max(fi.area_mm2, fj.area_mm2) * 0.02, 0.05)
+            if (fi.area_mm2 - fj.area_mm2).abs() > area_tol {
+                continue
+            }
+            if fi.kind == .Cylinder && (fi.radius_mm - fj.radius_mm).abs() > 0.05 {
+                continue
+            }
+            if fi.kind == .Plane && refl_n.dot(fj.outward_normal) < 0.99 {
+                continue
+            }
+            if is_surface_of_revolution(fi.kind) && refl_ax.dot(fj.axis_dir).abs() < 0.99 {
+                continue
+            }
+            let c_err = refl_c.distance(fj.centroid_mm)
+            if c_err > pos_tol { continue }
+            let b_err = bbox_corner_error(refl_bb, fj.bbox)
+            if b_err > pos_tol * 2.0 { continue }
+            let err = std.f64.max(c_err, b_err)
+            if err < best_err {
+                best_err = err
+                best_j = j.to_i64()
+            }
+        }
+        if best_j < 0i64 {
+            return .None
+        }
+        let ju = best_j.to_u64()
+        matched[i] = best_j
+        matched[ju] = i.to_i64()
+        if best_err > max_err {
+            max_err = best_err
+        }
+    }
+
+    let pairs: Vec<(d2cnc_brep_core.topo.FaceId, d2cnc_brep_core.topo.FaceId)> = []
+    let self_syms: Vec<d2cnc_brep_core.topo.FaceId> = []
+    for i in 0..nf {
+        let j = matched[i].to_u64()
+        if i == j {
+            self_syms.push(faces[i].face_id)
+        } else if i < j {
+            pairs.push((faces[i].face_id, faces[j].face_id))
+        }
+    }
+
+    let is_principal = false
+    for k in 0..3u64 {
+        if principal_axes[k].dot(normal).abs() >= 0.995 {
+            is_principal = true
+        }
+    }
+
+    .Some(MirrorPlaneSummary {
+        origin,
+        normal,
+        is_principal_plane: is_principal,
+        max_face_error_mm: max_err,
+        mirrored_pairs: pairs,
+        self_symmetric_faces: self_syms,
+    })
+}
+
+/// Checks world axes, principal inertia axes, and planar normals through the centroid
+/// for exact global mirror symmetry planes.
+pub fn detect_mirror_symmetry(
+    faces: [FaceSummary],
+    mass: d2cnc_brep_core.measure.MassProperties,
+    bbox: d2cnc_brep_core.geom.BBox3,
+) -> SymmetrySummary {
+    if faces.is_empty() {
+        return SymmetrySummary { has_mirror_symmetry: false, planes: [] }
+    }
+    let origin = if mass.volume_mm3.abs() > 1e-6 && mass.centroid_mm.is_finite() {
+        mass.centroid_mm
+    } else {
+        bbox.center()
+    }
+    let diag = std.f64.max(bbox.diagonal(), 1.0)
+    let pos_tol = std.f64.clamp(diag * 1e-3, 0.05, 0.25)
+
+    let candidates: Vec<d2cnc_brep_core.geom.Vec3> = []
+    push_unique_normal(mut candidates, d2cnc_brep_core.geom.Vec3.unit_x())
+    push_unique_normal(mut candidates, d2cnc_brep_core.geom.Vec3.unit_y())
+    push_unique_normal(mut candidates, d2cnc_brep_core.geom.Vec3.unit_z())
+    for k in 0..3u64 {
+        push_unique_normal(mut candidates, mass.principal_axes[k])
+    }
+    for f in faces {
+        if f.kind == .Plane {
+            push_unique_normal(mut candidates, f.outward_normal)
+        }
+    }
+
+    let planes: Vec<MirrorPlaneSummary> = []
+    for n in candidates {
+        if verify_mirror_plane(origin, n, faces, mass.principal_axes, pos_tol) is .Some(plane) {
+            planes.push(plane)
+        }
+    }
+
+    SymmetrySummary {
+        has_mirror_symmetry: !planes.is_empty(),
+        planes,
+    }
+}
+
+/// Builds the complete Tier 0 manufacturing interrogation model from a `ValidatedBrep`.
+/// Does not perform tessellation or build a BVH.
+pub fn build_tier0(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Tier0Model, d2cnc_brep_core.error.CadError> {
+    fuel.consume(1, "build_tier0")?
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(brep.snap)
+    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
+    let mass = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-5)?
+    let faces = build_face_summaries(brep.snap, adj, mut fuel)?
+    let coaxial = extract_coaxial_atlas(faces.view_of(), mass.area_mm2)
+    let symmetry = detect_mirror_symmetry(faces.view_of(), mass, bbox)
+
+    let owned_brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.topo.BrepSnapshot.deep_copy(brep.snap),
+        level: brep.level,
+        max_trim_gap_mm: brep.max_trim_gap_mm,
+        is_manifold_closed: brep.is_manifold_closed,
+    }
+
+    .Ok(Tier0Model {
+        brep: owned_brep,
+        adj,
+        bbox,
+        mass,
+        faces,
+        coaxial,
+        symmetry,
+    })
+}

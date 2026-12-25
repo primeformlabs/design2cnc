@@ -1,0 +1,203 @@
+/// Pure AP242 PMI (GD&T, datums, dimensions, callouts) and entity provenance extractor (`caps: []`).
+namespace d2cnc_step_core.pmi
+
+/// Category of an extracted AP242 PMI entity.
+@derive(Copy, Eq, Show)
+pub enum PmiKind {
+    Datum
+    DatumFeature
+    GeometricTolerance
+    DimensionalSize
+    DimensionalLocation
+    DraughtingCallout
+}
+
+/// A single AP242 PMI annotation linked to the STEP entity IDs it targets.
+@derive(Eq, Show)
+pub struct PmiAnnotation {
+    pub entity_id: u64
+    pub kind: PmiKind
+    pub keyword: str
+    pub name: str
+    pub description: str
+    pub target_entity_ids: Vec<u64>
+}
+
+priv fn push_unique(mut xs: Vec<u64>, val: u64) {
+    if !xs.contains(val) {
+        xs.push(val)
+    }
+}
+
+priv fn collect_refs_from_value(val: d2cnc_step_core.p21.StepValue, mut out: Vec<u64>) {
+    match val {
+        .Ref(id) => push_unique(mut out, id),
+        .List(items) => {
+            for i in 0..items.len() {
+                collect_refs_from_value(items[i].clone(), mut out)
+            }
+        }
+        .Typed { args, .. } => {
+            for i in 0..args.len() {
+                collect_refs_from_value(args[i].clone(), mut out)
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn collect_entity_refs(ent: d2cnc_step_core.p21.StepEntity) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..ent.params.len() {
+        collect_refs_from_value(ent.params[i].clone(), mut out)
+    }
+    for i in 0..ent.complex_parts.len() {
+        let part = ent.complex_parts[i].clone()
+        for j in 0..part.params.len() {
+            collect_refs_from_value(part.params[j].clone(), mut out)
+        }
+    }
+    out
+}
+
+priv fn first_two_strings(ent: d2cnc_step_core.p21.StepEntity, preferred_kw: str) -> (str, str) {
+    let params = d2cnc_step_core.p21.entity_params_for(ent, preferred_kw)
+        ?? (if !ent.params.is_empty() { ent.params } else if !ent.complex_parts.is_empty() { ent.complex_parts[0].params } else { [] })
+    let name: str = ""
+    let desc: str = ""
+    if params.len() >= 1 {
+        name = d2cnc_step_core.p21.as_str(params[0].clone()) ?? ""
+    }
+    if params.len() >= 2 {
+        desc = d2cnc_step_core.p21.as_str(params[1].clone()) ?? ""
+    }
+    (name, desc)
+}
+
+priv fn is_tolerance_keyword(kw: str) -> bool {
+    match kw {
+        "GEOMETRIC_TOLERANCE" => true,
+        "FLATNESS_TOLERANCE" => true,
+        "PERPENDICULARITY_TOLERANCE" => true,
+        "CONCENTRICITY_TOLERANCE" => true,
+        "COAXIALITY_TOLERANCE" => true,
+        "POSITION_TOLERANCE" => true,
+        "CIRCULAR_RUNOUT_TOLERANCE" => true,
+        "TOTAL_RUNOUT_TOLERANCE" => true,
+        "RUNOUT_TOLERANCE" => true,
+        "CYLINDRICITY_TOLERANCE" => true,
+        "PARALLELISM_TOLERANCE" => true,
+        "PROFILE_SURFACE_TOLERANCE" => true,
+        "SURFACE_PROFILE_TOLERANCE" => true,
+        "PROFILE_LINE_TOLERANCE" => true,
+        "LINE_PROFILE_TOLERANCE" => true,
+        "ROUNDNESS_TOLERANCE" => true,
+        "STRAIGHTNESS_TOLERANCE" => true,
+        "ANGULARITY_TOLERANCE" => true,
+        "SYMMETRY_TOLERANCE" => true,
+        _ => false,
+    }
+}
+
+priv fn classify_pmi_entity(ent: d2cnc_step_core.p21.StepEntity) -> Option<(PmiKind, str)> {
+    if !ent.keyword.is_empty() {
+        let kw = ent.keyword.clone()
+        if kw == "DATUM" {
+            return .Some((.Datum, kw))
+        }
+        if kw == "DATUM_FEATURE" {
+            return .Some((.DatumFeature, kw))
+        }
+        if is_tolerance_keyword(kw) {
+            return .Some((.GeometricTolerance, kw))
+        }
+        if kw == "DIMENSIONAL_SIZE" {
+            return .Some((.DimensionalSize, kw))
+        }
+        if kw == "DIMENSIONAL_LOCATION" {
+            return .Some((.DimensionalLocation, kw))
+        }
+        if kw == "DRAUGHTING_CALLOUT" {
+            return .Some((.DraughtingCallout, kw))
+        }
+        return .None
+    }
+    // Complex entity: check constituent parts in priority order.
+    for i in 0..ent.complex_parts.len() {
+        let kw = ent.complex_parts[i].keyword.clone()
+        if is_tolerance_keyword(kw) && kw != "GEOMETRIC_TOLERANCE" {
+            return .Some((.GeometricTolerance, kw))
+        }
+    }
+    for i in 0..ent.complex_parts.len() {
+        let kw = ent.complex_parts[i].keyword.clone()
+        if kw == "GEOMETRIC_TOLERANCE" {
+            return .Some((.GeometricTolerance, kw))
+        }
+        if kw == "DATUM_FEATURE" {
+            return .Some((.DatumFeature, kw))
+        }
+        if kw == "DATUM" {
+            return .Some((.Datum, kw))
+        }
+        if kw == "DIMENSIONAL_SIZE" {
+            return .Some((.DimensionalSize, kw))
+        }
+        if kw == "DIMENSIONAL_LOCATION" {
+            return .Some((.DimensionalLocation, kw))
+        }
+        if kw == "DRAUGHTING_CALLOUT" {
+            return .Some((.DraughtingCallout, kw))
+        }
+    }
+    .None
+}
+
+/// Extracts all AP242 PMI annotations from `ex` in deterministic file order,
+/// resolving direct `#ref` targets plus any geometry linked via `ITEM_IDENTIFIED_REPRESENTATION_USAGE`.
+pub fn extract_pmi(ex: d2cnc_step_core.p21.StepExchange) -> Vec<PmiAnnotation> {
+    // Index SHAPE_ASPECT / definition IDs -> identified geometry entity IDs via ITEM_IDENTIFIED_REPRESENTATION_USAGE.
+    let aspect_to_geom: Map<u64, Vec<u64>> = Map.new()
+    let usage_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "ITEM_IDENTIFIED_REPRESENTATION_USAGE")
+    for i in 0..usage_ents.len() {
+        let uent = usage_ents[i].clone()
+        if d2cnc_step_core.p21.entity_params_for(uent, "ITEM_IDENTIFIED_REPRESENTATION_USAGE") is .Some(params) {
+            if params.len() >= 5 {
+                if d2cnc_step_core.p21.as_ref(params[2].clone()) is .Some(def_id) {
+                    let list = aspect_to_geom.lookup(def_id) ?? []
+                    collect_refs_from_value(params[4].clone(), mut list)
+                    aspect_to_geom.insert(def_id, move list)
+                }
+            }
+        }
+    }
+
+    let out: Vec<PmiAnnotation> = []
+    for i in 0..ex.entities.len() {
+        let ent = ex.entities[i].clone()
+        let .Some((kind, kw)) = classify_pmi_entity(ent) else {
+            continue
+        }
+        let (name, desc) = first_two_strings(ent, kw)
+        let direct_refs = collect_entity_refs(ent)
+        let targets: Vec<u64> = []
+        for j in 0..direct_refs.len() {
+            let rid = direct_refs[j]
+            push_unique(mut targets, rid)
+            if aspect_to_geom.lookup(rid) is .Some(gids) {
+                for k in 0..gids.len() {
+                    push_unique(mut targets, gids[k])
+                }
+            }
+        }
+        out.push(PmiAnnotation {
+            entity_id: ent.id,
+            kind,
+            keyword: kw,
+            name,
+            description: desc,
+            target_entity_ids: move targets,
+        })
+    }
+    out
+}

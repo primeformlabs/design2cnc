@@ -1,0 +1,225 @@
+/// Native end-to-end integration tests for `d2cnc_clearnc` (`eval_step_to_nc_json`).
+/// Verifies ClearNC v1 DSL generation on all real committed STEP benchmarks.
+namespace d2cnc_clearnc.clearnc_tests
+
+priv fn try_read_one(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_step_ok(rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    if try_read_one(rel_path) is .Some(s) {
+        return .Some(s)
+    }
+    if try_read_one("../${rel_path}") is .Some(s) {
+        return .Some(s)
+    }
+    try_read_one("../../${rel_path}")
+}
+
+priv fn decode_resp(json: str) -> d2cnc_clearnc.pipeline.StepToNcResponse {
+    let parsed: Result<d2cnc_clearnc.pipeline.StepToNcResponse, str> = try {
+        .Ok(std.json.decode<d2cnc_clearnc.pipeline.StepToNcResponse>(json)?)
+    } catch {
+        std.json.Bad { .. } => .Err("bad json")
+    }
+    match parsed {
+        .Ok(r) => move r
+        .Err(_) => {
+            assert false
+            d2cnc_clearnc.pipeline.StepToNcResponse {}
+        }
+    }
+}
+
+test "eval_step_to_nc_json rejects empty and malformed inputs cleanly" {
+    let r_empty = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json("", "{}"))
+    assert !r_empty.ok
+    assert !r_empty.errors.is_empty()
+
+    let r_bad_req = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json("ISO-10303-21;", "{bad"))
+    assert !r_bad_req.ok
+    assert !r_bad_req.errors.is_empty()
+}
+
+test "step_to_nc_lathe_stepped_shaft_20_14" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/stepped_shaft_20_14.step") else {
+            assert false; return
+        }
+        let req = "{\"part_name\":\"stepped_shaft_20_14\",\"material_family\":\"steel\",\"material_grade\":\"EN8\",\"controller\":\"syntec_22ta\"}"
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, req))
+        assert resp.ok
+        assert resp.process_family == "lathe"
+        assert resp.classification_summary.family == "lathe"
+        assert resp.material == "EN8"
+        assert resp.controller == "syntec_22ta"
+        assert resp.clearnc_source.contains("clearnc v1")
+        assert resp.clearnc_source.contains("flavor:   lathe")
+        assert resp.clearnc_source.contains("profile od_main")
+        assert resp.clearnc_source.contains("face {")
+        assert resp.clearnc_source.contains("turn_rough {")
+        assert resp.clearnc_source.contains("turn_finish {")
+        assert resp.clearnc_source.contains("part_off {")
+        assert resp.cad_mesh_vertex_count > 0
+        assert resp.cad_mesh_triangle_count > 0
+        assert resp.estimated_cycle_seconds > 0.0
+        assert resp.errors.is_empty()
+    }
+}
+
+test "step_to_nc_lathe_poppet_valve_with_groove" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/11_poppet_valve.step") else {
+            assert false; return
+        }
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, "{\"part_name\":\"11_poppet_valve\"}"))
+        assert resp.ok
+        assert resp.process_family == "lathe"
+        assert resp.clearnc_source.contains("clearnc v1")
+        assert resp.clearnc_source.contains("flavor:   lathe")
+        assert resp.clearnc_source.contains("groove {")
+        assert resp.clearnc_source.contains("side:    od")
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_lathe_flanged_plain_bearing_with_bore" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/04_flanged_plain_bearing.step") else {
+            assert false; return
+        }
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, "{\"part_name\":\"04_flanged_plain_bearing\"}"))
+        assert resp.ok
+        assert resp.process_family == "lathe"
+        assert resp.clearnc_source.contains("profile id_bore")
+        assert resp.clearnc_source.contains("drill {")
+        assert resp.clearnc_source.contains("bore_rough {")
+        assert resp.clearnc_source.contains("bore_finish {")
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_milling_hard_jaw_pocket_plate" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/hard_jaw_pocket_plate.step") else {
+            assert false; return
+        }
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, "{\"part_name\":\"hard_jaw_pocket_plate\",\"include_cad_mesh\":true}"))
+        assert resp.ok
+        assert resp.process_family == "mill_3axis"
+        assert resp.clearnc_source.contains("clearnc v1")
+        assert resp.clearnc_source.contains("flavor:   mill_3axis")
+        assert resp.clearnc_source.contains("work_offset: \"G54\"")
+        assert resp.clearnc_source.contains("face_mill {")
+        assert resp.clearnc_source.contains("pocket {")
+        assert resp.clearnc_source.contains("spot_drill {")
+        assert resp.clearnc_source.contains("drill {")
+        assert resp.cad_mesh_vertex_count > 0
+        assert resp.cad_mesh_triangle_count > 0
+        if resp.cad_mesh is .Some(m) {
+            assert m.format == "indexed_f32_le_b64"
+            assert !m.positions_f32_b64.is_empty()
+            assert !m.normals_f32_b64.is_empty()
+            assert !m.indices_u32_b64.is_empty()
+            assert m.frame == "op1_datum"
+            assert m.coordinate_convention == "mill_op1_workpiece"
+        } else {
+            assert false
+        }
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_milling_arc_flip_part_two_setups" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/arc_flip_check/arc_flip_part.step") else {
+            assert false; return
+        }
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, "{\"part_name\":\"arc_flip_part\"}"))
+        assert resp.ok
+        assert resp.process_family == "mill_3axis"
+        assert resp.clearnc_source.contains("clearnc v1")
+        assert resp.clearnc_source.contains("work_offset: \"G54\"")
+        assert resp.clearnc_source.contains("work_offset: \"G55\"")
+        assert resp.clearnc_source.contains("part_thickness:")
+        assert resp.clearnc_source.contains("\"180deg_about_x\"")
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_turnmill_cross_drilled_sleeve_warns_handoff" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/turnmill_cross_drilled_sleeve.step") else {
+            assert false; return
+        }
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, "{\"part_name\":\"turnmill_cross_drilled_sleeve\"}"))
+        assert resp.ok
+        assert resp.process_family == "lathe"
+        assert resp.clearnc_source.contains("clearnc v1")
+        assert resp.clearnc_source.contains("flavor:   lathe")
+        let saw_handoff = false
+        for w in resp.warnings {
+            if w.contains("turn_mill_handoff") || w.contains("Turn-Mill") {
+                saw_handoff = true
+            }
+        }
+        assert saw_handoff
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_mill_turn_single_setup_cross_drilled_sleeve" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/turnmill_cross_drilled_sleeve.step") else {
+            assert false; return
+        }
+        let req = "{\"part_name\":\"turnmill_cross_drilled_sleeve\",\"process_override\":\"mill_turn\"}"
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, req))
+        assert resp.ok
+        assert resp.process_family == "mill_turn"
+        assert resp.controller == "mazak_integrex_i200st"
+        assert resp.clearnc_source.contains("flavor:   mill_turn")
+        assert resp.clearnc_source.contains("work_plane")
+        assert resp.clearnc_source.contains("tilt_b: 90deg")
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_custom_studio_tools_and_stock_override" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/hard_jaw_pocket_plate.step") else {
+            assert false; return
+        }
+        let req = "{\"part_name\":\"hard_jaw_pocket_plate\",\"stock_override\":{\"shape\":\"block\",\"x_mm\":110,\"y_mm\":70,\"z_mm\":28},\"tools\":[{\"category\":\"face_mill\",\"diameter_mm\":50,\"pocket\":1,\"name\":\"FM50\",\"flutes\":5}]}"
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, req))
+        assert resp.ok
+        assert resp.process_family == "mill_3axis"
+        assert resp.clearnc_source.contains("110mm, 70mm, 28mm")
+        assert resp.clearnc_source.contains("dia: 50mm")
+        assert resp.estimated_cycle_seconds > 0.0
+    }
+}
+
+test "step_to_nc_preview_only_returns_raw_mesh_without_cam" {
+    provide { std.sys.SystemFs } {
+        let .Some(step_src) = read_step_ok("examples/step/stepped_shaft_20_14.step") else {
+            assert false; return
+        }
+        let resp = decode_resp(d2cnc_clearnc.pipeline.eval_step_to_nc_json(step_src, "{\"preview_only\":true,\"part_name\":\"shaft_preview\"}"))
+        assert resp.ok
+        assert resp.process_family == "lathe"
+        assert resp.clearnc_source.is_empty()
+        assert resp.cad_mesh_vertex_count > 0
+        if resp.cad_mesh is .Some(m) {
+            assert m.frame == "raw_step"
+            assert m.coordinate_convention == "raw_step_mm"
+        } else {
+            assert false
+        }
+    }
+}

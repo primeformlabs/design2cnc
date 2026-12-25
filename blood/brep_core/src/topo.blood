@@ -1,0 +1,907 @@
+/// Unified arena-indexed SoA B-Rep topology store, typed entity IDs, orientation algebra,
+/// ergonomic `BrepBuilder`, analytic unit-box fixture, and rigid/mirror B-Rep transform.
+namespace d2cnc_brep_core.topo
+
+/// Typed arena index for a B-Rep vertex.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct VertexId { pub idx: u32 = 0u32 }
+
+/// Typed arena index for a B-Rep edge.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct EdgeId { pub idx: u32 = 0u32 }
+
+/// Typed arena index for a B-Rep face loop.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct LoopId { pub idx: u32 = 0u32 }
+
+/// Typed arena index for a B-Rep face.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct FaceId { pub idx: u32 = 0u32 }
+
+/// Typed arena index for a B-Rep shell.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct ShellId { pub idx: u32 = 0u32 }
+
+/// Topological shape classification.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ShapeKind {
+    Compound
+    Solid
+    Shell
+    Face
+    Wire
+    Edge
+    Vertex
+}
+
+/// Topological traversal/normal orientation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Orientation {
+    Forward
+    Reversed
+}
+
+/// Composes two orientations (`Forward` is identity, `Reversed` flips).
+pub fn Orientation.compose(a: Orientation, b: Orientation) -> Orientation {
+    match a {
+        .Forward => b
+        .Reversed => Orientation.flip(b)
+    }
+}
+
+/// Reverses an orientation.
+pub fn Orientation.flip(a: Orientation) -> Orientation {
+    match a {
+        .Forward => .Reversed
+        .Reversed => .Forward
+    }
+}
+
+/// Converts a boolean `forward` flag to `Orientation`.
+pub fn Orientation.from_bool(forward: bool) -> Orientation {
+    if forward { .Forward } else { .Reversed }
+}
+
+/// Converts an `Orientation` to a boolean `forward` flag.
+pub fn Orientation.is_forward(a: Orientation) -> bool {
+    a is .Forward
+}
+
+/// Dense SoA vertex record.
+@derive(Copy, Default, Eq, Show, std.SoA)
+pub struct VertexRow {
+    pub px: f64 = 0.0
+    pub py: f64 = 0.0
+    pub pz: f64 = 0.0
+    pub tol_mm: f64 = 1e-7
+}
+
+/// Dense SoA edge record.
+@derive(Copy, Default, Eq, Show, std.SoA)
+pub struct EdgeRow {
+    pub curve3_id: u32 = 0u32
+    pub t_min: f64 = 0.0
+    pub t_max: f64 = 0.0
+    pub v_start: u32 = 0u32
+    pub v_end: u32 = 0u32
+    pub tol_mm: f64 = 1e-7
+    pub degenerated: bool = false
+    pub closed: bool = false
+}
+
+/// Dense SoA face record.
+@derive(Copy, Default, Eq, Show, std.SoA)
+pub struct FaceRow {
+    pub surf_id: u32 = 0u32
+    pub has_nurbs_fallback: bool = false
+    pub nurbs_fallback_id: u32 = 0u32
+    pub u_min: f64 = 0.0
+    pub u_max: f64 = 0.0
+    pub v_min: f64 = 0.0
+    pub v_max: f64 = 0.0
+    pub outer_loop: u32 = 0u32
+    pub loop_start: u32 = 0u32
+    pub loop_count: u32 = 0u32
+    pub forward: bool = true
+    pub tol_mm: f64 = 1e-7
+}
+
+/// Oriented co-edge binding an `EdgeId` to a `FaceId` with optional UV pcurve.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct EdgeUseEntry {
+    pub edge_id: u32 = 0u32
+    pub face_id: u32 = 0u32
+    pub has_pcurve: bool = false
+    pub pcurve_id: u32 = 0u32
+    pub p_t_min: f64 = 0.0
+    pub p_t_max: f64 = 0.0
+    pub forward: bool = true
+}
+
+/// Contiguous slice of `EdgeUseEntry` forming a closed outer or inner hole loop on a face.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct LoopEntry {
+    pub face_id: u32 = 0u32
+    pub use_start: u32 = 0u32
+    pub use_count: u32 = 0u32
+    pub is_outer: bool = true
+}
+
+/// Contiguous slice of faces belonging to one connected shell.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ShellEntry {
+    pub face_start: u32 = 0u32
+    pub face_count: u32 = 0u32
+    pub is_closed: bool = true
+}
+
+/// Current snapshot schema version.
+pub const BREP_SNAPSHOT_VERSION: u32 = 1u32
+
+/// Canonical immutable/builder-owned SoA B-Rep arena.
+@derive(Eq, Show)
+pub struct BrepSnapshot {
+    pub version: u32
+    pub vertices: VertexRow.SoA
+    pub edges: EdgeRow.SoA
+    pub faces: FaceRow.SoA
+    pub loops: Vec<LoopEntry>
+    pub edge_uses: Vec<EdgeUseEntry>
+    pub shells: Vec<ShellEntry>
+    pub curves3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom>
+    pub curves2: Vec<d2cnc_brep_core.curves_surfs.Curve2Geom>
+    pub surfaces: Vec<d2cnc_brep_core.curves_surfs.SurfaceGeom>
+    pub face_step_ids: Vec<u64>
+    pub edge_step_ids: Vec<u64>
+}
+
+/// Returns the number of vertices in `snap`.
+pub fn BrepSnapshot.vertex_count(snap: BrepSnapshot) -> u64 { snap.vertices.len() }
+
+/// Returns the number of edges in `snap`.
+pub fn BrepSnapshot.edge_count(snap: BrepSnapshot) -> u64 { snap.edges.len() }
+
+/// Returns the number of faces in `snap`.
+pub fn BrepSnapshot.face_count(snap: BrepSnapshot) -> u64 { snap.faces.len() }
+
+/// Returns the number of shells in `snap`.
+pub fn BrepSnapshot.shell_count(snap: BrepSnapshot) -> u64 { snap.shells.len() }
+
+/// Computes the topological Euler characteristic `V - E + F`.
+pub fn BrepSnapshot.euler_characteristic(snap: BrepSnapshot) -> i64 {
+    let v = snap.vertices.len().to_i64()
+    let e = snap.edges.len().to_i64()
+    let f = snap.faces.len().to_i64()
+    v - e + f
+}
+
+/// Reads a `VertexRow` at `idx` (returns `.None` if out of bounds).
+pub fn BrepSnapshot.get_vertex(snap: BrepSnapshot, idx: u64) -> Option<VertexRow> {
+    if idx >= snap.vertices.len() {
+        return .None
+    }
+    .Some(VertexRow {
+        px: snap.vertices.px[idx],
+        py: snap.vertices.py[idx],
+        pz: snap.vertices.pz[idx],
+        tol_mm: snap.vertices.tol_mm[idx],
+    })
+}
+
+/// Reads a vertex position as `Pt3` at `idx`.
+pub fn BrepSnapshot.vertex_pt3(snap: BrepSnapshot, idx: u64) -> Option<d2cnc_brep_core.geom.Pt3> {
+    let v = snap.get_vertex(idx)?
+    .Some(d2cnc_brep_core.geom.Pt3.new(v.px, v.py, v.pz))
+}
+
+/// Reads an `EdgeRow` at `idx` (returns `.None` if out of bounds).
+pub fn BrepSnapshot.get_edge(snap: BrepSnapshot, idx: u64) -> Option<EdgeRow> {
+    if idx >= snap.edges.len() {
+        return .None
+    }
+    .Some(EdgeRow {
+        curve3_id: snap.edges.curve3_id[idx],
+        t_min: snap.edges.t_min[idx],
+        t_max: snap.edges.t_max[idx],
+        v_start: snap.edges.v_start[idx],
+        v_end: snap.edges.v_end[idx],
+        tol_mm: snap.edges.tol_mm[idx],
+        degenerated: snap.edges.degenerated[idx],
+        closed: snap.edges.closed[idx],
+    })
+}
+
+/// Reads a `FaceRow` at `idx` (returns `.None` if out of bounds).
+pub fn BrepSnapshot.get_face(snap: BrepSnapshot, idx: u64) -> Option<FaceRow> {
+    if idx >= snap.faces.len() {
+        return .None
+    }
+    .Some(FaceRow {
+        surf_id: snap.faces.surf_id[idx],
+        has_nurbs_fallback: snap.faces.has_nurbs_fallback[idx],
+        nurbs_fallback_id: snap.faces.nurbs_fallback_id[idx],
+        u_min: snap.faces.u_min[idx],
+        u_max: snap.faces.u_max[idx],
+        v_min: snap.faces.v_min[idx],
+        v_max: snap.faces.v_max[idx],
+        outer_loop: snap.faces.outer_loop[idx],
+        loop_start: snap.faces.loop_start[idx],
+        loop_count: snap.faces.loop_count[idx],
+        forward: snap.faces.forward[idx],
+        tol_mm: snap.faces.tol_mm[idx],
+    })
+}
+
+/// Writes a `VertexRow` at `idx` inside `snap`.
+pub fn BrepSnapshot.set_vertex(mut snap: BrepSnapshot, idx: u64, row: VertexRow) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if idx >= snap.vertices.len() {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "set_vertex out of bounds" }))
+    }
+    snap.vertices.px[idx] = row.px
+    snap.vertices.py[idx] = row.py
+    snap.vertices.pz[idx] = row.pz
+    snap.vertices.tol_mm[idx] = row.tol_mm
+    .Ok(())
+}
+
+/// Writes an `EdgeRow` at `idx` inside `snap`.
+pub fn BrepSnapshot.set_edge(mut snap: BrepSnapshot, idx: u64, row: EdgeRow) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if idx >= snap.edges.len() {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "set_edge out of bounds" }))
+    }
+    snap.edges.curve3_id[idx] = row.curve3_id
+    snap.edges.t_min[idx] = row.t_min
+    snap.edges.t_max[idx] = row.t_max
+    snap.edges.v_start[idx] = row.v_start
+    snap.edges.v_end[idx] = row.v_end
+    snap.edges.tol_mm[idx] = row.tol_mm
+    snap.edges.degenerated[idx] = row.degenerated
+    snap.edges.closed[idx] = row.closed
+    .Ok(())
+}
+
+/// Writes a `FaceRow` at `idx` inside `snap`.
+pub fn BrepSnapshot.set_face(mut snap: BrepSnapshot, idx: u64, row: FaceRow) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if idx >= snap.faces.len() {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "set_face out of bounds" }))
+    }
+    snap.faces.surf_id[idx] = row.surf_id
+    snap.faces.has_nurbs_fallback[idx] = row.has_nurbs_fallback
+    snap.faces.nurbs_fallback_id[idx] = row.nurbs_fallback_id
+    snap.faces.u_min[idx] = row.u_min
+    snap.faces.u_max[idx] = row.u_max
+    snap.faces.v_min[idx] = row.v_min
+    snap.faces.v_max[idx] = row.v_max
+    snap.faces.outer_loop[idx] = row.outer_loop
+    snap.faces.loop_start[idx] = row.loop_start
+    snap.faces.loop_count[idx] = row.loop_count
+    snap.faces.forward[idx] = row.forward
+    snap.faces.tol_mm[idx] = row.tol_mm
+    .Ok(())
+}
+
+/// Deep copy of a `BrepSnapshot` preserving exact entity IDs.
+pub fn BrepSnapshot.deep_copy(snap: BrepSnapshot) -> BrepSnapshot {
+    let vertices = VertexRow.SoA.with_capacity(snap.vertices.len())
+    for i in 0..snap.vertices.len() {
+        vertices.push(VertexRow {
+            px: snap.vertices.px[i],
+            py: snap.vertices.py[i],
+            pz: snap.vertices.pz[i],
+            tol_mm: snap.vertices.tol_mm[i],
+        })
+    }
+    let edges = EdgeRow.SoA.with_capacity(snap.edges.len())
+    for i in 0..snap.edges.len() {
+        edges.push(EdgeRow {
+            curve3_id: snap.edges.curve3_id[i],
+            t_min: snap.edges.t_min[i],
+            t_max: snap.edges.t_max[i],
+            v_start: snap.edges.v_start[i],
+            v_end: snap.edges.v_end[i],
+            tol_mm: snap.edges.tol_mm[i],
+            degenerated: snap.edges.degenerated[i],
+            closed: snap.edges.closed[i],
+        })
+    }
+    let faces = FaceRow.SoA.with_capacity(snap.faces.len())
+    for i in 0..snap.faces.len() {
+        faces.push(FaceRow {
+            surf_id: snap.faces.surf_id[i],
+            has_nurbs_fallback: snap.faces.has_nurbs_fallback[i],
+            nurbs_fallback_id: snap.faces.nurbs_fallback_id[i],
+            u_min: snap.faces.u_min[i],
+            u_max: snap.faces.u_max[i],
+            v_min: snap.faces.v_min[i],
+            v_max: snap.faces.v_max[i],
+            outer_loop: snap.faces.outer_loop[i],
+            loop_start: snap.faces.loop_start[i],
+            loop_count: snap.faces.loop_count[i],
+            forward: snap.faces.forward[i],
+            tol_mm: snap.faces.tol_mm[i],
+        })
+    }
+    let loops: Vec<LoopEntry> = Vec.with_capacity(snap.loops.len())
+    for lp in snap.loops { loops.push(lp) }
+    let edge_uses: Vec<EdgeUseEntry> = Vec.with_capacity(snap.edge_uses.len())
+    for eu in snap.edge_uses { edge_uses.push(eu) }
+    let shells: Vec<ShellEntry> = Vec.with_capacity(snap.shells.len())
+    for sh in snap.shells { shells.push(sh) }
+    let curves3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom> = Vec.with_capacity(snap.curves3.len())
+    for c in snap.curves3 { curves3.push(d2cnc_brep_core.curves_surfs.clone_curve3(c)) }
+    let curves2: Vec<d2cnc_brep_core.curves_surfs.Curve2Geom> = Vec.with_capacity(snap.curves2.len())
+    for c in snap.curves2 { curves2.push(d2cnc_brep_core.curves_surfs.clone_curve2(c)) }
+    let surfaces: Vec<d2cnc_brep_core.curves_surfs.SurfaceGeom> = Vec.with_capacity(snap.surfaces.len())
+    for s in snap.surfaces { surfaces.push(d2cnc_brep_core.curves_surfs.clone_surface(s)) }
+    let face_step_ids: Vec<u64> = Vec.with_capacity(snap.face_step_ids.len())
+    for id in snap.face_step_ids { face_step_ids.push(id) }
+    let edge_step_ids: Vec<u64> = Vec.with_capacity(snap.edge_step_ids.len())
+    for id in snap.edge_step_ids { edge_step_ids.push(id) }
+
+    BrepSnapshot {
+        version: snap.version,
+        vertices, edges, faces,
+        loops, edge_uses, shells,
+        curves3, curves2, surfaces,
+        face_step_ids, edge_step_ids,
+    }
+}
+
+/// Serializes a `BrepSnapshot` to JSON (explicit writer for SoA column tables).
+pub fn BrepSnapshot.to_json(snap: BrepSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", snap.version.to_u64())
+
+    w.key("vertices")
+    w.begin_array()
+    for i in 0..snap.vertices.len() {
+        w.begin_object()
+        w.field_f64("px", snap.vertices.px[i])
+        w.field_f64("py", snap.vertices.py[i])
+        w.field_f64("pz", snap.vertices.pz[i])
+        w.field_f64("tol_mm", snap.vertices.tol_mm[i])
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("edges")
+    w.begin_array()
+    for i in 0..snap.edges.len() {
+        w.begin_object()
+        w.field_u64("curve3_id", snap.edges.curve3_id[i].to_u64())
+        w.field_f64("t_min", snap.edges.t_min[i])
+        w.field_f64("t_max", snap.edges.t_max[i])
+        w.field_u64("v_start", snap.edges.v_start[i].to_u64())
+        w.field_u64("v_end", snap.edges.v_end[i].to_u64())
+        w.field_f64("tol_mm", snap.edges.tol_mm[i])
+        w.field_bool("degenerated", snap.edges.degenerated[i])
+        w.field_bool("closed", snap.edges.closed[i])
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("faces")
+    w.begin_array()
+    for i in 0..snap.faces.len() {
+        w.begin_object()
+        w.field_u64("surf_id", snap.faces.surf_id[i].to_u64())
+        w.field_bool("has_nurbs_fallback", snap.faces.has_nurbs_fallback[i])
+        w.field_u64("nurbs_fallback_id", snap.faces.nurbs_fallback_id[i].to_u64())
+        w.field_f64("u_min", snap.faces.u_min[i])
+        w.field_f64("u_max", snap.faces.u_max[i])
+        w.field_f64("v_min", snap.faces.v_min[i])
+        w.field_f64("v_max", snap.faces.v_max[i])
+        w.field_u64("outer_loop", snap.faces.outer_loop[i].to_u64())
+        w.field_u64("loop_start", snap.faces.loop_start[i].to_u64())
+        w.field_u64("loop_count", snap.faces.loop_count[i].to_u64())
+        w.field_bool("forward", snap.faces.forward[i])
+        w.field_f64("tol_mm", snap.faces.tol_mm[i])
+        w.end_object()
+    }
+    w.end_array()
+
+    w.field("loops", snap.loops)
+    w.field("edge_uses", snap.edge_uses)
+    w.field("shells", snap.shells)
+    w.field("curves3", snap.curves3)
+    w.field("curves2", snap.curves2)
+    w.field("surfaces", snap.surfaces)
+    w.field("face_step_ids", snap.face_step_ids)
+    w.field("edge_step_ids", snap.edge_step_ids)
+    w.end_object()
+    w.finish()
+}
+
+/// Deserializes a `BrepSnapshot` from JSON into an `UncheckedBrep` token.
+pub fn BrepSnapshot.from_json(
+    text: str,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let snap_res = try {
+        let raw_bytes = std.bytes.of_str(text)
+        let c = std.json.Cursor.new(raw_bytes.view_of())
+        let version = c.u64_or("version", BREP_SNAPSHOT_VERSION.to_u64())?.to_u32()
+
+        let vertices = VertexRow.SoA.new()
+        let vc = c.field("vertices")?
+        while vc.next_elem()? is .Some(el) {
+            vertices.push(VertexRow {
+                px: el.f64_or("px", 0.0)?,
+                py: el.f64_or("py", 0.0)?,
+                pz: el.f64_or("pz", 0.0)?,
+                tol_mm: el.f64_or("tol_mm", 1e-7)?,
+            })
+        }
+
+        let edges = EdgeRow.SoA.new()
+        let ec = c.field("edges")?
+        while ec.next_elem()? is .Some(el) {
+            edges.push(EdgeRow {
+                curve3_id: el.u64_or("curve3_id", 0)?.to_u32(),
+                t_min: el.f64_or("t_min", 0.0)?,
+                t_max: el.f64_or("t_max", 0.0)?,
+                v_start: el.u64_or("v_start", 0)?.to_u32(),
+                v_end: el.u64_or("v_end", 0)?.to_u32(),
+                tol_mm: el.f64_or("tol_mm", 1e-7)?,
+                degenerated: el.bool_or("degenerated", false)?,
+                closed: el.bool_or("closed", false)?,
+            })
+        }
+
+        let faces = FaceRow.SoA.new()
+        let fc = c.field("faces")?
+        while fc.next_elem()? is .Some(el) {
+            faces.push(FaceRow {
+                surf_id: el.u64_or("surf_id", 0)?.to_u32(),
+                has_nurbs_fallback: el.bool_or("has_nurbs_fallback", false)?,
+                nurbs_fallback_id: el.u64_or("nurbs_fallback_id", 0)?.to_u32(),
+                u_min: el.f64_or("u_min", 0.0)?,
+                u_max: el.f64_or("u_max", 0.0)?,
+                v_min: el.f64_or("v_min", 0.0)?,
+                v_max: el.f64_or("v_max", 0.0)?,
+                outer_loop: el.u64_or("outer_loop", 0)?.to_u32(),
+                loop_start: el.u64_or("loop_start", 0)?.to_u32(),
+                loop_count: el.u64_or("loop_count", 0)?.to_u32(),
+                forward: el.bool_or("forward", true)?,
+                tol_mm: el.f64_or("tol_mm", 1e-7)?,
+            })
+        }
+
+        let loops: Vec<LoopEntry> = c.field("loops")?.decode()?
+        let edge_uses: Vec<EdgeUseEntry> = c.field("edge_uses")?.decode()?
+        let shells: Vec<ShellEntry> = c.field("shells")?.decode()?
+        let curves3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom> = c.field("curves3")?.decode()?
+        let curves2: Vec<d2cnc_brep_core.curves_surfs.Curve2Geom> = c.field("curves2")?.decode()?
+        let surfaces: Vec<d2cnc_brep_core.curves_surfs.SurfaceGeom> = c.field("surfaces")?.decode()?
+
+        let face_step_ids: Vec<u64> = if c.get_field("face_step_ids")? is .Some(fsi) {
+            fsi.decode()?
+        } else {
+            []
+        }
+        let edge_step_ids: Vec<u64> = if c.get_field("edge_step_ids")? is .Some(esi) {
+            esi.decode()?
+        } else {
+            []
+        }
+
+        BrepSnapshot {
+            version,
+            vertices, edges, faces,
+            loops, edge_uses, shells,
+            curves3, curves2, surfaces,
+            face_step_ids, edge_step_ids,
+        }
+    } catch {
+        b => {
+            return .Err(.StepSyntaxError { line: 0, msg: b.format() })
+        }
+    }
+    .Ok(d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move snap_res))
+}
+
+/// Ergonomic pure builder producing an `UncheckedBrep` linear token.
+pub struct BrepBuilder {
+    pub vertices: VertexRow.SoA
+    pub edges: EdgeRow.SoA
+    pub faces: FaceRow.SoA
+    pub loops: Vec<LoopEntry>
+    pub edge_uses: Vec<EdgeUseEntry>
+    pub shells: Vec<ShellEntry>
+    pub curves3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom>
+    pub curves2: Vec<d2cnc_brep_core.curves_surfs.Curve2Geom>
+    pub surfaces: Vec<d2cnc_brep_core.curves_surfs.SurfaceGeom>
+    pub face_step_ids: Vec<u64>
+    pub edge_step_ids: Vec<u64>
+}
+
+/// Creates an empty `BrepBuilder`.
+pub fn BrepBuilder.new() -> BrepBuilder {
+    BrepBuilder {
+        vertices: VertexRow.SoA.new(),
+        edges: EdgeRow.SoA.new(),
+        faces: FaceRow.SoA.new(),
+        loops: [],
+        edge_uses: [],
+        shells: [],
+        curves3: [],
+        curves2: [],
+        surfaces: [],
+        face_step_ids: [],
+        edge_step_ids: [],
+    }
+}
+
+pub fn BrepBuilder.add_vertex(mut b: BrepBuilder, p: d2cnc_brep_core.geom.Pt3, tol_mm: f64) -> VertexId {
+    let idx = b.vertices.len().to_u32()
+    b.vertices.push(VertexRow { px: p.x, py: p.y, pz: p.z, tol_mm })
+    VertexId { idx }
+}
+
+pub fn BrepBuilder.add_curve3(mut b: BrepBuilder, move curve: d2cnc_brep_core.curves_surfs.Curve3Geom) -> u32 {
+    let idx = b.curves3.len().to_u32()
+    b.curves3.push(move curve)
+    idx
+}
+
+pub fn BrepBuilder.add_curve2(mut b: BrepBuilder, move curve: d2cnc_brep_core.curves_surfs.Curve2Geom) -> u32 {
+    let idx = b.curves2.len().to_u32()
+    b.curves2.push(move curve)
+    idx
+}
+
+pub fn BrepBuilder.add_surface(mut b: BrepBuilder, move surf: d2cnc_brep_core.curves_surfs.SurfaceGeom) -> u32 {
+    let idx = b.surfaces.len().to_u32()
+    b.surfaces.push(move surf)
+    idx
+}
+
+pub fn BrepBuilder.add_edge(mut b: BrepBuilder, row: EdgeRow) -> EdgeId {
+    let idx = b.edges.len().to_u32()
+    b.edges.push(row)
+    EdgeId { idx }
+}
+
+pub fn BrepBuilder.add_edge_use(mut b: BrepBuilder, entry: EdgeUseEntry) -> u32 {
+    let idx = b.edge_uses.len().to_u32()
+    b.edge_uses.push(entry)
+    idx
+}
+
+pub fn BrepBuilder.add_loop(mut b: BrepBuilder, entry: LoopEntry) -> LoopId {
+    let idx = b.loops.len().to_u32()
+    b.loops.push(entry)
+    LoopId { idx }
+}
+
+pub fn BrepBuilder.add_face(mut b: BrepBuilder, row: FaceRow) -> FaceId {
+    let idx = b.faces.len().to_u32()
+    b.faces.push(row)
+    FaceId { idx }
+}
+
+pub fn BrepBuilder.add_shell(mut b: BrepBuilder, entry: ShellEntry) -> ShellId {
+    let idx = b.shells.len().to_u32()
+    b.shells.push(entry)
+    ShellId { idx }
+}
+
+/// Consumes `b` and returns an `UncheckedBrep` linear token requiring validation.
+pub fn BrepBuilder.build(move b: BrepBuilder) -> d2cnc_brep_core.validate.UncheckedBrep {
+    let snap = BrepSnapshot {
+        version: BREP_SNAPSHOT_VERSION,
+        vertices: b.vertices,
+        edges: b.edges,
+        faces: b.faces,
+        loops: b.loops,
+        edge_uses: b.edge_uses,
+        shells: b.shells,
+        curves3: b.curves3,
+        curves2: b.curves2,
+        surfaces: b.surfaces,
+        face_step_ids: b.face_step_ids,
+        edge_step_ids: b.edge_step_ids,
+    }
+    d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move snap)
+}
+
+priv fn add_box_face(
+    mut b: BrepBuilder,
+    frame: d2cnc_brep_core.geom.Frame3,
+    u_max: f64,
+    v_max: f64,
+    e_ids: [u32; 4],
+    e_fwd: [bool; 4],
+    e_v_start: [u32; 4],
+    e_v_end: [u32; 4],
+    pts: [d2cnc_brep_core.geom.Pt3; 8],
+    face_id: u32,
+    include_pcurves: bool,
+) {
+    let surf_id = b.add_surface(.Plane { frame })
+    let use_start = b.edge_uses.len().to_u32()
+    for i in 0..4u64 {
+        let p_a = pts[e_v_start[i].to_u64()]
+        let p_b = pts[e_v_end[i].to_u64()]
+        let has_pc = include_pcurves
+        let pc_id = if include_pcurves {
+            let da = p_a.sub_pt(frame.origin)
+            let db = p_b.sub_pt(frame.origin)
+            let uv_a = d2cnc_brep_core.geom.Pt2.new(da.dot(frame.x_dir), da.dot(frame.y_dir))
+            let uv_b = d2cnc_brep_core.geom.Pt2.new(db.dot(frame.x_dir), db.dot(frame.y_dir))
+            b.add_curve2(.Line2 { origin: uv_a, dir: uv_b.sub_pt(uv_a) })
+        } else {
+            0u32
+        }
+        b.add_edge_use(EdgeUseEntry {
+            edge_id: e_ids[i],
+            face_id,
+            has_pcurve: has_pc,
+            pcurve_id: pc_id,
+            p_t_min: 0.0,
+            p_t_max: 1.0,
+            forward: e_fwd[i],
+        })
+    }
+    let loop_id = b.add_loop(LoopEntry {
+        face_id,
+        use_start,
+        use_count: 4u32,
+        is_outer: true,
+    })
+    let _ = b.add_face(FaceRow {
+        surf_id,
+        has_nurbs_fallback: false,
+        nurbs_fallback_id: 0u32,
+        u_min: 0.0,
+        u_max,
+        v_min: 0.0,
+        v_max,
+        outer_loop: loop_id.idx,
+        loop_start: loop_id.idx,
+        loop_count: 1u32,
+        forward: true,
+        tol_mm: 1e-7,
+    })
+}
+
+/// Builds a closed manifold box spanning `[0, dx] x [0, dy] x [0, dz]` with `8V, 12E, 6F`.
+/// When `include_pcurves` is `false`, edge uses carry `has_pcurve = false` for reconstruction tests.
+pub fn make_box_unchecked(
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    include_pcurves: bool,
+) -> d2cnc_brep_core.validate.UncheckedBrep {
+    let b = BrepBuilder.new()
+    let pts: [d2cnc_brep_core.geom.Pt3; 8] = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(dx, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(dx, dy, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, dy, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, dz),
+        d2cnc_brep_core.geom.Pt3.new(dx, 0.0, dz),
+        d2cnc_brep_core.geom.Pt3.new(dx, dy, dz),
+        d2cnc_brep_core.geom.Pt3.new(0.0, dy, dz),
+    ]
+    for i in 0..8u64 {
+        b.add_vertex(pts[i], 1e-7)
+    }
+
+    // 12 edges: bottom (0..3), top (4..7), vertical pillars (8..11).
+    let edge_vs: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]
+    let edge_ve: [u32; 12] = [1, 2, 3, 0, 5, 6, 7, 4, 4, 5, 6, 7]
+    for i in 0..12u64 {
+        let p0 = pts[edge_vs[i].to_u64()]
+        let p1 = pts[edge_ve[i].to_u64()]
+        let c3 = b.add_curve3(.Line { origin: p0, dir: p1.sub_pt(p0) })
+        b.add_edge(EdgeRow {
+            curve3_id: c3,
+            t_min: 0.0,
+            t_max: 1.0,
+            v_start: edge_vs[i],
+            v_end: edge_ve[i],
+            tol_mm: 1e-7,
+            degenerated: false,
+            closed: false,
+        })
+    }
+
+    // Face 0: -Z bottom (outward normal -Z), loop 0 -> 3 -> 2 -> 1 -> 0
+    add_box_face(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+        },
+        dx, dy,
+        [3, 2, 1, 0], [false, false, false, false],
+        [3, 2, 1, 0], [0, 3, 2, 1],
+        pts, 0u32, include_pcurves,
+    )
+    // Face 1: +Z top (outward normal +Z), loop 4 -> 5 -> 6 -> 7 -> 4
+    add_box_face(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[4],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        },
+        dx, dy,
+        [4, 5, 6, 7], [true, true, true, true],
+        [4, 5, 6, 7], [5, 6, 7, 4],
+        pts, 1u32, include_pcurves,
+    )
+    // Face 2: -Y front (outward normal -Y), loop 0 -> 1 -> 5 -> 4 -> 0
+    add_box_face(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+        },
+        dx, dz,
+        [0, 9, 4, 8], [true, true, false, false],
+        [0, 1, 4, 0], [1, 5, 5, 4],
+        pts, 2u32, include_pcurves,
+    )
+    // Face 3: +Y back (outward normal +Y), loop 2 -> 3 -> 7 -> 6 -> 2
+    add_box_face(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[3],
+            x_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        },
+        dx, dz,
+        [2, 11, 6, 10], [true, true, false, false],
+        [2, 3, 6, 2], [3, 7, 7, 6],
+        pts, 3u32, include_pcurves,
+    )
+    // Face 4: -X left (outward normal -X), loop 3 -> 0 -> 4 -> 7 -> 3
+    add_box_face(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[0],
+            x_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        },
+        dy, dz,
+        [3, 8, 7, 11], [true, true, false, false],
+        [3, 0, 7, 3], [0, 4, 4, 7],
+        pts, 4u32, include_pcurves,
+    )
+    // Face 5: +X right (outward normal +X), loop 1 -> 2 -> 6 -> 5 -> 1
+    add_box_face(
+        mut b,
+        d2cnc_brep_core.geom.Frame3 {
+            origin: pts[1],
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        },
+        dy, dz,
+        [1, 10, 5, 9], [true, true, false, false],
+        [1, 2, 5, 1], [2, 6, 6, 5],
+        pts, 5u32, include_pcurves,
+    )
+
+    b.add_shell(ShellEntry { face_start: 0u32, face_count: 6u32, is_closed: true })
+    b.build()
+}
+
+/// Builds a closed manifold box spanning `[0, dx] x [0, dy] x [0, dz]` with exact UV pcurves.
+pub fn make_unit_box_unchecked(dx: f64, dy: f64, dz: f64) -> d2cnc_brep_core.validate.UncheckedBrep {
+    make_box_unchecked(dx, dy, dz, true)
+}
+
+/// Transforms a `BrepSnapshot` by `trsf`, preserving exact IDs and Euler characteristic.
+/// When `trsf.is_mirrored` or `det(trsf.rot) < 0`, flips `FaceRow.forward` on every face so
+/// outward normals remain correctly oriented under reflection.
+pub fn transform_brep(
+    snap: BrepSnapshot,
+    trsf: d2cnc_brep_core.geom.RigidTrsf,
+) -> Result<BrepSnapshot, d2cnc_brep_core.error.CadError> {
+    if !trsf.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite transform in transform_brep"))
+    }
+    let det = trsf.rot.det()
+    if det.abs() < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("singular transform in transform_brep"))
+    }
+    let mirrored = trsf.is_mirrored || det < 0.0
+    let scale_abs = trsf.scale.abs()
+    if scale_abs < d2cnc_brep_core.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("zero-scale transform in transform_brep"))
+    }
+
+    let vertices = VertexRow.SoA.with_capacity(snap.vertices.len())
+    for i in 0..snap.vertices.len() {
+        let p = d2cnc_brep_core.geom.Pt3.new(
+            snap.vertices.px[i],
+            snap.vertices.py[i],
+            snap.vertices.pz[i],
+        )
+        let tp = trsf.transform_point(p)
+        vertices.push(VertexRow {
+            px: tp.x,
+            py: tp.y,
+            pz: tp.z,
+            tol_mm: snap.vertices.tol_mm[i] * scale_abs,
+        })
+    }
+
+    let edges = EdgeRow.SoA.with_capacity(snap.edges.len())
+    for i in 0..snap.edges.len() {
+        edges.push(EdgeRow {
+            curve3_id: snap.edges.curve3_id[i],
+            t_min: snap.edges.t_min[i],
+            t_max: snap.edges.t_max[i],
+            v_start: snap.edges.v_start[i],
+            v_end: snap.edges.v_end[i],
+            tol_mm: snap.edges.tol_mm[i] * scale_abs,
+            degenerated: snap.edges.degenerated[i],
+            closed: snap.edges.closed[i],
+        })
+    }
+
+    let faces = FaceRow.SoA.with_capacity(snap.faces.len())
+    for i in 0..snap.faces.len() {
+        let fwd = if mirrored {
+            !snap.faces.forward[i]
+        } else {
+            snap.faces.forward[i]
+        }
+        faces.push(FaceRow {
+            surf_id: snap.faces.surf_id[i],
+            has_nurbs_fallback: snap.faces.has_nurbs_fallback[i],
+            nurbs_fallback_id: snap.faces.nurbs_fallback_id[i],
+            u_min: snap.faces.u_min[i],
+            u_max: snap.faces.u_max[i],
+            v_min: snap.faces.v_min[i],
+            v_max: snap.faces.v_max[i],
+            outer_loop: snap.faces.outer_loop[i],
+            loop_start: snap.faces.loop_start[i],
+            loop_count: snap.faces.loop_count[i],
+            forward: fwd,
+            tol_mm: snap.faces.tol_mm[i] * scale_abs,
+        })
+    }
+
+    let curves3: Vec<d2cnc_brep_core.curves_surfs.Curve3Geom> = Vec.with_capacity(snap.curves3.len())
+    for c in snap.curves3 {
+        curves3.push(d2cnc_brep_core.curves_surfs.transform_curve3(c, trsf)?)
+    }
+
+    let surfaces: Vec<d2cnc_brep_core.curves_surfs.SurfaceGeom> = Vec.with_capacity(snap.surfaces.len())
+    for s in snap.surfaces {
+        surfaces.push(d2cnc_brep_core.curves_surfs.transform_surface(s, trsf)?)
+    }
+
+    let loops: Vec<LoopEntry> = Vec.with_capacity(snap.loops.len())
+    for lp in snap.loops { loops.push(lp) }
+    let edge_uses: Vec<EdgeUseEntry> = Vec.with_capacity(snap.edge_uses.len())
+    for eu in snap.edge_uses { edge_uses.push(eu) }
+    let shells: Vec<ShellEntry> = Vec.with_capacity(snap.shells.len())
+    for sh in snap.shells { shells.push(sh) }
+    let curves2: Vec<d2cnc_brep_core.curves_surfs.Curve2Geom> = Vec.with_capacity(snap.curves2.len())
+    for c in snap.curves2 { curves2.push(d2cnc_brep_core.curves_surfs.clone_curve2(c)) }
+    let face_step_ids: Vec<u64> = Vec.with_capacity(snap.face_step_ids.len())
+    for id in snap.face_step_ids { face_step_ids.push(id) }
+    let edge_step_ids: Vec<u64> = Vec.with_capacity(snap.edge_step_ids.len())
+    for id in snap.edge_step_ids { edge_step_ids.push(id) }
+
+    .Ok(BrepSnapshot {
+        version: snap.version,
+        vertices, edges, faces,
+        loops, edge_uses, shells,
+        curves3, curves2, surfaces,
+        face_step_ids, edge_step_ids,
+    })
+}

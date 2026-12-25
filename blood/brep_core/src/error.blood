@@ -1,0 +1,70 @@
+/// Core error types, validation check levels, handedness tags, and fuel-bounded cancellation tokens.
+namespace d2cnc_brep_core.error
+
+/// Topological and geometric validation depth for B-Rep bodies.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CheckLevel {
+    /// Fast topological incidence, closed-loop, and manifold edge pairing check.
+    Level0
+    /// Full check including trim-gap verification and outward enclosure volume sign.
+    Full
+}
+
+/// Coordinate frame or transform handedness.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Handedness {
+    RightHanded
+    LeftHanded
+}
+
+/// Specific invariant failure reported by B-Rep validation.
+@derive(Eq, Show, std.Json)
+pub enum CheckFailure {
+    DanglingIndex { msg: str }
+    OpenLoop { loop_idx: u32 }
+    NonManifoldEdge { edge_idx: u32, use_count: u32 }
+    OppositeSenseViolation { edge_idx: u32 }
+    TrimGapExceeded { edge_idx: u32, gap_mm: f64 }
+    NegativeVolume
+    EmptyBody
+    BudgetExceeded { msg: str }
+}
+
+/// Explicit, panic-free error ADT for all fallible `d2cnc_brep_core` operations.
+@derive(Eq, Show, std.Json)
+pub enum CadError {
+    TopologyInvalid(CheckFailure)
+    DegenerateGeometry(str)
+    StepSyntaxError { line: u64, msg: str }
+    FuelExhausted(str)
+    UnsupportedFeature(str)
+}
+
+/// Default deterministic work budget for iterative geometric algorithms.
+pub const DEFAULT_FUEL_BUDGET: u64 = 10_000_000
+
+/// Deterministic fuel counter passed explicitly through iterative solvers and traversals.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct CancelToken {
+    pub remaining_fuel: u64 = 0
+}
+
+/// Constructs a cancellation token with an explicit fuel budget.
+pub fn CancelToken.new(fuel: u64) -> CancelToken {
+    CancelToken { remaining_fuel: fuel }
+}
+
+/// Constructs a cancellation token with `DEFAULT_FUEL_BUDGET`.
+pub fn CancelToken.default_budget() -> CancelToken {
+    CancelToken { remaining_fuel: DEFAULT_FUEL_BUDGET }
+}
+
+/// Consumes `cost` units of fuel for `op`, returning `.Err(.FuelExhausted(op))` if insufficient.
+pub fn CancelToken.consume(mut tok: CancelToken, cost: u64, op: str) -> Result<(), CadError> {
+    if cost > tok.remaining_fuel {
+        tok.remaining_fuel = 0
+        return .Err(.FuelExhausted(op.clone()))
+    }
+    tok.remaining_fuel -= cost
+    .Ok(())
+}

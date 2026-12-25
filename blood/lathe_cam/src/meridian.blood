@@ -1,0 +1,878 @@
+/// Turning meridian extraction from validated B-Rep solids and coaxial Tier 0 summaries.
+/// Combines analytic coaxial revolution primitives (`Cylinder`, `Cone`, `Torus`) with
+/// `section_bool2d.section_plane` contours so interrupted/cross-drilled parts still produce
+/// a clean revolved turning envelope in canonical `(z, r)` coordinates (`z = 0` front face,
+/// `z < 0` toward chuck).
+namespace d2cnc_lathe_cam.meridian
+
+priv const PARALLEL_DOT: f64 = 0.995
+priv const AXIS_COLLINEAR_TOL_MM: f64 = 0.08
+priv const BREAKPOINT_MERGE_TOL_MM: f64 = 0.02
+priv const SLAB_MIN_LEN_MM: f64 = 0.02
+priv const STEP_MIN_DELTA_R_MM: f64 = 0.02
+priv const GROOVE_MIN_DEPTH_MM: f64 = 0.25
+priv const GROOVE_MAX_WIDTH_MM: f64 = 12.0
+priv const GROOVE_MAX_LEN_FRAC: f64 = 0.35
+priv const BACK_STEP_TOL_MM: f64 = 0.40
+priv const SECTION_DEFL_MM: f64 = 0.05
+
+/// Analytic or sampled radial profile span along the turning axis coordinate `s`.
+/// Size: 48 bytes (safe for `Copy`).
+@derive(Copy, Default, Eq, Show)
+priv struct RadialSpan {
+    s_lo: f64 = 0.0
+    s_hi: f64 = 0.0
+    r_at_lo: f64 = 0.0
+    r_at_hi: f64 = 0.0
+    is_arc: bool = false
+    arc_radius_mm: f64 = 0.0
+}
+
+/// Evaluates the linear radius of a `RadialSpan` at axial coordinate `s`.
+priv fn span_radius_at(sp: RadialSpan, s: f64) -> f64 {
+    let len = sp.s_hi - sp.s_lo
+    if len <= 1e-9 {
+        return std.f64.max(sp.r_at_lo, sp.r_at_hi)
+    }
+    let t = std.f64.clamp((s - sp.s_lo) / len, 0.0, 1.0)
+    sp.r_at_lo + (sp.r_at_hi - sp.r_at_lo) * t
+}
+
+/// Projected 2D meridian segment in `(s, r)` from planar sectioning.
+@derive(Copy, Default, Eq, Show)
+priv struct SectionSegSR {
+    s0: f64 = 0.0
+    r0: f64 = 0.0
+    s1: f64 = 0.0
+    r1: f64 = 0.0
+    source_face_idx: u32 = 0u32
+}
+
+/// Slab-wise outer or inner meridian envelope entry ordered front (`z = 0`) to back (`z = -L`).
+@derive(Copy, Default, Eq, Show)
+priv struct MeridianSlab {
+    z_front: f64 = 0.0
+    z_back: f64 = 0.0
+    r_front: f64 = 0.0
+    r_back: f64 = 0.0
+    is_groove: bool = false
+    is_arc: bool = false
+    arc_radius_mm: f64 = 0.0
+    has_data: bool = false
+}
+
+priv fn sort_f64_asc(mut vals: Vec<f64>) {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+}
+
+priv fn dedup_sorted_f64(vals: [f64], tol: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in vals {
+        if out.is_empty() || (v - out[out.len() - 1]) > tol {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn pick_turning_axis(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    rep: d2cnc_classifier.types.ClassificationReport,
+) -> (d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3) {
+    let origin = d2cnc_brep_core.geom.Pt3.origin()
+    let dir = d2cnc_brep_core.geom.Vec3.unit_z()
+
+    if m.tier0.coaxial.dominant_axis() is .Some(dom) {
+        origin = dom.origin
+        if dom.dir.normalize() is .Ok(ud) {
+            dir = ud
+        }
+    }
+
+    if rep.turning.primary_axis.norm() > 0.5 {
+        if rep.turning.primary_axis.normalize() is .Ok(rd) {
+            if rd.dot(dir).abs() >= PARALLEL_DOT {
+                dir = rd
+            } else if m.tier0.coaxial.dominant_axis().is_none() {
+                dir = rd
+            }
+        }
+    }
+
+    (origin, dir)
+}
+
+priv fn build_meridian_plane(
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> Result<d2cnc_brep_core.geom.Frame3, d2cnc_brep_core.error.CadError> {
+    // Choose a normal vector perpendicular to `axis_dir` so the slicing plane contains the axis.
+    let ax = axis_dir.x.abs()
+    let ay = axis_dir.y.abs()
+    let az = axis_dir.z.abs()
+    let hint = if ax <= ay && ax <= az {
+        d2cnc_brep_core.geom.Vec3.unit_x()
+    } else if ay <= az {
+        d2cnc_brep_core.geom.Vec3.unit_y()
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    let plane_n = axis_dir.cross(hint).normalize()?
+    d2cnc_brep_core.geom.Frame3.from_origin_z_x(axis_origin, plane_n, axis_dir)
+}
+
+priv fn project_world_pt_sr(
+    p: d2cnc_brep_core.geom.Pt3,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> (f64, f64) {
+    let rel = p.sub_pt(axis_origin)
+    let s = rel.dot(axis_dir)
+    let r = rel.sub(axis_dir.scale(s)).norm()
+    (s, r)
+}
+
+priv fn face_axial_range_from_bbox(
+    bb: d2cnc_brep_core.geom.BBox3,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> (f64, f64) {
+    d2cnc_mfg_model.tier0.project_bbox_rel(bb, axis_origin, axis_dir)
+}
+
+priv fn is_face_coaxial(
+    f: d2cnc_mfg_model.tier0.FaceSummary,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> bool {
+    if f.axis_dir.norm() < 0.5 {
+        return false
+    }
+    if f.axis_dir.dot(axis_dir).abs() < PARALLEL_DOT {
+        return false
+    }
+    let d = d2cnc_mfg_model.tier0.point_to_line_distance(f.axis_origin, axis_origin, axis_dir)
+    d <= AXIS_COLLINEAR_TOL_MM
+}
+
+priv fn compute_cone_radius_at_s(
+    cone_frame: d2cnc_brep_core.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    s: f64,
+) -> f64 {
+    let s_orig = cone_frame.origin.sub_pt(axis_origin).dot(axis_dir)
+    let sign = if cone_frame.z_dir.dot(axis_dir) >= 0.0 { 1.0 } else { -1.0 }
+    let z_loc = (s - s_orig) * sign
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    let r = if ca.abs() > 1e-6 {
+        ref_radius + z_loc * (sa / ca)
+    } else {
+        ref_radius
+    }
+    std.f64.max(r.abs(), 0.0)
+}
+
+priv fn sample_section_seg_r_at_s(seg: SectionSegSR, s: f64) -> Option<f64> {
+    let lo = std.f64.min(seg.s0, seg.s1)
+    let hi = std.f64.max(seg.s0, seg.s1)
+    if s < lo - 1e-4 || s > hi + 1e-4 {
+        return .None
+    }
+    let ds = seg.s1 - seg.s0
+    if ds.abs() <= 1e-6 {
+        return .None
+    }
+    let t = std.f64.clamp((s - seg.s0) / ds, 0.0, 1.0)
+    .Some(seg.r0 + (seg.r1 - seg.r0) * t)
+}
+
+priv fn push_unique_face_spans(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    sec_segs: [SectionSegSR],
+    mut od_spans: Vec<RadialSpan>,
+    mut id_spans: Vec<RadialSpan>,
+    mut breakpoints: Vec<f64>,
+) -> (f64, f64, f64) {
+    let snap = m.tier0.brep.snap
+    let faces = m.tier0.faces.view_of()
+    let s_min = std.f64.INFINITY
+    let s_max = std.f64.NEG_INFINITY
+    let max_r_od = 0.0
+
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        let (f_lo, f_hi) = face_axial_range_from_bbox(f.bbox, axis_origin, axis_dir)
+        if f_lo.is_finite() && f_lo < s_min { s_min = f_lo }
+        if f_hi.is_finite() && f_hi > s_max { s_max = f_hi }
+
+        let .Some(face_row) = snap.get_face(fi) else { continue }
+        let si = face_row.surf_id.to_u64()
+        if si >= snap.surfaces.len() { continue }
+        let surf = snap.surfaces[si]
+
+        match surf {
+            .Cylinder { radius, .. } => {
+                if !is_face_coaxial(f, axis_origin, axis_dir) || radius <= 1e-6 {
+                    continue
+                }
+                if f_hi - f_lo <= SLAB_MIN_LEN_MM * 0.5 {
+                    continue
+                }
+                breakpoints.push(f_lo)
+                breakpoints.push(f_hi)
+                let sp = RadialSpan {
+                    s_lo: f_lo,
+                    s_hi: f_hi,
+                    r_at_lo: radius,
+                    r_at_hi: radius,
+                    is_arc: false,
+                    arc_radius_mm: 0.0,
+                }
+                if f.is_concave {
+                    id_spans.push(sp)
+                } else {
+                    od_spans.push(sp)
+                    if radius > max_r_od { max_r_od = radius }
+                }
+            }
+            .Cone { frame, semi_angle_rad, ref_radius } => {
+                if !is_face_coaxial(f, axis_origin, axis_dir) {
+                    continue
+                }
+                if f_hi - f_lo <= SLAB_MIN_LEN_MM * 0.5 {
+                    continue
+                }
+                let r_lo = compute_cone_radius_at_s(frame, semi_angle_rad, ref_radius, axis_origin, axis_dir, f_lo)
+                let r_hi = compute_cone_radius_at_s(frame, semi_angle_rad, ref_radius, axis_origin, axis_dir, f_hi)
+                breakpoints.push(f_lo)
+                breakpoints.push(f_hi)
+                let sp = RadialSpan {
+                    s_lo: f_lo,
+                    s_hi: f_hi,
+                    r_at_lo: r_lo,
+                    r_at_hi: r_hi,
+                    is_arc: false,
+                    arc_radius_mm: 0.0,
+                }
+                if f.is_concave {
+                    id_spans.push(sp)
+                } else {
+                    od_spans.push(sp)
+                    let rm = std.f64.max(r_lo, r_hi)
+                    if rm > max_r_od { max_r_od = rm }
+                }
+            }
+            .Torus { minor_r, .. } => {
+                if !is_face_coaxial(f, axis_origin, axis_dir) || minor_r <= 1e-6 {
+                    continue
+                }
+                if f_hi - f_lo <= SLAB_MIN_LEN_MM * 0.5 {
+                    continue
+                }
+                breakpoints.push(f_lo)
+                breakpoints.push(f_hi)
+                // Derive torus meridian segments from exact section-plane points belonging to this face.
+                let matched_any = false
+                for seg in sec_segs {
+                    if seg.source_face_idx != f.face_id.idx {
+                        continue
+                    }
+                    let lo = std.f64.min(seg.s0, seg.s1)
+                    let hi = std.f64.max(seg.s0, seg.s1)
+                    if hi - lo <= 1e-4 {
+                        continue
+                    }
+                    let (rl, rh) = if seg.s0 <= seg.s1 { (seg.r0, seg.r1) } else { (seg.r1, seg.r0) }
+                    breakpoints.push(lo)
+                    breakpoints.push(hi)
+                    let sp = RadialSpan {
+                        s_lo: lo,
+                        s_hi: hi,
+                        r_at_lo: rl,
+                        r_at_hi: rh,
+                        is_arc: true,
+                        arc_radius_mm: minor_r,
+                    }
+                    // Torus fillets on shafts can be concave-normal while lying on the OD;
+                    // classify as ID only when an internal bore overlaps the same span at >= r.
+                    let is_od_torus = !f.is_concave || f.major_r_mm > minor_r
+                    if is_od_torus {
+                        od_spans.push(sp)
+                        let rm = std.f64.max(rl, rh)
+                        if rm > max_r_od { max_r_od = rm }
+                    } else {
+                        id_spans.push(sp)
+                    }
+                    matched_any = true
+                }
+                // Fallback if the single slicing plane missed a partial torus arc.
+                if !matched_any {
+                    let s_mid_orig = f.axis_origin.sub_pt(axis_origin).dot(axis_dir)
+                    let n_sub: u64 = 6
+                    let ds = (f_hi - f_lo) / n_sub.to_f64()
+                    for k in 0..n_sub {
+                        let sa = f_lo + k.to_f64() * ds
+                        let sb = sa + ds
+                        let dza = std.f64.clamp(sa - s_mid_orig, -minor_r, minor_r)
+                        let dzb = std.f64.clamp(sb - s_mid_orig, -minor_r, minor_r)
+                        let rad_a = (minor_r * minor_r - dza * dza).max(0.0).sqrt()
+                        let rad_b = (minor_r * minor_r - dzb * dzb).max(0.0).sqrt()
+                        let ra = if f.is_concave {
+                            std.f64.max(f.major_r_mm - rad_a, 0.0)
+                        } else {
+                            f.major_r_mm + rad_a
+                        }
+                        let rb = if f.is_concave {
+                            std.f64.max(f.major_r_mm - rad_b, 0.0)
+                        } else {
+                            f.major_r_mm + rad_b
+                        }
+                        breakpoints.push(sa)
+                        breakpoints.push(sb)
+                        od_spans.push(RadialSpan {
+                            s_lo: sa,
+                            s_hi: sb,
+                            r_at_lo: ra,
+                            r_at_hi: rb,
+                            is_arc: true,
+                            arc_radius_mm: minor_r,
+                        })
+                        let rm = std.f64.max(ra, rb)
+                        if rm > max_r_od { max_r_od = rm }
+                    }
+                }
+            }
+            .Sphere { radius, .. } => {
+                if !is_face_coaxial(f, axis_origin, axis_dir) || radius <= 1e-6 {
+                    continue
+                }
+                let s_ctr = f.axis_origin.sub_pt(axis_origin).dot(axis_dir)
+                let n_sub: u64 = 8
+                let ds = (f_hi - f_lo) / n_sub.to_f64()
+                for k in 0..n_sub {
+                    let sa = f_lo + k.to_f64() * ds
+                    let sb = sa + ds
+                    let dza = std.f64.clamp(sa - s_ctr, -radius, radius)
+                    let dzb = std.f64.clamp(sb - s_ctr, -radius, radius)
+                    let ra = (radius * radius - dza * dza).max(0.0).sqrt()
+                    let rb = (radius * radius - dzb * dzb).max(0.0).sqrt()
+                    breakpoints.push(sa)
+                    breakpoints.push(sb)
+                    let sp = RadialSpan {
+                        s_lo: sa,
+                        s_hi: sb,
+                        r_at_lo: ra,
+                        r_at_hi: rb,
+                        is_arc: true,
+                        arc_radius_mm: radius,
+                    }
+                    if f.is_concave {
+                        id_spans.push(sp)
+                    } else {
+                        od_spans.push(sp)
+                        let rm = std.f64.max(ra, rb)
+                        if rm > max_r_od { max_r_od = rm }
+                    }
+                }
+            }
+            .Plane { .. } => {
+                if f.outward_normal.dot(axis_dir).abs() >= PARALLEL_DOT {
+                    let sp_s = f.centroid_mm.sub_pt(axis_origin).dot(axis_dir)
+                    breakpoints.push(sp_s)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Cross-check axial extents and max radius against all B-Rep vertices.
+    let nv = snap.vertex_count()
+    for vi in 0..nv {
+        if snap.vertex_pt3(vi) is .Some(p) {
+            let (s, r) = project_world_pt_sr(p, axis_origin, axis_dir)
+            if s < s_min { s_min = s }
+            if s > s_max { s_max = s }
+            if r > max_r_od { max_r_od = r }
+        }
+    }
+
+    if !(s_min.is_finite() && s_max.is_finite()) {
+        s_min = 0.0
+        s_max = 0.0
+    }
+    (s_min, s_max, max_r_od)
+}
+
+priv fn build_raw_slabs(
+    sorted_s: [f64],
+    spans: [RadialSpan],
+    sec_segs: [SectionSegSR],
+    is_od: bool,
+    s_front: f64,
+    forward_front: bool,
+) -> Vec<MeridianSlab> {
+    let nb = sorted_s.len()
+    let out: Vec<MeridianSlab> = []
+    if nb < 2 {
+        return out
+    }
+    for k in 0..(nb - 1) {
+        let sa = sorted_s[k]
+        let sb = sorted_s[k + 1]
+        if sb - sa <= SLAB_MIN_LEN_MM {
+            continue
+        }
+        let s_mid = 0.5 * (sa + sb)
+        let best_r = if is_od { -1.0 } else { std.f64.INFINITY }
+        let found = false
+        let best_r_a = 0.0
+        let best_r_b = 0.0
+        let best_arc = false
+        let best_arc_r = 0.0
+
+        for sp in spans {
+            if s_mid < sp.s_lo - 1e-4 || s_mid > sp.s_hi + 1e-4 {
+                continue
+            }
+            let rm = span_radius_at(sp, s_mid)
+            let take = if !found {
+                true
+            } else if is_od {
+                rm > best_r + 1e-6
+            } else {
+                rm < best_r - 1e-6
+            }
+            if take {
+                found = true
+                best_r = rm
+                best_r_a = span_radius_at(sp, sa)
+                best_r_b = span_radius_at(sp, sb)
+                best_arc = sp.is_arc
+                best_arc_r = sp.arc_radius_mm
+            }
+        }
+
+        // Fall back to planar section segments when no coaxial analytic face spans this slab.
+        if !found && is_od {
+            for seg in sec_segs {
+                if sample_section_seg_r_at_s(seg, s_mid) is .Some(rm) {
+                    if !found || rm > best_r + 1e-6 {
+                        found = true
+                        best_r = rm
+                        best_r_a = sample_section_seg_r_at_s(seg, sa) ?? rm
+                        best_r_b = sample_section_seg_r_at_s(seg, sb) ?? rm
+                        best_arc = false
+                        best_arc_r = 0.0
+                    }
+                }
+            }
+        }
+
+        if found {
+            let za = if forward_front { sa - s_front } else { s_front - sa }
+            let zb = if forward_front { sb - s_front } else { s_front - sb }
+            let (z_f, r_f, z_b, r_b) = if za >= zb {
+                (za, best_r_a, zb, best_r_b)
+            } else {
+                (zb, best_r_b, za, best_r_a)
+            }
+            out.push(MeridianSlab {
+                z_front: z_f,
+                z_back: z_b,
+                r_front: r_f,
+                r_back: r_b,
+                is_groove: false,
+                is_arc: best_arc,
+                arc_radius_mm: best_arc_r,
+                has_data: true,
+            })
+        }
+    }
+
+    // Order slabs front-to-back (`z_front` descending from `0.0` toward `-part_length_mm`).
+    let n = out.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && out[j - 1].z_front < out[j].z_front {
+            let tmp = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j -= 1
+        }
+    }
+    out
+}
+
+priv fn slab_avg_r(s: MeridianSlab) -> f64 {
+    0.5 * (s.r_front + s.r_back)
+}
+
+/// Detects recessed radial OD grooves (contiguous slab run bounded by higher OD shoulders).
+priv fn mark_od_grooves(mut slabs: Vec<MeridianSlab>, part_length_mm: f64) {
+    let n = slabs.len()
+    if n < 3 {
+        return
+    }
+    let max_gw = std.f64.max(GROOVE_MAX_WIDTH_MM, part_length_mm * GROOVE_MAX_LEN_FRAC)
+    let i: u64 = 1
+    while i + 1 < n {
+        let left_r = slabs[i - 1].r_back
+        let cur_r = slab_avg_r(slabs[i])
+        if cur_r + GROOVE_MIN_DEPTH_MM < left_r {
+            // Scan forward while slabs remain recessed below `left_r`.
+            let j = i
+            let min_r = cur_r
+            let total_w = slabs[i].z_front - slabs[i].z_back
+            let closed = false
+            while j + 1 < n {
+                let next_r = slab_avg_r(slabs[j + 1])
+                if next_r > min_r + GROOVE_MIN_DEPTH_MM && next_r + 0.1 >= left_r {
+                    closed = true
+                    break
+                }
+                if total_w > max_gw {
+                    break
+                }
+                j += 1
+                let nr = slab_avg_r(slabs[j])
+                if nr < min_r { min_r = nr }
+                total_w += slabs[j].z_front - slabs[j].z_back
+            }
+            if closed && total_w > 0.2 && total_w <= max_gw {
+                let right_r = slabs[j + 1].r_front
+                let depth = std.f64.min(left_r, right_r) - min_r
+                if depth >= GROOVE_MIN_DEPTH_MM {
+                    for k in i..=j {
+                        slabs[k].is_groove = true
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Detects recessed radial ID grooves (contiguous slab run bounded by smaller bore walls).
+priv fn mark_id_grooves(mut slabs: Vec<MeridianSlab>, part_length_mm: f64) {
+    let n = slabs.len()
+    if n < 3 {
+        return
+    }
+    let max_gw = std.f64.max(GROOVE_MAX_WIDTH_MM, part_length_mm * GROOVE_MAX_LEN_FRAC)
+    let i: u64 = 1
+    while i + 1 < n {
+        let left_r = slabs[i - 1].r_back
+        let cur_r = slab_avg_r(slabs[i])
+        if cur_r > left_r + GROOVE_MIN_DEPTH_MM {
+            let j = i
+            let max_r = cur_r
+            let total_w = slabs[i].z_front - slabs[i].z_back
+            let closed = false
+            while j + 1 < n {
+                let next_r = slab_avg_r(slabs[j + 1])
+                if next_r + GROOVE_MIN_DEPTH_MM < max_r && next_r <= left_r + 0.1 {
+                    closed = true
+                    break
+                }
+                if total_w > max_gw {
+                    break
+                }
+                j += 1
+                let nr = slab_avg_r(slabs[j])
+                if nr > max_r { max_r = nr }
+                total_w += slabs[j].z_front - slabs[j].z_back
+            }
+            if closed && total_w > 0.2 && total_w <= max_gw {
+                let right_r = slabs[j + 1].r_front
+                let depth = max_r - std.f64.max(left_r, right_r)
+                if depth >= GROOVE_MIN_DEPTH_MM {
+                    for k in i..=j {
+                        slabs[k].is_groove = true
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Counts non-groove ID radial expansions when moving from front (`z = 0`) toward chuck (`z = -L`).
+priv fn count_id_back_steps(slabs: [MeridianSlab]) -> u32 {
+    let count: u32 = 0u32
+    let min_seen: f64 = std.f64.INFINITY
+    for s in slabs {
+        if !s.has_data || s.is_groove {
+            continue
+        }
+        let r_min = std.f64.min(s.r_front, s.r_back)
+        let r_max = std.f64.max(s.r_front, s.r_back)
+        if min_seen.is_finite() && r_max > min_seen + BACK_STEP_TOL_MM {
+            count += 1u32
+        }
+        if r_min > 0.05 && r_min < min_seen {
+            min_seen = r_min
+        }
+    }
+    count
+}
+
+/// Counts non-groove OD radial drops when moving from front (`z = 0`) toward chuck (`z = -L`).
+priv fn count_back_steps(slabs: [MeridianSlab]) -> u32 {
+    let count: u32 = 0u32
+    let max_seen: f64 = 0.0
+    for s in slabs {
+        if !s.has_data || s.is_groove {
+            continue
+        }
+        let r_min = std.f64.min(s.r_front, s.r_back)
+        let r_max = std.f64.max(s.r_front, s.r_back)
+        if max_seen > 0.0 && r_min + BACK_STEP_TOL_MM < max_seen {
+            count += 1u32
+        }
+        if r_max > max_seen {
+            max_seen = r_max
+        }
+    }
+    count
+}
+
+priv fn slabs_to_segments(slabs: [MeridianSlab], is_od: bool) -> Vec<d2cnc_lathe_cam.types.MeridianSegment> {
+    let segs: Vec<d2cnc_lathe_cam.types.MeridianSegment> = []
+    if slabs.is_empty() {
+        return segs
+    }
+
+    for i in 0..slabs.len() {
+        let s = slabs[i]
+        // Emit radial shoulder connecting previous slab's back point to this slab's front point.
+        if !segs.is_empty() {
+            let prev = segs[segs.len() - 1]
+            let dr = (s.r_front - prev.r1_mm).abs()
+            let dz = (s.z_front - prev.z1_mm).abs()
+            if dr > STEP_MIN_DELTA_R_MM && dz <= 0.2 {
+                segs.push(d2cnc_lathe_cam.types.MeridianSegment {
+                    z0_mm: prev.z1_mm,
+                    r0_mm: prev.r1_mm,
+                    z1_mm: s.z_front,
+                    r1_mm: s.r_front,
+                    is_od,
+                    is_groove: s.is_groove || prev.is_groove,
+                    is_arc: false,
+                    arc_radius_mm: 0.0,
+                })
+            }
+        }
+
+        // Merge consecutive collinear constant-radius non-arc non-groove segments.
+        let is_const = (s.r_front - s.r_back).abs() <= 0.01 && !s.is_arc
+        if is_const && !segs.is_empty() {
+            let last_idx = segs.len() - 1
+            let prev = segs[last_idx]
+            let prev_const = (prev.r0_mm - prev.r1_mm).abs() <= 0.01 && !prev.is_arc
+            if prev_const
+                && prev.is_groove == s.is_groove
+                && (prev.r1_mm - s.r_front).abs() <= 0.01
+                && (prev.z1_mm - s.z_front).abs() <= 0.05
+            {
+                segs[last_idx].z1_mm = s.z_back
+                segs[last_idx].r1_mm = s.r_back
+                continue
+            }
+        }
+
+        segs.push(d2cnc_lathe_cam.types.MeridianSegment {
+            z0_mm: s.z_front,
+            r0_mm: s.r_front,
+            z1_mm: s.z_back,
+            r1_mm: s.r_back,
+            is_od,
+            is_groove: s.is_groove,
+            is_arc: s.is_arc,
+            arc_radius_mm: s.arc_radius_mm,
+        })
+    }
+    segs
+}
+
+priv fn collect_section_segments_sr(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    plane: d2cnc_brep_core.geom.Frame3,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<SectionSegSR>, d2cnc_brep_core.error.CadError> {
+    let loops = d2cnc_brep_core.section_bool2d.section_plane(brep, plane, SECTION_DEFL_MM, mut fuel)?
+    let out: Vec<SectionSegSR> = []
+    for lp in loops {
+        let n = lp.points.len()
+        if n < 2 { continue }
+        let fid: u32 = if lp.source_faces.is_empty() { 0u32 } else { lp.source_faces[0].idx }
+        let seg_count = if lp.closed { n } else { n - 1 }
+        for i in 0..seg_count {
+            let p0_2 = lp.points[i]
+            let p1_2 = lp.points[(i + 1) % n]
+            let p0_w = plane.to_world_point(d2cnc_brep_core.geom.Pt3.new(p0_2.x, p0_2.y, 0.0))
+            let p1_w = plane.to_world_point(d2cnc_brep_core.geom.Pt3.new(p1_2.x, p1_2.y, 0.0))
+            let (s0, r0) = project_world_pt_sr(p0_w, axis_origin, axis_dir)
+            let (s1, r1) = project_world_pt_sr(p1_w, axis_origin, axis_dir)
+            if (s1 - s0).abs() > 1e-4 || (r1 - r0).abs() > 1e-4 {
+                out.push(SectionSegSR { s0, r0, s1, r1, source_face_idx: fid })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Extracts a clean canonical turning meridian profile (`z = 0.0` at front finished face,
+/// `z = -part_length_mm` at back/chuck face) from `m` and `rep`.
+pub fn extract_turning_meridian(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    rep: d2cnc_classifier.types.ClassificationReport,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_lathe_cam.types.MeridianProfile, d2cnc_brep_core.error.CadError> {
+    fuel.consume(1, "extract_turning_meridian")?
+    if m.tier0.faces.is_empty() {
+        return .Err(.DegenerateGeometry("cannot extract turning meridian from empty solid"))
+    }
+
+    let (axis_origin, axis_dir) = pick_turning_axis(m, rep)
+    let slice_plane = build_meridian_plane(axis_origin, axis_dir)?
+    let sec_segs = match collect_section_segments_sr(m.tier0.brep, slice_plane, axis_origin, axis_dir, mut fuel) {
+        .Ok(ss) => ss
+        .Err(_) => []
+    }
+
+    let od_spans: Vec<RadialSpan> = []
+    let id_spans: Vec<RadialSpan> = []
+    let breakpoints: Vec<f64> = []
+    let (s_min, s_max, max_r_od) = push_unique_face_spans(
+        m,
+        axis_origin,
+        axis_dir,
+        sec_segs.view_of(),
+        mut od_spans,
+        mut id_spans,
+        mut breakpoints,
+    )
+
+    let part_length_mm = std.f64.max(s_max - s_min, 0.0)
+    breakpoints.push(s_min)
+    breakpoints.push(s_max)
+    sort_f64_asc(mut breakpoints)
+    let unique_s = dedup_sorted_f64(breakpoints.view_of(), BREAKPOINT_MERGE_TOL_MM)
+
+    // Evaluate both orientations (+axis_dir with front=s_max, -axis_dir with front=s_min)
+    // and pick the chucking orientation that minimizes back-steps (larger end toward chuck).
+    let slabs_fwd = build_raw_slabs(unique_s.view_of(), od_spans.view_of(), sec_segs.view_of(), true, s_max, true)
+    mark_od_grooves(mut slabs_fwd, part_length_mm)
+    let bs_fwd = count_back_steps(slabs_fwd.view_of())
+
+    let slabs_rev = build_raw_slabs(unique_s.view_of(), od_spans.view_of(), sec_segs.view_of(), true, s_min, false)
+    mark_od_grooves(mut slabs_rev, part_length_mm)
+    let bs_rev = count_back_steps(slabs_rev.view_of())
+
+    let id_slabs_fwd = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_max, true)
+    mark_id_grooves(mut id_slabs_fwd, part_length_mm)
+    let id_bs_fwd = count_id_back_steps(id_slabs_fwd.view_of())
+
+    let id_slabs_rev = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_min, false)
+    mark_id_grooves(mut id_slabs_rev, part_length_mm)
+    let id_bs_rev = count_id_back_steps(id_slabs_rev.view_of())
+
+    let use_fwd = if bs_fwd < bs_rev {
+        true
+    } else if bs_rev < bs_fwd {
+        false
+    } else if id_bs_fwd < id_bs_rev {
+        true
+    } else if id_bs_rev < id_bs_fwd {
+        false
+    } else {
+        // Tie-break: put the larger OD end toward the chuck (`z = -L`).
+        let fwd_front_r = if slabs_fwd.is_empty() { 0.0 } else { slabs_fwd[0].r_front }
+        let fwd_back_r = if slabs_fwd.is_empty() { 0.0 } else { slabs_fwd[slabs_fwd.len() - 1].r_back }
+        fwd_back_r >= fwd_front_r
+    }
+
+    let od_slabs = if use_fwd { slabs_fwd } else { slabs_rev }
+    let id_slabs = if use_fwd { id_slabs_fwd } else { id_slabs_rev }
+
+    let has_back_steps = count_back_steps(od_slabs.view_of()) > 0u32
+    let od_segments = slabs_to_segments(od_slabs.view_of(), true)
+    let id_segments = slabs_to_segments(id_slabs.view_of(), false)
+
+    // Collect recessed OD groove segments cleanly.
+    let od_grooves: Vec<d2cnc_lathe_cam.types.MeridianSegment> = []
+    for seg in od_segments {
+        if seg.is_groove && (seg.z0_mm - seg.z1_mm).abs() > SLAB_MIN_LEN_MM {
+            od_grooves.push(seg)
+        }
+    }
+
+    // Determine exact max OD diameter (cross-check with classifier's stock_diameter_min_mm).
+    let max_od_mm = max_r_od * 2.0
+    if rep.turning.stock_diameter_min_mm > max_od_mm && rep.turning.eccentric_setups.is_empty() {
+        max_od_mm = rep.turning.stock_diameter_min_mm
+    }
+    for s in od_slabs {
+        let d = std.f64.max(s.r_front, s.r_back) * 2.0
+        if d > max_od_mm { max_od_mm = d }
+    }
+
+    // Compute minimum bore ID and axial bore depth.
+    let min_id_mm: Option<f64> = .None
+    let bore_z_hi = std.f64.NEG_INFINITY
+    let bore_z_lo = std.f64.INFINITY
+    for s in id_slabs {
+        let d = std.f64.min(s.r_front, s.r_back) * 2.0
+        if d > 0.05 {
+            if min_id_mm is .Some(prev) {
+                if d < prev { min_id_mm = .Some(d) }
+            } else {
+                min_id_mm = .Some(d)
+            }
+            if s.z_front > bore_z_hi { bore_z_hi = s.z_front }
+            if s.z_back < bore_z_lo { bore_z_lo = s.z_back }
+        }
+    }
+    let axial_bore_depth_mm = if bore_z_hi > bore_z_lo && bore_z_hi.is_finite() && bore_z_lo.is_finite() {
+        bore_z_hi - bore_z_lo
+    } else {
+        0.0
+    }
+
+    let front_axis_dir = if use_fwd { axis_dir } else { axis_dir.neg() }
+    let s_front_mm = if use_fwd { s_max } else { -s_min }
+
+    .Ok(d2cnc_lathe_cam.types.MeridianProfile {
+        part_length_mm,
+        max_od_mm,
+        min_id_mm,
+        od_segments,
+        id_segments,
+        od_grooves,
+        has_back_steps,
+        axial_bore_depth_mm,
+        axis_origin,
+        front_axis_dir,
+        s_front_mm,
+    })
+}

@@ -1,0 +1,260 @@
+/// Unit and 10-fixture integration tests for the pure ISO 10303-21 STEP core.
+namespace d2cnc_step_core.p21_tests
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= tol } else { d <= tol }
+}
+
+priv fn assert_fixture(
+    path: str,
+    want_solids: u64,
+    want_faces: u64,
+    want_edges: u64,
+    want_planes: u64,
+    want_cyls: u64,
+    want_cones: u64,
+    want_ellipses: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            if path.starts_with("../") {
+                std.sys.Fs.read_text(path[3..path.len()].clone())?
+            } else {
+                std.sys.Fs.read_text(path)?
+            }
+        }
+        _ => ?
+    }
+    let parsed = d2cnc_step_core.p21.parse_step(text)
+    assert parsed.is_ok()
+    let .Ok(ex) = parsed else { return }
+
+    assert d2cnc_step_core.p21.count_keyword(ex, "MANIFOLD_SOLID_BREP") == want_solids
+    assert d2cnc_step_core.p21.count_keyword(ex, "ADVANCED_FACE") == want_faces
+    assert d2cnc_step_core.p21.count_keyword(ex, "EDGE_CURVE") == want_edges
+    assert d2cnc_step_core.p21.count_keyword(ex, "PLANE") == want_planes
+    assert d2cnc_step_core.p21.count_keyword(ex, "CYLINDRICAL_SURFACE") == want_cyls
+    assert d2cnc_step_core.p21.count_keyword(ex, "CONICAL_SURFACE") == want_cones
+    if want_ellipses > 0 {
+        assert d2cnc_step_core.p21.count_keyword(ex, "ELLIPSE") >= want_ellipses
+    }
+
+    let ctx = d2cnc_step_core.units.extract_step_context(ex)
+    assert approx_eq(ctx.length_scale_to_mm, 1.0, 1.0e-12)
+
+    let occs_res = d2cnc_step_core.assembly.resolve_assemblies(ex)
+    assert occs_res.is_ok()
+    let .Ok(occs) = occs_res else { return }
+    assert !occs.is_empty()
+    let found_solids: u64 = 0
+    for i in 0..occs.len() {
+        found_solids += occs[i].solid_entity_ids.len()
+    }
+    assert found_solids == want_solids
+}
+
+test "synthetic part21 comments strings floats and complex entities" {
+    let src = """
+ISO-10303-21;
+/* outer /* nested */ comment */
+HEADER;
+FILE_DESCRIPTION(('Synthetic'),'2;1');
+FILE_NAME('it''s a part','2026-12-25',('a'),('b'),'p','s','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('origin''s', (1., .5, 1.E-5));
+#2 = CARTESIAN_POINT('dexp', (1.0D-3, -2., -.25));
+#3 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#4 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.5E-4), #3, 'tol', 'd');
+#5 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#5)) REPRESENTATION_CONTEXT('c','3d') );
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let res = d2cnc_step_core.p21.parse_step(src)
+    assert res.is_ok()
+    let .Ok(ex) = res else { return }
+    assert ex.header_file_name == "it's a part"
+    assert ex.header_schema == "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"
+    assert ex.entities.len() == 6
+
+    let .Some(p1) = d2cnc_step_core.p21.find_entity(ex, 1) else {
+        assert false
+        return
+    }
+    assert d2cnc_step_core.p21.as_str(p1.params[0].clone()) == .Some("origin's")
+    let .Some(coords1) = d2cnc_step_core.p21.as_list(p1.params[1].clone()) else {
+        assert false
+        return
+    }
+    assert approx_eq(d2cnc_step_core.p21.as_f64(coords1[0].clone()) ?? 0.0, 1.0, 1.0e-12)
+    assert approx_eq(d2cnc_step_core.p21.as_f64(coords1[1].clone()) ?? 0.0, 0.5, 1.0e-12)
+    assert approx_eq(d2cnc_step_core.p21.as_f64(coords1[2].clone()) ?? 0.0, 1.0e-5, 1.0e-15)
+
+    let .Some(p2) = d2cnc_step_core.p21.find_entity(ex, 2) else {
+        assert false
+        return
+    }
+    let .Some(coords2) = d2cnc_step_core.p21.as_list(p2.params[1].clone()) else {
+        assert false
+        return
+    }
+    assert approx_eq(d2cnc_step_core.p21.as_f64(coords2[0].clone()) ?? 0.0, 1.0e-3, 1.0e-12)
+    assert approx_eq(d2cnc_step_core.p21.as_f64(coords2[1].clone()) ?? 0.0, -2.0, 1.0e-12)
+    assert approx_eq(d2cnc_step_core.p21.as_f64(coords2[2].clone()) ?? 0.0, -0.25, 1.0e-12)
+
+    assert d2cnc_step_core.p21.count_keyword(ex, "LENGTH_UNIT") == 1
+    assert d2cnc_step_core.p21.count_keyword(ex, "SI_UNIT") == 2
+
+    let ctx = d2cnc_step_core.units.extract_step_context(ex)
+    assert approx_eq(ctx.length_scale_to_mm, 1.0, 1.0e-12)
+    assert approx_eq(ctx.angle_scale_to_rad, 1.0, 1.0e-12)
+    assert approx_eq(ctx.uncertainty_mm, 2.5e-4, 1.0e-12)
+}
+
+test "units extraction inch cm and degree" {
+    let inch_src = """
+ISO-10303-21;
+HEADER;
+FILE_NAME('inch','2026',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#10 = ( CONVERSION_BASED_UNIT('INCH',#11) LENGTH_UNIT() NAMED_UNIT(#12) );
+#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#13);
+#12 = DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);
+#13 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#14 = ( CONVERSION_BASED_UNIT('DEGREE',#15) NAMED_UNIT(#16) PLANE_ANGLE_UNIT() );
+#15 = PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.0174532925199433),#17);
+#16 = DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.);
+#17 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#18 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#10,#14)) REPRESENTATION_CONTEXT('c','3d') );
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let .Ok(inch_ex) = d2cnc_step_core.p21.parse_step(inch_src) else {
+        assert false
+        return
+    }
+    let inch_ctx = d2cnc_step_core.units.extract_step_context(inch_ex)
+    assert approx_eq(inch_ctx.length_scale_to_mm, 25.4, 1.0e-9)
+    assert approx_eq(inch_ctx.angle_scale_to_rad, std.f64.PI / 180.0, 1.0e-12)
+
+    let cm_src = """
+ISO-10303-21;
+HEADER;
+FILE_NAME('cm','2026',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );
+#2 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1)) REPRESENTATION_CONTEXT('c','3d') );
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let .Ok(cm_ex) = d2cnc_step_core.p21.parse_step(cm_src) else {
+        assert false
+        return
+    }
+    let cm_ctx = d2cnc_step_core.units.extract_step_context(cm_ex)
+    assert approx_eq(cm_ctx.length_scale_to_mm, 10.0, 1.0e-12)
+}
+
+test "syntax errors and assembly cycle guard" {
+    assert d2cnc_step_core.p21.parse_step("NOT A STEP FILE;").is_err()
+    let bad_str = """
+ISO-10303-21;
+HEADER;
+FILE_NAME('unterminated,'2026',(''),(''),'','','');
+ENDSEC;
+DATA;
+ENDSEC;
+END-ISO-10303-21;
+"""
+    assert d2cnc_step_core.p21.parse_step(bad_str).is_err()
+
+    let cycle_src = """
+ISO-10303-21;
+HEADER;
+FILE_NAME('cycle','2026',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1 = PRODUCT('A','A','',());
+#2 = PRODUCT_DEFINITION_FORMATION('','',#1);
+#3 = PRODUCT_DEFINITION('','',#2,$);
+#4 = PRODUCT('B','B','',());
+#5 = PRODUCT_DEFINITION_FORMATION('','',#4);
+#6 = PRODUCT_DEFINITION('','',#5,$);
+#7 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','A_to_B','',#3,#6,$);
+#8 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','B_to_A','',#6,#3,$);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let .Ok(cycle_ex) = d2cnc_step_core.p21.parse_step(cycle_src) else {
+        assert false
+        return
+    }
+    let cycle_res = d2cnc_step_core.assembly.resolve_assemblies(cycle_ex)
+    assert cycle_res.is_err()
+    assert cycle_res is .Err(.DepthExceeded(_))
+}
+
+test "ap242 pmi extraction and provenance targets" {
+    let pmi_src = """
+ISO-10303-21;
+HEADER;
+FILE_NAME('pmi_part','2026',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#10 = ADVANCED_FACE('',(),#11,.T.);
+#11 = PLANE('',#12);
+#20 = SHAPE_ASPECT('top_face','',#99,.T.);
+#21 = ITEM_IDENTIFIED_REPRESENTATION_USAGE('u','',#20,#98,#10);
+#30 = DATUM('A','primary datum',#99,.F.,'A');
+#31 = DATUM_FEATURE('DF_A','top plane',#20,.T.);
+#32 = ( FLATNESS_TOLERANCE() GEOMETRIC_TOLERANCE('flat','0.02',#40,#20) );
+#33 = DIMENSIONAL_SIZE(#20,'D1');
+#34 = DIMENSIONAL_LOCATION('L1','height',#20,#30);
+#35 = DRAUGHTING_CALLOUT('C1',(#32));
+#40 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.02),#41);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let .Ok(ex) = d2cnc_step_core.p21.parse_step(pmi_src) else {
+        assert false
+        return
+    }
+    let annos = d2cnc_step_core.pmi.extract_pmi(ex)
+    assert annos.len() == 6
+    let saw_flatness = false
+    for i in 0..annos.len() {
+        let a = annos[i].clone()
+        if a.entity_id == 32 {
+            assert a.kind == .GeometricTolerance
+            assert a.keyword == "FLATNESS_TOLERANCE"
+            assert a.target_entity_ids.contains(20)
+            assert a.target_entity_ids.contains(10)
+            saw_flatness = true
+        }
+    }
+    assert saw_flatness
+}
+
+test "all 10 committed step fixtures parse with exact counts" {
+    provide { std.sys.SystemFs } {
+        assert_fixture("../../examples/step/stepped_shaft_20_14.step", 1, 5, 6, 3, 2, 0, 0)?
+        assert_fixture("../../examples/step/11_poppet_valve.step", 1, 12, 17, 6, 4, 2, 0)?
+        assert_fixture("../../examples/step/04_flanged_plain_bearing.step", 1, 14, 23, 5, 5, 4, 0)?
+        assert_fixture("../../examples/step/hard_jaw_pocket_plate.step", 1, 15, 36, 11, 4, 0, 0)?
+        assert_fixture("../../examples/step/turnmill_cross_drilled_sleeve.step", 1, 16, 36, 13, 3, 0, 0)?
+        assert_fixture("../../examples/arc_flip_check/arc_flip_part.step", 1, 24, 60, 16, 8, 0, 0)?
+        assert_fixture("../../crates/d2cnc-classifier/testdata/eccentric_shaft/input_shaft.step", 1, 23, 41, 13, 10, 0, 0)?
+        assert_fixture("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00060.stp", 1, 16, 36, 10, 6, 0, 0)?
+        assert_fixture("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00086.stp", 1, 10, 22, 9, 1, 0, 1)?
+        assert_fixture("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00168.stp", 1, 20, 51, 15, 5, 0, 0)?
+    }
+}

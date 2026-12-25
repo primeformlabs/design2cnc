@@ -1,0 +1,575 @@
+/// Pure-Blood tool deflection, L/D stickout rules, end-mill reach/relief clearance checks,
+/// chatter/stability guards, and designer relief pass-chain timing (`caps: []`).
+namespace d2cnc_milling_math.deflection_relief
+
+pub const YOUNGS_MODULUS_CARBIDE: f64 = 600000.0
+pub const YOUNGS_MODULUS_STEEL: f64 = 210000.0
+pub const FLUTE_DIAMETER_RATIO: f64 = 0.8
+pub const ASSUMED_DEFLECTION_LIMIT_MM: f64 = 0.05
+pub const ASSUMED_FINISH_DEFLECTION_LIMIT_MM: f64 = 0.025
+pub const TOLERANCE_SHARE: f64 = 0.25
+pub const ASSUMED_FLUTE_RATIO: f64 = 3.0
+pub const ASSUMED_SHANK_OUT_RATIO: f64 = 1.0
+pub const POCKET_WIDTH_RATIO: f64 = 0.8
+pub const FIT_TOLERANCE_MM: f64 = 0.05
+pub const NECK_RELIEF_MM: f64 = 0.1
+pub const RELIEF_AXIAL_STEP_RATIO: f64 = 0.5
+pub const MAX_RADIAL_STEP_RATIO: f64 = 0.4
+
+/// Chatter/stability risk classification based on stickout L/D ratio and substrate.
+@derive(Copy, Eq, Show)
+pub enum ChatterRisk {
+    Stable,
+    Caution,
+    HighRisk,
+    Critical,
+}
+
+/// Stepped cantilever compliance evaluation result (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ComplianceModel {
+    pub compliance_mm_per_n: f64 = 0.0
+    pub stickout_mm: f64 = 0.0
+    pub assumed_flute: bool = false
+    pub assumed_stickout: bool = false
+}
+
+/// Candidate tool input for designer relief milling pass-chain optimization (40 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ReliefTool {
+    pub cutter_mm: f64 = 0.0
+    pub flutes: u32 = 0u32
+    pub area_mm2: f64 = 0.0
+    pub ring_mm: f64 = 0.0
+    pub pockets: i64 = 0
+}
+
+/// Per-tool pass timing output inside a designer relief plan (64 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ReliefPassResult {
+    pub cutter_mm: f64 = 0.0
+    pub rpm: f64 = 0.0
+    pub feed_mm_min: f64 = 0.0
+    pub passes: u32 = 0u32
+    pub area_mm2: f64 = 0.0
+    pub path_mm: f64 = 0.0
+    pub cutting_seconds: f64 = 0.0
+    pub seconds: f64 = 0.0
+}
+
+/// Optimal relief roughing/finishing chain timing (omits `Copy`).
+@derive(Eq, Show)
+pub struct ReliefTimingResult {
+    pub seconds: f64
+    pub cutting_seconds: f64
+    pub rpm: f64
+    pub feed_mm_min: f64
+    pub passes: u32
+    pub path_mm: f64
+    pub tool_changes: u64
+    pub tools: Vec<ReliefPassResult>
+}
+
+/// Second moment of area `I = pi * D^4 / 64` for a circular cross-section (mm^4).
+pub fn second_moment_of_area(diameter_mm: f64) -> f64 {
+    if !(diameter_mm > 0.0 && diameter_mm.is_finite()) {
+        return 0.0
+    }
+    let d2 = diameter_mm * diameter_mm
+    std.f64.PI * d2 * d2 / 64.0
+}
+
+/// Ideal uniform-cylinder cantilever deflection `delta = F * L^3 / (3 * E * I)` (mm).
+pub fn cantilever_deflection_mm(
+    force_n: f64,
+    stickout_mm: f64,
+    modulus_mpa: f64,
+    diameter_mm: f64,
+) -> f64 {
+    if !(force_n > 0.0 && stickout_mm > 0.0 && modulus_mpa > 0.0 && diameter_mm > 0.0) {
+        return 0.0
+    }
+    let inertia = second_moment_of_area(diameter_mm)
+    if inertia <= 0.0 {
+        return 0.0
+    }
+    force_n * stickout_mm * stickout_mm * stickout_mm / (3.0 * modulus_mpa * inertia)
+}
+
+/// Tangential cutting force estimate `F = kc * ae * ap * Vf / (1000 * Vc)` (N).
+pub fn cutting_force_tangential_n(
+    kc_n_mm2: f64,
+    ae_mm: f64,
+    ap_mm: f64,
+    feed_mm_min: f64,
+    vc_m_min: f64,
+) -> f64 {
+    if !(kc_n_mm2 > 0.0 && ae_mm > 0.0 && ap_mm > 0.0 && feed_mm_min > 0.0 && vc_m_min > 0.0) {
+        return 0.0
+    }
+    kc_n_mm2 * ae_mm * ap_mm * feed_mm_min / (1000.0 * vc_m_min)
+}
+
+/// Effective Young's modulus (MPa) of the tool shank/body.
+pub fn tool_youngs_modulus_mpa(tool: d2cnc_milling_math.cutting_data.ToolSpec) -> f64 {
+    let steel = d2cnc_milling_math.cutting_data.is_insert_category(tool.category)
+        || tool.substrate == .Hss
+        || tool.substrate == .HssCo
+    if steel { YOUNGS_MODULUS_STEEL } else { YOUNGS_MODULUS_CARBIDE }
+}
+
+/// Two-segment stepped cantilever compliance (flute core `0.8 * D` + shank) in mm/N.
+pub fn stepped_compliance(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    reach_mm: f64,
+) -> ComplianceModel {
+    let diam = tool.diameter_mm
+    if !(diam > 0.0 && diam.is_finite()) {
+        return ComplianceModel {}
+    }
+    let assumed_flute = !(tool.flute_mm > 0.0)
+    let flute = if assumed_flute { ASSUMED_FLUTE_RATIO * diam } else { tool.flute_mm }
+    let assumed_stickout = !(tool.stickout_mm > 0.0)
+    let stickout = if assumed_stickout { flute + ASSUMED_SHANK_OUT_RATIO * diam } else { tool.stickout_mm }
+    let r = if reach_mm > 0.0 { reach_mm } else { 0.0 }
+    stickout = std.f64.max(std.f64.max(stickout, flute), r)
+    flute = std.f64.min(flute, stickout)
+    let shank = if tool.shank_diameter_mm > 0.0 { tool.shank_diameter_mm } else { diam }
+    let modulus = tool_youngs_modulus_mpa(tool)
+    let i_flute = second_moment_of_area(FLUTE_DIAMETER_RATIO * diam)
+    let i_shank = second_moment_of_area(shank)
+    let l_f3 = flute * flute * flute
+    let l_s3 = stickout * stickout * stickout
+    let comp = (l_f3 / i_flute + (l_s3 - l_f3) / i_shank) / (3.0 * modulus)
+    ComplianceModel {
+        compliance_mm_per_n: comp,
+        stickout_mm: stickout,
+        assumed_flute,
+        assumed_stickout,
+    }
+}
+
+/// Effective deflection limit (mm), clamped to `25%` of part wall/face tolerance when provided.
+pub fn effective_deflection_limit_mm(
+    explicit_limit_mm: f64,
+    tolerance_mm: f64,
+    finishing: bool,
+) -> (f64, bool) {
+    let assumed = !(explicit_limit_mm > 0.0 && explicit_limit_mm.is_finite())
+    let lim = if !assumed {
+        explicit_limit_mm
+    } else if finishing {
+        ASSUMED_FINISH_DEFLECTION_LIMIT_MM
+    } else {
+        ASSUMED_DEFLECTION_LIMIT_MM
+    }
+    if tolerance_mm > 0.0 && tolerance_mm.is_finite() {
+        lim = std.f64.min(lim, TOLERANCE_SHARE * tolerance_mm)
+    }
+    (lim, assumed)
+}
+
+/// Tool stickout length-to-diameter ratio (`L / D`).
+pub fn stickout_ld_ratio(stickout_mm: f64, diameter_mm: f64) -> f64 {
+    if !(stickout_mm > 0.0 && diameter_mm > 0.0) {
+        return 0.0
+    }
+    stickout_mm / diameter_mm
+}
+
+/// Evaluates chatter/stability risk from stickout `L / D` ratio and substrate stiffness.
+pub fn assess_ld_stability(
+    stickout_mm: f64,
+    diameter_mm: f64,
+    substrate: d2cnc_milling_math.cutting_data.ToolSubstrate,
+) -> ChatterRisk {
+    let ld = stickout_ld_ratio(stickout_mm, diameter_mm)
+    let is_stiff = substrate == .Carbide || substrate == .Indexable
+    if is_stiff {
+        if ld <= 4.0 {
+            .Stable
+        } else if ld <= 6.0 {
+            .Caution
+        } else if ld <= 8.0 {
+            .HighRisk
+        } else {
+            .Critical
+        }
+    } else {
+        if ld <= 3.0 {
+            .Stable
+        } else if ld <= 4.5 {
+            .Caution
+        } else if ld <= 6.0 {
+            .HighRisk
+        } else {
+            .Critical
+        }
+    }
+}
+
+/// Recommended feed/engagement derating multiplier to suppress chatter at high `L / D`.
+pub fn stability_feed_derating(
+    stickout_mm: f64,
+    diameter_mm: f64,
+    substrate: d2cnc_milling_math.cutting_data.ToolSubstrate,
+) -> f64 {
+    match assess_ld_stability(stickout_mm, diameter_mm, substrate) {
+        .Stable => 1.0
+        .Caution => 0.8
+        .HighRisk => 0.6
+        .Critical => 0.4
+    }
+}
+
+/// Returns true if the cutter passes both deflection and non-critical chatter/L/D guards.
+pub fn chatter_guard_ok(
+    stickout_mm: f64,
+    diameter_mm: f64,
+    deflection_mm: f64,
+    limit_mm: f64,
+    substrate: d2cnc_milling_math.cutting_data.ToolSubstrate,
+) -> bool {
+    if deflection_mm > limit_mm + 1e-9 {
+        return false
+    }
+    assess_ld_stability(stickout_mm, diameter_mm, substrate) != .Critical
+}
+
+/// Effective flute length of a cutter (falls back to recorded reach when flute length is absent).
+pub fn tool_flute_mm(tool: d2cnc_milling_math.cutting_data.ToolSpec) -> f64 {
+    if tool.flute_mm > 0.0 {
+        tool.flute_mm
+    } else if tool.reach_mm > 0.0 {
+        tool.reach_mm
+    } else {
+        0.0
+    }
+}
+
+/// Effective tip reach below the holder (falls back to flute length when reach is absent).
+pub fn tool_reach_mm(tool: d2cnc_milling_math.cutting_data.ToolSpec) -> f64 {
+    if tool.reach_mm > 0.0 {
+        tool.reach_mm
+    } else {
+        tool_flute_mm(tool)
+    }
+}
+
+/// Deepest vertical wall a cutter can machine, accounting for neck relief or reduced shank.
+pub fn wall_reach_mm(tool: d2cnc_milling_math.cutting_data.ToolSpec) -> f64 {
+    if d2cnc_milling_math.cutting_data.is_insert_category(tool.category) {
+        return tool_reach_mm(tool)
+    }
+    let reach_val = tool_reach_mm(tool)
+    let length = std.f64.min(tool_flute_mm(tool), reach_val)
+    let diam = tool.diameter_mm
+    if diam > 0.0 && reach_val > length + 1e-6 {
+        let narrow = diam - NECK_RELIEF_MM + 1e-9
+        if tool.neck_diameter_mm > 0.0 && tool.neck_length_mm > 0.0 && tool.neck_diameter_mm <= narrow {
+            length = std.f64.max(length, std.f64.min(tool.neck_length_mm, reach_val))
+            if tool.neck_length_mm < reach_val - 1e-6 {
+                return length
+            }
+        }
+        if tool.shank_diameter_mm > 0.0 && tool.shank_diameter_mm <= narrow {
+            length = std.f64.max(length, reach_val)
+        }
+    }
+    length
+}
+
+/// Deepest hole wall a cutter can clear when its own flutes/relieved neck enter the bore.
+pub fn hole_reach_mm(tool: d2cnc_milling_math.cutting_data.ToolSpec) -> f64 {
+    if d2cnc_milling_math.cutting_data.is_insert_category(tool.category) {
+        return tool_reach_mm(tool)
+    }
+    let diam = tool.diameter_mm
+    let projection = if tool.stickout_mm > 0.0 { tool.stickout_mm } else { tool_reach_mm(tool) }
+    let flute_len = tool_flute_mm(tool)
+    let proj_cap = if projection > 0.0 { projection } else { std.f64.INFINITY }
+    let length = std.f64.min(flute_len, proj_cap)
+    let narrow = diam - NECK_RELIEF_MM + 1e-9
+    if tool.neck_diameter_mm > 0.0 && tool.neck_length_mm > 0.0 && tool.neck_diameter_mm <= narrow {
+        let cap = if projection > 0.0 { projection } else { tool.neck_length_mm }
+        length = std.f64.max(length, std.f64.min(tool.neck_length_mm, cap))
+        if tool.neck_length_mm < projection - 1e-6 {
+            return length
+        }
+    }
+    if tool.shank_diameter_mm > 0.0 && tool.shank_diameter_mm <= narrow {
+        length = std.f64.max(length, projection)
+    }
+    length
+}
+
+/// Returns true if an end mill can flatten the bottom of a drilled hole of given diameter and depth.
+pub fn hole_floor_fits(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    hole_diameter_mm: f64,
+    depth_mm: f64,
+) -> bool {
+    if !(tool.diameter_mm > 0.0) || tool.diameter_mm > hole_diameter_mm + 1e-6 {
+        return false
+    }
+    if depth_mm <= 0.0 {
+        return true
+    }
+    hole_reach_mm(tool) + FIT_TOLERANCE_MM >= depth_mm
+}
+
+/// Largest cutter diameter allowed for a pocket (`0.8 * narrow`) or slot (`1.0 * narrow`).
+pub fn pocket_width_limit(narrow_mm: f64, is_slot: bool) -> f64 {
+    if narrow_mm <= 0.0 {
+        return 0.0
+    }
+    if is_slot { narrow_mm } else { POCKET_WIDTH_RATIO * narrow_mm }
+}
+
+/// Checks whether a cutter fits a wall height, floor reach depth, and optional width limit.
+pub fn end_mill_fits(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    wall_mm: f64,
+    depth_mm: f64,
+    max_width_mm: f64,
+) -> bool {
+    let diam = tool.diameter_mm
+    if !(diam > 0.0) {
+        return false
+    }
+    if max_width_mm > 0.0 && diam > max_width_mm + 1e-6 {
+        return false
+    }
+    if wall_mm > 0.0 && wall_reach_mm(tool) + FIT_TOLERANCE_MM < wall_mm {
+        return false
+    }
+    let deepest = std.f64.max(if depth_mm > 0.0 { depth_mm } else { 0.0 }, wall_mm)
+    deepest <= 0.0 || tool_reach_mm(tool) + FIT_TOLERANCE_MM >= deepest
+}
+
+/// Checks whether a cutter fits a pocket/slot (including exact-diameter keyway allowance `wall <= D`).
+pub fn pocket_fits(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    narrow_mm: f64,
+    wall_mm: f64,
+    max_tool_mm: f64,
+    is_slot: bool,
+    depth_mm: f64,
+) -> bool {
+    let width = pocket_width_limit(narrow_mm, is_slot)
+    if max_tool_mm > 0.0 {
+        width = if width > 0.0 { std.f64.min(width, max_tool_mm) } else { max_tool_mm }
+    }
+    if end_mill_fits(tool, wall_mm, depth_mm, width) {
+        return true
+    }
+    let diam = tool.diameter_mm
+    if !(diam > 0.0) || !(narrow_mm > 0.0) {
+        return false
+    }
+    (diam - narrow_mm).abs() <= FIT_TOLERANCE_MM
+        && wall_mm <= diam + 1e-6
+        && (max_tool_mm <= 0.0 || diam <= max_tool_mm + 1e-6)
+        && end_mill_fits(tool, wall_mm, depth_mm, 0.0)
+}
+
+/// Depth milled from each side for an open-ended wall when no single cutter reaches full depth.
+pub fn two_sided_depth_mm(
+    depth_mm: f64,
+    cutters: [d2cnc_milling_math.cutting_data.ToolSpec],
+    width_mm: f64,
+    overlap_mm: f64,
+) -> f64 {
+    let has_mill = false
+    for c in cutters {
+        if c.category == .EndMill {
+            has_mill = true
+            if end_mill_fits(c, depth_mm, 0.0, width_mm) {
+                return depth_mm
+            }
+        }
+    }
+    if !has_mill {
+        return depth_mm
+    }
+    let half = depth_mm * 0.5 + overlap_mm
+    for c in cutters {
+        if c.category == .EndMill && end_mill_fits(c, half, 0.0, width_mm) {
+            return half
+        }
+    }
+    depth_mm
+}
+
+/// Index of the stiffest cutter (lowest `deflection / limit` ratio).
+pub fn stiffest_index(deflections: [f64], limits: [f64]) -> Option<u64> {
+    let n = deflections.len()
+    if n == 0 || limits.len() != n {
+        return .None
+    }
+    let best_i: u64 = 0
+    let best_r = std.f64.INFINITY
+    for i in 0..n {
+        let lim = if limits[i] > 0.0 { limits[i] } else { 1.0 }
+        let ratio = deflections[i] / lim
+        if ratio < best_r {
+            best_r = ratio
+            best_i = i
+        }
+    }
+    .Some(best_i)
+}
+
+priv fn relief_work(
+    diam: f64,
+    rpm: f64,
+    feed: f64,
+    passes: u32,
+    pockets: i64,
+    area_mm2: f64,
+    ring_mm: f64,
+    position_s: f64,
+) -> ReliefPassResult {
+    let a = std.f64.max(area_mm2, 0.0)
+    let r = std.f64.max(ring_mm, 0.0)
+    let rows = std.f64.max(a - r * diam, 0.0) / (MAX_RADIAL_STEP_RATIO * diam)
+    let path = (r + rows) * passes.to_f64()
+    let cut_s = path / feed * 60.0
+    let total_s = cut_s + pockets.to_f64() * passes.to_f64() * position_s
+    ReliefPassResult {
+        cutter_mm: diam,
+        rpm,
+        feed_mm_min: feed,
+        passes,
+        area_mm2: a,
+        path_mm: path,
+        cutting_seconds: cut_s,
+        seconds: total_s,
+    }
+}
+
+priv fn clone_pass_vec(src: [ReliefPassResult]) -> Vec<ReliefPassResult> {
+    let out: Vec<ReliefPassResult> = Vec.with_capacity(src.len())
+    for item in src {
+        out.push(ReliefPassResult {
+            cutter_mm: item.cutter_mm,
+            rpm: item.rpm,
+            feed_mm_min: item.feed_mm_min,
+            passes: item.passes,
+            area_mm2: item.area_mm2,
+            path_mm: item.path_mm,
+            cutting_seconds: item.cutting_seconds,
+            seconds: item.seconds,
+        })
+    }
+    out
+}
+
+/// Times the roughing and finishing pass chain of a designer relief using dynamic programming.
+pub fn relief_milling_time(
+    finish_mm: f64,
+    depth_mm: f64,
+    vc_m_min: f64,
+    fpt_ratio: f64,
+    max_rpm: f64,
+    tool_change_s: f64,
+    position_s: f64,
+    tools: [ReliefTool],
+    fixed_chain: bool,
+) -> Option<ReliefTimingResult> {
+    if !(finish_mm > 0.0 && depth_mm > 0.0 && vc_m_min > 0.0 && fpt_ratio > 0.0) {
+        return .None
+    }
+    let tc = std.f64.max(tool_change_s, 0.0)
+    let pos = std.f64.max(position_s, 0.0)
+
+    let usable: Vec<ReliefTool> = []
+    for t in tools {
+        if t.cutter_mm >= finish_mm - 1e-6 && t.flutes > 0u32 {
+            usable.push(t)
+        }
+    }
+    if usable.is_empty() {
+        return .None
+    }
+    // Sort descending by cutter diameter.
+    let nu = usable.len()
+    for i in 1..nu {
+        let key = usable[i]
+        let j = i
+        while j > 0 && usable[j - 1].cutter_mm < key.cutter_mm {
+            usable[j] = usable[j - 1]
+            j -= 1
+        }
+        usable[j] = key
+    }
+    if (usable[nu - 1].cutter_mm - finish_mm).abs() > 1e-6 {
+        return .None
+    }
+
+    let best_sec: Vec<f64> = Vec.with_capacity(nu)
+    let best_chain: Vec<Vec<ReliefPassResult>> = Vec.with_capacity(nu)
+
+    for idx in 0..nu {
+        let u = usable[idx]
+        let rpm = 1000.0 * vc_m_min / (std.f64.PI * u.cutter_mm)
+        if max_rpm > 0.0 {
+            rpm = std.f64.min(rpm, max_rpm)
+        }
+        let feed = fpt_ratio * u.cutter_mm * u.flutes.to_f64() * rpm
+        let passes = std.f64.max((depth_mm / (RELIEF_AXIAL_STEP_RATIO * u.cutter_mm) - 1e-9).ceil(), 1.0).to_u32()
+
+        let has_cand = false
+        let cand_sec = std.f64.INFINITY
+        let cand_chain: Vec<ReliefPassResult> = []
+
+        if !fixed_chain || idx == 0 {
+            let alone = relief_work(u.cutter_mm, rpm, feed, passes, u.pockets, u.area_mm2, u.ring_mm, pos)
+            cand_sec = alone.seconds
+            cand_chain = [alone]
+            has_cand = true
+        }
+
+        let start: u64 = if fixed_chain && idx > 0 { idx - 1 } else { 0 }
+        for prev in start..idx {
+            let pu = usable[prev]
+            let rest = relief_work(
+                u.cutter_mm, rpm, feed, passes, u.pockets,
+                u.area_mm2 - pu.area_mm2,
+                u.ring_mm - pu.ring_mm,
+                pos,
+            )
+            let total = best_sec[prev] + tc + rest.seconds
+            if !has_cand || total < cand_sec {
+                let next_chain = clone_pass_vec(best_chain[prev].view_of())
+                next_chain.push(rest)
+                cand_sec = total
+                cand_chain = next_chain
+                has_cand = true
+            }
+        }
+        best_sec.push(cand_sec)
+        best_chain.push(cand_chain)
+    }
+
+    let final_idx = nu - 1
+    let total_s = best_sec[final_idx]
+    let chain = clone_pass_vec(best_chain[final_idx].view_of())
+    let cut_sum = 0.0
+    let path_sum = 0.0
+    for p in chain {
+        cut_sum += p.cutting_seconds
+        path_sum += p.path_mm
+    }
+    let last = chain[chain.len() - 1]
+    .Some(ReliefTimingResult {
+        seconds: total_s,
+        cutting_seconds: cut_sum,
+        rpm: last.rpm,
+        feed_mm_min: last.feed_mm_min,
+        passes: last.passes,
+        path_mm: path_sum,
+        tool_changes: chain.len() - 1,
+        tools: chain,
+    })
+}

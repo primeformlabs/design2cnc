@@ -1,0 +1,580 @@
+/// Pure unit tests for `d2cnc_brep_core.build`:
+/// analytic primitives (`make_box`, `make_cylinder`, `make_cone`, `make_sphere`),
+/// `make_planar_face`, `make_prism` (with circular through-hole and `-Z` L-block),
+/// `make_revol` (stepped shaft, hollow flanged ring, toroidal groove, partial wedge, axis-crossing),
+/// and `sew_faces` (6 planar faces -> closed manifold cube).
+namespace d2cnc_brep_core.build_tests
+
+priv fn approx_rel(got: f64, want: f64, rel_tol: f64) -> bool {
+    let scale = std.f64.max(1.0, want.abs())
+    (got - want).abs() <= rel_tol * scale
+}
+
+priv fn validate_closed_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            assert v.max_trim_gap_mm < 1e-7
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn assert_pos_vol(brep: d2cnc_brep_core.validate.ValidatedBrep) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(sign) = d2cnc_brep_core.measure.check_volume_sign(brep, mut fuel) else {
+        assert false
+        return
+    }
+    assert sign is .Positive
+}
+
+priv fn assert_err_unchecked(
+    move res: Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError>,
+) {
+    match move res {
+        .Ok(raw) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+            assert false
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn assert_err_degen(
+    move res: Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError>,
+) {
+    match move res {
+        .Ok(raw) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+            assert false
+        }
+        .Err(.DegenerateGeometry(_)) => {}
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+priv fn rotated_frame() -> d2cnc_brep_core.geom.Frame3 {
+    let origin = d2cnc_brep_core.geom.Pt3.new(12.5, -7.25, 31.0)
+    let z = d2cnc_brep_core.geom.Vec3.new(1.0, 2.0, 2.0)
+    let x_hint = d2cnc_brep_core.geom.Vec3.new(2.0, -1.0, 0.0)
+    match d2cnc_brep_core.geom.Frame3.from_origin_z_x(origin, z, x_hint) {
+        .Ok(f) => f
+        .Err(_) => {
+            assert false
+            d2cnc_brep_core.geom.Frame3.world()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic Primitives
+// ---------------------------------------------------------------------------
+
+test "make_box in rotated/translated frame matches exact volume and area" {
+    let f = rotated_frame()
+    let dx = 15.0
+    let dy = 22.0
+    let dz = 9.0
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(f, dx, dy, dz) else {
+        assert false
+        return
+    }
+    let brep = validate_closed_full(move raw)
+    assert brep.snap.vertex_count() == 8
+    assert brep.snap.edge_count() == 12
+    assert brep.snap.face_count() == 6
+    assert_pos_vol(brep)
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-10) else {
+        assert false
+        return
+    }
+    let want_v = dx * dy * dz
+    let want_a = 2.0 * (dx * dy + dy * dz + dz * dx)
+    assert approx_rel(mp.volume_mm3, want_v, 1e-9)
+    assert approx_rel(mp.area_mm2, want_a, 1e-9)
+
+    // Invalid dimension negative control
+    assert_err_unchecked(d2cnc_brep_core.build.make_box(f, 0.0, 5.0, 5.0))
+    assert_err_unchecked(d2cnc_brep_core.build.make_box(f, 5.0, -1.0, 5.0))
+}
+
+test "make_cylinder full 2*pi and 90-degree wedge" {
+    let r = 10.0
+    let h = 25.0
+    let f = rotated_frame()
+
+    let .Ok(raw_full) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return
+    }
+    let cyl_full = validate_closed_full(move raw_full)
+    assert_pos_vol(cyl_full)
+    let .Ok(mp_f) = d2cnc_brep_core.measure.compute_mass_properties(cyl_full, 1e-10) else {
+        assert false
+        return
+    }
+    let want_v = std.f64.PI * r * r * h
+    let want_a = std.f64.TAU * r * h + 2.0 * std.f64.PI * r * r
+    assert approx_rel(mp_f.volume_mm3, want_v, 1e-9)
+    assert approx_rel(mp_f.area_mm2, want_a, 1e-9)
+
+    let .Ok(raw_q) = d2cnc_brep_core.build.make_cylinder(f, r, h, 0.5 * std.f64.PI) else {
+        assert false
+        return
+    }
+    let cyl_q = validate_closed_full(move raw_q)
+    assert_pos_vol(cyl_q)
+    let .Ok(mp_q) = d2cnc_brep_core.measure.compute_mass_properties(cyl_q, 1e-10) else {
+        assert false
+        return
+    }
+    let want_vq = 0.25 * want_v
+    let want_aq = 0.25 * want_a + 2.0 * r * h
+    assert approx_rel(mp_q.volume_mm3, want_vq, 1e-9)
+    assert approx_rel(mp_q.area_mm2, want_aq, 1e-9)
+}
+
+test "make_cone frustum, pointed apex cone, and 180-degree half-cone wedge" {
+    let f = d2cnc_brep_core.geom.Frame3.world()
+
+    // Full frustum: R1=12, R2=5, H=18
+    let r1 = 12.0
+    let r2 = 5.0
+    let h = 18.0
+    let .Ok(raw_fr) = d2cnc_brep_core.build.make_cone(f, r1, r2, h, std.f64.TAU) else {
+        assert false
+        return
+    }
+    let fr = validate_closed_full(move raw_fr)
+    assert_pos_vol(fr)
+    let .Ok(mp_fr) = d2cnc_brep_core.measure.compute_mass_properties(fr, 1e-10) else {
+        assert false
+        return
+    }
+    let slant = std.f64.hypot(r1 - r2, h)
+    let want_v_fr = (std.f64.PI * h / 3.0) * (r1 * r1 + r1 * r2 + r2 * r2)
+    let want_a_fr = std.f64.PI * (r1 * r1 + r2 * r2 + (r1 + r2) * slant)
+    assert approx_rel(mp_fr.volume_mm3, want_v_fr, 1e-9)
+    assert approx_rel(mp_fr.area_mm2, want_a_fr, 1e-9)
+
+    // Full pointed apex cone: R1=10, R2=0, H=15
+    let rc = 10.0
+    let hc = 15.0
+    let .Ok(raw_ap) = d2cnc_brep_core.build.make_cone(f, rc, 0.0, hc, std.f64.TAU) else {
+        assert false
+        return
+    }
+    let ap = validate_closed_full(move raw_ap)
+    assert_pos_vol(ap)
+    let .Ok(mp_ap) = d2cnc_brep_core.measure.compute_mass_properties(ap, 1e-10) else {
+        assert false
+        return
+    }
+    let want_v_ap = (std.f64.PI / 3.0) * rc * rc * hc
+    let want_a_ap = std.f64.PI * rc * (rc + std.f64.hypot(rc, hc))
+    assert approx_rel(mp_ap.volume_mm3, want_v_ap, 1e-9)
+    assert approx_rel(mp_ap.area_mm2, want_a_ap, 1e-9)
+
+    // 180-degree half-cone wedge (also tests angle split > ANGLE_SPLIT_MAX)
+    let .Ok(raw_hw) = d2cnc_brep_core.build.make_cone(f, rc, 0.0, hc, std.f64.PI) else {
+        assert false
+        return
+    }
+    let hw = validate_closed_full(move raw_hw)
+    assert_pos_vol(hw)
+    let .Ok(mp_hw) = d2cnc_brep_core.measure.compute_mass_properties(hw, 1e-10) else {
+        assert false
+        return
+    }
+    assert approx_rel(mp_hw.volume_mm3, 0.5 * want_v_ap, 1e-9)
+    assert approx_rel(mp_hw.area_mm2, 0.5 * want_a_ap + rc * hc, 1e-9)
+
+    // Negative controls
+    assert_err_unchecked(d2cnc_brep_core.build.make_cone(f, 0.0, 0.0, 10.0, std.f64.TAU))
+    assert_err_unchecked(d2cnc_brep_core.build.make_cone(f, -1.0, 5.0, 10.0, std.f64.TAU))
+    assert_err_unchecked(d2cnc_brep_core.build.make_cone(f, 5.0, 3.0, 0.0, std.f64.TAU))
+}
+
+test "make_sphere matches exact volume and surface area" {
+    let r = 8.0
+    let f = rotated_frame()
+    let .Ok(raw) = d2cnc_brep_core.build.make_sphere(f, r) else {
+        assert false
+        return
+    }
+    let sph = validate_closed_full(move raw)
+    assert_pos_vol(sph)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(sph, 1e-10) else {
+        assert false
+        return
+    }
+    let want_v = (4.0 / 3.0) * std.f64.PI * r * r * r
+    let want_a = 4.0 * std.f64.PI * r * r
+    assert approx_rel(mp.volume_mm3, want_v, 1e-9)
+    assert approx_rel(mp.area_mm2, want_a, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// Planar Prism with Hole & Non-Convex -Z L-Block
+// ---------------------------------------------------------------------------
+
+test "make_prism 100x60x20 plate with D20 circular through-hole" {
+    let plane = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 100.0, 60.0) else {
+        assert false
+        return
+    }
+    let .Ok(hole) = d2cnc_brep_core.build.ProfileWire2.circle(
+        d2cnc_brep_core.geom.Pt2.new(50.0, 30.0),
+        10.0,
+    ) else {
+        assert false
+        return
+    }
+    let holes: Vec<d2cnc_brep_core.build.ProfileWire2> = []
+    holes.push(hole)
+
+    let .Ok(raw) = d2cnc_brep_core.build.make_prism(
+        plane,
+        outer,
+        holes,
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 20.0),
+    ) else {
+        assert false
+        return
+    }
+    let plate = validate_closed_full(move raw)
+    assert_pos_vol(plate)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(plate, 1e-10) else {
+        assert false
+        return
+    }
+    let want_v = (6000.0 - 100.0 * std.f64.PI) * 20.0
+    let want_a = 2.0 * (6000.0 - 100.0 * std.f64.PI) + 2.0 * (100.0 + 60.0) * 20.0 + std.f64.TAU * 10.0 * 20.0
+    assert approx_rel(mp.volume_mm3, want_v, 1e-8)
+    assert approx_rel(mp.area_mm2, want_a, 1e-8)
+
+    // In-plane extrusion must be rejected
+    let no_holes: Vec<d2cnc_brep_core.build.ProfileWire2> = []
+    assert_err_unchecked(d2cnc_brep_core.build.make_prism(
+        plane,
+        outer,
+        no_holes,
+        d2cnc_brep_core.geom.Vec3.new(10.0, 0.0, 0.0),
+    ))
+}
+
+test "make_prism non-convex L-block extruded along -Z" {
+    let plane = d2cnc_brep_core.geom.Frame3.world()
+    let pts: [d2cnc_brep_core.geom.Pt2; 6] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(30.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(30.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 25.0),
+    ]
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.from_polygon(pts) else {
+        assert false
+        return
+    }
+    let holes: Vec<d2cnc_brep_core.build.ProfileWire2> = []
+    let .Ok(raw) = d2cnc_brep_core.build.make_prism(
+        plane,
+        outer,
+        holes,
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -12.0),
+    ) else {
+        assert false
+        return
+    }
+    let blk = validate_closed_full(move raw)
+    assert_pos_vol(blk)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(blk, 1e-10) else {
+        assert false
+        return
+    }
+    // Area = 30*10 + 10*15 = 450, Volume = 450 * 12 = 5400, Perimeter = 30+10+20+15+10+25 = 110
+    assert approx_rel(mp.volume_mm3, 5400.0, 1e-9)
+    assert approx_rel(mp.area_mm2, 2.0 * 450.0 + 110.0 * 12.0, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// Axisymmetric Revolves
+// ---------------------------------------------------------------------------
+
+test "make_revol stepped lathe shaft (D20x25 + D14x20 -> V=3480*pi, A=980*pi)" {
+    // R1=10 x 25mm + R2=7 x 20mm
+    // V = pi * (100*25 + 49*20) = 3480 * pi
+    // A = pi * 100 + 2*pi*10*25 + pi*(100 - 49) + 2*pi*7*20 + pi*49 = 980 * pi
+    let pts: [d2cnc_brep_core.geom.Pt2; 6] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 45.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 45.0),
+    ]
+    let .Ok(prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(pts) else {
+        assert false
+        return
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        prof,
+        std.f64.TAU,
+    ) else {
+        assert false
+        return
+    }
+    let shaft = validate_closed_full(move raw)
+    assert_pos_vol(shaft)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(shaft, 1e-10) else {
+        assert false
+        return
+    }
+    assert approx_rel(mp.volume_mm3, 3480.0 * std.f64.PI, 1e-9)
+    assert approx_rel(mp.area_mm2, 980.0 * std.f64.PI, 1e-9)
+}
+
+test "make_revol hollow flanged bearing ring with conical chamfer" {
+    // r_in = 8, r_out = 20, h = 15, outer chamfer from (20, 11) to (16, 15).
+    // V = pi*(20^2 - 8^2)*11 + (pi*4/3)*(20^2 + 20*16 + 16^2) - pi*8^2*4
+    let pts: [d2cnc_brep_core.geom.Pt2; 5] = [
+        d2cnc_brep_core.geom.Pt2.new(8.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 11.0),
+        d2cnc_brep_core.geom.Pt2.new(16.0, 15.0),
+        d2cnc_brep_core.geom.Pt2.new(8.0, 15.0),
+    ]
+    let .Ok(prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(pts) else {
+        assert false
+        return
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        prof,
+        std.f64.TAU,
+    ) else {
+        assert false
+        return
+    }
+    let ring = validate_closed_full(move raw)
+    assert_pos_vol(ring)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(ring, 1e-10) else {
+        assert false
+        return
+    }
+    let want_v = std.f64.PI * (400.0 - 64.0) * 11.0
+        + (std.f64.PI * 4.0 / 3.0) * (400.0 + 320.0 + 256.0)
+        - std.f64.PI * 64.0 * 4.0
+    assert approx_rel(mp.volume_mm3, want_v, 1e-9)
+}
+
+test "make_revol shaft with semicircular toroidal O-ring groove" {
+    // Cylinder R=15, H=20 with semicircular groove of radius r_g=3 centered at (15, 10).
+    // By Pappus's theorem, centroid of semicircle lies at r_c = R - 4*r_g/(3*pi).
+    // Groove volume = (0.5 * pi * r_g^2) * (2*pi * r_c) = pi^2 * r_g^2 * R - (4/3)*pi*r_g^3.
+    let r_cyl = 15.0
+    let h = 20.0
+    let r_g = 3.0
+    let segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = []
+    segs.push(.LineSeg2 {
+        p0: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        p1: d2cnc_brep_core.geom.Pt2.new(r_cyl, 0.0),
+    })
+    segs.push(.LineSeg2 {
+        p0: d2cnc_brep_core.geom.Pt2.new(r_cyl, 0.0),
+        p1: d2cnc_brep_core.geom.Pt2.new(r_cyl, 10.0 - r_g),
+    })
+    // CW semicircle carving inward from (15, 7) through (12, 10) to (15, 13)
+    segs.push(.ArcSeg2 {
+        center: d2cnc_brep_core.geom.Pt2.new(r_cyl, 10.0),
+        radius: r_g,
+        a0: 1.5 * std.f64.PI,
+        a1: 0.5 * std.f64.PI,
+    })
+    segs.push(.LineSeg2 {
+        p0: d2cnc_brep_core.geom.Pt2.new(r_cyl, 10.0 + r_g),
+        p1: d2cnc_brep_core.geom.Pt2.new(r_cyl, h),
+    })
+    segs.push(.LineSeg2 {
+        p0: d2cnc_brep_core.geom.Pt2.new(r_cyl, h),
+        p1: d2cnc_brep_core.geom.Pt2.new(0.0, h),
+    })
+    segs.push(.LineSeg2 {
+        p0: d2cnc_brep_core.geom.Pt2.new(0.0, h),
+        p1: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+    })
+    let prof = d2cnc_brep_core.build.ProfileWire2 { segments: segs, closed: true }
+    let .Ok(raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        prof,
+        std.f64.TAU,
+    ) else {
+        assert false
+        return
+    }
+    let grooved = validate_closed_full(move raw)
+    assert_pos_vol(grooved)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(grooved, 1e-10) else {
+        assert false
+        return
+    }
+    let groove_v = std.f64.PI * std.f64.PI * r_g * r_g * r_cyl
+        - (4.0 / 3.0) * std.f64.PI * r_g * r_g * r_g
+    let want_v = std.f64.PI * r_cyl * r_cyl * h - groove_v
+    assert approx_rel(mp.volume_mm3, want_v, 1e-8)
+}
+
+test "make_revol partial 180-degree bracket and axis-crossing negative control" {
+    let pts: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 12.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 12.0),
+    ]
+    let .Ok(prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(pts) else {
+        assert false
+        return
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        prof,
+        std.f64.PI,
+    ) else {
+        assert false
+        return
+    }
+    let half_ring = validate_closed_full(move raw)
+    assert_pos_vol(half_ring)
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(half_ring, 1e-6) else {
+        assert false
+        return
+    }
+    let want_v = 0.5 * std.f64.PI * (400.0 - 100.0) * 12.0
+    assert approx_rel(mp.volume_mm3, want_v, 1e-6)
+
+    // Negative control: profile crossing r < 0
+    let bad_pts: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(-2.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(-2.0, 5.0),
+    ]
+    let .Ok(bad_prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(bad_pts) else {
+        assert false
+        return
+    }
+    let bad_res = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        bad_prof,
+        std.f64.TAU,
+    )
+    assert_err_degen(move bad_res)
+}
+
+// ---------------------------------------------------------------------------
+// Face Sewing (6 Planar Faces -> Closed Manifold 10x10x10 Cube)
+// ---------------------------------------------------------------------------
+
+test "sew_faces stitches 6 separate planar faces into closed manifold 10x10x10 cube" {
+    let s = 10.0
+    let .Ok(sq) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, s, s) else {
+        assert false
+        return
+    }
+    let frames: [d2cnc_brep_core.geom.Frame3; 6] = [
+        // Bottom (-Z)
+        d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.new(0.0, s, 0.0),
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+        },
+        // Top (+Z)
+        d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, s),
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        },
+        // Front (-Y)
+        d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+        },
+        // Back (+Y)
+        d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.new(s, s, 0.0),
+            x_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        },
+        // Left (-X)
+        d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.new(0.0, s, 0.0),
+            x_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        },
+        // Right (+X)
+        d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.new(s, 0.0, 0.0),
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        },
+    ]
+
+    let parts: Vec<d2cnc_brep_core.topo.BrepSnapshot> = []
+    for i in 0..6u64 {
+        let no_holes: Vec<d2cnc_brep_core.build.ProfileWire2> = []
+        let .Ok(face_raw) = d2cnc_brep_core.build.make_planar_face(frames[i], sq, no_holes) else {
+            assert false
+            return
+        }
+        parts.push(d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move face_raw))
+    }
+
+    let .Ok(sewn_raw) = d2cnc_brep_core.build.sew_faces(parts, 1e-6) else {
+        assert false
+        return
+    }
+    let cube = validate_closed_full(move sewn_raw)
+    assert cube.snap.vertex_count() == 8
+    assert cube.snap.edge_count() == 12
+    assert cube.snap.face_count() == 6
+    assert_pos_vol(cube)
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(cube, 1e-10) else {
+        assert false
+        return
+    }
+    assert approx_rel(mp.volume_mm3, 1000.0, 1e-9)
+    assert approx_rel(mp.area_mm2, 600.0, 1e-9)
+}

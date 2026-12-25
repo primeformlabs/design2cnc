@@ -1,0 +1,468 @@
+/// Unit and real-STEP integration tests for `d2cnc_mfg_model`.
+namespace d2cnc_mfg_model.mfg_model_tests
+
+priv fn approx(got: f64, want: f64, tol: f64) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn validate_closed(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn make_box_at(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(f, dx, dy, dz) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn make_cyl_z(cx: f64, cy: f64, z0: f64, r: f64, h: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(cx, cy, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn make_cyl_axis(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    r: f64,
+    h: f64,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let .Ok(f) = d2cnc_brep_core.geom.Frame3.from_origin_z(origin, dir) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_cylinder(f, r, h, std.f64.TAU) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn bool_op(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+    op: d2cnc_brep_core.boolean3d.BooleanOp,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.boolean_3d(a, b, op, mut fuel) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+priv fn read_step_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            if path.starts_with("../") {
+                std.sys.Fs.read_text(path[3..path.len()].clone())?
+            } else {
+                std.sys.Fs.read_text(path)?
+            }
+        }
+        _ => ?
+    }
+}
+
+priv fn load_first_step_model(path: str) -> Option<d2cnc_mfg_model.model.MfgPartModel> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = read_step_text(path)?
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((bodies, _, _)) = d2cnc_step_core.step_brep.import_step_bodies(text, mut fuel) else {
+        assert false
+        return .None
+    }
+    assert !bodies.is_empty()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(bodies[0].brep, mut fuel) else {
+        assert false
+        return .None
+    }
+    .Some(model)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Test 1: 100x60x20 block with 6 Ø6 through-holes in 2x3 linear grid
+// ---------------------------------------------------------------------------
+
+test "test1_six_through_holes_linear_grid_30x32" {
+    let part = make_box_at(0.0, 0.0, 0.0, 100.0, 60.0, 20.0)
+    let xs: [f64; 3] = [18.0, 50.0, 82.0]
+    let ys: [f64; 2] = [15.0, 45.0]
+    for xi in 0..3 {
+        for yi in 0..2 {
+            let drill = make_cyl_z(xs[xi], ys[yi], -2.0, 3.0, 24.0)
+            part = bool_op(part, drill, .Cut)
+        }
+    }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false
+        return
+    }
+    assert !model.has_mesh
+    assert model.holes.len() == 6
+    for h in model.holes {
+        assert h.kind == .Through
+        assert approx(h.diameter_mm, 6.0, 0.05)
+        assert approx(h.depth_mm, 20.0, 0.1)
+    }
+
+    let found_grid = false
+    for pat in model.hole_patterns {
+        if pat is .LinearGrid { rows, cols, pitch_x_mm, pitch_y_mm, hole_ids } {
+            assert rows * cols == 6u32
+            assert hole_ids.len() == 6
+            let p_lo = std.f64.min(pitch_x_mm, pitch_y_mm)
+            let p_hi = std.f64.max(pitch_x_mm, pitch_y_mm)
+            assert approx(p_lo, 30.0, 0.2)
+            assert approx(p_hi, 32.0, 0.2)
+            found_grid = true
+        }
+    }
+    assert found_grid
+    assert model.tier0.symmetry.has_mirror_symmetry
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Test 2: Stepped turned shaft with coaxial bore & cross-drilled Ø6 hole
+// ---------------------------------------------------------------------------
+
+test "test2_stepped_turned_shaft_coaxial_bore_and_cross_hole" {
+    let s1 = make_cyl_z(0.0, 0.0, 0.0, 16.0, 40.0)
+    let s2 = make_cyl_z(0.0, 0.0, 38.0, 12.0, 44.0)
+    let s3 = make_cyl_z(0.0, 0.0, 80.0, 8.0, 30.0)
+    let shaft = bool_op(bool_op(s1, s2, .Fuse), s3, .Fuse)
+
+    let bore = make_cyl_z(0.0, 0.0, 65.0, 5.0, 47.0)
+    shaft = bool_op(shaft, bore, .Cut)
+
+    let xhole = make_cyl_axis(
+        d2cnc_brep_core.geom.Pt3.new(0.0, -20.0, 60.0),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        3.0,
+        40.0,
+    )
+    shaft = bool_op(shaft, xhole, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(shaft, mut fuel) else {
+        assert false
+        return
+    }
+    assert !model.has_mesh
+
+    let .Some(dom) = model.tier0.coaxial.dominant_axis() else {
+        assert false
+        return
+    }
+    assert dom.dir.z.abs() > 0.999
+    assert dom.coaxial_area_fraction > 0.50
+
+    let od_bands = model.tier0.coaxial.od_steps()
+    let id_bands = model.tier0.coaxial.id_bores()
+    assert od_bands.len() >= 3
+    assert id_bands.len() >= 1
+    assert approx(id_bands[0].radius_mm, 5.0, 0.05)
+
+    let found_xhole = false
+    for h in model.holes {
+        if h.axis_dir.y.abs() > 0.99 && approx(h.diameter_mm, 6.0, 0.1) {
+            found_xhole = true
+        }
+    }
+    assert found_xhole
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Test 3: 120x80x2.0 thin plate with 4 holes (lazy, no mesh)
+// ---------------------------------------------------------------------------
+
+test "test3_thin_sheet_plate_lazy_no_mesh" {
+    let plate = make_box_at(0.0, 0.0, 0.0, 120.0, 80.0, 2.0)
+    let pts: [[f64; 2]; 4] = [
+        [15.0, 15.0],
+        [105.0, 15.0],
+        [15.0, 65.0],
+        [105.0, 65.0],
+    ]
+    for i in 0..4 {
+        let r = if i < 2 { 3.25 } else { 2.5 }
+        let drill = make_cyl_z(pts[i][0], pts[i][1], -1.0, r, 4.0)
+        plate = bool_op(plate, drill, .Cut)
+    }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(plate, mut fuel) else {
+        assert false
+        return
+    }
+    assert !model.has_mesh
+    assert model.sheet.is_sheet_candidate
+    let .Some(t) = model.sheet.thickness_mm else {
+        assert false
+        return
+    }
+    assert approx(t, 2.0, 0.02)
+    assert model.holes.len() == 4
+    for h in model.holes {
+        assert h.kind == .Through
+        assert approx(h.depth_mm, 2.0, 0.05)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Test 4: Concentric R2/R4 90-degree bent sheet-metal bracket
+// ---------------------------------------------------------------------------
+
+test "test4_bent_sheet_bracket_r2_r4_90deg" {
+    // 2D L-bracket profile in (x, z) plane with exact R2 inner / R4 outer 90° bend at (4, 4).
+    let segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = [
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(4.0, 0.0), p1: d2cnc_brep_core.geom.Pt2.new(44.0, 0.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(44.0, 0.0), p1: d2cnc_brep_core.geom.Pt2.new(44.0, 2.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(44.0, 2.0), p1: d2cnc_brep_core.geom.Pt2.new(4.0, 2.0) },
+        .ArcSeg2 { center: d2cnc_brep_core.geom.Pt2.new(4.0, 4.0), radius: 2.0, a0: -std.f64.PI * 0.5, a1: -std.f64.PI },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(2.0, 4.0), p1: d2cnc_brep_core.geom.Pt2.new(2.0, 34.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(2.0, 34.0), p1: d2cnc_brep_core.geom.Pt2.new(0.0, 34.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(0.0, 34.0), p1: d2cnc_brep_core.geom.Pt2.new(0.0, 4.0) },
+        .ArcSeg2 { center: d2cnc_brep_core.geom.Pt2.new(4.0, 4.0), radius: 4.0, a0: -std.f64.PI, a1: -std.f64.PI * 0.5 },
+    ]
+    let wire = d2cnc_brep_core.build.ProfileWire2 { segments: segs, closed: true }
+    let .Ok(plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.neg(d2cnc_brep_core.geom.Vec3.unit_y()),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let .Ok(raw_bracket) = d2cnc_brep_core.build.make_prism(
+        plane,
+        wire,
+        [],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 50.0, 0.0),
+    ) else {
+        assert false
+        return
+    }
+    let bracket = validate_closed(move raw_bracket)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(bracket, mut fuel) else {
+        assert false
+        return
+    }
+    assert !model.has_mesh
+    assert model.sheet.is_sheet_candidate
+    let .Some(t) = model.sheet.thickness_mm else {
+        assert false
+        return
+    }
+    assert approx(t, 2.0, 0.05)
+    assert model.sheet.bends.len() >= 1
+    let bend = model.sheet.bends[0]
+    assert approx(bend.thickness_mm, 2.0, 0.05)
+    assert approx(bend.inner_radius_mm, 2.0, 0.05)
+    assert approx(bend.outer_radius_mm, 4.0, 0.05)
+    assert approx(bend.bend_angle_deg, 90.0, 1.5)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Test 5: Blind hole block (60x60x20 with Ø10 depth 12 blind hole)
+// ---------------------------------------------------------------------------
+
+test "test5_blind_hole_exact_depth_and_diameter" {
+    let block = make_box_at(0.0, 0.0, 0.0, 60.0, 60.0, 20.0)
+    let bore = make_cyl_z(30.0, 30.0, 8.0, 5.0, 14.0)
+    let part = bool_op(block, bore, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false
+        return
+    }
+    assert !model.has_mesh
+    assert model.holes.len() == 1
+    let h = model.holes[0]
+    assert h.kind == .Blind
+    assert approx(h.diameter_mm, 10.0, 0.05)
+    assert approx(h.depth_mm, 12.0, 0.1)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Test 6: Rectangular blind pocket + through-cutout
+// ---------------------------------------------------------------------------
+
+test "test6_pocket_and_through_cutout" {
+    // Construct a 12 mm plate with both a rectangular blind pocket (depth 4 mm) and
+    // a rectangular through-cutout by fusing a lower slab and upper windowed slab.
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 120.0, 100.0) else {
+        assert false
+        return
+    }
+    let .Ok(cutout) = d2cnc_brep_core.build.ProfileWire2.rectangle(70.0, 25.0, 30.0, 50.0) else {
+        assert false
+        return
+    }
+    let .Ok(pocket_loop) = d2cnc_brep_core.build.ProfileWire2.rectangle(15.0, 15.0, 35.0, 30.0) else {
+        assert false
+        return
+    }
+    let .Ok(raw_bot) = d2cnc_brep_core.build.make_prism(
+        d2cnc_brep_core.geom.Frame3.world(),
+        outer,
+        [cutout],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 8.0),
+    ) else {
+        assert false
+        return
+    }
+    let top_plane = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 8.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(outer2) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 120.0, 100.0) else {
+        assert false
+        return
+    }
+    let .Ok(cutout2) = d2cnc_brep_core.build.ProfileWire2.rectangle(70.0, 25.0, 30.0, 50.0) else {
+        assert false
+        return
+    }
+    let .Ok(raw_top) = d2cnc_brep_core.build.make_prism(
+        top_plane,
+        outer2,
+        [cutout2, pocket_loop],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 4.0),
+    ) else {
+        assert false
+        return
+    }
+    let bot = validate_closed(move raw_bot)
+    let top = validate_closed(move raw_top)
+    let plate = bool_op(bot, top, .Fuse)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(plate, mut fuel) else {
+        assert false
+        return
+    }
+    let blind_pockets: u32 = 0u32
+    let cutouts: u32 = 0u32
+    for p in model.pockets {
+        if p.is_through_cutout {
+            cutouts += 1u32
+        } else {
+            blind_pockets += 1u32
+        }
+    }
+    assert blind_pockets >= 1u32
+    assert cutouts >= 1u32
+}
+
+// ---------------------------------------------------------------------------
+// Real STEP Integration Tests (Native Disk)
+// ---------------------------------------------------------------------------
+
+test "step_integration_real_parts_mfg_model" {
+    provide { std.sys.SystemFs } {
+        // 1. Stepped shaft: >= 99% coaxial area, dominant Z axis.
+        let .Some(shaft) = load_first_step_model("../../examples/step/stepped_shaft_20_14.step")? else {
+            assert false
+            return
+        }
+        assert !shaft.has_mesh
+        let .Some(s_dom) = shaft.tier0.coaxial.dominant_axis() else {
+            assert false
+            return
+        }
+        assert s_dom.dir.z.abs() > 0.99
+        assert s_dom.coaxial_area_fraction >= 0.99
+        assert shaft.tier0.coaxial.od_steps().len() >= 2
+
+        // 2. Poppet valve: >= 99% coaxial area.
+        let .Some(valve) = load_first_step_model("../../examples/step/11_poppet_valve.step")? else {
+            assert false
+            return
+        }
+        assert !valve.has_mesh
+        assert valve.tier0.coaxial.coaxial_area_fraction >= 0.99
+
+        // 3. Flanged plain bearing: >= 99% coaxial area + ID bore.
+        let .Some(bearing) = load_first_step_model("../../examples/step/04_flanged_plain_bearing.step")? else {
+            assert false
+            return
+        }
+        assert !bearing.has_mesh
+        assert bearing.tier0.coaxial.coaxial_area_fraction >= 0.99
+        assert !bearing.tier0.coaxial.id_bores().is_empty()
+
+        // 4. Hard jaw pocket plate: detects pockets and holes.
+        let .Some(jaw) = load_first_step_model("../../examples/step/hard_jaw_pocket_plate.step")? else {
+            assert false
+            return
+        }
+        assert !jaw.has_mesh
+        assert !jaw.pockets.is_empty() || !jaw.holes.is_empty()
+
+        // 5. Turn-mill cross-drilled sleeve: dominant coaxial turning axis + non-coaxial features.
+        let .Some(sleeve) = load_first_step_model("../../examples/step/turnmill_cross_drilled_sleeve.step")? else {
+            assert false
+            return
+        }
+        assert !sleeve.has_mesh
+        assert sleeve.tier0.coaxial.dominant_axis().is_some()
+        assert !sleeve.tier0.coaxial.eccentric_face_ids.is_empty()
+
+        // 6. Eccentric input shaft: detects eccentric coaxial lobes + axial bore.
+        let .Some(input_s) = load_first_step_model("../../crates/d2cnc-classifier/testdata/eccentric_shaft/input_shaft.step")? else {
+            assert false
+            return
+        }
+        assert !input_s.has_mesh
+        assert input_s.tier0.coaxial.axes.len() >= 2
+        assert !input_s.tier0.coaxial.eccentric_face_ids.is_empty()
+    }
+}

@@ -1,0 +1,953 @@
+/// Pure deterministic ISO 10303-21 (Part-21) STEP AP203/AP214 exporter (`caps: []`).
+/// Only `ValidatedBrep` tokens can enter `ExportBody`, preventing unvalidated or non-manifold
+/// B-Reps from being serialized as `MANIFOLD_SOLID_BREP` by construction.
+namespace d2cnc_step_core.writer
+
+/// Target STEP application protocol schema for export.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub enum StepSchema {
+    Ap203
+    @std.Default(default)
+    Ap214
+}
+
+/// RGBA surface display color for optional AP214 styling (`0.0..=1.0`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ExportColorRgba {
+    pub r: f64 = 0.7
+    pub g: f64 = 0.7
+    pub b: f64 = 0.7
+    pub a: f64 = 1.0
+}
+
+/// Part-21 header metadata for exported STEP files.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExportHeader {
+    pub file_name: str = "export.step"
+    pub originating_system: str = "Design2CNC Blood CAD Kernel"
+    pub schema: StepSchema = .Ap214
+}
+
+/// A validated solid body ready for STEP export with optional AP214 color and layer metadata.
+@derive(Eq, Show)
+pub struct ExportBody {
+    pub name: str
+    pub brep: d2cnc_brep_core.validate.ValidatedBrep
+    pub color_rgba: Option<ExportColorRgba>
+    pub layer: str
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & Escaping Helpers
+// ---------------------------------------------------------------------------
+
+priv fn bytes_to_ascii_str(move b: std.bytes.Bytes) -> str {
+    let raw = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Escapes a string for ISO 10303-21 single-quoted ASCII string literals.
+priv fn escape_step_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else if b == '\n' {
+            out.push_str("\\N\\")
+        } else if b == '\t' {
+            out.push_str("\\T\\")
+        } else if b == '\r' {
+            // Strip bare CR inside Part-21 literals.
+        } else if b >= 32 && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(' ')
+        }
+    }
+    bytes_to_ascii_str(move out)
+}
+
+/// Normalizes a formatted floating-point string into a valid ISO 10303-21 REAL literal
+/// guaranteed to contain a decimal point `.` and uppercase `E` exponent (e.g. `1` -> `1.0`).
+priv fn format_step_real(x: f64) -> str {
+    let v = if x == 0.0 { 0.0 } else { x }
+    let raw = std.text.show(v)
+    let n = raw.len()
+    if n == 0 {
+        return "0.0"
+    }
+    let exp_idx: Option<u64> = .None
+    let has_dot = false
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == 'e' || b == 'E' {
+            exp_idx = .Some(i)
+            break
+        }
+        if b == '.' {
+            has_dot = true
+        }
+    }
+    // Fast path: already canonical Part-21 REAL literal with zero extra allocation.
+    if exp_idx is .None && has_dot {
+        let first = raw.byte(0)
+        let last = raw.byte(n - 1)
+        let leading_dot = first == '.' || (n >= 2 && first == '-' && raw.byte(1) == '.')
+        if !leading_dot && last != '.' {
+            return raw
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    match exp_idx {
+        .None => {
+            if !has_dot {
+                out.push_str(raw)
+                out.push_str(".0")
+            } else if raw.byte(0) == '.' {
+                out.push_byte('0')
+                out.push_str(raw)
+                if raw.byte(n - 1) == '.' { out.push_byte('0') }
+            } else if n >= 2 && raw.byte(0) == '-' && raw.byte(1) == '.' {
+                out.push_str("-0")
+                for i in 1..n { out.push_byte(raw.byte(i)) }
+                if raw.byte(n - 1) == '.' { out.push_byte('0') }
+            } else {
+                out.push_str(raw)
+                if raw.byte(n - 1) == '.' { out.push_byte('0') }
+            }
+        }
+        .Some(ei) => {
+            // Mantissa [0..ei)
+            if !has_dot {
+                for i in 0..ei { out.push_byte(raw.byte(i)) }
+                out.push_str(".0")
+            } else {
+                for i in 0..ei { out.push_byte(raw.byte(i)) }
+                if ei > 0 && raw.byte(ei - 1) == '.' {
+                    out.push_byte('0')
+                }
+            }
+            out.push_byte('E')
+            for i in (ei + 1)..n { out.push_byte(raw.byte(i)) }
+        }
+    }
+    bytes_to_ascii_str(move out)
+}
+
+priv fn fmt_bool(b: bool) -> str {
+    if b { ".T." } else { ".F." }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn format_ref_list(ids: [u64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 8 + 2)
+    out.push_byte('(')
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('#')
+        out.push_u64(ids[i])
+    }
+    out.push_byte(')')
+    bytes_to_ascii_str(move out)
+}
+
+priv fn format_u64_list(vals: [u64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 4 + 2)
+    out.push_byte('(')
+    for i in 0..vals.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(vals[i])
+    }
+    out.push_byte(')')
+    bytes_to_ascii_str(move out)
+}
+
+priv fn format_real_list(vals: [f64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 12 + 2)
+    out.push_byte('(')
+    for i in 0..vals.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(format_step_real(vals[i]))
+    }
+    out.push_byte(')')
+    bytes_to_ascii_str(move out)
+}
+
+priv fn compress_knots(flat: [f64]) -> (Vec<u64>, Vec<f64>) {
+    let mults: Vec<u64> = []
+    let knots: Vec<f64> = []
+    if flat.is_empty() {
+        return (mults, knots)
+    }
+    let cur = flat[0]
+    let cnt: u64 = 1
+    for i in 1..flat.len() {
+        let k = flat[i]
+        if k == cur {
+            cnt += 1
+        } else {
+            mults.push(cnt)
+            knots.push(cur)
+            cur = k
+            cnt = 1
+        }
+    }
+    mults.push(cnt)
+    knots.push(cur)
+    (mults, knots)
+}
+
+// ---------------------------------------------------------------------------
+// Finite-Coordinate & Shell-Closure Pre-Flight Validation
+// ---------------------------------------------------------------------------
+
+priv fn non_finite_err() -> d2cnc_brep_core.error.CadError {
+    .StepSyntaxError { line: 0, msg: "non-finite coordinate in export" }
+}
+
+priv fn validate_frame_finite(f: d2cnc_brep_core.geom.Frame3) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if !f.is_finite() {
+        return .Err(non_finite_err())
+    }
+    .Ok(())
+}
+
+priv fn validate_curve3_finite(
+    c: d2cnc_brep_core.curves_surfs.Curve3Geom,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    match c {
+        .Line { origin, dir } => {
+            if !origin.is_finite() || !dir.is_finite() {
+                return .Err(non_finite_err())
+            }
+        }
+        .Circle { frame, radius } => {
+            validate_frame_finite(frame)?
+            if !radius.is_finite() || radius <= 0.0 {
+                return .Err(non_finite_err())
+            }
+        }
+        .Ellipse { frame, major_r, minor_r } => {
+            validate_frame_finite(frame)?
+            if !major_r.is_finite() || !minor_r.is_finite() || major_r <= 0.0 || minor_r <= 0.0 {
+                return .Err(non_finite_err())
+            }
+        }
+        .Nurbs3 { degree, rational, knots, weights, poles, .. } => {
+            let p = degree.to_u64()
+            let np = poles.len()
+            if np == 0 || np < p + 1 || knots.len() != np + p + 1 {
+                return .Err(.DegenerateGeometry("invalid NURBS curve3 knot/pole counts in export"))
+            }
+            for k in knots {
+                if !k.is_finite() { return .Err(non_finite_err()) }
+            }
+            for pt in poles {
+                if !pt.is_finite() { return .Err(non_finite_err()) }
+            }
+            if rational {
+                if weights.len() != np {
+                    return .Err(.DegenerateGeometry("invalid NURBS curve3 weight count in export"))
+                }
+                for w in weights {
+                    if !w.is_finite() || w <= 0.0 { return .Err(non_finite_err()) }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_surface_finite(
+    s: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curve_count: u64,
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    match s {
+        .Plane { frame } => { validate_frame_finite(frame)? }
+        .Cylinder { frame, radius } => {
+            validate_frame_finite(frame)?
+            if !radius.is_finite() || radius <= 0.0 { return .Err(non_finite_err()) }
+        }
+        .Cone { frame, semi_angle_rad, ref_radius } => {
+            validate_frame_finite(frame)?
+            if !semi_angle_rad.is_finite() || !ref_radius.is_finite() || ref_radius < 0.0 {
+                return .Err(non_finite_err())
+            }
+        }
+        .Sphere { frame, radius } => {
+            validate_frame_finite(frame)?
+            if !radius.is_finite() || radius <= 0.0 { return .Err(non_finite_err()) }
+        }
+        .Torus { frame, major_r, minor_r } => {
+            validate_frame_finite(frame)?
+            if !major_r.is_finite() || !minor_r.is_finite() || major_r <= 0.0 || minor_r <= 0.0 {
+                return .Err(non_finite_err())
+            }
+        }
+        .Extrusion { profile_curve3, dir } => {
+            if !dir.is_finite() { return .Err(non_finite_err()) }
+            if profile_curve3.to_u64() >= curve_count {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "Extrusion profile_curve3 out of range" }))
+            }
+        }
+        .Revolution { profile_curve3, axis } => {
+            if !axis.is_finite() { return .Err(non_finite_err()) }
+            if profile_curve3.to_u64() >= curve_count {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "Revolution profile_curve3 out of range" }))
+            }
+        }
+        .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv } => {
+            let pu = u_deg.to_u64()
+            let pv = v_deg.to_u64()
+            let nu64 = nu.to_u64()
+            let nv64 = nv.to_u64()
+            if nu64 == 0 || nv64 == 0 || poles.len() != nu64 * nv64 {
+                return .Err(.DegenerateGeometry("invalid NURBS surface pole grid in export"))
+            }
+            if u_knots.len() != nu64 + pu + 1 || v_knots.len() != nv64 + pv + 1 {
+                return .Err(.DegenerateGeometry("invalid NURBS surface knot counts in export"))
+            }
+            for k in u_knots {
+                if !k.is_finite() { return .Err(non_finite_err()) }
+            }
+            for k in v_knots {
+                if !k.is_finite() { return .Err(non_finite_err()) }
+            }
+            for pt in poles {
+                if !pt.is_finite() { return .Err(non_finite_err()) }
+            }
+            if u_rational || v_rational {
+                if weights.len() != poles.len() {
+                    return .Err(.DegenerateGeometry("invalid NURBS surface weight count in export"))
+                }
+                for w in weights {
+                    if !w.is_finite() || w <= 0.0 { return .Err(non_finite_err()) }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_export_body(body: ExportBody) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let snap = body.brep.snap
+    if snap.shells.is_empty() || snap.face_count() == 0 {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    if !body.brep.is_manifold_closed {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "open shell cannot be exported as MANIFOLD_SOLID_BREP" }))
+    }
+    for si in 0..snap.shells.len() {
+        if !snap.shells[si].is_closed {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "open shell cannot be exported as MANIFOLD_SOLID_BREP" }))
+        }
+    }
+    if body.color_rgba is .Some(c) {
+        if !c.r.is_finite() || !c.g.is_finite() || !c.b.is_finite() || !c.a.is_finite() {
+            return .Err(non_finite_err())
+        }
+    }
+    for vi in 0..snap.vertex_count() {
+        let .Some(v) = snap.get_vertex(vi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "vertex out of bounds in export" }))
+        }
+        if !v.px.is_finite() || !v.py.is_finite() || !v.pz.is_finite() || !v.tol_mm.is_finite() {
+            return .Err(non_finite_err())
+        }
+    }
+    for ei in 0..snap.edge_count() {
+        let .Some(e) = snap.get_edge(ei) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "edge out of bounds in export" }))
+        }
+        if !e.t_min.is_finite() || !e.t_max.is_finite() || !e.tol_mm.is_finite() {
+            return .Err(non_finite_err())
+        }
+    }
+    for fi in 0..snap.face_count() {
+        let .Some(f) = snap.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "face out of bounds in export" }))
+        }
+        if !f.u_min.is_finite()
+            || !f.u_max.is_finite()
+            || !f.v_min.is_finite()
+            || !f.v_max.is_finite()
+            || !f.tol_mm.is_finite()
+        {
+            return .Err(non_finite_err())
+        }
+    }
+    let nc3 = snap.curves3.len()
+    for ci in 0..nc3 {
+        validate_curve3_finite(snap.curves3[ci])?
+    }
+    for si in 0..snap.surfaces.len() {
+        validate_surface_finite(snap.surfaces[si], nc3)?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Monotonic Part-21 Entity Emitter with Point/Direction Dedup
+// ---------------------------------------------------------------------------
+
+priv struct StepWriter {
+    next_id: u64
+    buf: std.bytes.Bytes
+    point_cache: Map<str, u64>
+    dir_cache: Map<str, u64>
+}
+
+priv fn StepWriter.new() -> StepWriter {
+    StepWriter {
+        next_id: 1u64,
+        buf: std.bytes.Bytes.with_capacity(4096),
+        point_cache: Map.new(),
+        dir_cache: Map.new(),
+    }
+}
+
+priv fn StepWriter.emit(mut w: StepWriter, body: str) -> u64 {
+    let id = w.next_id
+    w.next_id += 1u64
+    w.buf.push_byte('#')
+    w.buf.push_u64(id)
+    w.buf.push_byte('=')
+    w.buf.push_str(body)
+    w.buf.push_str(";\n")
+    id
+}
+
+priv fn StepWriter.emit_point(mut w: StepWriter, pt: d2cnc_brep_core.geom.Pt3) -> u64 {
+    let sx = format_step_real(pt.x)
+    let sy = format_step_real(pt.y)
+    let sz = format_step_real(pt.z)
+    let key = "$sx|$sy|$sz"
+    if w.point_cache.lookup_str(key) is .Some(id) {
+        return id
+    }
+    let id = w.next_id
+    w.next_id += 1u64
+    w.buf.push_byte('#')
+    w.buf.push_u64(id)
+    w.buf.push_str("=CARTESIAN_POINT('',(")
+    w.buf.push_str(sx)
+    w.buf.push_byte(',')
+    w.buf.push_str(sy)
+    w.buf.push_byte(',')
+    w.buf.push_str(sz)
+    w.buf.push_str("));\n")
+    w.point_cache.insert(key, id)
+    id
+}
+
+priv fn StepWriter.emit_direction(mut w: StepWriter, dir: d2cnc_brep_core.geom.Vec3) -> u64 {
+    let n = dir.norm()
+    let u = if n > d2cnc_brep_core.geom.ZERO_TOL && n.is_finite() {
+        dir.scale(1.0 / n)
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    let sx = format_step_real(u.x)
+    let sy = format_step_real(u.y)
+    let sz = format_step_real(u.z)
+    let key = "$sx|$sy|$sz"
+    if w.dir_cache.lookup_str(key) is .Some(id) {
+        return id
+    }
+    let id = w.next_id
+    w.next_id += 1u64
+    w.buf.push_byte('#')
+    w.buf.push_u64(id)
+    w.buf.push_str("=DIRECTION('',(")
+    w.buf.push_str(sx)
+    w.buf.push_byte(',')
+    w.buf.push_str(sy)
+    w.buf.push_byte(',')
+    w.buf.push_str(sz)
+    w.buf.push_str("));\n")
+    w.dir_cache.insert(key, id)
+    id
+}
+
+priv fn StepWriter.emit_vector(mut w: StepWriter, dir: d2cnc_brep_core.geom.Vec3) -> u64 {
+    let mag = dir.norm()
+    let (u, m): (d2cnc_brep_core.geom.Vec3, f64) = if mag > d2cnc_brep_core.geom.ZERO_TOL && mag.is_finite() {
+        (dir.scale(1.0 / mag), mag)
+    } else {
+        (d2cnc_brep_core.geom.Vec3.unit_x(), 1.0)
+    }
+    let dir_id = w.emit_direction(u)
+    let sm = format_step_real(m)
+    w.emit("VECTOR('',#$dir_id,$sm)")
+}
+
+priv fn StepWriter.emit_axis1(mut w: StepWriter, axis: d2cnc_brep_core.geom.Axis3) -> u64 {
+    let pt_id = w.emit_point(axis.origin)
+    let z_id = w.emit_direction(axis.dir)
+    w.emit("AXIS1_PLACEMENT('',#$pt_id,#$z_id)")
+}
+
+priv fn StepWriter.emit_axis2(mut w: StepWriter, frame: d2cnc_brep_core.geom.Frame3) -> u64 {
+    let pt_id = w.emit_point(frame.origin)
+    let z_id = w.emit_direction(frame.z_dir)
+    let x_id = w.emit_direction(frame.x_dir)
+    w.emit("AXIS2_PLACEMENT_3D('',#$pt_id,#$z_id,#$x_id)")
+}
+
+priv fn StepWriter.emit_curve3(
+    mut w: StepWriter,
+    curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
+) -> u64 {
+    match curve {
+        .Line { origin, dir } => {
+            let pt_id = w.emit_point(origin)
+            let vec_id = w.emit_vector(dir)
+            w.emit("LINE('',#$pt_id,#$vec_id)")
+        }
+        .Circle { frame, radius } => {
+            let ax_id = w.emit_axis2(frame)
+            let sr = format_step_real(radius)
+            w.emit("CIRCLE('',#$ax_id,$sr)")
+        }
+        .Ellipse { frame, major_r, minor_r } => {
+            let ax_id = w.emit_axis2(frame)
+            let s1 = format_step_real(major_r)
+            let s2 = format_step_real(minor_r)
+            w.emit("ELLIPSE('',#$ax_id,$s1,$s2)")
+        }
+        .Nurbs3 { degree, rational, closed, knots, weights, poles } => {
+            let pole_ids: Vec<u64> = Vec.with_capacity(poles.len())
+            for pt in poles {
+                pole_ids.push(w.emit_point(pt))
+            }
+            let (mults, uknots) = compress_knots(knots.view_of())
+            let pref = format_ref_list(pole_ids.view_of())
+            let ms = format_u64_list(mults.view_of())
+            let ks = format_real_list(uknots.view_of())
+            let cl = fmt_bool(closed)
+            if !rational {
+                w.emit("B_SPLINE_CURVE_WITH_KNOTS('',$degree,$pref,.UNSPECIFIED.,$cl,.F.,$ms,$ks,.UNSPECIFIED.)")
+            } else {
+                let ws = format_real_list(weights.view_of())
+                w.emit("( BOUNDED_CURVE() B_SPLINE_CURVE($degree,$pref,.UNSPECIFIED.,$cl,.F.) B_SPLINE_CURVE_WITH_KNOTS($ms,$ks,.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE($ws) REPRESENTATION_ITEM('') )")
+            }
+        }
+    }
+}
+
+priv fn StepWriter.emit_surface(
+    mut w: StepWriter,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+) -> u64 {
+    match surf {
+        .Plane { frame } => {
+            let ax_id = w.emit_axis2(frame)
+            w.emit("PLANE('',#$ax_id)")
+        }
+        .Cylinder { frame, radius } => {
+            let ax_id = w.emit_axis2(frame)
+            let sr = format_step_real(radius)
+            w.emit("CYLINDRICAL_SURFACE('',#$ax_id,$sr)")
+        }
+        .Cone { frame, semi_angle_rad, ref_radius } => {
+            // ISO 10303-42 expects CONICAL_SURFACE.semi_angle >= 0.
+            // Flipping y_dir and z_dir preserves right-handedness AND the exact surface normal
+            // (`(-S_u) x (-S_v) = +(S_u x S_v)`), so face `same_sense` stays unchanged.
+            let (eff_frame, eff_semi) = if semi_angle_rad < 0.0 {
+                let flipped = d2cnc_brep_core.geom.Frame3 {
+                    origin: frame.origin,
+                    x_dir: frame.x_dir,
+                    y_dir: frame.y_dir.neg(),
+                    z_dir: frame.z_dir.neg(),
+                }
+                (flipped, -semi_angle_rad)
+            } else {
+                (frame, semi_angle_rad)
+            }
+            let ax_id = w.emit_axis2(eff_frame)
+            let sr = format_step_real(ref_radius)
+            let sa = format_step_real(eff_semi)
+            w.emit("CONICAL_SURFACE('',#$ax_id,$sr,$sa)")
+        }
+        .Sphere { frame, radius } => {
+            let ax_id = w.emit_axis2(frame)
+            let sr = format_step_real(radius)
+            w.emit("SPHERICAL_SURFACE('',#$ax_id,$sr)")
+        }
+        .Torus { frame, major_r, minor_r } => {
+            let ax_id = w.emit_axis2(frame)
+            let smaj = format_step_real(major_r)
+            let smin = format_step_real(minor_r)
+            w.emit("TOROIDAL_SURFACE('',#$ax_id,$smaj,$smin)")
+        }
+        .Extrusion { profile_curve3, dir } => {
+            let prof_id = w.emit_curve3(curves3[profile_curve3.to_u64()])
+            let vec_id = w.emit_vector(dir)
+            w.emit("SURFACE_OF_LINEAR_EXTRUSION('',#$prof_id,#$vec_id)")
+        }
+        .Revolution { profile_curve3, axis } => {
+            let prof_id = w.emit_curve3(curves3[profile_curve3.to_u64()])
+            let ax1_id = w.emit_axis1(axis)
+            w.emit("SURFACE_OF_REVOLUTION('',#$prof_id,#$ax1_id)")
+        }
+        .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv } => {
+            let nu64 = nu.to_u64()
+            let nv64 = nv.to_u64()
+            let grid = std.bytes.Bytes.with_capacity(nu64 * nv64 * 8 + 16)
+            grid.push_byte('(')
+            for iu in 0..nu64 {
+                if iu > 0 { grid.push_byte(',') }
+                grid.push_byte('(')
+                for iv in 0..nv64 {
+                    if iv > 0 { grid.push_byte(',') }
+                    let pid = w.emit_point(poles[iu * nv64 + iv])
+                    grid.push_byte('#')
+                    grid.push_u64(pid)
+                }
+                grid.push_byte(')')
+            }
+            grid.push_byte(')')
+            let grid_s = bytes_to_ascii_str(move grid)
+
+            let (umults, uuks) = compress_knots(u_knots.view_of())
+            let (vmults, vuks) = compress_knots(v_knots.view_of())
+            let ums = format_u64_list(umults.view_of())
+            let vms = format_u64_list(vmults.view_of())
+            let uks = format_real_list(uuks.view_of())
+            let vks = format_real_list(vuks.view_of())
+            let is_rat = (u_rational || v_rational) && !weights.is_empty()
+            if !is_rat {
+                w.emit("B_SPLINE_SURFACE_WITH_KNOTS('',$u_deg,$v_deg,$grid_s,.UNSPECIFIED.,.F.,.F.,.F.,$ums,$vms,$uks,$vks,.UNSPECIFIED.)")
+            } else {
+                let wgrid = std.bytes.Bytes.with_capacity(nu64 * nv64 * 12 + 16)
+                wgrid.push_byte('(')
+                for iu in 0..nu64 {
+                    if iu > 0 { wgrid.push_byte(',') }
+                    wgrid.push_byte('(')
+                    for iv in 0..nv64 {
+                        if iv > 0 { wgrid.push_byte(',') }
+                        wgrid.push_str(format_step_real(weights[iu * nv64 + iv]))
+                    }
+                    wgrid.push_byte(')')
+                }
+                wgrid.push_byte(')')
+                let wgrid_s = bytes_to_ascii_str(move wgrid)
+                w.emit("( BOUNDED_SURFACE() B_SPLINE_SURFACE($u_deg,$v_deg,$grid_s,.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS($ums,$vms,$uks,$vks,.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE($wgrid_s) REPRESENTATION_ITEM('') SURFACE() )")
+            }
+        }
+    }
+}
+
+priv fn emit_body_solid(
+    mut w: StepWriter,
+    body: ExportBody,
+) -> u64 {
+    let snap = body.brep.snap
+    let nv = snap.vertex_count()
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+
+    // 1. Emit VERTEX_POINT entities for every vertex 0..V-1.
+    let v_ids: Vec<u64> = Vec.with_capacity(nv)
+    for vi in 0..nv {
+        let .Some(v) = snap.get_vertex(vi) else {
+            v_ids.push(0u64)
+            continue
+        }
+        let pt = d2cnc_brep_core.geom.Pt3.new(v.px, v.py, v.pz)
+        let cp_id = w.emit_point(pt)
+        let vp_id = w.emit("VERTEX_POINT('',#$cp_id)")
+        v_ids.push(vp_id)
+    }
+
+    // 2. Emit EDGE_CURVE entities for every edge 0..E-1.
+    let e_ids: Vec<u64> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        let .Some(e) = snap.get_edge(ei) else {
+            e_ids.push(0u64)
+            continue
+        }
+        let vs_idx = e.v_start.to_u64()
+        let ve_idx = e.v_end.to_u64()
+        let c3_idx = e.curve3_id.to_u64()
+        let t_min = e.t_min
+        let t_max = e.t_max
+        let curve = snap.curves3[c3_idx]
+        let vs_id = v_ids[vs_idx]
+        let ve_id = v_ids[ve_idx]
+
+        // Ensure emitted curve sense aligns with `t_min -> t_max` from `v_start` to `v_end`.
+        let (c_id, same_sense): (u64, bool) = match curve {
+            .Line { origin, dir } => {
+                if vs_idx != ve_idx && t_max < t_min {
+                    let id = w.emit_curve3(.Line { origin, dir: dir.neg() })
+                    (id, true)
+                } else {
+                    let id = w.emit_curve3(.Line { origin, dir })
+                    (id, true)
+                }
+            }
+            .Circle { frame, radius } => {
+                let id = w.emit_curve3(.Circle { frame, radius })
+                (id, t_max >= t_min)
+            }
+            .Ellipse { frame, major_r, minor_r } => {
+                let id = w.emit_curve3(.Ellipse { frame, major_r, minor_r })
+                (id, t_max >= t_min)
+            }
+            .Nurbs3 { .. } => {
+                let id = w.emit_curve3(curve)
+                (id, t_max >= t_min)
+            }
+        }
+        let ss = fmt_bool(same_sense)
+        let ec_id = w.emit("EDGE_CURVE('',#$vs_id,#$ve_id,#$c_id,$ss)")
+        e_ids.push(ec_id)
+    }
+
+    // 3. Emit ADVANCED_FACE entities for every face 0..F-1.
+    // Orientation mapping matching `d2cnc_step_core.step_brep.build_solid_from_step`:
+    //   - `FACE_OUTER_BOUND` / `FACE_BOUND` always emit `orientation = .T.`
+    //   - `ADVANCED_FACE` emits `same_sense = face.forward`
+    //   - When `face.forward == true`, emit `edge_uses` in original order with `eu.forward`.
+    //   - When `face.forward == false`, reverse the loop order and flip each `eu.forward` so
+    //     ISO 10303-42 outward-normal winding is exact AND re-importing reverses/flips back!
+    let f_ids: Vec<u64> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else {
+            f_ids.push(0u64)
+            continue
+        }
+        let surf_idx = f.surf_id.to_u64()
+        let f_forward = f.forward
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        let outer_lp = f.outer_loop.to_u64()
+
+        let bound_ids: Vec<u64> = Vec.with_capacity(lc)
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let oe_ids: Vec<u64> = Vec.with_capacity(uc)
+            for k in 0..uc {
+                let eu = if f_forward {
+                    snap.edge_uses[u0 + k]
+                } else {
+                    snap.edge_uses[u0 + (uc - 1 - k)]
+                }
+                let oe_ori = if f_forward { eu.forward } else { !eu.forward }
+                let ec_id = e_ids[eu.edge_id.to_u64()]
+                let ori_s = fmt_bool(oe_ori)
+                let oe_id = w.emit("ORIENTED_EDGE('',*,*,#$ec_id,$ori_s)")
+                oe_ids.push(oe_id)
+            }
+            let el_id = w.emit("EDGE_LOOP('',${format_ref_list(oe_ids.view_of())})")
+            let is_outer = lp.is_outer || li == outer_lp
+            let b_id = if is_outer {
+                w.emit("FACE_OUTER_BOUND('',#$el_id,.T.)")
+            } else {
+                w.emit("FACE_BOUND('',#$el_id,.T.)")
+            }
+            bound_ids.push(b_id)
+        }
+
+        let surf_id = w.emit_surface(snap.surfaces[surf_idx], snap.curves3.view_of())
+        let af_ss = fmt_bool(f_forward)
+        let af_id = w.emit("ADVANCED_FACE('',${format_ref_list(bound_ids.view_of())},#$surf_id,$af_ss)")
+        f_ids.push(af_id)
+    }
+
+    // 4. Emit CLOSED_SHELL(s) and MANIFOLD_SOLID_BREP.
+    let solid_name = escape_step_str(body.name)
+    let ns = snap.shells.len()
+    if ns == 1 {
+        let sh = snap.shells[0]
+        let f0 = sh.face_start.to_u64()
+        let fc = sh.face_count.to_u64()
+        let sh_faces: Vec<u64> = Vec.with_capacity(fc)
+        for fi in f0..(f0 + fc) {
+            sh_faces.push(f_ids[fi])
+        }
+        let cs_id = w.emit("CLOSED_SHELL('',${format_ref_list(sh_faces.view_of())})")
+        return w.emit("MANIFOLD_SOLID_BREP('$solid_name',#$cs_id)")
+    }
+
+    // Multiple closed shells (e.g., cavity / void inside outer shell): emit BREP_WITH_VOIDS if >1.
+    let outer_sh = snap.shells[0]
+    let of0 = outer_sh.face_start.to_u64()
+    let ofc = outer_sh.face_count.to_u64()
+    let outer_faces: Vec<u64> = Vec.with_capacity(ofc)
+    for fi in of0..(of0 + ofc) {
+        outer_faces.push(f_ids[fi])
+    }
+    let outer_cs = w.emit("CLOSED_SHELL('',${format_ref_list(outer_faces.view_of())})")
+    let void_ids: Vec<u64> = Vec.with_capacity(ns - 1)
+    for si in 1..ns {
+        let vsh = snap.shells[si]
+        let vf0 = vsh.face_start.to_u64()
+        let vfc = vsh.face_count.to_u64()
+        let vfaces: Vec<u64> = Vec.with_capacity(vfc)
+        for fi in vf0..(vf0 + vfc) {
+            vfaces.push(f_ids[fi])
+        }
+        let vcs = w.emit("CLOSED_SHELL('',${format_ref_list(vfaces.view_of())})")
+        let obs = w.emit("ORIENTED_CLOSED_SHELL('',*,#$vcs,.T.)")
+        void_ids.push(obs)
+    }
+    w.emit("( BREP_WITH_VOIDS(${format_ref_list(void_ids.view_of())}) GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP('$solid_name',#$outer_cs) REPRESENTATION_ITEM('$solid_name') SOLID_MODEL() )")
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Exports one or more `ValidatedBrep` bodies to a deterministic ISO 10303-21 Part-21 ASCII string.
+pub fn export_step_string(
+    bodies: Vec<ExportBody>,
+    header: ExportHeader,
+) -> Result<str, d2cnc_brep_core.error.CadError> {
+    if bodies.is_empty() {
+        return .Err(.StepSyntaxError { line: 0, msg: "no bodies to export" })
+    }
+    for i in 0..bodies.len() {
+        validate_export_body(bodies[i])?
+    }
+
+    let file_name = escape_step_str(header.file_name)
+    let orig_sys = escape_step_str(header.originating_system)
+    let (file_desc, schema_str, app_ctx_desc, apd_schema, apd_year) = match header.schema {
+        .Ap203 => (
+            "STEP AP203",
+            "CONFIG_CONTROL_DESIGN",
+            "configuration controlled 3d designs of mechanical parts and assemblies",
+            "config_control_design",
+            1994u64,
+        )
+        .Ap214 => (
+            "STEP AP214",
+            "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }",
+            "core data for automotive mechanical design processes",
+            "automotive_design",
+            2000u64,
+        )
+    }
+
+    let w = StepWriter.new()
+    w.buf.push_str("ISO-10303-21;\n")
+    w.buf.push_str("HEADER;\n")
+    w.buf.push_str("FILE_DESCRIPTION(('$file_desc'),'2;1');\n")
+    w.buf.push_str("FILE_NAME('$file_name','2026-01-01T00:00:00',(''),(''),'$orig_sys','$orig_sys','');\n")
+    w.buf.push_str("FILE_SCHEMA(('$schema_str'));\n")
+    w.buf.push_str("ENDSEC;\n")
+    w.buf.push_str("DATA;\n")
+
+    // Shared canonical SI millimetre/radian/steradian units & geometric context (#1..#5).
+    let len_unit = w.emit("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
+    let ang_unit = w.emit("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
+    let sol_unit = w.emit("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.) )")
+    let unc_id = w.emit("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#$len_unit,'distance_accuracy_value','confusion accuracy')")
+    let ctx_id = w.emit("( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$unc_id)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$len_unit,#$ang_unit,#$sol_unit)) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') )")
+
+    // Application context & product metadata.
+    let app_ctx = w.emit("APPLICATION_CONTEXT('$app_ctx_desc')")
+    let _apd = w.emit("APPLICATION_PROTOCOL_DEFINITION('international standard','$apd_schema',$apd_year,#$app_ctx)")
+    let prod_ctx = w.emit("PRODUCT_CONTEXT('',#$app_ctx,'mechanical')")
+    let prod_name = if bodies.len() == 1 {
+        escape_step_str(bodies[0].name)
+    } else {
+        file_name.clone()
+    }
+    let prod_id = w.emit("PRODUCT('$prod_name','$prod_name','',(#$prod_ctx))")
+    let pdf_id = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$prod_id)")
+    let pd_ctx = w.emit("PRODUCT_DEFINITION_CONTEXT('part definition',#$app_ctx,'design')")
+    let pd_id = w.emit("PRODUCT_DEFINITION('design','',#$pdf_id,#$pd_ctx)")
+    let pds_id = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$pd_id)")
+
+    // World origin placement included in the representation item list.
+    let origin_ax = w.emit_axis2(d2cnc_brep_core.geom.Frame3.world())
+
+    // Emit each solid body.
+    let rep_items: Vec<u64> = Vec.with_capacity(bodies.len() + 1)
+    rep_items.push(origin_ax)
+    let solid_ids: Vec<u64> = Vec.with_capacity(bodies.len())
+    for bi in 0..bodies.len() {
+        let sid = emit_body_solid(mut w, bodies[bi])
+        solid_ids.push(sid)
+        rep_items.push(sid)
+    }
+
+    let absr_id = w.emit("ADVANCED_BREP_SHAPE_REPRESENTATION('$prod_name',${format_ref_list(rep_items.view_of())},#$ctx_id)")
+    let _sdr = w.emit("SHAPE_DEFINITION_REPRESENTATION(#$pds_id,#$absr_id)")
+
+    // Optional AP214 styling (`STYLED_ITEM` -> `COLOUR_RGB`).
+    let styled_ids: Vec<u64> = []
+    for bi in 0..bodies.len() {
+        if bodies[bi].color_rgba is .Some(c) {
+            let sr = format_step_real(clamp01(c.r))
+            let sg = format_step_real(clamp01(c.g))
+            let sb = format_step_real(clamp01(c.b))
+            let col_id = w.emit("COLOUR_RGB('',$sr,$sg,$sb)")
+            let fasc_id = w.emit("FILL_AREA_STYLE_COLOUR('',#$col_id)")
+            let fas_id = w.emit("FILL_AREA_STYLE('',(#$fasc_id))")
+            let ssfa_id = w.emit("SURFACE_STYLE_FILL_AREA(#$fas_id)")
+            let sss_id = w.emit("SURFACE_SIDE_STYLE('',(#$ssfa_id))")
+            let ssu_id = w.emit("SURFACE_STYLE_USAGE(.BOTH.,#$sss_id)")
+            let psa_id = w.emit("PRESENTATION_STYLE_ASSIGNMENT((#$ssu_id))")
+            let solid_id = solid_ids[bi]
+            let si_id = w.emit("STYLED_ITEM('color',(#$psa_id),#$solid_id)")
+            styled_ids.push(si_id)
+        }
+    }
+    if !styled_ids.is_empty() {
+        let _mdgpr = w.emit("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',${format_ref_list(styled_ids.view_of())},#$ctx_id)")
+    }
+
+    // Optional layer assignments grouped deterministically in order of first appearance.
+    let layer_names: Vec<str> = []
+    let layer_map: Map<str, Vec<u64>> = Map.new()
+    for bi in 0..bodies.len() {
+        let lname = bodies[bi].layer
+        if lname.is_empty() {
+            continue
+        }
+        let key = escape_step_str(lname)
+        if layer_map.lookup_str(key) is .Some(list) {
+            list.push(solid_ids[bi])
+            layer_map.insert(key, move list)
+        } else {
+            layer_names.push(key.clone())
+            let list: Vec<u64> = [solid_ids[bi]]
+            layer_map.insert(key, move list)
+        }
+    }
+    for li in 0..layer_names.len() {
+        let lname = layer_names[li]
+        if layer_map.lookup_str(lname) is .Some(items) {
+            let _pla = w.emit("PRESENTATION_LAYER_ASSIGNMENT('$lname','',${format_ref_list(items.view_of())})")
+        }
+    }
+
+    w.buf.push_str("ENDSEC;\n")
+    w.buf.push_str("END-ISO-10303-21;\n")
+
+    let out = w.buf.to_str() catch {
+        std.Malformed { .. } => return .Err(.StepSyntaxError { line: 0, msg: "non-UTF8 output buffer" })
+    }
+    .Ok(out)
+}
+
+/// Exports one or more `ValidatedBrep` bodies to deterministic ISO 10303-21 ASCII bytes.
+pub fn export_step_bytes(
+    bodies: Vec<ExportBody>,
+    header: ExportHeader,
+) -> Result<Vec<u8>, d2cnc_brep_core.error.CadError> {
+    let text = export_step_string(bodies, header)?
+    .Ok(std.bytes.of_str(text))
+}

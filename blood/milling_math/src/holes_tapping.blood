@@ -1,0 +1,1095 @@
+/// Pure-Blood hole machining method selection, ISO/imperial/pipe thread sizing, minor-diameter
+/// tolerance bands, rigid tapping pitch feed & cycle time, and blind tip clearance (`caps: []`).
+namespace d2cnc_milling_math.holes_tapping
+
+pub const DRILL_MATCH_MM: f64 = 0.01
+pub const INTERPOLATION_MAX_TOOL_RATIO: f64 = 0.8
+pub const INTERPOLATION_TIGHT_MAX_TOOL_RATIO: f64 = 0.93
+pub const INTERPOLATION_MIN_DIAMETRAL_CLEARANCE_MM: f64 = 0.35
+pub const HOLDER_CLEARANCE_MM: f64 = 2.0
+pub const FLOOR_ALLOWANCE_MM: f64 = 0.2
+pub const ASSUMED_DRILL_POINT_DEG: f64 = 118.0
+pub const SHANK_CLEARANCE_MM: f64 = 1.0
+pub const DRILL_POINT_RATIO: f64 = 0.3
+pub const PECK_DEPTH_RATIO: f64 = 3.0
+pub const DEEP_HOLE_LD_RATIO: f64 = 5.0
+pub const UDRILL_MIN_DIAMETER_MM: f64 = 12.0
+pub const MAX_RADIAL_STEP_RATIO: f64 = 0.4
+
+pub const ASSUMED_TAP_DEPTH_RATIO: f64 = 3.0
+pub const ASSUMED_TAP_FLUTES: u32 = 3u32
+pub const ASSUMED_TAP_HOLDER_GRIP_MM: f64 = 25.0
+pub const BLIND_TIP_CLEARANCE_THREADS: f64 = 1.0
+pub const BLIND_LEAD_THREADS: f64 = 2.5
+pub const FORMING_PILOT_BAND: f64 = 0.25
+pub const TAP_APPROACH_MM: f64 = 3.0
+
+/// Machining strategy for producing or finishing a cylindrical hole.
+@derive(Copy, Eq, Show)
+pub enum HoleMethodKind {
+    TwistDrill,
+    CenterSpotDrill,
+    PeckDrill,
+    UDrill,
+    DeepHoleDrill,
+    CircularInterpolation,
+    Boring,
+    Reaming,
+    MissingTool,
+}
+
+/// Reach verification status for a candidate hole cutter.
+@derive(Copy, Eq, Show)
+pub enum ReachStatus {
+    Ok,
+    Short,
+    NotRecorded,
+}
+
+/// Tap geometry type.
+@derive(Copy, Eq, Show)
+pub enum TapKind {
+    SpiralPoint,
+    SpiralFlute,
+    Forming,
+    Machine,
+    Hand,
+}
+
+/// Supported thread standard.
+@derive(Copy, Eq, Show)
+pub enum ThreadStandard {
+    Metric,
+    Imperial,
+    Npt,
+    Bspp,
+    Bspt,
+}
+
+/// Refusal reason when a tap or pilot hole fails safety/reach/clearance checks.
+@derive(Copy, Eq, Show)
+pub enum TapRefusalReason {
+    None,
+    WrongSize,
+    NotRightHandSingleStart,
+    SpiralPointInBlindHole,
+    PilotOutOfRange,
+    ToleranceMismatch,
+    InsufficientReach,
+    BlindHoleTooShort,
+    CavityClearanceExceeded,
+}
+
+/// ISO 965-1 internal thread minor-diameter tolerance band (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct MinorBand {
+    pub min_mm: f64 = 0.0
+    pub max_mm: f64 = 0.0
+}
+
+/// Parsed thread specification (Metric, Imperial UNC/UNF, NPT, or BSP) (40 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ThreadSpec {
+    pub standard: ThreadStandard = .Metric
+    pub major_mm: f64 = 0.0
+    pub pitch_mm: f64 = 0.0
+    pub tap_drill_mm: f64 = 0.0
+    pub tpi: f64 = 0.0
+    pub tapered: bool = false
+}
+
+/// Rigid tapping timing output (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct TappingTiming {
+    pub rpm: i64 = 0
+    pub feed_mm_min: f64 = 0.0
+    pub seconds: f64 = 0.0
+    pub stroke_mm: f64 = 0.0
+}
+
+/// Selected hole method and tool indices (48 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct HoleDecision {
+    pub method: HoleMethodKind = .MissingTool
+    pub has_tool: bool = false
+    pub tool_index: u64 = 0
+    pub reach: ReachStatus = .NotRecorded
+    pub floor_cone_mm: f64 = 0.0
+    pub floor_mm: f64 = 0.0
+    pub has_floor_tool: bool = false
+    pub floor_tool_index: u64 = 0
+}
+
+/// Available auxiliary hole-making tooling flags for `recommend_hole_method` (4 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct HoleToolingAvail {
+    pub has_spot_drill: bool = false
+    pub has_u_drill: bool = false
+    pub has_reamer: bool = false
+    pub has_boring_head: bool = false
+}
+
+/// Machine tap parameters for validation (40 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct TapGeometry {
+    pub major_mm: f64 = 0.0
+    pub pitch_mm: f64 = 0.0
+    pub kind: TapKind = .SpiralPoint
+    pub right_hand: bool = true
+    pub lead_mm: f64 = 0.0
+    pub flute_mm: f64 = 0.0
+    pub reach_mm: f64 = 0.0
+}
+
+/// Target tapped-hole specification for validation (56 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct TappedHoleSpec {
+    pub major_mm: f64 = 0.0
+    pub pitch_mm: f64 = 0.0
+    pub right_hand: bool = true
+    pub starts: u32 = 1u32
+    pub open_exit: bool = false
+    pub hole_depth_mm: f64 = 0.0
+    pub thread_depth_mm: f64 = 0.0
+    pub drill_mm: f64 = 0.0
+    pub far_clearance_mm: f64 = 0.0
+}
+
+/// Computed timing breakdown for a single hole operation (64 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct HoleTimeResult {
+    pub valid: bool = false
+    pub seconds: f64 = 0.0
+    pub cutting_seconds: f64 = 0.0
+    pub retract_seconds: f64 = 0.0
+    pub position_seconds: f64 = 0.0
+    pub rpm: i64 = 0
+    pub feed_mm_min: f64 = 0.0
+    pub pecks: u32 = 0u32
+    pub passes: u32 = 0u32
+    pub turns: u32 = 0u32
+    pub power_limited: bool = false
+}
+
+/// Default holder diameter (mm) for a cutter with no recorded holder size.
+pub fn assumed_holder_diameter_mm(cutter_diameter_mm: f64) -> f64 {
+    let holder = if cutter_diameter_mm <= 7.0 + 1e-9 {
+        19.0
+    } else if cutter_diameter_mm <= 10.0 + 1e-9 {
+        28.0
+    } else if cutter_diameter_mm <= 13.0 + 1e-9 {
+        34.0
+    } else if cutter_diameter_mm <= 16.0 + 1e-9 {
+        42.0
+    } else if cutter_diameter_mm <= 20.0 + 1e-9 {
+        50.0
+    } else {
+        63.0
+    }
+    std.f64.max(holder, cutter_diameter_mm)
+}
+
+/// Local clearance region radius around a hole axis considering holder diameter.
+pub fn local_reach_region_mm(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    hole_diameter_mm: f64,
+) -> f64 {
+    let d = tool.diameter_mm
+    let h = if tool.holder_diameter_mm > 0.0 {
+        tool.holder_diameter_mm
+    } else {
+        assumed_holder_diameter_mm(d)
+    }
+    let holder_r = std.f64.max(h, d) * 0.5
+    if tool.category == .EndMill {
+        std.f64.max(hole_diameter_mm * 0.5 - d * 0.5, 0.0) + holder_r + HOLDER_CLEARANCE_MM
+    } else {
+        std.f64.max(hole_diameter_mm * 0.5, holder_r) + HOLDER_CLEARANCE_MM
+    }
+}
+
+/// Verifies whether a cutter's flute length and reach cover a hole's depth and clearance reach.
+pub fn reach_status(
+    tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    length_mm: f64,
+    reach_mm: f64,
+) -> ReachStatus {
+    let flute = d2cnc_milling_math.deflection_relief.tool_flute_mm(tool)
+    if !(flute > 0.0 && length_mm > 0.0) {
+        return .NotRecorded
+    }
+    let deepest = if reach_mm > 0.0 { std.f64.max(reach_mm, length_mm) } else { length_mm }
+    let c_reach = if tool.reach_mm > 0.0 { tool.reach_mm } else { flute }
+    if flute >= length_mm - 1e-6 && c_reach >= deepest - 1e-6 {
+        .Ok
+    } else {
+        .Short
+    }
+}
+
+/// Cutting cone height of a chamfer mill given included `angle_deg`.
+pub fn chamfer_cone_height_mm(diameter_mm: f64, tip_diameter_mm: f64, angle_deg: f64) -> f64 {
+    if !(angle_deg > 0.0 && angle_deg < 180.0) {
+        return 0.0
+    }
+    let half_rad = (angle_deg * 0.5) * std.f64.PI / 180.0
+    std.f64.max((diameter_mm - tip_diameter_mm) * 0.5 / half_rad.tan(), 0.0)
+}
+
+/// Drill point cone height left at the bottom of a blind drilled hole.
+pub fn floor_cone_mm(hole_diameter_mm: f64, tip_angle_deg: f64) -> f64 {
+    if !(hole_diameter_mm > 0.0) {
+        return 0.0
+    }
+    let angle = if tip_angle_deg > 0.0 && tip_angle_deg < 180.0 {
+        tip_angle_deg
+    } else {
+        ASSUMED_DRILL_POINT_DEG
+    }
+    let half_rad = (angle * 0.5) * std.f64.PI / 180.0
+    (hole_diameter_mm * 0.5) / half_rad.tan()
+}
+
+/// Removed volume (mm^3) of a cylindrical hole or countersink frustum.
+pub fn hole_cut_volume_mm3(
+    diameter_mm: f64,
+    depth_mm: f64,
+    is_countersink: bool,
+    inner_hole_diameter_mm: f64,
+) -> f64 {
+    if !(diameter_mm > 0.0 && depth_mm > 0.0) {
+        return 0.0
+    }
+    if !is_countersink {
+        return std.f64.PI * 0.25 * diameter_mm * diameter_mm * depth_mm
+    }
+    let big = diameter_mm * 0.5
+    let small = std.f64.max(inner_hole_diameter_mm * 0.5, 0.0)
+    let frustum = std.f64.PI * depth_mm / 3.0 * (big * big + big * small + small * small)
+    let pilot = std.f64.PI * small * small * depth_mm
+    std.f64.max(frustum - pilot, 0.0)
+}
+
+/// Recommends the best manufacturing hole method based on diameter, L/D ratio, tolerance, and tooling.
+pub fn recommend_hole_method(
+    diameter_mm: f64,
+    depth_mm: f64,
+    tolerance_mm: f64,
+    avail: HoleToolingAvail,
+) -> HoleMethodKind {
+    if !(diameter_mm > 0.0 && depth_mm > 0.0) {
+        return .MissingTool
+    }
+    // Tight tolerance finishing routes take priority.
+    if tolerance_mm > 0.0 && tolerance_mm <= 0.025 {
+        if avail.has_boring_head && diameter_mm >= 16.0 {
+            return .Boring
+        }
+        if avail.has_reamer {
+            return .Reaming
+        }
+        return .Boring
+    }
+    if tolerance_mm > 0.0 && tolerance_mm <= 0.05 && avail.has_reamer {
+        return .Reaming
+    }
+    let ld = depth_mm / diameter_mm
+    if ld > DEEP_HOLE_LD_RATIO {
+        return .DeepHoleDrill
+    }
+    if avail.has_u_drill && diameter_mm >= UDRILL_MIN_DIAMETER_MM && ld <= 4.0 {
+        return .UDrill
+    }
+    if depth_mm > PECK_DEPTH_RATIO * diameter_mm {
+        return .PeckDrill
+    }
+    if avail.has_spot_drill && ld <= 0.5 {
+        return .CenterSpotDrill
+    }
+    .TwistDrill
+}
+
+/// Selects drill vs circular interpolation from a cutter inventory with reach verification.
+pub fn select_hole_method(
+    diameter_mm: f64,
+    length_mm: f64,
+    reach_mm: f64,
+    cutters: [d2cnc_milling_math.cutting_data.ToolSpec],
+    mill_first: bool,
+) -> HoleDecision {
+    if !(diameter_mm > 0.0) {
+        return HoleDecision {}
+    }
+    let best_drill_idx: u64 = 0
+    let has_drill = false
+    let best_drill_reach: f64 = -1.0
+    let saw_short_drill = false
+
+    let best_mill_idx: u64 = 0
+    let has_mill = false
+    let best_mill_diam: f64 = -1.0
+    let saw_short_mill = false
+
+    for i in 0..cutters.len() {
+        let c = cutters[i]
+        let rs = reach_status(c, length_mm, reach_mm)
+        if c.category == .DrillBit || c.category == .UDrill || c.category == .DeepHoleDrill {
+            if (c.diameter_mm - diameter_mm).abs() <= DRILL_MATCH_MM {
+                if rs == .Ok {
+                    let r_val = d2cnc_milling_math.deflection_relief.tool_reach_mm(c)
+                    if !has_drill || r_val > best_drill_reach {
+                        best_drill_idx = i
+                        best_drill_reach = r_val
+                        has_drill = true
+                    }
+                } else if rs == .Short {
+                    saw_short_drill = true
+                }
+            }
+        } else if c.category == .EndMill {
+            if c.diameter_mm > 0.0 && c.diameter_mm <= diameter_mm * INTERPOLATION_MAX_TOOL_RATIO + 1e-9 {
+                if rs == .Ok {
+                    if !has_mill || c.diameter_mm > best_mill_diam {
+                        best_mill_idx = i
+                        best_mill_diam = c.diameter_mm
+                        has_mill = true
+                    }
+                } else if rs == .Short {
+                    saw_short_mill = true
+                }
+            }
+        }
+    }
+
+    if mill_first && has_mill {
+        return HoleDecision {
+            method: .CircularInterpolation,
+            has_tool: true,
+            tool_index: best_mill_idx,
+            reach: .Ok,
+            floor_cone_mm: 0.0,
+            floor_mm: 0.0,
+            has_floor_tool: false,
+            floor_tool_index: 0,
+        }
+    }
+    if has_drill {
+        let d_tool = cutters[best_drill_idx]
+        let kind: HoleMethodKind = if d_tool.category == .UDrill {
+            .UDrill
+        } else if d_tool.category == .DeepHoleDrill {
+            .DeepHoleDrill
+        } else if length_mm > PECK_DEPTH_RATIO * d_tool.diameter_mm {
+            .PeckDrill
+        } else {
+            .TwistDrill
+        }
+        return HoleDecision {
+            method: kind,
+            has_tool: true,
+            tool_index: best_drill_idx,
+            reach: .Ok,
+            floor_cone_mm: floor_cone_mm(diameter_mm, d_tool.tip_angle_deg),
+            floor_mm: 0.0,
+            has_floor_tool: false,
+            floor_tool_index: 0,
+        }
+    }
+    if has_mill {
+        return HoleDecision {
+            method: .CircularInterpolation,
+            has_tool: true,
+            tool_index: best_mill_idx,
+            reach: .Ok,
+            floor_cone_mm: 0.0,
+            floor_mm: 0.0,
+            has_floor_tool: false,
+            floor_tool_index: 0,
+        }
+    }
+    HoleDecision {
+        method: .MissingTool,
+        has_tool: false,
+        tool_index: 0,
+        reach: if saw_short_drill || saw_short_mill { .Short } else { .NotRecorded },
+        floor_cone_mm: 0.0,
+        floor_mm: 0.0,
+        has_floor_tool: false,
+        floor_tool_index: 0,
+    }
+}
+
+/// Finds the largest flat end mill that clears the blind hole to flatten the drill point cone.
+pub fn select_floor_tool(
+    hole_diameter_mm: f64,
+    depth_mm: f64,
+    drill_tip_angle_deg: f64,
+    cutters: [d2cnc_milling_math.cutting_data.ToolSpec],
+) -> (bool, u64, f64) {
+    let cone = floor_cone_mm(hole_diameter_mm, drill_tip_angle_deg)
+    let floor_mm = cone + FLOOR_ALLOWANCE_MM
+    let found = false
+    let best_i: u64 = 0
+    let best_d: f64 = -1.0
+    for i in 0..cutters.len() {
+        let c = cutters[i]
+        if c.category == .EndMill && d2cnc_milling_math.deflection_relief.hole_floor_fits(c, hole_diameter_mm, depth_mm) {
+            if !found || c.diameter_mm > best_d {
+                best_i = i
+                best_d = c.diameter_mm
+                found = true
+            }
+        }
+    }
+    (found, best_i, floor_mm)
+}
+
+/// Times a drilled hole including drill point approach, peck retracts, and positioning overhead.
+pub fn drill_hole_seconds(
+    hole_diameter_mm: f64,
+    depth_mm: f64,
+    drill: d2cnc_milling_math.cutting_data.ToolSpec,
+    cutting: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    position_s: f64,
+    peck_retract_s: f64,
+) -> HoleTimeResult {
+    if !(hole_diameter_mm > 0.0 && depth_mm > 0.0) {
+        return HoleTimeResult {}
+    }
+    let eff_d = if drill.diameter_mm > 0.0 { drill.diameter_mm } else { hole_diameter_mm }
+    let d_tool = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .DrillBit,
+        substrate: drill.substrate,
+        diameter_mm: eff_d,
+        flutes: 2u32,
+        flute_mm: drill.flute_mm,
+        reach_mm: drill.reach_mm,
+        stickout_mm: drill.stickout_mm,
+        shank_diameter_mm: drill.shank_diameter_mm,
+        neck_diameter_mm: drill.neck_diameter_mm,
+        neck_length_mm: drill.neck_length_mm,
+        holder_diameter_mm: drill.holder_diameter_mm,
+        tip_angle_deg: drill.tip_angle_deg,
+        tip_diameter_mm: drill.tip_diameter_mm,
+        max_rpm: drill.max_rpm,
+        is_catalogue: drill.is_catalogue,
+    }
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Drill,
+        group,
+        ae_mm: 0.0,
+        ap_mm: 0.0,
+        section_mm2: std.f64.PI * 0.25 * eff_d * eff_d,
+        deflection_limit_mm: 0.0,
+        tolerance_mm: 0.0,
+        reach_mm: 0.0,
+        chip_thinning: true,
+        finishing: false,
+    }
+    let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(d_tool, cutting, ins, machine, req) else {
+        return HoleTimeResult {}
+    }
+    let length = depth_mm + DRILL_POINT_RATIO * eff_d
+    let cut_s = length / sol.feed_mm_min * 60.0
+    let pecks: u32 = if depth_mm > PECK_DEPTH_RATIO * eff_d {
+        (depth_mm / eff_d).ceil().to_u32()
+    } else {
+        0u32
+    }
+    let retract_s = pecks.to_f64() * std.f64.max(peck_retract_s, 0.0)
+    let pos_s = std.f64.max(position_s, 0.0)
+    HoleTimeResult {
+        valid: true,
+        seconds: cut_s + retract_s + pos_s,
+        cutting_seconds: cut_s,
+        retract_seconds: retract_s,
+        position_seconds: pos_s,
+        rpm: (sol.rpm + 0.5).floor().to_i64(),
+        feed_mm_min: sol.feed_mm_min,
+        pecks,
+        passes: 1u32,
+        turns: 0u32,
+        power_limited: false,
+    }
+}
+
+/// Times a helically interpolated hole (rejects end mills `>= hole_diameter_mm`).
+pub fn helical_hole_seconds(
+    hole_diameter_mm: f64,
+    depth_mm: f64,
+    through: bool,
+    mill: d2cnc_milling_math.cutting_data.ToolSpec,
+    cutting: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    position_s: f64,
+) -> HoleTimeResult {
+    if !(hole_diameter_mm > 0.0 && depth_mm > 0.0 && mill.diameter_mm > 0.0 && mill.flutes > 0u32) {
+        return HoleTimeResult {}
+    }
+    if mill.diameter_mm >= hole_diameter_mm || !(cutting.helix_pitch_ratio > 0.0) {
+        return HoleTimeResult {}
+    }
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group,
+        ae_mm: 0.0,
+        ap_mm: 0.0,
+        section_mm2: 0.0,
+        deflection_limit_mm: 0.0,
+        tolerance_mm: 0.0,
+        reach_mm: 0.0,
+        chip_thinning: true,
+        finishing: false,
+    }
+    let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(mill, cutting, ins, machine, req) else {
+        return HoleTimeResult {}
+    }
+    let length = depth_mm + (if through { DRILL_POINT_RATIO * mill.diameter_mm } else { 0.0 })
+    let turns = (length / (cutting.helix_pitch_ratio * mill.diameter_mm)).ceil().to_u32() + 1u32
+    let passes = std.f64.max(
+        (((hole_diameter_mm - mill.diameter_mm) * 0.5) / (MAX_RADIAL_STEP_RATIO * mill.diameter_mm)).ceil(),
+        1.0,
+    ).to_u32()
+    let path = 0.0
+    for idx in 1..=passes {
+        let circle_d = (hole_diameter_mm - mill.diameter_mm) * idx.to_f64() / passes.to_f64()
+        path += turns.to_f64() * std.f64.PI * circle_d
+    }
+    let raw_cut = path / sol.feed_mm_min * 60.0
+    let (least, _) = d2cnc_milling_math.cutting_data.power_seconds(
+        hole_cut_volume_mm3(hole_diameter_mm, depth_mm, false, 0.0),
+        machine,
+        group,
+    )
+    let power_limited = least > raw_cut
+    let cut_s = if power_limited { least } else { raw_cut }
+    let pos_s = std.f64.max(position_s, 0.0)
+    HoleTimeResult {
+        valid: true,
+        seconds: cut_s + pos_s,
+        cutting_seconds: cut_s,
+        retract_seconds: 0.0,
+        position_seconds: pos_s,
+        rpm: (sol.rpm + 0.5).floor().to_i64(),
+        feed_mm_min: sol.feed_mm_min,
+        pecks: 0u32,
+        passes,
+        turns,
+        power_limited,
+    }
+}
+
+/// Times a countersink operation (plunge or circular path).
+pub fn countersink_seconds(
+    outer_diam_mm: f64,
+    depth_mm: f64,
+    inner_hole_mm: f64,
+    chamfer_tool: d2cnc_milling_math.cutting_data.ToolSpec,
+    circular_path: bool,
+    cutting: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    position_s: f64,
+) -> HoleTimeResult {
+    if !(outer_diam_mm > 0.0 && depth_mm > 0.0 && chamfer_tool.diameter_mm > 0.0) {
+        return HoleTimeResult {}
+    }
+    let flutes = if chamfer_tool.flutes > 0u32 { chamfer_tool.flutes } else { 2u32 }
+    let cs_tool = d2cnc_milling_math.cutting_data.ToolSpec {
+        category: .ChamferMill,
+        substrate: chamfer_tool.substrate,
+        diameter_mm: chamfer_tool.diameter_mm,
+        flutes,
+        flute_mm: chamfer_tool.flute_mm,
+        reach_mm: chamfer_tool.reach_mm,
+        stickout_mm: chamfer_tool.stickout_mm,
+        shank_diameter_mm: chamfer_tool.shank_diameter_mm,
+        neck_diameter_mm: chamfer_tool.neck_diameter_mm,
+        neck_length_mm: chamfer_tool.neck_length_mm,
+        holder_diameter_mm: chamfer_tool.holder_diameter_mm,
+        tip_angle_deg: chamfer_tool.tip_angle_deg,
+        tip_diameter_mm: chamfer_tool.tip_diameter_mm,
+        max_rpm: chamfer_tool.max_rpm,
+        is_catalogue: chamfer_tool.is_catalogue,
+    }
+    let req = d2cnc_milling_math.cutting_data.CutRequest {
+        operation: .Mill,
+        group,
+        ae_mm: 0.0,
+        ap_mm: 0.0,
+        section_mm2: 0.0,
+        deflection_limit_mm: 0.0,
+        tolerance_mm: 0.0,
+        reach_mm: 0.0,
+        chip_thinning: true,
+        finishing: false,
+    }
+    let .Some(sol) = d2cnc_milling_math.cutting_data.resolve_cutting_data(cs_tool, cutting, ins, machine, req) else {
+        return HoleTimeResult {}
+    }
+    let raw_cut = depth_mm / sol.feed_mm_min * 60.0
+    if circular_path {
+        let angle = if chamfer_tool.tip_angle_deg > 0.0 { chamfer_tool.tip_angle_deg } else { 90.0 }
+        let ch = std.f64.max(chamfer_cone_height_mm(chamfer_tool.diameter_mm, chamfer_tool.tip_diameter_mm, angle), 0.1)
+        let levels = std.f64.max((depth_mm / ch).ceil(), 1.0)
+        raw_cut += levels * std.f64.PI * outer_diam_mm / sol.feed_mm_min * 60.0
+    }
+    let (least, _) = d2cnc_milling_math.cutting_data.power_seconds(
+        hole_cut_volume_mm3(outer_diam_mm, depth_mm, true, inner_hole_mm),
+        machine,
+        group,
+    )
+    let power_limited = least > raw_cut
+    let cut_s = if power_limited { least } else { raw_cut }
+    let pos_s = std.f64.max(position_s, 0.0)
+    HoleTimeResult {
+        valid: true,
+        seconds: cut_s + pos_s,
+        cutting_seconds: cut_s,
+        retract_seconds: 0.0,
+        position_seconds: pos_s,
+        rpm: (sol.rpm + 0.5).floor().to_i64(),
+        feed_mm_min: sol.feed_mm_min,
+        pecks: 0u32,
+        passes: 1u32,
+        turns: 0u32,
+        power_limited,
+    }
+}
+
+/// ISO metric coarse thread lookup (M2 through M30).
+pub fn metric_coarse_spec(designation: str) -> Option<ThreadSpec> {
+    if designation == "M2" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 2.0, pitch_mm: 0.4, tap_drill_mm: 1.6, tpi: 0.0, tapered: false })
+    } else if designation == "M2.5" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 2.5, pitch_mm: 0.45, tap_drill_mm: 2.05, tpi: 0.0, tapered: false })
+    } else if designation == "M3" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 3.0, pitch_mm: 0.5, tap_drill_mm: 2.5, tpi: 0.0, tapered: false })
+    } else if designation == "M4" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 4.0, pitch_mm: 0.7, tap_drill_mm: 3.3, tpi: 0.0, tapered: false })
+    } else if designation == "M5" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 5.0, pitch_mm: 0.8, tap_drill_mm: 4.2, tpi: 0.0, tapered: false })
+    } else if designation == "M6" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 6.0, pitch_mm: 1.0, tap_drill_mm: 5.0, tpi: 0.0, tapered: false })
+    } else if designation == "M8" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 8.0, pitch_mm: 1.25, tap_drill_mm: 6.8, tpi: 0.0, tapered: false })
+    } else if designation == "M10" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 10.0, pitch_mm: 1.5, tap_drill_mm: 8.5, tpi: 0.0, tapered: false })
+    } else if designation == "M12" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 12.0, pitch_mm: 1.75, tap_drill_mm: 10.2, tpi: 0.0, tapered: false })
+    } else if designation == "M14" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 14.0, pitch_mm: 2.0, tap_drill_mm: 12.0, tpi: 0.0, tapered: false })
+    } else if designation == "M16" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 16.0, pitch_mm: 2.0, tap_drill_mm: 14.0, tpi: 0.0, tapered: false })
+    } else if designation == "M20" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 20.0, pitch_mm: 2.5, tap_drill_mm: 17.5, tpi: 0.0, tapered: false })
+    } else if designation == "M24" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 24.0, pitch_mm: 3.0, tap_drill_mm: 21.0, tpi: 0.0, tapered: false })
+    } else if designation == "M30" {
+        .Some(ThreadSpec { standard: .Metric, major_mm: 30.0, pitch_mm: 3.5, tap_drill_mm: 26.5, tpi: 0.0, tapered: false })
+    } else {
+        .None
+    }
+}
+
+/// Common Unified Imperial (UNC/UNF) thread lookup.
+pub fn imperial_thread_spec(designation: str) -> Option<ThreadSpec> {
+    if designation == "#4-40" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.112 * 25.4, pitch_mm: 25.4 / 40.0, tap_drill_mm: 2.35, tpi: 40.0, tapered: false })
+    } else if designation == "#6-32" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.138 * 25.4, pitch_mm: 25.4 / 32.0, tap_drill_mm: 2.85, tpi: 32.0, tapered: false })
+    } else if designation == "#8-32" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.164 * 25.4, pitch_mm: 25.4 / 32.0, tap_drill_mm: 3.50, tpi: 32.0, tapered: false })
+    } else if designation == "#10-24" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.190 * 25.4, pitch_mm: 25.4 / 24.0, tap_drill_mm: 3.90, tpi: 24.0, tapered: false })
+    } else if designation == "#10-32" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.190 * 25.4, pitch_mm: 25.4 / 32.0, tap_drill_mm: 4.10, tpi: 32.0, tapered: false })
+    } else if designation == "1/4-20" || designation == "1/4-20 UNC" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.25 * 25.4, pitch_mm: 25.4 / 20.0, tap_drill_mm: 5.10, tpi: 20.0, tapered: false })
+    } else if designation == "1/4-28" || designation == "1/4-28 UNF" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.25 * 25.4, pitch_mm: 25.4 / 28.0, tap_drill_mm: 5.50, tpi: 28.0, tapered: false })
+    } else if designation == "5/16-18" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.3125 * 25.4, pitch_mm: 25.4 / 18.0, tap_drill_mm: 6.60, tpi: 18.0, tapered: false })
+    } else if designation == "3/8-16" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.375 * 25.4, pitch_mm: 25.4 / 16.0, tap_drill_mm: 8.00, tpi: 16.0, tapered: false })
+    } else if designation == "1/2-13" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.5 * 25.4, pitch_mm: 25.4 / 13.0, tap_drill_mm: 10.80, tpi: 13.0, tapered: false })
+    } else if designation == "5/8-11" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.625 * 25.4, pitch_mm: 25.4 / 11.0, tap_drill_mm: 13.50, tpi: 11.0, tapered: false })
+    } else if designation == "3/4-10" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 0.75 * 25.4, pitch_mm: 25.4 / 10.0, tap_drill_mm: 16.50, tpi: 10.0, tapered: false })
+    } else if designation == "1-8" {
+        .Some(ThreadSpec { standard: .Imperial, major_mm: 25.4, pitch_mm: 25.4 / 8.0, tap_drill_mm: 22.25, tpi: 8.0, tapered: false })
+    } else {
+        .None
+    }
+}
+
+/// NPT pipe thread lookup (ASME B1.20.1).
+pub fn npt_thread_spec(size: str) -> Option<ThreadSpec> {
+    if size == "1/16" || size == "1/16 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 7.895, pitch_mm: 25.4 / 27.0, tap_drill_mm: 6.35, tpi: 27.0, tapered: true })
+    } else if size == "1/8" || size == "1/8 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 10.242, pitch_mm: 25.4 / 27.0, tap_drill_mm: 8.50, tpi: 27.0, tapered: true })
+    } else if size == "1/4" || size == "1/4 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 13.616, pitch_mm: 25.4 / 18.0, tap_drill_mm: 11.10, tpi: 18.0, tapered: true })
+    } else if size == "3/8" || size == "3/8 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 17.055, pitch_mm: 25.4 / 18.0, tap_drill_mm: 14.50, tpi: 18.0, tapered: true })
+    } else if size == "1/2" || size == "1/2 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 21.223, pitch_mm: 25.4 / 14.0, tap_drill_mm: 18.00, tpi: 14.0, tapered: true })
+    } else if size == "3/4" || size == "3/4 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 26.568, pitch_mm: 25.4 / 14.0, tap_drill_mm: 23.25, tpi: 14.0, tapered: true })
+    } else if size == "1" || size == "1 NPT" {
+        .Some(ThreadSpec { standard: .Npt, major_mm: 33.228, pitch_mm: 25.4 / 11.5, tap_drill_mm: 29.00, tpi: 11.5, tapered: true })
+    } else {
+        .None
+    }
+}
+
+/// BSPP/BSPT pipe thread lookup (ISO 228 / ISO 7).
+pub fn bsp_thread_spec(size: str, tapered: bool) -> Option<ThreadSpec> {
+    let std_k: ThreadStandard = if tapered { .Bspt } else { .Bspp }
+    if size == "1/8" || size == "G1/8" || size == "R1/8" {
+        .Some(ThreadSpec { standard: std_k, major_mm: 9.728, pitch_mm: 25.4 / 28.0, tap_drill_mm: 8.80, tpi: 28.0, tapered })
+    } else if size == "1/4" || size == "G1/4" || size == "R1/4" {
+        .Some(ThreadSpec { standard: std_k, major_mm: 13.157, pitch_mm: 25.4 / 19.0, tap_drill_mm: 11.80, tpi: 19.0, tapered })
+    } else if size == "3/8" || size == "G3/8" || size == "R3/8" {
+        .Some(ThreadSpec { standard: std_k, major_mm: 16.662, pitch_mm: 25.4 / 19.0, tap_drill_mm: 15.25, tpi: 19.0, tapered })
+    } else if size == "1/2" || size == "G1/2" || size == "R1/2" {
+        .Some(ThreadSpec { standard: std_k, major_mm: 20.955, pitch_mm: 25.4 / 14.0, tap_drill_mm: 19.00, tpi: 14.0, tapered })
+    } else if size == "3/4" || size == "G3/4" || size == "R3/4" {
+        .Some(ThreadSpec { standard: std_k, major_mm: 26.441, pitch_mm: 25.4 / 14.0, tap_drill_mm: 24.50, tpi: 14.0, tapered })
+    } else if size == "1" || size == "G1" || size == "R1" {
+        .Some(ThreadSpec { standard: std_k, major_mm: 33.249, pitch_mm: 25.4 / 11.0, tap_drill_mm: 30.75, tpi: 11.0, tapered })
+    } else {
+        .None
+    }
+}
+
+/// Assumed chamfer lead length in number of thread pitches by tap type.
+pub fn assumed_lead_threads(kind: TapKind) -> f64 {
+    match kind {
+        .SpiralPoint => 4.5
+        .SpiralFlute => 2.5
+        .Forming => 2.5
+        .Machine => 3.5
+        .Hand => 3.5
+    }
+}
+
+/// Baseline tapping cutting speed (m/min) by CNC material group.
+pub fn assumed_tap_vc(group: d2cnc_milling_math.cutting_data.CncGroup) -> f64 {
+    match group {
+        .CnSt => 10.0
+        .CnSs => 5.0
+        .CnAl => 20.0
+        .CnCu => 15.0
+        .CnHd => 3.0
+        .CnPl => 15.0
+        .CnGf => 5.0
+    }
+}
+
+/// Returns true if an ISO material group permits roll/forming taps.
+pub fn is_forming_iso(iso: d2cnc_milling_math.cutting_data.IsoGroup) -> bool {
+    match iso {
+        .P => true
+        .M => true
+        .N => true
+        _ => false
+    }
+}
+
+/// Preference rank of a tap type (lower is preferred) for through vs blind holes.
+pub fn tap_rank(kind: TapKind, open_exit: bool) -> u32 {
+    if open_exit {
+        match kind {
+            .SpiralPoint => 0u32
+            .Forming => 1u32
+            .SpiralFlute => 2u32
+            .Machine => 3u32
+            .Hand => 4u32
+        }
+    } else {
+        match kind {
+            .SpiralFlute => 0u32
+            .Forming => 1u32
+            .Machine => 2u32
+            .Hand => 3u32
+            .SpiralPoint => 4u32
+        }
+    }
+}
+
+/// Standard ISO metric tap-drill diameter (`D - P` for cutting taps, `D - 0.45 * P` for forming taps),
+/// returning the exact ISO coarse table drill size when matching a standard coarse thread.
+pub fn standard_tap_drill_mm(major_mm: f64, pitch_mm: f64, kind: TapKind) -> f64 {
+    if kind == .Forming {
+        return ((major_mm - 0.45 * pitch_mm) * 100.0 + 0.5).floor() / 100.0
+    }
+    // Check coarse table overrides (e.g. M8 -> 6.8, M10 -> 8.5, M12 -> 10.2).
+    if (major_mm - 2.0).abs() < 1e-6 && (pitch_mm - 0.4).abs() < 1e-6 { return 1.6 }
+    if (major_mm - 2.5).abs() < 1e-6 && (pitch_mm - 0.45).abs() < 1e-6 { return 2.05 }
+    if (major_mm - 3.0).abs() < 1e-6 && (pitch_mm - 0.5).abs() < 1e-6 { return 2.5 }
+    if (major_mm - 4.0).abs() < 1e-6 && (pitch_mm - 0.7).abs() < 1e-6 { return 3.3 }
+    if (major_mm - 5.0).abs() < 1e-6 && (pitch_mm - 0.8).abs() < 1e-6 { return 4.2 }
+    if (major_mm - 6.0).abs() < 1e-6 && (pitch_mm - 1.0).abs() < 1e-6 { return 5.0 }
+    if (major_mm - 8.0).abs() < 1e-6 && (pitch_mm - 1.25).abs() < 1e-6 { return 6.8 }
+    if (major_mm - 10.0).abs() < 1e-6 && (pitch_mm - 1.5).abs() < 1e-6 { return 8.5 }
+    if (major_mm - 12.0).abs() < 1e-6 && (pitch_mm - 1.75).abs() < 1e-6 { return 10.2 }
+    if (major_mm - 14.0).abs() < 1e-6 && (pitch_mm - 2.0).abs() < 1e-6 { return 12.0 }
+    if (major_mm - 16.0).abs() < 1e-6 && (pitch_mm - 2.0).abs() < 1e-6 { return 14.0 }
+    if (major_mm - 20.0).abs() < 1e-6 && (pitch_mm - 2.5).abs() < 1e-6 { return 17.5 }
+    if (major_mm - 24.0).abs() < 1e-6 && (pitch_mm - 3.0).abs() < 1e-6 { return 21.0 }
+    if (major_mm - 30.0).abs() < 1e-6 && (pitch_mm - 3.5).abs() < 1e-6 { return 26.5 }
+    ((major_mm - pitch_mm) * 100.0 + 0.5).floor() / 100.0
+}
+
+priv fn minor_td1_grade6_um(pitch: f64) -> f64 {
+    if (pitch - 0.25).abs() < 1e-6 { return 56.0 }
+    if (pitch - 0.3).abs() < 1e-6 { return 85.0 }
+    if (pitch - 0.35).abs() < 1e-6 { return 100.0 }
+    if (pitch - 0.4).abs() < 1e-6 { return 112.0 }
+    if (pitch - 0.45).abs() < 1e-6 { return 125.0 }
+    if (pitch - 0.5).abs() < 1e-6 { return 140.0 }
+    if (pitch - 0.6).abs() < 1e-6 { return 160.0 }
+    if (pitch - 0.7).abs() < 1e-6 { return 180.0 }
+    if (pitch - 0.75).abs() < 1e-6 { return 190.0 }
+    if (pitch - 0.8).abs() < 1e-6 { return 200.0 }
+    if (pitch - 1.0).abs() < 1e-6 { return 236.0 }
+    if (pitch - 1.25).abs() < 1e-6 { return 265.0 }
+    if (pitch - 1.5).abs() < 1e-6 { return 300.0 }
+    if (pitch - 1.75).abs() < 1e-6 { return 335.0 }
+    if (pitch - 2.0).abs() < 1e-6 { return 375.0 }
+    if (pitch - 2.5).abs() < 1e-6 { return 450.0 }
+    if (pitch - 3.0).abs() < 1e-6 { return 500.0 }
+    if (pitch - 3.5).abs() < 1e-6 { return 560.0 }
+    if (pitch - 4.0).abs() < 1e-6 { return 600.0 }
+    if (pitch - 4.5).abs() < 1e-6 { return 670.0 }
+    if (pitch - 5.0).abs() < 1e-6 { return 710.0 }
+    if (pitch - 5.5).abs() < 1e-6 { return 750.0 }
+    if (pitch - 6.0).abs() < 1e-6 { return 800.0 }
+    if pitch < 1.0 {
+        433.0 * pitch - 190.0 * d2cnc_milling_math.cutting_data.pow_f64(pitch, 1.22)
+    } else {
+        230.0 * d2cnc_milling_math.cutting_data.pow_f64(pitch, 0.7)
+    }
+}
+
+priv fn minor_grade_factor(grade: u32) -> f64 {
+    if grade == 4u32 {
+        0.63
+    } else if grade == 5u32 {
+        0.8
+    } else if grade == 6u32 {
+        1.0
+    } else if grade == 7u32 {
+        1.25
+    } else if grade == 8u32 {
+        1.6
+    } else {
+        1.0
+    }
+}
+
+/// ISO 965-1 internal metric thread minor diameter band (`6H` default: `grade=6, pos_g=false`).
+pub fn iso_minor_band(major_mm: f64, pitch_mm: f64, grade: u32, pos_g: bool) -> MinorBand {
+    let td1 = minor_td1_grade6_um(pitch_mm)
+    let dev = if pos_g { (15.0 + 11.0 * pitch_mm) / 1000.0 } else { 0.0 }
+    let low = major_mm - 1.082532 * pitch_mm + dev
+    let high = low + td1 * minor_grade_factor(grade) / 1000.0
+    MinorBand { min_mm: low, max_mm: high }
+}
+
+/// Verifies whether a pilot hole drill diameter lies inside the valid band for a tap.
+pub fn check_pilot_hole(
+    major_mm: f64,
+    pitch_mm: f64,
+    drill_mm: f64,
+    kind: TapKind,
+    grade: u32,
+    pos_g: bool,
+) -> bool {
+    if !(major_mm > 0.0 && pitch_mm > 0.0 && drill_mm > 0.0) {
+        return false
+    }
+    let band = iso_minor_band(major_mm, pitch_mm, grade, pos_g)
+    if kind == .Forming {
+        let pilot = standard_tap_drill_mm(major_mm, pitch_mm, .Forming)
+        let half_tol = FORMING_PILOT_BAND * (band.max_mm - band.min_mm)
+        (drill_mm - pilot).abs() <= half_tol + 1e-6
+    } else {
+        drill_mm >= band.min_mm - 1e-6 && drill_mm <= band.max_mm + 1e-6
+    }
+}
+
+/// Deepest full thread a standard machine tap reaches (`3 * D - lead`).
+pub fn standard_thread_reach_mm(major_mm: f64, pitch_mm: f64, open_exit: bool) -> f64 {
+    if !(major_mm > 0.0 && pitch_mm > 0.0) {
+        return 0.0
+    }
+    let first: TapKind = if open_exit { .SpiralPoint } else { .SpiralFlute }
+    let lead = assumed_lead_threads(first) * pitch_mm
+    std.f64.max(ASSUMED_TAP_DEPTH_RATIO * major_mm - lead, 0.0)
+}
+
+/// Achievable full thread depth in a blind hole accounting for tap lead and 1-pitch tip clearance.
+pub fn blind_thread_depth_mm(
+    hole_depth_mm: f64,
+    pitch_mm: f64,
+    major_mm: f64,
+    lead_mm: f64,
+) -> f64 {
+    if !(hole_depth_mm > 0.0 && pitch_mm > 0.0) {
+        return 0.0
+    }
+    let eff_lead = if lead_mm > 0.0 { lead_mm } else { BLIND_LEAD_THREADS * pitch_mm }
+    let depth = hole_depth_mm - eff_lead - BLIND_TIP_CLEARANCE_THREADS * pitch_mm
+    let reach = standard_thread_reach_mm(major_mm, pitch_mm, false)
+    if reach > 0.0 {
+        depth = std.f64.min(depth, reach)
+    }
+    if depth > 1e-6 { depth } else { 0.0 }
+}
+
+/// Total axial depth required by the tap tip (`thread_depth + lead`).
+pub fn tap_reach_needed_mm(thread_depth_mm: f64, hole_depth_mm: f64, lead_mm: f64) -> f64 {
+    let base = if thread_depth_mm > 0.0 { thread_depth_mm } else { std.f64.max(hole_depth_mm, 0.0) }
+    base + std.f64.max(lead_mm, 0.0)
+}
+
+/// Checks blind-hole bottom clearance or open-bore cavity exit clearance for a tap.
+pub fn check_blind_tip_clearance(
+    hole_depth_mm: f64,
+    thread_depth_mm: f64,
+    pitch_mm: f64,
+    lead_mm: f64,
+    open_exit: bool,
+    far_clearance_mm: f64,
+) -> TapRefusalReason {
+    if open_exit {
+        if far_clearance_mm > 0.0 && hole_depth_mm > 0.0 && thread_depth_mm > 0.0 && lead_mm > 0.0 {
+            let protrusion = thread_depth_mm + lead_mm - hole_depth_mm
+            if protrusion > far_clearance_mm - 1e-3 {
+                return .CavityClearanceExceeded
+            }
+        }
+        return .None
+    }
+    if !(hole_depth_mm > 0.0 && pitch_mm > 0.0 && lead_mm > 0.0) {
+        return .None
+    }
+    if !(thread_depth_mm > 0.0) {
+        return .BlindHoleTooShort
+    }
+    let needed = thread_depth_mm + lead_mm + BLIND_TIP_CLEARANCE_THREADS * pitch_mm
+    if needed > hole_depth_mm + 1e-3 {
+        .BlindHoleTooShort
+    } else {
+        .None
+    }
+}
+
+/// Validates whether a tap geometry can cut a specified tapped hole.
+pub fn validate_tap_for_hole(tap: TapGeometry, hole: TappedHoleSpec) -> TapRefusalReason {
+    if (tap.major_mm - hole.major_mm).abs() > 1e-3 || (tap.pitch_mm - hole.pitch_mm).abs() > 1e-6 {
+        return .WrongSize
+    }
+    if !hole.right_hand || hole.starts != 1u32 {
+        return .NotRightHandSingleStart
+    }
+    if !tap.right_hand {
+        return .WrongSize
+    }
+    if tap.kind == .SpiralPoint && !hole.open_exit {
+        return .SpiralPointInBlindHole
+    }
+    if hole.drill_mm > 0.0 && !check_pilot_hole(hole.major_mm, hole.pitch_mm, hole.drill_mm, tap.kind, 6u32, false) {
+        return .PilotOutOfRange
+    }
+    let eff_lead = if tap.lead_mm > 0.0 { tap.lead_mm } else { assumed_lead_threads(tap.kind) * hole.pitch_mm }
+    let needed = tap_reach_needed_mm(hole.thread_depth_mm, hole.hole_depth_mm, eff_lead)
+    let reach = if tap.flute_mm > 0.0 && tap.reach_mm > 0.0 {
+        std.f64.min(tap.flute_mm, tap.reach_mm)
+    } else if tap.flute_mm > 0.0 {
+        tap.flute_mm
+    } else {
+        tap.reach_mm
+    }
+    if reach > 0.0 && reach < needed - 1e-6 {
+        return .InsufficientReach
+    }
+    check_blind_tip_clearance(hole.hole_depth_mm, hole.thread_depth_mm, hole.pitch_mm, eff_lead, hole.open_exit, hole.far_clearance_mm)
+}
+
+/// Total tap axial travel from R-plane: `max(3.0, D/2) + depth + lead`.
+pub fn tap_stroke_mm(major_mm: f64, depth_mm: f64, lead_mm: f64) -> f64 {
+    std.f64.max(TAP_APPROACH_MM, major_mm * 0.5) + std.f64.max(depth_mm, 0.0) + std.f64.max(lead_mm, 0.0)
+}
+
+/// Rigid tapping spindle RPM, synchronized pitch feed (`F = RPM * pitch`), and cycle seconds.
+pub fn rigid_tapping_timing(
+    major_mm: f64,
+    pitch_mm: f64,
+    stroke_mm: f64,
+    vc_m_min: f64,
+    max_rpm: f64,
+    max_feed_mm_min: f64,
+    peck_mm: f64,
+) -> TappingTiming {
+    if !(major_mm > 0.0 && pitch_mm > 0.0 && stroke_mm > 0.0 && vc_m_min > 0.0) {
+        return TappingTiming {}
+    }
+    let has_limit = false
+    let limit = std.f64.INFINITY
+    if max_rpm > 0.0 {
+        limit = max_rpm
+        has_limit = true
+    }
+    if max_feed_mm_min > 0.0 {
+        let feed_rpm = max_feed_mm_min / pitch_mm
+        limit = if has_limit { std.f64.min(limit, feed_rpm) } else { feed_rpm }
+        has_limit = true
+    }
+    let rpm_f = 1000.0 * vc_m_min / (std.f64.PI * major_mm)
+    if has_limit {
+        rpm_f = std.f64.min(rpm_f, limit.floor())
+    }
+    // Round half-to-even with minimum 1 RPM.
+    let fl = rpm_f.floor()
+    let frac = rpm_f - fl
+    let rpm_i: i64 = if frac > 0.5 + 1e-12 {
+        fl.to_i64() + 1
+    } else if frac < 0.5 - 1e-12 {
+        fl.to_i64()
+    } else {
+        let fi = fl.to_i64()
+        if fi % 2 == 0 { fi } else { fi + 1 }
+    }
+    if rpm_i < 1 {
+        rpm_i = 1
+    }
+    let feed = rpm_i.to_f64() * pitch_mm
+    let travel = if peck_mm > 0.0 && stroke_mm > peck_mm {
+        let count = ((stroke_mm / peck_mm) - 1e-9).ceil().to_u64()
+        let sum = 0.0
+        for idx in 1..=count {
+            sum += 2.0 * std.f64.min(peck_mm * idx.to_f64(), stroke_mm)
+        }
+        sum
+    } else {
+        2.0 * stroke_mm
+    }
+    TappingTiming {
+        rpm: rpm_i,
+        feed_mm_min: feed,
+        seconds: travel / feed * 60.0,
+        stroke_mm,
+    }
+}

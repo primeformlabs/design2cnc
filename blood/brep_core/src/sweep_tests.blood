@@ -1,0 +1,490 @@
+/// Pure unit tests for `d2cnc_brep_core.sweep`:
+/// exact analytical helix helpers, ruled/twisted/smooth multi-section lofts,
+/// straight & circular-arc pipe shells, curvature self-intersection rejection,
+/// and 2-turn ISO M10x1.5 helical thread sweep verified against Pappus's theorem.
+namespace d2cnc_brep_core.sweep_tests
+
+priv fn approx_rel(got: f64, want: f64, rel_tol: f64) -> bool {
+    let scale = std.f64.max(1.0, want.abs())
+    (got - want).abs() <= rel_tol * scale
+}
+
+priv fn approx_abs(got: f64, want: f64, abs_tol: f64) -> bool {
+    (got - want).abs() <= abs_tol
+}
+
+priv fn validate_full(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => move v
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn make_rect_section_xy(cx: f64, cy: f64, hx: f64, hy: f64, z: f64) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    [
+        d2cnc_brep_core.geom.Pt3.new(cx - hx, cy - hy, z),
+        d2cnc_brep_core.geom.Pt3.new(cx + hx, cy - hy, z),
+        d2cnc_brep_core.geom.Pt3.new(cx + hx, cy + hy, z),
+        d2cnc_brep_core.geom.Pt3.new(cx - hx, cy + hy, z),
+    ]
+}
+
+priv fn rotate_section_z(pts: [d2cnc_brep_core.geom.Pt3], angle_rad: f64, z: f64) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let (s, c) = angle_rad.sin_cos()
+    let out: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(pts.len())
+    for p in pts {
+        out.push(d2cnc_brep_core.geom.Pt3.new(
+            p.x * c - p.y * s,
+            p.x * s + p.y * c,
+            z,
+        ))
+    }
+    out
+}
+
+priv fn profile_area_and_r_centroid(prof: [d2cnc_brep_core.geom.Pt2]) -> (f64, f64) {
+    let n = prof.len()
+    let a2: f64 = 0.0
+    let cr_sum: f64 = 0.0
+    for i in 0..n {
+        let p0 = prof[i]
+        let p1 = prof[(i + 1) % n]
+        let cross = p0.x * p1.y - p1.x * p0.y
+        a2 += cross
+        cr_sum += (p0.x + p1.x) * cross
+    }
+    let area = 0.5 * a2.abs()
+    let r_c = (cr_sum / (3.0 * a2)).abs()
+    (area, r_c)
+}
+
+/// Zero-allocation exact divergence-theorem volume for closed B-Reps made of `Plane` faces
+/// and bilinear ruled `NurbsSurf` faces (`u_deg = 1, v_deg = 1, nu = 2, nv = 2`).
+/// Used on high-face-count helical sweeps to stay within Blood VM's 64 MB cumulative byte cap
+/// (while `measure.compute_mass_properties` is exercised directly on smaller solids).
+priv fn exact_ruled_brep_signed_volume(snap: d2cnc_brep_core.topo.BrepSnapshot) -> f64 {
+    let g3_x: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834]
+    let g3_w: [f64; 3] = [0.5555555555555556, 0.8888888888888888, 0.5555555555555556]
+    let vol6: f64 = 0.0
+    let nf = snap.face_count()
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else { continue }
+        let n_sign = if f.forward { 1.0 } else { -1.0 }
+        let surf = snap.surfaces[f.surf_id.to_u64()]
+        match surf {
+            .Plane { .. } => {
+                let lp = snap.loops[f.outer_loop.to_u64()]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                if uc < 3 { continue }
+                let first_eu = snap.edge_uses[u0]
+                let .Some(first_e) = snap.get_edge(first_eu.edge_id.to_u64()) else { continue }
+                let v0 = if first_eu.forward { first_e.v_start } else { first_e.v_end }
+                let .Some(p0) = snap.vertex_pt3(v0.to_u64()) else { continue }
+                let p0v = p0.to_vec()
+                for k in 1..(uc - 1) {
+                    let eu = snap.edge_uses[u0 + k]
+                    let .Some(e) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                    let va = if eu.forward { e.v_start } else { e.v_end }
+                    let vb = if eu.forward { e.v_end } else { e.v_start }
+                    let .Some(pa) = snap.vertex_pt3(va.to_u64()) else { continue }
+                    let .Some(pb) = snap.vertex_pt3(vb.to_u64()) else { continue }
+                    let n_tri = pa.sub_pt(p0).cross(pb.sub_pt(p0))
+                    vol6 += n_sign * p0v.dot(n_tri)
+                }
+            }
+            .NurbsSurf { poles, nu, nv, .. } => {
+                if nu != 2u32 || nv != 2u32 || poles.len() != 4 { continue }
+                let p00 = poles[0].to_vec()
+                let p01 = poles[1].to_vec()
+                let p10 = poles[2].to_vec()
+                let p11 = poles[3].to_vec()
+                let f_vol: f64 = 0.0
+                for iu in 0..3u64 {
+                    let u = 0.5 * (g3_x[iu] + 1.0)
+                    let wu = 0.5 * g3_w[iu]
+                    for iv in 0..3u64 {
+                        let v = 0.5 * (g3_x[iv] + 1.0)
+                        let wv = 0.5 * g3_w[iv]
+                        let pt = p00.scale((1.0 - u) * (1.0 - v))
+                            .add(p01.scale((1.0 - u) * v))
+                            .add(p10.scale(u * (1.0 - v)))
+                            .add(p11.scale(u * v))
+                        let du = p10.sub(p00).scale(1.0 - v).add(p11.sub(p01).scale(v))
+                        let dv = p01.sub(p00).scale(1.0 - u).add(p11.sub(p10).scale(u))
+                        f_vol += wu * wv * pt.dot(du.cross(dv))
+                    }
+                }
+                vol6 += 2.0 * n_sign * f_vol
+            }
+            _ => {}
+        }
+    }
+    vol6 / 6.0
+}
+
+test "helix eval and cubic nurbs3 interpolation" {
+    let spec = d2cnc_brep_core.sweep.HelixSpec {
+        frame: d2cnc_brep_core.geom.Frame3.world(),
+        radius: 5.0,
+        pitch_mm: 1.5,
+        turns: 2.0,
+        right_handed: true,
+    }
+    let (p0, t0) = d2cnc_brep_core.sweep.eval_helix_point_and_tangent(spec, 0.0)
+    assert approx_abs(p0.x, 5.0, 1e-12)
+    assert approx_abs(p0.y, 0.0, 1e-12)
+    assert approx_abs(p0.z, 0.0, 1e-12)
+    assert approx_abs(t0.norm(), 1.0, 1e-12)
+    assert t0.y > 0.99 && t0.z > 0.0
+
+    let (p1, _) = d2cnc_brep_core.sweep.eval_helix_point_and_tangent(spec, std.f64.TAU)
+    assert approx_abs(p1.x, 5.0, 1e-11)
+    assert approx_abs(p1.y, 0.0, 1e-11)
+    assert approx_abs(p1.z, 1.5, 1e-12)
+
+    let curve_res = d2cnc_brep_core.sweep.make_helix_nurbs3(spec, 24u32)
+    let .Ok(curve) = curve_res else {
+        assert false
+        return
+    }
+    // Check interpolation accuracy at mid-turn sample stations.
+    let n_check: u64 = 16
+    for i in 0..=n_check {
+        let frac = i.to_f64() / n_check.to_f64()
+        let theta = frac * 2.0 * std.f64.TAU
+        let (want, _) = d2cnc_brep_core.sweep.eval_helix_point_and_tangent(spec, theta)
+        let .Ok(got) = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, frac) else {
+            assert false
+            return
+        }
+        assert got.distance(want) < 1e-3
+    }
+}
+
+test "ruled tapered square frustum exact volume" {
+    let s0 = make_rect_section_xy(0.0, 0.0, 5.0, 5.0, 0.0)   // 10x10, A1 = 100
+    let s1 = make_rect_section_xy(0.0, 0.0, 2.0, 2.0, 12.0)  // 4x4,   A2 = 16
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let raw_res = d2cnc_brep_core.sweep.make_thru_sections(
+        [s0, s1],
+        d2cnc_brep_core.sweep.ThruSectionsOptions.ruled_solid(),
+        mut fuel,
+    )
+    let .Ok(raw) = raw_res else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-9
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-9) else {
+        assert false
+        return
+    }
+    // Exact frustum volume: (12/3) * (100 + 40 + 16) = 624.0 mm^3.
+    assert approx_abs(mp.volume_mm3, 624.0, 1e-9)
+
+    let fuel2 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(sign) = d2cnc_brep_core.measure.check_volume_sign(brep, mut fuel2) else {
+        assert false
+        return
+    }
+    assert sign is .Positive
+}
+
+test "twisted 45deg ruled loft" {
+    let base = make_rect_section_xy(0.0, 0.0, 5.0, 5.0, 0.0)
+    let top = rotate_section_z(base.view_of(), std.f64.PI / 4.0, 15.0)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.sweep.make_thru_sections(
+        [base, top],
+        d2cnc_brep_core.sweep.ThruSectionsOptions.ruled_solid(),
+        mut fuel,
+    ) else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-9
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-7) else {
+        assert false
+        return
+    }
+    // Analytical volume of bilinearly ruled twisted square prism of side s, height h, twist phi:
+    // At fraction t in [0,1], cross-section is a square rotated by t*phi with side length s*(cos(t*phi)+sin(t*phi))?
+    // Wait: straight ruling linearly interpolates corners, so area(t) = s^2 * ((1-t)^2 + t^2 + 2t(1-t)cos(phi)).
+    // Integrating t in [0,1]: V = s^2 * h * (2 + cos(phi)) / 3.
+    let s = 10.0
+    let h = 15.0
+    let want_v = s * s * h * (2.0 + (std.f64.PI / 4.0).cos()) / 3.0
+    assert approx_rel(mp.volume_mm3, want_v, 1e-4)
+
+    let fuel2 = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(sign) = d2cnc_brep_core.measure.check_volume_sign(brep, mut fuel2) else {
+        assert false
+        return
+    }
+    assert sign is .Positive
+}
+
+test "smooth cubic bspline loft" {
+    let s0 = make_rect_section_xy(0.0, 0.0, 4.0, 4.0, 0.0)
+    let s1 = make_rect_section_xy(0.0, 0.0, 6.0, 6.0, 5.0)
+    let s2 = make_rect_section_xy(0.0, 0.0, 6.0, 6.0, 10.0)
+    let s3 = make_rect_section_xy(0.0, 0.0, 4.0, 4.0, 15.0)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.sweep.make_thru_sections(
+        [s0, s1, s2, s3],
+        d2cnc_brep_core.sweep.ThruSectionsOptions.smooth_solid(),
+        mut fuel,
+    ) else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-9
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-3) else {
+        assert false
+        return
+    }
+    // Bulges strictly between inner 8x8x15 (960) and outer 12x12x15 (2160).
+    assert mp.volume_mm3 > 1100.0 && mp.volume_mm3 < 2160.0
+}
+
+test "pipe shell straight line exact volume" {
+    let spine: d2cnc_brep_core.curves_surfs.Curve3Geom = .Line {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let prof: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-2.0, -3.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, -3.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(-2.0, 3.0),
+    ]
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.sweep.make_pipe_shell(
+        spine,
+        0.0,
+        25.0,
+        prof,
+        d2cnc_brep_core.sweep.PipeShellOptions.default_solid(),
+        mut fuel,
+    ) else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-9
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-9) else {
+        assert false
+        return
+    }
+    assert approx_abs(mp.volume_mm3, 600.0, 1e-9)
+}
+
+test "pipe shell 90deg circle arc pappus" {
+    let r = 20.0
+    let spine: d2cnc_brep_core.curves_surfs.Curve3Geom = .Circle {
+        frame: d2cnc_brep_core.geom.Frame3.world(),
+        radius: r,
+    }
+    let prof: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-2.0, -2.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, -2.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, 2.0),
+        d2cnc_brep_core.geom.Pt2.new(-2.0, 2.0),
+    ]
+    let opts = d2cnc_brep_core.sweep.PipeShellOptions {
+        frame_mode: .CorrectedFrenet,
+        make_solid: true,
+        tol_mm: 0.02,
+        max_angle_step_rad: std.f64.PI / 16.0,
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.sweep.make_pipe_shell(
+        spine,
+        0.0,
+        0.5 * std.f64.PI,
+        prof,
+        opts,
+        mut fuel,
+    ) else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-7
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-4) else {
+        assert false
+        return
+    }
+    let want_v = 16.0 * (0.5 * std.f64.PI * r)
+    assert approx_rel(mp.volume_mm3, want_v, 0.005)
+}
+
+test "pipe shell self intersection rejected" {
+    let spine: d2cnc_brep_core.curves_surfs.Curve3Geom = .Circle {
+        frame: d2cnc_brep_core.geom.Frame3.world(),
+        radius: 3.0,
+    }
+    let prof: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-10.0, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(-10.0, 10.0),
+    ]
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let res = d2cnc_brep_core.sweep.make_pipe_shell(
+        spine,
+        0.0,
+        0.5 * std.f64.PI,
+        prof,
+        d2cnc_brep_core.sweep.PipeShellOptions.default_solid(),
+        mut fuel,
+    )
+    let rejected = match res {
+        .Ok(raw) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+            false
+        }
+        .Err(.DegenerateGeometry(_)) => true
+        .Err(_) => false
+    }
+    assert rejected
+}
+
+test "helical thread sweep iso m10x1_5 pappus" {
+    let helix = d2cnc_brep_core.sweep.HelixSpec {
+        frame: d2cnc_brep_core.geom.Frame3.world(),
+        radius: 5.0,
+        pitch_mm: 1.5,
+        turns: 2.0,
+        right_handed: true,
+    }
+    // ISO M10x1.5 metric trapezoidal thread groove profile in axial-radial (r, z) plane.
+    // r in [4.188, 5.0], axial width strictly less than pitch 1.5 mm.
+    let prof_rz: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(4.188, -0.094),
+        d2cnc_brep_core.geom.Pt2.new(5.0, -0.5625),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 0.5625),
+        d2cnc_brep_core.geom.Pt2.new(4.188, 0.094),
+    ]
+    let (a_prof, r_centroid) = profile_area_and_r_centroid(prof_rz.view_of())
+    let want_v = a_prof * std.f64.TAU * r_centroid * helix.turns
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.sweep.make_helical_thread_sweep(
+        helix,
+        prof_rz,
+        32u32,
+        true,
+        mut fuel,
+    ) else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-9
+
+    let vol = exact_ruled_brep_signed_volume(brep.snap)
+    assert vol > 0.0
+    assert approx_rel(vol, want_v, 0.01)
+}
+
+test "helical thread sweep measure compute mass properties" {
+    let helix = d2cnc_brep_core.sweep.HelixSpec {
+        frame: d2cnc_brep_core.geom.Frame3.world(),
+        radius: 5.0,
+        pitch_mm: 1.5,
+        turns: 1.0,
+        right_handed: true,
+    }
+    let prof_rz: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(4.188, -0.094),
+        d2cnc_brep_core.geom.Pt2.new(5.0, -0.5625),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 0.5625),
+        d2cnc_brep_core.geom.Pt2.new(4.188, 0.094),
+    ]
+    let (a_prof, r_centroid) = profile_area_and_r_centroid(prof_rz.view_of())
+    let pappus_v = a_prof * std.f64.TAU * r_centroid * helix.turns
+    // Exact chord-reduction factor for a 4-segment polygon approximation of a circle turn.
+    let chord_v = pappus_v * ((std.f64.TAU / 4.0).sin() / (std.f64.TAU / 4.0))
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.sweep.make_helical_thread_sweep(
+        helix,
+        prof_rz,
+        4u32,
+        true,
+        mut fuel,
+    ) else {
+        assert false
+        return
+    }
+    let brep = validate_full(move raw)
+    assert brep.is_manifold_closed
+    assert brep.max_trim_gap_mm < 1e-9
+
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-2) else {
+        assert false
+        return
+    }
+    assert mp.volume_mm3 > 0.0
+    assert approx_rel(mp.volume_mm3, chord_v, 0.02)
+}
+
+test "helical thread sweep axis crossing rejected" {
+    let helix = d2cnc_brep_core.sweep.HelixSpec {
+        frame: d2cnc_brep_core.geom.Frame3.world(),
+        radius: 5.0,
+        pitch_mm: 1.5,
+        turns: 1.0,
+        right_handed: true,
+    }
+    let bad_prof: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, -0.2),
+        d2cnc_brep_core.geom.Pt2.new(2.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.2),
+    ]
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let res = d2cnc_brep_core.sweep.make_helical_thread_sweep(
+        helix,
+        bad_prof,
+        16u32,
+        true,
+        mut fuel,
+    )
+    let rejected = match res {
+        .Ok(raw) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+            false
+        }
+        .Err(.DegenerateGeometry(_)) => true
+        .Err(_) => false
+    }
+    assert rejected
+}

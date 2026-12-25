@@ -1,0 +1,978 @@
+/// Pure-Blood CNC cutting-data solver (`caps: []`): ISO material families, substrate/coating
+/// speed factors, RPM/Vc, radial chip thinning, feed rate, MRR, specific cutting energy,
+/// spindle power & torque clamping, deflection-constrained resolution, and Taylor tool life.
+namespace d2cnc_milling_math.cutting_data
+
+pub const ASSUMED_MAX_FEED_MM_MIN: f64 = 10000.0
+pub const MIN_FEED_RATIO: f64 = 0.5
+pub const DRILL_EDGES: u32 = 2u32
+pub const ASSUMED_SPINDLE_KW: f64 = 7.5
+pub const SPINDLE_EFFICIENCY: f64 = 0.8
+pub const CARBIDE_TO_HSS_SPEED: f64 = 3.0
+pub const HSS_CO_TO_HSS_SPEED: f64 = 1.25
+pub const FINISH_ALLOWANCE_MM: f64 = 0.2
+pub const MIN_RADIAL_RATIO: f64 = 0.05
+pub const MIN_DEPTH_RATIO: f64 = 0.05
+pub const MIN_CHIP_MM: f64 = 0.01
+pub const TORQUE_CONSTANT_NM_KW_RPM: f64 = 9549.29658551372
+
+priv const YOUNGS_MODULUS_CARBIDE: f64 = 600000.0
+priv const YOUNGS_MODULUS_STEEL: f64 = 210000.0
+priv const FLUTE_DIAMETER_RATIO: f64 = 0.8
+priv const ASSUMED_DEFLECTION_LIMIT_MM: f64 = 0.05
+priv const ASSUMED_FINISH_DEFLECTION_LIMIT_MM: f64 = 0.025
+priv const TOLERANCE_SHARE: f64 = 0.25
+priv const ASSUMED_FLUTE_RATIO: f64 = 3.0
+priv const ASSUMED_SHANK_OUT_RATIO: f64 = 1.0
+
+/// Material family classifications for CNC cutting data and ISO tool lookup.
+@derive(Copy, Eq, Show)
+pub enum MaterialFamily {
+    Steel,
+    Stainless,
+    Aluminum,
+    Brass,
+    Copper,
+    Magnesium,
+    Titanium,
+    CastIron,
+    ToolSteel,
+    HardenedSteel,
+    Nickel,
+    Plastic,
+    Composite,
+}
+
+/// CNC cutting-data material groups matching the domain pricing taxonomy.
+@derive(Copy, Eq, Show)
+pub enum CncGroup {
+    CnSt,
+    CnSs,
+    CnAl,
+    CnCu,
+    CnHd,
+    CnPl,
+    CnGf,
+}
+
+/// ISO 513 workpiece material groups.
+@derive(Copy, Eq, Show)
+pub enum IsoGroup {
+    P,
+    M,
+    K,
+    N,
+    S,
+    H,
+}
+
+/// Tool cutting-edge substrate/architecture.
+@derive(Copy, Eq, Show)
+pub enum ToolSubstrate {
+    Carbide,
+    Hss,
+    HssCo,
+    Indexable,
+}
+
+/// Cutter category used across cutting-data, deflection, reach, hole, and roughing engines.
+@derive(Copy, Eq, Show)
+pub enum CutterCategory {
+    EndMill,
+    RoughingEndMill,
+    CornerRadiusEndMill,
+    BallEndMill,
+    IndexableEndMill,
+    FaceMill,
+    HighFeedMill,
+    ChamferMill,
+    DrillBit,
+    SpotDrill,
+    CenterDrill,
+    UDrill,
+    DeepHoleDrill,
+    Reamer,
+    BoringHead,
+    Tap,
+}
+
+/// Operation mode for cutting-data resolution.
+@derive(Copy, Eq, Show)
+pub enum OperationKind {
+    Mill,
+    Drill,
+    Face,
+    Finish,
+}
+
+/// Active physical or machine constraints applied while resolving cutting data.
+@derive(Copy, Eq, Show)
+pub enum CutLimit {
+    MachineRpm,
+    ToolRpm,
+    MachineFeed,
+    SpindlePower,
+    SpindleTorque,
+    Deflection,
+    MinChipFloor,
+}
+
+/// Missing tool or machine inputs that fell back to conservative assumed defaults.
+@derive(Copy, Eq, Show)
+pub enum AssumedField {
+    MaxCuttingFeed,
+    SpindlePower,
+    FluteLength,
+    Stickout,
+    DeflectionLimit,
+    FinishDeflectionLimit,
+    MinChip,
+}
+
+/// Baseline cutting-data seed for a CNC material group (48 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct CuttingSeed {
+    pub vc_end_mill: f64 = 120.0
+    pub fpt_ratio: f64 = 0.005
+    pub helix_pitch_ratio: f64 = 0.1
+    pub vc_drill: f64 = 30.0
+    pub fpr_ratio: f64 = 0.02
+    pub kc_n_mm2: f64 = 2000.0
+}
+
+/// Baseline insert cutting-data seed for indexable and high-feed mills (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct InsertSeed {
+    pub indexable_vc: f64 = 180.0
+    pub indexable_fz: f64 = 0.12
+    pub high_feed_vc: f64 = 180.0
+    pub high_feed_fz: f64 = 0.6
+}
+
+/// Taylor tool-life equation constants: `V * T^n = C` (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct TaylorParams {
+    pub c_const: f64 = 200.0
+    pub exponent_n: f64 = 0.25
+    pub ref_life_min: f64 = 60.0
+}
+
+/// Machine envelope limits used to clamp RPM, feed, power, torque, and cycle overhead (48 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct MachineSpec {
+    pub max_rpm: f64 = 0.0
+    pub max_feed_mm_min: f64 = 0.0
+    pub spindle_power_kw: f64 = 0.0
+    pub max_torque_nm: f64 = 0.0
+    pub rapid_rate_mm_min: f64 = 24000.0
+    pub tool_change_seconds: f64 = 4.0
+}
+
+/// Geometric and material description of a cutting tool (>64B; intentionally omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct ToolSpec {
+    pub category: CutterCategory = .EndMill
+    pub substrate: ToolSubstrate = .Carbide
+    pub diameter_mm: f64 = 0.0
+    pub flutes: u32 = 0u32
+    pub flute_mm: f64 = 0.0
+    pub reach_mm: f64 = 0.0
+    pub stickout_mm: f64 = 0.0
+    pub shank_diameter_mm: f64 = 0.0
+    pub neck_diameter_mm: f64 = 0.0
+    pub neck_length_mm: f64 = 0.0
+    pub holder_diameter_mm: f64 = 0.0
+    pub tip_angle_deg: f64 = 0.0
+    pub tip_diameter_mm: f64 = 0.0
+    pub max_rpm: f64 = 0.0
+    pub is_catalogue: bool = false
+}
+
+/// Request parameters for cutting-data resolution (<=64B).
+@derive(Copy, Default, Eq, Show)
+pub struct CutRequest {
+    pub operation: OperationKind = .Mill
+    pub group: CncGroup = .CnSt
+    pub ae_mm: f64 = 0.0
+    pub ap_mm: f64 = 0.0
+    pub section_mm2: f64 = 0.0
+    pub deflection_limit_mm: f64 = 0.0
+    pub tolerance_mm: f64 = 0.0
+    pub reach_mm: f64 = 0.0
+    pub chip_thinning: bool = true
+    pub finishing: bool = false
+}
+
+/// Resolved cutting parameters, active limits, and assumed fallbacks (intentionally omits `Copy`).
+@derive(Eq, Show)
+pub struct CuttingSolution {
+    pub rpm: f64
+    pub feed_mm_min: f64
+    pub tooth_mm: f64
+    pub vc_m_min: f64
+    pub teeth: u32
+    pub ae_mm: f64
+    pub ap_mm: f64
+    pub mrr_mm3_min: f64
+    pub power_kw: f64
+    pub torque_nm: f64
+    pub thinning: f64
+    pub deflection_mm: f64
+    pub has_deflection: bool
+    pub deflection_limit_mm: f64
+    pub stickout_mm: f64
+    pub held: bool
+    pub limits: Vec<CutLimit>
+    pub assumed: Vec<AssumedField>
+}
+
+/// Tolerance classification for selecting the tightest milled wall/face band.
+@derive(Copy, Eq, Show)
+pub enum ToleranceFeatureKind {
+    WallOrFace,
+    Hole,
+    Bore,
+    Thread,
+    Angle,
+}
+
+/// Single feature tolerance entry for deflection-limit tightening (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ToleranceEntry {
+    pub kind: ToleranceFeatureKind = .WallOrFace
+    pub band_mm: f64 = 0.0
+    pub stale: bool = false
+}
+
+/// Natural logarithm via IEEE-like range reduction and atanh series (no external lib dependency).
+pub fn ln_f64(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return std.f64.NEG_INFINITY
+    }
+    let m = x
+    let k: i64 = 0
+    while m >= 2.0 {
+        m *= 0.5
+        k += 1
+    }
+    while m < 0.5 {
+        m *= 2.0
+        k -= 1
+    }
+    // Further narrow around 1.0 using sqrt(2) steps for rapid series convergence.
+    let sqrt2: f64 = std.f64.sqrt(2.0)
+    let half_ln2 = 0.34657359027997264
+    let ln2 = 0.6931471805599453
+    let bias: f64 = k.to_f64() * ln2
+    if m > sqrt2 {
+        m *= 0.5
+        bias += ln2
+    } else if m > 1.189207115002721 {
+        m /= sqrt2
+        bias += half_ln2
+    } else if m < 0.8408964152537146 {
+        m *= sqrt2
+        bias -= half_ln2
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    let sum = 0.0
+    let term = t
+    for i in 0..20u64 {
+        let denom = (2u64 * i + 1u64).to_f64()
+        sum += term / denom
+        term *= t2
+    }
+    bias + 2.0 * sum
+}
+
+/// Floating-point exponentiation `base^exp` for positive `base`.
+pub fn pow_f64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 {
+        return 1.0
+    }
+    if base == 0.0 {
+        return if exp > 0.0 { 0.0 } else { std.f64.INFINITY }
+    }
+    if base < 0.0 || !base.is_finite() || !exp.is_finite() {
+        return std.f64.INFINITY
+    }
+    (exp * ln_f64(base)).exp()
+}
+
+/// Maps a material family to its CNC cutting-data group.
+pub fn material_to_cnc_group(mat: MaterialFamily) -> CncGroup {
+    match mat {
+        .Steel => .CnSt
+        .CastIron => .CnSt
+        .Stainless => .CnSs
+        .Aluminum => .CnAl
+        .Magnesium => .CnAl
+        .Brass => .CnCu
+        .Copper => .CnCu
+        .ToolSteel => .CnHd
+        .Titanium => .CnHd
+        .HardenedSteel => .CnHd
+        .Nickel => .CnHd
+        .Plastic => .CnPl
+        .Composite => .CnGf
+    }
+}
+
+/// Maps a material family to its ISO 513 group.
+pub fn material_to_iso_group(mat: MaterialFamily) -> IsoGroup {
+    match mat {
+        .Steel => .P
+        .ToolSteel => .P
+        .Stainless => .M
+        .CastIron => .K
+        .Aluminum => .N
+        .Magnesium => .N
+        .Brass => .N
+        .Copper => .N
+        .Plastic => .N
+        .Composite => .N
+        .Titanium => .S
+        .Nickel => .S
+        .HardenedSteel => .H
+    }
+}
+
+/// Specific cutting energy `kc` (N/mm^2) for a CNC material group.
+pub fn specific_cutting_force(group: CncGroup) -> f64 {
+    match group {
+        .CnSt => 2000.0
+        .CnSs => 2300.0
+        .CnAl => 800.0
+        .CnCu => 1300.0
+        .CnHd => 3000.0
+        .CnPl => 300.0
+        .CnGf => 600.0
+    }
+}
+
+/// Default insert cutting data seed for a CNC material group.
+pub fn insert_seed_for_group(group: CncGroup) -> InsertSeed {
+    match group {
+        .CnSt => InsertSeed { indexable_vc: 180.0, indexable_fz: 0.12, high_feed_vc: 180.0, high_feed_fz: 0.6 }
+        .CnSs => InsertSeed { indexable_vc: 140.0, indexable_fz: 0.10, high_feed_vc: 140.0, high_feed_fz: 0.5 }
+        .CnAl => InsertSeed { indexable_vc: 450.0, indexable_fz: 0.12, high_feed_vc: 450.0, high_feed_fz: 0.6 }
+        .CnCu => InsertSeed { indexable_vc: 250.0, indexable_fz: 0.10, high_feed_vc: 250.0, high_feed_fz: 0.5 }
+        .CnHd => InsertSeed { indexable_vc: 90.0, indexable_fz: 0.08, high_feed_vc: 90.0, high_feed_fz: 0.4 }
+        .CnPl => InsertSeed { indexable_vc: 300.0, indexable_fz: 0.10, high_feed_vc: 300.0, high_feed_fz: 0.4 }
+        .CnGf => InsertSeed { indexable_vc: 120.0, indexable_fz: 0.06, high_feed_vc: 120.0, high_feed_fz: 0.3 }
+    }
+}
+
+/// Default solid end-mill and drill cutting seed for a CNC material group.
+pub fn cutting_seed_for_group(group: CncGroup) -> CuttingSeed {
+    let kc = specific_cutting_force(group)
+    match group {
+        .CnSt => CuttingSeed { vc_end_mill: 120.0, fpt_ratio: 0.005, helix_pitch_ratio: 0.1, vc_drill: 30.0, fpr_ratio: 0.02, kc_n_mm2: kc }
+        .CnSs => CuttingSeed { vc_end_mill: 80.0, fpt_ratio: 0.004, helix_pitch_ratio: 0.08, vc_drill: 18.0, fpr_ratio: 0.015, kc_n_mm2: kc }
+        .CnAl => CuttingSeed { vc_end_mill: 300.0, fpt_ratio: 0.008, helix_pitch_ratio: 0.15, vc_drill: 60.0, fpr_ratio: 0.025, kc_n_mm2: kc }
+        .CnCu => CuttingSeed { vc_end_mill: 180.0, fpt_ratio: 0.006, helix_pitch_ratio: 0.12, vc_drill: 40.0, fpr_ratio: 0.02, kc_n_mm2: kc }
+        .CnHd => CuttingSeed { vc_end_mill: 55.0, fpt_ratio: 0.003, helix_pitch_ratio: 0.06, vc_drill: 12.0, fpr_ratio: 0.012, kc_n_mm2: kc }
+        .CnPl => CuttingSeed { vc_end_mill: 250.0, fpt_ratio: 0.010, helix_pitch_ratio: 0.2, vc_drill: 50.0, fpr_ratio: 0.03, kc_n_mm2: kc }
+        .CnGf => CuttingSeed { vc_end_mill: 100.0, fpt_ratio: 0.004, helix_pitch_ratio: 0.08, vc_drill: 20.0, fpr_ratio: 0.015, kc_n_mm2: kc }
+    }
+}
+
+/// Assumed tool life in cutting minutes for `"end_mill"`, `"milling_insert"`, or `"tap"`.
+pub fn assumed_tool_life_min(life_kind: str, iso: IsoGroup) -> Option<f64> {
+    if life_kind == "end_mill" {
+        match iso {
+            .P => .Some(60.0)
+            .M => .Some(45.0)
+            .K => .Some(60.0)
+            .N => .Some(240.0)
+            .S => .Some(30.0)
+            .H => .Some(30.0)
+        }
+    } else if life_kind == "milling_insert" {
+        match iso {
+            .P => .Some(15.0)
+            .M => .Some(15.0)
+            .K => .Some(15.0)
+            .N => .Some(30.0)
+            .S => .Some(10.0)
+            .H => .Some(10.0)
+        }
+    } else if life_kind == "tap" {
+        match iso {
+            .P => .Some(60.0)
+            .M => .Some(30.0)
+            .K => .Some(90.0)
+            .N => .Some(240.0)
+            .S => .Some(20.0)
+            .H => .Some(10.0)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Returns true for hole-making drill/reamer categories.
+pub fn is_drill_category(cat: CutterCategory) -> bool {
+    match cat {
+        .DrillBit => true
+        .SpotDrill => true
+        .CenterDrill => true
+        .UDrill => true
+        .DeepHoleDrill => true
+        .Reamer => true
+        _ => false
+    }
+}
+
+/// Returns true for indexable insert milling cutter categories.
+pub fn is_insert_category(cat: CutterCategory) -> bool {
+    match cat {
+        .IndexableEndMill => true
+        .FaceMill => true
+        .HighFeedMill => true
+        _ => false
+    }
+}
+
+/// Adjusts base surface speed `Vc` (m/min) for cutter substrate/coating.
+/// Drill seeds are HSS-based (Carbide is 3x faster, HSS-Co is 1.25x faster);
+/// end-mill seeds are carbide-based (HSS is 3x slower, HSS-Co is 2.4x slower).
+pub fn effective_tool_speed(base_vc: f64, is_drill: bool, substrate: ToolSubstrate) -> f64 {
+    if base_vc <= 0.0 || !base_vc.is_finite() {
+        return 0.0
+    }
+    if is_drill {
+        match substrate {
+            .Carbide => base_vc * CARBIDE_TO_HSS_SPEED
+            .Indexable => base_vc * CARBIDE_TO_HSS_SPEED
+            .HssCo => base_vc * HSS_CO_TO_HSS_SPEED
+            .Hss => base_vc
+        }
+    } else {
+        match substrate {
+            .Hss => base_vc / CARBIDE_TO_HSS_SPEED
+            .HssCo => (base_vc / CARBIDE_TO_HSS_SPEED) * HSS_CO_TO_HSS_SPEED
+            .Carbide => base_vc
+            .Indexable => base_vc
+        }
+    }
+}
+
+/// Spindle speed in RPM: `1000 * Vc / (pi * D)`.
+pub fn spindle_rpm(vc_m_min: f64, diameter_mm: f64) -> f64 {
+    if vc_m_min <= 0.0 || diameter_mm <= 0.0 || !vc_m_min.is_finite() || !diameter_mm.is_finite() {
+        return 0.0
+    }
+    1000.0 * vc_m_min / (std.f64.PI * diameter_mm)
+}
+
+/// Surface cutting speed in m/min: `pi * D * RPM / 1000`.
+pub fn surface_speed_vc(rpm: f64, diameter_mm: f64) -> f64 {
+    if rpm <= 0.0 || diameter_mm <= 0.0 || !rpm.is_finite() || !diameter_mm.is_finite() {
+        return 0.0
+    }
+    std.f64.PI * diameter_mm * rpm / 1000.0
+}
+
+/// Radial chip-thinning compensation factor for `0 < ae < D/2`:
+/// `1 / (2 * sqrt(x * (1 - x)))` where `x = ae / D`. Returns `1.0` otherwise.
+pub fn radial_chip_thinning(ae_mm: f64, diameter_mm: f64) -> f64 {
+    if ae_mm <= 0.0 || diameter_mm <= 0.0 || ae_mm >= diameter_mm * 0.5 {
+        return 1.0
+    }
+    let x = ae_mm / diameter_mm
+    let denom = 2.0 * (x * (1.0 - x)).sqrt()
+    if denom > 1e-12 { 1.0 / denom } else { 1.0 }
+}
+
+/// Table feed rate in mm/min: `fz * z * RPM`.
+pub fn feed_rate_mm_min(fz_mm: f64, teeth: u32, rpm: f64) -> f64 {
+    if fz_mm <= 0.0 || teeth == 0u32 || rpm <= 0.0 {
+        return 0.0
+    }
+    fz_mm * teeth.to_f64() * rpm
+}
+
+/// Material removal rate in mm^3/min: `ae * ap * Vf`.
+pub fn mrr_mm3_per_min(ae_mm: f64, ap_mm: f64, feed_mm_min: f64) -> f64 {
+    if ae_mm <= 0.0 || ap_mm <= 0.0 || feed_mm_min <= 0.0 {
+        return 0.0
+    }
+    ae_mm * ap_mm * feed_mm_min
+}
+
+/// Required spindle motor power in kW for removal rate `mrr_mm3_min` and `kc` (N/mm^2).
+pub fn spindle_power_kw(mrr_mm3_min: f64, kc_n_mm2: f64, efficiency: f64) -> f64 {
+    if mrr_mm3_min <= 0.0 || kc_n_mm2 <= 0.0 || efficiency <= 0.0 {
+        return 0.0
+    }
+    mrr_mm3_min * kc_n_mm2 / (efficiency * 60000000.0)
+}
+
+/// Spindle torque in N*m: `9549.297 * P_kW / RPM`.
+pub fn spindle_torque_nm(power_kw: f64, rpm: f64) -> f64 {
+    if power_kw <= 0.0 || rpm <= 0.0 {
+        return 0.0
+    }
+    TORQUE_CONSTANT_NM_KW_RPM * power_kw / rpm
+}
+
+/// Maximum material removal rate (mm^3/min) supported by spindle power and whether power is assumed.
+pub fn power_removal_limit(machine: MachineSpec, group: CncGroup) -> (f64, bool) {
+    let kc = specific_cutting_force(group)
+    let assumed = !(machine.spindle_power_kw > 0.0 && machine.spindle_power_kw.is_finite())
+    let kw = if assumed { ASSUMED_SPINDLE_KW } else { machine.spindle_power_kw }
+    (kw * SPINDLE_EFFICIENCY * 60000000.0 / kc, assumed)
+}
+
+/// Minimum cutting seconds required by spindle power to remove `volume_mm3`, and whether power is assumed.
+pub fn power_seconds(volume_mm3: f64, machine: MachineSpec, group: CncGroup) -> (f64, bool) {
+    if volume_mm3 <= 0.0 || !volume_mm3.is_finite() {
+        return (0.0, false)
+    }
+    let (rem, assumed) = power_removal_limit(machine, group)
+    if rem <= 0.0 {
+        return (0.0, false)
+    }
+    (volume_mm3 / rem * 60.0, assumed)
+}
+
+/// Maximum material removal rate (mm^3/min) supported by spindle torque at `rpm`.
+pub fn torque_removal_limit(machine: MachineSpec, group: CncGroup, rpm: f64) -> (f64, bool) {
+    if !(machine.max_torque_nm > 0.0 && machine.max_torque_nm.is_finite()) || rpm <= 0.0 {
+        return (0.0, false)
+    }
+    let kc = specific_cutting_force(group)
+    let kw = machine.max_torque_nm * rpm / TORQUE_CONSTANT_NM_KW_RPM
+    (kw * SPINDLE_EFFICIENCY * 60000000.0 / kc, true)
+}
+
+/// Binary-searches the largest parameter in `[lo, hi]` satisfying the deflection limit.
+priv fn solve_largest_ae(
+    lo: f64,
+    hi: f64,
+    cur_ap: f64,
+    diam: f64,
+    tooth: f64,
+    teeth: u32,
+    rpm: f64,
+    feed_cap: f64,
+    has_rem: bool,
+    rem_limit: f64,
+    kc: f64,
+    vc: f64,
+    compliance: f64,
+    lim: f64,
+    chip_thinning: bool,
+) -> f64 {
+    let f_hi = feed_at_ae_ap(hi, cur_ap, diam, tooth, teeth, rpm, feed_cap, has_rem, rem_limit, chip_thinning)
+    if bending_at(kc, hi, cur_ap, f_hi, vc, compliance) <= lim {
+        return hi
+    }
+    let f_lo = feed_at_ae_ap(lo, cur_ap, diam, tooth, teeth, rpm, feed_cap, has_rem, rem_limit, chip_thinning)
+    if bending_at(kc, lo, cur_ap, f_lo, vc, compliance) > lim {
+        return lo
+    }
+    let a = lo
+    let b = hi
+    for _ in 0..60u64 {
+        let mid = 0.5 * (a + b)
+        let f_mid = feed_at_ae_ap(mid, cur_ap, diam, tooth, teeth, rpm, feed_cap, has_rem, rem_limit, chip_thinning)
+        if bending_at(kc, mid, cur_ap, f_mid, vc, compliance) <= lim {
+            a = mid
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+priv fn solve_largest_ap(
+    lo: f64,
+    hi: f64,
+    cur_ae: f64,
+    diam: f64,
+    tooth: f64,
+    teeth: u32,
+    rpm: f64,
+    feed_cap: f64,
+    has_rem: bool,
+    rem_limit: f64,
+    kc: f64,
+    vc: f64,
+    compliance: f64,
+    lim: f64,
+    chip_thinning: bool,
+) -> f64 {
+    let f_hi = feed_at_ae_ap(cur_ae, hi, diam, tooth, teeth, rpm, feed_cap, has_rem, rem_limit, chip_thinning)
+    if bending_at(kc, cur_ae, hi, f_hi, vc, compliance) <= lim {
+        return hi
+    }
+    let f_lo = feed_at_ae_ap(cur_ae, lo, diam, tooth, teeth, rpm, feed_cap, has_rem, rem_limit, chip_thinning)
+    if bending_at(kc, cur_ae, lo, f_lo, vc, compliance) > lim {
+        return lo
+    }
+    let a = lo
+    let b = hi
+    for _ in 0..60u64 {
+        let mid = 0.5 * (a + b)
+        let f_mid = feed_at_ae_ap(cur_ae, mid, diam, tooth, teeth, rpm, feed_cap, has_rem, rem_limit, chip_thinning)
+        if bending_at(kc, cur_ae, mid, f_mid, vc, compliance) <= lim {
+            a = mid
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+priv fn feed_at_ae_ap(
+    ae: f64,
+    ap: f64,
+    diam: f64,
+    tooth: f64,
+    teeth: u32,
+    rpm: f64,
+    feed_cap: f64,
+    has_rem: bool,
+    rem_limit: f64,
+    chip_thinning: bool,
+) -> f64 {
+    let th = if chip_thinning { radial_chip_thinning(ae, diam) } else { 1.0 }
+    let rate = std.f64.min(tooth * th * teeth.to_f64() * rpm, feed_cap)
+    if has_rem && ae > 0.0 && ap > 0.0 {
+        std.f64.min(rate, rem_limit / (ae * ap))
+    } else {
+        rate
+    }
+}
+
+priv fn bending_at(kc: f64, ae: f64, ap: f64, feed: f64, vc: f64, compliance: f64) -> f64 {
+    if vc <= 0.0 {
+        return 0.0
+    }
+    kc * ae * ap * feed / (1000.0 * vc) * compliance
+}
+
+priv fn second_moment(d: f64) -> f64 {
+    std.f64.PI * d * d * d * d / 64.0
+}
+
+priv fn push_assumed_unique(mut list: Vec<AssumedField>, item: AssumedField) {
+    for existing in list {
+        if existing == item {
+            return
+        }
+    }
+    list.push(item)
+}
+
+/// Resolves constrained cutting data with RPM caps, radial chip thinning, spindle power/torque
+/// clamping, stepped cantilever deflection clamping, and assumed-field tracking.
+pub fn resolve_cutting_data(
+    tool: ToolSpec,
+    cutting: CuttingSeed,
+    ins: InsertSeed,
+    machine: MachineSpec,
+    req: CutRequest,
+) -> Option<CuttingSolution> {
+    let diam = tool.diameter_mm
+    if !(diam > 0.0 && diam.is_finite()) {
+        return .None
+    }
+
+    let drilling = req.operation == .Drill
+    let is_high_feed = !drilling && tool.category == .HighFeedMill
+    let is_indexable = !drilling && (tool.category == .IndexableEndMill || tool.category == .FaceMill)
+
+    let speed = if drilling {
+        effective_tool_speed(cutting.vc_drill, true, tool.substrate)
+    } else if is_high_feed {
+        ins.high_feed_vc
+    } else if is_indexable {
+        ins.indexable_vc
+    } else {
+        effective_tool_speed(cutting.vc_end_mill, false, tool.substrate)
+    }
+    if !(speed > 0.0 && speed.is_finite()) {
+        return .None
+    }
+
+    let teeth: u32 = if drilling {
+        DRILL_EDGES
+    } else {
+        tool.flutes
+    }
+    if teeth == 0u32 {
+        return .None
+    }
+
+    let tooth = if drilling {
+        cutting.fpr_ratio * diam / DRILL_EDGES.to_f64()
+    } else if is_high_feed {
+        ins.high_feed_fz
+    } else if is_indexable {
+        ins.indexable_fz
+    } else {
+        cutting.fpt_ratio * diam
+    }
+    if !(tooth > 0.0 && tooth.is_finite()) {
+        return .None
+    }
+
+    let limits: Vec<CutLimit> = []
+    let assumed: Vec<AssumedField> = []
+
+    let rpm = spindle_rpm(speed, diam)
+    if machine.max_rpm > 0.0 && rpm > machine.max_rpm + 1e-9 {
+        rpm = machine.max_rpm
+        limits.push(.MachineRpm)
+    }
+    if tool.max_rpm > 0.0 && rpm > tool.max_rpm + 1e-9 {
+        rpm = tool.max_rpm
+        limits.push(.ToolRpm)
+    }
+
+    let ae = if req.ae_mm > 0.0 && req.ae_mm.is_finite() { req.ae_mm } else { 0.0 }
+    let ap = if req.ap_mm > 0.0 && req.ap_mm.is_finite() { req.ap_mm } else { 0.0 }
+    let has_explicit_sec = req.section_mm2 > 0.0 && req.section_mm2.is_finite()
+    let has_machine_feed = machine.max_feed_mm_min > 0.0 && machine.max_feed_mm_min.is_finite()
+    let feed_cap = if has_machine_feed { machine.max_feed_mm_min } else { ASSUMED_MAX_FEED_MM_MIN }
+
+    let use_thin = !drilling && req.chip_thinning
+    let thinning = if use_thin { radial_chip_thinning(ae, diam) } else { 1.0 }
+    let feed = tooth * thinning * teeth.to_f64() * rpm
+    if feed > feed_cap + 1e-9 {
+        feed = feed_cap
+        limits.push(.MachineFeed)
+        if !has_machine_feed {
+            push_assumed_unique(mut assumed, .MaxCuttingFeed)
+        }
+    }
+
+    let section = if has_explicit_sec {
+        req.section_mm2
+    } else if ae > 0.0 && ap > 0.0 {
+        ae * ap
+    } else {
+        0.0
+    }
+
+    let (power_rem, power_assumed) = power_removal_limit(machine, req.group)
+    let (torque_rem, has_torque) = torque_removal_limit(machine, req.group, rpm)
+    let eff_rem = power_rem
+    let torque_binding = false
+    if has_torque && torque_rem < eff_rem {
+        eff_rem = torque_rem
+        torque_binding = true
+    }
+
+    if section > 0.0 && feed * section > eff_rem + 1e-9 {
+        if torque_binding {
+            limits.push(.SpindleTorque)
+        } else {
+            limits.push(.SpindlePower)
+            if power_assumed {
+                push_assumed_unique(mut assumed, .SpindlePower)
+            }
+        }
+        let lowest = feed * MIN_FEED_RATIO
+        if eff_rem / section >= lowest || drilling || ae <= 0.0 || ap <= 0.0 || has_explicit_sec {
+            feed = eff_rem / section
+        } else {
+            feed = lowest
+            ap = eff_rem / (lowest * ae)
+        }
+    }
+
+    let has_deflection = false
+    let deflection_mm = 0.0
+    let deflection_limit_mm = 0.0
+    let stickout_out = 0.0
+    let held = true
+    let kc = specific_cutting_force(req.group)
+
+    if !drilling && ae > 0.0 && ap > 0.0 && !has_explicit_sec && rpm > 0.0 {
+        let flute = if tool.flute_mm > 0.0 {
+            tool.flute_mm
+        } else {
+            push_assumed_unique(mut assumed, .FluteLength)
+            ASSUMED_FLUTE_RATIO * diam
+        }
+        let stickout = if tool.stickout_mm > 0.0 {
+            tool.stickout_mm
+        } else {
+            push_assumed_unique(mut assumed, .Stickout)
+            flute + ASSUMED_SHANK_OUT_RATIO * diam
+        }
+        let reach_floor = if req.reach_mm > 0.0 { req.reach_mm } else { 0.0 }
+        stickout = std.f64.max(std.f64.max(stickout, flute), reach_floor)
+        flute = std.f64.min(flute, stickout)
+        let shank = if tool.shank_diameter_mm > 0.0 { tool.shank_diameter_mm } else { diam }
+        let is_steel_body = is_insert_category(tool.category) || tool.substrate == .Hss || tool.substrate == .HssCo
+        let modulus = if is_steel_body { YOUNGS_MODULUS_STEEL } else { YOUNGS_MODULUS_CARBIDE }
+        let compliance = (
+            (flute * flute * flute) / second_moment(FLUTE_DIAMETER_RATIO * diam)
+            + (stickout * stickout * stickout - flute * flute * flute) / second_moment(shank)
+        ) / (3.0 * modulus)
+
+        stickout_out = stickout
+        let vc = surface_speed_vc(rpm, diam)
+
+        let lim = if req.deflection_limit_mm > 0.0 {
+            req.deflection_limit_mm
+        } else {
+            if req.finishing {
+                push_assumed_unique(mut assumed, .FinishDeflectionLimit)
+                ASSUMED_FINISH_DEFLECTION_LIMIT_MM
+            } else {
+                push_assumed_unique(mut assumed, .DeflectionLimit)
+                ASSUMED_DEFLECTION_LIMIT_MM
+            }
+        }
+        if req.tolerance_mm > 0.0 {
+            lim = std.f64.min(lim, TOLERANCE_SHARE * req.tolerance_mm)
+        }
+        deflection_limit_mm = lim
+
+        let cur_ae = ae
+        let cur_ap = ap
+        let cur_defl = bending_at(kc, cur_ae, cur_ap, feed, vc, compliance)
+        if cur_defl > lim + 1e-12 {
+            limits.push(.Deflection)
+            // 1. Narrow radial engagement (full-width slot has no width to give).
+            if cur_ae < diam - 1e-9 {
+                let ae_lo = std.f64.min(cur_ae, MIN_RADIAL_RATIO * diam)
+                cur_ae = solve_largest_ae(
+                    ae_lo, cur_ae, cur_ap, diam, tooth, teeth, rpm,
+                    feed_cap, true, eff_rem, kc, vc, compliance, lim, use_thin,
+                )
+                feed = feed_at_ae_ap(
+                    cur_ae, cur_ap, diam, tooth, teeth, rpm,
+                    feed_cap, true, eff_rem, use_thin,
+                )
+            }
+            // 2. Shallower axial stepdown.
+            if bending_at(kc, cur_ae, cur_ap, feed, vc, compliance) > lim + 1e-12 {
+                let ap_lo = std.f64.min(cur_ap, MIN_DEPTH_RATIO * diam)
+                cur_ap = solve_largest_ap(
+                    ap_lo, cur_ap, cur_ae, diam, tooth, teeth, rpm,
+                    feed_cap, true, eff_rem, kc, vc, compliance, lim, use_thin,
+                )
+                feed = feed_at_ae_ap(
+                    cur_ae, cur_ap, diam, tooth, teeth, rpm,
+                    feed_cap, true, eff_rem, use_thin,
+                )
+            }
+            // 3. Lower feed down to minimum chip thickness floor.
+            cur_defl = bending_at(kc, cur_ae, cur_ap, feed, vc, compliance)
+            if cur_defl > lim + 1e-12 {
+                let x = cur_ae / diam
+                let chip_ratio = if x < 0.5 && x > 0.0 {
+                    2.0 * (x * (1.0 - x)).sqrt()
+                } else {
+                    1.0
+                }
+                let floor = std.f64.min(feed, MIN_CHIP_MM / chip_ratio * teeth.to_f64() * rpm)
+                let scaled = feed * lim / cur_defl
+                if scaled < floor {
+                    push_assumed_unique(mut assumed, .MinChip)
+                }
+                feed = std.f64.max(scaled, floor)
+                cur_defl = bending_at(kc, cur_ae, cur_ap, feed, vc, compliance)
+            }
+            held = cur_defl <= lim + 1e-9
+            ae = cur_ae
+            ap = cur_ap
+            thinning = if use_thin { radial_chip_thinning(ae, diam) } else { 1.0 }
+        }
+        has_deflection = true
+        deflection_mm = cur_defl
+    }
+
+    let final_vc = surface_speed_vc(rpm, diam)
+    let eff_mrr = if ae > 0.0 && ap > 0.0 {
+        mrr_mm3_per_min(ae, ap, feed)
+    } else if section > 0.0 {
+        section * feed
+    } else {
+        0.0
+    }
+    let p_kw = spindle_power_kw(eff_mrr, kc, SPINDLE_EFFICIENCY)
+    let t_nm = spindle_torque_nm(p_kw, rpm)
+
+    .Some(CuttingSolution {
+        rpm,
+        feed_mm_min: feed,
+        tooth_mm: feed / (teeth.to_f64() * rpm),
+        vc_m_min: final_vc,
+        teeth,
+        ae_mm: ae,
+        ap_mm: ap,
+        mrr_mm3_min: eff_mrr,
+        power_kw: p_kw,
+        torque_nm: t_nm,
+        thinning,
+        deflection_mm,
+        has_deflection,
+        deflection_limit_mm,
+        stickout_mm: stickout_out,
+        held,
+        limits,
+        assumed,
+    })
+}
+
+/// Default Taylor tool-life constants (`V * T^n = C`) by ISO group and tool substrate.
+pub fn default_taylor_params(iso: IsoGroup, substrate: ToolSubstrate) -> TaylorParams {
+    let n = match substrate {
+        .Carbide => 0.25
+        .Indexable => 0.25
+        .Hss => 0.125
+        .HssCo => 0.14
+    }
+    let base_vc = match iso {
+        .P => 120.0
+        .M => 80.0
+        .K => 130.0
+        .N => 300.0
+        .S => 45.0
+        .H => 55.0
+    }
+    let ref_life = assumed_tool_life_min("end_mill", iso) ?? 60.0
+    let vc_adj = effective_tool_speed(base_vc, false, substrate)
+    let c = vc_adj * pow_f64(ref_life, n)
+    TaylorParams { c_const: c, exponent_n: n, ref_life_min: ref_life }
+}
+
+/// Estimates Taylor tool life in minutes: `T = (C / Vc)^(1 / n)`.
+pub fn taylor_tool_life_min(vc_m_min: f64, exponent_n: f64, c_const: f64) -> f64 {
+    if !(vc_m_min > 0.0 && exponent_n > 0.0 && c_const > 0.0) {
+        return 0.0
+    }
+    pow_f64(c_const / vc_m_min, 1.0 / exponent_n)
+}
+
+/// Solves surface speed `Vc` (m/min) for target Taylor tool life `T`: `Vc = C / T^n`.
+pub fn taylor_vc_for_life(life_min: f64, exponent_n: f64, c_const: f64) -> f64 {
+    if !(life_min > 0.0 && exponent_n > 0.0 && c_const > 0.0) {
+        return 0.0
+    }
+    c_const / pow_f64(life_min, exponent_n)
+}
+
+/// Tightest tolerance band (mm) applicable to milled walls/faces (ignores holes, bores, threads,
+/// angles, and stale answers). Returns `0.0` if no active wall/face tolerance applies.
+pub fn tightest_tolerance_band(entries: [ToleranceEntry]) -> f64 {
+    let best = std.f64.INFINITY
+    for e in entries {
+        if e.stale || e.kind != .WallOrFace || !(e.band_mm > 0.0 && e.band_mm.is_finite()) {
+            continue
+        }
+        if e.band_mm < best {
+            best = e.band_mm
+        }
+    }
+    if best.is_finite() { best } else { 0.0 }
+}
