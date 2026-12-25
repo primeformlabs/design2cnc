@@ -1,0 +1,2277 @@
+/// First-principles analytic B-Rep solid primitives, planar faces with holes,
+/// linear prisms, axisymmetric revolves, and topological face sewing (`CAP-08` Part A).
+namespace d2cnc_brep_core.build
+
+priv const DIST_TOL: f64 = 1e-7
+priv const GEOM_TOL: f64 = 1e-9
+priv const ANGLE_SPLIT_MAX: f64 = 2.8
+
+// ---------------------------------------------------------------------------
+// 2D Profile Wire Types
+// ---------------------------------------------------------------------------
+
+/// A single 2D oriented segment in a planar or `(r, z)` revolution profile wire.
+/// For `ArcSeg2`, `a1 > a0` traverses counter-clockwise and `a1 < a0` traverses clockwise.
+/// Intentionally omits `Copy` to keep callers lint-clean.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProfileSeg2 {
+    LineSeg2 { p0: d2cnc_brep_core.geom.Pt2, p1: d2cnc_brep_core.geom.Pt2 }
+    ArcSeg2 { center: d2cnc_brep_core.geom.Pt2, radius: f64, a0: f64, a1: f64 }
+}
+
+/// Ordered sequence of 2D profile segments forming an open or closed wire.
+@derive(Eq, Show, std.Json)
+pub struct ProfileWire2 {
+    pub segments: Vec<ProfileSeg2>
+    pub closed: bool
+}
+
+priv fn clone_seg2(s: ProfileSeg2) -> ProfileSeg2 {
+    match s {
+        .LineSeg2 { p0, p1 } => .LineSeg2 { p0, p1 }
+        .ArcSeg2 { center, radius, a0, a1 } => .ArcSeg2 { center, radius, a0, a1 }
+    }
+}
+
+priv fn clone_wire2(w: ProfileWire2) -> ProfileWire2 {
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(w.segments.len())
+    for s in w.segments {
+        segs.push(clone_seg2(s))
+    }
+    ProfileWire2 { segments: segs, closed: w.closed }
+}
+
+priv fn seg_start(s: ProfileSeg2) -> d2cnc_brep_core.geom.Pt2 {
+    match s {
+        .LineSeg2 { p0, .. } => p0
+        .ArcSeg2 { center, radius, a0, .. } => {
+            let (sa, ca) = a0.sin_cos()
+            d2cnc_brep_core.geom.Pt2.new(center.x + radius * ca, center.y + radius * sa)
+        }
+    }
+}
+
+priv fn seg_end(s: ProfileSeg2) -> d2cnc_brep_core.geom.Pt2 {
+    match s {
+        .LineSeg2 { p1, .. } => p1
+        .ArcSeg2 { center, radius, a1, .. } => {
+            let (sa, ca) = a1.sin_cos()
+            d2cnc_brep_core.geom.Pt2.new(center.x + radius * ca, center.y + radius * sa)
+        }
+    }
+}
+
+priv fn seg_reverse(s: ProfileSeg2) -> ProfileSeg2 {
+    match s {
+        .LineSeg2 { p0, p1 } => .LineSeg2 { p0: p1, p1: p0 }
+        .ArcSeg2 { center, radius, a0, a1 } => .ArcSeg2 { center, radius, a0: a1, a1: a0 }
+    }
+}
+
+priv fn reverse_wire2(w: ProfileWire2) -> ProfileWire2 {
+    let n = w.segments.len()
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(n)
+    for i in 0..n {
+        segs.push(seg_reverse(w.segments[n - 1 - i]))
+    }
+    ProfileWire2 { segments: segs, closed: w.closed }
+}
+
+/// Exact signed area enclosed by a closed `ProfileWire2` via Green's theorem.
+/// Positive for CCW winding, negative for CW winding.
+priv fn wire_signed_area(w: ProfileWire2) -> f64 {
+    let sum: f64 = 0.0
+    for s in w.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                sum += 0.5 * (p0.x * p1.y - p1.x * p0.y)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let dth = a1 - a0
+                let (s0, c0) = a0.sin_cos()
+                let (s1, c1) = a1.sin_cos()
+                // 0.5 * integral (x dy - y dx) = 0.5 * [ r^2 * dth + r*(cx*(s1-s0) - cy*(c1-c0)) ]
+                sum += 0.5 * (radius * radius * dth + radius * (center.x * (s1 - s0) - center.y * (c1 - c0)))
+            }
+        }
+    }
+    sum
+}
+
+priv fn validate_closed_wire2(w: ProfileWire2) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if !w.closed {
+        return .Err(.DegenerateGeometry("profile wire must be closed"))
+    }
+    let n = w.segments.len()
+    if n == 0 {
+        return .Err(.DegenerateGeometry("profile wire is empty"))
+    }
+    for i in 0..n {
+        let s = w.segments[i]
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                if !p0.is_finite() || !p1.is_finite() {
+                    return .Err(.DegenerateGeometry("non-finite LineSeg2 endpoint"))
+                }
+                if p0.distance(p1) <= GEOM_TOL {
+                    return .Err(.DegenerateGeometry("zero-length LineSeg2 in profile wire"))
+                }
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                if !center.is_finite() || !radius.is_finite() || !a0.is_finite() || !a1.is_finite() {
+                    return .Err(.DegenerateGeometry("non-finite ArcSeg2 parameter"))
+                }
+                if radius <= GEOM_TOL {
+                    return .Err(.DegenerateGeometry("non-positive ArcSeg2 radius"))
+                }
+                let span = (a1 - a0).abs()
+                if span <= GEOM_TOL || span > std.f64.TAU + 1e-6 {
+                    return .Err(.DegenerateGeometry("invalid ArcSeg2 angular span"))
+                }
+            }
+        }
+        let next = w.segments[(i + 1) % n]
+        let ep = seg_end(s)
+        let sp = seg_start(next)
+        if ep.distance(sp) > 1e-5 {
+            return .Err(.DegenerateGeometry("profile wire segments are not connected"))
+        }
+    }
+    let area = wire_signed_area(w)
+    if !area.is_finite() || area.abs() <= 1e-10 {
+        return .Err(.DegenerateGeometry("profile wire has zero enclosed area"))
+    }
+    .Ok(())
+}
+
+priv fn normalize_wire_ccw(w: ProfileWire2) -> ProfileWire2 {
+    if wire_signed_area(w) < 0.0 {
+        reverse_wire2(w)
+    } else {
+        clone_wire2(w)
+    }
+}
+
+priv fn normalize_wire_cw(w: ProfileWire2) -> ProfileWire2 {
+    if wire_signed_area(w) > 0.0 {
+        reverse_wire2(w)
+    } else {
+        clone_wire2(w)
+    }
+}
+
+priv fn is_full_circle_wire(w: ProfileWire2) -> bool {
+    if w.segments.len() != 1 { return false }
+    match w.segments[0] {
+        .ArcSeg2 { a0, a1, .. } => ((a1 - a0).abs() - std.f64.TAU).abs() <= 1e-6
+        .LineSeg2 { .. } => false
+    }
+}
+
+/// Builds a closed polygonal `ProfileWire2` from an ordered slice of 2D vertices.
+pub fn ProfileWire2.from_polygon(
+    pts: [d2cnc_brep_core.geom.Pt2],
+) -> Result<ProfileWire2, d2cnc_brep_core.error.CadError> {
+    let n = pts.len()
+    if n < 3 {
+        return .Err(.DegenerateGeometry("polygon requires at least 3 vertices"))
+    }
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        if !p0.is_finite() || !p1.is_finite() {
+            return .Err(.DegenerateGeometry("non-finite polygon vertex"))
+        }
+        if p0.distance(p1) <= GEOM_TOL {
+            return .Err(.DegenerateGeometry("duplicate consecutive polygon vertex"))
+        }
+        segs.push(.LineSeg2 { p0, p1 })
+    }
+    let w = ProfileWire2 { segments: segs, closed: true }
+    validate_closed_wire2(w)?
+    .Ok(w)
+}
+
+/// Builds a closed CCW rectangular `ProfileWire2` spanning `[x0, x0+dx] x [y0, y0+dy]`.
+pub fn ProfileWire2.rectangle(
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    dy: f64,
+) -> Result<ProfileWire2, d2cnc_brep_core.error.CadError> {
+    if !x0.is_finite() || !y0.is_finite() || !dx.is_finite() || !dy.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite rectangle parameter"))
+    }
+    if dx <= GEOM_TOL || dy <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("rectangle dimensions must be positive"))
+    }
+    let pts: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(x0, y0),
+        d2cnc_brep_core.geom.Pt2.new(x0 + dx, y0),
+        d2cnc_brep_core.geom.Pt2.new(x0 + dx, y0 + dy),
+        d2cnc_brep_core.geom.Pt2.new(x0, y0 + dy),
+    ]
+    ProfileWire2.from_polygon(pts)
+}
+
+/// Builds a closed full CCW circular `ProfileWire2`.
+pub fn ProfileWire2.circle(
+    center: d2cnc_brep_core.geom.Pt2,
+    radius: f64,
+) -> Result<ProfileWire2, d2cnc_brep_core.error.CadError> {
+    if !center.is_finite() || !radius.is_finite() || radius <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("invalid circle profile parameter"))
+    }
+    let segs: Vec<ProfileSeg2> = []
+    segs.push(.ArcSeg2 { center, radius, a0: 0.0, a1: std.f64.TAU })
+    .Ok(ProfileWire2 { segments: segs, closed: true })
+}
+
+// ---------------------------------------------------------------------------
+// Internal geometry helpers
+// ---------------------------------------------------------------------------
+
+priv fn plane_pt3(f: d2cnc_brep_core.geom.Frame3, p: d2cnc_brep_core.geom.Pt2) -> d2cnc_brep_core.geom.Pt3 {
+    f.origin.add_vec(f.x_dir.scale(p.x).add(f.y_dir.scale(p.y)))
+}
+
+priv fn plane_dir3(f: d2cnc_brep_core.geom.Frame3, v: d2cnc_brep_core.geom.Vec2) -> d2cnc_brep_core.geom.Vec3 {
+    f.x_dir.scale(v.x).add(f.y_dir.scale(v.y))
+}
+
+priv fn check_frame(f: d2cnc_brep_core.geom.Frame3) -> Result<(), d2cnc_brep_core.error.CadError> {
+    if !f.is_finite() || !f.is_orthonormal(1e-6) {
+        return .Err(.DegenerateGeometry("frame must be finite and right-handed orthonormal"))
+    }
+    .Ok(())
+}
+
+priv fn check_angle(angle_rad: f64) -> Result<bool, d2cnc_brep_core.error.CadError> {
+    if !angle_rad.is_finite() || angle_rad <= GEOM_TOL || angle_rad > std.f64.TAU + 1e-6 {
+        return .Err(.DegenerateGeometry("angle_rad must be in (0, 2*pi]"))
+    }
+    .Ok((angle_rad - std.f64.TAU).abs() <= 1e-6)
+}
+
+priv fn split_angle_count(angle_rad: f64) -> u64 {
+    let n = (angle_rad / ANGLE_SPLIT_MAX).ceil().to_u64()
+    if n < 1 { 1 } else { n }
+}
+
+priv fn rot_frame_xy(
+    f: d2cnc_brep_core.geom.Frame3,
+    angle: f64,
+) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let (sa, ca) = angle.sin_cos()
+    let ex = f.x_dir.scale(ca).add(f.y_dir.scale(sa))
+    let ey = f.x_dir.scale(-sa).add(f.y_dir.scale(ca))
+    (ex, ey)
+}
+
+priv fn rz_pt3(
+    base: d2cnc_brep_core.geom.Frame3,
+    r: f64,
+    z: f64,
+    u: f64,
+) -> d2cnc_brep_core.geom.Pt3 {
+    let (su, cu) = u.sin_cos()
+    base.origin
+        .add_vec(base.x_dir.scale(r * cu))
+        .add_vec(base.y_dir.scale(r * su))
+        .add_vec(base.z_dir.scale(z))
+}
+
+priv fn wire_uv_bounds(outer: ProfileWire2) -> (f64, f64, f64, f64) {
+    let u_min = std.f64.INFINITY
+    let u_max = std.f64.NEG_INFINITY
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+    for s in outer.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                u_min = std.f64.min(u_min, std.f64.min(p0.x, p1.x))
+                u_max = std.f64.max(u_max, std.f64.max(p0.x, p1.x))
+                v_min = std.f64.min(v_min, std.f64.min(p0.y, p1.y))
+                v_max = std.f64.max(v_max, std.f64.max(p0.y, p1.y))
+            }
+            .ArcSeg2 { center, radius, .. } => {
+                u_min = std.f64.min(u_min, center.x - radius)
+                u_max = std.f64.max(u_max, center.x + radius)
+                v_min = std.f64.min(v_min, center.y - radius)
+                v_max = std.f64.max(v_max, center.y + radius)
+            }
+        }
+    }
+    (u_min, u_max, v_min, v_max)
+}
+
+/// Emits vertices, 3D curves, and edges for a closed `ProfileWire2` embedded in `plane`.
+/// Returns `(v_ids, edge_ids, edge_fwds)` matching `wire.segments` order so traversing
+/// `edge_ids[k]` with `edge_fwds[k]` walks the wire in its exact orientation.
+priv fn emit_wire_on_plane(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    plane: d2cnc_brep_core.geom.Frame3,
+    wire: ProfileWire2,
+) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
+    let n = wire.segments.len()
+    let v_ids: Vec<u32> = Vec.with_capacity(n)
+    let e_ids: Vec<u32> = Vec.with_capacity(n)
+    let e_fwds: Vec<bool> = Vec.with_capacity(n)
+
+    if is_full_circle_wire(wire) {
+        match wire.segments[0] {
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let is_ccw = a1 > a0
+                let (sa, ca) = a0.sin_cos()
+                let p_seam = plane_pt3(plane, d2cnc_brep_core.geom.Pt2.new(center.x + radius * ca, center.y + radius * sa))
+                let v = b.add_vertex(p_seam, DIST_TOL)
+                let c_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: plane_pt3(plane, center),
+                    x_dir: plane.x_dir,
+                    y_dir: plane.y_dir,
+                    z_dir: plane.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius })
+                let t0 = if is_ccw { a0 } else { a1 }
+                let t1 = if is_ccw { a1 } else { a0 }
+                let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c3, t_min: t0, t_max: t1,
+                    v_start: v.idx, v_end: v.idx,
+                    tol_mm: DIST_TOL, degenerated: false, closed: true,
+                })
+                v_ids.push(v.idx)
+                e_ids.push(e.idx)
+                e_fwds.push(is_ccw)
+            }
+            .LineSeg2 { .. } => {}
+        }
+        return (v_ids, e_ids, e_fwds)
+    }
+
+    for i in 0..n {
+        let p = plane_pt3(plane, seg_start(wire.segments[i]))
+        let v = b.add_vertex(p, DIST_TOL)
+        v_ids.push(v.idx)
+    }
+
+    for i in 0..n {
+        let va = v_ids[i]
+        let vb = v_ids[(i + 1) % n]
+        let s = wire.segments[i]
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let pa3 = plane_pt3(plane, p0)
+                let pb3 = plane_pt3(plane, p1)
+                let c3 = b.add_curve3(.Line { origin: pa3, dir: pb3.sub_pt(pa3) })
+                let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c3, t_min: 0.0, t_max: 1.0,
+                    v_start: va, v_end: vb,
+                    tol_mm: DIST_TOL, degenerated: false, closed: false,
+                })
+                e_ids.push(e.idx)
+                e_fwds.push(true)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let c_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: plane_pt3(plane, center),
+                    x_dir: plane.x_dir,
+                    y_dir: plane.y_dir,
+                    z_dir: plane.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius })
+                if a1 > a0 {
+                    let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                        curve3_id: c3, t_min: a0, t_max: a1,
+                        v_start: va, v_end: vb,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                    e_fwds.push(true)
+                } else {
+                    let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                        curve3_id: c3, t_min: a1, t_max: a0,
+                        v_start: vb, v_end: va,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                    e_fwds.push(false)
+                }
+            }
+        }
+    }
+
+    (v_ids, e_ids, e_fwds)
+}
+
+/// Adds a single loop on `face_id` using the UV pcurves corresponding to `wire` on its plane.
+priv fn add_planar_wire_loop(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    face_id: u32,
+    wire: ProfileWire2,
+    e_ids: [u32],
+    e_fwds: [bool],
+    is_outer: bool,
+) -> d2cnc_brep_core.topo.LoopId {
+    let us = b.edge_uses.len().to_u32()
+    let n = wire.segments.len()
+    for i in 0..n {
+        let s = wire.segments[i]
+        let (pc_id, pt0, pt1): (u32, f64, f64) = match s {
+            .LineSeg2 { p0, p1 } => {
+                let id = b.add_curve2(.Line2 { origin: p0, dir: p1.sub_pt(p0) })
+                (id, 0.0, 1.0)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let id = b.add_curve2(.Circle2 {
+                    center,
+                    x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+                    radius,
+                    ccw: true,
+                })
+                if a1 > a0 {
+                    (id, a0, a1)
+                } else {
+                    (id, a1, a0)
+                }
+            }
+        }
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_ids[i],
+            face_id,
+            has_pcurve: true,
+            pcurve_id: pc_id,
+            p_t_min: pt0,
+            p_t_max: pt1,
+            forward: e_fwds[i],
+        })
+    }
+    b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id,
+        use_start: us,
+        use_count: n.to_u32(),
+        is_outer,
+    })
+}
+
+priv fn add_rect_pcurve_loop(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    face_id: u32,
+    e_ids: [u32; 4],
+    e_fwds: [bool; 4],
+    uv0: [d2cnc_brep_core.geom.Pt2; 4],
+    uv1: [d2cnc_brep_core.geom.Pt2; 4],
+) -> d2cnc_brep_core.topo.LoopId {
+    let us = b.edge_uses.len().to_u32()
+    for i in 0..4u64 {
+        let pc = b.add_curve2(.Line2 { origin: uv0[i], dir: uv1[i].sub_pt(uv0[i]) })
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_ids[i],
+            face_id,
+            has_pcurve: true,
+            pcurve_id: pc,
+            p_t_min: 0.0,
+            p_t_max: 1.0,
+            forward: e_fwds[i],
+        })
+    }
+    b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id,
+        use_start: us,
+        use_count: 4u32,
+        is_outer: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Analytic Solid Primitives
+// ---------------------------------------------------------------------------
+
+/// Builds a closed manifold box spanning `[0, dx] x [0, dy] x [0, dz]` in `frame`.
+pub fn make_box(
+    frame: d2cnc_brep_core.geom.Frame3,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    check_frame(frame)?
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite box dimension"))
+    }
+    if dx <= GEOM_TOL || dy <= GEOM_TOL || dz <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("box dimensions must be positive"))
+    }
+    let raw = d2cnc_brep_core.topo.make_unit_box_unchecked(dx, dy, dz)
+    let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let trsf = d2cnc_brep_core.geom.RigidTrsf.from_frame_to_world(frame)
+    let moved = d2cnc_brep_core.topo.transform_brep(snap, trsf)?
+    .Ok(d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move moved))
+}
+
+/// Builds a closed manifold cylinder (full `2*pi` or partial wedge `0 < angle_rad < 2*pi`)
+/// of given `radius` and `height` along `frame.z_dir`.
+pub fn make_cylinder(
+    frame: d2cnc_brep_core.geom.Frame3,
+    radius: f64,
+    height: f64,
+    angle_rad: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    check_frame(frame)?
+    if !radius.is_finite() || !height.is_finite() || radius <= GEOM_TOL || height <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("cylinder radius and height must be positive"))
+    }
+    let is_full = check_angle(angle_rad)?
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let f_bot = frame
+    let top_origin = frame.origin.add_vec(frame.z_dir.scale(height))
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: top_origin,
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        z_dir: frame.z_dir,
+    }
+    let f_bot_rev = d2cnc_brep_core.geom.Frame3 {
+        origin: frame.origin,
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir.neg(),
+        z_dir: frame.z_dir.neg(),
+    }
+
+    if is_full {
+        let p_bot = frame.origin.add_vec(frame.x_dir.scale(radius))
+        let p_top = top_origin.add_vec(frame.x_dir.scale(radius))
+        let vb = b.add_vertex(p_bot, DIST_TOL)
+        let vt = b.add_vertex(p_top, DIST_TOL)
+
+        let c_bot = b.add_curve3(.Circle { frame: f_bot, radius })
+        let c_top = b.add_curve3(.Circle { frame: f_top, radius })
+        let e_bot = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+            curve3_id: c_bot, t_min: 0.0, t_max: std.f64.TAU,
+            v_start: vb.idx, v_end: vb.idx, tol_mm: DIST_TOL, degenerated: false, closed: true,
+        })
+        let e_top = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+            curve3_id: c_top, t_min: 0.0, t_max: std.f64.TAU,
+            v_start: vt.idx, v_end: vt.idx, tol_mm: DIST_TOL, degenerated: false, closed: true,
+        })
+
+        let s_cyl = b.add_surface(.Cylinder { frame: f_bot, radius })
+        let s_top = b.add_surface(.Plane { frame: f_top })
+        let s_bot = b.add_surface(.Plane { frame: f_bot_rev })
+
+        let pc_bot_c = b.add_curve2(.Line2 {
+            origin: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+            dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+        })
+        let pc_top_c = b.add_curve2(.Line2 {
+            origin: d2cnc_brep_core.geom.Pt2.new(0.0, height),
+            dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+        })
+        let pc_top_cap = b.add_curve2(.Circle2 {
+            center: d2cnc_brep_core.geom.Pt2.origin(),
+            x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+            radius,
+            ccw: true,
+        })
+        let pc_bot_cap = b.add_curve2(.Circle2 {
+            center: d2cnc_brep_core.geom.Pt2.origin(),
+            x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+            radius,
+            ccw: false,
+        })
+
+        // Face 0: cylindrical side wall (2 full-circle loops, no seam edge).
+        let us0 = b.edge_uses.len().to_u32()
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_bot.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_bot_c,
+            p_t_min: 0.0, p_t_max: 1.0, forward: true,
+        })
+        let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+            face_id: 0u32, use_start: us0, use_count: 1u32, is_outer: true,
+        })
+        let us1 = b.edge_uses.len().to_u32()
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_top.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_top_c,
+            p_t_min: 0.0, p_t_max: 1.0, forward: false,
+        })
+        let _ = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+            face_id: 0u32, use_start: us1, use_count: 1u32, is_outer: false,
+        })
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: height,
+            outer_loop: l0.idx, loop_start: l0.idx, loop_count: 2u32, forward: true, tol_mm: DIST_TOL,
+        })
+
+        // Face 1: top cap (+Z)
+        let us_t = b.edge_uses.len().to_u32()
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_top.idx, face_id: 1u32, has_pcurve: true, pcurve_id: pc_top_cap,
+            p_t_min: 0.0, p_t_max: std.f64.TAU, forward: true,
+        })
+        let l_t = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+            face_id: 1u32, use_start: us_t, use_count: 1u32, is_outer: true,
+        })
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id: s_top, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: -radius, u_max: radius, v_min: -radius, v_max: radius,
+            outer_loop: l_t.idx, loop_start: l_t.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+        })
+
+        // Face 2: bottom cap (-Z)
+        let us_b = b.edge_uses.len().to_u32()
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: e_bot.idx, face_id: 2u32, has_pcurve: true, pcurve_id: pc_bot_cap,
+            p_t_min: 0.0, p_t_max: std.f64.TAU, forward: false,
+        })
+        let l_b = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+            face_id: 2u32, use_start: us_b, use_count: 1u32, is_outer: true,
+        })
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id: s_bot, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: -radius, u_max: radius, v_min: -radius, v_max: radius,
+            outer_loop: l_b.idx, loop_start: l_b.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+        })
+
+        b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 3u32, is_closed: true })
+        return .Ok(b.build())
+    }
+
+    // Partial cylinder wedge (0 < angle_rad < 2*pi): delegate to make_revol for unified exact topology.
+    let prof = ProfileWire2.rectangle(0.0, 0.0, radius, height)?
+    make_revol_in_frame(frame, prof, angle_rad)
+}
+
+/// Builds a closed manifold cone or frustum (full `2*pi` or partial wedge `0 < angle_rad < 2*pi`).
+/// Supports pointed apex cones when either `r1 == 0.0` or `r2 == 0.0`.
+pub fn make_cone(
+    frame: d2cnc_brep_core.geom.Frame3,
+    r1: f64,
+    r2: f64,
+    height: f64,
+    angle_rad: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    check_frame(frame)?
+    if !r1.is_finite() || !r2.is_finite() || !height.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite cone parameter"))
+    }
+    if r1 < -GEOM_TOL || r2 < -GEOM_TOL || height <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("cone radii must be non-negative and height positive"))
+    }
+    let ra = if r1 < GEOM_TOL { 0.0 } else { r1 }
+    let rb = if r2 < GEOM_TOL { 0.0 } else { r2 }
+    if ra == 0.0 && rb == 0.0 {
+        return .Err(.DegenerateGeometry("both cone radii cannot be zero"))
+    }
+    let _ = check_angle(angle_rad)?
+
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, 0.0))
+    if ra > 0.0 {
+        pts.push(d2cnc_brep_core.geom.Pt2.new(ra, 0.0))
+    }
+    if rb > 0.0 {
+        pts.push(d2cnc_brep_core.geom.Pt2.new(rb, height))
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, height))
+    let prof = ProfileWire2.from_polygon(pts.view_of())?
+    make_revol_in_frame(frame, prof, angle_rad)
+}
+
+/// Builds a closed manifold sphere centered at `frame.origin` using two exact hemisphere faces.
+pub fn make_sphere(
+    frame: d2cnc_brep_core.geom.Frame3,
+    radius: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    check_frame(frame)?
+    if !radius.is_finite() || radius <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("sphere radius must be positive"))
+    }
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let p_eq = frame.origin.add_vec(frame.x_dir.scale(radius))
+    let ve = b.add_vertex(p_eq, DIST_TOL)
+    let c_eq = b.add_curve3(.Circle { frame, radius })
+    let e_eq = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_eq, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: ve.idx, v_end: ve.idx, tol_mm: DIST_TOL, degenerated: false, closed: true,
+    })
+    let s_sph = b.add_surface(.Sphere { frame, radius })
+    let pc_eq = b.add_curve2(.Line2 {
+        origin: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+    })
+
+    // Face 0: northern hemisphere (du_net = +TAU -> v_hi = +PI/2)
+    let us0 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_eq.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_eq,
+        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+    })
+    let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: us0, use_count: 1u32, is_outer: true,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: 0.5 * std.f64.PI,
+        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+    })
+
+    // Face 1: southern hemisphere (du_net = -TAU -> v_lo = -PI/2)
+    let us1 = b.edge_uses.len().to_u32()
+    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+        edge_id: e_eq.idx, face_id: 1u32, has_pcurve: true, pcurve_id: pc_eq,
+        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+    })
+    let l1 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 1u32, use_start: us1, use_count: 1u32, is_outer: true,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: -0.5 * std.f64.PI, v_max: 0.0,
+        outer_loop: l1.idx, loop_start: l1.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+    })
+
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 2u32, is_closed: true })
+    .Ok(b.build())
+}
+
+// ---------------------------------------------------------------------------
+// Planar Face with Holes
+// ---------------------------------------------------------------------------
+
+/// Builds a single-face open shell on `plane` bounded by `outer` (normalized CCW)
+/// and zero or more inner `holes` (normalized CW), with exact 3D edges and UV pcurves.
+pub fn make_planar_face(
+    plane: d2cnc_brep_core.geom.Frame3,
+    outer: ProfileWire2,
+    holes: Vec<ProfileWire2>,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    check_frame(plane)?
+    validate_closed_wire2(outer)?
+    let outer_n = normalize_wire_ccw(outer)
+    let holes_n: Vec<ProfileWire2> = Vec.with_capacity(holes.len())
+    for h in holes {
+        validate_closed_wire2(h)?
+        holes_n.push(normalize_wire_cw(h))
+    }
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let s_plane = b.add_surface(.Plane { frame: plane })
+
+    let (_, oe_ids, oe_fwds) = emit_wire_on_plane(mut b, plane, outer_n)
+    let l_outer = add_planar_wire_loop(mut b, 0u32, outer_n, oe_ids.view_of(), oe_fwds.view_of(), true)
+
+    let l_count: u32 = 1u32
+    for h in holes_n {
+        let (_, he_ids, he_fwds) = emit_wire_on_plane(mut b, plane, h)
+        let _ = add_planar_wire_loop(mut b, 0u32, h, he_ids.view_of(), he_fwds.view_of(), false)
+        l_count += 1u32
+    }
+
+    let (u_min, u_max, v_min, v_max) = wire_uv_bounds(outer_n)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_plane, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: l_outer.idx, loop_start: l_outer.idx, loop_count: l_count,
+        forward: true, tol_mm: DIST_TOL,
+    })
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    .Ok(b.build())
+}
+
+// ---------------------------------------------------------------------------
+// Linear Prism (Extrude Planar Face + Holes along Vec3)
+// ---------------------------------------------------------------------------
+
+priv fn add_prism_loop_walls(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    base_plane: d2cnc_brep_core.geom.Frame3,
+    top_plane: d2cnc_brep_core.geom.Frame3,
+    extrude_vec: d2cnc_brep_core.geom.Vec3,
+    is_perp: bool,
+    height: f64,
+    wire: ProfileWire2,
+    v_bot: [u32],
+    e_bot: [u32],
+    f_bot: [bool],
+    v_top: [u32],
+    e_top: [u32],
+    f_top: [bool],
+) -> Result<(), d2cnc_brep_core.error.CadError> {
+    let n = wire.segments.len()
+
+    // Full-circle wire (outer cylinder or circular through-hole): single analytic cylinder face, no seam edge.
+    if is_full_circle_wire(wire) {
+        match wire.segments[0] {
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let is_ccw = a1 > a0
+                let fid = b.faces.len().to_u32()
+                if is_perp {
+                    let c_frame = d2cnc_brep_core.geom.Frame3 {
+                        origin: plane_pt3(base_plane, center),
+                        x_dir: base_plane.x_dir,
+                        y_dir: base_plane.y_dir,
+                        z_dir: base_plane.z_dir,
+                    }
+                    let s_cyl = b.add_surface(.Cylinder { frame: c_frame, radius })
+                    let pc_bot = b.add_curve2(.Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+                        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+                    })
+                    let pc_top = b.add_curve2(.Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(0.0, height),
+                        dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+                    })
+                    let us0 = b.edge_uses.len().to_u32()
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: e_bot[0], face_id: fid, has_pcurve: true, pcurve_id: pc_bot,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+                    })
+                    let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                        face_id: fid, use_start: us0, use_count: 1u32, is_outer: true,
+                    })
+                    let us1 = b.edge_uses.len().to_u32()
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: e_top[0], face_id: fid, has_pcurve: true, pcurve_id: pc_top,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+                    })
+                    let _ = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                        face_id: fid, use_start: us1, use_count: 1u32, is_outer: false,
+                    })
+                    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                        surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: height,
+                        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 2u32,
+                        forward: is_ccw, tol_mm: DIST_TOL,
+                    })
+                } else {
+                    // Oblique extrusion of a full circle: seam edge + Extrusion surface.
+                    let p0 = plane_pt3(base_plane, seg_start(wire.segments[0]))
+                    let c_seam = b.add_curve3(.Line { origin: p0, dir: extrude_vec })
+                    let e_seam = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                        curve3_id: c_seam, t_min: 0.0, t_max: 1.0,
+                        v_start: v_bot[0], v_end: v_top[0],
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    let e_bot_row = b.edges.curve3_id[e_bot[0].to_u64()]
+                    let s_ext = b.add_surface(.Extrusion { profile_curve3: e_bot_row, dir: extrude_vec })
+                    let t0 = if is_ccw { a0 } else { a1 }
+                    let t1 = if is_ccw { a1 } else { a0 }
+                    let uv_b0 = d2cnc_brep_core.geom.Pt2.new(t0, 0.0)
+                    let uv_b1 = d2cnc_brep_core.geom.Pt2.new(t1, 0.0)
+                    let uv_t1 = d2cnc_brep_core.geom.Pt2.new(t1, 1.0)
+                    let uv_t0 = d2cnc_brep_core.geom.Pt2.new(t0, 1.0)
+                    let l0 = if is_ccw {
+                        add_rect_pcurve_loop(
+                            mut b, fid,
+                            [e_bot[0], e_seam.idx, e_top[0], e_seam.idx],
+                            [true, true, false, false],
+                            [uv_b0, uv_b1, uv_t0, uv_b0],
+                            [uv_b1, uv_t1, uv_t1, uv_t0],
+                        )
+                    } else {
+                        add_rect_pcurve_loop(
+                            mut b, fid,
+                            [e_seam.idx, e_top[0], e_seam.idx, e_bot[0]],
+                            [true, false, false, true],
+                            [uv_b0, uv_t0, uv_b1, uv_b0],
+                            [uv_t0, uv_t1, uv_t1, uv_b1],
+                        )
+                    }
+                    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                        surf_id: s_ext, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                        u_min: t0, u_max: t1, v_min: 0.0, v_max: 1.0,
+                        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32,
+                        forward: is_ccw, tol_mm: DIST_TOL,
+                    })
+                }
+            }
+            .LineSeg2 { .. } => {}
+        }
+        return .Ok(())
+    }
+
+    // Create vertical pillar edges joining base and top vertices.
+    let e_vert: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p_b = plane_pt3(base_plane, seg_start(wire.segments[i]))
+        let c3 = b.add_curve3(.Line { origin: p_b, dir: extrude_vec })
+        let ev = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+            curve3_id: c3, t_min: 0.0, t_max: 1.0,
+            v_start: v_bot[i], v_end: v_top[i],
+            tol_mm: DIST_TOL, degenerated: false, closed: false,
+        })
+        e_vert.push(ev.idx)
+    }
+
+    for i in 0..n {
+        let j = (i + 1) % n
+        let fid = b.faces.len().to_u32()
+        let s = wire.segments[i]
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let pb0 = plane_pt3(base_plane, p0)
+                let pb1 = plane_pt3(base_plane, p1)
+                let pt0 = plane_pt3(top_plane, p0)
+                let pt1 = plane_pt3(top_plane, p1)
+                let x_dir = pb1.sub_pt(pb0).normalize()?
+                let n_dir = x_dir.cross(extrude_vec).normalize()?
+                let y_dir = n_dir.cross(x_dir).normalize()?
+                let side_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: pb0, x_dir, y_dir, z_dir: n_dir,
+                }
+                let s_plane = b.add_surface(.Plane { frame: side_frame })
+                let l_b0 = side_frame.to_local_point(pb0)
+                let l_b1 = side_frame.to_local_point(pb1)
+                let l_t0 = side_frame.to_local_point(pt0)
+                let l_t1 = side_frame.to_local_point(pt1)
+                let uv_b0 = d2cnc_brep_core.geom.Pt2.new(l_b0.x, l_b0.y)
+                let uv_b1 = d2cnc_brep_core.geom.Pt2.new(l_b1.x, l_b1.y)
+                let uv_t0 = d2cnc_brep_core.geom.Pt2.new(l_t0.x, l_t0.y)
+                let uv_t1 = d2cnc_brep_core.geom.Pt2.new(l_t1.x, l_t1.y)
+                let l0 = add_rect_pcurve_loop(
+                    mut b, fid,
+                    [e_bot[i], e_vert[j], e_top[i], e_vert[i]],
+                    [true, true, false, false],
+                    [uv_b0, uv_b1, uv_t0, uv_b0],
+                    [uv_b1, uv_t1, uv_t1, uv_t0],
+                )
+                let u_min = std.f64.min(std.f64.min(uv_b0.x, uv_b1.x), std.f64.min(uv_t0.x, uv_t1.x))
+                let u_max = std.f64.max(std.f64.max(uv_b0.x, uv_b1.x), std.f64.max(uv_t0.x, uv_t1.x))
+                let v_min = std.f64.min(std.f64.min(uv_b0.y, uv_b1.y), std.f64.min(uv_t0.y, uv_t1.y))
+                let v_max = std.f64.max(std.f64.max(uv_b0.y, uv_b1.y), std.f64.max(uv_t0.y, uv_t1.y))
+                let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                    surf_id: s_plane, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                    u_min, u_max, v_min, v_max,
+                    outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32,
+                    forward: true, tol_mm: DIST_TOL,
+                })
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let is_ccw = a1 > a0
+                let t0 = if is_ccw { a0 } else { a1 }
+                let t1 = if is_ccw { a1 } else { a0 }
+                let (surf_id, v_hi): (u32, f64) = if is_perp {
+                    let c_frame = d2cnc_brep_core.geom.Frame3 {
+                        origin: plane_pt3(base_plane, center),
+                        x_dir: base_plane.x_dir,
+                        y_dir: base_plane.y_dir,
+                        z_dir: base_plane.z_dir,
+                    }
+                    (b.add_surface(.Cylinder { frame: c_frame, radius }), height)
+                } else {
+                    let c3_bot = b.edges.curve3_id[e_bot[i].to_u64()]
+                    (b.add_surface(.Extrusion { profile_curve3: c3_bot, dir: extrude_vec }), 1.0)
+                }
+                let uv_b0 = d2cnc_brep_core.geom.Pt2.new(t0, 0.0)
+                let uv_b1 = d2cnc_brep_core.geom.Pt2.new(t1, 0.0)
+                let uv_t0 = d2cnc_brep_core.geom.Pt2.new(t0, v_hi)
+                let uv_t1 = d2cnc_brep_core.geom.Pt2.new(t1, v_hi)
+                let l0 = if is_ccw {
+                    // e_bot goes t0->t1 (start=i, end=j), forward=true on side gives eff=true.
+                    add_rect_pcurve_loop(
+                        mut b, fid,
+                        [e_bot[i], e_vert[j], e_top[i], e_vert[i]],
+                        [true, true, false, false],
+                        [uv_b0, uv_b1, uv_t0, uv_b0],
+                        [uv_b1, uv_t1, uv_t1, uv_t0],
+                    )
+                } else {
+                    // e_bot is parameterized t0->t1 (start=j, end=i); face.forward=false flips eff senses.
+                    add_rect_pcurve_loop(
+                        mut b, fid,
+                        [e_vert[i], e_top[i], e_vert[j], e_bot[i]],
+                        [true, false, false, true],
+                        [uv_b1, uv_t0, uv_b0, uv_b0],
+                        [uv_t1, uv_t1, uv_t0, uv_b1],
+                    )
+                }
+                let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                    surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                    u_min: t0, u_max: t1, v_min: 0.0, v_max: v_hi,
+                    outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32,
+                    forward: is_ccw, tol_mm: DIST_TOL,
+                })
+            }
+        }
+        let _ = f_bot
+        let _ = f_top
+    }
+    .Ok(())
+}
+
+/// Extrudes a closed planar profile (`outer` plus optional `holes`) along `extrude_vec`
+/// to form a closed manifold solid with exact analytic side faces (`Plane` / `Cylinder`).
+/// Works cleanly for both `+plane.z_dir` and `-plane.z_dir` extrusion directions.
+pub fn make_prism(
+    plane: d2cnc_brep_core.geom.Frame3,
+    outer: ProfileWire2,
+    holes: Vec<ProfileWire2>,
+    extrude_vec: d2cnc_brep_core.geom.Vec3,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    check_frame(plane)?
+    if !extrude_vec.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite extrusion vector"))
+    }
+    let dz = extrude_vec.dot(plane.z_dir)
+    if dz.abs() < GEOM_TOL {
+        return .Err(.DegenerateGeometry("extrusion vector is zero or parallel to sketch plane"))
+    }
+    validate_closed_wire2(outer)?
+    let outer_n = normalize_wire_ccw(outer)
+    let holes_n: Vec<ProfileWire2> = Vec.with_capacity(holes.len())
+    for h in holes {
+        validate_closed_wire2(h)?
+        holes_n.push(normalize_wire_cw(h))
+    }
+
+    // Normalize extrusion to +plane.z_dir hemisphere so outward normal signs are fixed.
+    let base_plane = if dz > 0.0 {
+        plane
+    } else {
+        d2cnc_brep_core.geom.Frame3 {
+            origin: plane.origin.add_vec(extrude_vec),
+            x_dir: plane.x_dir,
+            y_dir: plane.y_dir,
+            z_dir: plane.z_dir,
+        }
+    }
+    let ext = if dz > 0.0 { extrude_vec } else { extrude_vec.neg() }
+    let height = dz.abs()
+    let ext_len = ext.norm()
+    let is_perp = ext.cross(base_plane.z_dir).norm() <= 1e-9 * ext_len
+    let top_plane = d2cnc_brep_core.geom.Frame3 {
+        origin: base_plane.origin.add_vec(ext),
+        x_dir: base_plane.x_dir,
+        y_dir: base_plane.y_dir,
+        z_dir: base_plane.z_dir,
+    }
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let s_base = b.add_surface(.Plane { frame: base_plane })
+    let s_top = b.add_surface(.Plane { frame: top_plane })
+    let (u_min, u_max, v_min, v_max) = wire_uv_bounds(outer_n)
+
+    let (ov_b, oe_b, of_b) = emit_wire_on_plane(mut b, base_plane, outer_n)
+    let (ov_t, oe_t, of_t) = emit_wire_on_plane(mut b, top_plane, outer_n)
+
+    let hv_b: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let he_b: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let hf_b: Vec<Vec<bool>> = Vec.with_capacity(holes_n.len())
+    let hv_t: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let he_t: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let hf_t: Vec<Vec<bool>> = Vec.with_capacity(holes_n.len())
+    for h in holes_n {
+        let (vb, eb, fb) = emit_wire_on_plane(mut b, base_plane, h)
+        let (vt, et, ft) = emit_wire_on_plane(mut b, top_plane, h)
+        hv_b.push(vb)
+        he_b.push(eb)
+        hf_b.push(fb)
+        hv_t.push(vt)
+        he_t.push(et)
+        hf_t.push(ft)
+    }
+
+    // Face 0: base cap (normal = -z_dir => forward = false)
+    let lb0 = add_planar_wire_loop(mut b, 0u32, outer_n, oe_b.view_of(), of_b.view_of(), true)
+    let lb_count: u32 = 1u32
+    for hi in 0..holes_n.len() {
+        let _ = add_planar_wire_loop(mut b, 0u32, holes_n[hi], he_b[hi].view_of(), hf_b[hi].view_of(), false)
+        lb_count += 1u32
+    }
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_base, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: lb0.idx, loop_start: lb0.idx, loop_count: lb_count,
+        forward: false, tol_mm: DIST_TOL,
+    })
+
+    // Face 1: top cap (normal = +z_dir => forward = true)
+    let lt0 = add_planar_wire_loop(mut b, 1u32, outer_n, oe_t.view_of(), of_t.view_of(), true)
+    let lt_count: u32 = 1u32
+    for hi in 0..holes_n.len() {
+        let _ = add_planar_wire_loop(mut b, 1u32, holes_n[hi], he_t[hi].view_of(), hf_t[hi].view_of(), false)
+        lt_count += 1u32
+    }
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_top, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: lt0.idx, loop_start: lt0.idx, loop_count: lt_count,
+        forward: true, tol_mm: DIST_TOL,
+    })
+
+    // Outer side walls
+    add_prism_loop_walls(
+        mut b, base_plane, top_plane, ext, is_perp, height, outer_n,
+        ov_b.view_of(), oe_b.view_of(), of_b.view_of(),
+        ov_t.view_of(), oe_t.view_of(), of_t.view_of(),
+    )?
+
+    // Inner hole side walls
+    for hi in 0..holes_n.len() {
+        add_prism_loop_walls(
+            mut b, base_plane, top_plane, ext, is_perp, height, holes_n[hi],
+            hv_b[hi].view_of(), he_b[hi].view_of(), hf_b[hi].view_of(),
+            hv_t[hi].view_of(), he_t[hi].view_of(), hf_t[hi].view_of(),
+        )?
+    }
+
+    let nf = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: nf, is_closed: true })
+    .Ok(b.build())
+}
+
+// ---------------------------------------------------------------------------
+// Axisymmetric Revolve (Full 2*pi & Partial Wedge)
+// ---------------------------------------------------------------------------
+
+priv fn check_profile_rz_non_negative(w: ProfileWire2) -> Result<(), d2cnc_brep_core.error.CadError> {
+    for s in w.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                if p0.x < -GEOM_TOL || p1.x < -GEOM_TOL {
+                    return .Err(.DegenerateGeometry("revolve profile crosses axis (r < 0)"))
+                }
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let p0 = seg_start(s)
+                let p1 = seg_end(s)
+                if p0.x < -GEOM_TOL || p1.x < -GEOM_TOL {
+                    return .Err(.DegenerateGeometry("revolve arc crosses axis (r < 0)"))
+                }
+                // Check critical angle theta = PI (minimum x = center.x - radius).
+                let lo = std.f64.min(a0, a1)
+                let hi = std.f64.max(a0, a1)
+                let m = ((lo - std.f64.PI) / std.f64.TAU).ceil()
+                for dk in -1i64..=1i64 {
+                    let cand = std.f64.PI + (m + dk.to_f64()) * std.f64.TAU
+                    if cand >= lo - 1e-12 && cand <= hi + 1e-12 {
+                        if center.x - radius < -GEOM_TOL {
+                            return .Err(.DegenerateGeometry("revolve arc crosses axis (r < 0)"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Normalizes arc angles on spheres/tori and snaps tiny `|r| <= GEOM_TOL` endpoints to `0.0`.
+/// When `keep_axis_segs` is `false` (full `2*pi` solids), collinear segments along `r == 0` are dropped.
+priv fn clean_revol_profile(w: ProfileWire2, keep_axis_segs: bool) -> ProfileWire2 {
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(w.segments.len())
+    for s in w.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let r0 = if p0.x.abs() <= GEOM_TOL { 0.0 } else { p0.x }
+                let r1 = if p1.x.abs() <= GEOM_TOL { 0.0 } else { p1.x }
+                // Skip collinear segments lying entirely on the revolution axis r = 0 for full 2*pi solids.
+                if !keep_axis_segs && r0 == 0.0 && r1 == 0.0 {
+                    continue
+                }
+                segs.push(.LineSeg2 {
+                    p0: d2cnc_brep_core.geom.Pt2.new(r0, p0.y),
+                    p1: d2cnc_brep_core.geom.Pt2.new(r1, p1.y),
+                })
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let cx = if center.x.abs() <= GEOM_TOL { 0.0 } else { center.x }
+                if cx == 0.0 {
+                    // Split hemisphere-crossing arc at equator (v = 0) so each piece is valid on Sphere.
+                    let lo = std.f64.min(a0, a1)
+                    let hi = std.f64.max(a0, a1)
+                    let cross0 = lo < -GEOM_TOL && hi > GEOM_TOL
+                    if cross0 {
+                        let c0 = d2cnc_brep_core.geom.Pt2.new(0.0, center.y)
+                        segs.push(.ArcSeg2 { center: c0, radius, a0, a1: 0.0 })
+                        segs.push(.ArcSeg2 { center: c0, radius, a0: 0.0, a1 })
+                        continue
+                    }
+                }
+                segs.push(.ArcSeg2 {
+                    center: d2cnc_brep_core.geom.Pt2.new(cx, center.y),
+                    radius,
+                    a0,
+                    a1,
+                })
+            }
+        }
+    }
+    ProfileWire2 { segments: segs, closed: w.closed }
+}
+
+/// Emits a revolved analytic surface for a single CCW `(r, z)` segment `s`.
+/// Returns `(surf_id, face_forward, v0, v1)` where `v0` corresponds to `seg_start(s)`
+/// and `v1` corresponds to `seg_end(s)`.
+priv fn add_revol_surface(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    base: d2cnc_brep_core.geom.Frame3,
+    s: ProfileSeg2,
+) -> (u32, bool, f64, f64) {
+    match s {
+        .LineSeg2 { p0, p1 } => {
+            let dr = p1.x - p0.x
+            let dz = p1.y - p0.y
+            if dr.abs() <= GEOM_TOL {
+                // Vertical segment -> Cylinder
+                let r = 0.5 * (p0.x + p1.x)
+                let s_id = b.add_surface(.Cylinder { frame: base, radius: r })
+                (s_id, dz > 0.0, p0.y, p1.y)
+            } else if dz.abs() <= GEOM_TOL {
+                // Horizontal segment -> Plane
+                let z = 0.5 * (p0.y + p1.y)
+                let p_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: base.origin.add_vec(base.z_dir.scale(z)),
+                    x_dir: base.x_dir,
+                    y_dir: base.y_dir,
+                    z_dir: base.z_dir,
+                }
+                let s_id = b.add_surface(.Plane { frame: p_frame })
+                (s_id, dr < 0.0, p0.x, p1.x)
+            } else {
+                // Oblique segment -> Cone (always keep v >= 0 and ref_radius >= 0)
+                let slant = std.f64.hypot(dr, dz)
+                if dz > 0.0 {
+                    let semi = std.f64.atan2(dr, dz)
+                    let c_frame = d2cnc_brep_core.geom.Frame3 {
+                        origin: base.origin.add_vec(base.z_dir.scale(p0.y)),
+                        x_dir: base.x_dir,
+                        y_dir: base.y_dir,
+                        z_dir: base.z_dir,
+                    }
+                    let s_id = b.add_surface(.Cone { frame: c_frame, semi_angle_rad: semi, ref_radius: p0.x })
+                    (s_id, true, 0.0, slant)
+                } else {
+                    let semi = std.f64.atan2(p0.x - p1.x, p0.y - p1.y)
+                    let c_frame = d2cnc_brep_core.geom.Frame3 {
+                        origin: base.origin.add_vec(base.z_dir.scale(p1.y)),
+                        x_dir: base.x_dir,
+                        y_dir: base.y_dir,
+                        z_dir: base.z_dir,
+                    }
+                    let s_id = b.add_surface(.Cone { frame: c_frame, semi_angle_rad: semi, ref_radius: p1.x })
+                    (s_id, false, slant, 0.0)
+                }
+            }
+        }
+        .ArcSeg2 { center, radius, a0, a1 } => {
+            let s_frame = d2cnc_brep_core.geom.Frame3 {
+                origin: base.origin.add_vec(base.z_dir.scale(center.y)),
+                x_dir: base.x_dir,
+                y_dir: base.y_dir,
+                z_dir: base.z_dir,
+            }
+            if center.x.abs() <= GEOM_TOL {
+                let s_id = b.add_surface(.Sphere { frame: s_frame, radius })
+                (s_id, a1 > a0, a0, a1)
+            } else {
+                let s_id = b.add_surface(.Torus { frame: s_frame, major_r: center.x, minor_r: radius })
+                (s_id, a1 > a0, a0, a1)
+            }
+        }
+    }
+}
+
+priv fn get_or_add_circle_edge(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    base: d2cnc_brep_core.geom.Frame3,
+    mut circle_pts: Vec<d2cnc_brep_core.geom.Pt2>,
+    mut circle_edges: Vec<u32>,
+    pt: d2cnc_brep_core.geom.Pt2,
+) -> Option<u32> {
+    if pt.x <= GEOM_TOL {
+        return .None
+    }
+    for i in 0..circle_pts.len() {
+        if circle_pts[i].distance(pt) <= 1e-6 {
+            return .Some(circle_edges[i])
+        }
+    }
+    let c_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: base.origin.add_vec(base.z_dir.scale(pt.y)),
+        x_dir: base.x_dir,
+        y_dir: base.y_dir,
+        z_dir: base.z_dir,
+    }
+    let v = b.add_vertex(rz_pt3(base, pt.x, pt.y, 0.0), DIST_TOL)
+    let c3 = b.add_curve3(.Circle { frame: c_frame, radius: pt.x })
+    let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c3, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: v.idx, v_end: v.idx,
+        tol_mm: DIST_TOL, degenerated: false, closed: true,
+    })
+    circle_pts.push(pt)
+    circle_edges.push(e.idx)
+    .Some(e.idx)
+}
+
+/// Builds a full `2*pi` closed solid of revolution around `base`.
+priv fn make_revol_full(
+    base: d2cnc_brep_core.geom.Frame3,
+    profile_raw: ProfileWire2,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let profile = clean_revol_profile(profile_raw, false)
+    let n = profile.segments.len()
+    if n == 0 {
+        return .Err(.DegenerateGeometry("revolve profile has no off-axis segments"))
+    }
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+
+    // Allocate one circle edge per unique off-axis endpoint (r > GEOM_TOL).
+    // Two adjacent non-skipped segments share the exact same circle edge ID!
+    let p_starts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let p_ends: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for s in profile.segments {
+        p_starts.push(seg_start(s))
+        p_ends.push(seg_end(s))
+    }
+
+    let circle_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let circle_edges: Vec<u32> = []
+
+    // Build one face per off-axis segment.
+    for i in 0..n {
+        let s = profile.segments[i]
+        let p0 = p_starts[i]
+        let p1 = p_ends[i]
+        let e0_opt = get_or_add_circle_edge(mut b, base, mut circle_pts, mut circle_edges, p0)
+        let e1_opt = get_or_add_circle_edge(mut b, base, mut circle_pts, mut circle_edges, p1)
+        if e0_opt is .None && e1_opt is .None {
+            continue
+        }
+
+        let (surf_id, face_fwd, v0, v1) = add_revol_surface(mut b, base, s)
+        let is_plane = b.surfaces[surf_id.to_u64()] is .Plane { .. }
+        let fid = b.faces.len().to_u32()
+
+        // Effective edge sense law for CCW (r, z) profile:
+        // e0 gets effective sense TRUE, e1 gets effective sense FALSE.
+        let use0_fwd = face_fwd
+        let use1_fwd = !face_fwd
+
+        let loop_start: u32 = 0u32
+        let loop_count: u32 = 0u32
+        let u_lo: f64 = 0.0
+        let u_hi: f64 = std.f64.TAU
+        let v_lo = std.f64.min(v0, v1)
+        let v_hi = std.f64.max(v0, v1)
+
+        if is_plane {
+            let r_max = std.f64.max(p0.x, p1.x)
+            u_lo = -r_max
+            u_hi = r_max
+            v_lo = -r_max
+            v_hi = r_max
+            if e0_opt is .Some(e0) {
+                let pc0 = b.add_curve2(.Circle2 {
+                    center: d2cnc_brep_core.geom.Pt2.origin(),
+                    x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+                    radius: p0.x,
+                    ccw: true,
+                })
+                let us0 = b.edge_uses.len().to_u32()
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e0, face_id: fid, has_pcurve: true, pcurve_id: pc0,
+                    p_t_min: 0.0, p_t_max: std.f64.TAU, forward: use0_fwd,
+                })
+                let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                    face_id: fid, use_start: us0, use_count: 1u32, is_outer: p0.x >= p1.x,
+                })
+                if loop_count == 0u32 { loop_start = l0.idx }
+                loop_count += 1u32
+            }
+            if e1_opt is .Some(e1) {
+                let pc1 = b.add_curve2(.Circle2 {
+                    center: d2cnc_brep_core.geom.Pt2.origin(),
+                    x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+                    radius: p1.x,
+                    ccw: true,
+                })
+                let us1 = b.edge_uses.len().to_u32()
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e1, face_id: fid, has_pcurve: true, pcurve_id: pc1,
+                    p_t_min: 0.0, p_t_max: std.f64.TAU, forward: use1_fwd,
+                })
+                let l1 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                    face_id: fid, use_start: us1, use_count: 1u32, is_outer: p1.x > p0.x,
+                })
+                if loop_count == 0u32 { loop_start = l1.idx }
+                loop_count += 1u32
+            }
+        } else {
+            if e0_opt is .Some(e0) {
+                let pc0 = b.add_curve2(.Line2 {
+                    origin: d2cnc_brep_core.geom.Pt2.new(0.0, v0),
+                    dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+                })
+                let us0 = b.edge_uses.len().to_u32()
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e0, face_id: fid, has_pcurve: true, pcurve_id: pc0,
+                    p_t_min: 0.0, p_t_max: 1.0, forward: use0_fwd,
+                })
+                let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                    face_id: fid, use_start: us0, use_count: 1u32, is_outer: true,
+                })
+                if loop_count == 0u32 { loop_start = l0.idx }
+                loop_count += 1u32
+            }
+            if e1_opt is .Some(e1) {
+                let pc1 = b.add_curve2(.Line2 {
+                    origin: d2cnc_brep_core.geom.Pt2.new(0.0, v1),
+                    dir: d2cnc_brep_core.geom.Vec2.new(std.f64.TAU, 0.0),
+                })
+                let us1 = b.edge_uses.len().to_u32()
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e1, face_id: fid, has_pcurve: true, pcurve_id: pc1,
+                    p_t_min: 0.0, p_t_max: 1.0, forward: use1_fwd,
+                })
+                let l1 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                    face_id: fid, use_start: us1, use_count: 1u32, is_outer: loop_count == 0u32,
+                })
+                if loop_count == 0u32 { loop_start = l1.idx }
+                loop_count += 1u32
+            }
+        }
+
+        let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+            surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: u_lo, u_max: u_hi, v_min: v_lo, v_max: v_hi,
+            outer_loop: loop_start, loop_start, loop_count,
+            forward: face_fwd, tol_mm: DIST_TOL,
+        })
+    }
+
+    let nf = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: nf, is_closed: true })
+    .Ok(b.build())
+}
+
+priv fn is_axis_seg(s: ProfileSeg2) -> bool {
+    match s {
+        .LineSeg2 { p0, p1 } => p0.x <= GEOM_TOL && p1.x <= GEOM_TOL
+        .ArcSeg2 { .. } => false
+    }
+}
+
+/// Emits meridian vertices and edges for a CCW `(r, z)` profile at angle `u` around `base`.
+/// Reuses existing axis-lying edges from `axis_seg_edges` so start/end caps share them cleanly.
+priv fn emit_meridian_at_angle(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    base: d2cnc_brep_core.geom.Frame3,
+    profile: ProfileWire2,
+    u: f64,
+    mut axis_verts: Vec<Option<u32>>,
+    mut axis_seg_edges: Vec<Option<u32>>,
+) -> (Vec<u32>, Vec<u32>) {
+    let n = profile.segments.len()
+    let (ex, _) = rot_frame_xy(base, u)
+    let m_plane = d2cnc_brep_core.geom.Frame3 {
+        origin: base.origin,
+        x_dir: ex,
+        y_dir: base.z_dir,
+        z_dir: base.z_dir.cross(ex),
+    }
+
+    let v_ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = seg_start(profile.segments[i])
+        if p.x <= GEOM_TOL {
+            // Reuse shared axis vertex at (0, z) across all angular stations!
+            let found: Option<u32> = .None
+            for k in 0..axis_verts.len() {
+                if axis_verts[k] is .Some(vid) {
+                    let vz = b.vertices.pz[vid.to_u64()]
+                    let vx = b.vertices.px[vid.to_u64()]
+                    let vy = b.vertices.py[vid.to_u64()]
+                    let existing = d2cnc_brep_core.geom.Pt3.new(vx, vy, vz)
+                    let target = rz_pt3(base, 0.0, p.y, 0.0)
+                    if existing.distance(target) <= 1e-6 {
+                        found = .Some(vid)
+                        break
+                    }
+                }
+            }
+            if found is .Some(vid) {
+                v_ids.push(vid)
+            } else {
+                let nv = b.add_vertex(rz_pt3(base, 0.0, p.y, 0.0), DIST_TOL)
+                axis_verts.push(.Some(nv.idx))
+                v_ids.push(nv.idx)
+            }
+        } else {
+            let nv = b.add_vertex(rz_pt3(base, p.x, p.y, u), DIST_TOL)
+            v_ids.push(nv.idx)
+        }
+    }
+
+    let e_ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let va = v_ids[i]
+        let vb = v_ids[(i + 1) % n]
+        let s = profile.segments[i]
+        if is_axis_seg(s) {
+            if axis_seg_edges[i] is .Some(existing_e) {
+                e_ids.push(existing_e)
+                continue
+            }
+        }
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let pa3 = plane_pt3(m_plane, p0)
+                let pb3 = plane_pt3(m_plane, p1)
+                let c3 = b.add_curve3(.Line { origin: pa3, dir: pb3.sub_pt(pa3) })
+                let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c3, t_min: 0.0, t_max: 1.0,
+                    v_start: va, v_end: vb,
+                    tol_mm: DIST_TOL, degenerated: false, closed: false,
+                })
+                if is_axis_seg(s) {
+                    axis_seg_edges[i] = .Some(e.idx)
+                }
+                e_ids.push(e.idx)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let c_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: plane_pt3(m_plane, center),
+                    x_dir: m_plane.x_dir,
+                    y_dir: m_plane.y_dir,
+                    z_dir: m_plane.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius })
+                // Always parameterize t increasing along the segment so e_ids[i] walks p0 -> p1.
+                if a1 > a0 {
+                    let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                        curve3_id: c3, t_min: a0, t_max: a1,
+                        v_start: va, v_end: vb,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                } else {
+                    let rev_frame = d2cnc_brep_core.geom.Frame3 {
+                        origin: c_frame.origin,
+                        x_dir: m_plane.x_dir,
+                        y_dir: m_plane.y_dir.neg(),
+                        z_dir: m_plane.z_dir.neg(),
+                    }
+                    let c3_cw = b.add_curve3(.Circle { frame: rev_frame, radius })
+                    let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                        curve3_id: c3_cw, t_min: -a0, t_max: -a1,
+                        v_start: va, v_end: vb,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                }
+            }
+        }
+    }
+
+    (v_ids, e_ids)
+}
+
+/// Emits UV pcurve for meridian segment `s` on the planar cap frame (where `(r, z)` maps directly to `(u, v)`).
+priv fn add_meridian_cap_pcurve(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    s: ProfileSeg2,
+) -> (u32, f64, f64) {
+    match s {
+        .LineSeg2 { p0, p1 } => {
+            let id = b.add_curve2(.Line2 { origin: p0, dir: p1.sub_pt(p0) })
+            (id, 0.0, 1.0)
+        }
+        .ArcSeg2 { center, radius, a0, a1 } => {
+            if a1 > a0 {
+                let id = b.add_curve2(.Circle2 {
+                    center, x_axis: d2cnc_brep_core.geom.Vec2.unit_x(), radius, ccw: true,
+                })
+                (id, a0, a1)
+            } else {
+                let id = b.add_curve2(.Circle2 {
+                    center, x_axis: d2cnc_brep_core.geom.Vec2.unit_x(), radius, ccw: false,
+                })
+                (id, -a0, -a1)
+            }
+        }
+    }
+}
+
+priv fn add_revol_partial_arc_pc(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    is_plane: bool,
+    ua: f64,
+    ub: f64,
+    r: f64,
+    v_val: f64,
+) -> (u32, f64, f64) {
+    if is_plane {
+        let id = b.add_curve2(.Circle2 {
+            center: d2cnc_brep_core.geom.Pt2.origin(),
+            x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+            radius: r,
+            ccw: true,
+        })
+        (id, ua, ub)
+    } else {
+        let id = b.add_curve2(.Line2 {
+            origin: d2cnc_brep_core.geom.Pt2.new(ua, v_val),
+            dir: d2cnc_brep_core.geom.Vec2.new(ub - ua, 0.0),
+        })
+        (id, 0.0, 1.0)
+    }
+}
+
+priv fn add_revol_partial_mer_pc(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    is_plane: bool,
+    s: ProfileSeg2,
+    p0: d2cnc_brep_core.geom.Pt2,
+    p1: d2cnc_brep_core.geom.Pt2,
+    v0: f64,
+    v1: f64,
+    u_val: f64,
+) -> (u32, f64, f64) {
+    if is_plane {
+        let (su, cu) = u_val.sin_cos()
+        let uv0 = d2cnc_brep_core.geom.Pt2.new(p0.x * cu, p0.x * su)
+        let uv1 = d2cnc_brep_core.geom.Pt2.new(p1.x * cu, p1.x * su)
+        let id = b.add_curve2(.Line2 { origin: uv0, dir: uv1.sub_pt(uv0) })
+        (id, 0.0, 1.0)
+    } else {
+        match s {
+            .LineSeg2 { .. } => {
+                let id = b.add_curve2(.Line2 {
+                    origin: d2cnc_brep_core.geom.Pt2.new(u_val, v0),
+                    dir: d2cnc_brep_core.geom.Vec2.new(0.0, v1 - v0),
+                })
+                (id, 0.0, 1.0)
+            }
+            .ArcSeg2 { a0, a1, .. } => {
+                let id = b.add_curve2(.Line2 {
+                    origin: d2cnc_brep_core.geom.Pt2.new(u_val, a0),
+                    dir: d2cnc_brep_core.geom.Vec2.new(0.0, a1 - a0),
+                })
+                (id, 0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Emits a partial revolved wedge solid (`0 < angle_rad < 2*pi`), splitting angularly
+/// whenever `angle_rad > ANGLE_SPLIT_MAX` so periodic UV unwrapping never crosses `+-pi`.
+priv fn make_revol_partial(
+    base: d2cnc_brep_core.geom.Frame3,
+    profile_raw: ProfileWire2,
+    angle_rad: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let profile = clean_revol_profile(profile_raw, true)
+    let n = profile.segments.len()
+    if n == 0 {
+        return .Err(.DegenerateGeometry("revolve profile has no off-axis segments"))
+    }
+    let n_ang = split_angle_count(angle_rad)
+    let has_nonplane_axis_pt = for i in 0..n {
+        let s = profile.segments[i]
+        let is_lin_h = match s {
+            .LineSeg2 { p0, p1 } => (p1.y - p0.y).abs() <= GEOM_TOL
+            .ArcSeg2 { .. } => false
+        }
+        if !is_lin_h && !is_axis_seg(s) {
+            if seg_start(s).x <= GEOM_TOL || seg_end(s).x <= GEOM_TOL {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if has_nonplane_axis_pt && (n_ang & 1) == 1 {
+        n_ang += 1
+    }
+    let du = angle_rad / n_ang.to_f64()
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let axis_verts: Vec<Option<u32>> = []
+    let axis_seg_edges: Vec<Option<u32>> = Vec.with_capacity(n)
+    for _ in 0..n { axis_seg_edges.push(.None) }
+
+    // Emit n_ang + 1 meridian stations.
+    let m_verts: Vec<Vec<u32>> = Vec.with_capacity(n_ang + 1)
+    let m_edges: Vec<Vec<u32>> = Vec.with_capacity(n_ang + 1)
+    for k in 0..=n_ang {
+        let u = k.to_f64() * du
+        let (vs, es) = emit_meridian_at_angle(mut b, base, profile, u, mut axis_verts, mut axis_seg_edges)
+        m_verts.push(vs)
+        m_edges.push(es)
+    }
+
+    // Face 0: start cap at u = 0 (outward normal = -y_dir, forward = true)
+    let (ex0, ey0) = rot_frame_xy(base, 0.0)
+    let f_start = d2cnc_brep_core.geom.Frame3 {
+        origin: base.origin, x_dir: ex0, y_dir: base.z_dir, z_dir: ey0.neg(),
+    }
+    let s_start = b.add_surface(.Plane { frame: f_start })
+    let us_s = b.edge_uses.len().to_u32()
+    for i in 0..n {
+        let (pc_id, pt0, pt1) = add_meridian_cap_pcurve(mut b, profile.segments[i])
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: m_edges[0][i], face_id: 0u32, has_pcurve: true, pcurve_id: pc_id,
+            p_t_min: pt0, p_t_max: pt1, forward: true,
+        })
+    }
+    let l_s = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 0u32, use_start: us_s, use_count: n.to_u32(), is_outer: true,
+    })
+    let (u_min, u_max, v_min, v_max) = wire_uv_bounds(profile)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_start, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: l_s.idx, loop_start: l_s.idx, loop_count: 1u32,
+        forward: true, tol_mm: DIST_TOL,
+    })
+
+    // Face 1: end cap at u = angle_rad (outward normal = +ey_end, forward = false)
+    let (exe, eye) = rot_frame_xy(base, angle_rad)
+    let f_end = d2cnc_brep_core.geom.Frame3 {
+        origin: base.origin, x_dir: exe, y_dir: base.z_dir, z_dir: eye.neg(),
+    }
+    let s_end = b.add_surface(.Plane { frame: f_end })
+    let us_e = b.edge_uses.len().to_u32()
+    for i in 0..n {
+        let (pc_id, pt0, pt1) = add_meridian_cap_pcurve(mut b, profile.segments[i])
+        b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+            edge_id: m_edges[n_ang][i], face_id: 1u32, has_pcurve: true, pcurve_id: pc_id,
+            p_t_min: pt0, p_t_max: pt1, forward: true,
+        })
+    }
+    let l_e = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+        face_id: 1u32, use_start: us_e, use_count: n.to_u32(), is_outer: true,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_end, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: l_e.idx, loop_start: l_e.idx, loop_count: 1u32,
+        forward: false, tol_mm: DIST_TOL,
+    })
+
+    // Emit circumferential arc edges at each (station k, profile vertex i) where r > GEOM_TOL.
+    let arc_edges: Vec<Vec<Option<u32>>> = Vec.with_capacity(n_ang)
+    for k in 0..n_ang {
+        let ua = k.to_f64() * du
+        let ub = (k + 1).to_f64() * du
+        let row: Vec<Option<u32>> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p = seg_start(profile.segments[i])
+            if p.x <= GEOM_TOL {
+                row.push(.None)
+            } else {
+                let c_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: base.origin.add_vec(base.z_dir.scale(p.y)),
+                    x_dir: base.x_dir,
+                    y_dir: base.y_dir,
+                    z_dir: base.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius: p.x })
+                let e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c3, t_min: ua, t_max: ub,
+                    v_start: m_verts[k][i], v_end: m_verts[k + 1][i],
+                    tol_mm: DIST_TOL, degenerated: false, closed: false,
+                })
+                row.push(.Some(e.idx))
+            }
+        }
+        arc_edges.push(row)
+    }
+
+    // Pre-allocate paired zero-length apex/pole edges for non-planar segments touching r = 0.
+    // Pairing adjacent angular bands (k, k+1) keeps every edge manifold (2 opposite uses)
+    // and supplies the exact UV corner so downstream loop extractors never drop the apex corner.
+    let apex0_edges: Vec<Vec<Option<u32>>> = Vec.with_capacity(n_ang)
+    let apex1_edges: Vec<Vec<Option<u32>>> = Vec.with_capacity(n_ang)
+    for _ in 0..n_ang {
+        let r0: Vec<Option<u32>> = Vec.with_capacity(n)
+        let r1: Vec<Option<u32>> = Vec.with_capacity(n)
+        for _ in 0..n {
+            r0.push(.None)
+            r1.push(.None)
+        }
+        apex0_edges.push(r0)
+        apex1_edges.push(r1)
+    }
+    for i in 0..n {
+        let s = profile.segments[i]
+        let is_lin_h = match s {
+            .LineSeg2 { p0, p1 } => (p1.y - p0.y).abs() <= GEOM_TOL
+            .ArcSeg2 { .. } => false
+        }
+        if is_lin_h || is_axis_seg(s) { continue }
+        let p0 = seg_start(s)
+        let p1 = seg_end(s)
+        let j = (i + 1) % n
+        if p0.x <= GEOM_TOL {
+            let k = 0u64
+            while k + 1 < n_ang {
+                let p_ap = rz_pt3(base, 0.0, p0.y, 0.0)
+                let c_ap = b.add_curve3(.Line { origin: p_ap, dir: d2cnc_brep_core.geom.Vec3.zero() })
+                let e_ap = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c_ap, t_min: 0.0, t_max: 1.0,
+                    v_start: m_verts[k][i], v_end: m_verts[k][i],
+                    tol_mm: DIST_TOL, degenerated: false, closed: true,
+                })
+                apex0_edges[k][i] = .Some(e_ap.idx)
+                apex0_edges[k + 1][i] = .Some(e_ap.idx)
+                k += 2
+            }
+        }
+        if p1.x <= GEOM_TOL {
+            let k = 0u64
+            while k + 1 < n_ang {
+                let p_ap = rz_pt3(base, 0.0, p1.y, 0.0)
+                let c_ap = b.add_curve3(.Line { origin: p_ap, dir: d2cnc_brep_core.geom.Vec3.zero() })
+                let e_ap = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: c_ap, t_min: 0.0, t_max: 1.0,
+                    v_start: m_verts[k][j], v_end: m_verts[k][j],
+                    tol_mm: DIST_TOL, degenerated: false, closed: true,
+                })
+                apex1_edges[k][i] = .Some(e_ap.idx)
+                apex1_edges[k + 1][i] = .Some(e_ap.idx)
+                k += 2
+            }
+        }
+    }
+
+    // Build revolved faces for each angular band k and profile segment i.
+    for k in 0..n_ang {
+        let ua = k.to_f64() * du
+        let ub = (k + 1).to_f64() * du
+        let is_even = (k & 1) == 0
+        for i in 0..n {
+            let j = (i + 1) % n
+            let s = profile.segments[i]
+            let p0 = seg_start(s)
+            let p1 = seg_end(s)
+            let arc0 = arc_edges[k][i]
+            let arc1 = arc_edges[k][j]
+            if arc0 is .None && arc1 is .None {
+                continue
+            }
+
+            let (surf_id, face_fwd, v0, v1) = add_revol_surface(mut b, base, s)
+            let is_plane = b.surfaces[surf_id.to_u64()] is .Plane { .. }
+            let fid = b.faces.len().to_u32()
+
+            let e_s = m_edges[k][i]
+            let e_e = m_edges[k + 1][i]
+
+            let us = b.edge_uses.len().to_u32()
+            let uc: u32 = 0u32
+            if face_fwd {
+                if arc0 is .Some(a0_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p0.x, v0)
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: a0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: true,
+                    })
+                    uc += 1u32
+                } else if apex0_edges[k][i] is .Some(ap0_id) {
+                    let (u0_p, u1_p) = if is_even { (ua, ub) } else { (ub, ua) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(u0_p, v0),
+                        dir: d2cnc_brep_core.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: ap0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: is_even,
+                    })
+                    uc += 1u32
+                }
+                let (pce, te0, te1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ub)
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e_e, face_id: fid, has_pcurve: true, pcurve_id: pce,
+                    p_t_min: te0, p_t_max: te1, forward: true,
+                })
+                uc += 1u32
+                if arc1 is .Some(a1_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p1.x, v1)
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: a1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: false,
+                    })
+                    uc += 1u32
+                } else if apex1_edges[k][i] is .Some(ap1_id) {
+                    let (u0_p, u1_p) = if is_even { (ub, ua) } else { (ua, ub) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(u0_p, v1),
+                        dir: d2cnc_brep_core.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: ap1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: is_even,
+                    })
+                    uc += 1u32
+                }
+                let (pcs, ts0, ts1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ua)
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e_s, face_id: fid, has_pcurve: true, pcurve_id: pcs,
+                    p_t_min: ts0, p_t_max: ts1, forward: false,
+                })
+                uc += 1u32
+            } else {
+                let (pcs, ts0, ts1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ua)
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e_s, face_id: fid, has_pcurve: true, pcurve_id: pcs,
+                    p_t_min: ts0, p_t_max: ts1, forward: true,
+                })
+                uc += 1u32
+                if arc1 is .Some(a1_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p1.x, v1)
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: a1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: true,
+                    })
+                    uc += 1u32
+                } else if apex1_edges[k][i] is .Some(ap1_id) {
+                    let (u0_p, u1_p) = if is_even { (ua, ub) } else { (ub, ua) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(u0_p, v1),
+                        dir: d2cnc_brep_core.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: ap1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: is_even,
+                    })
+                    uc += 1u32
+                }
+                let (pce, te0, te1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ub)
+                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    edge_id: e_e, face_id: fid, has_pcurve: true, pcurve_id: pce,
+                    p_t_min: te0, p_t_max: te1, forward: false,
+                })
+                uc += 1u32
+                if arc0 is .Some(a0_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p0.x, v0)
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: a0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: false,
+                    })
+                    uc += 1u32
+                } else if apex0_edges[k][i] is .Some(ap0_id) {
+                    let (u0_p, u1_p) = if is_even { (ua, ub) } else { (ub, ua) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: d2cnc_brep_core.geom.Pt2.new(u0_p, v0),
+                        dir: d2cnc_brep_core.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: ap0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: !is_even,
+                    })
+                    uc += 1u32
+                }
+            }
+
+            let lp = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: fid, use_start: us, use_count: uc, is_outer: true,
+            })
+            let (fu0, fu1, fv0, fv1) = if is_plane {
+                let r_max = std.f64.max(p0.x, p1.x)
+                (-r_max, r_max, -r_max, r_max)
+            } else {
+                (ua, ub, std.f64.min(v0, v1), std.f64.max(v0, v1))
+            }
+            let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                u_min: fu0, u_max: fu1, v_min: fv0, v_max: fv1,
+                outer_loop: lp.idx, loop_start: lp.idx, loop_count: 1u32,
+                forward: face_fwd, tol_mm: DIST_TOL,
+            })
+        }
+    }
+
+    let nf = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: nf, is_closed: true })
+    .Ok(b.build())
+}
+
+priv fn make_revol_in_frame(
+    base: d2cnc_brep_core.geom.Frame3,
+    profile_rz: ProfileWire2,
+    angle_rad: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    let is_full = check_angle(angle_rad)?
+    validate_closed_wire2(profile_rz)?
+    check_profile_rz_non_negative(profile_rz)?
+    let norm_prof = normalize_wire_ccw(profile_rz)
+    if is_full {
+        make_revol_full(base, norm_prof)
+    } else {
+        make_revol_partial(base, norm_prof, angle_rad)
+    }
+}
+
+/// Revolves a closed `(r = x >= 0, z = y)` profile wire around `(axis_origin, axis_dir)`
+/// by `angle_rad` in `(0, 2*pi]`, emitting exact analytic surfaces (`Cylinder`, `Plane`,
+/// `Cone`, `Sphere`, `Torus`). Rejects profiles crossing `r < 0`.
+pub fn make_revol(
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    profile_rz: ProfileWire2,
+    angle_rad: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    if !axis_origin.is_finite() || !axis_dir.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite revolution axis"))
+    }
+    let base = d2cnc_brep_core.geom.Frame3.from_origin_z(axis_origin, axis_dir)?
+    make_revol_in_frame(base, profile_rz, angle_rad)
+}
+
+// ---------------------------------------------------------------------------
+// Face Sewing
+// ---------------------------------------------------------------------------
+
+priv struct CanonEdge {
+    id: u32
+    va: u32
+    vb: u32
+    closed: bool
+    q1: d2cnc_brep_core.geom.Pt3
+    mid: d2cnc_brep_core.geom.Pt3
+    q3: d2cnc_brep_core.geom.Pt3
+}
+
+/// Welds coincident vertices and coincident boundary edges across `parts` within `tol_mm`,
+/// producing a single connected B-Rep shell (`is_closed = true` when every non-degenerated
+/// edge has exactly 2 opposite-sense uses, `false` otherwise).
+pub fn sew_faces(
+    parts: Vec<d2cnc_brep_core.topo.BrepSnapshot>,
+    tol_mm: f64,
+) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
+    if parts.is_empty() {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    if !tol_mm.is_finite() || tol_mm < 0.0 {
+        return .Err(.DegenerateGeometry("sew_faces tol_mm must be finite and non-negative"))
+    }
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let canon_edges: Vec<CanonEdge> = []
+
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        let nv = part.vertex_count()
+        let ne = part.edge_count()
+        let nf = part.face_count()
+
+        // 1. Weld vertices by Euclidean distance <= tol_mm.
+        let v_map: Vec<u32> = Vec.with_capacity(nv)
+        for vi in 0..nv {
+            let .Some(p) = part.vertex_pt3(vi) else {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces vertex out of bounds" }))
+            }
+            let matched: Option<u32> = .None
+            for gi in 0..b.vertices.len() {
+                let q = d2cnc_brep_core.geom.Pt3.new(
+                    b.vertices.px[gi],
+                    b.vertices.py[gi],
+                    b.vertices.pz[gi],
+                )
+                if p.distance(q) <= tol_mm {
+                    matched = .Some(gi.to_u32())
+                    break
+                }
+            }
+            if matched is .Some(gid) {
+                v_map.push(gid)
+            } else {
+                let nv_tol = std.f64.max(part.vertices.tol_mm[vi], tol_mm)
+                let vid = b.add_vertex(p, nv_tol)
+                v_map.push(vid.idx)
+            }
+        }
+
+        // 2. Append geometry tables with per-part index offsets.
+        let c3_off = b.curves3.len().to_u32()
+        for c in part.curves3 {
+            b.curves3.push(d2cnc_brep_core.curves_surfs.clone_curve3(c))
+        }
+        let c2_off = b.curves2.len().to_u32()
+        for c in part.curves2 {
+            b.curves2.push(d2cnc_brep_core.curves_surfs.clone_curve2(c))
+        }
+        let s_off = b.surfaces.len().to_u32()
+        for s in part.surfaces {
+            b.surfaces.push(d2cnc_brep_core.curves_surfs.clone_surface(s))
+        }
+
+        // 3. Match coincident non-degenerated edges (same or reversed sense).
+        let e_map: Vec<u32> = Vec.with_capacity(ne)
+        let e_flip: Vec<bool> = Vec.with_capacity(ne)
+        for ei in 0..ne {
+            let .Some(e) = part.get_edge(ei) else {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces edge out of bounds" }))
+            }
+            let va = v_map[e.v_start.to_u64()]
+            let vb = v_map[e.v_end.to_u64()]
+            if e.degenerated {
+                let new_e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: e.curve3_id + c3_off,
+                    t_min: e.t_min,
+                    t_max: e.t_max,
+                    v_start: va,
+                    v_end: vb,
+                    tol_mm: std.f64.max(e.tol_mm, tol_mm),
+                    degenerated: true,
+                    closed: e.closed,
+                })
+                e_map.push(new_e.idx)
+                e_flip.push(false)
+                continue
+            }
+
+            let c3 = part.curves3[e.curve3_id.to_u64()]
+            let t1 = e.t_min + 0.25 * (e.t_max - e.t_min)
+            let tm = e.t_min + 0.50 * (e.t_max - e.t_min)
+            let t3 = e.t_min + 0.75 * (e.t_max - e.t_min)
+            let q1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t1)?
+            let mid = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, tm)?
+            let q3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t3)?
+
+            let match_id: Option<u32> = .None
+            let match_flip = false
+            for ci in 0..canon_edges.len() {
+                let ce = canon_edges[ci]
+                if ce.closed != e.closed { continue }
+                if ce.mid.distance(mid) > tol_mm { continue }
+                if ce.va == va && ce.vb == vb {
+                    if ce.q1.distance(q1) <= tol_mm && ce.q3.distance(q3) <= tol_mm {
+                        match_id = .Some(ce.id)
+                        match_flip = false
+                        break
+                    }
+                    if e.closed && ce.q1.distance(q3) <= tol_mm && ce.q3.distance(q1) <= tol_mm {
+                        match_id = .Some(ce.id)
+                        match_flip = true
+                        break
+                    }
+                } else if ce.va == vb && ce.vb == va {
+                    if ce.q1.distance(q3) <= tol_mm && ce.q3.distance(q1) <= tol_mm {
+                        match_id = .Some(ce.id)
+                        match_flip = true
+                        break
+                    }
+                }
+            }
+
+            if match_id is .Some(cid) {
+                e_map.push(cid)
+                e_flip.push(match_flip)
+            } else {
+                let new_e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+                    curve3_id: e.curve3_id + c3_off,
+                    t_min: e.t_min,
+                    t_max: e.t_max,
+                    v_start: va,
+                    v_end: vb,
+                    tol_mm: std.f64.max(e.tol_mm, tol_mm),
+                    degenerated: false,
+                    closed: e.closed,
+                })
+                canon_edges.push(CanonEdge {
+                    id: new_e.idx, va, vb, closed: e.closed, q1, mid, q3,
+                })
+                e_map.push(new_e.idx)
+                e_flip.push(false)
+            }
+        }
+
+        // 4. Remap faces, loops, and edge uses (reversing p_t_min/p_t_max + forward when e_flip).
+        let f_off = b.faces.len().to_u32()
+        let l_off = b.loops.len().to_u32()
+        let eu_off = b.edge_uses.len().to_u32()
+
+        for ui in 0..part.edge_uses.len() {
+            let eu = part.edge_uses[ui]
+            let ei = eu.edge_id.to_u64()
+            let flip = e_flip[ei]
+            let pt0 = if flip { eu.p_t_max } else { eu.p_t_min }
+            let pt1 = if flip { eu.p_t_min } else { eu.p_t_max }
+            let fwd = if flip { !eu.forward } else { eu.forward }
+            b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                edge_id: e_map[ei],
+                face_id: eu.face_id + f_off,
+                has_pcurve: eu.has_pcurve,
+                pcurve_id: if eu.has_pcurve { eu.pcurve_id + c2_off } else { 0u32 },
+                p_t_min: pt0,
+                p_t_max: pt1,
+                forward: fwd,
+            })
+        }
+
+        for li in 0..part.loops.len() {
+            let lp = part.loops[li]
+            b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                face_id: lp.face_id + f_off,
+                use_start: lp.use_start + eu_off,
+                use_count: lp.use_count,
+                is_outer: lp.is_outer,
+            })
+        }
+
+        for fi in 0..nf {
+            let .Some(f) = part.get_face(fi) else {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces face out of bounds" }))
+            }
+            let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+                surf_id: f.surf_id + s_off,
+                has_nurbs_fallback: f.has_nurbs_fallback,
+                nurbs_fallback_id: if f.has_nurbs_fallback { f.nurbs_fallback_id + s_off } else { 0u32 },
+                u_min: f.u_min,
+                u_max: f.u_max,
+                v_min: f.v_min,
+                v_max: f.v_max,
+                outer_loop: f.outer_loop + l_off,
+                loop_start: f.loop_start + l_off,
+                loop_count: f.loop_count,
+                forward: f.forward,
+                tol_mm: std.f64.max(f.tol_mm, tol_mm),
+            })
+        }
+    }
+
+    // 5. Determine whether the sewn shell is closed manifold.
+    let ne_out = b.edges.len()
+    let fwd_cnt: Vec<u32> = Vec.with_capacity(ne_out)
+    let rev_cnt: Vec<u32> = Vec.with_capacity(ne_out)
+    for _ in 0..ne_out {
+        fwd_cnt.push(0u32)
+        rev_cnt.push(0u32)
+    }
+    for eu in b.edge_uses {
+        let ei = eu.edge_id.to_u64()
+        if b.edges.degenerated[ei] { continue }
+        let f_fwd = b.faces.forward[eu.face_id.to_u64()]
+        let eff = d2cnc_brep_core.topo.Orientation.compose(
+            d2cnc_brep_core.topo.Orientation.from_bool(f_fwd),
+            d2cnc_brep_core.topo.Orientation.from_bool(eu.forward),
+        )
+        if eff.is_forward() {
+            fwd_cnt[ei] += 1u32
+        } else {
+            rev_cnt[ei] += 1u32
+        }
+    }
+    let has_non_degen = false
+    let is_closed = for ei in 0..ne_out {
+        if b.edges.degenerated[ei] { continue }
+        let total = fwd_cnt[ei] + rev_cnt[ei]
+        if total == 0u32 { continue }
+        has_non_degen = true
+        if total != 2u32 || fwd_cnt[ei] != 1u32 || rev_cnt[ei] != 1u32 {
+            break false
+        }
+    } else {
+        true
+    }
+    let shell_closed = has_non_degen && is_closed
+    let nf_out = b.faces.len().to_u32()
+    b.add_shell(d2cnc_brep_core.topo.ShellEntry {
+        face_start: 0u32, face_count: nf_out, is_closed: shell_closed,
+    })
+    .Ok(b.build())
+}
