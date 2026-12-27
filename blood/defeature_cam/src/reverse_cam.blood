@@ -300,6 +300,40 @@ priv fn fmt_2(v: f64) -> str {
     }
 }
 
+priv fn fmt_5(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.000005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 100000.0 + 0.5).floor().to_u64()
+    if scaled == 0 {
+        return "0"
+    }
+    let whole = scaled / 100000
+    let frac = scaled % 100000
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0 {
+        return s
+    }
+    let d1 = frac / 10000
+    let d2 = (frac / 1000) % 10
+    let d3 = (frac / 100) % 10
+    let d4 = (frac / 10) % 10
+    let d5 = frac % 10
+    if d5 != 0 {
+        "${s}.${d1}${d2}${d3}${d4}${d5}"
+    } else if d4 != 0 {
+        "${s}.${d1}${d2}${d3}${d4}"
+    } else if d3 != 0 {
+        "${s}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${s}.${d1}${d2}"
+    } else {
+        "${s}.${d1}"
+    }
+}
+
 priv fn fmt_int(v: f64) -> str {
     if v.is_nan() || v.is_infinite() {
         return "0"
@@ -1353,6 +1387,45 @@ priv fn point_in_poly_2d(px: f64, py: f64, poly: [(f64, f64)]) -> bool {
     inside
 }
 
+priv fn dist_to_poly_boundary_2d(qx: f64, qy: f64, poly: [(f64, f64)]) -> f64 {
+    let n = poly.len()
+    let best: f64 = 1e9
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        let dx = b.0 - a.0
+        let dy = b.1 - a.1
+        let l2 = dx * dx + dy * dy
+        let t = if l2 < 1e-12 {
+            0.0
+        } else {
+            clamp_f(((qx - a.0) * dx + (qy - a.1) * dy) / l2, 0.0, 1.0)
+        }
+        let d = std.f64.hypot(qx - (a.0 + t * dx), qy - (a.1 + t * dy))
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Detects bilateral X (`(-x, y)`), bilateral Y (`(x, -y)`), and 180-deg point (`(-x, -y)`)
+/// symmetry of a closed 2D silhouette centered at the stock origin.
+priv fn poly_mirror_symmetry_2d(poly: [(f64, f64)]) -> (bool, bool, bool) {
+    let n = poly.len()
+    if n < 6u64 { return (false, false, false) }
+    let ok_x: u64 = 0
+    let ok_y: u64 = 0
+    let ok_180: u64 = 0
+    let tol: f64 = 0.35
+    for i in 0..n {
+        let p = poly[i]
+        if dist_to_poly_boundary_2d(-p.0, p.1, poly) <= tol { ok_x += 1u64 }
+        if dist_to_poly_boundary_2d(p.0, -p.1, poly) <= tol { ok_y += 1u64 }
+        if dist_to_poly_boundary_2d(-p.0, -p.1, poly) <= tol { ok_180 += 1u64 }
+    }
+    let need = 0.90 * n.to_f64()
+    (ok_x.to_f64() >= need, ok_y.to_f64() >= need, ok_180.to_f64() >= need)
+}
+
 priv fn poly_signed_area_2d(pts: [(f64, f64)]) -> f64 {
     let n = pts.len()
     if n < 3u64 { return 0.0 }
@@ -1926,7 +1999,7 @@ priv fn build_monotonic_od_profile_pts(
         let safe_d = if cur.dia_mm < prev.dia_mm { prev.dia_mm } else { cur.dia_mm }
         let safe_z = if cur.z_mm > prev.z_mm { prev.z_mm } else { cur.z_mm }
         if (safe_d - prev.dia_mm).abs() > 0.25 || (safe_z - prev.z_mm).abs() > 0.4 {
-            if safe_d > prev.dia_mm + 2.0 && (prev.z_mm - safe_z).abs() <= 1.25 * dz_bin && (prev.z_mm - safe_z).abs() > 0.15 {
+            if safe_d > prev.dia_mm + 2.0 && (prev.z_mm - safe_z).abs() <= 1.25 * dz_bin && (prev.z_mm - safe_z).abs() > 0.01 {
                 simp.push(ProfilePt { dia_mm: prev.dia_mm, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
             }
             simp.push(ProfilePt { dia_mm: safe_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
@@ -6447,7 +6520,7 @@ pub fn synthesize_reverse_cam(
                 let ang_expr_ax = if s_ang_ax.abs() < 0.05 {
                     "i * (360deg / ${cnt_ax})"
                 } else {
-                    "${fmt_2(s_ang_ax)}deg + i * (360deg / ${cnt_ax})"
+                    "${fmt_5(s_ang_ax)}deg + i * (360deg / ${cnt_ax})"
                 }
                 let dz_ax_cut = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0) + 0.9
                 let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.5, dz_ax_cut)
@@ -6968,7 +7041,7 @@ pub fn synthesize_reverse_cam(
                 if is_bcd {
                     let pitch_b = 360.0 / cnt.to_u64().to_f64()
                     let sa_b = std.f64.rem_euclid(h.start_c_deg, pitch_b)
-                    src.push("      apply bolt_circle(center: (${fmt_2(clean_zero(h.pattern_cx_mach))}mm, ${fmt_2(clean_zero(h.pattern_cy_mach))}mm), dia: ${fmt_2(bcd)}mm, count: ${cnt}, start_angle: ${fmt_2(sa_b)}deg) {\n")
+                    src.push("      apply bolt_circle(center: (${fmt_2(clean_zero(h.pattern_cx_mach))}mm, ${fmt_2(clean_zero(h.pattern_cy_mach))}mm), dia: ${fmt_2(bcd)}mm, count: ${cnt}, start_angle: ${fmt_5(sa_b)}deg) {\n")
                     src.push("        drill {\n")
                     src.push("          tool:    ${h.tool_name}\n")
                     src.push("          at:      [(0mm, 0mm)]\n")
@@ -7395,7 +7468,7 @@ pub fn synthesize_reverse_cam(
                     let ang_expr_ax_r = if s_ang_rc.abs() < 0.05 {
                         "i * (360deg / ${cnt_rc})"
                     } else {
-                        "${fmt_2(s_ang_rc)}deg + i * (360deg / ${cnt_rc})"
+                        "${fmt_5(s_ang_rc)}deg + i * (360deg / ${cnt_rc})"
                     }
                     let dz_ax_cut_r = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0) + 0.9
                     for rbi in radial_boss_cav_indices {
@@ -7792,7 +7865,7 @@ pub fn synthesize_reverse_cam(
                     let local_cy_r = clean_zero(h.pattern_cy_mach)
                     for ma_rh in motif_rh {
                         let local_ma_r = std.f64.rem_euclid(180.0 - ma_rh, sec_deg_rh)
-                        src.push("      apply bolt_circle(center: (${fmt_2(local_cx_r)}mm, ${fmt_2(local_cy_r)}mm), dia: ${fmt_2(bcd)}mm, count: ${rep_n_rh}, start_angle: ${fmt_2(local_ma_r)}deg) {\n")
+                        src.push("      apply bolt_circle(center: (${fmt_2(local_cx_r)}mm, ${fmt_2(local_cy_r)}mm), dia: ${fmt_2(bcd)}mm, count: ${rep_n_rh}, start_angle: ${fmt_5(local_ma_r)}deg) {\n")
                         src.push("        drill {\n")
                         src.push("          tool:    ${h.tool_name}\n")
                         src.push("          at:      [(0mm, 0mm)]\n")
@@ -7812,7 +7885,7 @@ pub fn synthesize_reverse_cam(
                     let local_start_r = std.f64.rem_euclid(180.0 - h.start_c_deg, pitch_r)
                     let local_cx_r = clean_zero(-h.pattern_cx_mach)
                     let local_cy_r = clean_zero(h.pattern_cy_mach)
-                    src.push("      apply bolt_circle(center: (${fmt_2(local_cx_r)}mm, ${fmt_2(local_cy_r)}mm), dia: ${fmt_2(bcd)}mm, count: ${cnt}, start_angle: ${fmt_2(local_start_r)}deg) {\n")
+                    src.push("      apply bolt_circle(center: (${fmt_2(local_cx_r)}mm, ${fmt_2(local_cy_r)}mm), dia: ${fmt_2(bcd)}mm, count: ${cnt}, start_angle: ${fmt_5(local_start_r)}deg) {\n")
                     src.push("        drill {\n")
                     src.push("          tool:    ${h.tool_name}\n")
                     src.push("          at:      [(0mm, 0mm)]\n")
@@ -8770,7 +8843,7 @@ pub fn synthesize_reverse_cam(
                 let pitch_5 = 360.0 / h.repeat_count.to_u64().to_f64()
                 let sa_5 = std.f64.rem_euclid(h.start_c_deg, pitch_5)
                 src.push("\n  step \"Top Face (+Z): ${h.repeat_count}x Bolt Circle D${fmt_num(h.dia_mm)}mm\" {\n")
-                src.push("    apply bolt_circle(center: (0mm, 0mm), dia: ${fmt_2(bcd)}mm, count: ${h.repeat_count}, start_angle: ${fmt_2(sa_5)}deg) {\n")
+                src.push("    apply bolt_circle(center: (0mm, 0mm), dia: ${fmt_2(bcd)}mm, count: ${h.repeat_count}, start_angle: ${fmt_5(sa_5)}deg) {\n")
                 src.push("      drill {\n")
                 src.push("        tool:    ${h.tool_name}\n")
                 src.push("        at:      [(0mm, 0mm)]\n")
@@ -10465,6 +10538,7 @@ pub fn synthesize_reverse_cam(
         }
 
         // Drilled holes (declarative bolt_circle / grid / linear patterns when detected; lower z_top inside cleared upper cavities!)
+        let (sil_sym_x, sil_sym_y, sil_sym_180) = poly_mirror_symmetry_2d(outer_sil_pts_2d.view_of())
         for hi in 0..holes.len() {
             let h = holes[hi]
             let (rpm, feed) = calc_drill_rpm_feed(mat, h.dia_mm)
@@ -10472,8 +10546,15 @@ pub fn synthesize_reverse_cam(
             let py = clamp_f(h.entry_mach.y - box_cy_off, -hy + 0.5 * h.dia_mm + 0.2, hy - 0.5 * h.dia_mm - 0.2)
             let pcx_3 = clean_zero(h.pattern_cx_mach - box_cx_off)
             let pcy_3 = clean_zero(h.pattern_cy_mach - box_cy_off)
-            let px2_pair = clamp_f(-px, -hx + 0.5 * h.dia_mm + 0.2, hx - 0.5 * h.dia_mm - 0.2)
-            let py2_pair = clamp_f(-py, -hy + 0.5 * h.dia_mm + 0.2, hy - 0.5 * h.dia_mm - 0.2)
+            let (raw_px2, raw_py2) = if sil_sym_x && !sil_sym_180 && px.abs() > 0.5 {
+                (-px, py)
+            } else if sil_sym_y && !sil_sym_180 && py.abs() > 0.5 {
+                (px, -py)
+            } else {
+                (-px, -py)
+            }
+            let px2_pair = clamp_f(raw_px2, -hx + 0.5 * h.dia_mm + 0.2, hx - 0.5 * h.dia_mm - 0.2)
+            let py2_pair = clamp_f(raw_py2, -hy + 0.5 * h.dia_mm + 0.2, hy - 0.5 * h.dia_mm - 0.2)
             let is_pair_3 = !(h.pattern_kind == "bolt_circle" && h.repeat_count >= 3u32 && h.pattern_bcd_dia_mm > h.dia_mm)
                 && !(h.pattern_kind == "grid" && h.pattern_nx >= 2u32 && h.pattern_ny >= 2u32)
                 && !(h.pattern_kind == "linear" && h.pattern_nx >= 3u32 && h.pattern_dx_mm > 0.1)
@@ -10493,7 +10574,7 @@ pub fn synthesize_reverse_cam(
                 let pitch_3 = 360.0 / h.repeat_count.to_u64().to_f64()
                 let sa_3 = std.f64.rem_euclid(h.start_c_deg, pitch_3)
                 src.push("\n  step \"Drill Bolt Circle ${h.repeat_count}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(h.pattern_bcd_dia_mm)}mm)\" {\n")
-                src.push("    apply bolt_circle(center: (${fmt_2(pcx_3)}mm, ${fmt_2(pcy_3)}mm), dia: ${fmt_2(h.pattern_bcd_dia_mm)}mm, count: ${h.repeat_count}, start_angle: ${fmt_2(sa_3)}deg) {\n")
+                src.push("    apply bolt_circle(center: (${fmt_2(pcx_3)}mm, ${fmt_2(pcy_3)}mm), dia: ${fmt_2(h.pattern_bcd_dia_mm)}mm, count: ${h.repeat_count}, start_angle: ${fmt_5(sa_3)}deg) {\n")
                 src.push("      drill {\n")
                 src.push("        tool:    ${h.tool_name}\n")
                 src.push("        at:      [(0mm, 0mm)]\n")
@@ -10571,6 +10652,7 @@ pub fn synthesize_reverse_cam(
                 }
                 src.push("  }\n")
             } else if h.repeat_count == 2u32 && std.f64.hypot(px, py) > 0.5
+                && std.f64.hypot(px2_pair - px, py2_pair - py) > 0.5
                 && (outer_sil_pts_2d.len() < 3u64 || point_in_poly_2d(px2_pair, py2_pair, outer_sil_pts_2d.view_of()))
             {
                 let px2 = px2_pair
