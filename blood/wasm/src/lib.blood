@@ -984,3 +984,213 @@ pub fn d2cnc_step_to_nc_eval(step: [u8], req: [u8], mut out: [u8]) -> i32 {
     }
     write_json_out(payload, mut out)
 }
+
+priv fn f64_to_f32_bits_wasm(val: f64) -> u32 {
+    if val.is_nan() { return 0x7FC00000u32 }
+    let sign_bit: u32 = if val < 0.0 { 0x80000000u32 } else { 0u32 }
+    let a = val.abs()
+    if a == 0.0 { return sign_bit }
+    if a.is_infinite() { return sign_bit | 0x7F800000u32 }
+    let e: i64 = 0
+    let m = a
+    while m >= 2.0 && e < 128 { m = m * 0.5; e += 1 }
+    while m < 1.0 && e > -150 { m = m * 2.0; e -= 1 }
+    let exp_biased = e + 127
+    if exp_biased >= 255 { return sign_bit | 0x7F800000u32 }
+    if exp_biased <= 0 {
+        let sub_shift = 1 - exp_biased
+        if sub_shift > 24 { return sign_bit }
+        let scale: f64 = 8388608.0
+        let k: i64 = 0
+        while k < sub_shift { scale = scale * 0.5; k += 1 }
+        let mant = (m * scale + 0.5).floor().to_u64()
+        if mant >= 0x800000 { return sign_bit | 0x00800000u32 }
+        return sign_bit | mant.to_u32()
+    }
+    let mant = ((m - 1.0) * 8388608.0 + 0.5).floor().to_u64()
+    let eff_exp = exp_biased
+    let eff_mant = mant
+    if eff_mant >= 0x800000 {
+        eff_mant = 0
+        eff_exp += 1
+        if eff_exp >= 255 { return sign_bit | 0x7F800000u32 }
+    }
+    sign_bit | (eff_exp.to_u64().to_u32() << 23u32) | eff_mant.to_u32()
+}
+
+/// Encodes a STEP file as a zero-copy little-endian `DTES` v1 binary mesh buffer:
+/// Header (32 B, 8 x u32): [magic=0x53455444 "DTES", ver=1, flags=0, body_count,
+///   vert_count, tri_count, edge_vert_count, face_range_count]
+/// Arrays (all 4B aligned):
+///   positions:   f32[vert_count * 3]
+///   normals:     f32[vert_count * 3]
+///   indices:     u32[tri_count * 3]
+///   edge_lines:  f32[edge_vert_count * 3]   (segment pairs from B-Rep edge_polylines)
+///   face_ranges: u32[face_range_count * 3]  ([face_id, tri_start, tri_count])
+/// Trailer (36 B):
+///   bbox_min: f32[3], bbox_max: f32[3], mesh_vol_cm3: f32, open_edges: u32, inverted_tris: u32
+pub fn tessellate_step_dtes_v1(step_src: str, deflection_mm: f64) -> Result<std.bytes.Bytes, str> {
+    if step_src.trim().is_empty() {
+        return .Err("step_source must not be empty")
+    }
+    let eff_defl = if deflection_mm.is_finite() && deflection_mm > 0.0 { deflection_mm } else { 0.35 }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: eff_defl,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return .Err(format_cad_error(err)) },
+    }
+    if placed.is_empty() {
+        return .Err("STEP file contains no solid bodies")
+    }
+
+    let body_count = placed.len().to_u32()
+    let all_pos: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let all_norm: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let all_idx: Vec<u32> = []
+    let all_edges: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let all_ranges: Vec<u32> = []
+    let total_open: u32 = 0u32
+    let total_inv: u32 = 0u32
+    let total_vol_mm3: f64 = 0.0
+    let bb_min_x = std.f64.INFINITY; let bb_min_y = std.f64.INFINITY; let bb_min_z = std.f64.INFINITY
+    let bb_max_x = std.f64.NEG_INFINITY; let bb_max_y = std.f64.NEG_INFINITY; let bb_max_z = std.f64.NEG_INFINITY
+
+    for bi in 0..placed.len() {
+        let body = placed[bi]
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b,
+            .Err(err) => { return .Err(format_cad_error(err)) },
+        }
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
+            .Ok(p) => move p,
+            .Err(err) => { return .Err(format_cad_error(err)) },
+        }
+        let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+            .Ok(c) => move c,
+            .Err(err) => { return .Err(format_cad_error(err)) },
+        }
+        let m = cert.mesh
+        let v_off = all_pos.len().to_u32()
+        let t_off = (all_idx.len() / 3u64).to_u32()
+        total_open += cert.open_boundary_edges
+        total_inv += cert.inverted_triangles
+        total_vol_mm3 += d2cnc_tess_core.mesh.mesh_signed_volume(m)
+
+        for i in 0..m.positions.len() {
+            let p = m.positions[i]
+            all_pos.push(p)
+            all_norm.push(m.normals[i])
+            if p.x < bb_min_x { bb_min_x = p.x }
+            if p.y < bb_min_y { bb_min_y = p.y }
+            if p.z < bb_min_z { bb_min_z = p.z }
+            if p.x > bb_max_x { bb_max_x = p.x }
+            if p.y > bb_max_y { bb_max_y = p.y }
+            if p.z > bb_max_z { bb_max_z = p.z }
+        }
+        for t in m.triangles {
+            all_idx.push(t.v0 + v_off)
+            all_idx.push(t.v1 + v_off)
+            all_idx.push(t.v2 + v_off)
+        }
+        for ep in m.edge_polylines {
+            let n_ep = ep.vertex_indices.len()
+            if n_ep < 2u64 { continue }
+            for k in 0..(n_ep - 1u64) {
+                let p0 = m.positions[ep.vertex_indices[k].to_u64()]
+                let p1 = m.positions[ep.vertex_indices[k + 1u64].to_u64()]
+                all_edges.push(p0)
+                all_edges.push(p1)
+            }
+        }
+        for fr in m.face_triangle_ranges {
+            all_ranges.push(fr.face_id.idx)
+            all_ranges.push(fr.start + t_off)
+            all_ranges.push(fr.count)
+        }
+    }
+
+    if bb_min_x > bb_max_x {
+        bb_min_x = 0.0; bb_min_y = 0.0; bb_min_z = 0.0
+        bb_max_x = 0.0; bb_max_y = 0.0; bb_max_z = 0.0
+    }
+
+    let vert_count = all_pos.len().to_u32()
+    let tri_count = (all_idx.len() / 3u64).to_u32()
+    let edge_vert_count = all_edges.len().to_u32()
+    let face_range_count = (all_ranges.len() / 3u64).to_u32()
+    let total_bytes = 32u64
+        + all_pos.len() * 12u64
+        + all_norm.len() * 12u64
+        + all_idx.len() * 4u64
+        + all_edges.len() * 12u64
+        + all_ranges.len() * 4u64
+        + 36u64
+
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    buf.push_u32_le(0x53455444u32) // "DTES"
+    buf.push_u32_le(1u32)          // version
+    buf.push_u32_le(0u32)          // flags
+    buf.push_u32_le(body_count)
+    buf.push_u32_le(vert_count)
+    buf.push_u32_le(tri_count)
+    buf.push_u32_le(edge_vert_count)
+    buf.push_u32_le(face_range_count)
+
+    for p in all_pos {
+        buf.push_u32_le(f64_to_f32_bits_wasm(p.x))
+        buf.push_u32_le(f64_to_f32_bits_wasm(p.y))
+        buf.push_u32_le(f64_to_f32_bits_wasm(p.z))
+    }
+    for n in all_norm {
+        buf.push_u32_le(f64_to_f32_bits_wasm(n.x))
+        buf.push_u32_le(f64_to_f32_bits_wasm(n.y))
+        buf.push_u32_le(f64_to_f32_bits_wasm(n.z))
+    }
+    for idx in all_idx {
+        buf.push_u32_le(idx)
+    }
+    for ep in all_edges {
+        buf.push_u32_le(f64_to_f32_bits_wasm(ep.x))
+        buf.push_u32_le(f64_to_f32_bits_wasm(ep.y))
+        buf.push_u32_le(f64_to_f32_bits_wasm(ep.z))
+    }
+    for rv in all_ranges {
+        buf.push_u32_le(rv)
+    }
+    buf.push_u32_le(f64_to_f32_bits_wasm(bb_min_x))
+    buf.push_u32_le(f64_to_f32_bits_wasm(bb_min_y))
+    buf.push_u32_le(f64_to_f32_bits_wasm(bb_min_z))
+    buf.push_u32_le(f64_to_f32_bits_wasm(bb_max_x))
+    buf.push_u32_le(f64_to_f32_bits_wasm(bb_max_y))
+    buf.push_u32_le(f64_to_f32_bits_wasm(bb_max_z))
+    buf.push_u32_le(f64_to_f32_bits_wasm(total_vol_mm3 * 0.001))
+    buf.push_u32_le(total_open)
+    buf.push_u32_le(total_inv)
+
+    .Ok(move buf)
+}
+
+@export("d2cnc_tessellate_step_bin")
+pub fn d2cnc_tessellate_step_bin(step: [u8], deflection_mm: f64, mut out: [u8]) -> i32 {
+    let step_src = decode_step_bytes(step)
+    let bytes = match tessellate_step_dtes_v1(step_src, deflection_mm) {
+        .Ok(b) => move b,
+        .Err(msg) => {
+            return write_json_out(error_json(msg), mut out)
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    let n = raw.len()
+    if n > out.len() {
+        return -(n.to_i64().to_i32())
+    }
+    for i in 0..n {
+        out[i] = raw[i]
+    }
+    n.to_i64().to_i32()
+}

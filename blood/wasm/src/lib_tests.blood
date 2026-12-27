@@ -324,3 +324,41 @@ test "d2cnc_step_to_nc_eval generates ClearNC v1 DSL and handles sizing" {
     let bad_json = bytes_to_str(out_bad.view_of(), wb.to_u64())?
     assert bad_json.contains("\"ok\":false")
 }
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+test "d2cnc_tessellate_step_bin emits valid DTES v1 binary buffer and handles sizing" {
+    let step_bytes = std.bytes.of_str(make_box_step_10())
+    let tiny = make_buf(16)
+    let neg = d2cnc_wasm.d2cnc_tessellate_step_bin(step_bytes.view_of(), 0.25, mut tiny)
+    assert neg < 0
+    let needed = (-neg).to_u64()
+    assert needed > 68
+
+    let out = make_buf(needed)
+    let written = d2cnc_wasm.d2cnc_tessellate_step_bin(step_bytes.view_of(), 0.25, mut out)
+    assert written == needed.to_i64().to_i32()
+    let bv = out.view_of()
+    // Header: "DTES" v1, 1 body, 8 verts, 12 tris, 6 faces
+    assert read_u32_le(bv, 0u64) == 0x53455444u32
+    assert read_u32_le(bv, 4u64) == 1u32
+    assert read_u32_le(bv, 12u64) == 1u32
+    let vc = read_u32_le(bv, 16u64).to_u64()
+    let tc = read_u32_le(bv, 20u64).to_u64()
+    let ec = read_u32_le(bv, 24u64).to_u64()
+    let rc = read_u32_le(bv, 28u64).to_u64()
+    assert vc == 8u64
+    assert tc == 12u64
+    assert ec == 24u64
+    assert rc == 6u64
+    let expected_len = 32u64 + vc * 12u64 + vc * 12u64 + tc * 12u64 + ec * 12u64 + rc * 12u64 + 36u64
+    assert needed == expected_len
+    // Trailer: open_edges == 0, inverted_tris == 0 on 10x10x10 box
+    assert read_u32_le(bv, needed - 8u64) == 0u32
+    assert read_u32_le(bv, needed - 4u64) == 0u32
+}

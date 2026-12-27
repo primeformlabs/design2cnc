@@ -796,6 +796,110 @@ priv fn extract_face_loops(
     .Ok((face, surf, infos))
 }
 
+priv fn clone_hole_vecs_m(holes: [Vec<d2cnc_brep_core.geom.Pt2>]) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(holes.len())
+    for hi in 0..holes.len() {
+        let h: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(holes[hi].len())
+        for p in holes[hi] { h.push(p) }
+        out.push(h)
+    }
+    out
+}
+
+priv fn triangulate_uv_with_retry(
+    outer: [d2cnc_brep_core.geom.Pt2],
+    holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    u_per: bool,
+    v_per: bool,
+) -> Result<d2cnc_brep_core.quadrature.UvTriangulation, d2cnc_brep_core.error.CadError> {
+    if holes.is_empty() {
+        return d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, [])
+    }
+    // 1. Exact fast path.
+    let h1 = clone_hole_vecs_m(holes.view_of())
+    if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, h1) is .Ok(tri) {
+        return .Ok(tri)
+    }
+    // 2. Non-cardinal angle-jitter retry to dodge horizontal-ray coincidences.
+    let angles: [f64; 3] = [0.3712, 1.1371, 2.0944]
+    for ai in 0..3u64 {
+        let ang = angles[ai]
+        let c = ang.cos()
+        let s = ang.sin()
+        let ro: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(outer.len())
+        for p in outer {
+            ro.push(d2cnc_brep_core.geom.Pt2.new(p.x * c - p.y * s, p.x * s + p.y * c))
+        }
+        let rh: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(holes.len())
+        for hi in 0..holes.len() {
+            let hp: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(holes[hi].len())
+            for p in holes[hi] {
+                hp.push(d2cnc_brep_core.geom.Pt2.new(p.x * c - p.y * s, p.x * s + p.y * c))
+            }
+            rh.push(hp)
+        }
+        if d2cnc_brep_core.quadrature.triangulate_uv_polygon(ro.view_of(), rh) is .Ok(rtri) {
+            let orig_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(rtri.points.len())
+            for rp in rtri.points {
+                orig_pts.push(d2cnc_brep_core.geom.Pt2.new(rp.x * c + rp.y * s, -rp.x * s + rp.y * c))
+            }
+            return .Ok(d2cnc_brep_core.quadrature.UvTriangulation {
+                points: orig_pts,
+                triangles: rtri.triangles,
+            })
+        }
+    }
+    // 3. Periodic shift filter: drop/shift holes whose UV coordinates lie outside `outer`'s bbox.
+    let ox0 = std.f64.INFINITY; let ox1 = std.f64.NEG_INFINITY
+    let oy0 = std.f64.INFINITY; let oy1 = std.f64.NEG_INFINITY
+    for p in outer {
+        if p.x < ox0 { ox0 = p.x }
+        if p.x > ox1 { ox1 = p.x }
+        if p.y < oy0 { oy0 = p.y }
+        if p.y > oy1 { oy1 = p.y }
+    }
+    let ocx = 0.5 * (ox0 + ox1); let ocy = 0.5 * (oy0 + oy1)
+    let pad = 0.05 * std.f64.max(ox1 - ox0, oy1 - oy0) + 1e-6
+    let us: Vec<f64> = if u_per { [-std.f64.TAU, 0.0, std.f64.TAU] } else { [0.0] }
+    let vs: Vec<f64> = if v_per { [-std.f64.TAU, 0.0, std.f64.TAU] } else { [0.0] }
+    let kept: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for hi in 0..holes.len() {
+        let h = holes[hi]
+        if h.len() < 3 { continue }
+        let hx = 0.0; let hy = 0.0
+        for p in h { hx += p.x; hy += p.y }
+        hx /= h.len().to_f64(); hy /= h.len().to_f64()
+        let best_d2 = std.f64.INFINITY
+        let best_sh: Option<(f64, f64)> = .None
+        for su in us {
+            for sv in vs {
+                let sx = hx + su; let sy = hy + sv
+                if sx >= ox0 - pad && sx <= ox1 + pad && sy >= oy0 - pad && sy <= oy1 + pad {
+                    let d2 = (sx - ocx) * (sx - ocx) + (sy - ocy) * (sy - ocy)
+                    if d2 < best_d2 { best_d2 = d2; best_sh = .Some((su, sv)) }
+                }
+            }
+        }
+        if best_sh is .Some((du, dv)) {
+            let sh: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(h.len())
+            for p in h { sh.push(d2cnc_brep_core.geom.Pt2.new(p.x + du, p.y + dv)) }
+            let trial = clone_hole_vecs_m(kept.view_of())
+            trial.push(sh)
+            if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, trial) is .Ok(_) {
+                let sh2: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(h.len())
+                for p in h { sh2.push(d2cnc_brep_core.geom.Pt2.new(p.x + du, p.y + dv)) }
+                kept.push(sh2)
+            }
+        }
+    }
+    if !kept.is_empty() {
+        if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, kept) is .Ok(tri) {
+            return .Ok(tri)
+        }
+    }
+    d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, [])
+}
+
 priv fn triangulate_from_loops(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     loops: [LoopUvInfo],
@@ -812,7 +916,7 @@ priv fn triangulate_from_loops(
                     holes.push(shift_hole_into_u_range(hole_infos[hi], u_seam))
                 }
             }
-            return d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer_pts.view_of(), holes)
+            return triangulate_uv_with_retry(outer_pts.view_of(), holes, u_per, v_per)
         }
     }
 
@@ -873,7 +977,7 @@ priv fn triangulate_from_loops(
         }
         holes.push(h_pts)
     }
-    d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer_lp.pts.view_of(), holes)
+    triangulate_uv_with_retry(outer_lp.pts.view_of(), holes, u_per, v_per)
 }
 
 /// Extracts and triangulates the trimmed 2D UV domain of face `face_idx`, handling both explicit

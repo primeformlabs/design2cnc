@@ -1,0 +1,737 @@
+/// Pure-Blood generic manufacturing-intent pattern recognition (`caps: []`).
+/// Detects declarative hole/feature patterns from raw 2D coordinates or cylindrical angles:
+/// - Uniform & punctured bolt circles (`center`, `dia`, `count`, `start_angle`)
+/// - Rotational-symmetry motif patterns (`C_N x M`: `N` equal sectors, `M` motif angles per sector)
+/// - Collinear equal-spaced linear rows (`origin`, `count`, `step`, `angle`)
+/// - Rectangular 2D grids (axis-aligned or rotated: `origin`, `nx`, `ny`, `dx`, `dy`, `angle`)
+/// Zero part-specific hardcoding. Zero voxels.
+namespace d2cnc_defeature_cam.pattern_intent
+
+pub const DEFAULT_ANG_TOL_DEG: f64 = 0.75
+pub const DEFAULT_RAD_TOL_MM: f64 = 0.25
+pub const DEFAULT_POS_TOL_MM: f64 = 0.25
+const DEG_TO_RAD: f64 = 0.017453292519943295
+const RAD_TO_DEG: f64 = 57.29577951308232
+
+/// Uniform (or punctured) bolt circle pattern in 2D local work-plane coordinates.
+@derive(Default, Eq, Show, std.Json)
+pub struct BoltCirclePattern {
+    pub center_x: f64 = 0.0
+    pub center_y: f64 = 0.0
+    pub dia_mm: f64 = 0.0
+    pub count: u32 = 0u32
+    pub start_angle_deg: f64 = 0.0
+    pub is_partial: bool = false
+    pub max_rad_err_mm: f64 = 0.0
+    pub max_ang_err_deg: f64 = 0.0
+}
+
+/// Rotational-symmetry motif pattern (`C_N x M`): `repeat_count` equal sectors of
+/// `pitch_deg = 360 / repeat_count`, each containing `motif_count` holes at `motif_angles_deg`.
+/// When `motif_count == 1`, this represents a pure uniform polar ring.
+@derive(Default, Eq, Show, std.Json)
+pub struct RotationalMotifPattern {
+    pub repeat_count: u32 = 0u32
+    pub motif_count: u32 = 0u32
+    pub pitch_deg: f64 = 0.0
+    pub motif_angles_deg: Vec<f64> = []
+    pub max_ang_err_deg: f64 = 0.0
+}
+
+/// Rotational-symmetry motif pattern paired with fitted 2D circle center and diameter.
+@derive(Default, Eq, Show, std.Json)
+pub struct RotationalMotifXYPattern {
+    pub center_x: f64 = 0.0
+    pub center_y: f64 = 0.0
+    pub dia_mm: f64 = 0.0
+    pub repeat_count: u32 = 0u32
+    pub motif_count: u32 = 0u32
+    pub pitch_deg: f64 = 0.0
+    pub motif_angles_deg: Vec<f64> = []
+    pub max_rad_err_mm: f64 = 0.0
+    pub max_ang_err_deg: f64 = 0.0
+}
+
+/// Collinear equal-spaced linear row pattern (`count >= 3`).
+@derive(Default, Eq, Show, std.Json)
+pub struct LinearPattern {
+    pub origin_x: f64 = 0.0
+    pub origin_y: f64 = 0.0
+    pub count: u32 = 0u32
+    pub step_mm: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub max_err_mm: f64 = 0.0
+}
+
+/// Rectangular 2D grid pattern (`nx >= 2, ny >= 2, nx * ny == total_count`), optional rotation.
+@derive(Default, Eq, Show, std.Json)
+pub struct GridPattern {
+    pub origin_x: f64 = 0.0
+    pub origin_y: f64 = 0.0
+    pub nx: u32 = 0u32
+    pub ny: u32 = 0u32
+    pub dx_mm: f64 = 0.0
+    pub dy_mm: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub max_err_mm: f64 = 0.0
+}
+
+/// Unified classified manufacturing-intent pattern for a hole/feature group.
+@derive(Eq, Show, std.Json)
+pub enum HolePatternIntent {
+    BoltCircle(BoltCirclePattern)
+    RotationalMotif(RotationalMotifXYPattern)
+    Grid(GridPattern)
+    Linear(LinearPattern)
+    Explicit
+}
+
+// ---------------------------------------------------------------------------
+// Internal Angle & Sorting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn norm_deg_360(a: f64) -> f64 {
+    let r = std.f64.rem_euclid(a, 360.0)
+    if r >= 360.0 - 1e-9 || r < 0.0 { 0.0 } else { r }
+}
+
+priv fn norm_deg_period(a: f64, period: f64) -> f64 {
+    let r = std.f64.rem_euclid(a, period)
+    if r >= period - 1e-9 || r < 0.0 { 0.0 } else { r }
+}
+
+priv fn circ_diff_deg(a: f64, b: f64, period: f64) -> f64 {
+    let d = std.f64.rem_euclid(a - b, period)
+    if d > 0.5 * period { period - d } else { d }
+}
+
+priv fn sort_f64_asc(mut vals: Vec<f64>) -> Vec<f64> {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for x in vals { out.push(x) }
+    out
+}
+
+priv fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-9 { 0.0 } else { v }
+}
+
+// ---------------------------------------------------------------------------
+// Algebraic Circle Fitting (Centroid-Shifted Kasa Least Squares)
+// ---------------------------------------------------------------------------
+
+/// Fits a circle `(cx, cy, radius_mm, max_rad_err_mm)` to `>= 3` 2D points using
+/// centroid-shifted algebraic least-squares (numerically stable at large offsets).
+/// Returns `.None` if points are collinear, degenerate, or contain non-finite coordinates.
+pub fn fit_circle_2d(points_xy: [(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    let n = points_xy.len()
+    if n < 3u64 { return .None }
+
+    let mx = 0.0
+    let my = 0.0
+    for p in points_xy {
+        if !p.0.is_finite() || !p.1.is_finite() { return .None }
+        mx += p.0
+        my += p.1
+    }
+    let nf = n.to_f64()
+    mx /= nf
+    my /= nf
+
+    let suu = 0.0
+    let suv = 0.0
+    let svv = 0.0
+    let suuu = 0.0
+    let suvv = 0.0
+    let svuu = 0.0
+    let svvv = 0.0
+    for p in points_xy {
+        let u = p.0 - mx
+        let v = p.1 - my
+        let u2 = u * u
+        let v2 = v * v
+        suu += u2
+        suv += u * v
+        svv += v2
+        suuu += u2 * u
+        suvv += u * v2
+        svuu += v * u2
+        svvv += v2 * v
+    }
+
+    let det = suu * svv - suv * suv
+    if det.abs() <= 1e-9 {
+        return .None
+    }
+    let rhs_u = 0.5 * (suuu + suvv)
+    let rhs_v = 0.5 * (svvv + svuu)
+    let uc = (svv * rhs_u - suv * rhs_v) / det
+    let vc = (suu * rhs_v - suv * rhs_u) / det
+    let cx = mx + uc
+    let cy = my + vc
+    if !cx.is_finite() || !cy.is_finite() { return .None }
+
+    let r_sum = 0.0
+    for p in points_xy {
+        r_sum += std.f64.hypot(p.0 - cx, p.1 - cy)
+    }
+    let r = r_sum / nf
+    if !r.is_finite() || r <= 1e-4 { return .None }
+
+    let max_err = 0.0
+    for p in points_xy {
+        let e = (std.f64.hypot(p.0 - cx, p.1 - cy) - r).abs()
+        if e > max_err { max_err = e }
+    }
+    .Some((clean_zero(cx), clean_zero(cy), r, max_err))
+}
+
+// ---------------------------------------------------------------------------
+// Uniform & Punctured Bolt Circle Detection
+// ---------------------------------------------------------------------------
+
+/// Checks whether a set of angles (in degrees) matches either a full uniform circular array
+/// (`total_count == angles_deg.len()`) or, when `allow_partial` is true, a punctured subset
+/// of a uniform array (`total_count` in `m+1..=min(2*m, 72)` with distinct occupied slots).
+/// Returns `(total_count, pitch_deg, start_angle_deg, is_partial, max_ang_err_deg)`.
+pub fn detect_bolt_circle_angles(
+    angles_deg: [f64],
+    ang_tol_deg: f64,
+    allow_partial: bool,
+) -> Option<(u32, f64, f64, bool, f64)> {
+    let m = angles_deg.len()
+    if m < 2u64 { return .None }
+    let tol = if ang_tol_deg > 0.0 && ang_tol_deg.is_finite() { ang_tol_deg } else { DEFAULT_ANG_TOL_DEG }
+
+    let norm: Vec<f64> = Vec.with_capacity(m)
+    for a in angles_deg {
+        if !a.is_finite() { return .None }
+        norm.push(norm_deg_360(a))
+    }
+    let sorted = sort_f64_asc(mut norm)
+
+    // 1. Exact full uniform circle (`count == m`).
+    let exact_pitch = 360.0 / m.to_f64()
+    let max_gap_err = 0.0
+    let ok_full = true
+    for i in 0..m {
+        let a0 = sorted[i]
+        let a1 = if i + 1u64 < m { sorted[i + 1u64] } else { sorted[0] + 360.0 }
+        let e = ((a1 - a0) - exact_pitch).abs()
+        if e > max_gap_err { max_gap_err = e }
+        if e > tol {
+            ok_full = false
+            break
+        }
+    }
+    if ok_full {
+        // Compute circular mean phase modulo `exact_pitch` for rock-solid start_angle.
+        let s_sin = 0.0
+        let s_cos = 0.0
+        let scale = 360.0 / exact_pitch
+        for a in sorted {
+            let ph = a * scale * DEG_TO_RAD
+            s_sin += ph.sin()
+            s_cos += ph.cos()
+        }
+        let start_ang = norm_deg_period(std.f64.atan2(s_sin, s_cos) * RAD_TO_DEG / scale, exact_pitch)
+        return .Some((m.to_u32(), exact_pitch, clean_zero(start_ang), false, max_gap_err))
+    }
+
+    // 2. Optional punctured uniform bolt circle (require >= 3 observed holes to avoid ambiguity).
+    if !allow_partial || m < 3u64 { return .None }
+    let n_max = if m * 2u64 > 72u64 { 72u64 } else { m * 2u64 }
+    for cand_n in (m + 1u64)..=n_max {
+        let pitch = 360.0 / cand_n.to_f64()
+        let scale = 360.0 / pitch
+        let s_sin = 0.0
+        let s_cos = 0.0
+        for a in sorted {
+            let ph = a * scale * DEG_TO_RAD
+            s_sin += ph.sin()
+            s_cos += ph.cos()
+        }
+        let start_ang = norm_deg_period(std.f64.atan2(s_sin, s_cos) * RAD_TO_DEG / scale, pitch)
+        let seen: Vec<bool> = Vec.with_capacity(cand_n)
+        for _ in 0..cand_n { seen.push(false) }
+        let ok = true
+        let max_err = 0.0
+        for a in sorted {
+            let rel = norm_deg_360(a - start_ang)
+            let slot_f = (rel / pitch).round()
+            let slot_i = (slot_f.to_u64()) % cand_n
+            let expected = norm_deg_360(start_ang + slot_i.to_f64() * pitch)
+            let err = circ_diff_deg(a, expected, 360.0)
+            if err > tol || seen[slot_i] {
+                ok = false
+                break
+            }
+            seen[slot_i] = true
+            if err > max_err { max_err = err }
+        }
+        if ok {
+            return .Some((cand_n.to_u32(), pitch, clean_zero(start_ang), true, max_err))
+        }
+    }
+    .None
+}
+
+/// Detects a uniform full bolt circle from `>= 3` 2D `(x, y)` hole centers.
+/// Uses least-squares circle fit within `rad_tol_mm` and uniform angular spacing within `ang_tol_deg`.
+pub fn detect_bolt_circle(
+    points_xy: [(f64, f64)],
+    ang_tol_deg: f64,
+    rad_tol_mm: f64,
+) -> Option<BoltCirclePattern> {
+    let n = points_xy.len()
+    if n < 3u64 { return .None }
+    let r_tol = if rad_tol_mm > 0.0 && rad_tol_mm.is_finite() { rad_tol_mm } else { DEFAULT_RAD_TOL_MM }
+    let .Some((cx, cy, radius, max_rad_err)) = fit_circle_2d(points_xy) else { return .None }
+    if max_rad_err > r_tol { return .None }
+
+    let angs: Vec<f64> = Vec.with_capacity(n)
+    for p in points_xy {
+        angs.push(norm_deg_360(std.f64.atan2(p.1 - cy, p.0 - cx) * RAD_TO_DEG))
+    }
+    let .Some((cnt, _pitch, start_deg, is_part, max_ang_err)) =
+        detect_bolt_circle_angles(angs.view_of(), ang_tol_deg, false)
+    else { return .None }
+
+    .Some(BoltCirclePattern {
+        center_x: cx,
+        center_y: cy,
+        dia_mm: 2.0 * radius,
+        count: cnt,
+        start_angle_deg: start_deg,
+        is_partial: is_part,
+        max_rad_err_mm: max_rad_err,
+        max_ang_err_deg: max_ang_err,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rotational-Symmetry Motif Extractor (`C_N x M`)
+// ---------------------------------------------------------------------------
+
+/// Factors sorted cylindrical angles into the HIGHEST `N >= 2` (`N` divides `total_count`)
+/// such that every sector `i in 0..N` matches the `M = total_count / N` motif angles shifted
+/// by `i * (360 / N)` within `<= ang_tol_deg` (exact wrap-around across `0° / 360°`).
+///
+/// Example: `B90 16x D16.2mm` `[10.29, 34.68, 55.29, 79.68, ...]` ->
+/// `repeat_count: 8, motif_count: 2, pitch_deg: 45.0, motif_angles_deg: [10.29, 34.68]`.
+pub fn detect_rotational_motif(
+    angles_deg: [f64],
+    ang_tol_deg: f64,
+) -> Option<RotationalMotifPattern> {
+    let total = angles_deg.len()
+    if total < 2u64 { return .None }
+    let tol = if ang_tol_deg > 0.0 && ang_tol_deg.is_finite() { ang_tol_deg } else { DEFAULT_ANG_TOL_DEG }
+
+    let norm: Vec<f64> = Vec.with_capacity(total)
+    for a in angles_deg {
+        if !a.is_finite() { return .None }
+        norm.push(norm_deg_360(a))
+    }
+    let sorted = sort_f64_asc(mut norm)
+
+    // Test candidate repeat counts N from highest (`total`, i.e. uniform M=1) down to `2`.
+    let n = total
+    while n >= 2u64 {
+        if total % n == 0u64 {
+            let m = total / n
+            let pitch = 360.0 / n.to_f64()
+
+            // Fold all angles into `[0, pitch)` and sort ascending.
+            let folded: Vec<f64> = Vec.with_capacity(total)
+            for a in sorted {
+                folded.push(norm_deg_period(a, pitch))
+            }
+            let f_sorted = sort_f64_asc(mut folded)
+
+            // Find the largest circular gap in `f_sorted` so no cluster straddles the seam.
+            let best_split: u64 = 0u64
+            let best_gap: f64 = -1.0
+            for k in 0..total {
+                let a0 = f_sorted[k]
+                let a1 = if k + 1u64 < total { f_sorted[k + 1u64] } else { f_sorted[0] + pitch }
+                let gap = a1 - a0
+                if gap > best_gap {
+                    best_gap = gap
+                    best_split = (k + 1u64) % total
+                }
+            }
+
+            // Partition the rotated folded list into `m` consecutive groups of exact size `n`.
+            let motif_means: Vec<f64> = Vec.with_capacity(m)
+            let ok = true
+            let max_err = 0.0
+            for j in 0..m {
+                let base_idx = (best_split + j * n) % total
+                let base_a = f_sorted[base_idx]
+                let sum_delta = 0.0
+                for t in 0..n {
+                    let cur = f_sorted[(best_split + j * n + t) % total]
+                    let delta = cur - base_a
+                    if delta < -0.5 * pitch { delta += pitch }
+                    if delta > 0.5 * pitch { delta -= pitch }
+                    sum_delta += delta
+                }
+                let mean_a = norm_deg_period(base_a + sum_delta / n.to_f64(), pitch)
+                // Check every member of cluster `j` is within `tol` of `mean_a`.
+                for t in 0..n {
+                    let cur = f_sorted[(best_split + j * n + t) % total]
+                    let e = circ_diff_deg(cur, mean_a, pitch)
+                    if e > tol {
+                        ok = false
+                        break
+                    }
+                    if e > max_err { max_err = e }
+                }
+                if !ok { break }
+                motif_means.push(clean_zero(mean_a))
+            }
+
+            // Verify every sector `i in 0..n` matches every motif angle `motif_means[j]`
+            // bijectively (each input angle used exactly once!).
+            if ok {
+                let used: Vec<bool> = Vec.with_capacity(total)
+                for _ in 0..total { used.push(false) }
+                let verify_err = 0.0
+                for i in 0..n {
+                    for j in 0..m {
+                        let expected = norm_deg_360(motif_means[j] + i.to_f64() * pitch)
+                        let best_k: Option<u64> = .None
+                        let best_e = tol + 1.0
+                        for k in 0..total {
+                            if used[k] { continue }
+                            let e = circ_diff_deg(sorted[k], expected, 360.0)
+                            if e <= tol && e < best_e {
+                                best_e = e
+                                best_k = .Some(k)
+                            }
+                        }
+                        match best_k {
+                            .Some(bk) => {
+                                used[bk] = true
+                                if best_e > verify_err { verify_err = best_e }
+                            }
+                            .None => {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    if !ok { break }
+                }
+                if ok {
+                    let motif_sorted = sort_f64_asc(mut motif_means)
+                    return .Some(RotationalMotifPattern {
+                        repeat_count: n.to_u32(),
+                        motif_count: m.to_u32(),
+                        pitch_deg: pitch,
+                        motif_angles_deg: motif_sorted,
+                        max_ang_err_deg: verify_err,
+                    })
+                }
+            }
+        }
+        n -= 1u64
+    }
+    .None
+}
+
+/// Detects a circular `C_N x M` rotational-symmetry motif from 2D `(x, y)` hole centers.
+pub fn detect_rotational_motif_xy(
+    points_xy: [(f64, f64)],
+    ang_tol_deg: f64,
+    rad_tol_mm: f64,
+) -> Option<RotationalMotifXYPattern> {
+    let n = points_xy.len()
+    if n < 4u64 { return .None }
+    let r_tol = if rad_tol_mm > 0.0 && rad_tol_mm.is_finite() { rad_tol_mm } else { DEFAULT_RAD_TOL_MM }
+    let .Some((cx, cy, radius, max_rad_err)) = fit_circle_2d(points_xy) else { return .None }
+    if max_rad_err > r_tol { return .None }
+
+    let angs: Vec<f64> = Vec.with_capacity(n)
+    for p in points_xy {
+        angs.push(norm_deg_360(std.f64.atan2(p.1 - cy, p.0 - cx) * RAD_TO_DEG))
+    }
+    let .Some(motif) = detect_rotational_motif(angs.view_of(), ang_tol_deg) else { return .None }
+    .Some(RotationalMotifXYPattern {
+        center_x: cx,
+        center_y: cy,
+        dia_mm: 2.0 * radius,
+        repeat_count: motif.repeat_count,
+        motif_count: motif.motif_count,
+        pitch_deg: motif.pitch_deg,
+        motif_angles_deg: motif.motif_angles_deg,
+        max_rad_err_mm: max_rad_err,
+        max_ang_err_deg: motif.max_ang_err_deg,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Linear Row Pattern Detection
+// ---------------------------------------------------------------------------
+
+/// Detects a collinear, uniformly spaced linear row of `>= 3` 2D points within `pos_tol_mm`.
+pub fn detect_linear_pattern(
+    points_xy: [(f64, f64)],
+    pos_tol_mm: f64,
+) -> Option<LinearPattern> {
+    let n = points_xy.len()
+    if n < 3u64 { return .None }
+    let tol = if pos_tol_mm > 0.0 && pos_tol_mm.is_finite() { pos_tol_mm } else { DEFAULT_POS_TOL_MM }
+
+    // Use farthest pair as numerically rock-solid line direction.
+    let best_i: u64 = 0u64
+    let best_j: u64 = 1u64
+    let best_d2: f64 = -1.0
+    for i in 0..n {
+        if !points_xy[i].0.is_finite() || !points_xy[i].1.is_finite() { return .None }
+        for j in (i + 1u64)..n {
+            let dx = points_xy[j].0 - points_xy[i].0
+            let dy = points_xy[j].1 - points_xy[i].1
+            let d2 = dx * dx + dy * dy
+            if d2 > best_d2 {
+                best_d2 = d2
+                best_i = i
+                best_j = j
+            }
+        }
+    }
+    if best_d2 <= tol * tol { return .None }
+    let span = best_d2.sqrt()
+    let ux = (points_xy[best_j].0 - points_xy[best_i].0) / span
+    let uy = (points_xy[best_j].1 - points_xy[best_i].1) / span
+    // Canonicalize direction into `(-90, 90]` so `origin` is always deterministic.
+    if ux < -1e-9 || (ux.abs() <= 1e-9 && uy < 0.0) {
+        ux = -ux
+        uy = -uy
+    }
+    let vx = -uy
+    let vy = ux
+
+    let p0 = points_xy[best_i]
+    let proj: Vec<f64> = Vec.with_capacity(n)
+    let max_perp = 0.0
+    for p in points_xy {
+        let rx = p.0 - p0.0
+        let ry = p.1 - p0.1
+        let perp = (rx * vx + ry * vy).abs()
+        if perp > tol { return .None }
+        if perp > max_perp { max_perp = perp }
+        proj.push(rx * ux + ry * uy)
+    }
+    let s_sorted = sort_f64_asc(mut proj)
+    let s_lo = s_sorted[0]
+    let s_hi = s_sorted[n - 1u64]
+    let step = (s_hi - s_lo) / (n - 1u64).to_f64()
+    if step <= tol { return .None }
+
+    let max_err = max_perp
+    for k in 0..n {
+        let expected = s_lo + k.to_f64() * step
+        let e = (s_sorted[k] - expected).abs()
+        if e > tol { return .None }
+        if e > max_err { max_err = e }
+    }
+    let ox = p0.0 + s_lo * ux
+    let oy = p0.1 + s_lo * uy
+    let ang_deg = std.f64.atan2(uy, ux) * RAD_TO_DEG
+    .Some(LinearPattern {
+        origin_x: clean_zero(ox),
+        origin_y: clean_zero(oy),
+        count: n.to_u32(),
+        step_mm: step,
+        angle_deg: clean_zero(ang_deg),
+        max_err_mm: max_err,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rectangular 2D Grid Pattern Detection (Axis-Aligned & Rotated)
+// ---------------------------------------------------------------------------
+
+priv fn cluster_sorted_1d(sorted: [f64], tol: f64) -> Option<(Vec<f64>, f64)> {
+    if sorted.is_empty() { return .None }
+    let centers: Vec<f64> = []
+    let cur_sum = sorted[0]
+    let cur_cnt: u64 = 1u64
+    let cur_ref = sorted[0]
+    for i in 1..sorted.len() {
+        if (sorted[i] - cur_ref).abs() <= tol {
+            cur_sum += sorted[i]
+            cur_cnt += 1u64
+        } else {
+            centers.push(cur_sum / cur_cnt.to_f64())
+            cur_sum = sorted[i]
+            cur_cnt = 1u64
+            cur_ref = sorted[i]
+        }
+    }
+    centers.push(cur_sum / cur_cnt.to_f64())
+    let m = centers.len()
+    if m < 2u64 { return .None }
+    let step = (centers[m - 1u64] - centers[0]) / (m - 1u64).to_f64()
+    if step <= tol { return .None }
+    for i in 0..m {
+        if (centers[i] - (centers[0] + i.to_f64() * step)).abs() > tol {
+            return .None
+        }
+    }
+    .Some((centers, step))
+}
+
+priv fn try_grid_with_basis(
+    points_xy: [(f64, f64)],
+    ux: f64,
+    uy: f64,
+    pos_tol_mm: f64,
+) -> Option<GridPattern> {
+    let n = points_xy.len()
+    let vx = -uy
+    let vy = ux
+
+    let us: Vec<f64> = Vec.with_capacity(n)
+    let vs: Vec<f64> = Vec.with_capacity(n)
+    for p in points_xy {
+        us.push(p.0 * ux + p.1 * uy)
+        vs.push(p.0 * vx + p.1 * vy)
+    }
+    let u_sorted = sort_f64_asc(mut us)
+    let v_sorted = sort_f64_asc(mut vs)
+
+    let .Some((u_centers, dx)) = cluster_sorted_1d(u_sorted.view_of(), pos_tol_mm) else { return .None }
+    let .Some((v_centers, dy)) = cluster_sorted_1d(v_sorted.view_of(), pos_tol_mm) else { return .None }
+    let nx = u_centers.len()
+    let ny = v_centers.len()
+    if nx < 2u64 || ny < 2u64 || nx * ny != n {
+        return .None
+    }
+
+    let u0 = u_centers[0]
+    let v0 = v_centers[0]
+    let occupied: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { occupied.push(false) }
+
+    let max_err = 0.0
+    for p in points_xy {
+        let pu = p.0 * ux + p.1 * uy
+        let pv = p.0 * vx + p.1 * vy
+        let ix = ((pu - u0) / dx).round().to_i64()
+        let iy = ((pv - v0) / dy).round().to_i64()
+        if ix < 0 || ix >= nx.to_i64() || iy < 0 || iy >= ny.to_i64() {
+            return .None
+        }
+        let slot = iy.to_u64() * nx + ix.to_u64()
+        if occupied[slot] {
+            return .None
+        }
+        let eu = pu - (u0 + ix.to_f64() * dx)
+        let ev = pv - (v0 + iy.to_f64() * dy)
+        let err = std.f64.hypot(eu, ev)
+        if err > pos_tol_mm {
+            return .None
+        }
+        if err > max_err { max_err = err }
+        occupied[slot] = true
+    }
+
+    let ox = u0 * ux + v0 * vx
+    let oy = u0 * uy + v0 * vy
+    let ang_deg = std.f64.atan2(uy, ux) * RAD_TO_DEG
+    .Some(GridPattern {
+        origin_x: clean_zero(ox),
+        origin_y: clean_zero(oy),
+        nx: nx.to_u32(),
+        ny: ny.to_u32(),
+        dx_mm: dx,
+        dy_mm: dy,
+        angle_deg: clean_zero(ang_deg),
+        max_err_mm: max_err,
+    })
+}
+
+/// Detects a rectangular 2D grid (`nx >= 2, ny >= 2, nx * ny == points_xy.len()`),
+/// supporting both axis-aligned (`angle_deg == 0`) and arbitrarily rotated lattices.
+pub fn detect_grid_pattern(
+    points_xy: [(f64, f64)],
+    pos_tol_mm: f64,
+) -> Option<GridPattern> {
+    let n = points_xy.len()
+    if n < 4u64 { return .None }
+    let tol = if pos_tol_mm > 0.0 && pos_tol_mm.is_finite() { pos_tol_mm } else { DEFAULT_POS_TOL_MM }
+    for p in points_xy {
+        if !p.0.is_finite() || !p.1.is_finite() { return .None }
+    }
+
+    // 1. Axis-aligned fast path (canonical `angle_deg = 0.0`).
+    if try_grid_with_basis(points_xy, 1.0, 0.0, tol) is .Some(g) {
+        return .Some(g)
+    }
+
+    // 2. Rotated lattice: anchor at `points_xy[0]` and test shortest edge directions.
+    let p0 = points_xy[0]
+    let best_d: f64 = std.f64.INFINITY
+    let best_ux = 1.0
+    let best_uy = 0.0
+    for i in 1..n {
+        let dx = points_xy[i].0 - p0.0
+        let dy = points_xy[i].1 - p0.1
+        let d = std.f64.hypot(dx, dy)
+        if d > tol && d < best_d {
+            best_d = d
+            best_ux = dx / d
+            best_uy = dy / d
+        }
+    }
+    if best_d.is_finite() {
+        if best_ux < -1e-9 || (best_ux.abs() <= 1e-9 && best_uy < 0.0) {
+            best_ux = -best_ux
+            best_uy = -best_uy
+        }
+        if try_grid_with_basis(points_xy, best_ux, best_uy, tol) is .Some(g) {
+            return .Some(g)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unified Hole Pattern Intent Classifier
+// ---------------------------------------------------------------------------
+
+/// Classifies a coplanar group of 2D hole centers into its strongest exact
+/// declarative manufacturing-intent pattern:
+/// `BoltCircle` -> `RotationalMotif (C_N x M, M >= 2)` -> `Grid` -> `Linear` -> `Explicit`.
+pub fn classify_hole_pattern(
+    points_xy: [(f64, f64)],
+    ang_tol_deg: f64,
+    pos_tol_mm: f64,
+) -> HolePatternIntent {
+    if detect_bolt_circle(points_xy, ang_tol_deg, pos_tol_mm) is .Some(bc) {
+        return .BoltCircle(bc)
+    }
+    if detect_rotational_motif_xy(points_xy, ang_tol_deg, pos_tol_mm) is .Some(rm) {
+        if rm.motif_count >= 2u32 {
+            return .RotationalMotif(rm)
+        }
+    }
+    if detect_grid_pattern(points_xy, pos_tol_mm) is .Some(gr) {
+        return .Grid(gr)
+    }
+    if detect_linear_pattern(points_xy, pos_tol_mm) is .Some(ln) {
+        return .Linear(ln)
+    }
+    .Explicit
+}

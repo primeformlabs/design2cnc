@@ -21,6 +21,12 @@ extern int32_t d2cnc_step_to_nc_eval(
     uint8_t *out_ptr, size_t out_len
 );
 
+extern int32_t d2cnc_tessellate_step_bin(
+    const uint8_t *step_ptr, size_t step_len,
+    double deflection_mm,
+    uint8_t *out_ptr, size_t out_len
+);
+
 static uint8_t *g_result_buf = (uint8_t *)0;
 static size_t g_result_cap = 0;
 static size_t g_result_len = 0;
@@ -124,6 +130,48 @@ int32_t studio_step_to_nc_eval(
     }
     g_result_len = (size_t)rc;
     return json_has_ok_true(g_result_buf, g_result_len) ? 0 : 1;
+}
+
+__attribute__((export_name("tessellate_step_bin")))
+int32_t studio_tessellate_step_bin(
+    const uint8_t *step_ptr, size_t step_len,
+    double deflection_mm
+) {
+    /* Pre-size output buffer generously for multi-megabyte STEP files so complex solids
+     * tessellate in a single pass without redundant re-evaluation. */
+    size_t init_cap = step_len > 2097152u ? 16777216u : 2097152u;
+    if (!ensure_result_cap(init_cap)) {
+        g_result_len = 0;
+        return 1;
+    }
+    int32_t rc = d2cnc_tessellate_step_bin(
+        step_ptr, step_len,
+        deflection_mm,
+        g_result_buf, g_result_cap
+    );
+    if (rc < 0) {
+        size_t needed = (size_t)(-((int64_t)rc));
+        if (!ensure_result_cap(needed)) {
+            g_result_len = 0;
+            return 1;
+        }
+        rc = d2cnc_tessellate_step_bin(
+            step_ptr, step_len,
+            deflection_mm,
+            g_result_buf, g_result_cap
+        );
+    }
+    if (rc < 4) {
+        g_result_len = rc > 0 ? (size_t)rc : 0;
+        return 1;
+    }
+    /* Check DTES v1 magic "DTES" = 0x53455444 LE (error payloads return JSON starting with '{'). */
+    g_result_len = (size_t)rc;
+    if (g_result_buf[0] == 'D' && g_result_buf[1] == 'T' &&
+        g_result_buf[2] == 'E' && g_result_buf[3] == 'S') {
+        return 0;
+    }
+    return 1;
 }
 
 #endif /* __wasm__ */

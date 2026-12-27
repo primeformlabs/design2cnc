@@ -1,0 +1,103 @@
+/// Unit tests for programmatic closed-loop STEP provenance comparison (`#127`).
+namespace d2cnc_defeature_cam.step_compare_tests
+
+priv fn validate_box(w: f64, d: f64, h: f64) -> Option<d2cnc_brep_core.validate.ValidatedBrep> {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(bf, w, d, h) else {
+        return .None
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Level0, mut fuel) {
+        .Ok(v) => .Some(v)
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            .None
+        }
+    }
+}
+
+test "parse_provenance_label handles line, step, tool, and empty labels" {
+    let (l1, s1, t1) = d2cnc_defeature_cam.step_compare.parse_provenance_label(
+        "L832:Op 2 Rear-Face Drill 6x D4mm|d4"
+    )
+    assert l1 == 832u32
+    assert s1 == "Op 2 Rear-Face Drill 6x D4mm"
+    assert t1 == "d4"
+
+    let (l2, s2, t2) = d2cnc_defeature_cam.step_compare.parse_provenance_label("L6:Raw Stock|")
+    assert l2 == 6u32
+    assert s2 == "Raw Stock"
+    assert t2 == ""
+
+    let (l3, s3, t3) = d2cnc_defeature_cam.step_compare.parse_provenance_label("")
+    assert l3 == 0u32
+    assert s3 == ""
+    assert t3 == ""
+}
+
+test "extract_step_face_labels preserves CLOSED_SHELL order and escaped quotes" {
+    let sample = "ISO-10303-21;\nDATA;\n#10 = CLOSED_SHELL('',(#30,#20));\n#20 = ADVANCED_FACE('L832:Operator''s Drill|d4',(#1),#2,.T.);\n#30 = ADVANCED_FACE('L6:Raw Stock|',(#1),#2,.T.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let labels = d2cnc_defeature_cam.step_compare.extract_step_face_labels(sample)
+    assert labels.len() == 2u64
+    assert labels[0] == "L6:Raw Stock|"
+    assert labels[1] == "L832:Operator's Drill|d4"
+}
+
+test "compare_breps_with_labels aggregates worst-first by_operation and uncovered_target_zones" {
+    let .Some(orig) = validate_box(40.0, 40.0, 20.0) else { assert false; return }
+    let .Some(mach) = validate_box(40.0, 40.0, 12.0) else { assert false; return }
+    let labels: Vec<str> = [
+        "L1:Raw Stock|",
+        "L10:Face Cut|em4",
+        "L1:Raw Stock|",
+        "L1:Raw Stock|",
+        "L1:Raw Stock|",
+        "L1:Raw Stock|",
+    ]
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(rep) = d2cnc_defeature_cam.step_compare.compare_breps_with_labels(
+        orig,
+        mach,
+        labels.view_of(),
+        0.5,
+        1.0,
+        mut fuel,
+    ) else {
+        assert false; return
+    }
+    assert rep.by_operation.len() == 2u64
+    // Worst-first ordering puts the altered face/operation ahead of matching faces.
+    assert rep.by_operation[0].status == "ISSUE"
+    assert rep.by_operation[0].max_gouge_mm > 2.0
+    assert rep.uncovered_target_pct > 0.0
+    assert !rep.uncovered_target_zones.is_empty()
+}
+
+test "compare_ipw_stages evaluates turned OD cylinder against meridian envelope cleanly" {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(c_raw) = d2cnc_brep_core.build.make_cylinder(bf, 20.0, 40.0, std.f64.TAU) else {
+        assert false; return
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let cyl = match d2cnc_brep_core.validate.validate_brep(move c_raw, .Level0, mut fuel) {
+        .Ok(v) => v
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false; return
+        }
+    }
+    let .Ok(rep) = d2cnc_defeature_cam.step_compare.compare_ipw_stages(
+        cyl,
+        .None,
+        .None,
+        .None,
+        0.5,
+        mut fuel,
+    ) else {
+        assert false; return
+    }
+    assert rep.ok
+    assert !rep.stage_1_turned_od.present
+    assert !rep.stage_2_bored.present
+    assert rep.target_volume_mm3 > 40000.0
+}

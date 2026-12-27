@@ -528,7 +528,93 @@ priv fn find_bridge_vertex_pos(
     }
 
     if !found {
-        return .Err(.DegenerateGeometry("hole-bridging ray missed outer UV ring"))
+        // Compute outer ring UV bounding box; only apply relaxed non-periodic fallbacks
+        // when `m` lies inside (or marginally near) the outer ring's UV box so periodic
+        // `+2*PI` shifted holes still return `.Err(...)` for the caller to unwrap cleanly.
+        let rx0 = std.f64.INFINITY
+        let rx1 = std.f64.NEG_INFINITY
+        let ry0 = std.f64.INFINITY
+        let ry1 = std.f64.NEG_INFINITY
+        for k in 0..n {
+            let rp = points[ring[k].to_u64()]
+            if rp.x < rx0 { rx0 = rp.x }
+            if rp.x > rx1 { rx1 = rp.x }
+            if rp.y < ry0 { ry0 = rp.y }
+            if rp.y > ry1 { ry1 = rp.y }
+        }
+        let span_uv = std.f64.max(rx1 - rx0, ry1 - ry0)
+        let pad_uv = 0.02 * std.f64.max(span_uv, 1e-6)
+        let near_box = n > 0
+            && m.x >= rx0 - pad_uv && m.x <= rx1 + pad_uv
+            && m.y >= ry0 - pad_uv && m.y <= ry1 + pad_uv
+        if !near_box {
+            return .Err(.DegenerateGeometry("hole-bridging ray missed outer UV ring"))
+        }
+
+        // Tier 2 fallback: on curved/trimmed NURBS UV faces, discrete outer-loop edges can
+        // exhibit tiny local chord inversions or gaps around `m.y`. Relax orientation and
+        // tolerance to pick the closest rightward crossing edge.
+        for k in 0..n {
+            let k_next = if k + 1 < n { k + 1 } else { 0 }
+            let a = points[ring[k].to_u64()]
+            let b = points[ring[k_next].to_u64()]
+            if (a.y <= m.y && b.y >= m.y && b.y > a.y) || (b.y <= m.y && a.y >= m.y && a.y > b.y) {
+                let ix = if a.y == m.y {
+                    a.x
+                } else if b.y == m.y {
+                    b.x
+                } else {
+                    a.x + (m.y - a.y) * (b.x - a.x) / (b.y - a.y)
+                }
+                if ix >= m.x - 1e-6 {
+                    let is_vert = (a.y - m.y).abs() <= 1e-12 || (b.y - m.y).abs() <= 1e-12
+                    let cand_pos = if a.y == m.y {
+                        k
+                    } else if b.y == m.y {
+                        k_next
+                    } else if a.x > b.x {
+                        k
+                    } else {
+                        k_next
+                    }
+                    if !found || ix < best_ix - 1e-13 {
+                        found = true
+                        best_ix = ix
+                        best_hit_vertex = is_vert
+                        best_p_pos = cand_pos
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        // Tier 3 fallback: `m` is inside/marginally outside the outer UV bbox (e.g. curved
+        // NURBS trim discretization drift); bridge to the nearest outer ring vertex.
+        let best_cone_pos: u64 = 0
+        let best_cone_d2 = std.f64.INFINITY
+        let found_cone = false
+        let best_any_pos: u64 = 0
+        let best_any_d2 = std.f64.INFINITY
+        for r in 0..n {
+            let rpt = points[ring[r].to_u64()]
+            let d2 = d2cnc_brep_core.geom.Pt2.distance_sq(m, rpt)
+            if d2 < best_any_d2 {
+                best_any_d2 = d2
+                best_any_pos = r
+            }
+            let prev_r = if r == 0 { n - 1 } else { r - 1 }
+            let next_r = if r + 1 < n { r + 1 } else { 0 }
+            if in_cone(points[ring[prev_r].to_u64()], rpt, points[ring[next_r].to_u64()], m, false) {
+                if !found_cone || d2 < best_cone_d2 {
+                    found_cone = true
+                    best_cone_d2 = d2
+                    best_cone_pos = r
+                }
+            }
+        }
+        let chosen = if found_cone { best_cone_pos } else { best_any_pos }
+        return .Ok(pick_ring_occurrence(ring, points, ring[chosen], m, chosen))
     }
 
     let p_id = ring[best_p_pos]

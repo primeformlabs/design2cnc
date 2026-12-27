@@ -101,6 +101,25 @@ priv struct CliBoolDemoJson {
     checks: Vec<CliBoolCheck> = []
 }
 
+@derive(Default, Eq, Show, std.Json)
+priv struct CliDefeatureSummary {
+    stock_kind: str = ""
+    initial_faces: u64 = 0u64
+    final_faces: u64 = 0u64
+    initial_closure_pct: f64 = 0.0
+    final_closure_pct: f64 = 0.0
+    monotonic_all_steps: bool = false
+    volume_conservation_err_pct: f64 = 0.0
+    defeature_step_count: u64 = 0u64
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct CliDefeatureCamJson {
+    ok: bool = true
+    defeature_summary: CliDefeatureSummary = CliDefeatureSummary {}
+    cam_result: d2cnc_defeature_cam.reverse_cam.ReverseCamResult = d2cnc_defeature_cam.reverse_cam.ReverseCamResult {}
+}
+
 pub fn usage_text() -> str {
     """
 Design2CNC Blood CAD & CAM CLI (${d2cnc_brep_core.KERNEL_VERSION})
@@ -110,6 +129,10 @@ Usage:
   d2cnc_cli mesh <file.step> [--deflection <mm>]
   d2cnc_cli section <file.step> [--z <mm>]
   d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--cnc-only]
+  d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
+  d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
+  d2cnc_cli compare-step <original.step> <machined.step> [--tol <mm>]
+  d2cnc_cli compare-ipw <target.step> <ipw_dir> [--tol <mm>]
   d2cnc_cli demo-boolean
   d2cnc_cli help
 """
@@ -423,6 +446,84 @@ priv fn run_compile(opts: CompileOpts) -> (u8, str) {
     (if ok { 0u8 } else { 1u8 }, "${resp_json}\n")
 }
 
+priv fn run_defeature_plan(step_src: str, radial_allow_mm: f64, axial_allow_mm: f64) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    if placed.is_empty() {
+        return err_out(1u8, "STEP file contains no solid bodies")
+    }
+    let body = placed[0]
+    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+        body.brep,
+        radial_allow_mm,
+        axial_allow_mm,
+        mut fuel,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    (0u8, "${std.json.encode(plan)}\n")
+}
+
+priv struct DefeatureCamCliOpts {
+    path: str
+    step_src: str
+    material: str
+    machine: str
+    radial_allow_mm: f64
+    axial_allow_mm: f64
+    cnc_only: bool
+}
+
+priv fn run_defeature_cam(opts: DefeatureCamCliOpts) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(opts.step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    if placed.is_empty() {
+        return err_out(1u8, "STEP file contains no solid bodies")
+    }
+    let body = placed[0]
+    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+        body.brep,
+        opts.radial_allow_mm,
+        opts.axial_allow_mm,
+        mut fuel,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let summary = CliDefeatureSummary {
+        stock_kind: plan.stock.kind.clone(),
+        initial_faces: plan.initial_faces,
+        final_faces: plan.final_faces,
+        initial_closure_pct: plan.initial_closure_pct,
+        final_closure_pct: plan.final_closure_pct,
+        monotonic_all_steps: plan.monotonic_all_steps,
+        volume_conservation_err_pct: plan.volume_conservation_err_pct,
+        defeature_step_count: plan.steps.len(),
+    }
+    let rev_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: basename_stem(opts.path),
+        material: if opts.material.trim().is_empty() { "6061-T6" } else { opts.material.clone() },
+        machine_flavor: if opts.machine.trim().is_empty() { "auto" } else { opts.machine.clone() },
+        radial_allowance_mm: opts.radial_allow_mm,
+        axial_allowance_mm: opts.axial_allow_mm,
+    }
+    let cam_res = match d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, rev_opts) {
+        .Ok(r) => move r,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    if opts.cnc_only {
+        return (0u8, "${cam_res.clearnc_source}")
+    }
+    (0u8, "${std.json.encode(CliDefeatureCamJson { ok: true, defeature_summary: summary, cam_result: cam_res })}\n")
+}
+
 priv fn run_demo_boolean() -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let checks: Vec<CliBoolCheck> = []
@@ -529,6 +630,37 @@ priv fn run_demo_boolean() -> (u8, str) {
 
     let all_ok = checks[0].ok && checks[1].ok
     (if all_ok { 0u8 } else { 1u8 }, "${std.json.encode(CliBoolDemoJson { ok: all_ok, checks })}\n")
+}
+
+priv fn run_compare_step(orig_src: str, mach_src: str, tol_mm: f64) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (orig_bodies, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(orig_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, "original STEP: ${format_cad_error(err)}") },
+    }
+    if orig_bodies.is_empty() {
+        return err_out(1u8, "original STEP file contains no solid bodies")
+    }
+    let (mach_bodies, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(mach_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, "machined STEP: ${format_cad_error(err)}") },
+    }
+    if mach_bodies.is_empty() {
+        return err_out(1u8, "machined STEP file contains no solid bodies")
+    }
+    let mach_face_labels = d2cnc_defeature_cam.step_compare.extract_step_face_labels(mach_src)
+    let report = match d2cnc_defeature_cam.step_compare.compare_breps_with_labels(
+        orig_bodies[0].brep,
+        mach_bodies[0].brep,
+        mach_face_labels.view_of(),
+        tol_mm,
+        0.25,
+        mut fuel,
+    ) {
+        .Ok(r) => move r,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    (0u8, "${std.json.encode(report)}\n")
 }
 
 /// Pure deterministic CLI command dispatcher requiring zero host capabilities.
@@ -657,6 +789,113 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 cnc_only,
             })
         }
+        "defeature-plan" => {
+            if args.len() < 2 {
+                return err_out(2u8, "defeature-plan requires <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]")
+            }
+            let rad_allow = 0.0
+            let ax_allow = 0.0
+            let i: u64 = 2
+            while i < args.len() {
+                match args[i] {
+                    "--radial-allowance" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--radial-allowance requires a numeric value")
+                        }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                            return err_out(2u8, "invalid --radial-allowance value")
+                        }
+                        rad_allow = v
+                        i += 2
+                    }
+                    "--axial-allowance" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--axial-allowance requires a numeric value")
+                        }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                            return err_out(2u8, "invalid --axial-allowance value")
+                        }
+                        ax_allow = v
+                        i += 2
+                    }
+                    other => {
+                        return err_out(2u8, "unknown flag '${other}'")
+                    }
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for defeature-plan")
+            }
+            run_defeature_plan(src, rad_allow, ax_allow)
+        }
+        "defeature-cam" => {
+            if args.len() < 2 {
+                return err_out(2u8, "defeature-cam requires <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]")
+            }
+            let material = "6061-T6"
+            let machine = "auto"
+            let rad_allow = 2.0
+            let ax_allow = 2.0
+            let cnc_only = false
+            let i: u64 = 2
+            while i < args.len() {
+                match args[i] {
+                    "--material" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--material requires a value")
+                        }
+                        material = args[i + 1].clone()
+                        i += 2
+                    }
+                    "--machine" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--machine requires a value")
+                        }
+                        machine = args[i + 1].clone()
+                        i += 2
+                    }
+                    "--radial-allowance" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--radial-allowance requires a numeric value")
+                        }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                            return err_out(2u8, "invalid --radial-allowance value")
+                        }
+                        rad_allow = v
+                        i += 2
+                    }
+                    "--axial-allowance" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--axial-allowance requires a numeric value")
+                        }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                            return err_out(2u8, "invalid --axial-allowance value")
+                        }
+                        ax_allow = v
+                        i += 2
+                    }
+                    "--cnc-only" => {
+                        cnc_only = true
+                        i += 1
+                    }
+                    other => {
+                        return err_out(2u8, "unknown flag '${other}'")
+                    }
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for defeature-cam")
+            }
+            run_defeature_cam(DefeatureCamCliOpts {
+                path: args[1].clone(),
+                step_src: src.clone(),
+                material,
+                machine,
+                radial_allow_mm: rad_allow,
+                axial_allow_mm: ax_allow,
+                cnc_only,
+            })
+        }
         "demo-boolean" => run_demo_boolean(),
         other => (2u8, "unknown command '${other}'\n${usage_text()}"),
     }
@@ -670,13 +909,265 @@ pub fn decode_step_bytes(raw: [u8]) -> str {
     }
 }
 
+priv fn read_optional_step_src(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read(path)?
+        .Some(decode_step_bytes(raw.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
 /// Thin effectful native CLI entrypoint bridging `Host` I/O into `dispatch_pure`.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "compare-step" {
+        if args.len() < 3 {
+            let (code, text) = err_out(2u8, "compare-step requires <original.step> <machined.step> [--tol <mm>]")
+            let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+            return code
+        }
+        let tol_mm = 0.5
+        let i: u64 = 3
+        while i < args.len() {
+            if args[i] == "--tol" {
+                if i + 1 >= args.len() {
+                    let (code, text) = err_out(2u8, "--tol requires a numeric value")
+                    let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return code
+                }
+                let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                    let (code, text) = err_out(2u8, "invalid --tol value")
+                    let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return code
+                }
+                if v <= 0.0 {
+                    let (code, text) = err_out(2u8, "--tol must be positive")
+                    let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return code
+                }
+                tol_mm = v
+                i += 2
+            } else {
+                let (code, text) = err_out(2u8, "unknown flag '${args[i]}'")
+                let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                return code
+            }
+        }
+        let orig_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[1])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        let orig_src = match orig_res {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            }
+        }
+        let mach_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[2])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        let mach_src = match mach_res {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            }
+        }
+        let (code, text) = run_compare_step(orig_src, mach_src, tol_mm)
+        let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return code
+    }
+    if !args.is_empty() && args[0] == "compare-ipw" {
+        if args.len() < 3 {
+            let (code, text) = err_out(2u8, "compare-ipw requires <target.step> <ipw_dir> [--tol <mm>]")
+            let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+            return code
+        }
+        let tol_mm = 0.5
+        let i: u64 = 3
+        while i < args.len() {
+            if args[i] == "--tol" && i + 1 < args.len() {
+                if parse_f64_flag(args[i + 1]) is .Some(v) {
+                    if v > 0.0 { tol_mm = v }
+                }
+                i += 2
+            } else {
+                let (code, text) = err_out(2u8, "unknown flag '${args[i]}'")
+                let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                return code
+            }
+        }
+        let orig_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[1])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        let orig_src = match orig_res {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            }
+        }
+        let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+        let (orig_bodies, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(orig_src, mut fuel) {
+            .Ok(res) => move res,
+            .Err(err) => {
+                let (code, text) = err_out(1u8, "target STEP: ${format_cad_error(err)}")
+                let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                return code
+            }
+        }
+        if orig_bodies.is_empty() {
+            let (code, text) = err_out(1u8, "target STEP contains no solid bodies")
+            let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+            return code
+        }
+        let dir = args[2]
+        let s1: Option<(d2cnc_brep_core.validate.ValidatedBrep, Vec<str>)> = match read_optional_step_src("${dir}/stage_1_turned_od.step") {
+            .Some(src1) => {
+                let l1 = d2cnc_defeature_cam.step_compare.extract_step_face_labels(src1)
+                match d2cnc_step_core.step_brep.import_step_bodies(src1, mut fuel) {
+                    .Ok((b1, _, _)) => if b1.is_empty() { .None } else { .Some((b1[0].brep.clone(), l1)) },
+                    .Err(_) => .None,
+                }
+            }
+            .None => .None,
+        }
+        let s2: Option<(d2cnc_brep_core.validate.ValidatedBrep, Vec<str>)> = match read_optional_step_src("${dir}/stage_2_bored.step") {
+            .Some(src2) => {
+                let l2 = d2cnc_defeature_cam.step_compare.extract_step_face_labels(src2)
+                match d2cnc_step_core.step_brep.import_step_bodies(src2, mut fuel) {
+                    .Ok((b2, _, _)) => if b2.is_empty() { .None } else { .Some((b2[0].brep.clone(), l2)) },
+                    .Err(_) => .None,
+                }
+            }
+            .None => .None,
+        }
+        let s3: Option<(d2cnc_brep_core.validate.ValidatedBrep, Vec<str>)> = match read_optional_step_src("${dir}/stage_final.step") {
+            .Some(src3) => {
+                let l3 = d2cnc_defeature_cam.step_compare.extract_step_face_labels(src3)
+                match d2cnc_step_core.step_brep.import_step_bodies(src3, mut fuel) {
+                    .Ok((b3, _, _)) => if b3.is_empty() { .None } else { .Some((b3[0].brep.clone(), l3)) },
+                    .Err(_) => .None,
+                }
+            }
+            .None => .None,
+        }
+        let (code, text) = match d2cnc_defeature_cam.step_compare.compare_ipw_stages(
+            orig_bodies[0].brep,
+            s1,
+            s2,
+            s3,
+            tol_mm,
+            mut fuel,
+        ) {
+            .Ok(rep) => (0u8, "${std.json.encode(rep)}\n"),
+            .Err(err) => err_out(1u8, format_cad_error(err)),
+        }
+        let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return code
+    }
+    if args.len() >= 3 && args[0] == "mesh-diag" {
+        let defl = 0.25
+        if args.len() >= 4 {
+            if parse_f64_flag(args[3]) is .Some(v) {
+                if v > 0.0 { defl = v }
+            }
+        }
+        let read_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[1])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        let .Ok(src) = read_res else {
+            return 1u8
+        }
+        let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+        let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(src, mut fuel) {
+            .Ok(r) => move r,
+            .Err(err) => { std.sys.Stdio.eprintln(format_cad_error(err)); return 1u8 },
+        }
+        let body = placed[0]
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b,
+            .Err(err) => { std.sys.Stdio.eprintln(format_cad_error(err)); return 1u8 },
+        }
+        let tol = d2cnc_tess_core.mesh.MeshTolerance {
+            linear_deflection_mm: defl,
+            angular_deflection_rad: 0.25,
+            relative: false,
+        }
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
+            .Ok(p) => move p,
+            .Err(err) => { std.sys.Stdio.eprintln(format_cad_error(err)); return 1u8 },
+        }
+        let use_preview = args.len() >= 5 && args[4] == "preview"
+        let cert = if use_preview {
+            match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { std.sys.Stdio.eprintln(format_cad_error(err)); return 1u8 },
+            }
+        } else {
+            match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { std.sys.Stdio.eprintln(format_cad_error(err)); return 1u8 },
+            }
+        }
+        let m = cert.mesh
+        let mvol = d2cnc_tess_core.mesh.mesh_signed_volume(m)
+        let buf = std.bytes.Bytes.with_capacity(m.positions.len() * 48u64 + m.triangles.len() * 24u64)
+        buf.push_str("# solidcore diag V=${m.positions.len()} T=${m.triangles.len()} open=${cert.open_boundary_edges} inv=${cert.inverted_triangles} vol=${mvol}\n")
+        for p in m.positions {
+            buf.push_str("v ${p.x} ${p.y} ${p.z}\n")
+        }
+        for fr in m.face_triangle_ranges {
+            let fi = fr.face_id.idx.to_u64()
+            let stype = match body.brep.snap.get_face(fi) {
+                .Some(row) => {
+                    let s = body.brep.snap.surfaces[row.surf_id.to_u64()]
+                    let nm = match s {
+                        .Plane { .. } => "Plane",
+                        .Cylinder { .. } => "Cylinder",
+                        .Cone { .. } => "Cone",
+                        .Sphere { .. } => "Sphere",
+                        .Torus { .. } => "Torus",
+                        .Extrusion { .. } => "Extrusion",
+                        .Revolution { .. } => "Revolution",
+                        .NurbsSurf { .. } => "NurbsSurf",
+                    }
+                    let fw = if row.forward { "T" } else { "F" }
+                    "${nm}_${fw}_L${row.loop_count}"
+                }
+                .None => "Unknown",
+            }
+            buf.push_str("g f${fi}_${stype}\n")
+            let s0 = fr.start.to_u64()
+            let c0 = fr.count.to_u64()
+            for ti in s0..(s0 + c0) {
+                let t = m.triangles[ti]
+                buf.push_str("f ${t.v0.to_u64() + 1u64} ${t.v1.to_u64() + 1u64} ${t.v2.to_u64() + 1u64}\n")
+            }
+        }
+        let raw_out = std.bytes.Bytes.into_vec(move buf)
+        let _: i32 = try { std.sys.Fs.write(args[2], raw_out)?; 0 } catch { std.sys.IoError { .. } => 1 }
+        let msg = "wrote ${args[2]}: V=${m.positions.len()} T=${m.triangles.len()} open=${cert.open_boundary_edges} inv=${cert.inverted_triangles} vol=${mvol}\n"
+        let _: i32 = try { std.sys.Stdio.write_out(msg)?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return 0u8
+    }
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" {
+        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 let raw = std.sys.Fs.read(path)?

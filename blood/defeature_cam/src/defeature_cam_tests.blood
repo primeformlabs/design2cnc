@@ -1,0 +1,783 @@
+/// Unit tests for `d2cnc_defeature_cam`: prismatic block, turned hub with 6x polar symmetry,
+/// B-Spline host inner-loop deletion (0.0 mm deformation), boss rejection, and surface graph.
+namespace d2cnc_defeature_cam.tests
+
+priv fn validate_level0(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.error.CadError> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Level0, mut fuel) {
+        .Ok(v) => .Ok(v)
+        .Err((bad, failure)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            .Err(.TopologyInvalid(failure))
+        }
+    }
+}
+
+test "surface_graph box creases and logical patches" {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(bf, 80.0, 50.0, 20.0) else { assert false; return }
+    let .Ok(v) = validate_level0(move raw) else { assert false; return }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(v, 0.0, 0.0, mut fuel) else {
+        assert false; return
+    }
+    assert plan.stock.kind == "block"
+    assert plan.convex_edges == 12u64
+    assert plan.concave_edges == 0u64
+    assert plan.free_edges == 0u64
+    assert plan.logical_patch_count == 6u64
+    assert plan.final_closure_pct >= 99.99
+    assert plan.monotonic_all_steps
+}
+
+test "prismatic block with through-hole, blind hole, and side step reaches 100% stock" {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 100.0, 60.0) else { assert false; return }
+    let .Ok(h1) = d2cnc_brep_core.build.ProfileWire2.circle(
+        d2cnc_brep_core.geom.Pt2.new(30.0, 30.0),
+        10.0,
+    ) else { assert false; return }
+    let .Ok(plate_raw) = d2cnc_brep_core.build.make_prism(
+        bf,
+        outer,
+        [h1],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 20.0),
+    ) else { assert false; return }
+    let .Ok(plate_v) = validate_level0(move plate_raw) else { assert false; return }
+
+    // Subtract a blind hole at (70, 30) depth 10 from the top.
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let blind_f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(70.0, 30.0, 10.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(blind_raw) = d2cnc_brep_core.build.make_cylinder(blind_f, 6.0, 12.0, std.f64.TAU) else { assert false; return }
+    let .Ok(blind_v) = validate_level0(move blind_raw) else { assert false; return }
+    let .Ok(part1_raw) = d2cnc_brep_core.boolean3d.boolean_3d(plate_v, blind_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(part1_v) = validate_level0(move part1_raw) else { assert false; return }
+
+    // Subtract a corner side step box at X:[85, 105], Y:[-2, 62], Z:[12, 22].
+    let step_f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(85.0, -2.0, 12.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(step_raw) = d2cnc_brep_core.build.make_box(step_f, 20.0, 64.0, 10.0) else { assert false; return }
+    let .Ok(step_v) = validate_level0(move step_raw) else { assert false; return }
+    let .Ok(part_raw) = d2cnc_brep_core.boolean3d.boolean_3d(part1_v, step_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(part_v) = validate_level0(move part_raw) else { assert false; return }
+
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(part_v, 0.0, 0.0, mut fuel) else {
+        assert false; return
+    }
+    assert plan.stock.kind == "block"
+    assert plan.final_closure_pct >= 99.99
+    assert plan.monotonic_all_steps
+    assert plan.volume_conservation_err_pct < 0.5
+    assert plan.inner_loop_heals >= 1u64
+    assert plan.final_faces == 6u64
+    assert plan.final_volume_mm3 > plan.initial_volume_mm3
+}
+
+test "turned hub detects 6x polar symmetry, axial bore, and reaches 100% cylindrical stock" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.origin(), 50.0) else { assert false; return }
+    let .Ok(bore) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.origin(), 15.0) else { assert false; return }
+    let holes: Vec<d2cnc_brep_core.build.ProfileWire2> = [bore]
+    for k in 0..6u64 {
+        let th = k.to_f64() * (std.f64.TAU / 6.0)
+        let cx = 35.0 * th.cos()
+        let cy = 35.0 * th.sin()
+        let .Ok(bh) = d2cnc_brep_core.build.ProfileWire2.circle(
+            d2cnc_brep_core.geom.Pt2.new(cx, cy),
+            5.0,
+        ) else { assert false; return }
+        holes.push(bh)
+    }
+    let .Ok(hub_raw) = d2cnc_brep_core.build.make_prism(
+        wf,
+        outer,
+        holes,
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 40.0),
+    ) else { assert false; return }
+    let .Ok(hub_v) = validate_level0(move hub_raw) else { assert false; return }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(hub_v, 2.0, 1.0, mut fuel) else {
+        assert false; return
+    }
+    assert plan.stock.kind == "cylinder"
+    assert (plan.stock.dia_mm - 104.0).abs() < 0.2
+    assert (plan.stock.length_mm - 42.0).abs() < 0.2
+    assert plan.final_closure_pct >= 99.99
+    assert plan.monotonic_all_steps
+    assert plan.volume_conservation_err_pct < 0.5
+    assert plan.final_faces == 3u64
+
+    let found_polar_6 = false
+    for st in plan.steps {
+        if st.symmetry_kind == "polar" && st.repeat_count == 6u32 {
+            found_polar_6 = true
+        }
+    }
+    assert found_polar_6
+}
+
+test "bspline host inner-loop deletion heals with zero host pole deformation" {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 60.0, 40.0) else { assert false; return }
+    let .Ok(hole) = d2cnc_brep_core.build.ProfileWire2.circle(
+        d2cnc_brep_core.geom.Pt2.new(30.0, 20.0),
+        8.0,
+    ) else { assert false; return }
+    let .Ok(plate_raw) = d2cnc_brep_core.build.make_prism(
+        bf,
+        outer,
+        [hole],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 15.0),
+    ) else { assert false; return }
+    let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move plate_raw)
+
+    let top_surf_id: Option<u32> = .None
+    let hole_fi: Option<u32> = .None
+    for fi in 0..snap.face_count() {
+        if snap.get_face(fi) is .Some(f) {
+            match snap.surfaces[f.surf_id.to_u64()] {
+                .Plane { frame } => {
+                    if frame.z_dir.z > 0.99 && (frame.origin.z - 15.0).abs() < 1e-4 {
+                        top_surf_id = .Some(f.surf_id)
+                    }
+                }
+                .Cylinder { .. } => {
+                    hole_fi = .Some(fi.to_u32())
+                }
+                _ => {}
+            }
+        }
+    }
+    let .Some(tsid) = top_surf_id else { assert false; return }
+    let .Some(hfi) = hole_fi else { assert false; return }
+    let poles_before: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 15.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 40.0, 15.0),
+        d2cnc_brep_core.geom.Pt3.new(60.0, 0.0, 15.0),
+        d2cnc_brep_core.geom.Pt3.new(60.0, 40.0, 15.0),
+    ]
+    let poles_copy: Vec<d2cnc_brep_core.geom.Pt3> = []
+    for p in poles_before { poles_copy.push(p) }
+    snap.surfaces[tsid.to_u64()] = .NurbsSurf {
+        u_deg: 1u8,
+        v_deg: 1u8,
+        u_rational: false,
+        v_rational: false,
+        u_knots: [0.0, 0.0, 60.0, 60.0],
+        v_knots: [0.0, 0.0, 40.0, 40.0],
+        weights: [],
+        poles: poles_copy,
+        nu: 2u32,
+        nv: 2u32,
+    }
+
+    let .Ok(before_mp) = d2cnc_brep_core.measure.compute_mass_properties_snap(snap, 1e-4) else { assert false; return }
+    let .Ok(healed_opt) = d2cnc_defeature_cam.fill_engine.apply_inner_loop_fill(snap, [hfi]) else { assert false; return }
+    let .Some((healed_snap, rem_cnt, dropped_loops)) = healed_opt else { assert false; return }
+    assert rem_cnt == 1u64
+    assert dropped_loops >= 2u64
+    assert d2cnc_brep_core.validate.is_manifold_solid(healed_snap) is .Ok(true)
+
+    let .Ok(after_mp) = d2cnc_brep_core.measure.compute_mass_properties_snap(healed_snap, 1e-4) else { assert false; return }
+    assert after_mp.volume_mm3 > before_mp.volume_mm3 + 2900.0
+
+    let found_nurbs = false
+    for s in healed_snap.surfaces {
+        match s {
+            .NurbsSurf { poles, .. } => {
+                found_nurbs = true
+                assert poles.len() == 4u64
+                for i in 0..4u64 {
+                    assert poles[i].x == poles_before[i].x
+                    assert poles[i].y == poles_before[i].y
+                    assert poles[i].z == poles_before[i].z
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found_nurbs
+}
+
+test "outward boss is never removed as an inner-loop hole" {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(box_raw) = d2cnc_brep_core.build.make_box(bf, 60.0, 60.0, 20.0) else { assert false; return }
+    let .Ok(box_v) = validate_level0(move box_raw) else { assert false; return }
+    let boss_f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(30.0, 30.0, 20.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(boss_raw) = d2cnc_brep_core.build.make_cylinder(boss_f, 8.0, 10.0, std.f64.TAU) else { assert false; return }
+    let .Ok(boss_v) = validate_level0(move boss_raw) else { assert false; return }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(part_raw) = d2cnc_brep_core.boolean3d.boolean_3d(box_v, boss_v, .Fuse, mut fuel) else { assert false; return }
+    let .Ok(part_v) = validate_level0(move part_raw) else { assert false; return }
+
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(part_v, 0.0, 0.0, mut fuel) else {
+        assert false; return
+    }
+    assert plan.monotonic_all_steps
+    assert plan.inner_loop_heals == 0u64
+    assert plan.final_closure_pct >= 99.99
+}
+
+test "reverse_cam synthesizes mill_3axis ClearNC program for prismatic block" {
+    let bf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 100.0, 60.0) else { assert false; return }
+    let .Ok(h1) = d2cnc_brep_core.build.ProfileWire2.circle(
+        d2cnc_brep_core.geom.Pt2.new(30.0, 30.0),
+        6.0,
+    ) else { assert false; return }
+    let .Ok(plate_raw) = d2cnc_brep_core.build.make_prism(
+        bf,
+        outer,
+        [h1],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 20.0),
+    ) else { assert false; return }
+    let .Ok(plate_v) = validate_level0(move plate_raw) else { assert false; return }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(plate_v, 2.0, 2.0, mut fuel) else {
+        assert false; return
+    }
+    let opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "TestBlock",
+        material: "6061-T6",
+        machine_flavor: "auto",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, opts) else {
+        assert false; return
+    }
+    assert res.machine_flavor == "mill_3axis"
+    assert res.tool_count >= 1u64
+    assert res.cam_step_count >= 1u64
+    assert res.clearnc_source.contains("clearnc v1")
+    assert res.clearnc_source.contains("flavor:   mill_3axis")
+    assert res.clearnc_source.contains("drill {")
+}
+
+test "reverse_cam synthesizes mill_turn and mill_5axis ClearNC programs for turned hub with 6x polar bolt circle" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.origin(), 50.0) else { assert false; return }
+    let .Ok(bore) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.origin(), 15.0) else { assert false; return }
+    let holes: Vec<d2cnc_brep_core.build.ProfileWire2> = [bore]
+    for k in 0..6u64 {
+        let th = k.to_f64() * (std.f64.TAU / 6.0)
+        let cx = 35.0 * th.cos()
+        let cy = 35.0 * th.sin()
+        let .Ok(bh) = d2cnc_brep_core.build.ProfileWire2.circle(
+            d2cnc_brep_core.geom.Pt2.new(cx, cy),
+            5.0,
+        ) else { assert false; return }
+        holes.push(bh)
+    }
+    let .Ok(hub_raw) = d2cnc_brep_core.build.make_prism(
+        wf,
+        outer,
+        holes,
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 40.0),
+    ) else { assert false; return }
+    let .Ok(hub_v) = validate_level0(move hub_raw) else { assert false; return }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(hub_v, 2.0, 2.0, mut fuel) else {
+        assert false; return
+    }
+
+    // 1. mill_turn explicit
+    let mt_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "TestHub",
+        material: "4140",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(mt_res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan.clone(), mt_opts) else {
+        assert false; return
+    }
+    assert mt_res.machine_flavor == "mill_turn"
+    assert mt_res.kinematics == "integrex_mill_turn_bc"
+    assert mt_res.clearnc_source.contains("integrex_mill_turn_bc")
+    assert mt_res.clearnc_source.contains("turn_rough")
+    assert mt_res.clearnc_source.contains("bore_rough") || mt_res.clearnc_source.contains("drill {")
+    assert mt_res.tool_count >= 3u64
+
+    // 2. mill_5axis explicit
+    let m5_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "TestHub",
+        material: "7075-T6",
+        machine_flavor: "mill_5axis",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(m5_res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, m5_opts) else {
+        assert false; return
+    }
+    assert m5_res.machine_flavor == "mill_5axis"
+    assert m5_res.kinematics == "trunnion_ac"
+    assert m5_res.clearnc_source.contains("trunnion_ac")
+    assert m5_res.clearnc_source.contains("apply bolt_circle")
+    assert m5_res.tool_count >= 2u64
+}
+
+test "reverse_cam emits exact non-rect contour (polygon/arc), never bounding rect" {
+    let plan = d2cnc_defeature_cam.fill_engine.DefeaturePlan {
+        stock: d2cnc_defeature_cam.surface_graph.StockEnvelope {
+            kind: "cylinder",
+            origin: [0.0, 0.0, 0.0],
+            x_dir: [1.0, 0.0, 0.0],
+            y_dir: [0.0, 1.0, 0.0],
+            z_dir: [0.0, 0.0, 1.0],
+            dia_mm: 124.0,
+            length_mm: 84.0,
+            z_min_mm: 2.0,
+            z_max_mm: 82.0,
+            radial_allowance_mm: 2.0,
+            axial_allowance_mm: 2.0,
+            dims_mm: [124.0, 124.0, 84.0],
+            part_dia_mm: 120.0,
+            part_length_mm: 80.0,
+            stock_volume_mm3: 1000000.0,
+            part_volume_mm3: 600000.0,
+            initial_closure_pct: 60.0,
+        },
+        initial_faces: 40u64,
+        initial_volume_mm3: 600000.0,
+        initial_closure_pct: 60.0,
+        final_faces: 3u64,
+        final_volume_mm3: 1000000.0,
+        final_closure_pct: 100.0,
+        total_delta_volume_mm3: 400000.0,
+        volume_conservation_err_pct: 0.0,
+        monotonic_all_steps: true,
+        steps: [
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 0u32,
+                label: "Fill 8x radial arc-line pockets",
+                operator_kind: "cavity_envelope_fill",
+                required_operation_hint: "indexed_radial_pocket",
+                feature_kind: "open_cavity_or_channel",
+                symmetry_kind: "polar",
+                repeat_count: 8u32,
+                pitch_deg: 45.0,
+                volume_before_mm3: 600000.0,
+                volume_after_mm3: 640000.0,
+                delta_volume_mm3: 40000.0,
+                stock_closure_pct: 64.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 104.0,
+                    outer_dia_mm: 120.0,
+                    depth_mm: 6.0,
+                    width_mm: 18.0,
+                    z_start_mm: 30.0,
+                    z_end_mm: 48.0,
+                    radial_pos_mm: 56.0,
+                    start_angle_deg: 0.0,
+                    approach_dir: [1.0, 0.0, 0.0],
+                    entry_pt: [60.0, 0.0, 39.0],
+                    cavity_segments: [
+                        .Start { x: -8.0, y: -6.0 },
+                        .Line { x: 8.0, y: -6.0 },
+                        .Arc { x: 8.0, y: 6.0, radius_mm: 6.0, cw: false },
+                        .Line { x: -8.0, y: 6.0 },
+                        .Arc { x: -8.0, y: -6.0, radius_mm: 6.0, cw: false },
+                    ],
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 1u32,
+                label: "Fill 6x polygon windows",
+                operator_kind: "cavity_envelope_fill",
+                required_operation_hint: "indexed_radial_pocket",
+                feature_kind: "open_cavity_or_channel",
+                symmetry_kind: "polar",
+                repeat_count: 6u32,
+                pitch_deg: 60.0,
+                volume_before_mm3: 640000.0,
+                volume_after_mm3: 680000.0,
+                delta_volume_mm3: 40000.0,
+                stock_closure_pct: 68.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 104.0,
+                    outer_dia_mm: 120.0,
+                    depth_mm: 5.0,
+                    width_mm: 16.0,
+                    z_start_mm: 56.0,
+                    z_end_mm: 72.0,
+                    radial_pos_mm: 56.0,
+                    start_angle_deg: 15.0,
+                    approach_dir: [1.0, 0.0, 0.0],
+                    entry_pt: [60.0, 0.0, 64.0],
+                    cavity_segments: [
+                        .Start { x: -9.0, y: -7.0 },
+                        .Line { x: 9.0, y: -7.0 },
+                        .Line { x: 4.0, y: 7.0 },
+                        .Line { x: -4.0, y: 7.0 },
+                    ],
+                },
+            },
+        ],
+    }
+    let opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "ExactContourTest",
+        material: "6061-T6",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, opts) else {
+        assert false; return
+    }
+    assert res.clearnc_source.contains("start (")
+    assert res.clearnc_source.contains("arc   (")
+    assert res.clearnc_source.contains("rad: 6mm, ccw")
+    assert res.clearnc_source.contains("polygon points: [")
+    assert !res.clearnc_source.contains("rect center:")
+    assert res.clearnc_source.contains("repeat 8 as i {")
+    assert res.clearnc_source.contains("repeat 6 as i {")
+    assert res.clearnc_source.contains("360deg / 8")
+    assert res.clearnc_source.contains("360deg / 6")
+}
+
+test "reverse_cam emits helical_channel (zero sampled_5axis), chamfers, and full Op 2 sub-spindle" {
+    let plan = d2cnc_defeature_cam.fill_engine.DefeaturePlan {
+        stock: d2cnc_defeature_cam.surface_graph.StockEnvelope {
+            kind: "cylinder",
+            origin: [0.0, 0.0, 0.0],
+            x_dir: [1.0, 0.0, 0.0],
+            y_dir: [0.0, 1.0, 0.0],
+            z_dir: [0.0, 0.0, 1.0],
+            dia_mm: 204.0,
+            length_mm: 184.0,
+            z_min_mm: 2.0,
+            z_max_mm: 182.0,
+            radial_allowance_mm: 2.0,
+            axial_allowance_mm: 2.0,
+            dims_mm: [204.0, 204.0, 184.0],
+            part_dia_mm: 200.0,
+            part_length_mm: 180.0,
+            stock_volume_mm3: 6000000.0,
+            part_volume_mm3: 1500000.0,
+            initial_closure_pct: 25.0,
+        },
+        initial_faces: 200u64,
+        initial_volume_mm3: 1500000.0,
+        initial_closure_pct: 25.0,
+        final_faces: 3u64,
+        final_volume_mm3: 6000000.0,
+        final_closure_pct: 100.0,
+        total_delta_volume_mm3: 4500000.0,
+        volume_conservation_err_pct: 0.0,
+        monotonic_all_steps: true,
+        steps: [
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 0u32,
+                label: "Heal coaxial chamfer D197->D200mm",
+                operator_kind: "chamfer_heal",
+                required_operation_hint: "chamfer_mill",
+                feature_kind: "edge_chamfer_or_fillet",
+                repeat_count: 1u32,
+                delta_volume_mm3: 2000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 197.0,
+                    outer_dia_mm: 200.0,
+                    depth_mm: 1.5,
+                    width_mm: 1.5,
+                    z_start_mm: 40.0,
+                    z_end_mm: 41.5,
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 1u32,
+                label: "Fill 35x freeform helical channel",
+                operator_kind: "cavity_envelope_fill",
+                required_operation_hint: "helical_5axis_channel",
+                feature_kind: "open_cavity_or_channel",
+                symmetry_kind: "polar",
+                repeat_count: 35u32,
+                pitch_deg: 10.2857,
+                has_freeform_flanks: true,
+                delta_volume_mm3: 500000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 171.5,
+                    outer_dia_mm: 199.0,
+                    depth_mm: 13.75,
+                    width_mm: 6.8,
+                    z_start_mm: 114.0,
+                    z_end_mm: 157.0,
+                    radial_pos_mm: 92.6,
+                    start_angle_deg: 0.0,
+                    helix_angle_deg: 22.5,
+                    approach_dir: [1.0, 0.0, 0.0],
+                    entry_pt: [99.5, 0.0, 135.0],
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 2u32,
+                label: "Fill axial bore step D100mm",
+                operator_kind: "axial_bore_fill",
+                required_operation_hint: "id_bore",
+                feature_kind: "axial_bore",
+                repeat_count: 1u32,
+                delta_volume_mm3: 800000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 100.0,
+                    outer_dia_mm: 100.0,
+                    depth_mm: 100.0,
+                    z_start_mm: 82.0,
+                    z_end_mm: 182.0,
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 3u32,
+                label: "Fill axial bore step D104mm",
+                operator_kind: "axial_bore_fill",
+                required_operation_hint: "id_bore",
+                feature_kind: "axial_bore",
+                repeat_count: 1u32,
+                delta_volume_mm3: 300000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 104.0,
+                    outer_dia_mm: 104.0,
+                    depth_mm: 35.0,
+                    z_start_mm: 47.0,
+                    z_end_mm: 82.0,
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 4u32,
+                label: "Fill axial bore step D167mm",
+                operator_kind: "axial_bore_fill",
+                required_operation_hint: "id_bore",
+                feature_kind: "axial_bore",
+                repeat_count: 1u32,
+                delta_volume_mm3: 900000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 167.0,
+                    outer_dia_mm: 167.0,
+                    depth_mm: 45.0,
+                    z_start_mm: 2.0,
+                    z_end_mm: 47.0,
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 5u32,
+                label: "Turn OD step D110->D200mm",
+                operator_kind: "od_step_turn_fill",
+                required_operation_hint: "od_turn_step",
+                feature_kind: "turned_od_relief_or_step",
+                repeat_count: 1u32,
+                delta_volume_mm3: 1000000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 110.0,
+                    outer_dia_mm: 200.0,
+                    depth_mm: 45.0,
+                    z_start_mm: 40.0,
+                    z_end_mm: 182.0,
+                },
+            },
+        ],
+    }
+
+    let mt_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "DualBoreHelix",
+        material: "6061-T6",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(mt_res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan.clone(), mt_opts) else {
+        assert false; return
+    }
+    assert mt_res.clearnc_source.contains("has_sub_spindle:      true")
+    assert mt_res.clearnc_source.contains("sub_spindle:    true")
+    assert mt_res.clearnc_source.contains("part_transfer {")
+    assert mt_res.clearnc_source.contains("back_face {")
+    assert mt_res.clearnc_source.contains("profile rear_bore (side: id)")
+    assert mt_res.clearnc_source.contains("helical_channel {")
+    assert mt_res.clearnc_source.contains("count:       35")
+    assert mt_res.clearnc_source.contains("helix_angle: 22.5deg")
+    assert !mt_res.clearnc_source.contains("sampled_5axis")
+
+    let m5_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "DualBoreHelix5X",
+        material: "7075-T6",
+        machine_flavor: "mill_5axis",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(m5_res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, m5_opts) else {
+        assert false; return
+    }
+    assert m5_res.clearnc_source.contains("helical_channel {")
+    assert m5_res.clearnc_source.contains("count:       35")
+    assert !m5_res.clearnc_source.contains("sampled_5axis")
+}
+
+test "step_compare identical rotated and translated box matches 100%" {
+    let f1 = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(b1_raw) = d2cnc_brep_core.build.make_box(f1, 60.0, 40.0, 20.0) else { assert false; return }
+    let .Ok(b1_v) = validate_level0(move b1_raw) else { assert false; return }
+
+    // Rotate 90deg around X (X -> X, Y -> Z, Z -> -Y) and translate far away in 3D.
+    let f2 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(125.0, -45.0, 300.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+    }
+    let .Ok(b2_raw) = d2cnc_brep_core.build.make_box(f2, 60.0, 40.0, 20.0) else { assert false; return }
+    let .Ok(b2_v) = validate_level0(move b2_raw) else { assert false; return }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(rep) = d2cnc_defeature_cam.step_compare.compare_breps(b1_v, b2_v, 0.5, 0.25, mut fuel) else {
+        assert false; return
+    }
+    assert rep.ok
+    assert rep.match_within_0_5mm_pct >= 99.99
+    assert rep.rms_surface_error_mm < 0.01
+    assert rep.max_gouge_mm < 0.01
+    assert rep.max_leftover_mm < 0.01
+    assert rep.orig_sample_count > 100u64
+    assert rep.machined_sample_count > 100u64
+    assert !rep.zones.is_empty()
+}
+
+test "step_compare box-with-hole vs solid box detects leftover stock and zero gouge" {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(0.0, 0.0, 100.0, 60.0) else { assert false; return }
+    let .Ok(hole) = d2cnc_brep_core.build.ProfileWire2.circle(
+        d2cnc_brep_core.geom.Pt2.new(50.0, 30.0),
+        12.0,
+    ) else { assert false; return }
+    let .Ok(orig_raw) = d2cnc_brep_core.build.make_prism(
+        wf,
+        outer,
+        [hole],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 20.0),
+    ) else { assert false; return }
+    let .Ok(orig_v) = validate_level0(move orig_raw) else { assert false; return }
+
+    let .Ok(mach_raw) = d2cnc_brep_core.build.make_box(wf, 100.0, 60.0, 20.0) else { assert false; return }
+    let .Ok(mach_v) = validate_level0(move mach_raw) else { assert false; return }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(rep) = d2cnc_defeature_cam.step_compare.compare_breps(orig_v, mach_v, 0.5, 0.25, mut fuel) else {
+        assert false; return
+    }
+    assert rep.ok
+    // Solid box has exact pi * 12^2 * 20 ~= 9048 mm3 more volume than holed box.
+    assert rep.volume_diff_mm3 > 8500.0
+    assert rep.max_leftover_mm > 5.0
+    assert rep.max_gouge_mm < 0.05
+    assert rep.pct_leftover_gt_tol > 0.0
+    assert rep.pct_gouged_gt_tol == 0.0
+}
+
+test "reverse_cam places radial pocket work_plane on actual turned OD with safe retract_z" {
+    let plan = d2cnc_defeature_cam.fill_engine.DefeaturePlan {
+        stock: d2cnc_defeature_cam.surface_graph.StockEnvelope {
+            kind: "cylinder",
+            origin: [0.0, 0.0, 0.0],
+            x_dir: [1.0, 0.0, 0.0],
+            y_dir: [0.0, 1.0, 0.0],
+            z_dir: [0.0, 0.0, 1.0],
+            dia_mm: 204.0,
+            length_mm: 184.0,
+            z_min_mm: 0.0,
+            z_max_mm: 180.0,
+            radial_allowance_mm: 2.0,
+            axial_allowance_mm: 2.0,
+            dims_mm: [204.0, 204.0, 184.0],
+            part_dia_mm: 200.0,
+            part_length_mm: 180.0,
+            stock_volume_mm3: 6000000.0,
+            part_volume_mm3: 2000000.0,
+            initial_closure_pct: 33.3,
+        },
+        initial_faces: 40u64,
+        initial_volume_mm3: 2000000.0,
+        initial_closure_pct: 33.3,
+        final_faces: 3u64,
+        final_volume_mm3: 6000000.0,
+        final_closure_pct: 100.0,
+        total_delta_volume_mm3: 4000000.0,
+        volume_conservation_err_pct: 0.0,
+        monotonic_all_steps: true,
+        steps: [
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 0u32,
+                label: "Radial sleeve pocket on D110mm neck",
+                operator_kind: "cavity_envelope_fill",
+                required_operation_hint: "indexed_radial_pocket",
+                feature_kind: "open_cavity_or_channel",
+                symmetry_kind: "polar",
+                repeat_count: 6u32,
+                pitch_deg: 60.0,
+                delta_volume_mm3: 50000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 96.0,
+                    outer_dia_mm: 110.0,
+                    depth_mm: 7.0,
+                    width_mm: 14.0,
+                    z_start_mm: 130.0,
+                    z_end_mm: 150.0,
+                    radial_pos_mm: 52.0,
+                    start_angle_deg: 0.0,
+                    approach_dir: [1.0, 0.0, 0.0],
+                    entry_pt: [55.0, 0.0, 140.0],
+                    cavity_segments: [
+                        .FullCircle { cx: 0.0, cy: 0.0, dia_mm: 14.0 },
+                    ],
+                },
+            },
+            d2cnc_defeature_cam.fill_engine.DefeatureStep {
+                step_index: 1u32,
+                label: "Turn OD sleeve D110mm from Z100..Z180",
+                operator_kind: "od_step_turn_fill",
+                required_operation_hint: "od_turn_step",
+                feature_kind: "turned_od_relief_or_step",
+                repeat_count: 1u32,
+                delta_volume_mm3: 1500000.0,
+                geom: d2cnc_defeature_cam.fill_engine.StepGeomSummary {
+                    dia_mm: 110.0,
+                    outer_dia_mm: 200.0,
+                    depth_mm: 45.0,
+                    z_start_mm: 100.0,
+                    z_end_mm: 180.0,
+                },
+            },
+        ],
+    }
+
+    let opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "SteppedSleeveTest",
+        material: "6061-T6",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 2.0,
+    }
+    let .Ok(res) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, opts) else {
+        assert false; return
+    }
+    // Sleeve radius is 55.0mm -> radial work_plane origin MUST be at 55.5mm (NOT 104mm raw stock!).
+    assert res.clearnc_source.contains("55.5mm * cos(")
+    assert res.clearnc_source.contains("55.5mm * sin(")
+    assert !res.clearnc_source.contains("104mm * cos(")
+    // Raw stock radius is 102mm, min radial wp is 55.5mm -> retract_z >= ceil(102 - 55.5 + 12) = 59 -> 60mm.
+    assert res.clearnc_source.contains("retract_z:     60mm")
+}

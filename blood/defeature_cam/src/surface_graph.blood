@@ -1,0 +1,3367 @@
+/// Pure-Blood fast O(|F| + |E|) crease-bounded surface graph, automatic raw stock detector,
+/// concave-connected cavity decomposition (Joshi-Chang AAG), inner-loop feature extractor,
+/// and puncture-tolerant symmetry detector (`caps: []`).
+namespace d2cnc_defeature_cam.surface_graph
+
+/// Dihedral crease threshold: 8 degrees in radians.
+pub const CREASE_ANGLE_RAD: f64 = 0.13962634015954636
+
+/// Raw stock primitive kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StockKind {
+    Cylinder
+    Block
+}
+
+/// Edge dihedral classification for crease-bounded surface patching and AAG cavity search.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum EdgeCreaseKind {
+    Smooth
+    ConvexCrease
+    ConcaveCrease
+    FreeEdge
+}
+
+/// Generic topological feature class extracted from B-Rep structure.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FeatureKind {
+    InnerLoopHole
+    EdgeChamferOrFillet
+    OpenCavityOrChannel
+    AxialBore
+    TurnedOdReliefOrStep
+    OuterBlockStep
+}
+
+/// Detected geometric pattern symmetry class.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SymmetryKind {
+    Single
+    Polar
+    Mirror
+    Linear
+}
+
+/// Automatically detected tight raw stock envelope (cylinder round bar or rectangular block).
+@derive(Default, Eq, Show, std.Json)
+pub struct StockEnvelope {
+    pub kind: str = "block"
+    pub origin: Vec<f64> = []
+    pub x_dir: Vec<f64> = []
+    pub y_dir: Vec<f64> = []
+    pub z_dir: Vec<f64> = []
+    pub dia_mm: f64 = 0.0
+    pub length_mm: f64 = 0.0
+    pub z_min_mm: f64 = 0.0
+    pub z_max_mm: f64 = 0.0
+    pub radial_allowance_mm: f64 = 0.0
+    pub axial_allowance_mm: f64 = 0.0
+    pub dims_mm: Vec<f64> = []
+    pub part_dia_mm: f64 = 0.0
+    pub part_length_mm: f64 = 0.0
+    pub stock_volume_mm3: f64 = 0.0
+    pub part_volume_mm3: f64 = 0.0
+    pub initial_closure_pct: f64 = 0.0
+}
+
+/// A maximal smooth-connected logical surface patch bounded by crisp crease edges.
+@derive(Default, Eq, Show)
+pub struct LogicalPatch {
+    pub id: u32 = 0u32
+    pub faces: Vec<u32> = []
+    pub dominant_surf_kind: str = "plane"
+    pub has_nurbs: bool = false
+    pub area_proxy_mm2: f64 = 0.0
+    pub centroid: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+}
+
+/// Generic extracted removable feature candidate.
+@derive(Default, Eq, Show)
+pub struct FeatureCandidate {
+    pub id: u32 = 0u32
+    pub kind: FeatureKind = .OpenCavityOrChannel
+    pub faces: Vec<u32> = []
+    pub host_faces: Vec<u32> = []
+    pub pierces_bspline: bool = false
+    pub has_freeform_flanks: bool = false
+    pub is_coaxial_chamfer: bool = false
+    pub is_through: bool = false
+    pub is_groove: bool = false
+    pub axis_origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub axis_dir: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub entry_pt: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub approach_dir: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub centroid: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub dia_mm: f64 = 0.0
+    pub outer_dia_mm: f64 = 0.0
+    pub depth_mm: f64 = 0.0
+    pub width_mm: f64 = 0.0
+    pub min_corner_r_mm: f64 = 0.0
+    pub r_min_mm: f64 = 0.0
+    pub r_max_mm: f64 = 0.0
+    pub z_min_mm: f64 = 0.0
+    pub z_max_mm: f64 = 0.0
+    pub theta_center_deg: f64 = 0.0
+    pub theta_span_deg: f64 = 0.0
+    pub helix_angle_deg: f64 = 0.0
+    pub radial_pos_mm: f64 = 0.0
+    pub axial_pos_mm: f64 = 0.0
+    pub area_proxy_mm2: f64 = 0.0
+}
+
+/// Symmetry group of matched feature candidates (puncture-tolerant via loop-invariant signatures).
+@derive(Default, Eq, Show)
+pub struct SymmetryGroup {
+    pub id: u32 = 0u32
+    pub kind: FeatureKind = .OpenCavityOrChannel
+    pub sym_kind: SymmetryKind = .Single
+    pub canonical_idx: u32 = 0u32
+    pub member_indices: Vec<u32> = []
+    pub repeat_count: u32 = 1u32
+    pub pitch_deg: f64 = 0.0
+    pub axis_origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub axis_dir: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub total_faces: Vec<u32> = []
+    pub has_pierced_member: bool = false
+    pub has_freeform_flanks: bool = false
+}
+
+/// Complete crease-bounded surface graph, feature decomposition, and symmetry grouping.
+@derive(Eq, Show)
+pub struct SurfaceGraph {
+    pub edge_crease: Vec<EdgeCreaseKind>
+    pub edge_dihedral_rad: Vec<f64>
+    pub face_to_patch: Vec<u32>
+    pub patches: Vec<LogicalPatch>
+    pub features: Vec<FeatureCandidate>
+    pub symmetry_groups: Vec<SymmetryGroup>
+    pub face_assigned: Vec<bool>
+    pub outer_envelope_faces: Vec<bool>
+    pub smooth_edge_count: u64
+    pub convex_edge_count: u64
+    pub concave_edge_count: u64
+    pub free_edge_count: u64
+}
+
+// ---------------------------------------------------------------------------
+// Public small utilities reused by fill_engine
+// ---------------------------------------------------------------------------
+
+pub fn feature_kind_name(k: FeatureKind) -> str {
+    match k {
+        .InnerLoopHole => "inner_loop_hole",
+        .EdgeChamferOrFillet => "edge_chamfer_or_fillet",
+        .OpenCavityOrChannel => "open_cavity_or_channel",
+        .AxialBore => "axial_bore",
+        .TurnedOdReliefOrStep => "turned_od_relief_or_step",
+        .OuterBlockStep => "outer_block_step",
+    }
+}
+
+pub fn symmetry_kind_name(k: SymmetryKind) -> str {
+    match k {
+        .Single => "single",
+        .Polar => "polar",
+        .Mirror => "mirror",
+        .Linear => "linear",
+    }
+}
+
+pub fn surface_kind_name(s: d2cnc_brep_core.curves_surfs.SurfaceGeom) -> str {
+    match s {
+        .Plane { .. } => "plane",
+        .Cylinder { .. } => "cylinder",
+        .Cone { .. } => "cone",
+        .Sphere { .. } => "sphere",
+        .Torus { .. } => "torus",
+        .Extrusion { .. } => "extrusion",
+        .Revolution { .. } => "revolution",
+        .NurbsSurf { .. } => "nurbs",
+    }
+}
+
+pub fn is_freeform_surface(s: d2cnc_brep_core.curves_surfs.SurfaceGeom) -> bool {
+    match s {
+        .NurbsSurf { .. } => true,
+        .Extrusion { .. } => true,
+        .Revolution { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn push_unique_u32(mut list: Vec<u32>, val: u32) {
+    for x in list {
+        if x == val {
+            return
+        }
+    }
+    list.push(val)
+}
+
+pub fn sort_u32_asc(mut vals: Vec<u32>) -> Vec<u32> {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for x in vals { out.push(x) }
+    out
+}
+
+pub fn sort_f64_asc(mut vals: Vec<f64>) -> Vec<f64> {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for x in vals { out.push(x) }
+    out
+}
+
+pub fn point_axis_dist(
+    p: d2cnc_brep_core.geom.Pt3,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> f64 {
+    let d = p.sub_pt(axis_origin)
+    let perp = d.sub(axis_dir.scale(d.dot(axis_dir)))
+    perp.norm()
+}
+
+pub fn stock_frame_of(stock: StockEnvelope) -> d2cnc_brep_core.geom.Frame3 {
+    let o = if stock.origin.len() >= 3 {
+        d2cnc_brep_core.geom.Pt3.new(stock.origin[0], stock.origin[1], stock.origin[2])
+    } else {
+        d2cnc_brep_core.geom.Pt3.origin()
+    }
+    let x = if stock.x_dir.len() >= 3 {
+        d2cnc_brep_core.geom.Vec3.new(stock.x_dir[0], stock.x_dir[1], stock.x_dir[2])
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_x()
+    }
+    let y = if stock.y_dir.len() >= 3 {
+        d2cnc_brep_core.geom.Vec3.new(stock.y_dir[0], stock.y_dir[1], stock.y_dir[2])
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_y()
+    }
+    let z = if stock.z_dir.len() >= 3 {
+        d2cnc_brep_core.geom.Vec3.new(stock.z_dir[0], stock.z_dir[1], stock.z_dir[2])
+    } else {
+        d2cnc_brep_core.geom.Vec3.unit_z()
+    }
+    d2cnc_brep_core.geom.Frame3 { origin: o, x_dir: x, y_dir: y, z_dir: z }
+}
+
+/// Returns `(r, theta_rad_in_0_tau, z)` of world point `p` in `frame`.
+pub fn world_to_cyl(
+    frame: d2cnc_brep_core.geom.Frame3,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> (f64, f64, f64) {
+    let loc = frame.to_local_point(p)
+    let r = (loc.x * loc.x + loc.y * loc.y).sqrt()
+    let th = std.f64.rem_euclid(std.f64.atan2(loc.y, loc.x), std.f64.TAU)
+    (r, th, loc.z)
+}
+
+pub fn unwrap_angle_near(a: f64, ref_a: f64) -> f64 {
+    let out = a
+    while out - ref_a > std.f64.PI { out -= std.f64.TAU }
+    while out - ref_a < -std.f64.PI { out += std.f64.TAU }
+    out
+}
+
+pub fn canonicalize_axis_dir(d_in: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    let d = match d_in.normalize() {
+        .Ok(u) => u,
+        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let ax = d.x.abs()
+    let ay = d.y.abs()
+    let az = d.z.abs()
+    if az >= ay && az >= ax {
+        if d.z < 0.0 { d.neg() } else { d }
+    } else if ay >= ax {
+        if d.y < 0.0 { d.neg() } else { d }
+    } else {
+        if d.x < 0.0 { d.neg() } else { d }
+    }
+}
+
+pub fn fast_part_bbox(snap: d2cnc_brep_core.topo.BrepSnapshot) -> d2cnc_brep_core.geom.BBox3 {
+    let bb = d2cnc_brep_core.geom.BBox3.empty()
+    let nv = snap.vertex_count()
+    for vi in 0..nv {
+        if snap.vertex_pt3(vi) is .Some(p) {
+            if p.is_finite() {
+                bb = bb.extend_point(p)
+            }
+        }
+    }
+    // Include analytical circle/ellipse extrema and curve midpoints for tight curved envelopes.
+    let ne = snap.edge_count()
+    for ei in 0..ne {
+        let .Some(e) = snap.get_edge(ei) else { continue }
+        if e.degenerated { continue }
+        let ci = e.curve3_id.to_u64()
+        if ci >= snap.curves3.len() { continue }
+        let c3 = snap.curves3[ci]
+        match c3 {
+            .Circle { frame, radius } => {
+                for k in 0..8u64 {
+                    let th = e.t_min + (e.t_max - e.t_min) * (k.to_f64() / 8.0)
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, th) is .Ok(pt) {
+                        if pt.is_finite() { bb = bb.extend_point(pt) }
+                    }
+                }
+                let _ = frame
+                let _ = radius
+            }
+            .Ellipse { .. } => {
+                for k in 0..8u64 {
+                    let th = e.t_min + (e.t_max - e.t_min) * (k.to_f64() / 8.0)
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, th) is .Ok(pt) {
+                        if pt.is_finite() { bb = bb.extend_point(pt) }
+                    }
+                }
+            }
+            .Nurbs3 { .. } => {
+                for k in 1..4u64 {
+                    let th = e.t_min + (e.t_max - e.t_min) * (k.to_f64() / 4.0)
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, th) is .Ok(pt) {
+                        if pt.is_finite() { bb = bb.extend_point(pt) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bb
+}
+
+/// Fast O(|EU of face|) sample points (vertices + midpoints of curved edges) for a single face.
+pub fn fast_face_sample_points(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let .Some(f) = snap.get_face(face_idx.to_u64()) else { return pts }
+    let l0 = f.loop_start.to_u64()
+    let lc = f.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        if li >= snap.loops.len() { break }
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            if u0 + k >= snap.edge_uses.len() { break }
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(e) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if e.degenerated { continue }
+            if snap.vertex_pt3(e.v_start.to_u64()) is .Some(ps) {
+                pts.push(ps)
+            }
+            let ci = e.curve3_id.to_u64()
+            if ci < snap.curves3.len() {
+                let c3 = snap.curves3[ci]
+                match c3 {
+                    .Line { .. } => {}
+                    .Circle { .. } => {
+                        let ns: u64 = if e.closed { 12u64 } else { 6u64 }
+                        for s in 1..ns {
+                            let t = e.t_min + (e.t_max - e.t_min) * (s.to_f64() / ns.to_f64())
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(pt) {
+                                pts.push(pt)
+                            }
+                        }
+                    }
+                    .Ellipse { .. } => {
+                        let ns: u64 = if e.closed { 12u64 } else { 6u64 }
+                        for s in 1..ns {
+                            let t = e.t_min + (e.t_max - e.t_min) * (s.to_f64() / ns.to_f64())
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(pt) {
+                                pts.push(pt)
+                            }
+                        }
+                    }
+                    .Nurbs3 { .. } => {
+                        let ns: u64 = 8u64
+                        for s in 1..ns {
+                            let t = e.t_min + (e.t_max - e.t_min) * (s.to_f64() / ns.to_f64())
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(pt) {
+                                pts.push(pt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pts
+}
+
+/// Fast O(|edges of face|) approximate surface area proxy in mm^2.
+pub fn fast_face_area_proxy(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+) -> f64 {
+    let .Some(f) = snap.get_face(face_idx.to_u64()) else { return 0.0 }
+    let surf = snap.surfaces[f.surf_id.to_u64()]
+    let pts = fast_face_sample_points(snap, face_idx)
+    if pts.is_empty() { return 0.0 }
+    let bb = d2cnc_brep_core.geom.BBox3.empty()
+    for p in pts { bb = bb.extend_point(p) }
+    let ext = bb.extents()
+    match surf {
+        .Cylinder { frame, radius } => {
+            let z_lo = std.f64.INFINITY
+            let z_hi = std.f64.NEG_INFINITY
+            let th_min = std.f64.INFINITY
+            let th_max = std.f64.NEG_INFINITY
+            let has_ref = false
+            let th_ref = 0.0
+            let full_loop = false
+            let l0 = f.loop_start.to_u64()
+            let lc = f.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    if snap.get_edge(eu.edge_id.to_u64()) is .Some(e) {
+                        if e.closed && (e.t_max - e.t_min).abs() > 6.0 {
+                            full_loop = true
+                        }
+                    }
+                }
+            }
+            for p in pts {
+                let (_, th, z) = world_to_cyl(frame, p)
+                if z < z_lo { z_lo = z }
+                if z > z_hi { z_hi = z }
+                if !has_ref {
+                    th_ref = th
+                    has_ref = true
+                    th_min = th
+                    th_max = th
+                } else {
+                    let tu = unwrap_angle_near(th, th_ref)
+                    if tu < th_min { th_min = tu }
+                    if tu > th_max { th_max = tu }
+                }
+            }
+            let z_span = if z_hi > z_lo { z_hi - z_lo } else { 0.0 }
+            let ang_span = if full_loop {
+                std.f64.TAU
+            } else {
+                std.f64.clamp(th_max - th_min, 0.05, std.f64.TAU)
+            }
+            radius * ang_span * z_span
+        }
+        .Cone { frame, semi_angle_rad, ref_radius } => {
+            let z_lo = std.f64.INFINITY
+            let z_hi = std.f64.NEG_INFINITY
+            let full_loop = false
+            let l0 = f.loop_start.to_u64()
+            let lc = f.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    if snap.get_edge(eu.edge_id.to_u64()) is .Some(e) {
+                        if e.closed && (e.t_max - e.t_min).abs() > 6.0 {
+                            full_loop = true
+                        }
+                    }
+                }
+            }
+            for p in pts {
+                let loc = frame.to_local_point(p)
+                if loc.z < z_lo { z_lo = loc.z }
+                if loc.z > z_hi { z_hi = loc.z }
+            }
+            let dz = if z_hi > z_lo { z_hi - z_lo } else { 0.0 }
+            let r_avg = std.f64.max(0.1, ref_radius + 0.5 * (z_lo + z_hi) * semi_angle_rad.tan())
+            let ca = semi_angle_rad.cos().abs()
+            let slant = if ca > 0.05 { dz / ca } else { dz }
+            let ang = if full_loop { std.f64.TAU } else { 1.0 }
+            r_avg * ang * slant
+        }
+        _ => {
+            // Projected largest pair of bbox extents * 0.65 as fast proxy.
+            let a_xy = ext.x * ext.y
+            let a_xz = ext.x * ext.z
+            let a_yz = ext.y * ext.z
+            let mx = std.f64.max(a_xy, std.f64.max(a_xz, a_yz))
+            if mx > 0.0 { 0.65 * mx } else { 0.0 }
+        }
+    }
+}
+
+pub fn is_same_canonical_surface(
+    s1: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    f1_fwd: bool,
+    s2: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    f2_fwd: bool,
+    lin_tol: f64,
+    ang_tol: f64,
+) -> bool {
+    let cos_tol = ang_tol.cos()
+    match (s1, s2) {
+        (.Plane { frame: fr1 }, .Plane { frame: fr2 }) => {
+            let n1 = if f1_fwd { fr1.z_dir } else { fr1.z_dir.neg() }
+            let n2 = if f2_fwd { fr2.z_dir } else { fr2.z_dir.neg() }
+            if n1.dot(n2) < cos_tol { return false }
+            fr2.origin.sub_pt(fr1.origin).dot(n1).abs() <= lin_tol
+        }
+        (.Cylinder { frame: fr1, radius: r1 }, .Cylinder { frame: fr2, radius: r2 }) => {
+            if f1_fwd != f2_fwd { return false }
+            if (r1 - r2).abs() > lin_tol { return false }
+            if fr1.z_dir.dot(fr2.z_dir).abs() < cos_tol { return false }
+            point_axis_dist(fr2.origin, fr1.origin, fr1.z_dir) <= lin_tol
+        }
+        (
+            .Cone { frame: fr1, semi_angle_rad: a1, ref_radius: r1 },
+            .Cone { frame: fr2, semi_angle_rad: a2, ref_radius: r2 },
+        ) => {
+            if f1_fwd != f2_fwd { return false }
+            let dot_a = fr1.z_dir.dot(fr2.z_dir)
+            if dot_a.abs() < cos_tol { return false }
+            if point_axis_dist(fr2.origin, fr1.origin, fr1.z_dir) > lin_tol { return false }
+            let z_rel = fr2.origin.sub_pt(fr1.origin).dot(fr1.z_dir)
+            let r_at_fr2 = r1 + z_rel * a1.tan()
+            if dot_a > 0.0 {
+                (a1 - a2).abs() <= ang_tol && (r_at_fr2 - r2).abs() <= lin_tol
+            } else {
+                (a1 + a2).abs() <= ang_tol && (r_at_fr2 - r2).abs() <= lin_tol
+            }
+        }
+        (.Sphere { frame: fr1, radius: r1 }, .Sphere { frame: fr2, radius: r2 }) => {
+            if f1_fwd != f2_fwd { return false }
+            fr1.origin.distance(fr2.origin) <= lin_tol && (r1 - r2).abs() <= lin_tol
+        }
+        (
+            .Torus { frame: fr1, major_r: mr1, minor_r: nr1 },
+            .Torus { frame: fr2, major_r: mr2, minor_r: nr2 },
+        ) => {
+            if f1_fwd != f2_fwd { return false }
+            if fr1.z_dir.dot(fr2.z_dir).abs() < cos_tol { return false }
+            if fr1.origin.distance(fr2.origin) > lin_tol { return false }
+            (mr1 - mr2).abs() <= lin_tol && (nr1 - nr2).abs() <= lin_tol
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a surface is coaxial with `(axis_origin, axis_dir)` within `(ang_tol_rad, lin_tol_mm)`.
+pub fn surface_is_coaxial(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    ang_tol_rad: f64,
+    lin_tol_mm: f64,
+) -> bool {
+    let cos_tol = ang_tol_rad.cos()
+    match surf {
+        .Cylinder { frame, .. } => {
+            frame.z_dir.dot(axis_dir).abs() >= cos_tol && point_axis_dist(frame.origin, axis_origin, axis_dir) <= lin_tol_mm
+        }
+        .Cone { frame, .. } => {
+            frame.z_dir.dot(axis_dir).abs() >= cos_tol && point_axis_dist(frame.origin, axis_origin, axis_dir) <= lin_tol_mm
+        }
+        .Torus { frame, .. } => {
+            frame.z_dir.dot(axis_dir).abs() >= cos_tol && point_axis_dist(frame.origin, axis_origin, axis_dir) <= lin_tol_mm
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Raw Stock Detector
+// ---------------------------------------------------------------------------
+
+priv struct AxisCluster {
+    origin: d2cnc_brep_core.geom.Pt3
+    dir: d2cnc_brep_core.geom.Vec3
+    total_area: f64
+    dominant_area: f64
+    face_count: u32
+}
+
+/// Automatically detects whether a part's optimal raw stock is a Cylinder (round bar) or
+/// rectangular Block, computing its exact tight frame, dimensions, and initial closure %.
+/// Computes exact net solid planar area of a `.Plane` face projected onto `(x_v, y_v)`
+/// (outer loop positive minus inner hole loops), returning `(ok, z_mid, normal_dot_z, net_area)`.
+priv fn planar_face_net_area_on_z(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    fi: u64,
+    x_v: d2cnc_brep_core.geom.Vec3,
+    y_v: d2cnc_brep_core.geom.Vec3,
+    z_v: d2cnc_brep_core.geom.Vec3,
+) -> (bool, f64, f64, f64) {
+    let .Some(f) = snap.get_face(fi) else { return (false, 0.0, 0.0, 0.0) }
+    let surf = snap.surfaces[f.surf_id.to_u64()]
+    let pf = match surf {
+        .Plane { frame } => frame,
+        _ => { return (false, 0.0, 0.0, 0.0) },
+    }
+    let n = if f.forward { pf.z_dir } else { pf.z_dir.neg() }
+    let nz = n.dot(z_v)
+    if nz.abs() < 0.95 { return (false, 0.0, 0.0, 0.0) }
+    let z_sum = 0.0
+    let z_cnt: u64 = 0u64
+    let net_a = 0.0
+    let l0 = f.loop_start.to_u64()
+    let lc = f.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        if li >= snap.loops.len() { break }
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        let pts_u: Vec<f64> = []
+        let pts_v: Vec<f64> = []
+        for k in 0..uc {
+            if u0 + k >= snap.edge_uses.len() { break }
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(er) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if er.degenerated { continue }
+            let cid = er.curve3_id.to_u64()
+            if cid >= snap.curves3.len() { continue }
+            let c3 = snap.curves3[cid]
+            let n_s: u64 = match c3 { .Line { .. } => 1u64, _ => 8u64 }
+            let ta = if eu.forward { er.t_min } else { er.t_max }
+            let tb = if eu.forward { er.t_max } else { er.t_min }
+            for si in 0..n_s {
+                let t = ta + (tb - ta) * (si.to_f64() / n_s.to_f64())
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p3) {
+                    let pv = d2cnc_brep_core.geom.Vec3 { x: p3.x, y: p3.y, z: p3.z }
+                    pts_u.push(pv.dot(x_v))
+                    pts_v.push(pv.dot(y_v))
+                    z_sum += pv.dot(z_v)
+                    z_cnt += 1u64
+                }
+            }
+        }
+        if pts_u.len() >= 3u64 {
+            let s2 = 0.0
+            let np = pts_u.len()
+            for pi in 0..np {
+                let pj = (pi + 1u64) % np
+                s2 += pts_u[pi] * pts_v[pj] - pts_u[pj] * pts_v[pi]
+            }
+            let la = (0.5 * s2).abs()
+            if lp.is_outer { net_a += la } else { net_a -= la }
+        }
+    }
+    if z_cnt == 0u64 { return (false, 0.0, 0.0, 0.0) }
+    (true, z_sum / z_cnt.to_f64(), nz, std.f64.max(0.0, net_a))
+}
+
+priv fn axis_origin_coord(
+    b_xdir: [f64],
+    b_ydir: [f64],
+    b_zdir: [f64],
+    axis_idx: u64,
+    bb_min_c: f64,
+    bb_max_c: f64,
+    rad_allow: f64,
+    ax_allow: f64,
+) -> f64 {
+    let bx = b_xdir[axis_idx]
+    let by = b_ydir[axis_idx]
+    let bz = b_zdir[axis_idx]
+    if bz.abs() > 0.5 {
+        if bz < 0.0 { bb_max_c + ax_allow } else { bb_min_c - ax_allow }
+    } else if by.abs() > 0.5 {
+        if by < 0.0 { bb_max_c + rad_allow } else { bb_min_c - rad_allow }
+    } else {
+        if bx < 0.0 { bb_max_c + rad_allow } else { bb_min_c - rad_allow }
+    }
+}
+
+pub fn detect_stock_envelope(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    radial_allowance_mm: f64,
+    axial_allowance_mm: f64,
+    known_part_volume_mm3: f64,
+) -> Result<StockEnvelope, d2cnc_brep_core.error.CadError> {
+    let snap = brep.snap
+    let nf = snap.face_count()
+    if nf == 0 {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    let rad_allow = if radial_allowance_mm > 0.0 && radial_allowance_mm.is_finite() { radial_allowance_mm } else { 0.0 }
+    let ax_allow = if axial_allowance_mm > 0.0 && axial_allowance_mm.is_finite() { axial_allowance_mm } else { 0.0 }
+
+    let bb = fast_part_bbox(snap)
+    let ext = bb.extents()
+    let diag = bb.diagonal()
+    let center = bb.center()
+    let axis_dist_tol = std.f64.clamp(0.002 * diag, 0.25, 1.5)
+    let cos_axis_tol = (2.5 * std.f64.PI / 180.0).cos()
+
+    let clusters: Vec<AxisCluster> = []
+    let total_curved_area: f64 = 0.0
+    let total_area_proxy: f64 = 0.0
+
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else { continue }
+        let s = snap.surfaces[f.surf_id.to_u64()]
+        let ap = fast_face_area_proxy(snap, fi.to_u32())
+        total_area_proxy += ap
+        let ax_opt: Option<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)> = match s {
+            .Cylinder { frame, .. } => .Some((frame.origin, canonicalize_axis_dir(frame.z_dir))),
+            .Cone { frame, .. } => .Some((frame.origin, canonicalize_axis_dir(frame.z_dir))),
+            .Torus { frame, .. } => .Some((frame.origin, canonicalize_axis_dir(frame.z_dir))),
+            _ => .None,
+        }
+        let .Some((orig, dir)) = ax_opt else { continue }
+        total_curved_area += ap
+        let matched = false
+        for ci in 0..clusters.len() {
+            let dot_a = clusters[ci].dir.dot(dir).abs()
+            if dot_a >= cos_axis_tol && point_axis_dist(orig, clusters[ci].origin, clusters[ci].dir) <= axis_dist_tol {
+                clusters[ci].total_area += ap
+                clusters[ci].face_count += 1u32
+                if ap > clusters[ci].dominant_area {
+                    clusters[ci].dominant_area = ap
+                    clusters[ci].origin = orig
+                    clusters[ci].dir = dir
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            clusters.push(AxisCluster { origin: orig, dir, total_area: ap, dominant_area: ap, face_count: 1u32 })
+        }
+    }
+
+    // Pick dominant rotational axis cluster by total coaxial area.
+    let best_ci: Option<u64> = .None
+    let best_score: f64 = -1.0
+    for ci in 0..clusters.len() {
+        let sc = clusters[ci].total_area
+        if sc > best_score {
+            best_score = sc
+            best_ci = .Some(ci)
+        }
+    }
+
+    let part_vol = if known_part_volume_mm3 > 0.0 {
+        known_part_volume_mm3
+    } else {
+        let mp = d2cnc_brep_core.measure.compute_mass_properties_snap(snap, 1e-4)?
+        mp.volume_mm3.abs()
+    }
+
+    let v_aabb = ext.x * ext.y * ext.z
+
+    let use_cyl = false
+    let cyl_frame = d2cnc_brep_core.geom.Frame3.world()
+    let cyl_r_max: f64 = 0.0
+    let cyl_z_lo: f64 = 0.0
+    let cyl_z_hi: f64 = 0.0
+
+    if best_ci is .Some(ci) {
+        let cl = clusters[ci]
+        let z_dir = canonicalize_axis_dir(cl.dir)
+        let fr0 = match d2cnc_brep_core.geom.Frame3.from_origin_z(cl.origin, z_dir) {
+            .Ok(f) => f,
+            .Err(_) => d2cnc_brep_core.geom.Frame3.world(),
+        }
+        // Project all vertices & curved edge samples into fr0 to find tight cylinder envelope.
+        let r_max: f64 = 0.0
+        let z_lo = std.f64.INFINITY
+        let z_hi = std.f64.NEG_INFINITY
+        let lx_lo = std.f64.INFINITY
+        let lx_hi = std.f64.NEG_INFINITY
+        let ly_lo = std.f64.INFINITY
+        let ly_hi = std.f64.NEG_INFINITY
+
+        let nv = snap.vertex_count()
+        for vi in 0..nv {
+            if snap.vertex_pt3(vi) is .Some(p) {
+                let loc = fr0.to_local_point(p)
+                let r = (loc.x * loc.x + loc.y * loc.y).sqrt()
+                if r > r_max { r_max = r }
+                if loc.z < z_lo { z_lo = loc.z }
+                if loc.z > z_hi { z_hi = loc.z }
+                if loc.x < lx_lo { lx_lo = loc.x }
+                if loc.x > lx_hi { lx_hi = loc.x }
+                if loc.y < ly_lo { ly_lo = loc.y }
+                if loc.y > ly_hi { ly_hi = loc.y }
+            }
+        }
+        let ne = snap.edge_count()
+        for ei in 0..ne {
+            let .Some(e) = snap.get_edge(ei) else { continue }
+            if e.degenerated { continue }
+            let cid = e.curve3_id.to_u64()
+            if cid >= snap.curves3.len() { continue }
+            let c3 = snap.curves3[cid]
+            let n_s: u64 = match c3 {
+                .Circle { .. } => 12u64,
+                .Ellipse { .. } => 12u64,
+                .Nurbs3 { .. } => 4u64,
+                .Line { .. } => 0u64,
+            }
+            for s in 0..n_s {
+                let t = e.t_min + (e.t_max - e.t_min) * (s.to_f64() / n_s.to_f64())
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p) {
+                    let loc = fr0.to_local_point(p)
+                    let r = (loc.x * loc.x + loc.y * loc.y).sqrt()
+                    if r > r_max { r_max = r }
+                    if loc.z < z_lo { z_lo = loc.z }
+                    if loc.z > z_hi { z_hi = loc.z }
+                    if loc.x < lx_lo { lx_lo = loc.x }
+                    if loc.x > lx_hi { lx_hi = loc.x }
+                    if loc.y < ly_lo { ly_lo = loc.y }
+                    if loc.y > ly_hi { ly_hi = loc.y }
+                }
+            }
+        }
+
+        // Check angular coverage of outer vertices AND curved edge samples across 36 x 10-degree bins and 4 quadrants.
+        let bins: Vec<bool> = Vec.with_capacity(36)
+        for _ in 0..36u64 { bins.push(false) }
+        let quads: Vec<bool> = [false, false, false, false]
+        let r_outer_thresh = 0.65 * r_max
+        for vi in 0..nv {
+            if snap.vertex_pt3(vi) is .Some(p) {
+                let (r, th, _) = world_to_cyl(fr0, p)
+                if r >= r_outer_thresh && r_max > 0.1 {
+                    let bi = ((th / std.f64.TAU) * 36.0).floor().to_u64()
+                    let bi_c = if bi >= 36 { 35u64 } else { bi }
+                    bins[bi_c] = true
+                    let qi = ((th / std.f64.TAU) * 4.0).floor().to_u64()
+                    let qi_c = if qi >= 4 { 3u64 } else { qi }
+                    quads[qi_c] = true
+                }
+            }
+        }
+        for ei in 0..ne {
+            let .Some(e) = snap.get_edge(ei) else { continue }
+            if e.degenerated { continue }
+            let cid = e.curve3_id.to_u64()
+            if cid >= snap.curves3.len() { continue }
+            let c3 = snap.curves3[cid]
+            let n_s: u64 = match c3 {
+                .Circle { .. } => 12u64,
+                .Ellipse { .. } => 12u64,
+                .Nurbs3 { .. } => 4u64,
+                .Line { .. } => 0u64,
+            }
+            for s in 0..n_s {
+                let t = e.t_min + (e.t_max - e.t_min) * (s.to_f64() / n_s.to_f64())
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p) {
+                    let (r, th, _) = world_to_cyl(fr0, p)
+                    if r >= r_outer_thresh && r_max > 0.1 {
+                        let bi = ((th / std.f64.TAU) * 36.0).floor().to_u64()
+                        let bi_c = if bi >= 36 { 35u64 } else { bi }
+                        bins[bi_c] = true
+                        let qi = ((th / std.f64.TAU) * 4.0).floor().to_u64()
+                        let qi_c = if qi >= 4 { 3u64 } else { qi }
+                        quads[qi_c] = true
+                    }
+                }
+            }
+        }
+        let bin_hits: u64 = 0
+        for b in bins { if b { bin_hits += 1 } }
+        let quad_hits: u64 = 0
+        for q in quads { if q { quad_hits += 1 } }
+
+        // Check coaxial area share and circular vs rectangular envelope volume.
+        let dz = if z_hi > z_lo { z_hi - z_lo } else { 0.0 }
+        let v_cyl = std.f64.PI * r_max * r_max * dz
+        let v_oriented_box = (lx_hi - lx_lo) * (ly_hi - ly_lo) * dz
+        let ref_box_vol = if v_oriented_box > 1e-6 { v_oriented_box } else { v_aabb }
+        let cyl_ratio = if ref_box_vol > 1e-6 { v_cyl / ref_box_vol } else { 2.0 }
+
+        // Check whether outer cylinder faces actually exist near r_max (to avoid misclassifying a
+        // square plate with a single center hole as a cylinder!).
+        let coax_area_frac = if total_area_proxy > 1e-6 { cl.total_area / total_area_proxy } else { 0.0 }
+        let curved_share = if total_curved_area > 1e-6 { cl.total_area / total_curved_area } else { 0.0 }
+        let axis_centered = ((lx_lo + lx_hi) * 0.5).abs() <= 0.12 * r_max
+            && ((ly_lo + ly_hi) * 0.5).abs() <= 0.12 * r_max
+
+        if r_max > 0.1
+            && dz > 0.1
+            && quad_hits == 4
+            && bin_hits >= 10
+            && cyl_ratio < 0.98
+            && axis_centered
+            && (cl.face_count >= 4u32 || coax_area_frac >= 0.15 || curved_share >= 0.5)
+        {
+            use_cyl = true
+            let origin_bot = fr0.origin.add_vec(fr0.z_dir.scale(z_lo - ax_allow))
+            cyl_frame = d2cnc_brep_core.geom.Frame3 {
+                origin: origin_bot,
+                x_dir: fr0.x_dir,
+                y_dir: fr0.y_dir,
+                z_dir: fr0.z_dir,
+            }
+            cyl_r_max = r_max
+            cyl_z_lo = z_lo
+            cyl_z_hi = z_hi
+        }
+    }
+
+    if use_cyl {
+        let part_dia = 2.0 * cyl_r_max
+        let part_len = cyl_z_hi - cyl_z_lo
+        let stock_dia = part_dia + 2.0 * rad_allow
+        let stock_len = part_len + 2.0 * ax_allow
+        let stock_vol = std.f64.PI * (0.5 * stock_dia) * (0.5 * stock_dia) * stock_len
+        let closure = if stock_vol > 1e-9 { 100.0 * part_vol / stock_vol } else { 0.0 }
+        return .Ok(StockEnvelope {
+            kind: "cylinder",
+            origin: [cyl_frame.origin.x, cyl_frame.origin.y, cyl_frame.origin.z],
+            x_dir: [cyl_frame.x_dir.x, cyl_frame.x_dir.y, cyl_frame.x_dir.z],
+            y_dir: [cyl_frame.y_dir.x, cyl_frame.y_dir.y, cyl_frame.y_dir.z],
+            z_dir: [cyl_frame.z_dir.x, cyl_frame.z_dir.y, cyl_frame.z_dir.z],
+            dia_mm: stock_dia,
+            length_mm: stock_len,
+            z_min_mm: ax_allow,
+            z_max_mm: ax_allow + part_len,
+            radial_allowance_mm: rad_allow,
+            axial_allowance_mm: ax_allow,
+            dims_mm: [stock_dia, stock_dia, stock_len],
+            part_dia_mm: part_dia,
+            part_length_mm: part_len,
+            stock_volume_mm3: stock_vol,
+            part_volume_mm3: part_vol,
+            initial_closure_pct: closure,
+        })
+    }
+
+    // Rectangular Block stock: lay flat plates/spacers/brackets horizontally on the CNC vise/table
+    // whenever the thinnest axis is X or Y and `min_dim <= 0.65 * mid_dim` (right-handed cyclic axis
+    // permutation preserving exact `det = +1` and exact tight AABB + allowances).
+    let d_x = ext.x
+    let d_y = ext.y
+    let d_z = ext.z
+    let min_ax: u32 = 2u32
+    let min_dim = d_z
+    let mid_dim = std.f64.min(d_x, d_y)
+    if d_x <= d_y && d_x <= d_z {
+        min_ax = 0u32
+        min_dim = d_x
+        mid_dim = std.f64.min(d_y, d_z)
+    } else if d_y <= d_x && d_y <= d_z {
+        min_ax = 1u32
+        min_dim = d_y
+        mid_dim = std.f64.min(d_x, d_z)
+    }
+    let b_xdir: Vec<f64> = [1.0, 0.0, 0.0]
+    let b_ydir: Vec<f64> = [0.0, 1.0, 0.0]
+    let b_zdir: Vec<f64> = [0.0, 0.0, 1.0]
+    let p_dx = d_x
+    let p_dy = d_y
+    let p_dz = d_z
+    let ox = bb.min.x - rad_allow
+    let oy = bb.min.y - rad_allow
+    let oz = bb.min.z - ax_allow
+    if min_ax == 0u32 && mid_dim > 1e-6 && min_dim <= 0.65 * mid_dim {
+        // Rotate so +X becomes +Z (Y x Z = X, det = +1).
+        b_xdir = [0.0, 1.0, 0.0]
+        b_ydir = [0.0, 0.0, 1.0]
+        b_zdir = [1.0, 0.0, 0.0]
+        p_dx = d_y
+        p_dy = d_z
+        p_dz = d_x
+        ox = bb.min.x - ax_allow
+        oy = bb.min.y - rad_allow
+        oz = bb.min.z - rad_allow
+    } else if min_ax == 1u32 && mid_dim > 1e-6 && min_dim <= 0.65 * mid_dim {
+        // Rotate so +Y becomes +Z (Z x X = Y, det = +1).
+        b_xdir = [0.0, 0.0, 1.0]
+        b_ydir = [1.0, 0.0, 0.0]
+        b_zdir = [0.0, 1.0, 0.0]
+        p_dx = d_z
+        p_dy = d_x
+        p_dz = d_y
+        ox = bb.min.x - rad_allow
+        oy = bb.min.y - ax_allow
+        oz = bb.min.z - rad_allow
+    }
+    // Right-handed +Z open-face selection (det = +1): compare exact net planar solid area on
+    // the z_min vs z_max extremes. If z_max holds a strictly larger flat base (meaning the main
+    // cavities/openings face -z_dir), flip (x_dir, -y_dir, -z_dir) so the flat base sits on -Z
+    // and open pockets face +Z UP toward the spindle!
+    let x_v = d2cnc_brep_core.geom.Vec3 { x: b_xdir[0], y: b_xdir[1], z: b_xdir[2] }
+    let y_v = d2cnc_brep_core.geom.Vec3 { x: b_ydir[0], y: b_ydir[1], z: b_ydir[2] }
+    let z_v = d2cnc_brep_core.geom.Vec3 { x: b_zdir[0], y: b_zdir[1], z: b_zdir[2] }
+    let bb_min_v = d2cnc_brep_core.geom.Vec3 { x: bb.min.x, y: bb.min.y, z: bb.min.z }
+    let bb_max_v = d2cnc_brep_core.geom.Vec3 { x: bb.max.x, y: bb.max.y, z: bb.max.z }
+    let z_lo_p = std.f64.min(bb_min_v.dot(z_v), bb_max_v.dot(z_v))
+    let z_hi_p = std.f64.max(bb_min_v.dot(z_v), bb_max_v.dot(z_v))
+    let z_tol_f = std.f64.max(0.5, 0.02 * p_dz)
+    let area_zmin = 0.0
+    let area_zmax = 0.0
+    for fi_o in 0..snap.faces.len() {
+        let (ok_p, z_f, nz_f, net_a) = planar_face_net_area_on_z(snap, fi_o, x_v, y_v, z_v)
+        if !ok_p || net_a <= 1e-4 { continue }
+        if nz_f <= -0.95 && (z_f - z_lo_p).abs() <= z_tol_f {
+            area_zmin += net_a
+        } else if nz_f >= 0.95 && (z_f - z_hi_p).abs() <= z_tol_f {
+            area_zmax += net_a
+        }
+    }
+    if area_zmax > 1.0 && area_zmax > area_zmin * 1.15 {
+        b_ydir = [-b_ydir[0], -b_ydir[1], -b_ydir[2]]
+        b_zdir = [-b_zdir[0], -b_zdir[1], -b_zdir[2]]
+        ox = axis_origin_coord(b_xdir.view_of(), b_ydir.view_of(), b_zdir.view_of(), 0u64, bb.min.x, bb.max.x, rad_allow, ax_allow)
+        oy = axis_origin_coord(b_xdir.view_of(), b_ydir.view_of(), b_zdir.view_of(), 1u64, bb.min.y, bb.max.y, rad_allow, ax_allow)
+        oz = axis_origin_coord(b_xdir.view_of(), b_ydir.view_of(), b_zdir.view_of(), 2u64, bb.min.z, bb.max.z, rad_allow, ax_allow)
+    }
+    let sx = p_dx + 2.0 * rad_allow
+    let sy = p_dy + 2.0 * rad_allow
+    let sz = p_dz + 2.0 * ax_allow
+    let stock_vol = sx * sy * sz
+    let closure = if stock_vol > 1e-9 { 100.0 * part_vol / stock_vol } else { 0.0 }
+    let _ = center
+    .Ok(StockEnvelope {
+        kind: "block",
+        origin: [ox, oy, oz],
+        x_dir: b_xdir,
+        y_dir: b_ydir,
+        z_dir: b_zdir,
+        dia_mm: 0.0,
+        length_mm: sz,
+        z_min_mm: ax_allow,
+        z_max_mm: ax_allow + p_dz,
+        radial_allowance_mm: rad_allow,
+        axial_allowance_mm: ax_allow,
+        dims_mm: [sx, sy, sz],
+        part_dia_mm: 0.0,
+        part_length_mm: p_dz,
+        stock_volume_mm3: stock_vol,
+        part_volume_mm3: part_vol,
+        initial_closure_pct: closure,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Fast O(|E|) Midpoint Dihedral Classification
+// ---------------------------------------------------------------------------
+
+priv fn fast_uv_for_eu_mid(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    eu: d2cnc_brep_core.topo.EdgeUseEntry,
+    edge: d2cnc_brep_core.topo.EdgeRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    p3_mid: d2cnc_brep_core.geom.Pt3,
+) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
+    if eu.has_pcurve {
+        let pci = eu.pcurve_id.to_u64()
+        if pci < snap.curves2.len() {
+            let t2_mid = 0.5 * (eu.p_t_min + eu.p_t_max)
+            if d2cnc_brep_core.curves_surfs.eval_curve2_point(snap.curves2[pci], t2_mid) is .Ok(uv) {
+                return .Ok(uv)
+            }
+        }
+    }
+    d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), p3_mid)
+}
+
+priv fn fast_surface_normal(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    eu: d2cnc_brep_core.topo.EdgeUseEntry,
+    edge: d2cnc_brep_core.topo.EdgeRow,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    p3_mid: d2cnc_brep_core.geom.Pt3,
+) -> Option<d2cnc_brep_core.geom.Vec3> {
+    let n_sign = if face.forward { 1.0 } else { -1.0 }
+    match surf {
+        .Plane { frame } => {
+            .Some(frame.z_dir.scale(n_sign))
+        }
+        .Cylinder { frame, .. } => {
+            let d = p3_mid.sub_pt(frame.origin)
+            let rad = d.sub(frame.z_dir.scale(d.dot(frame.z_dir)))
+            match rad.normalize() {
+                .Ok(u) => .Some(u.scale(n_sign)),
+                .Err(_) => .None,
+            }
+        }
+        .Sphere { frame, .. } => {
+            match p3_mid.sub_pt(frame.origin).normalize() {
+                .Ok(u) => .Some(u.scale(n_sign)),
+                .Err(_) => .None,
+            }
+        }
+        _ => {
+            let uv = match fast_uv_for_eu_mid(snap, eu, edge, surf, p3_mid) {
+                .Ok(u) => u,
+                .Err(_) => { return .None },
+            }
+            match d2cnc_brep_core.eval.face_normal_at(snap, eu.face_id, uv.x, uv.y) {
+                .Ok(n) => .Some(n),
+                .Err(_) => .None,
+            }
+        }
+    }
+}
+
+priv fn classify_edges_fast(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+) -> (Vec<EdgeCreaseKind>, Vec<f64>, u64, u64, u64, u64) {
+    let ne = snap.edge_count()
+    let kinds: Vec<EdgeCreaseKind> = Vec.with_capacity(ne)
+    let angles: Vec<f64> = Vec.with_capacity(ne)
+    let n_smooth: u64 = 0
+    let n_convex: u64 = 0
+    let n_concave: u64 = 0
+    let n_free: u64 = 0
+
+    for ei in 0..ne {
+        let .Some(edge) = snap.get_edge(ei) else {
+            kinds.push(.FreeEdge)
+            angles.push(0.0)
+            n_free += 1
+            continue
+        }
+        if edge.degenerated {
+            kinds.push(.Smooth)
+            angles.push(0.0)
+            n_smooth += 1
+            continue
+        }
+        let s_off = adj.edge_use_offsets[ei].to_u64()
+        let e_off = adj.edge_use_offsets[ei + 1].to_u64()
+        if e_off - s_off < 2 {
+            kinds.push(.FreeEdge)
+            angles.push(0.0)
+            n_free += 1
+            continue
+        }
+        let eu1 = snap.edge_uses[adj.edge_use_ids[s_off].to_u64()]
+        let eu2 = snap.edge_uses[adj.edge_use_ids[s_off + 1].to_u64()]
+        let .Some(f1) = snap.get_face(eu1.face_id.to_u64()) else {
+            kinds.push(.FreeEdge)
+            angles.push(0.0)
+            n_free += 1
+            continue
+        }
+        let .Some(f2) = snap.get_face(eu2.face_id.to_u64()) else {
+            kinds.push(.FreeEdge)
+            angles.push(0.0)
+            n_free += 1
+            continue
+        }
+        let s1 = snap.surfaces[f1.surf_id.to_u64()]
+        let s2 = snap.surfaces[f2.surf_id.to_u64()]
+
+        // Fast exact check: same canonical surface -> smooth seam.
+        if eu1.face_id == eu2.face_id || is_same_canonical_surface(s1, f1.forward, s2, f2.forward, 1e-4, 0.04) {
+            kinds.push(.Smooth)
+            angles.push(0.0)
+            n_smooth += 1
+            continue
+        }
+
+        let t_mid = 0.5 * (edge.t_min + edge.t_max)
+        let c3 = snap.curves3[edge.curve3_id.to_u64()]
+        let cd = match d2cnc_brep_core.eval.eval_curve3_d2(c3, t_mid) {
+            .Ok(d) => move d,
+            .Err(_) => {
+                kinds.push(.Smooth)
+                angles.push(0.0)
+                n_smooth += 1
+                continue
+            }
+        }
+        let eff_f1 = d2cnc_brep_core.topo.Orientation.compose(
+            d2cnc_brep_core.topo.Orientation.from_bool(f1.forward),
+            d2cnc_brep_core.topo.Orientation.from_bool(eu1.forward),
+        )
+        let sign_t = if eff_f1.is_forward() { 1.0 } else { -1.0 }
+        let t_hat = match cd.d1.scale(sign_t).normalize() {
+            .Ok(u) => u,
+            .Err(_) => {
+                kinds.push(.Smooth)
+                angles.push(0.0)
+                n_smooth += 1
+                continue
+            }
+        }
+        let .Some(n1) = fast_surface_normal(snap, eu1, edge, f1, s1, cd.point) else {
+            kinds.push(.Smooth)
+            angles.push(0.0)
+            n_smooth += 1
+            continue
+        }
+        let .Some(n2) = fast_surface_normal(snap, eu2, edge, f2, s2, cd.point) else {
+            kinds.push(.Smooth)
+            angles.push(0.0)
+            n_smooth += 1
+            continue
+        }
+        let cross = n1.cross(n2)
+        let dot_n = n1.dot(n2)
+        let angle = std.f64.atan2(cross.norm(), dot_n)
+        angles.push(angle)
+        if angle <= CREASE_ANGLE_RAD && dot_n > 0.0 {
+            kinds.push(.Smooth)
+            n_smooth += 1
+        } else if cross.dot(t_hat) > 0.0 {
+            kinds.push(.ConvexCrease)
+            n_convex += 1
+        } else {
+            kinds.push(.ConcaveCrease)
+            n_concave += 1
+        }
+    }
+
+    (kinds, angles, n_smooth, n_convex, n_concave, n_free)
+}
+
+// ---------------------------------------------------------------------------
+// Union-Find for Crease-Bounded Logical Surface Patches
+// ---------------------------------------------------------------------------
+
+priv fn uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let cur = x
+    while parent[cur.to_u64()] != cur {
+        let p = parent[cur.to_u64()]
+        parent[cur.to_u64()] = parent[p.to_u64()]
+        cur = p
+    }
+    cur
+}
+
+priv fn uf_union(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra != rb {
+        if ra < rb {
+            parent[rb.to_u64()] = ra
+        } else {
+            parent[ra.to_u64()] = rb
+        }
+    }
+}
+
+priv fn can_merge_into_logical_patch(
+    s1: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    f1_fwd: bool,
+    s2: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    f2_fwd: bool,
+) -> bool {
+    if is_same_canonical_surface(s1, f1_fwd, s2, f2_fwd, 1e-3, 0.08) {
+        return true
+    }
+    match (s1, s2) {
+        (.NurbsSurf { .. }, .NurbsSurf { .. }) => true,
+        (.Extrusion { .. }, .Extrusion { .. }) => true,
+        (.Revolution { .. }, .Revolution { .. }) => true,
+        (.Cylinder { radius: r1, .. }, .Cylinder { radius: r2, .. }) => {
+            let mx = std.f64.max(r1, r2)
+            mx > 0.0 && (r1 - r2).abs() / mx < 0.05 && f1_fwd == f2_fwd
+        }
+        _ => false,
+    }
+}
+
+priv fn build_logical_patches(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    edge_crease: [EdgeCreaseKind],
+) -> (Vec<u32>, Vec<LogicalPatch>) {
+    let nf = snap.face_count()
+    let ne = snap.edge_count()
+    let parent: Vec<u32> = Vec.with_capacity(nf)
+    for fi in 0..nf { parent.push(fi.to_u32()) }
+
+    for ei in 0..ne {
+        if edge_crease[ei] is .Smooth {
+            let s_off = adj.edge_use_offsets[ei].to_u64()
+            let e_off = adj.edge_use_offsets[ei + 1].to_u64()
+            if e_off - s_off >= 2 {
+                let f1_id = snap.edge_uses[adj.edge_use_ids[s_off].to_u64()].face_id
+                let f2_id = snap.edge_uses[adj.edge_use_ids[s_off + 1].to_u64()].face_id
+                if f1_id != f2_id {
+                    match (snap.get_face(f1_id.to_u64()), snap.get_face(f2_id.to_u64())) {
+                        (.Some(f1), .Some(f2)) => {
+                            let s1 = snap.surfaces[f1.surf_id.to_u64()]
+                            let s2 = snap.surfaces[f2.surf_id.to_u64()]
+                            if can_merge_into_logical_patch(s1, f1.forward, s2, f2.forward) {
+                                uf_union(mut parent, f1_id, f2_id)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let root_to_patch: Vec<Option<u32>> = Vec.with_capacity(nf)
+    for _ in 0..nf { root_to_patch.push(.None) }
+    let face_to_patch: Vec<u32> = Vec.with_capacity(nf)
+    let patches: Vec<LogicalPatch> = []
+
+    for fi in 0..nf {
+        let r = uf_find(mut parent, fi.to_u32())
+        let pid = match root_to_patch[r.to_u64()] {
+            .Some(id) => id,
+            .None => {
+                let id = patches.len().to_u32()
+                root_to_patch[r.to_u64()] = .Some(id)
+                let surf_kind = if snap.get_face(fi) is .Some(f) {
+                    surface_kind_name(snap.surfaces[f.surf_id.to_u64()])
+                } else {
+                    "plane"
+                }
+                patches.push(LogicalPatch {
+                    id,
+                    faces: [],
+                    dominant_surf_kind: surf_kind,
+                    has_nurbs: false,
+                    area_proxy_mm2: 0.0,
+                    centroid: d2cnc_brep_core.geom.Pt3.origin(),
+                })
+                id
+            }
+        }
+        face_to_patch.push(pid)
+        patches[pid.to_u64()].faces.push(fi.to_u32())
+        if snap.get_face(fi) is .Some(f) {
+            if is_freeform_surface(snap.surfaces[f.surf_id.to_u64()]) {
+                patches[pid.to_u64()].has_nurbs = true
+            }
+        }
+    }
+
+    (face_to_patch, patches)
+}
+
+// ---------------------------------------------------------------------------
+// Feature Extraction Helpers
+// ---------------------------------------------------------------------------
+
+/// Splits a wrapped (`theta_span >= 300 deg`) cylindrical `OpenCavityOrChannel` component
+/// into its discrete pocket/lobe sub-components by temporarily excluding wide coaxial/axial
+/// bridge faces (`th_span >= 45 deg` coaxial cylinders/cones/planes or `>= 95 deg` thin rims)
+/// and re-running Joshi-Chang concave-connected BFS inside the component.
+/// Excluded bridge faces are left unassigned for Class 5 turned OD/floor handling.
+priv fn split_wrapped_cavity_component(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    edge_crease: [EdgeCreaseKind],
+    stock: StockEnvelope,
+    frame: d2cnc_brep_core.geom.Frame3,
+    comp: [u32],
+    lin_tol: f64,
+) -> (Vec<Vec<u32>>, Vec<u32>) {
+    let nf = snap.face_count()
+    let in_comp: Vec<bool> = Vec.with_capacity(nf)
+    let is_bridge: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        in_comp.push(false)
+        is_bridge.push(false)
+    }
+    let bridge_faces: Vec<u32> = []
+    for cf in comp {
+        let ci = cf.to_u64()
+        in_comp[ci] = true
+        let .Some(f) = snap.get_face(ci) else { continue }
+        let s = snap.surfaces[f.surf_id.to_u64()]
+        let one: Vec<u32> = [cf]
+        let (_, r0, r1, _, _, _, th_sp, _, _, _, _, _) =
+            compute_component_geometry(snap, stock, frame, one.view_of())
+        let is_wide_coax = surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, lin_tol) && th_sp >= 45.0
+        let is_wide_axial_plane = match s {
+            .Plane { frame: pf } => pf.z_dir.dot(frame.z_dir).abs() >= 0.99 && th_sp >= 45.0,
+            _ => false,
+        }
+        let is_thin_wrap = th_sp >= 95.0 && (r1 - r0) <= 1.5
+        if is_wide_coax || is_wide_axial_plane || is_thin_wrap {
+            is_bridge[ci] = true
+            bridge_faces.push(cf)
+        }
+    }
+
+    let vis: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { vis.push(false) }
+    let sub_comps: Vec<Vec<u32>> = []
+    for seed in comp {
+        let si = seed.to_u64()
+        if is_bridge[si] || vis[si] { continue }
+        let sc: Vec<u32> = [seed]
+        vis[si] = true
+        let qh: u64 = 0
+        while qh < sc.len() {
+            let cur = sc[qh]
+            qh += 1
+            let s_fe = adj.face_edge_offsets[cur.to_u64()].to_u64()
+            let e_fe = adj.face_edge_offsets[cur.to_u64() + 1].to_u64()
+            for ek in s_fe..e_fe {
+                let ei = adj.face_edge_ids[ek]
+                if edge_crease[ei.to_u64()] is .ConvexCrease { continue }
+                let s_e2 = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                let e_e2 = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                for em in s_e2..e_e2 {
+                    let nb = adj.edge_face_ids[em]
+                    let nbi = nb.to_u64()
+                    if !in_comp[nbi] || is_bridge[nbi] || vis[nbi] { continue }
+                    vis[nbi] = true
+                    sc.push(nb)
+                }
+            }
+        }
+        sub_comps.push(sc)
+    }
+    if sub_comps.len() >= 3u64 {
+        return (sub_comps, bridge_faces)
+    }
+
+    // Pass 2: segmented coaxial floor/wall cylinders & axial step/chamfer lips can still chain
+    // discrete scalloped pockets around 360 deg. Exclude constant-radius coaxial faces and axial
+    // planar lips inside this wrapped blob so individual pocket walls separate cleanly.
+    let is_bridge2: Vec<bool> = Vec.with_capacity(nf)
+    let vis2: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        is_bridge2.push(false)
+        vis2.push(false)
+    }
+    let bridge2: Vec<u32> = []
+    for cf in comp {
+        let ci = cf.to_u64()
+        let .Some(f) = snap.get_face(ci) else { continue }
+        let s = snap.surfaces[f.surf_id.to_u64()]
+        let one: Vec<u32> = [cf]
+        let (_, r0, r1, z0, z1, _, th_sp2, _, _, _, _, _) =
+            compute_component_geometry(snap, stock, frame, one.view_of())
+        let is_coax_const_r = surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, lin_tol)
+            && ((r1 - r0) <= 0.6 || th_sp2 >= 12.0)
+        let is_axial_plane = match s {
+            .Plane { frame: pf } => pf.z_dir.dot(frame.z_dir).abs() >= 0.99,
+            _ => false,
+        }
+        let is_thin_lip = (z1 - z0) <= 1.2 && (r1 - r0) <= 1.5
+        if is_bridge[ci] || is_coax_const_r || is_axial_plane || is_thin_lip {
+            is_bridge2[ci] = true
+            bridge2.push(cf)
+        }
+    }
+    let sub_comps2: Vec<Vec<u32>> = []
+    for seed in comp {
+        let si = seed.to_u64()
+        if is_bridge2[si] || vis2[si] { continue }
+        let sc: Vec<u32> = [seed]
+        vis2[si] = true
+        let qh: u64 = 0
+        while qh < sc.len() {
+            let cur = sc[qh]
+            qh += 1
+            let s_fe = adj.face_edge_offsets[cur.to_u64()].to_u64()
+            let e_fe = adj.face_edge_offsets[cur.to_u64() + 1].to_u64()
+            for ek in s_fe..e_fe {
+                let ei = adj.face_edge_ids[ek]
+                if edge_crease[ei.to_u64()] is .ConvexCrease { continue }
+                let s_e2 = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                let e_e2 = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                for em in s_e2..e_e2 {
+                    let nb = adj.edge_face_ids[em]
+                    let nbi = nb.to_u64()
+                    if !in_comp[nbi] || is_bridge2[nbi] || vis2[nbi] { continue }
+                    vis2[nbi] = true
+                    sc.push(nb)
+                }
+            }
+        }
+        sub_comps2.push(sc)
+    }
+    (sub_comps2, bridge2)
+}
+
+priv fn compute_component_geometry(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock: StockEnvelope,
+    frame: d2cnc_brep_core.geom.Frame3,
+    faces: [u32],
+) -> (d2cnc_brep_core.geom.Pt3, f64, f64, f64, f64, f64, f64, f64, f64, f64, bool, f64) {
+    let sum = d2cnc_brep_core.geom.Vec3.zero()
+    let pt_cnt: u64 = 0
+    let r_min = std.f64.INFINITY
+    let r_max = std.f64.NEG_INFINITY
+    let z_min = std.f64.INFINITY
+    let z_max = std.f64.NEG_INFINITY
+    let th_ref = 0.0
+    let has_th = false
+    let th_lo = std.f64.INFINITY
+    let th_hi = std.f64.NEG_INFINITY
+    let th_sum = 0.0
+    let z_sum = 0.0
+    let has_freeform = false
+    let min_fillet_r = std.f64.INFINITY
+    let area_sum = 0.0
+
+    let is_cyl = stock.kind == "cylinder"
+
+    for fi in faces {
+        area_sum += fast_face_area_proxy(snap, fi)
+        if snap.get_face(fi.to_u64()) is .Some(f) {
+            let s = snap.surfaces[f.surf_id.to_u64()]
+            if is_freeform_surface(s) {
+                has_freeform = true
+            }
+            match s {
+                .Torus { minor_r, .. } => {
+                    if minor_r > 0.05 && minor_r < min_fillet_r {
+                        min_fillet_r = minor_r
+                    }
+                }
+                .Cylinder { radius, .. } => {
+                    // Concave fillet candidate if radius is relatively small.
+                    if !f.forward && radius > 0.05 && radius < min_fillet_r {
+                        min_fillet_r = radius
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pts = fast_face_sample_points(snap, fi)
+        for p in pts {
+            sum = sum.add(p.to_vec())
+            pt_cnt += 1
+            let (r, th, z) = world_to_cyl(frame, p)
+            if r < r_min { r_min = r }
+            if r > r_max { r_max = r }
+            if z < z_min { z_min = z }
+            if z > z_max { z_max = z }
+            if is_cyl {
+                if !has_th {
+                    th_ref = th
+                    has_th = true
+                    th_lo = th
+                    th_hi = th
+                } else {
+                    let tu = unwrap_angle_near(th, th_ref)
+                    if tu < th_lo { th_lo = tu }
+                    if tu > th_hi { th_hi = tu }
+                }
+            }
+        }
+    }
+
+    let centroid = if pt_cnt > 0 {
+        d2cnc_brep_core.geom.Pt3.from_vec(sum.scale(1.0 / pt_cnt.to_f64()))
+    } else {
+        d2cnc_brep_core.geom.Pt3.origin()
+    }
+    if r_min > r_max { r_min = 0.0; r_max = 0.0 }
+    if z_min > z_max { z_min = 0.0; z_max = 0.0 }
+
+    let th_center_rad = if has_th {
+        let (_, tc, _) = world_to_cyl(frame, centroid)
+        tc
+    } else {
+        0.0
+    }
+    let th_span_rad = if has_th && th_hi > th_lo {
+        std.f64.clamp(th_hi - th_lo, 0.0, std.f64.TAU)
+    } else {
+        0.0
+    }
+
+    // Estimate actual helical lead angle from long constant-R flank edges first (immune to
+    // intersecting spoke walls, end chamfers, and tooth-width scatter), using median constant
+    // axial lead `L = 2*PI*r / tan(h)`. Fall back to unwrapped point-cloud regression otherwise.
+    let helix_deg = 0.0
+    if is_cyl && has_th && (z_max - z_min) > 1.0 && pt_cnt >= 6 {
+        let z_span_c = z_max - z_min
+        let r_band_lo = if (r_max - r_min) > 4.0 { r_max - 4.0 } else { r_min }
+        let edge_leads: Vec<f64> = []
+        let edge_he_degs: Vec<f64> = []
+        let edge_r_min = std.f64.INFINITY
+        let edge_r_max = std.f64.NEG_INFINITY
+        let seen_he: Vec<u32> = []
+        let total_long_e: u64 = 0u64
+        let min_dz_req = std.f64.max(4.0, 0.30 * z_span_c)
+        if z_span_c >= 4.0 {
+            for fi in faces {
+                let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
+                let l0 = fr.loop_start.to_u64()
+                let lc = fr.loop_count.to_u64()
+                for li in l0..(l0 + lc) {
+                    if li >= snap.loops.len() { break }
+                    let lp = snap.loops[li]
+                    let u0 = lp.use_start.to_u64()
+                    let uc = lp.use_count.to_u64()
+                    for k in 0..uc {
+                        if u0 + k >= snap.edge_uses.len() { break }
+                        let eid = snap.edge_uses[u0 + k].edge_id
+                        let dup_e = false
+                        for se in seen_he { if se == eid { dup_e = true; break } }
+                        if dup_e { continue }
+                        seen_he.push(eid)
+                        let .Some(er) = snap.get_edge(eid.to_u64()) else { continue }
+                        if er.degenerated { continue }
+                        let cid = er.curve3_id.to_u64()
+                        if cid >= snap.curves3.len() { continue }
+                        let c3 = snap.curves3[cid]
+                        let er_lo = std.f64.INFINITY; let er_hi = std.f64.NEG_INFINITY
+                        let ez_lo = std.f64.INFINITY; let ez_hi = std.f64.NEG_INFINITY
+                        let r_sum_e = 0.0; let z_sum_e = 0.0; let th_sum_e = 0.0
+                        let has_e_th = false; let th_prev_e = 0.0
+                        let pts_r: Vec<f64> = []
+                        let pts_z: Vec<f64> = []
+                        let pts_t: Vec<f64> = []
+                        let ok_e = true
+                        for si in 0..5u64 {
+                            let t = er.t_min + (er.t_max - er.t_min) * (si.to_f64() / 4.0)
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p3) {
+                                let (rr, th, zz) = world_to_cyl(frame, p3)
+                                if rr < er_lo { er_lo = rr }
+                                if rr > er_hi { er_hi = rr }
+                                if zz < ez_lo { ez_lo = zz }
+                                if zz > ez_hi { ez_hi = zz }
+                                let tu = if has_e_th { unwrap_angle_near(th, th_prev_e) } else { th }
+                                th_prev_e = tu; has_e_th = true
+                                r_sum_e += rr; z_sum_e += zz; th_sum_e += tu
+                                pts_r.push(rr); pts_z.push(zz); pts_t.push(tu)
+                            } else {
+                                ok_e = false
+                            }
+                        }
+                        if !ok_e || pts_z.len() < 4u64 { continue }
+                        let dz_e = ez_hi - ez_lo
+                        let r_avg_e = r_sum_e / pts_r.len().to_f64()
+                        if dz_e < min_dz_req || (er_hi - er_lo) > 0.5 || r_avg_e < r_band_lo { continue }
+                        let zm_e = z_sum_e / pts_z.len().to_f64()
+                        let tm_e = th_sum_e / pts_t.len().to_f64()
+                        let czs = 0.0; let vz = 0.0
+                        for si in 0..pts_z.len() {
+                            let dzz = pts_z[si] - zm_e
+                            let dss = r_avg_e * (pts_t[si] - tm_e)
+                            czs += dzz * dss
+                            vz += dzz * dzz
+                        }
+                        if vz <= 1e-4 { continue }
+                        let he_rad = std.f64.atan2(czs, vz)
+                        let he_deg = he_rad * (180.0 / std.f64.PI)
+                        total_long_e += 1u64
+                        edge_he_degs.push(he_deg)
+                        if he_deg.abs() >= 1.0 && he_deg.abs() <= 60.0 {
+                            let tan_h = std.f64.tan(he_rad)
+                            if tan_h.abs() > 1e-4 {
+                                let lead = (std.f64.TAU * r_avg_e) / tan_h
+                                edge_leads.push(lead)
+                                if r_avg_e < edge_r_min { edge_r_min = r_avg_e }
+                                if r_avg_e > edge_r_max { edge_r_max = r_avg_e }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Only trust constant-lead edge helix when >= 75% of ALL long constant-R edges agree
+        // in sign and angle within +-5 deg (cleanly rejects symmetric triangular pockets whose
+        // opposing diagonal edges lean +theta and -theta!).
+        let edge_helix_ok = false
+        if edge_leads.len() >= 2u64 && total_long_e >= 2u64 {
+            let sorted_leads = sort_f64_asc(mut edge_leads)
+            let med_lead = sorted_leads[sorted_leads.len() / 2u64]
+            let r_ref_e = 0.5 * (edge_r_min + edge_r_max)
+            if med_lead.abs() > 1e-3 && r_ref_e > 1.0 {
+                let raw_deg = std.f64.atan2(std.f64.TAU * r_ref_e, med_lead) * (180.0 / std.f64.PI)
+                let agree: u64 = 0u64
+                let opp: u64 = 0u64
+                for hd in edge_he_degs {
+                    if (hd - raw_deg).abs() <= 5.0 {
+                        agree += 1u64
+                    } else if raw_deg * hd < -2.0 {
+                        opp += 1u64
+                    }
+                }
+                if agree >= 2u64 && agree * 4u64 >= total_long_e * 3u64 && opp == 0u64 {
+                    helix_deg = std.f64.clamp(raw_deg, -60.0, 60.0)
+                    if helix_deg.abs() < 1.0 { helix_deg = 0.0 }
+                    edge_helix_ok = true
+                }
+            }
+        }
+        if !edge_helix_ok {
+            let z_mid = 0.5 * (z_min + z_max)
+            let band_cnt: u64 = 0u64
+            let band_r_sum = 0.0
+            for fi in faces {
+                let pts = fast_face_sample_points(snap, fi)
+                for p in pts {
+                    let (r, _, _) = world_to_cyl(frame, p)
+                    if r >= r_band_lo && r <= r_max {
+                        band_cnt += 1u64
+                        band_r_sum += r
+                    }
+                }
+            }
+            let use_band = (r_max - r_min) > 4.0 && band_cnt >= 6u64
+            let r_mid = if use_band {
+                std.f64.max(1.0, band_r_sum / band_cnt.to_f64())
+            } else {
+                std.f64.max(1.0, 0.5 * (r_min + r_max))
+            }
+            let cnt2: u64 = 0
+            for fi in faces {
+                let pts = fast_face_sample_points(snap, fi)
+                for p in pts {
+                    let (r, th, z) = world_to_cyl(frame, p)
+                    if use_band && r < r_band_lo { continue }
+                    let tu = unwrap_angle_near(th, th_center_rad)
+                    th_sum += tu
+                    z_sum += z
+                    cnt2 += 1
+                }
+            }
+            let z_mean = if cnt2 > 0 { z_sum / cnt2.to_f64() } else { z_mid }
+            let th_mean = if cnt2 > 0 { th_sum / cnt2.to_f64() } else { th_center_rad }
+            let cov_z_s = 0.0
+            let var_z = 0.0
+            for fi in faces {
+                let pts = fast_face_sample_points(snap, fi)
+                for p in pts {
+                    let (r, th, z) = world_to_cyl(frame, p)
+                    if use_band && r < r_band_lo { continue }
+                    let tu = unwrap_angle_near(th, th_center_rad)
+                    let dz = z - z_mean
+                    let ds = r_mid * (tu - th_mean)
+                    cov_z_s += dz * ds
+                    var_z += dz * dz
+                }
+            }
+            if var_z > 1e-4 {
+                let raw_deg = std.f64.atan2(cov_z_s, var_z) * (180.0 / std.f64.PI)
+                helix_deg = std.f64.clamp(raw_deg, -60.0, 60.0)
+                if helix_deg.abs() < 1.0 { helix_deg = 0.0 }
+            }
+        }
+        // Generic proportion guard: shallow axial / deep radial flange rings
+        // (e.g. radial_depth > 1.2 * z_span) are NOT helical channels or tooth flutes.
+        if (r_max - r_min) > 1.2 * (z_max - z_min) {
+            helix_deg = 0.0
+        }
+    }
+
+    let fillet_out = if min_fillet_r < 1e8 { min_fillet_r } else { 0.0 }
+    (
+        centroid,
+        r_min,
+        r_max,
+        z_min,
+        z_max,
+        std.f64.rem_euclid(th_center_rad * (180.0 / std.f64.PI), 360.0),
+        th_span_rad * (180.0 / std.f64.PI),
+        helix_deg,
+        fillet_out,
+        area_sum,
+        has_freeform,
+        if is_cyl { 0.5 * (r_min + r_max) * th_span_rad } else { 0.0 },
+    )
+}
+
+/// Checks if a face lies directly on the outer cylindrical or planar stock envelope.
+priv fn is_outer_envelope_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock: StockEnvelope,
+    frame: d2cnc_brep_core.geom.Frame3,
+    fi: u32,
+) -> bool {
+    let .Some(f) = snap.get_face(fi.to_u64()) else { return false }
+    let s = snap.surfaces[f.surf_id.to_u64()]
+    if stock.kind == "cylinder" {
+        let r_part = 0.5 * stock.part_dia_mm
+        if r_part <= 0.1 { return false }
+        match s {
+            .Cylinder { frame: cf, radius } => {
+                if surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, std.f64.max(0.5, 0.015 * stock.part_dia_mm)) {
+                    let _ = cf
+                    return f.forward && radius >= 0.97 * r_part
+                }
+                false
+            }
+            .Plane { frame: pf } => {
+                let nz = pf.z_dir.dot(frame.z_dir) * (if f.forward { 1.0 } else { -1.0 })
+                let z = pf.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                let tol = std.f64.max(0.3, 0.01 * stock.part_length_mm)
+                if nz > 0.98 && (z - stock.z_max_mm).abs() <= tol {
+                    return true
+                }
+                if nz < -0.98 && (z - stock.z_min_mm).abs() <= tol {
+                    return true
+                }
+                false
+            }
+            _ => false,
+        }
+    } else {
+        // Block stock: outer face lies on one of the 6 tight part AABB planes.
+        let (px, py, pz) = match s {
+            .Plane { frame: pf } => (pf.origin.x, pf.origin.y, pf.origin.z),
+            _ => { return false },
+        }
+        let n = match s {
+            .Plane { frame: pf } => if f.forward { pf.z_dir } else { pf.z_dir.neg() },
+            _ => { return false },
+        }
+        let frame_b = stock_frame_of(stock)
+        let loc_p = frame_b.to_local_point(d2cnc_brep_core.geom.Pt3.new(px, py, pz))
+        let ln_x = n.dot(frame_b.x_dir)
+        let ln_y = n.dot(frame_b.y_dir)
+        let ln_z = n.dot(frame_b.z_dir)
+        let dx = stock.dims_mm[0] - 2.0 * stock.radial_allowance_mm
+        let dy = stock.dims_mm[1] - 2.0 * stock.radial_allowance_mm
+        let dz = stock.dims_mm[2] - 2.0 * stock.axial_allowance_mm
+        let x0 = stock.radial_allowance_mm
+        let y0 = stock.radial_allowance_mm
+        let z0 = stock.axial_allowance_mm
+        let tx = std.f64.max(0.2, 0.008 * dx)
+        let ty = std.f64.max(0.2, 0.008 * dy)
+        let tz = std.f64.max(0.2, 0.008 * dz)
+        if ln_x > 0.98 && (loc_p.x - (x0 + dx)).abs() <= tx { return true }
+        if ln_x < -0.98 && (loc_p.x - x0).abs() <= tx { return true }
+        if ln_y > 0.98 && (loc_p.y - (y0 + dy)).abs() <= ty { return true }
+        if ln_y < -0.98 && (loc_p.y - y0).abs() <= ty { return true }
+        if ln_z > 0.98 && (loc_p.z - (z0 + dz)).abs() <= tz { return true }
+        if ln_z < -0.98 && (loc_p.z - z0).abs() <= tz { return true }
+        false
+    }
+}
+
+priv fn is_coaxial_tube_end_loop(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    lp: d2cnc_brep_core.topo.LoopEntry,
+) -> bool {
+    if lp.use_count != 1u32 { return false }
+    let .Some(f) = snap.get_face(lp.face_id.to_u64()) else { return false }
+    let s = snap.surfaces[f.surf_id.to_u64()]
+    let (s_orig, s_dir) = match s {
+        .Cylinder { frame, .. } => (frame.origin, frame.z_dir),
+        .Cone { frame, .. } => (frame.origin, frame.z_dir),
+        .Torus { frame, .. } => (frame.origin, frame.z_dir),
+        _ => { return false },
+    }
+    let u0 = lp.use_start.to_u64()
+    if u0 >= snap.edge_uses.len() { return false }
+    let ei = snap.edge_uses[u0].edge_id.to_u64()
+    let .Some(e) = snap.get_edge(ei) else { return false }
+    if !e.closed { return false }
+    let cid = e.curve3_id.to_u64()
+    if cid >= snap.curves3.len() { return false }
+    match snap.curves3[cid] {
+        .Circle { frame: cf, .. } => {
+            cf.z_dir.dot(s_dir).abs() > 0.99 && point_axis_dist(cf.origin, s_orig, s_dir) < 0.05
+        }
+        _ => false,
+    }
+}
+
+priv fn build_inner_loop_edge_flags(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+) -> (Vec<bool>, Vec<bool>) {
+    let ne = snap.edge_count()
+    let nf = snap.face_count()
+    let edge_in_inner: Vec<bool> = Vec.with_capacity(ne)
+    for _ in 0..ne { edge_in_inner.push(false) }
+    let face_has_inner: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { face_has_inner.push(false) }
+
+    for li in 0..snap.loops.len() {
+        let lp = snap.loops[li]
+        if !lp.is_outer && !is_coaxial_tube_end_loop(snap, lp) {
+            let fi = lp.face_id.to_u64()
+            if fi < nf { face_has_inner[fi] = true }
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                if u0 + k < snap.edge_uses.len() {
+                    let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                    if ei < ne { edge_in_inner[ei] = true }
+                }
+            }
+        }
+    }
+    (edge_in_inner, face_has_inner)
+}
+
+/// Checks whether a candidate component's rim is strictly 100%-rim inner loops on every kept host face.
+pub fn is_pure_inner_loop_component(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    comp_faces: [u32],
+    nf: u64,
+) -> (bool, Vec<u32>) {
+    let in_comp: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { in_comp.push(false) }
+    for fi in comp_faces {
+        if fi.to_u64() < nf { in_comp[fi.to_u64()] = true }
+    }
+    let ne = snap.edge_count()
+    let is_rim: Vec<bool> = Vec.with_capacity(ne)
+    for _ in 0..ne { is_rim.push(false) }
+    let hosts: Vec<u32> = []
+    let rim_count: u64 = 0
+
+    for fi in comp_faces {
+        let s_fe = adj.face_edge_offsets[fi.to_u64()].to_u64()
+        let e_fe = adj.face_edge_offsets[fi.to_u64() + 1].to_u64()
+        for k in s_fe..e_fe {
+            let ei = adj.face_edge_ids[k]
+            let s_ef = adj.edge_face_offsets[ei.to_u64()].to_u64()
+            let e_ef = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+            let has_out = false
+            for m in s_ef..e_ef {
+                let nb = adj.edge_face_ids[m]
+                if !in_comp[nb.to_u64()] {
+                    has_out = true
+                    push_unique_u32(mut hosts, nb)
+                }
+            }
+            if has_out {
+                is_rim[ei.to_u64()] = true
+                rim_count += 1
+            }
+        }
+    }
+
+    if rim_count == 0 || hosts.is_empty() {
+        return (false, hosts)
+    }
+
+    for nb in hosts {
+        let .Some(f) = snap.get_face(nb.to_u64()) else { return (false, hosts) }
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let any_rim = false
+            let all_rim = true
+            for k in 0..uc {
+                let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                if is_rim[ei] {
+                    any_rim = true
+                } else {
+                    all_rim = false
+                }
+            }
+            if any_rim {
+                if lp.is_outer || !all_rim {
+                    return (false, hosts)
+                }
+            }
+        }
+    }
+    (true, hosts)
+}
+
+/// Checks if an inner-loop component is a hole (recessed inward) rather than an outward boss.
+priv fn inner_loop_comp_is_hole(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    comp_faces: [u32],
+    host_faces: [u32],
+    comp_centroid: d2cnc_brep_core.geom.Pt3,
+) -> bool {
+    if host_faces.is_empty() { return false }
+    // Fast exact check: if component has an internal concave Cylinder face (!forward),
+    // wait — in outward-normal B-Rep, an internal cylindrical hole wall has `forward == false`
+    // (normal points IN toward the cylinder axis!). An outward boss cylinder has `forward == true`.
+    let hole_cyl_votes: i64 = 0
+    let boss_cyl_votes: i64 = 0
+    for fi in comp_faces {
+        if snap.get_face(fi.to_u64()) is .Some(f) {
+            if snap.surfaces[f.surf_id.to_u64()] is .Cylinder { .. } {
+                if !f.forward { hole_cyl_votes += 1 } else { boss_cyl_votes += 1 }
+            }
+        }
+    }
+    if hole_cyl_votes > boss_cyl_votes { return true }
+    if boss_cyl_votes > hole_cyl_votes { return false }
+
+    // Fallback: compare component centroid displacement against host face outward normal.
+    let h0 = host_faces[0]
+    let .Some(hf) = snap.get_face(h0.to_u64()) else { return true }
+    let hs = snap.surfaces[hf.surf_id.to_u64()]
+    let h_sign = if hf.forward { 1.0 } else { -1.0 }
+    match hs {
+        .Plane { frame } => {
+            let n = frame.z_dir.scale(h_sign)
+            let d = comp_centroid.sub_pt(frame.origin).dot(n)
+            d < 0.0
+        }
+        .Cylinder { frame, radius } => {
+            let r_c = point_axis_dist(comp_centroid, frame.origin, frame.z_dir)
+            if hf.forward { r_c < radius } else { r_c > radius }
+        }
+        _ => {
+            // For NURBS/freeform hosts, rely on fill_engine's strict volume monotonicity check.
+            true
+        }
+    }
+}
+
+/// Returns true ONLY when an inner-loop component is a genuine circular bore/hole
+/// (backed by concave cylindrical or conical wall faces with total angular sweep >= 170°
+/// around its dominant hole axis — rejecting non-circular pockets, obround slots, and
+/// freeform bridge cutouts so they fall through honestly to `OpenCavityOrChannel`).
+priv fn is_circular_inner_loop_hole(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    comp_faces: [u32],
+    ax_o: d2cnc_brep_core.geom.Pt3,
+    ax_d: d2cnc_brep_core.geom.Vec3,
+    found_cyl: bool,
+    best_r: f64,
+) -> bool {
+    if !found_cyl || best_r <= 0.1 {
+        return false
+    }
+    let fr = match d2cnc_brep_core.geom.Frame3.from_origin_z(ax_o, ax_d) {
+        .Ok(f) => f,
+        .Err(_) => { return false },
+    }
+    let cos_ax = (5.0 * std.f64.PI / 180.0).cos()
+    let r_tol = std.f64.max(0.25, 0.08 * best_r)
+    let bins: Vec<bool> = Vec.with_capacity(24)
+    for _ in 0..24u64 { bins.push(false) }
+    let has_closed_circle = false
+
+    for fi in comp_faces {
+        let .Some(f) = snap.get_face(fi.to_u64()) else { continue }
+        let s = snap.surfaces[f.surf_id.to_u64()]
+        match s {
+            .Cylinder { frame: cf, radius } => {
+                if !f.forward
+                    && cf.z_dir.dot(ax_d).abs() >= cos_ax
+                    && point_axis_dist(cf.origin, ax_o, ax_d) <= r_tol
+                    && (radius - best_r).abs() <= r_tol
+                {
+                    let pts = fast_face_sample_points(snap, fi)
+                    for p in pts {
+                        let (_, th, _) = world_to_cyl(fr, p)
+                        let bi = ((th / std.f64.TAU) * 24.0).floor().to_u64()
+                        let bi_c = if bi >= 24u64 { 23u64 } else { bi }
+                        bins[bi_c] = true
+                    }
+                    let l0 = f.loop_start.to_u64()
+                    let lc = f.loop_count.to_u64()
+                    for li in l0..(l0 + lc) {
+                        if li >= snap.loops.len() { break }
+                        let lp = snap.loops[li]
+                        let u0 = lp.use_start.to_u64()
+                        let uc = lp.use_count.to_u64()
+                        for k in 0..uc {
+                            if u0 + k >= snap.edge_uses.len() { break }
+                            let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                            if snap.get_edge(ei) is .Some(er) {
+                                if er.closed && (er.t_max - er.t_min).abs() > 6.0 {
+                                    has_closed_circle = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_closed_circle { return true }
+    let hits: u64 = 0u64
+    for b in bins { if b { hits += 1u64 } }
+    // At least ~170° coverage (11 / 24 x 15° bins) — keeps split 2-half cylinders & clipped bores,
+    // rejects 90° corner fillets and non-circular window cutouts.
+    hits >= 11u64
+}
+
+priv fn extract_hole_geometry(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    comp_faces: [u32],
+    host_faces: [u32],
+    comp_centroid: d2cnc_brep_core.geom.Pt3,
+) -> (d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3, f64, f64, d2cnc_brep_core.geom.Pt3, bool, bool, f64) {
+    let best_r: f64 = 0.0
+    let best_area: f64 = -1.0
+    let best_origin = comp_centroid
+    let best_dir = d2cnc_brep_core.geom.Vec3.unit_z()
+    let found_cyl = false
+
+    for fi in comp_faces {
+        if snap.get_face(fi.to_u64()) is .Some(f) {
+            match snap.surfaces[f.surf_id.to_u64()] {
+                .Cylinder { frame, radius } => {
+                    let ap = fast_face_area_proxy(snap, fi)
+                    if ap > best_area {
+                        best_area = ap
+                        best_r = radius
+                        best_origin = frame.origin
+                        best_dir = frame.z_dir
+                        found_cyl = true
+                    }
+                }
+                .Cone { frame, ref_radius, .. } => {
+                    if !found_cyl {
+                        let ap = fast_face_area_proxy(snap, fi)
+                        if ap > best_area {
+                            best_area = ap
+                            best_r = ref_radius
+                            best_origin = frame.origin
+                            best_dir = frame.z_dir
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let ax_dir = canonicalize_axis_dir(best_dir)
+    let t_min = std.f64.INFINITY
+    let t_max = std.f64.NEG_INFINITY
+    let r_fallback = 0.0
+    for fi in comp_faces {
+        let pts = fast_face_sample_points(snap, fi)
+        for p in pts {
+            let t = p.sub_pt(best_origin).dot(ax_dir)
+            if t < t_min { t_min = t }
+            if t > t_max { t_max = t }
+            if !found_cyl {
+                let rr = point_axis_dist(p, comp_centroid, ax_dir)
+                if rr > r_fallback { r_fallback = rr }
+            }
+        }
+    }
+    if t_min > t_max { t_min = 0.0; t_max = 0.0 }
+    let depth = t_max - t_min
+    let dia = if found_cyl { 2.0 * best_r } else { 2.0 * r_fallback }
+    let entry_pt = best_origin.add_vec(ax_dir.scale(t_max))
+    let is_through = host_faces.len() >= 2
+    // Verify entry_pt is roughly on the host face; for radial holes point outward.
+    (best_origin, ax_dir, dia, depth, entry_pt, is_through, found_cyl, best_r)
+}
+
+// ---------------------------------------------------------------------------
+// Puncture-Tolerant Symmetry Detector
+// ---------------------------------------------------------------------------
+
+priv fn quantize_band(val: f64, step: f64) -> i64 {
+    if step <= 1e-6 { return 0i64 }
+    (val / step).round().to_i64()
+}
+
+priv fn feature_signature(f: FeatureCandidate, stock: StockEnvelope) -> (u8, i64, i64, i64, bool) {
+    let kind_code: u8 = match f.kind {
+        .InnerLoopHole => 1u8,
+        .EdgeChamferOrFillet => 2u8,
+        .OpenCavityOrChannel => 3u8,
+        .AxialBore => 4u8,
+        .TurnedOdReliefOrStep => 5u8,
+        .OuterBlockStep => 6u8,
+    }
+    let diag = if stock.kind == "cylinder" {
+        std.f64.max(stock.part_dia_mm, stock.part_length_mm)
+    } else {
+        std.f64.max(stock.dims_mm[0], std.f64.max(stock.dims_mm[1], stock.dims_mm[2]))
+    }
+    let r_step = std.f64.max(2.0, 0.06 * diag)
+    let z_step = std.f64.max(2.0, 0.08 * stock.part_length_mm)
+    let size_metric = if f.kind is .InnerLoopHole { f.dia_mm } else { std.f64.max(f.depth_mm, f.width_mm) }
+    let s_step = std.f64.max(1.5, 0.14 * std.f64.max(size_metric, 2.0))
+    (
+        kind_code,
+        quantize_band(f.radial_pos_mm, r_step),
+        quantize_band(f.axial_pos_mm, z_step),
+        quantize_band(size_metric, s_step),
+        f.has_freeform_flanks,
+    )
+}
+
+priv fn holes_match_ring(
+    fi: FeatureCandidate,
+    fj: FeatureCandidate,
+    stock: StockEnvelope,
+    frame: d2cnc_brep_core.geom.Frame3,
+) -> bool {
+    if !(fi.kind is .InnerLoopHole) || !(fj.kind is .InnerLoopHole) {
+        return false
+    }
+    let diag = if stock.kind == "cylinder" {
+        std.f64.max(stock.part_dia_mm, stock.part_length_mm)
+    } else {
+        std.f64.max(stock.dims_mm[0], std.f64.max(stock.dims_mm[1], stock.dims_mm[2]))
+    }
+    let r_tol = std.f64.max(2.5, 0.025 * diag)
+    let z_tol = std.f64.max(2.0, 0.03 * stock.part_length_mm)
+    // Radial holes intersecting curved/stepped inner bores can report slightly clipped
+    // effective diameters and varying break-through depths across sectors, so match by
+    // generous diameter tolerance without splitting on break-through depth.
+    let d_ref = std.f64.max(fi.dia_mm, fj.dia_mm)
+    let d_tol = std.f64.max(1.5, 0.14 * d_ref)
+    if (fi.dia_mm - fj.dia_mm).abs() > d_tol { return false }
+    if (fi.radial_pos_mm - fj.radial_pos_mm).abs() > r_tol { return false }
+    if (fi.axial_pos_mm - fj.axial_pos_mm).abs() > z_tol { return false }
+    // Ensure axial vs radial/tilted drill inclinations match (within ~6 deg).
+    let tz_i = fi.approach_dir.dot(frame.z_dir).abs()
+    let tz_j = fj.approach_dir.dot(frame.z_dir).abs()
+    if (tz_i - tz_j).abs() > 0.10 { return false }
+    true
+}
+
+priv fn try_detect_polar_pattern_legacy(angles_deg: [f64], tol_deg: f64) -> Option<(u32, f64)> {
+    let m = angles_deg.len()
+    if m < 2 { return .None }
+    let copy_ang: Vec<f64> = Vec.with_capacity(m)
+    for a in angles_deg { copy_ang.push(a) }
+    let sorted = sort_f64_asc(mut copy_ang)
+    let n_max = if m * 2 > 72 { 72u64 } else { m * 2 }
+    let exact_pitch = 360.0 / m.to_f64()
+    let all_exact = true
+    for i in 0..m {
+        let a0 = sorted[i]
+        let a1 = if i + 1 < m { sorted[i + 1] } else { sorted[0] + 360.0 }
+        let gap = a1 - a0
+        if (gap - exact_pitch).abs() > tol_deg {
+            all_exact = false
+            break
+        }
+    }
+    if all_exact {
+        return .Some((m.to_u32(), exact_pitch))
+    }
+    for cand_n in (m + 1)..=n_max {
+        let pitch = 360.0 / cand_n.to_f64()
+        let ok = true
+        for i in 0..m {
+            let a0 = sorted[i]
+            let a1 = if i + 1 < m { sorted[i + 1] } else { sorted[0] + 360.0 }
+            let gap = a1 - a0
+            let k = (gap / pitch).round()
+            if k < 1.0 || (gap - k * pitch).abs() > tol_deg {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some((cand_n.to_u32(), pitch))
+        }
+    }
+    .None
+}
+
+priv fn try_detect_polar_pattern_holes(angles_deg: [f64], tol_deg: f64) -> Option<(u32, f64)> {
+    let m = angles_deg.len()
+    if m < 2 { return .None }
+    // 1. Exact full uniform circle (`tol_deg`, e.g. 0.75 deg) — rejects twin-hole motifs.
+    if d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles(angles_deg, tol_deg, false)
+        is .Some((cnt, pitch, _start, _partial, _err))
+    {
+        return .Some((cnt, pitch))
+    }
+    // 2. Full rotational-symmetry motif with N >= 3 (`C_N x M`, e.g. 16x = 8 x [10.29, 34.68]).
+    //    Checking N >= 3 before partial prevents misclassifying twin-hole motifs while keeping
+    //    bilateral 4/6 punctured bolt circles (e.g. [30, 150, 210, 330]) as true 6x BCD!
+    if d2cnc_defeature_cam.pattern_intent.detect_rotational_motif(angles_deg, tol_deg)
+        is .Some(motif)
+    {
+        if motif.motif_count >= 2u32 && motif.repeat_count >= 3u32 {
+            return .Some((m.to_u32(), motif.pitch_deg))
+        }
+    }
+    // 3. Punctured uniform bolt circle (missing/occluded holes on a regular BCD).
+    if d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles(angles_deg, tol_deg, true)
+        is .Some((cnt, pitch, _start, _partial, _err))
+    {
+        return .Some((cnt, pitch))
+    }
+    // 4. Fallback: genuine bilateral C_2 x M motif.
+    if d2cnc_defeature_cam.pattern_intent.detect_rotational_motif(angles_deg, tol_deg)
+        is .Some(motif)
+    {
+        if motif.motif_count >= 2u32 {
+            return .Some((m.to_u32(), motif.pitch_deg))
+        }
+    }
+    .None
+}
+
+priv fn detect_symmetry_groups(
+    features: [FeatureCandidate],
+    stock: StockEnvelope,
+    frame: d2cnc_brep_core.geom.Frame3,
+) -> Vec<SymmetryGroup> {
+    let nf = features.len()
+    let used: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { used.push(false) }
+
+    let groups: Vec<SymmetryGroup> = []
+    let is_cyl = stock.kind == "cylinder"
+
+    // 1. Puncture-tolerant Polar Symmetry clustering (loop-invariant signature).
+    if is_cyl {
+        for i in 0..nf {
+            if used[i] { continue }
+            let fi = features[i]
+            if fi.kind is .AxialBore || fi.kind is .TurnedOdReliefOrStep {
+                continue
+            }
+            if fi.kind is .EdgeChamferOrFillet {
+                // Group identical-ring chamfer facets sharing same radius & axial band into one ring step.
+                let bucket: Vec<u32> = [i.to_u32()]
+                for j in (i + 1)..nf {
+                    if used[j] { continue }
+                    let fj = features[j]
+                    if !(fj.kind is .EdgeChamferOrFillet) { continue }
+                    if fj.is_coaxial_chamfer == fi.is_coaxial_chamfer
+                        && (fj.r_min_mm - fi.r_min_mm).abs() < 1.5
+                        && (fj.r_max_mm - fi.r_max_mm).abs() < 1.5
+                        && (fj.z_min_mm - fi.z_min_mm).abs() < 1.5
+                        && (fj.z_max_mm - fi.z_max_mm).abs() < 1.5
+                    {
+                        bucket.push(j.to_u32())
+                    }
+                }
+                if bucket.len() >= 2 {
+                    let all_faces: Vec<u32> = []
+                    for m_idx in bucket {
+                        used[m_idx.to_u64()] = true
+                        for fid in features[m_idx.to_u64()].faces { all_faces.push(fid) }
+                    }
+                    let n_cnt = bucket.len().to_u32()
+                    let gid = groups.len().to_u32()
+                    groups.push(SymmetryGroup {
+                        id: gid,
+                        kind: fi.kind,
+                        sym_kind: .Polar,
+                        canonical_idx: bucket[0],
+                        member_indices: bucket,
+                        repeat_count: n_cnt,
+                        pitch_deg: 360.0 / n_cnt.to_u64().to_f64(),
+                        axis_origin: frame.origin,
+                        axis_dir: frame.z_dir,
+                        total_faces: all_faces,
+                        has_pierced_member: false,
+                        has_freeform_flanks: false,
+                    })
+                    continue
+                }
+                continue
+            }
+            if fi.theta_span_deg >= 300.0 {
+                continue
+            }
+            let sig_i = feature_signature(fi, stock)
+            let bucket: Vec<u32> = [i.to_u32()]
+            let angles: Vec<f64> = [fi.theta_center_deg]
+            let is_hole_i = fi.kind is .InnerLoopHole
+            let is_cav_i = fi.kind is .OpenCavityOrChannel
+            for j in (i + 1)..nf {
+                if used[j] { continue }
+                let fj = features[j]
+                if fj.kind != fi.kind || fj.theta_span_deg >= 300.0 { continue }
+                if is_hole_i {
+                    // Tolerance-based matching eliminates brittle quantization-bin splits (e.g. B41 5+1=6x).
+                    if holes_match_ring(fi, fj, stock, frame) {
+                        bucket.push(j.to_u32())
+                        angles.push(fj.theta_center_deg)
+                    }
+                } else {
+                    let sig_j = feature_signature(fj, stock)
+                    let is_steep_helical = fi.has_freeform_flanks
+                        && fj.has_freeform_flanks
+                        && fi.helix_angle_deg.abs() >= 15.0
+                        && fj.helix_angle_deg.abs() >= 15.0
+                        && (fi.helix_angle_deg - fj.helix_angle_deg).abs() <= 10.0
+                        && (fi.r_min_mm - fj.r_min_mm).abs() <= 2.0
+                        && (fi.r_max_mm - fj.r_max_mm).abs() <= 2.0
+                    let z_bounds_ok = if is_cav_i {
+                        if is_steep_helical {
+                            // Trimmed helical spline teeth share one axial datum even when local ribs clip the other end.
+                            (fi.z_min_mm - fj.z_min_mm).abs() <= 2.5 || (fi.z_max_mm - fj.z_max_mm).abs() <= 2.5
+                        } else {
+                            (fi.z_min_mm - fj.z_min_mm).abs() <= 2.5 && (fi.z_max_mm - fj.z_max_mm).abs() <= 2.5
+                        }
+                    } else {
+                        true
+                    }
+                    let sig_ok = if is_steep_helical {
+                        // Allow steep helical teeth sharing one datum end to merge even if trimmed mid-span shifts z_mid.
+                        sig_j.0 == sig_i.0 && sig_j.1 == sig_i.1 && sig_j.3 == sig_i.3 && sig_j.4 == sig_i.4
+                    } else {
+                        sig_j.0 == sig_i.0 && sig_j.1 == sig_i.1 && sig_j.2 == sig_i.2 && sig_j.3 == sig_i.3 && sig_j.4 == sig_i.4
+                    }
+                    let width_ok = !is_cav_i || is_steep_helical || (
+                        std.f64.max(fi.width_mm, fj.width_mm) <= 1.5 * std.f64.max(std.f64.min(fi.width_mm, fj.width_mm), 1.0)
+                        && (
+                            (fi.theta_span_deg - fj.theta_span_deg).abs() <= 4.0
+                            || std.f64.min(fi.theta_span_deg, fj.theta_span_deg) >= 0.55 * std.f64.max(fi.theta_span_deg, fj.theta_span_deg)
+                        )
+                    )
+                    if z_bounds_ok && sig_ok && width_ok {
+                        bucket.push(j.to_u32())
+                        angles.push(fj.theta_center_deg)
+                    }
+                }
+            }
+            let polar_opt: Option<(u32, f64)> = if is_hole_i {
+                try_detect_polar_pattern_holes(angles.view_of(), d2cnc_defeature_cam.pattern_intent.DEFAULT_ANG_TOL_DEG)
+            } else if is_cav_i {
+                // For cavities, prefer exact uniform or C_N x M motif (0.75 deg) before falling back to legacy partial gap matching.
+                match try_detect_polar_pattern_holes(angles.view_of(), d2cnc_defeature_cam.pattern_intent.DEFAULT_ANG_TOL_DEG) {
+                    .Some(p) => .Some(p),
+                    .None => try_detect_polar_pattern_legacy(angles.view_of(), 2.0),
+                }
+            } else {
+                try_detect_polar_pattern_legacy(angles.view_of(), 2.0)
+            }
+            if bucket.len() >= 2 {
+                if polar_opt is .Some((n_cnt, pitch)) {
+                    let all_faces: Vec<u32> = []
+                    let pierced = false
+                    let freeform = false
+                    for m_idx in bucket {
+                        used[m_idx.to_u64()] = true
+                        let fm = features[m_idx.to_u64()]
+                        if fm.pierces_bspline { pierced = true }
+                        if fm.has_freeform_flanks { freeform = true }
+                        for fid in fm.faces { all_faces.push(fid) }
+                    }
+                    let gid = groups.len().to_u32()
+                    groups.push(SymmetryGroup {
+                        id: gid,
+                        kind: fi.kind,
+                        sym_kind: .Polar,
+                        canonical_idx: bucket[0],
+                        member_indices: bucket,
+                        repeat_count: n_cnt,
+                        pitch_deg: pitch,
+                        axis_origin: frame.origin,
+                        axis_dir: frame.z_dir,
+                        total_faces: all_faces,
+                        has_pierced_member: pierced,
+                        has_freeform_flanks: freeform,
+                    })
+                    continue
+                }
+            }
+        }
+    }
+
+    // 2. Mirror symmetry across stock center planes for remaining pairs of matching features.
+    let center = if is_cyl {
+        frame.origin.add_vec(frame.z_dir.scale(0.5 * stock.length_mm))
+    } else {
+        frame.origin
+            .add_vec(frame.x_dir.scale(0.5 * stock.dims_mm[0]))
+            .add_vec(frame.y_dir.scale(0.5 * stock.dims_mm[1]))
+            .add_vec(frame.z_dir.scale(0.5 * stock.dims_mm[2]))
+    }
+    let diag = if is_cyl {
+        std.f64.max(stock.dia_mm, stock.length_mm)
+    } else {
+        std.f64.max(stock.dims_mm[0], std.f64.max(stock.dims_mm[1], stock.dims_mm[2]))
+    }
+    let mir_tol = std.f64.max(0.5, 0.025 * diag)
+    let axes: Vec<d2cnc_brep_core.geom.Vec3> = [frame.x_dir, frame.y_dir, frame.z_dir]
+
+    for i in 0..nf {
+        if used[i] { continue }
+        let fi = features[i]
+        let matched_mirror = false
+        for j in (i + 1)..nf {
+            if used[j] { continue }
+            let fj = features[j]
+            if fj.kind != fi.kind { continue }
+            let sig_i = feature_signature(fi, stock)
+            let sig_j = feature_signature(fj, stock)
+            if sig_i.3 != sig_j.3 { continue }
+            let di = fi.centroid.sub_pt(center)
+            let dj = fj.centroid.sub_pt(center)
+            for ax in axes {
+                let refl = di.sub(ax.scale(2.0 * di.dot(ax)))
+                if refl.distance(dj) <= mir_tol {
+                    used[i] = true
+                    used[j] = true
+                    let all_faces: Vec<u32> = []
+                    for fid in fi.faces { all_faces.push(fid) }
+                    for fid in fj.faces { all_faces.push(fid) }
+                    let gid = groups.len().to_u32()
+                    groups.push(SymmetryGroup {
+                        id: gid,
+                        kind: fi.kind,
+                        sym_kind: .Mirror,
+                        canonical_idx: i.to_u32(),
+                        member_indices: [i.to_u32(), j.to_u32()],
+                        repeat_count: 2u32,
+                        pitch_deg: 180.0,
+                        axis_origin: center,
+                        axis_dir: ax,
+                        total_faces: all_faces,
+                        has_pierced_member: fi.pierces_bspline || fj.pierces_bspline,
+                        has_freeform_flanks: fi.has_freeform_flanks || fj.has_freeform_flanks,
+                    })
+                    matched_mirror = true
+                    break
+                }
+            }
+            if matched_mirror { break }
+        }
+    }
+
+    // 3. Remaining features become Single (1x) groups.
+    for i in 0..nf {
+        if used[i] { continue }
+        let fi = features[i]
+        let all_faces: Vec<u32> = []
+        for fid in fi.faces { all_faces.push(fid) }
+        let gid = groups.len().to_u32()
+        groups.push(SymmetryGroup {
+            id: gid,
+            kind: fi.kind,
+            sym_kind: .Single,
+            canonical_idx: i.to_u32(),
+            member_indices: [i.to_u32()],
+            repeat_count: 1u32,
+            pitch_deg: 0.0,
+            axis_origin: fi.axis_origin,
+            axis_dir: fi.axis_dir,
+            total_faces: all_faces,
+            has_pierced_member: fi.pierces_bspline,
+            has_freeform_flanks: fi.has_freeform_flanks,
+        })
+    }
+
+    groups
+}
+
+// ---------------------------------------------------------------------------
+// Main SurfaceGraph Builder
+// ---------------------------------------------------------------------------
+
+/// Builds the full O(|F| + |E|) crease-bounded `SurfaceGraph`, extracts all 5 generic
+/// topological feature classes, and groups them with puncture-tolerant symmetry detection.
+pub fn build_surface_graph(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    stock: StockEnvelope,
+) -> SurfaceGraph {
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let ne = snap.edge_count()
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
+    let frame = stock_frame_of(stock)
+    let is_cyl = stock.kind == "cylinder"
+
+    // 1. Fast edge dihedral classification & crease-bounded logical patches.
+    let (edge_crease, edge_dihedral_rad, smooth_cnt, convex_cnt, concave_cnt, free_cnt) =
+        classify_edges_fast(snap, adj)
+    let (face_to_patch, patches) = build_logical_patches(snap, adj, edge_crease.view_of())
+
+    // 2. Mark outer envelope faces & inner-loop edges.
+    let outer_env: Vec<bool> = Vec.with_capacity(nf)
+    let assigned: Vec<bool> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        outer_env.push(is_outer_envelope_face(snap, stock, frame, fi.to_u32()))
+        assigned.push(false)
+    }
+    let (edge_in_inner, face_has_inner) = build_inner_loop_edge_flags(snap)
+    let features: Vec<FeatureCandidate> = []
+
+    // -----------------------------------------------------------------------
+    // Class 1: InnerLoopHole (holes piercing planes, cylinders, AND B-Splines!)
+    // -----------------------------------------------------------------------
+    let hole_visited: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { hole_visited.push(false) }
+
+    for li in 0..snap.loops.len() {
+        let lp = snap.loops[li]
+        if lp.is_outer { continue }
+        let host_fi = lp.face_id
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let ei = snap.edge_uses[u0 + k].edge_id
+            let s_ef = adj.edge_face_offsets[ei.to_u64()].to_u64()
+            let e_ef = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+            for m in s_ef..e_ef {
+                let seed = adj.edge_face_ids[m]
+                let si = seed.to_u64()
+                if seed == host_fi || hole_visited[si] || assigned[si] || outer_env[si] { continue }
+
+                // Flood-fill stopping strictly at edges belonging to any inner loop.
+                let comp: Vec<u32> = [seed]
+                hole_visited[si] = true
+                let qhead: u64 = 0
+                let hit_outer_env = false
+                while qhead < comp.len() {
+                    let cur = comp[qhead]
+                    qhead += 1
+                    let s_fe = adj.face_edge_offsets[cur.to_u64()].to_u64()
+                    let e_fe = adj.face_edge_offsets[cur.to_u64() + 1].to_u64()
+                    for ek in s_fe..e_fe {
+                        let c_ei = adj.face_edge_ids[ek]
+                        if edge_in_inner[c_ei.to_u64()] { continue }
+                        let s_e2 = adj.edge_face_offsets[c_ei.to_u64()].to_u64()
+                        let e_e2 = adj.edge_face_offsets[c_ei.to_u64() + 1].to_u64()
+                        for em in s_e2..e_e2 {
+                            let nb = adj.edge_face_ids[em]
+                            let nbi = nb.to_u64()
+                            if assigned[nbi] || hole_visited[nbi] { continue }
+                            if outer_env[nbi] {
+                                hit_outer_env = true
+                                continue
+                            }
+                            hole_visited[nbi] = true
+                            comp.push(nb)
+                        }
+                    }
+                    // Hard cap: hole component must be strictly smaller than half the solid.
+                    if comp.len() > nf / 3 + 2 {
+                        hit_outer_env = true
+                        break
+                    }
+                }
+                if hit_outer_env || comp.len() > nf / 3 + 2 { continue }
+
+                let (is_pure, hosts) = is_pure_inner_loop_component(snap, adj, comp.view_of(), nf)
+                if !is_pure { continue }
+
+                let (cent, r_min, r_max, z_min, z_max, th_c, th_s, helix_d, fillet_r, area_p, has_ff, _) =
+                    compute_component_geometry(snap, stock, frame, comp.view_of())
+                if !inner_loop_comp_is_hole(snap, comp.view_of(), hosts.view_of(), cent) {
+                    continue
+                }
+
+                let pierces_bspline = false
+                for hf in hosts {
+                    if snap.get_face(hf.to_u64()) is .Some(hfr) {
+                        if is_freeform_surface(snap.surfaces[hfr.surf_id.to_u64()]) {
+                            pierces_bspline = true
+                        }
+                    }
+                }
+
+                let (ax_o, ax_d, dia, depth, entry_pt, is_through, found_cyl, best_r) =
+                    extract_hole_geometry(snap, comp.view_of(), hosts.view_of(), cent)
+                if !is_circular_inner_loop_hole(snap, comp.view_of(), ax_o, ax_d, found_cyl, best_r) {
+                    continue
+                }
+                let (rad_pos_c, _, ax_pos) = world_to_cyl(frame, cent)
+                // For axial holes, read the bolt-circle radius & angle from the exact
+                // analytical cylinder axis (`entry_pt`) rather than face sample centroid.
+                let is_axial_hole = is_cyl && ax_d.dot(frame.z_dir).abs() >= 0.90
+                let (rad_pos, th_c_hole) = if is_axial_hole {
+                    let (rp_a, th_a, _) = world_to_cyl(frame, entry_pt)
+                    (rp_a, std.f64.rem_euclid(th_a * (180.0 / std.f64.PI), 360.0))
+                } else {
+                    (rad_pos_c, th_c)
+                }
+
+                // Mark assigned!
+                for cf in comp { assigned[cf.to_u64()] = true }
+                let fid = features.len().to_u32()
+                features.push(FeatureCandidate {
+                    id: fid,
+                    kind: .InnerLoopHole,
+                    faces: comp,
+                    host_faces: hosts,
+                    pierces_bspline,
+                    has_freeform_flanks: has_ff,
+                    is_coaxial_chamfer: false,
+                    is_through,
+                    is_groove: false,
+                    axis_origin: ax_o,
+                    axis_dir: ax_d,
+                    entry_pt,
+                    approach_dir: ax_d,
+                    centroid: cent,
+                    dia_mm: dia,
+                    outer_dia_mm: dia,
+                    depth_mm: depth,
+                    width_mm: dia,
+                    min_corner_r_mm: fillet_r,
+                    r_min_mm: r_min,
+                    r_max_mm: r_max,
+                    z_min_mm: z_min,
+                    z_max_mm: z_max,
+                    theta_center_deg: th_c_hole,
+                    theta_span_deg: th_s,
+                    helix_angle_deg: helix_d,
+                    radial_pos_mm: rad_pos,
+                    axial_pos_mm: ax_pos,
+                    area_proxy_mm2: area_p,
+                })
+            }
+        }
+    }
+    let _ = face_has_inner
+
+    // -----------------------------------------------------------------------
+    // Class 2: AxialBore (for cylindrical stock, internal coaxial faces)
+    // -----------------------------------------------------------------------
+    if is_cyl {
+        let lin_tol = std.f64.max(0.5, 0.015 * stock.part_dia_mm)
+        let bore_faces: Vec<u32> = []
+        for fi in 0..nf {
+            if assigned[fi] || outer_env[fi] { continue }
+            let .Some(f) = snap.get_face(fi) else { continue }
+            let s = snap.surfaces[f.surf_id.to_u64()]
+            if !surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, lin_tol) { continue }
+            let is_inward = match s {
+                .Cylinder { .. } => !f.forward,
+                .Cone { .. } => !f.forward,
+                .Torus { .. } => !f.forward,
+                _ => false,
+            }
+            if is_inward {
+                bore_faces.push(fi.to_u32())
+            }
+        }
+        // Group contiguous coaxial bore faces into bore components.
+        let bore_flag: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { bore_flag.push(false) }
+        for bf in bore_faces { bore_flag[bf.to_u64()] = true }
+        let bore_vis: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { bore_vis.push(false) }
+
+        for bf in bore_faces {
+            if bore_vis[bf.to_u64()] || assigned[bf.to_u64()] { continue }
+            let comp: Vec<u32> = [bf]
+            bore_vis[bf.to_u64()] = true
+            let qhead: u64 = 0
+            while qhead < comp.len() {
+                let cur = comp[qhead]
+                qhead += 1
+                let s_fe = adj.face_edge_offsets[cur.to_u64()].to_u64()
+                let e_fe = adj.face_edge_offsets[cur.to_u64() + 1].to_u64()
+                for ek in s_fe..e_fe {
+                    let ei = adj.face_edge_ids[ek]
+                    let s_e2 = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                    let e_e2 = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                    for em in s_e2..e_e2 {
+                        let nb = adj.edge_face_ids[em]
+                        let nbi = nb.to_u64()
+                        if bore_vis[nbi] || assigned[nbi] || outer_env[nbi] { continue }
+                        if bore_flag[nbi] {
+                            bore_vis[nbi] = true
+                            comp.push(nb)
+                        } else if snap.get_face(nbi) is .Some(nbf) {
+                            // Include annular planar shoulders strictly between bore cylinders.
+                            match snap.surfaces[nbf.surf_id.to_u64()] {
+                                .Plane { frame: pf } => {
+                                    if pf.z_dir.dot(frame.z_dir).abs() > 0.98 {
+                                        let pts_nb = fast_face_sample_points(snap, nb)
+                                        let max_r_nb = 0.0
+                                        for p in pts_nb {
+                                            let (rp, _, _) = world_to_cyl(frame, p)
+                                            if rp > max_r_nb { max_r_nb = rp }
+                                        }
+                                        if max_r_nb < 0.85 * 0.5 * stock.part_dia_mm {
+                                            bore_vis[nbi] = true
+                                            comp.push(nb)
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let (cent, r_min, r_max, z_min, z_max, th_c, th_s, helix_d, fillet_r, area_p, has_ff, _) =
+                compute_component_geometry(snap, stock, frame, comp.view_of())
+            for cf in comp { assigned[cf.to_u64()] = true }
+            let dia = 2.0 * r_max
+            let depth = z_max - z_min
+            let fid = features.len().to_u32()
+            features.push(FeatureCandidate {
+                id: fid,
+                kind: .AxialBore,
+                faces: comp,
+                host_faces: [],
+                pierces_bspline: false,
+                has_freeform_flanks: has_ff,
+                is_coaxial_chamfer: false,
+                is_through: depth >= 0.88 * stock.part_length_mm,
+                is_groove: false,
+                axis_origin: frame.origin,
+                axis_dir: frame.z_dir,
+                entry_pt: frame.origin.add_vec(frame.z_dir.scale(z_max)),
+                approach_dir: frame.z_dir,
+                centroid: cent,
+                dia_mm: dia,
+                outer_dia_mm: 2.0 * r_max,
+                depth_mm: depth,
+                width_mm: dia,
+                min_corner_r_mm: fillet_r,
+                r_min_mm: r_min,
+                r_max_mm: r_max,
+                z_min_mm: z_min,
+                z_max_mm: z_max,
+                theta_center_deg: th_c,
+                theta_span_deg: th_s,
+                helix_angle_deg: helix_d,
+                radial_pos_mm: 0.0,
+                axial_pos_mm: 0.5 * (z_min + z_max),
+                area_proxy_mm2: area_p,
+            })
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Class 3: EdgeChamferOrFillet (coaxial chamfers/fillets & convex bevel strips)
+    // -----------------------------------------------------------------------
+    for fi in 0..nf {
+        if assigned[fi] || outer_env[fi] { continue }
+        let .Some(f) = snap.get_face(fi) else { continue }
+        let s = snap.surfaces[f.surf_id.to_u64()]
+        let s_fe = adj.face_edge_offsets[fi].to_u64()
+        let e_fe = adj.face_edge_offsets[fi + 1].to_u64()
+        let n_edges = e_fe - s_fe
+        if n_edges == 0 { continue }
+
+        let all_convex_or_smooth = true
+        let has_convex = false
+        for ek in s_fe..e_fe {
+            let ei = adj.face_edge_ids[ek].to_u64()
+            match edge_crease[ei] {
+                .ConvexCrease => { has_convex = true },
+                .ConcaveCrease => { all_convex_or_smooth = false },
+                .Smooth => {},
+                .FreeEdge => { all_convex_or_smooth = false },
+            }
+        }
+
+        let is_coax_chamfer = false
+        if is_cyl {
+            let lin_tol = std.f64.max(0.5, 0.015 * stock.part_dia_mm)
+            match s {
+                .Cone { semi_angle_rad, .. } => {
+                    if f.forward && surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, lin_tol) {
+                        let deg = semi_angle_rad.abs() * (180.0 / std.f64.PI)
+                        if deg > 5.0 && deg < 85.0 && n_edges <= 4 && all_convex_or_smooth {
+                            is_coax_chamfer = true
+                        }
+                    }
+                }
+                .Torus { minor_r, .. } => {
+                    if f.forward && surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, lin_tol) && minor_r < 0.08 * stock.part_dia_mm && n_edges <= 4 && all_convex_or_smooth {
+                        is_coax_chamfer = true
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let is_planar_bevel = false
+        if !is_coax_chamfer && all_convex_or_smooth && has_convex && (n_edges == 3 || n_edges == 4) {
+            match s {
+                .Plane { .. } => {
+                    // Must touch at least 2 outer envelope faces (or be a narrow chamfer strip).
+                    let env_touch: u64 = 0
+                    for ek in s_fe..e_fe {
+                        let ei = adj.face_edge_ids[ek]
+                        let se = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                        let ee = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                        for em in se..ee {
+                            let nb = adj.edge_face_ids[em].to_u64()
+                            if nb != fi && outer_env[nb] { env_touch += 1 }
+                        }
+                    }
+                    if env_touch >= 2 {
+                        is_planar_bevel = true
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if is_coax_chamfer || is_planar_bevel {
+            let comp: Vec<u32> = [fi.to_u32()]
+            let (cent, r_min, r_max, z_min, z_max, th_c, th_s, helix_d, fillet_r, area_p, has_ff, _) =
+                compute_component_geometry(snap, stock, frame, comp.view_of())
+            let hosts: Vec<u32> = []
+            for ek in s_fe..e_fe {
+                let ei = adj.face_edge_ids[ek]
+                let se = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                let ee = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                for em in se..ee {
+                    let nb = adj.edge_face_ids[em]
+                    if nb.to_u64() != fi { push_unique_u32(mut hosts, nb) }
+                }
+            }
+            assigned[fi] = true
+            let fid = features.len().to_u32()
+            features.push(FeatureCandidate {
+                id: fid,
+                kind: .EdgeChamferOrFillet,
+                faces: comp,
+                host_faces: hosts,
+                pierces_bspline: false,
+                has_freeform_flanks: has_ff,
+                is_coaxial_chamfer: is_coax_chamfer,
+                is_through: false,
+                is_groove: false,
+                axis_origin: frame.origin,
+                axis_dir: frame.z_dir,
+                entry_pt: cent,
+                approach_dir: frame.z_dir,
+                centroid: cent,
+                dia_mm: 2.0 * r_max,
+                outer_dia_mm: 2.0 * r_max,
+                depth_mm: z_max - z_min,
+                width_mm: std.f64.max(r_max - r_min, z_max - z_min),
+                min_corner_r_mm: fillet_r,
+                r_min_mm: r_min,
+                r_max_mm: r_max,
+                z_min_mm: z_min,
+                z_max_mm: z_max,
+                theta_center_deg: th_c,
+                theta_span_deg: th_s,
+                helix_angle_deg: helix_d,
+                radial_pos_mm: 0.5 * (r_min + r_max),
+                axial_pos_mm: 0.5 * (z_min + z_max),
+                area_proxy_mm2: area_p,
+            })
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Mark remaining coaxial turned OD faces AND convex outer-OD rib/lug crests
+    // separately from non-axisymmetric cavities (prevents C1-tangent bridging
+    // across rounded perimeter lugs/pillars whose crest touches the stock OD).
+    // -----------------------------------------------------------------------
+    let is_coax_od: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { is_coax_od.push(false) }
+    if is_cyl {
+        let lin_tol = std.f64.max(0.5, 0.015 * stock.part_dia_mm)
+        let r_part = 0.5 * stock.part_dia_mm
+        for fi in 0..nf {
+            if assigned[fi] || outer_env[fi] { continue }
+            let .Some(f) = snap.get_face(fi) else { continue }
+            let s = snap.surfaces[f.surf_id.to_u64()]
+            if surface_is_coaxial(s, frame.origin, frame.z_dir, 0.06, lin_tol) && f.forward {
+                // Only treat as full turned OD face if wide angular span (>= 95 deg) or full loop.
+                let comp1: Vec<u32> = [fi.to_u32()]
+                let (_, _, _, _, _, _, th_span, _, _, _, _, _) =
+                    compute_component_geometry(snap, stock, frame, comp1.view_of())
+                if th_span >= 95.0 {
+                    is_coax_od[fi] = true
+                }
+            } else if f.forward {
+                // Off-axis convex outer-OD lug/rib crest parallel to the stock axis touching OD.
+                match s {
+                    .Cylinder { frame: cf, radius } => {
+                        if cf.z_dir.dot(frame.z_dir).abs() >= 0.996
+                            && point_axis_dist(cf.origin, frame.origin, frame.z_dir) >= lin_tol
+                            && radius >= 1.5
+                            && radius <= 0.35 * r_part
+                        {
+                            let comp1: Vec<u32> = [fi.to_u32()]
+                            let (_, r_lo_c, r_hi_c, _, _, _, _, _, _, _, _, _) =
+                                compute_component_geometry(snap, stock, frame, comp1.view_of())
+                            if r_hi_c >= 0.97 * r_part && r_lo_c >= 0.85 * r_part {
+                                is_coax_od[fi] = true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Class 4: OpenCavityOrChannel (Joshi-Chang concave-connected decomposition!)
+    // -----------------------------------------------------------------------
+    let cav_vis: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { cav_vis.push(false) }
+
+    for fi in 0..nf {
+        if assigned[fi] || outer_env[fi] || is_coax_od[fi] || cav_vis[fi] { continue }
+        let comp: Vec<u32> = [fi.to_u32()]
+        cav_vis[fi] = true
+        let qhead: u64 = 0
+        while qhead < comp.len() {
+            let cur = comp[qhead]
+            qhead += 1
+            let s_fe = adj.face_edge_offsets[cur.to_u64()].to_u64()
+            let e_fe = adj.face_edge_offsets[cur.to_u64() + 1].to_u64()
+            for ek in s_fe..e_fe {
+                let ei = adj.face_edge_ids[ek]
+                // Stop strictly at ConvexCrease edges (Joshi-Chang cavity boundary)!
+                if edge_crease[ei.to_u64()] is .ConvexCrease { continue }
+                let s_e2 = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                let e_e2 = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                for em in s_e2..e_e2 {
+                    let nb = adj.edge_face_ids[em]
+                    let nbi = nb.to_u64()
+                    if assigned[nbi] || outer_env[nbi] || is_coax_od[nbi] || cav_vis[nbi] { continue }
+                    cav_vis[nbi] = true
+                    comp.push(nb)
+                }
+            }
+        }
+
+        let (cent, r_min, r_max, z_min, z_max, th_c, th_s, helix_d, fillet_r, area_p, has_ff, arc_w) =
+            compute_component_geometry(snap, stock, frame, comp.view_of())
+
+        // If a wrapped 360-deg cavity blob bridged multiple discrete radial pockets across a
+        // wide coaxial cylinder/plane, split it into its true discrete pocket lobes.
+        let emit_comps: Vec<Vec<u32>> = []
+        let split_ok = false
+        if is_cyl && th_s >= 300.0 && (z_max - z_min) >= 4.0 && (r_max - r_min) >= 2.0 && comp.len() >= 12u64 {
+            let lin_tol_sp = std.f64.max(0.5, 0.015 * stock.part_dia_mm)
+            let (subs, bridges) = split_wrapped_cavity_component(
+                snap, adj, edge_crease.view_of(), stock, frame, comp.view_of(), lin_tol_sp,
+            )
+            if subs.len() >= 3u64 {
+                split_ok = true
+                for sc in subs {
+                    if !sc.is_empty() {
+                        emit_comps.push(sc.clone())
+                    }
+                }
+                // Bridge faces stay unassigned so Class 5 captures them as turned OD/floor tiers.
+                let _ = bridges
+            }
+        }
+        if !split_ok {
+            emit_comps.push(comp.clone())
+        }
+
+        for ec in emit_comps {
+            let (ec_cent, ec_r_min, ec_r_max, ec_z_min, ec_z_max, ec_th_c, ec_th_s, ec_helix_d, ec_fillet_r, ec_area_p, ec_has_ff, ec_arc_w) =
+                if split_ok {
+                    compute_component_geometry(snap, stock, frame, ec.view_of())
+                } else {
+                    (cent, r_min, r_max, z_min, z_max, th_c, th_s, helix_d, fillet_r, area_p, has_ff, arc_w)
+                }
+            // Compute outward radial approach direction (for cylindrical stock) or axial +Z (block).
+            let app_dir = if is_cyl {
+                let loc = frame.to_local_point(ec_cent)
+                let rad_v = frame.x_dir.scale(loc.x).add(frame.y_dir.scale(loc.y))
+                match rad_v.normalize() {
+                    .Ok(u) => u,
+                    .Err(_) => frame.z_dir,
+                }
+            } else {
+                frame.z_dir
+            }
+            let depth = if is_cyl {
+                std.f64.max(0.0, ec_r_max - ec_r_min)
+            } else {
+                std.f64.max(0.0, ec_z_max - ec_z_min)
+            }
+            let width = if is_cyl {
+                if ec_arc_w > 0.1 { ec_arc_w } else { ec_z_max - ec_z_min }
+            } else {
+                std.f64.max(0.5, ec_z_max - ec_z_min)
+            }
+
+            for cf in ec { assigned[cf.to_u64()] = true }
+            let fid = features.len().to_u32()
+            features.push(FeatureCandidate {
+                id: fid,
+                kind: .OpenCavityOrChannel,
+                faces: ec.clone(),
+                host_faces: [],
+                pierces_bspline: false,
+                has_freeform_flanks: ec_has_ff,
+                is_coaxial_chamfer: false,
+                is_through: false,
+                is_groove: false,
+                axis_origin: frame.origin,
+                axis_dir: frame.z_dir,
+                entry_pt: ec_cent.add_vec(app_dir.scale(0.5 * depth)),
+                approach_dir: app_dir,
+                centroid: ec_cent,
+                dia_mm: 2.0 * ec_r_min,
+                outer_dia_mm: 2.0 * ec_r_max,
+                depth_mm: depth,
+                width_mm: width,
+                min_corner_r_mm: ec_fillet_r,
+                r_min_mm: ec_r_min,
+                r_max_mm: ec_r_max,
+                z_min_mm: ec_z_min,
+                z_max_mm: ec_z_max,
+                theta_center_deg: ec_th_c,
+                theta_span_deg: ec_th_s,
+                helix_angle_deg: ec_helix_d,
+                radial_pos_mm: 0.5 * (ec_r_min + ec_r_max),
+                axial_pos_mm: 0.5 * (ec_z_min + ec_z_max),
+                area_proxy_mm2: ec_area_p,
+            })
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Class 4b: Recover discrete unassigned facing axial-plane radial slots
+    // (floor facing +Z paired with ceiling facing -Z in a matching narrow
+    // angular window on the outer rim, e.g. slots whose planar walls were
+    // dropped as bridge faces during wrapped-cavity splitting).
+    // -----------------------------------------------------------------------
+    if is_cyl {
+        let r_part_s = 0.5 * stock.part_dia_mm
+        let fl_ids: Vec<u32> = []
+        let fl_zs: Vec<f64> = []
+        let fl_ths: Vec<f64> = []
+        let fl_sps: Vec<f64> = []
+        let fl_r0s: Vec<f64> = []
+        let fl_r1s: Vec<f64> = []
+        let cl_ids: Vec<u32> = []
+        let cl_zs: Vec<f64> = []
+        let cl_ths: Vec<f64> = []
+        let cl_sps: Vec<f64> = []
+        let cl_r0s: Vec<f64> = []
+        let cl_r1s: Vec<f64> = []
+        for fi in 0..nf {
+            if assigned[fi] || outer_env[fi] || is_coax_od[fi] { continue }
+            let .Some(f) = snap.get_face(fi) else { continue }
+            let s = snap.surfaces[f.surf_id.to_u64()]
+            match s {
+                .Plane { frame: pf } => {
+                    let nz_eff = pf.z_dir.dot(frame.z_dir) * (if f.forward { 1.0 } else { -1.0 })
+                    if nz_eff.abs() >= 0.99 {
+                        let one: Vec<u32> = [fi.to_u32()]
+                        let (_, r0, r1, z0, z1, th_c, th_sp, _, _, _, _, _) =
+                            compute_component_geometry(snap, stock, frame, one.view_of())
+                        if th_sp >= 2.0 && th_sp <= 30.0 && r1 >= 0.85 * r_part_s && (r1 - r0) >= 4.0 {
+                            let zm = 0.5 * (z0 + z1)
+                            if nz_eff > 0.0 {
+                                fl_ids.push(fi.to_u32())
+                                fl_zs.push(zm)
+                                fl_ths.push(th_c)
+                                fl_sps.push(th_sp)
+                                fl_r0s.push(r0)
+                                fl_r1s.push(r1)
+                            } else {
+                                cl_ids.push(fi.to_u32())
+                                cl_zs.push(zm)
+                                cl_ths.push(th_c)
+                                cl_sps.push(th_sp)
+                                cl_r0s.push(r0)
+                                cl_r1s.push(r1)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cl_used: Vec<bool> = Vec.with_capacity(cl_ids.len())
+        for _ in 0..cl_ids.len() { cl_used.push(false) }
+        for fi_l in 0..fl_ids.len() {
+            let best_ci: Option<u64> = .None
+            let best_dz = std.f64.INFINITY
+            for ci_l in 0..cl_ids.len() {
+                if cl_used[ci_l] { continue }
+                let dz = cl_zs[ci_l] - fl_zs[fi_l]
+                if dz < 2.0 || dz > 25.0 { continue }
+                let dth_raw = (cl_ths[ci_l] - fl_ths[fi_l]).abs()
+                let dth = std.f64.min(dth_raw, 360.0 - dth_raw)
+                if dth > 2.5 { continue }
+                let sp_min = std.f64.min(fl_sps[fi_l], cl_sps[ci_l])
+                let sp_max = std.f64.max(fl_sps[fi_l], cl_sps[ci_l])
+                if sp_max > 0.1 && sp_min / sp_max < 0.7 { continue }
+                let r_ov = std.f64.min(fl_r1s[fi_l], cl_r1s[ci_l]) - std.f64.max(fl_r0s[fi_l], cl_r0s[ci_l])
+                if r_ov < 4.0 { continue }
+                if dz < best_dz {
+                    best_dz = dz
+                    best_ci = .Some(ci_l)
+                }
+            }
+            if best_ci is .Some(ci_l) {
+                cl_used[ci_l] = true
+                let fl_id = fl_ids[fi_l]
+                let cl_id = cl_ids[ci_l]
+                let z_lo_s = fl_zs[fi_l]
+                let z_hi_s = cl_zs[ci_l]
+                let th_ref_s = fl_ths[fi_l]
+                let sp_ref_s = std.f64.max(fl_sps[fi_l], cl_sps[ci_l])
+                let slot_comp: Vec<u32> = [fl_id, cl_id]
+                assigned[fl_id.to_u64()] = true
+                assigned[cl_id.to_u64()] = true
+                for seed_idx in 0..2u64 {
+                    let sf = slot_comp[seed_idx]
+                    let s_fe = adj.face_edge_offsets[sf.to_u64()].to_u64()
+                    let e_fe = adj.face_edge_offsets[sf.to_u64() + 1].to_u64()
+                    for ek in s_fe..e_fe {
+                        let ei = adj.face_edge_ids[ek]
+                        let s_e2 = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                        let e_e2 = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                        for em in s_e2..e_e2 {
+                            let nb = adj.edge_face_ids[em]
+                            let nbi = nb.to_u64()
+                            if assigned[nbi] || outer_env[nbi] || is_coax_od[nbi] { continue }
+                            let one_n: Vec<u32> = [nb]
+                            let (_, _, nr1, nz0, nz1, nth, nsp, _, _, _, _, _) =
+                                compute_component_geometry(snap, stock, frame, one_n.view_of())
+                            let nd_raw = (nth - th_ref_s).abs()
+                            let nd = std.f64.min(nd_raw, 360.0 - nd_raw)
+                            if nr1 >= 0.85 * r_part_s && nsp <= 15.0 && nd <= 0.65 * sp_ref_s + 2.0
+                                && nz0 >= z_lo_s - 0.5 && nz1 <= z_hi_s + 0.5
+                            {
+                                assigned[nbi] = true
+                                slot_comp.push(nb)
+                            }
+                        }
+                    }
+                }
+                let (sc_cent, sc_r_min, sc_r_max, sc_z_min, sc_z_max, sc_th_c, sc_th_s, _, sc_fillet_r, sc_area_p, sc_has_ff, sc_arc_w) =
+                    compute_component_geometry(snap, stock, frame, slot_comp.view_of())
+                let loc = frame.to_local_point(sc_cent)
+                let rad_v = frame.x_dir.scale(loc.x).add(frame.y_dir.scale(loc.y))
+                let app_dir = match rad_v.normalize() {
+                    .Ok(u) => u,
+                    .Err(_) => frame.z_dir,
+                }
+                let depth = std.f64.max(0.0, sc_r_max - sc_r_min)
+                let width = if sc_arc_w > 0.1 { sc_arc_w } else { sc_z_max - sc_z_min }
+                let fid = features.len().to_u32()
+                features.push(FeatureCandidate {
+                    id: fid,
+                    kind: .OpenCavityOrChannel,
+                    faces: slot_comp,
+                    host_faces: [],
+                    pierces_bspline: false,
+                    has_freeform_flanks: sc_has_ff,
+                    is_coaxial_chamfer: false,
+                    is_through: false,
+                    is_groove: false,
+                    axis_origin: frame.origin,
+                    axis_dir: frame.z_dir,
+                    entry_pt: sc_cent.add_vec(app_dir.scale(0.5 * depth)),
+                    approach_dir: app_dir,
+                    centroid: sc_cent,
+                    dia_mm: 2.0 * sc_r_min,
+                    outer_dia_mm: 2.0 * sc_r_max,
+                    depth_mm: depth,
+                    width_mm: width,
+                    min_corner_r_mm: sc_fillet_r,
+                    r_min_mm: sc_r_min,
+                    r_max_mm: sc_r_max,
+                    z_min_mm: sc_z_min,
+                    z_max_mm: sc_z_max,
+                    theta_center_deg: sc_th_c,
+                    theta_span_deg: sc_th_s,
+                    helix_angle_deg: 0.0,
+                    radial_pos_mm: 0.5 * (sc_r_min + sc_r_max),
+                    axial_pos_mm: 0.5 * (sc_z_min + sc_z_max),
+                    area_proxy_mm2: sc_area_p,
+                })
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Class 5: TurnedOdReliefOrStep (cylinder) / OuterBlockStep (block)
+    // -----------------------------------------------------------------------
+    let od_faces: Vec<u32> = []
+    for fi in 0..nf {
+        if !assigned[fi] && !outer_env[fi] {
+            od_faces.push(fi.to_u32())
+        }
+    }
+    if !od_faces.is_empty() {
+        let od_vis: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { od_vis.push(false) }
+        for seed in od_faces {
+            let si = seed.to_u64()
+            if od_vis[si] || assigned[si] { continue }
+            let comp: Vec<u32> = [seed]
+            od_vis[si] = true
+            let qhead: u64 = 0
+            while qhead < comp.len() {
+                let cur = comp[qhead]
+                qhead += 1
+                let s_fe = adj.face_edge_offsets[cur.to_u64()].to_u64()
+                let e_fe = adj.face_edge_offsets[cur.to_u64() + 1].to_u64()
+                for ek in s_fe..e_fe {
+                    let ei = adj.face_edge_ids[ek]
+                    let s_e2 = adj.edge_face_offsets[ei.to_u64()].to_u64()
+                    let e_e2 = adj.edge_face_offsets[ei.to_u64() + 1].to_u64()
+                    for em in s_e2..e_e2 {
+                        let nb = adj.edge_face_ids[em]
+                        let nbi = nb.to_u64()
+                        if assigned[nbi] || outer_env[nbi] || od_vis[nbi] { continue }
+                        od_vis[nbi] = true
+                        comp.push(nb)
+                    }
+                }
+            }
+            let (cent, r_min, r_max, z_min, z_max, th_c, th_s, helix_d, fillet_r, area_p, has_ff, _) =
+                compute_component_geometry(snap, stock, frame, comp.view_of())
+            for cf in comp { assigned[cf.to_u64()] = true }
+            let kind: FeatureKind = if is_cyl { .TurnedOdReliefOrStep } else { .OuterBlockStep }
+            let fid = features.len().to_u32()
+            features.push(FeatureCandidate {
+                id: fid,
+                kind,
+                faces: comp,
+                host_faces: [],
+                pierces_bspline: false,
+                has_freeform_flanks: has_ff,
+                is_coaxial_chamfer: false,
+                is_through: false,
+                is_groove: false,
+                axis_origin: frame.origin,
+                axis_dir: frame.z_dir,
+                entry_pt: cent,
+                approach_dir: frame.z_dir,
+                centroid: cent,
+                dia_mm: 2.0 * r_min,
+                outer_dia_mm: if is_cyl { stock.part_dia_mm } else { 2.0 * r_max },
+                depth_mm: if is_cyl { std.f64.max(0.0, 0.5 * stock.part_dia_mm - r_min) } else { z_max - z_min },
+                width_mm: z_max - z_min,
+                min_corner_r_mm: fillet_r,
+                r_min_mm: r_min,
+                r_max_mm: r_max,
+                z_min_mm: z_min,
+                z_max_mm: z_max,
+                theta_center_deg: th_c,
+                theta_span_deg: th_s,
+                helix_angle_deg: helix_d,
+                radial_pos_mm: 0.5 * (r_min + r_max),
+                axial_pos_mm: 0.5 * (z_min + z_max),
+                area_proxy_mm2: area_p,
+            })
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Puncture-Tolerant Symmetry Grouping
+    // -----------------------------------------------------------------------
+    let sym_groups = detect_symmetry_groups(features.view_of(), stock, frame)
+
+    SurfaceGraph {
+        edge_crease,
+        edge_dihedral_rad,
+        face_to_patch,
+        patches,
+        features,
+        symmetry_groups: sym_groups,
+        face_assigned: assigned,
+        outer_envelope_faces: outer_env,
+        smooth_edge_count: smooth_cnt,
+        convex_edge_count: convex_cnt,
+        concave_edge_count: concave_cnt,
+        free_edge_count: free_cnt,
+    }
+}

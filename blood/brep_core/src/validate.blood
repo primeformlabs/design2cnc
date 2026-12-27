@@ -325,19 +325,30 @@ pub fn reconstruct_missing_uv_pcurves(
         let curve3 = d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[e.curve3_id.to_u64()])
         let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
         let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
-        let eff_steps: u64 = match surf {
+        let surf_steps: u64 = match surf {
             .NurbsSurf { .. } => 24
             .Extrusion { .. } => 24
             .Revolution { .. } => 24
             _ => sample_steps
         }
+        let curve_steps: u64 = match curve3 {
+            .Nurbs3 { poles, .. } => {
+                let np = poles.len()
+                if np > 96 { 96 } else if np > 24 { np } else { 24 }
+            }
+            _ => sample_steps
+        }
+        let eff_steps = if curve_steps > surf_steps { curve_steps } else { surf_steps }
 
         let uv_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(eff_steps + 1)
         for s in 0..=eff_steps {
             let alpha = s.to_f64() / eff_steps.to_f64()
             let t = e.t_min + (e.t_max - e.t_min) * alpha
             let p3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve3, t)?
-            let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), p3)?
+            let seed_opt: Option<d2cnc_brep_core.geom.Pt2> = if s > 0 { .Some(uv_pts[s - 1]) } else { .None }
+            let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(
+                surf, snap.curves3.view_of(), p3, seed_opt,
+            )?
             if s > 0 {
                 let prev = uv_pts[s - 1]
                 if u_per {

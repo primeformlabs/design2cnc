@@ -1,0 +1,197 @@
+/// Unit tests for `d2cnc_defeature_cam.pattern_intent`:
+/// uniform bolt circles, punctured bolt circles, `C_N x M` rotational motifs,
+/// linear rows, axis-aligned & rotated 2D grids, and negative irregular cases.
+namespace d2cnc_defeature_cam.pattern_intent_tests
+
+priv fn make_circle_pts(cx: f64, cy: f64, dia: f64, angles_deg: [f64]) -> Vec<(f64, f64)> {
+    let r = 0.5 * dia
+    let out: Vec<(f64, f64)> = []
+    for a in angles_deg {
+        let rad = a * (std.f64.PI / 180.0)
+        out.push((cx + r * rad.cos(), cy + r * rad.sin()))
+    }
+    out
+}
+
+test "pattern_intent detects 6x D187mm uniform bolt circle with 30deg start angle" {
+    let pts = make_circle_pts(0.0, 0.0, 187.0, [30.0, 90.0, 150.0, 210.0, 270.0, 330.0])
+    let .Some(bc) = d2cnc_defeature_cam.pattern_intent.detect_bolt_circle(pts.view_of(), 0.75, 0.25) else {
+        assert false; return
+    }
+    assert bc.count == 6u32
+    assert !bc.is_partial
+    assert (bc.center_x).abs() < 0.01
+    assert (bc.center_y).abs() < 0.01
+    assert (bc.dia_mm - 187.0).abs() < 0.01
+    assert (bc.start_angle_deg - 30.0).abs() < 0.01
+    assert bc.max_rad_err_mm < 0.01
+    assert bc.max_ang_err_deg < 0.01
+}
+
+test "pattern_intent detects off-center 15x D120mm bolt circle with 6.23deg phase" {
+    let angs: Vec<f64> = []
+    for i in 0..15u64 {
+        angs.push(6.23 + i.to_f64() * 24.0)
+    }
+    let pts = make_circle_pts(12.5, -7.25, 120.0, angs.view_of())
+    let .Some(bc) = d2cnc_defeature_cam.pattern_intent.detect_bolt_circle(pts.view_of(), 0.75, 0.25) else {
+        assert false; return
+    }
+    assert bc.count == 15u32
+    assert (bc.center_x - 12.5).abs() < 0.01
+    assert (bc.center_y + 7.25).abs() < 0.01
+    assert (bc.dia_mm - 120.0).abs() < 0.01
+    assert (bc.start_angle_deg - 6.23).abs() < 0.02
+}
+
+test "pattern_intent detects punctured bolt circles from partial angles" {
+    // 4 of 6 holes present on 6x BCD (missing 90 and 270 deg)
+    let .Some((cnt6, pitch6, start6, is_part6, err6)) =
+        d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles([30.0, 330.0, 150.0, 210.0], 0.75, true)
+    else { assert false; return }
+    assert cnt6 == 6u32
+    assert is_part6
+    assert (pitch6 - 60.0).abs() < 0.01
+    assert (start6 - 30.0).abs() < 0.05
+    assert err6 < 0.05
+
+    // 11 of 15 holes present on 15x BCD (missing 4 occluded holes)
+    let angs11: [f64; 11] = [53.77, 5.77, 341.77, 317.77, 293.77, 245.77, 221.77, 197.77, 173.77, 125.77, 101.77]
+    let .Some((cnt15, pitch15, start15, is_part15, err15)) =
+        d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles(angs11, 0.75, true)
+    else { assert false; return }
+    assert cnt15 == 15u32
+    assert is_part15
+    assert (pitch15 - 24.0).abs() < 0.01
+    assert (start15 - 5.77).abs() < 0.05
+    assert err15 < 0.05
+}
+
+test "pattern_intent factors B90 16x twin-hole ring into C_8 x 2 motif" {
+    let angs: [f64; 16] = [
+        79.68, 280.29, 325.29, 10.29,
+        349.68, 55.29, 34.68, 304.68,
+        259.68, 100.29, 145.29, 124.68,
+        190.29, 169.68, 235.29, 214.68,
+    ]
+    // Must NOT match uniform 16x bolt circle at 0.75deg tolerance.
+    let pts = make_circle_pts(0.0, 0.0, 111.1, angs)
+    assert d2cnc_defeature_cam.pattern_intent.detect_bolt_circle(pts.view_of(), 0.75, 0.25).is_none()
+
+    // Must cleanly factor into C_8 x 2 motif!
+    let .Some(m) = d2cnc_defeature_cam.pattern_intent.detect_rotational_motif(angs, 0.75) else {
+        assert false; return
+    }
+    assert m.repeat_count == 8u32
+    assert m.motif_count == 2u32
+    assert (m.pitch_deg - 45.0).abs() < 0.01
+    assert m.motif_angles_deg.len() == 2u64
+    assert (m.motif_angles_deg[0] - 10.29).abs() < 0.05
+    assert (m.motif_angles_deg[1] - 34.68).abs() < 0.05
+    assert m.max_ang_err_deg < 0.05
+
+    // Unified classifier returns RotationalMotif variant.
+    let intent = d2cnc_defeature_cam.pattern_intent.classify_hole_pattern(pts.view_of(), 0.75, 0.25)
+    match intent {
+        .RotationalMotif(rm) => {
+            assert rm.repeat_count == 8u32
+            assert rm.motif_count == 2u32
+            assert (rm.dia_mm - 111.1).abs() < 0.05
+        }
+        _ => { assert false }
+    }
+}
+
+test "pattern_intent handles C_4 x 3 motif wrapping across 0/360 seam" {
+    let angs: Vec<f64> = []
+    for s in 0..4u64 {
+        let base = s.to_f64() * 90.0
+        angs.push(std.f64.rem_euclid(base + 358.5, 360.0))
+        angs.push(std.f64.rem_euclid(base + 12.0, 360.0))
+        angs.push(std.f64.rem_euclid(base + 41.2, 360.0))
+    }
+    let .Some(m) = d2cnc_defeature_cam.pattern_intent.detect_rotational_motif(angs.view_of(), 0.75) else {
+        assert false; return
+    }
+    assert m.repeat_count == 4u32
+    assert m.motif_count == 3u32
+    assert (m.pitch_deg - 90.0).abs() < 0.01
+    assert m.max_ang_err_deg < 0.05
+}
+
+test "pattern_intent detects linear row and axis-aligned + rotated 2D grids" {
+    // Collinear linear row (4 holes along 30 deg, step 15mm)
+    let ang = 30.0 * (std.f64.PI / 180.0)
+    let row: Vec<(f64, f64)> = []
+    for i in 0..4u64 {
+        row.push((10.0 + i.to_f64() * 15.0 * ang.cos(), -5.0 + i.to_f64() * 15.0 * ang.sin()))
+    }
+    let .Some(ln) = d2cnc_defeature_cam.pattern_intent.detect_linear_pattern(row.view_of(), 0.25) else {
+        assert false; return
+    }
+    assert ln.count == 4u32
+    assert (ln.step_mm - 15.0).abs() < 0.02
+    assert (ln.angle_deg - 30.0).abs() < 0.1
+    assert (ln.origin_x - 10.0).abs() < 0.02
+    assert (ln.origin_y + 5.0).abs() < 0.02
+
+    // Axis-aligned 3 x 2 rectangular grid
+    let grid: Vec<(f64, f64)> = []
+    for iy in 0..2u64 {
+        for ix in 0..3u64 {
+            grid.push((-20.0 + ix.to_f64() * 20.0, -12.5 + iy.to_f64() * 25.0))
+        }
+    }
+    let .Some(gr) = d2cnc_defeature_cam.pattern_intent.detect_grid_pattern(grid.view_of(), 0.25) else {
+        assert false; return
+    }
+    assert gr.nx == 3u32
+    assert gr.ny == 2u32
+    assert (gr.dx_mm - 20.0).abs() < 0.01
+    assert (gr.dy_mm - 25.0).abs() < 0.01
+    assert gr.angle_deg.abs() < 0.01
+    assert (gr.origin_x + 20.0).abs() < 0.01
+    assert (gr.origin_y + 12.5).abs() < 0.01
+
+    // Rotated 2 x 3 rectangular grid (22 deg)
+    let r_ang = 22.0 * (std.f64.PI / 180.0)
+    let rc = r_ang.cos()
+    let rs = r_ang.sin()
+    let rgrid: Vec<(f64, f64)> = []
+    for iy in 0..2u64 {
+        for ix in 0..3u64 {
+            let lx = ix.to_f64() * 18.0
+            let ly = iy.to_f64() * 30.0
+            rgrid.push((5.0 + lx * rc - ly * rs, -4.0 + lx * rs + ly * rc))
+        }
+    }
+    let .Some(rgr) = d2cnc_defeature_cam.pattern_intent.detect_grid_pattern(rgrid.view_of(), 0.25) else {
+        assert false; return
+    }
+    assert (rgr.nx * rgr.ny) == 6u32
+    assert rgr.max_err_mm < 0.05
+    assert (rgr.angle_deg - 22.0).abs() < 0.2
+}
+
+test "pattern_intent rejects truly irregular hole clusters" {
+    // Non-uniform, non-symmetric angles on a circle
+    let bad_pts = make_circle_pts(0.0, 0.0, 100.0, [0.0, 17.0, 61.0, 143.0, 219.0, 298.0])
+    assert d2cnc_defeature_cam.pattern_intent.detect_bolt_circle(bad_pts.view_of(), 0.75, 0.25).is_none()
+    assert d2cnc_defeature_cam.pattern_intent.detect_rotational_motif_xy(bad_pts.view_of(), 0.75, 0.25).is_none()
+    assert d2cnc_defeature_cam.pattern_intent.detect_grid_pattern(bad_pts.view_of(), 0.25).is_none()
+    assert d2cnc_defeature_cam.pattern_intent.detect_linear_pattern(bad_pts.view_of(), 0.25).is_none()
+    assert d2cnc_defeature_cam.pattern_intent.classify_hole_pattern(bad_pts.view_of(), 0.75, 0.25) is .Explicit
+
+    // Radial jitter exceeding 0.25mm tolerance even after optimal center shift
+    // (1.2mm Y shift -> +/-0.30mm residual > 0.25mm)
+    let jit_pts: [(f64, f64); 4] = [(50.0, 0.0), (0.0, 51.2), (-50.0, 0.0), (0.0, -50.0)]
+    assert d2cnc_defeature_cam.pattern_intent.detect_bolt_circle(jit_pts, 0.75, 0.25).is_none()
+
+    // Non-uniform linear spacing
+    let bad_row: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 0.0), (22.0, 0.0), (30.0, 0.0)]
+    assert d2cnc_defeature_cam.pattern_intent.detect_linear_pattern(bad_row, 0.25).is_none()
+
+    // Grid missing one hole
+    let bad_grid: [(f64, f64); 5] = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (0.0, 20.0), (20.0, 20.0)]
+    assert d2cnc_defeature_cam.pattern_intent.detect_grid_pattern(bad_grid, 0.25).is_none()
+}
