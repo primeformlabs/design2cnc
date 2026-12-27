@@ -251,3 +251,36 @@ test "residual_slicer dense curved arc preserves exact Hausdorff bound" {
     let exact_area = std.f64.PI * r * r
     assert((area - exact_area).abs() < 1.5)
 }
+
+test "residual_slicer micro hole tools 0.8 0.6 0.5 selectable" {
+    assert((d2cnc_defeature_cam.residual_slicer.pick_standard_end_mill_dia(1.0, 0.5) - 0.8).abs() < 1e-9)
+    assert((d2cnc_defeature_cam.residual_slicer.pick_standard_end_mill_dia(0.75, 0.5) - 0.6).abs() < 1e-9)
+    assert((d2cnc_defeature_cam.residual_slicer.pick_standard_end_mill_dia(0.60, 0.5) - 0.5).abs() < 1e-9)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    assert(cfg.min_hole_area_mm2 <= 0.51)
+    assert(cfg.min_tool_dia_mm <= 0.51)
+}
+
+test "residual_slicer compound fragment filters slabs and prefixes cleanly" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -15.0, 15.0, -15.0, 15.0, -12.0, -6.0)
+    push_box_tris(mut tris, -6.0, 6.0, -6.0, 6.0, -6.0, -1.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        enable_3p2_cardinal: false,
+        enable_3p2_tilted: false,
+        enable_op2_flip: false,
+    }
+    // Uncut bbox ONLY touches top boss z in [-4..-1], so deep slab z in [-12..-6] MUST be skipped!
+    let opts = d2cnc_defeature_cam.residual_slicer.CompoundSlicerOptions {
+        prefix: "cmp_t",
+        uncut_face_bboxes_cnc: [(-5.0, 5.0, -5.0, 5.0, -4.0, -1.0)],
+    }
+    let frag = match d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(tris.view_of(), 34.0, 34.0, 14.0, cfg, opts) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    assert(frag.summary.op1_slabs == 2u64) // z=[0..-1] and z=[-1..-6] only (NOT [-6..-12]!)
+    assert(frag.tools_dsl.contains("cmp_t_em_"))
+    assert(frag.contours_dsl.contains("cmp_t_op1_"))
+    assert(!frag.op1_steps_dsl.contains("rs_op1_"))
+}

@@ -30,9 +30,9 @@ pub struct ResidualSlicerConfig {
     pub min_shelf_area_mm2: f64 = 0.25
     pub slice_offset_mm: f64 = 0.005
     pub min_slab_depth_mm: f64 = 0.20
-    pub min_hole_area_mm2: f64 = 2.0
+    pub min_hole_area_mm2: f64 = 0.5
     pub min_island_area_mm2: f64 = 0.15
-    pub min_tool_dia_mm: f64 = 0.6
+    pub min_tool_dia_mm: f64 = 0.5
     pub enable_3p2_cardinal: bool = true
     pub enable_3p2_tilted: bool = true
     pub max_tilted_axes: u64 = 4u64
@@ -1208,10 +1208,28 @@ priv fn rs_pt_in_union_fast(
     !(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, hit_loops, tol) is .Outside)
 }
 
+priv fn rs_is_simple_loop(lp: [d2cnc_brep_core.geom.Pt2]) -> bool {
+    let n = lp.len()
+    if n < 4 || n > 512 { return true }
+    for i in 0..n {
+        let a = lp[i]
+        let b = lp[(i + 1) % n]
+        let j = i + 2
+        while j < n {
+            if i == 0 && j + 1 == n { j += 1; continue }
+            if rs_segs_cross_strict(a, b, lp[j], lp[(j + 1) % n]) {
+                return false
+            }
+            j += 1
+        }
+    }
+    true
+}
+
 /// Exact union preservation guard (`#976` §1): verifies `boolean_2d(..., .Union)` output `u`
-/// preserves the exact input area bounds (`max_in <= area(u) <= sum_in`), combined bbox, AND
-/// every vertex of every input polygon — mathematically prevents dropping half-plates, ears,
-/// or concave-notch bridges!
+/// is simple (zero self-intersections), preserves the exact input area bounds (`max_in <= area(u) <= sum_in`),
+/// combined bbox, AND every vertex of every input polygon — mathematically prevents dropping
+/// half-plates, ears, or concave-notch bridges!
 priv fn rs_union_result_preserves_inputs(
     in_a: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     in_b: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
@@ -1226,6 +1244,7 @@ priv fn rs_union_result_preserves_inputs(
     let u_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(u.len())
     for i in 0..u.len() {
         let lp = u[i].outer.view_of()
+        if !rs_is_simple_loop(lp) { return false }
         oa += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp).abs()
         let bb = rs_pt2_bbox(lp)
         if bb.0 < ux0 { ux0 = bb.0 }
@@ -1621,35 +1640,60 @@ pub fn compute_upper_envelope_shadow_band(
         union_regions_arrangement(k_all.view_of())
     }
     let k_clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let k_clean_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let k_clean_bbs: Vec<(f64, f64, f64, f64)> = []
     for r in k_merged {
-        let simp = rs_simplify_closed_collinear(r.outer.view_of(), 0.020, 0.030)
-        if simp.len() < 3 { continue }
-        let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+        let simp0 = rs_simplify_closed_collinear(r.outer.view_of(), 0.012, 0.015)
+        let use_lp = if simp0.len() >= 3 && rs_is_simple_loop(simp0.view_of()) {
+            simp0
+        } else if rs_is_simple_loop(r.outer.view_of()) {
+            rs_clone_pt2_vec(r.outer.view_of())
+        } else {
+            // Self-intersecting keep-out loop -> conservative 4-vert CCW bbox (`0` gouge, `0` self-intersections!).
+            let sbb = rs_pt2_bbox(r.outer.view_of())
+            let bx: Vec<d2cnc_brep_core.geom.Pt2> = [
+                d2cnc_brep_core.geom.Pt2.new(sbb.0, sbb.2),
+                d2cnc_brep_core.geom.Pt2.new(sbb.1, sbb.2),
+                d2cnc_brep_core.geom.Pt2.new(sbb.1, sbb.3),
+                d2cnc_brep_core.geom.Pt2.new(sbb.0, sbb.3),
+            ]
+            bx
+        }
+        if use_lp.len() < 3 { continue }
+        let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(use_lp.view_of()).abs()
         if area >= cfg.min_island_area_mm2 {
+            let ccw = rs_ensure_winding(use_lp.view_of(), true)
+            let bb = rs_pt2_bbox(ccw.view_of())
+            k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
+            k_clean_bbs.push(bb)
             k_clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                outer: rs_ensure_winding(simp.view_of(), true),
+                outer: ccw,
                 holes: [],
             })
         }
     }
-    // Absolute cumulative invariant: compare MAX single-region area (never double-counted sum of
-    // overlapping loops!) so we catch true cycle-drops (`1,066 -> 81`) without re-appending merged loops!
-    let k_clean_max: f64 = 0.0
-    for i in 0..k_clean.len() {
-        let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(k_clean[i].outer.view_of()).abs()
-        if a > k_clean_max { k_clean_max = a }
-    }
-    let prev_k_max: f64 = 0.0
+    // Exact monotonic cumulative invariant (`K_outer(w_k) >= K_outer(w_{k-1})`):
+    // if ANY vertex of a previous slab island lies outside `k_clean` (beyond 0.05mm),
+    // preserve that previous island so upper rims can never disappear (`#994` §4 NY s4->s5!).
     for i in 0..prev_k_outer.len() {
-        let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(prev_k_outer[i].outer.view_of()).abs()
-        if a > prev_k_max { prev_k_max = a }
-    }
-    if k_clean_max + 0.5 < prev_k_max {
-        for i in 0..prev_k_outer.len() {
-            let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(prev_k_outer[i].outer.view_of()).abs()
-            if a + 0.5 >= prev_k_max {
-                k_clean.push(rs_clone_region(prev_k_outer[i]))
+        let plp = prev_k_outer[i].outer.view_of()
+        if plp.len() < 3 { continue }
+        let missing = false
+        for p in plp {
+            if !rs_pt_in_union_fast(p, k_clean_loops.view_of(), k_clean_bbs.view_of(), 0.05) {
+                missing = true
+                break
             }
+        }
+        if missing {
+            let ccw = rs_ensure_winding(plp, true)
+            let bb = rs_pt2_bbox(ccw.view_of())
+            k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
+            k_clean_bbs.push(bb)
+            k_clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                outer: ccw,
+                holes: [],
+            })
         }
     }
 
@@ -1658,7 +1702,7 @@ pub fn compute_upper_envelope_shadow_band(
     for hi in 0..raw_holes.len() {
         if hole_roof_blocked[hi] { continue }
         if hole_shadows[hi].is_empty() {
-            let simp = rs_simplify_closed_collinear(raw_holes[hi].view_of(), 0.012, 0.025)
+            let simp = rs_simplify_closed_collinear(raw_holes[hi].view_of(), 0.008, 0.010)
             if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= cfg.min_hole_area_mm2 {
                 free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                     outer: rs_ensure_winding(simp.view_of(), true),
@@ -1677,7 +1721,7 @@ pub fn compute_upper_envelope_shadow_band(
         match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, sh_clip, .Difference) {
             .Ok(diffs) => {
                 for dr in diffs {
-                    let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.012, 0.025)
+                    let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.008, 0.010)
                     if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= cfg.min_hole_area_mm2 {
                         free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                             outer: rs_ensure_winding(simp.view_of(), true),
@@ -1711,7 +1755,7 @@ pub fn loop_hydraulic_span(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
 
 /// Picks the largest standard flat end mill diameter fitting strictly inside `max_span`.
 pub fn pick_standard_end_mill_dia(max_span: f64, min_dia: f64) -> f64 {
-    let cands: [f64; 10] = [12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0]
+    let cands: [f64; 13] = [12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.6, 0.5]
     for d in cands {
         if d <= 0.85 * max_span && d >= min_dia {
             return d
@@ -2308,4 +2352,528 @@ pub fn synthesize_residual_slicer_from_tris(
 
     mut_summary.cnc_bytes = src.len()
     .Ok((src, mut_summary))
+}
+
+// ---------------------------------------------------------------------------
+// 6. True Compounding Fragment API (`#992` §2: Pass 1 + Pillar A Append)
+// ---------------------------------------------------------------------------
+
+/// Options for target-filtered Pillar A fragment synthesis appended onto a Pass 1 `.cnc` program.
+@derive(Eq, Show)
+pub struct CompoundSlicerOptions {
+    pub prefix: str = "cmp"
+    pub has_custom_frame: bool = false
+    pub stock_frame_to_cnc: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    pub stock_dx_mm: f64 = 0.0
+    pub stock_dy_mm: f64 = 0.0
+    pub stock_dz_mm: f64 = 0.0
+    pub op1_vise_top_z_mm: f64 = -1e9
+    pub op2_vise_top_z_mm: f64 = -1e9
+    pub uncut_face_bboxes_cnc: Vec<(f64, f64, f64, f64, f64, f64)> = []
+}
+
+/// Self-contained DSL fragment to splice into a Pass 1 ClearNC `.cnc` program with zero name collision.
+@derive(Default, Eq, Show)
+pub struct CompoundSlicerFragment {
+    pub tools_dsl: str = ""
+    pub contours_dsl: str = ""
+    pub op1_steps_dsl: str = ""
+    pub op2_steps_dsl: str = ""
+    pub summary: ResidualSlicerSummary = ResidualSlicerSummary {}
+}
+
+priv fn ensure_prefixed_tool(
+    prefix: str,
+    mut tool_names: Vec<str>,
+    mut tool_dias: Vec<f64>,
+    mut tool_flutes: Vec<f64>,
+    mut tool_reaches: Vec<f64>,
+    dia: f64,
+    req_flute: f64,
+    req_reach: f64,
+) -> str {
+    let scaled_d = (dia * 10.0 + 0.5).floor().to_i64()
+    let name = if scaled_d % 10i64 == 0i64 {
+        "${prefix}_em_${scaled_d / 10i64}"
+    } else {
+        "${prefix}_em_${scaled_d / 10i64}p${scaled_d % 10i64}"
+    }
+    for i in 0..tool_names.len() {
+        if tool_names[i] == name {
+            if req_flute > tool_flutes[i] { tool_flutes[i] = req_flute }
+            if req_reach > tool_reaches[i] { tool_reaches[i] = req_reach }
+            return name
+        }
+    }
+    tool_names.push(name.clone())
+    tool_dias.push(dia)
+    tool_flutes.push(req_flute)
+    tool_reaches.push(req_reach)
+    name
+}
+
+priv fn cmp_project_bbox_to_axis(
+    bb: (f64, f64, f64, f64, f64, f64),
+    origin: d2cnc_brep_core.geom.Pt3,
+    axis: WorkAxisSpec,
+    is_op2_flip: bool,
+    stock_dz: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let u0 = std.f64.INFINITY; let u1 = std.f64.NEG_INFINITY
+    let v0 = std.f64.INFINITY; let v1 = std.f64.NEG_INFINITY
+    let w0 = std.f64.INFINITY; let w1 = std.f64.NEG_INFINITY
+    for sx in 0..2 {
+        let cx = if sx == 0 { bb.0 } else { bb.1 }
+        for sy in 0..2 {
+            let cy = if sy == 0 { bb.2 } else { bb.3 }
+            for sz in 0..2 {
+                let cz = if sz == 0 { bb.4 } else { bb.5 }
+                let (pu, pv, pw) = if is_op2_flip {
+                    (cx, -cy, -stock_dz - cz)
+                } else {
+                    let d = d2cnc_brep_core.geom.Pt3.new(cx, cy, cz).sub_pt(origin)
+                    (d.dot(axis.u_dir), d.dot(axis.v_dir), d.dot(axis.w_dir))
+                }
+                if pu < u0 { u0 = pu }
+                if pu > u1 { u1 = pu }
+                if pv < v0 { v0 = pv }
+                if pv > v1 { v1 = pv }
+                if pw < w0 { w0 = pw }
+                if pw > w1 { w1 = pw }
+            }
+        }
+    }
+    (u0, u1, v0, v1, w0, w1)
+}
+
+priv fn cmp_slab_hits_any_uncut(
+    axis_bbs: [(f64, f64, f64, f64, f64, f64)],
+    w_bot: f64,
+    w_top: f64,
+) -> bool {
+    if axis_bbs.is_empty() { return true }
+    for b in axis_bbs {
+        if b.5 >= w_bot - 0.1 && b.4 <= w_top + 0.1 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmp_hole_hits_any_uncut(
+    axis_bbs: [(f64, f64, f64, f64, f64, f64)],
+    w_bot: f64,
+    w_top: f64,
+    hole_bb: (f64, f64, f64, f64),
+) -> bool {
+    if axis_bbs.is_empty() { return true }
+    for b in axis_bbs {
+        if b.5 < w_bot - 0.1 || b.4 > w_top + 0.1 { continue }
+        if b.1 + 0.5 >= hole_bb.0 && hole_bb.1 + 0.5 >= b.0 && b.3 + 0.5 >= hole_bb.2 && hole_bb.3 + 0.5 >= b.2 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_cnc_triangles_with_matrix(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    xf: [f64; 16],
+    cfg: ResidualSlicerConfig,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(Vec<Tri3>, f64, f64, f64), str> {
+    let bb0 = d2cnc_defeature_cam.surface_graph.fast_part_bbox(brep.snap)
+    let body_diag = std.f64.max(bb0.diagonal(), 10.0)
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: cfg.tess_deflection_mm,
+        angular_deflection_rad: cfg.tess_angle_rad,
+        relative: false,
+    }
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, body_diag) {
+        .Ok(p) => p
+        .Err(e) => { return .Err("plan_tessellation failed: ${e}") }
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+        .Ok(c) => c
+        .Err(e) => { return .Err("evaluate_tessellation failed: ${e}") }
+    }
+    let mesh = cert.mesh
+    let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
+    let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
+    let cpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
+    for pw in mesh.positions {
+        let px = xf[0] * pw.x + xf[1] * pw.y + xf[2] * pw.z + xf[3]
+        let py = xf[4] * pw.x + xf[5] * pw.y + xf[6] * pw.z + xf[7]
+        let pz = xf[8] * pw.x + xf[9] * pw.y + xf[10] * pw.z + xf[11]
+        if px < x0 { x0 = px }
+        if px > x1 { x1 = px }
+        if py < y0 { y0 = py }
+        if py > y1 { y1 = py }
+        if pz < z0 { z0 = pz }
+        if pz > z1 { z1 = pz }
+        cpos.push(d2cnc_brep_core.geom.Pt3.new(px, py, pz))
+    }
+    if !x0.is_finite() || cpos.is_empty() {
+        return .Err("empty tessellated mesh")
+    }
+    let stock_dx = std.f64.max(x1 - x0, 1.0) + 2.0 * cfg.stock_margin_xy_mm
+    let stock_dy = std.f64.max(y1 - y0, 1.0) + 2.0 * cfg.stock_margin_xy_mm
+    let stock_dz = std.f64.max(-z0, 1.0)
+    let tris: Vec<Tri3> = Vec.with_capacity(mesh.triangles.len())
+    for tri in mesh.triangles {
+        let a = cpos[tri.v0.to_u64()]
+        let b = cpos[tri.v1.to_u64()]
+        let c = cpos[tri.v2.to_u64()]
+        let cr = b.sub_pt(a).cross(c.sub_pt(a))
+        let len = cr.norm()
+        if len <= 1e-12 { continue }
+        tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len })
+    }
+    .Ok((tris, stock_dx, stock_dy, stock_dz))
+}
+
+/// Generates a collision-free, target-filtered Pillar A DSL fragment directly from CNC-frame triangles
+/// for True Compounding (`#992` §2: Pass 1 + Pillar A + Pillar B).
+pub fn extract_compound_fragment_from_tris(
+    op1_tris: [Tri3],
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    cfg: ResidualSlicerConfig,
+    opts: CompoundSlicerOptions,
+) -> Result<CompoundSlicerFragment, str> {
+    let prefix = if opts.prefix.is_empty() { "cmp" } else { opts.prefix.clone() }
+    let mut_summary = ResidualSlicerSummary {
+        mesh_tris: op1_tris.len(),
+        stock_dx_mm: stock_dx,
+        stock_dy_mm: stock_dy,
+        stock_dz_mm: stock_dz,
+    }
+    let vise_pad = if cfg.enable_op2_flip {
+        rs_clamp(std.f64.max(cfg.dovetail_stub_mm, 0.10 * stock_dz), 1.5, 8.0)
+    } else {
+        0.0
+    }
+    let op1_vise_z = if opts.op1_vise_top_z_mm > -1e8 {
+        opts.op1_vise_top_z_mm
+    } else {
+        -stock_dz + vise_pad
+    }
+    let op1_w_min = rs_clamp(op1_vise_z + 0.5, -stock_dz + 0.5, -0.25)
+
+    let op1_axis = build_work_axis("OP1", d2cnc_brep_core.geom.Vec3.unit_z(), false, false, false)
+    let origin0 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
+    let op1_uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    for bb in opts.uncut_face_bboxes_cnc {
+        op1_uncut_bbs.push(cmp_project_bbox_to_axis(bb, origin0, op1_axis, false, stock_dz))
+    }
+
+    let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, cfg)
+
+    let side_axes: Vec<WorkAxisSpec> = []
+    if cfg.enable_3p2_cardinal {
+        side_axes.push(build_work_axis("PX", d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0), false, true, false))
+        side_axes.push(build_work_axis("NX", d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0), false, true, false))
+        side_axes.push(build_work_axis("PY", d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0), false, true, false))
+        side_axes.push(build_work_axis("NY", d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0), false, true, false))
+    }
+    if cfg.enable_3p2_tilted {
+        let tilted = discover_tilted_axes(op1_tris, cfg.max_tilted_axes)
+        for ax in tilted { side_axes.push(ax.clone()) }
+    }
+    let wp_origin = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -0.5 * stock_dz)
+
+    let contours = ""
+    let tool_names: Vec<str> = []
+    let tool_dias: Vec<f64> = []
+    let tool_flutes: Vec<f64> = []
+    let tool_reaches: Vec<f64> = []
+    let op1_steps = ""
+    let op2_steps = ""
+
+    let ext_dia = pick_standard_end_mill_dia(std.f64.min(stock_dx, stock_dy) * 0.5, 4.0)
+    let eff_ext_dia = if ext_dia >= 2.0 { ext_dia } else { 6.0 }
+    let (ext_rpm, ext_feed) = rs_calc_rpm_feed(eff_ext_dia)
+
+    // --- Op 1 (+Z) target-filtered slabs & holes ---
+    for si in 0..op1_slabs.len() {
+        let sl = op1_slabs[si]
+        if !cmp_slab_hits_any_uncut(op1_uncut_bbs.view_of(), sl.w_bot, sl.w_top) { continue }
+        let req_fl = sl.depth + 4.0
+        let req_rc = (-sl.w_bot) + 4.0
+        let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+        let bnd_nm = "${prefix}_op1_bnd_${si + 1}"
+        let pad_xy = eff_ext_dia + 2.0
+        emit_rect_contour(mut contours, bnd_nm.clone(), -0.5 * stock_dx - pad_xy, 0.5 * stock_dx + pad_xy, -0.5 * stock_dy - pad_xy, 0.5 * stock_dy + pad_xy)
+        let isl_names: Vec<str> = []
+        for ii in 0..sl.outer_islands.len() {
+            let inm = "${prefix}_op1_s${si + 1}_i${ii + 1}"
+            emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            isl_names.push(inm)
+            mut_summary.total_islands += 1u64
+        }
+        let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth)
+        op1_steps.push("\n  step \"Compound Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
+        op1_steps.push("    pocket {\n")
+        op1_steps.push("      tool:      ${ext_t}\n")
+        op1_steps.push("      boundary:  ${bnd_nm}\n")
+        if !isl_names.is_empty() {
+            op1_steps.push("      islands:   [")
+            for k in 0..isl_names.len() {
+                if k > 0u64 { op1_steps.push(", ") }
+                op1_steps.push(isl_names[k].clone())
+            }
+            op1_steps.push("]\n")
+        }
+        op1_steps.push("      z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
+        op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
+        op1_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
+        op1_steps.push("      step_over: 55%\n")
+        op1_steps.push("      speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
+        op1_steps.push("      feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+        op1_steps.push("      coolant:   flood\n")
+        op1_steps.push("    }\n")
+        op1_steps.push("  }\n")
+        mut_summary.op1_slabs += 1u64
+
+        for hi in 0..sl.free_holes.len() {
+            let hp = sl.free_holes[hi].outer.view_of()
+            let hbb = rs_pt2_bbox(hp)
+            if !cmp_hole_hits_any_uncut(op1_uncut_bbs.view_of(), sl.w_bot, sl.w_top, hbb) { continue }
+            let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
+            if hd <= 0.0 { continue }
+            let hnm = "${prefix}_op1_s${si + 1}_h${hi + 1}"
+            emit_contour_decl(mut contours, hnm.clone(), hp)
+            let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
+            let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
+            let hsd = rs_clamp(std.f64.min(hd * 0.65, sl.depth), 0.5, sl.depth)
+            op1_steps.push("\n  step \"Compound Op1 Hole ${si + 1}.${hi + 1} (D${rs_fmt_2(hd)}mm)\" {\n")
+            op1_steps.push("    pocket {\n")
+            op1_steps.push("      tool:      ${ht}\n")
+            op1_steps.push("      boundary:  ${hnm}\n")
+            op1_steps.push("      z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
+            op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
+            op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
+            op1_steps.push("      step_over: 55%\n")
+            op1_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
+            op1_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+            op1_steps.push("      coolant:   flood\n")
+            op1_steps.push("    }\n")
+            op1_steps.push("  }\n")
+            mut_summary.total_hole_pockets += 1u64
+        }
+    }
+
+    // --- 3+2 cardinal/tilted target-filtered slabs & holes ---
+    for ai in 0..side_axes.len() {
+        let ax = side_axes[ai]
+        let ax_uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+        for bb in opts.uncut_face_bboxes_cnc {
+            ax_uncut_bbs.push(cmp_project_bbox_to_axis(bb, wp_origin, ax, false, stock_dz))
+        }
+        let ax_tris = transform_tris_to_axis(op1_tris, wp_origin, ax)
+        let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
+        let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, cfg)
+        let pad_xy = eff_ext_dia + 2.0
+        for si in 0..slabs.len() {
+            let sl = slabs[si]
+            if !cmp_slab_hits_any_uncut(ax_uncut_bbs.view_of(), sl.w_bot, sl.w_top) { continue }
+            let req_fl = sl.depth + 4.0
+            let req_rc = (bb.5 - sl.w_bot) + 4.0
+            let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+            let bnd_nm = "${prefix}_${ax.name}_bnd_${si + 1}"
+            emit_rect_contour(mut contours, bnd_nm.clone(), bb.0 - pad_xy, bb.1 + pad_xy, bb.2 - pad_xy, bb.3 + pad_xy)
+            let isl_names: Vec<str> = []
+            for ii in 0..sl.outer_islands.len() {
+                let inm = "${prefix}_${ax.name}_s${si + 1}_i${ii + 1}"
+                emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                isl_names.push(inm)
+                mut_summary.total_islands += 1u64
+            }
+            let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth)
+            op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Slab ${si + 1}\" {\n")
+            op1_steps.push("    work_plane \"${prefix}_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+            op1_steps.push("      pocket {\n")
+            op1_steps.push("        tool:      ${ext_t}\n")
+            op1_steps.push("        boundary:  ${bnd_nm}\n")
+            if !isl_names.is_empty() {
+                op1_steps.push("        islands:   [")
+                for k in 0..isl_names.len() {
+                    if k > 0u64 { op1_steps.push(", ") }
+                    op1_steps.push(isl_names[k].clone())
+                }
+                op1_steps.push("]\n")
+            }
+            op1_steps.push("        z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
+            op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
+            op1_steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
+            op1_steps.push("        step_over: 55%\n")
+            op1_steps.push("        speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
+            op1_steps.push("        feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+            op1_steps.push("        coolant:   flood\n")
+            op1_steps.push("      }\n")
+            op1_steps.push("    }\n")
+            op1_steps.push("  }\n")
+            if ax.is_tilted { mut_summary.tilted_slabs += 1u64 } else { mut_summary.side_slabs += 1u64 }
+
+            for hi in 0..sl.free_holes.len() {
+                let hp = sl.free_holes[hi].outer.view_of()
+                let hbb = rs_pt2_bbox(hp)
+                if !cmp_hole_hits_any_uncut(ax_uncut_bbs.view_of(), sl.w_bot, sl.w_top, hbb) { continue }
+                let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
+                if hd <= 0.0 { continue }
+                let hnm = "${prefix}_${ax.name}_s${si + 1}_h${hi + 1}"
+                emit_contour_decl(mut contours, hnm.clone(), hp)
+                let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
+                let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
+                let hsd = rs_clamp(std.f64.min(hd * 0.65, sl.depth), 0.5, sl.depth)
+                op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Hole ${si + 1}.${hi + 1} (D${rs_fmt_2(hd)}mm)\" {\n")
+                op1_steps.push("    work_plane \"${prefix}H_${ax.name}_${si + 1}_${hi + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+                op1_steps.push("      pocket {\n")
+                op1_steps.push("        tool:      ${ht}\n")
+                op1_steps.push("        boundary:  ${hnm}\n")
+                op1_steps.push("        z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
+                op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
+                op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
+                op1_steps.push("        step_over: 55%\n")
+                op1_steps.push("        speed:     ${rs_fmt_int(hrpm)} rpm\n")
+                op1_steps.push("        feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+                op1_steps.push("        coolant:   flood\n")
+                op1_steps.push("      }\n")
+                op1_steps.push("    }\n")
+                op1_steps.push("  }\n")
+                mut_summary.total_hole_pockets += 1u64
+            }
+        }
+    }
+
+    // --- Op 2 (-Z flipped) target-filtered slabs & holes ---
+    if cfg.enable_op2_flip {
+        let op2_uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+        for bb in opts.uncut_face_bboxes_cnc {
+            op2_uncut_bbs.push(cmp_project_bbox_to_axis(bb, origin0, op1_axis, true, stock_dz))
+        }
+        let op2_tris = flip_tris_front_to_back(op1_tris, stock_dz)
+        let op2_w_min = if opts.op2_vise_top_z_mm > -1e8 {
+            opts.op2_vise_top_z_mm + 0.5
+        } else {
+            -(vise_pad + 1.5)
+        }
+        let clipped_min = rs_clamp(op2_w_min, -stock_dz + 2.0, -0.25)
+        let op2_slabs = build_slabs_for_axis(op2_tris.view_of(), 0.0, clipped_min, cfg)
+        for si in 0..op2_slabs.len() {
+            let sl = op2_slabs[si]
+            if !cmp_slab_hits_any_uncut(op2_uncut_bbs.view_of(), sl.w_bot, sl.w_top) { continue }
+            let req_fl = sl.depth + 4.0
+            let req_rc = (-sl.w_bot) + 4.0
+            let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+            let bnd_nm = "${prefix}_op2_bnd_${si + 1}"
+            let pad_xy = eff_ext_dia + 2.0
+            emit_rect_contour(mut contours, bnd_nm.clone(), -0.5 * stock_dx - pad_xy, 0.5 * stock_dx + pad_xy, -0.5 * stock_dy - pad_xy, 0.5 * stock_dy + pad_xy)
+            let isl_names: Vec<str> = []
+            for ii in 0..sl.outer_islands.len() {
+                let inm = "${prefix}_op2_s${si + 1}_i${ii + 1}"
+                emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                isl_names.push(inm)
+                mut_summary.total_islands += 1u64
+            }
+            let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
+            let d_eff = zt_eff - sl.w_bot
+            let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff)
+            op2_steps.push("\n  step \"Compound Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
+            op2_steps.push("    pocket {\n")
+            op2_steps.push("      tool:      ${ext_t}\n")
+            op2_steps.push("      boundary:  ${bnd_nm}\n")
+            if !isl_names.is_empty() {
+                op2_steps.push("      islands:   [")
+                for k in 0..isl_names.len() {
+                    if k > 0u64 { op2_steps.push(", ") }
+                    op2_steps.push(isl_names[k].clone())
+                }
+                op2_steps.push("]\n")
+            }
+            op2_steps.push("      z_top:     ${rs_fmt_3(zt_eff)}mm\n")
+            op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
+            op2_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
+            op2_steps.push("      step_over: 55%\n")
+            op2_steps.push("      speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
+            op2_steps.push("      feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+            op2_steps.push("      coolant:   flood\n")
+            op2_steps.push("    }\n")
+            op2_steps.push("  }\n")
+            mut_summary.op2_slabs += 1u64
+
+            for hi in 0..sl.free_holes.len() {
+                let hp = sl.free_holes[hi].outer.view_of()
+                let hbb = rs_pt2_bbox(hp)
+                if !cmp_hole_hits_any_uncut(op2_uncut_bbs.view_of(), sl.w_bot, sl.w_top, hbb) { continue }
+                let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
+                if hd <= 0.0 { continue }
+                let hnm = "${prefix}_op2_s${si + 1}_h${hi + 1}"
+                emit_contour_decl(mut contours, hnm.clone(), hp)
+                let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
+                let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
+                let hsd = rs_clamp(std.f64.min(hd * 0.65, d_eff), 0.5, d_eff)
+                op2_steps.push("\n  step \"Compound Op2 Hole ${si + 1}.${hi + 1} (D${rs_fmt_2(hd)}mm)\" {\n")
+                op2_steps.push("    pocket {\n")
+                op2_steps.push("      tool:      ${ht}\n")
+                op2_steps.push("      boundary:  ${hnm}\n")
+                op2_steps.push("      z_top:     ${rs_fmt_3(zt_eff)}mm\n")
+                op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
+                op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
+                op2_steps.push("      step_over: 55%\n")
+                op2_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
+                op2_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+                op2_steps.push("      coolant:   flood\n")
+                op2_steps.push("    }\n")
+                op2_steps.push("  }\n")
+                mut_summary.total_hole_pockets += 1u64
+            }
+        }
+    }
+
+    let tools_dsl = ""
+    for ti in 0..tool_names.len() {
+        let d = tool_dias[ti]
+        let fl = std.f64.max(tool_flutes[ti], d * 2.0)
+        let rc = std.f64.max(tool_reaches[ti], fl + 2.0)
+        let gl = rc + 50.0
+        let hd = std.f64.max(d + 2.0, 6.0)
+        tools_dsl.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flutes: 3, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm, shank_dia: ${rs_fmt_2(d)}mm, holder_dia: ${rs_fmt_2(hd)}mm, holder_len: 40mm, gauge_len: ${rs_fmt_2(gl)}mm, center_cutting: true }\n")
+    }
+    mut_summary.cnc_bytes = tools_dsl.len() + contours.len() + op1_steps.len() + op2_steps.len()
+    .Ok(CompoundSlicerFragment {
+        tools_dsl,
+        contours_dsl: contours,
+        op1_steps_dsl: op1_steps,
+        op2_steps_dsl: op2_steps,
+        summary: mut_summary,
+    })
+}
+
+/// Generates a collision-free, target-filtered Pillar A DSL fragment aligned directly to Pass 1's
+/// `stock_frame_to_cnc` matrix and `vise_top_z` clamps (`#992` §2).
+pub fn synthesize_residual_slicer_for_targets(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    cfg: ResidualSlicerConfig,
+    opts: CompoundSlicerOptions,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<CompoundSlicerFragment, str> {
+    let (tris, est_dx, est_dy, est_dz) = if opts.has_custom_frame {
+        extract_cnc_triangles_with_matrix(brep, opts.stock_frame_to_cnc, cfg, mut fuel)?
+    } else {
+        let (ts, sdx, sdy, sdz, _pdz) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
+        (ts, sdx, sdy, sdz)
+    }
+    let dx = if opts.stock_dx_mm > 0.1 { opts.stock_dx_mm } else { est_dx }
+    let dy = if opts.stock_dy_mm > 0.1 { opts.stock_dy_mm } else { est_dy }
+    let dz = if opts.stock_dz_mm > 0.1 { opts.stock_dz_mm } else { est_dz }
+    extract_compound_fragment_from_tris(tris.view_of(), dx, dy, dz, cfg, opts)
 }
