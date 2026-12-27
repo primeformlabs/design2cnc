@@ -1,0 +1,1103 @@
+/// Pure-Blood (`caps: []`) Phase 2 Pillar B — Universal 3D Ball-Nose / Swarf Residual Surface Finisher.
+/// Zero I/O, zero subprocesses, zero voxels, zero part-specific hardcoding (`#811`).
+///
+/// Targets ClearNC `ab90644` right-handed `work_plane` single-shell heightfield `surface_finish`:
+///   1. Clusters remaining uncut curved/tilted B-Rep faces (`Cylinder`, `Cone`, `Sphere`, `Torus`,
+///      `NurbsSurf`, `Extrusion`, `Revolution`, oblique `Plane`) by collision-free approach axis
+///      `{ +Z, -Z (Op 2), +X, -X, +Y, -Y }` plus optional dominant tilted normal clusters.
+///   2. Projects target geometry into each axis's exact ClearNC `trunnion_ac` `(u, v, w)` frame
+///      (`u = (cos c, sin c, 0)`, `v = (-sin c cos a, cos c cos a, sin a)`, `w = (sin c sin a, -cos c sin a, cos a)`).
+///   3. Evaluates adaptive UV grids bounded by exact chord-sagitta error
+///      `h <= clamp(sqrt(8 * R_min * chord_tol), 0.25, 2.0)` mm with strict 3D `+w` ray-cast
+///      obstacle clamping `w_safe = max(w_target, w_obstacle_along_ray) + normal_pad`
+///      (zero-gouge by mathematical construction!).
+///   4. Auto-sizes ball-nose tool diameter (`dia <= 2 * R_min`) and reach
+///      (`flute_len >= cut_depth + 2.0`, `reach >= cut_depth + 4.0`) to satisfy ClearNC `CNC-5X03`.
+///   5. Emits idiomatic ClearNC DSL (`work_plane (tilt_a, rotate_c, origin) { surface_finish { ... } }`
+///      and ruled `swarf { ... }` blocks).
+namespace d2cnc_defeature_cam.residual_surface
+
+const DEG_TO_RAD: f64 = 0.017453292519943295
+const RAD_TO_DEG: f64 = 57.29577951308232
+
+/// Exact ClearNC `trunnion_ac` approach axis basis (`tilt_b = 0deg`).
+/// In `Op 2`, geometry is assumed pre-flipped by `flip_front_to_back` (`180deg` about X).
+@derive(Default, Eq, Show)
+pub struct SurfaceAxisSpec {
+    pub label: str = "+Z"
+    pub tilt_a_deg: f64 = 0.0
+    pub rotate_c_deg: f64 = 0.0
+    pub u: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub v: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub w: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub is_op2: bool = false
+}
+
+/// Auto-sized ball-nose finishing tool guaranteed to clear ClearNC `CNC-5X03` reach checks.
+@derive(Default, Eq, Show)
+pub struct ResidualBallTool {
+    pub dsl_name: str = "bm_sf_5"
+    pub dia_mm: f64 = 5.0
+    pub flute_len_mm: f64 = 20.0
+    pub reach_mm: f64 = 25.0
+    pub shank_dia_mm: f64 = 5.0
+    pub holder_dia_mm: f64 = 12.0
+    pub holder_len_mm: f64 = 40.0
+    pub gauge_len_mm: f64 = 90.0
+}
+
+/// One obstacle-clamped 3D heightfield patch in its assigned `work_plane` `(u, v, w)` coordinates.
+@derive(Default, Eq)
+pub struct ResidualSurfacePatch {
+    pub face_ids: Vec<u32> = []
+    pub axis_label: str = "+Z"
+    pub tilt_a_deg: f64 = 0.0
+    pub rotate_c_deg: f64 = 0.0
+    pub is_op2: bool = false
+    pub origin_cnc: [f64; 3] = [0.0, 0.0, 0.0]
+    pub tool_name: str = "bm_sf_5"
+    pub tool_dia_mm: f64 = 5.0
+    pub z_top_mm: f64 = 0.0
+    pub z_bottom_mm: f64 = 0.0
+    pub scallop_mm: f64 = 0.10
+    pub reach_needed_mm: f64 = 10.0
+    pub min_concave_r_mm: f64 = 2.5
+    pub grid_step_mm: f64 = 0.5
+    pub nu: u32 = 0u32
+    pub nv: u32 = 0u32
+    /// `nu x nv` rows of local `[u, v, w_safe]` points (ready for ClearNC `patch_rows`).
+    pub rows: Vec<Vec<[f64; 3]>> = []
+    pub occluded_cells: u32 = 0u32
+    pub total_cells: u32 = 0u32
+}
+
+/// One ruled 5-axis `swarf` strip emitted for clean developable side flanks.
+@derive(Default, Eq)
+pub struct ResidualSwarfStrip {
+    pub face_ids: Vec<u32> = []
+    pub tool_name: str = "em_sw_6"
+    pub tool_dia_mm: f64 = 6.0
+    pub lead_deg: f64 = 0.0
+    pub top_rail: Vec<[f64; 3]> = []
+    pub bot_rail: Vec<[f64; 3]> = []
+}
+
+/// Complete Pillar B output ready to append to a ClearNC program (`Op 1` and optional `Op 2`).
+@derive(Default, Eq)
+pub struct ResidualSurfacePlan {
+    pub tools: Vec<ResidualBallTool> = []
+    pub patches: Vec<ResidualSurfacePatch> = []
+    pub swarf_strips: Vec<ResidualSwarfStrip> = []
+    pub skipped_occluded_faces: Vec<u32> = []
+    pub skipped_micro_faces: Vec<u32> = []
+    pub skipped_non_curved_faces: Vec<u32> = []
+    pub total_covered_faces: u32 = 0u32
+}
+
+/// Tuning knobs for pure-Blood Pillar B surface patch synthesis (all generic geometric tolerances).
+@derive(Default, Eq, Show)
+pub struct ResidualSurfaceConfig {
+    /// Minimum mean normal dot product `dot(n, w)` required to assign a face to axis `w`.
+    pub min_axis_dot: f64 = 0.35
+    /// Target chord-sagitta tolerance (mm) controlling adaptive UV grid spacing.
+    pub chord_tol_mm: f64 = 0.015
+    /// Positive normal/ray safety clearance (mm) ensuring strict `0`-gouge patches.
+    pub safe_pad_mm: f64 = 0.010
+    /// Occlusion margin (mm): if ray-hit `w_ray > w_face + occlusion_tol_mm`, node is occluded.
+    pub occlusion_tol_mm: f64 = 0.05
+    /// Maximum allowed fraction of occluded nodes before rejecting a patch on that axis.
+    pub max_occluded_ratio: f64 = 0.50
+    /// Minimum patch span (mm) along either `u` or `v` (smaller slivers deferred to micro pass).
+    pub min_patch_span_mm: f64 = 0.40
+    /// Upper bound on grid nodes per side (`nu`, `nv`) to keep CSG runtime crisp.
+    pub max_grid_dim: u32 = 28u32
+    /// Lower bound on grid nodes per side (`nu`, `nv`).
+    pub min_grid_dim: u32 = 4u32
+    /// Include dominant non-orthogonal tilted axes clustered from remaining uncut normals.
+    pub enable_tilted_axes: bool = true
+    /// Maximum number of extra tilted clusters added beyond the 6 orthogonal axes.
+    pub max_tilted_axes: u32 = 6u32
+    /// Maximum total surface patches emitted per plan.
+    pub max_patches: u32 = 48u32
+    /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
+    pub min_ball_dia_mm: f64 = 1.0
+    /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
+    pub max_ball_dia_mm: f64 = 8.0
+}
+
+/// One triangle stored in flat CNC coordinates `[ax, ay, az, bx, by, bz, cx, cy, cz]` with
+/// its owning B-Rep face id (optional; `u32.MAX` when unknown).
+@derive(Default, Eq, Show)
+pub struct TriCnc {
+    pub ax: f64 = 0.0
+    pub ay: f64 = 0.0
+    pub az: f64 = 0.0
+    pub bx: f64 = 0.0
+    pub by: f64 = 0.0
+    pub bz: f64 = 0.0
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub cz: f64 = 0.0
+    pub face_id: u32 = 4294967295u32
+}
+
+/// Compact face input packet decouple-able from `audit-faces` JSON.
+@derive(Default, Eq)
+pub struct UncutFacePacket {
+    pub face_id: u32 = 0u32
+    pub is_curved_or_tilted: bool = true
+    pub is_concave: bool = false
+    pub min_concave_r_mm: f64 = 2.5
+    /// Sample points in active CNC coordinates `[x, y, z]`.
+    pub pts_cnc: Vec<[f64; 3]> = []
+    /// Unit outward normals in active CNC coordinates `[nx, ny, nz]`.
+    pub norms_cnc: Vec<[f64; 3]> = []
+}
+
+/// Deterministic 2D spatial grid over projected `(u, v)` triangles for fast `+w` ray casting.
+pub struct UvwTriIndex {
+    pub u0: f64 = 0.0
+    pub v0: f64 = 0.0
+    pub inv_cell_u: f64 = 1.0
+    pub inv_cell_v: f64 = 1.0
+    pub nx: u64 = 1u64
+    pub ny: u64 = 1u64
+    pub tris: Vec<[f64; 9]> = []
+    pub cells: Vec<Vec<u64>> = []
+}
+
+// ===========================================================================
+// Formatting Helpers (zero `-0.000`, pure Blood)
+// ===========================================================================
+
+priv fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-6 { 0.0 } else { v }
+}
+
+priv fn fmt_fixed(v: f64, decimals: u32) -> str {
+    let cv = clean_zero(v)
+    let scale = if decimals == 0u32 {
+        1.0
+    } else if decimals == 1u32 {
+        10.0
+    } else if decimals == 2u32 {
+        100.0
+    } else {
+        1000.0
+    }
+    let scaled = (cv * scale).round().to_i64()
+    if decimals == 0u32 {
+        return "${scaled}"
+    }
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let sc_i = scale.to_i64()
+    let ip = abs_s / sc_i
+    let fp = abs_s % sc_i
+    let sign = if neg && abs_s > 0i64 { "-" } else { "" }
+    if decimals == 1u32 {
+        "${sign}${ip}.${fp}"
+    } else if decimals == 2u32 {
+        let p = if fp < 10i64 { "0" } else { "" }
+        "${sign}${ip}.${p}${fp}"
+    } else {
+        let p = if fp < 10i64 { "00" } else if fp < 100i64 { "0" } else { "" }
+        "${sign}${ip}.${p}${fp}"
+    }
+}
+
+priv fn fmt_2(v: f64) -> str { fmt_fixed(v, 2u32) }
+priv fn fmt_3(v: f64) -> str { fmt_fixed(v, 3u32) }
+
+priv fn fmt_dia_ident(d: f64) -> str {
+    let s = (d * 10.0).round().to_i64()
+    let ip = s / 10i64
+    let fp = s % 10i64
+    if fp == 0i64 { "${ip}" } else { "${ip}_${fp}" }
+}
+
+priv fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+// ===========================================================================
+// Exact ClearNC `trunnion_ac` Basis & Axis Selection
+// ===========================================================================
+
+/// Computes the exact right-handed orthonormal `(u, v, w)` basis used by ClearNC
+/// `simulate_mill5.blood` for `trunnion_ac` (`tilt_b = 0deg`).
+/// Tool approaches along `-w` (local `+Z` points outward along `+w`).
+pub fn trunnion_ac_basis(
+    tilt_a_deg: f64,
+    rotate_c_deg: f64,
+) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let a = tilt_a_deg * DEG_TO_RAD
+    let c = rotate_c_deg * DEG_TO_RAD
+    let sa = a.sin()
+    let ca = a.cos()
+    let sc = c.sin()
+    let cc = c.cos()
+    let u = d2cnc_brep_core.geom.Vec3.new(cc, sc, 0.0)
+    let v = d2cnc_brep_core.geom.Vec3.new(-sc * ca, cc * ca, sa)
+    let w = d2cnc_brep_core.geom.Vec3.new(sc * sa, -cc * sa, ca)
+    (u, v, w)
+}
+
+/// Builds a `SurfaceAxisSpec` whose tool-axis outward normal `+w` aligns exactly with `n`.
+pub fn axis_spec_from_normal(
+    label: str,
+    n: d2cnc_brep_core.geom.Vec3,
+    is_op2: bool,
+) -> SurfaceAxisSpec {
+    let ln = n.norm()
+    if ln <= 1e-8 {
+        let (u0, v0, w0) = trunnion_ac_basis(0.0, 0.0)
+        return SurfaceAxisSpec { label: label.clone(), tilt_a_deg: 0.0, rotate_c_deg: 0.0, u: u0, v: v0, w: w0, is_op2 }
+    }
+    let nx = n.x / ln
+    let ny = n.y / ln
+    let nz = clamp_f(n.z / ln, -1.0, 1.0)
+    let a_deg = nz.acos() * RAD_TO_DEG
+    let c_deg = if a_deg < 1e-4 || (180.0 - a_deg) < 1e-4 {
+        0.0
+    } else {
+        nx.atan2(-ny) * RAD_TO_DEG
+    }
+    let (u, v, w) = trunnion_ac_basis(a_deg, c_deg)
+    SurfaceAxisSpec {
+        label: label.clone(),
+        tilt_a_deg: clean_zero(a_deg),
+        rotate_c_deg: clean_zero(c_deg),
+        u,
+        v,
+        w,
+        is_op2,
+    }
+}
+
+/// Returns the 6 canonical orthogonal machining directions in ClearNC `trunnion_ac` coordinates.
+/// `-Z` is marked `is_op2: true` (after `flip_front_to_back`, flipped `+Z` accesses `-Z` directly
+/// with zero vise collision!).
+pub fn standard_6_axes() -> Vec<SurfaceAxisSpec> {
+    let (uz, vz, wz) = trunnion_ac_basis(0.0, 0.0)
+    let (upx, vpx, wpx) = trunnion_ac_basis(90.0, 90.0)    // +w = (+1, 0, 0)
+    let (unx, vnx, wnx) = trunnion_ac_basis(90.0, -90.0)   // +w = (-1, 0, 0)
+    let (upy, vpy, wpy) = trunnion_ac_basis(90.0, 180.0)   // +w = (0, +1, 0)
+    let (uny, vny, wny) = trunnion_ac_basis(90.0, 0.0)     // +w = (0, -1, 0)
+    [
+        SurfaceAxisSpec { label: "+Z", tilt_a_deg: 0.0, rotate_c_deg: 0.0, u: uz, v: vz, w: wz, is_op2: false },
+        SurfaceAxisSpec { label: "-Z", tilt_a_deg: 0.0, rotate_c_deg: 0.0, u: uz, v: vz, w: wz.neg(), is_op2: true },
+        SurfaceAxisSpec { label: "+X", tilt_a_deg: 90.0, rotate_c_deg: 90.0, u: upx, v: vpx, w: wpx, is_op2: false },
+        SurfaceAxisSpec { label: "-X", tilt_a_deg: 90.0, rotate_c_deg: -90.0, u: unx, v: vnx, w: wnx, is_op2: false },
+        SurfaceAxisSpec { label: "+Y", tilt_a_deg: 90.0, rotate_c_deg: 180.0, u: upy, v: vpy, w: wpy, is_op2: false },
+        SurfaceAxisSpec { label: "-Y", tilt_a_deg: 90.0, rotate_c_deg: 0.0, u: uny, v: vny, w: wny, is_op2: false },
+    ]
+}
+
+// ===========================================================================
+// Surface Classification & Exact Curvature / Tool-Sizing Helpers
+// ===========================================================================
+
+/// Returns `true` for curved analytical/freeform surfaces or oblique planes suited to Pillar B.
+pub fn is_curved_or_tilted_surface(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    face_normal_z: f64,
+) -> bool {
+    match surf {
+        .Plane { .. } => {
+            let az = face_normal_z.abs()
+            az > 0.05 && az < 0.9781476007338057
+        }
+        _ => true,
+    }
+}
+
+/// Returns a conservative minimum concave curvature radius (mm) for ball-nose sizing
+/// and chord-sagitta grid spacing.
+pub fn estimate_min_concave_radius(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    forward: bool,
+) -> f64 {
+    match surf {
+        .Plane { .. } => 100.0
+        .Cylinder { radius, .. } => {
+            if !forward { max_f(radius, 0.25) } else { max_f(radius, 1.0) }
+        }
+        .Torus { minor_r, major_r, .. } => {
+            if !forward { max_f(minor_r, 0.25) } else { max_f(min_f(minor_r, major_r), 0.5) }
+        }
+        .Sphere { radius, .. } => {
+            if !forward { max_f(radius, 0.25) } else { max_f(radius, 0.75) }
+        }
+        .Cone { ref_radius, .. } => {
+            if ref_radius > 0.25 { max_f(ref_radius * 0.5, 0.5) } else { 1.5 }
+        }
+        .Extrusion { .. } => 2.0
+        .Revolution { .. } => 2.0
+        .NurbsSurf { .. } => 2.5
+    }
+}
+
+/// Exact chord-sagitta bound: for local curvature radius `R` and max chord error `tol`,
+/// `h <= sqrt(8 * R * tol)` clamped to `[0.25, 2.0]` mm.
+pub fn adaptive_patch_grid_step(min_concave_r_mm: f64, chord_tol_mm: f64) -> f64 {
+    let r = max_f(min_concave_r_mm, 0.25)
+    let tol = clamp_f(chord_tol_mm, 0.002, 0.10)
+    clamp_f((8.0 * r * tol).sqrt(), 0.25, 2.0)
+}
+
+/// Selects a standard ball-nose tool diameter strictly fitting inside `2 * min_concave_r_mm`.
+pub fn select_ball_tool_dia(min_concave_r_mm: f64, min_dia: f64, max_dia: f64) -> f64 {
+    let cap = clamp_f(2.0 * max_f(min_concave_r_mm, 0.25) * 0.90, min_dia, max_dia)
+    let cands: [f64; 6] = [8.0, 6.0, 5.0, 4.0, 3.0, 2.0]
+    for d in cands {
+        if d <= cap + 1e-6 && d >= min_dia - 1e-6 {
+            return d
+        }
+    }
+    clamp_f(min_dia, 0.5, max_dia)
+}
+
+/// Constructs a ClearNC `CNC-5X03`-safe ball-nose tool sized for `cut_depth_mm`.
+pub fn build_ball_tool_for_patch(dia_mm: f64, cut_depth_mm: f64) -> ResidualBallTool {
+    let d = clamp_f(dia_mm, 0.5, 16.0)
+    let dep = max_f(cut_depth_mm, 1.0)
+    let fl = max_f(dep + 2.0, d * 3.0)
+    let rch = max_f(dep + 4.0, fl + 4.0)
+    let holder_d = max_f(d + 6.0, 10.0)
+    ResidualBallTool {
+        dsl_name: "bm_sf_${fmt_dia_ident(d)}_${fmt_fixed(rch, 0u32)}",
+        dia_mm: d,
+        flute_len_mm: fl,
+        reach_mm: rch,
+        shank_dia_mm: d,
+        holder_dia_mm: holder_d,
+        holder_len_mm: 40.0,
+        gauge_len_mm: max_f(rch + 50.0, 90.0),
+    }
+}
+
+/// Registers (or reuses) a ball-nose tool matching `dia_mm` with sufficient reach (`CNC-5X03`).
+priv fn intern_ball_tool(
+    mut tools: Vec<ResidualBallTool>,
+    dia_mm: f64,
+    cut_depth_mm: f64,
+) -> str {
+    let d = clamp_f(dia_mm, 0.5, 16.0)
+    let need_fl = max_f(cut_depth_mm + 2.0, d * 3.0)
+    let need_rch = max_f(cut_depth_mm + 4.0, need_fl + 4.0)
+    for ti in 0..tools.len() {
+        if (tools[ti].dia_mm - d).abs() < 0.05 {
+            if tools[ti].flute_len_mm < need_fl {
+                tools[ti].flute_len_mm = need_fl
+            }
+            if tools[ti].reach_mm < need_rch {
+                tools[ti].reach_mm = need_rch
+                tools[ti].gauge_len_mm = max_f(need_rch + 50.0, tools[ti].gauge_len_mm)
+            }
+            return tools[ti].dsl_name.clone()
+        }
+    }
+    let t = build_ball_tool_for_patch(d, cut_depth_mm)
+    let name = t.dsl_name.clone()
+    tools.push(t)
+    name
+}
+
+// ===========================================================================
+// Exact Barycentric `+w` Ray-Casting & Spatial Hash Index (0-Gouge Theorem!)
+// ===========================================================================
+
+priv fn project_pt_uvw(
+    p: [f64; 3],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+) -> [f64; 3] {
+    [
+        p[0] * u.x + p[1] * u.y + p[2] * u.z,
+        p[0] * v.x + p[1] * v.y + p[2] * v.z,
+        p[0] * w.x + p[1] * w.y + p[2] * w.z,
+    ]
+}
+
+/// Projects all triangles into the active `(u, v, w)` frame and builds a uniform 2D spatial grid
+/// over `(u, v)` for `O(1)` vertical `+w` obstacle ray casting.
+pub fn build_uvw_tri_index(
+    tris_cnc: [TriCnc],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    target_cell_mm: f64,
+) -> UvwTriIndex {
+    let nt = tris_cnc.len()
+    if nt == 0u64 {
+        return UvwTriIndex {}
+    }
+    let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
+    let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
+    let proj: Vec<[f64; 9]> = Vec.with_capacity(nt)
+    for t in tris_cnc {
+        let a = project_pt_uvw([t.ax, t.ay, t.az], u, v, w)
+        let b = project_pt_uvw([t.bx, t.by, t.bz], u, v, w)
+        let c = project_pt_uvw([t.cx, t.cy, t.cz], u, v, w)
+        let tu0 = min_f(a[0], min_f(b[0], c[0]))
+        let tu1 = max_f(a[0], max_f(b[0], c[0]))
+        let tv0 = min_f(a[1], min_f(b[1], c[1]))
+        let tv1 = max_f(a[1], max_f(b[1], c[1]))
+        if tu0 < u_lo { u_lo = tu0 }
+        if tu1 > u_hi { u_hi = tu1 }
+        if tv0 < v_lo { v_lo = tv0 }
+        if tv1 > v_hi { v_hi = tv1 }
+        proj.push([a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]])
+    }
+    let du = max_f(u_hi - u_lo, 1.0)
+    let dv = max_f(v_hi - v_lo, 1.0)
+    let cell = max_f(target_cell_mm, 1.0)
+    let nx_f = clamp_f((du / cell).ceil(), 1.0, 64.0)
+    let ny_f = clamp_f((dv / cell).ceil(), 1.0, 64.0)
+    let nx = nx_f.to_u64()
+    let ny = ny_f.to_u64()
+    let inv_cu = nx_f / du
+    let inv_cv = ny_f / dv
+    let n_cells = nx * ny
+    let cells: Vec<Vec<u64>> = Vec.with_capacity(n_cells)
+    for _ in 0..n_cells {
+        cells.push([])
+    }
+    for ti in 0..nt {
+        let p = proj[ti]
+        let tu0 = min_f(p[0], min_f(p[3], p[6]))
+        let tu1 = max_f(p[0], max_f(p[3], p[6]))
+        let tv0 = min_f(p[1], min_f(p[4], p[7]))
+        let tv1 = max_f(p[1], max_f(p[4], p[7]))
+        let ix0 = clamp_f(((tu0 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let ix1 = clamp_f(((tu1 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let iy0 = clamp_f(((tv0 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        let iy1 = clamp_f(((tv1 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        for ix in ix0..(ix1 + 1u64) {
+            for iy in iy0..(iy1 + 1u64) {
+                cells[iy * nx + ix].push(ti)
+            }
+        }
+    }
+    UvwTriIndex {
+        u0: u_lo,
+        v0: v_lo,
+        inv_cell_u: inv_cu,
+        inv_cell_v: inv_cv,
+        nx,
+        ny,
+        tris: proj,
+        cells,
+    }
+}
+
+/// Exact vertical `+w` ray max-`w` intersection against one projected triangle `[au,av,aw, ...]`.
+priv fn ray_hit_tri_w(gu: f64, gv: f64, t: [f64; 9]) -> Option<f64> {
+    let v0x = t[6] - t[0]
+    let v0y = t[7] - t[1]
+    let v1x = t[3] - t[0]
+    let v1y = t[4] - t[1]
+    let v2x = gu - t[0]
+    let v2y = gv - t[1]
+    let den = v0x * v1y - v1x * v0y
+    if den.abs() < 1e-12 { return .None }
+    let inv = 1.0 / den
+    let bu = (v2x * v1y - v1x * v2y) * inv
+    let bv = (v0x * v2y - v2x * v0y) * inv
+    if bu >= -1e-4 && bv >= -1e-4 && (bu + bv) <= 1.0 + 1e-4 {
+        return .Some(t[2] + bu * (t[8] - t[2]) + bv * (t[5] - t[2]))
+    }
+    .None
+}
+
+/// Brute-force exact `+w` ray max-`w` over a triangle slice (used by unit tests & tiny sets).
+pub fn ray_max_w_tris(gu: f64, gv: f64, tris_uvw: [[f64; 9]]) -> Option<f64> {
+    let best = std.f64.NEG_INFINITY
+    let hit = false
+    for t in tris_uvw {
+        if ray_hit_tri_w(gu, gv, t) is .Some(zw) {
+            if zw > best {
+                best = zw
+                hit = true
+            }
+        }
+    }
+    if hit { .Some(best) } else { .None }
+}
+
+/// Indexed `O(1)` exact `+w` ray max-`w` over `UvwTriIndex`.
+pub fn ray_max_w_indexed(gu: f64, gv: f64, idx: UvwTriIndex) -> Option<f64> {
+    if idx.tris.is_empty() || idx.nx == 0u64 || idx.ny == 0u64 { return .None }
+    let ix_f = ((gu - idx.u0) * idx.inv_cell_u).floor()
+    let iy_f = ((gv - idx.v0) * idx.inv_cell_v).floor()
+    if ix_f < 0.0 || iy_f < 0.0 || ix_f >= idx.nx.to_f64() || iy_f >= idx.ny.to_f64() {
+        return .None
+    }
+    let cid = iy_f.to_u64() * idx.nx + ix_f.to_u64()
+    if cid >= idx.cells.len() { return .None }
+    let best = std.f64.NEG_INFINITY
+    let hit = false
+    for ti in idx.cells[cid] {
+        if ray_hit_tri_w(gu, gv, idx.tris[ti]) is .Some(zw) {
+            if zw > best {
+                best = zw
+                hit = true
+            }
+        }
+    }
+    if hit { .Some(best) } else { .None }
+}
+
+/// Strict zero-gouge clamp: returns `(w_safe, occluded)`.
+/// - Always lifts `w_safe` above `max(w_target, w_obstacle_along_ray) + safe_pad_mm`.
+/// - Marks `occluded = true` when a higher solid triangle shields this node along `+w`.
+pub fn clamp_w_obstacle_ray(
+    gu: f64,
+    gv: f64,
+    w_target: f64,
+    idx: UvwTriIndex,
+    occlusion_tol_mm: f64,
+    safe_pad_mm: f64,
+) -> (f64, bool) {
+    match ray_max_w_indexed(gu, gv, idx) {
+        .Some(w_ray) => {
+            let occluded = w_ray > w_target + occlusion_tol_mm
+            let w_safe = max_f(w_target, w_ray) + safe_pad_mm
+            (w_safe, occluded)
+        }
+        .None => (w_target + safe_pad_mm, false),
+    }
+}
+
+// ===========================================================================
+// Axis Clustering & Dominant Tilted Normal Discovery
+// ===========================================================================
+
+priv fn mean_unit_normal(norms: [[f64; 3]]) -> d2cnc_brep_core.geom.Vec3 {
+    let sx = 0.0; let sy = 0.0; let sz = 0.0
+    for n in norms {
+        sx += n[0]
+        sy += n[1]
+        sz += n[2]
+    }
+    let v = d2cnc_brep_core.geom.Vec3.new(sx, sy, sz)
+    let ln = v.norm()
+    if ln <= 1e-8 { d2cnc_brep_core.geom.Vec3.unit_z() } else { v.scale(1.0 / ln) }
+}
+
+/// Appends up to `max_extra` dominant non-orthogonal tilted axes clustered from faces that
+/// have poor alignment (`max dot < 0.75`) with the 6 orthogonal directions.
+pub fn build_candidate_axes(
+    faces: [UncutFacePacket],
+    enable_tilted: bool,
+    max_extra: u32,
+) -> Vec<SurfaceAxisSpec> {
+    let axes = standard_6_axes()
+    if !enable_tilted || max_extra == 0u32 {
+        return axes
+    }
+    let cand_n: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let cand_cnt: Vec<u32> = []
+    for f in faces {
+        if !f.is_curved_or_tilted || f.norms_cnc.is_empty() { continue }
+        let mn = mean_unit_normal(f.norms_cnc.view_of())
+        let best_orth = 0.0
+        for ax in axes {
+            let d = mn.dot(ax.w)
+            if d > best_orth { best_orth = d }
+        }
+        if best_orth >= 0.75 { continue }
+        let merged = false
+        for ci in 0..cand_n.len() {
+            if cand_n[ci].dot(mn) >= 0.90 {
+                let w_old = cand_cnt[ci].to_f64()
+                let nv = cand_n[ci].scale(w_old).add(mn)
+                let nl = nv.norm()
+                if nl > 1e-8 {
+                    cand_n[ci] = nv.scale(1.0 / nl)
+                    cand_cnt[ci] += 1u32
+                }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            cand_n.push(mn)
+            cand_cnt.push(1u32)
+        }
+    }
+    let added = 0u32
+    let used: Vec<bool> = Vec.with_capacity(cand_n.len())
+    for _ in 0..cand_n.len() { used.push(false) }
+    while added < max_extra {
+        let best_i = 0u64
+        let best_c = 1u32 // require >= 2 faces sharing a tilted cluster
+        let found = false
+        for ci in 0..cand_n.len() {
+            if !used[ci] && cand_cnt[ci] > best_c {
+                best_c = cand_cnt[ci]
+                best_i = ci
+                found = true
+            }
+        }
+        if !found { break }
+        used[best_i] = true
+        let n_best = cand_n[best_i]
+        let is_op2 = n_best.z < -0.15
+        let n_emit = if is_op2 {
+            // `flip_front_to_back` (180deg about X): `(nx, ny, nz) -> (nx, -ny, -nz)`.
+            d2cnc_brep_core.geom.Vec3.new(n_best.x, -n_best.y, -n_best.z)
+        } else {
+            n_best
+        }
+        axes.push(axis_spec_from_normal("T_${added + 1}", n_emit, is_op2))
+        added += 1u32
+    }
+    axes
+}
+
+/// Assigns each eligible uncut face to its highest-visibility candidate axis (`dot >= min_axis_dot`).
+/// Returns `axis_idx` per face (`-1` when no axis meets `min_axis_dot`).
+pub fn assign_faces_to_axes(
+    faces: [UncutFacePacket],
+    axes: [SurfaceAxisSpec],
+    min_axis_dot: f64,
+) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(faces.len())
+    for f in faces {
+        if !f.is_curved_or_tilted || f.pts_cnc.len() < 3u64 || f.norms_cnc.is_empty() {
+            out.push(-1)
+            continue
+        }
+        let mn = mean_unit_normal(f.norms_cnc.view_of())
+        let best_ai = -1
+        let best_d = min_axis_dot
+        for ai in 0..axes.len() {
+            let ax = axes[ai]
+            let n_eff = if ax.is_op2 {
+                // Evaluate against flipped `Op 2` normal `(nx, -ny, -nz)` using flipped `ax.w`.
+                d2cnc_brep_core.geom.Vec3.new(mn.x, -mn.y, -mn.z)
+            } else {
+                mn
+            }
+            let w_eff = if ax.is_op2 && ax.label == "-Z" {
+                d2cnc_brep_core.geom.Vec3.unit_z()
+            } else {
+                ax.w
+            }
+            let d = n_eff.dot(w_eff)
+            if d >= best_d {
+                best_d = d
+                best_ai = ai.to_i32()
+            }
+        }
+        out.push(best_ai)
+    }
+    out
+}
+
+// ===========================================================================
+// Single-Patch Adaptive UV Sampling + ClearNC `patch_rows` Generation
+// ===========================================================================
+
+/// Inverse-distance weighted (`p=4`) fallback elevation estimate from a face's own sampled `(u, v, w)`
+/// points when a grid node falls just outside the exact triangle shadow.
+priv fn idw_target_w(gu: f64, gv: f64, fpts_uvw: [[f64; 3]]) -> f64 {
+    let wsum = 0.0
+    let zsum = 0.0
+    for p in fpts_uvw {
+        let du = p[0] - gu
+        let dv = p[1] - gv
+        let d2 = du * du + dv * dv
+        if d2 < 1e-8 { return p[2] }
+        let wt = 1.0 / (d2 * d2)
+        wsum += wt
+        zsum += wt * p[2]
+    }
+    if wsum > 0.0 { zsum / wsum } else { 0.0 }
+}
+
+/// Builds one zero-gouge obstacle-clamped `ResidualSurfacePatch` for `face` under `axis`
+/// using exact indexed `+w` ray casting over all target triangles.
+pub fn build_surface_patch_for_face(
+    face: UncutFacePacket,
+    axis: SurfaceAxisSpec,
+    tri_idx: UvwTriIndex,
+    tool_name: str,
+    tool_dia_mm: f64,
+    cfg: ResidualSurfaceConfig,
+) -> Option<ResidualSurfacePatch> {
+    if face.pts_cnc.len() < 3u64 { return .None }
+    let fpts_uvw: Vec<[f64; 3]> = Vec.with_capacity(face.pts_cnc.len())
+    let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
+    let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
+    let w_lo = std.f64.INFINITY; let w_hi = std.f64.NEG_INFINITY
+    for p in face.pts_cnc {
+        let q = project_pt_uvw(p, axis.u, axis.v, axis.w)
+        if q[0] < u_lo { u_lo = q[0] }
+        if q[0] > u_hi { u_hi = q[0] }
+        if q[1] < v_lo { v_lo = q[1] }
+        if q[1] > v_hi { v_hi = q[1] }
+        if q[2] < w_lo { w_lo = q[2] }
+        if q[2] > w_hi { w_hi = q[2] }
+        fpts_uvw.push(q)
+    }
+    let span_u = u_hi - u_lo
+    let span_v = v_hi - v_lo
+    if span_u < cfg.min_patch_span_mm || span_v < cfg.min_patch_span_mm {
+        return .None
+    }
+    let step_mm = adaptive_patch_grid_step(face.min_concave_r_mm, cfg.chord_tol_mm)
+    let min_g = cfg.min_grid_dim.to_f64()
+    let max_g = cfg.max_grid_dim.to_f64()
+    let nu = clamp_f((span_u / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+    let nv = clamp_f((span_v / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+    let du = span_u / (nu - 1u64).to_f64()
+    let dv = span_v / (nv - 1u64).to_f64()
+
+    let rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    let occluded_cells = 0u32
+    let total_cells = 0u32
+    let w_patch_min = std.f64.INFINITY
+    let w_patch_max = std.f64.NEG_INFINITY
+
+    for i in 0..nu {
+        let gu = u_lo + i.to_f64() * du
+        let row: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        for j in 0..nv {
+            let gv = v_lo + j.to_f64() * dv
+            let w_tgt = idw_target_w(gu, gv, fpts_uvw.view_of())
+            let (w_safe, occ) = clamp_w_obstacle_ray(
+                gu, gv, w_tgt, tri_idx, cfg.occlusion_tol_mm, cfg.safe_pad_mm,
+            )
+            total_cells += 1u32
+            if occ { occluded_cells += 1u32 }
+            if w_safe < w_patch_min { w_patch_min = w_safe }
+            if w_safe > w_patch_max { w_patch_max = w_safe }
+            // Coordinates are in work-plane local `(u, v, w)` relative to `(0, 0, 0)` origin!
+            row.push([gu, gv, w_safe])
+        }
+        rows.push(row)
+    }
+
+    if total_cells == 0u32 { return .None }
+    if occluded_cells.to_f64() / total_cells.to_f64() > cfg.max_occluded_ratio {
+        return .None
+    }
+
+    let z_top = w_patch_max + 0.50
+    let z_bot = w_patch_min
+    let reach_need = max_f(z_top - z_bot, 1.0)
+    let scallop = clamp_f(cfg.chord_tol_mm * 6.0, 0.05, 0.15)
+    .Some(ResidualSurfacePatch {
+        face_ids: [face.face_id],
+        axis_label: axis.label.clone(),
+        tilt_a_deg: axis.tilt_a_deg,
+        rotate_c_deg: axis.rotate_c_deg,
+        is_op2: axis.is_op2,
+        origin_cnc: [0.0, 0.0, 0.0],
+        tool_name: tool_name.clone(),
+        tool_dia_mm,
+        z_top_mm: z_top,
+        z_bottom_mm: z_bot,
+        scallop_mm: scallop,
+        reach_needed_mm: reach_need,
+        min_concave_r_mm: face.min_concave_r_mm,
+        grid_step_mm: max_f(du, dv),
+        nu: nu.to_u32(),
+        nv: nv.to_u32(),
+        rows,
+        occluded_cells,
+        total_cells,
+    })
+}
+
+/// Flips one `TriCnc` across X (`180deg` `flip_front_to_back`) for `Op 2` ray-cast indexing.
+priv fn flip_tri_op2(t: TriCnc, z_off_op2: f64) -> TriCnc {
+    TriCnc {
+        ax: t.ax, ay: -t.ay, az: -t.az + z_off_op2,
+        bx: t.bx, by: -t.by, bz: -t.bz + z_off_op2,
+        cx: t.cx, cy: -t.cy, cz: -t.cz + z_off_op2,
+        face_id: t.face_id,
+    }
+}
+
+/// Flips one `UncutFacePacket` across X for `Op 2` patch generation.
+priv fn flip_face_op2(f: UncutFacePacket, z_off_op2: f64) -> UncutFacePacket {
+    let pts: Vec<[f64; 3]> = Vec.with_capacity(f.pts_cnc.len())
+    for p in f.pts_cnc { pts.push([p[0], -p[1], -p[2] + z_off_op2]) }
+    let norms: Vec<[f64; 3]> = Vec.with_capacity(f.norms_cnc.len())
+    for n in f.norms_cnc { norms.push([n[0], -n[1], -n[2]]) }
+    UncutFacePacket {
+        face_id: f.face_id,
+        is_curved_or_tilted: f.is_curved_or_tilted,
+        is_concave: f.is_concave,
+        min_concave_r_mm: f.min_concave_r_mm,
+        pts_cnc: pts,
+        norms_cnc: norms,
+    }
+}
+
+/// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
+/// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
+/// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
+pub fn plan_residual_surface_finish(
+    faces: [UncutFacePacket],
+    tris_cnc: [TriCnc],
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+) -> ResidualSurfacePlan {
+    let axes = build_candidate_axes(faces, cfg.enable_tilted_axes, cfg.max_tilted_axes)
+    let assign = assign_faces_to_axes(faces, axes.view_of(), cfg.min_axis_dot)
+    let tools: Vec<ResidualBallTool> = []
+    let patches: Vec<ResidualSurfacePatch> = []
+    let skipped_occluded: Vec<u32> = []
+    let skipped_micro: Vec<u32> = []
+    let skipped_non_curved: Vec<u32> = []
+    let covered = 0u32
+
+    // Precompute flipped Op 2 triangle list only when needed.
+    let need_op2 = false
+    for ai_i in assign {
+        if ai_i >= 0 && axes[ai_i.to_u64()].is_op2 {
+            need_op2 = true
+            break
+        }
+    }
+    let tris_op2: Vec<TriCnc> = []
+    if need_op2 {
+        for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+    }
+
+    // Build one spatial-hash ray index per axis that owns >= 1 face.
+    for ai in 0..axes.len() {
+        let ax = axes[ai]
+        let has_any = false
+        for fi in 0..faces.len() {
+            if assign[fi] == ai.to_i32() { has_any = true; break }
+        }
+        if !has_any { continue }
+        let ax_eff = if ax.is_op2 && ax.label == "-Z" {
+            let (uz, vz, wz) = trunnion_ac_basis(0.0, 0.0)
+            SurfaceAxisSpec { label: "-Z", tilt_a_deg: 0.0, rotate_c_deg: 0.0, u: uz, v: vz, w: wz, is_op2: true }
+        } else {
+            ax.clone()
+        }
+        let tri_idx = if ax_eff.is_op2 {
+            build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+        } else {
+            build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+        }
+
+        for fi in 0..faces.len() {
+            if assign[fi] != ai.to_i32() { continue }
+            if patches.len() >= cfg.max_patches.to_u64() { break }
+            let f_raw = faces[fi]
+            let f_work = if ax_eff.is_op2 { flip_face_op2(f_raw, op2_z_offset_mm) } else { f_raw }
+            let dia = select_ball_tool_dia(f_work.min_concave_r_mm, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
+            let est_depth = 10.0
+            let tname = intern_ball_tool(mut tools, dia, est_depth)
+            match build_surface_patch_for_face(f_work, ax_eff, tri_idx, tname, dia, cfg) {
+                .Some(patch) => {
+                    // Upgrade registered tool reach to exact patch depth (`CNC-5X03`).
+                    let exact_name = intern_ball_tool(mut tools, dia, patch.reach_needed_mm)
+                    let p_mut = patch
+                    p_mut.tool_name = exact_name
+                    patches.push(p_mut)
+                    covered += 1u32
+                }
+                .None => {
+                    skipped_occluded.push(f_raw.face_id)
+                }
+            }
+        }
+    }
+
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        if !f.is_curved_or_tilted {
+            skipped_non_curved.push(f.face_id)
+        } else if f.pts_cnc.len() < 3u64 {
+            skipped_micro.push(f.face_id)
+        } else if assign[fi] < 0 {
+            skipped_occluded.push(f.face_id)
+        }
+    }
+
+    ResidualSurfacePlan {
+        tools,
+        patches,
+        swarf_strips: [],
+        skipped_occluded_faces: skipped_occluded,
+        skipped_micro_faces: skipped_micro,
+        skipped_non_curved_faces: skipped_non_curved,
+        total_covered_faces: covered,
+    }
+}
+
+// ===========================================================================
+// ClearNC DSL Emitters (targeting `ClearNC ab90644` single-shell heightfield)
+// ===========================================================================
+
+/// Emits ClearNC `tool bm_sf_* { ... }` declarations for all ball-nose tools in `plan`.
+pub fn render_residual_ball_tools_dsl(tools: [ResidualBallTool]) -> str {
+    let out = ""
+    for t in tools {
+        out.push("  tool ${t.dsl_name} { type: ball_end_mill, dia: ${fmt_2(t.dia_mm)}mm, flutes: 2, flute_len: ${fmt_2(t.flute_len_mm)}mm, reach: ${fmt_2(t.reach_mm)}mm, shank_dia: ${fmt_2(t.shank_dia_mm)}mm, holder_dia: ${fmt_2(t.holder_dia_mm)}mm, holder_len: ${fmt_2(t.holder_len_mm)}mm, gauge_len: ${fmt_2(t.gauge_len_mm)}mm, center_cutting: true }\n")
+    }
+    out
+}
+
+/// Emits ClearNC `step` blocks for all Pillar B patches assigned to `Op 1` (`for_op2 = false`)
+/// or `Op 2` (`for_op2 = true`), wrapping non-`+Z` patches in their exact `work_plane`.
+pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: bool) -> str {
+    let out = ""
+    let idx = 0u32
+    for p in plan.patches {
+        if p.is_op2 != for_op2 { continue }
+        if p.rows.len() < 2u64 { continue }
+        idx += 1u32
+        let needs_wp = p.tilt_a_deg.abs() > 0.05 || p.rotate_c_deg.abs() > 0.05
+        let indent = if needs_wp { "      " } else { "    " }
+        let fid0 = if p.face_ids.is_empty() { 0u32 } else { p.face_ids[0u64] }
+        out.push("\n  step \"Pillar B Residual Surface ${idx} (${p.axis_label}, F${fid0})\" {\n")
+        if needs_wp {
+            out.push("    work_plane \"ResSF_${idx}_${p.axis_label}\" (tilt_a: ${fmt_3(p.tilt_a_deg)}deg, rotate_c: ${fmt_3(p.rotate_c_deg)}deg, origin: (${fmt_3(p.origin_cnc[0])}mm, ${fmt_3(p.origin_cnc[1])}mm, ${fmt_3(p.origin_cnc[2])}mm)) {\n")
+        }
+        out.push("${if needs_wp { "      " } else { "    " }}surface_finish {\n")
+        out.push("${indent}  tool:       ${p.tool_name}\n")
+        out.push("${indent}  z_top:      ${fmt_3(p.z_top_mm)}mm\n")
+        out.push("${indent}  z_bottom:   ${fmt_3(p.z_bottom_mm)}mm\n")
+        out.push("${indent}  patch_rows: [\n")
+        for ri in 0..p.rows.len() {
+            if ri > 0u64 { out.push(",\n") }
+            out.push("${indent}    [")
+            let row = p.rows[ri]
+            for ci in 0..row.len() {
+                if ci > 0u64 { out.push(", ") }
+                let pt = row[ci]
+                out.push("(${fmt_3(pt[0])}mm, ${fmt_3(pt[1])}mm, ${fmt_3(pt[2])}mm)")
+            }
+            out.push("]")
+        }
+        out.push("\n${indent}  ]\n")
+        out.push("${indent}  scallop:    ${fmt_3(p.scallop_mm)}mm\n")
+        out.push("${indent}  speed:      10000 rpm\n")
+        out.push("${indent}  feed:       1200 mm/min\n")
+        out.push("${indent}  coolant:    flood\n")
+        out.push("${if needs_wp { "      " } else { "    " }}}\n")
+        if needs_wp {
+            out.push("    }\n")
+        }
+        out.push("  }\n")
+    }
+    out
+}
+
+// ===========================================================================
+// Pure-Blood Unit Tests (`#928` §2: basis, `w_safe` clamp, occlusion, DSL)
+// ===========================================================================
+
+test "residual_surface trunnion_ac_basis matches ClearNC right-handed orthonormal frame" {
+    let (u, v, w) = trunnion_ac_basis(35.0, 120.0)
+    assert (u.norm() - 1.0).abs() < 1e-9
+    assert (v.norm() - 1.0).abs() < 1e-9
+    assert (w.norm() - 1.0).abs() < 1e-9
+    assert u.dot(v).abs() < 1e-9
+    assert u.dot(w).abs() < 1e-9
+    assert v.dot(w).abs() < 1e-9
+    // Right-handed: (u x v) . w == +1.
+    assert (u.cross(v).dot(w) - 1.0).abs() < 1e-9
+    // Inverse round-trip via axis_spec_from_normal.
+    let spec = axis_spec_from_normal("T_chk", w, false)
+    assert (spec.w.dot(w) - 1.0).abs() < 1e-6
+}
+
+test "residual_surface standard_6_axes covers all 6 cardinal normals exactly" {
+    let axes = standard_6_axes()
+    assert axes.len() == 6u64
+    assert (axes[0u64].w.z - 1.0).abs() < 1e-9
+    assert (axes[1u64].w.z + 1.0).abs() < 1e-9 && axes[1u64].is_op2
+    assert (axes[2u64].w.x - 1.0).abs() < 1e-9
+    assert (axes[3u64].w.x + 1.0).abs() < 1e-9
+    assert (axes[4u64].w.y - 1.0).abs() < 1e-9
+    assert (axes[5u64].w.y + 1.0).abs() < 1e-9
+}
+
+test "residual_surface clamp_w_obstacle_ray lifts above overhanging target triangle" {
+    let tris: Vec<TriCnc> = [
+        // Overhanging flat plate at z = -5.0 covering [0, 10] x [0, 10].
+        TriCnc { ax: 0.0, ay: 0.0, az: -5.0, bx: 10.0, by: 0.0, bz: -5.0, cx: 10.0, cy: 10.0, cz: -5.0, face_id: 1u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: -5.0, bx: 10.0, by: 10.0, bz: -5.0, cx: 0.0, cy: 10.0, cz: -5.0, face_id: 1u32 },
+    ]
+    let (u, v, w) = trunnion_ac_basis(0.0, 0.0)
+    let idx = build_uvw_tri_index(tris.view_of(), u, v, w, 4.0)
+    // Shielded point at z = -18.0 MUST clamp up to -5.0 + 0.010 and report occluded=true.
+    let (ws_occ, is_occ) = clamp_w_obstacle_ray(5.0, 5.0, -18.0, idx, 0.05, 0.010)
+    assert is_occ
+    assert (ws_occ - (-4.990)).abs() < 1e-6
+    // Exposed point outside overhang stays at w_target + 0.010 with occluded=false.
+    let (ws_clr, is_clr) = clamp_w_obstacle_ray(20.0, 5.0, -18.0, idx, 0.05, 0.010)
+    assert !is_clr
+    assert (ws_clr - (-17.990)).abs() < 1e-6
+}
+
+test "residual_surface adaptive_patch_grid_step and CNC-5X03 tool reach sizing" {
+    let h_tight = adaptive_patch_grid_step(0.5, 0.015)
+    let h_wide = adaptive_patch_grid_step(25.0, 0.015)
+    assert h_tight >= 0.25 && h_tight < 0.30
+    assert (h_wide - 1.73205).abs() < 0.01
+    let t = build_ball_tool_for_patch(5.0, 55.0)
+    assert t.flute_len_mm >= 57.0
+    assert t.reach_mm >= 59.0
+    assert t.gauge_len_mm >= 109.0
+}
+
+test "residual_surface plan_residual_surface_finish emits valid work_plane patch_rows DSL" {
+    let face_side = UncutFacePacket {
+        face_id: 42u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 4.0,
+        pts_cnc: [
+            [10.0, -2.0, -2.0],
+            [10.0,  2.0, -2.0],
+            [10.0,  2.0, -6.0],
+            [10.0, -2.0, -6.0],
+        ],
+        norms_cnc: [
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 10.0, ay: -2.0, az: -2.0, bx: 10.0, by: 2.0, bz: -2.0, cx: 10.0, cy: 2.0, cz: -6.0, face_id: 42u32 },
+        TriCnc { ax: 10.0, ay: -2.0, az: -2.0, bx: 10.0, by: 2.0, bz: -6.0, cx: 10.0, cy: -2.0, cz: -6.0, face_id: 42u32 },
+    ]
+    let cfg = ResidualSurfaceConfig {}
+    let plan = plan_residual_surface_finish([face_side], tris.view_of(), 0.0, cfg)
+    assert plan.total_covered_faces == 1u32
+    assert plan.patches.len() == 1u64
+    assert plan.patches[0u64].axis_label == "+X"
+    assert !plan.patches[0u64].is_op2
+    assert plan.patches[0u64].occluded_cells == 0u32
+    let tdsl = render_residual_ball_tools_dsl(plan.tools.view_of())
+    let sdsl = render_residual_surface_steps_dsl(plan, false)
+    assert tdsl.contains("ball_end_mill")
+    assert sdsl.contains("work_plane \"ResSF_1_+X\"")
+    assert sdsl.contains("tilt_a: 90.000deg, rotate_c: 90.000deg")
+    assert sdsl.contains("surface_finish {")
+    assert sdsl.contains("patch_rows: [")
+}

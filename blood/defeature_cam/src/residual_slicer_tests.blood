@@ -1,0 +1,199 @@
+/// Pure-Blood unit tests for `d2cnc_defeature_cam.residual_slicer` (Phase 2 Pillar A).
+namespace d2cnc_defeature_cam.residual_slicer_tests
+
+priv fn make_tri(
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    x2: f64, y2: f64, z2: f64,
+) -> d2cnc_defeature_cam.residual_slicer.Tri3 {
+    let a = d2cnc_brep_core.geom.Pt3.new(x0, y0, z0)
+    let b = d2cnc_brep_core.geom.Pt3.new(x1, y1, z1)
+    let c = d2cnc_brep_core.geom.Pt3.new(x2, y2, z2)
+    let cr = b.sub_pt(a).cross(c.sub_pt(a))
+    let len = cr.norm()
+    let n = if len > 1e-12 { cr.scale(1.0 / len) } else { d2cnc_brep_core.geom.Vec3.unit_z() }
+    d2cnc_defeature_cam.residual_slicer.Tri3 { a, b, c, normal: n, area: 0.5 * len }
+}
+
+priv fn push_box_tris(
+    mut tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3>,
+    x0: f64, x1: f64,
+    y0: f64, y1: f64,
+    z0: f64, z1: f64,
+) {
+    // +Z top
+    tris.push(make_tri(x0, y0, z1, x1, y0, z1, x1, y1, z1))
+    tris.push(make_tri(x0, y0, z1, x1, y1, z1, x0, y1, z1))
+    // -Z bottom
+    tris.push(make_tri(x0, y0, z0, x1, y1, z0, x1, y0, z0))
+    tris.push(make_tri(x0, y0, z0, x0, y1, z0, x1, y1, z0))
+    // +X
+    tris.push(make_tri(x1, y0, z0, x1, y1, z0, x1, y1, z1))
+    tris.push(make_tri(x1, y0, z0, x1, y1, z1, x1, y0, z1))
+    // -X
+    tris.push(make_tri(x0, y0, z0, x0, y1, z1, x0, y1, z0))
+    tris.push(make_tri(x0, y0, z0, x0, y0, z1, x0, y1, z1))
+    // +Y
+    tris.push(make_tri(x0, y1, z0, x0, y1, z1, x1, y1, z1))
+    tris.push(make_tri(x0, y1, z0, x1, y1, z1, x1, y1, z0))
+    // -Y
+    tris.push(make_tri(x0, y0, z0, x1, y0, z0, x1, y0, z1))
+    tris.push(make_tri(x0, y0, z0, x1, y0, z1, x0, y0, z1))
+}
+
+priv fn push_hollow_rect_prism(
+    mut tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3>,
+    ox0: f64, ox1: f64, oy0: f64, oy1: f64,
+    ix0: f64, ix1: f64, iy0: f64, iy1: f64,
+    z0: f64, z1: f64,
+) {
+    // 4 outer side walls (outward normals)
+    tris.push(make_tri(ox1, oy0, z0, ox1, oy1, z0, ox1, oy1, z1))
+    tris.push(make_tri(ox1, oy0, z0, ox1, oy1, z1, ox1, oy0, z1))
+    tris.push(make_tri(ox0, oy0, z0, ox0, oy1, z1, ox0, oy1, z0))
+    tris.push(make_tri(ox0, oy0, z0, ox0, oy0, z1, ox0, oy1, z1))
+    tris.push(make_tri(ox0, oy1, z0, ox0, oy1, z1, ox1, oy1, z1))
+    tris.push(make_tri(ox0, oy1, z0, ox1, oy1, z1, ox1, oy1, z0))
+    tris.push(make_tri(ox0, oy0, z0, ox1, oy0, z0, ox1, oy0, z1))
+    tris.push(make_tri(ox0, oy0, z0, ox1, oy0, z1, ox0, oy0, z1))
+    // 4 inner hole side walls (normals pointing INTO the hole)
+    tris.push(make_tri(ix1, iy0, z0, ix1, iy1, z1, ix1, iy1, z0))
+    tris.push(make_tri(ix1, iy0, z0, ix1, iy0, z1, ix1, iy1, z1))
+    tris.push(make_tri(ix0, iy0, z0, ix0, iy1, z0, ix0, iy1, z1))
+    tris.push(make_tri(ix0, iy0, z0, ix0, iy1, z1, ix0, iy0, z1))
+    tris.push(make_tri(ix0, iy1, z0, ix1, iy1, z1, ix0, iy1, z1))
+    tris.push(make_tri(ix0, iy1, z0, ix1, iy1, z0, ix1, iy1, z1))
+    tris.push(make_tri(ix0, iy0, z0, ix1, iy0, z1, ix1, iy0, z0))
+    tris.push(make_tri(ix0, iy0, z0, ix0, iy0, z1, ix1, iy0, z1))
+}
+
+priv fn rect_region(x0: f64, y0: f64, x1: f64, y1: f64) -> d2cnc_brep_core.section_bool2d.PolyRegion2D {
+    d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: [
+            d2cnc_brep_core.geom.Pt2.new(x0, y0),
+            d2cnc_brep_core.geom.Pt2.new(x1, y0),
+            d2cnc_brep_core.geom.Pt2.new(x1, y1),
+            d2cnc_brep_core.geom.Pt2.new(x0, y1),
+        ],
+        holes: [],
+    }
+}
+
+test "residual_slicer work_axis orthonormal matches clearnc" {
+    let dirs: Vec<d2cnc_brep_core.geom.Vec3> = [
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.5, -0.5, 0.70710678),
+    ]
+    for i in 0..dirs.len() {
+        let .Ok(wn) = dirs[i].normalize() else { assert false; return }
+        let ax = d2cnc_defeature_cam.residual_slicer.build_work_axis("T", wn, false, false, false)
+        assert((ax.w_dir.dot(wn) - 1.0).abs() < 1e-6)
+        assert(ax.u_dir.dot(ax.v_dir).abs() < 1e-9)
+        assert(ax.u_dir.dot(ax.w_dir).abs() < 1e-9)
+        assert(ax.v_dir.dot(ax.w_dir).abs() < 1e-9)
+        // Right-handed: u x v == w
+        let uv = ax.u_dir.cross(ax.v_dir)
+        assert((uv.dot(ax.w_dir) - 1.0).abs() < 1e-9)
+    }
+}
+
+test "residual_slicer extract_critical_w_levels stepped block" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -10.0, 10.0, -10.0, 10.0, -20.0, -5.0)
+    push_box_tris(mut tris, -4.0, 4.0, -4.0, 4.0, -5.0, -1.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let lvls = d2cnc_defeature_cam.residual_slicer.extract_critical_w_levels(tris.view_of(), 0.0, -18.0, cfg)
+    assert(lvls.len() == 3u64)
+    assert((lvls[0] - (-1.0)).abs() < 0.05)
+    assert((lvls[1] - (-5.0)).abs() < 0.05)
+    assert((lvls[2] - (-18.0)).abs() < 0.05)
+}
+
+test "residual_slicer union_regions_arrangement exact area" {
+    let r1 = rect_region(0.0, 0.0, 10.0, 10.0)
+    let r2 = rect_region(5.0, 5.0, 15.0, 15.0)
+    let merged = d2cnc_defeature_cam.residual_slicer.union_regions_arrangement([r1, r2])
+    assert(merged.len() == 1u64)
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(merged[0].outer.view_of()).abs()
+    assert((area - 175.0).abs() < 1e-5)
+}
+
+test "residual_slicer upper_envelope_shadow protects overhang and opens free hole" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    // Hollow base prism: outer [-10..10, -10..10], inner hole [-6..6, -6..6], z in [-10..-2]
+    push_hollow_rect_prism(mut tris, -10.0, 10.0, -10.0, 10.0, -6.0, 6.0, -6.0, 6.0, -10.0, -2.0)
+    // Add an overhanging flange on +X side (`x in [10..14]`, `y in [-4..4]`, `z in [-3..-1]`)
+    // AND a small bridge tab invading part of the hole (`x in [4..6]`, `y in [-2..2]`, `z in [-3..-1]`)
+    push_box_tris(mut tris, 10.0, 14.0, -4.0, 4.0, -3.0, -1.0)
+    push_box_tris(mut tris, 4.0, 6.0, -2.0, 2.0, -3.0, -1.0)
+
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k_outer, free_holes) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow(tris.view_of(), -8.0, cfg)
+
+    // K_outer must expand to cover the +X overhang (area = 400 + 32 = 432 mm²).
+    assert(k_outer.len() == 1u64)
+    let k_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(k_outer[0].outer.view_of()).abs()
+    assert((k_area - 432.0).abs() < 0.1)
+
+    // Dual exact hole opening must preserve the unoccluded hole area: 144 - (2 * 4) = 136 mm²!
+    assert(free_holes.len() == 1u64)
+    let h_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(free_holes[0].outer.view_of()).abs()
+    assert((h_area - 136.0).abs() < 0.1)
+}
+
+test "residual_slicer flip_tris_front_to_back preserves outward normal" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -5.0, 5.0, -5.0, 5.0, -10.0, -2.0)
+    let flipped = d2cnc_defeature_cam.residual_slicer.flip_tris_front_to_back(tris.view_of(), 12.0)
+    assert(flipped.len() == tris.len())
+    // Check bottom face (originally z=-10, n=-Z) becomes top (z=-2, n=+Z)
+    let found_top = false
+    for t in flipped {
+        if t.normal.z > 0.99 && (t.a.z - (-2.0)).abs() < 1e-6 {
+            found_top = true
+        }
+        // Check reflected triangle cross-product matches outward normal
+        let .Ok(cr) = t.b.sub_pt(t.a).cross(t.c.sub_pt(t.a)).normalize() else { assert false; return }
+        assert(cr.dot(t.normal) > 0.999)
+    }
+    assert(found_top)
+}
+
+test "residual_slicer hydraulic span and tool selection" {
+    let sq = rect_region(-5.0, -5.0, 5.0, 5.0).outer
+    let span = d2cnc_defeature_cam.residual_slicer.loop_hydraulic_span(sq.view_of())
+    assert((span - 10.0).abs() < 1e-6)
+    let d = d2cnc_defeature_cam.residual_slicer.pick_standard_end_mill_dia(span, 0.6)
+    assert((d - 8.0).abs() < 1e-6)
+    let tiny = d2cnc_defeature_cam.residual_slicer.pick_standard_end_mill_dia(0.5, 0.6)
+    assert(tiny == 0.0)
+}
+
+test "residual_slicer synthesize_residual_slicer_from_tris emits valid 5axis dsl" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_hollow_rect_prism(mut tris, -10.0, 10.0, -10.0, 10.0, -6.0, 6.0, -6.0, 6.0, -11.0, -1.0)
+    push_box_tris(mut tris, 10.0, 14.0, -4.0, 4.0, -4.0, -1.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let res = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
+        tris.view_of(), 32.0, 24.0, 13.0, "test_part", cfg,
+    )
+    match res {
+        .Ok((cnc, summary)) => {
+            assert summary.op1_slabs >= 1u64
+            assert summary.total_islands >= 1u64
+            assert summary.total_hole_pockets >= 1u64
+            assert summary.op2_slabs >= 1u64
+            assert cnc.contains("clearnc v1")
+            assert cnc.contains("islands:")
+            assert cnc.contains("work_plane")
+            assert cnc.contains("flip_front_to_back")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
