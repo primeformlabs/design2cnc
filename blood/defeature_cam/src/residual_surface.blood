@@ -102,7 +102,7 @@ pub struct ResidualSurfaceConfig {
     /// Target chord-sagitta tolerance (mm) controlling adaptive UV grid spacing.
     pub chord_tol_mm: f64 = 0.015
     /// Positive normal/ray safety clearance (mm) ensuring strict `0`-gouge patches.
-    pub safe_pad_mm: f64 = 0.010
+    pub safe_pad_mm: f64 = 0.020
     /// Occlusion margin (mm): if ray-hit `w_ray > w_face + occlusion_tol_mm`, node is occluded.
     pub occlusion_tol_mm: f64 = 0.05
     /// Maximum allowed fraction of occluded nodes before rejecting a patch on that axis.
@@ -803,6 +803,76 @@ pub fn build_surface_patch_for_face(
         return .None
     }
 
+    // Exact vertex-above-chord safety lift pass (`0`-gouge theorem between grid nodes!):
+    // Any target triangle vertex `(tu, tv, tw)` poking strictly ABOVE the emitted piecewise-linear
+    // heightfield inside cell `(i, j)` lifts that cell's 4 corners so no convex ridge/wall/fillet
+    // can ever be sliced by a linear chord bridging across two grid samples.
+    if !tri_idx.tris.is_empty() && nu >= 2u64 && nv >= 2u64 {
+        let lift: Vec<f64> = Vec.with_capacity(nu * nv)
+        for _ in 0..(nu * nv) { lift.push(0.0) }
+        // Run 2 relaxation sweeps so lifted shared corners converge monotonically.
+        for _pass in 0..2u64 {
+            let any_lift = false
+            for tri in tri_idx.tris {
+                for vi in 0..3u64 {
+                    let base = vi * 3u64
+                    let tu = tri[base]
+                    let tv = tri[base + 1u64]
+                    let tw = tri[base + 2u64]
+                    if tu < u_lo || tu > u_hi || tv < v_lo || tv > v_hi { continue }
+                    let ci_f = clamp_f(((tu - u_lo) / du).floor(), 0.0, (nu - 2u64).to_f64())
+                    let cj_f = clamp_f(((tv - v_lo) / dv).floor(), 0.0, (nv - 2u64).to_f64())
+                    let ci = ci_f.to_u64()
+                    let cj = cj_f.to_u64()
+                    let s = clamp_f((tu - (u_lo + ci_f * du)) / du, 0.0, 1.0)
+                    let t = clamp_f((tv - (v_lo + cj_f * dv)) / dv, 0.0, 1.0)
+                    let w00 = rows[ci][cj][2] + lift[ci * nv + cj]
+                    let w10 = rows[ci + 1u64][cj][2] + lift[(ci + 1u64) * nv + cj]
+                    let w01 = rows[ci][cj + 1u64][2] + lift[ci * nv + cj + 1u64]
+                    let w11 = rows[ci + 1u64][cj + 1u64][2] + lift[(ci + 1u64) * nv + cj + 1u64]
+                    let w_bi = (1.0 - s) * (1.0 - t) * w00 + s * (1.0 - t) * w10 + (1.0 - s) * t * w01 + s * t * w11
+                    let w_tri_a = if s >= t {
+                        w00 + s * (w10 - w00) + t * (w11 - w10)
+                    } else {
+                        w00 + t * (w01 - w00) + s * (w11 - w01)
+                    }
+                    let w_tri_b = if s + t <= 1.0 {
+                        w00 + s * (w10 - w00) + t * (w01 - w00)
+                    } else {
+                        w11 + (1.0 - s) * (w01 - w11) + (1.0 - t) * (w10 - w11)
+                    }
+                    let w_min_surf = min_f(w_bi, min_f(w_tri_a, w_tri_b))
+                    let need = tw + cfg.safe_pad_mm
+                    if need > w_min_surf {
+                        let d_lift = need - w_min_surf
+                        if d_lift > 1e-6 {
+                            lift[ci * nv + cj] += d_lift
+                            lift[(ci + 1u64) * nv + cj] += d_lift
+                            lift[ci * nv + cj + 1u64] += d_lift
+                            lift[(ci + 1u64) * nv + cj + 1u64] += d_lift
+                            any_lift = true
+                        }
+                    }
+                }
+            }
+            if !any_lift { break }
+        }
+        w_patch_min = std.f64.INFINITY
+        w_patch_max = std.f64.NEG_INFINITY
+        for i in 0..nu {
+            for j in 0..nv {
+                let dl = lift[i * nv + j]
+                if dl > 0.0 {
+                    let p_old = rows[i][j]
+                    rows[i][j] = [p_old[0], p_old[1], p_old[2] + dl]
+                }
+                let wz = rows[i][j][2]
+                if wz < w_patch_min { w_patch_min = wz }
+                if wz > w_patch_max { w_patch_max = wz }
+            }
+        }
+    }
+
     let z_top = w_patch_max + 0.50
     let z_bot = w_patch_min
     // Prevent ClearNC `CNC-5X07` vise collision: check lowest world-CNC Z across all patch nodes
@@ -1150,4 +1220,41 @@ test "residual_surface enforces op1/op2 vise_top_z_mm ceilings against CNC-5X07 
     let plan = plan_residual_surface_finish([deep_face], tris.view_of(), 0.0, cfg)
     assert plan.total_covered_faces == 0u32
     assert plan.patches.is_empty()
+}
+
+test "residual_surface vertex-above-chord lift protects sharp ridge between grid nodes" {
+    let flat_face = UncutFacePacket {
+        face_id: 91u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 20.0,
+        pts_cnc: [
+            [0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+            [6.0, 6.0, 0.0],
+            [0.0, 6.0, 0.0],
+        ],
+        norms_cnc: [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ],
+    }
+    // Sharp tent ridge poking to z=+0.35mm strictly at center (3.0, 3.0) between grid nodes.
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 6.0, by: 0.0, bz: 0.0, cx: 3.0, cy: 3.0, cz: 0.35, face_id: 91u32 },
+        TriCnc { ax: 6.0, ay: 0.0, az: 0.0, bx: 6.0, by: 6.0, bz: 0.0, cx: 3.0, cy: 3.0, cz: 0.35, face_id: 91u32 },
+        TriCnc { ax: 6.0, ay: 6.0, az: 0.0, bx: 0.0, by: 6.0, bz: 0.0, cx: 3.0, cy: 3.0, cz: 0.35, face_id: 91u32 },
+        TriCnc { ax: 0.0, ay: 6.0, az: 0.0, bx: 0.0, by: 0.0, bz: 0.0, cx: 3.0, cy: 3.0, cz: 0.35, face_id: 91u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { safe_pad_mm: 0.020, min_grid_dim: 4u32, max_grid_dim: 4u32 }
+    let plan = plan_residual_surface_finish([flat_face], tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    let p = plan.patches[0u64]
+    // Center cell (1..2, 1..2) corners MUST all clear 0.35 + 0.020 = 0.370mm!
+    assert p.rows[1u64][1u64][2] >= 0.369
+    assert p.rows[2u64][1u64][2] >= 0.369
+    assert p.rows[1u64][2u64][2] >= 0.369
+    assert p.rows[2u64][2u64][2] >= 0.369
 }

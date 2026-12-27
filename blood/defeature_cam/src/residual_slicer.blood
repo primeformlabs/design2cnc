@@ -24,8 +24,8 @@ namespace d2cnc_defeature_cam.residual_slicer
 /// Tunable physical tolerances for the Exact Multi-Axis Residual Slicer.
 @derive(Copy, Default, Eq, Show, std.Json)
 pub struct ResidualSlicerConfig {
-    pub tess_deflection_mm: f64 = 0.05
-    pub tess_angle_rad: f64 = 0.28
+    pub tess_deflection_mm: f64 = 0.015
+    pub tess_angle_rad: f64 = 0.08
     pub floor_z_cluster_tol_mm: f64 = 0.03
     pub min_shelf_area_mm2: f64 = 0.25
     pub slice_offset_mm: f64 = 0.005
@@ -42,7 +42,7 @@ pub struct ResidualSlicerConfig {
     pub stock_margin_z_mm: f64 = 1.0
     pub max_slabs_per_axis: u64 = 14u64
     pub max_islands_per_slab: u64 = 48u64
-    pub max_overhang_exact_tris: u64 = 160u64
+    pub max_overhang_exact_tris: u64 = 400u64
     pub max_poly_pts: u64 = 128u64
 }
 
@@ -322,7 +322,7 @@ priv fn rs_poly_contained_in_loop(
     outer_bb: (f64, f64, f64, f64),
 ) -> bool {
     if poly.is_empty() || outer_loop.len() < 3 { return false }
-    let tol = 1e-4
+    let tol = 0.005
     for p in poly {
         if !rs_pt2_in_bbox(p, outer_bb, tol) { return false }
     }
@@ -996,10 +996,21 @@ pub fn union_regions_arrangement(
             cur.push(cand)
             continue
         }
+        let cand_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(cand.outer.view_of()).abs()
+        let max_in_area = cand_area
+        for ci in ov_idx {
+            let ca = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(cur[ci].outer.view_of()).abs()
+            if ca > max_in_area { max_in_area = ca }
+        }
         let cand_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(cand.outer.view_of(), true)]
         match d2cnc_brep_core.section_bool2d.boolean_2d(ov_loops, cand_loops, .Union) {
             .Ok(u) => {
-                if !u.is_empty() {
+                let out_area: f64 = 0.0
+                for ur in u {
+                    out_area += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ur.outer.view_of()).abs()
+                }
+                // Area-conservation invariant: NEVER let a boolean_2d cycle-drop erase a parent region!
+                if !u.is_empty() && out_area + 0.05 >= max_in_area {
                     let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
                     for ci in 0..cur.len() {
                         let is_ov = false
@@ -1127,7 +1138,7 @@ pub fn compute_upper_envelope_shadow(
         }
         union_regions_arrangement(k_all.view_of())
     } else {
-        let cover = rs_conservative_cell_cover(overhang_outer.view_of(), 48i64)
+        let cover = rs_conservative_cell_cover(overhang_outer.view_of(), 96i64)
         let k_out = rs_clone_regions(outer_regs.view_of())
         for i in 0..cover.len() {
             k_out.push(rs_clone_region(cover[i]))
@@ -1162,10 +1173,11 @@ pub fn compute_upper_envelope_shadow(
             }
             continue
         }
-        if hole_shadows[hi].len() > cfg.max_overhang_exact_tris {
-            continue
+        let sh_union: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = if hole_shadows[hi].len() <= cfg.max_overhang_exact_tris {
+            union_regions_arrangement(hole_shadows[hi].view_of())
+        } else {
+            rs_conservative_cell_cover(hole_shadows[hi].view_of(), 64i64)
         }
-        let sh_union = union_regions_arrangement(hole_shadows[hi].view_of())
         let h_subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
         let sh_clip = regions_to_loop_vec(sh_union.view_of())
         match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, sh_clip, .Difference) {
