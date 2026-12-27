@@ -4304,6 +4304,8 @@ pub fn synthesize_reverse_cam(
     let rear_cavities: Vec<u64> = []
     let displaced_rear: Vec<u64> = []
     let contour_decls: Vec<str> = []
+    let cav_flip_names: Vec<str> = []
+    for _ in 0..cavities.len() { cav_flip_names.push("") }
     for ci in 0..cavities.len() {
         let c = cavities[ci]
         if c.is_helical {
@@ -5144,6 +5146,16 @@ pub fn synthesize_reverse_cam(
                 let m5_segs = mirror_contour_segs_y_any_rc(emit_segs.view_of())
                 contour_decls.push(render_contour_from_segs(m5_name.clone(), m5_segs.view_of()))
                 cavities[ci].mirror_contour_name = m5_name
+            }
+            // Flipped `(x, -y)` contour twin for `mill_3axis` `Op 2 — Underside (Flipped)` (`#859` §3).
+            if !is_cyl && flavor == "mill_3axis" && !emit_segs.is_empty() && c_ad_z_abs_loc >= 0.90
+                && std.f64.max(cavities[ci].z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0) <= 0.55 * part_len
+                && cavities[ci].depth_mm < part_len - 1.0
+            {
+                let f3_name = "${c_name}_op2f"
+                let f3_segs = mirror_contour_segs_y_any_rc(emit_segs.view_of())
+                contour_decls.push(render_contour_from_segs(f3_name.clone(), f3_segs.view_of()))
+                cav_flip_names[ci] = f3_name
             }
             // Bilateral mirror pairing for asymmetric rotational motifs (prefer B-Rep `pattern_motif_mirror`,
             // falling back to polygon `v`-centroid skewness for 2-member pairs; ignore circles).
@@ -10765,6 +10777,8 @@ pub fn synthesize_reverse_cam(
         // Cavities / pockets (start at true cavity mouth `z_top_c3`, sorted descending so upper
         // cavities clear material BEFORE deeper floor sub-pockets enter!).
         // Skip non-circular full-depth exterior notches already cleared cleanly by `profile_outside`.
+        let op2_cavs_3: Vec<u64> = []
+        let op2_holes_3: Vec<u64> = []
         let cav_order_3: Vec<u64> = []
         for ci0_3 in 0..cavities.len() { cav_order_3.push(ci0_3) }
         if cav_order_3.len() >= 2u64 {
@@ -10835,6 +10849,15 @@ pub fn synthesize_reverse_cam(
                 }
             }
             let z_top_raw_c3_eff = std.f64.max(c.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
+            let z_bot_raw_c3_eff = std.f64.max(z_top_raw_c3_eff - c.depth_mm, 0.0)
+            let is_bot_cav_3 = !c.is_helical && !cav_flip_names[ci].is_empty()
+                && c.depth_mm >= 0.8 && c.depth_mm < part_dz_3 - 1.0
+                && ((c.approach_dir_mach.z < -0.5 && z_top_raw_c3_eff <= 0.55 * part_dz_3)
+                    || (!cov_c3 && z_bot_raw_c3_eff <= 0.75 && z_top_raw_c3_eff <= 0.55 * part_dz_3 && c.depth_mm <= 0.55 * part_dz_3))
+            if is_bot_cav_3 {
+                op2_cavs_3.push(ci)
+                continue
+            }
             let z_top_c3 = if cov_c3 {
                 clamp_f(top_datum_z - (part_dz_3 - z_top_raw_c3_eff), -sz + 1.5, top_datum_z)
             } else {
@@ -10988,6 +11011,14 @@ pub fn synthesize_reverse_cam(
             let cov_h3 = h.is_axial && axial_point_covered_above(cavities.view_of(), px, py, 0.5 * h.dia_mm, h.z_top_raw_mm, part_dz_3, box_cx_off, box_cy_off, true, !outer_sil_contour_name.is_empty(), sx, sy)
                 && (!is_pair_3 || axial_point_covered_above(cavities.view_of(), px2_pair, py2_pair, 0.5 * h.dia_mm, h.z_top_raw_mm, part_dz_3, box_cx_off, box_cy_off, true, !outer_sil_contour_name.is_empty(), sx, sy))
             let z_top_raw_h3_eff = std.f64.max(h.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
+            let z_bot_raw_h3_eff = std.f64.max(z_top_raw_h3_eff - h.depth_mm, 0.0)
+            let is_bot_hole_3 = h.is_axial && !h.is_through
+                && ((h.approach_mach.z < -0.5 && z_top_raw_h3_eff <= 0.65 * part_dz_3)
+                    || (!cov_h3 && z_bot_raw_h3_eff <= 0.75 && z_top_raw_h3_eff < part_dz_3 - 1.5))
+            if is_bot_hole_3 {
+                op2_holes_3.push(hi)
+                continue
+            }
             let z_top_h3 = if cov_h3 {
                 clamp_f(top_datum_z - (part_dz_3 - z_top_raw_h3_eff), -sz + 1.0, top_datum_z)
             } else {
@@ -11367,6 +11398,223 @@ pub fn synthesize_reverse_cam(
             }
         }
         src.push("}\n")
+        // Wave 35a (`#859` §3): Flipped `Op 2 — Underside (G55)` setup for `mill_3axis` parts with
+        // genuine bottom-entry blind cavities or blind underside axial holes (NEVER fires on
+        // flat-bottomed through-hole parts already at `100.0%`!).
+        if !op2_cavs_3.is_empty() || !op2_holes_3.is_empty() {
+            let op2_vz_3 = -part_dz_3
+            src.push("\nsetup \"Op 2 — Underside (Flipped)\" (axis: +Z) {\n")
+            src.push("  workholding {\n")
+            src.push("    type:            five_axis_vise\n")
+            src.push("    from_setup:      1\n")
+            src.push("    flip:            \"flip_front_to_back\"\n")
+            src.push("    vise_top_z:      ${fmt_2(op2_vz_3)}mm\n")
+            src.push("    riser_height:    25mm\n")
+            src.push("  }\n")
+            src.push("  datum {\n")
+            src.push("    work_offset: \"G55\"\n")
+            src.push("    x_zero:      stock_center\n")
+            src.push("    y_zero:      stock_center\n")
+            src.push("    z_zero:      stock_top\n")
+            src.push("  }\n")
+            src.push("  safety {\n")
+            src.push("    retract_z:            25mm\n")
+            src.push("    clearance_z:          3mm\n")
+            src.push("    clearance_sphere_rad: ${fmt_int(clear_sphere)}mm\n")
+            src.push("  }\n")
+            for op2_ci3 in op2_cavs_3 {
+                let c2 = cavities[op2_ci3]
+                let f_bnd = cav_flip_names[op2_ci3]
+                if f_bnd.is_empty() { continue }
+                let t2_dia = 4.0
+                let t2_fl: u32 = 4u32
+                let t2_reach: f64 = 12.0
+                for t in tools {
+                    if t.dsl_name == c2.tool_name {
+                        t2_dia = t.dia_mm
+                        t2_fl = t.flutes
+                        t2_reach = std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5
+                        break
+                    }
+                }
+                let z_top_raw_2 = std.f64.max(c2.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
+                let z_min_raw_2 = std.f64.max(z_top_raw_2 - c2.depth_mm, 0.0)
+                if z_min_raw_2 > 1.0 && c2.approach_dir_mach.z >= -0.5 { continue }
+                let z_top_2 = clean_zero(-z_min_raw_2)
+                let max_d2 = std.f64.min(t2_reach, (z_top_2 - op2_vz_3) - 0.5)
+                if max_d2 < 0.8 { continue }
+                let d2 = clamp_f(c2.depth_mm, 0.8, max_d2)
+                let z_bot_2 = z_top_2 - d2
+                let sd2 = clamp_f(std.f64.min(t2_dia * 0.6, d2), 0.5, d2)
+                let (rpm2, feed2) = calc_mill_rpm_feed(mat, t2_dia, t2_fl, false)
+                src.push("\n  step \"Op 2 Underside Pocket ${op2_ci3 + 1} (D${fmt_num(t2_dia)}mm)\" {\n")
+                src.push("    pocket {\n")
+                src.push("      tool:      ${c2.tool_name}\n")
+                src.push("      boundary:  ${f_bnd}\n")
+                src.push("      z_top:     ${fmt_2(z_top_2)}mm\n")
+                src.push("      z_bottom:  ${fmt_2(z_bot_2)}mm\n")
+                src.push("      step_down: ${fmt_2(sd2)}mm\n")
+                src.push("      step_over: 55%\n")
+                src.push("      speed:     ${fmt_int(rpm2)} rpm\n")
+                src.push("      feed:      ${fmt_int(feed2)} mm/min\n")
+                src.push("      coolant:   flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    c2.source_step, "op2_underside_pocket_3x", c2.tool_name.clone(), 1u32, c2.volume_mm3,
+                    "Op 2 flipped G55 underside pocket Z=${fmt_2(z_top_2)}..${fmt_2(z_bot_2)}mm", c2.label.clone(),
+                )
+            }
+            for op2_hi3 in op2_holes_3 {
+                let h2 = holes[op2_hi3]
+                let (hrpm2, hfeed2) = calc_drill_rpm_feed(mat, h2.dia_mm)
+                let z_top_raw_h2 = std.f64.max(h2.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
+                let z_min_raw_h2 = std.f64.max(z_top_raw_h2 - h2.depth_mm, 0.0)
+                let z_top_h2 = clean_zero(-z_min_raw_h2)
+                let tip_pad_h2 = 0.35 * h2.dia_mm + 0.5
+                let max_dh2 = (z_top_h2 - op2_vz_3) - tip_pad_h2
+                if max_dh2 < 1.0 { continue }
+                let safe_dh2 = clamp_f(h2.depth_mm, 1.0, std.f64.min(45.0, max_dh2))
+                let peck_h2 = clamp_f(std.f64.min(h2.dia_mm, 0.5 * safe_dh2), 1.0, safe_dh2)
+                let px2 = clamp_f(h2.entry_mach.x - box_cx_off, -hx + 0.5 * h2.dia_mm + 0.2, hx - 0.5 * h2.dia_mm - 0.2)
+                let py2 = clamp_f(-(h2.entry_mach.y - box_cy_off), -hy + 0.5 * h2.dia_mm + 0.2, hy - 0.5 * h2.dia_mm - 0.2)
+                let pcx2 = clean_zero(h2.pattern_cx_mach - box_cx_off)
+                let pcy2 = clean_zero(-(h2.pattern_cy_mach - box_cy_off))
+                if h2.pattern_kind == "bolt_circle" && h2.repeat_count >= 3u32 && h2.pattern_bcd_dia_mm > h2.dia_mm {
+                    let pitch_h2 = 360.0 / h2.repeat_count.to_u64().to_f64()
+                    let sa_h2 = std.f64.rem_euclid(-h2.start_c_deg, pitch_h2)
+                    src.push("\n  step \"Op 2 Bottom Bolt Circle ${h2.repeat_count}x D${fmt_num(h2.dia_mm)}mm\" {\n")
+                    src.push("    apply bolt_circle(center: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm), dia: ${fmt_2(h2.pattern_bcd_dia_mm)}mm, count: ${h2.repeat_count}, start_angle: ${fmt_5(sa_h2)}deg) {\n")
+                    src.push("      drill {\n")
+                    src.push("        tool:    ${h2.tool_name}\n")
+                    src.push("        at:      [(0mm, 0mm)]\n")
+                    src.push("        z_top:   ${fmt_2(z_top_h2)}mm\n")
+                    src.push("        depth:   ${fmt_2(safe_dh2)}mm\n")
+                    src.push("        peck:    ${fmt_2(peck_h2)}mm\n")
+                    src.push("        speed:   ${fmt_int(hrpm2)} rpm\n")
+                    src.push("        feed:    ${fmt_int(hfeed2)} mm/min\n")
+                    src.push("        coolant: flood\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                } else if h2.pattern_kind == "grid" && h2.pattern_nx >= 2u32 && h2.pattern_ny >= 2u32 {
+                    src.push("\n  step \"Op 2 Bottom Grid ${h2.pattern_nx}x${h2.pattern_ny} D${fmt_num(h2.dia_mm)}mm\" {\n")
+                    if h2.pattern_angle_deg.abs() > 0.1 {
+                        src.push("    apply rotate(angle: ${fmt_2(-h2.pattern_angle_deg)}deg, around: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm)) {\n")
+                        src.push("      apply grid(origin: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm), nx: ${h2.pattern_nx}, ny: ${h2.pattern_ny}, dx: ${fmt_2(h2.pattern_dx_mm)}mm, dy: ${fmt_2(h2.pattern_dy_mm)}mm) {\n")
+                        src.push("        drill {\n")
+                        src.push("          tool:    ${h2.tool_name}\n")
+                        src.push("          at:      [(0mm, 0mm)]\n")
+                        src.push("          z_top:   ${fmt_2(z_top_h2)}mm\n")
+                        src.push("          depth:   ${fmt_2(safe_dh2)}mm\n")
+                        src.push("          peck:    ${fmt_2(peck_h2)}mm\n")
+                        src.push("          speed:   ${fmt_int(hrpm2)} rpm\n")
+                        src.push("          feed:    ${fmt_int(hfeed2)} mm/min\n")
+                        src.push("          coolant: flood\n")
+                        src.push("        }\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                    } else {
+                        src.push("    apply grid(origin: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm), nx: ${h2.pattern_nx}, ny: ${h2.pattern_ny}, dx: ${fmt_2(h2.pattern_dx_mm)}mm, dy: ${fmt_2(h2.pattern_dy_mm)}mm) {\n")
+                        src.push("      drill {\n")
+                        src.push("        tool:    ${h2.tool_name}\n")
+                        src.push("        at:      [(0mm, 0mm)]\n")
+                        src.push("        z_top:   ${fmt_2(z_top_h2)}mm\n")
+                        src.push("        depth:   ${fmt_2(safe_dh2)}mm\n")
+                        src.push("        peck:    ${fmt_2(peck_h2)}mm\n")
+                        src.push("        speed:   ${fmt_int(hrpm2)} rpm\n")
+                        src.push("        feed:    ${fmt_int(hfeed2)} mm/min\n")
+                        src.push("        coolant: flood\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                    }
+                    src.push("  }\n")
+                } else if h2.pattern_kind == "linear" && h2.pattern_nx >= 3u32 && h2.pattern_dx_mm > 0.1 {
+                    src.push("\n  step \"Op 2 Bottom Row ${h2.pattern_nx}x D${fmt_num(h2.dia_mm)}mm\" {\n")
+                    if h2.pattern_angle_deg.abs() > 0.1 {
+                        src.push("    apply rotate(angle: ${fmt_2(-h2.pattern_angle_deg)}deg, around: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm)) {\n")
+                        src.push("      apply grid(origin: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm), nx: ${h2.pattern_nx}, ny: 1, dx: ${fmt_2(h2.pattern_dx_mm)}mm, dy: 0mm) {\n")
+                        src.push("        drill {\n")
+                        src.push("          tool:    ${h2.tool_name}\n")
+                        src.push("          at:      [(0mm, 0mm)]\n")
+                        src.push("          z_top:   ${fmt_2(z_top_h2)}mm\n")
+                        src.push("          depth:   ${fmt_2(safe_dh2)}mm\n")
+                        src.push("          peck:    ${fmt_2(peck_h2)}mm\n")
+                        src.push("          speed:   ${fmt_int(hrpm2)} rpm\n")
+                        src.push("          feed:    ${fmt_int(hfeed2)} mm/min\n")
+                        src.push("          coolant: flood\n")
+                        src.push("        }\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                    } else {
+                        src.push("    apply grid(origin: (${fmt_2(pcx2)}mm, ${fmt_2(pcy2)}mm), nx: ${h2.pattern_nx}, ny: 1, dx: ${fmt_2(h2.pattern_dx_mm)}mm, dy: 0mm) {\n")
+                        src.push("      drill {\n")
+                        src.push("        tool:    ${h2.tool_name}\n")
+                        src.push("        at:      [(0mm, 0mm)]\n")
+                        src.push("        z_top:   ${fmt_2(z_top_h2)}mm\n")
+                        src.push("        depth:   ${fmt_2(safe_dh2)}mm\n")
+                        src.push("        peck:    ${fmt_2(peck_h2)}mm\n")
+                        src.push("        speed:   ${fmt_int(hrpm2)} rpm\n")
+                        src.push("        feed:    ${fmt_int(hfeed2)} mm/min\n")
+                        src.push("        coolant: flood\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                    }
+                    src.push("  }\n")
+                } else {
+                    let pair_x_ok2 = sil_sym_x && !sil_sym_180 && px2.abs() > 0.5
+                    let pair_y_ok2 = sil_sym_y && !sil_sym_180 && py2.abs() > 0.5
+                    if pair_x_ok2 || pair_y_ok2 {
+                        for hj2 in 0..holes.len() {
+                            if hj2 == op2_hi3 { continue }
+                            let oh2 = holes[hj2]
+                            if (oh2.dia_mm - h2.dia_mm).abs() > 0.35 { continue }
+                            let ox_j2 = oh2.entry_mach.x - box_cx_off
+                            let oy_j2 = -(oh2.entry_mach.y - box_cy_off)
+                            if pair_x_ok2 && std.f64.hypot(ox_j2 - (-px2), oy_j2 - py2) <= 0.5 { pair_x_ok2 = false }
+                            if pair_y_ok2 && std.f64.hypot(ox_j2 - px2, oy_j2 - (-py2)) <= 0.5 { pair_y_ok2 = false }
+                        }
+                    }
+                    let (rp2x, rp2y) = if pair_x_ok2 { (-px2, py2) } else if pair_y_ok2 { (px2, -py2) } else { (-px2, -py2) }
+                    let px2_b = clamp_f(rp2x, -hx + 0.5 * h2.dia_mm + 0.2, hx - 0.5 * h2.dia_mm - 0.2)
+                    let py2_b = clamp_f(rp2y, -hy + 0.5 * h2.dia_mm + 0.2, hy - 0.5 * h2.dia_mm - 0.2)
+                    if h2.repeat_count == 2u32 && std.f64.hypot(px2, py2) > 0.5 && std.f64.hypot(px2_b - px2, py2_b - py2) > 0.5 {
+                        src.push("\n  step \"Op 2 Bottom Drill Pair 2x D${fmt_num(h2.dia_mm)}mm\" {\n")
+                        src.push("    drill {\n")
+                        src.push("      tool:    ${h2.tool_name}\n")
+                        src.push("      at:      [(${fmt_2(clean_zero(px2))}mm, ${fmt_2(clean_zero(py2))}mm), (${fmt_2(clean_zero(px2_b))}mm, ${fmt_2(clean_zero(py2_b))}mm)]\n")
+                        src.push("      z_top:   ${fmt_2(z_top_h2)}mm\n")
+                        src.push("      depth:   ${fmt_2(safe_dh2)}mm\n")
+                        src.push("      peck:    ${fmt_2(peck_h2)}mm\n")
+                        src.push("      speed:   ${fmt_int(hrpm2)} rpm\n")
+                        src.push("      feed:    ${fmt_int(hfeed2)} mm/min\n")
+                        src.push("      coolant: flood\n")
+                        src.push("    }\n")
+                        src.push("  }\n")
+                    } else {
+                        src.push("\n  step \"Op 2 Bottom Drill ${op2_hi3 + 1} (D${fmt_num(h2.dia_mm)}mm)\" {\n")
+                        src.push("    drill {\n")
+                        src.push("      tool:    ${h2.tool_name}\n")
+                        src.push("      at:      [(${fmt_2(clean_zero(px2))}mm, ${fmt_2(clean_zero(py2))}mm)]\n")
+                        src.push("      z_top:   ${fmt_2(z_top_h2)}mm\n")
+                        src.push("      depth:   ${fmt_2(safe_dh2)}mm\n")
+                        src.push("      peck:    ${fmt_2(peck_h2)}mm\n")
+                        src.push("      speed:   ${fmt_int(hrpm2)} rpm\n")
+                        src.push("      feed:    ${fmt_int(hfeed2)} mm/min\n")
+                        src.push("      coolant: flood\n")
+                        src.push("    }\n")
+                        src.push("  }\n")
+                    }
+                }
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    h2.source_step, "op2_drill_bottom_3x", h2.tool_name.clone(), h2.repeat_count, h2.volume_mm3,
+                    "Op 2 flipped G55 bottom drill Z=${fmt_2(z_top_h2)}mm", h2.label.clone(),
+                )
+            }
+            src.push("}\n")
+        }
     }
 
     let emitted_step_indices: Vec<u32> = []
