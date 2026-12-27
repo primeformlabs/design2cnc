@@ -42,7 +42,7 @@ pub struct ResidualSlicerConfig {
     pub stock_margin_z_mm: f64 = 1.0
     pub max_slabs_per_axis: u64 = 14u64
     pub max_islands_per_slab: u64 = 24u64
-    pub max_holes_per_slab: u64 = 64u64
+    pub max_holes_per_slab: u64 = 96u64
     pub max_overhang_exact_tris: u64 = 600u64
     pub max_poly_pts: u64 = 128u64
 }
@@ -1919,53 +1919,56 @@ pub fn compute_upper_envelope_shadow_band(
             }
             continue
         }
-        if hole_shadows[hi].len() > cfg.max_overhang_exact_tris {
-            // Too many true overlapping upper curved triangles -> conservatively protect hole (`0` gouge!).
-            continue
-        }
-        // Preserve interior holes inside `hole_shadows` union so a `360°` ring of upper triangles
-        // around an open bore NEVER plugs the bore shut (`#1039` §3 `fcmod_2 PX Hole 2.2`!).
-        // Subtract each disjoint shadow region sequentially so `boolean_2d` never sees
-        // overlapping clip loops from unmerged sectors (`ro80_h02` `rs_op1_h3` `F28/F36`!).
-        let sh_union = union_regions_with_holes(hole_shadows[hi].view_of())
-        let cur_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
-        let diff_ok = true
-        for ri in 0..sh_union.len() {
-            if cur_loops.is_empty() { break }
-            let sh_clip = region_to_loop_vec(sh_union[ri])
-            match d2cnc_brep_core.section_bool2d.boolean_2d(cur_loops.clone(), sh_clip, .Difference) {
-                .Ok(diffs) => {
-                    let next_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
-                    for dr in diffs {
-                        if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= cfg.min_hole_area_mm2 {
-                            next_loops.push(rs_ensure_winding(dr.outer.view_of(), true))
+        let added = false
+        let exact_hs = hole_shadows[hi].len() <= cfg.max_overhang_exact_tris
+        if exact_hs {
+            // Preserve interior holes inside `hole_shadows` union so a `360°` ring of upper triangles
+            // around an open bore NEVER plugs the bore shut (`#1039` §3 `fcmod_2 PX Hole 2.2`!).
+            // Subtract each disjoint shadow region sequentially so `boolean_2d` never sees
+            // overlapping clip loops from unmerged sectors (`ro80_h02` `rs_op1_h3` `F28/F36`!).
+            let sh_union = union_regions_with_holes(hole_shadows[hi].view_of())
+            let cur_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
+            let diff_ok = true
+            for ri in 0..sh_union.len() {
+                if cur_loops.is_empty() { break }
+                let sh_clip = region_to_loop_vec(sh_union[ri])
+                match d2cnc_brep_core.section_bool2d.boolean_2d(cur_loops.clone(), sh_clip, .Difference) {
+                    .Ok(diffs) => {
+                        let next_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                        for dr in diffs {
+                            if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= cfg.min_hole_area_mm2 {
+                                next_loops.push(rs_ensure_winding(dr.outer.view_of(), true))
+                            }
                         }
+                        cur_loops = next_loops
                     }
-                    cur_loops = next_loops
-                }
-                .Err(_) => {
-                    diff_ok = false
-                    break
+                    .Err(_) => {
+                        diff_ok = false
+                        break
+                    }
                 }
             }
-        }
-        let added = false
-        if diff_ok {
-            for cl in cur_loops {
-                let simp = rs_simplify_closed_collinear(cl.view_of(), 0.008, 0.010)
-                let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
-                if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
-                    free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                        outer: rs_ensure_winding(simp.view_of(), true),
-                        holes: [],
-                    })
-                    added = true
+            if diff_ok {
+                for cl in cur_loops {
+                    let simp = rs_simplify_closed_collinear(cl.view_of(), 0.008, 0.010)
+                    let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+                    if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
+                        free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                            outer: rs_ensure_winding(simp.view_of(), true),
+                            holes: [],
+                        })
+                        added = true
+                    }
                 }
             }
         }
         if !added {
+            // Conservative raster cover fallback (also handles `hole_shadows[hi].len() > max_overhang_exact_tris`
+            // so dense curved fillet/chamfer rings leave large bores open instead of capping them shut!).
+            let hs_cells: i64 = if exact_hs { 64i64 } else { 96i64 }
+            let hs_min_c: f64 = if exact_hs { 0.015 } else { 0.05 }
             let h_subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
-            let sh_cov = rs_conservative_cell_cover_min(hole_shadows[hi].view_of(), 64i64, 0.015)
+            let sh_cov = rs_conservative_cell_cover_min(hole_shadows[hi].view_of(), hs_cells, hs_min_c)
             let cov_clip = regions_to_loop_vec(sh_cov.view_of())
             match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, cov_clip, .Difference) {
                 .Ok(diffs) => {
