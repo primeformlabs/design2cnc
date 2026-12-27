@@ -197,3 +197,27 @@ test "residual_slicer synthesize_residual_slicer_from_tris emits valid 5axis dsl
         }
     }
 }
+
+test "residual_slicer dense overhang never drops triangles" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -10.0, 10.0, -10.0, 10.0, -10.0, -2.0)
+    // Add 200 tiny protruding overhang tabs far above w_bot = -8 (`> max_overhang_exact_tris=160`)
+    // including a critical sentinel tab at x in [12..14], y in [2..4].
+    for k in 0..20 {
+        let bx = 10.2 + k.to_f64() * 0.25
+        for j in 0..10 {
+            let by = -5.0 + j.to_f64() * 1.0
+            push_box_tris(mut tris, bx, bx + 0.18, by, by + 0.5, -3.0, -1.0)
+        }
+    }
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k_outer, _) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow(tris.view_of(), -8.0, cfg)
+    // Sentinel point at the FAR end (x=15.05, y=4.25) MUST be covered by K_outer!
+    let sentinel = d2cnc_brep_core.geom.Pt2.new(15.05, 4.25)
+    let loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for r in k_outer {
+        loops.push(r.outer.clone())
+    }
+    let cls = d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sentinel, loops, 1e-4)
+    assert !(cls is .Outside)
+}

@@ -123,6 +123,14 @@ pub struct ResidualSurfaceConfig {
     pub min_ball_dia_mm: f64 = 1.0
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub max_ball_dia_mm: f64 = 8.0
+    /// Active `Op 1` vise top Z ceiling in CNC coordinates (mm); `-100000.0` disables clamping.
+    /// Prevents ClearNC `CNC-5X07` fixture collisions on deep `Op 1` patches.
+    pub op1_vise_top_z_mm: f64 = -100000.0
+    /// Active `Op 2` vise top Z ceiling in flipped `Op 2` CNC coordinates (mm); `-100000.0` disables clamping.
+    /// Prevents ClearNC `CNC-5X07` fixture collisions on deep `Op 2` patches.
+    pub op2_vise_top_z_mm: f64 = -100000.0
+    /// Safety margin (mm) kept strictly above the active setup's vise top Z for every patch node.
+    pub vise_clearance_mm: f64 = 0.50
 }
 
 /// One triangle stored in flat CNC coordinates `[ax, ay, az, bx, by, bz, cx, cy, cz]` with
@@ -797,6 +805,19 @@ pub fn build_surface_patch_for_face(
 
     let z_top = w_patch_max + 0.50
     let z_bot = w_patch_min
+    // Prevent ClearNC `CNC-5X07` vise collision: check lowest world-CNC Z across all patch nodes
+    // against the active setup's vise top ceiling (`op1` vs `op2`).
+    let vise_ceil = if axis.is_op2 { cfg.op2_vise_top_z_mm } else { cfg.op1_vise_top_z_mm }
+    let min_world_z = std.f64.INFINITY
+    for row in rows {
+        for pt in row {
+            let wz = pt[0] * axis.u.z + pt[1] * axis.v.z + pt[2] * axis.w.z
+            if wz < min_world_z { min_world_z = wz }
+        }
+    }
+    if min_world_z < vise_ceil + cfg.vise_clearance_mm {
+        return .None
+    }
     let reach_need = max_f(z_top - z_bot, 1.0)
     let scallop = clamp_f(cfg.chord_tol_mm * 6.0, 0.05, 0.15)
     .Some(ResidualSurfacePatch {
@@ -1100,4 +1121,33 @@ test "residual_surface plan_residual_surface_finish emits valid work_plane patch
     assert sdsl.contains("tilt_a: 90.000deg, rotate_c: 90.000deg")
     assert sdsl.contains("surface_finish {")
     assert sdsl.contains("patch_rows: [")
+}
+
+test "residual_surface enforces op1/op2 vise_top_z_mm ceilings against CNC-5X07 collisions" {
+    let deep_face = UncutFacePacket {
+        face_id: 77u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [
+            [0.0, 0.0, -19.6],
+            [4.0, 0.0, -19.6],
+            [4.0, 4.0, -19.6],
+            [0.0, 4.0, -19.6],
+        ],
+        norms_cnc: [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: -19.6, bx: 4.0, by: 0.0, bz: -19.6, cx: 4.0, cy: 4.0, cz: -19.6, face_id: 77u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: -19.6, bx: 4.0, by: 4.0, bz: -19.6, cx: 0.0, cy: 4.0, cz: -19.6, face_id: 77u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -18.992, op2_vise_top_z_mm: -24.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish([deep_face], tris.view_of(), 0.0, cfg)
+    assert plan.total_covered_faces == 0u32
+    assert plan.patches.is_empty()
 }
