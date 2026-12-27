@@ -815,6 +815,8 @@ priv fn apply_sample_lift(
     let on_u1 = s >= 1.0 - 1e-5
     let on_v0 = t <= 1e-5
     let on_v1 = t >= 1.0 - 1e-5
+    // Active-deficit bilinear lift: never move corners already >= `need`, and cap every lifted
+    // corner strictly at `need` (zero overshoot past the target ridge/knee!).
     if on_u0 && on_v0 {
         lift[i00] += d_lift
     } else if on_u1 && on_v0 {
@@ -823,23 +825,35 @@ priv fn apply_sample_lift(
         lift[i01] += d_lift
     } else if on_u1 && on_v1 {
         lift[i11] += d_lift
-    } else if on_u0 {
-        lift[i00] += d_lift
-        lift[i01] += d_lift
-    } else if on_u1 {
-        lift[i10] += d_lift
-        lift[i11] += d_lift
-    } else if on_v0 {
-        lift[i00] += d_lift
-        lift[i10] += d_lift
-    } else if on_v1 {
-        lift[i01] += d_lift
-        lift[i11] += d_lift
     } else {
-        lift[i00] += d_lift
-        lift[i10] += d_lift
-        lift[i01] += d_lift
-        lift[i11] += d_lift
+        let a00 = if !on_u1 && !on_v1 && w00 < need { (1.0 - s) * (1.0 - t) } else { 0.0 }
+        let a10 = if !on_u0 && !on_v1 && w10 < need { s * (1.0 - t) } else { 0.0 }
+        let a01 = if !on_u1 && !on_v0 && w01 < need { (1.0 - s) * t } else { 0.0 }
+        let a11 = if !on_u0 && !on_v0 && w11 < need { s * t } else { 0.0 }
+        let a_sum = a00 + a10 + a01 + a11
+        if a_sum > 1e-8 {
+            if a00 > 0.0 {
+                let dl = min_f(need - w00, d_lift * (a00 / a_sum) * 1.15)
+                if dl > 1e-6 { lift[i00] += dl }
+            }
+            if a10 > 0.0 {
+                let dl = min_f(need - w10, d_lift * (a10 / a_sum) * 1.15)
+                if dl > 1e-6 { lift[i10] += dl }
+            }
+            if a01 > 0.0 {
+                let dl = min_f(need - w01, d_lift * (a01 / a_sum) * 1.15)
+                if dl > 1e-6 { lift[i01] += dl }
+            }
+            if a11 > 0.0 {
+                let dl = min_f(need - w11, d_lift * (a11 / a_sum) * 1.15)
+                if dl > 1e-6 { lift[i11] += dl }
+            }
+        } else {
+            if !on_u1 && !on_v1 && w00 < need { lift[i00] += min_f(need - w00, d_lift) }
+            if !on_u0 && !on_v1 && w10 < need { lift[i10] += min_f(need - w10, d_lift) }
+            if !on_u1 && !on_v0 && w01 < need { lift[i01] += min_f(need - w01, d_lift) }
+            if !on_u0 && !on_v0 && w11 < need { lift[i11] += min_f(need - w11, d_lift) }
+        }
     }
     true
 }
@@ -1025,7 +1039,9 @@ pub fn build_surface_patch_for_face(
     let eff_r = min_f(face.min_concave_r_mm, max_f(min_f(span_u, span_v) * 0.50, 0.25))
     let step_mm = adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
     let min_g = cfg.min_grid_dim.to_f64()
-    let max_g = cfg.max_grid_dim.to_f64()
+    // Allow finer resolution along the long axis of narrow bevels/strips (`min_span <= 2.5mm`)
+    // without enlarging square patch node counts (`44 x 5 = 220` << `28 x 28 = 784`).
+    let max_g = if min_f(span_u, span_v) <= 2.5 { max_f(cfg.max_grid_dim.to_f64(), 44.0) } else { cfg.max_grid_dim.to_f64() }
     let allow_trim = true
     let cur_u_lo = u_lo
     let cur_u_hi = u_hi
@@ -1130,8 +1146,8 @@ pub fn build_surface_patch_for_face(
     if (!tri_idx.tris.is_empty() || !fpts_uvw.is_empty()) && nu >= 2u64 && nv >= 2u64 {
         let lift: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { lift.push(0.0) }
-        // Run 2 relaxation sweeps so lifted shared corners converge monotonically.
-        for _pass in 0..2u64 {
+        // Run 3 relaxation sweeps so capped active-deficit corner lifts converge monotonically.
+        for _pass in 0..3u64 {
             let any_lift = false
             for q in fpts_uvw {
                 if apply_sample_lift(
