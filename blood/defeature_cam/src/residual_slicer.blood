@@ -1785,6 +1785,39 @@ pub fn compute_upper_envelope_shadow_band(
             }
             if exact_out.len() > cfg.max_islands_per_slab || dropped_a > 0.25 {
                 need_raster = true
+            } else {
+                // Reject unmerged overlapping islands (`dw_sk08` `NX Slab 2` emitted 18 overlapping
+                // regions when `union_regions_arrangement` backed off -> 5.45mm phantom & STEP gap!).
+                let ebbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(exact_out.len())
+                for i in 0..exact_out.len() { ebbs.push(rs_pt2_bbox(exact_out[i].outer.view_of())) }
+                let has_ov = false
+                for i in 0..exact_out.len() {
+                    if has_ov { break }
+                    let li = exact_out[i].outer.view_of()
+                    if li.len() < 3 { continue }
+                    for j in (i + 1u64)..exact_out.len() {
+                        if !rs_bbox_overlaps(ebbs[i], ebbs[j], -1e-2) { continue }
+                        let lj = exact_out[j].outer.view_of()
+                        if lj.len() < 3 { continue }
+                        let lj_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(lj)]
+                        for p in li {
+                            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, lj_w.clone(), 0.0) is .Inside {
+                                has_ov = true
+                                break
+                            }
+                        }
+                        if has_ov { break }
+                        let li_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(li)]
+                        for p in lj {
+                            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, li_w.clone(), 0.0) is .Inside {
+                                has_ov = true
+                                break
+                            }
+                        }
+                        if has_ov { break }
+                    }
+                }
+                if has_ov { need_raster = true }
             }
         }
         if !need_raster {
