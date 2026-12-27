@@ -254,16 +254,34 @@ priv fn rs_simplify_closed_collinear(pts: [d2cnc_brep_core.geom.Pt2], tol: f64, 
     if valid_n < 3 { return [] }
     let work: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid_n)
     for i in 0..valid_n { work.push(dedup[i]) }
-    let out: Vec<d2cnc_brep_core.geom.Pt2> = []
     let n = work.len()
-    for i in 0..n {
-        let prev = work[(i + n - 1) % n]
-        let cur = work[i]
-        let nxt = work[(i + 1) % n]
-        if rs_point_to_seg_dist(cur, prev, nxt) <= tol && prev.distance(nxt) <= 40.0 {
-            continue
+    if n <= 3 { return work }
+    // Running-anchor chain simplification: drops vertex `i` ONLY when EVERY skipped vertex
+    // in `(anchor..=i)` lies within `tol` of chord `(work[anchor], work[nxt])`.
+    // Guarantees Hausdorff error `<= tol` on dense curved arcs while collapsing collinear runs!
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = [work[0]]
+    let anchor: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let nxt_idx = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let p_a = work[anchor]
+        let p_b = work[nxt_idx]
+        let can_drop = (i - anchor) < 32u64 && p_a.distance(p_b) <= 40.0
+        if can_drop {
+            let j = anchor + 1u64
+            while j <= i {
+                if rs_point_to_seg_dist(work[j], p_a, p_b) > tol {
+                    can_drop = false
+                    break
+                }
+                j += 1u64
+            }
         }
-        out.push(cur)
+        if !can_drop {
+            out.push(work[i])
+            anchor = i
+        }
+        i += 1u64
     }
     if out.len() >= 3 { out } else { work }
 }
@@ -416,16 +434,16 @@ priv fn rs_conservative_cell_cover(
     let occ: Vec<bool> = Vec.with_capacity(tot)
     for _ in 0..tot { occ.push(false) }
 
-    // Exact conservative fan-triangle half-plane raster (`0.7072 * cell * edge_len` guarantees any
-    // cell intersecting the triangle is marked — zero full-AABB bloat on diagonal/curved walls!).
+    // Exact conservative rasterizer (`0.7072 * cell` guarantees ANY cell intersecting an edge or
+    // interior is marked — uses fast half-plane test for triangles, and exact boundary-edge band +
+    // scanline even-odd fill for arbitrary non-convex polygons `lp.len() >= 4`, ZERO fan bridging!).
     let diag_pad = 0.7072 * cell
     for i in 0..polys.len() {
         let lp = polys[i].outer.view_of()
-        if lp.len() < 3 { continue }
-        let a = lp[0]
-        for k in 1..(lp.len() - 1) {
-            let b = lp[k]
-            let c = lp[k + 1]
+        let np = lp.len()
+        if np < 3 { continue }
+        if np == 3 {
+            let a = lp[0]; let b = lp[1]; let c = lp[2]
             let tx0 = std.f64.min(a.x, std.f64.min(b.x, c.x))
             let tx1 = std.f64.max(a.x, std.f64.max(b.x, c.x))
             let ty0 = std.f64.min(a.y, std.f64.min(b.y, c.y))
@@ -473,6 +491,83 @@ priv fn rs_conservative_cell_cover(
                 }
                 iy += 1i64
             }
+            continue
+        }
+        // General polygon (potentially non-convex):
+        // (1) Stamp conservative `diag_pad` band along every boundary edge.
+        for k in 0..np {
+            let a = lp[k]
+            let b = lp[(k + 1) % np]
+            let ex0 = std.f64.min(a.x, b.x) - diag_pad
+            let ex1 = std.f64.max(a.x, b.x) + diag_pad
+            let ey0 = std.f64.min(a.y, b.y) - diag_pad
+            let ey1 = std.f64.max(a.y, b.y) + diag_pad
+            let ix0 = rs_clamp(((ex0 - x0) / cell).floor(), 0.0, (nx - 1i64).to_f64()).to_i64()
+            let ix1 = rs_clamp(((ex1 - x0) / cell).floor(), 0.0, (nx - 1i64).to_f64()).to_i64()
+            let iy0 = rs_clamp(((ey0 - y0) / cell).floor(), 0.0, (ny - 1i64).to_f64()).to_i64()
+            let iy1 = rs_clamp(((ey1 - y0) / cell).floor(), 0.0, (ny - 1i64).to_f64()).to_i64()
+            let iy = iy0
+            while iy <= iy1 {
+                let py = y0 + (iy.to_f64() + 0.5) * cell
+                let ix = ix0
+                while ix <= ix1 {
+                    let idx = (iy * nx + ix).to_u64()
+                    if !occ[idx] {
+                        let px = x0 + (ix.to_f64() + 0.5) * cell
+                        if rs_point_to_seg_dist(d2cnc_brep_core.geom.Pt2.new(px, py), a, b) <= diag_pad {
+                            occ[idx] = true
+                        }
+                    }
+                    ix += 1i64
+                }
+                iy += 1i64
+            }
+        }
+        // (2) Exact scanline even-odd interior fill across polygon Y-span (zero concave bridging!).
+        let pbb = rs_pt2_bbox(lp)
+        let r_y0 = rs_clamp(((pbb.2 - y0) / cell).floor(), 0.0, (ny - 1i64).to_f64()).to_i64()
+        let r_y1 = rs_clamp(((pbb.3 - y0) / cell).floor(), 0.0, (ny - 1i64).to_f64()).to_i64()
+        let iy = r_y0
+        while iy <= r_y1 {
+            let py = y0 + (iy.to_f64() + 0.5) * cell
+            let xs_hit: Vec<f64> = []
+            for k in 0..np {
+                let a = lp[k]
+                let b = lp[(k + 1) % np]
+                let a_le = a.y <= py
+                let b_le = b.y <= py
+                if a_le != b_le {
+                    let t = (py - a.y) / (b.y - a.y)
+                    xs_hit.push(a.x + t * (b.x - a.x))
+                }
+            }
+            if xs_hit.len() >= 2 {
+                // Sort scanline crossings ascending.
+                for si in 1..xs_hit.len() {
+                    let key = xs_hit[si]
+                    let sj = si
+                    while sj > 0 && xs_hit[sj - 1] > key {
+                        xs_hit[sj] = xs_hit[sj - 1]
+                        sj -= 1
+                    }
+                    xs_hit[sj] = key
+                }
+                let hi: u64 = 0u64
+                while hi + 1u64 < xs_hit.len() {
+                    let ix0 = rs_clamp(((xs_hit[hi] - x0) / cell).floor(), 0.0, (nx - 1i64).to_f64()).to_i64()
+                    let ix1 = rs_clamp(((xs_hit[hi + 1u64] - x0) / cell).ceil(), 0.0, (nx - 1i64).to_f64()).to_i64()
+                    let ix = ix0
+                    while ix <= ix1 {
+                        let px = x0 + (ix.to_f64() + 0.5) * cell
+                        if px >= xs_hit[hi] && px <= xs_hit[hi + 1u64] {
+                            occ[(iy * nx + ix).to_u64()] = true
+                        }
+                        ix += 1i64
+                    }
+                    hi += 2u64
+                }
+            }
+            iy += 1i64
         }
     }
 
@@ -1097,9 +1192,26 @@ priv fn regions_to_loop_vec(regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D])
     out
 }
 
+priv fn rs_pt_in_union_fast(
+    p: d2cnc_brep_core.geom.Pt2,
+    u_loops: [Vec<d2cnc_brep_core.geom.Pt2>],
+    u_bbs: [(f64, f64, f64, f64)],
+    tol: f64,
+) -> bool {
+    let hit_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for i in 0..u_loops.len() {
+        if rs_pt2_in_bbox(p, u_bbs[i], tol) {
+            hit_loops.push(rs_clone_pt2_vec(u_loops[i].view_of()))
+        }
+    }
+    if hit_loops.is_empty() { return false }
+    !(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, hit_loops, tol) is .Outside)
+}
+
 /// Exact union preservation guard (`#976` §1): verifies `boolean_2d(..., .Union)` output `u`
-/// preserves the EXACT input area lower bound, combined bbox, AND every input polygon's
-/// extreme vertices (`min/max X, min/max Y`) — mathematically prevents dropping half-plates or ears!
+/// preserves the exact input area bounds (`max_in <= area(u) <= sum_in`), combined bbox, AND
+/// every vertex of every input polygon — mathematically prevents dropping half-plates, ears,
+/// or concave-notch bridges!
 priv fn rs_union_result_preserves_inputs(
     in_a: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     in_b: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
@@ -1111,6 +1223,7 @@ priv fn rs_union_result_preserves_inputs(
     let ux0 = std.f64.INFINITY; let ux1 = std.f64.NEG_INFINITY
     let uy0 = std.f64.INFINITY; let uy1 = std.f64.NEG_INFINITY
     let u_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(u.len())
+    let u_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(u.len())
     for i in 0..u.len() {
         let lp = u[i].outer.view_of()
         oa += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp).abs()
@@ -1120,9 +1233,11 @@ priv fn rs_union_result_preserves_inputs(
         if bb.2 < uy0 { uy0 = bb.2 }
         if bb.3 > uy1 { uy1 = bb.3 }
         u_loops.push(rs_ensure_winding(lp, true))
+        u_bbs.push(bb)
     }
     if oa + 0.05 < max_in { return false }
 
+    let sum_in: f64 = 0.0
     let ix0 = std.f64.INFINITY; let ix1 = std.f64.NEG_INFINITY
     let iy0 = std.f64.INFINITY; let iy1 = std.f64.NEG_INFINITY
     for side in 0..2 {
@@ -1130,28 +1245,26 @@ priv fn rs_union_result_preserves_inputs(
         for k in 0..arr.len() {
             let lp = arr[k].outer.view_of()
             if lp.is_empty() { continue }
-            let p_xmin = lp[0]; let p_xmax = lp[0]
-            let p_ymin = lp[0]; let p_ymax = lp[0]
+            sum_in += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp).abs()
             for p in lp {
                 if p.x < ix0 { ix0 = p.x }
                 if p.x > ix1 { ix1 = p.x }
                 if p.y < iy0 { iy0 = p.y }
                 if p.y > iy1 { iy1 = p.y }
-                if p.x < p_xmin.x { p_xmin = p }
-                if p.x > p_xmax.x { p_xmax = p }
-                if p.y < p_ymin.y { p_ymin = p }
-                if p.y > p_ymax.y { p_ymax = p }
             }
             if ux0 > ix0 + 0.01 || ux1 < ix1 - 0.01 || uy0 > iy0 + 0.01 || uy1 < iy1 - 0.01 {
                 return false
             }
-            // Check all 4 extreme vertices of every input polygon lie inside/on `u`!
-            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_xmin, u_loops.clone(), 0.02) is .Outside { return false }
-            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_xmax, u_loops.clone(), 0.02) is .Outside { return false }
-            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_ymin, u_loops.clone(), 0.02) is .Outside { return false }
-            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_ymax, u_loops.clone(), 0.02) is .Outside { return false }
+            // Check EVERY vertex of every input polygon lies inside/on `u`!
+            for p in lp {
+                if !rs_pt_in_union_fast(p, u_loops.view_of(), u_bbs.view_of(), 0.02) {
+                    return false
+                }
+            }
         }
     }
+    // Union cannot invent area beyond the sum of its inputs (catches phantom concave bridges!).
+    if oa > sum_in + 0.5 { return false }
     true
 }
 

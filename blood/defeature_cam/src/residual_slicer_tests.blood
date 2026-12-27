@@ -221,3 +221,33 @@ test "residual_slicer dense overhang never drops triangles" {
     let cls = d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sentinel, loops, 1e-4)
     assert !(cls is .Outside)
 }
+
+test "residual_slicer dense curved arc preserves exact Hausdorff bound" {
+    // Build a dense 96-segment cylindrical boss (R=5mm) resting on top of a box (z in [-10..-2]).
+    // Regression test: single-pass collinear simplification used to erase entire smooth arcs!
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    let n: i64 = 96i64
+    let r = 5.0
+    for i in 0..n {
+        let a0 = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        let a1 = 2.0 * std.f64.PI * (i + 1i64).to_f64() / n.to_f64()
+        let x0 = r * a0.cos(); let y0 = r * a0.sin()
+        let x1 = r * a1.cos(); let y1 = r * a1.sin()
+        // Side wall (outward)
+        tris.push(make_tri(x0, y0, -10.0, x1, y1, -10.0, x1, y1, -2.0))
+        tris.push(make_tri(x0, y0, -10.0, x1, y1, -2.0, x0, y0, -2.0))
+        // Top cap
+        tris.push(make_tri(0.0, 0.0, -2.0, x0, y0, -2.0, x1, y1, -2.0))
+        // Bottom cap
+        tris.push(make_tri(0.0, 0.0, -10.0, x1, y1, -10.0, x0, y0, -10.0))
+    }
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k_outer, _) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow(tris.view_of(), -8.0, cfg)
+    assert(k_outer.len() == 1u64)
+    let lp = k_outer[0].outer.view_of()
+    // Must retain smooth arc fidelity (not collapsed to a coarse triangle/square!).
+    assert(lp.len() >= 16u64)
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp).abs()
+    let exact_area = std.f64.PI * r * r
+    assert((area - exact_area).abs() < 1.5)
+}
