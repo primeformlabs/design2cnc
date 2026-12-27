@@ -138,6 +138,14 @@ pub struct ResidualSurfaceConfig {
     pub merge_w_gap_mm: f64 = 6.0
     /// Max merged patch `(u, v)` span (mm) so grid resolution stays razor-sharp inside `max_grid_dim`.
     pub max_merged_span_mm: f64 = 35.0
+    /// Minimum faces assigned to one axis before switching from tight normal-matched merging
+    /// to contiguous co-directional heightfield sheet packing (`dot >= 0.80`, `gap <= 4.0mm`).
+    pub merge_sheet_min_faces: u32 = 4u32
+    /// Minimum mean-normal dot product (`~37deg` curvature) allowed when packing adjacent
+    /// faces into a dense co-directional sheet (prevents opposing walls from fusing).
+    pub sheet_min_normal_dot: f64 = 0.80
+    /// Max `(u, v)` gap (mm) allowed between adjacent faces inside a dense co-directional sheet.
+    pub sheet_merge_gap_mm: f64 = 4.0
 }
 
 /// One triangle stored in flat CNC coordinates `[ax, ay, az, bx, by, bz, cx, cy, cz]` with
@@ -1059,8 +1067,14 @@ pub fn build_surface_patch_for_face(
     let step_mm = adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
     let min_g = cfg.min_grid_dim.to_f64()
     // Allow finer resolution along the long axis of narrow bevels/strips (`min_span <= 2.5mm`)
-    // without enlarging square patch node counts (`44 x 5 = 220` << `28 x 28 = 784`).
-    let max_g = if min_f(span_u, span_v) <= 2.5 { max_f(cfg.max_grid_dim.to_f64(), 44.0) } else { cfg.max_grid_dim.to_f64() }
+    // and larger merged heightfield sheets (`max_span >= 20.0mm`) without bloating tiny square patches.
+    let max_g = if min_f(span_u, span_v) <= 2.5 {
+        max_f(cfg.max_grid_dim.to_f64(), 44.0)
+    } else if max_f(span_u, span_v) >= 20.0 {
+        max_f(cfg.max_grid_dim.to_f64(), 36.0)
+    } else {
+        cfg.max_grid_dim.to_f64()
+    }
     let allow_trim = true
     let cur_u_lo = u_lo
     let cur_u_hi = u_hi
@@ -1373,6 +1387,7 @@ pub fn plan_residual_surface_finish(
     // the largest visible curved/tilted surfaces always take priority within `max_patches`.
     let grp_ai: Vec<u64> = []
     let grp_fids: Vec<Vec<u32>> = []
+    let grp_members: Vec<Vec<u64>> = []
     let grp_pts: Vec<Vec<[f64; 3]>> = []
     let grp_norms: Vec<Vec<[f64; 3]>> = []
     let grp_min_r: Vec<f64> = []
@@ -1395,6 +1410,15 @@ pub fn plan_residual_surface_finish(
             ax.clone()
         }
         let start_g = grp_ai.len()
+        // Collect candidate faces on this axis first, pre-filtering micro slivers and vise-colliding
+        // faces so a single low face can never poison an entire merged multi-face sheet.
+        let vise_ceil = if ax_eff.is_op2 { cfg.op2_vise_top_z_mm } else { cfg.op1_vise_top_z_mm }
+        let ax_fis: Vec<u64> = []
+        let ax_bbs: Vec<[f64; 6]> = []
+        let ax_umid: Vec<f64> = []
+        let ax_vmid: Vec<f64> = []
+        let ax_u0 = std.f64.INFINITY; let ax_u1 = std.f64.NEG_INFINITY
+        let ax_v0 = std.f64.INFINITY; let ax_v1 = std.f64.NEG_INFINITY
         for fi in 0..faces.len() {
             if assign[fi] != ai.to_i32() { continue }
             let f_raw = faces[fi]
@@ -1403,11 +1427,14 @@ pub fn plan_residual_surface_finish(
             let u0 = std.f64.INFINITY; let u1 = std.f64.NEG_INFINITY
             let v0 = std.f64.INFINITY; let v1 = std.f64.NEG_INFINITY
             let w0 = std.f64.INFINITY; let w1 = std.f64.NEG_INFINITY
+            let min_wz = std.f64.INFINITY
             for p in f_work.pts_cnc {
                 let q = project_pt_uvw(p, ax_eff.u, ax_eff.v, ax_eff.w)
                 if q[0] < u0 { u0 = q[0] }; if q[0] > u1 { u1 = q[0] }
                 if q[1] < v0 { v0 = q[1] }; if q[1] > v1 { v1 = q[1] }
                 if q[2] < w0 { w0 = q[2] }; if q[2] > w1 { w1 = q[2] }
+                let wz = q[0] * ax_eff.u.z + q[1] * ax_eff.v.z + q[2] * ax_eff.w.z
+                if wz < min_wz { min_wz = wz }
             }
             let su = u1 - u0
             let sv = v1 - v0
@@ -1415,13 +1442,70 @@ pub fn plan_residual_surface_finish(
                 skipped_micro.push(f_raw.face_id)
                 continue
             }
-            // Try merging into an existing nearby co-directional, angle-matched cluster on the same axis.
+            if min_wz < vise_ceil + cfg.vise_clearance_mm {
+                skipped_occluded.push(f_raw.face_id)
+                continue
+            }
+            if u0 < ax_u0 { ax_u0 = u0 }; if u1 > ax_u1 { ax_u1 = u1 }
+            if v0 < ax_v0 { ax_v0 = v0 }; if v1 > ax_v1 { ax_v1 = v1 }
+            ax_fis.push(fi)
+            ax_bbs.push([u0, u1, v0, v1, w0, w1])
+            ax_umid.push(0.5 * (u0 + u1))
+            ax_vmid.push(0.5 * (v0 + v1))
+        }
+        if ax_fis.is_empty() { continue }
+
+        // Sort faces on this axis by `(u_mid, v_mid)` so adjacent faces pack tightly into UV sheets.
+        let ax_ord: Vec<u64> = Vec.with_capacity(ax_fis.len())
+        for k in 0..ax_fis.len() { ax_ord.push(k) }
+        for i in 1..ax_ord.len() {
+            let key = ax_ord[i]
+            let ku = ax_umid[key]
+            let kv = ax_vmid[key]
+            let j = i
+            while j > 0u64 {
+                let prev = ax_ord[j - 1u64]
+                if ax_umid[prev] > ku || ((ax_umid[prev] - ku).abs() <= 1e-6 && ax_vmid[prev] > kv) {
+                    ax_ord[j] = prev
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            ax_ord[j] = key
+        }
+
+        // Dense axes (`>= merge_sheet_min_faces`) pack adjacent co-directional curved faces
+        // (`dot >= sheet_min_normal_dot`, `gap <= sheet_merge_gap_mm`, `span <= max_merged_span_mm`)
+        // into sharp heightfield sheets (`max_g = 36`). Sparse axes (e.g. unique `45deg` bevels)
+        // retain tight normal-matched merging (`dot >= 0.94`, `gap <= merge_gap_mm`).
+        let use_sheet_mode = ax_fis.len() >= cfg.merge_sheet_min_faces.to_u64()
+        let eff_max_span = cfg.max_merged_span_mm
+        let _ = ax_u0; let _ = ax_u1; let _ = ax_v0; let _ = ax_v1
+
+        for ok in 0..ax_ord.len() {
+            let idx = ax_ord[ok]
+            let fi = ax_fis[idx]
+            let bb_f = ax_bbs[idx]
+            let u0 = bb_f[0]; let u1 = bb_f[1]
+            let v0 = bb_f[2]; let v1 = bb_f[3]
+            let w0 = bb_f[4]; let w1 = bb_f[5]
+            let su = u1 - u0
+            let sv = v1 - v0
+            let f_raw = faces[fi]
+            let f_work = if ax_eff.is_op2 { flip_face_op2(f_raw, op2_z_offset_mm) } else { f_raw }
             let f_mn = mean_unit_normal(f_work.norms_cnc.view_of())
             let is_narrow = min_f(su, sv) < 1.5
-            let eff_w_gap = if is_narrow { min_f(cfg.merge_w_gap_mm, 2.5) } else { cfg.merge_w_gap_mm }
+            let eff_gap = if use_sheet_mode { max_f(cfg.merge_gap_mm, cfg.sheet_merge_gap_mm) } else { cfg.merge_gap_mm }
+            let eff_min_dot = if use_sheet_mode { cfg.sheet_min_normal_dot } else { 0.94 }
+            let eff_w_gap = if is_narrow {
+                min_f(cfg.merge_w_gap_mm, 2.5)
+            } else {
+                cfg.merge_w_gap_mm
+            }
             let merged_gi = grp_ai.len()
             for gi in start_g..grp_ai.len() {
-                if grp_mn[gi].dot(f_mn) < 0.94 { continue }
+                if grp_mn[gi].dot(f_mn) < eff_min_dot { continue }
                 let bb = grp_bb[gi]
                 let nu0 = min_f(bb[0], u0); let nu1 = max_f(bb[1], u1)
                 let nv0 = min_f(bb[2], v0); let nv1 = max_f(bb[3], v1)
@@ -1429,14 +1513,15 @@ pub fn plan_residual_surface_finish(
                 let gap_u = max_f(0.0, max_f(bb[0] - u1, u0 - bb[1]))
                 let gap_v = max_f(0.0, max_f(bb[2] - v1, v0 - bb[3]))
                 let gap_w = max_f(0.0, max_f(bb[4] - w1, w0 - bb[5]))
-                if gap_u <= cfg.merge_gap_mm && gap_v <= cfg.merge_gap_mm && gap_w <= eff_w_gap
-                    && (nu1 - nu0) <= cfg.max_merged_span_mm && (nv1 - nv0) <= cfg.max_merged_span_mm
+                if gap_u <= eff_gap && gap_v <= eff_gap && gap_w <= eff_w_gap
+                    && (nu1 - nu0) <= eff_max_span && (nv1 - nv0) <= eff_max_span
                     && (nw1 - nw0) <= eff_w_gap * 2.0
                 {
                     merged_gi = gi
                     grp_bb[gi] = [nu0, nu1, nv0, nv1, nw0, nw1]
                     grp_area[gi] = (nu1 - nu0) * (nv1 - nv0)
                     grp_fids[gi].push(f_work.face_id)
+                    grp_members[gi].push(fi)
                     for p in f_work.pts_cnc { grp_pts[gi].push(p) }
                     for n in f_work.norms_cnc { grp_norms[gi].push(n) }
                     grp_mn[gi] = mean_unit_normal(grp_norms[gi].view_of())
@@ -1448,6 +1533,7 @@ pub fn plan_residual_surface_finish(
             if merged_gi == grp_ai.len() {
                 grp_ai.push(ai)
                 grp_fids.push([f_work.face_id])
+                grp_members.push([fi])
                 let ps_c: Vec<[f64; 3]> = Vec.with_capacity(f_work.pts_cnc.len())
                 for p in f_work.pts_cnc { ps_c.push(p) }
                 grp_pts.push(ps_c)
@@ -1529,8 +1615,47 @@ pub fn plan_residual_surface_finish(
                 patches.push(p_mut)
             }
             .None => {
-                for fid_sk in grp_fids[gi] {
-                    skipped_occluded.push(fid_sk)
+                // Zero-loss fallback: if a merged multi-face sheet fails occlusion/trim, retry
+                // each member face individually so one obstructed sibling never drops the cluster!
+                if grp_members[gi].len() > 1u64 {
+                    for m_fi in grp_members[gi] {
+                        if patches.len() >= cfg.max_patches.to_u64() {
+                            skipped_occluded.push(faces[m_fi].face_id)
+                            continue
+                        }
+                        let mf_raw = faces[m_fi]
+                        let mf_work = if ax_eff.is_op2 { flip_face_op2(mf_raw, op2_z_offset_mm) } else { mf_raw }
+                        let mu0 = std.f64.INFINITY; let mu1 = std.f64.NEG_INFINITY
+                        let mv0 = std.f64.INFINITY; let mv1 = std.f64.NEG_INFINITY
+                        for mp in mf_work.pts_cnc {
+                            let mq = project_pt_uvw(mp, ax_eff.u, ax_eff.v, ax_eff.w)
+                            if mq[0] < mu0 { mu0 = mq[0] }; if mq[0] > mu1 { mu1 = mq[0] }
+                            if mq[1] < mv0 { mv0 = mq[1] }; if mq[1] > mv1 { mv1 = mq[1] }
+                        }
+                        let mdia = select_ball_tool_dia_for_span(
+                            mf_work.min_concave_r_mm,
+                            min_f(mu1 - mu0, mv1 - mv0),
+                            cfg.min_ball_dia_mm,
+                            cfg.max_ball_dia_mm,
+                        )
+                        match build_surface_patch_for_face(mf_work, ax_eff, tri_idx, "", mdia, cfg) {
+                            .Some(mpatch) => {
+                                let mname = intern_ball_tool(mut tools, mdia, mpatch.reach_needed_mm)
+                                let mp_mut = mpatch
+                                mp_mut.tool_name = mname
+                                mp_mut.face_ids = [mf_raw.face_id]
+                                covered += 1u32
+                                patches.push(mp_mut)
+                            }
+                            .None => {
+                                skipped_occluded.push(mf_raw.face_id)
+                            }
+                        }
+                    }
+                } else {
+                    for fid_sk in grp_fids[gi] {
+                        skipped_occluded.push(fid_sk)
+                    }
                 }
             }
         }
@@ -2001,4 +2126,28 @@ test "residual_surface assigns single unique 45deg corner bevel to its own tilte
     assert (ax.tilt_a_deg - 45.0).abs() < 0.2
     let assign = assign_faces_to_axes([bevel], axes.view_of(), 0.35)
     assert assign[0u64] == 6
+}
+
+test "residual_surface packs dense co-directional curved faces into multi-face heightfield sheets" {
+    let f_list: Vec<UncutFacePacket> = []
+    let tris: Vec<TriCnc> = []
+    for k in 0..8u32 {
+        let x0 = k.to_f64() * 5.0
+        let x1 = x0 + 3.0
+        let sgn = if k % 2u32 == 0u32 { 0.30 } else { -0.30 }
+        f_list.push(UncutFacePacket {
+            face_id: k + 1u32,
+            is_curved_or_tilted: true,
+            is_concave: false,
+            min_concave_r_mm: 5.0,
+            pts_cnc: [[x0, 0.0, 0.0], [x1, 0.0, 0.0], [x1, 4.0, -0.5], [x0, 4.0, -0.5]],
+            norms_cnc: [[sgn, 0.0, 0.954], [sgn, 0.0, 0.954], [sgn, 0.0, 0.954], [sgn, 0.0, 0.954]],
+        })
+        tris.push(TriCnc { ax: x0, ay: 0.0, az: 0.0, bx: x1, by: 0.0, bz: 0.0, cx: x1, cy: 4.0, cz: -0.5, face_id: k + 1u32 })
+        tris.push(TriCnc { ax: x0, ay: 0.0, az: 0.0, bx: x1, by: 4.0, bz: -0.5, cx: x0, cy: 4.0, cz: -0.5, face_id: k + 1u32 })
+    }
+    let cfg = ResidualSurfaceConfig { enable_tilted_axes: false }
+    let plan = plan_residual_surface_finish(f_list.view_of(), tris.view_of(), 0.0, cfg)
+    assert plan.total_covered_faces == 8u32
+    assert plan.patches.len() <= 2u64
 }
