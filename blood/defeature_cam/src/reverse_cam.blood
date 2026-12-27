@@ -4031,8 +4031,10 @@ pub fn synthesize_reverse_cam(
             } else {
                 clamp_f(fb.depth_mm, 4.0, part_len - 4.0)
             }
-            // Always emit a pilot centerline drill wider than id_bore.min_bore (ClearNC CNC-L04).
-            let pd = clamp_f(round_01(fb.dia_mm * 0.45), 10.0, 42.0)
+            // Always emit a pilot centerline drill smaller than the bore itself and wider than id_bore.min_bore (ClearNC CNC-L04).
+            let pd_max = std.f64.max(round_01(fb.dia_mm - 0.5), 2.0)
+            let pd_min = std.f64.min(10.0, pd_max)
+            let pd = clamp_f(round_01(fb.dia_mm * 0.45), pd_min, std.f64.min(42.0, pd_max))
             pilot_drill_dia = pd
             let pd_fl = std.f64.max(safe_fd + mt_clearance_z + 12.0, pd * 2.5)
             let pd_rc = std.f64.max(pd_fl + 10.0, pd * 3.5)
@@ -4048,7 +4050,11 @@ pub fn synthesize_reverse_cam(
                 holder_len_mm: 40.0,
                 purpose: "Pilot drill D${fmt_num(pd)}mm for axial bore",
             })
-            let mb = clamp_f(pd - 4.0, 6.0, fb.dia_mm - 6.0)
+            let mb = if fb.dia_mm >= 22.0 {
+                clamp_f(pd - 4.0, 6.0, fb.dia_mm - 6.0)
+            } else {
+                clamp_f(pd - 0.5, 1.5, std.f64.max(fb.dia_mm - 1.0, 1.5))
+            }
             let mr = std.f64.max(safe_fd + 8.0, 35.0)
             let _ = register_turning_tool(mut tools, bore_front_name, "id_bore", mb, mr, mr, "Front axial bore D${fmt_int(fb.dia_mm)}mm")
         }
@@ -4063,7 +4069,9 @@ pub fn synthesize_reverse_cam(
                 if bp.z_mm > z_hi_rb { z_hi_rb = bp.z_mm }
             }
             let total_rb_depth = std.f64.max(z_hi_rb - z_lo_rb, rear_bores[0].depth_mm)
-            let prd = clamp_f(round_01(min_rb_d * 0.45), 12.0, 46.0)
+            let prd_max = std.f64.max(round_01(min_rb_d - 0.5), 2.0)
+            let prd_min = std.f64.min(12.0, prd_max)
+            let prd = clamp_f(round_01(min_rb_d * 0.45), prd_min, std.f64.min(46.0, prd_max))
             pilot_rear_dia = prd
             pilot_rear_depth = total_rb_depth
             let pr_fl = std.f64.max(total_rb_depth + 16.0, prd * 2.5)
@@ -4080,7 +4088,11 @@ pub fn synthesize_reverse_cam(
                 holder_len_mm: 40.0,
                 purpose: "Op 2 pilot drill D${fmt_num(prd)}mm for rear bore",
             })
-            let mb = clamp_f(prd - 4.0, 8.0, std.f64.max(min_rb_d - 6.0, 8.0))
+            let mb = if min_rb_d >= 26.0 {
+                clamp_f(prd - 4.0, 8.0, std.f64.max(min_rb_d - 6.0, 8.0))
+            } else {
+                clamp_f(prd - 0.5, 1.5, std.f64.max(min_rb_d - 1.0, 1.5))
+            }
             let mr = std.f64.max(total_rb_depth + 16.0, 45.0)
             let _ = register_turning_tool(mut tools, bore_rear_name, "id_bore", mb, mr, mr, "Op 2 sub-spindle bore D${fmt_int(min_rb_d)}mm")
         }
@@ -6720,11 +6732,33 @@ pub fn synthesize_reverse_cam(
                 }
                 if near_groove { raw_wrap_floor_d - 0.4 } else { raw_wrap_floor_d }
             }
-            let wrap_floor_d = clamp_f(
+            let wrap_floor_d_raw = clamp_f(
                 adj_wrap_floor_d,
                 4.0,
                 std.f64.max(wrap_dia_emit - 0.5, 4.0),
             )
+            // Keep radial wrap depth strictly within tool flute reach so micro end-mills never
+            // plunge through internal webs/ribs beyond their physical cutting length (`#821` §B2).
+            let max_wrap_rad_d = std.f64.max(std.f64.min(t_flute, t_reach) - 0.5, 1.0)
+            let wrap_floor_d = std.f64.max(wrap_floor_d_raw, wrap_dia_emit - 2.0 * max_wrap_rad_d)
+            if emit_cyl_wrap {
+                let c_poly_wrap: Vec<(f64, f64)> = []
+                for s_wp in c.contour_segs {
+                    match s_wp {
+                        .Start { x, y } => c_poly_wrap.push((x, y)),
+                        .Line { x, y } => c_poly_wrap.push((x, y)),
+                        .Arc { x, y, .. } => c_poly_wrap.push((x, y)),
+                        _ => {}
+                    }
+                }
+                let c_area_wrap = poly_signed_area_2d(c_poly_wrap.view_of()).abs()
+                let rad_d_wrap = 0.5 * (wrap_dia_emit - wrap_floor_d)
+                if rad_d_wrap > 6.0 && c.volume_mm3 > 0.0 && c_area_wrap > 1.0
+                    && c.volume_mm3 > 1.05 * c_area_wrap * rad_d_wrap
+                {
+                    continue
+                }
+            }
             if c.pattern_kind == "rotational_motif"
                 && c.pattern_repeat_count >= 2u32
                 && c.pattern_motif_angles_deg.len() >= 2u64
@@ -10457,6 +10491,36 @@ pub fn synthesize_reverse_cam(
                 continue
             }
             let cov_c3 = axial_subpocket_covered_above(cavities.view_of(), ci, part_dz_3, box_cx_off, box_cy_off, true, !outer_sil_contour_name.is_empty(), sx, sy)
+            // Port `#805` prismatic volume-consistency & thin-shell guards to `mill_3axis` (`#821` §A2):
+            // skips mathematically impossible 2D-projected sculpted plunges & sparse blind pockets.
+            if !is_circ_3 && !c.is_enclosure_cavity {
+                let c_poly_3: Vec<(f64, f64)> = []
+                for s_p3 in c.contour_segs {
+                    match s_p3 {
+                        .Start { x, y } => c_poly_3.push((x, y)),
+                        .Line { x, y } => c_poly_3.push((x, y)),
+                        .Arc { x, y, .. } => c_poly_3.push((x, y)),
+                        _ => {}
+                    }
+                }
+                let c_area_3 = poly_signed_area_2d(c_poly_3.view_of()).abs()
+                if c.depth_mm > 8.0 && c.volume_mm3 > 0.0 && c_area_3 > 1.0
+                    && c.volume_mm3 > 1.05 * c_area_3 * c.depth_mm
+                {
+                    continue
+                }
+                if c.depth_mm > 10.0 && c.volume_mm3 > 0.0
+                    && c.volume_mm3 < 0.35 * (c.rect_w * c.rect_h * c.depth_mm)
+                {
+                    continue
+                }
+                if !cov_c3 && c.z_top_raw_mm < part_dz_3 - 1.5 && c.depth_mm > 6.0
+                    && c.volume_mm3 > 0.0 && c_area_3 > 1.0
+                    && c.volume_mm3 < 0.45 * c_area_3 * c.depth_mm
+                {
+                    continue
+                }
+            }
             let z_top_raw_c3_eff = std.f64.max(c.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
             let z_top_c3 = if cov_c3 {
                 clamp_f(top_datum_z - (part_dz_3 - z_top_raw_c3_eff), -sz + 1.5, top_datum_z)
