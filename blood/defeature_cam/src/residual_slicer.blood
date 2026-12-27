@@ -2483,6 +2483,7 @@ priv fn cmp_hole_hits_any_uncut(
 
 priv fn extract_cnc_triangles_with_matrix(
     brep: d2cnc_brep_core.validate.ValidatedBrep,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
     xf: [f64; 16],
     cfg: ResidualSlicerConfig,
     mut fuel: d2cnc_brep_core.error.CancelToken,
@@ -2503,14 +2504,17 @@ priv fn extract_cnc_triangles_with_matrix(
         .Err(e) => { return .Err("evaluate_tessellation failed: ${e}") }
     }
     let mesh = cert.mesh
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(stock)
     let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
     let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
     let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
     let cpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
     for pw in mesh.positions {
-        let px = xf[0] * pw.x + xf[1] * pw.y + xf[2] * pw.z + xf[3]
-        let py = xf[4] * pw.x + xf[5] * pw.y + xf[6] * pw.z + xf[7]
-        let pz = xf[8] * pw.x + xf[9] * pw.y + xf[10] * pw.z + xf[11]
+        let d = pw.sub_pt(frame.origin)
+        let pf = d2cnc_brep_core.geom.Pt3.new(d.dot(frame.x_dir), d.dot(frame.y_dir), d.dot(frame.z_dir))
+        let px = xf[0] * pf.x + xf[1] * pf.y + xf[2] * pf.z + xf[3]
+        let py = xf[4] * pf.x + xf[5] * pf.y + xf[6] * pf.z + xf[7]
+        let pz = xf[8] * pf.x + xf[9] * pf.y + xf[10] * pf.z + xf[11]
         if px < x0 { x0 = px }
         if px > x1 { x1 = px }
         if py < y0 { y0 = py }
@@ -2867,7 +2871,7 @@ pub fn synthesize_residual_slicer_for_targets(
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<CompoundSlicerFragment, str> {
     let (tris, est_dx, est_dy, est_dz) = if opts.has_custom_frame {
-        extract_cnc_triangles_with_matrix(brep, opts.stock_frame_to_cnc, cfg, mut fuel)?
+        extract_cnc_triangles_with_matrix(brep, stock, opts.stock_frame_to_cnc, cfg, mut fuel)?
     } else {
         let (ts, sdx, sdy, sdz, _pdz) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
         (ts, sdx, sdy, sdz)
