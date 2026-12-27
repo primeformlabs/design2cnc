@@ -706,6 +706,7 @@ priv struct HoleTier {
 priv fn decompose_hole_atomic_tiers(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     f: d2cnc_defeature_cam.surface_graph.FeatureCandidate,
+    stock_frame: d2cnc_brep_core.geom.Frame3,
 ) -> Vec<HoleTier> {
     let tiers: Vec<HoleTier> = []
     let cyl_radii: Vec<f64> = []
@@ -719,16 +720,24 @@ priv fn decompose_hole_atomic_tiers(
             match snap.surfaces[fr.surf_id.to_u64()] {
                 .Cone { frame, semi_angle_rad, ref_radius } => {
                     if !fr.forward {
+                        let use_stock = frame.z_dir.dot(stock_frame.z_dir).abs() >= 0.95
+                        let z_ref_orig = if use_stock { stock_frame.origin } else { frame.origin }
+                        let z_ref_dir = if use_stock { stock_frame.z_dir } else { frame.z_dir }
                         let z_lo = std.f64.INFINITY
                         let z_hi = std.f64.NEG_INFINITY
+                        let lz_lo = std.f64.INFINITY
+                        let lz_hi = std.f64.NEG_INFINITY
                         for p in pts {
-                            let z = p.sub_pt(frame.origin).dot(frame.z_dir)
+                            let z = p.sub_pt(z_ref_orig).dot(z_ref_dir)
                             if z < z_lo { z_lo = z }
                             if z > z_hi { z_hi = z }
+                            let lz = p.sub_pt(frame.origin).dot(frame.z_dir)
+                            if lz < lz_lo { lz_lo = lz }
+                            if lz > lz_hi { lz_hi = lz }
                         }
                         if z_hi > z_lo + 0.05 {
-                            let r1 = std.f64.max(0.0, ref_radius + z_lo * semi_angle_rad.tan())
-                            let r2 = std.f64.max(0.0, ref_radius + z_hi * semi_angle_rad.tan())
+                            let r1 = std.f64.max(0.0, ref_radius + lz_lo * semi_angle_rad.tan())
+                            let r2 = std.f64.max(0.0, ref_radius + lz_hi * semi_angle_rad.tan())
                             let v = frustum_volume(r1, r2, z_hi - z_lo)
                             if v > 1e-4 {
                                 let r_min = std.f64.min(r1, r2)
@@ -748,10 +757,13 @@ priv fn decompose_hole_atomic_tiers(
                 }
                 .Cylinder { frame, radius } => {
                     if !fr.forward {
+                        let use_stock = frame.z_dir.dot(stock_frame.z_dir).abs() >= 0.95
+                        let z_ref_orig = if use_stock { stock_frame.origin } else { frame.origin }
+                        let z_ref_dir = if use_stock { stock_frame.z_dir } else { frame.z_dir }
                         let z_lo = std.f64.INFINITY
                         let z_hi = std.f64.NEG_INFINITY
                         for p in pts {
-                            let z = p.sub_pt(frame.origin).dot(frame.z_dir)
+                            let z = p.sub_pt(z_ref_orig).dot(z_ref_dir)
                             if z < z_lo { z_lo = z }
                             if z > z_hi { z_hi = z }
                         }
@@ -6417,6 +6429,39 @@ priv fn extract_outer_silhouette_xy(
         }
     }
 
+    // `#821` §A1 Conservative Full-Z XY Shadow Invariant:
+    // NEVER accept a single Z-plane `best_loop` if ANY B-Rep vertex/curve sample protrudes
+    // outside `best_loop` by > 0.15 mm (e.g. wider lower flange/ear/lug). Fall through to
+    // Method 2's full-Z XY shadow union (`g_inner=128` + 1-cell outward dilation).
+    if best_loop.len() >= 3u64 {
+        let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+        let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+        for p in best_loop {
+            if p.0 < bx0 { bx0 = p.0 }
+            if p.0 > bx1 { bx1 = p.0 }
+            if p.1 < by0 { by0 = p.1 }
+            if p.1 > by1 { by1 = p.1 }
+        }
+        let shadow_ok = bx0 <= true_min_x + 0.15
+            && bx1 >= true_max_x - 0.15
+            && by0 <= true_min_y + 0.15
+            && by1 >= true_max_y - 0.15
+        if shadow_ok {
+            let bl_vecs: Vec<Vec<f64>> = Vec.with_capacity(best_loop.len())
+            for bp in best_loop { bl_vecs.push([bp.0, bp.1]) }
+            let bl_v = bl_vecs.view_of()
+            for vp in hull_pool {
+                if !pt_in_poly_2d_sil(vp, bl_v) && min_dist_to_poly_boundary_2d(vp, bl_v) > 0.15 {
+                    shadow_ok = false
+                    break
+                }
+            }
+        }
+        if !shadow_ok {
+            best_loop = []
+        }
+    }
+
     let chosen: Vec<(f64, f64)> = []
     if best_loop.len() >= 3u64 {
         // Ensure CCW winding.
@@ -7781,7 +7826,7 @@ pub fn plan_defeature_to_stock(
                 member_angles.view_of(),
                 g.repeat_count,
             )
-            let tiers = decompose_hole_atomic_tiers(init_snap, f0)
+            let tiers = decompose_hole_atomic_tiers(init_snap, f0, frame)
             if tiers.len() > 1 {
                 // Emit strictly atomic sequential steps per chamfer / counterbore / drill tier!
                 let tier_sum_1x = 0.0
@@ -8726,6 +8771,41 @@ pub fn plan_defeature_to_stock(
                             }
                         }
                     }
+                }
+                // `#821` §B1 Conservative Inscribed-ID Turning Guard:
+                // Never emit an axisymmetric `axial_bore_fill` cylinder sweeping across solid
+                // internal ribs, webs, blades, or thread crests strictly inside `[eff_z0, eff_z1]`.
+                // Clamp bore radius down to `min_r` of non-bore B-Rep samples in that axial span
+                // (leaving interrupted pockets to live-tooling milling!). Clean bores & internal
+                // gears (whose teeth sit at `>= r_tip == eff_r_lo`) pass unchanged (`0.000mm` diff!).
+                let obs_min_r = eff_r_lo
+                let found_obs_id = false
+                for fi_id in 0..init_snap.faces.len() {
+                    let fiu_id = fi_id.to_u32()
+                    let is_bf = false
+                    for bf in bore_all_faces {
+                        if bf == fiu_id { is_bf = true; break }
+                    }
+                    if is_bf { continue }
+                    let .Some(fr_id) = init_snap.get_face(fi_id) else { continue }
+                    if fr_id.surf_id.to_u64() >= init_snap.surfaces.len() { continue }
+                    let pts_id = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fiu_id)
+                    for pid in pts_id {
+                        let (rr_id, _, zz_id) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, pid)
+                        if zz_id >= eff_z0 + 0.25 && zz_id <= eff_z1 - 0.25
+                            && rr_id >= 0.5 && rr_id < eff_r_lo - 0.25
+                        {
+                            if rr_id < obs_min_r {
+                                obs_min_r = rr_id
+                                found_obs_id = true
+                            }
+                        }
+                    }
+                }
+                if found_obs_id {
+                    if obs_min_r < 2.0 { continue }
+                    eff_r_lo = obs_min_r
+                    if eff_r_hi > obs_min_r { eff_r_hi = obs_min_r }
                 }
                 let dv = frustum_volume(eff_r_lo, eff_r_hi, std.f64.max(0.0, eff_z1 - eff_z0))
                 let avail = part_cyl_vol - cur_vol
