@@ -120,6 +120,17 @@ priv struct CliDefeatureCamJson {
     cam_result: d2cnc_defeature_cam.reverse_cam.ReverseCamResult = d2cnc_defeature_cam.reverse_cam.ReverseCamResult {}
 }
 
+@derive(Default, Eq, Show, std.Json)
+priv struct CliResidualCamJson {
+    ok: bool = true
+    slicer_summary: d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary = d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary {}
+    surface_tools: u64 = 0u64
+    surface_patches: u64 = 0u64
+    surface_covered_faces: u32 = 0u32
+    stock_frame_to_cnc: Vec<f64> = []
+    clearnc_source: str = ""
+}
+
 pub fn usage_text() -> str {
     """
 Design2CNC Blood CAD & CAM CLI (${d2cnc_brep_core.KERNEL_VERSION})
@@ -131,6 +142,7 @@ Usage:
   d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--cnc-only]
   d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
   d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
+  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--cnc-only]
   d2cnc_cli compare-step <original.step> <machined.step> [--tol <mm>]
   d2cnc_cli compare-ipw <target.step> <ipw_dir> [--tol <mm>]
   d2cnc_cli demo-boolean
@@ -992,6 +1004,267 @@ priv fn run_defeature_cam(opts: DefeatureCamCliOpts) -> (u8, str) {
     (0u8, "${std.json.encode(CliDefeatureCamJson { ok: true, defeature_summary: summary, cam_result: cam_res })}\n")
 }
 
+priv fn splice_before_last_brace(s: str, insert: str) -> str {
+    if insert.is_empty() { return s.clone() }
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '}' {
+            return "${s[0u64..i]}${insert}${s[i..s.len()]}"
+        }
+    }
+    "${s}${insert}"
+}
+
+priv struct ResidualCamCliOpts {
+    path: str
+    step_src: str
+    audit_json: str
+    radial_allow_mm: f64
+    axial_allow_mm: f64
+    no_3p2: bool
+    no_tilted: bool
+    no_op2: bool
+    no_surface: bool
+    cnc_only: bool
+}
+
+priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(opts.step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    if placed.is_empty() {
+        return err_out(1u8, "STEP file contains no solid bodies")
+    }
+    let body = placed[0]
+    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+        body.brep,
+        0.0,
+        0.0,
+        mut fuel,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let slicer_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        stock_margin_xy_mm: opts.radial_allow_mm,
+        stock_margin_z_mm: opts.axial_allow_mm,
+        enable_3p2_cardinal: !opts.no_3p2,
+        enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
+        enable_op2_flip: !opts.no_op2,
+    }
+    let (cnc_src, slicer_sum) = match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_cnc(
+        body.brep,
+        plan.stock,
+        basename_stem(opts.path),
+        slicer_cfg,
+        mut fuel,
+    ) {
+        .Ok(res) => move res,
+        .Err(msg) => { return err_out(1u8, msg) },
+    }
+
+    // Recompute exact stock-frame -> CNC 4x4 matching `residual_slicer.blood:1084..1122`.
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
+    let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
+    let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
+    let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+        .Ok(b) => b,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: slicer_cfg.tess_deflection_mm,
+        angular_deflection_rad: slicer_cfg.tess_angle_rad,
+        relative: false,
+    }
+    let tp = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
+        .Ok(p) => move p,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel) {
+        .Ok(c) => move c,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let mesh = cert.mesh
+    let fpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
+    for pw in mesh.positions {
+        let d = pw.sub_pt(frame.origin)
+        let pf = d2cnc_brep_core.geom.Pt3.new(d.dot(frame.x_dir), d.dot(frame.y_dir), d.dot(frame.z_dir))
+        if pf.x < x0 { x0 = pf.x }
+        if pf.x > x1 { x1 = pf.x }
+        if pf.y < y0 { y0 = pf.y }
+        if pf.y > y1 { y1 = pf.y }
+        if pf.z < z0 { z0 = pf.z }
+        if pf.z > z1 { z1 = pf.z }
+        fpos.push(pf)
+    }
+    let cx = 0.5 * (x0 + x1)
+    let cy = 0.5 * (y0 + y1)
+    let top_off = slicer_cfg.stock_margin_z_mm
+    let xf_exact: Vec<f64> = [
+        1.0, 0.0, 0.0, -cx,
+        0.0, 1.0, 0.0, -cy,
+        0.0, 0.0, 1.0, -(z1 + top_off),
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+    let sf_tools_cnt: u64 = 0u64
+    let sf_patches_cnt: u64 = 0u64
+    let sf_covered: u32 = 0u32
+    if !opts.no_surface {
+        let filter_active = !opts.audit_json.is_empty()
+        let nf = body.brep.snap.faces.len()
+        let need_face: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { need_face.push(!filter_active) }
+        if filter_active {
+            let dec_res: Result<d2cnc_defeature_cam.closed_loop.FaceAuditResponse, str> = try {
+                let r: d2cnc_defeature_cam.closed_loop.FaceAuditResponse = std.json.decode(opts.audit_json)?
+                .Ok(move r)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid audit JSON payload for residual-cam"),
+            }
+            match dec_res {
+                .Ok(rep) => {
+                    for fe in rep.faces {
+                        let fidx = fe.face_id.to_u64()
+                        if fidx < nf && fe.status != "exact" && fe.status != "matched" {
+                            need_face[fidx] = true
+                        }
+                    }
+                }
+                .Err(msg) => { return err_out(2u8, msg) },
+            }
+        }
+
+        let tris_cnc: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(mesh.triangles.len())
+        let n_pos = fpos.len()
+        for tri in mesh.triangles {
+            let i0 = tri.v0.to_u64(); let i1 = tri.v1.to_u64(); let i2 = tri.v2.to_u64()
+            if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+            let pa = fpos[i0]; let pb = fpos[i1]; let pc = fpos[i2]
+            tris_cnc.push(d2cnc_defeature_cam.residual_surface.TriCnc {
+                ax: pa.x - cx, ay: pa.y - cy, az: (pa.z - z1) - top_off,
+                bx: pb.x - cx, by: pb.y - cy, bz: (pb.z - z1) - top_off,
+                cx: pc.x - cx, cy: pc.y - cy, cz: (pc.z - z1) - top_off,
+                face_id: 4294967295u32,
+            })
+        }
+
+        let packets: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
+        let n_tri = mesh.triangles.len()
+        let snap = body.brep.snap
+        for fr in mesh.face_triangle_ranges {
+            let fi_u = fr.face_id.idx
+            let fi = fi_u.to_u64()
+            if fi >= nf || !need_face[fi] { continue }
+            let .Some(frec) = snap.get_face(fi) else { continue }
+            let sid = frec.surf_id.to_u64()
+            if sid >= snap.surfaces.len() { continue }
+            let surf = snap.surfaces[sid]
+            let s0 = fr.start.to_u64()
+            let c0 = fr.count.to_u64()
+            if c0 == 0u64 { continue }
+            let pts_f: Vec<[f64; 3]> = []
+            let norms_f: Vec<[f64; 3]> = []
+            let sum_nz = 0.0
+            let cnt_n: u64 = 0u64
+            let stride: u64 = if c0 <= 64u64 { 1u64 } else { (c0 + 63u64) / 64u64 }
+            let k: u64 = 0u64
+            while k < c0 {
+                let ti = s0 + k
+                if ti < n_tri {
+                    let t = mesh.triangles[ti]
+                    let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+                    if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+                        let pa = fpos[i0]; let pb = fpos[i1]; let pc = fpos[i2]
+                        let e1 = pb.sub_pt(pa); let e2 = pc.sub_pt(pa)
+                        let nw = e1.cross(e2)
+                        let nl = nw.norm()
+                        if nl > 1e-10 {
+                            let nu = nw.scale(1.0 / nl)
+                            let mx = (pa.x + pb.x + pc.x) / 3.0 - cx
+                            let my = (pa.y + pb.y + pc.y) / 3.0 - cy
+                            let mz = (pa.z + pb.z + pc.z) / 3.0 - z1 - top_off
+                            pts_f.push([mx, my, mz])
+                            norms_f.push([nu.x, nu.y, nu.z])
+                            sum_nz += nu.z
+                            cnt_n += 1u64
+                        }
+                    }
+                }
+                k += stride
+            }
+            if cnt_n == 0u64 { continue }
+            let mean_nz = sum_nz / cnt_n.to_f64()
+            if !d2cnc_defeature_cam.residual_surface.is_curved_or_tilted_surface(surf, mean_nz) {
+                continue
+            }
+            let min_r = d2cnc_defeature_cam.residual_surface.estimate_min_concave_radius(surf, frec.forward)
+            packets.push(d2cnc_defeature_cam.residual_surface.UncutFacePacket {
+                face_id: fi_u,
+                is_curved_or_tilted: true,
+                is_concave: !frec.forward,
+                min_concave_r_mm: min_r,
+                pts_cnc: pts_f,
+                norms_cnc: norms_f,
+            })
+        }
+
+        if !packets.is_empty() {
+            let vise_pad = if !opts.no_op2 {
+                std.f64.clamp(std.f64.max(slicer_cfg.dovetail_stub_mm, 0.10 * slicer_sum.stock_dz_mm), 1.5, 8.0)
+            } else {
+                0.0
+            }
+            let sf_cfg = d2cnc_defeature_cam.residual_surface.ResidualSurfaceConfig {
+                enable_tilted_axes: !opts.no_3p2 && !opts.no_tilted,
+                op1_vise_top_z_mm: -slicer_sum.stock_dz_mm + vise_pad,
+                op2_vise_top_z_mm: -slicer_sum.stock_dz_mm + 2.0,
+                vise_clearance_mm: 0.50,
+            }
+            let sf_plan = d2cnc_defeature_cam.residual_surface.plan_residual_surface_finish(
+                packets.view_of(),
+                tris_cnc.view_of(),
+                slicer_sum.stock_dz_mm,
+                sf_cfg,
+            )
+            sf_tools_cnt = sf_plan.tools.len()
+            sf_patches_cnt = sf_plan.patches.len()
+            sf_covered = sf_plan.total_covered_faces
+            if sf_patches_cnt > 0u64 {
+                let ball_tools_dsl = d2cnc_defeature_cam.residual_surface.render_residual_ball_tools_dsl(sf_plan.tools.view_of())
+                if !ball_tools_dsl.is_empty() {
+                    cnc_src = cnc_src.replace("tools {\n", "tools {\n${ball_tools_dsl}")
+                }
+                let op1_sf = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(sf_plan, false)
+                let op2_sf = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(sf_plan, true)
+                let op2_marker = "}\n\nsetup \"Op 2 — Residual Underside (Flipped)\""
+                let has_op2 = cnc_src.contains(op2_marker)
+                if has_op2 {
+                    if !op1_sf.is_empty() {
+                        cnc_src = cnc_src.replace(op2_marker, "${op1_sf}${op2_marker}")
+                    }
+                    if !op2_sf.is_empty() {
+                        cnc_src = splice_before_last_brace(cnc_src, op2_sf)
+                    }
+                } else {
+                    if !op1_sf.is_empty() {
+                        cnc_src = splice_before_last_brace(cnc_src, op1_sf)
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.cnc_only {
+        return (0u8, "${cnc_src}")
+    }
+    (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, stock_frame_to_cnc: xf_exact, clearnc_source: cnc_src })}\n")
+}
+
 priv fn run_demo_boolean() -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let checks: Vec<CliBoolCheck> = []
@@ -1392,6 +1665,59 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 cnc_only,
             })
         }
+        "residual-cam" => {
+            if args.len() < 2 {
+                return err_out(2u8, "residual-cam requires <file.step> [--audit <audit.json>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--cnc-only]")
+            }
+            let rad_allow = 2.0
+            let ax_allow = 1.0
+            let no_3p2 = false
+            let no_tilted = false
+            let no_op2 = false
+            let no_surface = false
+            let cnc_only = false
+            let audit_json = ""
+            let i: u64 = 2
+            while i < args.len() {
+                match args[i] {
+                    "--radial-allowance" => {
+                        if i + 1 >= args.len() { return err_out(2u8, "--radial-allowance requires a numeric value") }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else { return err_out(2u8, "invalid --radial-allowance value") }
+                        rad_allow = v; i += 2
+                    }
+                    "--axial-allowance" => {
+                        if i + 1 >= args.len() { return err_out(2u8, "--axial-allowance requires a numeric value") }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else { return err_out(2u8, "invalid --axial-allowance value") }
+                        ax_allow = v; i += 2
+                    }
+                    "--no-3p2" => { no_3p2 = true; i += 1 }
+                    "--no-tilted" => { no_tilted = true; i += 1 }
+                    "--no-op2" => { no_op2 = true; i += 1 }
+                    "--no-surface" => { no_surface = true; i += 1 }
+                    "--cnc-only" => { cnc_only = true; i += 1 }
+                    "--audit-json" => {
+                        if i + 1 >= args.len() { return err_out(2u8, "--audit-json requires JSON text") }
+                        audit_json = args[i + 1].clone(); i += 2
+                    }
+                    other => { return err_out(2u8, "unknown flag '${other}'") }
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for residual-cam")
+            }
+            run_residual_cam(ResidualCamCliOpts {
+                path: args[1].clone(),
+                step_src: src.clone(),
+                audit_json,
+                radial_allow_mm: rad_allow,
+                axial_allow_mm: ax_allow,
+                no_3p2,
+                no_tilted,
+                no_op2,
+                no_surface,
+                cnc_only,
+            })
+        }
         "demo-boolean" => run_demo_boolean(),
         other => (2u8, "unknown command '${other}'\n${usage_text()}"),
     }
@@ -1689,10 +2015,56 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
         }
     }
+    if args.len() >= 4 && args[0] == "residual-cam" {
+        let audit_idx: u64 = 0u64
+        let ai: u64 = 2u64
+        while ai + 1u64 < args.len() {
+            if args[ai] == "--audit" {
+                audit_idx = ai
+                break
+            }
+            ai += 1u64
+        }
+        if audit_idx > 0u64 {
+            let step_res: Result<str, str> = try {
+                let raw = std.sys.Fs.read(args[1])?
+                .Ok(decode_step_bytes(raw.view_of()))
+            } catch {
+                std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+            }
+            let audit_res: Result<str, str> = try {
+                let raw = std.sys.Fs.read(args[audit_idx + 1u64])?
+                .Ok(decode_step_bytes(raw.view_of()))
+            } catch {
+                std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+            }
+            match (step_res, audit_res) {
+                (.Ok(ss), .Ok(aj)) => {
+                    let forwarded: Vec<str> = []
+                    let fi: u64 = 0u64
+                    while fi < args.len() {
+                        if fi == audit_idx {
+                            forwarded.push("--audit-json")
+                            forwarded.push(aj.clone())
+                            fi += 2u64
+                        } else {
+                            forwarded.push(args[fi].clone())
+                            fi += 1u64
+                        }
+                    }
+                    let (code, text) = dispatch_pure(forwarded, .Some(ss))
+                    let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return code
+                }
+                (.Err(msg), _) => { std.sys.Stdio.eprintln("error: ${msg}"); return 1u8 }
+                (_, .Err(msg)) => { std.sys.Stdio.eprintln("error: ${msg}"); return 1u8 }
+            }
+        }
+    }
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "audit-request" {
+        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 let raw = std.sys.Fs.read(path)?
