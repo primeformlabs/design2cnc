@@ -102,6 +102,10 @@ pub struct StepGeomSummary {
     pub safe_floor_z_valid: bool = false
     pub safe_floor_z_mm: f64 = 0.0
     pub has_raised_island: bool = false
+    /// `#896` §1: Exact analytical B-Rep closed island loops (local `uv` coords) extracted from
+    /// cavity floor inner loops (`fr.loop_count >= 2`) for ClearNC `pocket { islands: [...] }` CSG.
+    pub island_loops_uv: Vec<Vec<ContourSeg2>> = []
+    pub island_top_z_mm: f64 = 0.0
 }
 
 /// Pure B-Rep repeated coaxial stepped recess tier extracted directly from inward-bounded
@@ -1124,6 +1128,14 @@ priv fn clone_contour_segs(src: [ContourSeg2]) -> Vec<ContourSeg2> {
             .FullCircle { cx, cy, dia_mm } => out.push(.FullCircle { cx, cy, dia_mm }),
             .Slot { x1, y1, x2, y2, width_mm } => out.push(.Slot { x1, y1, x2, y2, width_mm }),
         }
+    }
+    out
+}
+
+priv fn clone_vec_vec_contour_segs(src: [Vec<ContourSeg2>]) -> Vec<Vec<ContourSeg2>> {
+    let out: Vec<Vec<ContourSeg2>> = Vec.with_capacity(src.len())
+    for loop_s in src {
+        out.push(clone_contour_segs(loop_s.view_of()))
     }
     out
 }
@@ -2413,6 +2425,8 @@ priv fn push_step_checked(
             safe_floor_z_valid: geom.safe_floor_z_valid,
             safe_floor_z_mm: geom.safe_floor_z_mm,
             has_raised_island: geom.has_raised_island,
+            island_loops_uv: clone_vec_vec_contour_segs(geom.island_loops_uv.view_of()),
+            island_top_z_mm: geom.island_top_z_mm,
         },
         source_face_ids: [],
     })
@@ -3460,6 +3474,66 @@ priv fn annotate_axial_cavity_safe_floors(
             steps[si].geom.safe_floor_z_valid = true
             steps[si].geom.safe_floor_z_mm = safe_z
             steps[si].geom.has_raised_island = safe_z >= z_hi_s - 0.50
+            steps[si].geom.island_top_z_mm = obs_max_z
+            // `#896` §1: Extract exact analytical B-Rep inner loops from horizontal floor faces
+            // sitting at `z_lo_s` inside this cavity's XY envelope (zero rasterization!).
+            let isl_loops: Vec<Vec<ContourSeg2>> = []
+            for fi_fl in 0..nf {
+                let .Some(fr_fl) = snap.get_face(fi_fl) else { continue }
+                if fr_fl.loop_count < 2u32 { continue }
+                let sid_fl = fr_fl.surf_id.to_u64()
+                if sid_fl >= snap.surfaces.len() { continue }
+                let is_floor_plane = match snap.surfaces[sid_fl] {
+                    .Plane { frame: pf_fl } => {
+                        if pf_fl.z_dir.dot(frame.z_dir).abs() >= 0.98 {
+                            let zf = pf_fl.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                            zf >= z_lo_s - 0.20 && zf <= z_lo_s + 0.40
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+                if !is_floor_plane { continue }
+                let l0_fl = fr_fl.loop_start.to_u64()
+                let lc_fl = fr_fl.loop_count.to_u64()
+                for li_fl in (l0_fl + 1u64)..(l0_fl + lc_fl) {
+                    let lpoly = sample_loop_xy_ordered(snap, li_fl, frame)
+                    if lpoly.len() < 3u64 { continue }
+                    let larea = signed_area_2d(lpoly.view_of()).abs()
+                    if larea < 0.25 { continue }
+                    let lx0 = std.f64.INFINITY; let lx1 = std.f64.NEG_INFINITY
+                    let ly0 = std.f64.INFINITY; let ly1 = std.f64.NEG_INFINITY
+                    for lp_xy in lpoly {
+                        if lp_xy.0 < lx0 { lx0 = lp_xy.0 }
+                        if lp_xy.0 > lx1 { lx1 = lp_xy.0 }
+                        if lp_xy.1 < ly0 { ly0 = lp_xy.1 }
+                        if lp_xy.1 > ly1 { ly1 = lp_xy.1 }
+                    }
+                    // Strictly inside cavity outer XY envelope (excludes outer wall loop!).
+                    if lx0 <= px0 + 0.05 || lx1 >= px1 - 0.05 || ly0 <= py0 + 0.05 || ly1 >= py1 - 0.05 {
+                        continue
+                    }
+                    let l_cx = 0.5 * (lx0 + lx1)
+                    let l_cy = 0.5 * (ly0 + ly1)
+                    if !pt_in_poly_2d_sil((l_cx, l_cy), pv) { continue }
+                    let l_uv: Vec<(f64, f64)> = Vec.with_capacity(lpoly.len())
+                    for lp_xy in lpoly {
+                        l_uv.push((lp_xy.0 - oq.0, lp_xy.1 - oq.1))
+                    }
+                    let ded = dedup_closed_2d(l_uv.view_of(), 0.02)
+                    if ded.len() >= 3u64 && ded.len() <= 256u64 {
+                        let segs_i: Vec<ContourSeg2> = [.Start { x: ded[0u64].0, y: ded[0u64].1 }]
+                        for di in 1..ded.len() {
+                            segs_i.push(.Line { x: ded[di].0, y: ded[di].1 })
+                        }
+                        isl_loops.push(segs_i)
+                    }
+                }
+            }
+            if !isl_loops.is_empty() {
+                steps[si].geom.island_loops_uv = isl_loops
+            }
         }
     }
 }
@@ -3472,6 +3546,10 @@ priv fn rescue_unclaimed_side_bores(
     mut steps: Vec<DefeatureStep>,
 ) {
     if stock.kind == "cylinder" { return }
+    let p_dx_sb = std.f64.max(1.0, stock.dims_mm[0u64] - 2.0 * stock.radial_allowance_mm)
+    let p_dy_sb = std.f64.max(1.0, stock.dims_mm[1u64] - 2.0 * stock.radial_allowance_mm)
+    let p_dz_sb = std.f64.max(1.0, stock.dims_mm[2u64] - 2.0 * stock.axial_allowance_mm)
+    let max_sb_dia = 0.75 * std.f64.min(p_dx_sb, std.f64.min(p_dy_sb, p_dz_sb))
     let nf = snap.faces.len()
     let side_dirs: [d2cnc_brep_core.geom.Vec3; 4] = [
         frame.x_dir,
@@ -3539,6 +3617,29 @@ priv fn rescue_unclaimed_side_bores(
             let dep = z_hi - z_lo
             if dep < 0.8 || z_hi <= z_lo { continue }
             let dia = 2.0 * r0
+            // `#895` §2: Never promote oversized exterior shells or partial-arc corner fillets
+            // (`< 180°` coverage around cylinder axis) as full `360°` side bores!
+            if dia > max_sb_dia { continue }
+            let (u_sb, v_sb, _n_sb) = make_planar_basis(frame, s_dir)
+            let ang_bins: [bool; 36] = [false; 36]
+            let ang_cov: u64 = 0u64
+            for cf_u in comp {
+                let cpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, cf_u)
+                for cp in cpts {
+                    let rc = cp.sub_pt(cf0.origin)
+                    let cu = rc.dot(u_sb)
+                    let cv = rc.dot(v_sb)
+                    if std.f64.hypot(cu, cv) > 0.25 * r0 {
+                        let a_deg = std.f64.rem_euclid(std.f64.atan2(cv, cu) * (180.0 / std.f64.PI), 360.0)
+                        let bi = (a_deg / 10.0).floor().to_u64() % 36u64
+                        if !ang_bins[bi] {
+                            ang_bins[bi] = true
+                            ang_cov += 1u64
+                        }
+                    }
+                }
+            }
+            if ang_cov < 18u64 { continue }
             let dv_est = std.f64.PI * r0 * r0 * dep
             // Center entry point along axis at outer mouth (`z_hi`).
             let rel_c = cf0.origin.sub_pt(frame.origin)
