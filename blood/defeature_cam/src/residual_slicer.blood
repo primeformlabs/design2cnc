@@ -412,6 +412,14 @@ priv fn rs_conservative_cell_cover(
     polys: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     target_cells: i64,
 ) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
+    rs_conservative_cell_cover_min(polys, target_cells, 0.12)
+}
+
+priv fn rs_conservative_cell_cover_min(
+    polys: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    target_cells: i64,
+    min_cell: f64,
+) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
     if polys.is_empty() { return [] }
     let x0 = std.f64.INFINITY
     let x1 = std.f64.NEG_INFINITY
@@ -427,7 +435,7 @@ priv fn rs_conservative_cell_cover(
     let span_x = std.f64.max(x1 - x0, 0.5)
     let span_y = std.f64.max(y1 - y0, 0.5)
     let max_dim = std.f64.max((target_cells + 4i64).to_f64(), 16.0)
-    let raw_cell = rs_clamp(std.f64.max(span_x, span_y) / std.f64.max(target_cells.to_f64(), 1.0), 0.12, 2.0)
+    let raw_cell = rs_clamp(std.f64.max(span_x, span_y) / std.f64.max(target_cells.to_f64(), 1.0), min_cell, 2.0)
     let cell = std.f64.max(raw_cell, std.f64.max((span_x + 0.01) / max_dim, (span_y + 0.01) / max_dim))
     let nx = rs_clamp((span_x / cell).ceil(), 1.0, max_dim).to_i64()
     let ny = rs_clamp((span_y / cell).ceil(), 1.0, max_dim).to_i64()
@@ -1308,13 +1316,24 @@ priv fn rs_union_result_preserves_inputs(
     true
 }
 
+priv fn rs_clone_holes(holes: [Vec<d2cnc_brep_core.geom.Pt2>]) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(holes.len())
+    for i in 0..holes.len() {
+        out.push(rs_ensure_winding(holes[i].view_of(), false))
+    }
+    out
+}
+
 /// Spatial balanced divide-and-conquer 2D Boolean union (`#966` §a).
 /// Runs multi-loop `boolean_2d` once per merge node (leaf `B=16`) instead of 1-tri-at-a-time,
 /// cutting `600`-tri unions from `75.9s` -> `< 1s` while preserving the exact bbox+vertex guard.
+/// When `keep_holes == true`, preserves interior holes across merges (mandatory for `hole_shadows`
+/// rings so a `360°` triangle ring around a bore never plugs the bore shut!).
 priv fn rs_union_dc(
     items: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     bbs: [(f64, f64, f64, f64)],
     depth: u64,
+    keep_holes: bool,
 ) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
     let n = items.len()
     if n <= 1u64 { return rs_clone_regions(items) }
@@ -1325,8 +1344,18 @@ priv fn rs_union_dc(
         let a0 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(items[0u64].outer.view_of()).abs()
         let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(items[1u64].outer.view_of()).abs()
         let max_in = std.f64.max(a0, a1)
-        let la: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(items[0u64].outer.view_of(), true)]
-        let lb: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(items[1u64].outer.view_of(), true)]
+        let la: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = if keep_holes {
+            region_to_loop_vec(items[0u64])
+        } else {
+            let v: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(items[0u64].outer.view_of(), true)]
+            v
+        }
+        let lb: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = if keep_holes {
+            region_to_loop_vec(items[1u64])
+        } else {
+            let v: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(items[1u64].outer.view_of(), true)]
+            v
+        }
         let ra: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(items[0u64])]
         let rb: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(items[1u64])]
         match d2cnc_brep_core.section_bool2d.boolean_2d(la, lb, .Union) {
@@ -1336,7 +1365,7 @@ priv fn rs_union_dc(
                     for ur in u {
                         out.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                             outer: rs_ensure_winding(ur.outer.view_of(), true),
-                            holes: [],
+                            holes: if keep_holes { rs_clone_holes(ur.holes.view_of()) } else { [] },
                         })
                     }
                     return out
@@ -1393,8 +1422,8 @@ priv fn rs_union_dc(
         }
     }
 
-    let l_out = rs_union_dc(left_items.view_of(), left_bbs.view_of(), depth + 1u64)
-    let r_out = rs_union_dc(right_items.view_of(), right_bbs.view_of(), depth + 1u64)
+    let l_out = rs_union_dc(left_items.view_of(), left_bbs.view_of(), depth + 1u64, keep_holes)
+    let r_out = rs_union_dc(right_items.view_of(), right_bbs.view_of(), depth + 1u64, keep_holes)
 
     // Partition into overlapping vs strictly disjoint subsets (disjoint pass straight through!).
     let l_obbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(l_out.len())
@@ -1432,12 +1461,22 @@ priv fn rs_union_dc(
         let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(l_ov[i].outer.view_of()).abs()
         if a > max_in { max_in = a }
         subj_loops.push(rs_ensure_winding(l_ov[i].outer.view_of(), true))
+        if keep_holes {
+            for hi in 0..l_ov[i].holes.len() {
+                subj_loops.push(rs_ensure_winding(l_ov[i].holes[hi].view_of(), false))
+            }
+        }
     }
     let clip_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     for j in 0..r_ov.len() {
         let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r_ov[j].outer.view_of()).abs()
         if a > max_in { max_in = a }
         clip_loops.push(rs_ensure_winding(r_ov[j].outer.view_of(), true))
+        if keep_holes {
+            for hi in 0..r_ov[j].holes.len() {
+                clip_loops.push(rs_ensure_winding(r_ov[j].holes[hi].view_of(), false))
+            }
+        }
     }
     match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops, clip_loops, .Union) {
         .Ok(u) => {
@@ -1445,7 +1484,7 @@ priv fn rs_union_dc(
                 for ur in u {
                     res.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                         outer: rs_ensure_winding(ur.outer.view_of(), true),
-                        holes: [],
+                        holes: if keep_holes { rs_clone_holes(ur.holes.view_of()) } else { [] },
                     })
                 }
                 return res
@@ -1466,7 +1505,18 @@ pub fn union_regions_arrangement(
     if regs.len() <= 1 { return rs_clone_regions(regs) }
     let bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(regs.len())
     for i in 0..regs.len() { bbs.push(rs_pt2_bbox(regs[i].outer.view_of())) }
-    rs_union_dc(regs, bbs.view_of(), 0u64)
+    rs_union_dc(regs, bbs.view_of(), 0u64, false)
+}
+
+/// Exact 2D polygon Boolean union preserving interior CW hole loops (mandatory for `hole_shadows`
+/// rings so a `360°` triangle ring around a bore never plugs the bore shut!).
+pub fn union_regions_with_holes(
+    regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
+    if regs.len() <= 1 { return rs_clone_regions(regs) }
+    let bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(regs.len())
+    for i in 0..regs.len() { bbs.push(rs_pt2_bbox(regs[i].outer.view_of())) }
+    rs_union_dc(regs, bbs.view_of(), 0u64, true)
 }
 
 /// True polygon-level overlap test between convex triangle projection `proj` and hole loop `hole`
@@ -1736,22 +1786,46 @@ pub fn compute_upper_envelope_shadow_band(
             // Too many true overlapping upper curved triangles -> conservatively protect hole (`0` gouge!).
             continue
         }
-        let sh_union = union_regions_arrangement(hole_shadows[hi].view_of())
+        // Preserve interior holes inside `hole_shadows` union so a `360°` ring of upper triangles
+        // around an open bore NEVER plugs the bore shut (`#1039` §3 `fcmod_2 PX Hole 2.2`!).
+        let sh_union = union_regions_with_holes(hole_shadows[hi].view_of())
         let h_subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
         let sh_clip = regions_to_loop_vec(sh_union.view_of())
-        match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, sh_clip, .Difference) {
+        let added = false
+        match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj.clone(), sh_clip, .Difference) {
             .Ok(diffs) => {
                 for dr in diffs {
                     let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.008, 0.010)
-                    if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= cfg.min_hole_area_mm2 {
+                    let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+                    if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
                         free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                             outer: rs_ensure_winding(simp.view_of(), true),
                             holes: [],
                         })
+                        added = true
                     }
                 }
             }
             .Err(_) => {}
+        }
+        if !added {
+            let sh_cov = rs_conservative_cell_cover_min(hole_shadows[hi].view_of(), 64i64, 0.015)
+            let cov_clip = regions_to_loop_vec(sh_cov.view_of())
+            match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, cov_clip, .Difference) {
+                .Ok(diffs) => {
+                    for dr in diffs {
+                        let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.008, 0.010)
+                        let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+                        if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
+                            free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                outer: rs_ensure_winding(simp.view_of(), true),
+                                holes: [],
+                            })
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
         }
     }
 
