@@ -7271,13 +7271,14 @@ priv fn build_tier_outline_segments(
         for ci in 0..cir_cx.len() {
             let cx = cir_cx[ci]; let cy = cir_cy[ci]; let cr = cir_r[ci]
             let d0 = std.f64.hypot(rot[i].0 - cx, rot[i].1 - cy)
-            if (d0 - cr).abs() > 0.10 { continue }
+            // Tight 0.025mm radial tolerance prevents fitting off-center circles (`#801`/`#803`).
+            if (d0 - cr).abs() > 0.025 { continue }
             let j: u64 = i
             while j < n {
                 let pa = rot[j]
                 let pb = rot[(j + 1u64) % n]
                 let db = std.f64.hypot(pb.0 - cx, pb.1 - cy)
-                if (db - cr).abs() > 0.10 { break }
+                if (db - cr).abs() > 0.025 { break }
                 // Chord sagitta check: ensure arc curves smoothly around circle center (CCW).
                 let mx = 0.5 * (pa.0 + pb.0)
                 let my = 0.5 * (pa.1 + pb.1)
@@ -7285,7 +7286,7 @@ priv fn build_tier_outline_segments(
                 if ch > 1.85 * cr { break }
                 let dm = std.f64.hypot(mx - cx, my - cy)
                 let expected_dm = std.f64.sqrt(std.f64.max(0.0, cr * cr - 0.25 * ch * ch))
-                if (dm - expected_dm).abs() > 0.10 { break }
+                if (dm - expected_dm).abs() > 0.025 { break }
                 // Verify CCW orientation relative to circle center `(cx, cy)`.
                 let cross = (pa.0 - cx) * (pb.1 - cy) - (pa.1 - cy) * (pb.0 - cx)
                 if cross <= 1e-6 { break }
@@ -7309,6 +7310,26 @@ priv fn build_tier_outline_segments(
             let p_end = rot[best_end % n]
             let a_end = std.f64.atan2(p_end.1 - cy, p_end.0 - cx)
             let sw = std.f64.rem_euclid(a_end - a_start, std.f64.TAU)
+            // `#801`/`#803`/`#804`: project BOTH arc start & end endpoints directly onto the exact
+            // CAD circle `(cx, cy, cr)` so R-form arcs solve to exact center `(cx, cy)` (`0.000mm` drift!).
+            let p_s_proj = (cx + cr * a_start.cos(), cy + cr * a_start.sin())
+            let p_e_proj = (cx + cr * a_end.cos(), cy + cr * a_end.sin())
+            if !out.is_empty() {
+                let li = out.len() - 1u64
+                out[li] = match out[li] {
+                    .Start { .. } => .Start { x: p_s_proj.0, y: p_s_proj.1 },
+                    .Line { .. } => .Line { x: p_s_proj.0, y: p_s_proj.1 },
+                    .Arc { radius_mm, cw, .. } => .Arc { x: p_s_proj.0, y: p_s_proj.1, radius_mm, cw },
+                    other => other,
+                }
+            }
+            if best_end >= n && !out.is_empty() {
+                out[0u64] = match out[0u64] {
+                    .Start { .. } => .Start { x: p_e_proj.0, y: p_e_proj.1 },
+                    _ => out[0u64],
+                }
+            }
+            let p_fin = if best_end < n { p_e_proj } else { (cx + cr * a_end.cos(), cy + cr * a_end.sin()) }
             if sw > 1.80 {
                 // Split arcs > ~103° (`chord/(2R) > 0.78`) into exact <=90° sub-arcs (`#792`/`#793`)
                 // so R-form endpoint rounding never amplifies center error (was up to 11.5x!).
@@ -7321,11 +7342,9 @@ priv fn build_tier_outline_segments(
                     out.push(.Arc { x: px_m, y: py_m, radius_mm: cr, cw: false })
                     si += 1u64
                 }
-                let p_fin = if best_end < n { p_end } else { rot[0u64] }
                 out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: cr, cw: false })
             } else {
-                let ch = std.f64.hypot(p_end.0 - rot[i].0, p_end.1 - rot[i].1)
-                let p_fin = if best_end < n { p_end } else { rot[0u64] }
+                let ch = std.f64.hypot(p_fin.0 - p_s_proj.0, p_fin.1 - p_s_proj.1)
                 out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: std.f64.max(cr, 0.501 * ch), cw: false })
             }
             i = best_end
@@ -8254,7 +8273,84 @@ pub fn plan_defeature_to_stock(
             (false, [], 0.0, [], f0.approach_dir, 0.0)
         }
         let is_ax_hole_c = false
-        if is_cyl && !is_true_helical && true_w >= 1.5 && true_w <= 20.0
+        let eff_rpos_c = f0.radial_pos_mm
+        let eff_rep_c = g.repeat_count
+        let eff_pitch_c = g.pitch_deg
+        // `#794`/`#798`: when N >= 2 distinct equal-radius coaxial-Z concave bolt-circle holes break
+        // through a central bore/hub, surface_graph merges them into a single `rpos ≈ 0` cavity
+        // (e.g. ro80_c20 `4x D8.000mm @ BCD 44.8mm`). Recover exact `(N, dia, BCD, angles)` directly
+        // from the analytical `.Cylinder` axes!
+        if is_cyl && !is_true_helical && g.repeat_count == 1u32 && f0.radial_pos_mm < 2.0 {
+            let bc_r_cyl: Vec<f64> = []
+            let bc_rp: Vec<f64> = []
+            let bc_ang: Vec<f64> = []
+            let bc_cx: Vec<f64> = []
+            let bc_cy: Vec<f64> = []
+            for fi_bc in f0.faces {
+                let .Some(fr_bc) = init_snap.get_face(fi_bc.to_u64()) else { continue }
+                if fr_bc.forward { continue }
+                match init_snap.surfaces[fr_bc.surf_id.to_u64()] {
+                    .Cylinder { frame: cf_bc, radius: r_bc } => {
+                        if cf_bc.z_dir.dot(frame.z_dir).abs() >= 0.98 && r_bc >= 0.75 && r_bc <= 12.0 {
+                            let (rp_bc, th_bc, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cf_bc.origin)
+                            if rp_bc >= 2.0 {
+                                let p_bc = cf_bc.origin.sub_pt(frame.origin)
+                                let cx_bc = p_bc.dot(frame.x_dir)
+                                let cy_bc = p_bc.dot(frame.y_dir)
+                                let dup_bc = false
+                                for bi in 0..bc_cx.len() {
+                                    if std.f64.hypot(cx_bc - bc_cx[bi], cy_bc - bc_cy[bi]) < 0.5 {
+                                        dup_bc = true
+                                        break
+                                    }
+                                }
+                                if !dup_bc {
+                                    bc_r_cyl.push(r_bc)
+                                    bc_rp.push(rp_bc)
+                                    bc_ang.push(std.f64.rem_euclid(th_bc * (180.0 / std.f64.PI), 360.0))
+                                    bc_cx.push(cx_bc)
+                                    bc_cy.push(cy_bc)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if bc_r_cyl.len() >= 2u64 {
+                let r0_bc = bc_r_cyl[0u64]
+                let rp0_bc = bc_rp[0u64]
+                let all_eq = true
+                for bi in 1..bc_r_cyl.len() {
+                    if (bc_r_cyl[bi] - r0_bc).abs() > 0.08 || (bc_rp[bi] - rp0_bc).abs() > 0.30 {
+                        all_eq = false
+                        break
+                    }
+                }
+                if all_eq {
+                    let nb_u = bc_r_cyl.len().to_u32()
+                    let sa_bc = bc_ang[0u64]
+                    for bi in 1..bc_ang.len() {
+                        if bc_ang[bi] < sa_bc { sa_bc = bc_ang[bi] }
+                    }
+                    is_ax_hole_c = true
+                    true_dia = 2.0 * r0_bc
+                    true_outer_dia = 2.0 * r0_bc
+                    true_depth = std.f64.max(0.5, f0.z_max_mm - f0.z_min_mm)
+                    eff_rpos_c = rp0_bc
+                    eff_rep_c = nb_u
+                    eff_pitch_c = 360.0 / nb_u.to_f64()
+                    eff_start_ang_deg = sa_bc
+                    cav_angles = d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut bc_ang)
+                    cav_pmeta.kind = "bolt_circle"
+                    cav_pmeta.cx = 0.0
+                    cav_pmeta.cy = 0.0
+                    cav_pmeta.bcd_dia = 2.0 * rp0_bc
+                    cav_pmeta.repeat_count = nb_u
+                }
+            }
+        }
+        if !is_ax_hole_c && is_cyl && !is_true_helical && true_w >= 1.5 && true_w <= 20.0
             && f0.radial_pos_mm >= 1.0
             && (g.repeat_count < 12u32 || f0.r_max_mm < 0.985 * (0.5 * stock.part_dia_mm))
             && (f0.z_max_mm - f0.z_min_mm) >= 2.0
@@ -8266,12 +8362,19 @@ pub fn plan_defeature_to_stock(
             }
             if is_circ_rim || f0.min_corner_r_mm >= 0.45 * true_w || f0.approach_dir.dot(frame.z_dir).abs() >= 0.98 {
                 let ax_cyl_ok = false
+                let ax_cyl_r = 0.0
+                let ax_cyl_rp = 0.0
+                let ax_cyl_ang = 0.0
                 for fi_ah in f0.faces {
                     let .Some(fr_ah) = init_snap.get_face(fi_ah.to_u64()) else { continue }
                     match init_snap.surfaces[fr_ah.surf_id.to_u64()] {
                         .Cylinder { frame: cf_ah, radius: r_ah } => {
                             if cf_ah.z_dir.dot(frame.z_dir).abs() >= 0.98 && r_ah >= 0.75 && r_ah <= 10.0 {
                                 ax_cyl_ok = true
+                                ax_cyl_r = r_ah
+                                let (rp_ah, th_ah, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cf_ah.origin)
+                                ax_cyl_rp = rp_ah
+                                ax_cyl_ang = std.f64.rem_euclid(th_ah * (180.0 / std.f64.PI), 360.0)
                                 break
                             }
                         }
@@ -8280,10 +8383,16 @@ pub fn plan_defeature_to_stock(
                 }
                 if ax_cyl_ok && (is_circ_rim || f0.r_min_mm > 0.25 * stock.part_dia_mm || f0.approach_dir.dot(frame.z_dir).abs() >= 0.98) {
                     is_ax_hole_c = true
-                    true_dia = true_w
-                    true_outer_dia = true_w
+                    // Use exact analytical cylinder diameter & axis origin (`#794`/`#798`) rather
+                    // than chamfer/bbox width (fixes ro80_g2 `5.2716mm @ 22.64deg -> 5.000mm @ 22.5deg`).
+                    true_dia = 2.0 * ax_cyl_r
+                    true_outer_dia = 2.0 * ax_cyl_r
                     true_depth = std.f64.max(0.5, f0.z_max_mm - f0.z_min_mm)
-                    if cav_pmeta.bcd_dia < 1.0 {
+                    if ax_cyl_rp >= 1.0 {
+                        eff_rpos_c = ax_cyl_rp
+                        cav_pmeta.bcd_dia = 2.0 * ax_cyl_rp
+                        eff_start_ang_deg = ax_cyl_ang
+                    } else if cav_pmeta.bcd_dia < 1.0 {
                         cav_pmeta.bcd_dia = 2.0 * f0.radial_pos_mm
                     }
                 }
@@ -8299,8 +8408,8 @@ pub fn plan_defeature_to_stock(
             op_hint,
             d2cnc_defeature_cam.surface_graph.feature_kind_name(g.kind),
             d2cnc_defeature_cam.surface_graph.symmetry_kind_name(g.sym_kind),
-            g.repeat_count,
-            g.pitch_deg,
+            eff_rep_c,
+            eff_pitch_c,
             g.total_faces.len(),
             g.has_pierced_member,
             g.has_freeform_flanks,
@@ -8313,7 +8422,7 @@ pub fn plan_defeature_to_stock(
                 min_corner_r_mm: f0.min_corner_r_mm,
                 z_start_mm: f0.z_min_mm,
                 z_end_mm: f0.z_max_mm,
-                radial_pos_mm: f0.radial_pos_mm,
+                radial_pos_mm: eff_rpos_c,
                 start_angle_deg: eff_start_ang_deg,
                 helix_angle_deg: eff_helix_deg,
                 approach_dir: vec3_to_list(eff_ap_c),
