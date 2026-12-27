@@ -158,6 +158,7 @@ priv struct CavityCluster {
     uv_origin_valid: bool = false
     uv_origin_mach: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
     z_top_raw_mm: f64 = 0.0
+    raw_depth_mm: f64 = 0.0
     is_exterior_silhouette_notch: bool = false
     safe_floor_z_valid: bool = false
     safe_floor_z_mm: f64 = 0.0
@@ -165,6 +166,7 @@ priv struct CavityCluster {
     island_loops_uv: Vec<Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2>> = []
     island_top_z_mm: f64 = 0.0
     island_contour_names: Vec<str> = []
+    island_max_cutter_dia: f64 = 999.0
 }
 
 priv struct ChamferCluster {
@@ -220,6 +222,7 @@ priv struct HoleOpInfo {
     hub_cone_bay_specs_mach: Vec<f64> = []
     cone_valley_specs_mach: Vec<f64> = []
     z_top_raw_mm: f64 = 0.0
+    raw_depth_mm: f64 = 0.0
 }
 
 @derive(Eq, Show)
@@ -1882,9 +1885,13 @@ priv fn render_contour_from_segs_mode(
                 let d = (std.f64.hypot(p.0 - vx, p.1 - vy) - r_mean).abs()
                 if d > r_max_dev { r_max_dev = d }
             }
-            let r_tol = std.f64.max(0.03 * r_mean, 0.14)
-            if r_mean >= 1.0 && aspect >= 0.90 && aspect <= 1.12 && r_max_dev <= r_tol {
-                return "contour ${name} {\n  circle center: (${fmt_2(vx)}mm, ${fmt_2(vy)}mm), dia: ${fmt_2(2.0 * r_mean)}mm\n}\n"
+            let r_tol = if r_mean < 1.0 {
+                0.06 * r_mean
+            } else {
+                std.f64.max(0.03 * r_mean, 0.14)
+            }
+            if r_mean >= 0.25 && aspect >= 0.90 && aspect <= 1.12 && r_max_dev <= r_tol {
+                return "contour ${name} {\n  circle center: (${fmt_num(vx)}mm, ${fmt_num(vy)}mm), dia: ${fmt_num(2.0 * r_mean)}mm\n}\n"
             }
         }
         let clean_pts = sanitize_pocket_polygon(pts_xy.view_of())
@@ -2754,6 +2761,165 @@ priv fn axial_subpocket_covered_above(
     false
 }
 
+/// Conservative maximum cutter diameter that fits inside `outer_segs` around `island_list`
+/// (exact analytical formula for concentric annular circles; 7x7 interior grid for polygons).
+/// Prevents ClearNC `CNC-M10` validation failures (`#912`).
+priv fn contour_segs_to_poly_pts(
+    segs: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if segs.len() == 1u64 {
+        match segs[0u64] {
+            .FullCircle { cx, cy, dia_mm } => {
+                let r = 0.5 * dia_mm
+                for k in 0..24 {
+                    let a = (k.to_f64() / 24.0) * 2.0 * std.f64.PI
+                    out.push((cx + r * a.cos(), cy + r * a.sin()))
+                }
+                return out
+            }
+            _ => {}
+        }
+    }
+    for s in segs {
+        match s {
+            .Start { x, y } => out.push((x, y)),
+            .Line { x, y } => out.push((x, y)),
+            .Arc { x, y, .. } => out.push((x, y)),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn min_dist_pt_to_segs_2d(
+    px: f64,
+    py: f64,
+    segs: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+    poly: [(f64, f64)],
+) -> f64 {
+    if segs.len() == 1u64 {
+        match segs[0u64] {
+            .FullCircle { cx, cy, dia_mm } => {
+                return (std.f64.hypot(px - cx, py - cy) - 0.5 * dia_mm).abs()
+            }
+            _ => {}
+        }
+    }
+    let n = poly.len()
+    if n < 2u64 { return 0.0 }
+    let best = std.f64.INFINITY
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        let dx = b.0 - a.0
+        let dy = b.1 - a.1
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 1e-12 { clamp_f(((px - a.0) * dx + (py - a.1) * dy) / l2, 0.0, 1.0) } else { 0.0 }
+        let d = std.f64.hypot(px - (a.0 + t * dx), py - (a.1 + t * dy))
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn pocket_island_max_cutter_dia(
+    outer_segs: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+    islands: [Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2>],
+) -> f64 {
+    if islands.is_empty() { return 999.0 }
+    if outer_segs.len() == 1u64 && islands.len() == 1u64 && islands[0u64].len() == 1u64 {
+        match (outer_segs[0u64], islands[0u64][0u64]) {
+            (.FullCircle { cx: ocx, cy: ocy, dia_mm: od }, .FullCircle { cx: icx, cy: icy, dia_mm: id }) => {
+                let cd = std.f64.hypot(ocx - icx, ocy - icy)
+                return std.f64.max(0.5 * (od - id) - cd, 0.0)
+            }
+            _ => {}
+        }
+    }
+    let op = contour_segs_to_poly_pts(outer_segs)
+    if op.len() < 3u64 { return 0.0 }
+    let x0 = op[0u64].0
+    let x1 = op[0u64].0
+    let y0 = op[0u64].1
+    let y1 = op[0u64].1
+    for p in op {
+        if p.0 < x0 { x0 = p.0 }
+        if p.0 > x1 { x1 = p.0 }
+        if p.1 < y0 { y0 = p.1 }
+        if p.1 > y1 { y1 = p.1 }
+    }
+    let isl_polys: Vec<Vec<(f64, f64)>> = []
+    for ii in 0..islands.len() {
+        isl_polys.push(contour_segs_to_poly_pts(islands[ii].view_of()))
+    }
+    let max_rad: f64 = 0.0
+    for gx in 0..7 {
+        let px = x0 + (gx.to_f64() + 0.5) / 7.0 * (x1 - x0)
+        for gy in 0..7 {
+            let py = y0 + (gy.to_f64() + 0.5) / 7.0 * (y1 - y0)
+            if !point_in_poly_2d(px, py, op.view_of()) { continue }
+            let inside_isl = false
+            for ii in 0..islands.len() {
+                if islands[ii].len() == 1u64 {
+                    match islands[ii][0u64] {
+                        .FullCircle { cx, cy, dia_mm } => {
+                            if std.f64.hypot(px - cx, py - cy) <= 0.5 * dia_mm { inside_isl = true; break }
+                        }
+                        _ => {}
+                    }
+                } else if isl_polys[ii].len() >= 3u64 && point_in_poly_2d(px, py, isl_polys[ii].view_of()) {
+                    inside_isl = true
+                    break
+                }
+            }
+            if inside_isl { continue }
+            let d_clear = min_dist_pt_to_segs_2d(px, py, outer_segs, op.view_of())
+            for ii in 0..islands.len() {
+                let di = min_dist_pt_to_segs_2d(px, py, islands[ii].view_of(), isl_polys[ii].view_of())
+                if di < d_clear { d_clear = di }
+            }
+            if d_clear > max_rad { max_rad = d_clear }
+        }
+    }
+    2.0 * max_rad
+}
+
+/// Returns true when a shallow pocket `c` is completely subsumed by the already-emitted
+/// Stage-1 (above-island) clear of a wider island-bearing cavity `p` at the same top level.
+priv fn cavity_subsumed_by_island_stage1(
+    cavities: [CavityCluster],
+    ci: u64,
+    box_cx_off: f64,
+    box_cy_off: f64,
+) -> bool {
+    let c = cavities[ci]
+    if c.is_helical || !c.island_contour_names.is_empty() || c.approach_dir_mach.z.abs() < 0.90 {
+        return false
+    }
+    let c_bot_raw = c.z_top_raw_mm - c.raw_depth_mm
+    let cx = if c.uv_origin_valid { c.uv_origin_mach.x - box_cx_off } else { 0.0 }
+    let cy = if c.uv_origin_valid { c.uv_origin_mach.y - box_cy_off } else { 0.0 }
+    for pi in 0..cavities.len() {
+        if pi == ci { continue }
+        let p = cavities[pi]
+        if p.island_contour_names.is_empty() || p.approach_dir_mach.z.abs() < 0.90 {
+            continue
+        }
+        if c.z_top_raw_mm > p.z_top_raw_mm + 0.5 || c_bot_raw < p.island_top_z_mm - 0.15 { continue }
+        if p.island_top_z_mm >= p.z_top_raw_mm - 0.5 { continue }
+        let px = if p.uv_origin_valid { p.uv_origin_mach.x - box_cx_off } else { 0.0 }
+        let py = if p.uv_origin_valid { p.uv_origin_mach.y - box_cy_off } else { 0.0 }
+        let p_hw = 0.5 * p.rect_w + 0.5
+        let p_hh = 0.5 * p.rect_h + 0.5
+        if cx >= px - p_hw && cx <= px + p_hw && cy >= py - p_hh && cy <= py + p_hh
+            && c.rect_w <= p.rect_w + 1.5 && c.rect_h <= p.rect_h + 1.5
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn axial_point_covered_above(
     cavities: [CavityCluster],
     px: f64,
@@ -3137,6 +3303,7 @@ pub fn synthesize_reverse_cam(
                 let ad_ah = world_dir_to_mach(frame, vec_from_list(g.approach_dir.view_of(), frame.z_dir), flip_z)
                 holes.push(HoleOpInfo {
                     z_top_raw_mm: std.f64.max(g.z_start_mm, g.z_end_mm),
+                    raw_depth_mm: g.depth_mm,
                     source_step: st.step_index,
                     dia_mm: (d_ah * 100.0 + 0.5).floor() / 100.0,
                     depth_mm: depth_ah,
@@ -3282,6 +3449,7 @@ pub fn synthesize_reverse_cam(
                     }
                     let g_z_top_m = std.f64.max(g.z_start_mm, g.z_end_mm)
                     if g_z_top_m > cavities[ci].z_top_raw_mm { cavities[ci].z_top_raw_mm = g_z_top_m }
+                    if g.depth_mm > cavities[ci].raw_depth_mm { cavities[ci].raw_depth_mm = g.depth_mm }
                     let m_open_f = if flip_z { g.open_z_min } else { g.open_z_max }
                     let m_open_b = if flip_z { g.open_z_max } else { g.open_z_min }
                     if m_open_f { cavities[ci].open_front = true }
@@ -3462,6 +3630,7 @@ pub fn synthesize_reverse_cam(
                         d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
                     },
                     z_top_raw_mm: std.f64.max(g.z_start_mm, g.z_end_mm),
+                    raw_depth_mm: g.depth_mm,
                     safe_floor_z_valid: g.safe_floor_z_valid,
                     safe_floor_z_mm: g.safe_floor_z_mm,
                     has_raised_island: g.has_raised_island,
@@ -5152,6 +5321,7 @@ pub fn synthesize_reverse_cam(
             // Wave 36 (`#896` §2): declare exact CAD island contour loops sharing `uv_origin_world`.
             if !is_cyl && c_ad_z_abs_loc >= 0.90 && !cavities[ci].island_loops_uv.is_empty() {
                 let isl_names_loc: Vec<str> = []
+                let isl_t_all: Vec<Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2>> = []
                 for isl_i in 0..cavities[ci].island_loops_uv.len() {
                     let isl_raw = cavities[ci].island_loops_uv[isl_i]
                     if isl_raw.len() < 3u64 { continue }
@@ -5163,7 +5333,9 @@ pub fn synthesize_reverse_cam(
                     let isl_nm = "${c_name}_isl_${isl_i + 1}"
                     contour_decls.push(render_contour_from_segs(isl_nm.clone(), isl_t.view_of()))
                     isl_names_loc.push(isl_nm)
+                    isl_t_all.push(isl_t)
                 }
+                cavities[ci].island_max_cutter_dia = pocket_island_max_cutter_dia(emit_segs.view_of(), isl_t_all.view_of())
                 cavities[ci].island_contour_names = isl_names_loc
             }
             // Bilateral mirror twin for `mill_5axis` `repeat_count == 2` axial slots positioned strictly
@@ -9354,8 +9526,10 @@ pub fn synthesize_reverse_cam(
                 } else {
                     top_datum_z_5
                 }
-                let has_isl_ax5 = !c.island_contour_names.is_empty()
+                let has_isl_ax5 = !c.island_contour_names.is_empty() && eff_tdia_ax + 0.25 <= c.island_max_cutter_dia
+                if !c.island_contour_names.is_empty() && !has_isl_ax5 { continue }
                 if c.has_raised_island && !has_isl_ax5 { continue }
+                if cavity_subsumed_by_island_stage1(cavities.view_of(), ci, box_cx_off, box_cy_off) { continue }
                 let cut_d_ax = clamp_f(c.depth_mm, 1.0, std.f64.max(z_top_ax5 - vise_z - 1.5, 1.0))
                 if c.safe_floor_z_valid && !has_isl_ax5 {
                     let allow_d_ax5 = c.z_top_raw_mm - c.safe_floor_z_mm
@@ -11083,6 +11257,7 @@ pub fn synthesize_reverse_cam(
             let eff_tname_3 = if use_deep_3 { deep_tool_3.clone() } else if use_deep_arc_3 { deep_arc_tool_3.clone() } else { c.tool_name.clone() }
             let has_isl_3 = !c.island_contour_names.is_empty()
             if c.has_raised_island && !has_isl_3 { continue }
+            if cavity_subsumed_by_island_stage1(cavities.view_of(), ci, box_cx_off, box_cy_off) { continue }
             let cut_d = clamp_f(c.depth_mm, 1.0, std.f64.max(sz + z_top_c3 - 0.5, 1.0))
             if (cov_c3 || c.is_enclosure_cavity) && z_top_c3 - cut_d <= -sz + 0.6 {
                 cut_d = std.f64.max(sz + z_top_c3, cut_d)
@@ -11111,6 +11286,9 @@ pub fn synthesize_reverse_cam(
                 tr_3
             }
             if cut_d > t_reach_3 && t_reach_3 > 1.0 { cut_d = t_reach_3 }
+            if has_isl_3 && t_dia + 0.25 > c.island_max_cutter_dia {
+                continue
+            }
             let (rpm, feed) = calc_mill_rpm_feed(mat, t_dia, t_flutes, false)
             let sd = clamp_f(std.f64.min(t_dia * 0.6, cut_d), 0.5, cut_d)
             let bnd_name_3 = if is_circ_3 && !c.uv_origin_valid && (clean_zero(c.entry_mach.x - box_cx_off).abs() > 0.25 || clean_zero(c.entry_mach.y - box_cy_off).abs() > 0.25) {
