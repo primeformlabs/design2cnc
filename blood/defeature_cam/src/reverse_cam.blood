@@ -1700,6 +1700,72 @@ priv fn translate_contour_segs(
     out
 }
 
+/// 180-degree in-plane rotation `(u, v) -> (-u, -v)` preserving CCW winding and arc orientation;
+/// matches the exact ClearNC `+A` basis transform of `TiltedPlaneSpec` under `flip_front_to_back`.
+priv fn negate_contour_segs_2d(
+    src: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+) -> Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> {
+    let out: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    for s in src {
+        match s {
+            .Start { x, y } => out.push(.Start { x: clean_zero(-x), y: clean_zero(-y) }),
+            .Line { x, y } => out.push(.Line { x: clean_zero(-x), y: clean_zero(-y) }),
+            .Arc { x, y, radius_mm, cw } => out.push(.Arc { x: clean_zero(-x), y: clean_zero(-y), radius_mm, cw }),
+            .FullCircle { cx, cy, dia_mm } => out.push(.FullCircle { cx: clean_zero(-cx), cy: clean_zero(-cy), dia_mm }),
+            .Slot { x1, y1, x2, y2, width_mm } => out.push(.Slot { x1: clean_zero(-x1), y1: clean_zero(-y1), x2: clean_zero(-x2), y2: clean_zero(-y2), width_mm }),
+        }
+    }
+    out
+}
+
+/// Returns true if the contour vertex centroid sits within `max_dist` of its work-plane origin `(0, 0)`
+/// (guards against multi-face clusters whose area-weighted centroid lies far from `group_fids[0]`).
+priv fn tp_contour_near_origin(
+    segs: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+    max_dist: f64,
+) -> bool {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let cnt: f64 = 0.0
+    for s in segs {
+        match s {
+            .Start { x, y } => { sx += x; sy += y; cnt += 1.0 }
+            .Line { x, y } => { sx += x; sy += y; cnt += 1.0 }
+            .Arc { x, y, .. } => { sx += x; sy += y; cnt += 1.0 }
+            _ => {}
+        }
+    }
+    if cnt < 1.0 { return false }
+    std.f64.hypot(sx / cnt, sy / cnt) <= max_dist
+}
+
+/// Conservative 3+2 tilted AABB travel check against the largest supported 5-axis gantry (`DMU 200`: 2000×1500×1000mm),
+/// preventing `CNC-5X06` failures on oversized parts tilted steeply (`#867`).
+priv fn tp_fits_5x_travel(
+    dx: f64,
+    dy: f64,
+    dz_with_riser: f64,
+    a_deg: f64,
+    c_deg: f64,
+) -> bool {
+    if dx <= 400.0 && dy <= 400.0 && dz_with_riser <= 400.0 {
+        return true
+    }
+    let a = a_deg * DEG_TO_RAD
+    let c = c_deg * DEG_TO_RAD
+    let ca = a.cos().abs()
+    let sa = a.sin().abs()
+    let cc = c.cos().abs()
+    let sc = c.sin().abs()
+    // After C rotation: (rx, ry, rz)
+    let rx = cc * dx + sc * dy
+    let ry = sc * dx + cc * dy
+    // After A tilt about X: (tx, ty, tz)
+    let ty = ca * ry + sa * dz_with_riser
+    let tz = sa * ry + ca * dz_with_riser
+    rx <= 1980.0 && ty <= 1480.0 && tz <= 980.0
+}
+
 priv fn extend_open_axial_ends(
     src: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
     x_min_ext: f64,
@@ -3931,8 +3997,8 @@ pub fn synthesize_reverse_cam(
         } else {
             // Merge intermediate coaxial bore into front if larger depth reaches it
             if front_bore_opt is .Some(fb) {
-                if b.dia_mm <= fb.dia_mm + 2.0 {
-                    // Accessible from front
+                if b.dia_mm <= fb.dia_mm + 2.0 && b.z_front_mach >= fb.z_back_mach - 1.5 {
+                    // Accessible and contiguous from front (never bridge across a solid wall gap, `#870`).
                     front_bores.push(b.clone())
                     front_bore_opt = .Some(BoreSeg {
                         source_step: fb.source_step,
@@ -8439,7 +8505,9 @@ pub fn synthesize_reverse_cam(
         let min_side_concave_r: f64 = 999.0
         let vise_z = if is_cyl { vise_top_z_5axis } else { -stock_dz }
         let top_datum_z_5 = if !is_cyl && ax_allow > 0.1 { -ax_allow } else { 0.0 }
+        let z_part_lo_raw_5 = plan.stock.z_min_mm
         let op2_cavs_5: Vec<u64> = []
+        let op2_holes_5: Vec<u64> = []
         let h_clear_5 = std.f64.max(vise_z.abs() - top_datum_z_5.abs() - 0.5, 2.0)
         let z_mid_clear_5 = -(top_datum_z_5.abs() + 0.5 * h_clear_5)
         let z_part_hi_raw_5 = plan.stock.z_max_mm
@@ -8708,23 +8776,41 @@ pub fn synthesize_reverse_cam(
                 src.push("  tool bm_sf_5 { type: ball_end_mill, dia: ${fmt_num(sf_dia_5)}mm, flutes: 2, flute_len: ${fmt_num(sf_r_5)}mm, reach: ${fmt_num(sf_r_5 + 4.0)}mm, shank_dia: ${fmt_num(sf_dia_5)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_5 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sf_r_5 + 50.0)}mm, center_cutting: true }\n")
             }
         }
-        // Stage 3.5 (Wave 33b, `#837` §1): collect Op 1-accessible `plan.tilted_planes`
-        // (`1,038` uncut `mill_5axis` faces across `40/58` parts, zero overhang, `A in [5°, 88°]`).
+        // Stage 3.5 (Wave 33b/34a, `#837` §1, `#859` §1): collect Op 1 (`nz > +0.05`) AND Op 2
+        // flipped (`nz < -0.05`) `plan.tilted_planes` with rigid `em_tp_6` (`z_top in [1, 6]mm`).
         let tp_indices_5: Vec<u64> = []
+        let op2_tp_indices_5: Vec<u64> = []
         if !is_cyl && !plan.tilted_planes.is_empty() {
             for tpi in 0..plan.tilted_planes.len() {
                 let tp = plan.tilted_planes[tpi]
+                if tp.origin_mm.len() < 3u64 || tp.normal_mm.len() < 3u64 || tp.area_mm2 < 25.0 { continue }
+                if tp.outline_segments.len() < 3u64 || tp.z_top_mm < 0.5 { continue }
+                if tp.has_outer_overhang && tp.normal_mm[2u64] < -0.05 {
+                    let nx2 = tp.normal_mm[0u64]
+                    let ny2 = -tp.normal_mm[1u64]
+                    let nz2 = -tp.normal_mm[2u64]
+                    let a2_deg = std.f64.acos(clamp_f(nz2, -1.0, 1.0)) * (180.0 / std.f64.PI)
+                    let c2_deg = std.f64.atan2(nx2, -ny2) * (180.0 / std.f64.PI)
+                    if a2_deg >= 5.0 && a2_deg <= 88.0
+                        && tp_contour_near_origin(tp.outline_segments.view_of(), 20.0)
+                        && tp_fits_5x_travel(stock_dx, stock_dy, stock_dz_dt + 45.0, a2_deg, c2_deg)
+                        && op2_tp_indices_5.len() < 32u64
+                    {
+                        op2_tp_indices_5.push(tpi)
+                    }
+                    continue
+                }
                 if tp.has_outer_overhang { continue }
                 if tp.tilt_a_deg < 5.0 || tp.tilt_a_deg > 88.0 { continue }
-                if tp.normal_mm.len() < 3u64 || tp.normal_mm[2u64] < 0.05 { continue }
-                if tp.origin_mm.len() < 3u64 || tp.area_mm2 < 25.0 { continue }
-                if tp.outline_segments.len() < 3u64 || tp.z_top_mm < 0.5 { continue }
+                if tp.normal_mm[2u64] < 0.05 { continue }
+                if !tp_fits_5x_travel(stock_dx, stock_dy, stock_dz_dt + 45.0, tp.tilt_a_deg, tp.rotate_c_deg) { continue }
                 let oz_tp_chk = top_datum_z_5 - (z_part_hi_raw_5 - tp.origin_mm[2u64])
                 if oz_tp_chk < vise_z + 1.0 { continue }
-                tp_indices_5.push(tpi)
-                if tp_indices_5.len() >= 32u64 { break }
+                if tp_indices_5.len() < 32u64 {
+                    tp_indices_5.push(tpi)
+                }
             }
-            if !tp_indices_5.is_empty() {
+            if !tp_indices_5.is_empty() || !op2_tp_indices_5.is_empty() {
                 src.push("  tool em_tp_6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 12mm, reach: 16mm, shank_dia: 6mm, holder_dia: 16mm, holder_len: 40mm, gauge_len: 60mm, center_cutting: true }\n")
             }
         }
@@ -8737,6 +8823,12 @@ pub fn synthesize_reverse_cam(
         for k_tp in 0..tp_indices_5.len() {
             let tp_d = plan.tilted_planes[tp_indices_5[k_tp]]
             src.push(render_contour_from_segs("tp_${k_tp + 1}", tp_d.outline_segments.view_of()))
+            src.push("\n")
+        }
+        for k_tp2 in 0..op2_tp_indices_5.len() {
+            let tp2_d = plan.tilted_planes[op2_tp_indices_5[k_tp2]]
+            let segs_tp2 = negate_contour_segs_2d(tp2_d.outline_segments.view_of())
+            src.push(render_contour_from_segs("op2_tp_${k_tp2 + 1}", segs_tp2.view_of()))
             src.push("\n")
         }
         if !prof_tier_tool_5.is_empty() {
@@ -8961,9 +9053,14 @@ pub fn synthesize_reverse_cam(
         }
 
         // Stage 1: Axial bolt circles & top +Z holes using `apply bolt_circle`
+        // (Blind `-Z`-facing axial holes defer cleanly to flipped `Op 2`, `#859` §2!)
         for hi in 0..holes.len() {
             let h = holes[hi]
             if !h.is_axial { continue }
+            if !is_cyl && !h.is_through && h.approach_mach.z < -0.5 {
+                op2_holes_5.push(hi)
+                continue
+            }
             let (rpm, feed) = calc_drill_rpm_feed(mat, h.dia_mm)
             let peck = clamp_f(std.f64.min(h.dia_mm, 0.5 * h.depth_mm), 1.0, h.depth_mm)
             let max_ax_depth_5 = std.f64.max((top_datum_z_5 - vise_z) - 0.5, 1.5)
@@ -9167,7 +9264,9 @@ pub fn synthesize_reverse_cam(
                 // e.g. L-bracket base mounting slots!) to flipped `Op 2 - Underside` instead of cutting
                 // thin air at `-2mm` on top!
                 let cov_ax5 = axial_subpocket_covered_above(cavities.view_of(), ci, part_len, box_cx_off, box_cy_off, false, !outer_sil_contour_name.is_empty(), p_dx_ax, p_dy_ax)
-                if !cov_ax5 && c.z_top_raw_mm > 0.0 && c.z_top_raw_mm <= 0.35 * part_len && c.depth_mm <= 8.0 && part_len > 15.0 && (c.rect_w * c.rect_h) <= 0.35 * (p_dx_ax * p_dy_ax) {
+                let is_bot_cav_5 = (!cov_ax5 && c.z_top_raw_mm > 0.0 && c.z_top_raw_mm <= 0.35 * part_len && c.depth_mm <= 8.0 && part_len > 15.0 && (c.rect_w * c.rect_h) <= 0.35 * (p_dx_ax * p_dy_ax))
+                    || (!cov_ax5 && c.approach_dir_mach.z < -0.5 && c.z_top_raw_mm <= 0.55 * part_len && part_len > 10.0 && (c.rect_w * c.rect_h) <= 0.45 * (p_dx_ax * p_dy_ax))
+                if is_bot_cav_5 {
                     op2_cavs_5.push(ci)
                     continue
                 }
@@ -9611,7 +9710,9 @@ pub fn synthesize_reverse_cam(
             if h.is_axial { continue }
             let (rpm, feed) = calc_drill_rpm_feed(mat, h.dia_mm)
             let peck = clamp_f(std.f64.min(h.dia_mm, 0.5 * h.depth_mm), 1.0, h.depth_mm)
-            let z_h = clamp_f(0.5 * (h.z_start_mach + h.z_end_mach), vise_z + 6.0, -2.0)
+            let z_h_shift = if !is_cyl { top_datum_z_5 } else { 0.0 }
+            let z_h_max = if !is_cyl { top_datum_z_5 - 0.5 } else { -2.0 }
+            let z_h = clamp_f(0.5 * (h.z_start_mach + h.z_end_mach) + z_h_shift, vise_z + 6.0, z_h_max)
             let tilt_a = clamp_f(h.tilt_deg, 15.0, 90.0)
             let cnt = if h.repeat_count >= 1u32 { h.repeat_count } else { 1u32 }
             let pitch_deg = 360.0 / cnt.to_u64().to_f64()
@@ -10010,7 +10111,7 @@ pub fn synthesize_reverse_cam(
             }
         }
         let need_op2_stub_5 = (plan.has_bottom_features || dovetail_h_5 > 0.5) && dt_ok_op2_pre
-        if (!op2_cavs_5.is_empty() || need_op2_stub_5) && !is_cyl {
+        if (!op2_cavs_5.is_empty() || !op2_tp_indices_5.is_empty() || !op2_holes_5.is_empty() || need_op2_stub_5) && !is_cyl {
             let op2_vz = -stock_dz
             src.push("\nsetup \"Op 2 — Underside (Flipped)\" (axis: +Z) {\n")
             src.push("  workholding {\n")
@@ -10079,7 +10180,8 @@ pub fn synthesize_reverse_cam(
                 }
                 let (rpm2, feed2) = calc_mill_rpm_feed(mat, t2_dia, t2_fl, false)
                 let z_min_raw_2 = std.f64.max(c2.z_top_raw_mm - c2.depth_mm - ax_allow, 0.0)
-                if !op2_stub_cleared || z_min_raw_2 > 1.0 { continue }
+                let allow_recessed_2 = c2.approach_dir_mach.z < -0.5 && z_min_raw_2 <= 0.45 * part_len
+                if !op2_stub_cleared || (z_min_raw_2 > 1.0 && !allow_recessed_2) { continue }
                 let z_top_2 = if op2_stub_z_5 > 0.5 { -(op2_stub_z_5 + z_min_raw_2) } else { -z_min_raw_2 }
                 let d2_req = clamp_f(c2.depth_mm + 0.5, 1.5, std.f64.max(stock_dz * 0.45, 2.0))
                 let d2_lim = if op2_stub_cleared { t2_reach } else { std.f64.max(t2_reach - dovetail_h_5, 1.0) }
@@ -10088,10 +10190,11 @@ pub fn synthesize_reverse_cam(
                 if z_bot_2 >= z_top_2 - 0.5 { continue }
                 let eff_d2 = z_top_2 - z_bot_2
                 let sd2 = clamp_f(std.f64.min(t2_dia * 0.65, eff_d2), 0.5, eff_d2)
+                let bnd_op2_2 = c2.contour_name.clone()
                 src.push("\n  step \"Op 2 Underside Pocket Zone ${op2_ci + 1} (D${fmt_num(t2_dia)}mm)\" {\n")
                 src.push("    pocket {\n")
                 src.push("      tool:      ${c2.tool_name}\n")
-                src.push("      boundary:  ${c2.contour_name}\n")
+                src.push("      boundary:  ${bnd_op2_2}\n")
                 src.push("      z_top:     ${fmt_2(z_top_2)}mm\n")
                 src.push("      z_bottom:  ${fmt_2(z_bot_2)}mm\n")
                 src.push("      step_down: ${fmt_2(sd2)}mm\n")
@@ -10123,6 +10226,77 @@ pub fn synthesize_reverse_cam(
                     c2.source_step, "op2_underside_pocket", c2.tool_name.clone(), 1u32, c2.volume_mm3,
                     "Op 2 flipped G55 underside pocket Z=${fmt_2(z_top_2)}..${fmt_2(z_bot_2)}mm", c2.label.clone(),
                 )
+            }
+            if op2_stub_cleared && !op2_holes_5.is_empty() {
+                for op2_hi in op2_holes_5 {
+                    let h2 = holes[op2_hi]
+                    let (hrpm2, hfeed2) = calc_drill_rpm_feed(mat, h2.dia_mm)
+                    let z_lo_raw_h2 = std.f64.max((h2.z_top_raw_mm - h2.depth_mm) - z_part_lo_raw_5, 0.0)
+                    let z_top_h2 = if op2_stub_z_5 > 0.5 { -(op2_stub_z_5 + z_lo_raw_h2) } else { -z_lo_raw_h2 }
+                    let tip_pad_h2 = 0.35 * h2.dia_mm + 0.5
+                    let max_dh2 = (z_top_h2 - op2_vz) - tip_pad_h2
+                    if max_dh2 < 1.5 { continue }
+                    let safe_dh2 = clamp_f(h2.depth_mm, 1.5, std.f64.min(45.0, max_dh2))
+                    let peck_h2 = clamp_f(std.f64.min(h2.dia_mm, 0.5 * safe_dh2), 1.0, safe_dh2)
+                    let hx2 = clean_zero(h2.entry_mach.x - box_cx_off)
+                    let hy2 = clean_zero(-(h2.entry_mach.y - box_cy_off))
+                    src.push("\n  step \"Op 2 Bottom Blind Drill D${fmt_num(h2.dia_mm)}mm\" {\n")
+                    src.push("    drill {\n")
+                    src.push("      tool:    ${h2.tool_name}\n")
+                    src.push("      at:      [(${fmt_2(hx2)}mm, ${fmt_2(hy2)}mm)]\n")
+                    src.push("      z_top:   ${fmt_2(z_top_h2)}mm\n")
+                    src.push("      depth:   ${fmt_2(safe_dh2)}mm\n")
+                    src.push("      peck:    ${fmt_2(peck_h2)}mm\n")
+                    src.push("      speed:   ${fmt_int(hrpm2)} rpm\n")
+                    src.push("      feed:    ${fmt_int(hfeed2)} mm/min\n")
+                    src.push("      coolant: flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                    cum_vol = push_cam_step(
+                        mut cam_steps, cum_vol, total_vol_removed,
+                        h2.source_step, "op2_drill_bottom", h2.tool_name.clone(), 1u32, h2.volume_mm3,
+                        "Op 2 flipped G55 bottom drill Z=${fmt_2(z_top_h2)}mm", h2.label.clone(),
+                    )
+                }
+            }
+            if op2_stub_cleared && !op2_tp_indices_5.is_empty() {
+                let (tp2_rpm, tp2_feed) = calc_mill_rpm_feed(mat, 6.0, 4u32, false)
+                for k_tp2 in 0..op2_tp_indices_5.len() {
+                    let tp2 = plan.tilted_planes[op2_tp_indices_5[k_tp2]]
+                    let nx2 = tp2.normal_mm[0u64]
+                    let ny2 = -tp2.normal_mm[1u64]
+                    let nz2 = -tp2.normal_mm[2u64]
+                    let a2_deg = std.f64.acos(clamp_f(nz2, -1.0, 1.0)) * (180.0 / std.f64.PI)
+                    let c2_deg = std.f64.atan2(nx2, -ny2) * (180.0 / std.f64.PI)
+                    let ox_tp2 = clean_zero(tp2.origin_mm[0u64] - sil_cx_5)
+                    let oy_tp2 = clean_zero(-(tp2.origin_mm[1u64] - sil_cy_5))
+                    let oz_raw_rel2 = tp2.origin_mm[2u64] - z_part_lo_raw_5
+                    let oz_tp2 = clean_zero(-(if op2_stub_z_5 > 0.5 { op2_stub_z_5 + oz_raw_rel2 } else { oz_raw_rel2 }))
+                    if oz_tp2 < op2_vz + 1.0 { continue }
+                    let zt_tp2 = clamp_f(tp2.z_top_mm, 1.0, 2.0)
+                    let sd_tp2 = clamp_f(std.f64.min(2.0, zt_tp2), 0.5, zt_tp2)
+                    src.push("\n  step \"Op 2 Indexed 3+2 Tilted Plane ${k_tp2 + 1} (A${fmt_2(a2_deg)} C${fmt_2(c2_deg)})\" {\n")
+                    src.push("    work_plane \"TP2_${k_tp2 + 1}\" (tilt_a: ${fmt_5(a2_deg)}deg, rotate_c: ${fmt_5(c2_deg)}deg, origin: (${fmt_num(ox_tp2)}mm, ${fmt_num(oy_tp2)}mm, ${fmt_num(oz_tp2)}mm)) {\n")
+                    src.push("      pocket {\n")
+                    src.push("        tool:      em_tp_6\n")
+                    src.push("        boundary:  op2_tp_${k_tp2 + 1}\n")
+                    src.push("        z_top:     ${fmt_2(zt_tp2)}mm\n")
+                    src.push("        z_bottom:  0mm\n")
+                    src.push("        step_down: ${fmt_2(sd_tp2)}mm\n")
+                    src.push("        step_over: 55%\n")
+                    src.push("        entry:     ramp\n")
+                    src.push("        speed:     ${fmt_int(tp2_rpm)} rpm\n")
+                    src.push("        feed:      ${fmt_int(tp2_feed)} mm/min\n")
+                    src.push("        coolant:   flood\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                    cum_vol = push_cam_step(
+                        mut cam_steps, cum_vol, total_vol_removed,
+                        0u32, "op2_tilted_plane_3p2", "em_tp_6", 1u32, 0.0,
+                        "Op 2 A=${fmt_2(a2_deg)} C=${fmt_2(c2_deg)} flipped tilted plane", "Op 2 Indexed 3+2 tilted plane",
+                    )
+                }
             }
             src.push("}\n")
         }
