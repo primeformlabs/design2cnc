@@ -1282,6 +1282,10 @@ priv fn convex_hull_2d(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
 /// non-adjacent self-intersection) with their clean simple convex hull so pocket toolpaths
 /// never gouge impossible < tool-width necks — leaving all clean concave/sharp polygons untouched!
 priv fn sanitize_pocket_polygon(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
+    sanitize_pocket_polygon_tol(raw, 0.50)
+}
+
+priv fn sanitize_pocket_polygon_tol(raw: [(f64, f64)], min_edge_mm: f64) -> Vec<(f64, f64)> {
     let cur: Vec<(f64, f64)> = Vec.with_capacity(raw.len())
     for p in raw { cur.push(p) }
     let n = cur.len()
@@ -1310,7 +1314,6 @@ priv fn sanitize_pocket_polygon(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
     // Collapse sub-millimeter discretization micro-edges (< 0.50mm) on dense extracted
     // polygons (n >= 10) while preserving smooth R>=3mm rounded-rectangle corner arcs
     // (6-seg 90° R=3mm chord = 0.783mm!) intact.
-    let min_edge_mm = 0.50
     let changed = true
     while changed && cur.len() >= 10 {
         changed = false
@@ -1331,6 +1334,23 @@ priv fn sanitize_pocket_polygon(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
         }
     }
     cur
+}
+
+priv fn point_in_poly_2d(px: f64, py: f64, poly: [(f64, f64)]) -> bool {
+    let n = poly.len()
+    if n < 3u64 { return false }
+    let inside = false
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        if (a.1 > py) != (b.1 > py) {
+            let x_int = (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0
+            if px < x_int {
+                inside = !inside
+            }
+        }
+    }
+    inside
 }
 
 priv fn poly_signed_area_2d(pts: [(f64, f64)]) -> f64 {
@@ -5703,6 +5723,7 @@ pub fn synthesize_reverse_cam(
     // Build pure B-Rep 2.5D outer silhouette perimeter contour (`profile_outside`) for
     // non-cylindrical `mill_3axis` / `mill_5axis` parts (`len >= 5`, or rectangular `len >= 4` when radial stock allowance > 0.1).
     let outer_sil_contour_name = ""
+    let outer_sil_pts_2d: Vec<(f64, f64)> = []
     let outer_sil_tool_name = ""
     let outer_sil_tool_dia: f64 = 8.0
     let outer_sil_depth: f64 = 0.0
@@ -5735,7 +5756,7 @@ pub fn synthesize_reverse_cam(
             // into self-intersections!), sanitize defensively against any crossing/hairpin/micro-edge,
             // AND compute exact minimum concave corner radius so `profile_outside` never gouges concave corners!
             let n_sil = plan.outer_silhouette_xy.len()
-            let stride_sil = if n_sil > 256u64 { (n_sil + 255u64) / 256u64 } else { 1u64 }
+            let stride_sil = if n_sil > 512u64 { (n_sil + 511u64) / 512u64 } else { 1u64 }
             let raw_sil_pts: Vec<(f64, f64)> = []
             let si_p = 0u64
             while si_p < n_sil {
@@ -5747,7 +5768,7 @@ pub fn synthesize_reverse_cam(
                 }
                 si_p += stride_sil
             }
-            let raw_sanitized_sil = sanitize_pocket_polygon(raw_sil_pts.view_of())
+            let raw_sanitized_sil = sanitize_pocket_polygon_tol(raw_sil_pts.view_of(), 0.15)
             let sil_pts = bridge_narrow_slits_2d(raw_sanitized_sil.view_of(), 2.2)
             let sil_was_bridged = sil_pts.len() != raw_sanitized_sil.len()
             let sil_segs_has_arc = false
@@ -5762,7 +5783,7 @@ pub fn synthesize_reverse_cam(
                 let sd = "contour part_outer_sil {\n  polygon points: [\n"
                 for si_e in 0..emitted_sil {
                     if si_e > 0u64 { sd.push(",\n") }
-                    sd.push("    (${fmt_2(sil_pts[si_e].0)}mm, ${fmt_2(sil_pts[si_e].1)}mm)")
+                    sd.push("    (${fmt_num(sil_pts[si_e].0)}mm, ${fmt_num(sil_pts[si_e].1)}mm)")
                 }
                 sd.push("\n  ]\n}\n")
                 sd
@@ -5835,6 +5856,7 @@ pub fn synthesize_reverse_cam(
             }
             if emitted_sil >= 3u64 {
                 outer_sil_contour_name = "part_outer_sil"
+                for sp_cp in sil_pts { outer_sil_pts_2d.push((sp_cp.0, sp_cp.1)) }
                 contour_decls.push(sil_decl)
                 // For deep 3-axis parts where the fine concave finish cutter's flute length stops
                 // short of the full part height, rough the convex hull full-depth with a rigid D12/D16mm
@@ -10548,7 +10570,9 @@ pub fn synthesize_reverse_cam(
                     src.push("    }\n")
                 }
                 src.push("  }\n")
-            } else if h.repeat_count == 2u32 && std.f64.hypot(px, py) > 0.5 {
+            } else if h.repeat_count == 2u32 && std.f64.hypot(px, py) > 0.5
+                && (outer_sil_pts_2d.len() < 3u64 || point_in_poly_2d(px2_pair, py2_pair, outer_sil_pts_2d.view_of()))
+            {
                 let px2 = px2_pair
                 let py2 = py2_pair
                 src.push("\n  step \"Drill Pair 2x D${fmt_num(h.dia_mm)}mm\" {\n")
