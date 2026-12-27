@@ -5286,7 +5286,8 @@ pub fn synthesize_reverse_cam(
                 }
                 if x_lo_oe.is_finite() && x_hi_oe.is_finite() {
                     let z_half_oe = 0.5 * bb_w
-                    let z_mid_oe = clamp_f(0.5 * (c_z_min_loc + c_z_max_loc), jaw_face_z + jaw_margin + z_half_oe + 4.0, -(z_half_oe + 2.0))
+                    let z_front_margin_oe = if part_len < 20.0 && c_z_max_loc <= -0.2 { 0.25 } else { 2.0 }
+                    let z_mid_oe = clamp_f(0.5 * (c_z_min_loc + c_z_max_loc), jaw_face_z + jaw_margin + z_half_oe + 4.0, -(z_half_oe + z_front_margin_oe))
                     let z_front_oe = z_mid_oe - x_lo_oe
                     let z_back_oe = z_mid_oe - x_hi_oe
                     let floor_dia_oe = 2.0 * c_r_min_loc
@@ -5580,7 +5581,8 @@ pub fn synthesize_reverse_cam(
             if c.is_helical || c.contour_name.is_empty() || c.tool_name.is_empty() { continue }
             let z_half = 0.5 * c.rect_w
             let z_min_safe = jaw_face_z + jaw_margin + z_half + 4.0
-            let z_max_safe = -(z_half + 2.0)
+            let z_front_margin = if part_len < 20.0 && c.z_max_mach <= -0.2 { 0.25 } else { 2.0 }
+            let z_max_safe = -(z_half + z_front_margin)
             if z_min_safe > z_max_safe {
                 // Pocket spans more than the entire exposed part length between front face and chuck jaws.
                 continue
@@ -6631,7 +6633,8 @@ pub fn synthesize_reverse_cam(
             if c.is_helical || c.contour_name.is_empty() { continue }
             let z_half = 0.5 * c.rect_w
             let z_min_safe = jaw_face_z + jaw_margin + z_half + 4.0
-            let z_max_safe = -(z_half + 2.0)
+            let z_front_margin = if part_len < 20.0 && c.z_max_mach <= -0.2 { 0.25 } else { 2.0 }
+            let z_max_safe = -(z_half + z_front_margin)
             if z_min_safe > z_max_safe {
                 // Pocket spans more than the entire exposed part length between front face and chuck jaws.
                 continue
@@ -6994,7 +6997,8 @@ pub fn synthesize_reverse_cam(
 
             let z_half = 0.5 * c.rect_w
             let z_min_safe = jaw_face_z + jaw_margin + z_half + 4.0
-            let z_max_safe = -(z_half + 2.0)
+            let z_front_margin = if part_len < 20.0 && c.z_max_mach <= -0.2 { 0.25 } else { 2.0 }
+            let z_max_safe = -(z_half + z_front_margin)
             if z_min_safe > z_max_safe {
                 // Pocket spans more than the entire exposed part length between front face and chuck jaws.
                 continue
@@ -7171,16 +7175,21 @@ pub fn synthesize_reverse_cam(
                 }
                 let c_area_wrap = poly_signed_area_2d(c_poly_wrap.view_of()).abs()
                 let rad_d_wrap = 0.5 * (wrap_dia_emit - wrap_floor_d)
-                // Skip self-overlapping near-360° wrapped contours whose angular arc spans
+                // Skip self-overlapping near-360° wrapped contours whose rotated angular arc spans
                 // > 85% of the cylinder circumference (avoids wiping out the full OD ring).
+                let wp_wrap_segs = rotate_contour_segs_b90(c.contour_segs.view_of(), flip_z)
                 let wy_lo = std.f64.INFINITY
                 let wy_hi = -std.f64.INFINITY
-                for wp_pt in c_poly_wrap {
-                    if wp_pt.1 < wy_lo { wy_lo = wp_pt.1 }
-                    if wp_pt.1 > wy_hi { wy_hi = wp_pt.1 }
+                for s_ws in wp_wrap_segs {
+                    match s_ws {
+                        .Start { y, .. } => { if y < wy_lo { wy_lo = y }; if y > wy_hi { wy_hi = y } }
+                        .Line { y, .. } => { if y < wy_lo { wy_lo = y }; if y > wy_hi { wy_hi = y } }
+                        .Arc { y, .. } => { if y < wy_lo { wy_lo = y }; if y > wy_hi { wy_hi = y } }
+                        _ => {}
+                    }
                 }
                 let wrap_circ = std.f64.PI * wrap_dia_emit
-                if !c_poly_wrap.is_empty() && wrap_circ > 1.0 && (wy_hi - wy_lo) > 0.85 * wrap_circ {
+                if wy_lo.is_finite() && wy_hi.is_finite() && wrap_circ > 1.0 && (wy_hi - wy_lo) > 0.85 * wrap_circ {
                     continue
                 }
                 if rad_d_wrap > 6.0 && c.volume_mm3 > 0.0 && c_area_wrap > 1.0
