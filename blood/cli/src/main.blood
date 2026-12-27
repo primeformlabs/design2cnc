@@ -1155,6 +1155,318 @@ priv fn parse_vise_z_in_range(cnc: str, start: u64, end_pos: u64) -> Option<f64>
     .None
 }
 
+priv struct MissedCylBore {
+    pub origin_cnc: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub axis_cnc: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub radius: f64 = 0.0
+    pub s_min: f64 = 0.0
+    pub s_max: f64 = 0.0
+    pub face_ids: Vec<u32> = []
+    pub ang_bins: [bool; 36] = [false; 36]
+    pub ang_cov: u64 = 0u64
+}
+
+priv fn fmt_cb_fixed(v: f64, decimals: u32) -> str {
+    let cv = if v.abs() < 1e-6 { 0.0 } else { v }
+    let scale = if decimals == 2u32 { 100.0 } else { 1000.0 }
+    let scaled = (cv.abs() * scale + 0.5).floor().to_i64()
+    let sign = if cv < 0.0 && scaled > 0i64 { "-" } else { "" }
+    let iscale = scale.to_i64()
+    let whole = scaled / iscale
+    let frac = scaled % iscale
+    if frac == 0i64 {
+        return "${sign}${whole}"
+    }
+    if decimals == 2u32 {
+        let fstr = if frac < 10i64 { "0${frac}" } else { "${frac}" }
+        return "${sign}${whole}.${fstr}"
+    }
+    let fstr = if frac < 10i64 { "00${frac}" } else if frac < 100i64 { "0${frac}" } else { "${frac}" }
+    "${sign}${whole}.${fstr}"
+}
+
+priv fn cb_bore_axis_clear(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    radius: f64,
+    s_start: f64,
+    s_end: f64,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+) -> bool {
+    let r_blk = std.f64.max(0.20, radius - 0.18)
+    let r_blk_sq = r_blk * r_blk
+    for p in cpos {
+        let rel = p.sub_pt(origin)
+        let s = rel.dot(dir)
+        if s <= s_start + 0.15 || s >= s_end - 0.15 { continue }
+        let perp = rel.sub(dir.scale(s))
+        let dsq = perp.x * perp.x + perp.y * perp.y + perp.z * perp.z
+        if dsq < r_blk_sq {
+            return false
+        }
+    }
+    true
+}
+
+priv fn synthesize_missed_cyl_bores_dsl(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    need_face: [bool],
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    sdx: f64,
+    sdy: f64,
+    sdz: f64,
+    op1_vz: f64,
+    op2_vz: f64,
+    has_op2: bool,
+) -> (str, str, str, str, u64) {
+    let nf = snap.faces.len()
+    let n_pos = cpos.len()
+    let n_tri = mesh.triangles.len()
+    let bores: Vec<MissedCylBore> = []
+
+    for fr in mesh.face_triangle_ranges {
+        let fi_u = fr.face_id.idx
+        let fi = fi_u.to_u64()
+        if fi >= nf || fi >= need_face.len() || !need_face[fi] { continue }
+        let .Some(frec) = snap.get_face(fi) else { continue }
+        if frec.forward { continue }
+        let sid = frec.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let (cf, rad) = match snap.surfaces[sid] {
+            .Cylinder { frame: cff, radius: rr } => (cff, rr),
+            _ => { continue }
+        }
+        if rad < 0.25 || rad > 60.0 { continue }
+        // Transform cylinder frame from world -> stock-frame -> Op 1 CNC frame.
+        let od = cf.origin.sub_pt(frame.origin)
+        let o_cnc = d2cnc_brep_core.geom.Pt3.new(
+            od.dot(frame.x_dir) + sx,
+            od.dot(frame.y_dir) + sy,
+            od.dot(frame.z_dir) + sz,
+        )
+        let ax_raw = d2cnc_brep_core.geom.Vec3.new(
+            cf.z_dir.dot(frame.x_dir),
+            cf.z_dir.dot(frame.y_dir),
+            cf.z_dir.dot(frame.z_dir),
+        )
+        let ax_cnc = match ax_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        let u_raw = d2cnc_brep_core.geom.Vec3.new(
+            cf.x_dir.dot(frame.x_dir),
+            cf.x_dir.dot(frame.y_dir),
+            cf.x_dir.dot(frame.z_dir),
+        )
+        let u_ax = match u_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        }
+        let v_ax = ax_cnc.cross(u_ax)
+
+        // Find or create coaxial bore cluster.
+        let bidx: u64 = bores.len()
+        for bi in 0..bores.len() {
+            if (bores[bi].radius - rad).abs() > 0.15 { continue }
+            if bores[bi].axis_cnc.dot(ax_cnc).abs() < 0.98 { continue }
+            let rel = o_cnc.sub_pt(bores[bi].origin_cnc)
+            let d_perp = rel.sub(bores[bi].axis_cnc.scale(rel.dot(bores[bi].axis_cnc))).norm()
+            if d_perp <= 0.15 {
+                bidx = bi
+                break
+            }
+        }
+        if bidx == bores.len() {
+            bores.push(MissedCylBore {
+                origin_cnc: o_cnc,
+                axis_cnc: ax_cnc,
+                radius: rad,
+                s_min: std.f64.INFINITY,
+                s_max: std.f64.NEG_INFINITY,
+                face_ids: [],
+                ang_bins: [false; 36],
+                ang_cov: 0u64,
+            })
+        }
+        bores[bidx].face_ids.push(fi_u)
+        let b_orig = bores[bidx].origin_cnc
+        let b_ax = bores[bidx].axis_cnc
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        for k in 0..c0 {
+            let ti = s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let ids: [u64; 3] = [t.v0.to_u64(), t.v1.to_u64(), t.v2.to_u64()]
+            for vid in ids {
+                if vid >= n_pos { continue }
+                let rel = cpos[vid].sub_pt(b_orig)
+                let sv = rel.dot(b_ax)
+                if sv < bores[bidx].s_min { bores[bidx].s_min = sv }
+                if sv > bores[bidx].s_max { bores[bidx].s_max = sv }
+                let cu = rel.dot(u_ax)
+                let cv = rel.dot(v_ax)
+                if std.f64.hypot(cu, cv) > 0.25 * rad {
+                    let ad = std.f64.rem_euclid(std.f64.atan2(cv, cu) * (180.0 / std.f64.PI), 360.0)
+                    let ab = (ad / 10.0).floor().to_u64() % 36u64
+                    if !bores[bidx].ang_bins[ab] {
+                        bores[bidx].ang_bins[ab] = true
+                        bores[bidx].ang_cov += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    let tools_dsl = ""
+    let contours_dsl = ""
+    let op1_dsl = ""
+    let op2_dsl = ""
+    let emitted: u64 = 0u64
+
+    for bi in 0..bores.len() {
+        let br = bores[bi]
+        if br.ang_cov < 15u64 { continue }
+        let dep = br.s_max - br.s_min
+        if dep < 0.35 || !br.s_min.is_finite() { continue }
+        let dia = 2.0 * br.radius
+        let hx = 0.5 * sdx
+        let hy = 0.5 * sdy
+
+        // Compute stock exit distance along +axis and -axis.
+        let p_hi = br.origin_cnc.add_vec(br.axis_cnc.scale(br.s_max))
+        let p_lo = br.origin_cnc.add_vec(br.axis_cnc.scale(br.s_min))
+        let margin_hi = std.f64.max(
+            std.f64.max(p_hi.x.abs() - hx, p_hi.y.abs() - hy),
+            std.f64.max(p_hi.z, -sdz - p_hi.z),
+        )
+        let margin_lo = std.f64.max(
+            std.f64.max(p_lo.x.abs() - hx, p_lo.y.abs() - hy),
+            std.f64.max(p_lo.z, -sdz - p_lo.z),
+        )
+
+        // Pick open unobstructed approach direction (pointing OUTWARD from bore mouth!).
+        let app_dir = br.axis_cnc
+        let s_mouth = br.s_max
+        let s_bot = br.s_min
+        let far_d = std.f64.max(sdx, std.f64.max(sdy, sdz))
+        let clr_hi = cb_bore_axis_clear(br.origin_cnc, br.axis_cnc, br.radius, br.s_max, br.s_max + far_d, cpos)
+        let clr_lo = cb_bore_axis_clear(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_min, -br.s_min + far_d, cpos)
+        if !clr_hi && !clr_lo { continue }
+        if clr_hi && clr_lo {
+            if margin_lo > margin_hi {
+                app_dir = br.axis_cnc.neg()
+                s_mouth = br.s_min
+                s_bot = br.s_max
+            }
+        } else if clr_lo {
+            app_dir = br.axis_cnc.neg()
+            s_mouth = br.s_min
+            s_bot = br.s_max
+        }
+        // Also verify bore interior itself is empty (no solid island blocking inside!).
+        let interior_clr = if app_dir.dot(br.axis_cnc) > 0.0 {
+            cb_bore_axis_clear(br.origin_cnc, br.axis_cnc, br.radius, br.s_min + 0.15, br.s_max - 0.15, cpos)
+        } else {
+            cb_bore_axis_clear(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_max + 0.15, -br.s_min - 0.15, cpos)
+        }
+        if !interior_clr { continue }
+
+        let mouth_pt = br.origin_cnc.add_vec(br.axis_cnc.scale(s_mouth))
+        let bot_pt = br.origin_cnc.add_vec(br.axis_cnc.scale(s_bot))
+        // Check if drill cone tip (0.3004 * D) clears beyond s_bot without hitting solid.
+        let cone_h = 0.3004 * dia
+        let tip_clr = cb_bore_axis_clear(br.origin_cnc, app_dir.neg(), br.radius, -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot }), -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot }) + cone_h + 0.25, cpos)
+        let is_through = clr_hi && clr_lo && tip_clr
+        let is_pocket = dia >= 5.5
+        let t_dia = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
+        let d_tag = (t_dia * 100.0 + 0.5).floor().to_i64()
+        let t_name = if is_pocket { "em_cb_${d_tag}" } else { "dr_cb_${d_tag}" }
+        let fl = std.f64.max(dep + 4.0, t_dia * 2.0)
+        let rc = fl + 4.0
+        let gl = rc + 50.0
+        let hd = std.f64.max(t_dia + 2.0, 8.0)
+        let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
+        let extra = if is_pocket { ", flutes: 3, center_cutting: true" } else { "" }
+        let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
+
+        // Vertical Z bores (+Z or -Z): emit in Op 1 (+Z) and/or Op 2 flipped (-Z / deep through).
+        if app_dir.z.abs() > 0.95 {
+            let z_hi = std.f64.max(mouth_pt.z, bot_pt.z)
+            let z_lo = std.f64.min(mouth_pt.z, bot_pt.z)
+            let did_any = false
+            // Op 1 (+Z): safe only if top is accessible and bottom (or clamped partial for through-hole) clears vise.
+            let op1_floor = if is_pocket { op1_vz + 0.25 } else { op1_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
+            if app_dir.z > 0.95 && z_hi > op1_floor + 0.35 && (z_lo >= op1_floor || is_through) {
+                let z_top = z_hi + 0.05
+                let z_bot = std.f64.max(z_lo, op1_floor)
+                let d_cut = z_top - z_bot
+                if d_cut >= 0.35 {
+                    emitted += 1u64
+                    did_any = true
+                    if is_pocket {
+                        let cnm = "cb_c_${emitted}"
+                        contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                        op1_dsl.push("\n  step \"Compound Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, d_cut), 0.5, d_cut), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
+                    } else {
+                        let d_ref = if is_through && z_bot - cone_h >= op1_vz + 0.25 { "full_dia" } else { "tip" }
+                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
+                        op1_dsl.push("\n  step \"Compound Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n      depth:     ${fmt_cb_fixed(d_cut, 3u32)}mm\n      depth_ref: ${d_ref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
+                    }
+                }
+            }
+            // Op 2 flipped (flip_front_to_back: x2 = x1, y2 = -y1, z2 = -z1 - sdz).
+            let need_op2 = app_dir.z < -0.95 || (is_through && z_lo < op1_floor)
+            if has_op2 && need_op2 {
+                let z2_hi = -z_lo - sdz
+                let z2_lo = -z_hi - sdz
+                let op2_floor = if is_pocket { op2_vz + 0.25 } else { op2_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
+                if z2_hi > op2_floor + 0.35 && (z2_lo >= op2_floor || is_through) {
+                    let z2_top = z2_hi + 0.05
+                    let z2_bot = std.f64.max(z2_lo, op2_floor)
+                    let d2_cut = z2_top - z2_bot
+                    if d2_cut >= 0.35 {
+                        emitted += 1u64
+                        did_any = true
+                        let x2 = mouth_pt.x
+                        let y2 = -mouth_pt.y
+                        if is_pocket {
+                            let cnm = "cb_c2_${emitted}"
+                            contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                            op2_dsl.push("\n  step \"Compound Op2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(z2_top, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(z2_bot, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, d2_cut), 0.5, d2_cut), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
+                        } else {
+                            let d_ref = if is_through && z2_bot - cone_h >= op2_vz + 0.25 { "full_dia" } else { "tip" }
+                            let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
+                            op2_dsl.push("\n  step \"Compound Op2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(z2_top, 3u32)}mm\n      depth:     ${fmt_cb_fixed(d2_cut, 3u32)}mm\n      depth_ref: ${d_ref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
+                        }
+                    }
+                }
+            }
+            if did_any { tools_dsl.push(tool_line) }
+        } else {
+            emitted += 1u64
+            tools_dsl.push(tool_line)
+            let a_deg = std.f64.acos(std.f64.clamp(app_dir.z, -1.0, 1.0)) * (180.0 / std.f64.PI)
+            let c_deg = if std.f64.hypot(app_dir.x, app_dir.y) < 1e-8 { 0.0 } else { std.f64.rem_euclid(std.f64.atan2(app_dir.x, -app_dir.y) * (180.0 / std.f64.PI), 360.0) }
+            if is_pocket {
+                let cnm = "cb_c_${emitted}"
+                contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                op1_dsl.push("\n  step \"Compound 3+2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(dep, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, dep), 0.5, dep), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+            } else {
+                let d_ref = if is_through { "full_dia" } else { "tip" }
+                let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
+                op1_dsl.push("\n  step \"Compound 3+2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(dep + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+            }
+        }
+    }
+    (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted)
+}
+
 @derive(Default, Eq, Show, std.Json)
 priv struct CliCompoundCamJson {
     ok: bool = true
@@ -1175,6 +1487,7 @@ priv struct CompoundCamCliOpts {
     prefix: str
     pillar_a_only: bool
     pillar_b_only: bool
+    cyl_bores: bool
     allow_tilted: bool
     no_op2: bool
     cnc_only: bool
@@ -1463,6 +1776,25 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                     let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${op2_sf}}\n"
                     cnc_out.push(op2_blk)
                 }
+            }
+        }
+    }
+
+    if opts.cyl_bores {
+        let (cb_tools, cb_contours, cb_op1, cb_op2, cb_cnt) = synthesize_missed_cyl_bores_dsl(
+            snap, frame, need_face.view_of(), mesh, cpos.view_of(),
+            sx, sy, sz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2,
+        )
+        if cb_cnt > 0u64 {
+            cnc_out = splice_unique_tools_dsl(cnc_out, cb_tools)
+            if !cb_contours.is_empty() {
+                cnc_out = splice_before_first_setup(cnc_out, cb_contours)
+            }
+            if !cb_op1.is_empty() {
+                cnc_out = splice_before_first_setup_close(cnc_out, cb_op1)
+            }
+            if !cb_op2.is_empty() && has_op2 {
+                cnc_out = splice_before_last_brace(cnc_out, cb_op2)
             }
         }
     }
@@ -2481,6 +2813,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         let prefix = "cmp"
         let pillar_a_only = false
         let pillar_b_only = false
+        let cyl_bores = false
         let allow_tilted = false
         let no_op2 = false
         let cnc_only = false
@@ -2493,6 +2826,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 "--prefix" => { if ai + 1 >= args.len() { std.sys.Stdio.eprintln("error: --prefix requires tag"); return 2u8 }; prefix = args[ai + 1].clone(); ai += 2u64 }
                 "--pillar-a-only" => { pillar_a_only = true; ai += 1u64 }
                 "--pillar-b-only" => { pillar_b_only = true; ai += 1u64 }
+                "--cyl-bores" => { cyl_bores = true; ai += 1u64 }
                 "--allow-tilted" => { allow_tilted = true; ai += 1u64 }
                 "--no-op2" => { no_op2 = true; ai += 1u64 }
                 "--cnc-only" => { cnc_only = true; ai += 1u64 }
@@ -2524,6 +2858,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             prefix,
             pillar_a_only,
             pillar_b_only,
+            cyl_bores,
             allow_tilted,
             no_op2,
             cnc_only,
