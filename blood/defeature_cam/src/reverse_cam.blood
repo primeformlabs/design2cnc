@@ -2484,7 +2484,7 @@ priv fn build_rear_bore_profile_pts(
         let z1 = clamp_f(b.z_front_mach, z0 + 1.0, max_z_allowed)
         // Preserve diameter step-down from counterbore into inner bore (monotonically non-increasing dia as Z increases!)
         let eff_d = if pts.is_empty() {
-            d_hi
+            if (d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 { d_hi } else { d_lo }
         } else {
             std.f64.min(pts[pts.len() - 1].dia_mm, d_lo)
         }
@@ -2496,19 +2496,15 @@ priv fn build_rear_bore_profile_pts(
                 pts.push(ProfilePt { dia_mm: full_id_gear_tip_dia, z_mm: z0, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 pts.push(ProfilePt { dia_mm: full_id_gear_tip_dia, z_mm: z_gear_end, chamfer_mm: 0.0, fillet_mm: 0.0 })
             } else {
-                // Avoid exact zero-slope flat bore segment when capped at internal tooth tip ID
-                // (ClearNC boring_bar_clearance check requires slight entry draft on capped bores).
-                let entry_d = if max_dia_cap_mm > 4.0 && (eff_d - d_lo).abs() < 0.1 {
-                    eff_d + 0.5
-                } else {
-                    eff_d
-                }
+                // Avoid blind over-bore draft on capped bores (preserves exact tooth tip ID).
+                let entry_d = eff_d
                 pts.push(ProfilePt { dia_mm: entry_d, z_mm: z0, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                // If this bore segment itself tapers substantially, emit angled transition.
-                if (d_hi - d_lo) > 2.0 {
+                // Only emit an angled taper when diameter delta exceeds a minor step (> 2.5mm);
+                // otherwise hold the conservative inner diameter to avoid gouging cylindrical walls.
+                if (d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 {
                     pts.push(ProfilePt { dia_mm: d_lo, z_mm: z1, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 } else {
-                    pts.push(ProfilePt { dia_mm: eff_d, z_mm: z1, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                    pts.push(ProfilePt { dia_mm: std.f64.min(eff_d, d_lo), z_mm: z1, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 }
             }
         } else {
@@ -2528,7 +2524,7 @@ priv fn build_rear_bore_profile_pts(
             } else if z0 > prev_z + 0.4 {
                 pts.push(ProfilePt { dia_mm: prev_d, z_mm: z0, chamfer_mm: 0.0, fillet_mm: 0.0 })
             }
-            if (d_hi - d_lo) > 2.0 && z1 > z0 + 0.4 {
+            if (d_hi - d_lo) > 2.5 && z1 > z0 + 0.4 {
                 if b.is_flat_shelf {
                     let z_shelf = clamp_f(b.shelf_z_mach, z0, z1)
                     if b.shelf_dia_mm > eff_d + 2.0 && b.shelf_dia_mm < prev_d - 0.5 {
@@ -4470,6 +4466,27 @@ pub fn synthesize_reverse_cam(
         if lo_d < std.f64.INFINITY { rear_bore_min_dia = lo_d }
         rear_bore_max_dia = hi_d
         rear_bore_inner_z = in_z
+        // Cap rear_bore against any internal straight spur gear tip diameter overlapping its Z band
+        // so rear boring never wipes out internal gear teeth!
+        for c_ig in cavities {
+            if c_ig.is_internal_axial_gear && c_ig.internal_gear_tip_dia_mm > 4.0 {
+                if c_ig.axial_access_from_rear || c_ig.z_min_mach <= -part_len + 10.0 {
+                    if rear_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < rear_bore_tooth_cap_dia {
+                        rear_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
+                    }
+                }
+            }
+        }
+    }
+    let front_bore_tooth_cap_dia: f64 = 0.0
+    for c_ig in cavities {
+        if c_ig.is_internal_axial_gear && c_ig.internal_gear_tip_dia_mm > 4.0 {
+            if !c_ig.axial_access_from_rear || c_ig.z_max_mach >= -10.0 {
+                if front_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < front_bore_tooth_cap_dia {
+                    front_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
+                }
+            }
+        }
     }
 
     // Register cavity milling tools:
@@ -4908,11 +4925,19 @@ pub fn synthesize_reverse_cam(
         let (bb_w, bb_h, min_span) = if has_exact_segs {
             contour_segs_bounds(wp_segs.view_of())
         } else {
-            let z_sp = std.f64.max((c.z_max_mach - c.z_min_mach).abs(), 8.0)
-            let w_sp = std.f64.max(c.width_mm, 8.0)
-            let max_pw = if is_cyl { clamp_f(part_dia * 0.72, 8.0, 28.0) } else { clamp_f(std.f64.min(stock_dx, stock_dy) * 0.7, 8.0, 28.0) }
-            let rw = clamp_f(w_sp, 8.0, max_pw)
-            let rh = clamp_f(z_sp, 8.0, 28.0)
+            let raw_z_sp = (c.z_max_mach - c.z_min_mach).abs()
+            let raw_w_sp = c.width_mm
+            // Never fabricate an oversized 8x8mm fallback rectangle over narrow un-contoured slivers!
+            if is_cyl && flavor == "mill_turn" && (raw_z_sp < 2.2 || raw_w_sp < 2.2) {
+                cavities[ci].contour_name = ""
+                cavities[ci].contour_min_span = std.f64.min(raw_z_sp, raw_w_sp)
+                continue
+            }
+            let z_sp = std.f64.max(raw_z_sp, 2.2)
+            let w_sp = std.f64.max(raw_w_sp, 2.2)
+            let max_pw = if is_cyl { clamp_f(part_dia * 0.72, 2.2, 28.0) } else { clamp_f(std.f64.min(stock_dx, stock_dy) * 0.7, 2.2, 28.0) }
+            let rw = clamp_f(w_sp, 2.2, max_pw)
+            let rh = clamp_f(z_sp, 2.2, 28.0)
             (rw, rh, std.f64.min(rw, rh))
         }
         let c_min_cr = c.min_corner_r_mm
@@ -5002,14 +5027,44 @@ pub fn synthesize_reverse_cam(
             let c_name_ax = "cav_${ci + 1}_ax"
             let c_decl = "contour ${c_name_ax} {\n  polygon points: [\n"
             if c.is_internal_axial_gear && c.axial_xy_contour.len() >= 8u64 {
-                let n_ig = c.axial_xy_contour.len()
-                let stride_ig = if n_ig > 80u64 { (n_ig + 79u64) / 80u64 } else { 1u64 }
+                // Prune single-vertex outward flank spikes (< 0.045mm above long chord >= 0.8mm)
+                // so straight involute flanks never over-cut tooth metal while concave flanks & root
+                // fillets stay untouched (always gouge-free). Emit at 5-decimal precision!
+                let ig_pts_in = c.axial_xy_contour.view_of()
+                let n_in = ig_pts_in.len()
+                let area_ig = poly_signed_area_2d(ig_pts_in)
+                let wind_sign = if area_ig >= 0.0 { 1.0 } else { -1.0 }
+                let r_tip_chk = if c.internal_gear_tip_dia_mm > 4.0 { 0.5 * c.internal_gear_tip_dia_mm } else { 0.0 }
+                let ig_clean: Vec<(f64, f64)> = []
+                for ik in 0..n_in {
+                    if ik == 0u64 || ik + 1u64 == n_in {
+                        ig_clean.push(ig_pts_in[ik])
+                        continue
+                    }
+                    let pa = ig_pts_in[ik - 1u64]
+                    let pb = ig_pts_in[ik]
+                    let pc = ig_pts_in[ik + 1u64]
+                    let dx_ac = pc.0 - pa.0
+                    let dy_ac = pc.1 - pa.1
+                    let l_ac = std.f64.hypot(dx_ac, dy_ac)
+                    let r_pb = std.f64.hypot(pb.0, pb.1)
+                    if l_ac >= 0.8 && r_pb > r_tip_chk + 0.02 && pb.1.abs() > 0.2 {
+                        // For CCW (wind_sign > 0), right side of a->c is outward (into tooth metal).
+                        let out_d = wind_sign * ((pb.0 - pa.0) * dy_ac - (pb.1 - pa.1) * dx_ac) / l_ac
+                        if out_d > 0.001 && out_d < 0.045 {
+                            continue
+                        }
+                    }
+                    ig_clean.push(pb)
+                }
+                let n_ig = ig_clean.len()
+                let stride_ig = if n_ig > 160u64 { (n_ig + 159u64) / 160u64 } else { 1u64 }
                 let em_ig = 0u64
                 let ii_g = 0u64
                 while ii_g < n_ig {
-                    let p_ig = c.axial_xy_contour[ii_g]
+                    let p_ig = ig_clean[ii_g]
                     if em_ig > 0u64 { c_decl.push(",\n") }
-                    c_decl.push("    (${fmt_num(p_ig.0)}mm, ${fmt_num(p_ig.1)}mm)")
+                    c_decl.push("    (${fmt_5(p_ig.0)}mm, ${fmt_5(p_ig.1)}mm)")
                     em_ig += 1u64
                     ii_g += stride_ig
                 }
@@ -6451,11 +6506,16 @@ pub fn synthesize_reverse_cam(
             } else {
                 std.f64.min(fb.depth_mm, part_len - 4.0)
             }
-            let z_floor_fb = -std.f64.max(safe_fd, 4.0)
+            let z_floor_fb = -std.f64.max(safe_fd, 0.25)
+            let fb_cap_d = if front_bore_tooth_cap_dia > 4.0 && front_bore_tooth_cap_dia < fb.dia_mm {
+                front_bore_tooth_cap_dia
+            } else {
+                fb.dia_mm
+            }
             let fb_pts: Vec<ProfilePt> = []
             if front_bores.len() >= 2u64 {
                 let min_fb_d = std.f64.max(pilot_drill_dia + 2.0, 4.0)
-                let cur_d = fb.dia_mm
+                let cur_d = fb_cap_d
                 let cur_z: f64 = 0.0
                 fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 for fbi in 0..front_bores.len() {
@@ -6477,8 +6537,8 @@ pub fn synthesize_reverse_cam(
             }
             if fb_pts.len() < 2u64 {
                 fb_pts = [
-                    ProfilePt { dia_mm: fb.dia_mm, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
-                    ProfilePt { dia_mm: fb.dia_mm, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                    ProfilePt { dia_mm: fb_cap_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                    ProfilePt { dia_mm: fb_cap_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
                 ]
             }
             match_chamfers_to_profile(mut fb_pts, chamfers.view_of())
@@ -7078,13 +7138,7 @@ pub fn synthesize_reverse_cam(
             // (a) punch 1.0mm cleanly inside any coaxial enclosing front_bore wall, and
             // (b) add 0.4mm diameter (0.2mm radial) clearance when a pocket floor coincides with a
             //     turned groove or child pocket datum cylinder so booleans never fall back to MT6.
-            let adj_wrap_floor_d = if front_bore_opt is .Some(fb)
-                && z_mid <= fb.z_front_mach + 1.0
-                && z_mid >= fb.z_back_mach - 1.0
-                && raw_wrap_floor_d <= fb.dia_mm + 0.5
-            {
-                std.f64.min(raw_wrap_floor_d, fb.dia_mm - 1.0)
-            } else {
+            let adj_wrap_floor_d = {
                 let near_groove = false
                 for gr_chk in grooves {
                     let g_lo_c = gr_chk.z_start_mach - gr_chk.width_mm
@@ -7117,6 +7171,18 @@ pub fn synthesize_reverse_cam(
                 }
                 let c_area_wrap = poly_signed_area_2d(c_poly_wrap.view_of()).abs()
                 let rad_d_wrap = 0.5 * (wrap_dia_emit - wrap_floor_d)
+                // Skip self-overlapping near-360° wrapped contours whose angular arc spans
+                // > 85% of the cylinder circumference (avoids wiping out the full OD ring).
+                let wy_lo = std.f64.INFINITY
+                let wy_hi = -std.f64.INFINITY
+                for wp_pt in c_poly_wrap {
+                    if wp_pt.1 < wy_lo { wy_lo = wp_pt.1 }
+                    if wp_pt.1 > wy_hi { wy_hi = wp_pt.1 }
+                }
+                let wrap_circ = std.f64.PI * wrap_dia_emit
+                if !c_poly_wrap.is_empty() && wrap_circ > 1.0 && (wy_hi - wy_lo) > 0.85 * wrap_circ {
+                    continue
+                }
                 if rad_d_wrap > 6.0 && c.volume_mm3 > 0.0 && c_area_wrap > 1.0
                     && c.volume_mm3 > 1.05 * c_area_wrap * rad_d_wrap
                 {
@@ -7181,7 +7247,7 @@ pub fn synthesize_reverse_cam(
                     src.push("          feed:      ${fmt_int(feed)} mm/min\n")
                     src.push("          coolant:   flood\n")
                     src.push("        }\n")
-                    if c.has_chamfer && !ch_tool_name.is_empty() && c.parent_floor_r <= 0.0 && z_top_emit <= 0.0 {
+                    if c.has_chamfer && !ch_tool_name.is_empty() && !emit_cyl_wrap && c.parent_floor_r <= 0.0 && z_top_emit <= 0.0 {
                         src.push("        edge_break {\n")
                         src.push("          tool:    ${ch_tool_name}\n")
                         src.push("          contour: ${c.contour_name}\n")
@@ -7272,7 +7338,7 @@ pub fn synthesize_reverse_cam(
                     src.push("          coolant:   flood\n")
                     src.push("        }\n")
                 }
-                if c.has_chamfer && !ch_tool_name.is_empty() && c.parent_floor_r <= 0.0 && z_top_emit <= 0.0 {
+                if c.has_chamfer && !ch_tool_name.is_empty() && !emit_cyl_wrap && c.parent_floor_r <= 0.0 && z_top_emit <= 0.0 {
                     src.push("        edge_break {\n")
                     src.push("          tool:    ${ch_tool_name}\n")
                     src.push("          contour: ${c.contour_name}\n")
@@ -7308,7 +7374,7 @@ pub fn synthesize_reverse_cam(
                 src.push("        feed:      ${fmt_int(feed)} mm/min\n")
                 src.push("        coolant:   flood\n")
                 src.push("      }\n")
-                if c.has_chamfer && !ch_tool_name.is_empty() {
+                if c.has_chamfer && !ch_tool_name.is_empty() && !emit_cyl_wrap && c.parent_floor_r <= 0.0 && z_top_emit <= 0.0 {
                     src.push("      edge_break {\n")
                     src.push("        tool:    ${ch_tool_name}\n")
                     src.push("        contour: ${c.contour_name}\n")
@@ -8500,11 +8566,16 @@ pub fn synthesize_reverse_cam(
             } else {
                 std.f64.min(fb.depth_mm, part_len - 4.0)
             }
-            let z_floor_fb = -std.f64.max(safe_fd, 4.0)
+            let z_floor_fb = -std.f64.max(safe_fd, 0.25)
+            let fb_cap_d = if front_bore_tooth_cap_dia > 4.0 && front_bore_tooth_cap_dia < fb.dia_mm {
+                front_bore_tooth_cap_dia
+            } else {
+                fb.dia_mm
+            }
             let fb_pts: Vec<ProfilePt> = []
             if front_bores.len() >= 2u64 {
                 let min_fb_d = std.f64.max(pilot_drill_dia + 2.0, 4.0)
-                let cur_d = fb.dia_mm
+                let cur_d = fb_cap_d
                 let cur_z: f64 = 0.0
                 fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 for fbi in 0..front_bores.len() {
@@ -8526,8 +8597,8 @@ pub fn synthesize_reverse_cam(
             }
             if fb_pts.len() < 2u64 {
                 fb_pts = [
-                    ProfilePt { dia_mm: fb.dia_mm, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
-                    ProfilePt { dia_mm: fb.dia_mm, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                    ProfilePt { dia_mm: fb_cap_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                    ProfilePt { dia_mm: fb_cap_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
                 ]
             }
             match_chamfers_to_profile(mut fb_pts, chamfers.view_of())
