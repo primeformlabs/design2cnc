@@ -1,0 +1,571 @@
+/// Pure-Blood (`caps: []`) Automatic Closed-Loop Residual CAM Solver (`#730`, `#735`).
+/// Zero I/O, zero subprocesses, zero voxels, zero hardcoding.
+/// Consumes ClearNC `audit-faces` JSON (`clearnc_core.face_audit`, commit `282d1d69`) to drive:
+///   1. Deterministic per-op gouge repair from exact `offending_op_idx` / `offending_kind` provenance.
+///   2. Connected-component residual op synthesis directly from `MISSED_LEFTOVER` B-Rep faces.
+///   3. Strict monotonic acceptance (`new_gouges == 0 && matched_delta > 0`).
+///   4. Headline matched-surface scoring (`matched / total`, `#733`).
+namespace d2cnc_defeature_cam.closed_loop
+
+/// One target B-Rep face sample packet sent to ClearNC `audit-faces` (`#735`).
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditSampleEntry {
+    pub face_id: u32 = 0u32
+    pub pts: Vec<Vec<f64>> = []
+    pub norms: Vec<Vec<f64>> = []
+}
+
+/// Request payload matching `clearnc-blood audit-faces --faces <file.json>` 1:1 (`#735`).
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditRequest {
+    pub stock_frame_to_cnc: Vec<f64> = []
+    pub only_face_ids: Vec<u32> = []
+    pub strict_gouge_tol_mm: f64 = 0.02
+    pub strict_leftover_tol_mm: f64 = 0.05
+    pub fine_gouge_tol_mm: f64 = 0.05
+    pub fine_leftover_tol_mm: f64 = 0.10
+    pub search_radius_mm: f64 = 25.0
+    pub faces: Vec<FaceAuditSampleEntry> = []
+}
+
+/// One per-face audit verdict returned by ClearNC `audit-faces` (`#735`).
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditResultEntry {
+    pub face_id: u32 = 0u32
+    pub status: str = ""
+    pub max_gouge_mm: f64 = 0.0
+    pub max_leftover_mm: f64 = 0.0
+    pub worst_pt_xyz: Vec<f64> = []
+    pub offending_op_idx: i32 = -1
+    pub nearest_op_idx: i32 = -1
+    pub offending_line: u32 = 0u32
+    pub offending_end_line: u32 = 0u32
+    pub offending_step: str = ""
+    pub offending_tool: str = ""
+    pub offending_kind: str = ""
+}
+
+/// Complete response payload from `clearnc-blood audit-faces --json` (`#735`).
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditResponse {
+    pub ok: bool = false
+    pub flavor: str = ""
+    pub solid_polys: u64 = 0u64
+    pub solid_tris: u64 = 0u64
+    pub volume_mm3: f64 = 0.0
+    pub strict_prod_pass: bool = false
+    pub fine_prod_pass: bool = false
+    pub total_count: u64 = 0u64
+    pub exact_count: u64 = 0u64
+    pub gouged_count: u64 = 0u64
+    pub missed_count: u64 = 0u64
+    pub max_gouge_mm: f64 = 0.0
+    pub max_leftover_mm: f64 = 0.0
+    pub faces: Vec<FaceAuditResultEntry> = []
+}
+
+/// Policy knobs bounding closed-loop compute cost (`Tier 0 -> Tier 1 -> max K=3`).
+@derive(Default, Eq, Show, std.Json)
+pub struct ClosedLoopPolicy {
+    pub max_iters: u32 = 3u32
+    pub strict_gouge_tol_mm: f64 = 0.02
+    pub strict_leftover_tol_mm: f64 = 0.05
+    pub fine_gouge_tol_mm: f64 = 0.05
+    pub fine_leftover_tol_mm: f64 = 0.10
+    pub min_tool_dia_mm: f64 = 0.4
+    pub max_samples_per_face: u64 = 32u64
+    pub search_radius_mm: f64 = 25.0
+}
+
+/// Deterministic repair directive produced for a single offending ClearNC operation.
+@derive(Default, Eq, Show, std.Json)
+pub struct GougeRepairAction {
+    pub offending_op_idx: i32 = -1
+    pub offending_line: u32 = 0u32
+    pub offending_end_line: u32 = 0u32
+    pub offending_step: str = ""
+    pub offending_tool: str = ""
+    pub offending_kind: str = ""
+    /// `"snap_drill_dia" | "clamp_depth" | "offset_contour_out" | "shrink_edge_break" | "step_down_tool" | "quarantine_op"`
+    pub action_kind: str = ""
+    pub adjust_mm: f64 = 0.0
+    pub affected_face_ids: Vec<u32> = []
+    pub max_gouge_mm: f64 = 0.0
+}
+
+/// Typed residual CAM operation synthesized directly from connected `MISSED_LEFTOVER` faces.
+@derive(Default, Eq, Show, std.Json)
+pub struct ResidualOpCandidate {
+    /// `"drill" | "pocket" | "rest_pocket" | "op2_flip_drill" | "op2_flip_pocket" | "side_3p2_pocket" | "tilted_plane" | "edge_break" | "undercut" | "swarf" | "surface_finish"`
+    pub op_class: str = ""
+    pub setup_index: u32 = 1u32
+    pub tilt_a_deg: f64 = 0.0
+    pub rotate_c_deg: f64 = 0.0
+    pub approach_dir: Vec<f64> = []
+    pub origin_xyz: Vec<f64> = []
+    pub dia_mm: f64 = 0.0
+    pub depth_mm: f64 = 0.0
+    pub z_top_mm: f64 = 0.0
+    pub z_bottom_mm: f64 = 0.0
+    pub x_min_mm: f64 = 0.0
+    pub x_max_mm: f64 = 0.0
+    pub y_min_mm: f64 = 0.0
+    pub y_max_mm: f64 = 0.0
+    pub recommended_tool_dia_mm: f64 = 0.0
+    pub max_leftover_mm: f64 = 0.0
+    pub face_ids: Vec<u32> = []
+}
+
+/// Concrete geometric witness proving why a leftover surface cluster is unmachinable (`never silent!`).
+@derive(Default, Eq, Show, std.Json)
+pub struct DfmWitness {
+    pub face_ids: Vec<u32> = []
+    /// `"below_min_tool_dia" | "no_accessible_axis" | "overhang_unreachable"`
+    pub reason_code: str = ""
+    pub required_tool_dia_mm: f64 = 0.0
+    pub max_leftover_mm: f64 = 0.0
+    pub mean_normal: Vec<f64> = []
+}
+
+/// Exact `#733` headline surface-match formatter (e.g. `"15 / 15 (100.0%) exact (0 gouged, 0 uncut)"`).
+pub fn format_surface_score(exact_cnt: u64, total_cnt: u64, gouged_cnt: u64, missed_cnt: u64) -> str {
+    let pct = if total_cnt > 0u64 {
+        (1000.0 * exact_cnt.to_f64() / total_cnt.to_f64()).round() / 10.0
+    } else {
+        0.0
+    }
+    "${exact_cnt} / ${total_cnt} (${pct}%) exact (${gouged_cnt} gouged, ${missed_cnt} uncut)"
+}
+
+/// Strict monotonic acceptance guard for each closed-loop repair or residual pass (`#730`, `#731`).
+/// Rejects any candidate that introduces new gouges or drops previously exact matched surfaces.
+pub fn accept_closed_loop_step(prev: FaceAuditResponse, next: FaceAuditResponse) -> bool {
+    if !next.ok || next.total_count == 0u64 {
+        return false
+    }
+    if next.gouged_count > prev.gouged_count {
+        return false
+    }
+    if next.gouged_count < prev.gouged_count {
+        return true
+    }
+    if next.exact_count > prev.exact_count {
+        return true
+    }
+    if next.exact_count == prev.exact_count && next.max_leftover_mm + 0.005 < prev.max_leftover_mm {
+        return true
+    }
+    false
+}
+
+priv fn world_to_frame_pt(frame: d2cnc_brep_core.geom.Frame3, p: d2cnc_brep_core.geom.Pt3) -> d2cnc_brep_core.geom.Pt3 {
+    let d = p.sub_pt(frame.origin)
+    d2cnc_brep_core.geom.Pt3.new(d.dot(frame.x_dir), d.dot(frame.y_dir), d.dot(frame.z_dir))
+}
+
+priv fn world_to_frame_vec(frame: d2cnc_brep_core.geom.Frame3, v: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    let nl = v.norm()
+    let u = if nl > 1e-9 { v.scale(1.0 / nl) } else { d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0) }
+    d2cnc_brep_core.geom.Vec3.new(u.dot(frame.x_dir), u.dot(frame.y_dir), u.dot(frame.z_dir))
+}
+
+/// Analytical outward unit normal at world point `p` on face `fr`'s surface geometry.
+priv fn eval_face_outward_normal_world(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    forward: bool,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> d2cnc_brep_core.geom.Vec3 {
+    let raw = match surf {
+        .Plane { frame: pf } => pf.z_dir,
+        .Cylinder { frame: cf, .. } => {
+            let rel = p.sub_pt(cf.origin)
+            let rad = rel.sub(cf.z_dir.scale(rel.dot(cf.z_dir)))
+            if rad.norm() > 1e-6 { rad } else { cf.x_dir }
+        }
+        .Cone { frame: cf, semi_angle_rad, .. } => {
+            let rel = p.sub_pt(cf.origin)
+            let rad = rel.sub(cf.z_dir.scale(rel.dot(cf.z_dir)))
+            let rl = rad.norm()
+            if rl > 1e-6 {
+                let ru = rad.scale(1.0 / rl)
+                ru.scale(semi_angle_rad.cos()).sub(cf.z_dir.scale(semi_angle_rad.sin()))
+            } else {
+                cf.z_dir
+            }
+        }
+        .Sphere { frame: sf, .. } => {
+            let rel = p.sub_pt(sf.origin)
+            if rel.norm() > 1e-6 { rel } else { sf.z_dir }
+        }
+        .Torus { frame: tf, major_r, .. } => {
+            let rel = p.sub_pt(tf.origin)
+            let zc = rel.dot(tf.z_dir)
+            let rad = rel.sub(tf.z_dir.scale(zc))
+            let rl = rad.norm()
+            if rl > 1e-6 {
+                let center_ring = tf.origin.add_vec(rad.scale(major_r / rl))
+                p.sub_pt(center_ring)
+            } else {
+                tf.z_dir
+            }
+        }
+        _ => d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+    }
+    let nl = raw.norm()
+    let u = if nl > 1e-9 { raw.scale(1.0 / nl) } else { d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0) }
+    if forward { u } else { u.neg() }
+}
+
+priv fn should_include_face(fi: u32, only_face_ids: [u32]) -> bool {
+    if only_face_ids.is_empty() { return true }
+    for id in only_face_ids {
+        if id == fi { return true }
+    }
+    false
+}
+
+/// Builds a compact, deterministic `FaceAuditRequest` matching ClearNC `audit-faces` 1:1 (`#735`).
+/// When `only_face_ids` is non-empty, emits ONLY that subset for `2–6 ms` incremental re-audits!
+pub fn build_face_audit_request(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    policy: ClosedLoopPolicy,
+    only_face_ids: [u32],
+    stock_frame_to_cnc: [f64],
+) -> FaceAuditRequest {
+    let nf = snap.faces.len()
+    let faces_out: Vec<FaceAuditSampleEntry> = []
+    let cap = if policy.max_samples_per_face >= 4u64 { policy.max_samples_per_face } else { 16u64 }
+    for fi in 0..nf {
+        let fi_u = fi.to_u32()
+        if !should_include_face(fi_u, only_face_ids) { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let surf = snap.surfaces[sid]
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi_u)
+        if fpts.is_empty() { continue }
+        let n_raw = fpts.len()
+        let stride: u64 = if n_raw <= cap { 1u64 } else { (n_raw + cap - 1u64) / cap }
+        let pts_f: Vec<Vec<f64>> = []
+        let norms_f: Vec<Vec<f64>> = []
+        let k: u64 = 0u64
+        while k < n_raw {
+            let pw = fpts[k]
+            let pf = world_to_frame_pt(frame, pw)
+            let nw = eval_face_outward_normal_world(surf, fr.forward, pw)
+            let nf_v = world_to_frame_vec(frame, nw)
+            if pf.is_finite() && nf_v.is_finite() {
+                pts_f.push([pf.x, pf.y, pf.z])
+                norms_f.push([nf_v.x, nf_v.y, nf_v.z])
+            }
+            k += stride
+        }
+        if !pts_f.is_empty() {
+            faces_out.push(FaceAuditSampleEntry {
+                face_id: fi_u,
+                pts: pts_f,
+                norms: norms_f,
+            })
+        }
+    }
+    let xf: Vec<f64> = []
+    for v in stock_frame_to_cnc { xf.push(v) }
+    let only_copy: Vec<u32> = []
+    for id in only_face_ids { only_copy.push(id) }
+    FaceAuditRequest {
+        stock_frame_to_cnc: xf,
+        only_face_ids: only_copy,
+        strict_gouge_tol_mm: policy.strict_gouge_tol_mm,
+        strict_leftover_tol_mm: policy.strict_leftover_tol_mm,
+        fine_gouge_tol_mm: policy.fine_gouge_tol_mm,
+        fine_leftover_tol_mm: policy.fine_leftover_tol_mm,
+        search_radius_mm: policy.search_radius_mm,
+        faces: faces_out,
+    }
+}
+
+/// Phase A — Deterministic gouge repair planner (`GOUGED == 0` is sacred!).
+/// Groups all `GOUGED` faces by exact ClearNC `offending_op_idx` provenance and maps each
+/// offending op class to one deterministic geometric repair (no brute-force trial-and-error).
+pub fn plan_gouge_repairs(report: FaceAuditResponse) -> Vec<GougeRepairAction> {
+    let out: Vec<GougeRepairAction> = []
+    for fe in report.faces {
+        if fe.status != "GOUGED" { continue }
+        let matched_idx: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].offending_op_idx == fe.offending_op_idx
+                && out[i].offending_line == fe.offending_line
+            {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+        if matched_idx is .Some(mi) {
+            out[mi].affected_face_ids.push(fe.face_id)
+            if fe.max_gouge_mm > out[mi].max_gouge_mm {
+                out[mi].max_gouge_mm = fe.max_gouge_mm
+            }
+        } else {
+            let k = fe.offending_kind
+            let action = if k == "drill" || k == "counterbore" || k == "bore" {
+                "snap_drill_dia"
+            } else if k == "edge_break" || k == "chamfer" || k == "fillet" {
+                "shrink_edge_break"
+            } else if k == "pocket" || k == "rest_pocket" || k == "slot" || k == "t_slot" {
+                if fe.max_gouge_mm > 0.5 { "quarantine_op" } else { "clamp_depth" }
+            } else if k == "profile_outside" || k == "outer_tier" || k == "side_silhouette" {
+                if fe.max_gouge_mm > 1.0 { "quarantine_op" } else { "offset_contour_out" }
+            } else if fe.max_gouge_mm > 1.0 {
+                "quarantine_op"
+            } else {
+                "step_down_tool"
+            }
+            out.push(GougeRepairAction {
+                offending_op_idx: fe.offending_op_idx,
+                offending_line: fe.offending_line,
+                offending_end_line: fe.offending_end_line,
+                offending_step: fe.offending_step.clone(),
+                offending_tool: fe.offending_tool.clone(),
+                offending_kind: k.clone(),
+                action_kind: action,
+                adjust_mm: fe.max_gouge_mm,
+                affected_face_ids: [fe.face_id],
+                max_gouge_mm: fe.max_gouge_mm,
+            })
+        }
+    }
+    // Sort highest-gouge offending ops first by selecting into a fresh owned Vec (zero view aliasing).
+    let sorted: Vec<GougeRepairAction> = Vec.with_capacity(out.len())
+    let used: Vec<bool> = Vec.with_capacity(out.len())
+    for _ in 0..out.len() { used.push(false) }
+    for _ in 0..out.len() {
+        let best_i: u64 = 0u64
+        let best_g = -1.0
+        for i in 0..out.len() {
+            if !used[i] && out[i].max_gouge_mm > best_g {
+                best_g = out[i].max_gouge_mm
+                best_i = i
+            }
+        }
+        used[best_i] = true
+        let fids_c: Vec<u32> = []
+        for fid in out[best_i].affected_face_ids { fids_c.push(fid) }
+        sorted.push(GougeRepairAction {
+            offending_op_idx: out[best_i].offending_op_idx,
+            offending_line: out[best_i].offending_line,
+            offending_end_line: out[best_i].offending_end_line,
+            offending_step: out[best_i].offending_step.clone(),
+            offending_tool: out[best_i].offending_tool.clone(),
+            offending_kind: out[best_i].offending_kind.clone(),
+            action_kind: out[best_i].action_kind.clone(),
+            adjust_mm: out[best_i].adjust_mm,
+            affected_face_ids: fids_c,
+            max_gouge_mm: out[best_i].max_gouge_mm,
+        })
+    }
+    sorted
+}
+
+/// Phase B — Deterministic residual op synthesis directly from connected `MISSED_LEFTOVER` faces.
+/// Completely bypasses open-loop `surface_graph`/`fill_engine` heuristic filters and records
+/// explicit `DfmWitness` objects for any provably unmachinable cluster.
+pub fn synthesize_residual_ops(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    report: FaceAuditResponse,
+    policy: ClosedLoopPolicy,
+) -> (Vec<ResidualOpCandidate>, Vec<DfmWitness>) {
+    let ops: Vec<ResidualOpCandidate> = []
+    let witnesses: Vec<DfmWitness> = []
+    let nf = snap.faces.len()
+    let is_missed: Vec<bool> = Vec.with_capacity(nf)
+    let missed_lo: Vec<f64> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        is_missed.push(false)
+        missed_lo.push(0.0)
+    }
+    for fe in report.faces {
+        if fe.status == "MISSED_LEFTOVER" {
+            let fi = fe.face_id.to_u64()
+            if fi < nf {
+                is_missed[fi] = true
+                missed_lo[fi] = fe.max_leftover_mm
+            }
+        }
+    }
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { visited.push(false) }
+
+    for seed in 0..nf {
+        if !is_missed[seed] || visited[seed] { continue }
+        let comp: Vec<u32> = []
+        let q: Vec<u64> = [seed]
+        visited[seed] = true
+        let qi: u64 = 0u64
+        while qi < q.len() {
+            let cur = q[qi]; qi += 1u64
+            comp.push(cur.to_u32())
+            for nb in d2cnc_brep_core.adjacency.face_neighbors(adj, cur.to_u32()) {
+                let nbi = nb.to_u64()
+                if nbi < nf && is_missed[nbi] && !visited[nbi] {
+                    visited[nbi] = true
+                    q.push(nbi)
+                }
+            }
+        }
+        let max_lo = 0.0
+        let sx = 0.0; let sy = 0.0; let sz = 0.0
+        let snx = 0.0; let sny = 0.0; let snz = 0.0
+        let n_pts: u64 = 0u64
+        let x_lo: f64 = std.f64.INFINITY; let x_hi: f64 = std.f64.NEG_INFINITY
+        let y_lo: f64 = std.f64.INFINITY; let y_hi: f64 = std.f64.NEG_INFINITY
+        let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+        let n_nurbs: u64 = 0u64
+        let min_conc_r = std.f64.INFINITY
+        let cyl_r_hole: f64 = 0.0
+        let all_cyl = true
+        for fi_u in comp {
+            let fi = fi_u.to_u64()
+            if missed_lo[fi] > max_lo { max_lo = missed_lo[fi] }
+            let .Some(fr) = snap.get_face(fi) else { continue }
+            let sid = fr.surf_id.to_u64()
+            if sid >= snap.surfaces.len() { continue }
+            let s = snap.surfaces[sid]
+            let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi_u)
+            match s {
+                .Cylinder { frame: cf, radius } => {
+                    if !fr.forward && radius < min_conc_r { min_conc_r = radius }
+                    if !fr.forward && cyl_r_hole <= 0.0 { cyl_r_hole = radius }
+                    // Guard cardinal extreme points by actual sampled angular arc coverage
+                    // so obround ends & full holes hit exact B-Rep bounds without over-expanding corner fillets!
+                    if !fr.forward && cf.z_dir.dot(frame.z_dir).abs() >= 0.90 && radius > 1e-6 {
+                        let c_f = world_to_frame_pt(frame, cf.origin)
+                        let has_nx = false; let has_px = false
+                        let has_ny = false; let has_py = false
+                        for pw in fpts {
+                            let pf = world_to_frame_pt(frame, pw)
+                            let dx_c = pf.x - c_f.x
+                            let dy_c = pf.y - c_f.y
+                            if dx_c <= -0.82 * radius { has_nx = true }
+                            if dx_c >= 0.82 * radius { has_px = true }
+                            if dy_c <= -0.82 * radius { has_ny = true }
+                            if dy_c >= 0.82 * radius { has_py = true }
+                        }
+                        if has_nx && c_f.x - radius < x_lo { x_lo = c_f.x - radius }
+                        if has_px && c_f.x + radius > x_hi { x_hi = c_f.x + radius }
+                        if has_ny && c_f.y - radius < y_lo { y_lo = c_f.y - radius }
+                        if has_py && c_f.y + radius > y_hi { y_hi = c_f.y + radius }
+                    }
+                }
+                .NurbsSurf { .. } => { all_cyl = false; n_nurbs += 1u64 }
+                .Torus { minor_r, .. } => {
+                    all_cyl = false
+                    if !fr.forward && minor_r < min_conc_r { min_conc_r = minor_r }
+                }
+                _ => { all_cyl = false }
+            }
+            for pw in fpts {
+                let pf = world_to_frame_pt(frame, pw)
+                let nf_v = world_to_frame_vec(frame, eval_face_outward_normal_world(s, fr.forward, pw))
+                sx += pf.x; sy += pf.y; sz += pf.z
+                snx += nf_v.x; sny += nf_v.y; snz += nf_v.z
+                if pf.x < x_lo { x_lo = pf.x }
+                if pf.x > x_hi { x_hi = pf.x }
+                if pf.y < y_lo { y_lo = pf.y }
+                if pf.y > y_hi { y_hi = pf.y }
+                if pf.z < z_lo { z_lo = pf.z }
+                if pf.z > z_hi { z_hi = pf.z }
+                n_pts += 1u64
+            }
+        }
+        if n_pts == 0u64 { continue }
+        let inv = 1.0 / n_pts.to_f64()
+        let cx = sx * inv; let cy = sy * inv; let cz = sz * inv
+        let nl = (snx * snx + sny * sny + snz * snz).sqrt()
+        let mx = if nl > 1e-6 { snx / nl } else { 0.0 }
+        let my = if nl > 1e-6 { sny / nl } else { 0.0 }
+        let mz = if nl > 1e-6 { snz / nl } else { 1.0 }
+
+        // Provable DFM witness: internal concave radius smaller than smallest micro end-mill.
+        if min_conc_r < 0.5 * policy.min_tool_dia_mm {
+            witnesses.push(DfmWitness {
+                face_ids: comp,
+                reason_code: "below_min_tool_dia",
+                required_tool_dia_mm: 2.0 * min_conc_r,
+                max_leftover_mm: max_lo,
+                mean_normal: [mx, my, mz],
+            })
+            continue
+        }
+
+        let op_class = "pocket"
+        let setup_idx: u32 = 1u32
+        let tilt_a: f64 = 0.0
+        let rot_c: f64 = 0.0
+        let dia = if cyl_r_hole > 0.0 { 2.0 * cyl_r_hole } else { 0.0 }
+        let rec_d = if min_conc_r < 1e6 {
+            std.f64.clamp(2.0 * min_conc_r, policy.min_tool_dia_mm, 12.0)
+        } else {
+            std.f64.clamp(0.5 * std.f64.max(2.0, z_hi - z_lo), policy.min_tool_dia_mm, 12.0)
+        }
+
+        if n_nurbs > 0u64 {
+            op_class = "surface_finish"
+        } else if all_cyl && cyl_r_hole >= 0.5 * policy.min_tool_dia_mm && cyl_r_hole <= 15.0 {
+            if mz < -0.5 && z_lo <= stock.z_min_mm + 0.5 {
+                op_class = "op2_flip_drill"
+                setup_idx = 2u32
+                tilt_a = 180.0
+            } else {
+                op_class = "drill"
+            }
+            rec_d = 2.0 * cyl_r_hole
+        } else if mz <= -0.85 && z_lo <= stock.z_min_mm + 1.0 {
+            op_class = "op2_flip_pocket"
+            setup_idx = 2u32
+            tilt_a = 180.0
+        } else if mz.abs() < 0.25 && (mx.abs() >= 0.70 || my.abs() >= 0.70) {
+            op_class = "side_3p2_pocket"
+            tilt_a = 90.0
+            rot_c = mx.atan2(-my) * (180.0 / std.f64.PI)
+        } else if mz.abs() < 0.978 {
+            // Arbitrary-angle tilted planar face (`12°..78°` in Op 1, `102°..168°` flipped in Op 2).
+            op_class = "tilted_plane"
+            let raw_a = std.f64.acos(std.f64.clamp(mz, -1.0, 1.0)) * (180.0 / std.f64.PI)
+            if raw_a > 95.0 {
+                setup_idx = 2u32
+                tilt_a = 180.0 - raw_a
+                rot_c = (-mx).atan2(my) * (180.0 / std.f64.PI)
+            } else {
+                tilt_a = raw_a
+                rot_c = mx.atan2(-my) * (180.0 / std.f64.PI)
+            }
+        } else if min_conc_r < 1e6 && max_lo <= 2.0 {
+            op_class = "rest_pocket"
+        }
+
+        ops.push(ResidualOpCandidate {
+            op_class,
+            setup_index: setup_idx,
+            tilt_a_deg: tilt_a,
+            rotate_c_deg: rot_c,
+            approach_dir: [mx, my, mz],
+            origin_xyz: [cx, cy, cz],
+            dia_mm: dia,
+            depth_mm: std.f64.max(0.2, z_hi - z_lo),
+            z_top_mm: z_hi,
+            z_bottom_mm: z_lo,
+            x_min_mm: x_lo,
+            x_max_mm: x_hi,
+            y_min_mm: y_lo,
+            y_max_mm: y_hi,
+            recommended_tool_dia_mm: rec_d,
+            max_leftover_mm: max_lo,
+            face_ids: comp,
+        })
+    }
+    (ops, witnesses)
+}

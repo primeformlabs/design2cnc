@@ -446,6 +446,310 @@ priv fn run_compile(opts: CompileOpts) -> (u8, str) {
     (if ok { 0u8 } else { 1u8 }, "${resp_json}\n")
 }
 
+priv fn build_stock_to_cnc_4x4(stock: d2cnc_defeature_cam.surface_graph.StockEnvelope, ax_allow_mm: f64) -> Vec<f64> {
+    if stock.kind == "cylinder" {
+        let z_top_c = stock.z_max_mm + ax_allow_mm
+        return [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, -z_top_c,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+    let dx = if stock.dims_mm.len() >= 1u64 { stock.dims_mm[0u64] } else { 0.0 }
+    let dy = if stock.dims_mm.len() >= 2u64 { stock.dims_mm[1u64] } else { 0.0 }
+    let cx = 0.5 * dx
+    let cy = 0.5 * dy
+    let z_top = stock.z_max_mm + ax_allow_mm
+    [
+        1.0, 0.0, 0.0, -cx,
+        0.0, 1.0, 0.0, -cy,
+        0.0, 0.0, 1.0, -z_top,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn project_point_and_normal_to_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    fi_u: u32,
+    pw: d2cnc_brep_core.geom.Pt3,
+    fallback_n: d2cnc_brep_core.geom.Vec3,
+) -> (d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3) {
+    let .Some(fr) = snap.get_face(fi_u.to_u64()) else { return (pw, fallback_n) }
+    let sid = fr.surf_id.to_u64()
+    if sid >= snap.surfaces.len() { return (pw, fallback_n) }
+    let surf = snap.surfaces[sid]
+    let sign = if fr.forward { 1.0 } else { -1.0 }
+    match surf {
+        .Plane { frame: pf } => {
+            let d = pw.sub_pt(pf.origin).dot(pf.z_dir)
+            let pe = pw.sub_vec(pf.z_dir.scale(d))
+            (pe, pf.z_dir.scale(sign))
+        }
+        .Cylinder { frame: cf, radius } => {
+            let rel = pw.sub_pt(cf.origin)
+            let zc = rel.dot(cf.z_dir)
+            let rad = rel.sub(cf.z_dir.scale(zc))
+            let rl = rad.norm()
+            if rl > 1e-6 && radius > 1e-6 {
+                let ru = rad.scale(1.0 / rl)
+                let pe = cf.origin.add_vec(cf.z_dir.scale(zc)).add_vec(ru.scale(radius))
+                (pe, ru.scale(sign))
+            } else {
+                (pw, fallback_n)
+            }
+        }
+        .Cone { frame: cf, semi_angle_rad, ref_radius } => {
+            let rel = pw.sub_pt(cf.origin)
+            let zc = rel.dot(cf.z_dir)
+            let rad = rel.sub(cf.z_dir.scale(zc))
+            let rl = rad.norm()
+            if rl > 1e-6 {
+                let ru = rad.scale(1.0 / rl)
+                let sa = semi_angle_rad.sin()
+                let ca = semi_angle_rad.cos()
+                let s_proj = (rl - ref_radius) * sa + zc * ca
+                let r_ex = ref_radius + s_proj * sa
+                let z_ex = s_proj * ca
+                if r_ex >= 0.0 {
+                    let pe = cf.origin.add_vec(cf.z_dir.scale(z_ex)).add_vec(ru.scale(r_ex))
+                    let nw = ru.scale(ca).sub(cf.z_dir.scale(sa))
+                    let nl = nw.norm()
+                    let nu = if nl > 1e-9 { nw.scale(sign / nl) } else { fallback_n }
+                    (pe, nu)
+                } else {
+                    (pw, fallback_n)
+                }
+            } else {
+                (pw, fallback_n)
+            }
+        }
+        .Sphere { frame: sf, radius } => {
+            let rel = pw.sub_pt(sf.origin)
+            let rl = rel.norm()
+            if rl > 1e-6 && radius > 1e-6 {
+                let ru = rel.scale(1.0 / rl)
+                (sf.origin.add_vec(ru.scale(radius)), ru.scale(sign))
+            } else {
+                (pw, fallback_n)
+            }
+        }
+        .Torus { frame: tf, major_r, minor_r } => {
+            let rel = pw.sub_pt(tf.origin)
+            let zc = rel.dot(tf.z_dir)
+            let rad = rel.sub(tf.z_dir.scale(zc))
+            let rl = rad.norm()
+            if rl > 1e-6 && minor_r > 1e-6 {
+                let ring_pt = tf.origin.add_vec(rad.scale(major_r / rl))
+                let d = pw.sub_pt(ring_pt)
+                let dl = d.norm()
+                if dl > 1e-6 {
+                    let nu = d.scale(1.0 / dl)
+                    (ring_pt.add_vec(nu.scale(minor_r)), nu.scale(sign))
+                } else {
+                    (pw, fallback_n)
+                }
+            } else {
+                (pw, fallback_n)
+            }
+        }
+        _ => (pw, fallback_n),
+    }
+}
+
+priv fn build_mesh_audit_request(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    frame: d2cnc_brep_core.geom.Frame3,
+    policy: d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy,
+    only_face_ids: [u32],
+    stock_frame_to_cnc: [f64],
+) -> d2cnc_defeature_cam.closed_loop.FaceAuditRequest {
+    let faces_out: Vec<d2cnc_defeature_cam.closed_loop.FaceAuditSampleEntry> = []
+    let cap: u64 = if policy.max_samples_per_face >= 6u64 { policy.max_samples_per_face } else { 24u64 }
+    let n_pos = mesh.positions.len()
+    let n_tri = mesh.triangles.len()
+    for fr in mesh.face_triangle_ranges {
+        let fi_u = fr.face_id.idx
+        if !only_face_ids.is_empty() {
+            let hit = false
+            for id in only_face_ids { if id == fi_u { hit = true; break } }
+            if !hit { continue }
+        }
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        if c0 == 0u64 { continue }
+        let stride: u64 = if c0 <= cap { 1u64 } else { (c0 + cap - 1u64) / cap }
+        let pts_f: Vec<Vec<f64>> = []
+        let norms_f: Vec<Vec<f64>> = []
+        let k: u64 = 0u64
+        while k < c0 {
+            let ti = s0 + k
+            if ti < n_tri {
+                let t = mesh.triangles[ti]
+                let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+                if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+                    let p0 = mesh.positions[i0]
+                    let p1 = mesh.positions[i1]
+                    let p2 = mesh.positions[i2]
+                    let pw = d2cnc_brep_core.geom.Pt3.new(
+                        (p0.x + p1.x + p2.x) / 3.0,
+                        (p0.y + p1.y + p2.y) / 3.0,
+                        (p0.z + p1.z + p2.z) / 3.0,
+                    )
+                    let e1 = p1.sub_pt(p0)
+                    let e2 = p2.sub_pt(p0)
+                    let nw = e1.cross(e2)
+                    let nlen = nw.norm()
+                    if nlen > 1e-10 {
+                        let tri_n = nw.scale(1.0 / nlen)
+                        let (pe, nu) = project_point_and_normal_to_face(snap, fi_u, pw, tri_n)
+                        if pe.is_finite() && nu.is_finite() {
+                            let rel = pe.sub_pt(frame.origin)
+                            pts_f.push([rel.dot(frame.x_dir), rel.dot(frame.y_dir), rel.dot(frame.z_dir)])
+                            norms_f.push([nu.dot(frame.x_dir), nu.dot(frame.y_dir), nu.dot(frame.z_dir)])
+                        }
+                    }
+                }
+            }
+            k += stride
+        }
+        if !pts_f.is_empty() {
+            faces_out.push(d2cnc_defeature_cam.closed_loop.FaceAuditSampleEntry {
+                face_id: fi_u,
+                pts: pts_f,
+                norms: norms_f,
+            })
+        }
+    }
+    let xf: Vec<f64> = []
+    for v in stock_frame_to_cnc { xf.push(v) }
+    let only_copy: Vec<u32> = []
+    for id in only_face_ids { only_copy.push(id) }
+    d2cnc_defeature_cam.closed_loop.FaceAuditRequest {
+        stock_frame_to_cnc: xf,
+        only_face_ids: only_copy,
+        strict_gouge_tol_mm: policy.strict_gouge_tol_mm,
+        strict_leftover_tol_mm: policy.strict_leftover_tol_mm,
+        fine_gouge_tol_mm: policy.fine_gouge_tol_mm,
+        fine_leftover_tol_mm: policy.fine_leftover_tol_mm,
+        search_radius_mm: policy.search_radius_mm,
+        faces: faces_out,
+    }
+}
+
+priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    if placed.is_empty() {
+        return err_out(1u8, "STEP file contains no solid bodies")
+    }
+    let body = placed[0]
+    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+        body.brep,
+        0.0,
+        0.0,
+        mut fuel,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
+    let xf = build_stock_to_cnc_4x4(plan.stock, ax_allow_mm)
+    let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
+    let req = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+        .Ok(bb) => {
+            let tol = d2cnc_tess_core.mesh.MeshTolerance {
+                linear_deflection_mm: 0.08,
+                angular_deflection_rad: 0.35,
+                relative: false,
+            }
+            match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
+                .Ok(tp) => {
+                    match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel) {
+                        .Ok(cert) => build_mesh_audit_request(body.brep.snap, cert.mesh, frame, pol, only_face_ids, xf.view_of()),
+                        .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
+                    }
+                }
+                .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
+            }
+        }
+        .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
+    }
+    (0u8, "${std.json.encode(req)}\n")
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct ClosedLoopPlanOutput {
+    pub score: str = ""
+    pub total_count: u64 = 0u64
+    pub exact_count: u64 = 0u64
+    pub gouged_count: u64 = 0u64
+    pub missed_count: u64 = 0u64
+    pub strict_prod_pass: bool = false
+    pub repairs: Vec<d2cnc_defeature_cam.closed_loop.GougeRepairAction> = []
+    pub residuals: Vec<d2cnc_defeature_cam.closed_loop.ResidualOpCandidate> = []
+    pub dfm_witnesses: Vec<d2cnc_defeature_cam.closed_loop.DfmWitness> = []
+}
+
+priv fn run_closed_loop_plan(step_src: str, audit_json: str) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    if placed.is_empty() {
+        return err_out(1u8, "STEP file contains no solid bodies")
+    }
+    let dec_res: Result<d2cnc_defeature_cam.closed_loop.FaceAuditResponse, str> = try {
+        let r: d2cnc_defeature_cam.closed_loop.FaceAuditResponse = std.json.decode(audit_json)?
+        .Ok(move r)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid audit JSON payload for closed-loop-plan"),
+    }
+    let report = match dec_res {
+        .Ok(r) => move r,
+        .Err(msg) => { return err_out(2u8, msg) },
+    }
+    let body = placed[0]
+    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+        body.brep,
+        0.0,
+        0.0,
+        mut fuel,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let snap = body.brep.snap
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
+    let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
+    let repairs = d2cnc_defeature_cam.closed_loop.plan_gouge_repairs(report)
+    let (residuals, witnesses) = d2cnc_defeature_cam.closed_loop.synthesize_residual_ops(snap, adj, frame, plan.stock, report, pol)
+    let score = d2cnc_defeature_cam.closed_loop.format_surface_score(
+        report.exact_count,
+        report.total_count,
+        report.gouged_count,
+        report.missed_count,
+    )
+    let out = ClosedLoopPlanOutput {
+        score,
+        total_count: report.total_count,
+        exact_count: report.exact_count,
+        gouged_count: report.gouged_count,
+        missed_count: report.missed_count,
+        strict_prod_pass: report.strict_prod_pass,
+        repairs,
+        residuals,
+        dfm_witnesses: witnesses,
+    }
+    (0u8, "${std.json.encode(out)}\n")
+}
+
 priv fn run_defeature_plan(step_src: str, radial_allow_mm: f64, axial_allow_mm: f64) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
@@ -828,6 +1132,34 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             }
             run_defeature_plan(src, rad_allow, ax_allow)
         }
+        "audit-request" => {
+            if args.len() < 2 {
+                return err_out(2u8, "audit-request requires <file.step> [--axial-allowance <mm>]")
+            }
+            let ax_allow = 2.0
+            let i: u64 = 2
+            while i < args.len() {
+                match args[i] {
+                    "--axial-allowance" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--axial-allowance requires a numeric value")
+                        }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                            return err_out(2u8, "invalid --axial-allowance value")
+                        }
+                        ax_allow = v
+                        i += 2
+                    }
+                    other => {
+                        return err_out(2u8, "unknown flag '${other}'")
+                    }
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for audit-request")
+            }
+            run_audit_request(src, [], ax_allow)
+        }
         "defeature-cam" => {
             if args.len() < 2 {
                 return err_out(2u8, "defeature-cam requires <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]")
@@ -1164,10 +1496,39 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         let _: i32 = try { std.sys.Stdio.write_out(msg)?; 0 } catch { std.sys.IoError { .. } => 1 }
         return 0u8
     }
+    if args.len() >= 4 && args[0] == "closed-loop-plan" && args[2] == "--audit" {
+        let step_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[1])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        let audit_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[3])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        match (step_res, audit_res) {
+            (.Ok(ss), .Ok(aj)) => {
+                let (code, text) = run_closed_loop_plan(ss, aj)
+                let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                return code
+            }
+            (.Err(msg), _) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            }
+            (_, .Err(msg)) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            }
+        }
+    }
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" {
+        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "audit-request" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 let raw = std.sys.Fs.read(path)?

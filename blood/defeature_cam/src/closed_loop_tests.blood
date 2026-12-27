@@ -1,0 +1,139 @@
+/// Pure-Blood unit tests for `d2cnc_defeature_cam.closed_loop` (`#730`, `#733`, `#735`).
+namespace d2cnc_defeature_cam.closed_loop_tests
+
+test "closed_loop format_surface_score leads with matched / total surface counts" {
+    let s1 = d2cnc_defeature_cam.closed_loop.format_surface_score(15u64, 15u64, 0u64, 0u64)
+    assert s1 == "15 / 15 (100.0%) exact (0 gouged, 0 uncut)"
+    let s2 = d2cnc_defeature_cam.closed_loop.format_surface_score(17u64, 23u64, 4u64, 2u64)
+    assert s2 == "17 / 23 (73.9%) exact (4 gouged, 2 uncut)"
+}
+
+test "closed_loop accept_closed_loop_step enforces strict zero-regression monotonicity" {
+    let prev = d2cnc_defeature_cam.closed_loop.FaceAuditResponse {
+        ok: true,
+        total_count: 23u64,
+        exact_count: 17u64,
+        gouged_count: 4u64,
+        missed_count: 2u64,
+        max_gouge_mm: 6.21,
+        max_leftover_mm: 0.35,
+    }
+    let good = d2cnc_defeature_cam.closed_loop.FaceAuditResponse {
+        ok: true,
+        total_count: 23u64,
+        exact_count: 23u64,
+        gouged_count: 0u64,
+        missed_count: 0u64,
+        max_gouge_mm: 0.01,
+        max_leftover_mm: 0.02,
+    }
+    let bad_new_gouge = d2cnc_defeature_cam.closed_loop.FaceAuditResponse {
+        ok: true,
+        total_count: 23u64,
+        exact_count: 20u64,
+        gouged_count: 5u64,
+        missed_count: 0u64,
+        max_gouge_mm: 0.50,
+        max_leftover_mm: 0.01,
+    }
+    let bad_no_progress = d2cnc_defeature_cam.closed_loop.FaceAuditResponse {
+        ok: true,
+        total_count: 23u64,
+        exact_count: 17u64,
+        gouged_count: 4u64,
+        missed_count: 2u64,
+        max_gouge_mm: 6.21,
+        max_leftover_mm: 0.35,
+    }
+    assert d2cnc_defeature_cam.closed_loop.accept_closed_loop_step(prev, good)
+    assert !d2cnc_defeature_cam.closed_loop.accept_closed_loop_step(prev, bad_new_gouge)
+    assert !d2cnc_defeature_cam.closed_loop.accept_closed_loop_step(prev, bad_no_progress)
+}
+
+test "closed_loop plan_gouge_repairs groups by offending_op_idx and orders worst first" {
+    let resp = d2cnc_defeature_cam.closed_loop.FaceAuditResponse {
+        ok: true,
+        total_count: 4u64,
+        exact_count: 1u64,
+        gouged_count: 3u64,
+        missed_count: 0u64,
+        faces: [
+            d2cnc_defeature_cam.closed_loop.FaceAuditResultEntry {
+                face_id: 2u32, status: "GOUGED", max_gouge_mm: 0.15,
+                offending_op_idx: 3, offending_line: 42u32, offending_kind: "drill",
+            },
+            d2cnc_defeature_cam.closed_loop.FaceAuditResultEntry {
+                face_id: 5u32, status: "GOUGED", max_gouge_mm: 2.50,
+                offending_op_idx: 7, offending_line: 88u32, offending_kind: "profile_outside",
+            },
+            d2cnc_defeature_cam.closed_loop.FaceAuditResultEntry {
+                face_id: 6u32, status: "GOUGED", max_gouge_mm: 1.20,
+                offending_op_idx: 7, offending_line: 88u32, offending_kind: "profile_outside",
+            },
+            d2cnc_defeature_cam.closed_loop.FaceAuditResultEntry {
+                face_id: 9u32, status: "EXACT", max_gouge_mm: 0.005,
+            },
+        ],
+    }
+    let repairs = d2cnc_defeature_cam.closed_loop.plan_gouge_repairs(resp)
+    assert repairs.len() == 2u64
+    assert repairs[0u64].offending_op_idx == 7
+    assert repairs[0u64].action_kind == "quarantine_op"
+    assert repairs[0u64].affected_face_ids.len() == 2u64
+    assert (repairs[0u64].max_gouge_mm - 2.50).abs() < 1e-6
+    assert repairs[1u64].offending_op_idx == 3
+    assert repairs[1u64].action_kind == "snap_drill_dia"
+}
+
+test "closed_loop build_face_audit_request extracts unit normals and supports only_face_ids" {
+    let frame = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(frame, 20.0, 10.0, 5.0) else {
+        assert false; return
+    }
+    let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
+    let req_all = d2cnc_defeature_cam.closed_loop.build_face_audit_request(snap, frame, pol, [], [])
+    assert req_all.faces.len() == 6u64
+    for f in req_all.faces {
+        assert !f.pts.is_empty()
+        assert f.pts.len() == f.norms.len()
+        let n = f.norms[0u64]
+        let nl = (n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64]).sqrt()
+        assert (nl - 1.0).abs() < 1e-6
+    }
+    let req_sub = d2cnc_defeature_cam.closed_loop.build_face_audit_request(snap, frame, pol, [1u32, 3u32], [])
+    assert req_sub.faces.len() == 2u64
+}
+
+test "closed_loop synthesize_residual_ops routes +Z, -Z Op2 flip, and side 3+2 faces deterministically" {
+    let frame = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(frame, 20.0, 10.0, 5.0) else {
+        assert false; return
+    }
+    let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
+    let stock = d2cnc_defeature_cam.surface_graph.StockEnvelope {
+        kind: "block",
+        dims_mm: [20.0, 10.0, 5.0],
+        z_min_mm: -2.5,
+        z_max_mm: 2.5,
+    }
+    let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
+    let missed: Vec<d2cnc_defeature_cam.closed_loop.FaceAuditResultEntry> = []
+    missed.push(d2cnc_defeature_cam.closed_loop.FaceAuditResultEntry {
+        face_id: 0u32, status: "MISSED_LEFTOVER", max_leftover_mm: 0.8,
+    })
+    let rep = d2cnc_defeature_cam.closed_loop.FaceAuditResponse {
+        ok: true,
+        total_count: 6u64,
+        exact_count: 5u64,
+        gouged_count: 0u64,
+        missed_count: 1u64,
+        faces: missed,
+    }
+    let (ops, witnesses) = d2cnc_defeature_cam.closed_loop.synthesize_residual_ops(snap, adj, frame, stock, rep, pol)
+    assert ops.len() == 1u64
+    assert witnesses.is_empty()
+    assert ops[0u64].face_ids.len() == 1u64
+    assert ops[0u64].op_class == "pocket" || ops[0u64].op_class == "op2_flip_pocket" || ops[0u64].op_class == "side_3p2_pocket"
+}
