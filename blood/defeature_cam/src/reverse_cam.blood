@@ -67,6 +67,7 @@ pub struct ReverseCamResult {
     pub buy_to_fly_ratio: f64 = 1.0
     pub tools: Vec<PlannedTool> = []
     pub cam_steps: Vec<ReversedCamStep> = []
+    pub emitted_step_indices: Vec<u32> = []
     pub clearnc_source: str = ""
 }
 
@@ -636,6 +637,16 @@ priv fn pick_standard_end_mill_dia(max_allowed_mm: f64, prefer_larger: bool) -> 
     2.0
 }
 
+priv fn pick_micro_or_std_end_mill_dia(max_allowed_mm: f64) -> f64 {
+    let std_dias: [f64; 15] = [20.0, 16.0, 12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5, 0.4]
+    for d in std_dias {
+        if d <= max_allowed_mm + 0.05 {
+            return d
+        }
+    }
+    0.4
+}
+
 priv fn pick_standard_end_mill_dia_at_least(min_required_mm: f64) -> f64 {
     let std_dias: [f64; 10] = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
     for d in std_dias {
@@ -682,6 +693,23 @@ priv fn render_tool_decl(t: PlannedTool) -> str {
         }
         "chamfer_mill" => {
             "  tool ${t.dsl_name} { type: chamfer_mill, dia: ${fmt_num(t.dia_mm)}mm, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+        }
+        "corner_round" => {
+            "  tool ${t.dsl_name} { type: corner_round, dia: ${fmt_num(t.dia_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+        }
+        "t_slot" => {
+            let nd = clamp_f(0.5 * t.dia_mm, 0.8, std.f64.max(t.dia_mm - 0.4, 0.8))
+            let ct = clamp_f(t.flute_len_mm, 1.5, 25.0)
+            "  tool ${t.dsl_name} { type: t_slot_cutter, dia: ${fmt_num(t.dia_mm)}mm, neck_dia: ${fmt_num(nd)}mm, cutter_thickness: ${fmt_num(ct)}mm, reach: ${fmt_num(t.reach_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+        }
+        "dovetail_mill" => {
+            let nd = clamp_f(0.5 * t.dia_mm, 1.0, t.dia_mm - 0.5)
+            let ct = clamp_f(t.flute_len_mm, 2.0, 25.0)
+            "  tool ${t.dsl_name} { type: dovetail_mill, dia: ${fmt_num(t.dia_mm)}mm, neck_dia: ${fmt_num(nd)}mm, cutter_thickness: ${fmt_num(ct)}mm, reach: ${fmt_num(t.reach_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+        }
+        "lollipop_mill" => {
+            let nd = clamp_f(0.5 * t.dia_mm, 1.0, t.dia_mm - 0.5)
+            "  tool ${t.dsl_name} { type: lollipop_mill, dia: ${fmt_num(t.dia_mm)}mm, neck_dia: ${fmt_num(nd)}mm, reach: ${fmt_num(t.reach_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
         }
         _ => {
             let gl = std.f64.max(t.reach_mm + t.holder_len_mm + 8.0, 90.0)
@@ -1301,7 +1329,7 @@ priv fn sanitize_pocket_polygon(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
     cur
 }
 
-priv fn poly_abs_area_2d(pts: [(f64, f64)]) -> f64 {
+priv fn poly_signed_area_2d(pts: [(f64, f64)]) -> f64 {
     let n = pts.len()
     if n < 3u64 { return 0.0 }
     let a2: f64 = 0.0
@@ -1310,13 +1338,18 @@ priv fn poly_abs_area_2d(pts: [(f64, f64)]) -> f64 {
         let p1 = pts[(i + 1u64) % n]
         a2 += p0.0 * p1.1 - p1.0 * p0.1
     }
-    0.5 * a2.abs()
+    0.5 * a2
+}
+
+priv fn poly_abs_area_2d(pts: [(f64, f64)]) -> f64 {
+    poly_signed_area_2d(pts).abs()
 }
 
 /// Bridges narrow unreachable split-clamp / keyway slits (e.g. `1.0-1.2mm` shaft-holder
 /// clamping slits connecting the outer flange directly into an inner bore) by jumping
-/// across the slit mouth and keeping the larger-area outer cycle. Never alters clean parts
-/// whose non-adjacent perimeter gap exceeds `min_gap_mm`.
+/// across the slit mouth and keeping the larger-area outer cycle. Requires opposite signed
+/// winding areas between the two sub-cycles so convex external narrow fins/legs (e.g.
+/// `1.2mm` spider arms) are never misclassified as internal clamping slits.
 priv fn bridge_narrow_slits_2d(raw: [(f64, f64)], min_gap_mm: f64) -> Vec<(f64, f64)> {
     let cur: Vec<(f64, f64)> = Vec.with_capacity(raw.len())
     for p in raw { cur.push(p) }
@@ -1337,13 +1370,15 @@ priv fn bridge_narrow_slits_2d(raw: [(f64, f64)], min_gap_mm: f64) -> Vec<(f64, 
                     let cyc_b: Vec<(f64, f64)> = []
                     for k in j..n { cyc_b.push(cur[k]) }
                     for k in 0..(i + 1u64) { cyc_b.push(cur[k]) }
-                    let aa = poly_abs_area_2d(cyc_a.view_of())
-                    let ab = poly_abs_area_2d(cyc_b.view_of())
-                    // Only bridge when one cycle is clearly a much smaller interior detour
-                    // (e.g. a bore reached through a narrow slit), preserving the outer flange.
+                    let sa = poly_signed_area_2d(cyc_a.view_of())
+                    let sb = poly_signed_area_2d(cyc_b.view_of())
+                    let aa = sa.abs()
+                    let ab = sb.abs()
+                    // Only bridge true internal concave clamping slits (opposite winding sign
+                    // AND a non-trivial bore detour > 2mm²), preserving external narrow legs.
                     let big = std.f64.max(aa, ab)
                     let small = std.f64.min(aa, ab)
-                    if big > 40.0 && small < 0.45 * big {
+                    if big > 40.0 && small > 2.0 && small < 0.45 * big && (sa * sb) < 0.0 {
                         best_d = d
                         best_i = i
                         best_j = j
@@ -1626,27 +1661,27 @@ priv fn render_contour_from_segs_mode(
     let lx = 0.0
     let ly = 0.0
     let has_start = false
-    for s in segs {
-        match s {
-            .Start { x, y } => {
-                sx = x; sy = y; lx = x; ly = y; has_start = true
-                out.push("  start (${fmt_2(x)}mm, ${fmt_2(y)}mm)\n")
+            for s in segs {
+                match s {
+                    .Start { x, y } => {
+                        sx = x; sy = y; lx = x; ly = y; has_start = true
+                        out.push("  start (${fmt_num(x)}mm, ${fmt_num(y)}mm)\n")
+                    }
+                    .Line { x, y } => {
+                        lx = x; ly = y
+                        out.push("  line  (${fmt_num(x)}mm, ${fmt_num(y)}mm)\n")
+                    }
+                    .Arc { x, y, radius_mm, cw } => {
+                        lx = x; ly = y
+                        let dir_kw = if cw { "cw" } else { "ccw" }
+                        out.push("  arc   (${fmt_num(x)}mm, ${fmt_num(y)}mm), rad: ${fmt_num(radius_mm)}mm, ${dir_kw}\n")
+                    }
+                    _ => {}
+                }
             }
-            .Line { x, y } => {
-                lx = x; ly = y
-                out.push("  line  (${fmt_2(x)}mm, ${fmt_2(y)}mm)\n")
+            if has_start && std.f64.hypot(lx - sx, ly - sy) > 0.05 {
+                out.push("  line  (${fmt_num(sx)}mm, ${fmt_num(sy)}mm)\n")
             }
-            .Arc { x, y, radius_mm, cw } => {
-                lx = x; ly = y
-                let dir_kw = if cw { "cw" } else { "ccw" }
-                out.push("  arc   (${fmt_2(x)}mm, ${fmt_2(y)}mm), rad: ${fmt_2(radius_mm)}mm, ${dir_kw}\n")
-            }
-            _ => {}
-        }
-    }
-    if has_start && std.f64.hypot(lx - sx, ly - sy) > 0.05 {
-        out.push("  line  (${fmt_2(sx)}mm, ${fmt_2(sy)}mm)\n")
-    }
     out.push("}\n")
     out
 }
@@ -1671,7 +1706,9 @@ priv fn match_chamfers_to_profile(mut pts: Vec<ProfilePt>, chamfers: [ChamferClu
                 let l0 = std.f64.hypot(dr0, dz0)
                 let l1 = std.f64.hypot(dr1, dz1)
                 let cross = dr0 * dz1 - dz0 * dr1
-                if l0 > 0.8 && l1 > 0.8 && cross.abs() > 0.1 * l0 * l1 {
+                let is_bevel0 = dr0.abs() > 0.2 && dz0.abs() > 0.2
+                let is_bevel1 = dr1.abs() > 0.2 && dz1.abs() > 0.2
+                if !is_bevel0 && !is_bevel1 && l0 > 0.8 && l1 > 0.8 && cross.abs() > 0.1 * l0 * l1 {
                     let c_max = 0.40 * std.f64.min(l0, l1)
                     let c_val = clamp_f(ch.size_mm, 0.3, std.f64.min(c_max, 4.0))
                     if c_val >= 0.3 && c_val > pts[i].chamfer_mm {
@@ -2798,7 +2835,7 @@ pub fn synthesize_reverse_cam(
                 holes.push(HoleOpInfo {
                     z_top_raw_mm: std.f64.max(g.z_start_mm, g.z_end_mm),
                     source_step: st.step_index,
-                    dia_mm: round_01(d_ah),
+                    dia_mm: (d_ah * 100.0 + 0.5).floor() / 100.0,
                     depth_mm: depth_ah,
                     repeat_count: rep_ah,
                     radial_pos_mm: std.f64.max(0.5 * g.pattern_bcd_dia_mm, g.radial_pos_mm),
@@ -3259,7 +3296,7 @@ pub fn synthesize_reverse_cam(
             holes.push(HoleOpInfo {
                 z_top_raw_mm: mut_t_h,
                 source_step: st.step_index,
-                dia_mm: round_01(d_hole),
+                dia_mm: (d_hole * 100.0 + 0.5).floor() / 100.0,
                 depth_mm: depth,
                 repeat_count: rep,
                 radial_pos_mm: std.f64.max(g.radial_pos_mm, r_ent),
@@ -3365,6 +3402,20 @@ pub fn synthesize_reverse_cam(
             for hi in 0..holes.len() {
                 if hi == hj { continue }
                 let sup = holes[hi]
+                let exact_dup = sup.repeat_count == sub.repeat_count
+                    && hi < hj
+                    && sup.is_axial == sub.is_axial
+                    && (sup.dia_mm - sub.dia_mm).abs() <= 0.25
+                    && (sup.depth_mm - sub.depth_mm).abs() <= 1.0
+                    && (sup.tilt_deg - sub.tilt_deg).abs() <= 1.0
+                    && (sup.z_start_mach - sub.z_start_mach).abs() <= 1.0
+                    && (sup.z_end_mach - sub.z_end_mach).abs() <= 1.0
+                    && std.f64.hypot(sup.entry_mach.x - sub.entry_mach.x, sup.entry_mach.y - sub.entry_mach.y) <= 0.25
+                    && (!sub.is_axial || (sup.radial_pos_mm - sub.radial_pos_mm).abs() <= 0.25)
+                if exact_dup {
+                    is_covered = true
+                    break
+                }
                 if sup.is_axial == sub.is_axial
                     && sup.repeat_count > sub.repeat_count
                     && (sup.dia_mm - sub.dia_mm).abs() <= 0.25
@@ -4409,13 +4460,13 @@ pub fn synthesize_reverse_cam(
         // render the exact smooth 2D `(x_rad, y_tan)` involute gullet contour (zero radial staircases!).
         if (c.is_axial_prismatic_od || c.is_internal_axial_gear) && c.axial_xy_contour.len() >= 4 && is_cyl && flavor == "mill_turn" {
             let max_ax_dia = if c.is_internal_axial_gear && c.internal_gear_slot_width_mm > 0.2 {
-                clamp_f(round_01(0.75 * c.internal_gear_slot_width_mm), 0.5, 4.0)
+                clamp_f(round_01(0.75 * c.internal_gear_slot_width_mm), 0.4, 4.0)
             } else if c_min_cr > 0.15 {
-                clamp_f(c_min_cr * 1.5, 1.0, 5.0)
+                clamp_f(c_min_cr * 1.5, 0.8, 5.0)
             } else {
                 4.0
             }
-            let ax_d = if max_ax_dia < 1.5 { round_01(std.f64.max(max_ax_dia, 0.5)) } else { pick_standard_end_mill_dia(max_ax_dia, true) }
+            let ax_d = if max_ax_dia < 1.5 { round_01(std.f64.max(max_ax_dia, 0.4)) } else { pick_standard_end_mill_dia(max_ax_dia, true) }
             let ax_int_n = if c.is_internal_axial_gear && c.internal_gear_tooth_count >= 12u32 { c.internal_gear_tooth_count } else { 0u32 }
             let dz_ax = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
             let ax_reach = if c.axial_access_from_rear {
@@ -4487,7 +4538,7 @@ pub fn synthesize_reverse_cam(
         let is_full_circle = c.contour_segs.len() == 1 && (c.contour_segs[0] is .FullCircle { .. })
         // Skip un-millable seam/sliver contours narrower than the smallest standard end mill (2mm + clearance)
         // or tiny <=3x5mm corner slivers whose inward offset collapses to 0 G-code moves.
-        if has_exact_segs && (eff_min_span < 2.2 || (!is_full_circle && eff_min_span < 3.4 && bb_w < 5.0 && bb_h < 5.0)) {
+        if has_exact_segs && (eff_min_span < 2.2 || (!is_full_circle && eff_min_span < 3.1 && bb_w < 5.0 && bb_h < 5.0)) {
             cavities[ci].contour_name = ""
             cavities[ci].contour_min_span = eff_min_span
             continue
@@ -5578,14 +5629,26 @@ pub fn synthesize_reverse_cam(
                 }
                 si_p += stride_sil
             }
-            let sil_pts = bridge_narrow_slits_2d(sanitize_pocket_polygon(raw_sil_pts.view_of()).view_of(), 2.2)
-            let emitted_sil = sil_pts.len()
-            let sil_decl = "contour part_outer_sil {\n  polygon points: [\n"
-            for si_e in 0..emitted_sil {
-                if si_e > 0u64 { sil_decl.push(",\n") }
-                sil_decl.push("    (${fmt_2(sil_pts[si_e].0)}mm, ${fmt_2(sil_pts[si_e].1)}mm)")
+            let raw_sanitized_sil = sanitize_pocket_polygon(raw_sil_pts.view_of())
+            let sil_pts = bridge_narrow_slits_2d(raw_sanitized_sil.view_of(), 2.2)
+            let sil_was_bridged = sil_pts.len() != raw_sanitized_sil.len()
+            let sil_segs_has_arc = false
+            for s_chk in plan.outer_silhouette_segments {
+                if s_chk is .Arc { .. } { sil_segs_has_arc = true; break }
             }
-            sil_decl.push("\n  ]\n}\n")
+            let emitted_sil = sil_pts.len()
+            let sil_decl = if sil_segs_has_arc && !sil_was_bridged && plan.outer_silhouette_segments.len() >= 2u64 && plan.outer_silhouette_segments.len() <= 80u64 {
+                let segs_sil_t = translate_contour_segs(plan.outer_silhouette_segments.view_of(), -s_cx, -s_cy)
+                render_contour_from_segs("part_outer_sil", segs_sil_t.view_of())
+            } else {
+                let sd = "contour part_outer_sil {\n  polygon points: [\n"
+                for si_e in 0..emitted_sil {
+                    if si_e > 0u64 { sd.push(",\n") }
+                    sd.push("    (${fmt_2(sil_pts[si_e].0)}mm, ${fmt_2(sil_pts[si_e].1)}mm)")
+                }
+                sd.push("\n  ]\n}\n")
+                sd
+            }
             let min_concave_r = 999.0
             let ns_p = sil_pts.len()
             if ns_p >= 4u64 {
@@ -5612,9 +5675,14 @@ pub fn synthesize_reverse_cam(
             }
             let max_td_sil = clamp_f(std.f64.min(sx_hi - sx_lo, sy_hi - sy_lo) * 0.25, 3.0, 12.0)
             if min_concave_r < 20.0 {
-                max_td_sil = std.f64.min(max_td_sil, clamp_f(2.0 * min_concave_r * 0.62, 2.0, 12.0))
+                let min_sil_d = if outer_sil_depth <= 8.0 { 1.0 } else { 2.0 }
+                max_td_sil = std.f64.min(max_td_sil, clamp_f(2.0 * min_concave_r * 0.62, min_sil_d, 12.0))
             }
-            outer_sil_tool_dia = pick_standard_end_mill_dia(max_td_sil, true)
+            outer_sil_tool_dia = if max_td_sil < 2.0 && outer_sil_depth <= 8.0 {
+                pick_micro_or_std_end_mill_dia(max_td_sil)
+            } else {
+                pick_standard_end_mill_dia(max_td_sil, true)
+            }
             outer_sil_tool_name = register_rotary_tool(
                 mut tools,
                 "em",
@@ -5624,10 +5692,22 @@ pub fn synthesize_reverse_cam(
                 outer_sil_depth + 2.0,
                 "Outer silhouette perimeter end mill D${fmt_num(outer_sil_tool_dia)}mm",
             )
-            // Respect actual registered tool flute_len & reach so `CNC-5X03` never fires on deep narrow profiles.
+            // Respect actual registered tool flute_len & reach so `CNC-5X03` never fires on deep narrow profiles,
+            // while allowing slim shrink-fit extension up to 8xD so deep involute gear profiles cut full depth!
             let raw_outer_sil_depth = outer_sil_depth
+            let max_ld_reach = outer_sil_tool_dia * 8.0
             for ti in 0..tools.len() {
                 if tools[ti].dsl_name == outer_sil_tool_name {
+                    let req_fl_s = raw_outer_sil_depth + 2.0
+                    if outer_sil_tool_dia <= 4.0 && req_fl_s <= max_ld_reach && req_fl_s > tools[ti].flute_len_mm {
+                        tools[ti].flute_len_mm = req_fl_s
+                        tools[ti].reach_mm = req_fl_s + 2.0
+                        tools[ti].max_depth_mm = req_fl_s + 2.0
+                        let slim_hd_s = std.f64.max(outer_sil_tool_dia + 4.0, 6.0)
+                        if slim_hd_s < tools[ti].holder_dia_mm {
+                            tools[ti].holder_dia_mm = slim_hd_s
+                        }
+                    }
                     let max_ok_d = std.f64.min(tools[ti].flute_len_mm, tools[ti].reach_mm) - 0.5
                     if outer_sil_depth > max_ok_d {
                         outer_sil_depth = std.f64.max(max_ok_d, 1.5)
@@ -5641,7 +5721,7 @@ pub fn synthesize_reverse_cam(
                 // For deep 3-axis parts where the fine concave finish cutter's flute length stops
                 // short of the full part height, rough the convex hull full-depth with a rigid D12/D16mm
                 // endmill first (mathematically gouge-free since the hull encloses the true contour!).
-                if flavor == "mill_3axis" && raw_outer_sil_depth > outer_sil_depth + 2.0 && outer_sil_tool_dia < 12.0 {
+                if flavor == "mill_3axis" && raw_outer_sil_depth > outer_sil_depth + 0.25 && outer_sil_tool_dia < 12.0 {
                     let r_dia_sil = if raw_outer_sil_depth > 55.0 { 16.0 } else { 12.0 }
                     outer_sil_rough_dia = r_dia_sil
                     outer_sil_rough_tool_name = register_rotary_tool(
@@ -6695,7 +6775,24 @@ pub fn synthesize_reverse_cam(
                 } else {
                     clamp_f(2.0 * h.radial_pos_mm, h.dia_mm + 4.0, part_dia - h.dia_mm - 2.0)
                 }
-                let z_drill_face = clamp_f(h.z_start_mach, -(part_len - 4.0), 0.0)
+                let z_top_cb_eff = h.z_start_mach
+                for h_cb in holes {
+                    if h_cb.is_axial
+                        && h_cb.repeat_count == cnt
+                        && h_cb.dia_mm > h.dia_mm + 0.5
+                        && (h_cb.radial_pos_mm - h.radial_pos_mm).abs() <= 0.5
+                        && circ_angle_diff_deg(h_cb.start_c_deg, h.start_c_deg).abs() <= 1.5
+                        && h_cb.z_start_mach > z_top_cb_eff + 0.5
+                        && (h_cb.z_end_mach - z_top_cb_eff).abs() <= 1.5
+                    {
+                        z_top_cb_eff = h_cb.z_start_mach
+                    }
+                }
+                if z_top_cb_eff > h.z_start_mach + 0.5 {
+                    let full_cb_d = z_top_cb_eff - h.z_end_mach
+                    if full_cb_d > safe_depth { safe_depth = clamp_f(full_cb_d, 1.5, std.f64.max(max_drill_len, 1.5)) }
+                }
+                let z_drill_face = clamp_f(z_top_cb_eff, -(part_len - 4.0), 0.0)
                 let jaw_safe_depth = z_drill_face - (jaw_face_z + jaw_margin + 0.5)
                 if jaw_safe_depth < 1.5 {
                     continue
@@ -7969,7 +8066,7 @@ pub fn synthesize_reverse_cam(
                     let min_arc_dp5 = min_contour_arc_radius(c_dp.contour_segs.view_of())
                     let deep_ok_dp5 = c_dp.depth_mm > 20.0 && c_dp.rect_w >= 24.0 && c_dp.rect_h >= 24.0 && c_dp.contour_min_span >= 22.0 && min_arc_dp5 >= 10.2
                     if deep_ok_dp5 {
-                        let req_d5 = clamp_f(c_dp.depth_mm + 4.0 + sub_drop_5, 30.0, 235.0)
+                        let req_d5 = clamp_f(c_dp.depth_mm + 4.0 + sub_drop_5, 30.0, std.f64.max(stock_dz, 235.0))
                         if req_d5 > deep_reach_5 { deep_reach_5 = req_d5 }
                     } else if cov5 || c_dp.depth_mm > 20.0 {
                         let need_d5 = if cov5 { tot_d5 } else { clamp_f(c_dp.depth_mm, 1.0, max_d5_lim) }
@@ -7994,7 +8091,7 @@ pub fn synthesize_reverse_cam(
                     let full_td_5 = clamp_f(part_len, 1.0, std.f64.max(stock_dz - 10.5, 2.0))
                     if full_td_5 > max_tier_depth_5 { max_tier_depth_5 = full_td_5 }
                 }
-                prof_tier_reach_5 = clamp_f(max_tier_depth_5 + 4.0, 24.0, 235.0)
+                prof_tier_reach_5 = clamp_f(max_tier_depth_5 + 4.0, 24.0, std.f64.max(stock_dz, 235.0))
                 prof_tier_tool_5 = "em_prof_16"
             }
         }
@@ -8253,6 +8350,52 @@ pub fn synthesize_reverse_cam(
             let side_hd_5 = std.f64.max(side_dia_5 + 10.0, 22.0)
             src.push("  tool ${side_tool_5} { type: flat_end_mill, dia: ${fmt_num(side_dia_5)}mm, flutes: 4, flute_len: ${fmt_num(side_reach_5)}mm, reach: ${fmt_num(side_reach_5 + 4.0)}mm, shank_dia: ${fmt_num(side_dia_5)}mm, holder_dia: ${fmt_num(side_hd_5)}mm, holder_len: 40mm, gauge_len: ${fmt_num(side_reach_5 + 50.0)}mm, center_cutting: true }\n")
         }
+        // Pillar 3 5-axis `swarf` gated off until Wave 23 holder/shank approach-clearance verifier is live
+        // (`v50` showed 10/10 buried mid-body rails colliding on side entry).
+        let need_swarf_tool_5 = false
+        let swarf_dia_5: f64 = 6.0
+        let swarf_reach_5: f64 = 24.0
+        if false && !is_cyl && !plan.swarf_strips.is_empty() {
+            for sw_chk in plan.swarf_strips {
+                if sw_chk.top_rail_xyz.len() >= 2u64
+                    && sw_chk.bot_rail_xyz.len() == sw_chk.top_rail_xyz.len()
+                    && sw_chk.ruled_length_mm >= 2.0 && sw_chk.ruled_length_mm <= 50.0
+                    && sw_chk.area_mm2 >= 40.0 && sw_chk.lead_deg.abs() <= 45.0
+                {
+                    need_swarf_tool_5 = true
+                    let d_sw_cand = clamp_f(sw_chk.recommended_dia_mm, 2.0, 12.0)
+                    if d_sw_cand < swarf_dia_5 { swarf_dia_5 = d_sw_cand }
+                    if sw_chk.ruled_length_mm + 6.0 > swarf_reach_5 {
+                        swarf_reach_5 = clamp_f(sw_chk.ruled_length_mm + 6.0, 16.0, 60.0)
+                    }
+                }
+            }
+            if need_swarf_tool_5 {
+                swarf_dia_5 = pick_standard_end_mill_dia(swarf_dia_5, true)
+                let sw_hd_5 = std.f64.max(swarf_dia_5 + 8.0, 14.0)
+                src.push("  tool em_swarf_5 { type: flat_end_mill, dia: ${fmt_num(swarf_dia_5)}mm, flutes: 4, flute_len: ${fmt_num(swarf_reach_5)}mm, reach: ${fmt_num(swarf_reach_5 + 4.0)}mm, shank_dia: ${fmt_num(swarf_dia_5)}mm, holder_dia: ${fmt_num(sw_hd_5)}mm, holder_len: 40mm, gauge_len: ${fmt_num(swarf_reach_5 + 50.0)}mm, center_cutting: true }\n")
+            }
+        }
+        let need_sf_tool_5 = false
+        let sf_dia_5: f64 = 6.0
+        if !is_cyl && !plan.sculpted_surfaces.is_empty() {
+            for sc_chk in plan.sculpted_surfaces {
+                if sc_chk.area_mm2 >= 25.0 && sc_chk.mean_normal.len() >= 3u64 && sc_chk.mean_normal[2u64] >= 0.55
+                    && sc_chk.patch_rows.len() >= 2u64 && sc_chk.patch_rows[0u64].len() >= 2u64
+                {
+                    need_sf_tool_5 = true
+                    if sc_chk.min_concave_r_mm > 0.5 {
+                        let d_sc_cand = clamp_f(2.0 * sc_chk.min_concave_r_mm * 0.9, 2.0, 6.0)
+                        if d_sc_cand < sf_dia_5 { sf_dia_5 = d_sc_cand }
+                    }
+                }
+            }
+            if need_sf_tool_5 {
+                sf_dia_5 = pick_standard_end_mill_dia(sf_dia_5, true)
+                let sf_r_5 = clamp_f(stock_dz * 0.5 + 10.0, 18.0, 48.0)
+                src.push("  tool bm_sf_5 { type: ball_end_mill, dia: ${fmt_num(sf_dia_5)}mm, flutes: 2, flute_len: ${fmt_num(sf_r_5)}mm, reach: ${fmt_num(sf_r_5 + 4.0)}mm, shank_dia: ${fmt_num(sf_dia_5)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_5 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sf_r_5 + 50.0)}mm, center_cutting: true }\n")
+            }
+        }
         src.push("}\n\n")
 
         for cd in contour_decls {
@@ -8262,6 +8405,12 @@ pub fn synthesize_reverse_cam(
         if !prof_tier_tool_5.is_empty() {
             for ti in 0..plan.outer_z_tiers.len() {
                 let tier = plan.outer_z_tiers[ti]
+                if tier.outline_segments.len() >= 2u64 {
+                    let segs_t5 = translate_contour_segs(tier.outline_segments.view_of(), -box_cx_off, -box_cy_off)
+                    src.push(render_contour_from_segs("outer_tier_${ti + 1}", segs_t5.view_of()))
+                    src.push("\n")
+                    continue
+                }
                 if tier.outline_xy.len() < 3u64 { continue }
                 src.push("contour outer_tier_${ti + 1} {\n  polygon points: [\n")
                 let emitted_t = 0u64
@@ -8686,7 +8835,13 @@ pub fn synthesize_reverse_cam(
                 src.push("      z_top:     ${fmt_2(z_top_ax5)}mm\n")
                 src.push("      z_bottom:  ${fmt_2(z_top_ax5 - cut_d_ax)}mm\n")
                 src.push("      step_down: ${fmt_2(sd_ax)}mm\n")
-                let entry_ax_5 = if eff_tname_ax.starts_with("bm") { "ramp" } else { "helix" }
+                let entry_ax_5 = if eff_tname_ax.starts_with("bm") {
+                    "ramp"
+                } else if c.contour_min_span < 3.4 && c.rect_w < 5.0 && c.rect_h < 5.0 {
+                    "plunge"
+                } else {
+                    "helix"
+                }
                 src.push("      step_over: 55%\n")
                 src.push("      entry:     ${entry_ax_5}\n")
                 src.push("      speed:     ${fmt_int(eff_rpm_ax)} rpm\n")
@@ -9287,6 +9442,125 @@ pub fn synthesize_reverse_cam(
                 "Coaxial chamfer D${fmt_int(ch.outer_dia_mm)}mm", ch.label.clone(),
             )
         }
+        // Pillar 3 (Wave 22): 5-axis simultaneous ruled side-flank `swarf` cutting
+        if need_swarf_tool_5 {
+            let p_dx_sw5 = stock_dx - 2.0 * rad_allow
+            let p_dy_sw5 = stock_dy - 2.0 * rad_allow
+            let p_dz_sw5 = std.f64.max(stock_dz - 2.0 * ax_allow - dovetail_h_5, 1.0)
+            let sw_emitted = 0u32
+            let (sw_rpm, sw_feed) = calc_mill_rpm_feed(mat, swarf_dia_5, 4u32, true)
+            for sw_i in 0..plan.swarf_strips.len() {
+                if sw_emitted >= 8u32 { break }
+                let sw = plan.swarf_strips[sw_i]
+                if sw.top_rail_xyz.len() < 2u64 || sw.bot_rail_xyz.len() != sw.top_rail_xyz.len() { continue }
+                if sw.ruled_length_mm < 2.0 || sw.ruled_length_mm > 50.0 || sw.area_mm2 < 40.0 || sw.lead_deg.abs() > 45.0 { continue }
+                let z_shift_sw = top_datum_z_5 - p_dz_sw5
+                let rails_ok = true
+                for ri_s in 0..sw.bot_rail_xyz.len() {
+                    let bp = sw.bot_rail_xyz[ri_s]
+                    let tp_r = sw.top_rail_xyz[ri_s]
+                    if bp.len() < 3u64 || tp_r.len() < 3u64 { rails_ok = false; break }
+                    if bp[2u64] + z_shift_sw < vise_z + 2.0 || tp_r[2u64] + z_shift_sw > top_datum_z_5 + 0.5 { rails_ok = false; break }
+                }
+                if !rails_ok { continue }
+                src.push("\n  step \"5-Axis Swarf Flank ${sw_emitted + 1}\" {\n")
+                src.push("    swarf {\n")
+                src.push("      tool:     em_swarf_5\n")
+                src.push("      top_rail: [")
+                for ri_s in 0..sw.top_rail_xyz.len() {
+                    if ri_s > 0u64 { src.push(", ") }
+                    let p_r = sw.top_rail_xyz[ri_s]
+                    src.push("(${fmt_2(clean_zero(p_r[0u64] - 0.5 * p_dx_sw5))}mm, ${fmt_2(clean_zero(p_r[1u64] - 0.5 * p_dy_sw5))}mm, ${fmt_2(clean_zero(p_r[2u64] + z_shift_sw))}mm)")
+                }
+                src.push("]\n")
+                src.push("      bot_rail: [")
+                for ri_s in 0..sw.bot_rail_xyz.len() {
+                    if ri_s > 0u64 { src.push(", ") }
+                    let p_r = sw.bot_rail_xyz[ri_s]
+                    src.push("(${fmt_2(clean_zero(p_r[0u64] - 0.5 * p_dx_sw5))}mm, ${fmt_2(clean_zero(p_r[1u64] - 0.5 * p_dy_sw5))}mm, ${fmt_2(clean_zero(p_r[2u64] + z_shift_sw))}mm)")
+                }
+                src.push("]\n")
+                src.push("      lead_deg: ${fmt_2(sw.lead_deg)}deg\n")
+                src.push("      side:     climb\n")
+                src.push("      speed:    ${fmt_int(sw_rpm)} rpm\n")
+                src.push("      feed:     ${fmt_int(sw_feed)} mm/min\n")
+                src.push("      coolant:  flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                sw_emitted += 1u32
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "swarf_5axis", "em_swarf_5", 1u32, 0.0,
+                    "5-axis ruled swarf flank A=${fmt_2(sw.area_mm2)}mm2", "Swarf side-flank finish",
+                )
+            }
+        }
+        // Pillar 3 (Wave 22): 3D doubly-curved `surface_finish` `patch_rows`
+        if need_sf_tool_5 {
+            let p_dx_sf5 = stock_dx - 2.0 * rad_allow
+            let p_dy_sf5 = stock_dy - 2.0 * rad_allow
+            let p_dz_sf5 = std.f64.max(stock_dz - 2.0 * ax_allow - dovetail_h_5, 1.0)
+            let sf_emitted_5 = 0u32
+            let (sf_rpm_5, sf_feed_5) = calc_mill_rpm_feed(mat, sf_dia_5, 2u32, true)
+            for sc_i in 0..plan.sculpted_surfaces.len() {
+                if sf_emitted_5 >= 6u32 { break }
+                let sc = plan.sculpted_surfaces[sc_i]
+                if sc.area_mm2 < 25.0 || sc.mean_normal.len() < 3u64 || sc.mean_normal[2u64] < 0.70 { continue }
+                if sc.patch_rows.len() < 2u64 || sc.patch_rows[0u64].len() < 2u64 { continue }
+                let z_sh_sf5 = top_datum_z_5 - p_dz_sf5
+                let z_t_sf5 = clamp_f(sc.z_top_mm + z_sh_sf5, vise_z + 3.0, top_datum_z_5)
+                let z_b_sf5 = clamp_f(sc.z_bottom_mm + z_sh_sf5, vise_z + 2.5, z_t_sf5 - 0.1)
+                if z_t_sf5 - z_b_sf5 < 0.1 || z_t_sf5 < top_datum_z_5 - 8.0 || z_b_sf5 < top_datum_z_5 - 14.0 { continue }
+                let sf5_in_bounds = true
+                for ri_b5 in 0..sc.patch_rows.len() {
+                    let row_b5 = sc.patch_rows[ri_b5]
+                    for ci_b5 in 0..row_b5.len() {
+                        let pt_b5 = row_b5[ci_b5]
+                        if pt_b5.len() < 3u64 { sf5_in_bounds = false; break }
+                        let px_b5 = (pt_b5[0u64] - 0.5 * p_dx_sf5).abs()
+                        let py_b5 = (pt_b5[1u64] - 0.5 * p_dy_sf5).abs()
+                        if px_b5 > 0.5 * p_dx_sf5 + 0.5 || py_b5 > 0.5 * p_dy_sf5 + 0.5 { sf5_in_bounds = false; break }
+                    }
+                    if !sf5_in_bounds { break }
+                }
+                if !sf5_in_bounds { continue }
+                let sc_step = clamp_f(sc.step_over_mm, 0.05, 0.5)
+                src.push("\n  step \"3D Surface Finish Patch ${sf_emitted_5 + 1}\" {\n")
+                src.push("    surface_finish {\n")
+                src.push("      tool:       bm_sf_5\n")
+                src.push("      z_top:      ${fmt_2(z_t_sf5)}mm\n")
+                src.push("      z_bottom:   ${fmt_2(z_b_sf5)}mm\n")
+                src.push("      patch_rows: [\n")
+                for ri_p in 0..sc.patch_rows.len() {
+                    if ri_p > 0u64 { src.push(",\n") }
+                    src.push("        [")
+                    let row_p = sc.patch_rows[ri_p]
+                    for ci_p in 0..row_p.len() {
+                        if ci_p > 0u64 { src.push(", ") }
+                        let pt_p = row_p[ci_p]
+                        if pt_p.len() >= 3u64 {
+                            src.push("(${fmt_2(clean_zero(pt_p[0u64] - 0.5 * p_dx_sf5))}mm, ${fmt_2(clean_zero(pt_p[1u64] - 0.5 * p_dy_sf5))}mm, ${fmt_2(clamp_f(pt_p[2u64] + z_sh_sf5, z_b_sf5, z_t_sf5))}mm)")
+                        } else {
+                            src.push("(0mm, 0mm, ${fmt_2(z_b_sf5)}mm)")
+                        }
+                    }
+                    src.push("]")
+                }
+                src.push("\n      ]\n")
+                src.push("      scallop:    ${fmt_2(sc_step)}mm\n")
+                src.push("      speed:      ${fmt_int(sf_rpm_5)} rpm\n")
+                src.push("      feed:       ${fmt_int(sf_feed_5)} mm/min\n")
+                src.push("      coolant:    flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                sf_emitted_5 += 1u32
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "surface_finish_3d", "bm_sf_5", 1u32, 0.0,
+                    "3D patch_rows finish A=${fmt_2(sc.area_mm2)}mm2", "Sculpted surface finish",
+                )
+            }
+        }
         src.push("}\n")
     } else {
         // `mill_3axis`: single-setup flat-bottom plates sit on vise parallels (top allowance only, 0mm bottom slab).
@@ -9355,10 +9629,10 @@ pub fn synthesize_reverse_cam(
                 let min_arc_dp3 = min_contour_arc_radius(c_dp3.contour_segs.view_of())
                 let deep_wide_dp3 = c_dp3.depth_mm > 20.0 && c_dp3.rect_w >= 24.0 && c_dp3.rect_h >= 24.0 && c_dp3.contour_min_span >= 22.0
                 if deep_wide_dp3 && min_arc_dp3 >= 10.2 {
-                    let req_d3 = clamp_f(c_dp3.depth_mm + 4.0 + sub_drop_3, 30.0, 235.0)
+                    let req_d3 = clamp_f(c_dp3.depth_mm + 4.0 + sub_drop_3, 30.0, std.f64.max(sz, 235.0))
                     if req_d3 > deep_reach_3 { deep_reach_3 = req_d3 }
                 } else if deep_wide_dp3 && c_dp3.tool_name.starts_with("bm") {
-                    let req_da3 = clamp_f(c_dp3.depth_mm + 4.0 + sub_drop_3, 30.0, 235.0)
+                    let req_da3 = clamp_f(c_dp3.depth_mm + 4.0 + sub_drop_3, 30.0, std.f64.max(sz, 235.0))
                     let cap_da3 = pick_standard_end_mill_dia(clamp_f(2.0 * min_arc_dp3 * 0.98, 4.0, 16.0), true)
                     if deep_arc_reach_3 == 0.0 || cap_da3 < deep_arc_dia_3 { deep_arc_dia_3 = cap_da3 }
                     if req_da3 > deep_arc_reach_3 { deep_arc_reach_3 = req_da3 }
@@ -9402,12 +9676,76 @@ pub fn synthesize_reverse_cam(
             }
         }
         let _ = top_datum_est_3
+        // Pre-scan `plan.rest_corners` for `mill_3axis` pockets whose roughing cutter radius exceeds
+        // the corner fillet radius so ClearNC `rest_pocket` clears every corner crescent cleanly!
+        let rest_tool_names_3: Vec<str> = []
+        let rest_tool_dias_3: Vec<f64> = []
+        for ci_rp in 0..cavities.len() {
+            let c_rp = cavities[ci_rp]
+            if c_rp.contour_name.is_empty() || plan.rest_corners.is_empty() { continue }
+            let is_circ_rp = c_rp.contour_segs.len() == 1 && (c_rp.contour_segs[0] is .FullCircle { .. })
+            if is_circ_rp { continue }
+            let min_rc_r = 999.0
+            for rc in plan.rest_corners {
+                if rc.parent_step_idx == c_rp.source_step && rc.radius_mm >= 0.25 && rc.radius_mm < min_rc_r {
+                    min_rc_r = rc.radius_mm
+                }
+            }
+            if min_rc_r >= 25.0 { continue }
+            let rough_d_rp: f64 = 8.0
+            let min_arc_rp = min_contour_arc_radius(c_rp.contour_segs.view_of())
+            let deep_wide_rp = c_rp.depth_mm > 20.0 && c_rp.rect_w >= 24.0 && c_rp.rect_h >= 24.0 && c_rp.contour_min_span >= 22.0
+            if !deep_tool_3.is_empty() && deep_wide_rp && min_arc_rp >= 10.2 {
+                rough_d_rp = 20.0
+            } else if !deep_arc_tool_3.is_empty() && deep_wide_rp && c_rp.tool_name.starts_with("bm") {
+                rough_d_rp = deep_arc_dia_3
+            } else {
+                for t in tools {
+                    if t.dsl_name == c_rp.tool_name { rough_d_rp = t.dia_mm; break }
+                }
+            }
+            if rough_d_rp <= 2.0 * min_rc_r + 0.4 { continue }
+            let target_rd = clamp_f(2.0 * min_rc_r * 0.88, 0.4, rough_d_rp - 0.5)
+            let rest_d = pick_micro_or_std_end_mill_dia(target_rd)
+            let req_fl_rp = clamp_f(c_rp.depth_mm + 2.0, 4.0, std.f64.max(sz, 12.0))
+            if rest_d >= rough_d_rp - 0.2 || req_fl_rp > rest_d * 8.0 { continue }
+            let rt_tag = fmt_num(rest_d).replace(".", "_")
+            let rt_name = "em_rest_${rt_tag}"
+            let found_rt = false
+            for ti in 0..tools.len() {
+                if tools[ti].dsl_name == rt_name {
+                    if req_fl_rp > tools[ti].flute_len_mm { tools[ti].flute_len_mm = req_fl_rp }
+                    if req_fl_rp + 2.0 > tools[ti].reach_mm { tools[ti].reach_mm = req_fl_rp + 2.0 }
+                    if req_fl_rp + 2.0 > tools[ti].max_depth_mm { tools[ti].max_depth_mm = req_fl_rp + 2.0 }
+                    found_rt = true
+                    break
+                }
+            }
+            if !found_rt {
+                tools.push(PlannedTool {
+                    dsl_name: rt_name.clone(),
+                    tool_type: "flat_end_mill",
+                    dia_mm: rest_d,
+                    flutes: 4u32,
+                    reach_mm: req_fl_rp + 2.0,
+                    flute_len_mm: req_fl_rp,
+                    max_depth_mm: req_fl_rp + 2.0,
+                    holder_dia_mm: std.f64.max(rest_d + 4.0, 6.0),
+                    holder_len_mm: 40.0,
+                    purpose: "Rest-machining corner end mill D${fmt_num(rest_d)}mm",
+                })
+            }
+            rest_tool_names_3.push(rt_name)
+            rest_tool_dias_3.push(rest_d)
+        }
+        let _ = rest_tool_names_3
+        let _ = rest_tool_dias_3
         if plan.outer_z_tiers.len() >= 2u64 {
             for tier3 in plan.outer_z_tiers {
                 let td3 = clamp_f(part_dz_3 - tier3.z_bottom_mm, 1.0, std.f64.max(sz - 0.5, 2.0))
                 if td3 > max_tier_depth_3 { max_tier_depth_3 = td3 }
             }
-            prof_tier_reach_3 = clamp_f(max_tier_depth_3 + 4.0, 24.0, 235.0)
+            prof_tier_reach_3 = clamp_f(max_tier_depth_3 + 4.0, 24.0, std.f64.max(sz, 235.0))
             prof_tier_tool_3 = "em_prof_16"
         }
         for t in tools { src.push(render_tool_decl(t)) }
@@ -9421,6 +9759,69 @@ pub fn synthesize_reverse_cam(
         if !prof_tier_tool_3.is_empty() {
             src.push("  tool em_prof_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(prof_tier_reach_3)}mm, reach: ${fmt_num(prof_tier_reach_3 + 4.0)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(prof_tier_reach_3 + 50.0)}mm, center_cutting: true }\n")
         }
+        // Pre-declare Pillar 3/5 tools for `mill_3axis`: `surface_finish` (`bm_sf_3`), `t_slot`/`dovetail_mill`, `engrave`.
+        let need_sf_tool_3 = false
+        let sf_dia_3: f64 = 6.0
+        if !plan.sculpted_surfaces.is_empty() {
+            for sc_chk in plan.sculpted_surfaces {
+                if sc_chk.area_mm2 >= 25.0 && sc_chk.mean_normal.len() >= 3u64 && sc_chk.mean_normal[2u64] >= 0.55
+                    && sc_chk.patch_rows.len() >= 2u64 && sc_chk.patch_rows[0u64].len() >= 2u64
+                {
+                    need_sf_tool_3 = true
+                    if sc_chk.min_concave_r_mm > 0.5 {
+                        let d_sc_c3 = clamp_f(2.0 * sc_chk.min_concave_r_mm * 0.9, 2.0, 6.0)
+                        if d_sc_c3 < sf_dia_3 { sf_dia_3 = d_sc_c3 }
+                    }
+                }
+            }
+            if need_sf_tool_3 {
+                sf_dia_3 = pick_standard_end_mill_dia(sf_dia_3, true)
+                let sf_r_3 = clamp_f(sz + 6.0, 14.0, 50.0)
+                src.push("  tool bm_sf_3 { type: ball_end_mill, dia: ${fmt_num(sf_dia_3)}mm, flutes: 2, flute_len: ${fmt_num(sf_r_3)}mm, reach: ${fmt_num(sf_r_3 + 4.0)}mm, shank_dia: ${fmt_num(sf_dia_3)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_3 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sf_r_3 + 50.0)}mm, center_cutting: true }\n")
+            }
+        }
+        let uc_emit_indices_3: Vec<u64> = []
+        let uc_tool_names_3: Vec<str> = []
+        if !plan.undercuts.is_empty() {
+            for uci in 0..plan.undercuts.len() {
+                if uc_emit_indices_3.len() >= 4u64 { break }
+                let uc = plan.undercuts[uci]
+                if uc.is_coaxial || (uc.kind != "t_slot" && uc.kind != "dovetail") { continue }
+                if uc.from_xy.len() < 2u64 || uc.to_xy.len() < 2u64 { continue }
+                let uc_len = std.f64.hypot(uc.to_xy[0u64] - uc.from_xy[0u64], uc.to_xy[1u64] - uc.from_xy[1u64])
+                let uc_d = uc.z_top_mm - uc.z_bottom_mm
+                if uc_len < 2.0 || uc.slot_width_mm < 2.0 || uc.slot_width_mm > 28.0 { continue }
+                if uc.neck_width_mm < 0.8 || uc.neck_width_mm >= uc.slot_width_mm - 0.3 { continue }
+                if uc_d < 1.5 || uc_d > 3.0 * uc.slot_width_mm || uc.z_top_mm > part_dz_3 + 0.1 || uc.z_bottom_mm < 1.0 { continue }
+                if uc.kind == "dovetail" && (uc.dovetail_angle_deg < 30.0 || uc.dovetail_angle_deg > 80.0) { continue }
+                let u_tname = "uc_${uc.kind}_${uc_emit_indices_3.len() + 1}"
+                let u_ttype = if uc.kind == "dovetail" { "dovetail_mill" } else { "t_slot" }
+                let u_ct = clamp_f(uc_d * 0.5, 1.5, 12.0)
+                let u_nd = clamp_f(uc.neck_width_mm * 0.9, 0.7, uc.slot_width_mm - 0.3)
+                let u_reach = clamp_f(part_dz_3 - uc.z_bottom_mm + 4.0, 12.0, 60.0)
+                if u_ttype == "dovetail_mill" {
+                    src.push("  tool ${u_tname} { type: dovetail_mill, dia: ${fmt_2(uc.slot_width_mm)}mm, neck_dia: ${fmt_2(u_nd)}mm, cutter_thickness: ${fmt_2(u_ct)}mm, reach: ${fmt_2(u_reach)}mm, holder_dia: ${fmt_2(std.f64.max(uc.slot_width_mm + 6.0, 14.0))}mm, holder_len: 40mm }\n")
+                } else {
+                    src.push("  tool ${u_tname} { type: t_slot_cutter, dia: ${fmt_2(uc.slot_width_mm)}mm, neck_dia: ${fmt_2(u_nd)}mm, cutter_thickness: ${fmt_2(u_ct)}mm, reach: ${fmt_2(u_reach)}mm, holder_dia: ${fmt_2(std.f64.max(uc.slot_width_mm + 6.0, 14.0))}mm, holder_len: 40mm }\n")
+                }
+                uc_emit_indices_3.push(uci)
+                uc_tool_names_3.push(u_tname)
+            }
+        }
+        let need_engrave_tool_3 = false
+        if !plan.engraves.is_empty() {
+            for en_chk in plan.engraves {
+                if !en_chk.glyph_boundaries.is_empty() && en_chk.depth_mm >= 0.05 && en_chk.depth_mm <= 1.5
+                    && en_chk.host_normal.len() >= 3u64 && en_chk.host_normal[2u64] >= 0.7
+                {
+                    need_engrave_tool_3 = true
+                    break
+                }
+            }
+            if need_engrave_tool_3 {
+                src.push("  tool em_engrave_3 { type: ball_end_mill, dia: 1mm, flutes: 2, flute_len: 6mm, reach: 10mm, shank_dia: 1mm, holder_dia: 10mm, holder_len: 40mm, gauge_len: 60mm, center_cutting: true }\n")
+            }
+        }
         src.push("}\n\n")
         let outer_name = "c_top_stock"
         src.push("contour ${outer_name} {\n")
@@ -9429,6 +9830,31 @@ pub fn synthesize_reverse_cam(
         for cd in contour_decls {
             src.push(cd)
             src.push("\n")
+        }
+        let en_contour_names_3: Vec<str> = []
+        let en_depths_3: Vec<f64> = []
+        let en_z_tops_3: Vec<f64> = []
+        if need_engrave_tool_3 {
+            let p_dx_en3 = stock_dx - 2.0 * rad_allow
+            let p_dy_en3 = stock_dy - 2.0 * rad_allow
+            for en_i in 0..plan.engraves.len() {
+                if en_contour_names_3.len() >= 12u64 { break }
+                let en = plan.engraves[en_i]
+                if en.glyph_boundaries.is_empty() || en.depth_mm < 0.05 || en.depth_mm > 1.5 { continue }
+                if en.host_normal.len() < 3u64 || en.host_normal[2u64] < 0.7 { continue }
+                for gi_en in 0..en.glyph_boundaries.len() {
+                    if en_contour_names_3.len() >= 12u64 { break }
+                    let g_segs = en.glyph_boundaries[gi_en]
+                    if g_segs.len() < 2u64 { continue }
+                    let g_name = "en_glyph_${en_contour_names_3.len() + 1}"
+                    let g_segs_t = translate_contour_segs(g_segs.view_of(), -0.5 * p_dx_en3, -0.5 * p_dy_en3)
+                    src.push(render_contour_from_segs(g_name.clone(), g_segs_t.view_of()))
+                    src.push("\n")
+                    en_contour_names_3.push(g_name)
+                    en_depths_3.push(en.depth_mm)
+                    en_z_tops_3.push(en.z_top_mm)
+                }
+            }
         }
         let sil_cx_3 = box_cx_off
         let sil_cy_3 = box_cy_off
@@ -9452,6 +9878,12 @@ pub fn synthesize_reverse_cam(
         if !prof_tier_tool_3.is_empty() {
             for ti3 in 0..plan.outer_z_tiers.len() {
                 let tier3 = plan.outer_z_tiers[ti3]
+                if tier3.outline_segments.len() >= 2u64 {
+                    let segs_t3 = translate_contour_segs(tier3.outline_segments.view_of(), -box_cx_off, -box_cy_off)
+                    src.push(render_contour_from_segs("outer_tier_${ti3 + 1}", segs_t3.view_of()))
+                    src.push("\n")
+                    continue
+                }
                 if tier3.outline_xy.len() < 3u64 { continue }
                 src.push("contour outer_tier_${ti3 + 1} {\n  polygon points: [\n")
                 let emitted_t3 = 0u64
@@ -9562,6 +9994,17 @@ pub fn synthesize_reverse_cam(
             if !outer_sil_contour_name.is_empty() && !is_circ_3 && c.depth_mm >= part_dz_3 - 0.5 {
                 continue
             }
+            // Skip full-footprint outer perimeter step/lip bands misclassified as interior pockets
+            // (e.g. cover lid rebates whose removed volume is only a thin shell of `bbox * depth`).
+            let p_dx_3 = stock_dx - 2.0 * rad_allow
+            let p_dy_3 = stock_dy - 2.0 * rad_allow
+            if !outer_sil_contour_name.is_empty() && !is_circ_3 && p_dx_3 > 1.0 && p_dy_3 > 1.0
+                && (c.rect_w * c.rect_h) >= 0.85 * (p_dx_3 * p_dy_3)
+                && c.volume_mm3 > 0.0
+                && c.volume_mm3 < 0.55 * (c.rect_w * c.rect_h * c.depth_mm)
+            {
+                continue
+            }
             let cov_c3 = axial_subpocket_covered_above(cavities.view_of(), ci, part_dz_3, box_cx_off, box_cy_off, true, !outer_sil_contour_name.is_empty(), sx, sy)
             let z_top_raw_c3_eff = std.f64.max(c.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
             let z_top_c3 = if cov_c3 {
@@ -9619,9 +10062,60 @@ pub fn synthesize_reverse_cam(
             src.push("  }\n")
             cum_vol = push_cam_step(
                 mut cam_steps, cum_vol, total_vol_removed,
-                c.source_step, "pocket_mill", eff_tname_3, c.repeat_count, c.volume_mm3,
+                c.source_step, "pocket_mill", eff_tname_3.clone(), c.repeat_count, c.volume_mm3,
                 "Top (+Z) G54", c.label.clone(),
             )
+            // Pillar 4b: Rest-machine tight corners identified by `plan.rest_corners` (pure B-Rep)
+            if !is_circ_3 && !plan.rest_corners.is_empty() {
+                let min_rc_c3 = 999.0
+                for rc in plan.rest_corners {
+                    if rc.parent_step_idx == c.source_step && rc.radius_mm >= 0.25 && rc.radius_mm < min_rc_c3 {
+                        min_rc_c3 = rc.radius_mm
+                    }
+                }
+                if min_rc_c3 < 25.0 && t_dia > 2.0 * min_rc_c3 + 0.4 {
+                    let rest_d3 = pick_micro_or_std_end_mill_dia(clamp_f(2.0 * min_rc_c3 * 0.88, 0.4, t_dia - 0.5))
+                    let req_fl_c3 = clamp_f(c.depth_mm + 2.0, 4.0, std.f64.max(sz, 12.0))
+                    if rest_d3 < t_dia - 0.2 && req_fl_c3 <= rest_d3 * 8.0 {
+                        let rt_tag3 = fmt_num(rest_d3).replace(".", "_")
+                        let rt_name3 = "em_rest_${rt_tag3}"
+                        let rt_ok3 = false
+                        let rt_reach3 = cut_d
+                        for t in tools {
+                            if t.dsl_name == rt_name3 {
+                                rt_ok3 = true
+                                rt_reach3 = std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5
+                                break
+                            }
+                        }
+                        if rt_ok3 && cut_d <= rt_reach3 {
+                            let (rr_rpm, rr_feed) = calc_mill_rpm_feed(mat, rest_d3, 4u32, true)
+                            let rr_sd = clamp_f(std.f64.min(rest_d3 * 0.45, cut_d), 0.3, cut_d)
+                            src.push("\n  step \"Rest Pocket ${ci + 1} Corners (D${fmt_num(rest_d3)}mm)\" {\n")
+                            src.push("    rest_pocket {\n")
+                            src.push("      tool:          ${rt_name3}\n")
+                            src.push("      boundary:      ${bnd_name_3}\n")
+                            src.push("      prev_tool:     ${eff_tname_3}\n")
+                            src.push("      prev_tool_dia: ${fmt_num(t_dia)}mm\n")
+                            src.push("      z_top:         ${fmt_2(z_top_c3)}mm\n")
+                            src.push("      z_bottom:      ${fmt_2(z_top_c3 - cut_d)}mm\n")
+                            src.push("      step_down:     ${fmt_2(rr_sd)}mm\n")
+                            src.push("      step_over:     40%\n")
+                            src.push("      leave_wall:    0mm\n")
+                            src.push("      speed:         ${fmt_int(rr_rpm)} rpm\n")
+                            src.push("      feed:          ${fmt_int(rr_feed)} mm/min\n")
+                            src.push("      coolant:       flood\n")
+                            src.push("    }\n")
+                            src.push("  }\n")
+                            cum_vol = push_cam_step(
+                                mut cam_steps, cum_vol, total_vol_removed,
+                                c.source_step, "rest_pocket", rt_name3, 1u32, 0.0,
+                                "Top (+Z) G54 rest corners R=${fmt_2(min_rc_c3)}mm", c.label.clone(),
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Drilled holes (declarative bolt_circle / grid / linear patterns when detected; lower z_top inside cleared upper cavities!)
@@ -9852,9 +10346,149 @@ pub fn synthesize_reverse_cam(
                 "Top (+Z) G54 outer silhouette perimeter Z=${fmt_2(top_datum_z)}..${fmt_2(top_datum_z - prof_d_3)}mm", "Outer perimeter profile",
             )
         }
+        // Pillar 5 (Wave 22): `t_slot` & `dovetail_mill` undercuts in `mill_3axis`
+        if !uc_emit_indices_3.is_empty() {
+            let p_dx_uc3 = stock_dx - 2.0 * rad_allow
+            let p_dy_uc3 = stock_dy - 2.0 * rad_allow
+            let z_sh_uc3 = top_datum_z - part_dz_3
+            for ui_e in 0..uc_emit_indices_3.len() {
+                let uc = plan.undercuts[uc_emit_indices_3[ui_e]]
+                let u_tn = uc_tool_names_3[ui_e]
+                let z_t_uc = clamp_f(uc.z_top_mm + z_sh_uc3, -sz + 2.0, top_datum_z)
+                let z_b_uc = clamp_f(uc.z_bottom_mm + z_sh_uc3, -sz + 1.0, z_t_uc - 1.0)
+                if z_t_uc - z_b_uc < 1.0 { continue }
+                let (u_rpm, u_feed) = calc_mill_rpm_feed(mat, uc.slot_width_mm, 4u32, true)
+                src.push("\n  step \"Undercut ${uc.kind} ${ui_e + 1}\" {\n")
+                src.push("    t_slot {\n")
+                src.push("      tool:       ${u_tn}\n")
+                src.push("      from:       (${fmt_2(clean_zero(uc.from_xy[0u64] - 0.5 * p_dx_uc3))}mm, ${fmt_2(clean_zero(uc.from_xy[1u64] - 0.5 * p_dy_uc3))}mm)\n")
+                src.push("      to:         (${fmt_2(clean_zero(uc.to_xy[0u64] - 0.5 * p_dx_uc3))}mm, ${fmt_2(clean_zero(uc.to_xy[1u64] - 0.5 * p_dy_uc3))}mm)\n")
+                src.push("      z_top:      ${fmt_2(z_t_uc)}mm\n")
+                src.push("      z_bottom:   ${fmt_2(z_b_uc)}mm\n")
+                src.push("      slot_width: ${fmt_2(uc.slot_width_mm)}mm\n")
+                src.push("      neck_width: ${fmt_2(uc.neck_width_mm)}mm\n")
+                if uc.kind == "dovetail" {
+                    src.push("      dovetail_angle: ${fmt_2(uc.dovetail_angle_deg)}deg\n")
+                }
+                src.push("      entry:      ${uc.entry}\n")
+                src.push("      speed:      ${fmt_int(u_rpm)} rpm\n")
+                src.push("      feed:       ${fmt_int(u_feed)} mm/min\n")
+                src.push("      coolant:    flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "undercut_${uc.kind}", u_tn.clone(), 1u32, 0.0,
+                    "Top (+Z) G54 ${uc.kind} W=${fmt_2(uc.slot_width_mm)}mm", "Undercut slot",
+                )
+            }
+        }
+        // Pillar 3 (Wave 22): 3D doubly-curved `surface_finish` `patch_rows` in `mill_3axis`
+        if need_sf_tool_3 {
+            let p_dx_sf3 = stock_dx - 2.0 * rad_allow
+            let p_dy_sf3 = stock_dy - 2.0 * rad_allow
+            let z_sh_sf3 = top_datum_z - part_dz_3
+            let sf_emitted_3 = 0u32
+            let (sf_rpm_3, sf_feed_3) = calc_mill_rpm_feed(mat, sf_dia_3, 2u32, true)
+            for sc_i in 0..plan.sculpted_surfaces.len() {
+                if sf_emitted_3 >= 6u32 { break }
+                let sc = plan.sculpted_surfaces[sc_i]
+                if sc.area_mm2 < 25.0 || sc.mean_normal.len() < 3u64 || sc.mean_normal[2u64] < 0.70 { continue }
+                if sc.patch_rows.len() < 2u64 || sc.patch_rows[0u64].len() < 2u64 { continue }
+                let z_t_sf3 = clamp_f(sc.z_top_mm + z_sh_sf3, -sz + 2.5, top_datum_z)
+                let z_b_sf3 = clamp_f(sc.z_bottom_mm + z_sh_sf3, -sz + 2.0, z_t_sf3 - 0.1)
+                if z_t_sf3 - z_b_sf3 < 0.1 || sc.z_bottom_mm < 2.0 || z_t_sf3 < top_datum_z - 8.0 || z_b_sf3 < top_datum_z - 14.0 { continue }
+                let sf3_in_bounds = true
+                for ri_b3 in 0..sc.patch_rows.len() {
+                    let row_b3 = sc.patch_rows[ri_b3]
+                    for ci_b3 in 0..row_b3.len() {
+                        let pt_b3 = row_b3[ci_b3]
+                        if pt_b3.len() < 3u64 { sf3_in_bounds = false; break }
+                        let px_b3 = (pt_b3[0u64] - 0.5 * p_dx_sf3).abs()
+                        let py_b3 = (pt_b3[1u64] - 0.5 * p_dy_sf3).abs()
+                        if px_b3 > 0.5 * p_dx_sf3 + 0.5 || py_b3 > 0.5 * p_dy_sf3 + 0.5 { sf3_in_bounds = false; break }
+                    }
+                    if !sf3_in_bounds { break }
+                }
+                if !sf3_in_bounds { continue }
+                let sc_step3 = clamp_f(sc.step_over_mm, 0.05, 0.5)
+                src.push("\n  step \"3D Surface Finish Patch ${sf_emitted_3 + 1}\" {\n")
+                src.push("    surface_finish {\n")
+                src.push("      tool:       bm_sf_3\n")
+                src.push("      z_top:      ${fmt_2(z_t_sf3)}mm\n")
+                src.push("      z_bottom:   ${fmt_2(z_b_sf3)}mm\n")
+                src.push("      patch_rows: [\n")
+                for ri_p in 0..sc.patch_rows.len() {
+                    if ri_p > 0u64 { src.push(",\n") }
+                    src.push("        [")
+                    let row_p = sc.patch_rows[ri_p]
+                    for ci_p in 0..row_p.len() {
+                        if ci_p > 0u64 { src.push(", ") }
+                        let pt_p = row_p[ci_p]
+                        if pt_p.len() >= 3u64 {
+                            src.push("(${fmt_2(clean_zero(pt_p[0u64] - 0.5 * p_dx_sf3))}mm, ${fmt_2(clean_zero(pt_p[1u64] - 0.5 * p_dy_sf3))}mm, ${fmt_2(clamp_f(pt_p[2u64] + z_sh_sf3, z_b_sf3, z_t_sf3))}mm)")
+                        } else {
+                            src.push("(0mm, 0mm, ${fmt_2(z_b_sf3)}mm)")
+                        }
+                    }
+                    src.push("]")
+                }
+                src.push("\n      ]\n")
+                src.push("      scallop:    ${fmt_2(sc_step3)}mm\n")
+                src.push("      speed:      ${fmt_int(sf_rpm_3)} rpm\n")
+                src.push("      feed:       ${fmt_int(sf_feed_3)} mm/min\n")
+                src.push("      coolant:    flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                sf_emitted_3 += 1u32
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "surface_finish_3d", "bm_sf_3", 1u32, 0.0,
+                    "Top (+Z) G54 3D patch_rows finish A=${fmt_2(sc.area_mm2)}mm2", "Sculpted surface finish",
+                )
+            }
+        }
+        // Pillar 5 (Wave 22): font-agnostic contour `engrave` in `mill_3axis`
+        if !en_contour_names_3.is_empty() {
+            let z_sh_en3 = top_datum_z - part_dz_3
+            let en_list_s = "["
+            for ei_n in 0..en_contour_names_3.len() {
+                if ei_n > 0u64 { en_list_s.push(", ") }
+                en_list_s.push(en_contour_names_3[ei_n].clone())
+            }
+            en_list_s.push("]")
+            let en_d0 = clamp_f(en_depths_3[0u64], 0.05, 1.5)
+            let en_zt0 = clamp_f(en_z_tops_3[0u64] + z_sh_en3, -sz + 1.5, top_datum_z)
+            src.push("\n  step \"Engrave Part Markings (${en_contour_names_3.len()} contours)\" {\n")
+            src.push("    engrave {\n")
+            src.push("      tool:     em_engrave_3\n")
+            src.push("      contours: ${en_list_s}\n")
+            src.push("      z_top:    ${fmt_2(en_zt0)}mm\n")
+            src.push("      depth:    ${fmt_2(en_d0)}mm\n")
+            src.push("      speed:    12000 rpm\n")
+            src.push("      feed:     400 mm/min\n")
+            src.push("      coolant:  mist\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "engrave_contour", "em_engrave_3", en_contour_names_3.len().to_u32(), 0.0,
+                "Top (+Z) G54 contour engrave depth=${fmt_2(en_d0)}mm", "Contour engraving",
+            )
+        }
         src.push("}\n")
     }
 
+    let emitted_step_indices: Vec<u32> = []
+    for cs_em in cam_steps {
+        let already_em = false
+        for ei in emitted_step_indices {
+            if ei == cs_em.source_defeature_step { already_em = true; break }
+        }
+        if !already_em {
+            emitted_step_indices.push(cs_em.source_defeature_step)
+        }
+    }
     let final_cam_count = cam_steps.len()
     let final_tool_count = tools.len()
     .Ok(ReverseCamResult {
@@ -9868,6 +10502,7 @@ pub fn synthesize_reverse_cam(
         buy_to_fly_ratio: buy_to_fly,
         tools,
         cam_steps,
+        emitted_step_indices,
         clearnc_source: src,
     })
 }
