@@ -1258,6 +1258,8 @@ priv fn synthesize_missed_cyl_bores_dsl(
     sx: f64,
     sy: f64,
     sz: f64,
+    my: f64,
+    mz: f64,
     sdx: f64,
     sdy: f64,
     sdz: f64,
@@ -1286,13 +1288,13 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let od = cf.origin.sub_pt(frame.origin)
         let o_cnc = d2cnc_brep_core.geom.Pt3.new(
             od.dot(frame.x_dir) + sx,
-            od.dot(frame.y_dir) + sy,
-            od.dot(frame.z_dir) + sz,
+            od.dot(frame.y_dir) * my + sy,
+            od.dot(frame.z_dir) * mz + sz,
         )
         let ax_raw = d2cnc_brep_core.geom.Vec3.new(
             cf.z_dir.dot(frame.x_dir),
-            cf.z_dir.dot(frame.y_dir),
-            cf.z_dir.dot(frame.z_dir),
+            cf.z_dir.dot(frame.y_dir) * my,
+            cf.z_dir.dot(frame.z_dir) * mz,
         )
         let ax_cnc = match ax_raw.normalize() {
             .Ok(v) => v,
@@ -1322,8 +1324,8 @@ priv fn synthesize_missed_cyl_bores_dsl(
         if !is_concave { continue }
         let u_raw = d2cnc_brep_core.geom.Vec3.new(
             cf.x_dir.dot(frame.x_dir),
-            cf.x_dir.dot(frame.y_dir),
-            cf.x_dir.dot(frame.z_dir),
+            cf.x_dir.dot(frame.y_dir) * my,
+            cf.x_dir.dot(frame.z_dir) * mz,
         )
         let u_ax = match u_raw.normalize() {
             .Ok(v) => v,
@@ -1540,10 +1542,14 @@ priv fn synthesize_missed_cone_chamfers_dsl(
     sx: f64,
     sy: f64,
     sz: f64,
+    my: f64,
+    mz: f64,
     sdz: f64,
     op1_vz: f64,
     op2_vz: f64,
     has_op2: bool,
+    is_round_bar: bool,
+    can_create_op2: bool,
 ) -> (str, str, str, str, u64) {
     let nf = snap.faces.len()
     let n_pos = cpos.len()
@@ -1570,13 +1576,13 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let od = cf.origin.sub_pt(frame.origin)
         let o_cnc = d2cnc_brep_core.geom.Pt3.new(
             od.dot(frame.x_dir) + sx,
-            od.dot(frame.y_dir) + sy,
-            od.dot(frame.z_dir) + sz,
+            od.dot(frame.y_dir) * my + sy,
+            od.dot(frame.z_dir) * mz + sz,
         )
         let ax_raw = d2cnc_brep_core.geom.Vec3.new(
             cf.z_dir.dot(frame.x_dir),
-            cf.z_dir.dot(frame.y_dir),
-            cf.z_dir.dot(frame.z_dir),
+            cf.z_dir.dot(frame.y_dir) * my,
+            cf.z_dir.dot(frame.z_dir) * mz,
         )
         let ax_cnc = match ax_raw.normalize() {
             .Ok(v) => v,
@@ -1584,8 +1590,8 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         }
         let u_raw = d2cnc_brep_core.geom.Vec3.new(
             cf.x_dir.dot(frame.x_dir),
-            cf.x_dir.dot(frame.y_dir),
-            cf.x_dir.dot(frame.z_dir),
+            cf.x_dir.dot(frame.y_dir) * my,
+            cf.x_dir.dot(frame.z_dir) * mz,
         )
         let u_ax = match u_raw.normalize() {
             .Ok(v) => v,
@@ -1669,14 +1675,21 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
             op1_dsl.push("\n  step \"Compound 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
         } else if app_dir.z < -0.95 {
-            if !has_op2 { continue }
-            let z2 = -mouth_pt.z - sdz
-            if z2 - size < op2_vz + 0.15 { continue }
-            emitted += 1u64
-            tools_dsl.push(tool_line)
-            let cnm = "ch_c2_${emitted}"
-            contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(-mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-            op2_dsl.push("\n  step \"Compound Op2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+            if has_op2 || can_create_op2 {
+                let z2 = -mouth_pt.z - sdz
+                if z2 - size < op2_vz + 0.15 { continue }
+                emitted += 1u64
+                tools_dsl.push(tool_line)
+                let cnm = "ch_c2_${emitted}"
+                contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(-mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                op2_dsl.push("\n  step \"Compound Op2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+            } else if is_round_bar {
+                emitted += 1u64
+                tools_dsl.push(tool_line)
+                let cnm = "ch_c_${emitted}"
+                contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                op1_dsl.push("\n  step \"Compound 3+2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_a: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+            }
         } else {
             emitted += 1u64
             tools_dsl.push(tool_line)
@@ -1783,14 +1796,18 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     if xf_vec.len() < 16u64 {
         return err_out(2u8, "stock_frame_to_cnc requires 16 elements")
     }
-    // Unflip `req_op2xf` back to Op 1 frame when `has_op2` is true (`m[5] < 0`).
+    // Unflip `req_op2xf` back to Op 1 frame when `has_op2` is true (`m[5] < 0`);
+    // preserve `mill_turn` `flip_z` 180-deg X-flip (`m[5] < 0 && m[10] < 0`) when `!has_op2`.
+    let mt_flip_yz = !has_op2 && xf_vec[5u64] < 0.0 && xf_vec[10u64] < 0.0
+    let my = if mt_flip_yz { -1.0 } else { 1.0 }
+    let mz = if mt_flip_yz { -1.0 } else { 1.0 }
     let sx = xf_vec[3u64]
     let sy = if has_op2 && xf_vec[5u64] < 0.0 { -xf_vec[7u64] } else { xf_vec[7u64] }
     let sz = if has_op2 && xf_vec[10u64] < 0.0 { -xf_vec[11u64] - sdz } else { xf_vec[11u64] }
     let xf16: [f64; 16] = [
         1.0, 0.0, 0.0, sx,
-        0.0, 1.0, 0.0, sy,
-        0.0, 0.0, 1.0, sz,
+        0.0, my, 0.0, sy,
+        0.0, 0.0, mz, sz,
         0.0, 0.0, 0.0, 1.0,
     ]
 
@@ -2004,9 +2021,11 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     }
 
     if opts.cyl_bores {
+        let is_round_bar = cnc_out.contains("round_bar")
+        let can_create_op2 = !has_op2 && !opts.no_op2 && cnc_out.contains("five_axis_vise")
         let (cb_tools, cb_contours, cb_op1, cb_op2, cb_cnt) = synthesize_missed_cyl_bores_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2,
         )
         if cb_cnt > 0u64 {
             cnc_out = splice_unique_tools_dsl(cnc_out, cb_tools)
@@ -2022,7 +2041,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         }
         let (ch_tools, ch_contours, ch_op1, ch_op2, ch_cnt) = synthesize_missed_cone_chamfers_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, sdz, op1_vz, op2_vz, has_op2,
+            sx, sy, sz, my, mz, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2,
         )
         if ch_cnt > 0u64 {
             cnc_out = splice_unique_tools_dsl(cnc_out, ch_tools)
@@ -2032,8 +2051,15 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             if !ch_op1.is_empty() {
                 cnc_out = splice_before_first_setup_close(cnc_out, ch_op1)
             }
-            if !ch_op2.is_empty() && has_op2 {
-                cnc_out = splice_before_last_brace(cnc_out, ch_op2)
+            if !ch_op2.is_empty() {
+                if has_op2 {
+                    cnc_out = splice_before_last_brace(cnc_out, ch_op2)
+                } else if can_create_op2 {
+                    let clr_rad = (0.5 * std.f64.hypot(sdx, sdy) + sdz + 25.0).ceil()
+                    let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${ch_op2}}\n"
+                    cnc_out.push(op2_blk)
+                    has_op2 = true
+                }
             }
         }
     }
