@@ -2727,6 +2727,23 @@ priv fn extract_tilted_planes(
     out
 }
 
+priv fn loop_to_spine_segs(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    loop_idx: u64,
+    frame: d2cnc_brep_core.geom.Frame3,
+) -> Vec<ContourSeg2> {
+    let pts = sample_loop_xy_ordered(snap, loop_idx, frame)
+    if pts.len() < 2u64 { return [] }
+    let segs: Vec<ContourSeg2> = [.Start { x: pts[0u64].0, y: pts[0u64].1 }]
+    for i in 1..pts.len() {
+        segs.push(.Line { x: pts[i].0, y: pts[i].1 })
+    }
+    if pts.len() >= 3u64 {
+        segs.push(.Line { x: pts[0u64].0, y: pts[0u64].1 })
+    }
+    segs
+}
+
 priv fn extract_edge_breaks(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     sg: d2cnc_defeature_cam.surface_graph.SurfaceGraph,
@@ -2791,6 +2808,7 @@ priv fn extract_edge_breaks(
                 if w_min < 0.15 || w_min > 6.0 || w_max < 1.5 * w_min { continue }
                 let dz_c = z_hi - z_lo
                 let size_mm = if dz_c >= 0.10 && dz_c <= 6.0 { dz_c } else { w_min * (eff_ang * (std.f64.PI / 180.0)).sin() }
+                let spine = loop_to_spine_segs(snap, fr.loop_start.to_u64(), frame)
                 out.push(EdgeBreakSpec {
                     kind: "chamfer",
                     size_mm,
@@ -2801,7 +2819,7 @@ priv fn extract_edge_breaks(
                     is_coaxial: false,
                     dia_mm: 0.0,
                     approach_dir: [n_u.dot(frame.x_dir), n_u.dot(frame.y_dir), nz],
-                    spine_segments: [],
+                    spine_segments: spine,
                     repeat_count: 1u32,
                     face_ids: [fi.to_u32()],
                 })
@@ -2839,6 +2857,13 @@ priv fn extract_edge_breaks(
                 }
                 let span_deg = (std.f64.TAU - max_gap) * (180.0 / std.f64.PI)
                 if span_deg < 20.0 || span_deg > 150.0 { continue }
+                let spine: Vec<ContourSeg2> = if is_coax && span_deg >= 300.0 {
+                    [.FullCircle { cx: 0.0, cy: 0.0, dia_mm: 2.0 * radius }]
+                } else if fr.loop_count > 0u32 {
+                    loop_to_spine_segs(snap, fr.loop_start.to_u64(), frame)
+                } else {
+                    []
+                }
                 out.push(EdgeBreakSpec {
                     kind: if fr.forward { "fillet_convex" } else { "fillet_concave" },
                     size_mm: radius,
@@ -2849,7 +2874,7 @@ priv fn extract_edge_breaks(
                     is_coaxial: is_coax,
                     dia_mm: 2.0 * radius,
                     approach_dir: [cf.z_dir.dot(frame.x_dir), cf.z_dir.dot(frame.y_dir), cf.z_dir.dot(frame.z_dir)],
-                    spine_segments: [],
+                    spine_segments: spine,
                     repeat_count: 1u32,
                     face_ids: [fi.to_u32()],
                 })
@@ -2866,6 +2891,13 @@ priv fn extract_edge_breaks(
                     if q.2 > z_hi { z_hi = q.2 }
                 }
                 let _ = tf
+                let spine: Vec<ContourSeg2> = if is_coax {
+                    [.FullCircle { cx: 0.0, cy: 0.0, dia_mm: 2.0 * major_r }]
+                } else if fr.loop_count > 0u32 {
+                    loop_to_spine_segs(snap, fr.loop_start.to_u64(), frame)
+                } else {
+                    []
+                }
                 out.push(EdgeBreakSpec {
                     kind: if fr.forward { "fillet_convex" } else { "fillet_concave" },
                     size_mm: minor_r,
@@ -2876,7 +2908,7 @@ priv fn extract_edge_breaks(
                     is_coaxial: is_coax,
                     dia_mm: 2.0 * major_r,
                     approach_dir: [0.0, 0.0, 1.0],
-                    spine_segments: [],
+                    spine_segments: spine,
                     repeat_count: 1u32,
                     face_ids: [fi.to_u32()],
                 })
@@ -3255,6 +3287,181 @@ priv fn extract_swarf_and_sculpted_surfaces(
         }
     }
     (swarfs, sculpts)
+}
+
+priv fn rescue_unclaimed_interior_windows(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    outer_sil_xy: [Vec<f64>],
+    mut ledger: FaceObligationLedger,
+    mut steps: Vec<DefeatureStep>,
+) {
+    if stock.kind == "cylinder" || outer_sil_xy.len() < 3u64 { return }
+    let nf = snap.faces.len()
+    let p_dx = stock.dims_mm[0u64] - 2.0 * stock.radial_allowance_mm
+    let p_dy = stock.dims_mm[1u64] - 2.0 * stock.radial_allowance_mm
+    let is_cand: Vec<bool> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let ok = false
+        if fi < ledger.entries.len()
+            && ledger.entries[fi].reason_code == "unclaimed_surface_needs_residual"
+        {
+            if snap.get_face(fi) is .Some(fr) {
+                let sid = fr.surf_id.to_u64()
+                if sid < snap.surfaces.len() {
+                    match snap.surfaces[sid] {
+                        .Plane { frame: pf } => {
+                            if pf.z_dir.dot(frame.z_dir).abs() <= 0.15 { ok = true }
+                        }
+                        .Cylinder { frame: cf, .. } => {
+                            if cf.z_dir.dot(frame.z_dir).abs() >= 0.90 { ok = true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        is_cand.push(ok)
+    }
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { visited.push(false) }
+    for seed in 0..nf {
+        if !is_cand[seed] || visited[seed] { continue }
+        let comp: Vec<u32> = []
+        let q: Vec<u64> = [seed]
+        visited[seed] = true
+        let qi: u64 = 0u64
+        while qi < q.len() {
+            let cur = q[qi]; qi += 1u64
+            comp.push(cur.to_u32())
+            for nb_id in d2cnc_brep_core.adjacency.face_neighbors(adj, cur.to_u32()) {
+                let nbi = nb_id.to_u64()
+                if nbi < nf && is_cand[nbi] && !visited[nbi] {
+                    visited[nbi] = true
+                    q.push(nbi)
+                }
+            }
+        }
+        if comp.len() < 3u64 { continue }
+        // Require all 4 cardinal XY normal quadrants (+X, -X, +Y, -Y) so only closed interior
+        // windows/pockets are promoted (never open side notches or L-corners).
+        let q_px = false; let q_nx = false; let q_py = false; let q_ny = false
+        let x_lo = std.f64.INFINITY; let x_hi = std.f64.NEG_INFINITY
+        let y_lo = std.f64.INFINITY; let y_hi = std.f64.NEG_INFINITY
+        let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+        let xy_pool: Vec<(f64, f64)> = []
+        for fi_u in comp {
+            let fi = fi_u.to_u64()
+            if fi < ledger.entries.len() && ledger.entries[fi].approach_dir.len() >= 2u64 {
+                let nx = ledger.entries[fi].approach_dir[0u64]
+                let ny = ledger.entries[fi].approach_dir[1u64]
+                if nx > 0.5 { q_px = true }
+                if nx < -0.5 { q_nx = true }
+                if ny > 0.5 { q_py = true }
+                if ny < -0.5 { q_ny = true }
+            }
+            let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi_u)
+            for fp in fpts {
+                let p = world_to_frame_xyz(frame, fp)
+                if p.0 < x_lo { x_lo = p.0 }
+                if p.0 > x_hi { x_hi = p.0 }
+                if p.1 < y_lo { y_lo = p.1 }
+                if p.1 > y_hi { y_hi = p.1 }
+                if p.2 < z_lo { z_lo = p.2 }
+                if p.2 > z_hi { z_hi = p.2 }
+                xy_pool.push((p.0, p.1))
+            }
+        }
+        if !(q_px && q_nx && q_py && q_ny) { continue }
+        let dx = x_hi - x_lo
+        let dy = y_hi - y_lo
+        let dz = z_hi - z_lo
+        if dx < 1.5 || dy < 1.5 || dz < 0.5 || dx * dy < 4.0 { continue }
+        if (p_dx > 1.0 && dx >= 0.85 * p_dx) || (p_dy > 1.0 && dy >= 0.85 * p_dy) { continue }
+        let hull = convex_hull_ccw_2d(xy_pool.view_of())
+        if hull.len() < 3u64 { continue }
+        // Verify strictly inset inside `outer_sil_xy` (>= 0.5 mm clearance on all hull vertices).
+        let inset_ok = true
+        for hv in hull {
+            if !pt_in_poly_2d_sil(hv, outer_sil_xy) || min_dist_to_poly_boundary_2d(hv, outer_sil_xy) < 0.5 {
+                inset_ok = false
+                break
+            }
+        }
+        if !inset_ok { continue }
+        let cx = 0.5 * (x_lo + x_hi)
+        let cy = 0.5 * (y_lo + y_hi)
+        let uv_pts: Vec<Vec<f64>> = []
+        let segs: Vec<ContourSeg2> = []
+        for hi in 0..hull.len() {
+            let ux = hull[hi].0 - cx
+            let uy = hull[hi].1 - cy
+            uv_pts.push([ux, uy])
+            if hi == 0u64 { segs.push(.Start { x: ux, y: uy }) }
+            else { segs.push(.Line { x: ux, y: uy }) }
+        }
+        segs.push(.Line { x: hull[0u64].0 - cx, y: hull[0u64].1 - cy })
+        let ow = frame.origin
+            .add_vec(frame.x_dir.scale(cx))
+            .add_vec(frame.y_dir.scale(cy))
+            .add_vec(frame.z_dir.scale(z_hi))
+        let is_thru = z_lo <= stock.z_min_mm + 0.5 && z_hi >= stock.z_max_mm - 0.5
+        let new_idx = steps.len().to_u32()
+        let dv_est = signed_area_2d(hull.view_of()).abs() * dz
+        steps.push(DefeatureStep {
+            step_index: new_idx,
+            label: "Rescued interior window ${dx.round().to_i64()}x${dy.round().to_i64()}x${dz.round().to_i64()}mm",
+            operator_kind: "cavity_envelope_fill",
+            required_operation_hint: "pocket_mill",
+            feature_kind: "open_cavity_or_channel",
+            symmetry_kind: "single",
+            repeat_count: 1u32,
+            pitch_deg: 0.0,
+            removed_face_count: comp.len(),
+            pierces_bspline: false,
+            has_freeform_flanks: false,
+            volume_before_mm3: 0.0,
+            volume_after_mm3: 0.0,
+            prototype_delta_volume_mm3: dv_est,
+            delta_volume_mm3: dv_est,
+            stock_closure_pct: 100.0,
+            geom: StepGeomSummary {
+                dia_mm: 0.0,
+                outer_dia_mm: 0.0,
+                depth_mm: dz,
+                width_mm: std.f64.min(dx, dy),
+                min_corner_r_mm: 0.0,
+                z_start_mm: z_lo,
+                z_end_mm: z_hi,
+                radial_pos_mm: 0.0,
+                start_angle_deg: 0.0,
+                helix_angle_deg: 0.0,
+                approach_dir: vec3_to_list(frame.z_dir),
+                entry_pt: pt3_to_list(ow),
+                is_through: is_thru,
+                turned_profile_z_dia: [],
+                cavity_outline_uv: uv_pts,
+                cavity_segments: segs,
+                is_enclosure_cavity: true,
+                uv_origin_world: pt3_to_list(ow),
+                uv_origin_valid: true,
+            },
+            source_face_ids: clone_vec_u32(comp.view_of()),
+        })
+        for fi_u in comp {
+            let fi = fi_u.to_u64()
+            if fi < ledger.entries.len() {
+                ledger.entries[fi].status = .AssignedToStep
+                ledger.entries[fi].owner_step_idx = new_idx.to_i32()
+                ledger.entries[fi].feature_class = "pocket"
+                ledger.entries[fi].reason_code = "rescued_interior_window"
+                if ledger.skipped_count > 0u32 { ledger.skipped_count -= 1u32 }
+                ledger.assigned_count += 1u32
+            }
+        }
+    }
 }
 
 priv fn build_face_obligation_ledger(
@@ -4125,8 +4332,8 @@ priv fn extract_internal_axial_gear(
                 let c3 = snap.curves3[cid]
                 let n_s: u64 = match c3 {
                     .Line { .. } => 2u64,
-                    .Circle { .. } => 8u64,
-                    _ => 10u64,
+                    .Circle { .. } => 16u64,
+                    _ => 24u64,
                 }
                 for s_i in 0..=n_s {
                     let t = er.t_min + (er.t_max - er.t_min) * (s_i.to_f64() / n_s.to_f64())
@@ -4270,7 +4477,7 @@ priv fn extract_internal_axial_gear(
     }
     let r_mid = 0.5 * (r_tip + r_root)
     let pitch_mm = std.f64.TAU * r_mid / n_teeth.to_f64()
-    let eps_y = std.f64.min(0.05, std.f64.max(0.005, 0.03 * pitch_mm))
+    let eps_y = std.f64.min(0.02, std.f64.max(0.003, 0.015 * pitch_mm))
     let dedup: Vec<(f64, f64)> = []
     for p in raw_g {
         if dedup.is_empty() {
@@ -4286,6 +4493,45 @@ priv fn extract_internal_axial_gear(
     }
     if dedup.len() < 6u64 {
         return (false, 0u32, 0.0, 0.0, 0.0, 0.0, [])
+    }
+
+    // Bilateral spur-gear flank guard: if one side of the gullet (`y < 0` or `y > 0`)
+    // is missing its flank curve (e.g. a split seam edge dropped on tooth #0), mirror the
+    // well-sampled opposite involute flank across `y = 0` so downstream never gets a straight chord.
+    let neg_fl: u64 = 0u64
+    let pos_fl: u64 = 0u64
+    let r_fl_thr = r_tip + 0.10 * tooth_h
+    for p in dedup {
+        let pr = std.f64.hypot(p.0, p.1)
+        if pr > r_fl_thr {
+            if p.1 < -0.02 { neg_fl += 1u64 }
+            else if p.1 > 0.02 { pos_fl += 1u64 }
+        }
+    }
+    if neg_fl < 3u64 && pos_fl >= 4u64 {
+        let mir: Vec<(f64, f64)> = []
+        let ri = dedup.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let p = dedup[ri]
+            if p.1 > 0.005 { mir.push((p.0, -p.1)) }
+        }
+        for p in dedup {
+            if p.1 >= -0.005 { mir.push(p) }
+        }
+        dedup = mir
+    } else if pos_fl < 3u64 && neg_fl >= 4u64 {
+        let mir: Vec<(f64, f64)> = []
+        for p in dedup {
+            if p.1 <= 0.005 { mir.push(p) }
+        }
+        let ri = dedup.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let p = dedup[ri]
+            if p.1 < -0.005 { mir.push((p.0, -p.1)) }
+        }
+        dedup = mir
     }
 
     // Measure mid-height (pitch-circle) gullet arc slot width where flank crosses `r_mid`.
@@ -6945,9 +7191,17 @@ priv fn extract_z_tiers_and_side_silhouettes(
         let is_last = ci + 1u64 == cand_z.len()
         if cur_top - z_cut < 0.8 && !is_last { continue }
         let slice_xy: Vec<(f64, f64)> = []
+        let z_min_q = if is_last { z_cut - 0.15 } else { z_cut + 0.15 }
         for q in pts3 {
-            if q.2 >= z_cut - 0.15 {
+            if q.2 >= z_min_q {
                 slice_xy.push((q.0, q.1))
+            }
+        }
+        if slice_xy.len() < 3u64 && !is_last {
+            for q in pts3 {
+                if q.2 >= z_cut - 0.15 {
+                    slice_xy.push((q.0, q.1))
+                }
             }
         }
         if slice_xy.len() < 3u64 { continue }
@@ -9047,6 +9301,15 @@ pub fn plan_defeature_to_stock(
         sculpted_surfaces.view_of(),
         face_skip_reason.view_of(),
         face_skip_class.view_of(),
+    )
+    rescue_unclaimed_interior_windows(
+        init_snap,
+        init_adj,
+        frame,
+        stock,
+        outer_sil_xy.view_of(),
+        mut face_ledger,
+        mut steps,
     )
 
     .Ok(DefeaturePlan {

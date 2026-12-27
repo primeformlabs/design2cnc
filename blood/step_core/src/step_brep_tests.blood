@@ -568,3 +568,90 @@ test "all 10 committed step fixtures build into ValidatedBrep Full" {
         assert_step_brep_fixture("../../crates/d2cnc-classifier/tests/fixtures/machineplan/featured_part_00168.stp", 1, 20, 51)?
     }
 }
+
+test "closed_circle_with_180deg_ref_axis_aligns_t_min_to_v_start" {
+    let step_src = """
+ISO-10303-21;
+HEADER;
+FILE_NAME('cyl_phase','2026-12-27',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#3 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#1,'tol','d');
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#3)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('c','3d') );
+#5 = PRODUCT('Cyl','Cyl','',());
+#6 = PRODUCT_DEFINITION_FORMATION('','',#5);
+#7 = PRODUCT_DEFINITION('design','',#6,$);
+#8 = PRODUCT_DEFINITION_SHAPE('','',#7);
+#9 = SHAPE_DEFINITION_REPRESENTATION(#8,#10);
+#10 = ADVANCED_BREP_SHAPE_REPRESENTATION('Cyl',(#11),#4);
+#11 = MANIFOLD_SOLID_BREP('Cyl',#12);
+#12 = CLOSED_SHELL('',(#30,#31,#32));
+#13 = CARTESIAN_POINT('',(0.,0.,0.));
+#14 = CARTESIAN_POINT('',(0.,0.,10.));
+#15 = CARTESIAN_POINT('',(5.,0.,0.));
+#16 = CARTESIAN_POINT('',(5.,0.,10.));
+#17 = DIRECTION('',(0.,0.,1.));
+#18 = DIRECTION('',(-1.,0.,0.));
+#19 = AXIS2_PLACEMENT_3D('',#13,#17,#18);
+#20 = AXIS2_PLACEMENT_3D('',#14,#17,#18);
+#21 = VERTEX_POINT('',#15);
+#22 = VERTEX_POINT('',#16);
+#23 = CIRCLE('',#19,5.);
+#24 = CIRCLE('',#20,5.);
+#25 = EDGE_CURVE('',#21,#21,#23,.T.);
+#26 = EDGE_CURVE('',#22,#22,#24,.T.);
+#27 = CYLINDRICAL_SURFACE('',#19,5.);
+#28 = PLANE('',#19);
+#29 = PLANE('',#20);
+#30 = ADVANCED_FACE('',(#40,#41),#27,.T.);
+#31 = ADVANCED_FACE('',(#42),#28,.F.);
+#32 = ADVANCED_FACE('',(#43),#29,.T.);
+#40 = FACE_BOUND('',#50,.T.);
+#41 = FACE_BOUND('',#51,.T.);
+#42 = FACE_BOUND('',#52,.T.);
+#43 = FACE_BOUND('',#53,.T.);
+#50 = EDGE_LOOP('',(#60));
+#51 = EDGE_LOOP('',(#61));
+#52 = EDGE_LOOP('',(#62));
+#53 = EDGE_LOOP('',(#63));
+#60 = ORIENTED_EDGE('',*,*,#25,.T.);
+#61 = ORIENTED_EDGE('',*,*,#26,.F.);
+#62 = ORIENTED_EDGE('',*,*,#25,.F.);
+#63 = ORIENTED_EDGE('',*,*,#26,.T.);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok((bodies, _, _)) = d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) else {
+        assert false
+        return
+    }
+    let snap = bodies[0].brep.snap
+    assert snap.edge_count() == 2
+    for ei in 0..snap.edge_count() {
+        let .Some(edge) = snap.get_edge(ei) else {
+            assert false
+            return
+        }
+        assert edge.closed
+        let .Some(vs) = snap.vertex_pt3(edge.v_start.to_u64()) else {
+            assert false
+            return
+        }
+        let curve = snap.curves3[edge.curve3_id.to_u64()]
+        let .Ok(p0) = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, edge.t_min) else {
+            assert false
+            return
+        }
+        let .Ok(p1) = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, edge.t_max) else {
+            assert false
+            return
+        }
+        assert approx_eq(edge.t_max - edge.t_min, std.f64.TAU, 1e-12)
+        assert p0.distance(vs) < 1e-9
+        assert p1.distance(vs) < 1e-9
+    }
+}

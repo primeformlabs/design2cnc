@@ -265,8 +265,60 @@ pub fn plan_tessellation(
             }
         }
 
-        // Guard against reversed parameter/vertex order on open edges.
+        // Guard against phase mismatch on closed edges (`v_start == v_end`) where the curve
+        // parameter origin differs from `edge.v_start` (e.g. STEP `ref_axis = (-1,0,0)` with
+        // `VERTEX_POINT` at `+180°`). Without re-phasing, snapping endpoints `0` and `ns-1` to
+        // `v_start` deletes the `0°` sample and pinches the loop into a self-intersecting chord.
         let ns = samples.len()
+        if (edge.closed || edge.v_start == edge.v_end) && ns >= 3 {
+            let ps = planned_positions[edge.v_start.to_u64()]
+            if samples[0].point.distance(ps) > 1e-6 {
+                match curve {
+                    .Circle { frame, radius } => {
+                        let ls = frame.to_local_point(ps)
+                        if ls.x.abs() + ls.y.abs() > 1e-12 {
+                            let t_phase = std.f64.rem_euclid(std.f64.atan2(ls.y, ls.x), std.f64.TAU)
+                            let segs = estimate_circle_segs(radius, span, eff_deflection, eff_angle)
+                            samples = sample_curve_uniform(curve, t_phase, t_phase + span, segs)?
+                        }
+                    }
+                    .Ellipse { frame, major_r, minor_r } => {
+                        let ls = frame.to_local_point(ps)
+                        if ls.x.abs() + ls.y.abs() > 1e-12 && major_r > 1e-12 && minor_r > 1e-12 {
+                            let t_phase = std.f64.rem_euclid(std.f64.atan2(ls.y / minor_r, ls.x / major_r), std.f64.TAU)
+                            let max_r = std.f64.max(major_r, minor_r)
+                            let segs = estimate_circle_segs(max_r, span, eff_deflection, eff_angle)
+                            samples = sample_curve_uniform(curve, t_phase, t_phase + span, segs)?
+                        }
+                    }
+                    .Nurbs3 { .. } => {
+                        // Rotate closed spline samples cyclically so the sample nearest `ps` is first.
+                        let ring_len = ns - 1
+                        let best_idx: u64 = 0
+                        let best_d2 = samples[0].point.distance_sq(ps)
+                        for k in 1..ring_len {
+                            let d2 = samples[k].point.distance_sq(ps)
+                            if d2 < best_d2 {
+                                best_d2 = d2
+                                best_idx = k
+                            }
+                        }
+                        if best_idx > 0 && best_d2 < samples[0].point.distance_sq(ps) {
+                            let rot: Vec<d2cnc_brep_core.eval.ArcSample3> = Vec.with_capacity(ns)
+                            for k in 0..ring_len {
+                                rot.push(samples[(best_idx + k) % ring_len])
+                            }
+                            rot.push(rot[0])
+                            samples = rot
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ns = samples.len()
+        }
+
+        // Guard against reversed parameter/vertex order on open edges.
         if edge.v_start != edge.v_end && ns >= 2 {
             let ps = planned_positions[edge.v_start.to_u64()]
             let pe = planned_positions[edge.v_end.to_u64()]
@@ -1974,6 +2026,314 @@ pub fn project_loop_to_newell_plane(
     (out, area)
 }
 
+priv fn nurbs_domain_1d(knots: [f64], deg: u8, n_poles: u64) -> Option<(f64, f64)> {
+    let p = deg.to_u64()
+    if knots.len() <= n_poles || n_poles <= p {
+        return .None
+    }
+    let t0 = knots[p]
+    let t1 = knots[n_poles]
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 + 1e-12 {
+        return .None
+    }
+    .Some((t0, t1))
+}
+
+priv fn ring_arc_params_tau(vids: [u32], positions: [d2cnc_brep_core.geom.Pt3]) -> Vec<f64> {
+    let n = vids.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    let cum: Vec<f64> = Vec.with_capacity(n + 1)
+    cum.push(0.0)
+    let total = 0.0
+    for i in 0..n {
+        let a = positions[vids[i].to_u64()]
+        let b = positions[vids[(i + 1) % n].to_u64()]
+        total += a.distance(b)
+        cum.push(total)
+    }
+    let inv = if total > 1e-12 { std.f64.TAU / total } else { 0.0 }
+    for i in 0..n {
+        out.push(cum[i] * inv)
+    }
+    out
+}
+
+priv fn reverse_ring_vids_keep_zero(vids: [u32]) -> Vec<u32> {
+    let n = vids.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    out.push(vids[0])
+    for i in 1..n {
+        out.push(vids[n - i])
+    }
+    out
+}
+
+/// Projects a closed-band ring's vertices monotonically onto the surface ring parameter axis
+/// using coarse sampling + local golden-section search, preserving exact boundary vertex IDs.
+priv fn eval_nurbs_uv(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    u_is_ring: bool,
+    ring_p: f64,
+    seam_p: f64,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+) -> Result<d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.error.CadError> {
+    if u_is_ring {
+        d2cnc_brep_core.curves_surfs.eval_surface_point(surf, ring_p, seam_p, curves3)
+    } else {
+        d2cnc_brep_core.curves_surfs.eval_surface_point(surf, seam_p, ring_p, curves3)
+    }
+}
+
+priv fn project_seam_param(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    u_is_ring: bool,
+    ring0: f64,
+    s0: f64,
+    s1: f64,
+    target: d2cnc_brep_core.geom.Pt3,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+) -> f64 {
+    let best_s = s0
+    let best_d2 = std.f64.INFINITY
+    let samples: u64 = 24
+    for i in 0..=samples {
+        let s = s0 + (s1 - s0) * (i.to_f64() / samples.to_f64())
+        if eval_nurbs_uv(surf, u_is_ring, ring0, s, curves3) is .Ok(pt) {
+            let d2 = pt.distance_sq(target)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_s = s
+            }
+        }
+    }
+    let step = (s1 - s0) / samples.to_f64()
+    let lo = best_s - step
+    let hi = best_s + step
+    if lo < std.f64.min(s0, s1) { lo = std.f64.min(s0, s1) }
+    if hi > std.f64.max(s0, s1) { hi = std.f64.max(s0, s1) }
+    let inv_phi = 0.6180339887498949
+    for _ in 0..14u64 {
+        let m1 = hi - inv_phi * (hi - lo)
+        let m2 = lo + inv_phi * (hi - lo)
+        let d1 = match eval_nurbs_uv(surf, u_is_ring, ring0, m1, curves3) {
+            .Ok(pt) => pt.distance_sq(target)
+            .Err(_) => std.f64.INFINITY
+        }
+        let d2 = match eval_nurbs_uv(surf, u_is_ring, ring0, m2, curves3) {
+            .Ok(pt) => pt.distance_sq(target)
+            .Err(_) => std.f64.INFINITY
+        }
+        if d1 < d2 { hi = m2 } else { lo = m1 }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Watertightly tessellates a closed 4-edge seam-band `NurbsSurf` face whose single loop has the
+/// topology `[seam_fwd, closed_ring_a, seam_rev, closed_ring_b]` (e.g. swept/ruled/filleted
+/// cycloidal or spline perimeter walls). Uses ONLY the exact shared boundary vertex IDs along
+/// `closed_ring_a`, `closed_ring_b`, and `seam`, guaranteeing zero open edges and zero UV collapse.
+priv fn try_tessellate_nurbs_seam_band(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    edge_polylines: [EdgePolyline],
+    mut positions: Vec<d2cnc_brep_core.geom.Pt3>,
+) -> Option<(Vec<MeshTri>, Map<u64, d2cnc_brep_core.geom.Pt2>)> {
+    let .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } = surf else {
+        return .None
+    }
+    if face.loop_count != 1u32 {
+        return .None
+    }
+    let lp = snap.loops[face.loop_start.to_u64()]
+    if lp.use_count != 4u32 {
+        return .None
+    }
+    let u0 = lp.use_start.to_u64()
+    let eus: [d2cnc_brep_core.topo.EdgeUseEntry; 4] = [
+        snap.edge_uses[u0],
+        snap.edge_uses[u0 + 1],
+        snap.edge_uses[u0 + 2],
+        snap.edge_uses[u0 + 3],
+    ]
+    let seam_idx: Option<u64> = if eus[0].edge_id == eus[2].edge_id && eus[0].forward != eus[2].forward {
+        .Some(0)
+    } else if eus[1].edge_id == eus[3].edge_id && eus[1].forward != eus[3].forward {
+        .Some(1)
+    } else {
+        .None
+    }
+    let .Some(s0) = seam_idx else {
+        return .None
+    }
+    let eu_seam = eus[s0]
+    let eu_a = eus[(s0 + 1) % 4]
+    let eu_b = eus[(s0 + 3) % 4]
+    if eu_a.edge_id == eu_b.edge_id || eu_a.edge_id == eu_seam.edge_id || eu_b.edge_id == eu_seam.edge_id {
+        return .None
+    }
+    let seam_poly = edge_polylines[eu_seam.edge_id.to_u64()]
+    let a_poly = edge_polylines[eu_a.edge_id.to_u64()]
+    let b_poly = edge_polylines[eu_b.edge_id.to_u64()]
+    if seam_poly.vertex_indices.len() < 2 || a_poly.vertex_indices.len() < 4 || b_poly.vertex_indices.len() < 4 {
+        return .None
+    }
+    let seam_v_len = seam_poly.vertex_indices.len()
+    let a_len = a_poly.vertex_indices.len()
+    let b_len = b_poly.vertex_indices.len()
+    // Both ring edges must be closed loops anchored at opposite ends of the seam edge.
+    if a_poly.vertex_indices[0] != a_poly.vertex_indices[a_len - 1]
+        || b_poly.vertex_indices[0] != b_poly.vertex_indices[b_len - 1]
+    {
+        return .None
+    }
+    let seam_v0 = seam_poly.vertex_indices[0]
+    let seam_v1 = seam_poly.vertex_indices[seam_v_len - 1]
+    if seam_v0 == seam_v1 {
+        return .None
+    }
+
+    // Build seam polyline ordered from ring_a's anchor to ring_b's anchor.
+    let a_anchor = a_poly.vertex_indices[0]
+    let b_anchor = b_poly.vertex_indices[0]
+    let seam_vids: Vec<u32> = Vec.with_capacity(seam_v_len)
+    if a_anchor == seam_v0 && b_anchor == seam_v1 {
+        for k in 0..seam_v_len { seam_vids.push(seam_poly.vertex_indices[k]) }
+    } else if a_anchor == seam_v1 && b_anchor == seam_v0 {
+        for k in 0..seam_v_len { seam_vids.push(seam_poly.vertex_indices[seam_v_len - 1 - k]) }
+    } else {
+        return .None
+    }
+
+    // Drop duplicate closing endpoint from both rings (index 0 stays equal to seam anchor).
+    let a_vids: Vec<u32> = Vec.with_capacity(a_len - 1)
+    for k in 0..(a_len - 1) { a_vids.push(a_poly.vertex_indices[k]) }
+    let b_vids: Vec<u32> = Vec.with_capacity(b_len - 1)
+    for k in 0..(b_len - 1) { b_vids.push(b_poly.vertex_indices[k]) }
+
+    // Align ring_b's traversal sense with ring_a using signed tangent dot product near anchor.
+    let p_a0 = positions[a_vids[0].to_u64()]
+    let p_a1 = positions[a_vids[1].to_u64()]
+    let p_am = positions[a_vids[a_vids.len() - 1].to_u64()]
+    let ta = p_a1.sub_pt(p_am)
+    let p_b1 = positions[b_vids[1].to_u64()]
+    let p_bm = positions[b_vids[b_vids.len() - 1].to_u64()]
+    let tb = p_b1.sub_pt(p_bm)
+    if ta.dot(tb) < 0.0 {
+        b_vids = reverse_ring_vids_keep_zero(b_vids.view_of())
+    }
+
+    let .Some((u_min, u_max)) = nurbs_domain_1d(u_knots.view_of(), u_deg, nu.to_u64()) else {
+        return .None
+    }
+    let .Some((v_min, v_max)) = nurbs_domain_1d(v_knots.view_of(), v_deg, nv.to_u64()) else {
+        return .None
+    }
+    let curves3 = snap.curves3.view_of()
+    let u_mid = 0.5 * (u_min + u_max)
+    let v_mid = 0.5 * (v_min + v_max)
+    let p_u0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_min, v_mid, curves3).ok()?
+    let p_u1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_max, v_mid, curves3).ok()?
+    let p_v0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_mid, v_min, curves3).ok()?
+    let p_v1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_mid, v_max, curves3).ok()?
+    let du_close = p_u0.distance(p_u1)
+    let dv_close = p_v0.distance(p_v1)
+    let u_is_ring = du_close <= dv_close
+    if (if u_is_ring { du_close } else { dv_close }) > 0.5 {
+        return .None
+    }
+    let (r_min, r_max, s_min, s_max) = if u_is_ring {
+        (u_min, u_max, v_min, v_max)
+    } else {
+        (v_min, v_max, u_min, u_max)
+    }
+
+    // Determine which end of the seam parameter maps to ring_a's anchor.
+    let p_b0 = positions[b_vids[0].to_u64()]
+    let p_s0 = eval_nurbs_uv(surf, u_is_ring, r_min, s_min, curves3).ok()?
+    let p_s1 = eval_nurbs_uv(surf, u_is_ring, r_min, s_max, curves3).ok()?
+    let (s_start, s_end) = if p_s0.distance(p_a0) + p_s1.distance(p_b0) <= p_s1.distance(p_a0) + p_s0.distance(p_b0) {
+        (s_min, s_max)
+    } else {
+        (s_max, s_min)
+    }
+
+    let a_us = ring_arc_params_tau(a_vids.view_of(), positions.view_of())
+    let b_us = ring_arc_params_tau(b_vids.view_of(), positions.view_of())
+
+    let out_tris: Vec<MeshTri> = []
+    let uv_map: Map<u64, d2cnc_brep_core.geom.Pt2> = Map.new()
+    for i in 0..a_vids.len() {
+        let rp = r_min + (a_us[i] / std.f64.TAU) * (r_max - r_min)
+        let uv = if u_is_ring {
+            d2cnc_brep_core.geom.Pt2.new(rp, s_start)
+        } else {
+            d2cnc_brep_core.geom.Pt2.new(s_start, rp)
+        }
+        uv_map.insert(a_vids[i].to_u64(), uv)
+    }
+    for i in 0..b_vids.len() {
+        let rp = r_min + (b_us[i] / std.f64.TAU) * (r_max - r_min)
+        let uv = if u_is_ring {
+            d2cnc_brep_core.geom.Pt2.new(rp, s_end)
+        } else {
+            d2cnc_brep_core.geom.Pt2.new(s_end, rp)
+        }
+        uv_map.insert(b_vids[i].to_u64(), uv)
+    }
+
+    if seam_vids.len() <= 2 {
+        stitch_two_rings(a_vids.view_of(), a_us.view_of(), b_vids.view_of(), b_us.view_of(), mut out_tris)
+        return .Some((out_tris, uv_map))
+    }
+
+    // Multi-segment seam (e.g. fillet arc): evaluate interior rings along the exact NurbsSurf
+    // while keeping index 0 pinned to the exact shared seam vertex ID `seam_vids[r]`.
+    let ring_n = if a_vids.len() >= b_vids.len() { a_vids.len() } else { b_vids.len() }
+    if ring_n < 16 { ring_n = 16 }
+    // Choose ring_dir so increasing index matches `a_vids[0] -> a_vids[1]` in 3D.
+    let p_r_fwd = eval_nurbs_uv(surf, u_is_ring, r_min + 0.01 * (r_max - r_min), s_start, curves3).ok()?
+    let p_s_start = if p_s0.distance(p_a0) < p_s1.distance(p_a0) { p_s0 } else { p_s1 }
+    let r_asc = p_r_fwd.sub_pt(p_s_start).dot(ta) >= 0.0
+    let prev_vids = a_vids
+    let prev_us = a_us
+    for r in 1..(seam_vids.len() - 1) {
+        let s_vid = seam_vids[r]
+        let s_pt = positions[s_vid.to_u64()]
+        let s_val = project_seam_param(surf, u_is_ring, r_min, s_start, s_end, s_pt, curves3)
+        let mid_vids: Vec<u32> = Vec.with_capacity(ring_n)
+        let mid_us: Vec<f64> = Vec.with_capacity(ring_n)
+        mid_vids.push(s_vid)
+        for k in 1..ring_n {
+            let frac = k.to_f64() / ring_n.to_f64()
+            let r_val = if r_asc {
+                r_min + frac * (r_max - r_min)
+            } else {
+                r_max - frac * (r_max - r_min)
+            }
+            let pt = eval_nurbs_uv(surf, u_is_ring, r_val, s_val, curves3).ok()?
+            let vid = positions.len().to_u32()
+            positions.push(pt)
+            mid_vids.push(vid)
+            let uv = if u_is_ring {
+                d2cnc_brep_core.geom.Pt2.new(r_val, s_val)
+            } else {
+                d2cnc_brep_core.geom.Pt2.new(s_val, r_val)
+            }
+            uv_map.insert(vid.to_u64(), uv)
+        }
+        let mus = ring_arc_params_tau(mid_vids.view_of(), positions.view_of())
+        for m_u in mus { mid_us.push(m_u) }
+        stitch_two_rings(prev_vids.view_of(), prev_us.view_of(), mid_vids.view_of(), mid_us.view_of(), mut out_tris)
+        prev_vids = mid_vids
+        prev_us = mid_us
+    }
+    stitch_two_rings(prev_vids.view_of(), prev_us.view_of(), b_vids.view_of(), b_us.view_of(), mut out_tris)
+    .Some((out_tris, uv_map))
+}
+
 priv fn triangulate_explicit_uv_face(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     loops: [LoopChain],
@@ -2937,6 +3297,14 @@ priv fn evaluate_tessellation_inner(
                         continue
                     }
                 }
+            }
+        }
+
+        if !did_periodic && (surf is .NurbsSurf { .. }) {
+            if try_tessellate_nurbs_seam_band(snap, face, surf, edge_polylines.view_of(), mut positions) is .Some((ntris, nmap)) {
+                face_tris = ntris
+                uv_by_vid = nmap
+                did_periodic = true
             }
         }
 

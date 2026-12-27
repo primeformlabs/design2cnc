@@ -1420,7 +1420,10 @@ priv fn planar_loop_moments(
                 let s = (span / (0.5 * std.f64.PI)).ceil().to_u64()
                 if s < 2 { 2 } else if s > 16 { 16 } else { s }
             }
-            .Nurbs3 { .. } => 8
+            .Nurbs3 { poles, .. } => {
+                let n = poles.len()
+                if n < 8u64 { 8u64 } else if n > 256u64 { 256u64 } else { n }
+            }
         }
         for s in 0..n_sub {
             let sa = t_a + (t_b - t_a) * (s.to_f64() / n_sub.to_f64())
@@ -1833,6 +1836,202 @@ priv fn detect_seam_rect_band(
     .Some((lp.v_min, lp.v_max))
 }
 
+priv fn nurbs_domain_1d_m(knots: [f64], deg: u8, n_poles: u64) -> Option<(f64, f64)> {
+    let p = deg.to_u64()
+    if knots.len() <= n_poles || n_poles <= p {
+        return .None
+    }
+    let t0 = knots[p]
+    let t1 = knots[n_poles]
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 + 1e-12 {
+        return .None
+    }
+    .Some((t0, t1))
+}
+
+priv fn eval_nurbs_seam_pt(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    u_is_ring: bool,
+    r_val: f64,
+    s_val: f64,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+) -> Result<d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.error.CadError> {
+    if u_is_ring {
+        d2cnc_brep_core.curves_surfs.eval_surface_point(surf, r_val, s_val, curves3)
+    } else {
+        d2cnc_brep_core.curves_surfs.eval_surface_point(surf, s_val, r_val, curves3)
+    }
+}
+
+priv fn project_seam_param_m(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    u_is_ring: bool,
+    r_val: f64,
+    s0: f64,
+    s1: f64,
+    target: d2cnc_brep_core.geom.Pt3,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+) -> f64 {
+    let best_s = s0
+    let best_d2 = std.f64.INFINITY
+    let samples: u64 = 24
+    for i in 0..=samples {
+        let s = s0 + (s1 - s0) * (i.to_f64() / samples.to_f64())
+        if eval_nurbs_seam_pt(surf, u_is_ring, r_val, s, curves3) is .Ok(pt) {
+            let d2 = pt.distance_sq(target)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_s = s
+            }
+        }
+    }
+    let step = (s1 - s0) / samples.to_f64()
+    let lo = std.f64.max(s0, best_s - step)
+    let hi = std.f64.min(s1, best_s + step)
+    let inv_phi = 0.6180339887498949
+    for _ in 0..18u64 {
+        let m1 = hi - inv_phi * (hi - lo)
+        let m2 = lo + inv_phi * (hi - lo)
+        let d1 = match eval_nurbs_seam_pt(surf, u_is_ring, r_val, m1, curves3) {
+            .Ok(pt) => pt.distance_sq(target)
+            .Err(_) => std.f64.INFINITY
+        }
+        let d2 = match eval_nurbs_seam_pt(surf, u_is_ring, r_val, m2, curves3) {
+            .Ok(pt) => pt.distance_sq(target)
+            .Err(_) => std.f64.INFINITY
+        }
+        if d1 < d2 { hi = m2 } else { lo = m1 }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Detects a closed 4-edge seam-band `NurbsSurf` face (`[seam_fwd, closed_ring_a, seam_rev, closed_ring_b]`)
+/// whose trimmed domain spans the full periodic ring axis and `[s_lo, s_hi]` along the seam axis
+/// (which may be a strict sub-interval of the untrimmed knot span, e.g. a ruled wall trimmed by
+/// top/bottom fillets). Returns a structured UV triangulation ready for Gauss-Kronrod quadrature.
+priv fn try_nurbs_seam_band_uv_grid(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+) -> Option<d2cnc_brep_core.quadrature.UvTriangulation> {
+    let .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } = surf else {
+        return .None
+    }
+    if face.loop_count != 1u32 {
+        return .None
+    }
+    let lp = snap.loops[face.loop_start.to_u64()]
+    if lp.use_count != 4u32 {
+        return .None
+    }
+    let u0 = lp.use_start.to_u64()
+    let eus: [d2cnc_brep_core.topo.EdgeUseEntry; 4] = [
+        snap.edge_uses[u0],
+        snap.edge_uses[u0 + 1],
+        snap.edge_uses[u0 + 2],
+        snap.edge_uses[u0 + 3],
+    ]
+    let seam_idx: Option<u64> = if eus[0].edge_id == eus[2].edge_id && eus[0].forward != eus[2].forward {
+        .Some(0)
+    } else if eus[1].edge_id == eus[3].edge_id && eus[1].forward != eus[3].forward {
+        .Some(1)
+    } else {
+        .None
+    }
+    let .Some(s0) = seam_idx else {
+        return .None
+    }
+    let eu_seam = eus[s0]
+    let eu_a = eus[(s0 + 1) % 4]
+    let eu_b = eus[(s0 + 3) % 4]
+    if eu_a.edge_id == eu_b.edge_id || eu_a.edge_id == eu_seam.edge_id || eu_b.edge_id == eu_seam.edge_id {
+        return .None
+    }
+    let .Some(e_seam) = snap.get_edge(eu_seam.edge_id.to_u64()) else { return .None }
+    let .Some(e_a) = snap.get_edge(eu_a.edge_id.to_u64()) else { return .None }
+    let .Some(e_b) = snap.get_edge(eu_b.edge_id.to_u64()) else { return .None }
+    if e_seam.v_start == e_seam.v_end { return .None }
+    if e_a.v_start != e_a.v_end || e_b.v_start != e_b.v_end { return .None }
+    let .Some(pa) = snap.vertex_pt3(e_a.v_start.to_u64()) else { return .None }
+    let .Some(pb) = snap.vertex_pt3(e_b.v_start.to_u64()) else { return .None }
+
+    let .Some((u_min, u_max)) = nurbs_domain_1d_m(u_knots.view_of(), u_deg, nu.to_u64()) else {
+        return .None
+    }
+    let .Some((v_min, v_max)) = nurbs_domain_1d_m(v_knots.view_of(), v_deg, nv.to_u64()) else {
+        return .None
+    }
+    let curves3 = snap.curves3.view_of()
+    let u_mid = 0.5 * (u_min + u_max)
+    let v_mid = 0.5 * (v_min + v_max)
+    let p_u0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_min, v_mid, curves3).ok()?
+    let p_u1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_max, v_mid, curves3).ok()?
+    let p_v0 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_mid, v_min, curves3).ok()?
+    let p_v1 = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_mid, v_max, curves3).ok()?
+    let du_close = p_u0.distance(p_u1)
+    let dv_close = p_v0.distance(p_v1)
+    let min_close = if du_close <= dv_close { du_close } else { dv_close }
+    if min_close > 0.5 {
+        return .None
+    }
+
+    let u_is_ring = du_close <= dv_close
+    // Trim the seam parameter interval to the exact boundary rings `e_a` and `e_b`
+    // (critical when the untrimmed B_SPLINE_SURFACE extends past fillet trim curves).
+    let (r_min, r_max, s_dom_min, s_dom_max) = if u_is_ring {
+        (u_min, u_max, v_min, v_max)
+    } else {
+        (v_min, v_max, u_min, u_max)
+    }
+    let sa = project_seam_param_m(surf, u_is_ring, r_min, s_dom_min, s_dom_max, pa, curves3)
+    let sb = project_seam_param_m(surf, u_is_ring, r_min, s_dom_min, s_dom_max, pb, curves3)
+    let s_lo = std.f64.min(sa, sb)
+    let s_hi = std.f64.max(sa, sb)
+    if s_hi <= s_lo + 1e-12 {
+        return .None
+    }
+    let (eff_u_min, eff_u_max, eff_v_min, eff_v_max) = if u_is_ring {
+        (r_min, r_max, s_lo, s_hi)
+    } else {
+        (s_lo, s_hi, r_min, r_max)
+    }
+
+    let r_n = if u_is_ring { nu.to_u64() } else { nv.to_u64() }
+    if r_n < 16u64 { r_n = 16u64 }
+    if r_n > 256u64 { r_n = 256u64 }
+    let s_deg = if u_is_ring { v_deg } else { u_deg }
+    let s_n = if s_deg <= 1u8 { 1u64 } else {
+        let raw_s = if u_is_ring { nv.to_u64() } else { nu.to_u64() }
+        if raw_s < 2u64 { 2u64 } else if raw_s > 6u64 { 6u64 } else { raw_s }
+    }
+    let n_u = if u_is_ring { r_n } else { s_n }
+    let n_v = if u_is_ring { s_n } else { r_n }
+
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity((n_u + 1) * (n_v + 1))
+    for j in 0..=n_v {
+        let vf = j.to_f64() / n_v.to_f64()
+        let v_val = eff_v_min + vf * (eff_v_max - eff_v_min)
+        for i in 0..=n_u {
+            let uf = i.to_f64() / n_u.to_f64()
+            let u_val = eff_u_min + uf * (eff_u_max - eff_u_min)
+            pts.push(d2cnc_brep_core.geom.Pt2.new(u_val, v_val))
+        }
+    }
+    let tris: Vec<d2cnc_brep_core.quadrature.UvTri> = Vec.with_capacity(n_u * n_v * 2)
+    let stride = n_u + 1
+    for j in 0..n_v {
+        for i in 0..n_u {
+            let i00 = (j * stride + i).to_u32()
+            let i10 = (j * stride + i + 1).to_u32()
+            let i11 = ((j + 1) * stride + i + 1).to_u32()
+            let i01 = ((j + 1) * stride + i).to_u32()
+            tris.push(d2cnc_brep_core.quadrature.UvTri { i0: i00, i1: i10, i2: i11 })
+            tris.push(d2cnc_brep_core.quadrature.UvTri { i0: i00, i1: i11, i2: i01 })
+        }
+    }
+    .Some(d2cnc_brep_core.quadrature.UvTriangulation { points: pts, triangles: tris })
+}
+
 priv fn compute_face_mass_accum(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     face_idx: u32,
@@ -1854,21 +2053,26 @@ priv fn compute_face_mass_accum(
     }
 
     let n_sign = if face.forward { 1.0 } else { -1.0 }
-    let (_, _, loops) = extract_face_loops(snap, face_idx)?
-    if detect_periodic_band(surf, loops.view_of()) is .Some((v_lo, v_hi, hole_infos)) {
-        if hole_infos.is_empty() {
-            if revolution_band_mass(surf, v_lo, v_hi, n_sign, p0) is .Some(exact) {
-                return .Ok(exact)
+    let nurbs_grid = try_nurbs_seam_band_uv_grid(snap, face, surf)
+    let tri = match nurbs_grid {
+        .Some(g) => move g
+        .None => {
+            let (_, _, loops) = extract_face_loops(snap, face_idx)?
+            if detect_periodic_band(surf, loops.view_of()) is .Some((v_lo, v_hi, hole_infos)) {
+                if hole_infos.is_empty() {
+                    if revolution_band_mass(surf, v_lo, v_hi, n_sign, p0) is .Some(exact) {
+                        return .Ok(exact)
+                    }
+                }
             }
+            if detect_seam_rect_band(surf, loops.view_of()) is .Some((v_lo, v_hi)) {
+                if revolution_band_mass(surf, v_lo, v_hi, n_sign, p0) is .Some(exact) {
+                    return .Ok(exact)
+                }
+            }
+            triangulate_from_loops(surf, loops.view_of())?
         }
     }
-    if detect_seam_rect_band(surf, loops.view_of()) is .Some((v_lo, v_hi)) {
-        if revolution_band_mass(surf, v_lo, v_hi, n_sign, p0) is .Some(exact) {
-            return .Ok(exact)
-        }
-    }
-
-    let tri = triangulate_from_loops(surf, loops.view_of())?
     let eff_rel = std.f64.clamp(rel_eps, 1e-12, 1e-2)
 
     let area_s = d2cnc_brep_core.quadrature.CompSum.new()
