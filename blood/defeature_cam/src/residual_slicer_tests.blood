@@ -372,3 +372,30 @@ test "residual_slicer union_regions_with_holes merges non_overlapping C_halves" 
     let ha = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(u[0].holes[0].view_of()).abs()
     assert((ha - 36.0).abs() < 0.05)
 }
+
+test "residual_slicer extract_critical_w_levels merges sliver band under cap" {
+    // 6 tightly-spaced 0.30mm sliver shelves near z=-50 plus 1 major shelf at z=-20 and z=-80
+    // on a 100mm tall part with `max_slabs_per_axis = 4` (plus deepest boundary z=-100).
+    // Two-pass spread gap must preserve BOTH z=-20 and z=-80 instead of burning all slots in [-50..-51.5]!
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    let z_slivers: [f64; 4] = [-50.0, -50.25, -50.50, -50.75]
+    for z in z_slivers {
+        tris.push(make_tri(-5.0, -5.0, z, 5.0, -5.0, z, 5.0, 5.0, z))
+    }
+    // Smaller area shelves at -20 and -80 (still >= min_shelf_area_mm2).
+    tris.push(make_tri(-2.0, -2.0, -20.0, 2.0, -2.0, -20.0, 2.0, 2.0, -20.0))
+    tris.push(make_tri(-2.0, -2.0, -80.0, 2.0, -2.0, -80.0, 2.0, 2.0, -80.0))
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        max_slabs_per_axis: 4u64,
+    }
+    let lvls = d2cnc_defeature_cam.residual_slicer.extract_critical_w_levels(tris.view_of(), 0.0, -100.0, cfg)
+    assert(lvls.len() == 4u64)
+    let has_20 = false
+    let has_80 = false
+    for w in lvls {
+        if (w - (-20.0)).abs() < 0.05 { has_20 = true }
+        if (w - (-80.0)).abs() < 0.05 { has_80 = true }
+    }
+    assert(has_20)
+    assert(has_80)
+}

@@ -884,18 +884,34 @@ pub fn extract_critical_w_levels(
         }
         order[j] = key
     }
-    for k in 0..nc {
-        if kept.len() >= cfg.max_slabs_per_axis { break }
-        let wc = cand_w[order[k]]
-        let too_close = false
-        for e in kept {
-            if (e - wc).abs() < cfg.min_slab_depth_mm {
-                too_close = true
-                break
-            }
+    // Two-pass area-prioritized selection: when candidate shelves saturate `max_slabs_per_axis`,
+    // Pass 1 enforces a scale-invariant minimum separation (`0.50..1.50mm`) so curved-bend sliver
+    // bands (`0.21-0.36mm`) cannot monopolize half the slab budget (`nist_ctc_03`, `nist_ctc_04`,
+    // 21/58 `mill_5axis` parts). Pass 2 backfills any unused slots down to `min_slab_depth_mm`.
+    let w_span = std.f64.max(w_top_stock - w_min_cut, 0.0)
+    let spread_gap = if nc + 1u64 > cfg.max_slabs_per_axis {
+        std.f64.max(cfg.min_slab_depth_mm, rs_clamp(0.008 * w_span, 0.50, 1.50))
+    } else {
+        cfg.min_slab_depth_mm
+    }
+    for pass in 0..2 {
+        let min_gap = if pass == 0 { spread_gap } else { cfg.min_slab_depth_mm }
+        if pass == 1 && (spread_gap <= cfg.min_slab_depth_mm + 1e-6 || kept.len() >= cfg.max_slabs_per_axis) {
+            break
         }
-        if !too_close {
-            kept.push(wc)
+        for k in 0..nc {
+            if kept.len() >= cfg.max_slabs_per_axis { break }
+            let wc = cand_w[order[k]]
+            let too_close = false
+            for e in kept {
+                if (e - wc).abs() < min_gap {
+                    too_close = true
+                    break
+                }
+            }
+            if !too_close {
+                kept.push(wc)
+            }
         }
     }
     let sorted = rs_sort_f64_desc(kept.view_of())
