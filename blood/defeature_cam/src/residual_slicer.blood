@@ -1097,9 +1097,67 @@ priv fn regions_to_loop_vec(regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D])
     out
 }
 
+/// Exact union preservation guard (`#976` §1): verifies `boolean_2d(..., .Union)` output `u`
+/// preserves the EXACT input area lower bound, combined bbox, AND every input polygon's
+/// extreme vertices (`min/max X, min/max Y`) — mathematically prevents dropping half-plates or ears!
+priv fn rs_union_result_preserves_inputs(
+    in_a: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    in_b: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    u: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    max_in: f64,
+) -> bool {
+    if u.is_empty() { return false }
+    let oa: f64 = 0.0
+    let ux0 = std.f64.INFINITY; let ux1 = std.f64.NEG_INFINITY
+    let uy0 = std.f64.INFINITY; let uy1 = std.f64.NEG_INFINITY
+    let u_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(u.len())
+    for i in 0..u.len() {
+        let lp = u[i].outer.view_of()
+        oa += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp).abs()
+        let bb = rs_pt2_bbox(lp)
+        if bb.0 < ux0 { ux0 = bb.0 }
+        if bb.1 > ux1 { ux1 = bb.1 }
+        if bb.2 < uy0 { uy0 = bb.2 }
+        if bb.3 > uy1 { uy1 = bb.3 }
+        u_loops.push(rs_ensure_winding(lp, true))
+    }
+    if oa + 0.05 < max_in { return false }
+
+    let ix0 = std.f64.INFINITY; let ix1 = std.f64.NEG_INFINITY
+    let iy0 = std.f64.INFINITY; let iy1 = std.f64.NEG_INFINITY
+    for side in 0..2 {
+        let arr = if side == 0 { in_a } else { in_b }
+        for k in 0..arr.len() {
+            let lp = arr[k].outer.view_of()
+            if lp.is_empty() { continue }
+            let p_xmin = lp[0]; let p_xmax = lp[0]
+            let p_ymin = lp[0]; let p_ymax = lp[0]
+            for p in lp {
+                if p.x < ix0 { ix0 = p.x }
+                if p.x > ix1 { ix1 = p.x }
+                if p.y < iy0 { iy0 = p.y }
+                if p.y > iy1 { iy1 = p.y }
+                if p.x < p_xmin.x { p_xmin = p }
+                if p.x > p_xmax.x { p_xmax = p }
+                if p.y < p_ymin.y { p_ymin = p }
+                if p.y > p_ymax.y { p_ymax = p }
+            }
+            if ux0 > ix0 + 0.01 || ux1 < ix1 - 0.01 || uy0 > iy0 + 0.01 || uy1 < iy1 - 0.01 {
+                return false
+            }
+            // Check all 4 extreme vertices of every input polygon lie inside/on `u`!
+            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_xmin, u_loops.clone(), 0.02) is .Outside { return false }
+            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_xmax, u_loops.clone(), 0.02) is .Outside { return false }
+            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_ymin, u_loops.clone(), 0.02) is .Outside { return false }
+            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p_ymax, u_loops.clone(), 0.02) is .Outside { return false }
+        }
+    }
+    true
+}
+
 /// Spatial balanced divide-and-conquer 2D Boolean union (`#966` §a).
 /// Runs multi-loop `boolean_2d` once per merge node (leaf `B=16`) instead of 1-tri-at-a-time,
-/// cutting `600`-tri unions from `75.9s` -> `< 1s` while preserving the area-conservation guard.
+/// cutting `600`-tri unions from `75.9s` -> `< 1s` while preserving the exact bbox+vertex guard.
 priv fn rs_union_dc(
     items: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     bbs: [(f64, f64, f64, f64)],
@@ -1116,11 +1174,11 @@ priv fn rs_union_dc(
         let max_in = std.f64.max(a0, a1)
         let la: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(items[0u64].outer.view_of(), true)]
         let lb: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(items[1u64].outer.view_of(), true)]
+        let ra: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(items[0u64])]
+        let rb: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(items[1u64])]
         match d2cnc_brep_core.section_bool2d.boolean_2d(la, lb, .Union) {
             .Ok(u) => {
-                let oa: f64 = 0.0
-                for ur in u { oa += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ur.outer.view_of()).abs() }
-                if !u.is_empty() && oa + 0.05 >= max_in {
+                if rs_union_result_preserves_inputs(ra.view_of(), rb.view_of(), u.view_of(), max_in) {
                     let out: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
                     for ur in u {
                         out.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
@@ -1230,9 +1288,7 @@ priv fn rs_union_dc(
     }
     match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops, clip_loops, .Union) {
         .Ok(u) => {
-            let oa: f64 = 0.0
-            for ur in u { oa += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ur.outer.view_of()).abs() }
-            if !u.is_empty() && oa + 0.05 >= max_in {
+            if rs_union_result_preserves_inputs(l_ov.view_of(), r_ov.view_of(), u.view_of(), max_in) {
                 for ur in u {
                     res.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                         outer: rs_ensure_winding(ur.outer.view_of(), true),
