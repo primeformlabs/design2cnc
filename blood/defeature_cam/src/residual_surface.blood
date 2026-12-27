@@ -1213,17 +1213,42 @@ pub fn build_surface_patch_for_face(
                         any_lift = true
                     }
                 }
-                // Check cell centers `(0.5, 0.5)` once per pass to eliminate non-planar bilinear saddle dip.
+                // Check cell centers `(0.5, 0.5)` once per pass to eliminate non-planar bilinear saddle dip,
+                // and add quarter-cell checks on strongly twisted cells (`|twist| > 0.020mm`) so off-center
+                // diagonal triangulation (`w_ta` vs `w_tb`) never dips into curved surfaces.
                 for ci in 0..(nu - 1u64) {
-                    let um = u_lo + (ci.to_f64() + 0.5) * du
+                    let u_a = u_lo + ci.to_f64() * du
+                    let um = u_a + 0.5 * du
                     for cj in 0..(nv - 1u64) {
-                        let vm = v_lo + (cj.to_f64() + 0.5) * dv
+                        let v_a = v_lo + cj.to_f64() * dv
+                        let vm = v_a + 0.5 * dv
                         if ray_max_w_indexed(um, vm, tri_idx) is .Some(wm) {
                             if apply_sample_lift(
                                 um, vm, wm,
                                 u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                             ) {
                                 any_lift = true
+                            }
+                        }
+                        let rw00 = rows[ci][cj][2] + lift[ci * nv + cj]
+                        let rw10 = rows[ci + 1u64][cj][2] + lift[(ci + 1u64) * nv + cj]
+                        let rw01 = rows[ci][cj + 1u64][2] + lift[ci * nv + cj + 1u64]
+                        let rw11 = rows[ci + 1u64][cj + 1u64][2] + lift[(ci + 1u64) * nv + cj + 1u64]
+                        if ((rw00 + rw11) - (rw10 + rw01)).abs() > 0.020 {
+                            let q_offs: [f64; 2] = [0.25, 0.75]
+                            for qs in q_offs {
+                                let qu = u_a + qs * du
+                                for qt in q_offs {
+                                    let qv = v_a + qt * dv
+                                    if ray_max_w_indexed(qu, qv, tri_idx) is .Some(qw) {
+                                        if apply_sample_lift(
+                                            qu, qv, qw,
+                                            u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                                        ) {
+                                            any_lift = true
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1879,7 +1904,7 @@ test "residual_surface lifts interior triangle ridge crossing grid cell with zer
             }
         }
     }
-    assert rows[0u64][0u64][2] <= -1.98
+    assert rows[0u64][0u64][2] <= -2.0 + cfg.safe_pad_mm + 1e-4
 }
 
 test "residual_surface trims partially occluded patch and avoids leaking unused tools" {
