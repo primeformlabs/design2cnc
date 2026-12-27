@@ -2594,9 +2594,35 @@ priv fn extract_tilted_planes(
             continue
         }
         if st.geom.is_exterior_silhouette_notch { continue }
+        // `#837` §1: Only mask a `.Plane` face when the owning step's approach direction is aligned
+        // with the face normal (`|dot| >= 0.90`); pure `+Z/-Z` cavities must NOT hide `3+2` tilted planes!
         for fi_u in st.source_face_ids {
             let fi = fi_u.to_u64()
-            if fi < nf { claimed[fi] = true }
+            if fi < nf {
+                let align_ok = true
+                if st.geom.approach_dir.len() == 3u64 {
+                    if snap.get_face(fi) is .Some(fr_c) {
+                        let sid_c = fr_c.surf_id.to_u64()
+                        if sid_c < snap.surfaces.len() {
+                            match snap.surfaces[sid_c] {
+                                .Plane { frame: pf_c } => {
+                                    let nl_c = pf_c.z_dir.norm()
+                                    if nl_c > 1e-6 {
+                                        let dot_c = (
+                                            pf_c.z_dir.x * st.geom.approach_dir[0u64]
+                                            + pf_c.z_dir.y * st.geom.approach_dir[1u64]
+                                            + pf_c.z_dir.z * st.geom.approach_dir[2u64]
+                                        ).abs() / nl_c
+                                        if dot_c < 0.90 { align_ok = false }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if align_ok { claimed[fi] = true }
+            }
         }
     }
     // Stock AABB corners in stock frame for exact support-function `z_top_mm`.
@@ -7079,7 +7105,7 @@ priv fn extract_concave_side_silhouette_2d(
     // Step 2b: Conservative narrow-slit closing (strictly >= dil, zero clipping of real geometry).
     // Seals unmachinable narrow cracks (width <= min(2.0 mm, 8% of span)) bounded on both sides
     // by solid cells (e.g. anisotropic thin-wall staircases) while keeping all real bays open.
-    let max_c_gap = if axis_mode == 2u32 { 10.0 } else { 6.0 }
+    let max_c_gap = if axis_mode == 2u32 { 2.0 } else { 6.0 }
     let max_gap_x = std.f64.clamp((std.f64.min(2.0, 0.08 * u_span) / du).floor(), 1.0, max_c_gap).to_u64()
     let max_gap_y = std.f64.clamp((std.f64.min(2.0, 0.08 * v_span) / dv).floor(), 1.0, max_c_gap).to_u64()
     let fill_h: Vec<bool> = Vec.with_capacity(g_tot)
@@ -8308,8 +8334,21 @@ pub fn plan_defeature_to_stock(
         if avail <= 1e-6 { continue }
 
         let dv = estimate_cavity_group_void_vol(g, sg.features.view_of(), stock)
-        // Skip microscopic seam/fillet slivers (< 50 mm3 on large parts) so they fold cleanly into their parent OD tier!
-        let min_cav_vol = if init_faces > 200 { 50.0 } else { 1e-4 }
+        // `#837` §2a: Scale-invariant minimum cavity volume (`0.02%` of part bbox, clamped `[0.5, 25.0] mm³`):
+        // preserves real slots/pockets on compact multi-face parts while filtering microscopic slivers on large assemblies.
+        let part_bbox_vol = if stock.dims_mm.len() >= 3u64 {
+            let pdx = std.f64.max(1.0, stock.dims_mm[0u64] - 2.0 * stock.radial_allowance_mm)
+            let pdy = std.f64.max(1.0, stock.dims_mm[1u64] - 2.0 * stock.radial_allowance_mm)
+            let pdz = std.f64.max(1.0, stock.dims_mm[2u64] - 2.0 * stock.axial_allowance_mm)
+            pdx * pdy * pdz
+        } else {
+            part_cyl_vol
+        }
+        let min_cav_vol = if init_faces > 200 {
+            std.f64.clamp(0.0002 * part_bbox_vol, 0.5, 25.0)
+        } else {
+            1e-4
+        }
         if dv < min_cav_vol {
             mark_faces_skip_reason(mut face_skip_reason, mut face_skip_class, g.total_faces.view_of(), "below_min_vol_requires_engrave_or_micro", "pocket")
             continue
@@ -8858,6 +8897,30 @@ pub fn plan_defeature_to_stock(
         let prof = compute_outer_meridian_profile(init_snap, frame, stock.z_min_mm, stock.z_max_mm, n_bins)
         let dz_bin = stock.part_length_mm / n_bins.to_f64()
         let r_part = 0.5 * stock.part_dia_mm
+        // Collect exact analytical Z-normal planar face stations (shoulders/flanges/steps) so
+        // OD meridian transitions snap to `0.000mm` exact CAD Z instead of quantized bin centers!
+        let snap_z_levels: Vec<f64> = []
+        for fi_sz in 0..init_snap.faces.len() {
+            let .Some(fr_sz) = init_snap.get_face(fi_sz) else { continue }
+            let sid_sz = fr_sz.surf_id.to_u64()
+            if sid_sz >= init_snap.surfaces.len() { continue }
+            match init_snap.surfaces[sid_sz] {
+                .Plane { frame: pf_sz } => {
+                    if pf_sz.z_dir.dot(frame.z_dir).abs() >= 0.99 {
+                        let z_sz = pf_sz.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                        if z_sz >= stock.z_min_mm - 0.05 && z_sz <= stock.z_max_mm + 0.05 {
+                            let dup_sz = false
+                            for ex_z in snap_z_levels {
+                                if (ex_z - z_sz).abs() < 0.005 { dup_sz = true; break }
+                            }
+                            if !dup_sz { snap_z_levels.push(z_sz) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let snap_z_tol = std.f64.max(0.30, 1.5 * dz_bin)
         let raw_turned_pts: Vec<Vec<f64>> = Vec.with_capacity(n_bins)
         for i in 0..n_bins {
             let z = stock.z_min_mm + (i.to_f64() + 0.5) * dz_bin
@@ -9108,6 +9171,21 @@ pub fn plan_defeature_to_stock(
                     tier_prof.push([0.5 * (z0_b + z1_b), 2.0 * prof[i]])
                     prof[i] = next_r
                 }
+            }
+            if z0_tier < z1_tier && !snap_z_levels.is_empty() {
+                let b0 = snap_z_tol
+                let s0 = z0_tier
+                for sz in snap_z_levels {
+                    let d = (sz - z0_tier).abs()
+                    if d < b0 { b0 = d; s0 = sz }
+                }
+                let b1 = snap_z_tol
+                let s1 = z1_tier
+                for sz in snap_z_levels {
+                    let d = (sz - z1_tier).abs()
+                    if d < b1 { b1 = d; s1 = sz }
+                }
+                if s0 < s1 { z0_tier = s0; z1_tier = s1 }
             }
             let avail = part_cyl_vol - cur_vol
             if tier_dv > 1e-3 && avail > 1e-3 {
@@ -9531,7 +9609,7 @@ pub fn plan_defeature_to_stock(
                 && ((p_dx > 1.0 && (ux1 - ux0) >= 0.90 * p_dx) || (p_dy > 1.0 && (uy1 - uy0) >= 0.90 * p_dy))
             {
                 steps[si].geom.is_exterior_silhouette_notch = true
-                mark_faces_skip_reason(mut face_skip_reason, mut face_skip_class, steps[si].source_face_ids.view_of(), "full_span_exterior_wrap", "outer_stock_boundary")
+                mark_faces_skip_reason(mut face_skip_reason, mut face_skip_class, steps[si].source_face_ids.view_of(), "full_span_exterior_wrap", "pocket")
             }
         }
 
