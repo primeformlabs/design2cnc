@@ -100,9 +100,9 @@ pub struct ResidualSurfaceConfig {
     /// Minimum mean normal dot product `dot(n, w)` required to assign a face to axis `w`.
     pub min_axis_dot: f64 = 0.35
     /// Target chord-sagitta tolerance (mm) controlling adaptive UV grid spacing.
-    pub chord_tol_mm: f64 = 0.015
+    pub chord_tol_mm: f64 = 0.008
     /// Positive normal/ray safety clearance (mm) ensuring strict `0`-gouge patches.
-    pub safe_pad_mm: f64 = 0.020
+    pub safe_pad_mm: f64 = 0.012
     /// Occlusion margin (mm): if ray-hit `w_ray > w_face + occlusion_tol_mm`, node is occluded.
     pub occlusion_tol_mm: f64 = 0.05
     /// Maximum allowed fraction of occluded nodes before rejecting a patch on that axis.
@@ -131,6 +131,12 @@ pub struct ResidualSurfaceConfig {
     pub op2_vise_top_z_mm: f64 = -100000.0
     /// Safety margin (mm) kept strictly above the active setup's vise top Z for every patch node.
     pub vise_clearance_mm: f64 = 0.50
+    /// Max `(u, v)` gap (mm) to merge adjacent co-directional faces into one multi-face patch.
+    pub merge_gap_mm: f64 = 1.5
+    /// Max `w` elevation gap (mm) allowed when merging co-directional faces into one patch.
+    pub merge_w_gap_mm: f64 = 6.0
+    /// Max merged patch `(u, v)` span (mm) so grid resolution stays razor-sharp inside `max_grid_dim`.
+    pub max_merged_span_mm: f64 = 35.0
 }
 
 /// One triangle stored in flat CNC coordinates `[ax, ay, az, bx, by, bz, cx, cy, cz]` with
@@ -970,7 +976,17 @@ pub fn plan_residual_surface_finish(
         for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
     }
 
-    // Build one spatial-hash ray index per axis that owns >= 1 face.
+    // Precompute projected UVW bbox & sort merged multi-face clusters by area descending so
+    // the largest visible curved/tilted surfaces always take priority within `max_patches`.
+    let grp_ai: Vec<u64> = []
+    let grp_fids: Vec<Vec<u32>> = []
+    let grp_pts: Vec<Vec<[f64; 3]>> = []
+    let grp_norms: Vec<Vec<[f64; 3]>> = []
+    let grp_min_r: Vec<f64> = []
+    let grp_concave: Vec<bool> = []
+    let grp_bb: Vec<[f64; 6]> = [] // [u0, u1, v0, v1, w0, w1]
+    let grp_area: Vec<f64> = []
+
     for ai in 0..axes.len() {
         let ax = axes[ai]
         let has_any = false
@@ -984,31 +1000,133 @@ pub fn plan_residual_surface_finish(
         } else {
             ax.clone()
         }
-        let tri_idx = if ax_eff.is_op2 {
-            build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
-        } else {
-            build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
-        }
-
+        let start_g = grp_ai.len()
         for fi in 0..faces.len() {
             if assign[fi] != ai.to_i32() { continue }
-            if patches.len() >= cfg.max_patches.to_u64() { break }
             let f_raw = faces[fi]
+            if f_raw.pts_cnc.len() < 3u64 { continue }
             let f_work = if ax_eff.is_op2 { flip_face_op2(f_raw, op2_z_offset_mm) } else { f_raw }
-            let dia = select_ball_tool_dia(f_work.min_concave_r_mm, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
-            let est_depth = 10.0
-            let tname = intern_ball_tool(mut tools, dia, est_depth)
-            match build_surface_patch_for_face(f_work, ax_eff, tri_idx, tname, dia, cfg) {
-                .Some(patch) => {
-                    // Upgrade registered tool reach to exact patch depth (`CNC-5X03`).
-                    let exact_name = intern_ball_tool(mut tools, dia, patch.reach_needed_mm)
-                    let p_mut = patch
-                    p_mut.tool_name = exact_name
-                    patches.push(p_mut)
-                    covered += 1u32
+            let u0 = std.f64.INFINITY; let u1 = std.f64.NEG_INFINITY
+            let v0 = std.f64.INFINITY; let v1 = std.f64.NEG_INFINITY
+            let w0 = std.f64.INFINITY; let w1 = std.f64.NEG_INFINITY
+            for p in f_work.pts_cnc {
+                let q = project_pt_uvw(p, ax_eff.u, ax_eff.v, ax_eff.w)
+                if q[0] < u0 { u0 = q[0] }; if q[0] > u1 { u1 = q[0] }
+                if q[1] < v0 { v0 = q[1] }; if q[1] > v1 { v1 = q[1] }
+                if q[2] < w0 { w0 = q[2] }; if q[2] > w1 { w1 = q[2] }
+            }
+            let su = u1 - u0
+            let sv = v1 - v0
+            if su < cfg.min_patch_span_mm || sv < cfg.min_patch_span_mm {
+                skipped_micro.push(f_raw.face_id)
+                continue
+            }
+            // Try merging into an existing nearby co-directional cluster on the same axis.
+            let merged_gi = grp_ai.len()
+            for gi in start_g..grp_ai.len() {
+                let bb = grp_bb[gi]
+                let nu0 = min_f(bb[0], u0); let nu1 = max_f(bb[1], u1)
+                let nv0 = min_f(bb[2], v0); let nv1 = max_f(bb[3], v1)
+                let nw0 = min_f(bb[4], w0); let nw1 = max_f(bb[5], w1)
+                let gap_u = max_f(0.0, max_f(bb[0] - u1, u0 - bb[1]))
+                let gap_v = max_f(0.0, max_f(bb[2] - v1, v0 - bb[3]))
+                let gap_w = max_f(0.0, max_f(bb[4] - w1, w0 - bb[5]))
+                if gap_u <= cfg.merge_gap_mm && gap_v <= cfg.merge_gap_mm && gap_w <= cfg.merge_w_gap_mm
+                    && (nu1 - nu0) <= cfg.max_merged_span_mm && (nv1 - nv0) <= cfg.max_merged_span_mm
+                    && (nw1 - nw0) <= cfg.merge_w_gap_mm * 2.0
+                {
+                    merged_gi = gi
+                    grp_bb[gi] = [nu0, nu1, nv0, nv1, nw0, nw1]
+                    grp_area[gi] = (nu1 - nu0) * (nv1 - nv0)
+                    grp_fids[gi].push(f_work.face_id)
+                    for p in f_work.pts_cnc { grp_pts[gi].push(p) }
+                    for n in f_work.norms_cnc { grp_norms[gi].push(n) }
+                    if f_work.min_concave_r_mm < grp_min_r[gi] { grp_min_r[gi] = f_work.min_concave_r_mm }
+                    if f_work.is_concave { grp_concave[gi] = true }
+                    break
                 }
-                .None => {
-                    skipped_occluded.push(f_raw.face_id)
+            }
+            if merged_gi == grp_ai.len() {
+                grp_ai.push(ai)
+                grp_fids.push([f_work.face_id])
+                let ps_c: Vec<[f64; 3]> = Vec.with_capacity(f_work.pts_cnc.len())
+                for p in f_work.pts_cnc { ps_c.push(p) }
+                grp_pts.push(ps_c)
+                let ns_c: Vec<[f64; 3]> = Vec.with_capacity(f_work.norms_cnc.len())
+                for n in f_work.norms_cnc { ns_c.push(n) }
+                grp_norms.push(ns_c)
+                grp_min_r.push(f_work.min_concave_r_mm)
+                grp_concave.push(f_work.is_concave)
+                grp_bb.push([u0, u1, v0, v1, w0, w1])
+                grp_area.push(su * sv)
+            }
+        }
+    }
+
+    // Sort cluster indices by projected bbox area descending.
+    let order: Vec<u64> = Vec.with_capacity(grp_ai.len())
+    for gi in 0..grp_ai.len() { order.push(gi) }
+    for i in 1..order.len() {
+        let key = order[i]
+        let key_a = grp_area[key]
+        let j = i
+        while j > 0u64 && grp_area[order[j - 1u64]] < key_a {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+
+    // Lazily build one spatial-hash ray index per axis that actually emits a candidate cluster.
+    let axis_idx_ready: Vec<bool> = Vec.with_capacity(axes.len())
+    let axis_idx_list: Vec<UvwTriIndex> = Vec.with_capacity(axes.len())
+    for _ in 0..axes.len() {
+        axis_idx_ready.push(false)
+        axis_idx_list.push(UvwTriIndex {})
+    }
+
+    for oi in 0..order.len() {
+        if patches.len() >= cfg.max_patches.to_u64() { break }
+        let gi = order[oi]
+        let ai = grp_ai[gi]
+        let ax = axes[ai]
+        let ax_eff = if ax.is_op2 && ax.label == "-Z" {
+            let (uz, vz, wz) = trunnion_ac_basis(0.0, 0.0)
+            SurfaceAxisSpec { label: "-Z", tilt_a_deg: 0.0, rotate_c_deg: 0.0, u: uz, v: vz, w: wz, is_op2: true }
+        } else {
+            ax.clone()
+        }
+        if !axis_idx_ready[ai] {
+            axis_idx_list[ai] = if ax_eff.is_op2 {
+                build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+            } else {
+                build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+            }
+            axis_idx_ready[ai] = true
+        }
+        let tri_idx = axis_idx_list[ai]
+        let f_merged = UncutFacePacket {
+            face_id: grp_fids[gi][0u64],
+            is_curved_or_tilted: true,
+            is_concave: grp_concave[gi],
+            min_concave_r_mm: grp_min_r[gi],
+            pts_cnc: grp_pts[gi].clone(),
+            norms_cnc: grp_norms[gi].clone(),
+        }
+        let dia = select_ball_tool_dia(f_merged.min_concave_r_mm, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
+        let tname = intern_ball_tool(mut tools, dia, 10.0)
+        match build_surface_patch_for_face(f_merged, ax_eff, tri_idx, tname, dia, cfg) {
+            .Some(patch) => {
+                let exact_name = intern_ball_tool(mut tools, dia, patch.reach_needed_mm)
+                let p_mut = patch
+                p_mut.tool_name = exact_name
+                p_mut.face_ids = grp_fids[gi].clone()
+                covered += p_mut.face_ids.len().to_u32()
+                patches.push(p_mut)
+            }
+            .None => {
+                for fid_sk in grp_fids[gi] {
+                    skipped_occluded.push(fid_sk)
                 }
             }
         }
@@ -1257,4 +1375,41 @@ test "residual_surface vertex-above-chord lift protects sharp ridge between grid
     assert p.rows[2u64][1u64][2] >= 0.369
     assert p.rows[1u64][2u64][2] >= 0.369
     assert p.rows[2u64][2u64][2] >= 0.369
+}
+
+test "residual_surface merges adjacent co-directional faces and prioritizes larger area" {
+    let f_a = UncutFacePacket {
+        face_id: 1u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0], [0.0, 5.0, 0.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let f_b = UncutFacePacket {
+        face_id: 2u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [[5.5, 0.0, 0.0], [10.5, 0.0, 0.0], [10.5, 5.0, 0.0], [5.5, 5.0, 0.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let f_small_far = UncutFacePacket {
+        face_id: 0u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [[80.0, 80.0, 0.0], [81.0, 80.0, 0.0], [81.0, 81.0, 0.0], [80.0, 81.0, 0.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.5, by: 0.0, bz: 0.0, cx: 10.5, cy: 5.0, cz: 0.0, face_id: 1u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.5, by: 5.0, bz: 0.0, cx: 0.0, cy: 5.0, cz: 0.0, face_id: 1u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { max_patches: 1u32, merge_gap_mm: 1.5, max_merged_span_mm: 35.0 }
+    // Even though f_small_far is first, merged {f_a, f_b} (52.5 mm^2) MUST win over f_small_far (1 mm^2)!
+    let plan = plan_residual_surface_finish([f_small_far, f_a, f_b], tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    assert plan.total_covered_faces == 2u32
+    assert plan.patches[0u64].face_ids.len() == 2u64
 }
