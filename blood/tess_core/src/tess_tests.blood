@@ -1038,3 +1038,82 @@ test "tess_plate_with_phase_shifted_circular_holes_exact_area_and_watertight" {
     let got_vol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
     assert approx_eq(got_vol, expected_vol, 30.0)
 }
+
+test "preview_small_cylinder_refines_wide_bowtie_chords" {
+    // Pierced R=2.5mm cylinder (D5mm) with mid-height hole vertex triggering `ear_clip` fallback;
+    // `evaluate_tessellation_preview` must NOT freeze wide (> 0.6 rad) bore-spanning bow-tie chords!
+    let r = 2.5
+    let h = 12.0
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let f_t = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, h),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let v_b = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(r, 0.0, 0.0), 1e-7)
+    let v_t = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(r, 0.0, h), 1e-7)
+    let v_m = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(-r, 0.0, 0.5 * h), 1e-7)
+    let c_b = b.add_curve3(.Circle { frame: f, radius: r })
+    let c_t = b.add_curve3(.Circle { frame: f_t, radius: r })
+    let c_s = b.add_curve3(.Line { origin: d2cnc_brep_core.geom.Pt3.new(r, 0.0, 0.0), dir: d2cnc_brep_core.geom.Vec3.unit_z() })
+    let c_m = b.add_curve3(.Line { origin: d2cnc_brep_core.geom.Pt3.new(-r, 0.0, 0.5 * h), dir: d2cnc_brep_core.geom.Vec3.unit_z() })
+    let e_b = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_b, v_start: v_b.idx, v_end: v_b.idx, t_min: 0.0, t_max: std.f64.TAU, tol_mm: 1e-7, closed: true, degenerated: false })
+    let e_t = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_t, v_start: v_t.idx, v_end: v_t.idx, t_min: 0.0, t_max: std.f64.TAU, tol_mm: 1e-7, closed: true, degenerated: false })
+    let e_s = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_s, v_start: v_b.idx, v_end: v_t.idx, t_min: 0.0, t_max: h, tol_mm: 1e-7, closed: false, degenerated: false })
+    let e_m = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_m, v_start: v_m.idx, v_end: v_m.idx, t_min: 0.0, t_max: 0.0, tol_mm: 1e-7, closed: true, degenerated: true })
+    let s_cyl = b.add_surface(.Cylinder { frame: f, radius: r })
+    let l0 = test_add_loop(mut b, 0u32, [e_b, e_s, e_t, e_s], [true, true, false, false], true)
+    let _ = test_add_loop(mut b, 0u32, [e_m], [true], false)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: h,
+        outer_loop: l0, loop_start: l0, loop_count: 2u32, forward: false, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    let brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.08,
+        angular_deflection_rad: 0.35,
+        relative: false,
+    }
+    let tp = match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, 20.0) {
+        .Ok(p) => move p
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    // Verify NO triangle chord cuts deep across the hollow R=2.5mm bore!
+    assert cert.mesh.triangles.len() >= 24
+    for tri in cert.mesh.triangles {
+        let p0 = cert.mesh.positions[tri.v0.to_u64()]
+        let p1 = cert.mesh.positions[tri.v1.to_u64()]
+        let p2 = cert.mesh.positions[tri.v2.to_u64()]
+        let m01 = std.f64.hypot(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y))
+        let m12 = std.f64.hypot(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
+        let m20 = std.f64.hypot(0.5 * (p2.x + p0.x), 0.5 * (p2.y + p0.y))
+        assert m01 >= r - 0.35
+        assert m12 >= r - 0.35
+        assert m20 >= r - 0.35
+    }
+}
