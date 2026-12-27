@@ -459,6 +459,47 @@ priv fn run_compile(opts: CompileOpts) -> (u8, str) {
     (if ok { 0u8 } else { 1u8 }, "${resp_json}\n")
 }
 
+priv fn plan_uses_mill_turn_flip_z(plan: d2cnc_defeature_cam.fill_engine.DefeaturePlan) -> bool {
+    if plan.stock.kind != "cylinder" { return false }
+    let z_min = plan.stock.z_min_mm
+    let z_max = plan.stock.z_max_mm
+    if z_max - z_min <= 1.0 { return false }
+    let low_od_sum: f64 = 0.0
+    let low_od_cnt: f64 = 0.0
+    let high_od_sum: f64 = 0.0
+    let high_od_cnt: f64 = 0.0
+    let z_mid = 0.5 * (z_min + z_max)
+    for st in plan.steps {
+        if st.operator_kind == "od_step_turn_fill" {
+            for pt in st.geom.turned_profile_z_dia {
+                if pt.len() >= 2u64 {
+                    if pt[0u64] <= z_mid {
+                        low_od_sum += pt[1u64]
+                        low_od_cnt += 1.0
+                    } else {
+                        high_od_sum += pt[1u64]
+                        high_od_cnt += 1.0
+                    }
+                }
+            }
+        }
+    }
+    low_od_cnt > 0.0 && high_od_cnt > 0.0 && (high_od_sum / high_od_cnt) > (low_od_sum / low_od_cnt) + 2.0
+}
+
+priv fn build_plan_stock_to_cnc_4x4(plan: d2cnc_defeature_cam.fill_engine.DefeaturePlan, ax_allow_mm: f64) -> Vec<f64> {
+    if plan.stock.kind == "cylinder" && plan_uses_mill_turn_flip_z(plan) {
+        let _ = ax_allow_mm
+        return [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, plan.stock.z_min_mm,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+    build_stock_to_cnc_4x4(plan.stock, ax_allow_mm)
+}
+
 priv fn build_stock_to_cnc_4x4(stock: d2cnc_defeature_cam.surface_graph.StockEnvelope, ax_allow_mm: f64) -> Vec<f64> {
     if stock.kind == "cylinder" {
         // `mill_turn` (`form: round_bar`) faces the stock front directly to `Z = 0.0 mm`
@@ -835,7 +876,7 @@ priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64)
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
     let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
-    let xf = build_stock_to_cnc_4x4(plan.stock, ax_allow_mm)
+    let xf = build_plan_stock_to_cnc_4x4(plan, ax_allow_mm)
     let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
     let req = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
         .Ok(bb) => {
