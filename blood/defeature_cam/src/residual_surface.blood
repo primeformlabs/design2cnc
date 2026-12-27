@@ -141,11 +141,11 @@ pub struct ResidualSurfaceConfig {
     /// Minimum faces assigned to one axis before switching from tight normal-matched merging
     /// to contiguous co-directional heightfield sheet packing (`dot >= 0.80`, `gap <= 4.0mm`).
     pub merge_sheet_min_faces: u32 = 4u32
-    /// Minimum mean-normal dot product (`~37deg` curvature) allowed when packing adjacent
+    /// Minimum mean-normal dot product (`~31deg` curvature) allowed when packing adjacent
     /// faces into a dense co-directional sheet (prevents opposing walls from fusing).
-    pub sheet_min_normal_dot: f64 = 0.80
+    pub sheet_min_normal_dot: f64 = 0.86
     /// Max `(u, v)` gap (mm) allowed between adjacent faces inside a dense co-directional sheet.
-    pub sheet_merge_gap_mm: f64 = 4.0
+    pub sheet_merge_gap_mm: f64 = 3.0
 }
 
 /// One triangle stored in flat CNC coordinates `[ax, ay, az, bx, by, bz, cx, cy, cz]` with
@@ -1248,7 +1248,10 @@ pub fn build_surface_patch_for_face(
                         let rw10 = rows[ci + 1u64][cj][2] + lift[(ci + 1u64) * nv + cj]
                         let rw01 = rows[ci][cj + 1u64][2] + lift[ci * nv + cj + 1u64]
                         let rw11 = rows[ci + 1u64][cj + 1u64][2] + lift[(ci + 1u64) * nv + cj + 1u64]
-                        if ((rw00 + rw11) - (rw10 + rw01)).abs() > 0.020 {
+                        let rw_min = min_f(min_f(rw00, rw10), min_f(rw01, rw11))
+                        let rw_max = max_f(max_f(rw00, rw10), max_f(rw01, rw11))
+                        let is_steep = (rw_max - rw_min) > 0.30
+                        if is_steep || ((rw00 + rw11) - (rw10 + rw01)).abs() > 0.020 {
                             let q_offs: [f64; 2] = [0.25, 0.75]
                             for qs in q_offs {
                                 let qu = u_a + qs * du
@@ -1257,6 +1260,22 @@ pub fn build_surface_patch_for_face(
                                     if ray_max_w_indexed(qu, qv, tri_idx) is .Some(qw) {
                                         if apply_sample_lift(
                                             qu, qv, qw,
+                                            u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                                        ) {
+                                            any_lift = true
+                                        }
+                                    }
+                                }
+                            }
+                            if is_steep {
+                                let mids_u: [f64; 4] = [0.5, 0.5, 0.0, 1.0]
+                                let mids_v: [f64; 4] = [0.0, 1.0, 0.5, 0.5]
+                                for mi in 0..4u64 {
+                                    let mu = u_a + mids_u[mi] * du
+                                    let mv = v_a + mids_v[mi] * dv
+                                    if ray_max_w_indexed(mu, mv, tri_idx) is .Some(mw) {
+                                        if apply_sample_lift(
+                                            mu, mv, mw,
                                             u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                                         ) {
                                             any_lift = true
@@ -1352,15 +1371,85 @@ priv fn flip_face_op2(f: UncutFacePacket, z_off_op2: f64) -> UncutFacePacket {
     }
 }
 
+/// Splits wide-arc curved faces (`>120deg` / `360deg` cylinders, spheres, bosses whose mean
+/// unit normal cancels below `0.55`) into per-quadrant sub-packets along `{+Z, -Z, ±X, ±Y}`
+/// so all accessible quadrants are machined instead of abandoning `270deg` on one arbitrary axis.
+priv fn split_wide_arc_faces(faces: [UncutFacePacket]) -> Vec<UncutFacePacket> {
+    let out: Vec<UncutFacePacket> = Vec.with_capacity(faces.len())
+    let card_w: [d2cnc_brep_core.geom.Vec3; 6] = [
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+    ]
+    for f in faces {
+        if !f.is_curved_or_tilted || f.pts_cnc.len() < 6u64 || f.norms_cnc.len() != f.pts_cnc.len() {
+            out.push(f.clone())
+            continue
+        }
+        let sx = 0.0; let sy = 0.0; let sz = 0.0
+        for n in f.norms_cnc {
+            sx += n[0]; sy += n[1]; sz += n[2]
+        }
+        let inv_n = 1.0 / f.norms_cnc.len().to_f64()
+        let m_len = ((sx * inv_n) * (sx * inv_n) + (sy * inv_n) * (sy * inv_n) + (sz * inv_n) * (sz * inv_n)).sqrt()
+        if m_len >= 0.55 {
+            out.push(f.clone())
+            continue
+        }
+        let q_pts: Vec<Vec<[f64; 3]>> = [[], [], [], [], [], []]
+        let q_norms: Vec<Vec<[f64; 3]>> = [[], [], [], [], [], []]
+        for si in 0..f.pts_cnc.len() {
+            let n = f.norms_cnc[si]
+            let nv = d2cnc_brep_core.geom.Vec3.new(n[0], n[1], n[2])
+            let best_q: u64 = 0u64
+            let best_d = -2.0
+            for qi in 0..6u64 {
+                let d = nv.dot(card_w[qi])
+                if d > best_d {
+                    best_d = d
+                    best_q = qi
+                }
+            }
+            if best_d >= 0.35 {
+                q_pts[best_q].push(f.pts_cnc[si])
+                q_norms[best_q].push(n)
+            }
+        }
+        let emitted = 0u32
+        for qi in 0..6u64 {
+            if q_pts[qi].len() >= 3u64 {
+                out.push(UncutFacePacket {
+                    face_id: f.face_id,
+                    is_curved_or_tilted: true,
+                    is_concave: f.is_concave,
+                    min_concave_r_mm: f.min_concave_r_mm,
+                    pts_cnc: q_pts[qi].clone(),
+                    norms_cnc: q_norms[qi].clone(),
+                })
+                emitted += 1u32
+            }
+        }
+        if emitted == 0u32 {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
 /// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
 /// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
 pub fn plan_residual_surface_finish(
-    faces: [UncutFacePacket],
+    faces_in: [UncutFacePacket],
     tris_cnc: [TriCnc],
     op2_z_offset_mm: f64,
     cfg: ResidualSurfaceConfig,
 ) -> ResidualSurfacePlan {
+    let faces_vec = split_wide_arc_faces(faces_in)
+    let faces = faces_vec.view_of()
     let axes = build_candidate_axes(faces, cfg.enable_tilted_axes, cfg.max_tilted_axes)
     let assign = assign_faces_to_axes(faces, axes.view_of(), cfg.min_axis_dot)
     let tools: Vec<ResidualBallTool> = []
@@ -2134,14 +2223,14 @@ test "residual_surface packs dense co-directional curved faces into multi-face h
     for k in 0..8u32 {
         let x0 = k.to_f64() * 5.0
         let x1 = x0 + 3.0
-        let sgn = if k % 2u32 == 0u32 { 0.30 } else { -0.30 }
+        let sgn = if k % 2u32 == 0u32 { 0.22 } else { -0.22 }
         f_list.push(UncutFacePacket {
             face_id: k + 1u32,
             is_curved_or_tilted: true,
             is_concave: false,
             min_concave_r_mm: 5.0,
             pts_cnc: [[x0, 0.0, 0.0], [x1, 0.0, 0.0], [x1, 4.0, -0.5], [x0, 4.0, -0.5]],
-            norms_cnc: [[sgn, 0.0, 0.954], [sgn, 0.0, 0.954], [sgn, 0.0, 0.954], [sgn, 0.0, 0.954]],
+            norms_cnc: [[sgn, 0.0, 0.9755], [sgn, 0.0, 0.9755], [sgn, 0.0, 0.9755], [sgn, 0.0, 0.9755]],
         })
         tris.push(TriCnc { ax: x0, ay: 0.0, az: 0.0, bx: x1, by: 0.0, bz: 0.0, cx: x1, cy: 4.0, cz: -0.5, face_id: k + 1u32 })
         tris.push(TriCnc { ax: x0, ay: 0.0, az: 0.0, bx: x1, by: 4.0, bz: -0.5, cx: x0, cy: 4.0, cz: -0.5, face_id: k + 1u32 })
@@ -2150,4 +2239,30 @@ test "residual_surface packs dense co-directional curved faces into multi-face h
     let plan = plan_residual_surface_finish(f_list.view_of(), tris.view_of(), 0.0, cfg)
     assert plan.total_covered_faces == 8u32
     assert plan.patches.len() <= 2u64
+}
+
+test "residual_surface splits 360deg horizontal cylindrical boss into multiple cardinal quadrants" {
+    let pts: Vec<[f64; 3]> = []
+    let norms: Vec<[f64; 3]> = []
+    let n_ang = 16u64
+    let r = 12.0
+    for k in 0..n_ang {
+        let th = k.to_f64() * (2.0 * std.f64.PI / n_ang.to_f64())
+        let cx = th.cos()
+        let cz = th.sin()
+        pts.push([r * cx, 0.0, r * cz])
+        norms.push([cx, 0.0, cz])
+        pts.push([r * cx, 10.0, r * cz])
+        norms.push([cx, 0.0, cz])
+    }
+    let boss = UncutFacePacket {
+        face_id: 11u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 12.0,
+        pts_cnc: pts,
+        norms_cnc: norms,
+    }
+    let split = split_wide_arc_faces([boss])
+    assert split.len() >= 4u64
 }
