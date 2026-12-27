@@ -1937,8 +1937,9 @@ priv fn build_monotonic_od_profile_pts(
         pts_r.push(lr)
     }
 
-    // Iterative Ramer-Douglas-Peucker simplification (tol = 0.25mm in (z, r) space) so true
-    // conical tapers emit crisp direct diagonal lines while real vertical shoulders stay sharp!
+    // Iterative Ramer-Douglas-Peucker simplification (tol = 0.08mm in (z, r) space) so true
+    // conical tapers emit crisp direct diagonal lines while narrow machined steps (e.g. 0.5mm wide)
+    // and real vertical shoulders are never collapsed into diagonal ramps!
     let m = pts_z.len()
     let keep: Vec<bool> = Vec.with_capacity(m)
     for _ in 0..m { keep.push(false) }
@@ -1946,7 +1947,7 @@ priv fn build_monotonic_od_profile_pts(
     keep[m - 1] = true
     let stk_lo: Vec<u64> = [0u64]
     let stk_hi: Vec<u64> = [m - 1]
-    let rdp_tol = 0.25
+    let rdp_tol = 0.08
     while !stk_lo.is_empty() {
         let lo = stk_lo.pop() ?? 0u64
         let hi = stk_hi.pop() ?? 0u64
@@ -1999,7 +2000,12 @@ priv fn build_monotonic_od_profile_pts(
         let safe_d = if cur.dia_mm < prev.dia_mm { prev.dia_mm } else { cur.dia_mm }
         let safe_z = if cur.z_mm > prev.z_mm { prev.z_mm } else { cur.z_mm }
         if (safe_d - prev.dia_mm).abs() > 0.25 || (safe_z - prev.z_mm).abs() > 0.4 {
-            if safe_d > prev.dia_mm + 2.0 && (prev.z_mm - safe_z).abs() <= 1.25 * dz_bin && (prev.z_mm - safe_z).abs() > 0.01 {
+            let pre_step_z = if (raw[k - 1].dia_mm - prev.dia_mm).abs() <= 0.25 {
+                raw[k - 1].z_mm
+            } else {
+                prev.z_mm
+            }
+            if safe_d > prev.dia_mm + 2.0 && (pre_step_z - safe_z).abs() <= 1.25 * dz_bin && (prev.z_mm - safe_z).abs() > 0.01 {
                 simp.push(ProfilePt { dia_mm: prev.dia_mm, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
             }
             simp.push(ProfilePt { dia_mm: safe_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
@@ -2014,6 +2020,50 @@ priv fn build_monotonic_od_profile_pts(
     // segments (`arc dia Xmm, z Zmm, rad Rmm, cw|ccw`) while preserving strict monotonicity.
     let arced = fit_od_profile_arcs(simp.view_of(), pts_z.view_of(), pts_r.view_of())
     arced
+}
+
+/// Snaps binned 90-degree OD shoulder Z coordinates to exact B-Rep planar Z-normal levels
+/// reported by `od_step_turn_fill`, preserving strictly non-increasing Z ordering and leaving
+/// chamfers/arcs untouched.
+priv fn snap_profile_shoulders_to_exact_zs(
+    mut pts: Vec<ProfilePt>,
+    exact_zs: [f64],
+    tol_mm: f64,
+) {
+    let n = pts.len()
+    if n < 3 || exact_zs.is_empty() || tol_mm <= 0.0 { return }
+    for k in 0..(n - 1) {
+        if k == 0 || k + 1 == n - 1 { continue }
+        if pts[k].arc_rad_mm > 0.0 || pts[k + 1].arc_rad_mm > 0.0 { continue }
+        let d0 = pts[k].dia_mm
+        let d1 = pts[k + 1].dia_mm
+        let z0 = pts[k].z_mm
+        let z1 = pts[k + 1].z_mm
+        let dd_r = 0.5 * (d1 - d0).abs()
+        let dz = (z1 - z0).abs()
+        if dd_r <= 0.2 || dz > tol_mm { continue }
+        // Do not collapse genuine 45° chamfers into 90° vertical walls.
+        if dz > 0.05 && dd_r <= 2.0 * dz { continue }
+        let z_mid = 0.5 * (z0 + z1)
+        let best_z = z_mid
+        let best_err = tol_mm + 1e-6
+        let found = false
+        for ez in exact_zs {
+            let err = (ez - z_mid).abs()
+            if err <= tol_mm && err < best_err {
+                best_err = err
+                best_z = ez
+                found = true
+            }
+        }
+        if !found { continue }
+        let z_hi_lim = pts[k - 1].z_mm - 0.02
+        let z_lo_lim = pts[k + 2].z_mm + 0.02
+        if best_z <= z_hi_lim && best_z >= z_lo_lim {
+            pts[k].z_mm = best_z
+            pts[k + 1].z_mm = best_z
+        }
+    }
 }
 
 /// Builds a strictly valid Op 2 sub-spindle rear OD step profile (`profile rear_od (side: od)`)
@@ -2856,6 +2906,7 @@ pub fn synthesize_reverse_cam(
     let cavities: Vec<CavityCluster> = []
     let chamfers: Vec<ChamferCluster> = []
     let holes: Vec<HoleOpInfo> = []
+    let exact_od_step_zs: Vec<f64> = []
 
     let n_steps = plan.steps.len()
     for rev_i in 0..n_steps {
@@ -2873,6 +2924,16 @@ pub fn synthesize_reverse_cam(
             od_turn_vol += st.delta_volume_mm3
             if od_turn_src == 0u32 { od_turn_src = st.step_index }
         if is_cyl {
+                if opk == "od_step_turn_fill" {
+                    let zm_s0 = stock_z_to_mach(g.z_start_mm, z_min, z_max, flip_z)
+                    let zm_s1 = stock_z_to_mach(g.z_end_mm, z_min, z_max, flip_z)
+                    if zm_s0 < -0.15 && zm_s0 > -part_len + 0.15 {
+                        exact_od_step_zs.push(zm_s0)
+                    }
+                    if zm_s1 < -0.15 && zm_s1 > -part_len + 0.15 {
+                        exact_od_step_zs.push(zm_s1)
+                    }
+                }
                 if !g.turned_profile_z_dia.is_empty() {
                     has_any_turned_pts = true
                     if g.turned_profile_z_dia.len() >= N_STOCK_BINS / 2u64 && !has_full_meridian {
@@ -6079,6 +6140,8 @@ pub fn synthesize_reverse_cam(
             eff_od_turn_end_z,
             chamfers.view_of(),
         )
+        let od_snap_tol = std.f64.max(1.5 * part_len / N_STOCK_BINS.to_f64(), 0.30)
+        snap_profile_shoulders_to_exact_zs(mut od_pts, exact_od_step_zs.view_of(), od_snap_tol)
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
@@ -8126,6 +8189,8 @@ pub fn synthesize_reverse_cam(
             safe_turn_end_z_c,
             chamfers.view_of(),
         )
+        let od_snap_tol = std.f64.max(1.5 * part_len / N_STOCK_BINS.to_f64(), 0.30)
+        snap_profile_shoulders_to_exact_zs(mut od_pts, exact_od_step_zs.view_of(), od_snap_tol)
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
@@ -9930,9 +9995,22 @@ pub fn synthesize_reverse_cam(
             }
         }
         src.push("}\n")
-        // Pillar 2 (Wave 24): Flipped `Op 2 - Underside` setup (`from_setup: 1, flip: "flip_front_to_back"`)
-        // for bottom-plate axial slots/cavities deferred from Op 1 (`cnc_nema_17_bracket` base slots!).
-        if !op2_cavs_5.is_empty() && !is_cyl {
+        // Pillar 2 (Wave 24/33c, `#851` / `#852`): Flipped `Op 2 - Underside` setup (`from_setup: 1, flip: "flip_front_to_back"`)
+        // whenever bottom-plate axial slots/cavities exist OR a dovetail clamping skirt / bottom allowance
+        // must be faced cleanly off to the exact finished underside datum `-(dovetail_h_5 + bot_allow_5)`.
+        let bot_allow_5_pre = if plan.has_bottom_features && ax_allow > 0.1 { ax_allow } else { 0.0 }
+        let op2_stub_z_pre = dovetail_h_5 + bot_allow_5_pre
+        let dt_ok_op2_pre = false
+        if op2_stub_z_pre > 0.5 && ax_allow > 0.1 && !datum_tool_5.is_empty() {
+            for t in tools {
+                if t.dsl_name == datum_tool_5 && std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5 >= op2_stub_z_pre {
+                    dt_ok_op2_pre = true
+                    break
+                }
+            }
+        }
+        let need_op2_stub_5 = (plan.has_bottom_features || dovetail_h_5 > 0.5) && dt_ok_op2_pre
+        if (!op2_cavs_5.is_empty() || need_op2_stub_5) && !is_cyl {
             let op2_vz = -stock_dz
             src.push("\nsetup \"Op 2 — Underside (Flipped)\" (axis: +Z) {\n")
             src.push("  workholding {\n")
@@ -9953,10 +10031,13 @@ pub fn synthesize_reverse_cam(
             src.push("    clearance_z:          3mm\n")
             src.push("    clearance_sphere_rad: ${fmt_int(clear_sphere)}mm\n")
             src.push("  }\n")
-            // `flip_front_to_back` (180° about X) moves the Op 1 dovetail grip stub to the TOP
-            // (`Op2 Z in [0, -dovetail_h_5]`). Face it off first so underside pockets enter real metal!
-            let op2_stub_cleared = dovetail_h_5 <= 0.5
-            if dovetail_h_5 > 0.5 && ax_allow > 0.1 && !datum_tool_5.is_empty() {
+            // `flip_front_to_back` (180° about X) moves the Op 1 dovetail grip stub + bottom allowance
+            // to the TOP (`Op2 Z in [0, -(dovetail_h_5 + bot_allow_5)]`). Face both off first so underside
+            // pockets enter real metal at the exact finished bottom datum (`#851`).
+            let bot_allow_5 = if plan.has_bottom_features && ax_allow > 0.1 { ax_allow } else { 0.0 }
+            let op2_stub_z_5 = dovetail_h_5 + bot_allow_5
+            let op2_stub_cleared = op2_stub_z_5 <= 0.5
+            if op2_stub_z_5 > 0.5 && ax_allow > 0.1 && !datum_tool_5.is_empty() {
                 let dt_reach_2 = 0.0
                 for t in tools {
                     if t.dsl_name == datum_tool_5 {
@@ -9964,15 +10045,15 @@ pub fn synthesize_reverse_cam(
                         break
                     }
                 }
-                if dt_reach_2 >= dovetail_h_5 {
+                if dt_reach_2 >= op2_stub_z_5 {
                     let (fr2, ff2) = calc_mill_rpm_feed(mat, datum_dia_5, 4u32, false)
-                    let fsd2 = clamp_f(std.f64.min(datum_dia_5 * 0.45, dovetail_h_5), 0.5, dovetail_h_5)
-                    src.push("\n  step \"Op 2 Face Off Dovetail Stub (Z=0..-${fmt_2(dovetail_h_5)}mm)\" {\n")
+                    let fsd2 = clamp_f(std.f64.min(datum_dia_5 * 0.45, op2_stub_z_5), 0.5, op2_stub_z_5)
+                    src.push("\n  step \"Op 2 Face Off Dovetail Stub (Z=0..-${fmt_2(op2_stub_z_5)}mm)\" {\n")
                     src.push("    pocket {\n")
                     src.push("      tool:      ${datum_tool_5}\n")
                     src.push("      boundary:  datum_top_5x\n")
                     src.push("      z_top:     0mm\n")
-                    src.push("      z_bottom:  ${fmt_2(-dovetail_h_5)}mm\n")
+                    src.push("      z_bottom:  ${fmt_2(-op2_stub_z_5)}mm\n")
                     src.push("      step_down: ${fmt_2(fsd2)}mm\n")
                     src.push("      step_over: 60%\n")
                     src.push("      speed:     ${fmt_int(fr2)} rpm\n")
@@ -9999,7 +10080,7 @@ pub fn synthesize_reverse_cam(
                 let (rpm2, feed2) = calc_mill_rpm_feed(mat, t2_dia, t2_fl, false)
                 let z_min_raw_2 = std.f64.max(c2.z_top_raw_mm - c2.depth_mm - ax_allow, 0.0)
                 if !op2_stub_cleared || z_min_raw_2 > 1.0 { continue }
-                let z_top_2 = if dovetail_h_5 > 0.5 { -(dovetail_h_5 + z_min_raw_2) } else { -z_min_raw_2 }
+                let z_top_2 = if op2_stub_z_5 > 0.5 { -(op2_stub_z_5 + z_min_raw_2) } else { -z_min_raw_2 }
                 let d2_req = clamp_f(c2.depth_mm + 0.5, 1.5, std.f64.max(stock_dz * 0.45, 2.0))
                 let d2_lim = if op2_stub_cleared { t2_reach } else { std.f64.max(t2_reach - dovetail_h_5, 1.0) }
                 let d2 = std.f64.min(d2_req, std.f64.max(d2_lim, 1.5))
