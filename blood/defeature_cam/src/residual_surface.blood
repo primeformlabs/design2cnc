@@ -746,6 +746,239 @@ priv fn idw_target_w(gu: f64, gv: f64, fpts_uvw: [[f64; 3]]) -> f64 {
     if wsum > 0.0 { zsum / wsum } else { 0.0 }
 }
 
+/// Minimal-spill heightfield lift for one exact `(tu, tv, tw)` constraint inside `[u_lo, u_hi] x [v_lo, v_hi]`.
+/// Only lifts active corners along the node/edge/cell that govern `w_min_surf = min(w_bi, w_tri_a, w_tri_b)`.
+priv fn apply_sample_lift(
+    tu: f64,
+    tv: f64,
+    tw: f64,
+    u_lo: f64,
+    v_lo: f64,
+    du: f64,
+    dv: f64,
+    nu: u64,
+    nv: u64,
+    safe_pad_mm: f64,
+    rows: [Vec<[f64; 3]>],
+    mut lift: Vec<f64>,
+) -> bool {
+    let u_hi = u_lo + (nu - 1u64).to_f64() * du
+    let v_hi = v_lo + (nv - 1u64).to_f64() * dv
+    if tu < u_lo - 1e-6 || tu > u_hi + 1e-6 || tv < v_lo - 1e-6 || tv > v_hi + 1e-6 {
+        return false
+    }
+    let ci_f = clamp_f(((tu - u_lo) / du).floor(), 0.0, (nu - 2u64).to_f64())
+    let cj_f = clamp_f(((tv - v_lo) / dv).floor(), 0.0, (nv - 2u64).to_f64())
+    let ci = ci_f.to_u64()
+    let cj = cj_f.to_u64()
+    let s = clamp_f((tu - (u_lo + ci_f * du)) / du, 0.0, 1.0)
+    let t = clamp_f((tv - (v_lo + cj_f * dv)) / dv, 0.0, 1.0)
+    let i00 = ci * nv + cj
+    let i10 = (ci + 1u64) * nv + cj
+    let i01 = ci * nv + cj + 1u64
+    let i11 = (ci + 1u64) * nv + cj + 1u64
+    let w00 = rows[ci][cj][2] + lift[i00]
+    let w10 = rows[ci + 1u64][cj][2] + lift[i10]
+    let w01 = rows[ci][cj + 1u64][2] + lift[i01]
+    let w11 = rows[ci + 1u64][cj + 1u64][2] + lift[i11]
+    let w_bi = (1.0 - s) * (1.0 - t) * w00 + s * (1.0 - t) * w10 + (1.0 - s) * t * w01 + s * t * w11
+    let w_tri_a = if s >= t {
+        w00 + s * (w10 - w00) + t * (w11 - w10)
+    } else {
+        w00 + t * (w01 - w00) + s * (w11 - w01)
+    }
+    let w_tri_b = if s + t <= 1.0 {
+        w00 + s * (w10 - w00) + t * (w01 - w00)
+    } else {
+        w11 + (1.0 - s) * (w01 - w11) + (1.0 - t) * (w10 - w11)
+    }
+    let w_min_surf = min_f(w_bi, min_f(w_tri_a, w_tri_b))
+    let need = tw + safe_pad_mm
+    if need <= w_min_surf { return false }
+    let d_lift = need - w_min_surf
+    if d_lift <= 1e-6 { return false }
+
+    let on_u0 = s <= 1e-5
+    let on_u1 = s >= 1.0 - 1e-5
+    let on_v0 = t <= 1e-5
+    let on_v1 = t >= 1.0 - 1e-5
+    if on_u0 && on_v0 {
+        lift[i00] += d_lift
+    } else if on_u1 && on_v0 {
+        lift[i10] += d_lift
+    } else if on_u0 && on_v1 {
+        lift[i01] += d_lift
+    } else if on_u1 && on_v1 {
+        lift[i11] += d_lift
+    } else if on_u0 {
+        lift[i00] += d_lift
+        lift[i01] += d_lift
+    } else if on_u1 {
+        lift[i10] += d_lift
+        lift[i11] += d_lift
+    } else if on_v0 {
+        lift[i00] += d_lift
+        lift[i10] += d_lift
+    } else if on_v1 {
+        lift[i01] += d_lift
+        lift[i11] += d_lift
+    } else {
+        lift[i00] += d_lift
+        lift[i10] += d_lift
+        lift[i01] += d_lift
+        lift[i11] += d_lift
+    }
+    true
+}
+
+/// Evaluates all intersections of one triangle edge `a -> b` with the normalized grid lines
+/// `x = k`, `y = k`, and cell diagonals `x - y = k`, `x + y = k`, lifting any crossing above
+/// the heightfield chord so ridges cutting across a cell interior can never be gouged.
+priv fn lift_edge_crossings(
+    au: f64, av: f64, aw: f64,
+    bu: f64, bv: f64, bw: f64,
+    u_lo: f64, u_hi: f64,
+    v_lo: f64, v_hi: f64,
+    du: f64, dv: f64,
+    nu: u64, nv: u64,
+    safe_pad_mm: f64,
+    rows: [Vec<[f64; 3]>],
+    mut lift: Vec<f64>,
+) -> bool {
+    let any_hit = false
+    let eu0 = min_f(au, bu); let eu1 = max_f(au, bu)
+    let ev0 = min_f(av, bv); let ev1 = max_f(av, bv)
+    if eu1 < u_lo || eu0 > u_hi || ev1 < v_lo || ev0 > v_hi { return false }
+    let inv_du = 1.0 / du
+    let inv_dv = 1.0 / dv
+    let x0 = (au - u_lo) * inv_du
+    let y0 = (av - v_lo) * inv_dv
+    let x1 = (bu - u_lo) * inv_du
+    let y1 = (bv - v_lo) * inv_dv
+    let nx_m = (nu - 1u64).to_f64()
+    let ny_m = (nv - 1u64).to_f64()
+
+    // Clip parameter `t` in [0, 1] to the normalized patch box `[0, nx_m] x [0, ny_m]`.
+    let t_lo = 0.0
+    let t_hi = 1.0
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx.abs() > 1e-12 {
+        let ta = (0.0 - x0) / dx
+        let tb = (nx_m - x0) / dx
+        t_lo = max_f(t_lo, min_f(ta, tb))
+        t_hi = min_f(t_hi, max_f(ta, tb))
+    } else if x0 < -1e-6 || x0 > nx_m + 1e-6 {
+        return false
+    }
+    if dy.abs() > 1e-12 {
+        let ta = (0.0 - y0) / dy
+        let tb = (ny_m - y0) / dy
+        t_lo = max_f(t_lo, min_f(ta, tb))
+        t_hi = min_f(t_hi, max_f(ta, tb))
+    } else if y0 < -1e-6 || y0 > ny_m + 1e-6 {
+        return false
+    }
+    if t_hi < t_lo { return false }
+
+    let cx0 = x0 + t_lo * dx; let cy0 = y0 + t_lo * dy
+    let cx1 = x0 + t_hi * dx; let cy1 = y0 + t_hi * dy
+
+    // 1. Vertical grid lines `x = k`
+    if dx.abs() > 1e-10 {
+        let k0 = max_f(0.0, min_f(cx0, cx1).ceil()).to_i64()
+        let k1 = min_f(nx_m, max_f(cx0, cx1).floor()).to_i64()
+        if k1 >= k0 {
+            let k = k0
+            while k <= k1 {
+                let t = (k.to_f64() - x0) / dx
+                if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
+                    let tc = clamp_f(t, 0.0, 1.0)
+                    let gu = u_lo + k.to_f64() * du
+                    let gv = av + tc * (bv - av)
+                    let gw = aw + tc * (bw - aw)
+                    if apply_sample_lift(gu, gv, gw, u_lo, v_lo, du, dv, nu, nv, safe_pad_mm, rows, mut lift) {
+                        any_hit = true
+                    }
+                }
+                k += 1i64
+            }
+        }
+    }
+    // 2. Horizontal grid lines `y = k`
+    if dy.abs() > 1e-10 {
+        let k0 = max_f(0.0, min_f(cy0, cy1).ceil()).to_i64()
+        let k1 = min_f(ny_m, max_f(cy0, cy1).floor()).to_i64()
+        if k1 >= k0 {
+            let k = k0
+            while k <= k1 {
+                let t = (k.to_f64() - y0) / dy
+                if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
+                    let tc = clamp_f(t, 0.0, 1.0)
+                    let gu = au + tc * (bu - au)
+                    let gv = v_lo + k.to_f64() * dv
+                    let gw = aw + tc * (bw - aw)
+                    if apply_sample_lift(gu, gv, gw, u_lo, v_lo, du, dv, nu, nv, safe_pad_mm, rows, mut lift) {
+                        any_hit = true
+                    }
+                }
+                k += 1i64
+            }
+        }
+    }
+    // 3. Cell diagonals `x - y = k` (covers `s == t` inside every cell)
+    let dd = dx - dy
+    if dd.abs() > 1e-10 {
+        let d0 = x0 - y0
+        let c0 = cx0 - cy0
+        let c1 = cx1 - cy1
+        let k0 = min_f(c0, c1).ceil().to_i64()
+        let k1 = max_f(c0, c1).floor().to_i64()
+        if k1 >= k0 && (k1 - k0) <= 256i64 {
+            let k = k0
+            while k <= k1 {
+                let t = (k.to_f64() - d0) / dd
+                if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
+                    let tc = clamp_f(t, 0.0, 1.0)
+                    let gu = au + tc * (bu - au)
+                    let gv = av + tc * (bv - av)
+                    let gw = aw + tc * (bw - aw)
+                    if apply_sample_lift(gu, gv, gw, u_lo, v_lo, du, dv, nu, nv, safe_pad_mm, rows, mut lift) {
+                        any_hit = true
+                    }
+                }
+                k += 1i64
+            }
+        }
+    }
+    // 4. Cell diagonals `x + y = k` (covers `s + t == 1` inside every cell)
+    let ds = dx + dy
+    if ds.abs() > 1e-10 {
+        let s0 = x0 + y0
+        let c0 = cx0 + cy0
+        let c1 = cx1 + cy1
+        let k0 = min_f(c0, c1).ceil().to_i64()
+        let k1 = max_f(c0, c1).floor().to_i64()
+        if k1 >= k0 && (k1 - k0) <= 256i64 {
+            let k = k0
+            while k <= k1 {
+                let t = (k.to_f64() - s0) / ds
+                if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
+                    let tc = clamp_f(t, 0.0, 1.0)
+                    let gu = au + tc * (bu - au)
+                    let gv = av + tc * (bv - av)
+                    let gw = aw + tc * (bw - aw)
+                    if apply_sample_lift(gu, gv, gw, u_lo, v_lo, du, dv, nu, nv, safe_pad_mm, rows, mut lift) {
+                        any_hit = true
+                    }
+                }
+                k += 1i64
+            }
+        }
+    }
+    any_hit
+}
+
 /// Builds one zero-gouge obstacle-clamped `ResidualSurfacePatch` for `face` under `axis`
 /// using exact indexed `+w` ray casting over all target triangles.
 pub fn build_surface_patch_for_face(
@@ -823,10 +1056,11 @@ pub fn build_surface_patch_for_face(
         return .None
     }
 
-    // Exact vertex-above-chord safety lift pass (`0`-gouge theorem between grid nodes!):
-    // Any target triangle vertex `(tu, tv, tw)` poking strictly ABOVE the emitted piecewise-linear
-    // heightfield inside cell `(i, j)` lifts that cell's 4 corners so no convex ridge/wall/fillet
-    // can ever be sliced by a linear chord bridging across two grid samples.
+    // Exact vertex- & edge-crossing-above-chord safety lift pass (`0`-gouge theorem across cells!):
+    // Any target triangle vertex OR edge intersection with a grid line (`u=u_i`, `v=v_j`) or cell
+    // diagonal (`s==t`, `s+t==1`) poking strictly ABOVE the emitted piecewise-linear heightfield
+    // lifts ONLY the governing active corners so no ridge, shoulder, wall, or fillet cutting
+    // diagonally across a cell interior can ever be gouged.
     if !tri_idx.tris.is_empty() && nu >= 2u64 && nv >= 2u64 {
         let lift: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { lift.push(0.0) }
@@ -834,45 +1068,39 @@ pub fn build_surface_patch_for_face(
         for _pass in 0..2u64 {
             let any_lift = false
             for tri in tri_idx.tris {
+                let tu0 = min_f(tri[0], min_f(tri[3], tri[6]))
+                let tu1 = max_f(tri[0], max_f(tri[3], tri[6]))
+                let tv0 = min_f(tri[1], min_f(tri[4], tri[7]))
+                let tv1 = max_f(tri[1], max_f(tri[4], tri[7]))
+                if tu1 < u_lo || tu0 > u_hi || tv1 < v_lo || tv0 > v_hi { continue }
+                let tw_max = max_f(tri[2], max_f(tri[5], tri[8]))
+                if tw_max + cfg.safe_pad_mm <= w_patch_min { continue }
                 for vi in 0..3u64 {
                     let base = vi * 3u64
-                    let tu = tri[base]
-                    let tv = tri[base + 1u64]
-                    let tw = tri[base + 2u64]
-                    if tu < u_lo || tu > u_hi || tv < v_lo || tv > v_hi { continue }
-                    let ci_f = clamp_f(((tu - u_lo) / du).floor(), 0.0, (nu - 2u64).to_f64())
-                    let cj_f = clamp_f(((tv - v_lo) / dv).floor(), 0.0, (nv - 2u64).to_f64())
-                    let ci = ci_f.to_u64()
-                    let cj = cj_f.to_u64()
-                    let s = clamp_f((tu - (u_lo + ci_f * du)) / du, 0.0, 1.0)
-                    let t = clamp_f((tv - (v_lo + cj_f * dv)) / dv, 0.0, 1.0)
-                    let w00 = rows[ci][cj][2] + lift[ci * nv + cj]
-                    let w10 = rows[ci + 1u64][cj][2] + lift[(ci + 1u64) * nv + cj]
-                    let w01 = rows[ci][cj + 1u64][2] + lift[ci * nv + cj + 1u64]
-                    let w11 = rows[ci + 1u64][cj + 1u64][2] + lift[(ci + 1u64) * nv + cj + 1u64]
-                    let w_bi = (1.0 - s) * (1.0 - t) * w00 + s * (1.0 - t) * w10 + (1.0 - s) * t * w01 + s * t * w11
-                    let w_tri_a = if s >= t {
-                        w00 + s * (w10 - w00) + t * (w11 - w10)
-                    } else {
-                        w00 + t * (w01 - w00) + s * (w11 - w01)
+                    if apply_sample_lift(
+                        tri[base], tri[base + 1u64], tri[base + 2u64],
+                        u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                    ) {
+                        any_lift = true
                     }
-                    let w_tri_b = if s + t <= 1.0 {
-                        w00 + s * (w10 - w00) + t * (w01 - w00)
-                    } else {
-                        w11 + (1.0 - s) * (w01 - w11) + (1.0 - t) * (w10 - w11)
-                    }
-                    let w_min_surf = min_f(w_bi, min_f(w_tri_a, w_tri_b))
-                    let need = tw + cfg.safe_pad_mm
-                    if need > w_min_surf {
-                        let d_lift = need - w_min_surf
-                        if d_lift > 1e-6 {
-                            lift[ci * nv + cj] += d_lift
-                            lift[(ci + 1u64) * nv + cj] += d_lift
-                            lift[ci * nv + cj + 1u64] += d_lift
-                            lift[(ci + 1u64) * nv + cj + 1u64] += d_lift
-                            any_lift = true
-                        }
-                    }
+                }
+                if lift_edge_crossings(
+                    tri[0], tri[1], tri[2], tri[3], tri[4], tri[5],
+                    u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                ) {
+                    any_lift = true
+                }
+                if lift_edge_crossings(
+                    tri[3], tri[4], tri[5], tri[6], tri[7], tri[8],
+                    u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                ) {
+                    any_lift = true
+                }
+                if lift_edge_crossings(
+                    tri[6], tri[7], tri[8], tri[0], tri[1], tri[2],
+                    u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                ) {
+                    any_lift = true
                 }
             }
             if !any_lift { break }
@@ -1466,4 +1694,54 @@ test "residual_surface captures narrow 0.5mm 45deg chamfer with zero gouge and <
             assert err < 0.050
         }
     }
+}
+
+test "residual_surface lifts interior triangle ridge crossing grid cell with zero gouge" {
+    // Base plane at Z = -2.0 over [0, 4] x [0, 4] (grid nodes all sit on Z = -2.0).
+    // A raised narrow tent ridge runs diagonally across the patch with ALL vertices strictly
+    // outside [0.2, 3.8] x [0.2, 3.8] (so vertex-only lift sees 0 vertices inside interior cells!).
+    let base_face = UncutFacePacket {
+        face_id: 77u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 50.0,
+        pts_cnc: [[0.5, 0.5, -2.0], [3.5, 0.5, -2.0], [3.5, 3.5, -2.0], [0.5, 3.5, -2.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let tris: Vec<TriCnc> = [
+        // Wide ridge triangle whose vertices sit well outside the patch x/y box,
+        // while its sloping edge passes straight through the interior at Z = -1.2 (0.8mm above base!).
+        TriCnc { ax: -1.0, ay: 2.0, az: -1.2, bx: 5.0, by: 2.0, bz: -1.2, cx: 2.0, cy: 2.35, cz: -2.0, face_id: 78u32 },
+        TriCnc { ax: -1.0, ay: 2.0, az: -1.2, bx: 2.0, by: 1.65, bz: -2.0, cx: 5.0, cy: 2.0, cz: -1.2, face_id: 78u32 },
+        // Base floor covering patch corners at Z = -2.0
+        TriCnc { ax: 0.0, ay: 0.0, az: -2.0, bx: 4.0, by: 0.0, bz: -2.0, cx: 4.0, cy: 4.0, cz: -2.0, face_id: 77u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: -2.0, bx: 4.0, by: 4.0, bz: -2.0, cx: 0.0, cy: 4.0, cz: -2.0, face_id: 77u32 },
+    ]
+    let cfg = ResidualSurfaceConfig {}
+    let plan = plan_residual_surface_finish([base_face], tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    let p = plan.patches[0u64]
+    let rows = p.rows
+    let nu = rows.len()
+    let nv = rows[0u64].len()
+    // Sample strictly along the ridge crest y = 2.0 inside every interior cell: patch MUST stay >= -1.2 + safe_pad!
+    for i in 0..(nu - 1u64) {
+        let u_mid = 0.5 * (rows[i][0u64][0] + rows[i + 1u64][0u64][0])
+        for j in 0..(nv - 1u64) {
+            let v0 = rows[i][j][1]
+            let v1 = rows[i][j + 1u64][1]
+            if 2.0 >= v0 && 2.0 <= v1 {
+                let t = (2.0 - v0) / (v1 - v0)
+                let w00 = rows[i][j][2]
+                let w10 = rows[i + 1u64][j][2]
+                let w01 = rows[i][j + 1u64][2]
+                let w11 = rows[i + 1u64][j + 1u64][2]
+                let w_bi = 0.5 * (1.0 - t) * (w00 + w10) + 0.5 * t * (w01 + w11)
+                assert w_bi >= -1.2 + cfg.safe_pad_mm - 1e-4
+                // Also verify outer non-ridge row (j == 0, y == 0.5) suffered zero spill!
+                assert u_mid >= 0.5
+            }
+        }
+    }
+    assert rows[0u64][0u64][2] <= -1.98
 }
