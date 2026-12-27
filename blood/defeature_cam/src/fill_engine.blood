@@ -97,6 +97,11 @@ pub struct StepGeomSummary {
     /// revolved boss's forward coaxial `.Cone` / `.Cylinder` B-Rep faces (e.g. `33.0 mm` for
     /// `CONICAL_SURFACE ref_radius=16.5`, unaffected by trimmed blend vertex sampling).
     pub boss_cone_base_dia_mm: f64 = 0.0
+    /// `#858` §1 / `#879` §1: Exact stock-frame max Z of non-cavity solid material strictly
+    /// inside an axial pocket's 2D contour (`min_dist_to_boundary > 0.08mm`).
+    pub safe_floor_z_valid: bool = false
+    pub safe_floor_z_mm: f64 = 0.0
+    pub has_raised_island: bool = false
 }
 
 /// Pure B-Rep repeated coaxial stepped recess tier extracted directly from inward-bounded
@@ -2405,6 +2410,9 @@ priv fn push_step_checked(
             uv_origin_world: clone_vec_f64(geom.uv_origin_world.view_of()),
             uv_origin_valid: geom.uv_origin_valid,
             boss_cone_base_dia_mm: geom.boss_cone_base_dia_mm,
+            safe_floor_z_valid: geom.safe_floor_z_valid,
+            safe_floor_z_mm: geom.safe_floor_z_mm,
+            has_raised_island: geom.has_raised_island,
         },
         source_face_ids: [],
     })
@@ -3359,6 +3367,237 @@ priv fn extract_swarf_and_sculpted_surfaces(
         }
     }
     (swarfs, sculpts)
+}
+
+priv fn annotate_axial_cavity_safe_floors(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    mut steps: Vec<DefeatureStep>,
+) {
+    if stock.kind == "cylinder" { return }
+    let nf = snap.faces.len()
+    // Pre-collect stock-frame sample points `(x, y, z, face_id)` once (`O(|F|)` total).
+    let pts_x: Vec<f64> = []
+    let pts_y: Vec<f64> = []
+    let pts_z: Vec<f64> = []
+    let pts_f: Vec<u32> = []
+    for fi in 0..nf {
+        let fiu = fi.to_u32()
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fiu)
+        for fp in fpts {
+            let q = world_to_frame_xyz(frame, fp)
+            pts_x.push(q.0)
+            pts_y.push(q.1)
+            pts_z.push(q.2)
+            pts_f.push(fiu)
+        }
+    }
+    let np = pts_x.len()
+    if np == 0u64 { return }
+    for si in 0..steps.len() {
+        let st = steps[si]
+        if st.operator_kind != "cavity_envelope_fill" { continue }
+        if st.repeat_count != 1u32 { continue }
+        if st.geom.cavity_outline_uv.len() < 3u64 { continue }
+        if !st.geom.uv_origin_valid || st.geom.uv_origin_world.len() < 3u64 { continue }
+        if st.geom.approach_dir.len() < 3u64 { continue }
+        let dot_z = st.geom.approach_dir[0u64] * frame.z_dir.x
+            + st.geom.approach_dir[1u64] * frame.z_dir.y
+            + st.geom.approach_dir[2u64] * frame.z_dir.z
+        if dot_z.abs() < 0.90 { continue }
+        let z_lo_s = st.geom.z_start_mm
+        let z_hi_s = st.geom.z_end_mm
+        if z_hi_s <= z_lo_s + 0.15 { continue }
+
+        let ow = d2cnc_brep_core.geom.Pt3.new(
+            st.geom.uv_origin_world[0u64],
+            st.geom.uv_origin_world[1u64],
+            st.geom.uv_origin_world[2u64],
+        )
+        let oq = world_to_frame_xyz(frame, ow)
+        let poly_xy: Vec<Vec<f64>> = Vec.with_capacity(st.geom.cavity_outline_uv.len())
+        let px0 = std.f64.INFINITY; let px1 = std.f64.NEG_INFINITY
+        let py0 = std.f64.INFINITY; let py1 = std.f64.NEG_INFINITY
+        for uv in st.geom.cavity_outline_uv {
+            if uv.len() < 2u64 { continue }
+            let wx = oq.0 + uv[0u64]
+            let wy = oq.1 + uv[1u64]
+            if wx < px0 { px0 = wx }
+            if wx > px1 { px1 = wx }
+            if wy < py0 { py0 = wy }
+            if wy > py1 { py1 = wy }
+            poly_xy.push([wx, wy])
+        }
+        if poly_xy.len() < 3u64 { continue }
+        let pv = poly_xy.view_of()
+
+        let own_mask: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { own_mask.push(false) }
+        for fiu in st.source_face_ids {
+            if fiu.to_u64() < nf { own_mask[fiu.to_u64()] = true }
+        }
+
+        let obs_max_z = std.f64.NEG_INFINITY
+        let found_obs = false
+        for pi in 0..np {
+            let fiu = pts_f[pi].to_u64()
+            if fiu < nf && own_mask[fiu] { continue }
+            let pz = pts_z[pi]
+            if pz <= z_lo_s + 0.08 || pz > z_hi_s + 0.05 { continue }
+            let px = pts_x[pi]
+            let py = pts_y[pi]
+            if px < px0 || px > px1 || py < py0 || py > py1 { continue }
+            if pt_in_poly_2d_sil((px, py), pv) && min_dist_to_poly_boundary_2d((px, py), pv) > 0.12 {
+                if pz > obs_max_z {
+                    obs_max_z = pz
+                    found_obs = true
+                }
+            }
+        }
+        if found_obs {
+            let safe_z = obs_max_z + 0.05
+            steps[si].geom.safe_floor_z_valid = true
+            steps[si].geom.safe_floor_z_mm = safe_z
+            steps[si].geom.has_raised_island = safe_z >= z_hi_s - 0.50
+        }
+    }
+}
+
+priv fn rescue_unclaimed_side_bores(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    mut ledger: FaceObligationLedger,
+    mut steps: Vec<DefeatureStep>,
+) {
+    if stock.kind == "cylinder" { return }
+    let nf = snap.faces.len()
+    let side_dirs: [d2cnc_brep_core.geom.Vec3; 4] = [
+        frame.x_dir,
+        frame.x_dir.neg(),
+        frame.y_dir,
+        frame.y_dir.neg(),
+    ]
+    let used: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { used.push(false) }
+
+    for si in 0..4u64 {
+        let s_dir = side_dirs[si]
+        for seed in 0..nf {
+            if used[seed] { continue }
+            if seed >= ledger.entries.len() { continue }
+            if ledger.entries[seed].reason_code != "unclaimed_surface_needs_residual" { continue }
+            let .Some(fr0) = snap.get_face(seed) else { continue }
+            if fr0.forward { continue }
+            let sid0 = fr0.surf_id.to_u64()
+            if sid0 >= snap.surfaces.len() { continue }
+            let (cf0, r0) = match snap.surfaces[sid0] {
+                .Cylinder { frame: cf, radius } => (cf, radius),
+                _ => { continue }
+            }
+            if r0 < 1.25 || cf0.z_dir.dot(s_dir).abs() < 0.95 { continue }
+
+            let comp: Vec<u32> = [seed.to_u32()]
+            used[seed] = true
+            let z_lo = std.f64.INFINITY
+            let z_hi = std.f64.NEG_INFINITY
+            let p0s = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, seed.to_u32())
+            for bp in p0s {
+                let sv = bp.sub_pt(frame.origin).dot(s_dir)
+                if sv < z_lo { z_lo = sv }
+                if sv > z_hi { z_hi = sv }
+            }
+            // Group coaxial unclaimed concave cylinder patches sharing this side bore axis.
+            for other in (seed + 1u64)..nf {
+                if used[other] || other >= ledger.entries.len() { continue }
+                if ledger.entries[other].reason_code != "unclaimed_surface_needs_residual" { continue }
+                let .Some(fro) = snap.get_face(other) else { continue }
+                if fro.forward { continue }
+                let sido = fro.surf_id.to_u64()
+                if sido >= snap.surfaces.len() { continue }
+                match snap.surfaces[sido] {
+                    .Cylinder { frame: cfo, radius: ro } => {
+                        if (ro - r0).abs() <= 0.15 && cfo.z_dir.dot(s_dir).abs() >= 0.95 {
+                            let rel_o = cfo.origin.sub_pt(cf0.origin)
+                            let d_perp = rel_o.sub(s_dir.scale(rel_o.dot(s_dir))).norm()
+                            if d_perp <= 0.20 {
+                                comp.push(other.to_u32())
+                                used[other] = true
+                                let bpo = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, other.to_u32())
+                                for bp in bpo {
+                                    let sv = bp.sub_pt(frame.origin).dot(s_dir)
+                                    if sv < z_lo { z_lo = sv }
+                                    if sv > z_hi { z_hi = sv }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let dep = z_hi - z_lo
+            if dep < 0.8 || z_hi <= z_lo { continue }
+            let dia = 2.0 * r0
+            let dv_est = std.f64.PI * r0 * r0 * dep
+            // Center entry point along axis at outer mouth (`z_hi`).
+            let rel_c = cf0.origin.sub_pt(frame.origin)
+            let perp_c = rel_c.sub(s_dir.scale(rel_c.dot(s_dir)))
+            let entry_w = frame.origin.add_vec(perp_c).add_vec(s_dir.scale(z_hi))
+            let new_idx = steps.len().to_u32()
+            steps.push(DefeatureStep {
+                step_index: new_idx,
+                label: "Side 3+2 Bore D${dia.round().to_i64()}mm",
+                operator_kind: "cavity_envelope_fill",
+                required_operation_hint: "pocket_mill",
+                feature_kind: "open_cavity_or_channel",
+                symmetry_kind: "single",
+                repeat_count: 1u32,
+                pitch_deg: 0.0,
+                removed_face_count: comp.len(),
+                pierces_bspline: false,
+                has_freeform_flanks: false,
+                volume_before_mm3: 0.0,
+                volume_after_mm3: 0.0,
+                prototype_delta_volume_mm3: dv_est,
+                delta_volume_mm3: dv_est,
+                stock_closure_pct: 100.0,
+                geom: StepGeomSummary {
+                    dia_mm: dia,
+                    outer_dia_mm: dia,
+                    depth_mm: dep,
+                    width_mm: dia,
+                    min_corner_r_mm: r0,
+                    z_start_mm: z_lo,
+                    z_end_mm: z_hi,
+                    radial_pos_mm: 0.0,
+                    start_angle_deg: 0.0,
+                    helix_angle_deg: 0.0,
+                    approach_dir: vec3_to_list(s_dir),
+                    entry_pt: pt3_to_list(entry_w),
+                    is_through: false,
+                    turned_profile_z_dia: [],
+                    cavity_outline_uv: [],
+                    cavity_segments: [.FullCircle { cx: 0.0, cy: 0.0, dia_mm: dia }],
+                    is_enclosure_cavity: true,
+                    uv_origin_world: pt3_to_list(entry_w),
+                    uv_origin_valid: true,
+                },
+                source_face_ids: clone_vec_u32(comp.view_of()),
+            })
+            for fi_u in comp {
+                let fi = fi_u.to_u64()
+                if fi < ledger.entries.len() {
+                    ledger.entries[fi].status = .AssignedToStep
+                    ledger.entries[fi].owner_step_idx = new_idx.to_i32()
+                    ledger.entries[fi].feature_class = "pocket"
+                    ledger.entries[fi].reason_code = "rescued_side_bore"
+                    if ledger.skipped_count > 0u32 { ledger.skipped_count -= 1u32 }
+                    ledger.assigned_count += 1u32
+                }
+            }
+        }
+    }
 }
 
 priv fn rescue_unclaimed_interior_windows(
@@ -10067,6 +10306,19 @@ pub fn plan_defeature_to_stock(
         stock,
         outer_sil_xy.view_of(),
         mut face_ledger,
+        mut steps,
+    )
+    rescue_unclaimed_side_bores(
+        init_snap,
+        frame,
+        stock,
+        mut face_ledger,
+        mut steps,
+    )
+    annotate_axial_cavity_safe_floors(
+        init_snap,
+        frame,
+        stock,
         mut steps,
     )
 
