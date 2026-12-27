@@ -42,7 +42,7 @@ pub struct ResidualSlicerConfig {
     pub stock_margin_z_mm: f64 = 1.0
     pub max_slabs_per_axis: u64 = 14u64
     pub max_islands_per_slab: u64 = 24u64
-    pub max_holes_per_slab: u64 = 16u64
+    pub max_holes_per_slab: u64 = 64u64
     pub max_overhang_exact_tris: u64 = 600u64
     pub max_poly_pts: u64 = 128u64
 }
@@ -1785,40 +1785,41 @@ pub fn compute_upper_envelope_shadow_band(
             }
             if exact_out.len() > cfg.max_islands_per_slab || dropped_a > 0.25 {
                 need_raster = true
-            } else {
-                // Reject unmerged overlapping islands (`dw_sk08` `NX Slab 2` emitted 18 overlapping
-                // regions when `union_regions_arrangement` backed off -> 5.45mm phantom & STEP gap!).
-                let ebbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(exact_out.len())
-                for i in 0..exact_out.len() { ebbs.push(rs_pt2_bbox(exact_out[i].outer.view_of())) }
-                let has_ov = false
-                for i in 0..exact_out.len() {
-                    if has_ov { break }
-                    let li = exact_out[i].outer.view_of()
-                    if li.len() < 3 { continue }
-                    for j in (i + 1u64)..exact_out.len() {
-                        if !rs_bbox_overlaps(ebbs[i], ebbs[j], -1e-2) { continue }
-                        let lj = exact_out[j].outer.view_of()
-                        if lj.len() < 3 { continue }
-                        let lj_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(lj)]
-                        for p in li {
-                            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, lj_w.clone(), 0.0) is .Inside {
-                                has_ov = true
-                                break
-                            }
-                        }
-                        if has_ov { break }
-                        let li_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(li)]
-                        for p in lj {
-                            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, li_w.clone(), 0.0) is .Inside {
-                                has_ov = true
-                                break
-                            }
-                        }
-                        if has_ov { break }
-                    }
-                }
-                if has_ov { need_raster = true }
             }
+        }
+        // Reject unmerged overlapping islands on ALL slabs (not just >600 tris — catches
+        // `voron_solder_jig` `RS_PY_2` 8 overlapping islands AND `dw_sk08` `NX Slab 2` 18 islands!).
+        if !need_raster && exact_out.len() >= 2u64 {
+            let ebbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(exact_out.len())
+            for i in 0..exact_out.len() { ebbs.push(rs_pt2_bbox(exact_out[i].outer.view_of())) }
+            let has_ov = false
+            for i in 0..exact_out.len() {
+                if has_ov { break }
+                let li = exact_out[i].outer.view_of()
+                if li.len() < 3 { continue }
+                for j in (i + 1u64)..exact_out.len() {
+                    if !rs_bbox_overlaps(ebbs[i], ebbs[j], -1e-2) { continue }
+                    let lj = exact_out[j].outer.view_of()
+                    if lj.len() < 3 { continue }
+                    let lj_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(lj)]
+                    for p in li {
+                        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, lj_w.clone(), 0.0) is .Inside {
+                            has_ov = true
+                            break
+                        }
+                    }
+                    if has_ov { break }
+                    let li_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(li)]
+                    for p in lj {
+                        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, li_w.clone(), 0.0) is .Inside {
+                            has_ov = true
+                            break
+                        }
+                    }
+                    if has_ov { break }
+                }
+            }
+            if has_ov { need_raster = true }
         }
         if !need_raster {
             k_merged = exact_out
@@ -1826,6 +1827,18 @@ pub fn compute_upper_envelope_shadow_band(
     }
     if need_raster {
         let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = union_regions_arrangement(outer_regs.view_of())
+        if oh_span <= 0.0 && !overhang_outer.is_empty() {
+            let oh_x0 = std.f64.INFINITY; let oh_x1 = std.f64.NEG_INFINITY
+            let oh_y0 = std.f64.INFINITY; let oh_y1 = std.f64.NEG_INFINITY
+            for i in 0..overhang_outer.len() {
+                let obb = rs_pt2_bbox(overhang_outer[i].outer.view_of())
+                if obb.0 < oh_x0 { oh_x0 = obb.0 }
+                if obb.1 > oh_x1 { oh_x1 = obb.1 }
+                if obb.2 < oh_y0 { oh_y0 = obb.2 }
+                if obb.3 > oh_y1 { oh_y1 = obb.3 }
+            }
+            oh_span = std.f64.max(oh_x1 - oh_x0, oh_y1 - oh_y0)
+        }
         let oh_cells: i64 = if oh_span <= 80.0 { 320i64 } else { 180i64 }
         let cover = rs_conservative_cell_cover_min(overhang_outer.view_of(), oh_cells, 0.12)
         for i in 0..cover.len() {
@@ -2247,16 +2260,16 @@ pub fn synthesize_residual_slicer_cnc(
     synthesize_residual_slicer_from_tris(op1_tris.view_of(), stock_dx, stock_dy, stock_dz, part_name, cfg)
 }
 
-/// Conservative rotated AABB travel check returning `(fits_dmu200, needs_dmu200)`
-/// matching ClearNC's standard 5-axis table (`750×650×560mm`) and large gantry
-/// (`dmg_mori_dmu200_gantry`: `2000×1500×1000mm`, `#1024` §1).
-pub fn rs_check_5x_travel(
+/// Conservative rotated AABB travel check returning tier:
+/// `0` = standard 5-axis (`750×650×560mm`), `1` = `dmg_mori_dmu200_gantry` (`2000×1500×1000mm`),
+/// `2` = `dmg_mori_dmu340_gantry` (`3400×2800×1500mm`, ClearNC `670f012`), `3` = exceeds all.
+pub fn rs_check_5x_machine_tier(
     dx: f64,
     dy: f64,
     dz_with_riser: f64,
     a_deg: f64,
     c_deg: f64,
-) -> (bool, bool) {
+) -> u64 {
     let rad = std.f64.PI / 180.0
     let a = a_deg * rad
     let c = c_deg * rad
@@ -2268,9 +2281,22 @@ pub fn rs_check_5x_travel(
     let ry = sc * dx + cc * dy
     let ty = ca * ry + sa * dz_with_riser
     let tz = sa * ry + ca * dz_with_riser
-    let fits_std = rx <= 720.0 && ty <= 620.0 && tz <= 530.0
-    let fits_big = rx <= 1980.0 && ty <= 1480.0 && tz <= 980.0
-    (fits_big, !fits_std)
+    if rx <= 720.0 && ty <= 620.0 && tz <= 530.0 { return 0u64 }
+    if rx <= 1980.0 && ty <= 1480.0 && tz <= 980.0 { return 1u64 }
+    if rx <= 3360.0 && ty <= 2760.0 && tz <= 1460.0 { return 2u64 }
+    3u64
+}
+
+/// Conservative rotated AABB travel check returning `(fits_dmu340, needs_gantry)`.
+pub fn rs_check_5x_travel(
+    dx: f64,
+    dy: f64,
+    dz_with_riser: f64,
+    a_deg: f64,
+    c_deg: f64,
+) -> (bool, bool) {
+    let tier = rs_check_5x_machine_tier(dx, dy, dz_with_riser, a_deg, c_deg)
+    (tier <= 2u64, tier >= 1u64)
 }
 
 /// Coalesced vertical free-hole pocket spanning one or more consecutive slabs (`#1023` / `#1024` §2).
@@ -2382,7 +2408,8 @@ pub fn synthesize_residual_slicer_from_tris(
     }
 
     let use_5x = cfg.enable_3p2_cardinal || cfg.enable_3p2_tilted || cfg.enable_op2_flip
-    let need_large_gantry = stock_dx > 720.0 || stock_dy > 620.0 || stock_dz > 530.0
+    let gantry_tier: u64 = rs_check_5x_machine_tier(stock_dx, stock_dy, stock_dz + 25.0, 0.0, 0.0)
+    if gantry_tier > 2u64 { gantry_tier = 2u64 }
     let vise_pad = if cfg.enable_op2_flip {
         rs_clamp(std.f64.max(cfg.dovetail_stub_mm, 0.10 * stock_dz), 1.5, 8.0)
     } else {
@@ -2409,9 +2436,9 @@ pub fn synthesize_residual_slicer_from_tris(
     }
     let side_axes: Vec<WorkAxisSpec> = []
     for ax in cand_axes {
-        let (fits_big, needs_big) = rs_check_5x_travel(stock_dx, stock_dy, stock_dz + 25.0, ax.tilt_a_deg, ax.rotate_c_deg)
-        if !fits_big { continue }
-        if needs_big { need_large_gantry = true }
+        let tier = rs_check_5x_machine_tier(stock_dx, stock_dy, stock_dz + 25.0, ax.tilt_a_deg, ax.rotate_c_deg)
+        if tier > 2u64 { continue }
+        if tier > gantry_tier { gantry_tier = tier }
         side_axes.push(ax.clone())
     }
 
@@ -2689,11 +2716,13 @@ pub fn synthesize_residual_slicer_from_tris(
     src.push(contours)
 
     let clr_rad = (0.5 * std.f64.hypot(stock_dx, stock_dy) + stock_dz + 25.0).ceil()
-    if use_5x && need_large_gantry {
+    if use_5x && gantry_tier >= 1u64 {
+        let model = if gantry_tier >= 2u64 { "dmg_mori_dmu340_gantry" } else { "dmg_mori_dmu200_gantry" }
+        let a_lim = if gantry_tier >= 2u64 { "-120deg..120deg" } else { "-115deg..115deg" }
         src.push("machine {\n")
-        src.push("  model:                dmg_mori_dmu200_gantry\n")
+        src.push("  model:                ${model}\n")
         src.push("  kinematics:           trunnion_ac\n")
-        src.push("  a_limits:             -115deg..115deg\n")
+        src.push("  a_limits:             ${a_lim}\n")
         src.push("  b_limits:             -30deg..30deg\n")
         src.push("  c_limits:             -360deg..360deg\n")
         src.push("  clearance_sphere_rad: ${rs_fmt_2(clr_rad)}mm\n")
