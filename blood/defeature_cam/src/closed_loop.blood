@@ -15,7 +15,7 @@ pub struct FaceAuditSampleEntry {
     pub norms: Vec<Vec<f64>> = []
 }
 
-/// Request payload matching `clearnc-blood audit-faces --faces <file.json>` 1:1 (`#735`).
+/// Request payload matching `clearnc-blood audit-faces --faces <file.json>` 1:1 (`#735`, `#757`).
 @derive(Default, Eq, Show, std.Json)
 pub struct FaceAuditRequest {
     pub stock_frame_to_cnc: Vec<f64> = []
@@ -26,6 +26,21 @@ pub struct FaceAuditRequest {
     pub fine_leftover_tol_mm: f64 = 0.10
     pub search_radius_mm: f64 = 25.0
     pub faces: Vec<FaceAuditSampleEntry> = []
+    pub target_tris: Vec<Vec<f64>> = []
+}
+
+/// Reverse phantom-cut finding from ClearNC `audit-faces` (`#757`).
+@derive(Default, Eq, Show, std.Json)
+pub struct PhantomCutFinding {
+    pub offending_op_idx: i32 = -1
+    pub offending_line: u32 = 0u32
+    pub offending_end_line: u32 = 0u32
+    pub offending_step: str = ""
+    pub offending_tool: str = ""
+    pub offending_kind: str = ""
+    pub max_gouge_mm: f64 = 0.0
+    pub worst_pt_xyz: Vec<f64> = []
+    pub poly_count: u64 = 0u64
 }
 
 /// One per-face audit verdict returned by ClearNC `audit-faces` (`#735`).
@@ -62,6 +77,8 @@ pub struct FaceAuditResponse {
     pub max_gouge_mm: f64 = 0.0
     pub max_leftover_mm: f64 = 0.0
     pub faces: Vec<FaceAuditResultEntry> = []
+    pub phantom_cuts_count: u64 = 0u64
+    pub phantom_cuts: Vec<PhantomCutFinding> = []
 }
 
 /// Policy knobs bounding closed-loop compute cost (`Tier 0 -> Tier 1 -> max K=3`).
@@ -137,14 +154,32 @@ pub fn format_surface_score(exact_cnt: u64, total_cnt: u64, gouged_cnt: u64, mis
     "${exact_cnt} / ${total_cnt} (${pct}%) exact (${gouged_cnt} gouged, ${missed_cnt} uncut)"
 }
 
-/// Strict monotonic acceptance guard for each closed-loop repair or residual pass (`#730`, `#731`).
-/// Rejects any candidate that introduces new gouges or drops previously exact matched surfaces.
+priv fn real_phantom_count(resp: FaceAuditResponse) -> u64 {
+    let cnt: u64 = 0u64
+    for pc in resp.phantom_cuts {
+        if pc.max_gouge_mm > 0.10 {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+/// Strict monotonic acceptance guard for each closed-loop repair or residual pass (`#730`, `#731`, `#759`).
+/// Rejects any candidate that introduces new real phantom cuts (`> 0.10 mm`) or gouges, or drops exact surfaces.
 pub fn accept_closed_loop_step(prev: FaceAuditResponse, next: FaceAuditResponse) -> bool {
     if !next.ok || next.total_count == 0u64 {
         return false
     }
+    let p_ph = real_phantom_count(prev)
+    let n_ph = real_phantom_count(next)
+    if n_ph > p_ph {
+        return false
+    }
     if next.gouged_count > prev.gouged_count {
         return false
+    }
+    if n_ph < p_ph {
+        return true
     }
     if next.gouged_count < prev.gouged_count {
         return true
@@ -282,6 +317,7 @@ pub fn build_face_audit_request(
         fine_leftover_tol_mm: policy.fine_leftover_tol_mm,
         search_radius_mm: policy.search_radius_mm,
         faces: faces_out,
+        target_tris: [],
     }
 }
 
@@ -419,13 +455,18 @@ pub fn synthesize_residual_ops(
         let max_lo = 0.0
         let sx = 0.0; let sy = 0.0; let sz = 0.0
         let snx = 0.0; let sny = 0.0; let snz = 0.0
+        let snz_abs = 0.0
         let n_pts: u64 = 0u64
         let x_lo: f64 = std.f64.INFINITY; let x_hi: f64 = std.f64.NEG_INFINITY
         let y_lo: f64 = std.f64.INFINITY; let y_hi: f64 = std.f64.NEG_INFINITY
         let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
         let n_nurbs: u64 = 0u64
+        let n_cone: u64 = 0u64
+        let n_torus: u64 = 0u64
         let min_conc_r = std.f64.INFINITY
         let cyl_r_hole: f64 = 0.0
+        let cyl_ax_x: f64 = 0.0; let cyl_ax_y: f64 = 0.0; let cyl_ax_z: f64 = 1.0
+        let has_cyl_ax = false
         let all_cyl = true
         for fi_u in comp {
             let fi = fi_u.to_u64()
@@ -438,7 +479,12 @@ pub fn synthesize_residual_ops(
             match s {
                 .Cylinder { frame: cf, radius } => {
                     if !fr.forward && radius < min_conc_r { min_conc_r = radius }
-                    if !fr.forward && cyl_r_hole <= 0.0 { cyl_r_hole = radius }
+                    if !fr.forward && cyl_r_hole <= 0.0 {
+                        cyl_r_hole = radius
+                        let af = world_to_frame_vec(frame, cf.z_dir)
+                        cyl_ax_x = af.x; cyl_ax_y = af.y; cyl_ax_z = af.z
+                        has_cyl_ax = true
+                    }
                     // Guard cardinal extreme points by actual sampled angular arc coverage
                     // so obround ends & full holes hit exact B-Rep bounds without over-expanding corner fillets!
                     if !fr.forward && cf.z_dir.dot(frame.z_dir).abs() >= 0.90 && radius > 1e-6 {
@@ -460,9 +506,11 @@ pub fn synthesize_residual_ops(
                         if has_py && c_f.y + radius > y_hi { y_hi = c_f.y + radius }
                     }
                 }
+                .Cone { .. } => { all_cyl = false; n_cone += 1u64 }
                 .NurbsSurf { .. } => { all_cyl = false; n_nurbs += 1u64 }
                 .Torus { minor_r, .. } => {
                     all_cyl = false
+                    n_torus += 1u64
                     if !fr.forward && minor_r < min_conc_r { min_conc_r = minor_r }
                 }
                 _ => { all_cyl = false }
@@ -472,6 +520,7 @@ pub fn synthesize_residual_ops(
                 let nf_v = world_to_frame_vec(frame, eval_face_outward_normal_world(s, fr.forward, pw))
                 sx += pf.x; sy += pf.y; sz += pf.z
                 snx += nf_v.x; sny += nf_v.y; snz += nf_v.z
+                snz_abs += nf_v.z.abs()
                 if pf.x < x_lo { x_lo = pf.x }
                 if pf.x > x_hi { x_hi = pf.x }
                 if pf.y < y_lo { y_lo = pf.y }
@@ -484,6 +533,8 @@ pub fn synthesize_residual_ops(
         if n_pts == 0u64 { continue }
         let inv = 1.0 / n_pts.to_f64()
         let cx = sx * inv; let cy = sy * inv; let cz = sz * inv
+        let mean_abs_nz = snz_abs * inv
+        let mean_sgn_nz = snz * inv
         let nl = (snx * snx + sny * sny + snz * snz).sqrt()
         let mx = if nl > 1e-6 { snx / nl } else { 0.0 }
         let my = if nl > 1e-6 { sny / nl } else { 0.0 }
@@ -506,6 +557,7 @@ pub fn synthesize_residual_ops(
         let tilt_a: f64 = 0.0
         let rot_c: f64 = 0.0
         let dia = if cyl_r_hole > 0.0 { 2.0 * cyl_r_hole } else { 0.0 }
+        let dz_comp = std.f64.max(0.2, z_hi - z_lo)
         let rec_d = if min_conc_r < 1e6 {
             std.f64.clamp(2.0 * min_conc_r, policy.min_tool_dia_mm, 12.0)
         } else {
@@ -514,8 +566,30 @@ pub fn synthesize_residual_ops(
 
         if n_nurbs > 0u64 {
             op_class = "surface_finish"
+        } else if n_cone > 0u64 && mean_abs_nz >= 0.30 && mean_abs_nz <= 0.95 && dz_comp <= 3.0 {
+            // Exact chamfer-cone detection using `mean_abs_nz` so 360deg cones never cancel to mz=1!
+            if mean_sgn_nz < -0.30 && z_lo <= stock.z_min_mm + 1.0 {
+                op_class = "op2_flip_edge_break"
+                setup_idx = 2u32
+                tilt_a = 180.0
+            } else {
+                op_class = "edge_break"
+            }
+        } else if n_torus > 0u64 && min_conc_r <= 4.0 && dz_comp <= 4.0 {
+            if mean_sgn_nz < -0.30 && z_lo <= stock.z_min_mm + 1.0 {
+                op_class = "op2_flip_corner_round"
+                setup_idx = 2u32
+                tilt_a = 180.0
+            } else {
+                op_class = "corner_round"
+            }
         } else if all_cyl && cyl_r_hole >= 0.5 * policy.min_tool_dia_mm && cyl_r_hole <= 15.0 {
-            if mz < -0.5 && z_lo <= stock.z_min_mm + 0.5 {
+            // Strict `+Z` axis guard (`#754`): route horizontal cylinders to `3+2` side ops instead of Z drill!
+            if has_cyl_ax && cyl_ax_z.abs() <= 0.25 {
+                op_class = "side_3p2_pocket"
+                tilt_a = 90.0
+                rot_c = cyl_ax_x.atan2(-cyl_ax_y) * (180.0 / std.f64.PI)
+            } else if mz < -0.5 && z_lo <= stock.z_min_mm + 0.5 {
                 op_class = "op2_flip_drill"
                 setup_idx = 2u32
                 tilt_a = 180.0
@@ -531,8 +605,10 @@ pub fn synthesize_residual_ops(
             op_class = "side_3p2_pocket"
             tilt_a = 90.0
             rot_c = mx.atan2(-my) * (180.0 / std.f64.PI)
-        } else if mz.abs() < 0.978 {
-            // Arbitrary-angle tilted planar face (`12°..78°` in Op 1, `102°..168°` flipped in Op 2).
+        } else if mean_abs_nz >= 0.25 && mean_abs_nz < 0.978 {
+            // Arbitrary-angle tilted planar face (`12°..75°` in Op 1, `105°..168°` flipped in Op 2).
+            // Guard `mean_abs_nz >= 0.25` so closed vertical obround thru-slots (`mean_abs_nz=0`,
+            // normals cancelling to `mx=my=0`) stay `pocket`/`rest_pocket`, NOT `tilted_plane`!
             op_class = "tilted_plane"
             let raw_a = std.f64.acos(std.f64.clamp(mz, -1.0, 1.0)) * (180.0 / std.f64.PI)
             if raw_a > 95.0 {

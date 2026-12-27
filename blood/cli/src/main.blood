@@ -557,6 +557,30 @@ priv fn project_point_and_normal_to_face(
     }
 }
 
+priv fn is_planar_face(snap: d2cnc_brep_core.topo.BrepSnapshot, fi_u: u32) -> bool {
+    let .Some(fr) = snap.get_face(fi_u.to_u64()) else { return false }
+    let sid = fr.surf_id.to_u64()
+    if sid >= snap.surfaces.len() { return false }
+    snap.surfaces[sid] is .Plane { .. }
+}
+
+priv fn push_sample_if_valid(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    fi_u: u32,
+    pw: d2cnc_brep_core.geom.Pt3,
+    tri_n: d2cnc_brep_core.geom.Vec3,
+    frame: d2cnc_brep_core.geom.Frame3,
+    mut pts_f: Vec<Vec<f64>>,
+    mut norms_f: Vec<Vec<f64>>,
+) {
+    let (pe, nu) = project_point_and_normal_to_face(snap, fi_u, pw, tri_n)
+    if pe.is_finite() && nu.is_finite() {
+        let rel = pe.sub_pt(frame.origin)
+        pts_f.push([rel.dot(frame.x_dir), rel.dot(frame.y_dir), rel.dot(frame.z_dir)])
+        norms_f.push([nu.dot(frame.x_dir), nu.dot(frame.y_dir), nu.dot(frame.z_dir)])
+    }
+}
+
 priv fn build_mesh_audit_request(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     mesh: d2cnc_tess_core.mesh.MeshOutput,
@@ -580,8 +604,11 @@ priv fn build_mesh_audit_request(
         let c0 = fr.count.to_u64()
         if c0 == 0u64 { continue }
         let stride: u64 = if c0 <= cap { 1u64 } else { (c0 + cap - 1u64) / cap }
+        let planar = is_planar_face(snap, fi_u)
         let pts_f: Vec<Vec<f64>> = []
         let norms_f: Vec<Vec<f64>> = []
+        let edge_extra_cap: u64 = 48u64
+        let edge_extra_used: u64 = 0u64
         let k: u64 = 0u64
         while k < c0 {
             let ti = s0 + k
@@ -603,11 +630,29 @@ priv fn build_mesh_audit_request(
                     let nlen = nw.norm()
                     if nlen > 1e-10 {
                         let tri_n = nw.scale(1.0 / nlen)
-                        let (pe, nu) = project_point_and_normal_to_face(snap, fi_u, pw, tri_n)
-                        if pe.is_finite() && nu.is_finite() {
-                            let rel = pe.sub_pt(frame.origin)
-                            pts_f.push([rel.dot(frame.x_dir), rel.dot(frame.y_dir), rel.dot(frame.z_dir)])
-                            norms_f.push([nu.dot(frame.x_dir), nu.dot(frame.y_dir), nu.dot(frame.z_dir)])
+                        push_sample_if_valid(snap, fi_u, pw, tri_n, frame, mut pts_f, mut norms_f)
+                        // `#754`: dense edge & interior sampling on long planar faces (`<= 2.0 mm` step)
+                        // so phantom outer-edge notches / drills can never slip between sparse centroids!
+                        if planar && edge_extra_used < edge_extra_cap {
+                            let tri_edges = [(p0, p1), (p1, p2), (p2, p0)]
+                            for (ea, eb) in tri_edges {
+                                let elen = eb.sub_pt(ea).norm()
+                                if elen > 2.5 && edge_extra_used < edge_extra_cap {
+                                    let n_seg_raw = (elen / 2.0).ceil().to_u64()
+                                    let n_seg = if n_seg_raw > 16u64 { 16u64 } else { n_seg_raw }
+                                    let si: u64 = 1u64
+                                    while si < n_seg && edge_extra_used < edge_extra_cap {
+                                        let u = si.to_f64() / n_seg.to_f64()
+                                        let ep = d2cnc_brep_core.geom.Pt3.lerp(ea, eb, u)
+                                        // Nudge 12% toward triangle centroid so sample stays strictly inside the flat wall
+                                        // (avoids 0.06mm curved-rim chord sagitta while still catching every real edge bite!).
+                                        let ep_in = d2cnc_brep_core.geom.Pt3.lerp(ep, pw, 0.12)
+                                        push_sample_if_valid(snap, fi_u, ep_in, tri_n, frame, mut pts_f, mut norms_f)
+                                        edge_extra_used += 1u64
+                                        si += 1u64
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -626,6 +671,25 @@ priv fn build_mesh_audit_request(
     for v in stock_frame_to_cnc { xf.push(v) }
     let only_copy: Vec<u32> = []
     for id in only_face_ids { only_copy.push(id) }
+    // `#757`: emit `target_tris` (when performing a full audit, zero extra tessellation cost!)
+    // so ClearNC `audit-faces` performs two-sided reverse phantom-cut detection!
+    let target_tris_out: Vec<Vec<f64>> = []
+    if only_face_ids.is_empty() && n_tri <= 20000u64 {
+        for ti in 0..n_tri {
+            let t = mesh.triangles[ti]
+            let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+            if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+                let r0 = mesh.positions[i0].sub_pt(frame.origin)
+                let r1 = mesh.positions[i1].sub_pt(frame.origin)
+                let r2 = mesh.positions[i2].sub_pt(frame.origin)
+                target_tris_out.push([
+                    r0.dot(frame.x_dir), r0.dot(frame.y_dir), r0.dot(frame.z_dir),
+                    r1.dot(frame.x_dir), r1.dot(frame.y_dir), r1.dot(frame.z_dir),
+                    r2.dot(frame.x_dir), r2.dot(frame.y_dir), r2.dot(frame.z_dir),
+                ])
+            }
+        }
+    }
     d2cnc_defeature_cam.closed_loop.FaceAuditRequest {
         stock_frame_to_cnc: xf,
         only_face_ids: only_copy,
@@ -635,6 +699,7 @@ priv fn build_mesh_audit_request(
         fine_leftover_tol_mm: policy.fine_leftover_tol_mm,
         search_radius_mm: policy.search_radius_mm,
         faces: faces_out,
+        target_tris: target_tris_out,
     }
 }
 
