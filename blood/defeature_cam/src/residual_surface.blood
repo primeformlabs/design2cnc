@@ -1056,51 +1056,75 @@ pub fn build_surface_patch_for_face(
         return .None
     }
 
-    // Exact vertex- & edge-crossing-above-chord safety lift pass (`0`-gouge theorem across cells!):
-    // Any target triangle vertex OR edge intersection with a grid line (`u=u_i`, `v=v_j`) or cell
-    // diagonal (`s==t`, `s+t==1`) poking strictly ABOVE the emitted piecewise-linear heightfield
-    // lifts ONLY the governing active corners so no ridge, shoulder, wall, or fillet cutting
-    // diagonally across a cell interior can ever be gouged.
-    if !tri_idx.tris.is_empty() && nu >= 2u64 && nv >= 2u64 {
+    // Exact vertex-, face-sample-, edge-crossing-, & cell-center-above-chord safety lift pass:
+    // Ensures target triangle vertices, the face's own exact B-Rep samples (`fpts_uvw`), edge
+    // intersections with grid lines (`u=u_i`, `v=v_j`) / diagonals (`s==t`, `s+t==1`), AND cell
+    // centers (catching bilinear saddle dip) never sit strictly ABOVE the emitted heightfield.
+    if (!tri_idx.tris.is_empty() || !fpts_uvw.is_empty()) && nu >= 2u64 && nv >= 2u64 {
         let lift: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { lift.push(0.0) }
         // Run 2 relaxation sweeps so lifted shared corners converge monotonically.
         for _pass in 0..2u64 {
             let any_lift = false
-            for tri in tri_idx.tris {
-                let tu0 = min_f(tri[0], min_f(tri[3], tri[6]))
-                let tu1 = max_f(tri[0], max_f(tri[3], tri[6]))
-                let tv0 = min_f(tri[1], min_f(tri[4], tri[7]))
-                let tv1 = max_f(tri[1], max_f(tri[4], tri[7]))
-                if tu1 < u_lo || tu0 > u_hi || tv1 < v_lo || tv0 > v_hi { continue }
-                let tw_max = max_f(tri[2], max_f(tri[5], tri[8]))
-                if tw_max + cfg.safe_pad_mm <= w_patch_min { continue }
-                for vi in 0..3u64 {
-                    let base = vi * 3u64
-                    if apply_sample_lift(
-                        tri[base], tri[base + 1u64], tri[base + 2u64],
-                        u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+            for q in fpts_uvw {
+                if apply_sample_lift(
+                    q[0], q[1], q[2],
+                    u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                ) {
+                    any_lift = true
+                }
+            }
+            if !tri_idx.tris.is_empty() {
+                for tri in tri_idx.tris {
+                    let tu0 = min_f(tri[0], min_f(tri[3], tri[6]))
+                    let tu1 = max_f(tri[0], max_f(tri[3], tri[6]))
+                    let tv0 = min_f(tri[1], min_f(tri[4], tri[7]))
+                    let tv1 = max_f(tri[1], max_f(tri[4], tri[7]))
+                    if tu1 < u_lo || tu0 > u_hi || tv1 < v_lo || tv0 > v_hi { continue }
+                    let tw_max = max_f(tri[2], max_f(tri[5], tri[8]))
+                    if tw_max + cfg.safe_pad_mm <= w_patch_min { continue }
+                    for vi in 0..3u64 {
+                        let base = vi * 3u64
+                        if apply_sample_lift(
+                            tri[base], tri[base + 1u64], tri[base + 2u64],
+                            u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                        ) {
+                            any_lift = true
+                        }
+                    }
+                    if lift_edge_crossings(
+                        tri[0], tri[1], tri[2], tri[3], tri[4], tri[5],
+                        u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                    ) {
+                        any_lift = true
+                    }
+                    if lift_edge_crossings(
+                        tri[3], tri[4], tri[5], tri[6], tri[7], tri[8],
+                        u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                    ) {
+                        any_lift = true
+                    }
+                    if lift_edge_crossings(
+                        tri[6], tri[7], tri[8], tri[0], tri[1], tri[2],
+                        u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                     ) {
                         any_lift = true
                     }
                 }
-                if lift_edge_crossings(
-                    tri[0], tri[1], tri[2], tri[3], tri[4], tri[5],
-                    u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
-                ) {
-                    any_lift = true
-                }
-                if lift_edge_crossings(
-                    tri[3], tri[4], tri[5], tri[6], tri[7], tri[8],
-                    u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
-                ) {
-                    any_lift = true
-                }
-                if lift_edge_crossings(
-                    tri[6], tri[7], tri[8], tri[0], tri[1], tri[2],
-                    u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
-                ) {
-                    any_lift = true
+                // Check cell centers `(0.5, 0.5)` once per pass to eliminate non-planar bilinear saddle dip.
+                for ci in 0..(nu - 1u64) {
+                    let um = u_lo + (ci.to_f64() + 0.5) * du
+                    for cj in 0..(nv - 1u64) {
+                        let vm = v_lo + (cj.to_f64() + 0.5) * dv
+                        if ray_max_w_indexed(um, vm, tri_idx) is .Some(wm) {
+                            if apply_sample_lift(
+                                um, vm, wm,
+                                u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                            ) {
+                                any_lift = true
+                            }
+                        }
+                    }
                 }
             }
             if !any_lift { break }
