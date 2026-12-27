@@ -3236,7 +3236,7 @@ pub fn synthesize_reverse_cam(
             let z_back = std.f64.min(zm0, zm1)
             let d_bore = std.f64.max(g.dia_mm, 2.0)
             let d_outer = std.f64.max(g.outer_dia_mm, d_bore)
-            let depth = std.f64.max((z_front - z_back).abs(), std.f64.max(g.depth_mm, 2.0))
+            let depth = std.f64.max((z_front - z_back).abs(), g.depth_mm)
             bores.push(BoreSeg {
                 source_step: st.step_index,
                 dia_mm: d_bore,
@@ -4477,6 +4477,14 @@ pub fn synthesize_reverse_cam(
                 }
             }
         }
+        // Also cap rear_bore against any smaller coaxial hole overlapping the rear end.
+        for h_rb in holes {
+            if h_rb.is_axial && h_rb.radial_pos_mm <= 0.5 && h_rb.dia_mm >= 2.0 && h_rb.z_end_mach <= -part_len + 2.0 {
+                if rear_bore_tooth_cap_dia <= 0.0 || h_rb.dia_mm < rear_bore_tooth_cap_dia {
+                    rear_bore_tooth_cap_dia = h_rb.dia_mm
+                }
+            }
+        }
     }
     let front_bore_tooth_cap_dia: f64 = 0.0
     for c_ig in cavities {
@@ -4484,6 +4492,17 @@ pub fn synthesize_reverse_cam(
             if !c_ig.axial_access_from_rear || c_ig.z_max_mach >= -10.0 {
                 if front_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < front_bore_tooth_cap_dia {
                     front_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
+                }
+            }
+        }
+    }
+    // Also cap front_bore against any smaller coaxial hole overlapping the front face
+    // so front boring never wipes out a smaller coaxial lip/step (e.g. D30 lip above D32 bore).
+    if front_bore_opt is .Some(fb_cap_ref) {
+        for h_fb in holes {
+            if h_fb.is_axial && h_fb.radial_pos_mm <= 0.5 && h_fb.dia_mm >= 2.0 && h_fb.z_start_mach >= -2.0 && h_fb.dia_mm < fb_cap_ref.dia_mm {
+                if front_bore_tooth_cap_dia <= 0.0 || h_fb.dia_mm < front_bore_tooth_cap_dia {
+                    front_bore_tooth_cap_dia = h_fb.dia_mm
                 }
             }
         }
@@ -4965,7 +4984,15 @@ pub fn synthesize_reverse_cam(
                     let sector_ok = pc.repeat_count >= 2u32
                         && (c.repeat_count == pc.repeat_count
                             || (c.pattern_repeat_count >= 2u32 && c.pattern_repeat_count == pc.repeat_count))
-                    if z_ov_p && r_encl && sector_ok {
+                    let ang_ok = if sector_ok && pc.r_max_mm > 1.0 {
+                        let p_deg = 360.0 / pc.repeat_count.to_u64().to_f64()
+                        let d_ang_p = std.f64.rem_euclid(c.start_angle_deg - pc.start_angle_deg + 0.5 * p_deg, p_deg) - 0.5 * p_deg
+                        let half_w_deg = std.f64.max(12.0, (0.5 * pc.width_mm / pc.r_max_mm) * RAD_TO_DEG + 4.0)
+                        d_ang_p.abs() <= half_w_deg
+                    } else {
+                        false
+                    }
+                    if z_ov_p && r_encl && sector_ok && ang_ok {
                         found_parent = true
                         p_floor = pc.r_min_mm
                         break
@@ -5286,7 +5313,7 @@ pub fn synthesize_reverse_cam(
                 }
                 if x_lo_oe.is_finite() && x_hi_oe.is_finite() {
                     let z_half_oe = 0.5 * bb_w
-                    let z_front_margin_oe = if part_len < 20.0 && c_z_max_loc <= -0.2 { 0.25 } else { 2.0 }
+                    let z_front_margin_oe = if c_z_max_loc <= -0.2 { 0.25 } else { 0.5 }
                     let z_mid_oe = clamp_f(0.5 * (c_z_min_loc + c_z_max_loc), jaw_face_z + jaw_margin + z_half_oe + 4.0, -(z_half_oe + z_front_margin_oe))
                     let z_front_oe = z_mid_oe - x_lo_oe
                     let z_back_oe = z_mid_oe - x_hi_oe
@@ -5581,7 +5608,7 @@ pub fn synthesize_reverse_cam(
             if c.is_helical || c.contour_name.is_empty() || c.tool_name.is_empty() { continue }
             let z_half = 0.5 * c.rect_w
             let z_min_safe = jaw_face_z + jaw_margin + z_half + 4.0
-            let z_front_margin = if part_len < 20.0 && c.z_max_mach <= -0.2 { 0.25 } else { 2.0 }
+            let z_front_margin = if c.z_max_mach <= -0.2 { 0.25 } else { 0.5 }
             let z_max_safe = -(z_half + z_front_margin)
             if z_min_safe > z_max_safe {
                 // Pocket spans more than the entire exposed part length between front face and chuck jaws.
@@ -6633,7 +6660,7 @@ pub fn synthesize_reverse_cam(
             if c.is_helical || c.contour_name.is_empty() { continue }
             let z_half = 0.5 * c.rect_w
             let z_min_safe = jaw_face_z + jaw_margin + z_half + 4.0
-            let z_front_margin = if part_len < 20.0 && c.z_max_mach <= -0.2 { 0.25 } else { 2.0 }
+            let z_front_margin = if c.z_max_mach <= -0.2 { 0.25 } else { 0.5 }
             let z_max_safe = -(z_half + z_front_margin)
             if z_min_safe > z_max_safe {
                 // Pocket spans more than the entire exposed part length between front face and chuck jaws.
@@ -6997,7 +7024,7 @@ pub fn synthesize_reverse_cam(
 
             let z_half = 0.5 * c.rect_w
             let z_min_safe = jaw_face_z + jaw_margin + z_half + 4.0
-            let z_front_margin = if part_len < 20.0 && c.z_max_mach <= -0.2 { 0.25 } else { 2.0 }
+            let z_front_margin = if c.z_max_mach <= -0.2 { 0.25 } else { 0.5 }
             let z_max_safe = -(z_half + z_front_margin)
             if z_min_safe > z_max_safe {
                 // Pocket spans more than the entire exposed part length between front face and chuck jaws.
