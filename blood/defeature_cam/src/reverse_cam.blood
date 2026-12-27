@@ -6964,7 +6964,15 @@ pub fn synthesize_reverse_cam(
             if h.is_axial && h.z_start_mach < -12.0 {
                 let front_od_above = max_in_proc_od_in_z_range(od_bins.view_of(), part_len, h.z_start_mach + 2.0, 0.0, part_dia)
                 let holder_r_h = 11.0
-                if h.radial_pos_mm - holder_r_h < 0.5 * front_od_above + 1.0 {
+                let t_flute_h = 0.0
+                for t in tools {
+                    if t.dsl_name == h.tool_name {
+                        t_flute_h = std.f64.min(t.flute_len_mm, t.reach_mm)
+                        break
+                    }
+                }
+                let flute_clears_front = t_flute_h >= h.z_end_mach.abs() + 1.0
+                if !flute_clears_front && h.radial_pos_mm - holder_r_h < 0.5 * front_od_above + 1.0 {
                     let fits_rear_bore = use_sub_spindle
                         && h.radial_pos_mm + 0.5 * h.dia_mm < 0.5 * eff_rear_bore_dia - 2.0
                         && h.z_end_mach <= rear_bore_inner_z + 10.0
@@ -8335,9 +8343,7 @@ pub fn synthesize_reverse_cam(
         let op2_cavs_5: Vec<u64> = []
         let h_clear_5 = std.f64.max(vise_z.abs() - top_datum_z_5.abs() - 0.5, 2.0)
         let z_mid_clear_5 = -(top_datum_z_5.abs() + 0.5 * h_clear_5)
-        let z_mid_part_5 = 0.5 * part_len
-        let v_lo_side_5 = -0.5 * h_clear_5
-        let v_hi_side_5 = 0.5 * h_clear_5
+        let z_part_hi_raw_5 = plan.stock.z_max_mm
         let min_safe_z_5 = -stock_dz_dt + 0.5
         let xz_pts_n: Vec<(f64, f64)> = []
         let xz_pts_p: Vec<(f64, f64)> = []
@@ -8370,7 +8376,7 @@ pub fn synthesize_reverse_cam(
                         let p_xz = plan.outer_silhouette_xz[pi_xz]
                         if p_xz.len() >= 2u64 {
                             let u_xz = clean_zero(p_xz[0u64] - sil_cx_5)
-                            let v_xz = clean_zero(clamp_f(p_xz[1u64] - z_mid_part_5, v_lo_side_5, v_hi_side_5))
+                            let v_xz = clean_zero((top_datum_z_5 - (z_part_hi_raw_5 - p_xz[1u64])) - z_mid_clear_5)
                             if raw_xzn.len() == 0u64 || std.f64.hypot(u_xz - raw_xzn[raw_xzn.len() - 1u64].0, v_xz - raw_xzn[raw_xzn.len() - 1u64].1) >= 0.1 {
                                 raw_xzn.push((u_xz, v_xz))
                             }
@@ -8378,7 +8384,7 @@ pub fn synthesize_reverse_cam(
                         let q_xz = plan.outer_silhouette_xz[nxz - 1u64 - pi_xz]
                         if q_xz.len() >= 2u64 {
                             let u_xzp = clean_zero(-(q_xz[0u64] - sil_cx_5))
-                            let v_xzp = clean_zero(clamp_f(q_xz[1u64] - z_mid_part_5, v_lo_side_5, v_hi_side_5))
+                            let v_xzp = clean_zero((top_datum_z_5 - (z_part_hi_raw_5 - q_xz[1u64])) - z_mid_clear_5)
                             if raw_xzp.len() == 0u64 || std.f64.hypot(u_xzp - raw_xzp[raw_xzp.len() - 1u64].0, v_xzp - raw_xzp[raw_xzp.len() - 1u64].1) >= 0.1 {
                                 raw_xzp.push((u_xzp, v_xzp))
                             }
@@ -8440,7 +8446,7 @@ pub fn synthesize_reverse_cam(
                         let p_yz = plan.outer_silhouette_yz[pi_yz]
                         if p_yz.len() >= 2u64 {
                             let u_yz = clean_zero(p_yz[0u64] - sil_cy_5)
-                            let v_yz = clean_zero(clamp_f(p_yz[1u64] - z_mid_part_5, v_lo_side_5, v_hi_side_5))
+                            let v_yz = clean_zero((top_datum_z_5 - (z_part_hi_raw_5 - p_yz[1u64])) - z_mid_clear_5)
                             if raw_yzp.len() == 0u64 || std.f64.hypot(u_yz - raw_yzp[raw_yzp.len() - 1u64].0, v_yz - raw_yzp[raw_yzp.len() - 1u64].1) >= 0.1 {
                                 raw_yzp.push((u_yz, v_yz))
                             }
@@ -8448,7 +8454,7 @@ pub fn synthesize_reverse_cam(
                         let q_yz = plan.outer_silhouette_yz[nyz - 1u64 - pi_yz]
                         if q_yz.len() >= 2u64 {
                             let u_yzn = clean_zero(-(q_yz[0u64] - sil_cy_5))
-                            let v_yzn = clean_zero(clamp_f(q_yz[1u64] - z_mid_part_5, v_lo_side_5, v_hi_side_5))
+                            let v_yzn = clean_zero((top_datum_z_5 - (z_part_hi_raw_5 - q_yz[1u64])) - z_mid_clear_5)
                             if raw_yzn.len() == 0u64 || std.f64.hypot(u_yzn - raw_yzn[raw_yzn.len() - 1u64].0, v_yzn - raw_yzn[raw_yzn.len() - 1u64].1) >= 0.1 {
                                 raw_yzn.push((u_yzn, v_yzn))
                             }
@@ -9010,17 +9016,43 @@ pub fn synthesize_reverse_cam(
                 if !c.is_enclosure_cavity && p_dx_ax > 1.0 && p_dy_ax > 1.0 && (c.rect_w * c.rect_h) >= 0.85 * (p_dx_ax * p_dy_ax) {
                     continue
                 }
-                // Skip deep thin-shell bounding-box pockets whose removed volume is < 25% of
-                // `bbox * depth` (prevents hollowing out stepped camera/electronics housings!).
-                if c.depth_mm > 20.0 && c.volume_mm3 > 0.0 && c.volume_mm3 < 0.25 * (c.rect_w * c.rect_h * c.depth_mm) {
+                // Compute exact 2D polygon area of the projected pocket contour so mathematically
+                // impossible 2.5D plunges (`vol > 1.05 * poly_area * depth` — multi-step/freeform
+                // 3D projections like `so102_upper_a cav_1` blasting 291 faces!) are skipped cleanly.
+                let c_poly_ax5: Vec<(f64, f64)> = []
+                for s_ax5 in c.contour_segs {
+                    match s_ax5 {
+                        .Start { x, y } => c_poly_ax5.push((x, y)),
+                        .Line { x, y } => c_poly_ax5.push((x, y)),
+                        .Arc { x, y, .. } => c_poly_ax5.push((x, y)),
+                        _ => {}
+                    }
+                }
+                let c_poly_area_ax5 = poly_signed_area_2d(c_poly_ax5.view_of()).abs()
+                if c.depth_mm > 8.0 && c.volume_mm3 > 0.0 && c_poly_area_ax5 > 1.0
+                    && c.volume_mm3 > 1.05 * c_poly_area_ax5 * c.depth_mm
+                {
                     continue
                 }
-                // Pillar 2 (Wave 24): defer bottom-plate axial cavities (`z_top_raw <= 0.25*part_len`,
+                // Skip deep thin-shell bounding-box pockets whose removed volume is < 35% of
+                // `bbox * depth` (prevents hollowing out stepped camera/electronics housings!).
+                if c.depth_mm > 10.0 && c.volume_mm3 > 0.0 && c.volume_mm3 < 0.35 * (c.rect_w * c.rect_h * c.depth_mm) {
+                    continue
+                }
+                // Pillar 2 (Wave 24/32): defer bottom-plate axial cavities (`z_top_raw <= 0.35*part_len`,
                 // e.g. L-bracket base mounting slots!) to flipped `Op 2 - Underside` instead of cutting
                 // thin air at `-2mm` on top!
                 let cov_ax5 = axial_subpocket_covered_above(cavities.view_of(), ci, part_len, box_cx_off, box_cy_off, false, !outer_sil_contour_name.is_empty(), p_dx_ax, p_dy_ax)
-                if !cov_ax5 && c.z_top_raw_mm > 0.0 && c.z_top_raw_mm <= 0.25 * part_len && c.depth_mm <= 6.0 && part_len > 15.0 && (c.rect_w * c.rect_h) <= 0.35 * (p_dx_ax * p_dy_ax) {
+                if !cov_ax5 && c.z_top_raw_mm > 0.0 && c.z_top_raw_mm <= 0.35 * part_len && c.depth_mm <= 8.0 && part_len > 15.0 && (c.rect_w * c.rect_h) <= 0.35 * (p_dx_ax * p_dy_ax) {
                     op2_cavs_5.push(ci)
+                    continue
+                }
+                // Also skip deep non-top-opening pockets whose projected volume is sparse (< 45% of prism)
+                // so blind `-2mm` plunges don't smash through upper walls/ribs.
+                if !cov_ax5 && c.z_top_raw_mm < part_len - 1.5 && c.depth_mm > 10.0
+                    && c.volume_mm3 > 0.0 && c_poly_area_ax5 > 1.0
+                    && c.volume_mm3 < 0.45 * c_poly_area_ax5 * c.depth_mm
+                {
                     continue
                 }
                 let use_deep_5 = !deep_tool_5.is_empty() && c.depth_mm > 20.0 && c.rect_w >= 24.0 && c.rect_h >= 24.0 && c.contour_min_span >= 22.0 && min_contour_arc_radius(c.contour_segs.view_of()) >= 10.2
