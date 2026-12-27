@@ -1598,9 +1598,7 @@ priv fn finalize_raw_segs_with_origin(raw: [RawSeg2]) -> (Option<Vec<ContourSeg2
             let ex = seg.x1 - cx
             let ey = seg.y1 - cy
             if seg.is_arc {
-                let chord = std.f64.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0)
-                let r_safe = std.f64.max(seg.radius, 0.501 * chord)
-                out.push(.Arc { x: ex, y: ey, radius_mm: r_safe, cw: seg.cw })
+                push_arc_safe(mut out, seg.x0 - cx, seg.y0 - cy, ex, ey, seg.radius, seg.cw)
             } else {
                 out.push(.Line { x: ex, y: ey })
             }
@@ -1613,15 +1611,51 @@ priv fn finalize_raw_segs_with_origin(raw: [RawSeg2]) -> (Option<Vec<ContourSeg2
             let ex = seg.x0 - cx
             let ey = seg.y0 - cy
             if seg.is_arc {
-                let chord = std.f64.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0)
-                let r_safe = std.f64.max(seg.radius, 0.501 * chord)
-                out.push(.Arc { x: ex, y: ey, radius_mm: r_safe, cw: !seg.cw })
+                push_arc_safe(mut out, seg.x1 - cx, seg.y1 - cy, ex, ey, seg.radius, !seg.cw)
             } else {
                 out.push(.Line { x: ex, y: ey })
             }
         }
     }
     (.Some(out), cx, cy)
+}
+
+priv fn push_arc_safe(
+    mut out: Vec<ContourSeg2>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    radius_mm: f64,
+    cw: bool,
+) {
+    let chord = std.f64.hypot(x1 - x0, y1 - y0)
+    let r_safe = std.f64.max(radius_mm, 0.501 * chord)
+    // `#792`/`#793`: split near-semicircle R-form arcs (`chord / (2R) > 0.85`) into two <=90° arcs
+    // so 0.001mm endpoint rounding never amplifies center drift (was up to 11.5x!).
+    if chord > 1.70 * r_safe && chord > 1e-4 {
+        let half = 0.5 * chord
+        let h = std.f64.sqrt(std.f64.max(0.0, r_safe * r_safe - half * half))
+        let mx = 0.5 * (x0 + x1)
+        let my = 0.5 * (y0 + y1)
+        let nx = -(y1 - y0) / chord
+        let ny = (x1 - x0) / chord
+        let cx = if cw { mx - nx * h } else { mx + nx * h }
+        let cy = if cw { my - ny * h } else { my + ny * h }
+        let a0 = std.f64.atan2(y0 - cy, x0 - cx)
+        let a1 = std.f64.atan2(y1 - cy, x1 - cx)
+        let da = a1 - a0
+        if cw {
+            while da >= 0.0 { da -= std.f64.TAU }
+            while da < -std.f64.TAU { da += std.f64.TAU }
+        } else {
+            while da <= 0.0 { da += std.f64.TAU }
+            while da > std.f64.TAU { da -= std.f64.TAU }
+        }
+        let am = a0 + 0.5 * da
+        out.push(.Arc { x: cx + r_safe * am.cos(), y: cy + r_safe * am.sin(), radius_mm: r_safe, cw })
+    }
+    out.push(.Arc { x: x1, y: y1, radius_mm: r_safe, cw })
 }
 
 priv fn append_curve_edge_raw_segs(
@@ -4144,6 +4178,37 @@ priv fn extract_axial_prismatic_gullet_xy(
 
     // 3. Re-center `y_tan` around the exact gullet symmetry midpoint (adjusting `start_angle_deg`),
     //    sort monotonically by `y_tan`, and deduplicate points scaled proportionally to tooth size.
+    //    First detect one-sided external spur-gear gullets (e.g. split tooth missing one flank):
+    //    if only one side of the root flat has an involute flank, center on the root flat instead of
+    //    the biased one-sided `y_lo..y_hi` span, then mirror the present flank across `y = 0`.
+    let r_min_raw = std.f64.INFINITY; let r_max_raw = std.f64.NEG_INFINITY
+    for p in raw_pts {
+        let rr = std.f64.hypot(p.0, p.1)
+        if rr < r_min_raw { r_min_raw = rr }
+        if rr > r_max_raw { r_max_raw = rr }
+    }
+    let h_raw = r_max_raw - r_min_raw
+    let r_root_band = r_min_raw + 0.12 * h_raw
+    let root_ylo = std.f64.INFINITY; let root_yhi = std.f64.NEG_INFINITY
+    let root_cnt: u64 = 0u64
+    for p in raw_pts {
+        if std.f64.hypot(p.0, p.1) <= r_root_band {
+            if p.1 < root_ylo { root_ylo = p.1 }
+            if p.1 > root_yhi { root_yhi = p.1 }
+            root_cnt += 1u64
+        }
+    }
+    let root_ymid = if root_cnt >= 2u64 { 0.5 * (root_ylo + root_yhi) } else { 0.0 }
+    let neg_fl_raw: u64 = 0u64; let pos_fl_raw: u64 = 0u64
+    let r_fl_raw = r_min_raw + 0.25 * h_raw
+    for p in raw_pts {
+        if std.f64.hypot(p.0, p.1) >= r_fl_raw {
+            if p.1 < root_ymid - 0.05 { neg_fl_raw += 1u64 }
+            else if p.1 > root_ymid + 0.05 { pos_fl_raw += 1u64 }
+        }
+    }
+    let one_sided_missing = (neg_fl_raw < 2u64 && pos_fl_raw >= 3u64) || (pos_fl_raw < 2u64 && neg_fl_raw >= 3u64)
+
     let y_lo = std.f64.INFINITY; let y_hi = std.f64.NEG_INFINITY
     let r_at_ylo = r_hi; let r_at_yhi = r_hi
     for p in raw_pts {
@@ -4154,8 +4219,12 @@ priv fn extract_axial_prismatic_gullet_xy(
     if y_hi - y_lo < min_y_span {
         return (false, [], f.theta_center_deg)
     }
-    let y_mid = 0.5 * (y_lo + y_hi)
-    let r_avg_mid = std.f64.max(1.0, 0.5 * (r_at_ylo + r_at_yhi))
+    let y_mid = if one_sided_missing { root_ymid } else { 0.5 * (y_lo + y_hi) }
+    let r_avg_mid = if one_sided_missing {
+        std.f64.max(1.0, r_min_raw)
+    } else {
+        std.f64.max(1.0, 0.5 * (r_at_ylo + r_at_yhi))
+    }
     let dth_shift = std.f64.atan2(y_mid, r_avg_mid)
     let refined_ang = std.f64.rem_euclid(f.theta_center_deg + dth_shift * (180.0 / std.f64.PI), 360.0)
     let th_ref2 = refined_ang * (std.f64.PI / 180.0)
@@ -4200,6 +4269,43 @@ priv fn extract_axial_prismatic_gullet_xy(
     }
     if dedup.len() < 3u64 {
         return (false, [], f.theta_center_deg)
+    }
+
+    // Bilateral external spur-gear flank guard: mirror the present flank across `y = 0`
+    // whenever `dedup` itself is L-shaped (one endpoint at root `r_lo`, other at tip `r_hi` —
+    // immune to duplicate edge samples on `raw_pts`, e.g. `ro80_p2` `115 -> 171/171`).
+    let r_d_lo = std.f64.INFINITY; let r_d_hi = std.f64.NEG_INFINITY
+    for p in dedup {
+        let rr = std.f64.hypot(p.0, p.1)
+        if rr < r_d_lo { r_d_lo = rr }
+        if rr > r_d_hi { r_d_hi = rr }
+    }
+    let hd = r_d_hi - r_d_lo
+    let r_d0 = std.f64.hypot(dedup[0u64].0, dedup[0u64].1)
+    let r_dl = std.f64.hypot(dedup[dedup.len() - 1u64].0, dedup[dedup.len() - 1u64].1)
+    let is_l_shaped = hd > 0.3 && (r_dl - r_d0).abs() > 0.45 * hd
+    if one_sided_missing || is_l_shaped {
+        let mir: Vec<(f64, f64)> = []
+        if (is_l_shaped && r_dl > r_d0) || (!is_l_shaped && pos_fl_raw >= 3u64) {
+            let ri = dedup.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                if dedup[ri].1 > 0.005 { mir.push((dedup[ri].0, -dedup[ri].1)) }
+            }
+            for p in dedup {
+                if p.1 >= -0.005 { mir.push(p) }
+            }
+        } else {
+            for p in dedup {
+                if p.1 <= 0.005 { mir.push(p) }
+            }
+            let ri = dedup.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                if dedup[ri].1 < -0.005 { mir.push((dedup[ri].0, -dedup[ri].1)) }
+            }
+        }
+        if mir.len() >= 5u64 { dedup = mir }
     }
 
     // Cap to <= 36 interior flank/root points by uniform arc-length resampling while preserving
@@ -7203,22 +7309,24 @@ priv fn build_tier_outline_segments(
             let p_end = rot[best_end % n]
             let a_end = std.f64.atan2(p_end.1 - cy, p_end.0 - cx)
             let sw = std.f64.rem_euclid(a_end - a_start, std.f64.TAU)
-            if sw > 3.05 {
-                // Split arcs > ~175° into two halves so ClearNC short-arc R > 0 stays exact.
-                let a_mid = a_start + 0.5 * sw
-                let px_m = cx + cr * a_mid.cos()
-                let py_m = cy + cr * a_mid.sin()
-                let ch1 = std.f64.hypot(px_m - rot[i].0, py_m - rot[i].1)
-                let ch2 = std.f64.hypot(p_end.0 - px_m, p_end.1 - py_m)
-                out.push(.Arc { x: px_m, y: py_m, radius_mm: std.f64.max(cr, 0.501 * ch1), cw: false })
-                if best_end < n {
-                    out.push(.Arc { x: p_end.0, y: p_end.1, radius_mm: std.f64.max(cr, 0.501 * ch2), cw: false })
-                } else {
-                    out.push(.Arc { x: rot[0u64].0, y: rot[0u64].1, radius_mm: std.f64.max(cr, 0.501 * ch2), cw: false })
+            if sw > 1.80 {
+                // Split arcs > ~103° (`chord/(2R) > 0.78`) into exact <=90° sub-arcs (`#792`/`#793`)
+                // so R-form endpoint rounding never amplifies center error (was up to 11.5x!).
+                let n_sub: u64 = if sw > 3.14 { 3u64 } else { 2u64 }
+                let si: u64 = 1u64
+                while si < n_sub {
+                    let a_m = a_start + sw * (si.to_f64() / n_sub.to_f64())
+                    let px_m = cx + cr * a_m.cos()
+                    let py_m = cy + cr * a_m.sin()
+                    out.push(.Arc { x: px_m, y: py_m, radius_mm: cr, cw: false })
+                    si += 1u64
                 }
+                let p_fin = if best_end < n { p_end } else { rot[0u64] }
+                out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: cr, cw: false })
             } else {
                 let ch = std.f64.hypot(p_end.0 - rot[i].0, p_end.1 - rot[i].1)
-                out.push(.Arc { x: p_end.0, y: p_end.1, radius_mm: std.f64.max(cr, 0.501 * ch), cw: false })
+                let p_fin = if best_end < n { p_end } else { rot[0u64] }
+                out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: std.f64.max(cr, 0.501 * ch), cw: false })
             }
             i = best_end
         } else {
