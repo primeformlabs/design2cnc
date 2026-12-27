@@ -130,7 +130,19 @@ pub struct ResidualOpCandidate {
     pub y_max_mm: f64 = 0.0
     pub recommended_tool_dia_mm: f64 = 0.0
     pub max_leftover_mm: f64 = 0.0
+    pub fine_finish_pass: bool = false
     pub face_ids: Vec<u32> = []
+}
+
+/// Atomic quarantine-or-replace repair plan (`#798` §4a).
+/// Pairs a quarantined gouging op with exact analytical replacement ops extracted from the
+/// affected CAD target faces (or `"delete_only"` when the op was a true phantom in empty air).
+@derive(Default, Eq, Show, std.Json)
+pub struct RepairOrReplacePlan {
+    pub quarantine: GougeRepairAction = GougeRepairAction {}
+    pub replacement_ops: Vec<ResidualOpCandidate> = []
+    /// `"delete_only" | "atomic_replace"`
+    pub strategy: str = "delete_only"
 }
 
 /// Concrete geometric witness proving why a leftover surface cluster is unmachinable (`never silent!`).
@@ -172,6 +184,53 @@ pub fn accept_quarantine_step(prev: FaceAuditResponse, next: FaceAuditResponse) 
         return false
     }
     next.missed_count <= prev.missed_count
+}
+
+/// Strict monotonic acceptance guard for atomic quarantine-and-replace repairs (`#798` §4a).
+/// Accepts only when real phantom cuts do not rise, gouges do not rise, uncut faces do not rise,
+/// and exact matched surfaces (or gouge/phantom counts) strictly improve.
+pub fn accept_atomic_replace_step(prev: FaceAuditResponse, next: FaceAuditResponse) -> bool {
+    if !next.ok || next.total_count == 0u64 {
+        return false
+    }
+    let p_ph = real_phantom_count(prev)
+    let n_ph = real_phantom_count(next)
+    if n_ph > p_ph {
+        return false
+    }
+    if next.gouged_count > prev.gouged_count {
+        return false
+    }
+    if next.missed_count > prev.missed_count {
+        return false
+    }
+    next.exact_count > prev.exact_count || next.gouged_count < prev.gouged_count || n_ph < p_ph
+}
+
+/// Picks the standard finishing end-mill diameter (`3.0 / 2.0 / 1.0 / 0.5 mm`, clamped to `>= min_tool_dia_mm`)
+/// for residual concave corners or tight vertical profile walls (`0.05..0.50 mm` leftover).
+pub fn recommend_residual_finish_tool_dia(
+    min_conc_r_mm: f64,
+    max_leftover_mm: f64,
+    min_tool_dia_mm: f64,
+) -> f64 {
+    let base_floor = std.f64.max(min_tool_dia_mm, 0.4)
+    if min_conc_r_mm < 1e6 {
+        let max_clear_d = std.f64.max(2.0 * min_conc_r_mm - 0.2, base_floor)
+        if max_clear_d >= 3.2 && max_leftover_mm <= 0.15 {
+            3.0
+        } else if max_clear_d >= 2.2 {
+            2.0
+        } else if max_clear_d >= 1.2 {
+            1.0
+        } else {
+            std.f64.clamp(0.5, base_floor, max_clear_d)
+        }
+    } else if max_leftover_mm <= 0.12 {
+        std.f64.max(2.0, base_floor)
+    } else {
+        std.f64.max(3.0, base_floor)
+    }
 }
 
 /// Strict monotonic acceptance guard for each closed-loop repair or residual pass (`#730`, `#731`, `#759`).
@@ -416,37 +475,23 @@ pub fn plan_gouge_repairs(report: FaceAuditResponse) -> Vec<GougeRepairAction> {
 /// Phase B — Deterministic residual op synthesis directly from connected `MISSED_LEFTOVER` faces.
 /// Completely bypasses open-loop `surface_graph`/`fill_engine` heuristic filters and records
 /// explicit `DfmWitness` objects for any provably unmachinable cluster.
-pub fn synthesize_residual_ops(
+priv fn synthesize_ops_for_face_mask(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     adj: d2cnc_brep_core.adjacency.TopoAdjacency,
     frame: d2cnc_brep_core.geom.Frame3,
     stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
-    report: FaceAuditResponse,
+    is_target: [bool],
+    face_leftover: [f64],
     policy: ClosedLoopPolicy,
 ) -> (Vec<ResidualOpCandidate>, Vec<DfmWitness>) {
     let ops: Vec<ResidualOpCandidate> = []
     let witnesses: Vec<DfmWitness> = []
     let nf = snap.faces.len()
-    let is_missed: Vec<bool> = Vec.with_capacity(nf)
-    let missed_lo: Vec<f64> = Vec.with_capacity(nf)
-    for _ in 0..nf {
-        is_missed.push(false)
-        missed_lo.push(0.0)
-    }
-    for fe in report.faces {
-        if fe.status == "MISSED_LEFTOVER" {
-            let fi = fe.face_id.to_u64()
-            if fi < nf {
-                is_missed[fi] = true
-                missed_lo[fi] = fe.max_leftover_mm
-            }
-        }
-    }
     let visited: Vec<bool> = Vec.with_capacity(nf)
     for _ in 0..nf { visited.push(false) }
 
     for seed in 0..nf {
-        if !is_missed[seed] || visited[seed] { continue }
+        if !is_target[seed] || visited[seed] { continue }
         let comp: Vec<u32> = []
         let q: Vec<u64> = [seed]
         visited[seed] = true
@@ -456,7 +501,7 @@ pub fn synthesize_residual_ops(
             comp.push(cur.to_u32())
             for nb in d2cnc_brep_core.adjacency.face_neighbors(adj, cur.to_u32()) {
                 let nbi = nb.to_u64()
-                if nbi < nf && is_missed[nbi] && !visited[nbi] {
+                if nbi < nf && is_target[nbi] && !visited[nbi] {
                     visited[nbi] = true
                     q.push(nbi)
                 }
@@ -480,7 +525,7 @@ pub fn synthesize_residual_ops(
         let all_cyl = true
         for fi_u in comp {
             let fi = fi_u.to_u64()
-            if missed_lo[fi] > max_lo { max_lo = missed_lo[fi] }
+            if face_leftover[fi] > max_lo { max_lo = face_leftover[fi] }
             let .Some(fr) = snap.get_face(fi) else { continue }
             let sid = fr.surf_id.to_u64()
             if sid >= snap.surfaces.len() { continue }
@@ -566,6 +611,7 @@ pub fn synthesize_residual_ops(
         let setup_idx: u32 = 1u32
         let tilt_a: f64 = 0.0
         let rot_c: f64 = 0.0
+        let fine_finish = false
         let dia = if cyl_r_hole > 0.0 { 2.0 * cyl_r_hole } else { 0.0 }
         let dz_comp = std.f64.max(0.2, z_hi - z_lo)
         let rec_d = if min_conc_r < 1e6 {
@@ -629,8 +675,17 @@ pub fn synthesize_residual_ops(
                 tilt_a = raw_a
                 rot_c = mx.atan2(-my) * (180.0 / std.f64.PI)
             }
+        } else if mean_abs_nz <= 0.15 && max_lo >= 0.05 && max_lo <= 0.50 {
+            // Fine smaller-tool residual corner / outer-profile finish pass (`#798` §4b):
+            // picks a strictly smaller standard finish end-mill (`em3 / em2 / em1 / em0_5`)
+            // clearing concave fillet corners and tight vertical profile walls (`0.05..0.50 mm`).
+            rec_d = recommend_residual_finish_tool_dia(min_conc_r, max_lo, policy.min_tool_dia_mm)
+            fine_finish = true
+            op_class = if min_conc_r < 1e6 { "rest_pocket" } else { "fine_profile_finish" }
         } else if min_conc_r < 1e6 && max_lo <= 2.0 {
             op_class = "rest_pocket"
+            rec_d = recommend_residual_finish_tool_dia(min_conc_r, max_lo, policy.min_tool_dia_mm)
+            fine_finish = true
         }
 
         ops.push(ResidualOpCandidate {
@@ -650,8 +705,90 @@ pub fn synthesize_residual_ops(
             y_max_mm: y_hi,
             recommended_tool_dia_mm: rec_d,
             max_leftover_mm: max_lo,
+            fine_finish_pass: fine_finish,
             face_ids: comp,
         })
     }
     (ops, witnesses)
+}
+
+pub fn synthesize_residual_ops(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    report: FaceAuditResponse,
+    policy: ClosedLoopPolicy,
+) -> (Vec<ResidualOpCandidate>, Vec<DfmWitness>) {
+    let nf = snap.faces.len()
+    let is_missed: Vec<bool> = Vec.with_capacity(nf)
+    let missed_lo: Vec<f64> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        is_missed.push(false)
+        missed_lo.push(0.0)
+    }
+    for fe in report.faces {
+        if fe.status == "MISSED_LEFTOVER" {
+            let fi = fe.face_id.to_u64()
+            if fi < nf {
+                is_missed[fi] = true
+                missed_lo[fi] = fe.max_leftover_mm
+            }
+        }
+    }
+    synthesize_ops_for_face_mask(snap, adj, frame, stock, is_missed.view_of(), missed_lo.view_of(), policy)
+}
+
+/// Phase A+ — Atomic Repair-or-Replace planner for quarantined misaligned ops (`#798` §4a).
+/// For each `quarantine_op` action, extracts exact analytical replacement ops directly from the
+/// offending CAD target faces so misaligned holes/pockets/slots are atomically replaced rather
+/// than bare-deleted back into blank stock (`delete_only` only when zero machinable target faces
+/// are affected, i.e., true phantom cut in empty air).
+pub fn plan_atomic_quarantine_or_replace(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    report: FaceAuditResponse,
+    policy: ClosedLoopPolicy,
+) -> Vec<RepairOrReplacePlan> {
+    let repairs = plan_gouge_repairs(report)
+    let plans: Vec<RepairOrReplacePlan> = []
+    let nf = snap.faces.len()
+    for rep in repairs {
+        if rep.action_kind != "quarantine_op" { continue }
+        let mask: Vec<bool> = Vec.with_capacity(nf)
+        let lo_arr: Vec<f64> = Vec.with_capacity(nf)
+        for _ in 0..nf {
+            mask.push(false)
+            lo_arr.push(0.0)
+        }
+        let any_face = false
+        for fid in rep.affected_face_ids {
+            let fi = fid.to_u64()
+            if fi < nf {
+                mask[fi] = true
+                lo_arr[fi] = rep.max_gouge_mm
+                any_face = true
+            }
+        }
+        if any_face {
+            let (repl_ops, _) = synthesize_ops_for_face_mask(
+                snap, adj, frame, stock, mask.view_of(), lo_arr.view_of(), policy,
+            )
+            let strat = if !repl_ops.is_empty() { "atomic_replace" } else { "delete_only" }
+            plans.push(RepairOrReplacePlan {
+                quarantine: rep,
+                replacement_ops: repl_ops,
+                strategy: strat,
+            })
+        } else {
+            plans.push(RepairOrReplacePlan {
+                quarantine: rep,
+                replacement_ops: [],
+                strategy: "delete_only",
+            })
+        }
+    }
+    plans
 }
