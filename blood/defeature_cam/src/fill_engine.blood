@@ -3385,19 +3385,31 @@ priv fn extract_swarf_and_sculpted_surfaces(
 
 priv fn annotate_axial_cavity_safe_floors(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
     frame: d2cnc_brep_core.geom.Frame3,
     stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
     mut steps: Vec<DefeatureStep>,
 ) {
     if stock.kind == "cylinder" { return }
     let nf = snap.faces.len()
-    // Pre-collect stock-frame sample points `(x, y, z, face_id)` once (`O(|F|)` total).
+    // Pre-collect stock-frame sample points `(x, y, z, face_id)` AND per-face bboxes once (`O(|F|)` total).
     let pts_x: Vec<f64> = []
     let pts_y: Vec<f64> = []
     let pts_z: Vec<f64> = []
     let pts_f: Vec<u32> = []
+    let fx0: Vec<f64> = Vec.with_capacity(nf)
+    let fx1: Vec<f64> = Vec.with_capacity(nf)
+    let fy0: Vec<f64> = Vec.with_capacity(nf)
+    let fy1: Vec<f64> = Vec.with_capacity(nf)
+    let fz0: Vec<f64> = Vec.with_capacity(nf)
+    let fz1: Vec<f64> = Vec.with_capacity(nf)
+    let f_is_zplane: Vec<bool> = Vec.with_capacity(nf)
+    let f_zplane_z: Vec<f64> = Vec.with_capacity(nf)
     for fi in 0..nf {
         let fiu = fi.to_u32()
+        let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+        let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+        let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
         let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fiu)
         for fp in fpts {
             let q = world_to_frame_xyz(frame, fp)
@@ -3405,7 +3417,34 @@ priv fn annotate_axial_cavity_safe_floors(
             pts_y.push(q.1)
             pts_z.push(q.2)
             pts_f.push(fiu)
+            if q.0 < bx0 { bx0 = q.0 }
+            if q.0 > bx1 { bx1 = q.0 }
+            if q.1 < by0 { by0 = q.1 }
+            if q.1 > by1 { by1 = q.1 }
+            if q.2 < bz0 { bz0 = q.2 }
+            if q.2 > bz1 { bz1 = q.2 }
         }
+        fx0.push(bx0); fx1.push(bx1)
+        fy0.push(by0); fy1.push(by1)
+        fz0.push(bz0); fz1.push(bz1)
+        let is_zp = false
+        let zp_z = 0.0
+        if snap.get_face(fi) is .Some(fr_z) {
+            let sid_z = fr_z.surf_id.to_u64()
+            if sid_z < snap.surfaces.len() {
+                match snap.surfaces[sid_z] {
+                    .Plane { frame: pf_z } => {
+                        if pf_z.z_dir.dot(frame.z_dir).abs() >= 0.98 {
+                            is_zp = true
+                            zp_z = pf_z.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        f_is_zplane.push(is_zp)
+        f_zplane_z.push(zp_z)
     }
     let np = pts_x.len()
     if np == 0u64 { return }
@@ -3454,6 +3493,8 @@ priv fn annotate_axial_cavity_safe_floors(
 
         let obs_max_z = std.f64.NEG_INFINITY
         let found_obs = false
+        let obs_face_mask: Vec<bool> = Vec.with_capacity(nf)
+        for _ in 0..nf { obs_face_mask.push(false) }
         for pi in 0..np {
             let fiu = pts_f[pi].to_u64()
             if fiu < nf && own_mask[fiu] { continue }
@@ -3463,6 +3504,7 @@ priv fn annotate_axial_cavity_safe_floors(
             let py = pts_y[pi]
             if px < px0 || px > px1 || py < py0 || py > py1 { continue }
             if pt_in_poly_2d_sil((px, py), pv) && min_dist_to_poly_boundary_2d((px, py), pv) > 0.12 {
+                if fiu < nf { obs_face_mask[fiu] = true }
                 if pz > obs_max_z {
                     obs_max_z = pz
                     found_obs = true
@@ -3481,20 +3523,9 @@ priv fn annotate_axial_cavity_safe_floors(
             for fi_fl in 0..nf {
                 let .Some(fr_fl) = snap.get_face(fi_fl) else { continue }
                 if fr_fl.loop_count < 2u32 { continue }
-                let sid_fl = fr_fl.surf_id.to_u64()
-                if sid_fl >= snap.surfaces.len() { continue }
-                let is_floor_plane = match snap.surfaces[sid_fl] {
-                    .Plane { frame: pf_fl } => {
-                        if pf_fl.z_dir.dot(frame.z_dir).abs() >= 0.98 {
-                            let zf = pf_fl.origin.sub_pt(frame.origin).dot(frame.z_dir)
-                            zf >= z_lo_s - 0.20 && zf <= z_lo_s + 0.40
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                }
-                if !is_floor_plane { continue }
+                if !f_is_zplane[fi_fl] { continue }
+                let zf = f_zplane_z[fi_fl]
+                if zf < z_lo_s - 0.20 || zf > z_lo_s + 0.40 { continue }
                 let l0_fl = fr_fl.loop_start.to_u64()
                 let lc_fl = fr_fl.loop_count.to_u64()
                 for li_fl in (l0_fl + 1u64)..(l0_fl + lc_fl) {
@@ -3531,8 +3562,138 @@ priv fn annotate_axial_cavity_safe_floors(
                     }
                 }
             }
+            // `#910` §2: Connected-component BFS obstacle-cluster fallback for multi-level or
+            // non-coplanar islands (where floor faces have `loop_count < 2`).
+            if isl_loops.is_empty() {
+                let bfs_vis: Vec<bool> = Vec.with_capacity(nf)
+                for _ in 0..nf { bfs_vis.push(false) }
+                for seed_i in 0..nf {
+                    if bfs_vis[seed_i] || !obs_face_mask[seed_i] || own_mask[seed_i] { continue }
+                    if fx0[seed_i] <= px0 + 0.05 || fx1[seed_i] >= px1 - 0.05 || fy0[seed_i] <= py0 + 0.05 || fy1[seed_i] >= py1 - 0.05 {
+                        continue
+                    }
+                    if fz1[seed_i] <= z_lo_s + 0.08 || fz0[seed_i] > z_hi_s + 0.05 { continue }
+                    let comp: Vec<u64> = [seed_i]
+                    let queue: Vec<u64> = [seed_i]
+                    bfs_vis[seed_i] = true
+                    let qi: u64 = 0u64
+                    while qi < queue.len() {
+                        let cur_f = queue[qi]
+                        qi += 1u64
+                        for nb_u in d2cnc_brep_core.adjacency.face_neighbors(adj, cur_f.to_u32()) {
+                            let nb_f = nb_u.to_u64()
+                            if nb_f >= nf || bfs_vis[nb_f] || own_mask[nb_f] { continue }
+                            if fx0[nb_f] <= px0 + 0.05 || fx1[nb_f] >= px1 - 0.05 || fy0[nb_f] <= py0 + 0.05 || fy1[nb_f] >= py1 - 0.05 {
+                                continue
+                            }
+                            if fz1[nb_f] <= z_lo_s + 0.08 || fz0[nb_f] > z_hi_s + 0.05 { continue }
+                            bfs_vis[nb_f] = true
+                            comp.push(nb_f)
+                            queue.push(nb_f)
+                        }
+                    }
+                    // Prefer the highest horizontal top-cap plane's outer loop (preserves concave shapes!).
+                    let best_cap_z = std.f64.NEG_INFINITY
+                    let best_cap_fi: u64 = nf
+                    for cf_i in comp {
+                        if f_is_zplane[cf_i] && f_zplane_z[cf_i] > best_cap_z {
+                            best_cap_z = f_zplane_z[cf_i]
+                            best_cap_fi = cf_i
+                        }
+                    }
+                    let cand_xy: Vec<(f64, f64)> = []
+                    if best_cap_fi < nf {
+                        if snap.get_face(best_cap_fi) is .Some(fr_cap) {
+                            if fr_cap.loop_count >= 1u32 {
+                                cand_xy = sample_loop_xy_ordered(snap, fr_cap.loop_start.to_u64(), frame)
+                            }
+                        }
+                    }
+                    if cand_xy.len() < 3u64 {
+                        let pool_xy: Vec<(f64, f64)> = []
+                        for cf_i in comp {
+                            let cpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, cf_i.to_u32())
+                            for cp in cpts {
+                                let qc = world_to_frame_xy(frame, cp)
+                                pool_xy.push(qc)
+                            }
+                        }
+                        if pool_xy.len() >= 3u64 {
+                            cand_xy = convex_hull_ccw_2d(pool_xy.view_of())
+                        }
+                    }
+                    if cand_xy.len() < 3u64 { continue }
+                    let carea = signed_area_2d(cand_xy.view_of()).abs()
+                    if carea < 0.25 { continue }
+                    let all_in = true
+                    let c_uv: Vec<(f64, f64)> = Vec.with_capacity(cand_xy.len())
+                    for cxy in cand_xy {
+                        if !pt_in_poly_2d_sil(cxy, pv) {
+                            all_in = false
+                            break
+                        }
+                        c_uv.push((cxy.0 - oq.0, cxy.1 - oq.1))
+                    }
+                    if !all_in { continue }
+                    let ded = dedup_closed_2d(c_uv.view_of(), 0.02)
+                    if ded.len() >= 3u64 && ded.len() <= 256u64 {
+                        let segs_i: Vec<ContourSeg2> = [.Start { x: ded[0u64].0, y: ded[0u64].1 }]
+                        for di in 1..ded.len() {
+                            segs_i.push(.Line { x: ded[di].0, y: ded[di].1 })
+                        }
+                        isl_loops.push(segs_i)
+                    }
+                }
+            }
+            // Completeness invariant (Wave 37b): ONLY emit `island_loops_uv` when EVERY interior
+            // obstacle sample point lies inside (or within 0.15 mm of) at least one extracted
+            // island loop. Partial island sets stay empty so `safe_floor_z_mm` protects every
+            // uncovered boss, overhang, or interior wall!
             if !isl_loops.is_empty() {
-                steps[si].geom.island_loops_uv = isl_loops
+                let isl_polys: Vec<Vec<Vec<f64>>> = Vec.with_capacity(isl_loops.len())
+                for ilp in isl_loops {
+                    let ip_xy: Vec<Vec<f64>> = Vec.with_capacity(ilp.len())
+                    for sg in ilp {
+                        match sg {
+                            .Start { x, y } => ip_xy.push([x + oq.0, y + oq.1]),
+                            .Line { x, y } => ip_xy.push([x + oq.0, y + oq.1]),
+                            _ => {}
+                        }
+                    }
+                    if ip_xy.len() >= 3u64 {
+                        isl_polys.push(ip_xy)
+                    }
+                }
+                let all_obs_covered = !isl_polys.is_empty()
+                if all_obs_covered {
+                    for pi_c in 0..np {
+                        let fiu_c = pts_f[pi_c].to_u64()
+                        if fiu_c >= nf || !obs_face_mask[fiu_c] { continue }
+                        let pz_c = pts_z[pi_c]
+                        if pz_c <= z_lo_s + 0.08 || pz_c > z_hi_s + 0.05 { continue }
+                        let px_c = pts_x[pi_c]
+                        let py_c = pts_y[pi_c]
+                        if px_c < px0 || px_c > px1 || py_c < py0 || py_c > py1 { continue }
+                        if !pt_in_poly_2d_sil((px_c, py_c), pv) || min_dist_to_poly_boundary_2d((px_c, py_c), pv) <= 0.12 {
+                            continue
+                        }
+                        let covered = false
+                        for ip_k in isl_polys {
+                            let ipv = ip_k.view_of()
+                            if pt_in_poly_2d_sil((px_c, py_c), ipv) || min_dist_to_poly_boundary_2d((px_c, py_c), ipv) <= 0.15 {
+                                covered = true
+                                break
+                            }
+                        }
+                        if !covered {
+                            all_obs_covered = false
+                            break
+                        }
+                    }
+                }
+                if all_obs_covered {
+                    steps[si].geom.island_loops_uv = isl_loops
+                }
             }
         }
     }
@@ -10418,6 +10579,7 @@ pub fn plan_defeature_to_stock(
     )
     annotate_axial_cavity_safe_floors(
         init_snap,
+        init_adj,
         frame,
         stock,
         mut steps,
