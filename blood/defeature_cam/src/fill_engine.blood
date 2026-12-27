@@ -6100,6 +6100,108 @@ priv fn extract_outer_silhouette_xy(
         }
     }
 
+    // Method 1b: If the largest Z-plane loop is shrunk by top/bottom edge fillets (e.g. R=1mm
+    // fillets shrinking a disc/gear from 73.9mm -> 71.9mm), scan closed constant-Z loops on ANY
+    // face (e.g. fillet-to-wall tangent rings at z=1 / z=7) to recover the true full OD envelope!
+    let true_min_x = min_x; let true_max_x = max_x
+    let true_min_y = min_y; let true_max_y = max_y
+    for ei in 0..snap.edges.len() {
+        let .Some(er) = snap.get_edge(ei) else { continue }
+        if er.degenerated { continue }
+        let cid = er.curve3_id.to_u64()
+        if cid >= snap.curves3.len() { continue }
+        let c3 = snap.curves3[cid]
+        match c3 {
+            .Line { .. } => {}
+            _ => {
+                for s in 1..16u64 {
+                    let t = er.t_min + (er.t_max - er.t_min) * (s.to_f64() / 16.0)
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p3) {
+                        let q = world_to_frame_xy(frame, p3)
+                        if q.0 < true_min_x { true_min_x = q.0 }
+                        if q.0 > true_max_x { true_max_x = q.0 }
+                        if q.1 < true_min_y { true_min_y = q.1 }
+                        if q.1 > true_max_y { true_max_y = q.1 }
+                    }
+                }
+            }
+        }
+    }
+    let true_dx = true_max_x - true_min_x
+    let true_dy = true_max_y - true_min_y
+    let best_dx = 0.0
+    let best_dy = 0.0
+    if best_loop.len() >= 3u64 {
+        let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+        let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+        for p in best_loop {
+            if p.0 < bx0 { bx0 = p.0 }
+            if p.0 > bx1 { bx1 = p.0 }
+            if p.1 < by0 { by0 = p.1 }
+            if p.1 > by1 { by1 = p.1 }
+        }
+        best_dx = bx1 - bx0
+        best_dy = by1 - by0
+    }
+    let always_check_rings = best_loop.len() < 3u64 || best_dx < true_dx - 0.5 || best_dy < true_dy - 0.5
+    {
+        let ring_area = if best_loop.len() >= 3u64 { best_area } else { 0.0 }
+        let ring_loop: Vec<(f64, f64)> = []
+        for ei in 0..snap.edges.len() {
+            let .Some(er) = snap.get_edge(ei) else { continue }
+            if er.degenerated || er.v_start != er.v_end { continue }
+            let cid = er.curve3_id.to_u64()
+            if cid >= snap.curves3.len() { continue }
+            let c3 = snap.curves3[cid]
+            match c3 {
+                .Line { .. } => { continue }
+                .Circle { .. } => { if !always_check_rings { continue } }
+                _ => {}
+            }
+            // Adaptive closed-curve sampling (matches full-OD cycloid/gear perimeter).
+            let sum_l = 0.0
+            let prev_ok = false
+            let prev_p = d2cnc_brep_core.geom.Pt3.origin()
+            let dt_c = er.t_max - er.t_min
+            for cs in 0..=8u64 {
+                let ct = er.t_min + dt_c * (cs.to_f64() / 8.0)
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, ct) is .Ok(cp) {
+                    if prev_ok { sum_l += cp.distance(prev_p) }
+                    prev_p = cp
+                    prev_ok = true
+                }
+            }
+            let n_seg = std.f64.clamp((sum_l / 0.5).ceil(), 36.0, 256.0).to_u64()
+            let rpoly: Vec<(f64, f64)> = []
+            let rz_lo = std.f64.INFINITY; let rz_hi = std.f64.NEG_INFINITY
+            let rx_lo = std.f64.INFINITY; let rx_hi = std.f64.NEG_INFINITY
+            let ry_lo = std.f64.INFINITY; let ry_hi = std.f64.NEG_INFINITY
+            for s in 0..n_seg {
+                let t = er.t_min + dt_c * (s.to_f64() / n_seg.to_f64())
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p3) {
+                    let q = world_to_frame_xyz(frame, p3)
+                    if q.2 < rz_lo { rz_lo = q.2 }
+                    if q.2 > rz_hi { rz_hi = q.2 }
+                    if q.0 < rx_lo { rx_lo = q.0 }
+                    if q.0 > rx_hi { rx_hi = q.0 }
+                    if q.1 < ry_lo { ry_lo = q.1 }
+                    if q.1 > ry_hi { ry_hi = q.1 }
+                    rpoly.push((q.0, q.1))
+                }
+            }
+            if rpoly.len() < 12u64 || (rz_hi - rz_lo) > 0.20 { continue }
+            if always_check_rings && ((rx_hi - rx_lo) < true_dx - 0.5 || (ry_hi - ry_lo) < true_dy - 0.5) { continue }
+            let ra = signed_area_2d(rpoly.view_of()).abs()
+            if ra > ring_area + 10.0 {
+                ring_area = ra
+                ring_loop = rpoly
+            }
+        }
+        if ring_loop.len() >= 12u64 {
+            best_loop = ring_loop
+        }
+    }
+
     let chosen: Vec<(f64, f64)> = []
     if best_loop.len() >= 3u64 {
         // Ensure CCW winding.
@@ -8739,6 +8841,42 @@ pub fn plan_defeature_to_stock(
                     mark_faces_skip_reason(mut face_skip_reason, mut face_skip_class, steps[si].source_face_ids.view_of(), "covered_by_outer_silhouette", "outer_stock_boundary")
                 }
                 break
+            }
+        }
+        // Tag exterior convex vertical corner fillets (e.g. R=3mm outer rounded corners of a plate)
+        // mistakenly clustered as radial `pocket_mill` steps so they never carve corner notches!
+        for si in 0..steps.len() {
+            if steps[si].operator_kind != "cavity_envelope_fill" { continue }
+            if steps[si].geom.is_exterior_silhouette_notch || steps[si].geom.is_enclosure_cavity { continue }
+            if steps[si].source_face_ids.is_empty() { continue }
+            let all_ext_cyl = true
+            let tot_cp: u64 = 0u64
+            let on_cp: u64 = 0u64
+            for fi_u in steps[si].source_face_ids {
+                let .Some(fr) = init_snap.get_face(fi_u.to_u64()) else { all_ext_cyl = false; break }
+                if !fr.forward { all_ext_cyl = false; break }
+                let sid = fr.surf_id.to_u64()
+                if sid >= init_snap.surfaces.len() { all_ext_cyl = false; break }
+                match init_snap.surfaces[sid] {
+                    .Cylinder { frame: cf, radius } => {
+                        if cf.z_dir.dot(frame.z_dir).abs() < 0.98 || radius < 0.25 || radius > 10.0 {
+                            all_ext_cyl = false; break
+                        }
+                        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fi_u)
+                        for fp in fpts {
+                            let xy = world_to_frame_xy(frame, fp)
+                            tot_cp += 1u64
+                            if min_dist_to_poly_boundary_2d(xy, outer_sil_xy.view_of()) <= 0.5 {
+                                on_cp += 1u64
+                            }
+                        }
+                    }
+                    _ => { all_ext_cyl = false; break }
+                }
+            }
+            if all_ext_cyl && tot_cp >= 3u64 && on_cp * 5u64 >= tot_cp * 4u64 {
+                steps[si].geom.is_exterior_silhouette_notch = true
+                mark_faces_skip_reason(mut face_skip_reason, mut face_skip_class, steps[si].source_face_ids.view_of(), "covered_by_outer_silhouette", "outer_stock_boundary")
             }
         }
     }
