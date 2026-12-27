@@ -162,6 +162,9 @@ priv struct CavityCluster {
     safe_floor_z_valid: bool = false
     safe_floor_z_mm: f64 = 0.0
     has_raised_island: bool = false
+    island_loops_uv: Vec<Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2>> = []
+    island_top_z_mm: f64 = 0.0
+    island_contour_names: Vec<str> = []
 }
 
 priv struct ChamferCluster {
@@ -3462,6 +3465,9 @@ pub fn synthesize_reverse_cam(
                     safe_floor_z_valid: g.safe_floor_z_valid,
                     safe_floor_z_mm: g.safe_floor_z_mm,
                     has_raised_island: g.has_raised_island,
+                    island_loops_uv: g.island_loops_uv.clone(),
+                    island_top_z_mm: g.island_top_z_mm,
+                    island_contour_names: [],
                 })
             }
         } else if opk == "chamfer_heal" {
@@ -5143,6 +5149,23 @@ pub fn synthesize_reverse_cam(
                 emit_segs = translate_contour_segs(emit_segs.view_of(), c_uv_dx_loc, c_uv_dy_loc)
             }
             contour_decls.push(render_contour_from_segs_mode(c_name.clone(), emit_segs.view_of(), flavor == "mill_turn" && is_cyl))
+            // Wave 36 (`#896` §2): declare exact CAD island contour loops sharing `uv_origin_world`.
+            if !is_cyl && c_ad_z_abs_loc >= 0.90 && !cavities[ci].island_loops_uv.is_empty() {
+                let isl_names_loc: Vec<str> = []
+                for isl_i in 0..cavities[ci].island_loops_uv.len() {
+                    let isl_raw = cavities[ci].island_loops_uv[isl_i]
+                    if isl_raw.len() < 3u64 { continue }
+                    let isl_t = if c_uv_valid_loc && (c_uv_dx_loc.abs() > 0.05 || c_uv_dy_loc.abs() > 0.05) {
+                        translate_contour_segs(isl_raw.view_of(), c_uv_dx_loc, c_uv_dy_loc)
+                    } else {
+                        clone_contour_segs_rc(isl_raw.view_of())
+                    }
+                    let isl_nm = "${c_name}_isl_${isl_i + 1}"
+                    contour_decls.push(render_contour_from_segs(isl_nm.clone(), isl_t.view_of()))
+                    isl_names_loc.push(isl_nm)
+                }
+                cavities[ci].island_contour_names = isl_names_loc
+            }
             // Bilateral mirror twin for `mill_5axis` `repeat_count == 2` axial slots positioned strictly
             // on one side of Y=0 (e.g. `cnc_nema_17_bracket` Op 2 flipped base mounting slots!).
             if !is_cyl && flavor == "mill_5axis" && c_rep_loc == 2u32 && c_pat_kind_loc.is_empty()
@@ -9331,9 +9354,10 @@ pub fn synthesize_reverse_cam(
                 } else {
                     top_datum_z_5
                 }
-                if c.has_raised_island { continue }
+                let has_isl_ax5 = !c.island_contour_names.is_empty()
+                if c.has_raised_island && !has_isl_ax5 { continue }
                 let cut_d_ax = clamp_f(c.depth_mm, 1.0, std.f64.max(z_top_ax5 - vise_z - 1.5, 1.0))
-                if c.safe_floor_z_valid {
+                if c.safe_floor_z_valid && !has_isl_ax5 {
                     let allow_d_ax5 = c.z_top_raw_mm - c.safe_floor_z_mm
                     if allow_d_ax5 < 0.5 { continue }
                     if allow_d_ax5 < cut_d_ax { cut_d_ax = allow_d_ax5 }
@@ -9352,13 +9376,15 @@ pub fn synthesize_reverse_cam(
                 }
                 if cut_d_ax > t_reach_ax && t_reach_ax > 1.0 { cut_d_ax = t_reach_ax }
                 let sd_ax = clamp_f(std.f64.min(eff_tdia_ax * 0.65, cut_d_ax), 0.5, cut_d_ax)
-                src.push("\n  step \"Axial +Z Cavity Zone ${ci + 1} (D${fmt_num(eff_tdia_ax)}mm)\" {\n")
-                src.push("    pocket {\n")
-                src.push("      tool:      ${eff_tname_ax}\n")
-                src.push("      boundary:  ${c.contour_name}\n")
-                src.push("      z_top:     ${fmt_2(z_top_ax5)}mm\n")
-                src.push("      z_bottom:  ${fmt_2(z_top_ax5 - cut_d_ax)}mm\n")
-                src.push("      step_down: ${fmt_2(sd_ax)}mm\n")
+                let isl_str_ax5 = ""
+                if has_isl_ax5 {
+                    isl_str_ax5 = "["
+                    for ii_5 in 0..c.island_contour_names.len() {
+                        if ii_5 > 0u64 { isl_str_ax5.push(", ") }
+                        isl_str_ax5.push(c.island_contour_names[ii_5].clone())
+                    }
+                    isl_str_ax5.push("]")
+                }
                 let entry_ax_5 = if eff_tname_ax.starts_with("bm") {
                     "ramp"
                 } else if c.contour_min_span < 3.4 && c.rect_w < 5.0 && c.rect_h < 5.0 {
@@ -9366,13 +9392,61 @@ pub fn synthesize_reverse_cam(
                 } else {
                     "helix"
                 }
-                src.push("      step_over: 55%\n")
-                src.push("      entry:     ${entry_ax_5}\n")
-                src.push("      speed:     ${fmt_int(eff_rpm_ax)} rpm\n")
-                src.push("      feed:      ${fmt_int(eff_feed_ax)} mm/min\n")
-                src.push("      coolant:   flood\n")
-                src.push("    }\n")
-                src.push("  }\n")
+                let is_submerged_ax5 = has_isl_ax5 && c.island_top_z_mm < c.z_top_raw_mm - 0.5
+                    && (c.z_top_raw_mm - c.island_top_z_mm) < cut_d_ax - 0.5
+                if is_submerged_ax5 {
+                    let z_mid_ax5 = clamp_f(z_top_ax5 - (c.z_top_raw_mm - c.island_top_z_mm) + 0.05, z_top_ax5 - cut_d_ax + 0.5, z_top_ax5 - 0.5)
+                    let sd1_ax5 = clamp_f(std.f64.min(eff_tdia_ax * 0.65, z_top_ax5 - z_mid_ax5), 0.5, z_top_ax5 - z_mid_ax5)
+                    let d2_ax5 = z_mid_ax5 - (z_top_ax5 - cut_d_ax)
+                    let sd2_ax5 = clamp_f(std.f64.min(eff_tdia_ax * 0.65, d2_ax5), 0.5, d2_ax5)
+                    src.push("\n  step \"Axial +Z Cavity Zone ${ci + 1} Stage 1 (D${fmt_num(eff_tdia_ax)}mm)\" {\n")
+                    src.push("    pocket {\n")
+                    src.push("      tool:      ${eff_tname_ax}\n")
+                    src.push("      boundary:  ${c.contour_name}\n")
+                    src.push("      z_top:     ${fmt_2(z_top_ax5)}mm\n")
+                    src.push("      z_bottom:  ${fmt_2(z_mid_ax5)}mm\n")
+                    src.push("      step_down: ${fmt_2(sd1_ax5)}mm\n")
+                    src.push("      step_over: 55%\n")
+                    src.push("      entry:     ${entry_ax_5}\n")
+                    src.push("      speed:     ${fmt_int(eff_rpm_ax)} rpm\n")
+                    src.push("      feed:      ${fmt_int(eff_feed_ax)} mm/min\n")
+                    src.push("      coolant:   flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                    src.push("\n  step \"Axial +Z Cavity Zone ${ci + 1} Stage 2 Islands (D${fmt_num(eff_tdia_ax)}mm)\" {\n")
+                    src.push("    pocket {\n")
+                    src.push("      tool:      ${eff_tname_ax}\n")
+                    src.push("      boundary:  ${c.contour_name}\n")
+                    src.push("      islands:   ${isl_str_ax5}\n")
+                    src.push("      z_top:     ${fmt_2(z_mid_ax5)}mm\n")
+                    src.push("      z_bottom:  ${fmt_2(z_top_ax5 - cut_d_ax)}mm\n")
+                    src.push("      step_down: ${fmt_2(sd2_ax5)}mm\n")
+                    src.push("      step_over: 55%\n")
+                    src.push("      entry:     ${entry_ax_5}\n")
+                    src.push("      speed:     ${fmt_int(eff_rpm_ax)} rpm\n")
+                    src.push("      feed:      ${fmt_int(eff_feed_ax)} mm/min\n")
+                    src.push("      coolant:   flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                } else {
+                    src.push("\n  step \"Axial +Z Cavity Zone ${ci + 1} (D${fmt_num(eff_tdia_ax)}mm)\" {\n")
+                    src.push("    pocket {\n")
+                    src.push("      tool:      ${eff_tname_ax}\n")
+                    src.push("      boundary:  ${c.contour_name}\n")
+                    if has_isl_ax5 {
+                        src.push("      islands:   ${isl_str_ax5}\n")
+                    }
+                    src.push("      z_top:     ${fmt_2(z_top_ax5)}mm\n")
+                    src.push("      z_bottom:  ${fmt_2(z_top_ax5 - cut_d_ax)}mm\n")
+                    src.push("      step_down: ${fmt_2(sd_ax)}mm\n")
+                    src.push("      step_over: 55%\n")
+                    src.push("      entry:     ${entry_ax_5}\n")
+                    src.push("      speed:     ${fmt_int(eff_rpm_ax)} rpm\n")
+                    src.push("      feed:      ${fmt_int(eff_feed_ax)} mm/min\n")
+                    src.push("      coolant:   flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                }
                 cum_vol = push_cam_step(
                     mut cam_steps, cum_vol, total_vol_removed,
                     c.source_step, "axial_pocket_5x", eff_tname_ax, 1u32, c.volume_mm3,
@@ -9387,6 +9461,19 @@ pub fn synthesize_reverse_cam(
                 let cut_d = clamp_f(c.depth_mm, 1.0, std.f64.min(t_dia * 2.5, std.f64.max(surf_r - 2.0, 2.0)))
                 let step_down = clamp_f(std.f64.min(t_dia * 0.50, cut_d), 0.5, cut_d)
 
+                let is_fc_side_5 = !is_cyl && c.contour_segs.len() == 1u64 && (c.contour_segs[0u64] is .FullCircle { .. })
+                let side_x_5 = !is_cyl && c.approach_dir_mach.x.abs() >= 0.90
+                let side_y_5 = !is_cyl && c.approach_dir_mach.y.abs() >= 0.90
+                if is_fc_side_5 && (side_x_5 || side_y_5) {
+                    let fc_d_5 = match c.contour_segs[0u64] {
+                        .FullCircle { dia_mm, .. } => dia_mm,
+                        _ => 0.0,
+                    }
+                    let face_min_5 = if side_x_5 { std.f64.min(stock_dy, stock_dz) } else { std.f64.min(stock_dx, stock_dz) }
+                    if fc_d_5 >= 0.90 * face_min_5 {
+                        continue
+                    }
+                }
                 src.push("\n  step \"Indexed 3+2 Cavity Zone ${ci + 1} (${cnt}x polar pattern)\" {\n")
                 if c.pattern_kind == "rotational_motif"
                     && c.pattern_repeat_count >= 2u32
@@ -9476,7 +9563,27 @@ pub fn synthesize_reverse_cam(
                     let c_rad = s_ang * DEG_TO_RAD
                     let ox = clean_zero(surf_r * c_rad.sin())
                     let oy = clean_zero(-surf_r * c_rad.cos())
-                    src.push("    work_plane \"Rad_C${fmt_int(s_ang)}_${ci + 1}\" (tilt_a: 90deg, rotate_c: ${fmt_2(s_ang)}deg, origin: (${fmt_2(ox)}mm, ${fmt_2(oy)}mm, ${fmt_2(z_mid)}mm)) {\n")
+                    let oz_wp = z_mid
+                    let rc_wp = s_ang
+                    if is_fc_side_5 && (side_x_5 || side_y_5) {
+                        let ex_c5 = clean_zero(c.entry_mach.x - box_cx_off)
+                        let ey_c5 = clean_zero(c.entry_mach.y - box_cy_off)
+                        let ez_c5 = clamp_f(c.entry_mach.z + top_datum_z_5, vise_z + 6.0, top_datum_z_5 - 0.5)
+                        if side_x_5 {
+                            let from_neg_x5 = c.approach_dir_mach.x < 0.0 || (c.approach_dir_mach.x.abs() < 0.01 && ex_c5 < 0.0)
+                            rc_wp = if from_neg_x5 { 270.0 } else { 90.0 }
+                            ox = if from_neg_x5 { -0.5 * stock_dx } else { 0.5 * stock_dx }
+                            oy = clamp_f(ey_c5, -0.5 * stock_dy + 1.0, 0.5 * stock_dy - 1.0)
+                            oz_wp = ez_c5
+                        } else {
+                            let from_neg_y5 = c.approach_dir_mach.y < 0.0 || (c.approach_dir_mach.y.abs() < 0.01 && ey_c5 < 0.0)
+                            rc_wp = if from_neg_y5 { 0.0 } else { 180.0 }
+                            ox = clamp_f(ex_c5, -0.5 * stock_dx + 1.0, 0.5 * stock_dx - 1.0)
+                            oy = if from_neg_y5 { -0.5 * stock_dy } else { 0.5 * stock_dy }
+                            oz_wp = ez_c5
+                        }
+                    }
+                    src.push("    work_plane \"Rad_C${fmt_int(rc_wp)}_${ci + 1}\" (tilt_a: 90deg, rotate_c: ${fmt_2(rc_wp)}deg, origin: (${fmt_2(ox)}mm, ${fmt_2(oy)}mm, ${fmt_2(oz_wp)}mm)) {\n")
                     src.push("      pocket {\n")
                     src.push("        tool:      ${c.tool_name}\n")
                     src.push("        boundary:  ${c.contour_name}\n")
@@ -9524,7 +9631,8 @@ pub fn synthesize_reverse_cam(
                 if tier.outline_xy.len() < 3u64 { continue }
                 let min_tier_z_bot = std.f64.max(vise_z, top_datum_z_5 - (prof_tier_reach_5 - 2.0))
                 let tz_top = top_datum_z_5
-                let tz_bot = clamp_f(top_datum_z_5 - (part_len - tier.z_bottom_mm), min_tier_z_bot, tz_top - 0.5)
+                let tz_bot_raw_5 = std.f64.max(tier.z_bottom_mm - ax_allow, 0.0)
+                let tz_bot = clamp_f(top_datum_z_5 - (part_len - tz_bot_raw_5), min_tier_z_bot, tz_top - 0.5)
                 let tz_dz = tz_top - tz_bot
                 if tz_dz < 0.5 { continue }
                 if tz_bot < min_emitted_tier_zb { min_emitted_tier_zb = tz_bot }
@@ -10973,12 +11081,13 @@ pub fn synthesize_reverse_cam(
             let use_deep_3 = !deep_tool_3.is_empty() && deep_wide_c3 && min_arc_c3 >= 10.2
             let use_deep_arc_3 = !deep_arc_tool_3.is_empty() && deep_wide_c3 && !use_deep_3 && c.tool_name.starts_with("bm")
             let eff_tname_3 = if use_deep_3 { deep_tool_3.clone() } else if use_deep_arc_3 { deep_arc_tool_3.clone() } else { c.tool_name.clone() }
-            if c.has_raised_island { continue }
+            let has_isl_3 = !c.island_contour_names.is_empty()
+            if c.has_raised_island && !has_isl_3 { continue }
             let cut_d = clamp_f(c.depth_mm, 1.0, std.f64.max(sz + z_top_c3 - 0.5, 1.0))
             if (cov_c3 || c.is_enclosure_cavity) && z_top_c3 - cut_d <= -sz + 0.6 {
                 cut_d = std.f64.max(sz + z_top_c3, cut_d)
             }
-            if c.safe_floor_z_valid {
+            if c.safe_floor_z_valid && !has_isl_3 {
                 let allow_d_3 = c.z_top_raw_mm - c.safe_floor_z_mm
                 if allow_d_3 < 0.5 { continue }
                 if allow_d_3 < cut_d { cut_d = allow_d_3 }
@@ -11009,19 +11118,67 @@ pub fn synthesize_reverse_cam(
             } else {
                 c.contour_name.clone()
             }
-            src.push("\n  step \"Mill Pocket ${ci + 1}\" {\n")
-            src.push("    pocket {\n")
-            src.push("      tool:      ${eff_tname_3}\n")
-            src.push("      boundary:  ${bnd_name_3}\n")
-            src.push("      z_top:     ${fmt_2(z_top_c3)}mm\n")
-            src.push("      z_bottom:  ${fmt_2(z_top_c3 - cut_d)}mm\n")
-            src.push("      step_down: ${fmt_2(sd)}mm\n")
-            src.push("      step_over: 55%\n")
-            src.push("      speed:     ${fmt_int(rpm)} rpm\n")
-            src.push("      feed:      ${fmt_int(feed)} mm/min\n")
-            src.push("      coolant:   flood\n")
-            src.push("    }\n")
-            src.push("  }\n")
+            let isl_str_3 = ""
+            if has_isl_3 {
+                isl_str_3 = "["
+                for ii_3 in 0..c.island_contour_names.len() {
+                    if ii_3 > 0u64 { isl_str_3.push(", ") }
+                    isl_str_3.push(c.island_contour_names[ii_3].clone())
+                }
+                isl_str_3.push("]")
+            }
+            let is_submerged_3 = has_isl_3 && c.island_top_z_mm < c.z_top_raw_mm - 0.5
+                && (c.z_top_raw_mm - c.island_top_z_mm) < cut_d - 0.5
+            if is_submerged_3 {
+                let z_mid_3 = clamp_f(z_top_c3 - (c.z_top_raw_mm - c.island_top_z_mm) + 0.05, z_top_c3 - cut_d + 0.5, z_top_c3 - 0.5)
+                let sd1_3 = clamp_f(std.f64.min(t_dia * 0.6, z_top_c3 - z_mid_3), 0.5, z_top_c3 - z_mid_3)
+                let d2_3 = z_mid_3 - (z_top_c3 - cut_d)
+                let sd2_3 = clamp_f(std.f64.min(t_dia * 0.6, d2_3), 0.5, d2_3)
+                src.push("\n  step \"Mill Pocket ${ci + 1} Stage 1\" {\n")
+                src.push("    pocket {\n")
+                src.push("      tool:      ${eff_tname_3}\n")
+                src.push("      boundary:  ${bnd_name_3}\n")
+                src.push("      z_top:     ${fmt_2(z_top_c3)}mm\n")
+                src.push("      z_bottom:  ${fmt_2(z_mid_3)}mm\n")
+                src.push("      step_down: ${fmt_2(sd1_3)}mm\n")
+                src.push("      step_over: 55%\n")
+                src.push("      speed:     ${fmt_int(rpm)} rpm\n")
+                src.push("      feed:      ${fmt_int(feed)} mm/min\n")
+                src.push("      coolant:   flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                src.push("\n  step \"Mill Pocket ${ci + 1} Stage 2 Islands\" {\n")
+                src.push("    pocket {\n")
+                src.push("      tool:      ${eff_tname_3}\n")
+                src.push("      boundary:  ${bnd_name_3}\n")
+                src.push("      islands:   ${isl_str_3}\n")
+                src.push("      z_top:     ${fmt_2(z_mid_3)}mm\n")
+                src.push("      z_bottom:  ${fmt_2(z_top_c3 - cut_d)}mm\n")
+                src.push("      step_down: ${fmt_2(sd2_3)}mm\n")
+                src.push("      step_over: 55%\n")
+                src.push("      speed:     ${fmt_int(rpm)} rpm\n")
+                src.push("      feed:      ${fmt_int(feed)} mm/min\n")
+                src.push("      coolant:   flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+            } else {
+                src.push("\n  step \"Mill Pocket ${ci + 1}\" {\n")
+                src.push("    pocket {\n")
+                src.push("      tool:      ${eff_tname_3}\n")
+                src.push("      boundary:  ${bnd_name_3}\n")
+                if has_isl_3 {
+                    src.push("      islands:   ${isl_str_3}\n")
+                }
+                src.push("      z_top:     ${fmt_2(z_top_c3)}mm\n")
+                src.push("      z_bottom:  ${fmt_2(z_top_c3 - cut_d)}mm\n")
+                src.push("      step_down: ${fmt_2(sd)}mm\n")
+                src.push("      step_over: 55%\n")
+                src.push("      speed:     ${fmt_int(rpm)} rpm\n")
+                src.push("      feed:      ${fmt_int(feed)} mm/min\n")
+                src.push("      coolant:   flood\n")
+                src.push("    }\n")
+                src.push("  }\n")
+            }
             cum_vol = push_cam_step(
                 mut cam_steps, cum_vol, total_vol_removed,
                 c.source_step, "pocket_mill", eff_tname_3.clone(), c.repeat_count, c.volume_mm3,
