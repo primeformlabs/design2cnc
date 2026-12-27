@@ -108,7 +108,8 @@ pub struct ResidualSurfaceConfig {
     /// Maximum allowed fraction of occluded nodes before rejecting a patch on that axis.
     pub max_occluded_ratio: f64 = 0.50
     /// Minimum patch span (mm) along either `u` or `v` (smaller slivers deferred to micro pass).
-    pub min_patch_span_mm: f64 = 0.40
+    /// Set to `0.12` so narrow `0.20..1.0mm` `45deg` chamfers/bevels (`0.14..0.71mm` projected) stay covered.
+    pub min_patch_span_mm: f64 = 0.12
     /// Upper bound on grid nodes per side (`nu`, `nv`) to keep CSG runtime crisp.
     pub max_grid_dim: u32 = 28u32
     /// Lower bound on grid nodes per side (`nu`, `nv`).
@@ -120,7 +121,7 @@ pub struct ResidualSurfaceConfig {
     /// Maximum total surface patches emitted per plan.
     pub max_patches: u32 = 48u32
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
-    pub min_ball_dia_mm: f64 = 1.0
+    pub min_ball_dia_mm: f64 = 0.5
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub max_ball_dia_mm: f64 = 8.0
     /// Active `Op 1` vise top Z ceiling in CNC coordinates (mm); `-100000.0` disables clamping.
@@ -361,17 +362,17 @@ pub fn estimate_min_concave_radius(
 }
 
 /// Exact chord-sagitta bound: for local curvature radius `R` and max chord error `tol`,
-/// `h <= sqrt(8 * R * tol)` clamped to `[0.25, 2.0]` mm.
+/// `h <= sqrt(8 * R * tol)` clamped to `[0.10, 2.0]` mm.
 pub fn adaptive_patch_grid_step(min_concave_r_mm: f64, chord_tol_mm: f64) -> f64 {
     let r = max_f(min_concave_r_mm, 0.25)
     let tol = clamp_f(chord_tol_mm, 0.002, 0.10)
-    clamp_f((8.0 * r * tol).sqrt(), 0.25, 2.0)
+    clamp_f((8.0 * r * tol).sqrt(), 0.10, 2.0)
 }
 
 /// Selects a standard ball-nose tool diameter strictly fitting inside `2 * min_concave_r_mm`.
 pub fn select_ball_tool_dia(min_concave_r_mm: f64, min_dia: f64, max_dia: f64) -> f64 {
     let cap = clamp_f(2.0 * max_f(min_concave_r_mm, 0.25) * 0.90, min_dia, max_dia)
-    let cands: [f64; 6] = [8.0, 6.0, 5.0, 4.0, 3.0, 2.0]
+    let cands: [f64; 10] = [8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
     for d in cands {
         if d <= cap + 1e-6 && d >= min_dia - 1e-6 {
             return d
@@ -554,10 +555,14 @@ pub fn ray_max_w_indexed(gu: f64, gv: f64, idx: UvwTriIndex) -> Option<f64> {
     if idx.tris.is_empty() || idx.nx == 0u64 || idx.ny == 0u64 { return .None }
     let ix_f = ((gu - idx.u0) * idx.inv_cell_u).floor()
     let iy_f = ((gv - idx.v0) * idx.inv_cell_v).floor()
-    if ix_f < 0.0 || iy_f < 0.0 || ix_f >= idx.nx.to_f64() || iy_f >= idx.ny.to_f64() {
+    let nx_f = idx.nx.to_f64()
+    let ny_f = idx.ny.to_f64()
+    // Allow exact right/top bbox boundary nodes (`ix_f == nx` / `iy_f == ny` within tolerance)
+    // to hit their boundary spatial cell instead of dropping back to sparse IDW.
+    if gu < idx.u0 - 1e-5 || gv < idx.v0 - 1e-5 || ix_f > nx_f + 1e-5 || iy_f > ny_f + 1e-5 {
         return .None
     }
-    let cid = iy_f.to_u64() * idx.nx + ix_f.to_u64()
+    let cid = clamp_f(iy_f, 0.0, ny_f - 1.0).to_u64() * idx.nx + clamp_f(ix_f, 0.0, nx_f - 1.0).to_u64()
     if cid >= idx.cells.len() { return .None }
     let best = std.f64.NEG_INFINITY
     let hit = false
@@ -791,9 +796,18 @@ pub fn build_surface_patch_for_face(
         for j in 0..nv {
             let gv = v_lo + j.to_f64() * dv
             let w_tgt = idw_target_w(gu, gv, fpts_uvw.view_of())
-            let (w_safe, occ) = clamp_w_obstacle_ray(
-                gu, gv, w_tgt, tri_idx, cfg.occlusion_tol_mm, cfg.safe_pad_mm,
-            )
+            // Check true overhang occlusion against the face's own ceiling `w_hi` so a
+            // steep `45deg` chamfer or curved ramp NEVER falsely self-occludes between corner pts.
+            let (w_safe, occ) = match ray_max_w_indexed(gu, gv, tri_idx) {
+                .Some(w_ray) => {
+                    let is_occ = w_ray > w_hi + cfg.occlusion_tol_mm
+                    // When hitting the face itself (not occluded by a higher overhang), trust
+                    // the exact ray-hit elevation directly instead of sparse-corner IDW!
+                    let ws = if !is_occ { w_ray + cfg.safe_pad_mm } else { max_f(w_tgt, w_ray) + cfg.safe_pad_mm }
+                    (ws, is_occ)
+                }
+                .None => (w_tgt + cfg.safe_pad_mm, false),
+            }
             total_cells += 1u32
             if occ { occluded_cells += 1u32 }
             if w_safe < w_patch_min { w_patch_min = w_safe }
@@ -986,6 +1000,7 @@ pub fn plan_residual_surface_finish(
     let grp_concave: Vec<bool> = []
     let grp_bb: Vec<[f64; 6]> = [] // [u0, u1, v0, v1, w0, w1]
     let grp_area: Vec<f64> = []
+    let grp_mn: Vec<d2cnc_brep_core.geom.Vec3> = []
 
     for ai in 0..axes.len() {
         let ax = axes[ai]
@@ -1021,9 +1036,13 @@ pub fn plan_residual_surface_finish(
                 skipped_micro.push(f_raw.face_id)
                 continue
             }
-            // Try merging into an existing nearby co-directional cluster on the same axis.
+            // Try merging into an existing nearby co-directional, angle-matched cluster on the same axis.
+            let f_mn = mean_unit_normal(f_work.norms_cnc.view_of())
+            let is_narrow = min_f(su, sv) < 1.5
+            let eff_w_gap = if is_narrow { min_f(cfg.merge_w_gap_mm, 2.5) } else { cfg.merge_w_gap_mm }
             let merged_gi = grp_ai.len()
             for gi in start_g..grp_ai.len() {
+                if grp_mn[gi].dot(f_mn) < 0.94 { continue }
                 let bb = grp_bb[gi]
                 let nu0 = min_f(bb[0], u0); let nu1 = max_f(bb[1], u1)
                 let nv0 = min_f(bb[2], v0); let nv1 = max_f(bb[3], v1)
@@ -1031,9 +1050,9 @@ pub fn plan_residual_surface_finish(
                 let gap_u = max_f(0.0, max_f(bb[0] - u1, u0 - bb[1]))
                 let gap_v = max_f(0.0, max_f(bb[2] - v1, v0 - bb[3]))
                 let gap_w = max_f(0.0, max_f(bb[4] - w1, w0 - bb[5]))
-                if gap_u <= cfg.merge_gap_mm && gap_v <= cfg.merge_gap_mm && gap_w <= cfg.merge_w_gap_mm
+                if gap_u <= cfg.merge_gap_mm && gap_v <= cfg.merge_gap_mm && gap_w <= eff_w_gap
                     && (nu1 - nu0) <= cfg.max_merged_span_mm && (nv1 - nv0) <= cfg.max_merged_span_mm
-                    && (nw1 - nw0) <= cfg.merge_w_gap_mm * 2.0
+                    && (nw1 - nw0) <= eff_w_gap * 2.0
                 {
                     merged_gi = gi
                     grp_bb[gi] = [nu0, nu1, nv0, nv1, nw0, nw1]
@@ -1041,6 +1060,7 @@ pub fn plan_residual_surface_finish(
                     grp_fids[gi].push(f_work.face_id)
                     for p in f_work.pts_cnc { grp_pts[gi].push(p) }
                     for n in f_work.norms_cnc { grp_norms[gi].push(n) }
+                    grp_mn[gi] = mean_unit_normal(grp_norms[gi].view_of())
                     if f_work.min_concave_r_mm < grp_min_r[gi] { grp_min_r[gi] = f_work.min_concave_r_mm }
                     if f_work.is_concave { grp_concave[gi] = true }
                     break
@@ -1059,6 +1079,7 @@ pub fn plan_residual_surface_finish(
                 grp_concave.push(f_work.is_concave)
                 grp_bb.push([u0, u1, v0, v1, w0, w1])
                 grp_area.push(su * sv)
+                grp_mn.push(f_mn)
             }
         }
     }
@@ -1264,8 +1285,9 @@ test "residual_surface clamp_w_obstacle_ray lifts above overhanging target trian
 test "residual_surface adaptive_patch_grid_step and CNC-5X03 tool reach sizing" {
     let h_tight = adaptive_patch_grid_step(0.5, 0.015)
     let h_wide = adaptive_patch_grid_step(25.0, 0.015)
-    assert h_tight >= 0.25 && h_tight < 0.30
+    assert h_tight >= 0.10 && h_tight < 0.30
     assert (h_wide - 1.73205).abs() < 0.01
+    assert (select_ball_tool_dia(0.3, 0.5, 8.0) - 0.5).abs() < 1e-6
     let t = build_ball_tool_for_patch(5.0, 55.0)
     assert t.flute_len_mm >= 57.0
     assert t.reach_mm >= 59.0
@@ -1412,4 +1434,36 @@ test "residual_surface merges adjacent co-directional faces and prioritizes larg
     assert plan.patches.len() == 1u64
     assert plan.total_covered_faces == 2u32
     assert plan.patches[0u64].face_ids.len() == 2u64
+}
+
+test "residual_surface captures narrow 0.5mm 45deg chamfer with zero gouge and <0.05mm leftover" {
+    // 0.5mm-wide 45deg bevel along X in [0, 10], Y in [0, 0.3535], Z descending 0 -> -0.3535.
+    let s = 0.3535533905932738
+    let chamfer = UncutFacePacket {
+        face_id: 55u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 100.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, s, -s], [0.0, s, -s]],
+        norms_cnc: [[0.0, 0.7071, 0.7071], [0.0, 0.7071, 0.7071], [0.0, 0.7071, 0.7071], [0.0, 0.7071, 0.7071]],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: 0.0, cx: 10.0, cy: s, cz: -s, face_id: 55u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: s, bz: -s, cx: 0.0, cy: s, cz: -s, face_id: 55u32 },
+    ]
+    let cfg = ResidualSurfaceConfig {}
+    let plan = plan_residual_surface_finish([chamfer], tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    assert plan.total_covered_faces == 1u32
+    let p = plan.patches[0u64]
+    assert p.occluded_cells == 0u32
+    // Verify EVERY node sits strictly >= true plane (-y) AND within < 0.050mm leftover!
+    for row in p.rows {
+        for pt in row {
+            let z_true = -pt[1]
+            let err = pt[2] - z_true
+            assert err >= 0.005
+            assert err < 0.050
+        }
+    }
 }
