@@ -4592,15 +4592,31 @@ priv fn extract_internal_axial_gear(
     let pitch_mm = std.f64.TAU * r_mid / n_teeth.to_f64()
     let eps_y = std.f64.min(0.02, std.f64.max(0.003, 0.015 * pitch_mm))
     let dedup: Vec<(f64, f64)> = []
+    let d_sum_x: Vec<f64> = []
+    let d_sum_y: Vec<f64> = []
+    let d_cnt: Vec<u64> = []
     for p in raw_g {
         if dedup.is_empty() {
             dedup.push(p)
+            d_sum_x.push(p.0)
+            d_sum_y.push(p.1)
+            d_cnt.push(1u64)
         } else {
-            let last = dedup[dedup.len() - 1u64]
+            let li = dedup.len() - 1u64
+            let last = dedup[li]
             if (p.1 - last.1).abs() < eps_y {
-                if p.0 > last.0 { dedup[dedup.len() - 1u64] = p }
+                let nc = d_cnt[li] + 1u64
+                let nx = d_sum_x[li] + p.0
+                let ny = d_sum_y[li] + p.1
+                d_sum_x[li] = nx
+                d_sum_y[li] = ny
+                d_cnt[li] = nc
+                dedup[li] = (nx / nc.to_f64(), ny / nc.to_f64())
             } else {
                 dedup.push(p)
+                d_sum_x.push(p.0)
+                d_sum_y.push(p.1)
+                d_cnt.push(1u64)
             }
         }
     }
@@ -4645,6 +4661,76 @@ priv fn extract_internal_axial_gear(
             if p.1 < -0.005 { mir.push((p.0, -p.1)) }
         }
         dedup = mir
+    } else {
+        // Also mirror a missing half of the root fillet (`r > r_root - 0.15 * tooth_h`) so
+        // one-sided seam trimming never replaces a curved tooth root fillet with a straight chord.
+        let r_rt_thr = r_root - 0.15 * tooth_h
+        let neg_rt: u64 = 0u64
+        let pos_rt: u64 = 0u64
+        for p in dedup {
+            let pr = std.f64.hypot(p.0, p.1)
+            if pr > r_rt_thr {
+                if p.1 < -0.005 { neg_rt += 1u64 }
+                else if p.1 > 0.005 { pos_rt += 1u64 }
+            }
+        }
+        if neg_rt < 2u64 && pos_rt >= 4u64 {
+            let mir: Vec<(f64, f64)> = []
+            for p in dedup {
+                if std.f64.hypot(p.0, p.1) <= r_rt_thr && p.1 < -0.005 { mir.push(p) }
+            }
+            let ri = dedup.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                let p = dedup[ri]
+                if std.f64.hypot(p.0, p.1) > r_rt_thr && p.1 > 0.005 { mir.push((p.0, -p.1)) }
+            }
+            for p in dedup {
+                if p.1 >= -0.005 { mir.push(p) }
+            }
+            dedup = mir
+        } else if pos_rt < 2u64 && neg_rt >= 4u64 {
+            let mir: Vec<(f64, f64)> = []
+            for p in dedup {
+                if p.1 <= 0.005 { mir.push(p) }
+            }
+            let ri = dedup.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                let p = dedup[ri]
+                if std.f64.hypot(p.0, p.1) > r_rt_thr && p.1 < -0.005 { mir.push((p.0, -p.1)) }
+            }
+            for p in dedup {
+                if std.f64.hypot(p.0, p.1) <= r_rt_thr && p.1 > 0.005 { mir.push(p) }
+            }
+            dedup = mir
+        }
+    }
+
+    // Simplify nearly-collinear flank/root runs (perp error <= 0.004mm, chord <= 1.2mm) to avoid
+    // excessive segment counts downstream while keeping exact tooth geometry.
+    if dedup.len() > 10u64 {
+        let simp: Vec<(f64, f64)> = [dedup[0u64]]
+        let si: u64 = 1u64
+        while si + 1u64 < dedup.len() {
+            let pa = simp[simp.len() - 1u64]
+            let pb = dedup[si]
+            let pc = dedup[si + 1u64]
+            let ch = std.f64.hypot(pc.0 - pa.0, pc.1 - pa.1)
+            let dev = if ch > 1e-6 {
+                ((pc.0 - pa.0) * (pa.1 - pb.1) - (pa.0 - pb.0) * (pc.1 - pa.1)).abs() / ch
+            } else {
+                0.0
+            }
+            if dev > 0.004 || ch > 1.2 {
+                simp.push(pb)
+            }
+            si += 1u64
+        }
+        simp.push(dedup[dedup.len() - 1u64])
+        if simp.len() >= 6u64 {
+            dedup = simp
+        }
     }
 
     // Measure mid-height (pitch-circle) gullet arc slot width where flank crosses `r_mid`.
@@ -7264,9 +7350,11 @@ priv fn build_tier_outline_segments(
     let out: Vec<ContourSeg2> = [.Start { x: rot[0u64].0, y: rot[0u64].1 }]
     let i: u64 = 0u64
     while i < n {
-        // Find the longest contiguous run of >= 2 edges (>= 3 vertices) matching any CAD circle.
+        // Find the longest contiguous run of >= 2 edges (>= 3 vertices) matching any CAD circle
+        // (supports both convex CCW and concave CW outer silhouette arcs!).
         let best_end: u64 = i
         let best_ci: u64 = 0u64
+        let best_cw = false
         let found_arc = false
         for ci in 0..cir_cx.len() {
             let cx = cir_cx[ci]; let cy = cir_cy[ci]; let cr = cir_r[ci]
@@ -7274,12 +7362,13 @@ priv fn build_tier_outline_segments(
             // Tight 0.025mm radial tolerance prevents fitting off-center circles (`#801`/`#803`).
             if (d0 - cr).abs() > 0.025 { continue }
             let j: u64 = i
+            let run_sign: i32 = 0
             while j < n {
                 let pa = rot[j]
                 let pb = rot[(j + 1u64) % n]
                 let db = std.f64.hypot(pb.0 - cx, pb.1 - cy)
                 if (db - cr).abs() > 0.025 { break }
-                // Chord sagitta check: ensure arc curves smoothly around circle center (CCW).
+                // Chord sagitta check: ensure arc curves smoothly around circle center.
                 let mx = 0.5 * (pa.0 + pb.0)
                 let my = 0.5 * (pa.1 + pb.1)
                 let ch = std.f64.hypot(pb.0 - pa.0, pb.1 - pa.1)
@@ -7287,19 +7376,28 @@ priv fn build_tier_outline_segments(
                 let dm = std.f64.hypot(mx - cx, my - cy)
                 let expected_dm = std.f64.sqrt(std.f64.max(0.0, cr * cr - 0.25 * ch * ch))
                 if (dm - expected_dm).abs() > 0.025 { break }
-                // Verify CCW orientation relative to circle center `(cx, cy)`.
+                // Verify consistent orientation (CCW `cross > 0` or CW `cross < 0`) around `(cx, cy)`.
                 let cross = (pa.0 - cx) * (pb.1 - cy) - (pa.1 - cy) * (pb.0 - cx)
-                if cross <= 1e-6 { break }
+                if cross.abs() <= 1e-6 { break }
+                let sg: i32 = if cross > 0.0 { 1 } else { -1 }
+                if run_sign == 0 { run_sign = sg }
+                else if sg != run_sign { break }
                 j += 1u64
             }
-            if j >= i + 2u64 && j > best_end {
+            if j >= i + 2u64 && j > best_end && run_sign != 0 {
                 // Require non-trivial total chord sweep (> ~2 deg) so flat lines aren't turned into arcs.
                 let a_start = std.f64.atan2(rot[i].1 - cy, rot[i].0 - cx)
                 let a_end = std.f64.atan2(rot[j % n].1 - cy, rot[j % n].0 - cx)
-                let sw = std.f64.rem_euclid(a_end - a_start, std.f64.TAU)
+                let is_cw = run_sign < 0
+                let sw = if is_cw {
+                    std.f64.rem_euclid(a_start - a_end, std.f64.TAU)
+                } else {
+                    std.f64.rem_euclid(a_end - a_start, std.f64.TAU)
+                }
                 if sw > 0.035 && sw < std.f64.TAU - 0.01 {
                     best_end = j
                     best_ci = ci
+                    best_cw = is_cw
                     found_arc = true
                 }
             }
@@ -7309,17 +7407,31 @@ priv fn build_tier_outline_segments(
             let a_start = std.f64.atan2(rot[i].1 - cy, rot[i].0 - cx)
             let p_end = rot[best_end % n]
             let a_end = std.f64.atan2(p_end.1 - cy, p_end.0 - cx)
-            let sw = std.f64.rem_euclid(a_end - a_start, std.f64.TAU)
+            let sw = if best_cw {
+                std.f64.rem_euclid(a_start - a_end, std.f64.TAU)
+            } else {
+                std.f64.rem_euclid(a_end - a_start, std.f64.TAU)
+            }
             // `#801`/`#803`/`#804`: project BOTH arc start & end endpoints directly onto the exact
             // CAD circle `(cx, cy, cr)` so R-form arcs solve to exact center `(cx, cy)` (`0.000mm` drift!).
+            // Preserve the larger-radius arc's exact endpoint at arc-arc tangent junctions so a tiny
+            // fillet (e.g. R=2mm) never shifts an adjacent large-radius arc's center (error ~ R/chord!).
             let p_s_proj = (cx + cr * a_start.cos(), cy + cr * a_start.sin())
             let p_e_proj = (cx + cr * a_end.cos(), cy + cr * a_end.sin())
+            let kept_prev_start = false
             if !out.is_empty() {
                 let li = out.len() - 1u64
                 out[li] = match out[li] {
                     .Start { .. } => .Start { x: p_s_proj.0, y: p_s_proj.1 },
                     .Line { .. } => .Line { x: p_s_proj.0, y: p_s_proj.1 },
-                    .Arc { radius_mm, cw, .. } => .Arc { x: p_s_proj.0, y: p_s_proj.1, radius_mm, cw },
+                    .Arc { x, y, radius_mm, cw } => {
+                        if cr > radius_mm {
+                            .Arc { x: p_s_proj.0, y: p_s_proj.1, radius_mm, cw }
+                        } else {
+                            kept_prev_start = true
+                            .Arc { x, y, radius_mm, cw }
+                        }
+                    }
                     other => other,
                 }
             }
@@ -7335,17 +7447,19 @@ priv fn build_tier_outline_segments(
                 // so R-form endpoint rounding never amplifies center error (was up to 11.5x!).
                 let n_sub: u64 = if sw > 3.14 { 3u64 } else { 2u64 }
                 let si: u64 = 1u64
+                let dir_s = if best_cw { -1.0 } else { 1.0 }
                 while si < n_sub {
-                    let a_m = a_start + sw * (si.to_f64() / n_sub.to_f64())
+                    let a_m = a_start + dir_s * sw * (si.to_f64() / n_sub.to_f64())
                     let px_m = cx + cr * a_m.cos()
                     let py_m = cy + cr * a_m.sin()
-                    out.push(.Arc { x: px_m, y: py_m, radius_mm: cr, cw: false })
+                    out.push(.Arc { x: px_m, y: py_m, radius_mm: cr, cw: best_cw })
                     si += 1u64
                 }
-                out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: cr, cw: false })
+                out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: cr, cw: best_cw })
             } else {
-                let ch = std.f64.hypot(p_fin.0 - p_s_proj.0, p_fin.1 - p_s_proj.1)
-                out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: std.f64.max(cr, 0.501 * ch), cw: false })
+                let ps_eff = if kept_prev_start { rot[i] } else { p_s_proj }
+                let ch = std.f64.hypot(p_fin.0 - ps_eff.0, p_fin.1 - ps_eff.1)
+                out.push(.Arc { x: p_fin.0, y: p_fin.1, radius_mm: std.f64.max(cr, 0.501 * ch), cw: best_cw })
             }
             i = best_end
         } else {
@@ -7702,6 +7816,92 @@ pub fn plan_defeature_to_stock(
                             "Fill drill bore D${tr.dia_mm.round().to_i64()}mm"
                         }
                     }
+                    let eff_dia_t = tr.dia_mm
+                    let eff_odia_t = tr.outer_dia_mm
+                    let eff_rpos_t = f0.radial_pos_mm
+                    let eff_rep_t = g.repeat_count
+                    let eff_pitch_t = g.pitch_deg
+                    let eff_sa_t = f0.theta_center_deg
+                    let eff_mangs_t = clone_vec_f64(member_angles.view_of())
+                    let eff_pkind_t = pmeta.kind.clone()
+                    let eff_pcx_t = pmeta.cx
+                    let eff_pcy_t = pmeta.cy
+                    let eff_pbcd_t = pmeta.bcd_dia
+                    let eff_prep_t = pmeta.repeat_count
+                    // `#794`/`#798`: when a coaxial bore step's drill tier actually comprises N >= 2
+                    // equal-radius off-axis concave cylinders intersecting the bore wall (e.g. ro80_c20
+                    // `4x D8.000mm @ BCD 44.8mm`), recover the exact bolt circle from analytical `.Cylinder` axes!
+                    if is_cyl && tr.op_hint == "drill" && g.repeat_count == 1u32 && f0.radial_pos_mm < 2.0 {
+                        let bc_r_t: Vec<f64> = []
+                        let bc_rp_t: Vec<f64> = []
+                        let bc_ang_t: Vec<f64> = []
+                        let bc_cx_t: Vec<f64> = []
+                        let bc_cy_t: Vec<f64> = []
+                        for fi_bc in f0.faces {
+                            let .Some(fr_bc) = init_snap.get_face(fi_bc.to_u64()) else { continue }
+                            if fr_bc.forward { continue }
+                            match init_snap.surfaces[fr_bc.surf_id.to_u64()] {
+                                .Cylinder { frame: cf_bc, radius: r_bc } => {
+                                    if cf_bc.z_dir.dot(frame.z_dir).abs() >= 0.98
+                                        && (2.0 * r_bc - tr.dia_mm).abs() <= 0.15
+                                    {
+                                        let (rp_bc, th_bc, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cf_bc.origin)
+                                        if rp_bc >= 2.0 {
+                                            let p_bc = cf_bc.origin.sub_pt(frame.origin)
+                                            let cx_bc = p_bc.dot(frame.x_dir)
+                                            let cy_bc = p_bc.dot(frame.y_dir)
+                                            let dup_bc = false
+                                            for bi in 0..bc_cx_t.len() {
+                                                if std.f64.hypot(cx_bc - bc_cx_t[bi], cy_bc - bc_cy_t[bi]) < 0.5 {
+                                                    dup_bc = true
+                                                    break
+                                                }
+                                            }
+                                            if !dup_bc {
+                                                bc_r_t.push(r_bc)
+                                                bc_rp_t.push(rp_bc)
+                                                bc_ang_t.push(std.f64.rem_euclid(th_bc * (180.0 / std.f64.PI), 360.0))
+                                                bc_cx_t.push(cx_bc)
+                                                bc_cy_t.push(cy_bc)
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if bc_r_t.len() >= 2u64 {
+                            let r0_bc = bc_r_t[0u64]
+                            let rp0_bc = bc_rp_t[0u64]
+                            let all_eq = true
+                            for bi in 1..bc_r_t.len() {
+                                if (bc_r_t[bi] - r0_bc).abs() > 0.08 || (bc_rp_t[bi] - rp0_bc).abs() > 0.30 {
+                                    all_eq = false
+                                    break
+                                }
+                            }
+                            if all_eq {
+                                let nb_u = bc_r_t.len().to_u32()
+                                let sa_bc = bc_ang_t[0u64]
+                                for bi in 1..bc_ang_t.len() {
+                                    if bc_ang_t[bi] < sa_bc { sa_bc = bc_ang_t[bi] }
+                                }
+                                eff_dia_t = 2.0 * r0_bc
+                                eff_odia_t = 2.0 * r0_bc
+                                eff_rpos_t = rp0_bc
+                                eff_rep_t = nb_u
+                                eff_pitch_t = 360.0 / nb_u.to_f64()
+                                eff_sa_t = sa_bc
+                                eff_mangs_t = d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut bc_ang_t)
+                                eff_pkind_t = "bolt_circle"
+                                eff_pcx_t = 0.0
+                                eff_pcy_t = 0.0
+                                eff_pbcd_t = 2.0 * rp0_bc
+                                eff_prep_t = nb_u
+                                t_label = "Fill ${nb_u}x drill bore D${eff_dia_t.round().to_i64()}mm"
+                            }
+                        }
+                    }
                     let (nv, pushed) = push_step_checked(
                         mut steps,
                         cur_vol,
@@ -7711,22 +7911,22 @@ pub fn plan_defeature_to_stock(
                         tr.op_hint.clone(),
                         d2cnc_defeature_cam.surface_graph.feature_kind_name(g.kind),
                         d2cnc_defeature_cam.surface_graph.symmetry_kind_name(g.sym_kind),
-                        g.repeat_count,
-                        g.pitch_deg,
+                        eff_rep_t,
+                        eff_pitch_t,
                         if ti == tiers.len() - 1 { g.total_faces.len() } else { 0u64 },
                         g.has_pierced_member,
                         g.has_freeform_flanks,
                         eff_dv,
                         StepGeomSummary {
-                            dia_mm: tr.dia_mm,
-                            outer_dia_mm: tr.outer_dia_mm,
+                            dia_mm: eff_dia_t,
+                            outer_dia_mm: eff_odia_t,
                             depth_mm: tr.depth_mm,
-                            width_mm: tr.dia_mm,
+                            width_mm: eff_dia_t,
                             min_corner_r_mm: f0.min_corner_r_mm,
                             z_start_mm: tr.z_start_mm,
                             z_end_mm: tr.z_end_mm,
-                            radial_pos_mm: f0.radial_pos_mm,
-                            start_angle_deg: f0.theta_center_deg,
+                            radial_pos_mm: eff_rpos_t,
+                            start_angle_deg: eff_sa_t,
                             helix_angle_deg: f0.helix_angle_deg,
                             approach_dir: vec3_to_list(f0.approach_dir),
                             entry_pt: pt3_to_list(f0.entry_pt),
@@ -7734,12 +7934,12 @@ pub fn plan_defeature_to_stock(
                             turned_profile_z_dia: [],
                             cavity_outline_uv: [],
                             cavity_segments: [],
-                            member_angles_deg: clone_vec_f64(member_angles.view_of()),
-                            pattern_kind: pmeta.kind.clone(),
-                            pattern_center_x_mm: pmeta.cx,
-                            pattern_center_y_mm: pmeta.cy,
-                            pattern_bcd_dia_mm: pmeta.bcd_dia,
-                            pattern_repeat_count: pmeta.repeat_count,
+                            member_angles_deg: eff_mangs_t,
+                            pattern_kind: eff_pkind_t,
+                            pattern_center_x_mm: eff_pcx_t,
+                            pattern_center_y_mm: eff_pcy_t,
+                            pattern_bcd_dia_mm: eff_pbcd_t,
+                            pattern_repeat_count: eff_prep_t,
                             pattern_motif_angles_deg: clone_vec_f64(pmeta.motif_angles.view_of()),
                             pattern_nx: pmeta.nx,
                             pattern_ny: pmeta.ny,
