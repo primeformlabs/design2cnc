@@ -118,8 +118,8 @@ pub struct ResidualSurfaceConfig {
     pub enable_tilted_axes: bool = true
     /// Maximum number of extra tilted clusters added beyond the 6 orthogonal axes.
     pub max_tilted_axes: u32 = 6u32
-    /// Maximum total surface patches emitted per plan.
-    pub max_patches: u32 = 48u32
+    /// Maximum total surface patches emitted per plan (`64` balances 5-axis coverage vs 120s CSG audit budget).
+    pub max_patches: u32 = 64u32
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub min_ball_dia_mm: f64 = 0.5
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
@@ -625,6 +625,11 @@ priv fn mean_unit_normal(norms: [[f64; 3]]) -> d2cnc_brep_core.geom.Vec3 {
     let v = d2cnc_brep_core.geom.Vec3.new(sx, sy, sz)
     let ln = v.norm()
     if ln <= 1e-8 { d2cnc_brep_core.geom.Vec3.unit_z() } else { v.scale(1.0 / ln) }
+}
+
+/// ROI priority score favoring multi-face clusters and real surface extent over sparse giant slivers.
+pub fn cluster_roi_score(face_count: u64, bbox_area_mm2: f64) -> f64 {
+    face_count.to_f64() * max_f(bbox_area_mm2, 1.0).sqrt()
 }
 
 /// Appends up to `max_extra` dominant non-orthogonal tilted axes clustered from faces that
@@ -1419,14 +1424,15 @@ pub fn plan_residual_surface_finish(
         }
     }
 
-    // Sort cluster indices by projected bbox area descending.
+    // Sort cluster indices by ROI score descending (`face_count * sqrt(max(1, bbox_area))`) so
+    // dense multi-face clusters and major curved/beveled surfaces precede sparse tiny slivers.
     let order: Vec<u64> = Vec.with_capacity(grp_ai.len())
     for gi in 0..grp_ai.len() { order.push(gi) }
     for i in 1..order.len() {
         let key = order[i]
-        let key_a = grp_area[key]
+        let key_s = cluster_roi_score(grp_fids[key].len(), grp_area[key])
         let j = i
-        while j > 0u64 && grp_area[order[j - 1u64]] < key_a {
+        while j > 0u64 && cluster_roi_score(grp_fids[order[j - 1u64]].len(), grp_area[order[j - 1u64]]) < key_s {
             order[j] = order[j - 1u64]
             j -= 1u64
         }
@@ -1921,4 +1927,15 @@ test "residual_surface caps ball tool diameter by narrow patch span for planar b
     let plan = plan_residual_surface_finish([bevel], tris.view_of(), 0.0, cfg)
     assert plan.patches.len() == 1u64
     assert plan.patches[0u64].tool_dia_mm <= 1.5 + 1e-6
+}
+
+test "residual_surface prioritizes multi-face clusters via ROI score and allows 64 patches" {
+    let cfg = ResidualSurfaceConfig {}
+    assert cfg.max_patches == 64u32
+    // 4-face cluster covering 100mm2 beats a sparse 1-face sliver with a 900mm2 bbox!
+    let s_multi = cluster_roi_score(4u64, 100.0)
+    let s_sliver = cluster_roi_score(1u64, 900.0)
+    assert s_multi > s_sliver
+    // Real large 400mm2 face still beats a tiny 1-face 1mm2 micro-sliver.
+    assert cluster_roi_score(1u64, 400.0) > cluster_roi_score(1u64, 1.0)
 }
