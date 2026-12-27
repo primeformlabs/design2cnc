@@ -8643,10 +8643,35 @@ pub fn synthesize_reverse_cam(
                 src.push("  tool bm_sf_5 { type: ball_end_mill, dia: ${fmt_num(sf_dia_5)}mm, flutes: 2, flute_len: ${fmt_num(sf_r_5)}mm, reach: ${fmt_num(sf_r_5 + 4.0)}mm, shank_dia: ${fmt_num(sf_dia_5)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_5 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sf_r_5 + 50.0)}mm, center_cutting: true }\n")
             }
         }
+        // Stage 3.5 (Wave 33b, `#837` §1): collect Op 1-accessible `plan.tilted_planes`
+        // (`1,038` uncut `mill_5axis` faces across `40/58` parts, zero overhang, `A in [5°, 88°]`).
+        let tp_indices_5: Vec<u64> = []
+        if !is_cyl && !plan.tilted_planes.is_empty() {
+            for tpi in 0..plan.tilted_planes.len() {
+                let tp = plan.tilted_planes[tpi]
+                if tp.has_outer_overhang { continue }
+                if tp.tilt_a_deg < 5.0 || tp.tilt_a_deg > 88.0 { continue }
+                if tp.normal_mm.len() < 3u64 || tp.normal_mm[2u64] < 0.05 { continue }
+                if tp.origin_mm.len() < 3u64 || tp.area_mm2 < 25.0 { continue }
+                if tp.outline_segments.len() < 3u64 || tp.z_top_mm < 0.5 { continue }
+                let oz_tp_chk = top_datum_z_5 - (z_part_hi_raw_5 - tp.origin_mm[2u64])
+                if oz_tp_chk < vise_z + 1.0 { continue }
+                tp_indices_5.push(tpi)
+                if tp_indices_5.len() >= 32u64 { break }
+            }
+            if !tp_indices_5.is_empty() {
+                src.push("  tool em_tp_6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 12mm, reach: 16mm, shank_dia: 6mm, holder_dia: 16mm, holder_len: 40mm, gauge_len: 60mm, center_cutting: true }\n")
+            }
+        }
         src.push("}\n\n")
 
         for cd in contour_decls {
             src.push(cd)
+            src.push("\n")
+        }
+        for k_tp in 0..tp_indices_5.len() {
+            let tp_d = plan.tilted_planes[tp_indices_5[k_tp]]
+            src.push(render_contour_from_segs("tp_${k_tp + 1}", tp_d.outline_segments.view_of()))
             src.push("\n")
         }
         if !prof_tier_tool_5.is_empty() {
@@ -9751,6 +9776,39 @@ pub fn synthesize_reverse_cam(
                 ch.source_step, "chamfer", ch.tool_name.clone(), ch.repeat_count, ch.volume_mm3,
                 "Coaxial chamfer D${fmt_int(ch.outer_dia_mm)}mm", ch.label.clone(),
             )
+        }
+        // Stage 3.5 (Wave 33b, `#837` §1): Indexed 3+2 Tilted Planes (`work_plane (tilt_a, rotate_c)`)
+        if !tp_indices_5.is_empty() {
+            let (tp_rpm, tp_feed) = calc_mill_rpm_feed(mat, 6.0, 4u32, false)
+            for k_tp in 0..tp_indices_5.len() {
+                let tp = plan.tilted_planes[tp_indices_5[k_tp]]
+                let ox_tp = clean_zero(tp.origin_mm[0u64] - sil_cx_5)
+                let oy_tp = clean_zero(tp.origin_mm[1u64] - sil_cy_5)
+                let oz_tp = clean_zero(top_datum_z_5 - (z_part_hi_raw_5 - tp.origin_mm[2u64]))
+                let zt_tp = clamp_f(tp.z_top_mm, 1.0, 6.0)
+                let sd_tp = clamp_f(std.f64.min(3.0, zt_tp), 0.5, zt_tp)
+                src.push("\n  step \"Indexed 3+2 Tilted Plane ${k_tp + 1} (A${fmt_2(tp.tilt_a_deg)} C${fmt_2(tp.rotate_c_deg)})\" {\n")
+                src.push("    work_plane \"TP_${k_tp + 1}\" (tilt_a: ${fmt_5(tp.tilt_a_deg)}deg, rotate_c: ${fmt_5(tp.rotate_c_deg)}deg, origin: (${fmt_num(ox_tp)}mm, ${fmt_num(oy_tp)}mm, ${fmt_num(oz_tp)}mm)) {\n")
+                src.push("      pocket {\n")
+                src.push("        tool:      em_tp_6\n")
+                src.push("        boundary:  tp_${k_tp + 1}\n")
+                src.push("        z_top:     ${fmt_2(zt_tp)}mm\n")
+                src.push("        z_bottom:  0mm\n")
+                src.push("        step_down: ${fmt_2(sd_tp)}mm\n")
+                src.push("        step_over: 55%\n")
+                src.push("        entry:     ramp\n")
+                src.push("        speed:     ${fmt_int(tp_rpm)} rpm\n")
+                src.push("        feed:      ${fmt_int(tp_feed)} mm/min\n")
+                src.push("        coolant:   flood\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "tilted_plane_3p2", "em_tp_6", 1u32, 0.0,
+                    "A=${fmt_2(tp.tilt_a_deg)} C=${fmt_2(tp.rotate_c_deg)} tilted plane", "Indexed 3+2 tilted plane",
+                )
+            }
         }
         // Pillar 3 (Wave 22): 5-axis simultaneous ruled side-flank `swarf` cutting
         if need_swarf_tool_5 {
