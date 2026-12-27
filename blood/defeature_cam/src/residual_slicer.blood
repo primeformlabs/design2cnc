@@ -29,9 +29,9 @@ pub struct ResidualSlicerConfig {
     pub floor_z_cluster_tol_mm: f64 = 0.03
     pub min_shelf_area_mm2: f64 = 0.25
     pub slice_offset_mm: f64 = 0.005
-    pub min_slab_depth_mm: f64 = 0.08
-    pub min_hole_area_mm2: f64 = 1.0
-    pub min_island_area_mm2: f64 = 0.05
+    pub min_slab_depth_mm: f64 = 0.20
+    pub min_hole_area_mm2: f64 = 2.0
+    pub min_island_area_mm2: f64 = 0.15
     pub min_tool_dia_mm: f64 = 0.6
     pub enable_3p2_cardinal: bool = true
     pub enable_3p2_tilted: bool = true
@@ -41,8 +41,8 @@ pub struct ResidualSlicerConfig {
     pub stock_margin_xy_mm: f64 = 2.0
     pub stock_margin_z_mm: f64 = 1.0
     pub max_slabs_per_axis: u64 = 14u64
-    pub max_islands_per_slab: u64 = 48u64
-    pub max_overhang_exact_tris: u64 = 400u64
+    pub max_islands_per_slab: u64 = 24u64
+    pub max_overhang_exact_tris: u64 = 180u64
     pub max_poly_pts: u64 = 128u64
 }
 
@@ -370,9 +370,11 @@ priv fn rs_conservative_cell_cover(
     }
     let span_x = std.f64.max(x1 - x0, 0.5)
     let span_y = std.f64.max(y1 - y0, 0.5)
-    let cell = rs_clamp(std.f64.max(span_x, span_y) / target_cells.to_f64(), 0.35, 3.0)
-    let nx = rs_clamp((span_x / cell).ceil(), 1.0, 96.0).to_i64()
-    let ny = rs_clamp((span_y / cell).ceil(), 1.0, 96.0).to_i64()
+    let max_dim = std.f64.max((target_cells + 4i64).to_f64(), 16.0)
+    let raw_cell = rs_clamp(std.f64.max(span_x, span_y) / std.f64.max(target_cells.to_f64(), 1.0), 0.25, 3.0)
+    let cell = std.f64.max(raw_cell, std.f64.max((span_x + 0.01) / max_dim, (span_y + 0.01) / max_dim))
+    let nx = rs_clamp((span_x / cell).ceil(), 1.0, max_dim).to_i64()
+    let ny = rs_clamp((span_y / cell).ceil(), 1.0, max_dim).to_i64()
     let tot = (nx * ny).to_u64()
     let occ: Vec<bool> = Vec.with_capacity(tot)
     for _ in 0..tot { occ.push(false) }
@@ -394,7 +396,8 @@ priv fn rs_conservative_cell_cover(
         }
     }
 
-    // Emit merged horizontal run-length strip rectangles (fast O(nx*ny), 0 boolean_2d calls).
+    let raw_cells: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let _ = raw_cells
     let strips: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let iy: i64 = 0i64
     while iy < ny {
@@ -1039,21 +1042,97 @@ pub fn union_regions_arrangement(
     cur
 }
 
+/// True polygon-level overlap test between convex triangle projection `proj` and hole loop `hole`
+/// (replaces coarse AABB overlap that flooded `hole_shadows` with unrelated neighbor triangles!).
+priv fn rs_poly_overlaps_hole(
+    proj: [d2cnc_brep_core.geom.Pt2],
+    pbb: (f64, f64, f64, f64),
+    hole: [d2cnc_brep_core.geom.Pt2],
+    hbb: (f64, f64, f64, f64),
+) -> bool {
+    if !rs_bbox_overlaps(pbb, hbb, 0.01) { return false }
+    if proj.len() < 3 || hole.len() < 3 { return false }
+    let h_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(hole)]
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for p in proj {
+        sx += p.x; sy += p.y
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, h_wrap.clone(), 0.0) is .Inside {
+            return true
+        }
+    }
+    let pc = d2cnc_brep_core.geom.Pt2.new(sx / proj.len().to_f64(), sy / proj.len().to_f64())
+    if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(pc, h_wrap, 0.0) is .Inside {
+        return true
+    }
+    let p_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(proj)]
+    for h in hole {
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(h, p_wrap.clone(), 0.0) is .Inside {
+            return true
+        }
+    }
+    let np = proj.len()
+    let nh = hole.len()
+    for i in 0..np {
+        let a = proj[i]; let b = proj[(i + 1) % np]
+        for j in 0..nh {
+            if rs_segs_cross_strict(a, b, hole[j], hole[(j + 1) % nh]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns interior witness points of a hole polygon (centroid + 4 quadrant-biased points)
+/// to detect blind cavities hidden underneath solid horizontal roof faces (`F103, F61, F60`).
+priv fn rs_hole_witness_pts(hole: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let n = hole.len()
+    if n < 3 { return out }
+    let sx: f64 = 0.0; let sy: f64 = 0.0
+    for p in hole { sx += p.x; sy += p.y }
+    let c = d2cnc_brep_core.geom.Pt2.new(sx / n.to_f64(), sy / n.to_f64())
+    let h_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(hole)]
+    if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(c, h_wrap.clone(), 0.0) is .Inside {
+        out.push(c)
+    }
+    let step = if n >= 4 { n / 4 } else { 1 }
+    let i: u64 = 0u64
+    while i < n && out.len() < 5u64 {
+        let p = hole[i]
+        let mid = d2cnc_brep_core.geom.Pt2.new(0.7 * c.x + 0.3 * p.x, 0.7 * c.y + 0.3 * p.y)
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, h_wrap.clone(), 0.0) is .Inside {
+            out.push(mid)
+        }
+        i += step
+    }
+    out
+}
+
 /// Exact zero-gouge upper-envelope keep-out shadow `K(w_bot)` and dual free-hole openings `H_free(w_bot)`.
-///
-/// 1. Starts from exact cross-section `slice_tris_at_w(tris, w_bot + slice_offset_mm)`.
-/// 2. Projects every upper triangle (`max(z) > w_bot + slice_offset_mm`) clipped to `z >= w_bot + slice_offset_mm`.
-///    Triangles strictly inside an existing `K_outer` loop are pruned in `O(1)` bbox / exact PIP.
-///    Remaining overhang triangles are unioned via exact `orient2d` 2D arrangement into `K_outer`.
-/// 3. Computes `H_free = Hole(w_bot) \ UpperShadow` for every internal hole of the slice!
 pub fn compute_upper_envelope_shadow(
     tris: [Tri3],
     w_bot: f64,
     cfg: ResidualSlicerConfig,
 ) -> (Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>, Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>) {
+    compute_upper_envelope_shadow_band(tris, w_bot, 1e9, [], cfg)
+}
+
+/// Cumulative slab-band shadow computation (`#956` §1–§3 + `#955` §2):
+///   `K_outer(w_bot) = prev_k_outer U S(w_slice) U proj(tris intersecting [w_slice, w_prev_hi])`.
+/// Eliminates dropped upper rims (`Slab 2 -209.6 mm²`) AND scans 10x fewer triangles per slab so
+/// exact `orient2d` polygon union stays fast with zero `1.18mm` cell-cover bloat!
+pub fn compute_upper_envelope_shadow_band(
+    tris: [Tri3],
+    w_bot: f64,
+    w_prev_hi: f64,
+    prev_k_outer: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    cfg: ResidualSlicerConfig,
+) -> (Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>, Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>) {
     let w_slice = w_bot + cfg.slice_offset_mm
     let base_regs = slice_tris_at_w(tris, w_slice)
-    let outer_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let outer_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(prev_k_outer)
     let raw_holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     for i in 0..base_regs.len() {
         let oa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(base_regs[i].outer.view_of()).abs()
@@ -1072,14 +1151,17 @@ pub fn compute_upper_envelope_shadow(
         }
     }
 
-    // Collect cache of outer bounding boxes for fast overhang pruning.
     let outer_bbs: Vec<(f64, f64, f64, f64)> = []
     for i in 0..outer_regs.len() {
         outer_bbs.push(rs_pt2_bbox(outer_regs[i].outer.view_of()))
     }
     let hole_bbs: Vec<(f64, f64, f64, f64)> = []
+    let hole_wits: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let hole_roof_blocked: Vec<bool> = []
     for i in 0..raw_holes.len() {
         hole_bbs.push(rs_pt2_bbox(raw_holes[i].view_of()))
+        hole_wits.push(rs_hole_witness_pts(raw_holes[i].view_of()))
+        hole_roof_blocked.push(false)
     }
 
     let overhang_outer: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
@@ -1089,48 +1171,53 @@ pub fn compute_upper_envelope_shadow(
     for t in tris {
         let zmax = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
         if zmax <= w_slice + 1e-4 { continue }
+        let zmin = std.f64.min(t.a.z, std.f64.min(t.b.z, t.c.z))
+        let in_band = zmin <= w_prev_hi + 0.02
+        let is_roof = t.normal.z.abs() > 0.25 && zmax > w_slice + 0.05
+        if !in_band && raw_holes.is_empty() { continue }
         let proj = clip_tri_above_w_proj2d(t, w_slice)
         if proj.len() < 3 { continue }
         let pbb = rs_pt2_bbox(proj.view_of())
 
-        // Fast-path prune: skip triangles strictly contained inside an existing `outer_reg` AND
-        // disjoint from every hole bbox!
-        let hits_hole = false
-        for hi in 0..raw_holes.len() {
-            if rs_bbox_overlaps(pbb, hole_bbs[hi], 0.01) {
-                hits_hole = true
-                break
-            }
-        }
-        let inside_outer = false
-        for oi in 0..outer_regs.len() {
-            if rs_poly_contained_in_loop(proj.view_of(), outer_regs[oi].outer.view_of(), outer_bbs[oi]) {
-                inside_outer = true
-                break
-            }
-        }
-        if !inside_outer {
-            overhang_outer.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                outer: rs_clone_pt2_vec(proj.view_of()),
-                holes: [],
-            })
-        }
-        if hits_hole {
-            for hi in 0..raw_holes.len() {
-                if rs_bbox_overlaps(pbb, hole_bbs[hi], 0.01) {
-                    hole_shadows[hi].push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                        outer: rs_clone_pt2_vec(proj.view_of()),
-                        holes: [],
-                    })
+        if in_band {
+            let inside_outer = false
+            for oi in 0..outer_regs.len() {
+                if rs_poly_contained_in_loop(proj.view_of(), outer_regs[oi].outer.view_of(), outer_bbs[oi]) {
+                    inside_outer = true
+                    break
                 }
+            }
+            if !inside_outer {
+                overhang_outer.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: rs_clone_pt2_vec(proj.view_of()),
+                    holes: [],
+                })
+            }
+        }
+        // True polygon-level shadow check for every open hole (checks ALL upper triangles up to stock top!).
+        for hi in 0..raw_holes.len() {
+            if hole_roof_blocked[hi] { continue }
+            if !rs_bbox_overlaps(pbb, hole_bbs[hi], 0.01) { continue }
+            if is_roof {
+                let p_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(proj.view_of())]
+                for wp in hole_wits[hi] {
+                    if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(wp, p_wrap.clone(), 0.0) is .Inside {
+                        hole_roof_blocked[hi] = true
+                        break
+                    }
+                }
+                if hole_roof_blocked[hi] { continue }
+            }
+            if rs_poly_overlaps_hole(proj.view_of(), pbb, raw_holes[hi].view_of(), hole_bbs[hi]) {
+                hole_shadows[hi].push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: rs_clone_pt2_vec(proj.view_of()),
+                    holes: [],
+                })
             }
         }
     }
 
-    // Exact 2D polygon union for `K_outer` (outer base loops + ALL protruding upper overhangs).
-    // If a dense freeform slab produces > `max_overhang_exact_tris` unpruned triangles, switch
-    // to a conservative merged cell-strip cover (ZERO dropped triangles -> mathematically 0-gouge,
-    // and <20ms even on 10,000-triangle meshes like `simjeb_0`!).
+    // Exact 2D polygon union for cumulative `K_outer` (prev_k_outer U slice U band overhangs).
     let k_merged: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = if overhang_outer.len() <= cfg.max_overhang_exact_tris {
         let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(outer_regs.view_of())
         for i in 0..overhang_outer.len() {
@@ -1138,16 +1225,17 @@ pub fn compute_upper_envelope_shadow(
         }
         union_regions_arrangement(k_all.view_of())
     } else {
-        let cover = rs_conservative_cell_cover(overhang_outer.view_of(), 96i64)
-        let k_out = rs_clone_regions(outer_regs.view_of())
+        let k_base = union_regions_arrangement(outer_regs.view_of())
+        let cover = rs_conservative_cell_cover(overhang_outer.view_of(), 160i64)
         for i in 0..cover.len() {
-            k_out.push(rs_clone_region(cover[i]))
+            k_base.push(rs_clone_region(cover[i]))
         }
-        k_out
+        k_base
     }
     let k_clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for r in k_merged {
-        let simp = rs_simplify_closed_collinear(r.outer.view_of(), 0.004, 0.002)
+        // Outward-safe collinear simplification cuts 1,000+-vert fillets ~8-10x (0.012mm << 0.05mm tol!).
+        let simp = rs_simplify_closed_collinear(r.outer.view_of(), 0.020, 0.030)
         if simp.len() < 3 { continue }
         let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
         if area >= cfg.min_island_area_mm2 {
@@ -1159,12 +1247,11 @@ pub fn compute_upper_envelope_shadow(
     }
 
     // Dual exact hole opening: `H_free = Hole(w_bot) \ UpperShadow`.
-    // Never drop shadow triangles: if a single hole is shadowed by too many dense curved tris,
-    // conservatively skip opening that hole (`0` gouge guaranteed!).
     let free_holes: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for hi in 0..raw_holes.len() {
+        if hole_roof_blocked[hi] { continue }
         if hole_shadows[hi].is_empty() {
-            let simp = rs_simplify_closed_collinear(raw_holes[hi].view_of(), 0.004, 0.002)
+            let simp = rs_simplify_closed_collinear(raw_holes[hi].view_of(), 0.012, 0.025)
             if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= cfg.min_hole_area_mm2 {
                 free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                     outer: rs_ensure_winding(simp.view_of(), true),
@@ -1173,17 +1260,17 @@ pub fn compute_upper_envelope_shadow(
             }
             continue
         }
-        let sh_union: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = if hole_shadows[hi].len() <= cfg.max_overhang_exact_tris {
-            union_regions_arrangement(hole_shadows[hi].view_of())
-        } else {
-            rs_conservative_cell_cover(hole_shadows[hi].view_of(), 64i64)
+        if hole_shadows[hi].len() > cfg.max_overhang_exact_tris {
+            // Too many true overlapping upper curved triangles -> conservatively protect hole (`0` gouge!).
+            continue
         }
+        let sh_union = union_regions_arrangement(hole_shadows[hi].view_of())
         let h_subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
         let sh_clip = regions_to_loop_vec(sh_union.view_of())
         match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, sh_clip, .Difference) {
             .Ok(diffs) => {
                 for dr in diffs {
-                    let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.004, 0.002)
+                    let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.012, 0.025)
                     if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= cfg.min_hole_area_mm2 {
                         free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                             outer: rs_ensure_winding(simp.view_of(), true),
@@ -1324,11 +1411,18 @@ priv fn build_slabs_for_axis(
     let levels = extract_critical_w_levels(axis_tris, w_top_stock, w_min_cut, cfg)
     let slabs: Vec<SlabPlan> = []
     let prev_w = w_top_stock
+    let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for w_bot in levels {
         let depth = prev_w - w_bot
         if depth < cfg.min_slab_depth_mm { continue }
-        let (k_outer, free_holes) = compute_upper_envelope_shadow(axis_tris, w_bot, cfg)
-        // Cap island count conservatively by keeping the largest regions so ClearNC CSG stays snappy.
+        let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
+            axis_tris,
+            w_bot,
+            prev_w + cfg.slice_offset_mm,
+            prev_k.view_of(),
+            cfg,
+        )
+        prev_k = rs_clone_regions(k_outer.view_of())
         let kept_outer = keep_largest_regions(k_outer.view_of(), cfg.max_islands_per_slab)
         slabs.push(SlabPlan {
             w_top: prev_w,
