@@ -381,6 +381,19 @@ pub fn select_ball_tool_dia(min_concave_r_mm: f64, min_dia: f64, max_dia: f64) -
     clamp_f(min_dia, 0.5, max_dia)
 }
 
+/// Selects a standard ball-nose tool diameter fitting both local curvature (`2 * min_concave_r_mm`)
+/// and the narrowest patch span (`min_span_mm`) so planar bevels, V-grooves, and micro-features
+/// never receive an oversized cutter (e.g. D8mm on a 1.5mm tooth flank).
+pub fn select_ball_tool_dia_for_span(
+    min_concave_r_mm: f64,
+    min_span_mm: f64,
+    min_dia: f64,
+    max_dia: f64,
+) -> f64 {
+    let r_eff = min_f(max_f(min_concave_r_mm, 0.25), max_f(min_span_mm * 0.50, 0.25))
+    select_ball_tool_dia(r_eff, min_dia, max_dia)
+}
+
 /// Constructs a ClearNC `CNC-5X03`-safe ball-nose tool sized for `cut_depth_mm`.
 pub fn build_ball_tool_for_patch(dia_mm: f64, cut_depth_mm: f64) -> ResidualBallTool {
     let d = clamp_f(dia_mm, 0.5, 16.0)
@@ -1009,7 +1022,8 @@ pub fn build_surface_patch_for_face(
     if span_u < cfg.min_patch_span_mm || span_v < cfg.min_patch_span_mm {
         return .None
     }
-    let step_mm = adaptive_patch_grid_step(face.min_concave_r_mm, cfg.chord_tol_mm)
+    let eff_r = min_f(face.min_concave_r_mm, max_f(min_f(span_u, span_v) * 0.50, 0.25))
+    let step_mm = adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
     let min_g = cfg.min_grid_dim.to_f64()
     let max_g = cfg.max_grid_dim.to_f64()
     let allow_trim = true
@@ -1214,7 +1228,7 @@ pub fn build_surface_patch_for_face(
         return .None
     }
     let reach_need = max_f(z_top - z_bot, 1.0)
-    let scallop = clamp_f(cfg.chord_tol_mm * 6.0, 0.05, 0.15)
+    let scallop = clamp_f(min_f(cfg.chord_tol_mm * 6.0, tool_dia_mm * 0.05), 0.025, 0.15)
     .Some(ResidualSurfacePatch {
         face_ids: [face.face_id],
         axis_label: axis.label.clone(),
@@ -1439,7 +1453,9 @@ pub fn plan_residual_surface_finish(
             pts_cnc: grp_pts[gi].clone(),
             norms_cnc: grp_norms[gi].clone(),
         }
-        let dia = select_ball_tool_dia(f_merged.min_concave_r_mm, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
+        let bb_g = grp_bb[gi]
+        let min_span_g = min_f(bb_g[1] - bb_g[0], bb_g[3] - bb_g[2])
+        let dia = select_ball_tool_dia_for_span(f_merged.min_concave_r_mm, min_span_g, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
         match build_surface_patch_for_face(f_merged, ax_eff, tri_idx, "", dia, cfg) {
             .Some(patch) => {
                 // Intern tool only AFTER the patch passes occlusion & vise checks so rejected
@@ -1861,4 +1877,32 @@ test "residual_surface trims partially occluded patch and avoids leaking unused 
     let plan_rej = plan_residual_surface_finish([face], tris_full_occ.view_of(), 0.0, cfg)
     assert plan_rej.patches.is_empty()
     assert plan_rej.tools.is_empty()
+}
+
+test "residual_surface caps ball tool diameter by narrow patch span for planar bevels" {
+    // Wide open planar bevel (12mm x 12mm, min_concave_r=100) keeps D8.0mm ball cutter.
+    assert (select_ball_tool_dia_for_span(100.0, 12.0, 0.5, 8.0) - 8.0).abs() < 1e-6
+    // 2.0mm-wide Hirth tooth flank / groove drops from D8.0mm -> D1.5mm!
+    assert (select_ball_tool_dia_for_span(100.0, 2.0, 0.5, 8.0) - 1.5).abs() < 1e-6
+    // 1.0mm-wide narrow bevel drops to D0.8mm; 0.5mm micro-chamfer drops to D0.5mm.
+    assert (select_ball_tool_dia_for_span(100.0, 1.0, 0.5, 8.0) - 0.8).abs() < 1e-6
+    assert (select_ball_tool_dia_for_span(100.0, 0.5, 0.5, 8.0) - 0.5).abs() < 1e-6
+    // End-to-end plan on a narrow 1.8mm x 6.0mm planar 45deg bevel emits D1.5mm (not D8.0mm)!
+    let s = 1.2727922061357855
+    let bevel = UncutFacePacket {
+        face_id: 91u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 100.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [6.0, 0.0, 0.0], [6.0, s, -s], [0.0, s, -s]],
+        norms_cnc: [[0.0, 0.7071, 0.7071], [0.0, 0.7071, 0.7071], [0.0, 0.7071, 0.7071], [0.0, 0.7071, 0.7071]],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 6.0, by: 0.0, bz: 0.0, cx: 6.0, cy: s, cz: -s, face_id: 91u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 6.0, by: s, bz: -s, cx: 0.0, cy: s, cz: -s, face_id: 91u32 },
+    ]
+    let cfg = ResidualSurfaceConfig {}
+    let plan = plan_residual_surface_finish([bevel], tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    assert plan.patches[0u64].tool_dia_mm <= 1.5 + 1e-6
 }
