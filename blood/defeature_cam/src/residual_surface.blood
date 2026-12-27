@@ -1012,49 +1012,102 @@ pub fn build_surface_patch_for_face(
     let step_mm = adaptive_patch_grid_step(face.min_concave_r_mm, cfg.chord_tol_mm)
     let min_g = cfg.min_grid_dim.to_f64()
     let max_g = cfg.max_grid_dim.to_f64()
-    let nu = clamp_f((span_u / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
-    let nv = clamp_f((span_v / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
-    let du = span_u / (nu - 1u64).to_f64()
-    let dv = span_v / (nv - 1u64).to_f64()
-
-    let rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    let allow_trim = true
+    let cur_u_lo = u_lo
+    let cur_u_hi = u_hi
+    let cur_v_lo = v_lo
+    let cur_v_hi = v_hi
+    let nu = 0u64
+    let nv = 0u64
+    let du = 0.0
+    let dv = 0.0
+    let rows: Vec<Vec<[f64; 3]>> = []
     let occluded_cells = 0u32
     let total_cells = 0u32
     let w_patch_min = std.f64.INFINITY
     let w_patch_max = std.f64.NEG_INFINITY
 
-    for i in 0..nu {
-        let gu = u_lo + i.to_f64() * du
-        let row: Vec<[f64; 3]> = Vec.with_capacity(nv)
-        for j in 0..nv {
-            let gv = v_lo + j.to_f64() * dv
-            let w_tgt = idw_target_w(gu, gv, fpts_uvw.view_of())
-            // Check true overhang occlusion against the face's own ceiling `w_hi` so a
-            // steep `45deg` chamfer or curved ramp NEVER falsely self-occludes between corner pts.
-            let (w_safe, occ) = match ray_max_w_indexed(gu, gv, tri_idx) {
-                .Some(w_ray) => {
-                    let is_occ = w_ray > w_hi + cfg.occlusion_tol_mm
-                    // When hitting the face itself (not occluded by a higher overhang), trust
-                    // the exact ray-hit elevation directly instead of sparse-corner IDW!
-                    let ws = if !is_occ { w_ray + cfg.safe_pad_mm } else { max_f(w_tgt, w_ray) + cfg.safe_pad_mm }
-                    (ws, is_occ)
-                }
-                .None => (w_tgt + cfg.safe_pad_mm, false),
-            }
-            total_cells += 1u32
-            if occ { occluded_cells += 1u32 }
-            if w_safe < w_patch_min { w_patch_min = w_safe }
-            if w_safe > w_patch_max { w_patch_max = w_safe }
-            // Coordinates are in work-plane local `(u, v, w)` relative to `(0, 0, 0)` origin!
-            row.push([gu, gv, w_safe])
+    for _attempt in 0..2u64 {
+        let su = cur_u_hi - cur_u_lo
+        let sv = cur_v_hi - cur_v_lo
+        if su < cfg.min_patch_span_mm || sv < cfg.min_patch_span_mm {
+            return .None
         }
-        rows.push(row)
-    }
+        nu = clamp_f((su / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+        nv = clamp_f((sv / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+        du = su / (nu - 1u64).to_f64()
+        dv = sv / (nv - 1u64).to_f64()
 
-    if total_cells == 0u32 { return .None }
-    if occluded_cells.to_f64() / total_cells.to_f64() > cfg.max_occluded_ratio {
+        rows = Vec.with_capacity(nu)
+        occluded_cells = 0u32
+        total_cells = 0u32
+        w_patch_min = std.f64.INFINITY
+        w_patch_max = std.f64.NEG_INFINITY
+        let vis_u0 = std.f64.INFINITY; let vis_u1 = std.f64.NEG_INFINITY
+        let vis_v0 = std.f64.INFINITY; let vis_v1 = std.f64.NEG_INFINITY
+        let vis_cells = 0u32
+
+        for i in 0..nu {
+            let gu = cur_u_lo + i.to_f64() * du
+            let row: Vec<[f64; 3]> = Vec.with_capacity(nv)
+            for j in 0..nv {
+                let gv = cur_v_lo + j.to_f64() * dv
+                let w_tgt = idw_target_w(gu, gv, fpts_uvw.view_of())
+                // Check true overhang occlusion against the face's own ceiling `w_hi` so a
+                // steep `45deg` chamfer or curved ramp NEVER falsely self-occludes between corner pts.
+                let (w_safe, occ) = match ray_max_w_indexed(gu, gv, tri_idx) {
+                    .Some(w_ray) => {
+                        let is_occ = w_ray > w_hi + cfg.occlusion_tol_mm
+                        // When hitting the face itself (not occluded by a higher overhang), trust
+                        // the exact ray-hit elevation directly instead of sparse-corner IDW!
+                        let ws = if !is_occ { w_ray + cfg.safe_pad_mm } else { max_f(w_tgt, w_ray) + cfg.safe_pad_mm }
+                        (ws, is_occ)
+                    }
+                    .None => (w_tgt + cfg.safe_pad_mm, false),
+                }
+                total_cells += 1u32
+                if occ {
+                    occluded_cells += 1u32
+                } else {
+                    vis_cells += 1u32
+                    if gu < vis_u0 { vis_u0 = gu }
+                    if gu > vis_u1 { vis_u1 = gu }
+                    if gv < vis_v0 { vis_v0 = gv }
+                    if gv > vis_v1 { vis_v1 = gv }
+                }
+                if w_safe < w_patch_min { w_patch_min = w_safe }
+                if w_safe > w_patch_max { w_patch_max = w_safe }
+                // Coordinates are in work-plane local `(u, v, w)` relative to `(0, 0, 0)` origin!
+                row.push([gu, gv, w_safe])
+            }
+            rows.push(row)
+        }
+
+        if total_cells == 0u32 { return .None }
+        if occluded_cells.to_f64() / total_cells.to_f64() <= cfg.max_occluded_ratio {
+            break
+        }
+        // Partial-occlusion salvage: if enough unoccluded nodes survive inside a strictly smaller
+        // UV sub-box, retry once over that accessible sub-region instead of discarding the whole patch.
+        if allow_trim && vis_cells >= 4u32 && vis_u0.is_finite() && vis_v0.is_finite() {
+            let tsu = vis_u1 - vis_u0
+            let tsv = vis_v1 - vis_v0
+            let shrank = tsu < su - 1e-4 || tsv < sv - 1e-4
+            if shrank && tsu >= cfg.min_patch_span_mm && tsv >= cfg.min_patch_span_mm {
+                cur_u_lo = vis_u0
+                cur_u_hi = vis_u1
+                cur_v_lo = vis_v0
+                cur_v_hi = vis_v1
+                allow_trim = false
+                continue
+            }
+        }
         return .None
     }
+    u_lo = cur_u_lo
+    u_hi = cur_u_hi
+    v_lo = cur_v_lo
+    v_hi = cur_v_hi
 
     // Exact vertex-, face-sample-, edge-crossing-, & cell-center-above-chord safety lift pass:
     // Ensures target triangle vertices, the face's own exact B-Rep samples (`fpts_uvw`), edge
@@ -1387,9 +1440,10 @@ pub fn plan_residual_surface_finish(
             norms_cnc: grp_norms[gi].clone(),
         }
         let dia = select_ball_tool_dia(f_merged.min_concave_r_mm, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
-        let tname = intern_ball_tool(mut tools, dia, 10.0)
-        match build_surface_patch_for_face(f_merged, ax_eff, tri_idx, tname, dia, cfg) {
+        match build_surface_patch_for_face(f_merged, ax_eff, tri_idx, "", dia, cfg) {
             .Some(patch) => {
+                // Intern tool only AFTER the patch passes occlusion & vise checks so rejected
+                // candidates never leak dead `bm_sf_*` tool declarations.
                 let exact_name = intern_ball_tool(mut tools, dia, patch.reach_needed_mm)
                 let p_mut = patch
                 p_mut.tool_name = exact_name
@@ -1768,4 +1822,43 @@ test "residual_surface lifts interior triangle ridge crossing grid cell with zer
         }
     }
     assert rows[0u64][0u64][2] <= -1.98
+}
+
+test "residual_surface trims partially occluded patch and avoids leaking unused tools" {
+    // 1. Partially occluded face: x in [0, 10], y in [0, 4], z = -2.0.
+    // Overhanging roof covers x in [0, 6.2] at z = +2.0 (~62% occluded > 50% cap!).
+    // Trimming to the unoccluded sub-box x in [6.2..10, y in [0..4]] recovers a 0-gouge patch!
+    let face = UncutFacePacket {
+        face_id: 88u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 50.0,
+        pts_cnc: [[0.0, 0.0, -2.0], [10.0, 0.0, -2.0], [10.0, 4.0, -2.0], [0.0, 4.0, -2.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let tris_part_occ: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 2.0, bx: 6.2, by: 0.0, bz: 2.0, cx: 6.2, cy: 4.0, cz: 2.0, face_id: 89u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 2.0, bx: 6.2, by: 4.0, bz: 2.0, cx: 0.0, cy: 4.0, cz: 2.0, face_id: 89u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: -2.0, bx: 10.0, by: 0.0, bz: -2.0, cx: 10.0, cy: 4.0, cz: -2.0, face_id: 88u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: -2.0, bx: 10.0, by: 4.0, bz: -2.0, cx: 0.0, cy: 4.0, cz: -2.0, face_id: 88u32 },
+    ]
+    let cfg = ResidualSurfaceConfig {}
+    let plan_ok = plan_residual_surface_finish([face.clone()], tris_part_occ.view_of(), 0.0, cfg)
+    assert plan_ok.patches.len() == 1u64
+    let p = plan_ok.patches[0u64]
+    // Trimmed patch must start strictly past the overhang edge (x >= 6.2) with zero gouge!
+    assert p.rows[0u64][0u64][0] >= 6.2
+    for row in p.rows {
+        for pt in row {
+            assert pt[2] >= -2.0 + cfg.safe_pad_mm - 1e-4
+        }
+    }
+    // 2. Fully occluded face: must emit 0 patches AND 0 leaked ball tools!
+    let tris_full_occ: Vec<TriCnc> = [
+        TriCnc { ax: -1.0, ay: -1.0, az: 2.0, bx: 11.0, by: -1.0, bz: 2.0, cx: 11.0, cy: 5.0, cz: 2.0, face_id: 90u32 },
+        TriCnc { ax: -1.0, ay: -1.0, az: 2.0, bx: 11.0, by: 5.0, bz: 2.0, cx: -1.0, cy: 5.0, cz: 2.0, face_id: 90u32 },
+    ]
+    let plan_rej = plan_residual_surface_finish([face], tris_full_occ.view_of(), 0.0, cfg)
+    assert plan_rej.patches.is_empty()
+    assert plan_rej.tools.is_empty()
 }
