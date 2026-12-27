@@ -117,7 +117,7 @@ pub struct ResidualSurfaceConfig {
     /// Include dominant non-orthogonal tilted axes clustered from remaining uncut normals.
     pub enable_tilted_axes: bool = true
     /// Maximum number of extra tilted clusters added beyond the 6 orthogonal axes.
-    pub max_tilted_axes: u32 = 6u32
+    pub max_tilted_axes: u32 = 10u32
     /// Maximum total surface patches emitted per plan (`64` balances 5-axis coverage vs 120s CSG audit budget).
     pub max_patches: u32 = 64u32
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
@@ -645,6 +645,7 @@ pub fn build_candidate_axes(
     }
     let cand_n: Vec<d2cnc_brep_core.geom.Vec3> = []
     let cand_cnt: Vec<u32> = []
+    let cand_is_bevel: Vec<bool> = []
     for f in faces {
         if !f.is_curved_or_tilted || f.norms_cnc.is_empty() { continue }
         let mn = mean_unit_normal(f.norms_cnc.view_of())
@@ -653,7 +654,11 @@ pub fn build_candidate_axes(
             let d = mn.dot(ax.w)
             if d > best_orth { best_orth = d }
         }
-        if best_orth >= 0.75 { continue }
+        // Catch 28..63deg bevels/chamfers (including diagonal 45deg corner bevels with dot=0.707)
+        // as well as steeper oblique planes.
+        if best_orth >= 0.88 { continue }
+        let az = mn.z.abs()
+        let is_bevel = az >= 0.45 && az <= 0.88
         let merged = false
         for ci in 0..cand_n.len() {
             if cand_n[ci].dot(mn) >= 0.90 {
@@ -663,6 +668,7 @@ pub fn build_candidate_axes(
                 if nl > 1e-8 {
                     cand_n[ci] = nv.scale(1.0 / nl)
                     cand_cnt[ci] += 1u32
+                    if is_bevel { cand_is_bevel[ci] = true }
                 }
                 merged = true
                 break
@@ -671,34 +677,42 @@ pub fn build_candidate_axes(
         if !merged {
             cand_n.push(mn)
             cand_cnt.push(1u32)
+            cand_is_bevel.push(is_bevel)
         }
     }
     let added = 0u32
     let used: Vec<bool> = Vec.with_capacity(cand_n.len())
     for _ in 0..cand_n.len() { used.push(false) }
-    while added < max_extra {
-        let best_i = 0u64
-        let best_c = 1u32 // require >= 2 faces sharing a tilted cluster
-        let found = false
-        for ci in 0..cand_n.len() {
-            if !used[ci] && cand_cnt[ci] > best_c {
-                best_c = cand_cnt[ci]
-                best_i = ci
-                found = true
+    // Pass 1: prioritize multi-face tilted clusters (`cnt >= 2`).
+    // Pass 2: allow single-face bevels/chamfers (`0.45 <= |nz| <= 0.88`) so unique 45deg corner
+    // bevels project dead-on onto their own normal plane instead of hitting a 90deg knee step.
+    for min_c in [1u32, 0u32] {
+        while added < max_extra {
+            let best_i = 0u64
+            let best_c = min_c
+            let found = false
+            for ci in 0..cand_n.len() {
+                if used[ci] { continue }
+                if min_c == 0u32 && !cand_is_bevel[ci] { continue }
+                if cand_cnt[ci] > best_c {
+                    best_c = cand_cnt[ci]
+                    best_i = ci
+                    found = true
+                }
             }
+            if !found { break }
+            used[best_i] = true
+            let n_best = cand_n[best_i]
+            let is_op2 = n_best.z < -0.15
+            let n_emit = if is_op2 {
+                // `flip_front_to_back` (180deg about X): `(nx, ny, nz) -> (nx, -ny, -nz)`.
+                d2cnc_brep_core.geom.Vec3.new(n_best.x, -n_best.y, -n_best.z)
+            } else {
+                n_best
+            }
+            axes.push(axis_spec_from_normal("T_${added + 1}", n_emit, is_op2))
+            added += 1u32
         }
-        if !found { break }
-        used[best_i] = true
-        let n_best = cand_n[best_i]
-        let is_op2 = n_best.z < -0.15
-        let n_emit = if is_op2 {
-            // `flip_front_to_back` (180deg about X): `(nx, ny, nz) -> (nx, -ny, -nz)`.
-            d2cnc_brep_core.geom.Vec3.new(n_best.x, -n_best.y, -n_best.z)
-        } else {
-            n_best
-        }
-        axes.push(axis_spec_from_normal("T_${added + 1}", n_emit, is_op2))
-        added += 1u32
     }
     axes
 }
@@ -1801,11 +1815,17 @@ test "residual_surface captures narrow 0.5mm 45deg chamfer with zero gouge and <
     assert plan.total_covered_faces == 1u32
     let p = plan.patches[0u64]
     assert p.occluded_cells == 0u32
-    // Verify EVERY node sits strictly >= true plane (-y) AND within < 0.050mm leftover!
+    // Unique 45deg bevel now projects dead-on onto its own tilted 45deg plane (w = (y+z)/sqrt(2) == 0)!
+    assert (p.tilt_a_deg - 45.0).abs() < 0.2
+    let (bu, bv, bw) = trunnion_ac_basis(p.tilt_a_deg, p.rotate_c_deg)
+    let inv_sqrt2 = 0.7071067811865475
     for row in p.rows {
         for pt in row {
-            let z_true = -pt[1]
-            let err = pt[2] - z_true
+            let wx = pt[0] * bu.x + pt[1] * bv.x + pt[2] * bw.x
+            let wy = pt[0] * bu.y + pt[1] * bv.y + pt[2] * bw.y
+            let wz = pt[0] * bu.z + pt[1] * bv.z + pt[2] * bw.z
+            let err = (wy + wz) * inv_sqrt2
+            assert wx >= -0.01 && wx <= 10.01
             assert err >= 0.005
             assert err < 0.050
         }
@@ -1938,4 +1958,22 @@ test "residual_surface prioritizes multi-face clusters via ROI score and allows 
     assert s_multi > s_sliver
     // Real large 400mm2 face still beats a tiny 1-face 1mm2 micro-sliver.
     assert cluster_roi_score(1u64, 400.0) > cluster_roi_score(1u64, 1.0)
+}
+
+test "residual_surface assigns single unique 45deg corner bevel to its own tilted plane" {
+    let bevel = UncutFacePacket {
+        face_id: 119u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 100.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [1.0, 0.0, -0.707], [0.0, 1.0, -0.707]],
+        norms_cnc: [[-0.5, -0.5, -0.70710678], [-0.5, -0.5, -0.70710678], [-0.5, -0.5, -0.70710678]],
+    }
+    let axes = build_candidate_axes([bevel.clone()], true, 10u32)
+    assert axes.len() == 7u64
+    let ax = axes[6u64]
+    assert ax.is_op2 == true
+    assert (ax.tilt_a_deg - 45.0).abs() < 0.2
+    let assign = assign_faces_to_axes([bevel], axes.view_of(), 0.35)
+    assert assign[0u64] == 6
 }
