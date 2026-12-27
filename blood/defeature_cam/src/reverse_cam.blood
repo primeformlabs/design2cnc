@@ -1516,6 +1516,79 @@ priv fn scale_contour_segs_v(
     out
 }
 
+priv fn mirror_contour_segs_y_any_rc(
+    src: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+) -> Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> {
+    if src.is_empty() { return [] }
+    if src.len() == 1u64 {
+        match src[0u64] {
+            .FullCircle { cx, cy, dia_mm } => { return [.FullCircle { cx, cy: -cy, dia_mm }] }
+            .Slot { x1, y1, x2, y2, width_mm } => { return [.Slot { x1, y1: -y1, x2, y2: -y2, width_mm }] }
+            _ => { return clone_contour_segs_rc(src) }
+        }
+    }
+    let pts: Vec<(f64, f64)> = []
+    for s in src {
+        match s {
+            .Start { x, y } => pts.push((x, -y)),
+            .Line { x, y } => pts.push((x, -y)),
+            .Arc { x, y, radius_mm: _, cw: _ } => pts.push((x, -y)),
+            _ => { return clone_contour_segs_rc(src) }
+        }
+    }
+    let n = src.len()
+    let last_p = pts[n - 1u64]
+    let out: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [.Start { x: last_p.0, y: last_p.1 }]
+    let k = n - 1u64
+    while k > 0u64 {
+        let prev_p = pts[k - 1u64]
+        match src[k] {
+            .Line { x: _, y: _ } => out.push(.Line { x: prev_p.0, y: prev_p.1 }),
+            .Arc { x: _, y: _, radius_mm, cw } => out.push(.Arc { x: prev_p.0, y: prev_p.1, radius_mm, cw }),
+            _ => {}
+        }
+        k -= 1u64
+    }
+    out
+}
+
+priv fn contour_segs_strictly_one_side_y(
+    src: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+    margin: f64,
+) -> bool {
+    let y_lo = std.f64.INFINITY
+    let y_hi = -std.f64.INFINITY
+    for s in src {
+        match s {
+            .Start { x: _, y } => {
+                if y < y_lo { y_lo = y }
+                if y > y_hi { y_hi = y }
+            }
+            .Line { x: _, y } => {
+                if y < y_lo { y_lo = y }
+                if y > y_hi { y_hi = y }
+            }
+            .Arc { x: _, y, radius_mm: _, cw: _ } => {
+                if y < y_lo { y_lo = y }
+                if y > y_hi { y_hi = y }
+            }
+            .FullCircle { cx: _, cy, dia_mm } => {
+                let r = 0.5 * dia_mm
+                if cy - r < y_lo { y_lo = cy - r }
+                if cy + r > y_hi { y_hi = cy + r }
+            }
+            .Slot { x1: _, y1, x2: _, y2, width_mm } => {
+                let r = 0.5 * width_mm
+                let lo = std.f64.min(y1, y2) - r
+                let hi = std.f64.max(y1, y2) + r
+                if lo < y_lo { y_lo = lo }
+                if hi > y_hi { y_hi = hi }
+            }
+        }
+    }
+    y_lo.is_finite() && y_hi.is_finite() && (y_lo > margin || y_hi < -margin)
+}
+
 priv fn translate_contour_segs(
     src: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
     dx: f64,
@@ -3227,11 +3300,18 @@ pub fn synthesize_reverse_cam(
                 })
                 continue
             }
+            let is_ax = ad.z.abs() >= 0.90
             let max_drill_d = std.f64.min(part_len + 5.0, 12.0 * d_hole)
-            let depth = clamp_f(g.depth_mm, 2.0, std.f64.max(max_drill_d, 2.0))
+            let eff_hole_d = if flavor == "mill_3axis" && !is_cyl && g.is_through && is_ax
+                && g.depth_mm <= 0.35 * part_len && g.z_end_mm >= part_len - 1.0
+            {
+                std.f64.max(g.depth_mm, part_len)
+            } else {
+                g.depth_mm
+            }
+            let depth = clamp_f(eff_hole_d, 2.0, std.f64.max(max_drill_d, 2.0))
             // Ensure outward access normal points roughly toward spindle/outside (positive radial or +Z).
             let r_ent = std.f64.hypot(ent.x, ent.y)
-            let is_ax = ad.z.abs() >= 0.90
             let tilt_deg = if is_ax {
                 0.0
             } else {
@@ -3414,8 +3494,10 @@ pub fn synthesize_reverse_cam(
                     && (sup.tilt_deg - sub.tilt_deg).abs() <= 1.0
                     && (sup.z_start_mach - sub.z_start_mach).abs() <= 1.0
                     && (sup.z_end_mach - sub.z_end_mach).abs() <= 1.0
-                    && std.f64.hypot(sup.entry_mach.x - sub.entry_mach.x, sup.entry_mach.y - sub.entry_mach.y) <= 0.25
-                    && (!sub.is_axial || (sup.radial_pos_mm - sub.radial_pos_mm).abs() <= 0.25)
+                    && (std.f64.hypot(sup.entry_mach.x - sub.entry_mach.x, sup.entry_mach.y - sub.entry_mach.y) <= 0.25
+                        || (!is_cyl && sup.repeat_count == 2u32 && sup.is_axial
+                            && std.f64.hypot((sup.entry_mach.x - box_cx_off) + (sub.entry_mach.x - box_cx_off), (sup.entry_mach.y - box_cy_off) + (sub.entry_mach.y - box_cy_off)) <= 0.25))
+                    && (!sub.is_axial || !is_cyl || (sup.radial_pos_mm - sub.radial_pos_mm).abs() <= 0.25)
                 if exact_dup {
                     is_covered = true
                     break
@@ -4656,6 +4738,8 @@ pub fn synthesize_reverse_cam(
         let c_open_back_loc = c.open_back
         let c_pat_kind_loc = c.pattern_kind.clone()
         let c_pat_len_loc = c.pattern_motif_angles_deg.len()
+        let c_rep_loc = c.repeat_count
+        let c_ad_z_abs_loc = c.approach_dir_mach.z.abs()
         let c_has_mirror_vec = !c.pattern_motif_mirror.is_empty()
         let c_uv_valid_loc = c.uv_origin_valid
         let c_uv_dx_loc = if !is_cyl && c.uv_origin_valid && c.approach_dir_mach.z.abs() >= 0.90 {
@@ -4821,6 +4905,16 @@ pub fn synthesize_reverse_cam(
                 emit_segs = translate_contour_segs(emit_segs.view_of(), c_uv_dx_loc, c_uv_dy_loc)
             }
             contour_decls.push(render_contour_from_segs_mode(c_name.clone(), emit_segs.view_of(), flavor == "mill_turn" && is_cyl))
+            // Bilateral mirror twin for `mill_5axis` `repeat_count == 2` axial slots positioned strictly
+            // on one side of Y=0 (e.g. `cnc_nema_17_bracket` Op 2 flipped base mounting slots!).
+            if !is_cyl && flavor == "mill_5axis" && c_rep_loc == 2u32 && c_pat_kind_loc.is_empty()
+                && c_ad_z_abs_loc >= 0.90 && contour_segs_strictly_one_side_y(emit_segs.view_of(), 1.0)
+            {
+                let m5_name = "${c_name}_op2m"
+                let m5_segs = mirror_contour_segs_y_any_rc(emit_segs.view_of())
+                contour_decls.push(render_contour_from_segs(m5_name.clone(), m5_segs.view_of()))
+                cavities[ci].mirror_contour_name = m5_name
+            }
             // Bilateral mirror pairing for asymmetric rotational motifs (prefer B-Rep `pattern_motif_mirror`,
             // falling back to polygon `v`-centroid skewness for 2-member pairs; ignore circles).
             let need_mirror_sib = !has_arc_e
@@ -9085,6 +9179,31 @@ pub fn synthesize_reverse_cam(
                     src.push("  }\n")
                 }
             }
+            // Concave outer-silhouette finish pass when tiered D16 roughing cannot enter narrow outer slots
+            // (e.g. `so100_motor1_holder` 16mm U-channel notch).
+            if !outer_sil_contour_name.is_empty() && sil_matches_part_5 && !outer_sil_tool_name.is_empty()
+                && outer_sil_tool_dia <= 8.0 && outer_sil_depth > 1.0
+            {
+                let fin_d_5 = clamp_f(outer_sil_depth, 1.5, std.f64.max(vise_z.abs() - 1.0, 1.5))
+                let fin_zb_5 = std.f64.max(vise_z + 1.0, top_datum_z_5 - fin_d_5)
+                let fin_span_5 = top_datum_z_5 - fin_zb_5
+                if fin_span_5 >= 1.0 {
+                    let (pf_rpm_5, pf_feed_5) = calc_mill_rpm_feed(mat, outer_sil_tool_dia, 4u32, false)
+                    let pf_sd_5 = clamp_f(std.f64.min(outer_sil_tool_dia * 0.65, fin_span_5), 0.5, fin_span_5)
+                    src.push("\n  step \"Outer Silhouette Concave Finish (D${fmt_num(outer_sil_tool_dia)}mm)\" {\n")
+                    src.push("    profile_outside {\n")
+                    src.push("      tool:      ${outer_sil_tool_name}\n")
+                    src.push("      contour:   ${outer_sil_contour_name}\n")
+                    src.push("      z_top:     ${fmt_2(top_datum_z_5)}mm\n")
+                    src.push("      z_bottom:  ${fmt_2(fin_zb_5)}mm\n")
+                    src.push("      step_down: ${fmt_2(pf_sd_5)}mm\n")
+                    src.push("      speed:     ${fmt_int(pf_rpm_5)} rpm\n")
+                    src.push("      feed:      ${fmt_int(pf_feed_5)} mm/min\n")
+                    src.push("      coolant:   flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                }
+            }
         } else if !outer_sil_contour_name.is_empty() && !outer_sil_tool_name.is_empty() && outer_sil_depth > 1.0 {
             let prof_d_5 = clamp_f(outer_sil_depth, 1.5, std.f64.max(vise_z.abs() - 0.5, 1.5))
             let (p_rpm_5, p_feed_5) = calc_mill_rpm_feed(mat, outer_sil_tool_dia, 4u32, false)
@@ -9615,22 +9734,66 @@ pub fn synthesize_reverse_cam(
             src.push("    clearance_z:          3mm\n")
             src.push("    clearance_sphere_rad: ${fmt_int(clear_sphere)}mm\n")
             src.push("  }\n")
+            // `flip_front_to_back` (180° about X) moves the Op 1 dovetail grip stub to the TOP
+            // (`Op2 Z in [0, -dovetail_h_5]`). Face it off first so underside pockets enter real metal!
+            let op2_stub_cleared = dovetail_h_5 <= 0.5
+            if dovetail_h_5 > 0.5 && ax_allow > 0.1 && !datum_tool_5.is_empty() {
+                let dt_reach_2 = 0.0
+                for t in tools {
+                    if t.dsl_name == datum_tool_5 {
+                        dt_reach_2 = std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5
+                        break
+                    }
+                }
+                if dt_reach_2 >= dovetail_h_5 {
+                    let (fr2, ff2) = calc_mill_rpm_feed(mat, datum_dia_5, 4u32, false)
+                    let fsd2 = clamp_f(std.f64.min(datum_dia_5 * 0.45, dovetail_h_5), 0.5, dovetail_h_5)
+                    src.push("\n  step \"Op 2 Face Off Dovetail Stub (Z=0..-${fmt_2(dovetail_h_5)}mm)\" {\n")
+                    src.push("    pocket {\n")
+                    src.push("      tool:      ${datum_tool_5}\n")
+                    src.push("      boundary:  datum_top_5x\n")
+                    src.push("      z_top:     0mm\n")
+                    src.push("      z_bottom:  ${fmt_2(-dovetail_h_5)}mm\n")
+                    src.push("      step_down: ${fmt_2(fsd2)}mm\n")
+                    src.push("      step_over: 60%\n")
+                    src.push("      speed:     ${fmt_int(fr2)} rpm\n")
+                    src.push("      feed:      ${fmt_int(ff2)} mm/min\n")
+                    src.push("      coolant:   flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                    op2_stub_cleared = true
+                }
+            }
             for op2_ci in op2_cavs_5 {
                 let c2 = cavities[op2_ci]
                 let t2_dia = 4.0
                 let t2_fl: u32 = 4u32
+                let t2_reach: f64 = 12.0
                 for t in tools {
-                    if t.dsl_name == c2.tool_name { t2_dia = t.dia_mm; t2_fl = t.flutes; break }
+                    if t.dsl_name == c2.tool_name {
+                        t2_dia = t.dia_mm
+                        t2_fl = t.flutes
+                        t2_reach = std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5
+                        break
+                    }
                 }
                 let (rpm2, feed2) = calc_mill_rpm_feed(mat, t2_dia, t2_fl, false)
-                let d2 = clamp_f(c2.depth_mm + 1.0, 1.5, std.f64.max(stock_dz * 0.45, 2.0))
-                let sd2 = clamp_f(std.f64.min(t2_dia * 0.65, d2), 0.5, d2)
+                let z_min_raw_2 = std.f64.max(c2.z_top_raw_mm - c2.depth_mm - ax_allow, 0.0)
+                if !op2_stub_cleared || z_min_raw_2 > 1.0 { continue }
+                let z_top_2 = if dovetail_h_5 > 0.5 { -(dovetail_h_5 + z_min_raw_2) } else { -z_min_raw_2 }
+                let d2_req = clamp_f(c2.depth_mm + 0.5, 1.5, std.f64.max(stock_dz * 0.45, 2.0))
+                let d2_lim = if op2_stub_cleared { t2_reach } else { std.f64.max(t2_reach - dovetail_h_5, 1.0) }
+                let d2 = std.f64.min(d2_req, std.f64.max(d2_lim, 1.5))
+                let z_bot_2 = std.f64.max(z_top_2 - d2, op2_vz + 1.0)
+                if z_bot_2 >= z_top_2 - 0.5 { continue }
+                let eff_d2 = z_top_2 - z_bot_2
+                let sd2 = clamp_f(std.f64.min(t2_dia * 0.65, eff_d2), 0.5, eff_d2)
                 src.push("\n  step \"Op 2 Underside Pocket Zone ${op2_ci + 1} (D${fmt_num(t2_dia)}mm)\" {\n")
                 src.push("    pocket {\n")
                 src.push("      tool:      ${c2.tool_name}\n")
                 src.push("      boundary:  ${c2.contour_name}\n")
-                src.push("      z_top:     0mm\n")
-                src.push("      z_bottom:  ${fmt_2(-d2)}mm\n")
+                src.push("      z_top:     ${fmt_2(z_top_2)}mm\n")
+                src.push("      z_bottom:  ${fmt_2(z_bot_2)}mm\n")
                 src.push("      step_down: ${fmt_2(sd2)}mm\n")
                 src.push("      step_over: 55%\n")
                 src.push("      entry:     plunge\n")
@@ -9639,10 +9802,26 @@ pub fn synthesize_reverse_cam(
                 src.push("      coolant:   flood\n")
                 src.push("    }\n")
                 src.push("  }\n")
+                if !c2.mirror_contour_name.is_empty() {
+                    src.push("\n  step \"Op 2 Underside Pocket Zone ${op2_ci + 1} Twin (D${fmt_num(t2_dia)}mm)\" {\n")
+                    src.push("    pocket {\n")
+                    src.push("      tool:      ${c2.tool_name}\n")
+                    src.push("      boundary:  ${c2.mirror_contour_name}\n")
+                    src.push("      z_top:     ${fmt_2(z_top_2)}mm\n")
+                    src.push("      z_bottom:  ${fmt_2(z_bot_2)}mm\n")
+                    src.push("      step_down: ${fmt_2(sd2)}mm\n")
+                    src.push("      step_over: 55%\n")
+                    src.push("      entry:     plunge\n")
+                    src.push("      speed:     ${fmt_int(rpm2)} rpm\n")
+                    src.push("      feed:      ${fmt_int(feed2)} mm/min\n")
+                    src.push("      coolant:   flood\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                }
                 cum_vol = push_cam_step(
                     mut cam_steps, cum_vol, total_vol_removed,
                     c2.source_step, "op2_underside_pocket", c2.tool_name.clone(), 1u32, c2.volume_mm3,
-                    "Op 2 flipped G55 underside pocket D=${fmt_2(d2)}mm", c2.label.clone(),
+                    "Op 2 flipped G55 underside pocket Z=${fmt_2(z_top_2)}..${fmt_2(z_bot_2)}mm", c2.label.clone(),
                 )
             }
             src.push("}\n")
@@ -9932,6 +10111,35 @@ pub fn synthesize_reverse_cam(
                     } else {
                         continue
                     }
+                } else if eb.kind == "chamfer" && eb.spine_segments.len() >= 3u64 && eb.spine_segments.len() <= 80u64 {
+                    let eb_ok_ms = true
+                    for s_eb in eb.spine_segments {
+                        match s_eb {
+                            .Start { x, y } => {
+                                if (x - 0.5 * p_dx_eb0).abs() > 0.5 * p_dx_eb0 - 0.2 || (y - 0.5 * p_dy_eb0).abs() > 0.5 * p_dy_eb0 - 0.2 {
+                                    eb_ok_ms = false
+                                    break
+                                }
+                            }
+                            .Line { x, y } => {
+                                if (x - 0.5 * p_dx_eb0).abs() > 0.5 * p_dx_eb0 - 0.2 || (y - 0.5 * p_dy_eb0).abs() > 0.5 * p_dy_eb0 - 0.2 {
+                                    eb_ok_ms = false
+                                    break
+                                }
+                            }
+                            .Arc { x, y, radius_mm: _, cw: _ } => {
+                                if (x - 0.5 * p_dx_eb0).abs() > 0.5 * p_dx_eb0 - 0.2 || (y - 0.5 * p_dy_eb0).abs() > 0.5 * p_dy_eb0 - 0.2 {
+                                    eb_ok_ms = false
+                                    break
+                                }
+                            }
+                            _ => {
+                                eb_ok_ms = false
+                                break
+                            }
+                        }
+                    }
+                    if !eb_ok_ms { continue }
                 } else {
                     continue
                 }
@@ -10107,7 +10315,7 @@ pub fn synthesize_reverse_cam(
             let c = cavities[ci]
             if c.contour_name.is_empty() { continue }
             let is_circ_3 = c.contour_segs.len() == 1 && (c.contour_segs[0] is .FullCircle { .. })
-            if !outer_sil_contour_name.is_empty() && !is_circ_3 && c.depth_mm >= part_dz_3 - 0.5 {
+            if !outer_sil_contour_name.is_empty() && !is_circ_3 && !c.is_enclosure_cavity && c.depth_mm >= part_dz_3 - 0.5 {
                 continue
             }
             // Skip full-footprint outer perimeter step/lip bands misclassified as interior pockets
@@ -10134,8 +10342,8 @@ pub fn synthesize_reverse_cam(
             let use_deep_arc_3 = !deep_arc_tool_3.is_empty() && deep_wide_c3 && !use_deep_3 && c.tool_name.starts_with("bm")
             let eff_tname_3 = if use_deep_3 { deep_tool_3.clone() } else if use_deep_arc_3 { deep_arc_tool_3.clone() } else { c.tool_name.clone() }
             let cut_d = clamp_f(c.depth_mm, 1.0, std.f64.max(sz + z_top_c3 - 0.5, 1.0))
-            if cov_c3 && z_top_c3 - cut_d <= -sz + 0.6 {
-                cut_d = std.f64.max(sz + z_top_c3, cut_d)
+            if (cov_c3 || c.is_enclosure_cavity) && z_top_c3 - cut_d <= -sz + 0.6 {
+                cut_d = std.f64.max(sz + z_top_c3 - 0.1, cut_d)
             }
             let t_dia = if use_deep_3 { 20.0 } else if use_deep_arc_3 { deep_arc_dia_3 } else { 8.0 }
             let t_flutes: u32 = 4u32
@@ -10257,7 +10465,7 @@ pub fn synthesize_reverse_cam(
                 top_datum_z
             }
             let peck = clamp_f(std.f64.min(h.dia_mm, 0.5 * h.depth_mm), 1.0, h.depth_mm)
-            let max_d_h3 = if cov_h3 && h.is_through { sz + z_top_h3 } else { sz + z_top_h3 - 0.5 }
+            let max_d_h3 = if h.is_through { sz + z_top_h3 - 0.1 } else { sz + z_top_h3 - 0.5 }
             let safe_depth = clamp_f(h.depth_mm, 1.0, std.f64.max(max_d_h3, 1.0))
             if h.pattern_kind == "bolt_circle" && h.repeat_count >= 3u32 && h.pattern_bcd_dia_mm > h.dia_mm {
                 let pitch_3 = 360.0 / h.repeat_count.to_u64().to_f64()
