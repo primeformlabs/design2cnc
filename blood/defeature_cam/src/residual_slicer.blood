@@ -1752,14 +1752,10 @@ pub fn compute_upper_envelope_shadow_band(
     }
 
     // Exact 2D polygon union for cumulative `K_outer` (prev_k_outer U slice U band overhangs).
-    let k_merged: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = if overhang_outer.len() <= cfg.max_overhang_exact_tris {
-        let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(outer_regs.view_of())
-        for i in 0..overhang_outer.len() {
-            k_all.push(rs_clone_region(overhang_outer[i]))
-        }
-        union_regions_arrangement(k_all.view_of())
-    } else {
-        let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = union_regions_arrangement(outer_regs.view_of())
+    // On compact parts (`oh_span <= 80mm`), raise exact union budget to `1600` tris so narrow
+    // ~1mm slits never suffer `0.106mm` raster staircase quantization (`dw_sk08` + 34 small parts).
+    let oh_span: f64 = 0.0
+    if overhang_outer.len() > cfg.max_overhang_exact_tris {
         let oh_x0 = std.f64.INFINITY; let oh_x1 = std.f64.NEG_INFINITY
         let oh_y0 = std.f64.INFINITY; let oh_y1 = std.f64.NEG_INFINITY
         for i in 0..overhang_outer.len() {
@@ -1769,16 +1765,41 @@ pub fn compute_upper_envelope_shadow_band(
             if obb.2 < oh_y0 { oh_y0 = obb.2 }
             if obb.3 > oh_y1 { oh_y1 = obb.3 }
         }
-        let oh_span = std.f64.max(oh_x1 - oh_x0, oh_y1 - oh_y0)
-        // Use finer conservative raster grid on compact parts (<= 80mm) so ~1mm slits
-        // never get plugged shut by `0.26mm` cells (`dw_sk08` + 34 small corpus parts).
+        oh_span = std.f64.max(oh_x1 - oh_x0, oh_y1 - oh_y0)
+    }
+    let use_exact_oh = overhang_outer.len() <= cfg.max_overhang_exact_tris ||
+        (oh_span <= 80.0 && overhang_outer.len() <= 1600u64)
+    let k_merged: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let need_raster = !use_exact_oh
+    if use_exact_oh {
+        let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(outer_regs.view_of())
+        for i in 0..overhang_outer.len() {
+            k_all.push(rs_clone_region(overhang_outer[i]))
+        }
+        let exact_out = union_regions_arrangement(k_all.view_of())
+        if overhang_outer.len() > cfg.max_overhang_exact_tris {
+            let dropped_a: f64 = 0.0
+            for i in 0..exact_out.len() {
+                let ra = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(exact_out[i].outer.view_of()).abs()
+                if ra < cfg.min_island_area_mm2 { dropped_a += ra }
+            }
+            if exact_out.len() > cfg.max_islands_per_slab || dropped_a > 0.25 {
+                need_raster = true
+            }
+        }
+        if !need_raster {
+            k_merged = exact_out
+        }
+    }
+    if need_raster {
+        let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = union_regions_arrangement(outer_regs.view_of())
         let oh_cells: i64 = if oh_span <= 80.0 { 320i64 } else { 180i64 }
         let cover = rs_conservative_cell_cover_min(overhang_outer.view_of(), oh_cells, 0.12)
         for i in 0..cover.len() {
             k_all.push(rs_clone_region(cover[i]))
         }
         // Clean outer loops -> fast single D&C merge into ~1-4 non-overlapping islands per slab!
-        union_regions_arrangement(k_all.view_of())
+        k_merged = union_regions_arrangement(k_all.view_of())
     }
     let k_clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let k_clean_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
