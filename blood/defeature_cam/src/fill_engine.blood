@@ -4449,10 +4449,17 @@ priv fn extract_internal_axial_gear(
         return (false, 0u32, 0.0, 0.0, 0.0, 0.0, [])
     }
 
-    // 3. Build single-gullet 2D `(x_rad, y_tan)` contour centered on tooth root `sorted_c[0]`.
-    let ref_ang = sorted_c[0u64]
-    let raw_g: Vec<(f64, f64)> = []
+    // 3. Build single-gullet 2D `(x_rad, y_tan)` contour centered symmetrically on tooth pitch `exp_pitch`.
+    // Use pitch-modulo mean across all `N` teeth (eliminates single-tooth uneven root-arc sampling bias!).
+    let c0_ang = sorted_c[0u64]
+    let d_sum = 0.0
+    for ci in sorted_c {
+        let off = std.f64.rem_euclid(ci - c0_ang + 0.5 * exp_pitch, exp_pitch) - 0.5 * exp_pitch
+        d_sum += off
+    }
+    let ref_ang = std.f64.rem_euclid(c0_ang + d_sum / n_teeth.to_f64(), 360.0)
     let half_p = 0.55 * exp_pitch
+    let raw_g: Vec<(f64, f64)> = []
     for p in pts {
         let dth = p.0 - ref_ang
         while dth > 180.0 { dth -= 360.0 }
@@ -4557,6 +4564,22 @@ priv fn extract_internal_axial_gear(
         y_hi_mid - y_lo_mid
     } else {
         0.5 * pitch_mm
+    }
+    // Recenter `ref_ang` & `dedup` using the exact pitch-circle bilateral flank midpoint
+    // so uneven root-fillet sampling never shifts the tooth space off-center!
+    if found_lo && found_hi && y_hi_mid > y_lo_mid {
+        let y_bias = 0.5 * (y_lo_mid + y_hi_mid)
+        if y_bias.abs() > 0.005 && y_bias.abs() < 0.25 * slot_w {
+            let d_rad = y_bias.atan2(r_mid)
+            let ca = d_rad.cos()
+            let sa = d_rad.sin()
+            ref_ang = std.f64.rem_euclid(ref_ang + d_rad * (180.0 / std.f64.PI), 360.0)
+            for i in 0..dedup.len() {
+                let px = dedup[i].0
+                let py = dedup[i].1
+                dedup[i] = (px * ca + py * sa, -px * sa + py * ca)
+            }
+        }
     }
 
     // Close open inner mouth inward past `r_tip` (CCW winding).
