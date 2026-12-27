@@ -159,6 +159,9 @@ priv struct CavityCluster {
     uv_origin_mach: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
     z_top_raw_mm: f64 = 0.0
     is_exterior_silhouette_notch: bool = false
+    safe_floor_z_valid: bool = false
+    safe_floor_z_mm: f64 = 0.0
+    has_raised_island: bool = false
 }
 
 priv struct ChamferCluster {
@@ -3456,6 +3459,9 @@ pub fn synthesize_reverse_cam(
                         d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
                     },
                     z_top_raw_mm: std.f64.max(g.z_start_mm, g.z_end_mm),
+                    safe_floor_z_valid: g.safe_floor_z_valid,
+                    safe_floor_z_mm: g.safe_floor_z_mm,
+                    has_raised_island: g.has_raised_island,
                 })
             }
         } else if opk == "chamfer_heal" {
@@ -5945,6 +5951,7 @@ pub fn synthesize_reverse_cam(
     // Build pure B-Rep 2.5D outer silhouette perimeter contour (`profile_outside`) for
     // non-cylindrical `mill_3axis` / `mill_5axis` parts (`len >= 5`, or rectangular `len >= 4` when radial stock allowance > 0.1).
     let outer_sil_contour_name = ""
+    let outer_sil_flip_name = ""
     let outer_sil_pts_2d: Vec<(f64, f64)> = []
     let outer_sil_tool_name = ""
     let outer_sil_tool_dia: f64 = 8.0
@@ -6080,6 +6087,27 @@ pub fn synthesize_reverse_cam(
                 outer_sil_contour_name = "part_outer_sil"
                 for sp_cp in sil_pts { outer_sil_pts_2d.push((sp_cp.0, sp_cp.1)) }
                 contour_decls.push(sil_decl)
+                if !is_cyl && flavor == "mill_5axis" {
+                    let flip_sil_decl = if sil_segs_has_arc && !sil_was_bridged && plan.outer_silhouette_segments.len() >= 2u64 && plan.outer_silhouette_segments.len() <= 256u64 {
+                        let segs_sil_t2 = translate_contour_segs(plan.outer_silhouette_segments.view_of(), -s_cx, -s_cy)
+                        let segs_sil_f2 = mirror_contour_segs_y_any_rc(segs_sil_t2.view_of())
+                        render_contour_from_segs("op2_part_outer_sil", segs_sil_f2.view_of())
+                    } else {
+                        let fd = "contour op2_part_outer_sil {\n  polygon points: [\n"
+                        let ri_s = emitted_sil
+                        let first_f = true
+                        while ri_s > 0u64 {
+                            ri_s -= 1u64
+                            if !first_f { fd.push(",\n") }
+                            first_f = false
+                            fd.push("    (${fmt_num(sil_pts[ri_s].0)}mm, ${fmt_num(clean_zero(-sil_pts[ri_s].1))}mm)")
+                        }
+                        fd.push("\n  ]\n}\n")
+                        fd
+                    }
+                    contour_decls.push(flip_sil_decl)
+                    outer_sil_flip_name = "op2_part_outer_sil"
+                }
                 // For deep 3-axis parts where the fine concave finish cutter's flute length stops
                 // short of the full part height, rough the convex hull full-depth with a rigid D12/D16mm
                 // endmill first (mathematically gouge-free since the hull encloses the true contour!).
@@ -9276,10 +9304,14 @@ pub fn synthesize_reverse_cam(
                 // e.g. L-bracket base mounting slots!) to flipped `Op 2 - Underside` instead of cutting
                 // thin air at `-2mm` on top!
                 let cov_ax5 = axial_subpocket_covered_above(cavities.view_of(), ci, part_len, box_cx_off, box_cy_off, false, !outer_sil_contour_name.is_empty(), p_dx_ax, p_dy_ax)
-                let is_bot_cav_5 = (!cov_ax5 && c.z_top_raw_mm > 0.0 && c.z_top_raw_mm <= 0.35 * part_len && c.depth_mm <= 8.0 && part_len > 15.0 && (c.rect_w * c.rect_h) <= 0.35 * (p_dx_ax * p_dy_ax))
+                let is_full_span_edge_strip_5 = (c.rect_w >= p_dx_ax - 0.5 && c.rect_h <= 0.20 * p_dy_ax)
+                    || (c.rect_h >= p_dy_ax - 0.5 && c.rect_w <= 0.20 * p_dx_ax)
+                let is_bot_cav_5_raw = (!cov_ax5 && c.z_top_raw_mm > 0.0 && c.z_top_raw_mm <= 0.35 * part_len && c.depth_mm <= 8.0 && part_len > 15.0 && (c.rect_w * c.rect_h) <= 0.35 * (p_dx_ax * p_dy_ax))
                     || (!cov_ax5 && c.approach_dir_mach.z < -0.5 && c.z_top_raw_mm <= 0.55 * part_len && part_len > 10.0 && (c.rect_w * c.rect_h) <= 0.45 * (p_dx_ax * p_dy_ax))
-                if is_bot_cav_5 {
-                    op2_cavs_5.push(ci)
+                if is_bot_cav_5_raw {
+                    if !is_full_span_edge_strip_5 {
+                        op2_cavs_5.push(ci)
+                    }
                     continue
                 }
                 // Also skip deep non-top-opening pockets whose projected volume is sparse (< 45% of prism)
@@ -9299,7 +9331,13 @@ pub fn synthesize_reverse_cam(
                 } else {
                     top_datum_z_5
                 }
+                if c.has_raised_island { continue }
                 let cut_d_ax = clamp_f(c.depth_mm, 1.0, std.f64.max(z_top_ax5 - vise_z - 1.5, 1.0))
+                if c.safe_floor_z_valid {
+                    let allow_d_ax5 = c.z_top_raw_mm - c.safe_floor_z_mm
+                    if allow_d_ax5 < 0.5 { continue }
+                    if allow_d_ax5 < cut_d_ax { cut_d_ax = allow_d_ax5 }
+                }
                 let t_reach_ax = if use_deep_5 {
                     deep_reach_5 - 0.5
                 } else {
@@ -9477,6 +9515,7 @@ pub fn synthesize_reverse_cam(
         // Universal outer-silhouette perimeter profiling (`profile_outside`) BEFORE radial/angled drills
         // so R-planes enter the finished perimeter instead of uncut outer rectangular block (`CNC-SIM01`).
         // Prefer stepped multi-Z-tier waterline passes when `plan.outer_z_tiers.len() >= 2`!
+        let op1_outer_fin_zb_5 = top_datum_z_5
         if !prof_tier_tool_5.is_empty() && plan.outer_z_tiers.len() >= 2u64 {
             let (pt_rpm, pt_feed) = calc_mill_rpm_feed(mat, 16.0, 4u32, false)
             let min_emitted_tier_zb = top_datum_z_5
@@ -9489,6 +9528,7 @@ pub fn synthesize_reverse_cam(
                 let tz_dz = tz_top - tz_bot
                 if tz_dz < 0.5 { continue }
                 if tz_bot < min_emitted_tier_zb { min_emitted_tier_zb = tz_bot }
+                if tz_bot < op1_outer_fin_zb_5 { op1_outer_fin_zb_5 = tz_bot }
                 let tz_sd = clamp_f(std.f64.min(16.0 * 0.65, tz_dz), 0.5, tz_dz)
                 src.push("\n  step \"Waterline Outer Tier ${ti + 1} (Z=${fmt_2(tz_top)}..${fmt_2(tz_bot)}mm, D16mm)\" {\n")
                 src.push("    profile_outside {\n")
@@ -9526,6 +9566,7 @@ pub fn synthesize_reverse_cam(
                 let fz_bot_5 = std.f64.max(vise_z, top_datum_z_5 - (prof_tier_reach_5 - 2.0))
                 let fz_dz_5 = top_datum_z_5 - fz_bot_5
                 if fz_bot_5 < min_emitted_tier_zb - 0.5 && fz_dz_5 >= 0.5 {
+                    if fz_bot_5 < op1_outer_fin_zb_5 { op1_outer_fin_zb_5 = fz_bot_5 }
                     let fz_sd_5 = clamp_f(std.f64.min(16.0 * 0.65, fz_dz_5), 0.5, fz_dz_5)
                     src.push("\n  step \"Full-Depth Outer Silhouette Rough (Z=${fmt_2(top_datum_z_5)}..${fmt_2(fz_bot_5)}mm, D16mm)\" {\n")
                     src.push("    profile_outside {\n")
@@ -9550,6 +9591,7 @@ pub fn synthesize_reverse_cam(
                 let fin_zb_5 = std.f64.max(vise_z, top_datum_z_5 - fin_d_5)
                 let fin_span_5 = top_datum_z_5 - fin_zb_5
                 if fin_span_5 >= 1.0 {
+                    if fin_zb_5 < op1_outer_fin_zb_5 { op1_outer_fin_zb_5 = fin_zb_5 }
                     let (pf_rpm_5, pf_feed_5) = calc_mill_rpm_feed(mat, outer_sil_tool_dia, 4u32, false)
                     let pf_sd_5 = clamp_f(std.f64.min(outer_sil_tool_dia * 0.65, fin_span_5), 0.5, fin_span_5)
                     src.push("\n  step \"Outer Silhouette Concave Finish (D${fmt_num(outer_sil_tool_dia)}mm)\" {\n")
@@ -9568,6 +9610,7 @@ pub fn synthesize_reverse_cam(
             }
         } else if !outer_sil_contour_name.is_empty() && !outer_sil_tool_name.is_empty() && outer_sil_depth > 1.0 {
             let prof_d_5 = clamp_f(outer_sil_depth, 1.5, std.f64.max(vise_z.abs() - 0.5, 1.5))
+            if top_datum_z_5 - prof_d_5 < op1_outer_fin_zb_5 { op1_outer_fin_zb_5 = top_datum_z_5 - prof_d_5 }
             let (p_rpm_5, p_feed_5) = calc_mill_rpm_feed(mat, outer_sil_tool_dia, 4u32, false)
             let p_sd_5 = clamp_f(std.f64.min(outer_sil_tool_dia * 0.65, prof_d_5), 0.5, prof_d_5)
             src.push("\n  step \"Outer Silhouette Perimeter Profile (D${fmt_num(outer_sil_tool_dia)}mm)\" {\n")
@@ -10177,6 +10220,68 @@ pub fn synthesize_reverse_cam(
                     op2_stub_cleared = true
                 }
             }
+            // Wave 35c (`#885` §1 / `#887` §2): Flipped `Op 2` base-skirt perimeter cleanup
+            // (`profile_outside` over the newly exposed bottom band left above `Op 1` `vise_top_z`).
+            if op2_stub_cleared && !outer_sil_flip_name.is_empty() {
+                let uncut_bot_band_5 = std.f64.max(op1_outer_fin_zb_5 - vise_z, 0.0)
+                if uncut_bot_band_5 > 0.25 {
+                    let z_top_cl_5 = -op2_stub_z_5
+                    let cl_tool_5 = ""
+                    let cl_dia_5 = 8.0
+                    let cl_reach_5 = 0.0
+                    if !outer_sil_tool_name.is_empty() {
+                        for t in tools {
+                            if t.dsl_name == outer_sil_tool_name {
+                                let mr = std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5
+                                if mr >= op2_stub_z_5 + 1.0 {
+                                    cl_tool_5 = outer_sil_tool_name.clone()
+                                    cl_dia_5 = t.dia_mm
+                                    cl_reach_5 = mr
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if cl_tool_5.is_empty() && !prof_tier_tool_5.is_empty() {
+                        for t in tools {
+                            if t.dsl_name == prof_tier_tool_5 {
+                                let mr = std.f64.min(t.flute_len_mm, t.reach_mm) - 0.5
+                                if mr >= op2_stub_z_5 + 1.0 {
+                                    cl_tool_5 = prof_tier_tool_5.clone()
+                                    cl_dia_5 = t.dia_mm
+                                    cl_reach_5 = mr
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if !cl_tool_5.is_empty() {
+                        let max_cl_d_5 = std.f64.min(cl_reach_5 - op2_stub_z_5, (z_top_cl_5 - op2_vz) - 0.5)
+                        let cl_d_5 = clamp_f(uncut_bot_band_5 + 1.5, 1.0, std.f64.max(std.f64.min(12.0, max_cl_d_5), 0.0))
+                        if cl_d_5 >= 1.0 && max_cl_d_5 >= 1.0 {
+                            let (cl_rpm_5, cl_feed_5) = calc_mill_rpm_feed(mat, cl_dia_5, 4u32, false)
+                            let cl_sd_5 = clamp_f(std.f64.min(cl_dia_5 * 0.65, cl_d_5), 0.5, cl_d_5)
+                            src.push("\n  step \"Op 2 Base Perimeter Cleanup (Z=${fmt_2(z_top_cl_5)}..${fmt_2(z_top_cl_5 - cl_d_5)}mm, D${fmt_num(cl_dia_5)}mm)\" {\n")
+                            src.push("    profile_outside {\n")
+                            src.push("      tool:      ${cl_tool_5}\n")
+                            src.push("      contour:   ${outer_sil_flip_name}\n")
+                            src.push("      z_top:     ${fmt_2(z_top_cl_5)}mm\n")
+                            src.push("      z_bottom:  ${fmt_2(z_top_cl_5 - cl_d_5)}mm\n")
+                            src.push("      step_down: ${fmt_2(cl_sd_5)}mm\n")
+                            src.push("      speed:     ${fmt_int(cl_rpm_5)} rpm\n")
+                            src.push("      feed:      ${fmt_int(cl_feed_5)} mm/min\n")
+                            src.push("      coolant:   flood\n")
+                            src.push("    }\n")
+                            src.push("  }\n")
+                            cum_vol = push_cam_step(
+                                mut cam_steps, cum_vol, total_vol_removed,
+                                0u32, "op2_base_perimeter_cleanup", cl_tool_5.clone(), 1u32, 0.0,
+                                "Op 2 flipped G55 base skirt cleanup Z=${fmt_2(z_top_cl_5)}..${fmt_2(z_top_cl_5 - cl_d_5)}mm", "Base perimeter cleanup",
+                            )
+                        }
+                    }
+                }
+            }
             for op2_ci in op2_cavs_5 {
                 let c2 = cavities[op2_ci]
                 let t2_dia = 4.0
@@ -10193,7 +10298,7 @@ pub fn synthesize_reverse_cam(
                 let (rpm2, feed2) = calc_mill_rpm_feed(mat, t2_dia, t2_fl, false)
                 let z_min_raw_2 = std.f64.max(c2.z_top_raw_mm - c2.depth_mm - ax_allow, 0.0)
                 let allow_recessed_2 = c2.approach_dir_mach.z < -0.5 && z_min_raw_2 <= 0.45 * part_len
-                if !op2_stub_cleared || (z_min_raw_2 > 1.0 && !allow_recessed_2) { continue }
+                if !op2_stub_cleared || c2.has_raised_island || (z_min_raw_2 > 1.0 && !allow_recessed_2) { continue }
                 let z_top_2 = if op2_stub_z_5 > 0.5 { -(op2_stub_z_5 + z_min_raw_2) } else { -z_min_raw_2 }
                 let d2_req = clamp_f(c2.depth_mm + 0.5, 1.5, std.f64.max(stock_dz * 0.45, 2.0))
                 let d2_lim = if op2_stub_cleared { t2_reach } else { std.f64.max(t2_reach - dovetail_h_5, 1.0) }
@@ -10868,9 +10973,15 @@ pub fn synthesize_reverse_cam(
             let use_deep_3 = !deep_tool_3.is_empty() && deep_wide_c3 && min_arc_c3 >= 10.2
             let use_deep_arc_3 = !deep_arc_tool_3.is_empty() && deep_wide_c3 && !use_deep_3 && c.tool_name.starts_with("bm")
             let eff_tname_3 = if use_deep_3 { deep_tool_3.clone() } else if use_deep_arc_3 { deep_arc_tool_3.clone() } else { c.tool_name.clone() }
+            if c.has_raised_island { continue }
             let cut_d = clamp_f(c.depth_mm, 1.0, std.f64.max(sz + z_top_c3 - 0.5, 1.0))
             if (cov_c3 || c.is_enclosure_cavity) && z_top_c3 - cut_d <= -sz + 0.6 {
                 cut_d = std.f64.max(sz + z_top_c3, cut_d)
+            }
+            if c.safe_floor_z_valid {
+                let allow_d_3 = c.z_top_raw_mm - c.safe_floor_z_mm
+                if allow_d_3 < 0.5 { continue }
+                if allow_d_3 < cut_d { cut_d = allow_d_3 }
             }
             let t_dia = if use_deep_3 { 20.0 } else if use_deep_arc_3 { deep_arc_dia_3 } else { 8.0 }
             let t_flutes: u32 = 4u32
@@ -11437,15 +11548,16 @@ pub fn synthesize_reverse_cam(
                         break
                     }
                 }
+                if c2.has_raised_island { continue }
                 let z_top_raw_2 = std.f64.max(c2.z_top_raw_mm - plan.stock.axial_allowance_mm, 0.0)
                 let z_min_raw_2 = std.f64.max(z_top_raw_2 - c2.depth_mm, 0.0)
                 if z_min_raw_2 > 1.0 && c2.approach_dir_mach.z >= -0.5 { continue }
-                let z_top_2 = clean_zero(-z_min_raw_2)
+                let z_top_2 = if z_min_raw_2 <= 0.05 { 0.25 } else { clean_zero(-z_min_raw_2) }
                 let max_d2 = std.f64.min(t2_reach, (z_top_2 - op2_vz_3) - 0.5)
                 if max_d2 < 0.8 { continue }
                 let d2 = clamp_f(c2.depth_mm, 0.8, max_d2)
-                let z_bot_2 = z_top_2 - d2
-                let sd2 = clamp_f(std.f64.min(t2_dia * 0.6, d2), 0.5, d2)
+                let z_bot_2 = clean_zero(-z_min_raw_2) - d2
+                let sd2 = clamp_f(std.f64.min(t2_dia * 0.6, z_top_2 - z_bot_2), 0.5, z_top_2 - z_bot_2)
                 let (rpm2, feed2) = calc_mill_rpm_feed(mat, t2_dia, t2_fl, false)
                 src.push("\n  step \"Op 2 Underside Pocket ${op2_ci3 + 1} (D${fmt_num(t2_dia)}mm)\" {\n")
                 src.push("    pocket {\n")
