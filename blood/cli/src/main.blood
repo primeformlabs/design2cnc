@@ -584,6 +584,74 @@ priv fn push_sample_if_valid(
     }
 }
 
+priv fn collect_adj_concave_cyls(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    fi_u: u32,
+) -> Vec<(d2cnc_brep_core.geom.Frame3, f64, f64, f64)> {
+    let out: Vec<(d2cnc_brep_core.geom.Frame3, f64, f64, f64)> = []
+    let .Some(fr_p) = snap.get_face(fi_u.to_u64()) else { return out }
+    let sid_p = fr_p.surf_id.to_u64()
+    if sid_p >= snap.surfaces.len() { return out }
+    let p_norm = match snap.surfaces[sid_p] {
+        .Plane { frame: pf } => pf.z_dir,
+        _ => { return out }
+    }
+    let pn_len = p_norm.norm()
+    if pn_len <= 1e-6 { return out }
+    let p_u = p_norm.scale(1.0 / pn_len)
+    let seen: Vec<u32> = []
+    let nbrs = d2cnc_brep_core.adjacency.face_neighbors(adj, fi_u)
+    for nb in nbrs {
+        if nb == fi_u { continue }
+        let dup = false
+        for s in seen { if s == nb { dup = true; break } }
+        if dup { continue }
+        seen.push(nb)
+        let .Some(fr_c) = snap.get_face(nb.to_u64()) else { continue }
+        if fr_c.forward { continue }
+        let sid_c = fr_c.surf_id.to_u64()
+        if sid_c >= snap.surfaces.len() { continue }
+        match snap.surfaces[sid_c] {
+            .Cylinder { frame: cf, radius } => {
+                if radius >= 0.5 && cf.z_dir.dot(p_u).abs() >= 0.98 {
+                    let bpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, nb)
+                    let z_lo = std.f64.INFINITY
+                    let z_hi = std.f64.NEG_INFINITY
+                    for bp in bpts {
+                        let zv = bp.sub_pt(cf.origin).dot(cf.z_dir)
+                        if zv < z_lo { z_lo = zv }
+                        if zv > z_hi { z_hi = zv }
+                    }
+                    if z_hi >= z_lo {
+                        out.push((cf, radius, z_lo, z_hi))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn in_adj_concave_cyl_air(
+    pe: d2cnc_brep_core.geom.Pt3,
+    cyls: [(d2cnc_brep_core.geom.Frame3, f64, f64, f64)],
+) -> bool {
+    for (cf, radius, z_lo, z_hi) in cyls {
+        let rel = pe.sub_pt(cf.origin)
+        let zv = rel.dot(cf.z_dir)
+        if zv < z_lo - 0.15 || zv > z_hi + 0.15 { continue }
+        let rad = rel.sub(cf.z_dir.scale(zv))
+        let rp = rad.norm()
+        // Strictly inside concave cylinder empty air right along the chord-sagitta band!
+        if rp < radius - 0.005 && rp >= radius - 0.25 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn build_mesh_audit_request(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     mesh: d2cnc_tess_core.mesh.MeshOutput,
@@ -596,6 +664,7 @@ priv fn build_mesh_audit_request(
     let cap: u64 = if policy.max_samples_per_face >= 6u64 { policy.max_samples_per_face } else { 24u64 }
     let n_pos = mesh.positions.len()
     let n_tri = mesh.triangles.len()
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
     for fr in mesh.face_triangle_ranges {
         let fi_u = fr.face_id.idx
         if !only_face_ids.is_empty() {
@@ -608,6 +677,11 @@ priv fn build_mesh_audit_request(
         if c0 == 0u64 { continue }
         let stride: u64 = if c0 <= cap { 1u64 } else { (c0 + cap - 1u64) / cap }
         let planar = is_planar_face(snap, fi_u)
+        let adj_cc: Vec<(d2cnc_brep_core.geom.Frame3, f64, f64, f64)> = if planar {
+            collect_adj_concave_cyls(snap, adj, fi_u)
+        } else {
+            []
+        }
         let pts_f: Vec<Vec<f64>> = []
         let norms_f: Vec<Vec<f64>> = []
         let edge_extra_cap: u64 = 48u64
@@ -633,7 +707,9 @@ priv fn build_mesh_audit_request(
                     let nlen = nw.norm()
                     if nlen > 1e-10 {
                         let tri_n = nw.scale(1.0 / nlen)
-                        push_sample_if_valid(snap, fi_u, pw, tri_n, frame, mut pts_f, mut norms_f)
+                        if adj_cc.is_empty() || !in_adj_concave_cyl_air(pw, adj_cc.view_of()) {
+                            push_sample_if_valid(snap, fi_u, pw, tri_n, frame, mut pts_f, mut norms_f)
+                        }
                         // `#754`: dense edge & interior sampling on long planar faces (`<= 2.0 mm` step)
                         // so phantom outer-edge notches / drills can never slip between sparse centroids!
                         if planar && edge_extra_used < edge_extra_cap {
@@ -657,7 +733,9 @@ priv fn build_mesh_audit_request(
                                             0.25
                                         }
                                         let ep_in = d2cnc_brep_core.geom.Pt3.lerp(ep, pw, frac_in)
-                                        push_sample_if_valid(snap, fi_u, ep_in, tri_n, frame, mut pts_f, mut norms_f)
+                                        if adj_cc.is_empty() || !in_adj_concave_cyl_air(ep_in, adj_cc.view_of()) {
+                                            push_sample_if_valid(snap, fi_u, ep_in, tri_n, frame, mut pts_f, mut norms_f)
+                                        }
                                         edge_extra_used += 1u64
                                         si += 1u64
                                     }
