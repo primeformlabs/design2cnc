@@ -1092,6 +1092,19 @@ pub fn synthesize_analytical_prismatic(
         top_plane_faces.view_of(), bot_plane_faces.view_of(),
         outer_tiers.view_of(), mut holes, mut pockets, mut covered, mut tools,
     )
+    let has_op2_pre = cfg.emit_op2_flip && (!bot_plane_faces.is_empty() || {
+        let any_nz = false
+        for h in holes {
+            if h.emitted && h.chosen_axis == 1u8 { any_nz = true }
+        }
+        for p in pockets {
+            if p.axis_idx == 1u8 { any_nz = true }
+        }
+        any_nz
+    })
+    if has_op2_pre {
+        pa_stage_split_thru_pockets(op1_z_top, op1_z_bot, mut pockets, mut tools)
+    }
     let (obl_pockets, obl_axes) = pa_stage_oblique_bevels(
         snap, stock_to_op1, cfg, op1_tris.view_of(),
         part_dx, part_dy, stock_dz, op1_z_top, op1_z_bot,
@@ -3477,6 +3490,7 @@ priv fn pa_stage_emit_dsl(
             if (t_prev.z_bot - t_cur.z_top).abs() <= 0.05
                 && (bp.0 - bc.0).abs() <= 0.15 && (bp.1 - bc.1).abs() <= 0.15
                 && (bp.2 - bc.2).abs() <= 0.15 && (bp.3 - bc.3).abs() <= 0.15
+                && bp.4 >= bc.4 - 0.05
             {
                 bot_och_use_prev = true
             }
@@ -4661,6 +4675,103 @@ priv fn pa_flip_poly_y_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_co
         out.push(d2cnc_brep_core.geom.Pt2.new(p.x, -p.y))
     }
     out
+}
+
+/// Mirrors a closed CCW `Loop2Cam` across the X axis (`y -> -y`) for Op 2 (`flip_front_to_back`),
+/// reversing segment traversal order to preserve CCW winding (`cw` flag stays unchanged because
+/// Y-reflection and traversal reversal cancel on arc orientation).
+priv fn pa_flip_loop_y_ccw(lp: d2cnc_defeature_cam.cam_common.Loop2Cam) -> d2cnc_defeature_cam.cam_common.Loop2Cam {
+    if lp.is_full_circle {
+        return d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+            segs: [],
+            is_full_circle: true,
+            circ_cx: lp.circ_cx,
+            circ_cy: -lp.circ_cy,
+            circ_rad: lp.circ_rad,
+        })
+    }
+    let n = lp.segs.len()
+    let out: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = lp.segs[n - 1 - i]
+        out.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+            x0: s.x1, y0: -s.y1, x1: s.x0, y1: -s.y0,
+            is_arc: s.is_arc, rad: s.rad, cw: s.cw,
+            cx: s.cx, cy: -s.cy, src_face: s.src_face,
+        })
+    }
+    d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: out })
+}
+
+/// Picks the smallest standard metric flat endmill diameter inside `[min_dia_mm, max_dia_mm]`
+/// to enforce strict cutting L/D rigidity while minimizing concave corner fillets.
+priv fn pa_pick_min_rigid_dia(min_dia_mm: f64, max_dia_mm: f64) -> f64 {
+    let std_dias: [f64; 16] = [
+        0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0,
+    ]
+    for d in std_dias {
+        if d >= min_dia_mm - 1e-6 && d <= max_dia_mm + 1e-6 {
+            return d
+        }
+    }
+    0.0
+}
+
+/// Textbook 2-setup machining: when an Op 2 flip (`flip_front_to_back`) already exists,
+/// split deep sharp-corner `+Z` through-pockets (`depth >= 12mm`) into two opposing
+/// half-depth passes (`+0.20mm` overlap each -> `0.40mm` center overlap) so a strictly
+/// rigid smaller standard endmill (`cut L/D <= 6.0`) clears sharp internal corners cleanly.
+priv fn pa_stage_split_thru_pockets(
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    mut pockets: Vec<PlanarPocketOp>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) {
+    let orig_n = pockets.len()
+    for pi in 0..orig_n {
+        if pockets[pi].axis_idx != 0u8 { continue }
+        if pockets[pi].outer.is_full_circle || !pockets[pi].islands.is_empty() { continue }
+        let zt = pockets[pi].z_top
+        let zb = pockets[pi].z_bot
+        if zt < op1_z_top - 0.05 || zb > op1_z_bot + 0.05 { continue }
+        let depth_full = zt - zb
+        if depth_full < 12.0 { continue }
+        if pa_count_sharp_concave_corners(pockets[pi].outer) == 0u64 { continue }
+        if (pockets[pi].outer.signed_area).abs() > 600.0 { continue }
+        let depth_half = 0.5 * depth_full + 0.2
+        let span_min = (pockets[pi].outer.max_x - pockets[pi].outer.min_x)
+            .min(pockets[pi].outer.max_y - pockets[pi].outer.min_y)
+        let min_r = span_min * 0.45
+        for s in pockets[pi].outer.segs {
+            if s.is_arc && s.rad > 0.1 && s.rad < min_r {
+                min_r = s.rad
+            }
+        }
+        let d_min_rigid = (depth_half / 6.0).max(1.5)
+        let old_td = pockets[pi].tool_dia
+        let td_new = pa_pick_min_rigid_dia(d_min_rigid, (min_r * 2.0).min(old_td))
+        if td_new <= 0.0 || td_new >= old_td - 0.05 { continue }
+        let tn_new = pa_register_tool(mut tools, td_new, depth_half)
+        let o2_lp = pa_flip_loop_y_ccw(pockets[pi].outer)
+        let cname_o2 = "${pockets[pi].cname}_o2"
+        let ff = pockets[pi].floor_face
+        pockets[pi].z_bot = zt - depth_half
+        pockets[pi].tool_dia = td_new
+        pockets[pi].tool_name = tn_new.clone()
+        pockets.push(PlanarPocketOp {
+            floor_face: ff,
+            axis_idx: 1u8,
+            outer: o2_lp,
+            islands: [],
+            z_top: -zb,
+            z_bot: -(zb + depth_half),
+            tool_dia: td_new,
+            tool_name: tn_new,
+            cname: cname_o2,
+            island_cnames: [],
+            covered_faces: [],
+        })
+    }
 }
 
 priv fn pa_poly_bbox_area(pts: [d2cnc_brep_core.geom.Pt2]) -> (f64, f64, f64, f64, f64) {
