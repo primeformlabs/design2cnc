@@ -840,13 +840,76 @@ priv fn slice_tri_w_blocks_disk(
 /// Returns true iff any solid triangle intrudes into the swept cylinder
 /// `r < rad - tol` over `w in (w_bot + tol, w_top - tol)`.
 ///
-/// Zero-allocation Law-2 clear-sky cylinder guard combining:
+/// Zero-allocation fast cylinder guard (AABB cull + centroid-window vertex check +
+/// single mid-plane `w_mid` chord slice). Designed for bore-interior checks where
+/// curved/filleted mouths must not false-trigger; use `tris_block_cylinder_entry`
+/// for clear-sky entry shafts that must also catch thin horizontal overhanging webs.
+pub fn tris_block_cylinder(
+    tris: [Tri3Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    cu_0: f64,
+    cv_0: f64,
+    rad: f64,
+    w_bot: f64,
+    w_top: f64,
+    pol: TolerancePolicy,
+) -> bool {
+    let r_tol = pol.collision_guard_tol_mm
+    let z_tol = pol.collision_guard_tol_mm
+    let r_lim = rad - r_tol
+    if r_lim <= 0.05 { return false }
+    let r2_lim = r_lim * r_lim
+    let z_lo = w_bot + z_tol
+    let z_hi = w_top - z_tol
+    if z_hi <= z_lo { return false }
+    let w_mid = 0.5 * (z_lo + z_hi)
+    for t in tris {
+        let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
+        let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
+        let cw = t.c.x * w.x + t.c.y * w.y + t.c.z * w.z
+        let min_w = aw.min(bw).min(cw)
+        let max_w = aw.max(bw).max(cw)
+        if max_w <= z_lo || min_w >= z_hi { continue }
+
+        let au = (t.a.x * u.x + t.a.y * u.y + t.a.z * u.z) - cu_0
+        let bu = (t.b.x * u.x + t.b.y * u.y + t.b.z * u.z) - cu_0
+        let cu = (t.c.x * u.x + t.c.y * u.y + t.c.z * u.z) - cu_0
+        let min_u = au.min(bu).min(cu)
+        let max_u = au.max(bu).max(cu)
+        if max_u <= -r_lim || min_u >= r_lim { continue }
+
+        let av = (t.a.x * v.x + t.a.y * v.y + t.a.z * v.z) - cv_0
+        let bv = (t.b.x * v.x + t.b.y * v.y + t.b.z * v.z) - cv_0
+        let cv = (t.c.x * v.x + t.c.y * v.y + t.c.z * v.z) - cv_0
+        let min_v = av.min(bv).min(cv)
+        let max_v = av.max(bv).max(cv)
+        if max_v <= -r_lim || min_v >= r_lim { continue }
+
+        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
+        if cen_w > z_lo && cen_w < z_hi {
+            if au * au + av * av < r2_lim { return true }
+            if bu * bu + bv * bv < r2_lim { return true }
+            if cu * cu + cv * cv < r2_lim { return true }
+        }
+        if min_w < w_mid && max_w > w_mid {
+            if slice_tri_w_blocks_disk(au, av, aw, bu, bv, bw, cu, cv, cw, w_mid, r2_lim) { return true }
+        }
+    }
+    false
+}
+
+/// Returns true iff any solid triangle intrudes into the clear-sky entry shaft
+/// `r < rad - tol` over `w in (w_bot + tol, w_top - tol)`.
+///
+/// Zero-allocation Law-2 clear-sky entry-shaft guard combining:
 /// 1. Fast `(u, v, w)` AABB culling,
 /// 2. Triangle centroid-window vertex intrusion check,
 /// 3. Multi-slab horizontal chord slicing (`25% / 50% / 75%` of `(z_lo, z_hi)`), and
 /// 4. Exact Möller–Trumbore centerline raycast over `(z_lo, z_hi)` (catches thin horizontal
 ///    gussets / overhanging webs at any axial station without false-triggering on bore rims).
-pub fn tris_block_cylinder(
+pub fn tris_block_cylinder_entry(
     tris: [Tri3Cam],
     u: d2cnc_brep_core.geom.Vec3,
     v: d2cnc_brep_core.geom.Vec3,
@@ -869,7 +932,6 @@ pub fn tris_block_cylinder(
     let w_q1 = z_lo + 0.25 * (z_hi - z_lo)
     let w_mid = 0.5 * (z_lo + z_hi)
     let w_q3 = z_lo + 0.75 * (z_hi - z_lo)
-    // Centerline ray origin `(cu_0, cv_0, 0)` in world coordinates along unit `w` (`t == w_hit`).
     let ox = u.x * cu_0 + v.x * cv_0
     let oy = u.y * cu_0 + v.y * cv_0
     let oz = u.z * cu_0 + v.z * cv_0
