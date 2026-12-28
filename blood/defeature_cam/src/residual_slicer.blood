@@ -46,6 +46,8 @@ pub struct ResidualSlicerConfig {
     pub max_overhang_exact_tris: u64 = 600u64
     pub max_poly_pts: u64 = 128u64
     pub hole_chord_guard_mm: f64 = 0.018
+    pub enable_micro_rest_machining: bool = true
+    pub max_rest_ops_per_slab: u64 = 4u64
 }
 
 /// Triangle in working CNC frame coordinates.
@@ -2745,6 +2747,210 @@ pub fn coalesce_axis_slab_holes(
     out
 }
 
+/// Targeted curvature-driven micro rest-machining window (`D6.0 / D3.0 / D1.5mm`, `#1410`)
+/// emitted strictly over concave island corners where a roughing end mill leaves an uncut cusp.
+@derive(Copy, Default, Eq, Show)
+pub struct RestCornerWindow {
+    pub x0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub rest_dia: f64 = 0.0
+    pub cusp_mm: f64 = 0.0
+}
+
+/// Detects concave interior corners on CCW `outer_islands` (`cross(u, v) < 0`), computes the
+/// exact roughing-cutter cusp `h = R_rough * (1 / sin(alpha) - 1)`, selects the appropriate
+/// smaller finishing mill (`D6.0 / D3.0 / D1.5mm`) respecting a `12:1` reach/diameter ratio,
+/// and merges overlapping same-tool windows (capped to `max_ops`, descending cusp priority).
+pub fn extract_concave_corner_rest_windows(
+    islands: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    rough_dia: f64,
+    req_reach: f64,
+    max_ops: u64,
+) -> Vec<RestCornerWindow> {
+    if max_ops == 0u64 || rough_dia < 5.0 || islands.is_empty() { return [] }
+    let r_rough = 0.5 * rough_dia
+    let half = r_rough * 1.15
+    let raw: Vec<RestCornerWindow> = []
+    for ii in 0..islands.len() {
+        let lp = islands[ii].outer.view_of()
+        let n = lp.len()
+        if n < 4u64 { continue }
+        for i in 0..n {
+            let p_prev = lp[(i + n - 1u64) % n]
+            let p_cur = lp[i]
+            let p_next = lp[(i + 1u64) % n]
+            let ux = p_cur.x - p_prev.x; let uy = p_cur.y - p_prev.y
+            let vx = p_next.x - p_cur.x; let vy = p_next.y - p_cur.y
+            let l0 = std.f64.hypot(ux, uy)
+            let l1 = std.f64.hypot(vx, vy)
+            if l0 <= 0.05 || l1 <= 0.05 { continue }
+            // On a CCW solid island (solid LEFT, empty pocket RIGHT), a right turn (`cross < 0`)
+            // is a concave corner where a circular roughing cutter leaves an uncut fillet cusp!
+            let cr = ux * vy - uy * vx
+            if cr >= -1e-6 { continue }
+            let dot_uv = rs_clamp((-(ux * vx + uy * vy)) / (l0 * l1), -1.0, 1.0)
+            let alpha = 0.5 * std.f64.acos(dot_uv)
+            let sin_a = alpha.sin()
+            if sin_a <= 0.05 || sin_a >= 0.992 { continue }
+            let cusp = r_rough * (1.0 / sin_a - 1.0)
+            if cusp < 0.40 { continue }
+            let local_span = std.f64.min(l0, l1)
+            let want_dia: f64 = if rough_dia >= 10.0 {
+                if local_span < 4.5 || cusp >= 2.2 * rough_dia { 1.5 }
+                else if local_span < 10.0 { 3.0 }
+                else { 6.0 }
+            } else {
+                if local_span < 4.5 { 1.5 } else { 3.0 }
+            }
+            // Enforce physical `<= 12:1` tool stickout ratio (`reach / dia`).
+            let rest_dia: f64 = if want_dia * 12.0 >= req_reach {
+                want_dia
+            } else if 3.0 < rough_dia && 3.0 * 12.0 >= req_reach {
+                3.0
+            } else if 6.0 < rough_dia && 6.0 * 12.0 >= req_reach {
+                6.0
+            } else {
+                0.0
+            }
+            if rest_dia <= 0.0 || rest_dia >= rough_dia - 0.5 { continue }
+            raw.push(RestCornerWindow {
+                x0: p_cur.x - half,
+                x1: p_cur.x + half,
+                y0: p_cur.y - half,
+                y1: p_cur.y + half,
+                rest_dia,
+                cusp_mm: cusp,
+            })
+        }
+    }
+    if raw.is_empty() { return [] }
+    // Merge overlapping windows of identical `rest_dia` into lean regional rest pockets.
+    let merged: Vec<RestCornerWindow> = []
+    for rw in raw {
+        let hit = false
+        for mi in 0..merged.len() {
+            if (merged[mi].rest_dia - rw.rest_dia).abs() > 0.05 { continue }
+            let m = merged[mi]
+            if rw.x1 >= m.x0 - 0.5 && m.x1 >= rw.x0 - 0.5 && rw.y1 >= m.y0 - 0.5 && m.y1 >= rw.y0 - 0.5 {
+                merged[mi] = RestCornerWindow {
+                    x0: std.f64.min(m.x0, rw.x0),
+                    x1: std.f64.max(m.x1, rw.x1),
+                    y0: std.f64.min(m.y0, rw.y0),
+                    y1: std.f64.max(m.y1, rw.y1),
+                    rest_dia: m.rest_dia,
+                    cusp_mm: std.f64.max(m.cusp_mm, rw.cusp_mm),
+                }
+                hit = true
+                break
+            }
+        }
+        if !hit { merged.push(rw) }
+    }
+    // Sort by descending cusp height so capping keeps the biggest roughing fillets.
+    let mlen = merged.len()
+    let order: Vec<u64> = Vec.with_capacity(mlen)
+    for i in 0..mlen { order.push(i) }
+    for i in 1..mlen {
+        let key = order[i]
+        let j = i
+        while j > 0 && merged[order[j - 1]].cusp_mm < merged[key].cusp_mm {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+    let lim = if mlen > max_ops { max_ops } else { mlen }
+    let out: Vec<RestCornerWindow> = Vec.with_capacity(lim)
+    for k in 0..lim { out.push(merged[order[k]]) }
+    out
+}
+
+priv fn rs_emit_slab_rest_ops(
+    mut steps_out: str,
+    mut contours: str,
+    mut tool_names: Vec<str>,
+    mut tool_dias: Vec<f64>,
+    mut tool_flutes: Vec<f64>,
+    mut tool_reaches: Vec<f64>,
+    label_prefix: str,
+    id_prefix: str,
+    islands: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    isl_names: [str],
+    rough_dia: f64,
+    z_top: f64,
+    z_bot: f64,
+    req_rc: f64,
+    wp_header: str,
+    cfg: ResidualSlicerConfig,
+) {
+    if !cfg.enable_micro_rest_machining || islands.is_empty() || isl_names.is_empty() { return }
+    let depth = z_top - z_bot
+    if depth < 0.08 { return }
+    let wins = extract_concave_corner_rest_windows(islands, rough_dia, req_rc, cfg.max_rest_ops_per_slab)
+    if wins.is_empty() { return }
+    let isl_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(islands.len())
+    for ii in 0..islands.len() { isl_bbs.push(rs_pt2_bbox(islands[ii].outer.view_of())) }
+    for wi in 0..wins.len() {
+        let w = wins[wi]
+        let wbb = (w.x0, w.x1, w.y0, w.y1)
+        let local_isls: Vec<str> = []
+        for ii in 0..islands.len() {
+            if ii < isl_names.len() && rs_bbox_overlaps(wbb, isl_bbs[ii], 0.5) {
+                local_isls.push(isl_names[ii].clone())
+            }
+        }
+        if local_isls.is_empty() { continue }
+        let bnm = "${id_prefix}_r${wi + 1}"
+        emit_rect_contour(mut contours, bnm.clone(), w.x0, w.x1, w.y0, w.y1)
+        let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, w.rest_dia, depth + 4.0, req_rc)
+        let (rrpm, rfeed) = rs_calc_rpm_feed(w.rest_dia)
+        let rsd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(w.rest_dia * 0.55, depth), 0.5, depth) }
+        steps_out.push("\n  step \"${label_prefix} Rest ${wi + 1} (D${rs_fmt_2(w.rest_dia)}mm)\" {\n")
+        if !wp_header.is_empty() {
+            steps_out.push("    ${wp_header} {\n")
+            steps_out.push("      pocket {\n")
+            steps_out.push("        tool:      ${rt}\n")
+            steps_out.push("        boundary:  ${bnm}\n")
+            steps_out.push("        islands:   [")
+            for k in 0..local_isls.len() {
+                if k > 0u64 { steps_out.push(", ") }
+                steps_out.push(local_isls[k].clone())
+            }
+            steps_out.push("]\n")
+            steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
+            steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+            steps_out.push("        step_down: ${rs_fmt_3(rsd)}mm\n")
+            steps_out.push("        step_over: 45%\n")
+            steps_out.push("        speed:     ${rs_fmt_int(rrpm)} rpm\n")
+            steps_out.push("        feed:      ${rs_fmt_int(rfeed)} mm/min\n")
+            steps_out.push("        coolant:   flood\n")
+            steps_out.push("      }\n")
+            steps_out.push("    }\n")
+        } else {
+            steps_out.push("    pocket {\n")
+            steps_out.push("      tool:      ${rt}\n")
+            steps_out.push("      boundary:  ${bnm}\n")
+            steps_out.push("      islands:   [")
+            for k in 0..local_isls.len() {
+                if k > 0u64 { steps_out.push(", ") }
+                steps_out.push(local_isls[k].clone())
+            }
+            steps_out.push("]\n")
+            steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
+            steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+            steps_out.push("      step_down: ${rs_fmt_3(rsd)}mm\n")
+            steps_out.push("      step_over: 45%\n")
+            steps_out.push("      speed:     ${rs_fmt_int(rrpm)} rpm\n")
+            steps_out.push("      feed:      ${rs_fmt_int(rfeed)} mm/min\n")
+            steps_out.push("      coolant:   flood\n")
+            steps_out.push("    }\n")
+        }
+        steps_out.push("  }\n")
+    }
+}
+
 /// Synthesizes a complete ClearNC `.cnc` program directly from CNC-frame triangles
 /// (stock centered in X/Y, `z_top = 0`, `z_bottom = -stock_dz`).
 pub fn synthesize_residual_slicer_from_tris(
@@ -2903,6 +3109,13 @@ pub fn synthesize_residual_slicer_from_tris(
         op1_steps.push("      coolant:   flood\n")
         op1_steps.push("    }\n")
         op1_steps.push("  }\n")
+        rs_emit_slab_rest_ops(
+            mut op1_steps, mut contours,
+            mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            "Residual Op1 Slab ${si + 1}", "rs_op1_s${si + 1}",
+            sl.outer_islands.view_of(), isl_names.view_of(),
+            eff_ext_dia, sl.w_top, sl.w_bot, req_rc, "", cfg,
+        )
     }
     // Emit vertically coalesced Op 1 free-hole pockets (`4–15×` fewer CSG ops, `0` geometry loss!).
     let op1_holes = coalesce_axis_slab_holes(op1_slabs.view_of(), cfg, false)
@@ -2991,6 +3204,14 @@ pub fn synthesize_residual_slicer_from_tris(
             op1_steps.push("      }\n")
             op1_steps.push("    }\n")
             op1_steps.push("  }\n")
+            let wp_hdr = "work_plane \"RS_${ax.name}_${si + 1}_R\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm))"
+            rs_emit_slab_rest_ops(
+                mut op1_steps, mut contours,
+                mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+                "Residual 3+2 ${ax.name} Slab ${si + 1}", "rs_${ax.name}_s${si + 1}",
+                sl.outer_islands.view_of(), isl_names.view_of(),
+                eff_ext_dia, sl.w_top, sl.w_bot, req_rc, wp_hdr, cfg,
+            )
         }
         let ax_holes = coalesce_axis_slab_holes(slabs, cfg, false)
         for hi in 0..ax_holes.len() {
@@ -3076,6 +3297,13 @@ pub fn synthesize_residual_slicer_from_tris(
         op2_steps.push("      coolant:   flood\n")
         op2_steps.push("    }\n")
         op2_steps.push("  }\n")
+        rs_emit_slab_rest_ops(
+            mut op2_steps, mut contours,
+            mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            "Residual Op2 Slab ${si + 1}", "rs_op2_s${si + 1}",
+            sl.outer_islands.view_of(), isl_names.view_of(),
+            eff_ext_dia, zt_eff, sl.w_bot, req_rc, "", cfg,
+        )
     }
     let op2_holes = coalesce_axis_slab_holes(op2_slabs.view_of(), cfg, true)
     for hi in 0..op2_holes.len() {

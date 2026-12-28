@@ -403,3 +403,49 @@ test "residual_slicer extract_critical_w_levels merges sliver band under cap" {
     assert(has_20)
     assert(has_80)
 }
+
+test "residual_slicer detects concave corners for micro rest-machining and enforces stickout ratio" {
+    // 1. Convex square CCW island -> 0 rest windows.
+    let sq = rect_region(-10.0, -10.0, 10.0, 10.0)
+    let w_sq = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([sq], 12.0, 20.0, 4u64)
+    assert(w_sq.is_empty())
+
+    // 2. L-shaped CCW island -> 1 concave inner corner at (4, 4), cusp = 6*(sqrt(2)-1) = 2.485mm.
+    let l_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 4.0),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 4.0),
+        d2cnc_brep_core.geom.Pt2.new(4.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 20.0),
+    ]
+    let l_reg = d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: l_pts, holes: [] }
+    let w_l = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([l_reg], 12.0, 20.0, 4u64)
+    assert(w_l.len() == 1u64)
+    assert((w_l[0].rest_dia - 6.0).abs() < 1e-6)
+    assert((w_l[0].cusp_mm - 2.48528).abs() < 0.01)
+    assert(w_l[0].x0 < 4.0 && w_l[0].x1 > 4.0 && w_l[0].y0 < 4.0 && w_l[0].y1 > 4.0)
+
+    // 3. Narrow step (4mm) selects D1.5mm at shallow reach, steps up to D3.0mm at 24mm reach (12:1 cap).
+    let n_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 7.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 7.0),
+    ]
+    let n_reg = d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: n_pts, holes: [] }
+    let w_sh = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([n_reg], 12.0, 12.0, 4u64)
+    assert(w_sh.len() == 1u64 && (w_sh[0].rest_dia - 1.5).abs() < 1e-6)
+    let n_reg2 = d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 3.0),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 7.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 7.0),
+    ], holes: [] }
+    let w_dp = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([n_reg2], 12.0, 24.0, 4u64)
+    assert(w_dp.len() == 1u64 && (w_dp[0].rest_dia - 3.0).abs() < 1e-6)
+}
