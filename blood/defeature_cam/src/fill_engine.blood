@@ -8603,6 +8603,7 @@ pub fn plan_defeature_to_stock(
                             "Fill drill bore D${tr.dia_mm.round().to_i64()}mm"
                         }
                     }
+                    let eff_entry_pt_t = f0.entry_pt
                     let eff_dia_t = tr.dia_mm
                     let eff_odia_t = tr.outer_dia_mm
                     let eff_rpos_t = f0.radial_pos_mm
@@ -8689,6 +8690,58 @@ pub fn plan_defeature_to_stock(
                             }
                         }
                     }
+                    // When a merged multi-tier coaxial hole contains an axial drill/counterbore tier
+                    // whose matching concave `.Cylinder` faces share a single unique axis different
+                    // from `f0.entry_pt` (e.g. an intersecting off-axis slot/hole shifted `f0.entry_pt`),
+                    // snap this tier's axis (`entry_pt`, `radial_pos_mm`, `start_angle_deg`) directly
+                    // to the exact analytical `.Cylinder` axis.
+                    if is_cyl && g.repeat_count == 1u32
+                        && (tr.op_hint == "drill" || tr.op_hint == "counterbore")
+                        && f0.approach_dir.dot(frame.z_dir).abs() >= 0.98
+                    {
+                        let ax_pts_x: Vec<f64> = []
+                        let ax_pts_y: Vec<f64> = []
+                        for fi_ax in f0.faces {
+                            let .Some(fr_ax) = init_snap.get_face(fi_ax.to_u64()) else { continue }
+                            if fr_ax.forward { continue }
+                            match init_snap.surfaces[fr_ax.surf_id.to_u64()] {
+                                .Cylinder { frame: cf_ax, radius: r_ax } => {
+                                    if cf_ax.z_dir.dot(frame.z_dir).abs() >= 0.98
+                                        && (2.0 * r_ax - tr.dia_mm).abs() <= 0.12
+                                    {
+                                        let loc_a = frame.to_local_point(cf_ax.origin)
+                                        let dup_a = false
+                                        for ai in 0..ax_pts_x.len() {
+                                            if std.f64.hypot(loc_a.x - ax_pts_x[ai], loc_a.y - ax_pts_y[ai]) < 0.20 {
+                                                dup_a = true
+                                                break
+                                            }
+                                        }
+                                        if !dup_a {
+                                            ax_pts_x.push(loc_a.x)
+                                            ax_pts_y.push(loc_a.y)
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if ax_pts_x.len() == 1u64 {
+                            let loc_e0 = frame.to_local_point(f0.entry_pt)
+                            let ax_x = ax_pts_x[0u64]
+                            let ax_y = ax_pts_y[0u64]
+                            if std.f64.hypot(ax_x - loc_e0.x, ax_y - loc_e0.y) > 0.25 {
+                                eff_entry_pt_t = frame.to_world_point(d2cnc_brep_core.geom.Pt3.new(ax_x, ax_y, loc_e0.z))
+                                eff_rpos_t = std.f64.hypot(ax_x, ax_y)
+                                eff_sa_t = if eff_rpos_t > 0.05 {
+                                    std.f64.rem_euclid(std.f64.atan2(ax_y, ax_x) * (180.0 / std.f64.PI), 360.0)
+                                } else {
+                                    0.0
+                                }
+                                eff_mangs_t = [eff_sa_t]
+                            }
+                        }
+                    }
                     let (nv, pushed) = push_step_checked(
                         mut steps,
                         cur_vol,
@@ -8716,7 +8769,7 @@ pub fn plan_defeature_to_stock(
                             start_angle_deg: eff_sa_t,
                             helix_angle_deg: f0.helix_angle_deg,
                             approach_dir: vec3_to_list(f0.approach_dir),
-                            entry_pt: pt3_to_list(f0.entry_pt),
+                            entry_pt: pt3_to_list(eff_entry_pt_t),
                             is_through: f0.is_through && tr.op_hint == "drill",
                             turned_profile_z_dia: [],
                             cavity_outline_uv: [],
