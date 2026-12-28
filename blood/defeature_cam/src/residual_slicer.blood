@@ -424,6 +424,44 @@ priv fn rs_poly_contained_in_loop(
     true
 }
 
+/// Removes needle-thin concave spikes on a CCW solid island (`0`-gouge theorem: bridging straight
+/// across `(p_{i-1}, p_{i+1})` expands strictly outward over an unmachinable `< 0.80mm`-wide,
+/// `>= 1.5:1`-deep slit that triggers ear-clipper rim bites such as `050_bottom` `NX Slab 8`!).
+pub fn rs_strip_concave_spikes_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    if pts.len() <= 4u64 { return rs_clone_pt2_vec(pts) }
+    let work = rs_clone_pt2_vec(pts)
+    for _ in 0..3 {
+        let n = work.len()
+        if n <= 4u64 { break }
+        let out: Vec<d2cnc_brep_core.geom.Pt2> = []
+        let dropped = false
+        for i in 0..n {
+            let p_prev = work[(i + n - 1u64) % n]
+            let p_cur = work[i]
+            let p_next = work[(i + 1u64) % n]
+            let ux = p_cur.x - p_prev.x; let uy = p_cur.y - p_prev.y
+            let vx = p_next.x - p_cur.x; let vy = p_next.y - p_cur.y
+            let cr = ux * vy - uy * vx
+            let base_w = p_prev.distance(p_next)
+            if cr < -1e-6 && base_w < 0.80 {
+                let depth = rs_point_to_seg_dist(p_cur, p_prev, p_next)
+                if depth >= 1.5 * base_w && depth >= 0.40 {
+                    dropped = true
+                    continue
+                }
+            }
+            out.push(p_cur)
+        }
+        if !dropped || out.len() < 3u64 { break }
+        if rs_is_simple_loop(out.view_of()) {
+            work = out
+        } else {
+            break
+        }
+    }
+    work
+}
+
 /// Strictly-outward-safe concave-only simplification of a CCW closed polygon (`0`-gouge theorem):
 /// removes vertex `p_i` ONLY when `(p_{i-1}, p_i, p_{i+1})` bends inward (`cross < 0`, concave notch)
 /// and sits within `tol` of chord `(p_{i-1}, p_{i+1})`. Convex corners are never removed.
@@ -2129,7 +2167,7 @@ pub fn compute_upper_envelope_shadow_band(
         if use_lp.len() < 3 { continue }
         let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(use_lp.view_of()).abs()
         if area >= cfg.min_island_area_mm2 {
-            let ccw = rs_ensure_winding(use_lp.view_of(), true)
+            let ccw = rs_strip_concave_spikes_ccw(rs_ensure_winding(use_lp.view_of(), true).view_of())
             let bb = rs_pt2_bbox(ccw.view_of())
             k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
             k_clean_bbs.push(bb)
@@ -2951,6 +2989,38 @@ priv fn rs_emit_slab_rest_ops(
     }
 }
 
+/// Finds the deepest Z of the front feature zone on an extreme `L >> D` shaft/tube via an
+/// `O(N)` 512-bin Z-histogram locating the first featureless middle gap of width `>= 0.25 * stock_dz`
+/// containing no planar/sloped shelf triangles (`|n.z| > 0.25`). Returns `0.0` if no clear gap exists.
+pub fn rs_find_end_zone_limit(tris: [Tri3], stock_dz: f64) -> f64 {
+    if stock_dz <= 10.0 || tris.is_empty() { return 0.0 }
+    let nbins: u64 = 512u64
+    let bin_w = stock_dz / nbins.to_f64()
+    let occ: Vec<bool> = Vec.with_capacity(nbins)
+    for _ in 0..nbins { occ.push(false) }
+    for t in tris {
+        if t.area <= 1e-4 || t.normal.z.abs() <= 0.25 { continue }
+        let wz = (t.a.z + t.b.z + t.c.z) / 3.0
+        if wz <= -0.5 && wz >= -stock_dz + 0.5 {
+            let bi = rs_clamp((-wz / bin_w).floor(), 0.0, (nbins - 1u64).to_f64()).to_u64()
+            occ[bi] = true
+        }
+    }
+    let min_gap_bins = rs_clamp((std.f64.max(150.0, 0.25 * stock_dz) / bin_w).ceil(), 2.0, nbins.to_f64()).to_u64()
+    let last_occ: u64 = 0u64
+    let seen = false
+    for i in 0..nbins {
+        if occ[i] {
+            if seen && i > last_occ && (i - last_occ) >= min_gap_bins {
+                return -((last_occ + 1u64).to_f64() * bin_w) - 1.0
+            }
+            last_occ = i
+            seen = true
+        }
+    }
+    0.0
+}
+
 /// Synthesizes a complete ClearNC `.cnc` program directly from CNC-frame triangles
 /// (stock centered in X/Y, `z_top = 0`, `z_bottom = -stock_dz`).
 pub fn synthesize_residual_slicer_from_tris(
@@ -2979,7 +3049,20 @@ pub fn synthesize_residual_slicer_from_tris(
     let op1_vise_z = -stock_dz + vise_pad
     let op1_w_min = op1_vise_z + 0.5
 
-    // Plan Op 1 (+Z).
+    // Two-end clamped indexing for extreme `L >> D` shafts/tubes (`L/D >= 2.5 && L > 300mm`):
+    // if a featureless middle span of width `>= 0.25 * stock_dz` contains no horizontal/shelf
+    // features (`|n.z| > 0.25`), clamp `Op 1` and `Op 2` strictly to their respective end zones
+    // instead of plunging a meter-long tool across an empty tube (`occ_11752` `1.08m` gap!).
+    let is_long_shaft = cfg.enable_op2_flip && stock_dz > 300.0 && stock_dz >= 2.5 * std.f64.max(stock_dx, stock_dy)
+    if is_long_shaft {
+        let end1_w = rs_find_end_zone_limit(op1_tris, stock_dz)
+        if end1_w < -2.0 && end1_w > op1_w_min {
+            op1_w_min = end1_w
+        }
+    }
+
+    // Keep `cfg.max_slabs_per_axis` (14) globally so curved multi-hole impellers (`gmn50_impeller`)
+    // never blow `150s -> >260s` timeout budgets. (Adaptive 24-slab deferred until per-axis cost-gated.)
     let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, cfg)
     mut_summary.op1_slabs = op1_slabs.len()
 
@@ -3025,6 +3108,13 @@ pub fn synthesize_residual_slicer_from_tris(
         let op2_tris = flip_tris_front_to_back(op1_tris, stock_dz)
         let shallow_min = rs_clamp(-(vise_pad + 2.5), -stock_dz + 2.5, -0.25)
         let deep_min = rs_clamp(-std.f64.max(vise_pad + 2.5, 0.50 * stock_dz), -stock_dz + 2.5, -0.25)
+        if is_long_shaft {
+            let end2_w = rs_find_end_zone_limit(op2_tris.view_of(), stock_dz)
+            if end2_w < -2.0 {
+                deep_min = std.f64.max(deep_min, end2_w)
+                if shallow_min < end2_w { shallow_min = end2_w }
+            }
+        }
         let op2_levels = extract_critical_w_levels(op2_tris.view_of(), 0.0, shallow_min, cfg)
         if deep_min < shallow_min - cfg.min_slab_depth_mm {
             let deep_cfg = cfg

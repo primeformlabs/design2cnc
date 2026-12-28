@@ -449,3 +449,46 @@ test "residual_slicer detects concave corners for micro rest-machining and enfor
     let w_dp = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([n_reg2], 12.0, 24.0, 4u64)
     assert(w_dp.len() == 1u64 && (w_dp[0].rest_dia - 3.0).abs() < 1e-6)
 }
+
+test "residual_slicer finds end-zone limit across featureless long-shaft gap" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -20.0, 20.0, -20.0, 20.0, -70.0, -2.0)
+    push_box_tris(mut tris, -20.0, 20.0, -20.0, 20.0, -1198.0, -1130.0)
+    let lim = d2cnc_defeature_cam.residual_slicer.rs_find_end_zone_limit(tris.view_of(), 1200.0)
+    assert(lim < -65.0 && lim > -80.0)
+    // Short/continuous part has no featureless gap -> returns 0.0.
+    let tris2: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris2, -20.0, 20.0, -20.0, 20.0, -90.0, -2.0)
+    let lim2 = d2cnc_defeature_cam.residual_slicer.rs_find_end_zone_limit(tris2.view_of(), 100.0)
+    assert(lim2 == 0.0)
+}
+
+test "residual_slicer strips needle-thin concave spikes on CCW islands" {
+    // Mirrors `so102_02_050_bottom` `rs_NX_s8_i1` spike: 0.33mm wide x 3.37mm deep concave notch.
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-40.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(-40.031, 5.235),
+        d2cnc_brep_core.geom.Pt2.new(-40.031, 1.868),
+        d2cnc_brep_core.geom.Pt2.new(-40.364, 4.995),
+        d2cnc_brep_core.geom.Pt2.new(-40.767, 4.995),
+    ]
+    let out = d2cnc_defeature_cam.residual_slicer.rs_strip_concave_spikes_ccw(pts.view_of())
+    assert(out.len() == 6u64)
+    for p in out {
+        assert((p.y - 1.868).abs() > 0.1)
+    }
+    // Wide machinable notch (4mm wide x 4mm deep) must be preserved!
+    let wide: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-10.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 1.0),
+        d2cnc_brep_core.geom.Pt2.new(-2.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(-10.0, 5.0),
+    ]
+    let out_w = d2cnc_defeature_cam.residual_slicer.rs_strip_concave_spikes_ccw(wide.view_of())
+    assert(out_w.len() == 7u64)
+}
