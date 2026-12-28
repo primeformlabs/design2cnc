@@ -142,7 +142,7 @@ Usage:
   d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--cnc-only]
   d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
   d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
-  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--cnc-only]
+  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--analytical-first] [--cnc-only]
   d2cnc_cli compound-cam <file.step> --append-to <base.cnc> --audit <audit.json> [--req <req.json>] [--prefix <tag>] [--pillar-a-only] [--pillar-b-only] [--allow-tilted] [--no-op2] [--cnc-only]
   d2cnc_cli compare-step <original.step> <machined.step> [--tol <mm>]
   d2cnc_cli compare-ipw <target.step> <ipw_dir> [--tol <mm>]
@@ -2755,6 +2755,7 @@ priv struct ResidualCamCliOpts {
     no_tilted: bool
     no_op2: bool
     no_surface: bool
+    analytical_first: bool
     cnc_only: bool
 }
 
@@ -2768,6 +2769,31 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
+    if opts.analytical_first && opts.audit_json.is_empty() {
+        let pa_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
+        let pa_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+            stock_margin_xy_mm: opts.radial_allow_mm,
+            stock_margin_z_mm: opts.axial_allow_mm,
+            enable_side_axes: !opts.no_3p2,
+            emit_op2_flip: !opts.no_op2,
+            program_name: basename_stem(opts.path),
+        }
+        let pa_res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, pa_frame, pa_cfg)
+        if pa_res.is_pure_prismatic && pa_res.outer_tier_count > 0u64 {
+            if opts.cnc_only {
+                return (0u8, "${pa_res.dsl}")
+            }
+            let pa_sum = d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary {
+                op1_slabs: pa_res.outer_tier_count + pa_res.pocket_op_count,
+                total_hole_pockets: pa_res.hole_op_count,
+                cnc_bytes: pa_res.dsl.len(),
+                stock_dx_mm: pa_res.stock_dx_mm,
+                stock_dy_mm: pa_res.stock_dy_mm,
+                stock_dz_mm: pa_res.stock_dz_mm,
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: 0u64, surface_patches: 0u64, surface_covered_faces: pa_res.covered_faces.to_u32(), stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: pa_res.dsl })}\n")
+        }
+    }
     let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
         body.brep,
         0.0,
@@ -3408,6 +3434,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             let no_tilted = false
             let no_op2 = false
             let no_surface = false
+            let analytical_first = false
             let cnc_only = false
             let audit_json = ""
             let i: u64 = 2
@@ -3427,6 +3454,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                     "--no-tilted" => { no_tilted = true; i += 1 }
                     "--no-op2" => { no_op2 = true; i += 1 }
                     "--no-surface" => { no_surface = true; i += 1 }
+                    "--analytical-first" => { analytical_first = true; i += 1 }
                     "--cnc-only" => { cnc_only = true; i += 1 }
                     "--audit-json" => {
                         if i + 1 >= args.len() { return err_out(2u8, "--audit-json requires JSON text") }
@@ -3448,6 +3476,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 no_tilted,
                 no_op2,
                 no_surface,
+                analytical_first,
                 cnc_only,
             })
         }

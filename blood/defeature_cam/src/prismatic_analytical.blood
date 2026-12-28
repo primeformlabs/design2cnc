@@ -148,10 +148,12 @@ priv struct PlanarPocketOp {
     pub covered_faces: Vec<u32> = []
 }
 
-/// Outer perimeter profiling tier (`profile_outside`).
+/// Outer perimeter profiling tier (`profile_outside`, or `pocket` with islands for multi-boss bands).
 @derive(Default, Eq, Show)
 priv struct OuterTierOp {
     pub loop2d: Loop2D = Loop2D {}
+    pub poly_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    pub extra_islands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     pub z_top: f64 = 0.0
     pub z_bot: f64 = 0.0
     pub tool_dia: f64 = 12.0
@@ -857,6 +859,27 @@ priv fn pa_has_material_above_loop(
             if !in_isl { return true }
         }
     }
+    // Check interior face sample points (catches planar gusset/step tops whose vertices all lie on boundary!)
+    for fi in 0..snap.faces.len() {
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        for pw in fpts {
+            let p = pa_world_to_frame_pt(stock_to_op1, pw)
+            let pz = p.x * w_dir.x + p.y * w_dir.y + p.z * w_dir.z
+            if pz <= z_lo || pz > z_hi { continue }
+            let pu = p.x * u_dir.x + p.y * u_dir.y + p.z * u_dir.z
+            let pv = p.x * v_dir.x + p.y * v_dir.y + p.z * v_dir.z
+            if !pa_loop_contains_pt(lp, pu, pv) { continue }
+            if pa_loop_boundary_dist(lp, pu, pv) <= tol { continue }
+            let in_isl = false
+            for isl in islands {
+                if pa_loop_contains_pt(isl, pu, pv) || pa_loop_boundary_dist(isl, pu, pv) <= tol {
+                    in_isl = true
+                    break
+                }
+            }
+            if !in_isl { return true }
+        }
+    }
     false
 }
 
@@ -898,6 +921,18 @@ priv fn pa_has_material_outside_loop(
         }
     }
     false
+}
+
+/// Converts a closed CCW 2D polygon into a line-segment `Loop2D` for non-gouge guards.
+priv fn pa_poly_to_loop2d(pts: [d2cnc_brep_core.geom.Pt2]) -> Loop2D {
+    let segs: Vec<Seg2D> = Vec.with_capacity(pts.len())
+    let n = pts.len()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        segs.push(Seg2D { x0: a.x, y0: a.y, x1: b.x, y1: b.y, is_arc: false })
+    }
+    pa_loop_finalize(Loop2D { segs })
 }
 
 /// Extracts an exact analytical 2D loop from one B-Rep `LoopEntry` projected onto
@@ -1390,6 +1425,168 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    // 3b. Multi-tier exact silhouette `profile_outside` via `section_plane` + `boolean_2d(.Union)`
+    //     for stepped / rounded / L-bracket / dogbone parts whose single top face didn't enclose
+    //     the entire [op1_z_bot, op1_z_top] volume!
+    if outer_tiers.is_empty() {
+        let z_levels: Vec<f64> = [op1_z_top, op1_z_bot]
+        for fi in 0..nf {
+            let .Some(fr) = snap.get_face(fi) else { continue }
+            let sid = fr.surf_id.to_u64()
+            if sid >= snap.surfaces.len() { continue }
+            if snap.surfaces[sid] is .Plane { frame: pf } {
+                let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+                if pa_abs(n.z) >= cfg.axis_cos_tol {
+                    let o = pa_world_to_frame_pt(stock_to_op1, pf.origin)
+                    if o.z > op1_z_bot + 0.05 && o.z < op1_z_top - 0.05 {
+                        let dup = false
+                        for zl in z_levels {
+                            if (zl - o.z).abs() <= 0.05 { dup = true; break }
+                        }
+                        if !dup { z_levels.push(o.z) }
+                    }
+                }
+            }
+        }
+        // Sort descending (`op1_z_top -> op1_z_bot`).
+        let nz = z_levels.len()
+        for i in 0..nz {
+            for j in (i + 1)..nz {
+                if z_levels[j] > z_levels[i] {
+                    let tmp = z_levels[i]
+                    z_levels[i] = z_levels[j]
+                    z_levels[j] = tmp
+                }
+            }
+        }
+        // Build watertight Op 1 mesh ONCE (0.015mm sagitta) for rock-solid Z-band slicing!
+        let bb_diag = (part_dx * part_dx + part_dy * part_dy + part_dz * part_dz).sqrt()
+        let op1_tris = pa_build_op1_tris(snap, stock_to_op1, bb_diag, 0.015)
+        // Cap to at most 12 bands for crisp runtime
+        let band_polys: Vec<Vec<Vec<d2cnc_brep_core.geom.Pt2>>> = []
+        let band_zt: Vec<f64> = []
+        let band_zb: Vec<f64> = []
+        let n_bands = if nz > 1 { nz - 1 } else { 0 }
+        if n_bands > 12 { n_bands = 12 }
+        for bi in 0..n_bands {
+            let zt = z_levels[bi]
+            let zb = z_levels[bi + 1]
+            let h = zt - zb
+            if h < 0.05 { continue }
+            let eps = (h * 0.05).min(0.05).max(0.005)
+            let p_hi = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), zt - eps)
+            let p_mid = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), 0.5 * (zt + zb))
+            let p_lo = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), zb + eps)
+            // Avoid redundant `boolean_2d` micro-slivers when top/mid/bottom slices already match!
+            let u1 = if pa_poly_lists_match(p_hi.view_of(), p_mid.view_of()) {
+                p_mid
+            } else {
+                pa_union_outer_polys(move p_hi, move p_mid)
+            }
+            let u_all = if pa_poly_lists_match(u1.view_of(), p_lo.view_of()) {
+                u1
+            } else {
+                pa_union_outer_polys(move u1, move p_lo)
+            }
+            if u_all.is_empty() { continue }
+            // Merge with previous band if silhouette matches identically!
+            let merged_prev = false
+            if !band_polys.is_empty() && pa_poly_lists_match(band_polys[band_polys.len() - 1].view_of(), u_all.view_of()) {
+                band_zb[band_zb.len() - 1] = zb
+                merged_prev = true
+            }
+            if !merged_prev {
+                band_polys.push(u_all)
+                band_zt.push(zt)
+                band_zb.push(zb)
+            }
+        }
+        // Only emit tiers that actually trim away stock outside the silhouette!
+        let stock_area = stock_dx * stock_dy
+        for bi in 0..band_polys.len() {
+            let blist = band_polys[bi]
+            let zt = band_zt[bi]
+            let zb = band_zb[bi]
+            let tot_a = 0.0
+            for ply in blist {
+                tot_a += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ply.view_of()).abs()
+            }
+            if tot_a <= 0.05 || tot_a >= stock_area * 0.998 { continue }
+            // Hard non-gouge guard: NEVER emit a `profile_outside` polygon if ANY part
+            // vertex/edge strictly inside `[zb + eps_b, zt - eps_b]` (with `eps_b > tol`
+            // so neighboring step vertices right AT `zb`/`zt` do NOT false-trigger!).
+            let h_b = zt - zb
+            let guard_tol = 0.05
+            let eps_b = (h_b * 0.25).min(0.15).max(0.06)
+            if h_b > 0.14 {
+                if blist.len() == 1 {
+                    let cand_lp = pa_poly_to_loop2d(blist[0].view_of())
+                    if pa_has_material_outside_loop(snap, stock_to_op1, cand_lp, zt - eps_b, zb + eps_b, guard_tol) {
+                        continue
+                    }
+                } else {
+                    let isl_lps: Vec<Loop2D> = Vec.with_capacity(blist.len())
+                    for ply in blist { isl_lps.push(pa_poly_to_loop2d(ply.view_of())) }
+                    let uncovered = false
+                    for vi in 0..snap.vertices.len() {
+                        let .Some(pw) = snap.vertex_pt3(vi) else { continue }
+                        let p = pa_world_to_frame_pt(stock_to_op1, pw)
+                        if p.z < zb + eps_b || p.z > zt - eps_b { continue }
+                        let ok = false
+                        for lp in isl_lps {
+                            if pa_loop_contains_pt(lp, p.x, p.y) || pa_loop_boundary_dist(lp, p.x, p.y) <= guard_tol {
+                                ok = true
+                                break
+                            }
+                        }
+                        if !ok { uncovered = true; break }
+                    }
+                    if !uncovered {
+                        for ei in 0..snap.edges.len() {
+                            let .Some(er) = snap.get_edge(ei) else { continue }
+                            if er.degenerated { continue }
+                            let cid = er.curve3_id.to_u64()
+                            if cid >= snap.curves3.len() { continue }
+                            let cv = snap.curves3[cid]
+                            let n_s = if cv is .Line { .. } { 1u64 } else { 4u64 }
+                            for si in 1..=n_s {
+                                let t = er.t_min + (er.t_max - er.t_min) * (si.to_f64() / (n_s + 1).to_f64())
+                                let p = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(cv, t))
+                                if p.z < zb + eps_b || p.z > zt - eps_b { continue }
+                                let ok = false
+                                for lp in isl_lps {
+                                    if pa_loop_contains_pt(lp, p.x, p.y) || pa_loop_boundary_dist(lp, p.x, p.y) <= guard_tol {
+                                        ok = true
+                                        break
+                                    }
+                                }
+                                if !ok { uncovered = true; break }
+                            }
+                            if uncovered { break }
+                        }
+                    }
+                    if uncovered { continue }
+                }
+            }
+            let td = pa_pick_std_dia((part_dx.min(part_dy) * 0.4).min(12.0).max(4.0))
+            let tn = pa_register_tool(mut tools, td, (op1_z_top - zb).abs() + mz_s)
+            let extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+            for ei in 1..blist.len() {
+                extras.push(blist[ei].clone())
+            }
+            outer_tiers.push(OuterTierOp {
+                poly_pts: blist[0].clone(),
+                extra_islands: extras,
+                z_top: zt,
+                z_bot: zb,
+                tool_dia: td,
+                tool_name: tn,
+                cname: "pa_outer_${bi + 1}",
+                covered_faces: [],
+            })
+        }
+    }
+
     // Mark top/bottom datum faces & outer tier walls covered
     for fi in top_plane_faces { covered[fi.to_u64()] = true }
     for fi in bot_plane_faces { covered[fi.to_u64()] = true }
@@ -1860,8 +2057,41 @@ pub fn synthesize_analytical_prismatic(
     out.push("}\n\n")
 
     // Contours block
+    let any_multi_outer = false
     for tier in outer_tiers {
-        out.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
+        if !tier.poly_pts.is_empty() || !tier.extra_islands.is_empty() { any_multi_outer = true }
+    }
+    if any_multi_outer {
+        let pad_x = stock_dx + 24.0
+        let pad_y = stock_dy + 24.0
+        out.push("contour pa_stock_pad {\n")
+        out.push("  rect center: (0mm, 0mm), size: (${pa_fmt_3(pad_x)}mm, ${pa_fmt_3(pad_y)}mm), corner_rad: 0mm\n")
+        out.push("}\n\n")
+    }
+    // Route bottom-most multi-tier outer band to Op 2 (`flip_front_to_back`, `z_top` starts at
+    // flipped stock top so ClearNC's `z_pad` points harmlessly into open air!).
+    let last_tier_in_op2 = has_op2 && outer_tiers.len() >= 2 && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+    let last_tier_idx = if outer_tiers.len() > 0 { outer_tiers.len() - 1 } else { 0 }
+
+    for ti in 0..outer_tiers.len() {
+        let tier = outer_tiers[ti]
+        if !tier.poly_pts.is_empty() {
+            if last_tier_in_op2 && ti == last_tier_idx {
+                let fp = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
+                out.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of()))
+                for ei in 0..tier.extra_islands.len() {
+                    let fe = pa_flip_poly_y_ccw(tier.extra_islands[ei].view_of())
+                    out.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of()))
+                }
+            } else {
+                out.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of()))
+                for ei in 0..tier.extra_islands.len() {
+                    out.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of()))
+                }
+            }
+        } else {
+            out.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
+        }
     }
     for h in holes {
         if !h.emitted { continue }
@@ -1914,22 +2144,32 @@ pub fn synthesize_analytical_prismatic(
         out.push("  }\n\n")
     }
 
-    for tier in outer_tiers {
+    for ti in 0..outer_tiers.len() {
+        if last_tier_in_op2 && ti == last_tier_idx { continue }
+        let tier = outer_tiers[ti]
         op_count += 1
-        let sd = ((tier.z_top - tier.z_bot).abs() * 0.5).max(1.0).min(tier.tool_dia)
-        out.push("  step \"Outer perimeter profile (${tier.cname})\" {\n")
-        out.push("    profile_outside {\n")
-        out.push("      tool:      ${tier.tool_name}\n")
-        out.push("      boundary:  ${tier.cname}\n")
-        out.push("      z_top:     ${pa_fmt_4(tier.z_top)}mm\n")
-        out.push("      z_bottom:  ${pa_fmt_4(tier.z_bot)}mm\n")
-        out.push("      step_down: ${pa_fmt_4(sd)}mm\n")
-        out.push("      step_over: 50%\n")
-        out.push("      speed:     5000 rpm\n")
-        out.push("      feed:      1200 mm/min\n")
-        out.push("      coolant:   flood\n")
-        out.push("    }\n")
-        out.push("  }\n\n")
+        let sd = ((tier.z_top - tier.z_bot).abs() * 0.5).max(0.5).min(tier.tool_dia)
+        if !tier.poly_pts.is_empty() || !tier.extra_islands.is_empty() {
+            let isl_list: Vec<str> = [tier.cname.clone()]
+            for ei in 0..tier.extra_islands.len() {
+                isl_list.push("${tier.cname}_i${ei + 1}")
+            }
+            out.push(pa_emit_pocket_op("  ", "Outer tier (${tier.cname})", tier.tool_name, "pa_stock_pad", isl_list.view_of(), tier.z_top, tier.z_bot, tier.tool_dia))
+        } else {
+            out.push("  step \"Outer perimeter profile (${tier.cname})\" {\n")
+            out.push("    profile_outside {\n")
+            out.push("      tool:      ${tier.tool_name}\n")
+            out.push("      boundary:  ${tier.cname}\n")
+            out.push("      z_top:     ${pa_fmt_4(tier.z_top)}mm\n")
+            out.push("      z_bottom:  ${pa_fmt_4(tier.z_bot)}mm\n")
+            out.push("      step_down: ${pa_fmt_4(sd)}mm\n")
+            out.push("      step_over: 50%\n")
+            out.push("      speed:     5000 rpm\n")
+            out.push("      feed:      1200 mm/min\n")
+            out.push("      coolant:   flood\n")
+            out.push("    }\n")
+            out.push("  }\n\n")
+        }
     }
 
     // Op 1 +Z holes
@@ -2010,6 +2250,17 @@ pub fn synthesize_analytical_prismatic(
             out.push("    }\n")
             out.push("  }\n\n")
         }
+        if last_tier_in_op2 {
+            let tier = outer_tiers[last_tier_idx]
+            op_count += 1
+            let zt_o2 = -stock_dz - tier.z_bot
+            let zb_o2 = -stock_dz - tier.z_top
+            let isl_list: Vec<str> = ["${tier.cname}_o2"]
+            for ei in 0..tier.extra_islands.len() {
+                isl_list.push("${tier.cname}_o2_i${ei + 1}")
+            }
+            out.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia))
+        }
         // Op 2 -Z holes (note: in Op 2 flipped coords, `u` = +x, `v` = -y, `z_op2 = -stock_dz - z_op1`)
         for h in holes {
             if !h.emitted || h.chosen_axis != 1u8 { continue }
@@ -2066,6 +2317,358 @@ pub fn synthesize_analytical_prismatic_auto(
 ) -> AnalyticalPrismaticResult {
     let frame = choose_prismatic_frame(snap)
     synthesize_analytical_prismatic(snap, frame, cfg)
+}
+
+/// Fits an exact circle `(cx, cy, r)` to a closed polygon if all vertices lie within `tol`.
+priv fn pa_fit_circle_to_poly(pts: [d2cnc_brep_core.geom.Pt2], tol: f64) -> Option<(f64, f64, f64)> {
+    let n = pts.len()
+    if n < 12 { return .None }
+    let mnx = 1e30; let mxx = -1e30; let mny = 1e30; let mxy = -1e30
+    for p in pts {
+        if p.x < mnx { mnx = p.x }
+        if p.x > mxx { mxx = p.x }
+        if p.y < mny { mny = p.y }
+        if p.y > mxy { mxy = p.y }
+    }
+    let rx = 0.5 * (mxx - mnx)
+    let ry = 0.5 * (mxy - mny)
+    if rx < 0.5 || ry < 0.5 || (rx - ry).abs() > tol * 2.0 { return .None }
+    let cx = 0.5 * (mnx + mxx)
+    let cy = 0.5 * (mny + mxy)
+    let r = 0.5 * (rx + ry)
+    for p in pts {
+        let d = ((p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy)).sqrt()
+        if (d - r).abs() > tol { return .None }
+    }
+    .Some((cx, cy, r))
+}
+
+priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2]) -> str {
+    if pa_fit_circle_to_poly(pts, 0.03) is .Some((cx, cy, r)) {
+        let s = "contour ${cname} {\n"
+        s.push("  circle center: (${pa_fmt_4(cx)}mm, ${pa_fmt_4(cy)}mm), dia: ${pa_fmt_4(r * 2.0)}mm\n")
+        s.push("}\n\n")
+        return s
+    }
+    let s = "contour ${cname} {\n"
+    s.push("  polygon points: [\n")
+    for i in 0..pts.len() {
+        let comma = if i + 1 < pts.len() { "," } else { "" }
+        s.push("    (${pa_fmt_4(pts[i].x)}mm, ${pa_fmt_4(pts[i].y)}mm)${comma}\n")
+    }
+    s.push("  ]\n")
+    s.push("}\n\n")
+    s
+}
+
+priv fn pa_flip_poly_y_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let n = pts.len()
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = pts[n - 1 - i]
+        out.push(d2cnc_brep_core.geom.Pt2.new(p.x, -p.y))
+    }
+    out
+}
+
+priv fn pa_poly_bbox_area(pts: [d2cnc_brep_core.geom.Pt2]) -> (f64, f64, f64, f64, f64) {
+    let mnx = 1e30; let mxx = -1e30; let mny = 1e30; let mxy = -1e30
+    for p in pts {
+        if p.x < mnx { mnx = p.x }
+        if p.x > mxx { mxx = p.x }
+        if p.y < mny { mny = p.y }
+        if p.y > mxy { mxy = p.y }
+    }
+    let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts).abs()
+    (mnx, mxx, mny, mxy, a)
+}
+
+priv fn pa_poly_is_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts)
+    if area >= 0.0 {
+        let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+        for p in pts { out.push(p) }
+        out
+    } else {
+        let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+        let n = pts.len()
+        for i in 0..n { out.push(pts[n - 1 - i]) }
+        out
+    }
+}
+
+/// Checks if polygon `outer` encloses polygon `inner` (midpoint/vertex test).
+priv fn pa_poly_encloses(outer: [d2cnc_brep_core.geom.Pt2], inner: [d2cnc_brep_core.geom.Pt2]) -> bool {
+    let n = inner.len()
+    if n == 0 || outer.len() < 3 { return false }
+    let (omnx, omxx, omny, omxy, oa) = pa_poly_bbox_area(outer)
+    let (imnx, imxx, imny, imxy, ia) = pa_poly_bbox_area(inner)
+    if ia >= oa - 1e-4 { return false }
+    if imnx < omnx - 1e-3 || imxx > omxx + 1e-3 || imny < omny - 1e-3 || imxy > omxy + 1e-3 {
+        return false
+    }
+    let p = inner[0]
+    let ov: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(outer.len())
+    for q in outer { ov.push(q) }
+    d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, [ov], 1e-4) is .Inside
+}
+
+/// Triangle in Op 1 CNC coordinates for exact watertight Z-band outer silhouette slicing.
+@derive(Copy, Default, Eq, Show)
+priv struct PaTri {
+    pub a: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub b: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub c: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub z_min: f64 = 0.0
+    pub z_max: f64 = 0.0
+}
+
+/// Builds a fine watertight Op 1 triangle list once for multi-tier silhouette extraction.
+priv fn pa_build_op1_tris(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    bb_diag: f64,
+    defl: f64,
+) -> Vec<PaTri> {
+    let vb = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: snap.clone(),
+        level: .Level0,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: true,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: defl,
+        angular_deflection_rad: 0.08,
+        relative: false,
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let tp = match d2cnc_tess_core.mesh.plan_tessellation(vb, tol, bb_diag.max(1.0)) {
+        .Ok(p) => move p,
+        .Err(_) => return [],
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel) {
+        .Ok(c) => move c,
+        .Err(_) => return [],
+    }
+    let mesh = cert.mesh
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
+    for pw in mesh.positions {
+        pts.push(pa_world_to_frame_pt(stock_to_op1, pw))
+    }
+    let nt = mesh.triangles.len()
+    let out: Vec<PaTri> = Vec.with_capacity(nt)
+    for ti in 0..nt {
+        let mt = mesh.triangles[ti]
+        let ia = mt.v0.to_u64()
+        let ib = mt.v1.to_u64()
+        let ic = mt.v2.to_u64()
+        if ia >= pts.len() || ib >= pts.len() || ic >= pts.len() { continue }
+        let a = pts[ia]; let b = pts[ib]; let c = pts[ic]
+        let zmn = a.z.min(b.z).min(c.z)
+        let zmx = a.z.max(b.z).max(c.z)
+        out.push(PaTri { a, b, c, z_min: zmn, z_max: zmx })
+    }
+    out
+}
+
+/// Extracts strictly outer (non-nested) CCW solid silhouette polygons from watertight `tris`
+/// sliced by horizontal plane `z = z_op1`. Directed segments place solid strictly to their LEFT.
+priv fn pa_slice_tris_outer_polys_at_z(
+    tris: [PaTri],
+    z_op1: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    // Collect oriented segments (p0 -> p1) from every triangle strictly straddling `z_op1`.
+    let seg_p0: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let seg_p1: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for t in tris {
+        if t.z_min > z_op1 || t.z_max < z_op1 { continue }
+        let da = t.a.z - z_op1
+        let db = t.b.z - z_op1
+        let dc = t.c.z - z_op1
+        // Half-open perturbation avoids double-counting edges lying exactly on `z_op1`.
+        if da.abs() < 1e-12 { da = 1e-11 }
+        if db.abs() < 1e-12 { db = 1e-11 }
+        if dc.abs() < 1e-12 { dc = 1e-11 }
+        let sa = da > 0.0; let sb = db > 0.0; let sc = dc > 0.0
+        if sa == sb && sb == sc { continue }
+        let hit_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+        if sa != sb {
+            let f = da / (da - db)
+            hit_pts.push(d2cnc_brep_core.geom.Pt2.new(t.a.x + (t.b.x - t.a.x) * f, t.a.y + (t.b.y - t.a.y) * f))
+        }
+        if sb != sc {
+            let f = db / (db - dc)
+            hit_pts.push(d2cnc_brep_core.geom.Pt2.new(t.b.x + (t.c.x - t.b.x) * f, t.b.y + (t.c.y - t.b.y) * f))
+        }
+        if sc != sa {
+            let f = dc / (dc - da)
+            hit_pts.push(d2cnc_brep_core.geom.Pt2.new(t.c.x + (t.a.x - t.c.x) * f, t.c.y + (t.a.y - t.c.y) * f))
+        }
+        if hit_pts.len() < 2 { continue }
+        let p0 = hit_pts[0]
+        let p1 = hit_pts[1]
+        let dx = p1.x - p0.x; let dy = p1.y - p0.y
+        if dx * dx + dy * dy < 1e-10 { continue }
+        // Triangle outward normal `(b - a) x (c - a)` in XY; orient segment so `(p1 - p0) x n_xy < 0`
+        // (i.e. solid is strictly LEFT of segment: outer rings CCW, holes CW).
+        let e1x = t.b.x - t.a.x; let e1y = t.b.y - t.a.y; let e1z = t.b.z - t.a.z
+        let e2x = t.c.x - t.a.x; let e2y = t.c.y - t.a.y; let e2z = t.c.z - t.a.z
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        // For outward normal (nx, ny), tangent pointing CCW around solid satisfies `(dx, dy) = (-ny, nx)` => dot(seg, (-ny, nx)) > 0
+        let align = -dx * ny + dy * nx
+        if align >= 0.0 {
+            seg_p0.push(p0); seg_p1.push(p1)
+        } else {
+            seg_p0.push(p1); seg_p1.push(p0)
+        }
+    }
+    let ns = seg_p0.len()
+    if ns < 3 { return [] }
+    // Chain segments by endpoint proximity (tight 0.002mm snap for exact watertight edge pairs).
+    let used: Vec<bool> = Vec.with_capacity(ns)
+    for _ in 0..ns { used.push(false) }
+    let ccw_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let snap_d2 = 0.002 * 0.002
+    for start_i in 0..ns {
+        if used[start_i] { continue }
+        let ring: Vec<d2cnc_brep_core.geom.Pt2> = [seg_p0[start_i], seg_p1[start_i]]
+        used[start_i] = true
+        let closed = false
+        let steps = 0u64
+        while steps <= ns {
+            steps += 1
+            let cur = ring[ring.len() - 1]
+            let first = ring[0]
+            if ring.len() >= 3 && (cur.x - first.x) * (cur.x - first.x) + (cur.y - first.y) * (cur.y - first.y) <= snap_d2 {
+                closed = true
+                break
+            }
+            let best_j: i64 = -1
+            let best_d2: f64 = snap_d2
+            for j in 0..ns {
+                if used[j] { continue }
+                let q = seg_p0[j]
+                let d2 = (q.x - cur.x) * (q.x - cur.x) + (q.y - cur.y) * (q.y - cur.y)
+                if d2 <= best_d2 {
+                    best_d2 = d2
+                    best_j = j.to_i64()
+                }
+            }
+            if best_j < 0 { break }
+            used[best_j.to_u64()] = true
+            ring.push(seg_p1[best_j.to_u64()])
+        }
+        if !closed || ring.len() < 4 { continue }
+        // Drop duplicate closing vertex
+        let clean: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(ring.len() - 1)
+        for k in 0..(ring.len() - 1) { clean.push(ring[k]) }
+        let sa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clean.view_of())
+        // Keep ONLY positively oriented CCW solid outer loops (CW rings are holes!).
+        if sa >= 0.05 {
+            // Drop consecutive micro-vertices (< 0.002mm) then merge collinear vertices.
+            let dedup: Vec<d2cnc_brep_core.geom.Pt2> = []
+            for pt in clean {
+                if dedup.is_empty() {
+                    dedup.push(pt)
+                } else {
+                    let prev = dedup[dedup.len() - 1]
+                    if (pt.x - prev.x) * (pt.x - prev.x) + (pt.y - prev.y) * (pt.y - prev.y) >= 0.002 * 0.002 {
+                        dedup.push(pt)
+                    }
+                }
+            }
+            if dedup.len() >= 3 {
+                let first_d = dedup[0]; let last_d = dedup[dedup.len() - 1]
+                if (last_d.x - first_d.x) * (last_d.x - first_d.x) + (last_d.y - first_d.y) * (last_d.y - first_d.y) < 0.002 * 0.002 {
+                    let trimmed: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(dedup.len() - 1)
+                    for ti in 0..(dedup.len() - 1) { trimmed.push(dedup[ti]) }
+                    dedup = trimmed
+                }
+            }
+            let simp: Vec<d2cnc_brep_core.geom.Pt2> = []
+            let m = dedup.len()
+            for k in 0..m {
+                let prev = dedup[(k + m - 1) % m]
+                let cur = dedup[k]
+                let next = dedup[(k + 1) % m]
+                let ax = cur.x - prev.x; let ay = cur.y - prev.y
+                let bx = next.x - cur.x; let by = next.y - cur.y
+                let la = (ax * ax + ay * ay).sqrt()
+                let lb = (bx * bx + by * by).sqrt()
+                if la > 1e-6 && lb > 1e-6 {
+                    let cr = (ax * by - ay * bx).abs() / (la * lb)
+                    let dt = (ax * bx + ay * by) / (la * lb)
+                    if cr < 5e-4 && dt > 0.9999 { continue }
+                }
+                simp.push(cur)
+            }
+            if simp.len() >= 3 {
+                ccw_loops.push(simp)
+            }
+        }
+    }
+    // Keep only non-nested outer loops
+    let outers: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for i in 0..ccw_loops.len() {
+        let nested = false
+        for j in 0..ccw_loops.len() {
+            if i == j { continue }
+            if pa_poly_encloses(ccw_loops[j].view_of(), ccw_loops[i].view_of()) {
+                nested = true
+                break
+            }
+        }
+        if !nested {
+            outers.push(ccw_loops[i].clone())
+        }
+    }
+    outers
+}
+
+/// Unions two lists of CCW outer silhouette polygons into disjoint outer `PolyRegion2D` outers.
+priv fn pa_union_outer_polys(
+    move a_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    move b_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    if a_list.is_empty() { return b_list }
+    if b_list.is_empty() { return a_list }
+    match d2cnc_brep_core.section_bool2d.boolean_2d(a_list.clone(), b_list.clone(), .Union) {
+        .Ok(regs) => {
+            if regs.is_empty() { return a_list }
+            let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+            for r in regs {
+                if r.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= 0.05 {
+                    out.push(r.outer.clone())
+                }
+            }
+            if out.is_empty() { a_list } else { out }
+        }
+        .Err(_) => a_list,
+    }
+}
+
+priv fn pa_poly_lists_match(
+    a_list: [Vec<d2cnc_brep_core.geom.Pt2>],
+    b_list: [Vec<d2cnc_brep_core.geom.Pt2>],
+) -> bool {
+    if a_list.len() != b_list.len() { return false }
+    for i in 0..a_list.len() {
+        let (ax0, ax1, ay0, ay1, aa) = pa_poly_bbox_area(a_list[i].view_of())
+        let matched = false
+        for j in 0..b_list.len() {
+            let (bx0, bx1, by0, by1, ba) = pa_poly_bbox_area(b_list[j].view_of())
+            if (ax0 - bx0).abs() <= 0.06 && (ax1 - bx1).abs() <= 0.06
+                && (ay0 - by0).abs() <= 0.06 && (ay1 - by1).abs() <= 0.06
+                && (aa - ba).abs() <= 0.15 + 0.005 * aa
+            {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
 }
 
 priv fn pa_emit_loop_contour(cname: str, lp: Loop2D) -> str {
