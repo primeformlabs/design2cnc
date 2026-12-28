@@ -4809,6 +4809,59 @@ priv fn extract_axial_prismatic_gullet_xy(
         return (false, [], f.theta_center_deg)
     }
 
+    // 1b. Reject closed axial pockets surrounded by an inward-facing outer perimeter wall near `r_hi`.
+    //     An open-to-OD external spur-gear gullet opens to free air at `r_hi` and never contains a
+    //     vertical wall at `r >= r_hi - 0.8` whose outward solid normal points radially inward (`-r`).
+    for fi in f.faces {
+        let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        let is_inward_outer_wall = match s {
+            .Plane { frame: pf } => {
+                if pf.z_dir.dot(frame.z_dir).abs() < 0.20 {
+                    let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+                    if !pts.is_empty() {
+                        let r_sum = 0.0
+                        let nr_sum = 0.0
+                        let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                        for p in pts {
+                            let (rr, th, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+                            let r_hat = frame.x_dir.scale(th.cos()).add(frame.y_dir.scale(th.sin()))
+                            r_sum += rr
+                            nr_sum += n_out.dot(r_hat)
+                        }
+                        let inv_n = 1.0 / pts.len().to_f64()
+                        (r_sum * inv_n) >= r_hi - 0.8 && (nr_sum * inv_n) <= -0.75
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            .Cylinder { frame: cf, .. } => {
+                if cf.z_dir.dot(frame.z_dir).abs() >= 0.90 && !fr.forward {
+                    let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+                    if !pts.is_empty() {
+                        let r_sum = 0.0
+                        for p in pts {
+                            let (rr, _, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+                            r_sum += rr
+                        }
+                        (r_sum / pts.len().to_f64()) >= r_hi - 0.8
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+        if is_inward_outer_wall {
+            return (false, [], f.theta_center_deg)
+        }
+    }
+
     // 2. Densely sample every edge lying on/near `z_plane` (falling back to all edges projected to XY).
     let th_ref = f.theta_center_deg * (std.f64.PI / 180.0)
     let raw_pts: Vec<(f64, f64)> = []
