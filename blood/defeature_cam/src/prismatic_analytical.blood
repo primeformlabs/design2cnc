@@ -3208,6 +3208,109 @@ pub fn synthesize_analytical_prismatic(
                     covered_faces: cov_o,
                 })
             }
+            // Merge coplanar tilted clear-sky facing passes (`#1930`): when two separate bevel strips
+            // lie on the exact same plane (`dot(w) >= 0.9999`, `|z_bot_a - z_bot_b| <= 0.02mm`) and
+            // their unified bounding rectangle has clear sky along `+w`, emit ONE single full-width
+            // pass with a rigid larger cutter (eliminates center-bridge sliver wedges!).
+            if obl_pockets.len() >= 2 {
+                let alive: Vec<bool> = Vec.with_capacity(obl_pockets.len())
+                for _ in 0..obl_pockets.len() { alive.push(true) }
+                for ai in 0..obl_pockets.len() {
+                    if !alive[ai] || !obl_pockets[ai].islands.is_empty() { continue }
+                    let ax_a = obl_axes[ai]
+                    let merged_any = true
+                    while merged_any {
+                        merged_any = false
+                        for bi in (ai + 1)..obl_pockets.len() {
+                            if !alive[bi] || !obl_pockets[bi].islands.is_empty() { continue }
+                            let ax_b = obl_axes[bi]
+                            if pa_v_dot(ax_a.w, ax_b.w) < 0.9999 { continue }
+                            if (obl_pockets[ai].z_bot - obl_pockets[bi].z_bot).abs() > 0.02 { continue }
+                            let u0_m = obl_pockets[ai].outer.min_x.min(obl_pockets[bi].outer.min_x)
+                            let u1_m = obl_pockets[ai].outer.max_x.max(obl_pockets[bi].outer.max_x)
+                            let v0_m = obl_pockets[ai].outer.min_y.min(obl_pockets[bi].outer.min_y)
+                            let v1_m = obl_pockets[ai].outer.max_y.max(obl_pockets[bi].outer.max_y)
+                            let w_f_m = obl_pockets[ai].z_bot.min(obl_pockets[bi].z_bot)
+                            let w_ext_m = obl_pockets[ai].z_top.max(obl_pockets[bi].z_top)
+                            let uni_lp = pa_loop_finalize(Loop2D { segs: [
+                                Seg2D { x0: u0_m, y0: v0_m, x1: u1_m, y1: v0_m, is_arc: false },
+                                Seg2D { x0: u1_m, y0: v0_m, x1: u1_m, y1: v1_m, is_arc: false },
+                                Seg2D { x0: u1_m, y0: v1_m, x1: u0_m, y1: v1_m, is_arc: false },
+                                Seg2D { x0: u0_m, y0: v1_m, x1: u0_m, y1: v0_m, is_arc: false },
+                            ]})
+                            if pa_tris_block_prism(op1_tris.view_of(), uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05) {
+                                continue
+                            }
+                            let span_m = (u1_m - u0_m).min(v1_m - v0_m)
+                            let td_m = pa_pick_std_dia((span_m * 0.80).min(6.0).max(0.5))
+                            let tn_m = pa_register_tool(mut tools, td_m, (w_ext_m - w_f_m).max(0.5))
+                            // Re-pad open-air edges for the larger merged tool radius (`tool_r + 0.25mm`).
+                            let pad_m = (td_m * 0.5 + 0.25 - 1.0).max(0.0)
+                            if pad_m > 0.05 {
+                                let bu0 = u0_m; let bu1 = u1_m; let bv0 = v0_m; let bv1 = v1_m
+                                let sv0 = pa_loop_finalize(Loop2D { segs: [
+                                    Seg2D { x0: bu0, y0: bv0 - pad_m, x1: bu1, y1: bv0 - pad_m, is_arc: false },
+                                    Seg2D { x0: bu1, y0: bv0 - pad_m, x1: bu1, y1: bv0 - 0.01, is_arc: false },
+                                    Seg2D { x0: bu1, y0: bv0 - 0.01, x1: bu0, y1: bv0 - 0.01, is_arc: false },
+                                    Seg2D { x0: bu0, y0: bv0 - 0.01, x1: bu0, y1: bv0 - pad_m, is_arc: false },
+                                ]})
+                                if !pa_tris_block_prism(op1_tris.view_of(), sv0, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05) { bv0 -= pad_m }
+                                let sv1 = pa_loop_finalize(Loop2D { segs: [
+                                    Seg2D { x0: bu0, y0: bv1 + 0.01, x1: bu1, y1: bv1 + 0.01, is_arc: false },
+                                    Seg2D { x0: bu1, y0: bv1 + 0.01, x1: bu1, y1: bv1 + pad_m, is_arc: false },
+                                    Seg2D { x0: bu1, y0: bv1 + pad_m, x1: bu0, y1: bv1 + pad_m, is_arc: false },
+                                    Seg2D { x0: bu0, y0: bv1 + pad_m, x1: bu0, y1: bv1 + 0.01, is_arc: false },
+                                ]})
+                                if !pa_tris_block_prism(op1_tris.view_of(), sv1, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05) { bv1 += pad_m }
+                                let su0 = pa_loop_finalize(Loop2D { segs: [
+                                    Seg2D { x0: bu0 - pad_m, y0: bv0, x1: bu0 - 0.01, y1: bv0, is_arc: false },
+                                    Seg2D { x0: bu0 - 0.01, y0: bv0, x1: bu0 - 0.01, y1: bv1, is_arc: false },
+                                    Seg2D { x0: bu0 - 0.01, y0: bv1, x1: bu0 - pad_m, y1: bv1, is_arc: false },
+                                    Seg2D { x0: bu0 - pad_m, y0: bv1, x1: bu0 - pad_m, y1: bv0, is_arc: false },
+                                ]})
+                                if !pa_tris_block_prism(op1_tris.view_of(), su0, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05) { bu0 -= pad_m }
+                                let su1 = pa_loop_finalize(Loop2D { segs: [
+                                    Seg2D { x0: bu1 + 0.01, y0: bv0, x1: bu1 + pad_m, y1: bv0, is_arc: false },
+                                    Seg2D { x0: bu1 + pad_m, y0: bv0, x1: bu1 + pad_m, y1: bv1, is_arc: false },
+                                    Seg2D { x0: bu1 + pad_m, y0: bv1, x1: bu1 + 0.01, y1: bv1, is_arc: false },
+                                    Seg2D { x0: bu1 + 0.01, y0: bv1, x1: bu1 + 0.01, y1: bv0, is_arc: false },
+                                ]})
+                                if !pa_tris_block_prism(op1_tris.view_of(), su1, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05) { bu1 += pad_m }
+                                let ext_m = pa_loop_finalize(Loop2D { segs: [
+                                    Seg2D { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
+                                    Seg2D { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
+                                    Seg2D { x0: bu1, y0: bv1, x1: bu0, y1: bv1, is_arc: false },
+                                    Seg2D { x0: bu0, y0: bv1, x1: bu0, y1: bv0, is_arc: false },
+                                ]})
+                                if !pa_tris_block_prism(op1_tris.view_of(), ext_m, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05) {
+                                    uni_lp = ext_m
+                                }
+                            }
+                            obl_pockets[ai].outer = uni_lp
+                            obl_pockets[ai].z_bot = w_f_m
+                            obl_pockets[ai].z_top = w_ext_m
+                            obl_pockets[ai].tool_dia = td_m
+                            obl_pockets[ai].tool_name = tn_m
+                            let bi_cov = obl_pockets[bi].covered_faces.clone()
+                            for cf in bi_cov {
+                                obl_pockets[ai].covered_faces.push(cf)
+                            }
+                            alive[bi] = false
+                            merged_any = true
+                        }
+                    }
+                }
+                let k_p: Vec<PlanarPocketOp> = []
+                let k_a: Vec<CardAxis> = []
+                for ki in 0..obl_pockets.len() {
+                    if alive[ki] {
+                        k_p.push(obl_pockets[ki].clone())
+                        k_a.push(obl_axes[ki].clone())
+                    }
+                }
+                obl_pockets = k_p
+                obl_axes = k_a
+            }
         }
     }
 
