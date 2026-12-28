@@ -1849,6 +1849,26 @@ priv fn build_swarf_strip_for_face(
             let s_lo = if si == 0u64 { -end_pad - 0.05 } else { -0.05 }
             let s_hi = if si + 1u64 == n_st_eff - 1u64 { seg_len + end_pad + 0.05 } else { seg_len + 0.05 }
             let h_half = 0.5 * h_len + 0.05
+            // Reject over-long twisted/heavily-tapered single swarf segments whose mid-span
+            // chord-twist sag exceeds tolerance (`0.25 * max(h0, h1) * sin(twist_ang) > 0.015mm`),
+            // matching ClearNC's single-slab ruling frame (`01_uppe F96`, `vsb F44`).
+            let h0_len = t0.sub(b0).norm()
+            let h1_len = t1.sub(b1).norm()
+            if h0_len > 1e-4 && h1_len > 1e-4 {
+                let ax0_u = t0.sub(b0).scale(1.0 / h0_len)
+                let ax1_u = t1.sub(b1).scale(1.0 / h1_len)
+                let t_cos = clamp_f(ax0_u.dot(ax1_u), -1.0, 1.0)
+                let t_sin = max_f(0.0, 1.0 - t_cos * t_cos).sqrt()
+                let h_max = max_f(h0_len, h1_len)
+                if 0.25 * h_max * t_sin > 0.015 {
+                    hit_col = true
+                    break
+                }
+                if seg_len > 12.0 && (h0_len - h1_len).abs() > 0.50 * h_max {
+                    hit_col = true
+                    break
+                }
+            }
             for tri in tris_cnc {
                 let tu0 = min_f(tri.ax, min_f(tri.bx, tri.cx))
                 let tu1 = max_f(tri.ax, max_f(tri.bx, tri.cx))
@@ -3591,6 +3611,22 @@ test "residual_surface builds zero-gouge 5-axis swarf strip and rejects collidin
         norms_cnc: hc_ns,
     }
     assert build_swarf_strip_for_face(half_cyl, empty_neighbors.view_of(), clean_tris.view_of(), 0.012, 0.5) is .None
+    // Reject a long twisted 2-station flank whose mid-span ruling-twist chord sag exceeds 0.015mm.
+    let twist_flank = UncutFacePacket {
+        face_id: 44u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [
+            [0.0, 0.0, 0.0], [15.0, 0.0, 0.0],
+            [0.0, 0.0, -5.0], [15.0, 1.0, -5.0],
+        ],
+        norms_cnc: [
+            [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        ],
+    }
+    assert build_swarf_strip_for_face(twist_flank, empty_neighbors.view_of(), clean_tris.view_of(), 0.012, 0.5) is .None
 }
 
 test "residual_surface builds continuous 5-axis lofted top_rows patch and rejects colliding overhang" {
