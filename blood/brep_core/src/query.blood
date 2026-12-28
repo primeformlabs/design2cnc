@@ -504,6 +504,8 @@ priv fn try_exact_planar_loop_crossings(
     }
 
     let crossings: u64 = 0u64
+    let edge_starts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(uc)
+    let edge_ends: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(uc)
     for k in 0..uc {
         let eu = snap.edge_uses[u0 + k]
         let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { return .None }
@@ -514,6 +516,8 @@ priv fn try_exact_planar_loop_crossings(
             .Line2 { .. } => {
                 let .Ok(a) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_min) else { return .None }
                 let .Ok(b) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_max) else { return .None }
+                edge_starts.push(if eu.forward { a } else { b })
+                edge_ends.push(if eu.forward { b } else { a })
                 if point_to_seg_dist_2d(p, a, b) <= tol {
                     return .Some((true, 0u64))
                 }
@@ -529,6 +533,10 @@ priv fn try_exact_planar_loop_crossings(
                 if t_hi - t_lo <= 1e-12 { continue }
                 let .Ok(p_lo) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_lo) else { return .None }
                 let .Ok(p_hi) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_hi) else { return .None }
+                let .Ok(p_min) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_min) else { return .None }
+                let .Ok(p_max) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_max) else { return .None }
+                edge_starts.push(if eu.forward { p_min } else { p_max })
+                edge_ends.push(if eu.forward { p_max } else { p_min })
                 // Exact distance from `p` to circular arc.
                 let x_ang = std.f64.atan2(x_axis.y, x_axis.x)
                 let sgn = if ccw { 1.0 } else { -1.0 }
@@ -579,6 +587,20 @@ priv fn try_exact_planar_loop_crossings(
                 }
             }
             _ => { return .None }
+        }
+    }
+    // Close any sub-tolerance vertex gaps between consecutive oriented edges so the Jordan loop
+    // is bit-for-bit closed and horizontal rays can never leak through a 1e-10mm endpoint seam!
+    let ne = edge_starts.len()
+    for k in 0..ne {
+        let a = edge_ends[k]
+        let b = edge_starts[(k + 1u64) % ne]
+        if a.y != b.y {
+            if a.y <= p.y && p.y < b.y {
+                if d2cnc_brep_core.robust_pred.orient2d(a, b, p) > 0.0 { crossings += 1u64 }
+            } else if b.y <= p.y && p.y < a.y {
+                if d2cnc_brep_core.robust_pred.orient2d(b, a, p) > 0.0 { crossings += 1u64 }
+            }
         }
     }
     .Some((false, crossings))

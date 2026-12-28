@@ -2099,9 +2099,12 @@ pub fn sew_faces(
             b.surfaces.push(d2cnc_brep_core.curves_surfs.clone_surface(s))
         }
 
-        // 3. Match coincident non-degenerated edges (same or reversed sense).
+        // 3. Match coincident non-degenerated edges (same or reversed sense),
+        //    contracting any non-closed edge whose endpoints welded to the same vertex
+        //    and whose interior stays within `tol_mm` of that vertex.
         let e_map: Vec<u32> = Vec.with_capacity(ne)
         let e_flip: Vec<bool> = Vec.with_capacity(ne)
+        let e_contracted: Vec<bool> = Vec.with_capacity(ne)
         for ei in 0..ne {
             let .Some(e) = part.get_edge(ei) else {
                 return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces edge out of bounds" }))
@@ -2121,6 +2124,7 @@ pub fn sew_faces(
                 })
                 e_map.push(new_e.idx)
                 e_flip.push(false)
+                e_contracted.push(false)
                 continue
             }
 
@@ -2131,6 +2135,20 @@ pub fn sew_faces(
             let q1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t1)?
             let mid = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, tm)?
             let q3 = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t3)?
+
+            if !e.closed && va == vb {
+                let pv = d2cnc_brep_core.geom.Pt3.new(
+                    b.vertices.px[va.to_u64()],
+                    b.vertices.py[va.to_u64()],
+                    b.vertices.pz[va.to_u64()],
+                )
+                if q1.distance(pv) <= tol_mm && mid.distance(pv) <= tol_mm && q3.distance(pv) <= tol_mm {
+                    e_map.push(0u32)
+                    e_flip.push(false)
+                    e_contracted.push(true)
+                    continue
+                }
+            }
 
             let match_id: Option<u32> = .None
             let match_flip = false
@@ -2161,6 +2179,7 @@ pub fn sew_faces(
             if match_id is .Some(cid) {
                 e_map.push(cid)
                 e_flip.push(match_flip)
+                e_contracted.push(false)
             } else {
                 let new_e = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
                     curve3_id: e.curve3_id + c3_off,
@@ -2177,45 +2196,57 @@ pub fn sew_faces(
                 })
                 e_map.push(new_e.idx)
                 e_flip.push(false)
+                e_contracted.push(false)
             }
         }
 
-        // 4. Remap faces, loops, and edge uses (reversing p_t_min/p_t_max + forward when e_flip).
+        // 4. Remap faces, loops, and edge uses (skipping contracted va->va stubs and reversing
+        //    p_t_min/p_t_max + forward when e_flip).
         let f_off = b.faces.len().to_u32()
-        let l_off = b.loops.len().to_u32()
-        let eu_off = b.edge_uses.len().to_u32()
-
-        for ui in 0..part.edge_uses.len() {
-            let eu = part.edge_uses[ui]
-            let ei = eu.edge_id.to_u64()
-            let flip = e_flip[ei]
-            let pt0 = if flip { eu.p_t_max } else { eu.p_t_min }
-            let pt1 = if flip { eu.p_t_min } else { eu.p_t_max }
-            let fwd = if flip { !eu.forward } else { eu.forward }
-            b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
-                edge_id: e_map[ei],
-                face_id: eu.face_id + f_off,
-                has_pcurve: eu.has_pcurve,
-                pcurve_id: if eu.has_pcurve { eu.pcurve_id + c2_off } else { 0u32 },
-                p_t_min: pt0,
-                p_t_max: pt1,
-                forward: fwd,
-            })
-        }
-
-        for li in 0..part.loops.len() {
-            let lp = part.loops[li]
-            b.add_loop(d2cnc_brep_core.topo.LoopEntry {
-                face_id: lp.face_id + f_off,
-                use_start: lp.use_start + eu_off,
-                use_count: lp.use_count,
-                is_outer: lp.is_outer,
-            })
-        }
 
         for fi in 0..nf {
             let .Some(f) = part.get_face(fi) else {
                 return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces face out of bounds" }))
+            }
+            let new_l_start = b.loops.len().to_u32()
+            let new_outer_loop = new_l_start
+            let new_l_count = 0u32
+            let l0 = f.loop_start.to_u64()
+            let lc = f.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = part.loops[li]
+                let new_u_start = b.edge_uses.len().to_u32()
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let eu = part.edge_uses[u0 + k]
+                    let ei = eu.edge_id.to_u64()
+                    if e_contracted[ei] { continue }
+                    let flip = e_flip[ei]
+                    let pt0 = if flip { eu.p_t_max } else { eu.p_t_min }
+                    let pt1 = if flip { eu.p_t_min } else { eu.p_t_max }
+                    let fwd = if flip { !eu.forward } else { eu.forward }
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: e_map[ei],
+                        face_id: fi.to_u32() + f_off,
+                        has_pcurve: eu.has_pcurve,
+                        pcurve_id: if eu.has_pcurve { eu.pcurve_id + c2_off } else { 0u32 },
+                        p_t_min: pt0,
+                        p_t_max: pt1,
+                        forward: fwd,
+                    })
+                }
+                let new_u_count = b.edge_uses.len().to_u32() - new_u_start
+                if new_u_count == 0u32 && !lp.is_outer { continue }
+                let lid = b.loops.len().to_u32()
+                if li.to_u32() == f.outer_loop { new_outer_loop = lid }
+                b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                    face_id: fi.to_u32() + f_off,
+                    use_start: new_u_start,
+                    use_count: new_u_count,
+                    is_outer: lp.is_outer,
+                })
+                new_l_count += 1u32
             }
             let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
                 surf_id: f.surf_id + s_off,
@@ -2225,9 +2256,9 @@ pub fn sew_faces(
                 u_max: f.u_max,
                 v_min: f.v_min,
                 v_max: f.v_max,
-                outer_loop: f.outer_loop + l_off,
-                loop_start: f.loop_start + l_off,
-                loop_count: f.loop_count,
+                outer_loop: new_outer_loop,
+                loop_start: new_l_start,
+                loop_count: new_l_count,
                 forward: f.forward,
                 tol_mm: std.f64.max(f.tol_mm, tol_mm),
             })

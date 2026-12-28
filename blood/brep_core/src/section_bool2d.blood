@@ -511,43 +511,41 @@ priv fn build_split_arrangement(
                 continue
             }
 
+            let dc_ab = point_to_seg_dist_2d(c, a, b)
+            let dd_ab = point_to_seg_dist_2d(d, a, b)
+            let da_cd = point_to_seg_dist_2d(a, c, d)
+            let db_cd = point_to_seg_dist_2d(b, c, d)
+            let endpoint_near = dc_ab <= snap_eps || dd_ab <= snap_eps || da_cd <= snap_eps || db_cd <= snap_eps
+
             let o1 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, c)
             let o2 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, d)
             let o3 = d2cnc_brep_core.robust_pred.orient2d_sign(c, d, a)
             let o4 = d2cnc_brep_core.robust_pred.orient2d_sign(c, d, b)
 
-            if o1 * o2 < 0i8 && o3 * o4 < 0i8 {
-                let ab = b.sub_pt(a)
-                let cd = d.sub_pt(c)
-                let denom = ab.cross(cd)
-                if denom.abs() > 1e-30 {
-                    let ac = c.sub_pt(a)
-                    let ta = std.f64.clamp(ac.cross(cd) / denom, 0.0, 1.0)
-                    let tb = std.f64.clamp(ac.cross(ab) / denom, 0.0, 1.0)
-                    split_params[i].push(ta)
-                    split_params[j].push(tb)
-                }
+            let ab = b.sub_pt(a)
+            let cd = d.sub_pt(c)
+            let denom = ab.cross(cd)
+            let cross_scale = ab.norm() * cd.norm()
+
+            if !endpoint_near && o1 * o2 < 0i8 && o3 * o4 < 0i8 && denom.abs() > 1e-12 * cross_scale {
+                let ac = c.sub_pt(a)
+                let ta = std.f64.clamp(ac.cross(cd) / denom, 0.0, 1.0)
+                let tb = std.f64.clamp(ac.cross(ab) / denom, 0.0, 1.0)
+                split_params[i].push(ta)
+                split_params[j].push(tb)
             } else {
                 // Endpoint-on-segment, T-junction, collinear overlap, or near-touch within snap_eps.
-                if o1 == 0i8 || point_to_seg_dist_2d(c, a, b) <= snap_eps {
-                    if point_to_seg_dist_2d(c, a, b) <= snap_eps {
-                        split_params[i].push(seg_param_clamped(c, a, b))
-                    }
+                if dc_ab <= snap_eps {
+                    split_params[i].push(seg_param_clamped(c, a, b))
                 }
-                if o2 == 0i8 || point_to_seg_dist_2d(d, a, b) <= snap_eps {
-                    if point_to_seg_dist_2d(d, a, b) <= snap_eps {
-                        split_params[i].push(seg_param_clamped(d, a, b))
-                    }
+                if dd_ab <= snap_eps {
+                    split_params[i].push(seg_param_clamped(d, a, b))
                 }
-                if o3 == 0i8 || point_to_seg_dist_2d(a, c, d) <= snap_eps {
-                    if point_to_seg_dist_2d(a, c, d) <= snap_eps {
-                        split_params[j].push(seg_param_clamped(a, c, d))
-                    }
+                if da_cd <= snap_eps {
+                    split_params[j].push(seg_param_clamped(a, c, d))
                 }
-                if o4 == 0i8 || point_to_seg_dist_2d(b, c, d) <= snap_eps {
-                    if point_to_seg_dist_2d(b, c, d) <= snap_eps {
-                        split_params[j].push(seg_param_clamped(b, c, d))
-                    }
+                if db_cd <= snap_eps {
+                    split_params[j].push(seg_param_clamped(b, c, d))
                 }
             }
         }
@@ -1045,17 +1043,32 @@ pub fn boolean_2d(
 
 priv fn cycle_is_in_orig_loops(
     cyc: [d2cnc_brep_core.geom.Pt2],
+    outer_ccw: [d2cnc_brep_core.geom.Pt2],
+    outer_area: f64,
     orig_loops: [Vec<d2cnc_brep_core.geom.Pt2>],
+    snap_eps: f64,
 ) -> bool {
-    if interior_witness_point_2d(cyc) is .Some(w) {
-        if point_in_poly_set_slice_2d(w, orig_loops, 0.0) is .Inside {
-            return true
+    let cyc_area = polygon_signed_area_2d(cyc)
+    let rel_eps = std.f64.max(AREA_EPS, outer_area * 1e-7)
+    if cyc_area > outer_area + rel_eps {
+        return false
+    }
+    let n = cyc.len()
+    let btol = std.f64.max(snap_eps * 10.0, 1e-6)
+    // Every edge midpoint of a valid sub-face must lie inside or on the boundary of `outer_ccw`
+    // (immediately rejects enclosing outer cutter loops like `profile_outside` pads!).
+    for i in 0..n {
+        let a = cyc[i]
+        let b = cyc[(i + 1) % n]
+        let m = d2cnc_brep_core.geom.Pt2.new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+        if point_in_single_loop_2d(m, outer_ccw, btol) is .Outside {
+            return false
         }
     }
-    // If `cyc` strictly encloses a disjoint pre-existing hole (donut region), `interior_witness_point_2d`
-    // can land inside that hole. Probe immediately to the inward-left of `cyc`'s boundary edges, which
-    // is guaranteed to lie inside the thin strip between `cyc` and any strictly interior hole.
-    let n = cyc.len()
+    // Probe immediately to the inward-left collar of `cyc`'s boundary edges FIRST:
+    // in a fully split arrangement, the open collar adjacent to `cyc` never crosses any
+    // `orig_loops` edge and avoids jumping into disconnected islands or holes inside `cyc`.
+    let tested_collar = false
     for i in 0..n {
         let a = cyc[i]
         let b = cyc[(i + 1) % n]
@@ -1067,16 +1080,25 @@ priv fn cycle_is_in_orig_loops(
         let ny = dx / len
         let mx = 0.5 * (a.x + b.x)
         let my = 0.5 * (a.y + b.y)
-        let fracs: [f64; 4] = [1e-5, 1e-4, 1e-3, 1e-2]
-        for fi in 0..4u64 {
+        let fracs: [f64; 5] = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2]
+        for fi in 0..5u64 {
             let eps = fracs[fi] * std.f64.min(len, 1.0)
             let q = d2cnc_brep_core.geom.Pt2.new(mx + nx * eps, my + ny * eps)
             if point_in_single_loop_2d(q, cyc, 0.0) is .Inside {
+                tested_collar = true
                 if point_in_poly_set_slice_2d(q, orig_loops, 0.0) is .Inside {
                     return true
                 }
                 break
             }
+        }
+    }
+    if tested_collar {
+        return false
+    }
+    if interior_witness_point_2d(cyc) is .Some(w) {
+        if point_in_poly_set_slice_2d(w, orig_loops, 0.0) is .Inside {
+            return true
         }
     }
     false
@@ -1192,7 +1214,7 @@ pub fn split_uv_face_by_polylines(
         let cyc = all_cycles[i].view_of()
         let a = polygon_signed_area_2d(cyc)
         if a > AREA_EPS {
-            if cycle_is_in_orig_loops(cyc, orig_loops.view_of()) {
+            if cycle_is_in_orig_loops(cyc, outer_ccw.view_of(), outer_area, orig_loops.view_of(), snap_eps) {
                 kept_outers.push(clone_pt2_vec(cyc))
             }
         } else if a < -AREA_EPS {
