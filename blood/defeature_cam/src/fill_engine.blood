@@ -5520,6 +5520,96 @@ priv fn extract_axial_prismatic_gullet_xy(
             }
         }
         if mir.len() >= 5u64 { dedup = mir }
+    } else if dedup.len() >= 6u64 {
+        // Mirror outer tip-transition points of a single-flank-clipped symmetric tooth gullet
+        // (e.g. one side reaches `r_hi` while its opposite stops `> 0.08mm` shorter at a face split).
+        let r_neg_end = std.f64.hypot(dedup[0u64].0, dedup[0u64].1)
+        let r_pos_end = std.f64.hypot(dedup[dedup.len() - 1u64].0, dedup[dedup.len() - 1u64].1)
+        if (r_neg_end - r_pos_end).abs() > 0.08 {
+            let r_common = std.f64.min(r_neg_end, r_pos_end)
+            let sym_ok = true
+            let sym_checked: u64 = 0u64
+            if r_neg_end > r_pos_end {
+                let extra_pos: Vec<(f64, f64)> = []
+                for p in dedup {
+                    let rp = std.f64.hypot(p.0, p.1)
+                    if p.1 < -0.05 && rp > r_pos_end + 0.02 {
+                        extra_pos.push((p.0, -p.1))
+                    } else if p.1 < -0.05 && rp <= r_common - 0.02 {
+                        let best_d = std.f64.INFINITY
+                        let mx = p.0
+                        let my = -p.1
+                        for qi in 0..(dedup.len() - 1u64) {
+                            let qa = dedup[qi]
+                            let qb = dedup[qi + 1u64]
+                            if qa.1 <= 0.0 || qb.1 <= 0.0 { continue }
+                            let sx = qb.0 - qa.0
+                            let sy = qb.1 - qa.1
+                            let sl2 = sx * sx + sy * sy
+                            let t_seg = if sl2 > 1e-12 {
+                                std.f64.clamp(((mx - qa.0) * sx + (my - qa.1) * sy) / sl2, 0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                            let dd = std.f64.hypot(mx - (qa.0 + t_seg * sx), my - (qa.1 + t_seg * sy))
+                            if dd < best_d { best_d = dd }
+                        }
+                        if best_d < std.f64.INFINITY {
+                            sym_checked += 1u64
+                            if best_d > 0.055 { sym_ok = false; break }
+                        }
+                    }
+                }
+                if sym_ok && sym_checked >= 2u64 && !extra_pos.is_empty() {
+                    let ri_e = extra_pos.len()
+                    while ri_e > 0u64 {
+                        ri_e -= 1u64
+                        dedup.push(extra_pos[ri_e])
+                    }
+                }
+            } else {
+                let extra_neg: Vec<(f64, f64)> = []
+                for p in dedup {
+                    let rp = std.f64.hypot(p.0, p.1)
+                    if p.1 > 0.05 && rp > r_neg_end + 0.02 {
+                        extra_neg.push((p.0, -p.1))
+                    } else if p.1 > 0.05 && rp <= r_common - 0.02 {
+                        let best_d = std.f64.INFINITY
+                        let mx = p.0
+                        let my = -p.1
+                        for qi in 0..(dedup.len() - 1u64) {
+                            let qa = dedup[qi]
+                            let qb = dedup[qi + 1u64]
+                            if qa.1 >= 0.0 || qb.1 >= 0.0 { continue }
+                            let sx = qb.0 - qa.0
+                            let sy = qb.1 - qa.1
+                            let sl2 = sx * sx + sy * sy
+                            let t_seg = if sl2 > 1e-12 {
+                                std.f64.clamp(((mx - qa.0) * sx + (my - qa.1) * sy) / sl2, 0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                            let dd = std.f64.hypot(mx - (qa.0 + t_seg * sx), my - (qa.1 + t_seg * sy))
+                            if dd < best_d { best_d = dd }
+                        }
+                        if best_d < std.f64.INFINITY {
+                            sym_checked += 1u64
+                            if best_d > 0.055 { sym_ok = false; break }
+                        }
+                    }
+                }
+                if sym_ok && sym_checked >= 2u64 && !extra_neg.is_empty() {
+                    let prep: Vec<(f64, f64)> = []
+                    let ri_e = extra_neg.len()
+                    while ri_e > 0u64 {
+                        ri_e -= 1u64
+                        prep.push(extra_neg[ri_e])
+                    }
+                    for p in dedup { prep.push(p) }
+                    dedup = prep
+                }
+            }
+        }
     }
 
     // Cap to <= 36 interior flank/root points by uniform arc-length resampling while preserving
