@@ -227,6 +227,8 @@ priv struct HoleOpInfo {
     z_top_raw_mm: f64 = 0.0
     raw_depth_mm: f64 = 0.0
     raw_width_mm: f64 = 0.0
+    is_countersink: bool = false
+    csk_size_mm: f64 = 0.0
 }
 
 @derive(Eq, Show)
@@ -4521,17 +4523,57 @@ priv fn rc_emit_mill_turn(
         let rear_holes: Vec<HoleOpInfo> = []
         for hi in 0..holes.len() {
             let h = holes[hi]
-            let is_rear_hole = h.is_axial && use_sub_spindle && (
-                (h.z_end_mach <= -part_len + 5.0 && h.z_start_mach < -0.5 * part_len)
-                || (h.z_start_mach < -0.5 * part_len && h.z_end_mach < -0.5 * part_len && h.radial_pos_mm + 0.5 * h.dia_mm >= 0.5 * eff_rear_bore_dia - 2.0)
-            )
+            let is_rear_hole = if h.is_countersink && h.is_axial {
+                let opens_front_ck = h.z_start_mach >= -0.5
+                    || od_at_z_mach(target_od_bins.view_of(), part_len, h.z_start_mach + 0.5, part_dia) < 2.0 * h.radial_pos_mm - 0.5
+                let opens_rear_ck = h.z_end_mach <= -part_len + 0.5
+                    || (use_sub_spindle && od_at_z_mach(target_od_bins.view_of(), part_len, h.z_end_mach - 0.5, part_dia) < 2.0 * h.radial_pos_mm - 0.5)
+                if !opens_front_ck {
+                    for h_cb in holes {
+                        if h_cb.is_countersink || !h_cb.is_axial { continue }
+                        if (h_cb.radial_pos_mm - h.radial_pos_mm).abs() <= 0.5
+                            && h_cb.repeat_count == h.repeat_count
+                            && h_cb.dia_mm > h.dia_mm + 0.5
+                        {
+                            if (h_cb.z_end_mach - h.z_start_mach).abs() <= 0.5 { opens_front_ck = true }
+                            if (h_cb.z_start_mach - h.z_end_mach).abs() <= 0.5 { opens_rear_ck = true }
+                        }
+                    }
+                    if !opens_front_ck && h.radial_pos_mm <= 0.5 {
+                        if front_bore_opt is .Some(fb_ck) {
+                            if fb_ck.dia_mm > h.dia_mm + 0.5 && (fb_ck.z_back_mach - h.z_start_mach).abs() <= 0.5 {
+                                opens_front_ck = true
+                            }
+                        }
+                    }
+                    if !opens_rear_ck && use_sub_spindle {
+                        for rb_ck in rear_bores {
+                            let rbd_ck = std.f64.max(rb_ck.dia_mm, rb_ck.outer_dia_mm)
+                            if rbd_ck > 2.0 * h.radial_pos_mm + h.dia_mm + 0.5
+                                && (rb_ck.z_front_mach - h.z_end_mach).abs() <= 0.5
+                            {
+                                opens_rear_ck = true
+                            }
+                        }
+                    }
+                }
+                if !opens_front_ck && !opens_rear_ck {
+                    continue
+                }
+                use_sub_spindle && opens_rear_ck && !opens_front_ck
+            } else {
+                h.is_axial && use_sub_spindle && (
+                    (h.z_end_mach <= -part_len + 5.0 && h.z_start_mach < -0.5 * part_len)
+                    || (h.z_start_mach < -0.5 * part_len && h.z_end_mach < -0.5 * part_len && h.radial_pos_mm + 0.5 * h.dia_mm >= 0.5 * eff_rear_bore_dia - 2.0)
+                )
+            }
             if is_rear_hole {
                 rear_holes.push(h.clone())
                 continue
             }
             // Skip recessed B0 axial holes whose holder would collide with a protruding front OD shaft.
             // If accessible through Op 2 `rear_bore`, route generically into `rear_holes` (`B = 180°`)!
-            if h.is_axial && h.z_start_mach < -12.0 {
+            if h.is_axial && !h.is_countersink && h.z_start_mach < -12.0 {
                 let front_od_above = max_in_proc_od_in_z_range(od_bins.view_of(), part_len, h.z_start_mach + 2.0, 0.0, part_dia)
                 let holder_r_h = 11.0
                 let t_flute_h = 0.0
@@ -4569,6 +4611,81 @@ priv fn rc_emit_mill_turn(
                 // Treat any coaxial bore (radial_pos <= 1mm) as a center hole regardless of
                 // repeat_count so clamping `bcd` upward never teleports a center bore off-axis.
                 let is_center_hole = !is_off_axis_bcd && h.radial_pos_mm <= 1.0
+                if h.is_countersink {
+                    if !h.tool_name.is_empty() && !(h.z_end_mach <= -part_len + 0.5 && h.z_start_mach < -0.5 * part_len) {
+                        let raw_bcd_ck = if is_off_axis_bcd && h.pattern_bcd_dia_mm > h.dia_mm {
+                            h.pattern_bcd_dia_mm
+                        } else {
+                            2.0 * h.radial_pos_mm
+                        }
+                        let is_exp_ck = !is_center_hole && hole_uses_explicit_angles(h)
+                        let is_bcd_ck = !is_center_hole && !is_exp_ck && cnt >= 3u32 && raw_bcd_ck >= h.dia_mm + 1.0
+                        if is_center_hole || is_bcd_ck || is_exp_ck {
+                            let d_tag_ck = fmt_2(h.dia_mm).replace(".", "_")
+                            let cname_ck = "csk_${d_tag_ck}"
+                            let wp_z_ck = clamp_f(h.z_start_mach, -(part_len - 0.5), 0.0)
+                            let st_title_ck = if is_center_hole {
+                                "B0 Countersink D${fmt_num(h.dia_mm)}mm (${fmt_2(h.csk_size_mm)}mm)"
+                            } else if is_exp_ck {
+                                "B0 Countersink ${cnt}x D${fmt_num(h.dia_mm)}mm (${fmt_2(h.csk_size_mm)}mm)"
+                            } else {
+                                "B0 Countersink ${cnt}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(raw_bcd_ck)}mm)"
+                            }
+                            src.push("\n  step \"${st_title_ck}\" {\n")
+                            if is_exp_ck {
+                                for k_ck in 0..h.member_angles_deg.len() {
+                                    let a_ck = h.member_angles_deg[k_ck] * DEG_TO_RAD
+                                    let hx_ck = clean_zero(0.5 * raw_bcd_ck * a_ck.cos())
+                                    let hy_ck = clean_zero(0.5 * raw_bcd_ck * a_ck.sin())
+                                    src.push("    work_plane \"Axial_CSK_${hi + 1}_${k_ck + 1}\" (tilt_b: 0deg, rotate_c: 0deg, origin: (${fmt_2(hx_ck)}mm, ${fmt_2(hy_ck)}mm, ${fmt_2(wp_z_ck)}mm)) {\n")
+                                    src.push("      edge_break {\n")
+                                    src.push("        tool:    ${h.tool_name}\n")
+                                    src.push("        contour: ${cname_ck}\n")
+                                    src.push("        side:    inside\n")
+                                    src.push("        z_face:  0mm\n")
+                                    src.push("        size:    ${fmt_2(h.csk_size_mm)}mm\n")
+                                    src.push("        speed:   8000 rpm\n")
+                                    src.push("        feed:    400 mm/min\n")
+                                    src.push("        coolant: flood\n")
+                                    src.push("      }\n")
+                                    src.push("    }\n")
+                                }
+                            } else {
+                            src.push("    work_plane \"Axial_CSK_${hi + 1}\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_2(wp_z_ck)}mm)) {\n")
+                            if is_bcd_ck {
+                                let pitch_ck = 360.0 / cnt.to_u64().to_f64()
+                                let sa_ck = std.f64.rem_euclid(h.start_c_deg, pitch_ck)
+                                src.push("      apply bolt_circle(center: (${fmt_2(clean_zero(h.pattern_cx_mach))}mm, ${fmt_2(clean_zero(h.pattern_cy_mach))}mm), dia: ${fmt_2(raw_bcd_ck)}mm, count: ${cnt}, start_angle: ${fmt_5(sa_ck)}deg) {\n")
+                                src.push("        edge_break {\n")
+                                src.push("          tool:    ${h.tool_name}\n")
+                                src.push("          contour: ${cname_ck}\n")
+                                src.push("          side:    inside\n")
+                                src.push("          z_face:  0mm\n")
+                                src.push("          size:    ${fmt_2(h.csk_size_mm)}mm\n")
+                                src.push("          speed:   8000 rpm\n")
+                                src.push("          feed:    400 mm/min\n")
+                                src.push("          coolant: flood\n")
+                                src.push("        }\n")
+                                src.push("      }\n")
+                            } else {
+                                src.push("      edge_break {\n")
+                                src.push("        tool:    ${h.tool_name}\n")
+                                src.push("        contour: ${cname_ck}\n")
+                                src.push("        side:    inside\n")
+                                src.push("        z_face:  0mm\n")
+                                src.push("        size:    ${fmt_2(h.csk_size_mm)}mm\n")
+                                src.push("        speed:   8000 rpm\n")
+                                src.push("        feed:    400 mm/min\n")
+                                src.push("        coolant: flood\n")
+                                src.push("      }\n")
+                            }
+                            src.push("    }\n")
+                            }
+                            src.push("  }\n")
+                        }
+                    }
+                    continue
+                }
                 if is_center_hole {
                     if front_bore_opt is .Some(fb_cov) {
                         if fb_cov.dia_mm >= h.dia_mm - 0.5 && fb_cov.z_back_mach <= h.z_end_mach + 0.5 {
@@ -4593,7 +4710,7 @@ priv fn rc_emit_mill_turn(
                 let has_coaxial_narrower = false
                 let cb_floor_z_lim = -part_len
                 for h_cb in holes {
-                    if !h_cb.is_axial || (h_cb.radial_pos_mm - h.radial_pos_mm).abs() > 0.5 {
+                    if !h_cb.is_axial || h_cb.is_countersink || (h_cb.radial_pos_mm - h.radial_pos_mm).abs() > 0.5 {
                         continue
                     }
                     let pitch_h = if cnt >= 1u32 { 360.0 / cnt.to_u64().to_f64() } else { 360.0 }
@@ -5655,6 +5772,52 @@ priv fn rc_emit_mill_turn(
                 let use_explicit_r = !is_center_hole_r && (is_partial_bcd_r || hole_uses_explicit_angles(h))
                 let is_rear_bcd = !is_center_hole_r && !is_partial_bcd_r && cnt >= 3u32 && (h.pattern_kind == "bolt_circle" || !use_explicit_r)
                 let emit_cnt_r = if is_partial_bcd_r { pbc_angs_r.len().to_u32() } else { cnt }
+                if h.is_countersink {
+                    if !h.tool_name.is_empty() && (is_center_hole_r || is_rear_bcd) {
+                        let d_tag_ckr = fmt_2(h.dia_mm).replace(".", "_")
+                        let cname_ckr = "csk_${d_tag_ckr}"
+                        let z_e_ckr = clamp_f(h.z_end_mach, -part_len, -0.5)
+                        let st_title_ckr = if is_center_hole_r {
+                            "Op 2 Rear-Face Countersink D${fmt_num(h.dia_mm)}mm (${fmt_2(h.csk_size_mm)}mm)"
+                        } else {
+                            "Op 2 Rear-Face Countersink ${cnt}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(bcd)}mm)"
+                        }
+                        src.push("\n  step \"${st_title_ckr}\" {\n")
+                        src.push("    work_plane \"Rear_Face_CSK_${rhi + 1}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_2(z_e_ckr)}mm)) {\n")
+                        if is_rear_bcd {
+                            let pitch_ckr = 360.0 / cnt.to_u64().to_f64()
+                            let local_s_ckr = std.f64.rem_euclid(180.0 - h.start_c_deg, pitch_ckr)
+                            let lcx_ckr = clean_zero(-h.pattern_cx_mach)
+                            let lcy_ckr = clean_zero(h.pattern_cy_mach)
+                            src.push("      apply bolt_circle(center: (${fmt_2(lcx_ckr)}mm, ${fmt_2(lcy_ckr)}mm), dia: ${fmt_2(bcd)}mm, count: ${cnt}, start_angle: ${fmt_5(local_s_ckr)}deg) {\n")
+                            src.push("        edge_break {\n")
+                            src.push("          tool:    ${h.tool_name}\n")
+                            src.push("          contour: ${cname_ckr}\n")
+                            src.push("          side:    inside\n")
+                            src.push("          z_face:  0mm\n")
+                            src.push("          size:    ${fmt_2(h.csk_size_mm)}mm\n")
+                            src.push("          speed:   8000 rpm\n")
+                            src.push("          feed:    400 mm/min\n")
+                            src.push("          coolant: flood\n")
+                            src.push("        }\n")
+                            src.push("      }\n")
+                        } else {
+                            src.push("      edge_break {\n")
+                            src.push("        tool:    ${h.tool_name}\n")
+                            src.push("        contour: ${cname_ckr}\n")
+                            src.push("        side:    inside\n")
+                            src.push("        z_face:  0mm\n")
+                            src.push("        size:    ${fmt_2(h.csk_size_mm)}mm\n")
+                            src.push("        speed:   8000 rpm\n")
+                            src.push("        feed:    400 mm/min\n")
+                            src.push("        coolant: flood\n")
+                            src.push("      }\n")
+                        }
+                        src.push("    }\n")
+                        src.push("  }\n")
+                    }
+                    continue
+                }
                 let step_title_r = if is_center_hole_r {
                     "Op 2 Rear-Face Center Drill D${fmt_num(h.dia_mm)}mm"
                 } else {
@@ -10238,6 +10401,11 @@ pub fn synthesize_reverse_cam(
             if st.required_operation_hint == "chamfer_mill" && g.dia_mm <= 0.1 {
                 continue
             }
+            let is_csk_h = flavor == "mill_turn"
+                && st.required_operation_hint == "chamfer_mill"
+                && g.dia_mm > 0.1
+                && g.outer_dia_mm > g.dia_mm + 0.05
+                && (g.z_end_mm - g.z_start_mm).abs() <= 4.0
             let d_hole = clamp_f(g.dia_mm, 1.5, 160.0)
             let zm0 = stock_z_to_mach(g.z_start_mm, z_min, z_max, flip_z)
             let zm1 = stock_z_to_mach(g.z_end_mm, z_min, z_max, flip_z)
@@ -10246,6 +10414,35 @@ pub fn synthesize_reverse_cam(
             let r_ent = std.f64.hypot(ent.x, ent.y)
             let is_ax = ad.z.abs() >= 0.90
             let rep_chk = if st.repeat_count >= 1u32 { st.repeat_count } else { 1u32 }
+            let csk_sz_h = if is_csk_h {
+                clamp_f(std.f64.min(0.5 * (g.outer_dia_mm - g.dia_mm), (zm1 - zm0).abs() + 0.05), 0.1, 4.0)
+            } else {
+                0.0
+            }
+            if is_csk_h && !is_ax {
+                continue
+            }
+            if is_csk_h {
+                let d_rnd_c = (d_hole * 100.0 + 0.5).floor() / 100.0
+                let zf_c = std.f64.max(zm0, zm1)
+                let zb_c = std.f64.min(zm0, zm1)
+                let rp_c = std.f64.max(g.radial_pos_mm, r_ent)
+                let dup_csk = false
+                for eh in holes {
+                    if eh.is_countersink
+                        && (eh.dia_mm - d_rnd_c).abs() <= 0.05
+                        && (eh.csk_size_mm - csk_sz_h).abs() <= 0.05
+                        && (eh.z_start_mach - zf_c).abs() <= 0.05
+                        && (eh.z_end_mach - zb_c).abs() <= 0.05
+                        && (eh.radial_pos_mm - rp_c).abs() <= 0.1
+                        && eh.repeat_count == rep_chk
+                    {
+                        dup_csk = true
+                        break
+                    }
+                }
+                if dup_csk { continue }
+            }
             // Route large coaxial axial holes (D > 38mm) into `bores` (pilot + bore_rough/finish)
             // instead of emitting physically impossible giant twist drills (e.g. D76mm, flute 304mm!).
             if is_ax && r_ent <= 1.0 && rep_chk == 2u32 && d_hole > 38.0 && is_cyl {
@@ -10370,6 +10567,8 @@ pub fn synthesize_reverse_cam(
             }
             let mut_t_h = std.f64.max(g.z_start_mm, g.z_end_mm)
             holes.push(HoleOpInfo {
+                is_countersink: is_csk_h,
+                csk_size_mm: csk_sz_h,
                 z_top_raw_mm: mut_t_h,
                 source_step: st.step_index,
                 dia_mm: (d_hole * 100.0 + 0.5).floor() / 100.0,
@@ -12539,9 +12738,13 @@ pub fn synthesize_reverse_cam(
         }
     }
 
-    // Register chamfer mill tool if any chamfer steps exist
+    // Register chamfer mill tool if any chamfer or axial countersink steps exist
+    let has_csk_hole = false
+    for h_csk_chk in holes {
+        if h_csk_chk.is_countersink { has_csk_hole = true; break }
+    }
     let ch_tool_name = ""
-    if !chamfers.is_empty() {
+    if !chamfers.is_empty() || has_csk_hole {
         ch_tool_name = register_rotary_tool(mut tools, "ch", "chamfer_mill", 8.0, 4u32, 6.0, "Edge break & coaxial chamfers")
         for ci in 0..chamfers.len() {
             chamfers[ci].tool_name = ch_tool_name.clone()
@@ -12557,8 +12760,19 @@ pub fn synthesize_reverse_cam(
         rear_bore_max_dia
     }
     if flavor != "lathe" {
+    let seen_csk_decls: Vec<str> = []
     for hi in 0..holes.len() {
         let h_dia = holes[hi].dia_mm
+        if holes[hi].is_countersink && flavor == "mill_turn" {
+            holes[hi].tool_name = ch_tool_name.clone()
+            let d_tag_ck = fmt_2(h_dia).replace(".", "_")
+            let cname_ck = "csk_${d_tag_ck}"
+            if !seen_csk_decls.contains(cname_ck) {
+                seen_csk_decls.push(cname_ck.clone())
+                contour_decls.push("contour ${cname_ck} {\n  circle center: (0mm, 0mm), dia: ${fmt_2(h_dia)}mm\n}\n")
+            }
+            continue
+        }
         let h_depth = holes[hi].depth_mm
         let h_is_axial = holes[hi].is_axial
         let h_z_start = holes[hi].z_start_mach
