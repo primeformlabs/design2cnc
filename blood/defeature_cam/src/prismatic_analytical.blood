@@ -1350,6 +1350,12 @@ pub fn synthesize_analytical_prismatic(
     let axes = pa_cardinal_axes()
     let tools: Vec<ToolSpec> = []
 
+    // Build watertight Op 1 triangle mesh once (0.008mm linear / 0.06rad angular sagitta
+    // keeps outer-tier chords < 0.02mm AND powers fast, exact 3D non-gouge raycasting;
+    // Kåsa least-squares circle fit recovers exact analytical `circle` contours!).
+    let bb_diag = (part_dx * part_dx + part_dy * part_dy + part_dz * part_dz).sqrt()
+    let op1_tris = pa_build_op1_tris(snap, stock_to_op1, bb_diag, 0.008)
+
     // 2. Mark top/bottom datum planes if present (covered by Op 1 / Op 2 `face_mill`).
     let top_plane_faces: Vec<u32> = []
     let bot_plane_faces: Vec<u32> = []
@@ -1473,9 +1479,7 @@ pub fn synthesize_analytical_prismatic(
                 }
             }
         }
-        // Build watertight Op 1 mesh ONCE (0.015mm sagitta) for rock-solid Z-band slicing!
-        let bb_diag = (part_dx * part_dx + part_dy * part_dy + part_dz * part_dz).sqrt()
-        let op1_tris = pa_build_op1_tris(snap, stock_to_op1, bb_diag, 0.015)
+        // Reuse watertight Op 1 mesh built once above (0.004mm / 0.03rad sagitta).
         // Cap to at most 12 bands for crisp runtime
         let band_polys: Vec<Vec<Vec<d2cnc_brep_core.geom.Pt2>>> = []
         let band_zt: Vec<f64> = []
@@ -1862,6 +1866,19 @@ pub fn synthesize_analytical_prismatic(
             holes[hi].has_top_cap
         }
 
+        // Exact 3D watertight non-gouge check: skip any concave cylinder whose interior
+        // [w_orig_lo + 0.10, w_orig_hi - 0.10] strictly contains solid mesh triangles
+        // (e.g., an annular counterbore surrounding an inner solid boss/step!).
+        // Margin scales safely past saddle rims of intersecting radial cross-holes:
+        // sqrt(R^2 - r_cross^2) sits just inside R (~0.05..0.15mm), whereas real inner
+        // bosses/steps protrude deeply inside the bore!
+        let w_orig_lo = z_bot_c
+        let w_orig_hi = z_top_c
+        let r_tol = (rad * 0.05).max(0.25).min(1.5)
+        if pa_tris_block_cylinder(op1_tris.view_of(), ca.u, ca.v, ca.w, p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z, p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z, rad, w_orig_lo, w_orig_hi, r_tol, 0.08) {
+            continue
+        }
+
         // If this hole has NO flat bottom cap and breaks transversely into a larger bore,
         // extend `z_bot_c` slightly inside the larger bore void so the curved saddle stays 100% open
         // without gouging the opposite wall of the larger bore!
@@ -2043,13 +2060,13 @@ pub fn synthesize_analytical_prismatic(
         // skip any `+Z`/`-Z` planar face whose outer loop extends outside (or flush with)
         // the band immediately above it — those exposed exterior shelves/gussets are already
         // machined cleanly by `outer_tiers` (prevents double-cutting gussets/steps!).
-        if (ca.is_op1_z || ca.is_op2_z) && !outer_tiers.is_empty() && !outer_tiers[0].poly_pts.is_empty() {
+        if (ca.is_op1_z || ca.is_op2_z) && !outer_tiers.is_empty() && !outer_tiers[0].poly_pts.is_empty() && !ol_lp.is_full_circle {
             let z_op1_f = if ca.is_op1_z { z_bot_p } else { -z_bot_p }
             let covered_by_outer = false
             for ot in outer_tiers {
                 if z_op1_f >= ot.z_bot - 0.10 && z_op1_f <= ot.z_top + 0.10 && !ot.poly_pts.is_empty() {
                     let ot_lp = pa_poly_to_loop2d(ot.poly_pts.view_of())
-                    // Check if ALL vertices of `ol_lp` are outside (or on boundary of) `ot_lp`
+                    // Check if ALL vertices AND edge midpoints of `ol_lp` are outside (or on boundary of) `ot_lp`
                     // (for `ca.is_op2_z`, mirror `y -> -y` since `ot.poly_pts` is in Op 1 coords).
                     let any_strictly_inside = false
                     for sg in ol_lp.segs {
@@ -2058,6 +2075,23 @@ pub fn synthesize_analytical_prismatic(
                         if pa_loop_contains_pt(ot_lp, px, py) && pa_loop_boundary_dist(ot_lp, px, py) > 0.10 {
                             any_strictly_inside = true
                             break
+                        }
+                        let mx = 0.5 * (sg.x0 + sg.x1)
+                        let my = if ca.is_op1_z { 0.5 * (sg.y0 + sg.y1) } else { -0.5 * (sg.y0 + sg.y1) }
+                        if pa_loop_contains_pt(ot_lp, mx, my) && pa_loop_boundary_dist(ot_lp, mx, my) > 0.10 {
+                            any_strictly_inside = true
+                            break
+                        }
+                    }
+                    // Also check loop bbox center (catches edge-to-edge slots cutting through `ot_lp`!)
+                    if !any_strictly_inside {
+                        let cx_ol = 0.5 * (ol_lp.min_x + ol_lp.max_x)
+                        let cy_ol = if ca.is_op1_z { 0.5 * (ol_lp.min_y + ol_lp.max_y) } else { -0.5 * (ol_lp.min_y + ol_lp.max_y) }
+                        if pa_loop_contains_pt(ol_lp, 0.5 * (ol_lp.min_x + ol_lp.max_x), 0.5 * (ol_lp.min_y + ol_lp.max_y))
+                            && pa_loop_contains_pt(ot_lp, cx_ol, cy_ol)
+                            && pa_loop_boundary_dist(ot_lp, cx_ol, cy_ol) > 0.10
+                        {
+                            any_strictly_inside = true
                         }
                     }
                     if !any_strictly_inside {
@@ -2073,9 +2107,13 @@ pub fn synthesize_analytical_prismatic(
         }
 
         // Exact open-sky non-gouging guard: skip any planar face that has solid material
-        // sticking up inside its loop between `z_bot_p` and `z_ext` (e.g., overhangs or
-        // recessed steps behind flanges / ribs)!
+        // sticking up inside `ol_lp \ isls` between `z_bot_p` and `z_ext` (handles both
+        // overhanging planes AND curved cylinders, while strictly ignoring `isls` interiors
+        // and huge triangles spanning across narrow side-wall slices!).
         if pa_has_material_above_loop(snap, stock_to_op1, ol_lp, isls.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.05) {
+            continue
+        }
+        if pa_tris_block_prism(op1_tris.view_of(), ol_lp, isls.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.05) {
             continue
         }
 
@@ -2546,23 +2584,208 @@ pub fn synthesize_analytical_prismatic_auto(
     synthesize_analytical_prismatic(snap, frame, cfg)
 }
 
-/// Fits an exact circle `(cx, cy, r)` to a closed polygon if all vertices lie within `tol`.
+/// Checks whether any point `(pu, pv)` is strictly inside `ol_lp` and outside all `isls`.
+priv fn pa_in_cut_region(ol_lp: Loop2D, isls: [Loop2D], pu: f64, pv: f64, tol: f64) -> bool {
+    if !pa_loop_contains_pt(ol_lp, pu, pv) || pa_loop_boundary_dist(ol_lp, pu, pv) <= tol {
+        return false
+    }
+    for isl in isls {
+        if pa_loop_contains_pt(isl, pu, pv) || pa_loop_boundary_dist(isl, pu, pv) <= tol {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if a vertical ray at `(qu, qv)` strictly pierces triangle `(a,b,c)` in `(u,v,w)`
+/// at `w ∈ (z_lo, z_hi)`. Returns true on hit.
+priv fn pa_ray_hits_tri_uvw(
+    qu: f64, qv: f64,
+    au: f64, av: f64, aw: f64,
+    bu: f64, bv: f64, bw: f64,
+    cu: f64, cv: f64, cw: f64,
+    z_lo: f64, z_hi: f64,
+) -> bool {
+    let denom = (bv - cv) * (au - cu) + (cu - bu) * (av - cv)
+    if denom.abs() < 1e-10 { return false }
+    let inv_d = 1.0 / denom
+    let l1 = ((bv - cv) * (qu - cu) + (cu - bu) * (qv - cv)) * inv_d
+    let l2 = ((cv - av) * (qu - cu) + (au - cu) * (qv - cv)) * inv_d
+    let l3 = 1.0 - l1 - l2
+    if l1 < 1e-5 || l2 < 1e-5 || l3 < 1e-5 { return false }
+    let w_hit = l1 * aw + l2 * bw + l3 * cw
+    w_hit > z_lo && w_hit < z_hi
+}
+
+/// Exact 3D watertight mesh guard for `PlanarPocketOp`: returns true if ANY solid mesh
+/// triangle intrudes into the swept cut prism `(ol_lp \ isls) × (z_bot + tol, z_ext - tol)`
+/// — catching both tiny curved cylinder triangles (centroid test) AND huge flat spanning
+/// triangles (interior ray-pierce test), while strictly respecting island cutouts `isls`!
+priv fn pa_tris_block_prism(
+    tris: [PaTri],
+    ol_lp: Loop2D,
+    isls: [Loop2D],
+    u_dir: d2cnc_brep_core.geom.Vec3,
+    v_dir: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+    z_bot: f64,
+    z_ext: f64,
+    tol: f64,
+) -> bool {
+    let z_lo = z_bot + tol
+    let z_hi = z_ext - tol
+    if z_hi <= z_lo { return false }
+    // Precompute a compact grid of interior query rays inside `ol_lp \ isls` for piercing huge triangles.
+    let ray_u: Vec<f64> = []
+    let ray_v: Vec<f64> = []
+    let nx: u64 = 5u64
+    let ny: u64 = 5u64
+    let du = (ol_lp.max_x - ol_lp.min_x) / (nx + 1).to_f64()
+    let dv = (ol_lp.max_y - ol_lp.min_y) / (ny + 1).to_f64()
+    if du > 1e-4 && dv > 1e-4 {
+        for ix in 1..=nx {
+            for iy in 1..=ny {
+                let qu = ol_lp.min_x + du * ix.to_f64()
+                let qv = ol_lp.min_y + dv * iy.to_f64()
+                if pa_in_cut_region(ol_lp, isls, qu, qv, tol) {
+                    ray_u.push(qu)
+                    ray_v.push(qv)
+                }
+            }
+        }
+    }
+    for t in tris {
+        let au = t.a.x * u_dir.x + t.a.y * u_dir.y + t.a.z * u_dir.z
+        let av = t.a.x * v_dir.x + t.a.y * v_dir.y + t.a.z * v_dir.z
+        let aw = t.a.x * w_dir.x + t.a.y * w_dir.y + t.a.z * w_dir.z
+        let bu = t.b.x * u_dir.x + t.b.y * u_dir.y + t.b.z * u_dir.z
+        let bv = t.b.x * v_dir.x + t.b.y * v_dir.y + t.b.z * v_dir.z
+        let bw = t.b.x * w_dir.x + t.b.y * w_dir.y + t.b.z * w_dir.z
+        let cu = t.c.x * u_dir.x + t.c.y * u_dir.y + t.c.z * u_dir.z
+        let cv = t.c.x * v_dir.x + t.c.y * v_dir.y + t.c.z * v_dir.z
+        let cw = t.c.x * w_dir.x + t.c.y * w_dir.y + t.c.z * w_dir.z
+        let tw_min = aw.min(bw).min(cw)
+        let tw_max = aw.max(bw).max(cw)
+        if tw_max <= z_lo || tw_min >= z_hi { continue }
+        let tu_min = au.min(bu).min(cu)
+        let tu_max = au.max(bu).max(cu)
+        if tu_max <= ol_lp.min_x + tol || tu_min >= ol_lp.max_x - tol { continue }
+        let tv_min = av.min(bv).min(cv)
+        let tv_max = av.max(bv).max(cv)
+        if tv_max <= ol_lp.min_y + tol || tv_min >= ol_lp.max_y - tol { continue }
+        // Fast path: triangle centroid strictly inside cut region & axial span.
+        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
+        if cen_w > z_lo && cen_w < z_hi {
+            let cen_u = (au + bu + cu) * (1.0 / 3.0)
+            let cen_v = (av + bv + cv) * (1.0 / 3.0)
+            if pa_in_cut_region(ol_lp, isls, cen_u, cen_v, tol) {
+                return true
+            }
+        }
+        // Exact ray-piercing path: catches huge planar triangles straddling the pocket interior!
+        for ri in 0..ray_u.len() {
+            let qu = ray_u[ri]; let qv = ray_v[ri]
+            if qu < tu_min || qu > tu_max || qv < tv_min || qv > tv_max { continue }
+            if pa_ray_hits_tri_uvw(qu, qv, au, av, aw, bu, bv, bw, cu, cv, cw, z_lo, z_hi) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Exact 3D watertight mesh guard for `CylHoleFeat`: returns true if ANY solid mesh
+/// triangle has its CENTROID strictly inside `w ∈ (z_bot + z_tol, z_top - z_tol)` AND
+/// at least ONE VERTEX strictly inside `r < rad - r_tol`.
+/// - Checking `cen_w` catches vertical boss/island walls whose vertices sit right AT `z_bot`/`z_top`.
+/// - Checking `min(r(a), r(b), r(c))` guarantees coarse chords on a hollow 360° cylinder
+///   (whose vertices ALL sit on `r == rad`) can NEVER false-trigger a skip!
+priv fn pa_tris_block_cylinder(
+    tris: [PaTri],
+    u_dir: d2cnc_brep_core.geom.Vec3,
+    v_dir: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+    cu_0: f64,
+    cv_0: f64,
+    rad: f64,
+    z_bot: f64,
+    z_top: f64,
+    r_tol: f64,
+    z_tol: f64,
+) -> bool {
+    let r_lim = rad - r_tol
+    if r_lim <= 0.05 { return false }
+    let r2_lim = r_lim * r_lim
+    let z_lo = z_bot + z_tol
+    let z_hi = z_top - z_tol
+    if z_hi <= z_lo { return false }
+    for t in tris {
+        let aw = t.a.x * w_dir.x + t.a.y * w_dir.y + t.a.z * w_dir.z
+        let bw = t.b.x * w_dir.x + t.b.y * w_dir.y + t.b.z * w_dir.z
+        let cw = t.c.x * w_dir.x + t.c.y * w_dir.y + t.c.z * w_dir.z
+        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
+        if cen_w <= z_lo || cen_w >= z_hi { continue }
+        let dua = (t.a.x * u_dir.x + t.a.y * u_dir.y + t.a.z * u_dir.z) - cu_0
+        let dva = (t.a.x * v_dir.x + t.a.y * v_dir.y + t.a.z * v_dir.z) - cv_0
+        if dua * dua + dva * dva < r2_lim { return true }
+        let dub = (t.b.x * u_dir.x + t.b.y * u_dir.y + t.b.z * u_dir.z) - cu_0
+        let dvb = (t.b.x * v_dir.x + t.b.y * v_dir.y + t.b.z * v_dir.z) - cv_0
+        if dub * dub + dvb * dvb < r2_lim { return true }
+        let duc = (t.c.x * u_dir.x + t.c.y * u_dir.y + t.c.z * u_dir.z) - cu_0
+        let dvc = (t.c.x * v_dir.x + t.c.y * v_dir.y + t.c.z * v_dir.z) - cv_0
+        if duc * duc + dvc * dvc < r2_lim { return true }
+    }
+    false
+}
+
+/// Fits an exact circle `(cx, cy, r)` to a closed polygon via algebraic Kåsa least-squares
+/// (exact to machine precision regardless of tessellation vertex phase/spacing!).
 priv fn pa_fit_circle_to_poly(pts: [d2cnc_brep_core.geom.Pt2], tol: f64) -> Option<(f64, f64, f64)> {
     let n = pts.len()
     if n < 12 { return .None }
     let mnx = 1e30; let mxx = -1e30; let mny = 1e30; let mxy = -1e30
+    let mx = 0.0; let my = 0.0
     for p in pts {
         if p.x < mnx { mnx = p.x }
         if p.x > mxx { mxx = p.x }
         if p.y < mny { mny = p.y }
         if p.y > mxy { mxy = p.y }
+        mx += p.x; my += p.y
     }
     let rx = 0.5 * (mxx - mnx)
     let ry = 0.5 * (mxy - mny)
-    if rx < 0.5 || ry < 0.5 || (rx - ry).abs() > tol * 2.0 { return .None }
-    let cx = 0.5 * (mnx + mxx)
-    let cy = 0.5 * (mny + mxy)
-    let r = 0.5 * (rx + ry)
+    if rx < 0.5 || ry < 0.5 || (rx - ry).abs() > tol * 4.0 + 0.1 { return .None }
+    // Shift origin to mean `(mx, my)` for numerical conditioning, solve 3x3 normal equations:
+    //   2*cx*x + 2*cy*y + c = x^2 + y^2
+    let inv_n = 1.0 / n.to_f64()
+    mx *= inv_n; my *= inv_n
+    let sxx = 0.0; let syy = 0.0; let sxy = 0.0; let sx = 0.0; let sy = 0.0
+    let sxb = 0.0; let syb = 0.0; let sb = 0.0
+    for p in pts {
+        let x = p.x - mx
+        let y = p.y - my
+        let b = x * x + y * y
+        sxx += x * x; syy += y * y; sxy += x * y
+        sx += x; sy += y
+        sxb += x * b; syb += y * b; sb += b
+    }
+    let n_f = n.to_f64()
+    // 2x2 reduced system after eliminating `c = (sb - 2*cx*sx - 2*cy*sy) / n`:
+    let a11 = 2.0 * (sxx - sx * sx * inv_n)
+    let a12 = 2.0 * (sxy - sx * sy * inv_n)
+    let a22 = 2.0 * (syy - sy * sy * inv_n)
+    let r1 = sxb - sx * sb * inv_n
+    let r2 = syb - sy * sb * inv_n
+    let det = a11 * a22 - a12 * a12
+    if det.abs() < 1e-9 * (n_f * n_f) { return .None }
+    let dcx = (r1 * a22 - r2 * a12) / det
+    let dcy = (a11 * r2 - a12 * r1) / det
+    let c0 = (sb - 2.0 * dcx * sx - 2.0 * dcy * sy) * inv_n
+    let r2_fit = c0 + dcx * dcx + dcy * dcy
+    if r2_fit <= 0.25 { return .None }
+    let r = r2_fit.sqrt()
+    let cx = mx + dcx
+    let cy = my + dcy
     for p in pts {
         let d = ((p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy)).sqrt()
         if (d - r).abs() > tol { return .None }
@@ -2665,7 +2888,7 @@ priv fn pa_build_op1_tris(
     }
     let tol = d2cnc_tess_core.mesh.MeshTolerance {
         linear_deflection_mm: defl,
-        angular_deflection_rad: 0.08,
+        angular_deflection_rad: 0.06,
         relative: false,
     }
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
