@@ -1608,9 +1608,71 @@ priv fn build_oblique_fallback_axes(
 
 /// Builds a zero-gouge simultaneous 5-axis `swarf` strip for an occluded ruled/twisted flank
 /// whose vertices and normals define a clean developable side band, strictly verifying that no
-/// target solid triangle vertex enters the swept cutter slab (`±tool_r` laterally, `±0.85*r` ends).
+/// Sutherland-Hodgman clip of a convex polygon in slab-local `(s, a, n)` coordinates against one
+/// half-space (`p[axis] >= val` when `keep_ge`, else `p[axis] <= val`).
+priv fn clip_poly_plane_slab(poly: [[f64; 3]], axis: u64, val: f64, keep_ge: bool) -> Vec<[f64; 3]> {
+    let n = poly.len()
+    let out: Vec<[f64; 3]> = Vec.with_capacity(n + 1u64)
+    if n == 0u64 { return out }
+    for i in 0..n {
+        let p = poly[i]
+        let q = poly[(i + 1u64) % n]
+        let dp = if keep_ge { p[axis] - val } else { val - p[axis] }
+        let dq = if keep_ge { q[axis] - val } else { val - q[axis] }
+        if dp >= 0.0 {
+            out.push(p)
+            if dq < 0.0 {
+                let t = dp / (dp - dq)
+                out.push([
+                    p[0] + t * (q[0] - p[0]),
+                    p[1] + t * (q[1] - p[1]),
+                    p[2] + t * (q[2] - p[2]),
+                ])
+            }
+        } else if dq >= 0.0 {
+            let t = dp / (dp - dq)
+            out.push([
+                p[0] + t * (q[0] - p[0]),
+                p[1] + t * (q[1] - p[1]),
+                p[2] + t * (q[2] - p[2]),
+            ])
+        }
+    }
+    out
+}
+
+/// Exact triangle-vs-OBB slab intersection test (6-plane Sutherland-Hodgman clipping) in local
+/// `(s, a, n)` coordinates: zero sampling blind spots even on large coarse planar triangles.
+priv fn tri_hits_swarf_slab(
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    s_lo: f64,
+    s_hi: f64,
+    h_half: f64,
+    lat_clr: f64,
+) -> bool {
+    let p0 = clip_poly_plane_slab([v0, v1, v2], 0u64, s_lo, true)
+    if p0.is_empty() { return false }
+    let p1 = clip_poly_plane_slab(p0.view_of(), 0u64, s_hi, false)
+    if p1.is_empty() { return false }
+    let p2 = clip_poly_plane_slab(p1.view_of(), 1u64, -h_half, true)
+    if p2.is_empty() { return false }
+    let p3 = clip_poly_plane_slab(p2.view_of(), 1u64, h_half, false)
+    if p3.is_empty() { return false }
+    let p4 = clip_poly_plane_slab(p3.view_of(), 2u64, -lat_clr, true)
+    if p4.is_empty() { return false }
+    let p5 = clip_poly_plane_slab(p4.view_of(), 2u64, lat_clr, false)
+    !p5.is_empty()
+}
+
+/// Strict zero-gouge solid clearance check: builds a swept 5-axis cutter slab strip on a flank
+/// whose vertices and normals define a clean developable side band, strictly verifying via exact
+/// triangle-vs-slab clipping (and neighbor-face samples) that no target solid triangle enters
+/// the swept cutter slab (`±tool_r` laterally, `±0.85*r` ends).
 priv fn build_swarf_strip_for_face(
     face: UncutFacePacket,
+    all_faces: [UncutFacePacket],
     tris_cnc: [TriCnc],
     safe_pad_mm: f64,
     min_ball_dia_mm: f64,
@@ -1783,16 +1845,26 @@ priv fn build_swarf_strip_for_face(
                 if tu1 < bx0 || tu0 > bx1 || tv1 < by0 || tv0 > by1 || tw1 < bz0 || tw0 > bz1 {
                     continue
                 }
-                let samples: [[f64; 3]; 7] = [
-                    [tri.ax, tri.ay, tri.az],
-                    [tri.bx, tri.by, tri.bz],
-                    [tri.cx, tri.cy, tri.cz],
-                    [0.5 * (tri.ax + tri.bx), 0.5 * (tri.ay + tri.by), 0.5 * (tri.az + tri.bz)],
-                    [0.5 * (tri.bx + tri.cx), 0.5 * (tri.by + tri.cy), 0.5 * (tri.bz + tri.cz)],
-                    [0.5 * (tri.cx + tri.ax), 0.5 * (tri.cy + tri.ay), 0.5 * (tri.cz + tri.az)],
-                    [(tri.ax + tri.bx + tri.cx) / 3.0, (tri.ay + tri.by + tri.cy) / 3.0, (tri.az + tri.bz + tri.cz) / 3.0],
-                ]
-                for q in samples {
+                let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m0.x, tri.ay - m0.y, tri.az - m0.z)
+                let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m0.x, tri.by - m0.y, tri.bz - m0.z)
+                let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m0.x, tri.cy - m0.y, tri.cz - m0.z)
+                let la: [f64; 3] = [ra.dot(tan), ra.dot(ax_u), ra.dot(nn)]
+                let lb: [f64; 3] = [rb.dot(tan), rb.dot(ax_u), rb.dot(nn)]
+                let lc_v: [f64; 3] = [rc.dot(tan), rc.dot(ax_u), rc.dot(nn)]
+                if tri_hits_swarf_slab(la, lb, lc_v, s_lo, s_hi, h_half, lat_clr) {
+                    hit_col = true
+                    break
+                }
+            }
+            if hit_col { break }
+            // Also verify neighboring face sample points (catches concave V-grooves even when a
+            // neighbor is represented by coarse planar triangles spanning outside the strip bbox).
+            for f_other in all_faces {
+                if f_other.face_id == face.face_id { continue }
+                for q in f_other.pts_cnc {
+                    if q[0] < bx0 || q[0] > bx1 || q[1] < by0 || q[1] > by1 || q[2] < bz0 || q[2] > bz1 {
+                        continue
+                    }
                     let rel = d2cnc_brep_core.geom.Vec3.new(q[0] - m0.x, q[1] - m0.y, q[2] - m0.z)
                     let sp = rel.dot(tan)
                     if sp < s_lo || sp > s_hi { continue }
@@ -2257,7 +2329,7 @@ pub fn plan_residual_surface_finish(
             let rescued_sw = false
             for f_cand in faces {
                 if f_cand.face_id == sk_fid && f_cand.is_curved_or_tilted {
-                    if build_swarf_strip_for_face(f_cand, tris_cnc, cfg.safe_pad_mm, cfg.min_ball_dia_mm) is .Some(sw) {
+                    if build_swarf_strip_for_face(f_cand, faces, tris_cnc, cfg.safe_pad_mm, cfg.min_ball_dia_mm) is .Some(sw) {
                         let reach_sw = 4.0
                         if !sw.top_rail.is_empty() && !sw.bot_rail.is_empty() {
                             let dx = sw.top_rail[0u64][0] - sw.bot_rail[0u64][0]
@@ -2975,7 +3047,8 @@ test "residual_surface builds zero-gouge 5-axis swarf strip and rejects collidin
         TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: 0.0, cx: 10.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
         TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: -6.0, cx: 0.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
     ]
-    let sw_opt = build_swarf_strip_for_face(flank.clone(), clean_tris.view_of(), 0.012, 0.5)
+    let empty_neighbors: Vec<UncutFacePacket> = []
+    let sw_opt = build_swarf_strip_for_face(flank.clone(), empty_neighbors.view_of(), clean_tris.view_of(), 0.012, 0.5)
     assert sw_opt is .Some(_)
     if sw_opt is .Some(sw) {
         assert sw.top_rail.len() >= 2u64
@@ -2993,5 +3066,24 @@ test "residual_surface builds zero-gouge 5-axis swarf strip and rejects collidin
         TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: 0.0, cx: 10.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
         TriCnc { ax: 4.5, ay: 0.5, az: -3.0, bx: 5.5, by: 0.5, bz: -3.0, cx: 5.0, cy: 0.5, cz: -2.0, face_id: 78u32 },
     ]
-    assert build_swarf_strip_for_face(flank, hit_tris.view_of(), 0.012, 0.5) is .None
+    assert build_swarf_strip_for_face(flank.clone(), empty_neighbors.view_of(), hit_tris.view_of(), 0.012, 0.5) is .None
+    // Also reject colliding neighbor face sample even when `tris_cnc` omits that neighbor face (V-groove safety).
+    let neighbor_hit: Vec<UncutFacePacket> = [
+        UncutFacePacket {
+            face_id: 78u32,
+            is_curved_or_tilted: false,
+            is_concave: false,
+            min_concave_r_mm: 0.0,
+            pts_cnc: [[5.0, 0.5, -3.0]],
+            norms_cnc: [[0.0, -1.0, 0.0]],
+        },
+    ]
+    assert build_swarf_strip_for_face(flank.clone(), neighbor_hit.view_of(), clean_tris.view_of(), 0.012, 0.5) is .None
+    // Reject a giant coarse planar triangle whose vertices/midpoints/centroid ALL lie outside the
+    // slab (`z = -15..+10`) yet whose interior slices right through the slab at `y = 0.5, x = 5`.
+    let coarse_tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: 0.0, cx: 10.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
+        TriCnc { ax: 5.0, ay: 0.5, az: 12.0, bx: 5.0, by: 0.5, bz: -18.0, cx: 25.0, cy: 0.5, cz: 12.0, face_id: 79u32 },
+    ]
+    assert build_swarf_strip_for_face(flank, empty_neighbors.view_of(), coarse_tris.view_of(), 0.012, 0.5) is .None
 }
