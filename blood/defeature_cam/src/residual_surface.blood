@@ -1783,6 +1783,14 @@ priv fn build_swarf_strip_for_face(
             if n_k.dot(mn) < 0.35 { n_k = mn }
             let pt_t = p_top.add(n_k.scale(off_d))
             let pt_b = p_bot.add(n_k.scale(off_d))
+            // Reject skewed diagonal chords across wide curved half-cylinders (e.g. when `p_top`
+            // and `p_bot` land on opposite angular sides of a bin): a valid swarf cutter axis must
+            // stay aligned with the face's axial direction `a_dir` and perpendicular to `n_k`.
+            let ax_cur = pt_t.sub(pt_b)
+            let lc = ax_cur.norm()
+            if lc < 1e-4 { continue }
+            let ax_cu = ax_cur.scale(1.0 / lc)
+            if ax_cu.dot(a_dir).abs() < 0.55 || ax_cu.dot(n_k).abs() > 0.35 { continue }
             if !top_rail.is_empty() {
                 let prev_t = top_rail[top_rail.len() - 1u64]
                 let prev_b = bot_rail[bot_rail.len() - 1u64]
@@ -1791,10 +1799,9 @@ priv fn build_swarf_strip_for_face(
                 // Enforce smooth developable rulings: skip individual noisy/tapered corner bins
                 // that jump >30deg instead of aborting the whole smooth flank strip!
                 let ax_prev = d2cnc_brep_core.geom.Vec3.new(prev_t[0] - prev_b[0], prev_t[1] - prev_b[1], prev_t[2] - prev_b[2])
-                let ax_cur = pt_t.sub(pt_b)
-                let lp = ax_prev.norm(); let lc = ax_cur.norm()
-                if lp < 1e-4 || lc < 1e-4 { continue }
-                if ax_prev.dot(ax_cur) / (lp * lc) < 0.866 { continue }
+                let lp = ax_prev.norm()
+                if lp < 1e-4 { continue }
+                if ax_prev.dot(ax_cu) / lp < 0.866 { continue }
             }
             top_rail.push([pt_t.x, pt_t.y, pt_t.z])
             bot_rail.push([pt_b.x, pt_b.y, pt_b.z])
@@ -3560,6 +3567,30 @@ test "residual_surface builds zero-gouge 5-axis swarf strip and rejects collidin
         TriCnc { ax: 5.0, ay: 0.5, az: 12.0, bx: 5.0, by: 0.5, bz: -18.0, cx: 25.0, cy: 0.5, cz: 12.0, face_id: 79u32 },
     ]
     assert build_swarf_strip_for_face(flank, empty_neighbors.view_of(), coarse_tris.view_of(), 0.012, 0.5) is .None
+    // Reject skewed diagonal rulings on a wide short 180deg half-cylinder bore (`R=37mm`, `h=2mm`,
+    // matching `#1572` `so102_02_050_bottom` `Swarf 1/2`): `p_top` and `p_bot` land at different
+    // arc angles so the chord cuts straight across the concave cylinder interior.
+    let hc_pts: Vec<[f64; 3]> = []
+    let hc_ns: Vec<[f64; 3]> = []
+    for k in 0..10u64 {
+        let ang = -1.4 + k.to_f64() * (2.8 / 9.0)
+        let cx = 37.0 * ang.sin()
+        let cy = -37.0 * ang.cos()
+        let nx = -ang.sin()
+        let ny = ang.cos()
+        let z = if k % 2u64 == 0u64 { -8.99 } else { -10.99 }
+        hc_pts.push([cx, cy, z])
+        hc_ns.push([nx, ny, 0.0])
+    }
+    let half_cyl = UncutFacePacket {
+        face_id: 13u32,
+        is_curved_or_tilted: true,
+        is_concave: true,
+        min_concave_r_mm: 37.0,
+        pts_cnc: hc_pts,
+        norms_cnc: hc_ns,
+    }
+    assert build_swarf_strip_for_face(half_cyl, empty_neighbors.view_of(), clean_tris.view_of(), 0.012, 0.5) is .None
 }
 
 test "residual_surface builds continuous 5-axis lofted top_rows patch and rejects colliding overhang" {
