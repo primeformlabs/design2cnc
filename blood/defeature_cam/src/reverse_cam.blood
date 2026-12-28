@@ -4095,8 +4095,7 @@ pub fn synthesize_reverse_cam(
                 if target_od_bins[gi_b] < env_od_bins[gi_b] - 1.5 {
                     let g_start_b = gi_b
                     let d_ref = target_od_bins[gi_b]
-                    let d_sum = target_od_bins[gi_b]
-                    let d_cnt: f64 = 1.0
+                    let d_max = target_od_bins[gi_b]
                     let sh_max = env_od_bins[gi_b]
                     gi_b += 1
                     while gi_b < N_STOCK_BINS {
@@ -4105,8 +4104,7 @@ pub fn synthesize_reverse_cam(
                         if zn_lo < safe_g_min_z || zn_w > max_auto_groove_w { break }
                         if target_od_bins[gi_b] >= env_od_bins[gi_b] - 1.5 { break }
                         if (target_od_bins[gi_b] - d_ref).abs() > 3.5 { break }
-                        d_sum += target_od_bins[gi_b]
-                        d_cnt += 1.0
+                        if target_od_bins[gi_b] > d_max { d_max = target_od_bins[gi_b] }
                         if env_od_bins[gi_b] > sh_max { sh_max = env_od_bins[gi_b] }
                         gi_b += 1
                     }
@@ -4115,7 +4113,7 @@ pub fn synthesize_reverse_cam(
                     let z_s_c = clamp_f(z_s_raw, safe_g_min_z + 3.0, -2.0)
                     let z_e_c = clamp_f(z_e_raw, safe_g_min_z, z_s_c)
                     let w_c = z_s_c - z_e_c
-                    let plat_d = clamp_f(round_01(d_sum / d_cnt), 4.0, part_dia - 2.0)
+                    let plat_d = clamp_f(round_01(d_max), 4.0, part_dia - 2.0)
                     let recess_d = sh_max - plat_d
                     // Emit true wide recesses (`recess_d >= 5.5mm`) OR crisp narrow relief grooves (`w_c <= 6.0mm, recess_d >= 3.5mm`).
                     let eff_w_c = if w_c < 3.0 && recess_d >= 3.5 {
@@ -7891,7 +7889,13 @@ pub fn synthesize_reverse_cam(
                 )
             } else {
                 let z_h_min = std.f64.max(jaw_face_z + jaw_margin + 12.0, -(part_len - 2.0))
-                let z_h_raw = 0.5 * (h.z_start_mach + h.z_end_mach)
+                // For radial/near-radial live-tool holes, use the hole's true spindle-axis Z
+                // (`entry_mach.z`) instead of `z_start/z_end`, which may store the radial depth span.
+                let z_h_raw = if h.tilt_deg >= 75.0 && h.entry_mach.z.is_finite() {
+                    h.entry_mach.z
+                } else {
+                    0.5 * (h.z_start_mach + h.z_end_mach)
+                }
                 // Never teleport a radial/tilted hole's true Z center along the spindle axis to
                 // clear jaws or the front face — skip if its actual position is outside the safe band.
                 if z_h_raw < z_h_min - 0.5 || z_h_raw > -3.5 {
