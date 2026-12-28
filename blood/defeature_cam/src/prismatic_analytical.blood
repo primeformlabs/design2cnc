@@ -1315,6 +1315,25 @@ priv fn pa_stage_outer_tiers(
             }
         }
         // Reuse watertight Op 1 mesh built once above (0.008mm / 0.06rad sagitta).
+        // Collect horizontal cylinder equator Z levels so curved rounded ends never
+        // get clipped inside a band whose 3 default slices miss the equator (`±0.05mm`!).
+        let cyl_eq_zs: Vec<f64> = []
+        for fi_eq in 0..nf {
+            let .Some(fr_eq) = snap.get_face(fi_eq) else { continue }
+            let sid_eq = fr_eq.surf_id.to_u64()
+            if sid_eq >= snap.surfaces.len() { continue }
+            if snap.surfaces[sid_eq] is .Cylinder { frame: cf_eq, .. } {
+                let ax_eq = pa_world_to_frame_vec(stock_to_op1, cf_eq.z_dir)
+                if (ax_eq.z).abs() > 0.05 { continue }
+                let ze = pa_world_to_frame_pt(stock_to_op1, cf_eq.origin).z
+                if ze <= op1_z_bot + 0.05 || ze >= op1_z_top - 0.05 { continue }
+                let dup_eq = false
+                for ez in cyl_eq_zs {
+                    if (ez - ze).abs() <= 0.05 { dup_eq = true; break }
+                }
+                if !dup_eq { cyl_eq_zs.push(ze) }
+            }
+        }
         // Cap to at most 24 bands for crisp runtime.
         let band_polys: Vec<Vec<Vec<d2cnc_brep_core.geom.Pt2>>> = []
         let band_zt: Vec<f64> = []
@@ -1333,16 +1352,23 @@ priv fn pa_stage_outer_tiers(
             let p_hi_chk = p_hi.clone()
             let p_mid_chk = p_mid.clone()
             let p_lo_chk = p_lo.clone()
+            let extra_eq_polys: Vec<Vec<Vec<d2cnc_brep_core.geom.Pt2>>> = []
+            for ze in cyl_eq_zs {
+                if ze > zb + eps && ze < zt - eps && (ze - 0.5 * (zt + zb)).abs() > 0.05 {
+                    let pe = pa_slice_tris_outer_polys_at_z(op1_tris, ze)
+                    if !pe.is_empty() { extra_eq_polys.push(pe) }
+                }
+            }
             // Avoid redundant `boolean_2d` micro-slivers & chord drops on concentric tapers/chamfers
             // when one slice strictly contains all others (both vertex-cover AND area check!).
             let a_hi = d2cnc_defeature_cam.cam_common.poly_area_sum(p_hi.view_of())
             let a_mid = d2cnc_defeature_cam.cam_common.poly_area_sum(p_mid.view_of())
             let a_lo = d2cnc_defeature_cam.cam_common.poly_area_sum(p_lo.view_of())
-            let lo_wins = p_lo.len() == 1 && !p_lo.is_empty()
+            let lo_wins = extra_eq_polys.is_empty() && p_lo.len() == 1 && !p_lo.is_empty()
                 && a_lo + 0.05 >= a_hi && a_lo + 0.05 >= a_mid
                 && pa_polys_cover_all_pts(p_lo.view_of(), p_hi_chk.view_of(), 0.05)
                 && pa_polys_cover_all_pts(p_lo.view_of(), p_mid_chk.view_of(), 0.05)
-            let hi_wins = !lo_wins && p_hi.len() == 1 && !p_hi.is_empty()
+            let hi_wins = extra_eq_polys.is_empty() && !lo_wins && p_hi.len() == 1 && !p_hi.is_empty()
                 && a_hi + 0.05 >= a_lo && a_hi + 0.05 >= a_mid
                 && pa_polys_cover_all_pts(p_hi.view_of(), p_lo_chk.view_of(), 0.05)
                 && pa_polys_cover_all_pts(p_hi.view_of(), p_mid_chk.view_of(), 0.05)
@@ -1356,11 +1382,18 @@ priv fn pa_stage_outer_tiers(
                 } else {
                     pa_union_outer_polys(move p_hi, move p_mid)
                 }
-                if pa_poly_lists_match(u1.view_of(), p_lo.view_of()) {
+                let u2 = if pa_poly_lists_match(u1.view_of(), p_lo.view_of()) {
                     if a_lo > d2cnc_defeature_cam.cam_common.poly_area_sum(u1.view_of()) { p_lo } else { u1 }
                 } else {
                     pa_union_outer_polys(move u1, move p_lo)
                 }
+                for eq_i in 0..extra_eq_polys.len() {
+                    let pe_chk = extra_eq_polys[eq_i].clone()
+                    if !pa_polys_cover_all_pts(u2.view_of(), pe_chk.view_of(), 0.01) {
+                        u2 = pa_union_outer_polys(move u2, move pe_chk)
+                    }
+                }
+                u2
             }
             if u_all.is_empty() { continue }
             // Hard safety check: if `boolean_2d(.Union)` dropped any slice vertex (e.g., chamfer/taper
@@ -2055,6 +2088,10 @@ priv fn pa_stage_cyl_holes(
                     w_hi = wa_hi
                     z_top_c = za_top
                     z_bot_c = za_bot
+                } else {
+                    // Law 2 hard safety: BOTH entry shafts are blocked by solid material;
+                    // never plunge a side hole straight through an obstructing wall!
+                    continue
                 }
             }
         }
