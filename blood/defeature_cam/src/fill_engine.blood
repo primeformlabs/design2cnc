@@ -5594,6 +5594,7 @@ priv fn extract_internal_axial_gear(
     // 1. Collect sampled `(theta_deg, r)` points from all non-Z-cap faces in the tooth annulus.
     let ann_pts: Vec<(f64, f64)> = []
     let all_pts: Vec<(f64, f64)> = []
+    let ann_segs: Vec<Vec<(f64, f64)>> = []
     let seen_edges: Vec<u32> = []
     let wall_cnt: u64 = 0u64
     let z_wall_cnt: u64 = 0u64
@@ -5655,6 +5656,8 @@ priv fn extract_internal_axial_gear(
                     .Circle { .. } => 16u64,
                     _ => 24u64,
                 }
+                let seg_pts: Vec<(f64, f64)> = []
+                let seg_on_plane = true
                 for s_i in 0..=n_s {
                     let t = er.t_min + (er.t_max - er.t_min) * (s_i.to_f64() / n_s.to_f64())
                     if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p3) {
@@ -5664,9 +5667,19 @@ priv fn extract_internal_axial_gear(
                             all_pts.push((th_deg, rr))
                             if (zz - z_plane).abs() <= 0.45 {
                                 ann_pts.push((th_deg, rr))
+                                seg_pts.push((th_deg, rr))
+                            } else {
+                                seg_on_plane = false
                             }
+                        } else {
+                            seg_on_plane = false
                         }
+                    } else {
+                        seg_on_plane = false
                     }
+                }
+                if seg_on_plane && seg_pts.len() >= 2u64 {
+                    ann_segs.push(seg_pts)
                 }
             }
         }
@@ -5732,9 +5745,9 @@ priv fn extract_internal_axial_gear(
     }
     // Wrap-around merge of last cluster into first cluster if within `clust_tol`.
     if clust_sums.len() >= 2u64 {
-        let first_a = clust_sums[0u64] / clust_cnts[0u64].to_f64()
+        let first_start = sorted_a[0u64]
         let last_end = clust_last[clust_last.len() - 1u64]
-        if (360.0 - last_end + first_a) <= clust_tol {
+        if (360.0 - last_end + first_start) <= clust_tol {
             let li = clust_sums.len() - 1u64
             clust_sums[0u64] += clust_sums[li] - 360.0 * clust_cnts[li].to_f64()
             clust_cnts[0u64] += clust_cnts[li]
@@ -5744,7 +5757,7 @@ priv fn extract_internal_axial_gear(
         }
     }
     let n_teeth = clust_sums.len()
-    if n_teeth < 12u64 || n_teeth > 240u64 {
+    if n_teeth < 8u64 || n_teeth > 240u64 {
         return (false, 0u32, 0.0, 0.0, 0.0, 0.0, [])
     }
     let centers: Vec<f64> = []
@@ -5769,8 +5782,10 @@ priv fn extract_internal_axial_gear(
         return (false, 0u32, 0.0, 0.0, 0.0, 0.0, [])
     }
 
-    // 3. Build single-gullet 2D `(x_rad, y_tan)` contour centered symmetrically on tooth pitch `exp_pitch`.
-    // Use pitch-modulo mean across all `N` teeth (eliminates single-tooth uneven root-arc sampling bias!).
+    // 3. Build single-gullet 2D `(x_rad, y_tan)` contour centered on tooth pitch `exp_pitch`.
+    // Prefer exact connected `z_plane` B-Rep edge chain around tooth #0 (`c0_ang`) so
+    // parallel, undercut, or asymmetric slot walls NEVER zig-zag under `y_tan` sorting;
+    // fall back to pitch-modulo `y_tan` point-cloud sorting if no complete chain exists.
     let c0_ang = sorted_c[0u64]
     let d_sum = 0.0
     for ci in sorted_c {
@@ -5778,6 +5793,165 @@ priv fn extract_internal_axial_gear(
         d_sum += off
     }
     let ref_ang = std.f64.rem_euclid(c0_ang + d_sum / n_teeth.to_f64(), 360.0)
+    let r_mid = 0.5 * (r_tip + r_root)
+    let pitch_mm = std.f64.TAU * r_mid / n_teeth.to_f64()
+    let used_chain = false
+    let dedup: Vec<(f64, f64)> = []
+
+    if !ann_segs.is_empty() {
+        let local_segs: Vec<Vec<(f64, f64)>> = []
+        let local_used: Vec<bool> = []
+        let seed_idx: i64 = -1
+        let seed_r = -1.0
+        let seed_abs_y = std.f64.INFINITY
+        for sg_i in 0..ann_segs.len() {
+            let sp = ann_segs[sg_i]
+            if sp.len() < 2u64 { continue }
+            let ok_seg = true
+            let xy_seg: Vec<(f64, f64)> = []
+            for p in sp {
+                let dth = p.0 - c0_ang
+                while dth > 180.0 { dth -= 360.0 }
+                while dth < -180.0 { dth += 360.0 }
+                if dth.abs() > 0.65 * exp_pitch {
+                    ok_seg = false
+                    break
+                }
+                let rad = dth * (std.f64.PI / 180.0)
+                xy_seg.push((p.1 * rad.cos(), p.1 * rad.sin()))
+            }
+            if !ok_seg || xy_seg.len() < 2u64 { continue }
+            // Skip pure inner-bore tip arcs (`r ≈ r_tip` everywhere) so chaining never walks
+            // tangentially along the bore rim into adjacent teeth.
+            let seg_r_max = 0.0
+            for q in xy_seg {
+                let qr = std.f64.hypot(q.0, q.1)
+                if qr > seg_r_max { seg_r_max = qr }
+            }
+            if seg_r_max <= r_tip + 0.03 { continue }
+            let mp = xy_seg[xy_seg.len() / 2u64]
+            let mr = std.f64.hypot(mp.0, mp.1)
+            let my = mp.1.abs()
+            let li = local_segs.len()
+            local_segs.push(xy_seg)
+            local_used.push(false)
+            if mr > seed_r + 0.05 || ((mr - seed_r).abs() <= 0.05 && my < seed_abs_y) {
+                seed_idx = li.to_i64()
+                seed_r = mr
+                seed_abs_y = my
+            }
+        }
+        if seed_idx >= 0 {
+            let si0 = seed_idx.to_u64()
+            local_used[si0] = true
+            let chain: Vec<(f64, f64)> = []
+            for p in local_segs[si0] { chain.push(p) }
+            let join_tol = 0.08
+            // Extend forward from chain[last].
+            let grew = true
+            while grew {
+                grew = false
+                let tail = chain[chain.len() - 1u64]
+                let best_k: i64 = -1
+                let best_rev = false
+                let best_d = join_tol
+                for k in 0..local_segs.len() {
+                    if local_used[k] { continue }
+                    let s2 = local_segs[k]
+                    let d0 = std.f64.hypot(s2[0u64].0 - tail.0, s2[0u64].1 - tail.1)
+                    if d0 < best_d {
+                        best_d = d0; best_k = k.to_i64(); best_rev = false
+                    }
+                    let d1 = std.f64.hypot(s2[s2.len() - 1u64].0 - tail.0, s2[s2.len() - 1u64].1 - tail.1)
+                    if d1 < best_d {
+                        best_d = d1; best_k = k.to_i64(); best_rev = true
+                    }
+                }
+                if best_k >= 0 {
+                    let bk = best_k.to_u64()
+                    local_used[bk] = true
+                    let s2 = local_segs[bk]
+                    if !best_rev {
+                        for j in 1..s2.len() { chain.push(s2[j]) }
+                    } else {
+                        let j = s2.len() - 1u64
+                        while j > 0u64 {
+                            j -= 1u64
+                            chain.push(s2[j])
+                        }
+                    }
+                    grew = true
+                }
+            }
+            // Extend backward from chain[0].
+            grew = true
+            while grew {
+                grew = false
+                let head = chain[0u64]
+                let best_k: i64 = -1
+                let best_rev = false
+                let best_d = join_tol
+                for k in 0..local_segs.len() {
+                    if local_used[k] { continue }
+                    let s2 = local_segs[k]
+                    let d1 = std.f64.hypot(s2[s2.len() - 1u64].0 - head.0, s2[s2.len() - 1u64].1 - head.1)
+                    if d1 < best_d {
+                        best_d = d1; best_k = k.to_i64(); best_rev = false
+                    }
+                    let d0 = std.f64.hypot(s2[0u64].0 - head.0, s2[0u64].1 - head.1)
+                    if d0 < best_d {
+                        best_d = d0; best_k = k.to_i64(); best_rev = true
+                    }
+                }
+                if best_k >= 0 {
+                    let bk = best_k.to_u64()
+                    local_used[bk] = true
+                    let s2 = local_segs[bk]
+                    let prep: Vec<(f64, f64)> = []
+                    if !best_rev {
+                        for j in 0..(s2.len() - 1u64) { prep.push(s2[j]) }
+                    } else {
+                        let j = s2.len()
+                        while j > 1u64 {
+                            j -= 1u64
+                            prep.push(s2[j])
+                        }
+                    }
+                    for p in chain { prep.push(p) }
+                    chain = prep
+                    grew = true
+                }
+            }
+            if chain.len() >= 3u64 {
+                let r_max_ch = 0.0
+                for p in chain {
+                    let rr = std.f64.hypot(p.0, p.1)
+                    if rr > r_max_ch { r_max_ch = rr }
+                }
+                let r_h = std.f64.hypot(chain[0u64].0, chain[0u64].1)
+                let r_t = std.f64.hypot(chain[chain.len() - 1u64].0, chain[chain.len() - 1u64].1)
+                if r_max_ch >= r_root - 0.15 * tooth_h
+                    && r_h <= r_tip + 0.25 * tooth_h
+                    && r_t <= r_tip + 0.25 * tooth_h
+                {
+                    if chain[0u64].1 > chain[chain.len() - 1u64].1 {
+                        let rev_c: Vec<(f64, f64)> = []
+                        let ri = chain.len()
+                        while ri > 0u64 {
+                            ri -= 1u64
+                            rev_c.push(chain[ri])
+                        }
+                        chain = rev_c
+                    }
+                    dedup = chain
+                    ref_ang = c0_ang
+                    used_chain = true
+                }
+            }
+        }
+    }
+
+    if !used_chain {
     let half_p = 0.55 * exp_pitch
     let raw_g: Vec<(f64, f64)> = []
     for p in pts {
@@ -5802,10 +5976,7 @@ priv fn extract_internal_axial_gear(
         }
         raw_g[j] = k
     }
-    let r_mid = 0.5 * (r_tip + r_root)
-    let pitch_mm = std.f64.TAU * r_mid / n_teeth.to_f64()
     let eps_y = std.f64.min(0.02, std.f64.max(0.003, 0.015 * pitch_mm))
-    let dedup: Vec<(f64, f64)> = []
     let d_sum_x: Vec<f64> = []
     let d_sum_y: Vec<f64> = []
     let d_cnt: Vec<u64> = []
@@ -5920,6 +6091,7 @@ priv fn extract_internal_axial_gear(
             dedup = mir
         }
     }
+    } // end if !used_chain
 
     // Simplify nearly-collinear flank/root runs (perp error <= 0.004mm, chord <= 1.2mm) to avoid
     // excessive segment counts downstream while keeping exact tooth geometry.
@@ -10869,7 +11041,6 @@ priv fn fe_phase_d_stock_closure(
                 && !steps[si].geom.is_axial_prismatic_od
                 && steps[si].repeat_count >= 6u32
                 && steps[si].required_operation_hint != "helical_5axis_channel"
-                && steps[si].geom.helix_angle_deg.abs() <= 5.0
                 && (r_out_c - r_in_c) >= min_tooth_depth_int
                 && (z1 - z0) >= 2.0
                 && r_out_c < r_local_od - 1.5
@@ -10879,7 +11050,7 @@ priv fn fe_phase_d_stock_closure(
                 let (ok_ig, n_t, d_root, d_tip, slot_w, ref_a, ig_xy) = extract_internal_axial_gear(
                     init_snap, frame, r_in_c, r_out_c, z0, z1, z_plane_int,
                 )
-                if ok_ig && n_t >= 12u32 && (steps[si].repeat_count % n_t == 0u32) {
+                if ok_ig && n_t >= 8u32 && (steps[si].repeat_count % n_t == 0u32) {
                     steps[si].geom.is_internal_axial_gear = true
                     steps[si].geom.internal_gear_tooth_count = n_t
                     steps[si].geom.internal_gear_root_dia_mm = d_root
