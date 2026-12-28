@@ -2277,48 +2277,93 @@ priv fn try_tessellate_nurbs_ruled_ribbon(
     let .NurbsSurf { u_deg, v_deg, nu, nv, .. } = surf else {
         return .None
     }
-    let is_ruled = (u_deg == 1u32 && nu == 2u32) || (v_deg == 1u32 && nv == 2u32)
-    if !is_ruled || face.loop_count != 1u32 {
+    if face.loop_count != 1u32 {
         return .None
     }
+    let is_ruled = (u_deg == 1u32 && nu == 2u32) || (v_deg == 1u32 && nv == 2u32)
     let lp = snap.loops[face.loop_start.to_u64()]
-    if lp.use_count != 4u32 {
+    let uc = lp.use_count.to_u64()
+    if uc < 4 {
         return .None
     }
     let u0 = lp.use_start.to_u64()
-    let eus: [d2cnc_brep_core.topo.EdgeUseEntry; 4] = [
-        snap.edge_uses[u0],
-        snap.edge_uses[u0 + 1],
-        snap.edge_uses[u0 + 2],
-        snap.edge_uses[u0 + 3],
-    ]
     // Reject seam-band loops (handled by `try_tessellate_nurbs_seam_band`).
-    if eus[0].edge_id == eus[2].edge_id || eus[1].edge_id == eus[3].edge_id {
+    for i in 0..uc {
+        let ei = snap.edge_uses[u0 + i].edge_id
+        for j in (i + 1)..uc {
+            if ei == snap.edge_uses[u0 + j].edge_id {
+                return .None
+            }
+        }
+    }
+    // Find exactly two non-adjacent 2-vertex straight ruling edges separating two multi-sample rails.
+    let ruling_idxs: Vec<u64> = []
+    for i in 0..uc {
+        let eu = snap.edge_uses[u0 + i]
+        let er_opt = snap.get_edge(eu.edge_id.to_u64())
+        if er_opt is .Some(er) && er.degenerated {
+            continue
+        }
+        let n_p = edge_polylines[eu.edge_id.to_u64()].vertex_indices.len()
+        if n_p == 2 {
+            ruling_idxs.push(i)
+        }
+    }
+    if ruling_idxs.len() != 2 {
         return .None
     }
-    let n0 = edge_polylines[eus[0].edge_id.to_u64()].vertex_indices.len()
-    let n1 = edge_polylines[eus[1].edge_id.to_u64()].vertex_indices.len()
-    let n2 = edge_polylines[eus[2].edge_id.to_u64()].vertex_indices.len()
-    let n3 = edge_polylines[eus[3].edge_id.to_u64()].vertex_indices.len()
-
-    // Identify which opposite pair are the multi-sample curved rails vs the 2-vertex ruling sides.
-    let pair02_is_ruling = n0 == 2 && n2 == 2 && n1 >= 4 && n3 >= 4
-    let pair13_is_ruling = n1 == 2 && n3 == 2 && n0 >= 4 && n2 >= 4
-    if pair02_is_ruling == pair13_is_ruling {
+    let r0 = ruling_idxs[0]
+    let r1 = ruling_idxs[1]
+    let len_a = r1 - r0 - 1
+    let len_b = uc - (r1 - r0) - 1
+    if len_a < 1 || len_b < 1 {
         return .None
     }
-    let (eu_a, eu_b) = if pair02_is_ruling { (eus[1], eus[3]) } else { (eus[0], eus[2]) }
     let a_raw: Vec<u32> = []
-    append_oriented_edge_vids(eu_a, edge_polylines[eu_a.edge_id.to_u64()], mut a_raw)
+    for off in 1..=len_a {
+        let eu = snap.edge_uses[u0 + ((r0 + off) % uc)]
+        let er_opt = snap.get_edge(eu.edge_id.to_u64())
+        if er_opt is .Some(er) && er.degenerated { continue }
+        append_oriented_edge_vids(eu, edge_polylines[eu.edge_id.to_u64()], mut a_raw)
+    }
     let b_raw: Vec<u32> = []
-    append_oriented_edge_vids(eu_b, edge_polylines[eu_b.edge_id.to_u64()], mut b_raw)
+    for off in 1..=len_b {
+        let eu = snap.edge_uses[u0 + ((r1 + off) % uc)]
+        let er_opt = snap.get_edge(eu.edge_id.to_u64())
+        if er_opt is .Some(er) && er.degenerated { continue }
+        append_oriented_edge_vids(eu, edge_polylines[eu.edge_id.to_u64()], mut b_raw)
+    }
     if a_raw.len() < 4 || b_raw.len() < 4 {
         return .None
     }
-    // Reverse rail B so both rails traverse in the same direction (from ruling side 0 -> side 2).
+    // Reverse rail B so both rails traverse in the same direction (from ruling r0 -> ruling r1).
     let b_vids: Vec<u32> = Vec.with_capacity(b_raw.len())
     for k in 0..b_raw.len() {
         b_vids.push(b_raw[b_raw.len() - 1 - k])
+    }
+    // For higher-degree NurbsSurf (e.g. deg 3x3 helical gear flanks/chamfers), only stitch as a
+    // ruled ribbon when it is genuinely long & parallel (no domes/curved impeller blades).
+    if !is_ruled {
+        if a_raw.len() < 8 || b_raw.len() < 8 {
+            return .None
+        }
+        let d0 = positions[a_raw[0].to_u64()].distance(positions[b_vids[0].to_u64()])
+        let d1 = positions[a_raw[a_raw.len() - 1].to_u64()].distance(positions[b_vids[b_vids.len() - 1].to_u64()])
+        let r_max = std.f64.max(d0, d1)
+        if r_max <= 1e-6 {
+            return .None
+        }
+        let arc_a = 0.0
+        for k in 1..a_raw.len() {
+            arc_a += positions[a_raw[k - 1].to_u64()].distance(positions[a_raw[k].to_u64()])
+        }
+        if arc_a < 4.0 * r_max {
+            return .None
+        }
+        let d_mid = positions[a_raw[a_raw.len() / 2].to_u64()].distance(positions[b_vids[b_vids.len() / 2].to_u64()])
+        if d_mid > 2.0 * r_max {
+            return .None
+        }
     }
     let a_ts = chain_arc_params_unit(a_raw.view_of(), positions)
     let b_ts = chain_arc_params_unit(b_vids.view_of(), positions)
