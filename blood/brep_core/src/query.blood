@@ -474,6 +474,116 @@ priv fn loop_boundary_and_crossings(
     (false, crossings)
 }
 
+/// Exact analytic boundary distance & horizontal `+u` ray crossings for a planar loop
+/// composed solely of `Line2` and `Circle2` pcurves (zero polygonization / zero sagitta error!).
+priv fn try_exact_planar_loop_crossings(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    lp: d2cnc_brep_core.topo.LoopEntry,
+    p: d2cnc_brep_core.geom.Pt2,
+    tol: f64,
+) -> Option<(bool, u64)> {
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc == 0 { return .None }
+
+    // Fast exact closed-form for single closed full-circle loop (e.g. drill hole / cylindrical bore cap).
+    if uc == 1 {
+        let eu = snap.edge_uses[u0]
+        if !eu.has_pcurve || eu.pcurve_id.to_u64() >= snap.curves2.len() { return .None }
+        if snap.get_edge(eu.edge_id.to_u64()) is .Some(edge) {
+            if edge.closed {
+                if snap.curves2[eu.pcurve_id.to_u64()] is .Circle2 { center, radius, .. } {
+                    let d = p.distance(center)
+                    if (d - radius).abs() <= tol {
+                        return .Some((true, 0u64))
+                    }
+                    return .Some((false, if d < radius { 1u64 } else { 0u64 }))
+                }
+            }
+        }
+    }
+
+    let crossings: u64 = 0u64
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { return .None }
+        if edge.degenerated { continue }
+        if !eu.has_pcurve || eu.pcurve_id.to_u64() >= snap.curves2.len() { return .None }
+        let c2 = snap.curves2[eu.pcurve_id.to_u64()]
+        match c2 {
+            .Line2 { .. } => {
+                let .Ok(a) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_min) else { return .None }
+                let .Ok(b) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_max) else { return .None }
+                if point_to_seg_dist_2d(p, a, b) <= tol {
+                    return .Some((true, 0u64))
+                }
+                if a.y <= p.y && p.y < b.y {
+                    if d2cnc_brep_core.robust_pred.orient2d(a, b, p) > 0.0 { crossings += 1u64 }
+                } else if b.y <= p.y && p.y < a.y {
+                    if d2cnc_brep_core.robust_pred.orient2d(b, a, p) > 0.0 { crossings += 1u64 }
+                }
+            }
+            .Circle2 { center, x_axis, radius, ccw } => {
+                let t_lo = std.f64.min(eu.p_t_min, eu.p_t_max)
+                let t_hi = std.f64.max(eu.p_t_min, eu.p_t_max)
+                if t_hi - t_lo <= 1e-12 { continue }
+                let .Ok(p_lo) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_lo) else { return .None }
+                let .Ok(p_hi) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_hi) else { return .None }
+                // Exact distance from `p` to circular arc.
+                let x_ang = std.f64.atan2(x_axis.y, x_axis.x)
+                let sgn = if ccw { 1.0 } else { -1.0 }
+                let raw_ang = std.f64.atan2(p.y - center.y, p.x - center.x)
+                let t_p = wrap_into_range((raw_ang - x_ang) * sgn, t_lo)
+                let d_arc = if t_p >= t_lo - 1e-12 && t_p <= t_hi + 1e-12 {
+                    (p.distance(center) - radius).abs()
+                } else {
+                    std.f64.min(p.distance(p_lo), p.distance(p_hi))
+                }
+                if d_arc <= tol {
+                    return .Some((true, 0u64))
+                }
+                // Split arc at Y-extrema (world angles +PI/2 and -PI/2) into Y-monotone sub-arcs.
+                let ts: Vec<f64> = [t_lo]
+                let crit_w: [f64; 2] = [0.5 * std.f64.PI, -0.5 * std.f64.PI]
+                for ci in 0..2u64 {
+                    let t_c = wrap_into_range((crit_w[ci] - x_ang) * sgn, t_lo)
+                    for m in 0..2u64 {
+                        let tc = t_c + m.to_f64() * std.f64.TAU
+                        if tc > t_lo + 1e-12 && tc < t_hi - 1e-12 {
+                            ts.push(tc)
+                        }
+                    }
+                }
+                ts.push(t_hi)
+                for i in 1..ts.len() {
+                    let key = ts[i]
+                    let j = i
+                    while j > 0 && ts[j - 1] > key { ts[j] = ts[j - 1]; j -= 1 }
+                    ts[j] = key
+                }
+                for si in 0..(ts.len() - 1) {
+                    let ta = ts[si]; let tb = ts[si + 1]
+                    if tb - ta <= 1e-12 { continue }
+                    let .Ok(pa) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, ta) else { return .None }
+                    let .Ok(pb) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, tb) else { return .None }
+                    let straddles = (pa.y <= p.y && p.y < pb.y) || (pb.y <= p.y && p.y < pa.y)
+                    if !straddles { continue }
+                    let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, 0.5 * (ta + tb)) else { return .None }
+                    let dy = p.y - center.y
+                    let dx_sq = std.f64.max(0.0, radius * radius - dy * dy)
+                    let dx = dx_sq.sqrt()
+                    let x_hit = if pm.x >= center.x { center.x + dx } else { center.x - dx }
+                    if x_hit > p.x {
+                        crossings += 1u64
+                    }
+                }
+            }
+            _ => { return .None }
+        }
+    }
+    .Some((false, crossings))
+}
+
 /// Exact-predicate 2D UV point-in-face classifier supporting periodic surfaces,
 /// seam-less full-revolution bands (2 full-circle loops at `v0..v1`), and interior hole loops.
 pub fn classify_uv_in_face(
@@ -500,6 +610,28 @@ pub fn classify_uv_in_face(
     let lc = face.loop_count.to_u64()
     if lc == 0 || l0 > snap.loops.len() || lc > snap.loops.len() - l0 {
         return .Outside
+    }
+
+    // Fast exact analytic path for non-periodic faces (Plane) with pure Line2/Circle2 pcurves
+    // (eliminates 32-gon sagitta error during SSI trimming & solid classification!).
+    if !u_per && !v_per {
+        let all_exact = true
+        let total_exact_cross: u64 = 0u64
+        for li in l0..(l0 + lc) {
+            match try_exact_planar_loop_crossings(snap, snap.loops[li], uv, eff_tol) {
+                .Some((on_b, c)) => {
+                    if on_b { return .OnBoundary }
+                    total_exact_cross += c
+                }
+                .None => {
+                    all_exact = false
+                    break
+                }
+            }
+        }
+        if all_exact {
+            return if (total_exact_cross & 1) == 1 { .Inside } else { .Outside }
+        }
     }
 
     let loops: Vec<QueryLoopUv> = Vec.with_capacity(lc)

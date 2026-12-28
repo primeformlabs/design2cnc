@@ -1479,6 +1479,7 @@ priv fn point_in_face_3d(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     p: d2cnc_brep_core.geom.Pt3,
     tol_mm: f64,
+    uv_tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<bool, d2cnc_brep_core.error.CadError> {
     let uv = match d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p) {
@@ -1496,7 +1497,6 @@ priv fn point_in_face_3d(
             u
         }
     }
-    let uv_tol = std.f64.max(tol_mm, 1e-6)
     let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uv, uv_tol)
     .Ok(!(cls is .Outside))
 }
@@ -1513,15 +1513,16 @@ priv fn point_in_both_faces(
     curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
     t: f64,
     tol_mm: f64,
+    uv_tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<bool, d2cnc_brep_core.error.CadError> {
     let .Ok(p) = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t) else {
         return .Ok(false)
     }
-    if !point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, mut fuel)? {
+    if !point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)? {
         return .Ok(false)
     }
-    point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, mut fuel)
+    point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, uv_tol, mut fuel)
 }
 
 priv fn bisect_trim_boundary(
@@ -1539,11 +1540,14 @@ priv fn bisect_trim_boundary(
     mut fuel: d2cnc_brep_core.error.CancelToken,
     tol_mm: f64,
 ) -> Result<f64, d2cnc_brep_core.error.CadError> {
+    // Use tight machine-grade UV boundary tolerance during bisection so trimmed arc/line
+    // endpoints land strictly on the exact face boundary without `uv_tol * R` overshoot whiskers.
+    let tight_uv: f64 = 1e-10
     let t_in = t_in_start
     let t_out = t_out_start
     for _ in 0..48u64 {
         let mid = 0.5 * (t_in + t_out)
-        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, mid, tol_mm, mut fuel)? {
+        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, mid, tol_mm, tight_uv, mut fuel)? {
             t_in = mid
         } else {
             t_out = mid
@@ -1580,6 +1584,7 @@ priv fn trim_curve_to_faces(
 ) -> Result<Vec<SsiCurve>, d2cnc_brep_core.error.CadError> {
     let span = sc.t_max - sc.t_min
     if span <= 1e-12 { return .Ok([]) }
+    let coarse_uv = std.f64.max(tol_mm, 1e-6)
     let n_sub: u64 = if sc.closed {
         128u64
     } else {
@@ -1591,7 +1596,7 @@ priv fn trim_curve_to_faces(
     for i in 0..=n_sub {
         fuel.consume(1, "ssi_trim_sample")?
         let t = sc.t_min + (i.to_f64() / n_sub.to_f64()) * span
-        let ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, t, tol_mm, mut fuel)?
+        let ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, t, tol_mm, coarse_uv, mut fuel)?
         if !ok { all_in = false }
         ts.push(t)
         ins.push(ok)
@@ -1628,8 +1633,24 @@ priv fn trim_curve_to_faces(
         i = j + 1
     }
 
+    // Merge closed periodic wrap-around interval across `t_min / t_max` seam.
+    if sc.closed && intervals.len() >= 2 {
+        let last_idx = intervals.len() - 1
+        let (a0, a1) = intervals[0]
+        let (b0, b1) = intervals[last_idx]
+        if (a0 - sc.t_min).abs() <= 1e-9 && (b1 - sc.t_max).abs() <= 1e-9 {
+            let merged: Vec<(f64, f64)> = []
+            for k in 1..last_idx { merged.push(intervals[k]) }
+            merged.push((b0, a1 + span))
+            intervals = merged
+        }
+    }
+
     let out: Vec<SsiCurve> = Vec.with_capacity(intervals.len())
     for (t0, t1) in intervals {
+        let tm = 0.5 * (t0 + t1)
+        let mid_ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, tm, tol_mm, 1e-8, mut fuel)?
+        if !mid_ok { continue }
         let p0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, t0)?
         let p1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, t1)?
         let len_approx = p0.distance(p1)
@@ -1642,7 +1663,7 @@ priv fn trim_curve_to_faces(
             for k in 1..samples.len() { acc += samples[k].distance(samples[k - 1]) }
             acc
         }
-        if chord_len <= std.f64.max(tol_mm * 0.1, 1e-9) { continue }
+        if chord_len <= std.f64.max(tol_mm * 2.0, 1e-4) { continue }
         out.push(SsiCurve {
             curve3: d2cnc_brep_core.curves_surfs.clone_curve3(sc.curve3),
             t_min: t0,

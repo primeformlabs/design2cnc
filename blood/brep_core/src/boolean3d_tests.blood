@@ -1,7 +1,7 @@
 /// Pure unit tests for `d2cnc_brep_core.boolean3d` (`CAP-09` 3D Curved Solid Booleans):
 /// overlapping & diagonal boxes, disjoint boxes, box minus through/blind cylinder (checking
 /// concave principal curvature `k_max == +1/8`), coaxial stepped shaft, concentric hollow tube,
-/// 90° orthogonal cross-drilled shaft, box minus conical countersink, and `union_all`.
+/// 90Â° orthogonal cross-drilled shaft, box minus conical countersink, and `union_all`.
 namespace d2cnc_brep_core.boolean3d_tests
 
 priv fn approx(got: f64, want: f64, tol: f64) -> bool {
@@ -292,4 +292,72 @@ test "boolean3d_union_all_u_channel" {
         return
     }
     assert approx(mp.volume_mm3, 3000.0, 1e-6)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase C1.3 Hardening: Intersecting Parallel Bores, Sliced Horizontal Bore,
+//    and Coaxial Tangent Stepped Boss + Stadium
+// ---------------------------------------------------------------------------
+
+test "boolean3d_intersecting_parallel_bores" {
+    let blk = make_box_at(-50.0, -50.0, 0.0, 100.0, 100.0, 20.0)
+    let big = make_cyl_z(0.0, 0.0, 12.0, 34.5, 10.0)
+    let (s1, _) = run_bool_and_validate(blk, big, .Cut)
+    let small = make_cyl_z(0.0, 31.5, 5.0, 3.1, 17.0)
+    let (s2, mp) = run_bool_and_validate(s1, small, .Cut)
+    assert s2.is_manifold_closed
+    assert mp.volume_mm3 > 100000.0 && mp.volume_mm3 < 200000.0
+}
+
+test "boolean3d_horizontal_bore_sliced_by_slot" {
+    let blk = make_box_at(-20.0, -10.0, -10.0, 40.0, 20.0, 10.0)
+    let fy = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, -12.0, -5.25),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_z().neg(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+    }
+    let .Ok(rc) = d2cnc_brep_core.build.make_cylinder(fy, 2.85, 24.0, std.f64.TAU) else { assert false; return }
+    let cyl = validate_closed_full(move rc)
+    let (s1, _) = run_bool_and_validate(blk, cyl, .Cut)
+    let slot = make_box_at(-25.0, -12.0, -3.5, 50.0, 24.0, 5.0)
+    let (s2, mp) = run_bool_and_validate(s1, slot, .Cut)
+    assert s2.is_manifold_closed
+    assert mp.volume_mm3 > 3000.0 && mp.volume_mm3 < 6000.0
+}
+
+test "boolean3d_coaxial_tangent_boss_and_stadium" {
+    let blk = make_box_at(-7.0, -25.0, -6.5, 14.0, 50.0, 5.5)
+    let f1 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -2.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad1) = d2cnc_brep_core.build.ProfileWire2.rectangle(-19.0, -37.0, 38.0, 74.0) else { assert false; return }
+    let .Ok(boss1) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.new(0.0, -18.0), 5.0) else { assert false; return }
+    let .Ok(rp1) = d2cnc_brep_core.build.make_prism(f1, pad1, [boss1], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 2.5)) else { assert false; return }
+    let cut1 = validate_closed_full(move rp1)
+    let (s1, _) = run_bool_and_validate(blk, cut1, .Cut)
+
+    // Stadium island tangent to boss1 on the lower R=5 semicircle around (0, -18)!
+    let f2 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -4.5),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad2) = d2cnc_brep_core.build.ProfileWire2.rectangle(-19.0, -37.0, 38.0, 74.0) else { assert false; return }
+    let stad_segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = [
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(5.0, -18.0), p1: d2cnc_brep_core.geom.Pt2.new(5.0, 18.0) },
+        .ArcSeg2 { center: d2cnc_brep_core.geom.Pt2.new(0.0, 18.0), radius: 5.0, a0: 0.0, a1: std.f64.PI },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(-5.0, 18.0), p1: d2cnc_brep_core.geom.Pt2.new(-5.0, -18.0) },
+        .ArcSeg2 { center: d2cnc_brep_core.geom.Pt2.new(0.0, -18.0), radius: 5.0, a0: std.f64.PI, a1: std.f64.TAU },
+    ]
+    let stad = d2cnc_brep_core.build.ProfileWire2 { segments: stad_segs, closed: true }
+    let .Ok(rp2) = d2cnc_brep_core.build.make_prism(f2, pad2, [stad], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 5.0)) else { assert false; return }
+    let cut2 = validate_closed_full(move rp2)
+    let (s2, mp) = run_bool_and_validate(s1, cut2, .Cut)
+    assert s2.is_manifold_closed
+    assert mp.volume_mm3 > 1000.0 && mp.volume_mm3 < 4000.0
 }
