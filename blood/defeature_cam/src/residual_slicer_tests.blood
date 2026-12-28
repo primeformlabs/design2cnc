@@ -619,3 +619,52 @@ test "residual_slicer coalesces identical consecutive outer slabs and splits ste
     assert((merged[0].w_top - 0.0).abs() < 1e-6 && (merged[0].w_bot - (-12.7)).abs() < 1e-6)
     assert((merged[1].w_top - (-12.7)).abs() < 1e-6 && (merged[1].w_bot - (-18.0)).abs() < 1e-6)
 }
+
+priv fn mk_test_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> d2cnc_brep_core.section_bool2d.PolyRegion2D {
+    d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: [
+            d2cnc_brep_core.geom.Pt2.new(x0, y0),
+            d2cnc_brep_core.geom.Pt2.new(x1, y0),
+            d2cnc_brep_core.geom.Pt2.new(x1, y1),
+            d2cnc_brep_core.geom.Pt2.new(x0, y1),
+        ],
+        holes: [],
+    }
+}
+
+test "residual_slicer cell cover keep_cw_holes preserves nested solid boss parity" {
+    // Frame ring [±20] \ [±16] (4 wall strips) plus a nested solid boss [±4] inside the cavity.
+    let shadow: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [
+        mk_test_rect(-20.0, -20.0, 20.0, -16.0),
+        mk_test_rect(-20.0, 16.0, 20.0, 20.0),
+        mk_test_rect(-20.0, -16.0, -16.0, 16.0),
+        mk_test_rect(16.0, -16.0, 20.0, 16.0),
+        mk_test_rect(-4.0, -4.0, 4.0, 4.0),
+    ]
+    let cov = d2cnc_defeature_cam.residual_slicer.rs_conservative_cell_cover_ex(shadow.view_of(), 80i64, 0.25, true)
+    // Must contain outer CCW frame, inner CW cavity void, and inner CCW boss loop (3 loops total).
+    assert(cov.len() == 3u64)
+    let clip: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for i in 0..cov.len() { clip.push(cov[i].outer.clone()) }
+    // Even-odd parity at boss center (0, 0) must be Inside (shadowed = solid, NOT inverted hole!).
+    let boss_pt = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    assert(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(boss_pt, clip.clone(), 0.0) is .Inside)
+    // Cavity point (10, 0) outside boss must be Outside (open = cuttable!).
+    let cav_pt = d2cnc_brep_core.geom.Pt2.new(10.0, 0.0)
+    assert(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(cav_pt, clip.clone(), 0.0) is .Outside)
+    // Difference(cavity [±16], cov) must NOT cover the nested solid boss at (0, 0).
+    let subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [mk_test_rect(-16.0, -16.0, 16.0, 16.0).outer]
+    match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+        .Ok(diffs) => {
+            assert(diffs.len() >= 1u64)
+            let free_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+            for d in diffs {
+                free_loops.push(d.outer.clone())
+                for h in d.holes { free_loops.push(h.clone()) }
+            }
+            assert(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(boss_pt, free_loops.clone(), 0.0) is .Outside)
+            assert(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(cav_pt, free_loops, 0.0) is .Inside)
+        }
+        .Err(_) => { assert(false) }
+    }
+}
