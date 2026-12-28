@@ -1550,6 +1550,34 @@ pub fn extract_oblique_planar_ops(
     out
 }
 
+/// Filters oblique ops exceeding gantry travel (`tier > 2`) and returns the required machine tier
+/// (`0` = standard 750x650x560, `1` = 2000x1500x1000, `2` = 3400x2800x1500) so `CNC-5X06` never fires.
+pub fn rs_filter_oblique_for_machine(
+    ops: [ObliquePlanarOp],
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    gantry_tier: u64,
+) -> (Vec<ObliquePlanarOp>, u64) {
+    let cur_tier = gantry_tier
+    let out: Vec<ObliquePlanarOp> = []
+    for op in ops {
+        let tier = rs_check_5x_machine_tier(stock_dx, stock_dy, stock_dz + 25.0, op.axis.tilt_a_deg, op.axis.rotate_c_deg)
+        if tier > 2u64 { continue }
+        if tier > cur_tier { cur_tier = tier }
+        out.push(ObliquePlanarOp {
+            axis: op.axis.clone(),
+            w_top: op.w_top,
+            w_face: op.w_face,
+            boundary: op.boundary.clone(),
+            islands: rs_clone_holes(op.islands.view_of()),
+            dia: op.dia,
+            area: op.area,
+        })
+    }
+    (out, cur_tier)
+}
+
 priv fn rs_emit_oblique_planar_ops(
     mut steps: str,
     mut contours: str,
@@ -3700,11 +3728,12 @@ priv fn rs_emit_hole_corner_finish(
     if depth < 0.08 { return }
     let cusp = rs_hole_max_concave_cusp(outer, rough_dia)
     if cusp <= 0.04 { return }
-    let cands: [f64; 6] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0]
+    let eff_min_f = if depth <= 1.2 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
+    let cands: [f64; 8] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0]
     let f_dia: f64 = 0.0
     for cd in cands {
-        if cd < cfg.min_tool_dia_mm { continue }
-        if cd >= rough_dia - 0.15 { continue }
+        if cd < eff_min_f { continue }
+        if cd >= rough_dia - 0.10 { continue }
         // Strict rigid flute `L/D <= 6.0` and overall reach `<= 12:1`.
         if depth > 6.0 * cd { continue }
         if req_rc > 12.0 * cd { continue }
@@ -3966,12 +3995,18 @@ pub fn synthesize_residual_slicer_from_tris(
     let op1_oblique: Vec<ObliquePlanarOp> = []
     let op2_oblique: Vec<ObliquePlanarOp> = []
     if use_5x && cfg.enable_oblique_planar_faces {
-        op1_oblique = extract_oblique_planar_ops(op1_tris, wp_origin, stock_dx, stock_dy, stock_dz, op1_vise_z, false, cfg)
+        let raw_o1 = extract_oblique_planar_ops(op1_tris, wp_origin, stock_dx, stock_dy, stock_dz, op1_vise_z, false, cfg)
+        let (f_o1, gt1) = rs_filter_oblique_for_machine(raw_o1.view_of(), stock_dx, stock_dy, stock_dz, gantry_tier)
+        op1_oblique = f_o1
+        gantry_tier = gt1
     }
     if cfg.enable_op2_flip {
         let op2_tris = flip_tris_front_to_back(op1_tris, stock_dz)
         if use_5x && cfg.enable_oblique_planar_faces {
-            op2_oblique = extract_oblique_planar_ops(op2_tris.view_of(), wp_origin, stock_dx, stock_dy, stock_dz, -stock_dz + 2.0, true, cfg)
+            let raw_o2 = extract_oblique_planar_ops(op2_tris.view_of(), wp_origin, stock_dx, stock_dy, stock_dz, -stock_dz + 2.0, true, cfg)
+            let (f_o2, gt2) = rs_filter_oblique_for_machine(raw_o2.view_of(), stock_dx, stock_dy, stock_dz, gantry_tier)
+            op2_oblique = f_o2
+            gantry_tier = gt2
         }
         let shallow_min = rs_clamp(-(vise_pad + 2.5), -stock_dz + 2.5, -0.25)
         let deep_min = rs_clamp(-std.f64.max(vise_pad + 2.5, 0.50 * stock_dz), -stock_dz + 2.5, -0.25)
