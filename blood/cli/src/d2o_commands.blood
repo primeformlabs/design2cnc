@@ -479,7 +479,84 @@ priv fn f64_to_f32_bits(val: f64) -> u32 {
     sign_bit | (exp_biased.to_u64().to_u32() << 23u32) | mant.to_u32()
 }
 
+priv fn glb_unit_or(v: d2cnc_brep_core.geom.Vec3, fallback: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    let l = v.norm()
+    if l > 1e-12 {
+        v.scale(1.0 / l)
+    } else {
+        let fl = fallback.norm()
+        if fl > 1e-12 { fallback.scale(1.0 / fl) } else { d2cnc_brep_core.geom.Vec3.unit_z() }
+    }
+}
+
+priv fn glb_align_normal(n: d2cnc_brep_core.geom.Vec3, ref_n: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    let u = glb_unit_or(n, ref_n)
+    if u.dot(ref_n) < 0.0 { u.neg() } else { u }
+}
+
+/// Evaluates the exact analytical outward surface normal for a B-rep face at vertex `p`,
+/// sign-aligned against the face-local outward triangle normal `ref_n`.
+priv fn glb_analytic_surface_normal(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    p: d2cnc_brep_core.geom.Pt3,
+    ref_n: d2cnc_brep_core.geom.Vec3,
+    plane_ref_n: d2cnc_brep_core.geom.Vec3,
+) -> d2cnc_brep_core.geom.Vec3 {
+    match surf {
+        .Plane { frame } => glb_align_normal(frame.z_dir, plane_ref_n)
+        .Cylinder { frame, .. } => {
+            let lp = frame.to_local_point(p)
+            let rr = (lp.x * lp.x + lp.y * lp.y).sqrt()
+            if rr > 1e-12 {
+                let rad = frame.to_world_dir(d2cnc_brep_core.geom.Vec3.new(lp.x / rr, lp.y / rr, 0.0))
+                glb_align_normal(rad, ref_n)
+            } else {
+                glb_unit_or(ref_n, plane_ref_n)
+            }
+        }
+        .Sphere { frame, .. } => {
+            let v = p.sub_pt(frame.origin)
+            glb_align_normal(v, ref_n)
+        }
+        .Cone { frame, semi_angle_rad, .. } => {
+            let lp = frame.to_local_point(p)
+            let rr = (lp.x * lp.x + lp.y * lp.y).sqrt()
+            if rr > 1e-12 {
+                let ca = semi_angle_rad.cos()
+                let sa = semi_angle_rad.sin()
+                let rx = lp.x / rr
+                let ry = lp.y / rr
+                let n_minus = frame.to_world_dir(d2cnc_brep_core.geom.Vec3.new(rx * ca, ry * ca, -sa))
+                let n_plus = frame.to_world_dir(d2cnc_brep_core.geom.Vec3.new(rx * ca, ry * ca, sa))
+                let d_minus = n_minus.dot(ref_n).abs()
+                let d_plus = n_plus.dot(ref_n).abs()
+                let best = if d_minus >= d_plus { n_minus } else { n_plus }
+                glb_align_normal(best, ref_n)
+            } else {
+                glb_unit_or(ref_n, plane_ref_n)
+            }
+        }
+        .Torus { frame, major_r, .. } => {
+            let lp = frame.to_local_point(p)
+            let rr = (lp.x * lp.x + lp.y * lp.y).sqrt()
+            if rr > 1e-12 {
+                let cx = major_r * (lp.x / rr)
+                let cy = major_r * (lp.y / rr)
+                let loc_n = d2cnc_brep_core.geom.Vec3.new(lp.x - cx, lp.y - cy, lp.z)
+                let wn = frame.to_world_dir(loc_n)
+                glb_align_normal(wn, ref_n)
+            } else {
+                glb_unit_or(ref_n, plane_ref_n)
+            }
+        }
+        .NurbsSurf { .. } => glb_unit_or(ref_n, plane_ref_n)
+        _ => glb_unit_or(ref_n, plane_ref_n)
+    }
+}
+
 /// Builds a real D2O Display Mesh GLB v4 binary from STEP source text.
+/// Splits vertices per B-rep face with exact analytical outward normals so flat faces never
+/// bleed lighting across sharp edges, smooths curved arcs/circles, and hides periodic seam lines.
 /// Returns `.Ok((glb_bytes, summary_json))` or `.Err(msg)`.
 pub fn build_display_mesh_glb_v4_from_step(
     step_src: str,
@@ -514,11 +591,11 @@ pub fn build_display_mesh_glb_v4_from_step(
         let eff_defl = if deflection_mm > 0.0 {
             deflection_mm
         } else {
-            std.f64.clamp(diag * 0.0025, 0.02, 0.5)
+            std.f64.clamp(diag * 0.001, 0.005, 0.15)
         }
         let tol = d2cnc_tess_core.mesh.MeshTolerance {
             linear_deflection_mm: eff_defl,
-            angular_deflection_rad: if placed.len() > 30u64 { 0.45 } else { 0.25 },
+            angular_deflection_rad: if placed.len() > 30u64 { 0.20 } else { 0.08 },
             relative: false,
         }
         let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, diag) {
@@ -530,37 +607,206 @@ pub fn build_display_mesh_glb_v4_from_step(
             .Err(_) => continue
         }
         let m = cert.mesh
-        let vcount = m.positions.len()
-        let tcount = m.triangles.len()
+        let orig_vcount = m.positions.len()
+        let orig_tcount = m.triangles.len()
+        if orig_vcount == 0u64 || orig_tcount == 0u64 { continue }
+
+        // Split vertices per B-rep face so normals NEVER bleed across sharp 90° edges.
+        let disp_positions: Vec<d2cnc_brep_core.geom.Pt3> = []
+        let disp_normals: Vec<d2cnc_brep_core.geom.Vec3> = []
+        let disp_tris: Vec<d2cnc_tess_core.mesh.MeshTri> = []
+        let disp_face_ranges: Vec<d2cnc_tess_core.mesh.TriangleRange> = []
+        let orig_to_first_disp: Vec<i64> = Vec.with_capacity(orig_vcount)
+        let seen_face_stamp: Vec<i64> = Vec.with_capacity(orig_vcount)
+        let face_local_vid: Vec<u32> = Vec.with_capacity(orig_vcount)
+        for _ in 0u64..orig_vcount {
+            orig_to_first_disp.push(-1i64)
+            seen_face_stamp.push(-1i64)
+            face_local_vid.push(0u32)
+        }
+
+        if !m.face_triangle_ranges.is_empty() {
+            let snap = body.brep.snap
+            for fri in 0u64..m.face_triangle_ranges.len() {
+                let fr = m.face_triangle_ranges[fri]
+                let f_start = fr.start.to_u64()
+                let f_count = fr.count.to_u64()
+                let disp_start = disp_tris.len().to_u32()
+                if f_count == 0u64 || f_start >= orig_tcount {
+                    disp_face_ranges.push(d2cnc_tess_core.mesh.TriangleRange {
+                        face_id: fr.face_id,
+                        start: disp_start,
+                        count: 0u32,
+                    })
+                    continue
+                }
+                let f_end = if f_start + f_count <= orig_tcount { f_start + f_count } else { orig_tcount }
+                let base_disp_v = disp_positions.len()
+                let local_accum: Vec<d2cnc_brep_core.geom.Vec3> = []
+                let face_n_sum = d2cnc_brep_core.geom.Vec3.zero()
+                let stamp = fri.to_i64()
+
+                for ti in f_start..f_end {
+                    let t = m.triangles[ti]
+                    let oi0 = t.v0.to_u64()
+                    let oi1 = t.v1.to_u64()
+                    let oi2 = t.v2.to_u64()
+                    if oi0 >= orig_vcount || oi1 >= orig_vcount || oi2 >= orig_vcount { continue }
+
+                    let dv0: u32 = if seen_face_stamp[oi0] == stamp {
+                        face_local_vid[oi0]
+                    } else {
+                        let nv = disp_positions.len().to_u32()
+                        disp_positions.push(m.positions[oi0])
+                        local_accum.push(d2cnc_brep_core.geom.Vec3.zero())
+                        seen_face_stamp[oi0] = stamp
+                        face_local_vid[oi0] = nv
+                        if orig_to_first_disp[oi0] < 0i64 { orig_to_first_disp[oi0] = nv.to_i64() }
+                        nv
+                    }
+                    let dv1: u32 = if seen_face_stamp[oi1] == stamp {
+                        face_local_vid[oi1]
+                    } else {
+                        let nv = disp_positions.len().to_u32()
+                        disp_positions.push(m.positions[oi1])
+                        local_accum.push(d2cnc_brep_core.geom.Vec3.zero())
+                        seen_face_stamp[oi1] = stamp
+                        face_local_vid[oi1] = nv
+                        if orig_to_first_disp[oi1] < 0i64 { orig_to_first_disp[oi1] = nv.to_i64() }
+                        nv
+                    }
+                    let dv2: u32 = if seen_face_stamp[oi2] == stamp {
+                        face_local_vid[oi2]
+                    } else {
+                        let nv = disp_positions.len().to_u32()
+                        disp_positions.push(m.positions[oi2])
+                        local_accum.push(d2cnc_brep_core.geom.Vec3.zero())
+                        seen_face_stamp[oi2] = stamp
+                        face_local_vid[oi2] = nv
+                        if orig_to_first_disp[oi2] < 0i64 { orig_to_first_disp[oi2] = nv.to_i64() }
+                        nv
+                    }
+
+                    let p0 = m.positions[oi0]
+                    let p1 = m.positions[oi1]
+                    let p2 = m.positions[oi2]
+                    let gn = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+                    face_n_sum = face_n_sum.add(gn)
+                    let li0 = dv0.to_u64() - base_disp_v
+                    let li1 = dv1.to_u64() - base_disp_v
+                    let li2 = dv2.to_u64() - base_disp_v
+                    local_accum[li0] = local_accum[li0].add(gn)
+                    local_accum[li1] = local_accum[li1].add(gn)
+                    local_accum[li2] = local_accum[li2].add(gn)
+
+                    disp_tris.push(d2cnc_tess_core.mesh.MeshTri { v0: dv0, v1: dv1, v2: dv2 })
+                }
+
+                let local_v_count = disp_positions.len() - base_disp_v
+                let fidx = fr.face_id.idx.to_u64()
+                let surf_sid: i64 = match snap.get_face(fidx) {
+                    .Some(frow) => {
+                        let sid = frow.surf_id.to_u64()
+                        if sid < snap.surfaces.len() { sid.to_i64() } else { -1i64 }
+                    }
+                    .None => -1i64
+                }
+                for lvi in 0u64..local_v_count {
+                    let pt = disp_positions[base_disp_v + lvi]
+                    let rn = local_accum[lvi]
+                    let nn = if surf_sid >= 0i64 {
+                        glb_analytic_surface_normal(snap.surfaces[surf_sid.to_u64()], pt, rn, face_n_sum)
+                    } else {
+                        glb_unit_or(rn, face_n_sum)
+                    }
+                    disp_normals.push(nn)
+                }
+
+                disp_face_ranges.push(d2cnc_tess_core.mesh.TriangleRange {
+                    face_id: fr.face_id,
+                    start: disp_start,
+                    count: (disp_tris.len().to_u32() - disp_start),
+                })
+            }
+        } else {
+            for vi in 0u64..orig_vcount {
+                disp_positions.push(m.positions[vi])
+                disp_normals.push(if vi < m.normals.len() { m.normals[vi] } else { d2cnc_brep_core.geom.Vec3.unit_z() })
+                orig_to_first_disp[vi] = vi.to_i64()
+            }
+            for t in m.triangles { disp_tris.push(t) }
+        }
+
+        let vcount = disp_positions.len()
+        let tcount = disp_tris.len()
         if vcount == 0u64 || tcount == 0u64 { continue }
         total_verts += vcount
         total_tris += tcount
 
         let feat_fields: Vec<str> = []
-        if !m.face_triangle_ranges.is_empty() {
-            let fr_bytes = std.bytes.Bytes.with_capacity(m.face_triangle_ranges.len() * 8u64)
-            for fr in m.face_triangle_ranges {
+        if !disp_face_ranges.is_empty() {
+            let fr_bytes = std.bytes.Bytes.with_capacity(disp_face_ranges.len() * 8u64)
+            for fr in disp_face_ranges {
                 push_u32_le(mut fr_bytes, fr.start)
                 push_u32_le(mut fr_bytes, fr.count)
             }
             let bv = push_view(mut bin, mut views, fr_bytes.view_of(), 0u32, 0u32)
             let acc = accessors.len()
-            accessors.push("{\"bufferView\":$bv,\"componentType\":$GLB_COMP_UINT,\"count\":${m.face_triangle_ranges.len()},\"type\":\"VEC2\"}")
+            accessors.push("{\"bufferView\":$bv,\"componentType\":$GLB_COMP_UINT,\"count\":${disp_face_ranges.len()},\"type\":\"VEC2\"}")
             feat_fields.push("\"faceRanges\":$acc")
+        }
+
+        // Identify periodic seam edges (both edge uses belong to the exact same B-rep face)
+        // so smooth cylinders/cones/spheres do not display artificial seam lines.
+        let ne_snap = body.brep.snap.edge_count()
+        let edge_face_a: Vec<i64> = Vec.with_capacity(ne_snap)
+        let edge_face_b: Vec<i64> = Vec.with_capacity(ne_snap)
+        let edge_use_cnt: Vec<u32> = Vec.with_capacity(ne_snap)
+        for _ in 0u64..ne_snap {
+            edge_face_a.push(-1i64)
+            edge_face_b.push(-1i64)
+            edge_use_cnt.push(0u32)
+        }
+        for eu in body.brep.snap.edge_uses {
+            let ei = eu.edge_id.to_u64()
+            if ei < ne_snap {
+                let fid = eu.face_id.to_i64()
+                if edge_use_cnt[ei] == 0u32 {
+                    edge_face_a[ei] = fid
+                } else if edge_use_cnt[ei] == 1u32 {
+                    edge_face_b[ei] = fid
+                }
+                edge_use_cnt[ei] = edge_use_cnt[ei] + 1u32
+            }
         }
 
         let eo_bytes = std.bytes.Bytes.with_capacity((m.edge_polylines.len() + 1u64) * 4u64)
         let ep_indices: Vec<u32> = []
+        let kept_edges: u64 = 0u64
         push_u32_le(mut eo_bytes, 0u32)
         for ep in m.edge_polylines {
-            for vi in ep.vertex_indices {
-                ep_indices.push(vi)
+            let ei = ep.edge_id.idx.to_u64()
+            if ei < ne_snap && edge_use_cnt[ei] == 2u32 && edge_face_a[ei] >= 0i64 && edge_face_a[ei] == edge_face_b[ei] {
+                continue
             }
-            push_u32_le(mut eo_bytes, ep_indices.len().to_u32())
+            let seg_pts: Vec<u32> = []
+            for vi in ep.vertex_indices {
+                let ovi = vi.to_u64()
+                if ovi < orig_vcount && orig_to_first_disp[ovi] >= 0i64 {
+                    seg_pts.push(orig_to_first_disp[ovi].to_u32())
+                }
+            }
+            if seg_pts.len() >= 2u64 {
+                for dvi in seg_pts {
+                    ep_indices.push(dvi)
+                }
+                push_u32_le(mut eo_bytes, ep_indices.len().to_u32())
+                kept_edges += 1u64
+            }
         }
         let bv_eo = push_view(mut bin, mut views, eo_bytes.view_of(), 0u32, 0u32)
         let acc_eo = accessors.len()
-        accessors.push("{\"bufferView\":$bv_eo,\"componentType\":$GLB_COMP_UINT,\"count\":${m.edge_polylines.len() + 1u64},\"type\":\"SCALAR\"}")
+        accessors.push("{\"bufferView\":$bv_eo,\"componentType\":$GLB_COMP_UINT,\"count\":${kept_edges + 1u64},\"type\":\"SCALAR\"}")
         feat_fields.push("\"edgeOffsets\":$acc_eo")
 
         let small_v = vcount < 65536u64
@@ -578,7 +824,7 @@ pub fn build_display_mesh_glb_v4_from_step(
 
         let low_x = std.f64.INFINITY; let low_y = std.f64.INFINITY; let low_z = std.f64.INFINITY
         let hi_x = std.f64.NEG_INFINITY; let hi_y = std.f64.NEG_INFINITY; let hi_z = std.f64.NEG_INFINITY
-        for p in m.positions {
+        for p in disp_positions {
             if p.x < low_x { low_x = p.x }; if p.x > hi_x { hi_x = p.x }
             if p.y < low_y { low_y = p.y }; if p.y > hi_y { hi_y = p.y }
             if p.z < low_z { low_z = p.z }; if p.z > hi_z { hi_z = p.z }
@@ -593,7 +839,7 @@ pub fn build_display_mesh_glb_v4_from_step(
         let q_min_x: i64 = 32767i64; let q_min_y: i64 = 32767i64; let q_min_z: i64 = 32767i64
         let q_max_x: i64 = -32767i64; let q_max_y: i64 = -32767i64; let q_max_z: i64 = -32767i64
         let q_bytes = std.bytes.Bytes.with_capacity(vcount * 8u64)
-        for p in m.positions {
+        for p in disp_positions {
             let qx = std.f64.round_ties_even((p.x - low_x) / sx).to_i64() - 32767i64
             let qy = std.f64.round_ties_even((p.y - low_y) / sy).to_i64() - 32767i64
             let qz = std.f64.round_ties_even((p.z - low_z) / sz).to_i64() - 32767i64
@@ -610,10 +856,10 @@ pub fn build_display_mesh_glb_v4_from_step(
         }
 
         let n_bytes = std.bytes.Bytes.with_capacity(vcount * 4u64)
-        let has_norms = m.normals.len() == vcount
+        let has_norms = disp_normals.len() == vcount
         for vi in 0u64..vcount {
             if has_norms {
-                let n = m.normals[vi]
+                let n = disp_normals[vi]
                 let nl = n.norm()
                 if nl > 1e-12 {
                     push_i8(mut n_bytes, std.f64.round_ties_even((n.x / nl) * 127.0).to_i64())
@@ -629,7 +875,7 @@ pub fn build_display_mesh_glb_v4_from_step(
         }
 
         let idx_bytes = std.bytes.Bytes.with_capacity(tcount * 3u64 * (if small_v { 2u64 } else { 4u64 }))
-        for t in m.triangles {
+        for t in disp_tris {
             if small_v {
                 push_u16_le(mut idx_bytes, t.v0.to_u16())
                 push_u16_le(mut idx_bytes, t.v1.to_u16())
@@ -726,10 +972,10 @@ pub fn build_binary_stl_from_step(
             .Err(_) => continue
         }
         let diag = bb.diagonal()
-        let eff_defl = if deflection_mm > 0.0 { deflection_mm } else { std.f64.clamp(diag * 0.004, 0.05, 0.8) }
+        let eff_defl = if deflection_mm > 0.0 { deflection_mm } else { std.f64.clamp(diag * 0.0015, 0.01, 0.2) }
         let tol = d2cnc_tess_core.mesh.MeshTolerance {
             linear_deflection_mm: eff_defl,
-            angular_deflection_rad: 0.30,
+            angular_deflection_rad: 0.12,
             relative: false,
         }
         let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, diag) {
