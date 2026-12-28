@@ -1672,6 +1672,21 @@ priv fn synthesize_missed_cyl_bores_dsl(
     (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted, eff_op1_vz, eff_op2_vz)
 }
 
+priv struct MissedConeCluster {
+    origin_cnc: d2cnc_brep_core.geom.Pt3
+    axis_cnc: d2cnc_brep_core.geom.Vec3
+    s_min: f64
+    s_max: f64
+    r_min: f64
+    r_max: f64
+    s_at_rmin: f64
+    s_at_rmax: f64
+    ndr_sum: f64
+    nda_sum: f64
+    ang_bins: [bool; 36]
+    ang_cov: u64
+}
+
 priv fn synthesize_missed_cone_chamfers_dsl(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     frame: d2cnc_brep_core.geom.Frame3,
@@ -1683,13 +1698,16 @@ priv fn synthesize_missed_cone_chamfers_dsl(
     sz: f64,
     my: f64,
     mz: f64,
+    sdx: f64,
+    sdy: f64,
     sdz: f64,
     op1_vz: f64,
     op2_vz: f64,
     has_op2: bool,
     is_round_bar: bool,
     can_create_op2: bool,
-) -> (str, str, str, str, u64) {
+    is_five_axis_vise: bool,
+) -> (str, str, str, str, u64, f64, f64) {
     let nf = snap.faces.len()
     let n_pos = cpos.len()
     let n_tri = mesh.triangles.len()
@@ -1698,6 +1716,11 @@ priv fn synthesize_missed_cone_chamfers_dsl(
     let op1_dsl = ""
     let op2_dsl = ""
     let emitted: u64 = 0u64
+    let eff_op1_vz = op1_vz
+    let eff_op2_vz = op2_vz
+    let hx = 0.5 * sdx
+    let hy = 0.5 * sdy
+    let clusters: Vec<MissedConeCluster> = []
 
     for fr in mesh.face_triangle_ranges {
         let fi = fr.face_id.idx.to_u64()
@@ -1738,18 +1761,70 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         }
         let v_ax = ax_cnc.cross(u_ax)
 
+        // Precompute face axial span along ax_cnc to match split-half cone faces (e.g. 180+180 deg).
         let s0 = fr.start.to_u64()
         let c0 = fr.count.to_u64()
-        let s_min = std.f64.INFINITY
-        let s_max = std.f64.NEG_INFINITY
-        let r_min = std.f64.INFINITY
-        let r_max = std.f64.NEG_INFINITY
-        let s_at_rmin = 0.0
-        let s_at_rmax = 0.0
-        let ndr_sum = 0.0
-        let nda_sum = 0.0
-        let ang_bins: [bool; 36] = [false; 36]
-        let ang_cov: u64 = 0u64
+        let f_s_min = std.f64.INFINITY
+        let f_s_max = std.f64.NEG_INFINITY
+        for k_s in 0..c0 {
+            let ti_s = s0 + k_s
+            if ti_s >= n_tri { continue }
+            let ts = mesh.triangles[ti_s]
+            let ids_s: [u64; 3] = [ts.v0.to_u64(), ts.v1.to_u64(), ts.v2.to_u64()]
+            for vid_s in ids_s {
+                if vid_s >= n_pos { continue }
+                let sv_s = cpos[vid_s].sub_pt(o_cnc).dot(ax_cnc)
+                if sv_s < f_s_min { f_s_min = sv_s }
+                if sv_s > f_s_max { f_s_max = sv_s }
+            }
+        }
+        if !f_s_min.is_finite() { continue }
+
+        // Find or create coaxial & axially overlapping cone cluster.
+        let cidx: u64 = clusters.len()
+        for ci in 0..clusters.len() {
+            if clusters[ci].axis_cnc.dot(ax_cnc).abs() < 0.98 { continue }
+            let rel = o_cnc.sub_pt(clusters[ci].origin_cnc)
+            let d_perp = rel.sub(clusters[ci].axis_cnc.scale(rel.dot(clusters[ci].axis_cnc))).norm()
+            if d_perp > 0.05 { continue }
+            let sign_ax = if clusters[ci].axis_cnc.dot(ax_cnc) >= 0.0 { 1.0 } else { -1.0 }
+            let o_shift = rel.dot(clusters[ci].axis_cnc)
+            let bf_lo = std.f64.min(o_shift + sign_ax * f_s_min, o_shift + sign_ax * f_s_max)
+            let bf_hi = std.f64.max(o_shift + sign_ax * f_s_min, o_shift + sign_ax * f_s_max)
+            if bf_lo <= clusters[ci].s_max + 0.15 && bf_hi >= clusters[ci].s_min - 0.15 {
+                cidx = ci
+                break
+            }
+        }
+        if cidx == clusters.len() {
+            clusters.push(MissedConeCluster {
+                origin_cnc: o_cnc,
+                axis_cnc: ax_cnc,
+                s_min: std.f64.INFINITY,
+                s_max: std.f64.NEG_INFINITY,
+                r_min: std.f64.INFINITY,
+                r_max: std.f64.NEG_INFINITY,
+                s_at_rmin: 0.0,
+                s_at_rmax: 0.0,
+                ndr_sum: 0.0,
+                nda_sum: 0.0,
+                ang_bins: [false; 36],
+                ang_cov: 0u64,
+            })
+        }
+        let cl_orig = clusters[cidx].origin_cnc
+        let cl_ax = clusters[cidx].axis_cnc
+        let cl_u_raw = if cl_ax.x.abs() < 0.9 {
+            d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0).sub(cl_ax.scale(cl_ax.x))
+        } else {
+            d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0).sub(cl_ax.scale(cl_ax.y))
+        }
+        let cl_u = match cl_u_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => u_ax,
+        }
+        let cl_v = cl_ax.cross(cl_u)
+        let _ = v_ax
 
         for k in 0..c0 {
             let ti = s0 + k
@@ -1760,36 +1835,53 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             let p0 = cpos[i0]; let p1 = cpos[i1]; let p2 = cpos[i2]
             let n_tri_v = p1.sub_pt(p0).cross(p2.sub_pt(p0))
             let pc = d2cnc_brep_core.geom.Pt3.new((p0.x + p1.x + p2.x) / 3.0, (p0.y + p1.y + p2.y) / 3.0, (p0.z + p1.z + p2.z) / 3.0)
-            let rel_c = pc.sub_pt(o_cnc)
-            let rad_out = rel_c.sub(ax_cnc.scale(rel_c.dot(ax_cnc)))
-            ndr_sum += n_tri_v.dot(rad_out)
-            nda_sum += n_tri_v.dot(ax_cnc)
+            let rel_c = pc.sub_pt(cl_orig)
+            let rad_out = rel_c.sub(cl_ax.scale(rel_c.dot(cl_ax)))
+            clusters[cidx].ndr_sum += n_tri_v.dot(rad_out)
+            clusters[cidx].nda_sum += n_tri_v.dot(cl_ax)
 
             let pts3: [d2cnc_brep_core.geom.Pt3; 3] = [p0, p1, p2]
             for pv in pts3 {
-                let rel = pv.sub_pt(o_cnc)
-                let sv = rel.dot(ax_cnc)
-                let cu = rel.dot(u_ax)
-                let cv = rel.dot(v_ax)
+                let rel = pv.sub_pt(cl_orig)
+                let sv = rel.dot(cl_ax)
+                let cu = rel.dot(cl_u)
+                let cv = rel.dot(cl_v)
                 let rv = std.f64.hypot(cu, cv)
-                if sv < s_min { s_min = sv }
-                if sv > s_max { s_max = sv }
-                if rv < r_min { r_min = rv; s_at_rmin = sv }
-                if rv > r_max { r_max = rv; s_at_rmax = sv }
+                if sv < clusters[cidx].s_min { clusters[cidx].s_min = sv }
+                if sv > clusters[cidx].s_max { clusters[cidx].s_max = sv }
+                if rv < clusters[cidx].r_min { clusters[cidx].r_min = rv; clusters[cidx].s_at_rmin = sv }
+                if rv > clusters[cidx].r_max { clusters[cidx].r_max = rv; clusters[cidx].s_at_rmax = sv }
                 if rv > 0.2 {
                     let ad = std.f64.rem_euclid(std.f64.atan2(cv, cu) * (180.0 / std.f64.PI), 360.0)
                     let ab = (ad / 10.0).floor().to_u64() % 36u64
-                    if !ang_bins[ab] { ang_bins[ab] = true; ang_cov += 1u64 }
+                    if !clusters[cidx].ang_bins[ab] {
+                        clusters[cidx].ang_bins[ab] = true
+                        clusters[cidx].ang_cov += 1u64
+                    }
                 }
             }
         }
+    }
+
+    for cl in clusters {
+        let o_cnc = cl.origin_cnc
+        let ax_cnc = cl.axis_cnc
+        let s_min = cl.s_min
+        let s_max = cl.s_max
+        let r_min = cl.r_min
+        let r_max = cl.r_max
+        let s_at_rmin = cl.s_at_rmin
+        let s_at_rmax = cl.s_at_rmax
+        let ndr_sum = cl.ndr_sum
+        let nda_sum = cl.nda_sum
+        let ang_cov = cl.ang_cov
         // Require near-complete closed 360-deg ring (300+ deg) so partial cones never
         // sweep full-circle edge_breaks through neighboring walls.
         if ang_cov < 30u64 || !s_min.is_finite() || !r_min.is_finite() { continue }
         let size = s_max - s_min
         if size < 0.04 || size > 8.0 { continue }
         if ((r_max - r_min) - size).abs() > 0.12 { continue }
-        let is_inside = if ndr_sum.abs() > 1e-9 { ndr_sum < 0.0 } else { !frec.forward }
+        let is_inside = ndr_sum < 0.0
         // Outward axial normal points toward the open approach side (+z_face in ClearNC edge_break).
         let app_dir = if nda_sum >= 0.0 { ax_cnc } else { ax_cnc.neg() }
         // For inside countersink, z_face is at r_max; for outside OD bevel, z_face is at r_min.
@@ -1837,7 +1929,14 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: 90deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
 
         if app_dir.z > 0.95 {
-            if mouth_pt.z - size < op1_vz + 0.15 { continue }
+            let wall_clr_xy = std.f64.min(hx - mouth_pt.x.abs() - r_max, hy - mouth_pt.y.abs() - r_max)
+            let inset_cone_ok = is_five_axis_vise && is_inside && wall_clr_xy >= 2.0 && mouth_pt.z - size >= -sdz + 0.5
+            if mouth_pt.z - size < op1_vz + 0.15 {
+                if !inset_cone_ok { continue }
+                if mouth_pt.z - size - 0.15 < eff_op1_vz {
+                    eff_op1_vz = std.f64.max(-sdz + 0.5, mouth_pt.z - size - 0.15)
+                }
+            }
             emitted += 1u64
             tools_dsl.push(tool_line)
             let cnm = "ch_c_${emitted}"
@@ -1846,7 +1945,14 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         } else if app_dir.z < -0.95 {
             if has_op2 || can_create_op2 {
                 let z2 = -mouth_pt.z - sdz
-                if z2 - size < op2_vz + 0.15 { continue }
+                let wall_clr_xy2 = std.f64.min(hx - mouth_pt.x.abs() - r_max, hy - mouth_pt.y.abs() - r_max)
+                let inset_cone_ok2 = is_five_axis_vise && is_inside && wall_clr_xy2 >= 2.0 && z2 - size >= -sdz + 0.5
+                if z2 - size < op2_vz + 0.15 {
+                    if !inset_cone_ok2 { continue }
+                    if z2 - size - 0.15 < eff_op2_vz {
+                        eff_op2_vz = std.f64.max(-sdz + 0.5, z2 - size - 0.15)
+                    }
+                }
                 emitted += 1u64
                 tools_dsl.push(tool_line)
                 let cnm = "ch_c2_${emitted}"
@@ -1869,7 +1975,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             op1_dsl.push("\n  step \"Compound 3+2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
         }
     }
-    (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted)
+    (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted, eff_op1_vz, eff_op2_vz)
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -2217,11 +2323,21 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                 cnc_out = splice_before_last_brace(cnc_out, cb_op2)
             }
         }
-        let (ch_tools, ch_contours, ch_op1, ch_op2, ch_cnt) = synthesize_missed_cone_chamfers_dsl(
+        let (ch_tools, ch_contours, ch_op1, ch_op2, ch_cnt, ch_op1_vz, ch_op2_vz) = synthesize_missed_cone_chamfers_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, my, mz, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2, is_five_axis_vise,
         )
         if ch_cnt > 0u64 {
+            if is_five_axis_vise && ch_op1_vz < op1_vz - 1e-4 {
+                cnc_out = lower_nth_vise_top_z_dsl(cnc_out, 0u64, ch_op1_vz)
+                op1_vz = ch_op1_vz
+            }
+            if is_five_axis_vise && ch_op2_vz < op2_vz - 1e-4 {
+                if has_op2 {
+                    cnc_out = lower_nth_vise_top_z_dsl(cnc_out, 1u64, ch_op2_vz)
+                }
+                op2_vz = ch_op2_vz
+            }
             cnc_out = splice_unique_tools_dsl(cnc_out, ch_tools)
             if !ch_contours.is_empty() {
                 cnc_out = splice_before_first_setup(cnc_out, ch_contours)
