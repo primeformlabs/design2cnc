@@ -793,10 +793,46 @@ pub fn tris_block_prism(
     false
 }
 
-/// Returns true if any solid triangle intrudes into the swept cylinder
+priv fn clip_poly_w_plane(
+    pts: [(f64, f64, f64)],
+    w_plane: f64,
+    keep_ge: bool,
+) -> Vec<(f64, f64, f64)> {
+    let n = pts.len()
+    let out: Vec<(f64, f64, f64)> = Vec.with_capacity(n + 1u64)
+    if n == 0u64 { return out }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let a_in = if keep_ge { a.2 >= w_plane } else { a.2 <= w_plane }
+        let b_in = if keep_ge { b.2 >= w_plane } else { b.2 <= w_plane }
+        if a_in {
+            out.push(a)
+            if !b_in {
+                let dw = b.2 - a.2
+                if dw.abs() > 1e-12 {
+                    let s = clamp_f64((w_plane - a.2) / dw, 0.0, 1.0)
+                    out.push((a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s, w_plane))
+                }
+            }
+        } else if b_in {
+            let dw = b.2 - a.2
+            if dw.abs() > 1e-12 {
+                let s = clamp_f64((w_plane - a.2) / dw, 0.0, 1.0)
+                out.push((a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s, w_plane))
+            }
+        }
+    }
+    out
+}
+
+/// Returns true iff any solid triangle intersects the open swept cylinder
 /// `r < rad - tol` over `w in (w_bot + tol, w_top - tol)`.
-/// Uses both centroid-vertex checks and mid-plane triangle chord slicing so hollow cylinder
-/// walls never false-trigger while spanning overhangs / ribs are always caught.
+///
+/// Exact analytical 3D triangle-vs-open-cylinder test: clips each candidate triangle against
+/// the axial slab `[z_lo, z_hi]` via Sutherland–Hodgman (`3..5`-vertex convex polygon) and
+/// tests exact 2D convex-polygon vs open-disk intersection (vertices, edge closest-points, and
+/// exact origin-in-polygon containment — zero mid-plane or sampling blind spots!).
 pub fn tris_block_cylinder(
     tris: [Tri3Cam],
     u: d2cnc_brep_core.geom.Vec3,
@@ -817,60 +853,71 @@ pub fn tris_block_cylinder(
     let z_lo = w_bot + z_tol
     let z_hi = w_top - z_tol
     if z_hi <= z_lo { return false }
-    let w_mid = 0.5 * (z_lo + z_hi)
     for t in tris {
         let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
         let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
         let cw = t.c.x * w.x + t.c.y * w.y + t.c.z * w.z
-        let au = t.a.x * u.x + t.a.y * u.y + t.a.z * u.z
-        let av = t.a.x * v.x + t.a.y * v.y + t.a.z * v.z
-        let bu = t.b.x * u.x + t.b.y * u.y + t.b.z * u.z
-        let bv = t.b.x * v.x + t.b.y * v.y + t.b.z * v.z
-        let cu = t.c.x * u.x + t.c.y * u.y + t.c.z * u.z
-        let cv = t.c.x * v.x + t.c.y * v.y + t.c.z * v.z
-        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
-        if cen_w > z_lo && cen_w < z_hi {
-            let dua = au - cu_0; let dva = av - cv_0
-            if dua * dua + dva * dva < r2_lim { return true }
-            let dub = bu - cu_0; let dvb = bv - cv_0
-            if dub * dub + dvb * dvb < r2_lim { return true }
-            let duc = cu - cu_0; let dvc = cv - cv_0
-            if duc * duc + dvc * dvc < r2_lim { return true }
-        }
         let min_w = aw.min(bw).min(cw)
         let max_w = aw.max(bw).max(cw)
-        if min_w < w_mid && max_w > w_mid {
-            let hx: Vec<f64> = []
-            let hy: Vec<f64> = []
-            if (aw < w_mid && bw > w_mid) || (bw < w_mid && aw > w_mid) {
-                let s = (w_mid - aw) / (bw - aw)
-                hx.push(au + (bu - au) * s)
-                hy.push(av + (bv - av) * s)
+        if max_w <= z_lo || min_w >= z_hi { continue }
+
+        let au = (t.a.x * u.x + t.a.y * u.y + t.a.z * u.z) - cu_0
+        let bu = (t.b.x * u.x + t.b.y * u.y + t.b.z * u.z) - cu_0
+        let cu = (t.c.x * u.x + t.c.y * u.y + t.c.z * u.z) - cu_0
+        let min_u = au.min(bu).min(cu)
+        let max_u = au.max(bu).max(cu)
+        if max_u <= -r_lim || min_u >= r_lim { continue }
+
+        let av = (t.a.x * v.x + t.a.y * v.y + t.a.z * v.z) - cv_0
+        let bv = (t.b.x * v.x + t.b.y * v.y + t.b.z * v.z) - cv_0
+        let cv = (t.c.x * v.x + t.c.y * v.y + t.c.z * v.z) - cv_0
+        let min_v = av.min(bv).min(cv)
+        let max_v = av.max(bv).max(cv)
+        if max_v <= -r_lim || min_v >= r_lim { continue }
+
+        let tri_pts: [(f64, f64, f64); 3] = [(au, av, aw), (bu, bv, bw), (cu, cv, cw)]
+        let p1 = clip_poly_w_plane(tri_pts, z_lo, true)
+        if p1.len() < 3u64 { continue }
+        let p2 = clip_poly_w_plane(p1.view_of(), z_hi, false)
+        let m = p2.len()
+        if m < 3u64 { continue }
+
+        // 1. Any clipped vertex strictly inside open disk r < r_lim.
+        for i in 0..m {
+            let p = p2[i]
+            if p.0 * p.0 + p.1 * p.1 < r2_lim { return true }
+        }
+
+        // 2. Any clipped edge closest-point to axis strictly inside open disk, PLUS
+        // 3. Exact origin-in-convex-polygon test (same-side cross products -> centerline pierce!).
+        let has_pos = false
+        let has_neg = false
+        let area2 = 0.0
+        for i in 0..m {
+            let p0 = p2[i]
+            let p1p = p2[(i + 1u64) % m]
+            let ex = p1p.0 - p0.0
+            let ey = p1p.1 - p0.1
+            let el2 = ex * ex + ey * ey
+            let tt = if el2 > 1e-12 {
+                clamp_f64((-p0.0 * ex - p0.1 * ey) / el2, 0.0, 1.0)
+            } else {
+                0.0
             }
-            if (bw < w_mid && cw > w_mid) || (cw < w_mid && bw > w_mid) {
-                let s = (w_mid - bw) / (cw - bw)
-                hx.push(bu + (cu - bu) * s)
-                hy.push(bv + (cv - bv) * s)
+            let qx = p0.0 + ex * tt
+            let qy = p0.1 + ey * tt
+            if qx * qx + qy * qy < r2_lim { return true }
+
+            let cross = p0.0 * p1p.1 - p0.1 * p1p.0
+            area2 += cross
+            if cross > 1e-12 {
+                has_pos = true
+            } else if cross < -1e-12 {
+                has_neg = true
             }
-            if (cw < w_mid && aw > w_mid) || (aw < w_mid && cw > w_mid) {
-                let s = (w_mid - cw) / (aw - cw)
-                hx.push(cu + (au - cu) * s)
-                hy.push(cv + (av - cv) * s)
-            }
-            if hx.len() >= 2u64 {
-                let x0 = hx[0]; let y0 = hy[0]
-                let x1 = hx[1]; let y1 = hy[1]
-                let ex = x1 - x0; let ey = y1 - y0
-                let el2 = ex * ex + ey * ey
-                let tt = if el2 > 1e-12 {
-                    clamp_f64(((cu_0 - x0) * ex + (cv_0 - y0) * ey) / el2, 0.0, 1.0)
-                } else {
-                    0.0
-                }
-                let du = (x0 + ex * tt) - cu_0
-                let dv = (y0 + ey * tt) - cv_0
-                if du * du + dv * dv < r2_lim { return true }
-            }
+        }
+        if area2.abs() > 1e-10 && !(has_pos && has_neg) {
+            return true
         }
     }
     false
