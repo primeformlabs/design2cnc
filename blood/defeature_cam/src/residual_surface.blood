@@ -121,8 +121,8 @@ pub struct ResidualSurfaceConfig {
     pub enable_tilted_axes: bool = true
     /// Maximum number of extra tilted clusters added beyond the 6 orthogonal axes.
     pub max_tilted_axes: u32 = 10u32
-    /// Maximum total surface patches emitted per plan (`220` bounded by `max_total_nodes = 128k`).
-    pub max_patches: u32 = 220u32
+    /// Maximum total surface patches emitted per plan (`360` bounded by `max_total_nodes = 128k`).
+    pub max_patches: u32 = 360u32
     /// Maximum total heightfield grid nodes emitted per plan (`128k` fits comfortably in <1.5GB RSS on ClearNC `7865498`).
     pub max_total_nodes: u64 = 128000u64
     /// Enables simultaneous 5-axis `swarf` strips for occluded ruled/twisted side flanks.
@@ -1535,9 +1535,10 @@ priv fn flip_face_op2(f: UncutFacePacket, z_off_op2: f64) -> UncutFacePacket {
     }
 }
 
-/// Splits wide-arc curved faces (`>120deg` / `360deg` cylinders, spheres, bosses whose mean
-/// unit normal cancels below `0.55`) into per-quadrant sub-packets along `{+Z, -Z, ±X, ±Y}`
-/// so all accessible quadrants are machined instead of abandoning `270deg` on one arbitrary axis.
+/// Splits wide-arc curved faces (`>120deg` / `180deg` half-rings / `360deg` cylinders, spheres,
+/// bosses whose mean unit normal cancels below `0.55` OR whose samples diverge `>69.5deg`
+/// with `m_len < 0.90` and `min_dot < 0.35`) into per-quadrant sub-packets along
+/// `{+Z, -Z, ±X, ±Y}` so all accessible quadrants are machined cleanly without grazing cliffs.
 priv fn split_wide_arc_faces(faces: [UncutFacePacket]) -> Vec<UncutFacePacket> {
     let out: Vec<UncutFacePacket> = Vec.with_capacity(faces.len())
     let card_w: [d2cnc_brep_core.geom.Vec3; 6] = [
@@ -1558,8 +1559,19 @@ priv fn split_wide_arc_faces(faces: [UncutFacePacket]) -> Vec<UncutFacePacket> {
             sx += n[0]; sy += n[1]; sz += n[2]
         }
         let inv_n = 1.0 / f.norms_cnc.len().to_f64()
-        let m_len = ((sx * inv_n) * (sx * inv_n) + (sy * inv_n) * (sy * inv_n) + (sz * inv_n) * (sz * inv_n)).sqrt()
-        if m_len >= 0.55 {
+        let mx = sx * inv_n; let my = sy * inv_n; let mz = sz * inv_n
+        let m_len = (mx * mx + my * my + mz * mz).sqrt()
+        let min_dot = 1.0
+        if m_len > 1e-6 {
+            let ux = mx / m_len; let uy = my / m_len; let uz = mz / m_len
+            for n in f.norms_cnc {
+                let d = n[0] * ux + n[1] * uy + n[2] * uz
+                if d < min_dot { min_dot = d }
+            }
+        } else {
+            min_dot = -1.0
+        }
+        if m_len >= 0.55 && (m_len >= 0.90 || min_dot >= 0.35) {
             out.push(f.clone())
             continue
         }
@@ -1584,19 +1596,24 @@ priv fn split_wide_arc_faces(faces: [UncutFacePacket]) -> Vec<UncutFacePacket> {
         }
         let emitted = 0u32
         for qi in 0..6u64 {
-            if q_pts[qi].len() >= 3u64 {
-                out.push(UncutFacePacket {
-                    face_id: f.face_id,
-                    is_curved_or_tilted: true,
-                    is_concave: f.is_concave,
-                    min_concave_r_mm: f.min_concave_r_mm,
-                    pts_cnc: q_pts[qi].clone(),
-                    norms_cnc: q_norms[qi].clone(),
-                })
-                emitted += 1u32
-            }
+            if q_pts[qi].len() >= 3u64 { emitted += 1u32 }
         }
-        if emitted == 0u32 {
+        // Only replace the parent face when splitting genuinely yields >= 2 valid quadrants
+        // (avoids clipping a single-quadrant face that had 1 grazing boundary normal).
+        if emitted >= 2u32 || (m_len < 0.55 && emitted >= 1u32) {
+            for qi in 0..6u64 {
+                if q_pts[qi].len() >= 3u64 {
+                    out.push(UncutFacePacket {
+                        face_id: f.face_id,
+                        is_curved_or_tilted: true,
+                        is_concave: f.is_concave,
+                        min_concave_r_mm: f.min_concave_r_mm,
+                        pts_cnc: q_pts[qi].clone(),
+                        norms_cnc: q_norms[qi].clone(),
+                    })
+                }
+            }
+        } else {
             out.push(f.clone())
         }
     }
@@ -3832,9 +3849,9 @@ test "residual_surface caps ball tool diameter by narrow patch span for planar b
     assert plan.patches[0u64].tool_dia_mm <= 1.5 + 1e-6
 }
 
-test "residual_surface prioritizes multi-face clusters via ROI score and allows 220 patches" {
+test "residual_surface prioritizes multi-face clusters via ROI score and allows 360 patches" {
     let cfg = ResidualSurfaceConfig {}
-    assert cfg.max_patches == 220u32
+    assert cfg.max_patches == 360u32
     assert cfg.max_total_nodes == 128000u64
     // 4-face cluster covering 100mm2 beats a sparse 1-face sliver with a 900mm2 bbox!
     let s_multi = cluster_roi_score(4u64, 100.0)
@@ -4487,4 +4504,28 @@ test "residual_surface snaps misaligned planar bevel strip dead-on to eliminate 
         }
     }
     assert found
+}
+
+test "residual_surface splits 180deg half-cylinder ring with m_len>0.55 and min_dot<0.35" {
+    let pts: Vec<[f64; 3]> = []
+    let norms: Vec<[f64; 3]> = []
+    // 180deg cylinder centered on +Z axis wrapping from angle 0 (+X) through pi/2 (+Y) to pi (-X).
+    // Mean normal length is ~2/pi = 0.637 (>0.55) while min_dot ~= 0.0 (<0.35).
+    for i in 0..19 {
+        let th = (i.to_f64() / 18.0) * std.f64.PI
+        let cx = th.cos()
+        let sy = th.sin()
+        pts.push([10.0 * cx, 10.0 * sy, 0.0])
+        norms.push([cx, sy, 0.0])
+    }
+    let half_ring = UncutFacePacket {
+        face_id: 901u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 10.0,
+        pts_cnc: pts,
+        norms_cnc: norms,
+    }
+    let parts = split_wide_arc_faces([half_ring])
+    assert parts.len() >= 2u64
 }
