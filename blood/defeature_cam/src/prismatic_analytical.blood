@@ -2706,7 +2706,68 @@ pub fn synthesize_analytical_prismatic(
                         }
                     }
                 }
-                if comp.len() < 2 { continue }
+                // Standalone single-face tilted planar bevel/chamfer clearing (e.g. 45° ear chamfers):
+                // extract exact B-Rep outer loop, verify clear-sky access along exact outward normal `+n`,
+                // and pick a Law-1-safe tool diameter (`<= 0.8 * min_span`)!
+                if comp.len() == 1 {
+                    let fi_s = cand_fis[comp[0]]
+                    let n_s = c_norms[comp[0]]
+                    if pa_abs(n_s.z) >= 0.20 && pa_abs(n_s.z) <= 0.96 && pa_abs(n_s.x) <= 0.96 && pa_abs(n_s.y) <= 0.96 {
+                        if snap.get_face(fi_s) is .Some(fr_s) {
+                            let tilt_rad_s = n_s.z.max(-1.0).min(1.0).acos()
+                            let rot_rad_s = n_s.x.atan2(-n_s.y)
+                            let u_s = d2cnc_brep_core.geom.Vec3.new(rot_rad_s.cos(), rot_rad_s.sin(), 0.0)
+                            let v_s = pa_v_norm(pa_v_cross(n_s, u_s))
+                            if pa_extract_loop_2d(snap, stock_to_op1, fr_s.outer_loop.to_u64(), u_s, v_s, n_s) is .Some(s_lp) {
+                                if pa_abs(s_lp.signed_area) >= cfg.min_pocket_area_mm2 {
+                                    let w_f = c_pts[comp[0]][0].x * n_s.x + c_pts[comp[0]][0].y * n_s.y + c_pts[comp[0]][0].z * n_s.z
+                                    let w_ext_s = -1e30
+                                    for ix in 0..2 {
+                                        let sx_c = if ix == 0 { -stock_half_x } else { stock_half_x }
+                                        for iy in 0..2 {
+                                            let sy_c = if iy == 0 { -stock_half_y } else { stock_half_y }
+                                            for iz in 0..2 {
+                                                let sz_c = if iz == 0 { -stock_dz } else { 0.0 }
+                                                let w_c = sx_c * n_s.x + sy_c * n_s.y + sz_c * n_s.z
+                                                if w_c > w_ext_s { w_ext_s = w_c }
+                                            }
+                                        }
+                                    }
+                                    if w_ext_s > w_f + 0.08 && !pa_tris_block_prism(op1_tris.view_of(), s_lp, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
+                                        let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
+                                        let td_s = pa_pick_std_dia((span_s * 0.80).min(6.0).max(0.5))
+                                        let depth_s = (w_ext_s - w_f).max(0.5)
+                                        let tn_s = pa_register_tool(mut tools, td_s, depth_s)
+                                        let o_idx_s = obl_pockets.len() + 1
+                                        covered[fi_s] = true
+                                        obl_axes.push(CardAxis {
+                                            idx: (100u64 + o_idx_s - 1).to_u8(),
+                                            label: "BEV_${o_idx_s}",
+                                            tilt_a_deg: tilt_rad_s * (180.0 / std.f64.PI),
+                                            rotate_c_deg: rot_rad_s * (180.0 / std.f64.PI),
+                                            u: u_s, v: v_s, w: n_s,
+                                            is_op1_z: false, is_op2_z: false,
+                                        })
+                                        obl_pockets.push(PlanarPocketOp {
+                                            floor_face: fi_s.to_u32(),
+                                            axis_idx: (100u64 + o_idx_s - 1).to_u8(),
+                                            outer: s_lp,
+                                            islands: [],
+                                            z_top: w_ext_s,
+                                            z_bot: w_f,
+                                            tool_dia: td_s,
+                                            tool_name: tn_s,
+                                            cname: "pa_bev_${o_idx_s}",
+                                            island_cnames: [],
+                                            covered_faces: [fi_s.to_u32()],
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
                 let sx = 0.0; let sy = 0.0; let sz = 0.0
                 for idx in comp {
                     sx += c_norms[idx].x; sy += c_norms[idx].y; sz += c_norms[idx].z
