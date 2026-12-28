@@ -67,6 +67,9 @@ pub struct ResidualSurfacePatch {
     pub nv: u32 = 0u32
     /// `nu x nv` rows of local `[u, v, w_safe]` points (ready for ClearNC `patch_rows`).
     pub rows: Vec<Vec<[f64; 3]>> = []
+    /// Optional matching `nu x nv` retracted upper surface in global `Op 1` CNC coordinates
+    /// (emits continuous 5-axis ClearNC `942c144` `surface_finish { patch_rows, top_rows }`).
+    pub top_rows: Vec<Vec<[f64; 3]>> = []
     pub occluded_cells: u32 = 0u32
     pub total_cells: u32 = 0u32
 }
@@ -126,6 +129,10 @@ pub struct ResidualSurfaceConfig {
     pub enable_swarf: bool = true
     /// Maximum number of simultaneous 5-axis `swarf` strips emitted per plan.
     pub max_swarf_strips: u32 = 24u32
+    /// Enables continuous 5-axis doubly-curved lofted grid patches (`top_rows`, ClearNC `942c144`).
+    pub enable_lofted_5x: bool = true
+    /// Maximum number of continuous 5-axis `top_rows` patches emitted per plan.
+    pub max_lofted_patches: u32 = 64u32
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub min_ball_dia_mm: f64 = 0.5
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
@@ -1894,6 +1901,345 @@ priv fn build_swarf_strip_for_face(
     .None
 }
 
+/// Builds a continuous 5-axis doubly-curved lofted grid patch (`patch_rows` + `top_rows`) in
+/// global `Op 1` CNC coordinates (ClearNC `942c144`, zero `work_plane` wrapper).
+/// Offsets every node along its smoothed local outward normal `n_ij`, verifies the anti-fold
+/// Jacobian guard (`dot(top_n, bot_n) >= 0.15`), ray-guards against overhangs, and checks exact
+/// 6-plane cell-prism clearance against ALL `tris_cnc` so zero neighbor gouges can pass.
+priv fn build_lofted_5x_patch_for_face(
+    face: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    cfg: ResidualSurfaceConfig,
+) -> Option<ResidualSurfacePatch> {
+    let n_pts = face.pts_cnc.len()
+    if !face.is_curved_or_tilted || n_pts < 6u64 || face.norms_cnc.len() != n_pts {
+        return .None
+    }
+    let sx = 0.0; let sy = 0.0; let sz = 0.0
+    for nm in face.norms_cnc {
+        sx += nm[0]; sy += nm[1]; sz += nm[2]
+    }
+    let m_raw = (sx * sx + sy * sy + sz * sz).sqrt()
+    let m_len = m_raw / n_pts.to_f64()
+    if m_len < 0.45 || m_raw < 1e-6 { return .None }
+    let mn = d2cnc_brep_core.geom.Vec3.new(sx / m_raw, sy / m_raw, sz / m_raw)
+
+    // Measure normal angular spread: keep continuous 5-axis lofted budget strictly for curved/
+    // twisted faces where a single rigid 3+2 axis suffers slope drag (`min_dot < 0.94`, >~20deg).
+    let min_dot = 1.0
+    for nm in face.norms_cnc {
+        let d = nm[0] * mn.x + nm[1] * mn.y + nm[2] * mn.z
+        if d < min_dot { min_dot = d }
+    }
+    if min_dot > 0.94 { return .None }
+
+    let cx = 0.0; let cy = 0.0; let cz = 0.0
+    for p in face.pts_cnc { cx += p[0]; cy += p[1]; cz += p[2] }
+    let inv_n = 1.0 / n_pts.to_f64()
+    let ctr = d2cnc_brep_core.geom.Vec3.new(cx * inv_n, cy * inv_n, cz * inv_n)
+
+    // Exact 2x2 tangent-plane covariance PCA principal axis `(t_dir, a_dir, mn)` so rectangular
+    // curved bands align tightly with their natural length/width axes instead of a 45deg corner.
+    let e1 = if mn.x.abs() < 0.9 {
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0).cross(mn)
+    } else {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0).cross(mn)
+    }
+    let e1l = e1.norm()
+    if e1l < 1e-6 { return .None }
+    e1 = e1.scale(1.0 / e1l)
+    let e2 = mn.cross(e1)
+    let cxx = 0.0; let cxy = 0.0; let cyy = 0.0
+    for p in face.pts_cnc {
+        let rv = d2cnc_brep_core.geom.Vec3.new(p[0] - ctr.x, p[1] - ctr.y, p[2] - ctr.z)
+        let px = rv.dot(e1)
+        let py = rv.dot(e2)
+        cxx += px * px
+        cxy += px * py
+        cyy += py * py
+    }
+    if cxx + cyy < 0.25 { return .None }
+    let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy)
+    let t_dir = e1.scale(theta.cos()).add(e2.scale(theta.sin()))
+    let t_ln = t_dir.norm()
+    if t_ln < 1e-6 { return .None }
+    t_dir = t_dir.scale(1.0 / t_ln)
+    let a_dir = mn.cross(t_dir)
+    let a_ln = a_dir.norm()
+    if a_ln < 1e-4 { return .None }
+    a_dir = a_dir.scale(1.0 / a_ln)
+
+    let u_vals: Vec<f64> = Vec.with_capacity(n_pts)
+    let v_vals: Vec<f64> = Vec.with_capacity(n_pts)
+    let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
+    let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
+    for p in face.pts_cnc {
+        let rv = d2cnc_brep_core.geom.Vec3.new(p[0] - ctr.x, p[1] - ctr.y, p[2] - ctr.z)
+        let uv = rv.dot(t_dir)
+        let vv = rv.dot(a_dir)
+        u_vals.push(uv); v_vals.push(vv)
+        if uv < u_lo { u_lo = uv }; if uv > u_hi { u_hi = uv }
+        if vv < v_lo { v_lo = vv }; if vv > v_hi { v_hi = vv }
+    }
+    let span_u = u_hi - u_lo
+    let span_v = v_hi - v_lo
+    if span_u < 1.5 || span_v < 1.5 { return .None }
+
+    // Keep grid crisp (`6..10` per side -> 36..100 nodes) so ClearNC lofted CSG stays ~0.1-0.3s/patch.
+    let nu = clamp_f((span_u / 2.0).ceil() + 1.0, 6.0, 10.0).to_u64()
+    let nv = clamp_f((span_v / 2.0).ceil() + 1.0, 6.0, 10.0).to_u64()
+    let du = span_u / (nu - 1u64).to_f64()
+    let dv = span_v / (nv - 1u64).to_f64()
+    let max_d = max_f(du, dv) * 1.45
+    let max_d2 = max_d * max_d
+    let sigma2 = max_f(0.25, 0.75 * (du * du + dv * dv))
+
+    // Interpolate smooth contact point + outward normal on every `(i, j)` node via Gaussian IDW.
+    let base_pts: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    let raw_ns: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    for i in 0..nu {
+        let ug = u_lo + i.to_f64() * du
+        let p_row: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        let n_row: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        for j in 0..nv {
+            let vg = v_lo + j.to_f64() * dv
+            let min_d2 = std.f64.INFINITY
+            let ws = 0.0
+            let px = 0.0; let py = 0.0; let pz = 0.0
+            let nx = 0.0; let ny = 0.0; let nz = 0.0
+            for k in 0..n_pts {
+                let ddu = u_vals[k] - ug
+                let ddv = v_vals[k] - vg
+                let dd2 = ddu * ddu + ddv * ddv
+                if dd2 < min_d2 { min_d2 = dd2 }
+                let wk = (-dd2 / sigma2).exp()
+                let pk = face.pts_cnc[k]
+                let nk = face.norms_cnc[k]
+                px += wk * pk[0]; py += wk * pk[1]; pz += wk * pk[2]
+                nx += wk * nk[0]; ny += wk * nk[1]; nz += wk * nk[2]
+                ws += wk
+            }
+            // Reject sparse/crescent faces whose bounding rectangle contains large uncovered holes.
+            if min_d2 > max_d2 || ws < 1e-12 {
+                return .None
+            }
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt()
+            if nl < 1e-4 { return .None }
+            let n_u = d2cnc_brep_core.geom.Vec3.new(nx / nl, ny / nl, nz / nl)
+            if n_u.dot(mn) < 0.20 { n_u = mn }
+            p_row.push([px / ws, py / ws, pz / ws])
+            n_row.push([n_u.x, n_u.y, n_u.z])
+        }
+        base_pts.push(p_row)
+        raw_ns.push(n_row)
+    }
+
+    // One light 4-neighbor smoothing pass over node normals for seamless RTCP tool-axis tilt.
+    let sm_ns: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    for i in 0..nu {
+        let row_n: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        for j in 0..nv {
+            let nsx = raw_ns[i][j][0] * 2.0
+            let nsy = raw_ns[i][j][1] * 2.0
+            let nsz = raw_ns[i][j][2] * 2.0
+            if i > 0u64 { nsx += raw_ns[i - 1u64][j][0]; nsy += raw_ns[i - 1u64][j][1]; nsz += raw_ns[i - 1u64][j][2] }
+            if i + 1u64 < nu { nsx += raw_ns[i + 1u64][j][0]; nsy += raw_ns[i + 1u64][j][1]; nsz += raw_ns[i + 1u64][j][2] }
+            if j > 0u64 { nsx += raw_ns[i][j - 1u64][0]; nsy += raw_ns[i][j - 1u64][1]; nsz += raw_ns[i][j - 1u64][2] }
+            if j + 1u64 < nv { nsx += raw_ns[i][j + 1u64][0]; nsy += raw_ns[i][j + 1u64][1]; nsz += raw_ns[i][j + 1u64][2] }
+            let nl = (nsx * nsx + nsy * nsy + nsz * nsz).sqrt()
+            if nl < 1e-6 { return .None }
+            row_n.push([nsx / nl, nsy / nl, nsz / nl])
+        }
+        sm_ns.push(row_n)
+    }
+
+    // Offset contact grid outward by `safe_pad_mm` along smoothed local normals (clamped >= vise z).
+    let bot_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    let min_z_bot = std.f64.INFINITY
+    for i in 0..nu {
+        let br: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        for j in 0..nv {
+            let bp = base_pts[i][j]
+            let nm = sm_ns[i][j]
+            let ox = bp[0] + nm[0] * cfg.safe_pad_mm
+            let oy = bp[1] + nm[1] * cfg.safe_pad_mm
+            let oz = bp[2] + nm[2] * cfg.safe_pad_mm
+            if cfg.op1_vise_top_z_mm > -90000.0 && oz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
+                return .None
+            }
+            if oz < min_z_bot { min_z_bot = oz }
+            br.push([ox, oy, oz])
+        }
+        bot_rows.push(br)
+    }
+
+    // Precompute rough bbox around `bot_rows` + max clear length for fast triangle pre-filtering.
+    let bb_x0 = std.f64.INFINITY; let bb_x1 = std.f64.NEG_INFINITY
+    let bb_y0 = std.f64.INFINITY; let bb_y1 = std.f64.NEG_INFINITY
+    let bb_z0 = std.f64.INFINITY; let bb_z1 = std.f64.NEG_INFINITY
+    for i in 0..nu {
+        for j in 0..nv {
+            let pt = bot_rows[i][j]
+            if pt[0] < bb_x0 { bb_x0 = pt[0] }; if pt[0] > bb_x1 { bb_x1 = pt[0] }
+            if pt[1] < bb_y0 { bb_y0 = pt[1] }; if pt[1] > bb_y1 { bb_y1 = pt[1] }
+            if pt[2] < bb_z0 { bb_z0 = pt[2] }; if pt[2] > bb_z1 { bb_z1 = pt[2] }
+        }
+    }
+    let clr_pad = 8.5
+    let local_tris: Vec<TriCnc> = []
+    for tri in tris_cnc {
+        let tx0 = min_f(tri.ax, min_f(tri.bx, tri.cx))
+        let tx1 = max_f(tri.ax, max_f(tri.bx, tri.cx))
+        let ty0 = min_f(tri.ay, min_f(tri.by, tri.cy))
+        let ty1 = max_f(tri.ay, max_f(tri.by, tri.cy))
+        let tz0 = min_f(tri.az, min_f(tri.bz, tri.cz))
+        let tz1 = max_f(tri.az, max_f(tri.bz, tri.cz))
+        if tx1 < bb_x0 - clr_pad || tx0 > bb_x1 + clr_pad
+            || ty1 < bb_y0 - clr_pad || ty0 > bb_y1 + clr_pad
+            || tz1 < bb_z0 - clr_pad || tz0 > bb_z1 + clr_pad {
+            continue
+        }
+        local_tris.push(TriCnc {
+            ax: tri.ax, ay: tri.ay, az: tri.az,
+            bx: tri.bx, by: tri.by, bz: tri.bz,
+            cx: tri.cx, cy: tri.cy, cz: tri.cz,
+            face_id: tri.face_id,
+        })
+    }
+
+    // Try tallest collision-free tool-axis loft heights first (`8.0 -> 4.0 -> 2.0 -> 1.0 -> 0.40mm`)
+    // so open flanks cut completely through untouched roughing terraces out to air in one watertight
+    // shell, gracefully stepping down for tight concave fillets and overhangs.
+    let clr_tries: [f64; 5] = [8.0, 4.0, 2.0, 1.0, 0.40]
+    for ci_t in 0..5u64 {
+        let clr_h = clr_tries[ci_t]
+        let top_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+        let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+        let hits_vise = false
+        for i in 0..nu {
+            let tr: Vec<[f64; 3]> = Vec.with_capacity(nv)
+            for j in 0..nv {
+                let bp = bot_rows[i][j]
+                let nm = sm_ns[i][j]
+                let tx = bp[0] + nm[0] * clr_h
+                let ty = bp[1] + nm[1] * clr_h
+                let tz = bp[2] + nm[2] * clr_h
+                if cfg.op1_vise_top_z_mm > -90000.0 && tz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
+                    hits_vise = true
+                    break
+                }
+                z_lo = min_f(z_lo, min_f(bp[2], tz))
+                z_hi = max_f(z_hi, max_f(bp[2], tz))
+                tr.push([tx, ty, tz])
+            }
+            if hits_vise { break }
+            top_rows.push(tr)
+        }
+        if hits_vise { continue }
+        // Anti-fold Jacobian guard (`dot(top_n, bot_n) >= 0.15`, 3x ClearNC's `0.05` floor)
+        // + exact 6-plane triangle-vs-cell-prism clearance check across ALL `local_tris`.
+        let valid = true
+        for i in 0..(nu - 1u64) {
+            for j in 0..(nv - 1u64) {
+                let b00 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i][j][0], bot_rows[i][j][1], bot_rows[i][j][2])
+                let b10 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i + 1u64][j][0], bot_rows[i + 1u64][j][1], bot_rows[i + 1u64][j][2])
+                let b01 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i][j + 1u64][0], bot_rows[i][j + 1u64][1], bot_rows[i][j + 1u64][2])
+                let b11 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i + 1u64][j + 1u64][0], bot_rows[i + 1u64][j + 1u64][1], bot_rows[i + 1u64][j + 1u64][2])
+                let t00 = d2cnc_brep_core.geom.Vec3.new(top_rows[i][j][0], top_rows[i][j][1], top_rows[i][j][2])
+                let t10 = d2cnc_brep_core.geom.Vec3.new(top_rows[i + 1u64][j][0], top_rows[i + 1u64][j][1], top_rows[i + 1u64][j][2])
+                let t01 = d2cnc_brep_core.geom.Vec3.new(top_rows[i][j + 1u64][0], top_rows[i][j + 1u64][1], top_rows[i][j + 1u64][2])
+                let t11 = d2cnc_brep_core.geom.Vec3.new(top_rows[i + 1u64][j + 1u64][0], top_rows[i + 1u64][j + 1u64][1], top_rows[i + 1u64][j + 1u64][2])
+                let bn = b10.sub(b00).cross(b01.sub(b00))
+                let tn = t10.sub(t00).cross(t01.sub(t00))
+                let bl = bn.norm(); let tl = tn.norm()
+                if bl < 1e-6 || tl < 1e-6 || bn.dot(tn) / (bl * tl) < 0.15 {
+                    valid = false; break
+                }
+                let bn2 = b11.sub(b10).cross(b01.sub(b10))
+                let tn2 = t11.sub(t10).cross(t01.sub(t10))
+                let bl2 = bn2.norm(); let tl2 = tn2.norm()
+                if bl2 < 1e-6 || tl2 < 1e-6 || bn2.dot(tn2) / (bl2 * tl2) < 0.15 {
+                    valid = false; break
+                }
+                // Build local cell frame `(eu, ev, ew)` aligned to the cell's bottom plane and test
+                // exact 6-plane intersection against `[w_lo = 0.002, w_hi = clr_h + 0.05]`.
+                let m_b = b00.add(b10).add(b01).add(b11).scale(0.25)
+                let eu_v = b10.sub(b00).add(b11.sub(b01)).scale(0.5)
+                let eul = eu_v.norm()
+                if eul < 1e-5 { valid = false; break }
+                let eu = eu_v.scale(1.0 / eul)
+                let ew_v = bn.add(bn2)
+                let ewl = ew_v.norm()
+                if ewl < 1e-6 { valid = false; break }
+                let ew = ew_v.scale(1.0 / ewl)
+                // Ensure `ew` points outward along the smoothed cell normal (from `bot` toward `top`).
+                if ew.dot(t00.sub(b00)) < 0.0 { ew = ew.scale(-1.0) }
+                let ev = ew.cross(eu)
+                let evl = ev.norm()
+                if evl < 1e-5 { valid = false; break }
+                ev = ev.scale(1.0 / evl)
+                let s_half = 0.5 * eul + 0.02
+                let ev_span = max_f(b01.sub(b00).dot(ev).abs(), b11.sub(b10).dot(ev).abs())
+                let v_half = 0.5 * ev_span + 0.02
+                // Compute cell bottom plane max `w` across corners so curved target never self-hits.
+                let w_bot_max = max_f(
+                    max_f(b00.sub(m_b).dot(ew), b10.sub(m_b).dot(ew)),
+                    max_f(b01.sub(m_b).dot(ew), b11.sub(m_b).dot(ew)),
+                )
+                let w_top_max = max_f(
+                    max_f(t00.sub(m_b).dot(ew), t10.sub(m_b).dot(ew)),
+                    max_f(t01.sub(m_b).dot(ew), t11.sub(m_b).dot(ew)),
+                )
+                let w_lo = w_bot_max + 0.004
+                let w_hi = w_top_max + 0.02
+                let w_mid = 0.5 * (w_lo + w_hi)
+                let w_half = 0.5 * (w_hi - w_lo)
+                if w_half <= 0.0 { valid = false; break }
+                for tri in local_tris {
+                    let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
+                    let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
+                    let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
+                    let la: [f64; 3] = [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid]
+                    let lb: [f64; 3] = [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid]
+                    let lc_v: [f64; 3] = [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid]
+                    if tri_hits_swarf_slab(la, lb, lc_v, -s_half, s_half, v_half, w_half) {
+                        valid = false
+                        break
+                    }
+                }
+                if !valid { break }
+            }
+            if !valid { break }
+        }
+        if valid {
+            let dia = clamp_f(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), max_f(cfg.min_ball_dia_mm, 1.0), 4.0)
+            return .Some(ResidualSurfacePatch {
+                face_ids: [face.face_id],
+                axis_label: "L5X",
+                tilt_a_deg: 0.0,
+                rotate_c_deg: 0.0,
+                is_op2: false,
+                origin_cnc: [0.0, 0.0, 0.0],
+                tool_name: "",
+                tool_dia_mm: dia,
+                z_top_mm: z_hi,
+                z_bottom_mm: z_lo,
+                scallop_mm: max_f(0.05, 0.25 * min_f(du, dv)),
+                reach_needed_mm: max_f(4.0, max_f(clr_h, -z_lo) + 2.5),
+                min_concave_r_mm: face.min_concave_r_mm,
+                grid_step_mm: max_f(du, dv),
+                nu: nu.to_u32(),
+                nv: nv.to_u32(),
+                rows: bot_rows,
+                top_rows,
+                occluded_cells: 0u32,
+                total_cells: ((nu - 1u64) * (nv - 1u64)).to_u32(),
+            })
+        }
+    }
+    .None
+}
+
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
 /// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
 /// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
@@ -2361,6 +2707,52 @@ pub fn plan_residual_surface_finish(
         swarf_skipped = skipped_occluded
     }
 
+    // Continuous 5-axis doubly-curved lofted grid patches (`top_rows`, ClearNC `942c144`):
+    // rescue remaining uncovered curved/twisted faces with wide normal spread (>= 20deg).
+    if cfg.enable_lofted_5x && cfg.max_lofted_patches > 0u32 {
+        let covered_mask: Vec<bool> = Vec.with_capacity(faces.len())
+        for _ in 0..faces.len() { covered_mask.push(false) }
+        for p in patches {
+            for pfid in p.face_ids {
+                for fi in 0..faces.len() {
+                    if faces[fi].face_id == pfid { covered_mask[fi] = true }
+                }
+            }
+        }
+        for sw in swarf_strips {
+            for sfid in sw.face_ids {
+                for fi in 0..faces.len() {
+                    if faces[fi].face_id == sfid { covered_mask[fi] = true }
+                }
+            }
+        }
+        let loft_added = 0u32
+        let remaining_skipped: Vec<u32> = []
+        for fi in 0..faces.len() {
+            if loft_added >= cfg.max_lofted_patches { break }
+            if !faces[fi].is_curved_or_tilted || covered_mask[fi] { continue }
+            if build_lofted_5x_patch_for_face(faces[fi], tris_cnc, cfg) is .Some(lp) {
+                let l_tool = intern_ball_tool(mut tools, lp.tool_dia_mm, lp.reach_needed_mm)
+                let lp_mut = lp
+                lp_mut.tool_name = l_tool
+                patches.push(lp_mut)
+                covered_mask[fi] = true
+                covered += 1u32
+                loft_added += 1u32
+            }
+        }
+        if loft_added > 0u32 {
+            for sk_fid in swarf_skipped {
+                let now_cov = false
+                for fi in 0..faces.len() {
+                    if faces[fi].face_id == sk_fid && covered_mask[fi] { now_cov = true; break }
+                }
+                if !now_cov { remaining_skipped.push(sk_fid) }
+            }
+            swarf_skipped = remaining_skipped
+        }
+    }
+
     ResidualSurfacePlan {
         tools,
         patches,
@@ -2394,7 +2786,10 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
         if p.is_op2 != for_op2 { continue }
         if p.rows.len() < 2u64 { continue }
         idx += 1u32
-        let needs_wp = p.tilt_a_deg.abs() > 0.05 || p.rotate_c_deg.abs() > 0.05
+        let is_loft = !p.top_rows.is_empty() && p.top_rows.len() == p.rows.len()
+        // `top_rows` ops MUST emit in global `Op 1` coordinates without a `work_plane` wrapper
+        // so ClearNC `942c144` routes them straight to `build_lofted_grid_cutter_solid`.
+        let needs_wp = !is_loft && (p.tilt_a_deg.abs() > 0.05 || p.rotate_c_deg.abs() > 0.05)
         let indent = if needs_wp { "      " } else { "    " }
         let fid0 = if p.face_ids.is_empty() { 0u32 } else { p.face_ids[0u64] }
         out.push("\n  step \"Pillar B Residual Surface ${idx} (${p.axis_label}, F${fid0})\" {\n")
@@ -2418,6 +2813,21 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             out.push("]")
         }
         out.push("\n${indent}  ]\n")
+        if is_loft {
+            out.push("${indent}  top_rows:   [\n")
+            for ri in 0..p.top_rows.len() {
+                if ri > 0u64 { out.push(",\n") }
+                out.push("${indent}    [")
+                let trow = p.top_rows[ri]
+                for ci in 0..trow.len() {
+                    if ci > 0u64 { out.push(", ") }
+                    let tp = trow[ci]
+                    out.push("(${fmt_3(tp[0])}mm, ${fmt_3(tp[1])}mm, ${fmt_3(tp[2])}mm)")
+                }
+                out.push("]")
+            }
+            out.push("\n${indent}  ]\n")
+        }
         out.push("${indent}  scallop:    ${fmt_3(p.scallop_mm)}mm\n")
         out.push("${indent}  speed:      10000 rpm\n")
         out.push("${indent}  feed:       1200 mm/min\n")
@@ -3086,4 +3496,46 @@ test "residual_surface builds zero-gouge 5-axis swarf strip and rejects collidin
         TriCnc { ax: 5.0, ay: 0.5, az: 12.0, bx: 5.0, by: 0.5, bz: -18.0, cx: 25.0, cy: 0.5, cz: 12.0, face_id: 79u32 },
     ]
     assert build_swarf_strip_for_face(flank, empty_neighbors.view_of(), coarse_tris.view_of(), 0.012, 0.5) is .None
+}
+
+test "residual_surface builds continuous 5-axis lofted top_rows patch and rejects colliding overhang" {
+    // 60deg curved cylindrical band (`R=10mm`, `z=-6..0`) with smooth continuous outward normals.
+    let pts: Vec<[f64; 3]> = []
+    let norms: Vec<[f64; 3]> = []
+    for ai in 0..6u64 {
+        let ang = -0.5236 + ai.to_f64() * (1.0472 / 5.0)
+        let nx = ang.sin()
+        let ny = ang.cos()
+        for zi in 0..4u64 {
+            let z = -6.0 + zi.to_f64() * 2.0
+            pts.push([10.0 * nx, 10.0 * ny, z])
+            norms.push([nx, ny, 0.0])
+        }
+    }
+    let cyl_band = UncutFacePacket {
+        face_id: 91u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: pts,
+        norms_cnc: norms,
+    }
+    let cfg = ResidualSurfaceConfig {}
+    let empty_tris: Vec<TriCnc> = []
+    let lp_opt = build_lofted_5x_patch_for_face(cyl_band.clone(), empty_tris.view_of(), cfg)
+    assert lp_opt is .Some(_)
+    if lp_opt is .Some(lp) {
+        assert lp.rows.len() >= 6u64
+        assert lp.top_rows.len() == lp.rows.len()
+        assert lp.rows[0u64].len() == lp.top_rows[0u64].len()
+        let plan = ResidualSurfacePlan { patches: [lp] }
+        let dsl = render_residual_surface_steps_dsl(plan, false)
+        assert dsl.contains("top_rows:")
+        assert !dsl.contains("work_plane")
+    }
+    // Place an overhanging wall strictly inside even the shortest `0.40mm` loft band (`r=10.20mm`).
+    let obs_tris: Vec<TriCnc> = [
+        TriCnc { ax: -1.0, ay: 10.20, az: -4.0, bx: 1.0, by: 10.20, bz: -4.0, cx: 0.0, cy: 10.20, cz: -1.0, face_id: 92u32 },
+    ]
+    assert build_lofted_5x_patch_for_face(cyl_band, obs_tris.view_of(), cfg) is .None
 }
