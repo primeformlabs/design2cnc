@@ -2779,19 +2779,175 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             program_name: basename_stem(opts.path),
         }
         let pa_res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, pa_frame, pa_cfg)
-        if pa_res.is_pure_prismatic && pa_res.outer_tier_count > 0u64 {
-            if opts.cnc_only {
-                return (0u8, "${pa_res.dsl}")
+        let pa_is_high_cov = pa_res.total_faces > 0u64
+            && pa_res.outer_tier_count > 0u64
+            && pa_res.covered_faces * 100u64 >= pa_res.total_faces * 80u64
+        let pa_is_hybrid_cand = pa_res.total_faces > 0u64
+            && pa_res.outer_tier_count > 0u64
+            && pa_res.covered_faces * 100u64 >= pa_res.total_faces * 60u64
+            && !pa_is_high_cov
+        if (pa_res.is_pure_prismatic && pa_res.outer_tier_count > 0u64) || pa_is_high_cov || pa_is_hybrid_cand {
+            let hyb_dsl = pa_res.dsl.clone()
+            let sf_tools_h: u64 = 0u64
+            let sf_patches_h: u64 = 0u64
+            let sf_cov_h: u32 = pa_res.covered_faces.to_u32()
+            // True HYBRID analytical-first: invoke `residual_surface` ONLY on genuinely
+            // mixed prismatic+curved parts (60%..80% analytical coverage) and ONLY on
+            // uncovered non-planar / non-cylindrical freeform faces (`Cone`/`Torus`/`Sphere`/`Nurbs`)!
+            if pa_is_hybrid_cand && !pa_res.is_pure_prismatic && !opts.no_surface && pa_res.covered_mask.len() == body.brep.snap.faces.len() {
+                let hbb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+                    .Ok(b) => b,
+                    .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+                }
+                let htol = d2cnc_tess_core.mesh.MeshTolerance {
+                    linear_deflection_mm: 0.02,
+                    angular_deflection_rad: 0.15,
+                    relative: false,
+                }
+                if d2cnc_tess_core.mesh.plan_tessellation(body.brep, htol, hbb.diagonal()) is .Ok(htp) {
+                    if d2cnc_tess_core.mesh.evaluate_tessellation(move htp, mut fuel) is .Ok(hcert) {
+                        let hm = hcert.mesh
+                        let hfx = pa_frame.x_dir
+                        let hfy = pa_frame.y_dir
+                        let hfz = pa_frame.z_dir
+                        let hfo = pa_frame.origin
+                        let hx0 = std.f64.INFINITY; let hx1 = std.f64.NEG_INFINITY
+                        let hy0 = std.f64.INFINITY; let hy1 = std.f64.NEG_INFINITY
+                        let hz0 = std.f64.INFINITY; let hz1 = std.f64.NEG_INFINITY
+                        let hfpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(hm.positions.len())
+                        for pw in hm.positions {
+                            let d = pw.sub_pt(hfo)
+                            let pf = d2cnc_brep_core.geom.Pt3.new(d.dot(hfx), d.dot(hfy), d.dot(hfz))
+                            if pf.x < hx0 { hx0 = pf.x }
+                            if pf.x > hx1 { hx1 = pf.x }
+                            if pf.y < hy0 { hy0 = pf.y }
+                            if pf.y > hy1 { hy1 = pf.y }
+                            if pf.z < hz0 { hz0 = pf.z }
+                            if pf.z > hz1 { hz1 = pf.z }
+                            hfpos.push(pf)
+                        }
+                        let hcx = 0.5 * (hx0 + hx1)
+                        let hcy = 0.5 * (hy0 + hy1)
+                        let htop = opts.axial_allow_mm
+                        let htris: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(hm.triangles.len())
+                        let hn_pos = hfpos.len()
+                        for tri in hm.triangles {
+                            let i0 = tri.v0.to_u64(); let i1 = tri.v1.to_u64(); let i2 = tri.v2.to_u64()
+                            if i0 >= hn_pos || i1 >= hn_pos || i2 >= hn_pos { continue }
+                            let pa = hfpos[i0]; let pb = hfpos[i1]; let pc = hfpos[i2]
+                            htris.push(d2cnc_defeature_cam.residual_surface.TriCnc {
+                                ax: pa.x - hcx, ay: pa.y - hcy, az: (pa.z - hz1) - htop,
+                                bx: pb.x - hcx, by: pb.y - hcy, bz: (pb.z - hz1) - htop,
+                                cx: pc.x - hcx, cy: pc.y - hcy, cz: (pc.z - hz1) - htop,
+                                face_id: 4294967295u32,
+                            })
+                        }
+                        let hpkts: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
+                        let hn_tri = hm.triangles.len()
+                        let hsnap = body.brep.snap
+                        let hnf = hsnap.faces.len()
+                        for fr in hm.face_triangle_ranges {
+                            let fi_u = fr.face_id.idx
+                            let fi = fi_u.to_u64()
+                            if fi >= hnf || pa_res.covered_mask[fi] { continue }
+                            let .Some(frec) = hsnap.get_face(fi) else { continue }
+                            let sid = frec.surf_id.to_u64()
+                            if sid >= hsnap.surfaces.len() { continue }
+                            let surf = hsnap.surfaces[sid]
+                            // Hybrid policy: skip Planes/Cylinders (already handled analytically)
+                            // so `residual_surface` ONLY finishes true freeform/bevel/fillet faces!
+                            if surf is .Plane { .. } || surf is .Cylinder { .. } { continue }
+                            let s0 = fr.start.to_u64(); let c0 = fr.count.to_u64()
+                            if c0 == 0u64 { continue }
+                            let pts_f: Vec<[f64; 3]> = []
+                            let norms_f: Vec<[f64; 3]> = []
+                            let sum_nz = 0.0; let cnt_n: u64 = 0u64
+                            let stride: u64 = if c0 <= 64u64 { 1u64 } else { (c0 + 63u64) / 64u64 }
+                            let k: u64 = 0u64
+                            while k < c0 {
+                                let ti = s0 + k
+                                if ti < hn_tri {
+                                    let t = hm.triangles[ti]
+                                    let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+                                    if i0 < hn_pos && i1 < hn_pos && i2 < hn_pos {
+                                        let pa = hfpos[i0]; let pb = hfpos[i1]; let pc = hfpos[i2]
+                                        let e1 = pb.sub_pt(pa); let e2 = pc.sub_pt(pa)
+                                        let nw = e1.cross(e2); let nl = nw.norm()
+                                        if nl > 1e-10 {
+                                            let nu = nw.scale(1.0 / nl)
+                                            let na = [nu.x, nu.y, nu.z]
+                                            pts_f.push([pa.x - hcx, pa.y - hcy, (pa.z - hz1) - htop]); norms_f.push(na)
+                                            pts_f.push([pb.x - hcx, pb.y - hcy, (pb.z - hz1) - htop]); norms_f.push(na)
+                                            pts_f.push([pc.x - hcx, pc.y - hcy, (pc.z - hz1) - htop]); norms_f.push(na)
+                                            sum_nz += nu.z; cnt_n += 1u64
+                                        }
+                                    }
+                                }
+                                k += stride
+                            }
+                            if cnt_n == 0u64 { continue }
+                            let mean_nz = sum_nz / cnt_n.to_f64()
+                            if !d2cnc_defeature_cam.residual_surface.is_curved_or_tilted_surface(surf, mean_nz) { continue }
+                            let min_r = d2cnc_defeature_cam.residual_surface.estimate_min_concave_radius(surf, frec.forward)
+                            hpkts.push(d2cnc_defeature_cam.residual_surface.UncutFacePacket {
+                                face_id: fi_u,
+                                is_curved_or_tilted: true,
+                                is_concave: !frec.forward,
+                                min_concave_r_mm: min_r,
+                                pts_cnc: pts_f,
+                                norms_cnc: norms_f,
+                            })
+                        }
+                        if !hpkts.is_empty() {
+                            let hvise_z = -(opts.axial_allow_mm + pa_res.part_dz_mm)
+                            let hsf_cfg = d2cnc_defeature_cam.residual_surface.ResidualSurfaceConfig {
+                                enable_tilted_axes: !opts.no_3p2 && !opts.no_tilted,
+                                op1_vise_top_z_mm: hvise_z,
+                                op2_vise_top_z_mm: hvise_z,
+                                vise_clearance_mm: 0.50,
+                            }
+                            let hsf_plan = d2cnc_defeature_cam.residual_surface.plan_residual_surface_finish(
+                                hpkts.view_of(),
+                                htris.view_of(),
+                                -pa_res.stock_dz_mm,
+                                hsf_cfg,
+                            )
+                            sf_tools_h = hsf_plan.tools.len()
+                            sf_patches_h = hsf_plan.patches.len()
+                            sf_cov_h = pa_res.covered_faces.to_u32() + hsf_plan.total_covered_faces
+                            if sf_patches_h > 0u64 {
+                                let ball_dsl = d2cnc_defeature_cam.residual_surface.render_residual_ball_tools_dsl(hsf_plan.tools.view_of())
+                                if !ball_dsl.is_empty() {
+                                    hyb_dsl = hyb_dsl.replace("tools {\n", "tools {\n${ball_dsl}")
+                                }
+                                let op1_sf = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(hsf_plan, false)
+                                let op2_sf = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(hsf_plan, true)
+                                let op2_mk = "}\n\nsetup \"Op 2 - Bottom Datum & Underside (Flipped)\""
+                                if hyb_dsl.contains(op2_mk) {
+                                    if !op1_sf.is_empty() { hyb_dsl = hyb_dsl.replace(op2_mk, "${op1_sf}${op2_mk}") }
+                                    if !op2_sf.is_empty() { hyb_dsl = splice_before_last_brace(hyb_dsl, op2_sf) }
+                                } else if !op1_sf.is_empty() {
+                                    hyb_dsl = splice_before_last_brace(hyb_dsl, op1_sf)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let pa_sum = d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary {
-                op1_slabs: pa_res.outer_tier_count + pa_res.pocket_op_count,
-                total_hole_pockets: pa_res.hole_op_count,
-                cnc_bytes: pa_res.dsl.len(),
-                stock_dx_mm: pa_res.stock_dx_mm,
-                stock_dy_mm: pa_res.stock_dy_mm,
-                stock_dz_mm: pa_res.stock_dz_mm,
+            if pa_res.is_pure_prismatic || pa_is_high_cov || sf_patches_h > 0u64 {
+                if opts.cnc_only {
+                    return (0u8, "${hyb_dsl}")
+                }
+                let pa_sum = d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary {
+                    op1_slabs: pa_res.outer_tier_count + pa_res.pocket_op_count,
+                    total_hole_pockets: pa_res.hole_op_count,
+                    cnc_bytes: hyb_dsl.len(),
+                    stock_dx_mm: pa_res.stock_dx_mm,
+                    stock_dy_mm: pa_res.stock_dy_mm,
+                    stock_dz_mm: pa_res.stock_dz_mm,
+                }
+                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: sf_tools_h, surface_patches: sf_patches_h, surface_covered_faces: sf_cov_h, stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: hyb_dsl })}\n")
             }
-            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: 0u64, surface_patches: 0u64, surface_covered_faces: pa_res.covered_faces.to_u32(), stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: pa_res.dsl })}\n")
         }
     }
     let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
