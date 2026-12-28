@@ -1136,14 +1136,18 @@ priv fn build_surface_patch_inner(
     }
     let eff_r = min_f(face.min_concave_r_mm, max_f(min_f(span_u, span_v) * 0.50, 0.25))
     let is_thin_bev = axis.tilt_a_deg > 10.0 && axis.tilt_a_deg < 80.0 && is_thin_horiz_bevel(face)
+    let is_tilted_bev = !is_thin_bev && axis.tilt_a_deg > 10.0 && axis.tilt_a_deg < 80.0 && is_planar_bevel_strip(face)
     let step_mm = if is_thin_bev {
         min_f(adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm), 0.12)
+    } else if is_tilted_bev {
+        min_f(adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm), 0.16)
     } else {
         adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
     }
     let min_g = cfg.min_grid_dim.to_f64()
     // Allow finer resolution along the long axis of narrow bevels/strips (`min_span <= 2.5mm`),
-    // isolated Z-thin horizontal chamfers (`<= 15mm x 6.5mm`), and elongated chamfer/fillet ribbons
+    // isolated Z-thin horizontal chamfers (`<= 15mm x 6.5mm`), tilted bevel/fillet strips
+    // (`<= 16mm x 4.0mm`), and elongated chamfer/fillet ribbons
     // (`min_span <= 8.0mm, max_span >= 15.0mm, aspect >= 2.5`) without bloating square patches.
     let min_sp = min_f(span_u, span_v)
     let max_sp = max_f(span_u, span_v)
@@ -1151,6 +1155,8 @@ priv fn build_surface_patch_inner(
         max_f(cfg.max_grid_dim.to_f64(), 104.0)
     } else if is_thin_bev {
         max_f(cfg.max_grid_dim.to_f64(), 48.0)
+    } else if is_tilted_bev && min_sp <= 4.0 && max_sp <= 16.0 {
+        max_f(cfg.max_grid_dim.to_f64(), 96.0)
     } else if min_sp <= 8.0 && max_sp >= 15.0 && max_sp >= 2.5 * min_sp {
         max_f(cfg.max_grid_dim.to_f64(), 64.0)
     } else if min_sp <= 2.5 {
@@ -2804,8 +2810,19 @@ pub fn plan_residual_surface_finish(
                     // share one heightfield sheet regardless of tilt difference (saving `20-35%` of
                     // patch slots and ClearNC audit time on dense curved housings!).
                     let overlaps_uv = use_sheet_mode && gap_u <= 0.5 && gap_v <= 0.5
-                    let min_dot_here = if overlaps_uv { 0.0 } else { eff_min_dot }
-                    let w_gap_here = if overlaps_uv { max_f(eff_w_gap, 10.0) } else { eff_w_gap }
+                    let f_is_bev = cfg.enable_tilted_axes && is_planar_bevel_strip(f_work)
+                    let g_is_bev = cfg.enable_tilted_axes && grp_members[gi].len() == 1u64 && is_planar_bevel_strip(faces[grp_members[gi][0u64]])
+                    // Keep distinct-angle tilted bevel/fillet strips separate in 5-axis mode so
+                    // `BN_*` snaps each strip dead-on to its own exact normal instead of merging
+                    // across a bend. (3-axis mode keeps overlap deduplication intact.)
+                    let min_dot_here = if f_is_bev || g_is_bev {
+                        0.995
+                    } else if overlaps_uv {
+                        0.0
+                    } else {
+                        eff_min_dot
+                    }
+                    let w_gap_here = if overlaps_uv && !f_is_bev && !g_is_bev { max_f(eff_w_gap, 10.0) } else { eff_w_gap }
                     if grp_mn[gi].dot(f_mn) < min_dot_here { continue }
                     if gap_u <= eff_gap && gap_v <= eff_gap && gap_w <= w_gap_here
                         && (nu1 - nu0) <= eff_max_span && (nv1 - nv0) <= eff_max_span
@@ -2895,7 +2912,7 @@ pub fn plan_residual_surface_finish(
         let snap_ax = ax_eff.clone()
         let snap_dia = 0.0
         let snap_patch: Option<ResidualSurfacePatch> = .None
-        if grp_members[gi].len() == 1u64 && snapped_bevel_cnt < 64u32 && is_planar_bevel_strip(f_merged.clone()) {
+        if cfg.enable_tilted_axes && grp_members[gi].len() == 1u64 && snapped_bevel_cnt < 64u32 && is_planar_bevel_strip(f_merged.clone()) {
             let f_mn_s = mean_unit_normal(f_merged.norms_cnc.view_of())
             if f_mn_s.dot(ax_eff.w) < 0.995 {
                 let s_ax = axis_spec_from_normal("BN_${gi + 1u64}", f_mn_s, ax_eff.is_op2)
