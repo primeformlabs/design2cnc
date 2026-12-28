@@ -236,6 +236,57 @@ priv fn pa_cardinal_axes() -> Vec<CardAxis> {
     ]
 }
 
+/// Exact Law-2 hole-entry visibility check: combines `tris_block_cylinder` with an exact
+/// Möller–Trumbore centerline raycast from `z_top_c + 0.05` to `w_ext_c - 0.05` so thin or
+/// large-triangle blocking walls (missed by a single mid-plane slice!) can NEVER be plunged through.
+priv fn pa_hole_entry_blocked(
+    tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    uc: f64,
+    vc: f64,
+    rad: f64,
+    z_top_c: f64,
+    w_ext_c: f64,
+    r_app_tol: f64,
+) -> bool {
+    if z_top_c + 0.25 >= w_ext_c { return false }
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol }
+    if d2cnc_defeature_cam.cam_common.tris_block_cylinder(tris, u, v, w, uc, vc, rad, z_top_c, w_ext_c, pol) {
+        return true
+    }
+    let ox = u.x * uc + v.x * vc + w.x * z_top_c
+    let oy = u.y * uc + v.y * vc + w.y * z_top_c
+    let oz = u.z * uc + v.z * vc + w.z * z_top_c
+    let t_max = w_ext_c - z_top_c - 0.05
+    let t_min = 0.05
+    if t_max <= t_min { return false }
+    for tri in tris {
+        let e1x = tri.b.x - tri.a.x; let e1y = tri.b.y - tri.a.y; let e1z = tri.b.z - tri.a.z
+        let e2x = tri.c.x - tri.a.x; let e2y = tri.c.y - tri.a.y; let e2z = tri.c.z - tri.a.z
+        let hx = w.y * e2z - w.z * e2y
+        let hy = w.z * e2x - w.x * e2z
+        let hz = w.x * e2y - w.y * e2x
+        let det = e1x * hx + e1y * hy + e1z * hz
+        if det.abs() < 1e-12 { continue }
+        let inv_det = 1.0 / det
+        let sx = ox - tri.a.x; let sy = oy - tri.a.y; let sz = oz - tri.a.z
+        let bu = (sx * hx + sy * hy + sz * hz) * inv_det
+        if bu < -1e-6 || bu > 1.0 + 1e-6 { continue }
+        let qx = sy * e1z - sz * e1y
+        let qy = sz * e1x - sx * e1z
+        let qz = sx * e1y - sy * e1x
+        let bv = (w.x * qx + w.y * qy + w.z * qz) * inv_det
+        if bv < -1e-6 || bu + bv > 1.0 + 1e-6 { continue }
+        let t_hit = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+        if t_hit > t_min && t_hit < t_max {
+            return true
+        }
+    }
+    false
+}
+
 priv fn pa_match_axis(dir: d2cnc_brep_core.geom.Vec3, axes: [CardAxis], cos_tol: f64) -> Option<u8> {
     let u = pa_unit(dir)
     let best_i: i64 = -1
@@ -2065,8 +2116,7 @@ priv fn pa_stage_cyl_holes(
             } else if (ca.w.x).abs() > 0.9 { stock_half_x } else { stock_half_y }
             let uc_c = p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z
             let vc_c = p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z
-            let blk_c = z_top_c + 0.25 < w_ext_c
-                && d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca.u, ca.v, ca.w, uc_c, vc_c, rad, z_top_c, w_ext_c, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol })
+            let blk_c = pa_hole_entry_blocked(op1_tris, ca.u, ca.v, ca.w, uc_c, vc_c, rad, z_top_c, w_ext_c, r_app_tol)
             if blk_c {
                 let alt_i = if chosen_i == pos_ax_i { neg_ax_i } else { pos_ax_i }
                 let ca_a = axes[alt_i.to_u64()]
@@ -2079,8 +2129,7 @@ priv fn pa_stage_cyl_holes(
                 } else if (ca_a.w.x).abs() > 0.9 { stock_half_x } else { stock_half_y }
                 let uc_a = p_lo.x * ca_a.u.x + p_lo.y * ca_a.u.y + p_lo.z * ca_a.u.z
                 let vc_a = p_lo.x * ca_a.v.x + p_lo.y * ca_a.v.y + p_lo.z * ca_a.v.z
-                let blk_a = za_top + 0.25 < w_ext_a
-                    && d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca_a.u, ca_a.v, ca_a.w, uc_a, vc_a, rad, za_top, w_ext_a, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol })
+                let blk_a = pa_hole_entry_blocked(op1_tris, ca_a.u, ca_a.v, ca_a.w, uc_a, vc_a, rad, za_top, w_ext_a, r_app_tol)
                 if !blk_a {
                     chosen_i = alt_i
                     ca = ca_a
