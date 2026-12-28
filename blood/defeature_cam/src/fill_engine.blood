@@ -9629,6 +9629,75 @@ priv fn fe_phase_c_cavity_fills(
         }
         let is_cyl_floor = is_cyl && !is_true_helical && true_depth >= 1.5
             && (th_span_w > 12.0 || f0.theta_span_deg > 12.0)
+        // A pocket whose floor face is a flat radial plane perpendicular to `approach_dir`
+        // (e.g. DIN 6885 flat-bottom shaft keyway) with no concentric cylindrical floor is a
+        // Cartesian flat-bottom pocket — not a cylindrical wrap. Set exact perpendicular depth.
+        if is_cyl_floor {
+            let has_conc_cyl_fl = false
+            let has_flat_pl_fl = false
+            let flat_fl_r = true_r_lo
+            for fi_fl in f0.faces {
+                let .Some(fr_fl) = init_snap.get_face(fi_fl.to_u64()) else { continue }
+                let s_fl = init_snap.surfaces[fr_fl.surf_id.to_u64()]
+                match s_fl {
+                    .Cylinder { frame: cf_fl, radius: r_fl } => {
+                        if cf_fl.z_dir.dot(frame.z_dir).abs() >= 0.95 {
+                            let d_of = cf_fl.origin.sub_pt(frame.origin)
+                            let ax_of = d_of.dot(frame.z_dir)
+                            let off_of = d_of.sub(frame.z_dir.scale(ax_of))
+                            if off_of.dot(off_of) <= 0.04 && (r_fl - true_r_lo).abs() <= 0.5 {
+                                has_conc_cyl_fl = true
+                            }
+                        }
+                    }
+                    .Plane { frame: pf_fl } => {
+                        let nd_z = pf_fl.z_dir.dot(frame.z_dir).abs()
+                        let nd_ap = pf_fl.z_dir.dot(f0.approach_dir).abs()
+                        if nd_z < 0.20 && nd_ap >= 0.95 {
+                            let n_r = pf_fl.z_dir
+                            let r_perp = pf_fl.origin.sub_pt(frame.origin).dot(n_r).abs()
+                            if r_perp >= 1.0 && r_perp < true_r_hi - 0.5 && (r_perp - true_r_lo).abs() <= 0.8 {
+                                if !has_flat_pl_fl || r_perp < flat_fl_r {
+                                    has_flat_pl_fl = true
+                                    flat_fl_r = r_perp
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_flat_pl_fl && !has_conc_cyl_fl {
+                is_cyl_floor = false
+                true_r_lo = flat_fl_r
+                true_dia = 2.0 * flat_fl_r
+                true_depth = std.f64.max(0.5, true_r_hi - flat_fl_r)
+                // Convert surface arc-length `u = r_hi * du` to exact Cartesian chord `r_hi * sin(u / r_hi)`
+                // so parallel flat sidewalls (e.g. DIN 6885 keyway `3.0204mm -> 3.0000mm`) never overcut.
+                if true_r_hi > 1.0 && true_w > 0.2 && true_w < 1.5 * true_r_hi {
+                    let chord_segs: Vec<ContourSeg2> = []
+                    let seg_ok = true
+                    for cs_k in cav_segs {
+                        match cs_k {
+                            .Start { x, y } => {
+                                let du = x / true_r_hi
+                                if du.abs() < 0.45 { chord_segs.push(.Start { x: true_r_hi * du.sin(), y }) } else { seg_ok = false }
+                            }
+                            .Line { x, y } => {
+                                let du = x / true_r_hi
+                                if du.abs() < 0.45 { chord_segs.push(.Line { x: true_r_hi * du.sin(), y }) } else { seg_ok = false }
+                            }
+                            _ => { seg_ok = false }
+                        }
+                    }
+                    if seg_ok && chord_segs.len() == cav_segs.len() && !chord_segs.is_empty() {
+                        cav_segs = chord_segs
+                        outline = contour_segs_to_uv(cav_segs.view_of())
+                        true_w = 2.0 * true_r_hi * (0.5 * true_w / true_r_hi).sin()
+                    }
+                }
+            }
+        }
         // Keep cylindrical contour centering locked to its emitted `rotate_c` angle (preventing
         // centroid-sampling bias from shifting non-helical radial pockets off-center).
         if is_cyl && !is_true_helical && cyl_dth_deg.abs() > 1e-4 && cyl_dth_deg.abs() < 45.0 {
