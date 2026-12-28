@@ -1587,6 +1587,26 @@ pub fn synthesize_analytical_prismatic(
                 }
             }
             let td = pa_pick_std_dia((part_dx.min(part_dy) * 0.4).min(12.0).max(4.0))
+            // If this tier contains multiple disconnected islands, ensure the tool fits
+            // cleanly through the narrowest gap between distinct islands (prevents uncut webs!).
+            if blist.len() >= 2 {
+                let min_gap = 1e30
+                for ia in 0..blist.len() {
+                    for ib in (ia + 1)..blist.len() {
+                        for pa_pt in blist[ia] {
+                            for pb_pt in blist[ib] {
+                                let gx = pa_pt.x - pb_pt.x
+                                let gy = pa_pt.y - pb_pt.y
+                                let gd = (gx * gx + gy * gy).sqrt()
+                                if gd < min_gap { min_gap = gd }
+                            }
+                        }
+                    }
+                }
+                if min_gap > 0.3 && min_gap < td {
+                    td = pa_pick_std_dia(min_gap)
+                }
+            }
             let tn = pa_register_tool(mut tools, td, (op1_z_top - zb).abs() + mz_s)
             let extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
             for ei in 1..blist.len() {
@@ -2333,7 +2353,7 @@ pub fn synthesize_analytical_prismatic(
     out.push("}\n\n")
     out.push("stock {\n")
     out.push("  form: block\n")
-    out.push("  size: (${pa_fmt_3(stock_dx)}mm, ${pa_fmt_3(stock_dy)}mm, ${pa_fmt_3(stock_dz)}mm)\n")
+    out.push("  size: (${pa_fmt_4(stock_dx)}mm, ${pa_fmt_4(stock_dy)}mm, ${pa_fmt_4(stock_dz)}mm)\n")
     out.push("}\n\n")
 
     // Tools block
@@ -2461,7 +2481,7 @@ pub fn synthesize_analytical_prismatic(
             for ei in 0..tier.extra_islands.len() {
                 isl_list.push("${tier.cname}_i${ei + 1}")
             }
-            out.push(pa_emit_pocket_op("  ", "Outer tier (${tier.cname})", tier.tool_name, "pa_stock_pad", isl_list.view_of(), tier.z_top, tier.z_bot, tier.tool_dia))
+            out.push(pa_emit_pocket_op("  ", "Outer tier (${tier.cname})", tier.tool_name, "pa_stock_pad", isl_list.view_of(), tier.z_top, tier.z_bot, tier.tool_dia, mz_s))
         } else {
             out.push("  step \"Outer perimeter profile (${tier.cname})\" {\n")
             out.push("    profile_outside {\n")
@@ -2469,7 +2489,9 @@ pub fn synthesize_analytical_prismatic(
             out.push("      boundary:  ${tier.cname}\n")
             out.push("      z_top:     ${pa_fmt_4(tier.z_top)}mm\n")
             out.push("      z_bottom:  ${pa_fmt_4(tier.z_bot)}mm\n")
-            out.push("      exact_z_top: true\n")
+            if true {
+                out.push("      exact_z_top: true\n")
+            }
             out.push("      step_down: ${pa_fmt_4(sd)}mm\n")
             out.push("      step_over: 50%\n")
             out.push("      speed:     5000 rpm\n")
@@ -2484,14 +2506,14 @@ pub fn synthesize_analytical_prismatic(
     for h in holes {
         if !h.emitted || h.chosen_axis != 0u8 { continue }
         op_count += 1
-        out.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${pa_fmt_3(h.radius * 2.0)}mm)", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia))
+        out.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${pa_fmt_3(h.radius * 2.0)}mm)", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia, mz_s))
     }
 
     // Op 1 +Z planar pockets
     for p in pockets {
         if p.axis_idx != 0u8 { continue }
         op_count += 1
-        out.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia))
+        out.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s))
     }
 
     // Op 1 +Z conical countersinks / chamfers
@@ -2532,12 +2554,12 @@ pub fn synthesize_analytical_prismatic(
         for h in holes {
             if !h.emitted || h.chosen_axis != ax_i { continue }
             op_count += 1
-            out.push(pa_emit_pocket_inline("      ", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia))
+            out.push(pa_emit_pocket_inline("      ", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia, true))
         }
         for p in pockets {
             if p.axis_idx != ax_i { continue }
             op_count += 1
-            out.push(pa_emit_pocket_inline("      ", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia))
+            out.push(pa_emit_pocket_inline("      ", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia, true))
         }
         for cs in csinks {
             if cs.axis_idx != ax_i { continue }
@@ -2604,7 +2626,7 @@ pub fn synthesize_analytical_prismatic(
             for ei in 0..tier.extra_islands.len() {
                 isl_list.push("${tier.cname}_o2_i${ei + 1}")
             }
-            out.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia))
+            out.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia, mz_s))
         }
         // Op 2 -Z holes (note: in Op 2 flipped coords, `u` = +x, `v` = -y, `z_op2 = -stock_dz - z_op1`)
         for h in holes {
@@ -2612,14 +2634,14 @@ pub fn synthesize_analytical_prismatic(
             op_count += 1
             let zt_o2 = -stock_dz + h.cut_z_top
             let zb_o2 = -stock_dz + h.cut_z_bot
-            out.push(pa_emit_pocket_op("  ", "Op2 Bore/Hole ${h.cname}", h.tool_name, h.cname, [], zt_o2, zb_o2, h.tool_dia))
+            out.push(pa_emit_pocket_op("  ", "Op2 Bore/Hole ${h.cname}", h.tool_name, h.cname, [], zt_o2, zb_o2, h.tool_dia, mz_s))
         }
         for p in pockets {
             if p.axis_idx != 1u8 { continue }
             op_count += 1
             let zt_o2 = -stock_dz + p.z_top
             let zb_o2 = -stock_dz + p.z_bot
-            out.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), zt_o2, zb_o2, p.tool_dia))
+            out.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s))
         }
         for cs in csinks {
             if cs.axis_idx != 1u8 { continue }
@@ -2891,12 +2913,199 @@ priv fn pa_fit_circle_to_poly(pts: [d2cnc_brep_core.geom.Pt2], tol: f64) -> Opti
     .Some((cx, cy, r))
 }
 
+/// Fits an exact circle `(cx, cy, r)` to a sequence of 2D points via algebraic Kåsa
+/// least-squares (no minimum count beyond 3 non-collinear points).
+priv fn pa_fit_arc_kasa(pts: [d2cnc_brep_core.geom.Pt2]) -> Option<(f64, f64, f64, f64)> {
+    let n = pts.len()
+    if n < 3 { return .None }
+    let mx = 0.0; let my = 0.0
+    for p in pts { mx += p.x; my += p.y }
+    let inv_n = 1.0 / n.to_f64()
+    mx *= inv_n; my *= inv_n
+    let sxx = 0.0; let syy = 0.0; let sxy = 0.0; let sx = 0.0; let sy = 0.0
+    let sxb = 0.0; let syb = 0.0; let sb = 0.0
+    for p in pts {
+        let x = p.x - mx
+        let y = p.y - my
+        let b = x * x + y * y
+        sxx += x * x; syy += y * y; sxy += x * y
+        sx += x; sy += y
+        sxb += x * b; syb += y * b; sb += b
+    }
+    let n_f = n.to_f64()
+    let a11 = 2.0 * (sxx - sx * sx * inv_n)
+    let a12 = 2.0 * (sxy - sx * sy * inv_n)
+    let a22 = 2.0 * (syy - sy * sy * inv_n)
+    let r1 = sxb - sx * sb * inv_n
+    let r2 = syb - sy * sb * inv_n
+    let det = a11 * a22 - a12 * a12
+    if det.abs() < 1e-10 * (n_f * n_f) { return .None }
+    let dcx = (r1 * a22 - r2 * a12) / det
+    let dcy = (a11 * r2 - a12 * r1) / det
+    let c0 = (sb - 2.0 * dcx * sx - 2.0 * dcy * sy) * inv_n
+    let r2_fit = c0 + dcx * dcx + dcy * dcy
+    if r2_fit <= 0.04 || r2_fit > 500.0 * 500.0 { return .None }
+    let r = r2_fit.sqrt()
+    let cx = mx + dcx
+    let cy = my + dcy
+    let max_err = 0.0
+    for p in pts {
+        let err = (((p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy)).sqrt() - r).abs()
+        if err > max_err { max_err = err }
+    }
+    .Some((cx, cy, r, max_err))
+}
+
+/// Checks consistent turn sign and total unsigned sweep angle of `pts` about `(cx, cy)`.
+priv fn pa_arc_sweep_info(pts: [d2cnc_brep_core.geom.Pt2], cx: f64, cy: f64) -> Option<(f64, bool)> {
+    if pts.len() < 3 { return .None }
+    let total = 0.0
+    let sign_pos = false
+    let sign_neg = false
+    for i in 0..(pts.len() - 1) {
+        let ax = pts[i].x - cx; let ay = pts[i].y - cy
+        let bx = pts[i + 1].x - cx; let by = pts[i + 1].y - cy
+        let cr = ax * by - ay * bx
+        let dt = ax * bx + ay * by
+        let da = cr.atan2(dt)
+        if da > 1e-4 { sign_pos = true }
+        if da < -1e-4 { sign_neg = true }
+        if sign_pos && sign_neg { return .None }
+        total += da
+    }
+    .Some((pa_abs(total), total < 0.0))
+}
+
+/// Converts a closed mesh-sliced polygon into exact analytical `line` + `arc` segments
+/// (`start/line/arc rad R cw|ccw`) so ClearNC `ab07a7b` exact arc provenance produces
+/// smooth `CYLINDRICAL_SURFACE` faces with zero vertical chord lines!
+priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2]) -> Option<Vec<Seg2D>> {
+    let n = pts.len()
+    if n < 6 { return .None }
+    // Rotate polygon so index 0 starts at the longest straight segment (avoids splitting an arc at wrap!).
+    let best_i = 0u64
+    let best_l2 = -1.0
+    for i in 0..n {
+        let p0 = pts[i]; let p1 = pts[(i + 1) % n]
+        let l2 = (p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y)
+        if l2 > best_l2 { best_l2 = l2; best_i = i }
+    }
+    let rot: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n + 1)
+    for k in 0..n { rot.push(pts[(best_i + k) % n]) }
+    rot.push(rot[0])
+
+    let out: Vec<Seg2D> = []
+    let i = 0u64
+    let found_arc = false
+    while i < n {
+        // Greedy longest circular arc starting at `rot[i]` (need >= 4 pts = 3 chords to distinguish from line).
+        // Reject any triple whose two adjacent chords are collinear OR have wildly mismatched lengths
+        // (prevents giant fake R=100+mm arcs from swallowing a straight edge into an adjacent fillet!).
+        let best_end = i
+        let best_cx = 0.0; let best_cy = 0.0; let best_r = 0.0; let best_cw = false; let best_sw = 0.0
+        if i + 4 <= n {
+            // Quick check: first vertex `rot[i+1]` must actually bend (not lie collinear on a straight edge!).
+            let d0x = rot[i + 1].x - rot[i].x; let d0y = rot[i + 1].y - rot[i].y
+            let d1x = rot[i + 2].x - rot[i + 1].x; let d1y = rot[i + 2].y - rot[i + 1].y
+            let l0 = (d0x * d0x + d0y * d0y).sqrt()
+            let l1 = (d1x * d1x + d1y * d1y).sqrt()
+            let start_ok = l0 > 0.02 && l1 > 0.02 && l0 <= 6.0 * l1 && l1 <= 6.0 * l0
+            if start_ok {
+                let cr0 = (d0x * d1y - d0y * d1x).abs() / (l0 * l1)
+                let dt0 = (d0x * d1x + d0y * d1y) / (l0 * l1)
+                let ang0 = cr0.atan2(dt0)
+                if ang0 < 0.012 || ang0 > 0.65 { start_ok = false }
+            }
+            if start_ok {
+                let max_end = n
+                if max_end - i > 80u64 { max_end = i + 80u64 }
+                let cur_pts: Vec<d2cnc_brep_core.geom.Pt2> = [rot[i], rot[i + 1], rot[i + 2]]
+                let j = i + 3
+                while j <= max_end {
+                    // Reject if new chord `rot[j-1] -> rot[j]` jumps sharply in length vs previous chord
+                    // or turns straight (0 deg) — stops arc strictly before straight walls!
+                    let ppx = rot[j - 1].x - rot[j - 2].x; let ppy = rot[j - 1].y - rot[j - 2].y
+                    let nnx = rot[j].x - rot[j - 1].x; let nny = rot[j].y - rot[j - 1].y
+                    let lp = (ppx * ppx + ppy * ppy).sqrt()
+                    let ln = (nnx * nnx + nny * nny).sqrt()
+                    if lp < 0.02 || ln < 0.02 || ln > 4.0 * lp || lp > 4.0 * ln { break }
+                    let crk = (ppx * nny - ppy * nnx).abs() / (lp * ln)
+                    let dtk = (ppx * nnx + ppy * nny) / (lp * ln)
+                    let angk = crk.atan2(dtk)
+                    if angk < 0.012 || angk > 0.65 { break }
+
+                    cur_pts.push(rot[j])
+                    let p_s = rot[i]; let p_e = rot[j]
+                    let p_m = rot[i + (j - i) / 2]
+                    let lx = p_e.x - p_s.x; let ly = p_e.y - p_s.y
+                    let llen = (lx * lx + ly * ly).sqrt()
+                    let sag = if llen > 1e-5 {
+                        ((p_m.x - p_s.x) * ly - (p_m.y - p_s.y) * lx).abs() / llen
+                    } else { 0.0 }
+                    if sag < 0.025 {
+                        j += 1
+                        continue
+                    }
+                    if pa_fit_arc_kasa(cur_pts.view_of()) is .Some((cx, cy, r, err)) {
+                        let err_lim = (r * 0.003).max(0.010).min(0.020)
+                        if err <= err_lim && r >= 0.3 && r <= 80.0 {
+                            if pa_arc_sweep_info(cur_pts.view_of(), cx, cy) is .Some((sw, is_cw)) {
+                                if sw >= 0.25 && sw <= 3.16 {
+                                    best_end = j
+                                    best_cx = cx; best_cy = cy; best_r = r; best_cw = is_cw; best_sw = sw
+                                } else if sw > 3.16 {
+                                    break
+                                }
+                            } else {
+                                break
+                            }
+                        } else if best_end > i {
+                            break
+                        }
+                    } else if best_end > i {
+                        break
+                    }
+                    j += 1
+                }
+            }
+        }
+        if best_end >= i + 3 {
+            found_arc = true
+            let p_s = rot[i]; let p_e = rot[best_end]
+            // Split arcs > 170 deg cleanly into two equal halves using exact fitted circle center!
+            if best_sw > 2.967 {
+                let a0 = (p_s.y - best_cy).atan2(p_s.x - best_cx)
+                let dir_s = if best_cw { -1.0 } else { 1.0 }
+                let am = a0 + dir_s * (best_sw * 0.5)
+                let pm_x = best_cx + best_r * am.cos()
+                let pm_y = best_cy + best_r * am.sin()
+                out.push(Seg2D { x0: p_s.x, y0: p_s.y, x1: pm_x, y1: pm_y, is_arc: true, rad: best_r, cw: best_cw, cx: best_cx, cy: best_cy })
+                out.push(Seg2D { x0: pm_x, y0: pm_y, x1: p_e.x, y1: p_e.y, is_arc: true, rad: best_r, cw: best_cw, cx: best_cx, cy: best_cy })
+            } else {
+                out.push(Seg2D { x0: p_s.x, y0: p_s.y, x1: p_e.x, y1: p_e.y, is_arc: true, rad: best_r, cw: best_cw, cx: best_cx, cy: best_cy })
+            }
+            i = best_end
+        } else {
+            let p0 = rot[i]; let p1 = rot[i + 1]
+            let d2 = (p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y)
+            if d2 > 1e-8 {
+                out.push(Seg2D { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, is_arc: false })
+            }
+            i += 1
+        }
+    }
+    if found_arc && out.len() >= 2 { .Some(out) } else { .None }
+}
+
 priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2]) -> str {
     if pa_fit_circle_to_poly(pts, 0.03) is .Some((cx, cy, r)) {
         let s = "contour ${cname} {\n"
         s.push("  circle center: (${pa_fmt_4(cx)}mm, ${pa_fmt_4(cy)}mm), dia: ${pa_fmt_4(r * 2.0)}mm\n")
         s.push("}\n\n")
         return s
+    }
+    if pa_poly_to_analytical_segs(pts) is .Some(asegs) {
+        return pa_emit_loop_contour(cname, pa_loop_finalize(Loop2D { segs: asegs }))
     }
     let s = "contour ${cname} {\n"
     s.push("  polygon points: [\n")
@@ -3247,6 +3456,7 @@ priv fn pa_emit_pocket_inline(
     z_top: f64,
     z_bot: f64,
     tool_dia: f64,
+    exact_z_top: bool,
 ) -> str {
     let sd = ((z_top - z_bot).abs() * 0.5).max(0.5).min(tool_dia * 1.5)
     let rpm: i64 = if tool_dia <= 3.0 { 16000 } else if tool_dia <= 6.0 { 12000 } else { 6000 }
@@ -3264,7 +3474,9 @@ priv fn pa_emit_pocket_inline(
     }
     s.push("${indent}  z_top:     ${pa_fmt_4(z_top)}mm\n")
     s.push("${indent}  z_bottom:  ${pa_fmt_4(z_bot)}mm\n")
-    s.push("${indent}  exact_z_top: true\n")
+    if exact_z_top {
+        s.push("${indent}  exact_z_top: true\n")
+    }
     s.push("${indent}  step_down: ${pa_fmt_4(sd)}mm\n")
     s.push("${indent}  step_over: 55%\n")
     s.push("${indent}  speed:     ${rpm} rpm\n")
@@ -3283,9 +3495,13 @@ priv fn pa_emit_pocket_op(
     z_top: f64,
     z_bot: f64,
     tool_dia: f64,
+    mz_s: f64,
 ) -> str {
+    // `stock.size` uses `pa_fmt_4` matching `z_bottom` (eliminating `0.2 µm` Op 2 wafers),
+    // so `exact_z_top: true` is safely enabled everywhere to prevent upward gouging of bosses!
+    let _ = mz_s
     let s = "${indent}step \"${title}\" {\n"
-    s.push(pa_emit_pocket_inline("${indent}  ", tool_name, boundary, islands, z_top, z_bot, tool_dia))
+    s.push(pa_emit_pocket_inline("${indent}  ", tool_name, boundary, islands, z_top, z_bot, tool_dia, true))
     s.push("${indent}}\n\n")
     s
 }
