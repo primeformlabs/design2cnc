@@ -5213,10 +5213,25 @@ pub fn synthesize_reverse_cam(
         // emit a dedicated slim-holder axial end mill sized to fit cleanly inside the root fillet and
         // render the exact smooth 2D `(x_rad, y_tan)` involute gullet contour (zero radial staircases!).
         if (c.is_axial_prismatic_od || c.is_internal_axial_gear) && c.axial_xy_contour.len() >= 4 && is_cyl && flavor == "mill_turn" {
+            let ax_min_span = {
+                let x_lo = c.axial_xy_contour[0].0
+                let x_hi = x_lo
+                let y_lo = c.axial_xy_contour[0].1
+                let y_hi = y_lo
+                for ap in c.axial_xy_contour {
+                    if ap.0 < x_lo { x_lo = ap.0 }
+                    if ap.0 > x_hi { x_hi = ap.0 }
+                    if ap.1 < y_lo { y_lo = ap.1 }
+                    if ap.1 > y_hi { y_hi = ap.1 }
+                }
+                std.f64.min(x_hi - x_lo, y_hi - y_lo)
+            }
             let max_ax_dia = if c.is_internal_axial_gear && c.internal_gear_slot_width_mm > 0.2 {
                 clamp_f(round_01(0.75 * c.internal_gear_slot_width_mm), 0.4, 4.0)
             } else if c_min_cr > 0.15 {
                 clamp_f(c_min_cr * 1.5, 0.8, 5.0)
+            } else if c.is_axial_prismatic_od && ax_min_span > 0.4 {
+                clamp_f(round_01(0.35 * ax_min_span), 0.4, 4.0)
             } else {
                 4.0
             }
@@ -7845,30 +7860,36 @@ pub fn synthesize_reverse_cam(
                 let bcd = if is_center_hole {
                     0.0
                 } else {
-                    clamp_f(raw_bcd_ax, h.dia_mm + 1.0, std.f64.max(part_dia - h.dia_mm - 2.0, h.dia_mm + 1.0))
+                    clamp_f(raw_bcd_ax, h.dia_mm + 1.0, std.f64.max(part_dia - h.dia_mm - 0.1, h.dia_mm + 1.0))
                 }
                 let z_top_cb_eff = h.z_start_mach
                 let has_coaxial_narrower = false
                 let cb_floor_z_lim = -part_len
                 for h_cb in holes {
-                    if h_cb.is_axial
-                        && h_cb.repeat_count == cnt
-                        && (h_cb.radial_pos_mm - h.radial_pos_mm).abs() <= 0.5
-                        && circ_angle_diff_deg(h_cb.start_c_deg, h.start_c_deg).abs() <= 1.5
+                    if !h_cb.is_axial || (h_cb.radial_pos_mm - h.radial_pos_mm).abs() > 0.5 {
+                        continue
+                    }
+                    let pitch_h = if cnt >= 1u32 { 360.0 / cnt.to_u64().to_f64() } else { 360.0 }
+                    let phase_diff_h = std.f64.rem_euclid(h_cb.start_c_deg - h.start_c_deg + 0.5 * pitch_h, pitch_h) - 0.5 * pitch_h
+                    let same_pattern = h_cb.repeat_count == cnt
+                        && phase_diff_h.abs() <= 1.5
+                    let shares_coaxial = same_pattern
+                        || (h.radial_pos_mm <= 0.5 && h_cb.radial_pos_mm <= 0.5)
+                        || hole_angles_covered_by(h, h_cb, 1.5)
+                    if same_pattern
+                        && h_cb.dia_mm > h.dia_mm + 0.5
+                        && h_cb.z_start_mach > z_top_cb_eff + 0.5
+                        && (h_cb.z_end_mach - z_top_cb_eff).abs() <= 1.5
                     {
-                        if h_cb.dia_mm > h.dia_mm + 0.5
-                            && h_cb.z_start_mach > z_top_cb_eff + 0.5
-                            && (h_cb.z_end_mach - z_top_cb_eff).abs() <= 1.5
-                        {
-                            z_top_cb_eff = h_cb.z_start_mach
-                        }
-                        if h_cb.dia_mm < h.dia_mm - 0.5
-                            && (h_cb.z_end_mach < h.z_end_mach - 0.5 || h_cb.z_start_mach < h.z_start_mach - 0.5)
-                        {
-                            has_coaxial_narrower = true
-                            if h_cb.z_start_mach < h.z_start_mach - 0.5 && h_cb.z_start_mach > cb_floor_z_lim {
-                                cb_floor_z_lim = h_cb.z_start_mach
-                            }
+                        z_top_cb_eff = h_cb.z_start_mach
+                    }
+                    if shares_coaxial
+                        && h_cb.dia_mm < h.dia_mm - 0.5
+                        && (h_cb.z_end_mach < h.z_end_mach - 0.5 || h_cb.z_start_mach < h.z_start_mach - 0.5)
+                    {
+                        has_coaxial_narrower = true
+                        if h_cb.z_start_mach < h.z_start_mach - 0.5 && h_cb.z_start_mach > cb_floor_z_lim {
+                            cb_floor_z_lim = h_cb.z_start_mach
                         }
                     }
                 }
@@ -7876,7 +7897,7 @@ pub fn synthesize_reverse_cam(
                     let full_cb_d = z_top_cb_eff - h.z_end_mach
                     if full_cb_d > safe_depth { safe_depth = clamp_f(full_cb_d, 1.5, std.f64.max(max_drill_len, 1.5)) }
                 }
-                let z_drill_face = clamp_f(z_top_cb_eff, -(part_len - 4.0), 0.0)
+                let z_drill_face = clamp_f(z_top_cb_eff, -(part_len - 1.5), 0.0)
                 // Preserve true bottom Z when `z_drill_face` is clamped upward on thin parts,
                 // and extend through-holes to `-part_len` — except counterbores/spotfaces sitting
                 // above a narrower coaxial hole, which must never plunge past the inner hole mouth.
@@ -7918,13 +7939,8 @@ pub fn synthesize_reverse_cam(
                 } else {
                     "B0 Axial Drill ${emit_cnt}x D${fmt_num(h.dia_mm)}mm"
                 }
-                let wp_z_ax = if !is_bcd && !is_partial_bcd && z_drill_face < -1.0 { 0.0 } else { z_drill_face }
-                let eff_d_ax = if !is_bcd && !is_partial_bcd && z_drill_face < -1.0 {
-                    let jaw_safe_full = -(jaw_face_z + jaw_margin + 0.5)
-                    clamp_f(safe_depth + z_drill_face.abs(), 1.5, std.f64.min(45.0, jaw_safe_full))
-                } else {
-                    safe_depth
-                }
+                let wp_z_ax = z_drill_face
+                let eff_d_ax = safe_depth
                 src.push("\n  step \"${step_title}\" {\n")
                 src.push("    work_plane \"Axial_Drill_${hi + 1}\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_2(wp_z_ax)}mm)) {\n")
                 if is_bcd {
@@ -8861,7 +8877,7 @@ pub fn synthesize_reverse_cam(
                 let bcd = if is_center_hole_r {
                     0.0
                 } else {
-                    clamp_f(raw_bcd_r, h.dia_mm + 1.0, std.f64.max(part_dia - h.dia_mm - 2.0, h.dia_mm + 1.0))
+                    clamp_f(raw_bcd_r, h.dia_mm + 1.0, std.f64.max(part_dia - h.dia_mm - 0.1, h.dia_mm + 1.0))
                 }
                 let z_entry = h.z_entry_rear_mach
                 let (is_partial_bcd_r, pbc_angs_r): (bool, Vec<f64>) = if !is_center_hole_r {
@@ -9922,7 +9938,7 @@ pub fn synthesize_reverse_cam(
             let max_ax_depth_5 = std.f64.max((top_datum_z_5 - vise_z) - 0.5, 1.5)
             let safe_depth = clamp_f(h.depth_mm, 1.5, std.f64.min(45.0, max_ax_depth_5))
             if h.repeat_count >= 2u32 && h.radial_pos_mm > 1.0 {
-                let bcd = clamp_f(2.0 * h.radial_pos_mm, h.dia_mm + 4.0, part_dia - h.dia_mm - 2.0)
+                let bcd = clamp_f(2.0 * h.radial_pos_mm, h.dia_mm + 4.0, std.f64.max(part_dia - h.dia_mm - 0.1, h.dia_mm + 4.0))
                 let pitch_5 = 360.0 / h.repeat_count.to_u64().to_f64()
                 let sa_5 = std.f64.rem_euclid(h.start_c_deg, pitch_5)
                 src.push("\n  step \"Top Face (+Z): ${h.repeat_count}x Bolt Circle D${fmt_num(h.dia_mm)}mm\" {\n")
