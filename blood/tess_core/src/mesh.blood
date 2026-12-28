@@ -3695,6 +3695,8 @@ priv fn try_tessellate_polar_sphere_sector(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
     loops: [LoopChain],
+    eff_deflection: f64,
+    eff_angle: f64,
     mut positions: Vec<d2cnc_brep_core.geom.Pt3>,
 ) -> Option<(Vec<MeshTri>, Map<u64, d2cnc_brep_core.geom.Pt2>)> {
     if !(surf is .Sphere { .. }) || loops.len() != 1 {
@@ -3718,7 +3720,6 @@ priv fn try_tessellate_polar_sphere_sector(
         return .None
     }
     let pole_tol = 0.02
-    let base_tol = 0.02
 
     let pole_count: u64 = 0
     let i_pole: u64 = 0
@@ -3732,58 +3733,82 @@ priv fn try_tessellate_polar_sphere_sector(
         return .None
     }
 
-    // Walk cyclically from the unique pole: mer_a (pole -> base[0]), base (constant-v), mer_b (base[last] -> pole).
-    let k: u64 = 0
-    let mer_a_v: Vec<u32> = []
-    let mer_a_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
+    // Walk cyclically from the unique pole: mer_a (pole -> base[0]), base (near-constant-v arc),
+    // mer_b (base[last] -> pole). Split at the exact corners where `u` leaves meridian `u_a` / `u_b`
+    // so gently tilted spherical base arcs (e.g. `15deg -> 18deg`, `dv > 0.02 rad`) still take the
+    // exact structured polar grid instead of deadlocking in ear-clipping.
+    let mer_tol = 0.05
+    let max_base_tilt = std.f64.min(0.25, 0.35 * v_span)
+    let u_a0 = lp.uvs[(i_pole + 1) % n].x
+    let k: u64 = 1
+    let mer_a_len: u64 = 1
     while k < n {
         let idx = (i_pole + k) % n
-        mer_a_v.push(lp.vids[idx])
-        mer_a_uv.push(lp.uvs[idx])
-        k += 1
-        if k > 1 && (lp.uvs[idx].y - v_base).abs() <= base_tol {
+        let uv_k = lp.uvs[idx]
+        if (wrap_to_ref(uv_k.x, u_a0) - u_a0).abs() > mer_tol {
             break
         }
+        mer_a_len = k + 1
+        k += 1
     }
-    if mer_a_v.len() < 2 || (mer_a_uv[mer_a_uv.len() - 1].y - v_base).abs() > base_tol {
+    if mer_a_len < 2 || mer_a_len >= n - 1 {
+        return .None
+    }
+    let mer_a_v: Vec<u32> = Vec.with_capacity(mer_a_len)
+    let mer_a_uv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(mer_a_len)
+    for mi in 0..mer_a_len {
+        let idx = (i_pole + mi) % n
+        mer_a_v.push(lp.vids[idx])
+        mer_a_uv.push(lp.uvs[idx])
+    }
+    if (mer_a_uv[mer_a_len - 1].y - v_base).abs() > max_base_tilt {
         return .None
     }
 
-    let base_v: Vec<u32> = [mer_a_v[mer_a_v.len() - 1]]
-    let base_uv: Vec<d2cnc_brep_core.geom.Pt2> = [mer_a_uv[mer_a_uv.len() - 1]]
-    while k < n {
-        let idx = (i_pole + k) % n
-        if (lp.uvs[idx].y - v_base).abs() <= base_tol {
-            base_v.push(lp.vids[idx])
-            base_uv.push(lp.uvs[idx])
-            k += 1
-        } else {
+    let u_b0 = lp.uvs[(i_pole + n - 1) % n].x
+    let mb_steps: u64 = 1
+    let kb: u64 = 1
+    while kb < n - mer_a_len {
+        let idx = (i_pole + n - kb) % n
+        let uv_k = lp.uvs[idx]
+        if (wrap_to_ref(uv_k.x, u_b0) - u_b0).abs() > mer_tol {
             break
         }
+        mb_steps = kb + 1
+        kb += 1
+    }
+    if mb_steps < 2 || mer_a_len + mb_steps > n + 1 {
+        return .None
+    }
+    let mb_start_off = n - (mb_steps - 1)
+    let base_start_off = mer_a_len - 1
+    if mb_start_off <= base_start_off + 1 {
+        return .None
+    }
+
+    let base_v: Vec<u32> = []
+    let base_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for bo in base_start_off..(mb_start_off + 1) {
+        let idx = (i_pole + bo) % n
+        let uv_k = lp.uvs[idx]
+        if (uv_k.y - v_base).abs() > max_base_tilt || (uv_k.y - v_pole).abs() <= 0.15 {
+            return .None
+        }
+        base_v.push(lp.vids[idx])
+        base_uv.push(uv_k)
     }
     if base_v.len() < 3 {
         return .None
     }
 
-    // Reverse mer_b so both meridians run pole -> base.
-    let mer_b_rev_v: Vec<u32> = [base_v[base_v.len() - 1]]
-    let mer_b_rev_uv: Vec<d2cnc_brep_core.geom.Pt2> = [base_uv[base_uv.len() - 1]]
-    while k < n {
-        let idx = (i_pole + k) % n
-        mer_b_rev_v.push(lp.vids[idx])
-        mer_b_rev_uv.push(lp.uvs[idx])
-        k += 1
+    let mer_b_v: Vec<u32> = Vec.with_capacity(mb_steps)
+    let mer_b_uv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(mb_steps)
+    for bi in 0..mb_steps {
+        let idx = (i_pole + n - bi) % n
+        mer_b_v.push(lp.vids[idx])
+        mer_b_uv.push(lp.uvs[idx])
     }
-    mer_b_rev_v.push(lp.vids[i_pole])
-    mer_b_rev_uv.push(lp.uvs[i_pole])
-    let mer_b_v: Vec<u32> = Vec.with_capacity(mer_b_rev_v.len())
-    let mer_b_uv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(mer_b_rev_uv.len())
-    let mb_len = mer_b_rev_v.len()
-    for ri in 0..mb_len {
-        mer_b_v.push(mer_b_rev_v[mb_len - 1 - ri])
-        mer_b_uv.push(mer_b_rev_uv[mb_len - 1 - ri])
-    }
-    if mer_b_v.len() < 2 {
+    if (mer_b_uv[mb_steps - 1].y - v_base).abs() > max_base_tilt {
         return .None
     }
 
@@ -3823,22 +3848,29 @@ priv fn try_tessellate_polar_sphere_sector(
         return .None
     }
 
-    // Normalize both meridian parameter arrays monotonically in [0, 1] from pole -> base.
+    // Normalize both meridian parameter arrays monotonically in [0, 1] from pole -> base[0/last].
+    let span_a = std.f64.max((base_uv[0].y - v_pole).abs(), 1e-6)
+    let span_b = std.f64.max((base_uv[base_uv.len() - 1].y - v_pole).abs(), 1e-6)
     let ma_ts: Vec<f64> = Vec.with_capacity(mer_a_uv.len())
     for i in 0..mer_a_uv.len() {
-        ma_ts.push(((mer_a_uv[i].y - v_pole).abs()) / v_span)
+        ma_ts.push(((mer_a_uv[i].y - v_pole).abs()) / span_a)
     }
     let mb_ts: Vec<f64> = Vec.with_capacity(mer_b_uv.len())
     for i in 0..mer_b_uv.len() {
-        mb_ts.push(((mer_b_uv[i].y - v_pole).abs()) / v_span)
+        mb_ts.push(((mer_b_uv[i].y - v_pole).abs()) / span_b)
     }
 
     let n_u = base_v.len() - 1
-    let n_v = if mer_a_v.len() <= mer_b_v.len() { mer_a_v.len() - 1 } else { mer_b_v.len() - 1 }
+    let n_v_mer = if mer_a_v.len() >= mer_b_v.len() { mer_a_v.len() - 1 } else { mer_b_v.len() - 1 }
+    if mer_a_v.len() < 2 || mer_b_v.len() < 2 {
+        return .None
+    }
+    let v_segs = estimate_axial_v_segments(surf, v_pole, v_base, eff_deflection, eff_angle)
+    let n_v = if v_segs > n_v_mer { v_segs } else { n_v_mer }
     if n_v < 1 {
         return .None
     }
-    let same_mer = mer_a_v.len() == mer_b_v.len()
+    let same_mer = mer_a_v.len() == mer_b_v.len() && n_v == mer_a_v.len() - 1
     let pole_vid = lp.vids[i_pole]
     let uv_map: Map<u64, d2cnc_brep_core.geom.Pt2> = Map.new()
     for i in 0..n {
@@ -3846,11 +3878,15 @@ priv fn try_tessellate_polar_sphere_sector(
     }
 
     // Build rows r = 0..=n_v; row 0 is pole_vid, row n_v is exact base_v[0..=n_u].
-    // Column 0 uses mer_a_v (exact when same_mer) or stitches via zipper; same for column n_u.
+    // When `same_mer`, columns 0 and n_u reuse exact mer_a_v/mer_b_v.
+    // When `!same_mer`, emit ONLY interior columns 1..=(n_u-1) and stitch mer_a_v/mer_b_v
+    // directly to col 1 and col (n_u-1) so no duplicate zero-width meridian slivers are created.
     let inner_rows: Vec<Vec<u32>> = Vec.with_capacity(n_v + 1)
     let row_ts: Vec<f64> = Vec.with_capacity(n_v + 1)
-    let col0_v: Vec<u32> = Vec.with_capacity(n_v + 1)
-    let coln_v: Vec<u32> = Vec.with_capacity(n_v + 1)
+    let c_lo: u64 = if same_mer { 0 } else { 1 }
+    let c_hi: u64 = if same_mer { n_u } else { n_u - 1 }
+    let col_left_v: Vec<u32> = Vec.with_capacity(n_v + 1)
+    let col_right_v: Vec<u32> = Vec.with_capacity(n_v + 1)
 
     for r in 0..(n_v + 1) {
         let t_r = if same_mer {
@@ -3861,24 +3897,24 @@ priv fn try_tessellate_polar_sphere_sector(
         row_ts.push(t_r)
         if r == 0 {
             inner_rows.push([pole_vid])
-            col0_v.push(pole_vid)
-            coln_v.push(pole_vid)
+            col_left_v.push(pole_vid)
+            col_right_v.push(pole_vid)
         } else if r == n_v {
-            let rv: Vec<u32> = Vec.with_capacity(n_u + 1)
-            for c in 0..(n_u + 1) { rv.push(base_v[c]) }
+            let rv: Vec<u32> = Vec.with_capacity(c_hi - c_lo + 1)
+            for c in c_lo..(c_hi + 1) { rv.push(base_v[c]) }
+            col_left_v.push(base_v[c_lo])
+            col_right_v.push(base_v[c_hi])
             inner_rows.push(rv)
-            col0_v.push(base_v[0])
-            coln_v.push(base_v[n_u])
         } else {
-            let v_r = v_pole + (v_base - v_pole) * t_r
-            let rv: Vec<u32> = Vec.with_capacity(n_u + 1)
-            for c in 0..(n_u + 1) {
+            let rv: Vec<u32> = Vec.with_capacity(c_hi - c_lo + 1)
+            for c in c_lo..(c_hi + 1) {
                 if c == 0 && same_mer {
                     rv.push(mer_a_v[r])
                 } else if c == n_u && same_mer {
                     rv.push(mer_b_v[r])
                 } else {
                     let u_c = base_us[c]
+                    let v_r = v_pole + (base_uv[c].y - v_pole) * t_r
                     let .Ok(pt) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_c, v_r, curves3) else {
                         return .None
                     }
@@ -3888,28 +3924,20 @@ priv fn try_tessellate_polar_sphere_sector(
                     rv.push(vid)
                 }
             }
-            col0_v.push(rv[0])
-            coln_v.push(rv[n_u])
+            col_left_v.push(rv[0])
+            col_right_v.push(rv[rv.len() - 1])
             inner_rows.push(rv)
         }
     }
 
     let out_tris: Vec<MeshTri> = []
-    // Pole fan: row 0 -> row 1.
-    if n_v == 1 {
+    let n_ic = c_hi - c_lo
+    // Pole fan: row 0 -> row 1 across interior columns.
+    if n_ic >= 1 {
         let r1 = inner_rows[1]
-        for c in 0..n_u {
-            let v1 = r1[c]
-            let v2 = r1[c + 1]
-            if pole_vid != v1 && v1 != v2 && v2 != pole_vid {
-                out_tris.push(MeshTri { v0: pole_vid, v1, v2 })
-            }
-        }
-    } else {
-        let r1 = inner_rows[1]
-        for c in 0..n_u {
-            let v1 = r1[c]
-            let v2 = r1[c + 1]
+        for ci in 0..n_ic {
+            let v1 = r1[ci]
+            let v2 = r1[ci + 1]
             if pole_vid != v1 && v1 != v2 && v2 != pole_vid {
                 out_tris.push(MeshTri { v0: pole_vid, v1, v2 })
             }
@@ -3918,11 +3946,11 @@ priv fn try_tessellate_polar_sphere_sector(
         for r in 1..n_v {
             let ra = inner_rows[r]
             let rb = inner_rows[r + 1]
-            for c in 0..n_u {
-                let a = ra[c]
-                let b = ra[c + 1]
-                let d = rb[c]
-                let e = rb[c + 1]
+            for ci in 0..n_ic {
+                let a = ra[ci]
+                let b = ra[ci + 1]
+                let d = rb[ci]
+                let e = rb[ci + 1]
                 if a != d && d != e && e != a {
                     out_tris.push(MeshTri { v0: a, v1: d, v2: e })
                 }
@@ -3933,10 +3961,11 @@ priv fn try_tessellate_polar_sphere_sector(
         }
     }
 
-    // If meridian sample counts differed, stitch outer meridian boundary chains strictly onto col0/coln.
+    // If meridian sample counts differed, stitch outer meridian boundary chains directly
+    // onto interior columns 1 and n_u-1 (full non-degenerate area, zero slivers).
     if !same_mer {
-        stitch_open_chains(mer_a_v.view_of(), ma_ts.view_of(), col0_v.view_of(), row_ts.view_of(), mut out_tris)
-        stitch_open_chains(coln_v.view_of(), row_ts.view_of(), mer_b_v.view_of(), mb_ts.view_of(), mut out_tris)
+        stitch_open_chains(mer_a_v.view_of(), ma_ts.view_of(), col_left_v.view_of(), row_ts.view_of(), mut out_tris)
+        stitch_open_chains(col_right_v.view_of(), row_ts.view_of(), mer_b_v.view_of(), mb_ts.view_of(), mut out_tris)
     }
 
     if out_tris.is_empty() {
@@ -4452,7 +4481,7 @@ priv fn evaluate_tessellation_inner(
         }
 
         if !did_periodic && (surf is .Sphere { .. }) {
-            if try_tessellate_polar_sphere_sector(surf, snap.curves3.view_of(), loops.view_of(), mut positions) is .Some((stris, smap)) {
+            if try_tessellate_polar_sphere_sector(surf, snap.curves3.view_of(), loops.view_of(), eff_deflection_mm, eff_angle_rad, mut positions) is .Some((stris, smap)) {
                 face_tris = stris
                 uv_by_vid = smap
                 did_periodic = true

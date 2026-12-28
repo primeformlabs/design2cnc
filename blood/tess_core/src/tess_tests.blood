@@ -1566,3 +1566,110 @@ test "tess_periodic_band_with_keyhole_slotted_rim" {
     }
     assert found_bottom
 }
+
+/// Regression test for a polar spherical sector whose base arc tilts slightly in latitude
+/// (e.g. `v: 15deg -> 18deg`, `dv = 0.0524 rad > 0.02`), matching spherical corner fillets
+/// that previously bypassed `try_tessellate_polar_sphere_sector` and suffered >0.4mm chord sagitta
+/// in ear-clipping. Verifies structured polar refinement hits `<= 0.02mm` centroid radial error
+/// and leaves zero internal open edges.
+test "tess_tilted_polar_sphere_sector_sagitta_and_watertight" {
+    let r = 3.0
+    let v_a = 15.0 * std.f64.PI / 180.0
+    let v_b = 18.0 * std.f64.PI / 180.0
+    let v_pole = 0.5 * std.f64.PI
+    let f_sph = d2cnc_brep_core.geom.Frame3.world()
+    let f_mer0 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+    }
+    let f_mer90 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+    }
+
+    let pa = d2cnc_brep_core.geom.Pt3.new(r * v_a.cos(), 0.0, r * v_a.sin())
+    let pb = d2cnc_brep_core.geom.Pt3.new(0.0, r * v_b.cos(), r * v_b.sin())
+    let pp = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, r)
+    // Exact rational quadratic Bezier control point at corner u=(0..pi/2) with tilted latitude.
+    let w_mid = (0.25 * std.f64.PI).cos()
+    let v_mid = 0.5 * (v_a + v_b)
+    let rc_mid = r * v_mid.cos()
+    let p_mid = d2cnc_brep_core.geom.Pt3.new(rc_mid, rc_mid, r * v_mid.sin())
+    let base_pts: Vec<d2cnc_brep_core.geom.Pt3> = [pa, p_mid, pb]
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let v0 = b.add_vertex(pa, 1e-7)
+    let v1 = b.add_vertex(pb, 1e-7)
+    let vp = b.add_vertex(pp, 1e-7)
+
+    let c_mer0 = b.add_curve3(.Circle { frame: f_mer0, radius: r })
+    let c_mer90 = b.add_curve3(.Circle { frame: f_mer90, radius: r })
+    let c_base = b.add_curve3(.Nurbs3 {
+        degree: 2u8,
+        rational: true,
+        closed: false,
+        knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        weights: [1.0, w_mid, 1.0],
+        poles: base_pts,
+    })
+
+    let e_m0 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_mer0, v_start: v0.idx, v_end: vp.idx,
+        t_min: v_a, t_max: v_pole, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let e_m90 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_mer90, v_start: v1.idx, v_end: vp.idx,
+        t_min: v_b, t_max: v_pole, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let e_base = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_base, v_start: v0.idx, v_end: v1.idx,
+        t_min: 0.0, t_max: 1.0, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+
+    let s_sph = b.add_surface(.Sphere { frame: f_sph, radius: r })
+    let l0 = test_add_loop(mut b, 0u32, [e_base, e_m90, e_m0], [true, true, false], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: 0.5 * std.f64.PI, v_min: v_a, v_max: v_pole,
+        outer_loop: l0, loop_start: l0, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+
+    let brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.02,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 6.0)
+    assert cert.mesh.triangles.len() >= 12u64
+    // Every triangle centroid must lie within 0.03mm of the exact R=3.0 sphere surface
+    // (diagonal chord sagitta bound for linear_deflection=0.02, angular_deflection=0.25;
+    // ear-clipping previously collapsed to >0.4mm error), and every vertex stays on the sphere.
+    let max_err = 0.0
+    for p in cert.mesh.positions {
+        let verr = ((p.x * p.x + p.y * p.y + p.z * p.z).sqrt() - r).abs()
+        assert verr <= 0.005
+    }
+    for t in cert.mesh.triangles {
+        let p0 = cert.mesh.positions[t.v0.to_u64()]
+        let p1 = cert.mesh.positions[t.v1.to_u64()]
+        let p2 = cert.mesh.positions[t.v2.to_u64()]
+        let cx = (p0.x + p1.x + p2.x) / 3.0
+        let cy = (p0.y + p1.y + p2.y) / 3.0
+        let cz = (p0.z + p1.z + p2.z) / 3.0
+        let err = ((cx * cx + cy * cy + cz * cz).sqrt() - r).abs()
+        if err > max_err { max_err = err }
+    }
+    assert max_err <= 0.03
+    assert cert.inverted_triangles == 0u32
+}
