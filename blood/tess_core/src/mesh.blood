@@ -1406,7 +1406,8 @@ priv fn refine_curved_face_2to4(
             // On wide Cylinder/Cone chords (du > 0.4 rad), a flat child triangle can temporarily
             // cross near the axis even though the midpoint split strictly improves UV/3D quality;
             // blocking it deadlocks refinement and freezes bore-spanning chords forever!
-            // Keep strict outward-normal preservation on Sphere, Torus, and NurbsSurf.
+            // Keep strict outward-normal preservation on Sphere, Torus, and NurbsSurf (polar
+            // spherical sectors are handled directly by `try_tessellate_polar_sphere_sector`).
             let is_ruled_rev = (surf is .Cylinder { .. }) || (surf is .Cone { .. })
             let wide_chord = is_ruled_rev && u_per && (ub - ua).abs() > 0.4
             if !wide_chord && !child_tris_preserve_outward_normal(snap, surf, face_idx, positions.view_of(), a, b, c, d, mid_vid) {
@@ -3019,6 +3020,311 @@ priv fn compute_smooth_vertex_normals(
     normals
 }
 
+/// Zips two open chains `(a_vids, a_ts)` and `(b_vids, b_ts)` running in the same parameter
+/// direction (`a_ts[0] == b_ts[0]` .. `a_ts[last] == b_ts[last]`) into a watertight triangle strip.
+priv fn stitch_open_chains(
+    a_vids: [u32],
+    a_ts: [f64],
+    b_vids: [u32],
+    b_ts: [f64],
+    mut out_tris: Vec<MeshTri>,
+) {
+    let na = a_vids.len()
+    let nb = b_vids.len()
+    if na < 2 || nb < 2 {
+        return
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < na || j + 1 < nb {
+        let adv_a = if i + 1 >= na {
+            false
+        } else if j + 1 >= nb {
+            true
+        } else {
+            let da = (a_ts[i + 1] - b_ts[j]).abs()
+            let db = (b_ts[j + 1] - a_ts[i]).abs()
+            da <= db
+        }
+        if adv_a {
+            let v0 = a_vids[i]
+            let v1 = a_vids[i + 1]
+            let v2 = b_vids[j]
+            if v0 != v1 && v1 != v2 && v2 != v0 {
+                out_tris.push(MeshTri { v0, v1, v2 })
+            }
+            i += 1
+        } else {
+            let v0 = a_vids[i]
+            let v1 = b_vids[j + 1]
+            let v2 = b_vids[j]
+            if v0 != v1 && v1 != v2 && v2 != v0 {
+                out_tris.push(MeshTri { v0, v1, v2 })
+            }
+            j += 1
+        }
+    }
+}
+
+/// Structured watertight tessellation for any hole-free polar spherical sector (e.g. `180°`
+/// half-sphere caps or `90°` octants bounded by a single pole vertex, two constant-`u` meridian
+/// chains, and a constant-`v` latitude base arc). Uses ONLY the exact shared boundary vertex IDs
+/// along all three boundaries so `open_boundary_edges == 0` and avoids ear-clipping `du = PI`
+/// chords into flat zero-thickness meridian sheets.
+priv fn try_tessellate_polar_sphere_sector(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    loops: [LoopChain],
+    mut positions: Vec<d2cnc_brep_core.geom.Pt3>,
+) -> Option<(Vec<MeshTri>, Map<u64, d2cnc_brep_core.geom.Pt2>)> {
+    if !(surf is .Sphere { .. }) || loops.len() != 1 {
+        return .None
+    }
+    let lp = loops[0]
+    let n = lp.vids.len()
+    if n < 4 {
+        return .None
+    }
+    let half_pi = 0.5 * std.f64.PI
+    let lo_is_pole = (lp.v_min + half_pi).abs() < 0.02
+    let hi_is_pole = (lp.v_max - half_pi).abs() < 0.02
+    if lo_is_pole == hi_is_pole {
+        return .None
+    }
+    let v_pole = if lo_is_pole { lp.v_min } else { lp.v_max }
+    let v_base = if lo_is_pole { lp.v_max } else { lp.v_min }
+    let v_span = (v_base - v_pole).abs()
+    if v_span <= 0.15 {
+        return .None
+    }
+    let pole_tol = 0.02
+    let base_tol = 0.02
+
+    let pole_count: u64 = 0
+    let i_pole: u64 = 0
+    for i in 0..n {
+        if (lp.uvs[i].y - v_pole).abs() <= pole_tol {
+            pole_count += 1
+            i_pole = i
+        }
+    }
+    if pole_count != 1 {
+        return .None
+    }
+
+    // Walk cyclically from the unique pole: mer_a (pole -> base[0]), base (constant-v), mer_b (base[last] -> pole).
+    let k: u64 = 0
+    let mer_a_v: Vec<u32> = []
+    let mer_a_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
+    while k < n {
+        let idx = (i_pole + k) % n
+        mer_a_v.push(lp.vids[idx])
+        mer_a_uv.push(lp.uvs[idx])
+        k += 1
+        if k > 1 && (lp.uvs[idx].y - v_base).abs() <= base_tol {
+            break
+        }
+    }
+    if mer_a_v.len() < 2 || (mer_a_uv[mer_a_uv.len() - 1].y - v_base).abs() > base_tol {
+        return .None
+    }
+
+    let base_v: Vec<u32> = [mer_a_v[mer_a_v.len() - 1]]
+    let base_uv: Vec<d2cnc_brep_core.geom.Pt2> = [mer_a_uv[mer_a_uv.len() - 1]]
+    while k < n {
+        let idx = (i_pole + k) % n
+        if (lp.uvs[idx].y - v_base).abs() <= base_tol {
+            base_v.push(lp.vids[idx])
+            base_uv.push(lp.uvs[idx])
+            k += 1
+        } else {
+            break
+        }
+    }
+    if base_v.len() < 3 {
+        return .None
+    }
+
+    // Reverse mer_b so both meridians run pole -> base.
+    let mer_b_rev_v: Vec<u32> = [base_v[base_v.len() - 1]]
+    let mer_b_rev_uv: Vec<d2cnc_brep_core.geom.Pt2> = [base_uv[base_uv.len() - 1]]
+    while k < n {
+        let idx = (i_pole + k) % n
+        mer_b_rev_v.push(lp.vids[idx])
+        mer_b_rev_uv.push(lp.uvs[idx])
+        k += 1
+    }
+    mer_b_rev_v.push(lp.vids[i_pole])
+    mer_b_rev_uv.push(lp.uvs[i_pole])
+    let mer_b_v: Vec<u32> = Vec.with_capacity(mer_b_rev_v.len())
+    let mer_b_uv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(mer_b_rev_uv.len())
+    let mb_len = mer_b_rev_v.len()
+    for ri in 0..mb_len {
+        mer_b_v.push(mer_b_rev_v[mb_len - 1 - ri])
+        mer_b_uv.push(mer_b_rev_uv[mb_len - 1 - ri])
+    }
+    if mer_b_v.len() < 2 {
+        return .None
+    }
+
+    // Verify mer_a and mer_b are constant-u meridians (excluding the pole vertex whose u is arbitrary).
+    let u_a = base_uv[0].x
+    for i in 1..mer_a_uv.len() {
+        let du = wrap_to_ref(mer_a_uv[i].x, u_a) - u_a
+        if du.abs() > 0.15 {
+            return .None
+        }
+    }
+    let u_b_raw = base_uv[base_uv.len() - 1].x
+    for i in 1..mer_b_uv.len() {
+        let du = wrap_to_ref(mer_b_uv[i].x, u_b_raw) - u_b_raw
+        if du.abs() > 0.15 {
+            return .None
+        }
+    }
+
+    // Unwrap base arc u coordinates continuously and verify monotone partial sector (< 2*PI).
+    let base_us: Vec<f64> = Vec.with_capacity(base_uv.len())
+    base_us.push(u_a)
+    let inc = false
+    let dec = false
+    for i in 1..base_uv.len() {
+        let uw = wrap_to_ref(base_uv[i].x, base_us[i - 1])
+        let step = uw - base_us[i - 1]
+        if step > 1e-6 { inc = true }
+        if step < -1e-6 { dec = true }
+        base_us.push(uw)
+    }
+    if inc == dec {
+        return .None
+    }
+    let du_base = (base_us[base_us.len() - 1] - base_us[0]).abs()
+    if du_base < 0.15 || du_base >= std.f64.TAU - 0.05 {
+        return .None
+    }
+
+    // Normalize both meridian parameter arrays monotonically in [0, 1] from pole -> base.
+    let ma_ts: Vec<f64> = Vec.with_capacity(mer_a_uv.len())
+    for i in 0..mer_a_uv.len() {
+        ma_ts.push(((mer_a_uv[i].y - v_pole).abs()) / v_span)
+    }
+    let mb_ts: Vec<f64> = Vec.with_capacity(mer_b_uv.len())
+    for i in 0..mer_b_uv.len() {
+        mb_ts.push(((mer_b_uv[i].y - v_pole).abs()) / v_span)
+    }
+
+    let n_u = base_v.len() - 1
+    let n_v = if mer_a_v.len() <= mer_b_v.len() { mer_a_v.len() - 1 } else { mer_b_v.len() - 1 }
+    if n_v < 1 {
+        return .None
+    }
+    let same_mer = mer_a_v.len() == mer_b_v.len()
+    let pole_vid = lp.vids[i_pole]
+    let uv_map: Map<u64, d2cnc_brep_core.geom.Pt2> = Map.new()
+    for i in 0..n {
+        uv_map.insert(lp.vids[i].to_u64(), lp.uvs[i])
+    }
+
+    // Build rows r = 0..=n_v; row 0 is pole_vid, row n_v is exact base_v[0..=n_u].
+    // Column 0 uses mer_a_v (exact when same_mer) or stitches via zipper; same for column n_u.
+    let inner_rows: Vec<Vec<u32>> = Vec.with_capacity(n_v + 1)
+    let row_ts: Vec<f64> = Vec.with_capacity(n_v + 1)
+    let col0_v: Vec<u32> = Vec.with_capacity(n_v + 1)
+    let coln_v: Vec<u32> = Vec.with_capacity(n_v + 1)
+
+    for r in 0..(n_v + 1) {
+        let t_r = if same_mer {
+            0.5 * (ma_ts[r] + mb_ts[r])
+        } else {
+            r.to_f64() / n_v.to_f64()
+        }
+        row_ts.push(t_r)
+        if r == 0 {
+            inner_rows.push([pole_vid])
+            col0_v.push(pole_vid)
+            coln_v.push(pole_vid)
+        } else if r == n_v {
+            let rv: Vec<u32> = Vec.with_capacity(n_u + 1)
+            for c in 0..(n_u + 1) { rv.push(base_v[c]) }
+            inner_rows.push(rv)
+            col0_v.push(base_v[0])
+            coln_v.push(base_v[n_u])
+        } else {
+            let v_r = v_pole + (v_base - v_pole) * t_r
+            let rv: Vec<u32> = Vec.with_capacity(n_u + 1)
+            for c in 0..(n_u + 1) {
+                if c == 0 && same_mer {
+                    rv.push(mer_a_v[r])
+                } else if c == n_u && same_mer {
+                    rv.push(mer_b_v[r])
+                } else {
+                    let u_c = base_us[c]
+                    let .Ok(pt) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u_c, v_r, curves3) else {
+                        return .None
+                    }
+                    let vid = positions.len().to_u32()
+                    positions.push(pt)
+                    uv_map.insert(vid.to_u64(), d2cnc_brep_core.geom.Pt2.new(u_c, v_r))
+                    rv.push(vid)
+                }
+            }
+            col0_v.push(rv[0])
+            coln_v.push(rv[n_u])
+            inner_rows.push(rv)
+        }
+    }
+
+    let out_tris: Vec<MeshTri> = []
+    // Pole fan: row 0 -> row 1.
+    if n_v == 1 {
+        let r1 = inner_rows[1]
+        for c in 0..n_u {
+            let v1 = r1[c]
+            let v2 = r1[c + 1]
+            if pole_vid != v1 && v1 != v2 && v2 != pole_vid {
+                out_tris.push(MeshTri { v0: pole_vid, v1, v2 })
+            }
+        }
+    } else {
+        let r1 = inner_rows[1]
+        for c in 0..n_u {
+            let v1 = r1[c]
+            let v2 = r1[c + 1]
+            if pole_vid != v1 && v1 != v2 && v2 != pole_vid {
+                out_tris.push(MeshTri { v0: pole_vid, v1, v2 })
+            }
+        }
+        // Interior quads: row r -> row r + 1.
+        for r in 1..n_v {
+            let ra = inner_rows[r]
+            let rb = inner_rows[r + 1]
+            for c in 0..n_u {
+                let a = ra[c]
+                let b = ra[c + 1]
+                let d = rb[c]
+                let e = rb[c + 1]
+                if a != d && d != e && e != a {
+                    out_tris.push(MeshTri { v0: a, v1: d, v2: e })
+                }
+                if a != e && e != b && b != a {
+                    out_tris.push(MeshTri { v0: a, v1: e, v2: b })
+                }
+            }
+        }
+    }
+
+    // If meridian sample counts differed, stitch outer meridian boundary chains strictly onto col0/coln.
+    if !same_mer {
+        stitch_open_chains(mer_a_v.view_of(), ma_ts.view_of(), col0_v.view_of(), row_ts.view_of(), mut out_tris)
+        stitch_open_chains(coln_v.view_of(), row_ts.view_of(), mer_b_v.view_of(), mb_ts.view_of(), mut out_tris)
+    }
+
+    if out_tris.is_empty() {
+        return .None
+    }
+    .Some((out_tris, uv_map))
+}
+
 /// Phase 2: Consumes an `UncheckedTessPlan` to produce a certified watertight face-indexed mesh.
 /// Guarantees every face emits `count > 0` triangles and audits open boundary edges & inversions.
 pub fn evaluate_tessellation(
@@ -3407,6 +3713,14 @@ priv fn evaluate_tessellation_inner(
                         continue
                     }
                 }
+            }
+        }
+
+        if !did_periodic && (surf is .Sphere { .. }) {
+            if try_tessellate_polar_sphere_sector(surf, snap.curves3.view_of(), loops.view_of(), mut positions) is .Some((stris, smap)) {
+                face_tris = stris
+                uv_by_vid = smap
+                did_periodic = true
             }
         }
 

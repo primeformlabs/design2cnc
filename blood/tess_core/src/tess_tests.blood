@@ -1117,3 +1117,125 @@ test "preview_small_cylinder_refines_wide_bowtie_chords" {
         assert m20 >= r - 0.35
     }
 }
+
+/// Regression test for two 180-degree half-sphere caps sharing two meridian arcs meeting at a pole
+/// and resting on a flat base disk (exact topology of `nist_ftc_06` spherical bosses `f6/f7` & `f62/f79`).
+/// Previously `wide_chord` excluded `.Sphere`, deadlocking `refine_curved_face_2to4` on `du = PI`
+/// meridian chords and collapsing both halves into zero-thickness vertical sheets.
+test "tess_split_half_sphere_cap_exact_volume_and_watertight" {
+    let r = 15.875
+    let z_cut = -10.1925 // base circle r = sqrt(R^2 - z_cut^2) = 12.1708
+    let rc = (r * r - z_cut * z_cut).sqrt()
+    let v_cut = std.f64.atan2(z_cut, rc)
+    let h_cap = r - z_cut
+    let expected_vol = std.f64.PI * h_cap * h_cap * (3.0 * r - h_cap) / 3.0
+    let expected_cap_area = 2.0 * std.f64.PI * r * h_cap
+
+    let f_sph = d2cnc_brep_core.geom.Frame3.world()
+    let f_base = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_cut),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    // Meridian circle frame for u = 0 (XZ plane): x = (1,0,0), y = (0,0,1), z = (0,-1,0)
+    let f_mer0 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+    }
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let v0 = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(rc, 0.0, z_cut), 1e-7)
+    let v1 = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(-rc, 0.0, z_cut), 1e-7)
+    let v_pole = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, r), 1e-7)
+
+    let c_base = b.add_curve3(.Circle { frame: f_base, radius: rc })
+    let c_mer = b.add_curve3(.Circle { frame: f_mer0, radius: r })
+
+    // Two 180-deg base half-circles: [0..PI] and [PI..2*PI]
+    let e_b0 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_base, v_start: v0.idx, v_end: v1.idx,
+        t_min: 0.0, t_max: std.f64.PI, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let e_b1 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_base, v_start: v1.idx, v_end: v0.idx,
+        t_min: std.f64.PI, t_max: std.f64.TAU, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    // Two meridian arcs meeting at north pole (t = PI/2):
+    // m0: v0 (t = v_cut) -> v_pole (t = PI/2)
+    // m1: v_pole (t = PI/2) -> v1 (t = PI - v_cut)
+    let e_m0 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_mer, v_start: v0.idx, v_end: v_pole.idx,
+        t_min: v_cut, t_max: 0.5 * std.f64.PI, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let e_m1 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_mer, v_start: v_pole.idx, v_end: v1.idx,
+        t_min: 0.5 * std.f64.PI, t_max: std.f64.PI - v_cut, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+
+    let s_sph = b.add_surface(.Sphere { frame: f_sph, radius: r })
+    let s_bot = b.add_surface(.Plane { frame: f_base })
+
+    // Face 0: upper-Y half-sphere (v0 -> v1 via e_b0, v1 -> v_pole via e_m1 rev, v_pole -> v0 via e_m0 rev)
+    let l0 = test_add_loop(mut b, 0u32, [e_b0, e_m1, e_m0], [true, false, false], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.PI, v_min: v_cut, v_max: 0.5 * std.f64.PI,
+        outer_loop: l0, loop_start: l0, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+    // Face 1: lower-Y half-sphere (v1 -> v0 via e_b1, v0 -> v_pole via e_m0, v_pole -> v1 via e_m1)
+    let l1 = test_add_loop(mut b, 1u32, [e_b1, e_m0, e_m1], [true, true, true], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: std.f64.PI, u_max: std.f64.TAU, v_min: v_cut, v_max: 0.5 * std.f64.PI,
+        outer_loop: l1, loop_start: l1, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+    // Face 2: flat bottom disk closing the cap solid
+    let l2 = test_add_loop(mut b, 2u32, [e_b1, e_b0], [false, false], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_bot, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: -rc, u_max: rc, v_min: -rc, v_max: rc,
+        outer_loop: l2, loop_start: l2, loop_count: 1u32, forward: false, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 3u32, is_closed: true })
+
+    let brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: true,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.08,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 40.0)
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+
+    let cap_area = 0.0
+    for fi in 0..2u64 {
+        let fr = cert.mesh.face_triangle_ranges[fi]
+        assert fr.count >= 60u32
+        let s = fr.start.to_u64()
+        let c = fr.count.to_u64()
+        for ti in s..(s + c) {
+            let t = cert.mesh.triangles[ti]
+            let p0 = cert.mesh.positions[t.v0.to_u64()]
+            let p1 = cert.mesh.positions[t.v1.to_u64()]
+            let p2 = cert.mesh.positions[t.v2.to_u64()]
+            let mx = (p0.x + p1.x + p2.x) / 3.0
+            let my = (p0.y + p1.y + p2.y) / 3.0
+            let mz = (p0.z + p1.z + p2.z) / 3.0
+            let cr = (mx * mx + my * my + mz * mz).sqrt()
+            assert cr >= r - 1.5
+            cap_area += 0.5 * p1.sub_pt(p0).cross(p2.sub_pt(p0)).norm()
+        }
+    }
+    assert approx_eq(cap_area, expected_cap_area, 30.0)
+    let got_vol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+    assert approx_eq(got_vol, expected_vol, 250.0)
+}
