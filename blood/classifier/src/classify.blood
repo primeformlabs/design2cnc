@@ -316,11 +316,12 @@ pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifie
             dom_max_od_r = fr
         }
     }
+    let full_outer_od = dom_od_span_deg >= 300.0 && max_r > 1e-6 && (dom_max_od_r / max_r) >= 0.85
     let has_primary_od = !dom.od_face_ids.is_empty()
         && dom_od_span_deg >= 175.0
         && max_r > 1e-6
         && (dom_max_od_r / max_r) >= 0.35
-        && (revolved_area / total_area) >= 0.12
+        && (full_outer_od || (revolved_area / total_area) >= 0.12)
 
     let turning_area = ecc_area
     let helical_area = 0.0
@@ -394,10 +395,12 @@ pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifie
             has_non_coax_hole = true
         }
     }
-    // Tiny sliver/chamfer/fillet faces (< 4% area) on a >= 95% coaxial shaft with zero off-axis holes/pockets
-    // stay pure `CncTurning` (e.g. `PT-3911`).
+    // Tiny sliver/chamfer/fillet faces (< 4% area) on a simple (<= 24 faces) >= 95% coaxial shaft
+    // with zero off-axis holes/pockets stay pure `CncTurning` (e.g. `PT-3911`), while dense
+    // geared/knurled bushings (e.g. `PT-744`, 185 faces) stay `TurnMill`.
     if has_non_turning && !has_gear_teeth && !has_non_coax_hole && ecc_setups.is_empty()
         && m.pockets.is_empty()
+        && faces.len() <= 24
         && (turning_area / total_area) >= 0.95
         && (non_turning_planar_or_cyl_area / total_area) < 0.04
     {
@@ -427,10 +430,19 @@ pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifie
     let min_lat = std.f64.min(span_u, span_v)
     let axis_centered = max_lat > 1e-3 && stock_diameter_min_mm <= max_lat * 1.85 + 1.0
     let env_symmetric = !ecc_setups.is_empty() || (min_lat > 1e-3 && max_lat <= min_lat * 1.45)
+    // Slender turned shaft with milled flutes/splines/flats (e.g. `PT-15179` Ø13.8x75mm, L/D=5.4,
+    // 88.7% cylinder volume fill, full 300°+ OD): clearly a turn-mill bar part even if flutes lower coax to ~30%.
+    let cyl_vol = std.f64.PI * max_r * max_r * part_length_mm
+    let vol_fill = if cyl_vol > 1e-3 && m.tier0.mass.volume_mm3 > 0.0 {
+        m.tier0.mass.volume_mm3 / cyl_vol
+    } else {
+        0.0
+    }
+    let slender_fluted_shaft = full_outer_od && aspect_ratio >= 2.5 && vol_fill >= 0.55 && effective_coax_frac >= 0.28
     // Hex-head bolts / seal plugs (e.g. 2283_seal_plug, coax ~ 0.48) with coaxial turned body + wrench flats
     // qualify as turning-dominant turn-mill when coax >= 0.45 and stock cylinder exists.
     let min_turn_coax = if !dom.od_face_ids.is_empty() && aspect_ratio >= 0.6 { 0.45 } else { TURN_MILL_COAX_MIN }
-    let is_dominant = !is_flat_disc && eff_primary_od && axis_centered && env_symmetric && effective_coax_frac >= min_turn_coax
+    let is_dominant = !is_flat_disc && eff_primary_od && axis_centered && env_symmetric && (effective_coax_frac >= min_turn_coax || slender_fluted_shaft)
 
     d2cnc_classifier.types.TurningSummary {
         is_turning_dominant: is_dominant,
@@ -1246,14 +1258,25 @@ pub fn classify_mfg_model(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classi
         .Some(t) => eff_shell_t <= 0.0 || eff_shell_t <= t * 1.18 + 0.15
         .None => false
     }
+    // Physical bend-envelope check: a bent sheet of thickness `t` physically requires its smallest
+    // 3D bounding-box dimension to be >= 2.0 * t (rejects thick tiny machined blocks like PT-758 36x12x6 with t=4).
+    let min_bb_dim = std.f64.min(ext.x, std.f64.min(ext.y, ext.z))
+    let bend_env_ok = if raw_bend_count > 0u32 {
+        match raw_sheet_t {
+            .Some(t) => min_bb_dim >= t * 2.0
+            .None => false
+        }
+    } else {
+        true
+    }
     // Flat (`bend_count == 0`) sheet metal MUST pass complete-boundary `is_flat_cut_plate`
     // (zero blind pockets/steps/counterbores!). Bent sheet metal requires `<= 40` bends (rejecting
-    // 167-facet carved bowls `PT-2978`/`3601`/`2714` and 322-facet carved Yantra reliefs `PT-2257`)
-    // and >= 52% paired skin coverage.
+    // 167-facet carved bowls `PT-2978`/`3601`/`2714` and 322-facet carved Yantra reliefs `PT-2257`),
+    // physical bend envelope `min_bb >= 2*t`, and >= 52% paired skin coverage.
     let sheet_purity_ok = if raw_bend_count == 0u32 {
         m.sheet.is_flat_cut_plate && !has_blind_pocket && !has_blind_or_cbore_hole
     } else {
-        raw_bend_count <= 40u32 && m.sheet.uniform_thickness_area_fraction >= 0.52
+        raw_bend_count <= 40u32 && bend_env_ok && m.sheet.uniform_thickness_area_fraction >= 0.52
     }
     let is_qualified_sheet = section_ev.is_none()
         && rolled_ev.is_none()

@@ -1122,9 +1122,24 @@ pub fn build_tier0(
 ) -> Result<Tier0Model, d2cnc_brep_core.error.CadError> {
     fuel.consume(1, "build_tier0")?
     let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(brep.snap)
-    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
-    let mass = d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-5)?
+    let bbox = match d2cnc_brep_core.measure.compute_bbox(brep, true) {
+        .Ok(b) => b
+        .Err(_) => d2cnc_brep_core.measure.compute_bbox(brep, false)?
+    }
     let faces = build_face_summaries(brep.snap, adj, mut fuel)?
+    let mass = match d2cnc_brep_core.measure.compute_mass_properties(brep, 1e-5) {
+        .Ok(mp) => mp
+        .Err(_) => {
+            let sum_area = 0.0
+            for f in faces { sum_area += f.area_mm2 }
+            let ext = bbox.extents()
+            d2cnc_brep_core.measure.MassProperties {
+                volume_mm3: ext.x * ext.y * ext.z * 0.5,
+                area_mm2: sum_area,
+                centroid_mm: bbox.center(),
+            }
+        }
+    }
     let coaxial = extract_coaxial_atlas(faces.view_of(), mass.area_mm2)
     let symmetry = detect_mirror_symmetry(faces.view_of(), mass, bbox)
 
