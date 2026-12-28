@@ -9609,23 +9609,44 @@ priv fn fe_phase_c_cavity_fills(
                 let ax_cyl_r = 0.0
                 let ax_cyl_rp = 0.0
                 let ax_cyl_ang = 0.0
+                let has_taper_csink = false
                 for fi_ah in f0.faces {
                     let .Some(fr_ah) = init_snap.get_face(fi_ah.to_u64()) else { continue }
                     match init_snap.surfaces[fr_ah.surf_id.to_u64()] {
                         .Cylinder { frame: cf_ah, radius: r_ah } => {
                             if cf_ah.z_dir.dot(frame.z_dir).abs() >= 0.98 && r_ah >= 0.75 && r_ah <= 10.0 {
-                                ax_cyl_ok = true
-                                ax_cyl_r = r_ah
-                                let (rp_ah, th_ah, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cf_ah.origin)
-                                ax_cyl_rp = rp_ah
-                                ax_cyl_ang = std.f64.rem_euclid(th_ah * (180.0 / std.f64.PI), 360.0)
-                                break
+                                if !ax_cyl_ok || r_ah < ax_cyl_r {
+                                    ax_cyl_ok = true
+                                    ax_cyl_r = r_ah
+                                    let (rp_ah, th_ah, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cf_ah.origin)
+                                    ax_cyl_rp = rp_ah
+                                    ax_cyl_ang = std.f64.rem_euclid(th_ah * (180.0 / std.f64.PI), 360.0)
+                                }
+                            }
+                        }
+                        .Cone { frame: cf_cn, .. } => {
+                            // Reject promoting a stepped/countersunk cavity to a full-width straight twist drill
+                            // (a straight drill at the rim diameter gouges the inner conical countersink wall!).
+                            if cf_cn.z_dir.dot(frame.z_dir).abs() >= 0.98 {
+                                let cpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fi_ah)
+                                if !cpts.is_empty() {
+                                    let cz_lo = std.f64.INFINITY
+                                    let cz_hi = std.f64.NEG_INFINITY
+                                    for cp in cpts {
+                                        let (_, _, cz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cp)
+                                        if cz < cz_lo { cz_lo = cz }
+                                        if cz > cz_hi { cz_hi = cz }
+                                    }
+                                    if (cz_hi - cz_lo) >= 0.5 {
+                                        has_taper_csink = true
+                                    }
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                if ax_cyl_ok && (is_circ_rim || f0.r_min_mm > 0.25 * stock.part_dia_mm || f0.approach_dir.dot(frame.z_dir).abs() >= 0.98) {
+                if ax_cyl_ok && !has_taper_csink && (is_circ_rim || f0.r_min_mm > 0.25 * stock.part_dia_mm || f0.approach_dir.dot(frame.z_dir).abs() >= 0.98) {
                     is_ax_hole_c = true
                     // Use exact analytical cylinder diameter & axis origin (`#794`/`#798`) rather
                     // than chamfer/bbox width (fixes ro80_g2 `5.2716mm @ 22.64deg -> 5.000mm @ 22.5deg`).
