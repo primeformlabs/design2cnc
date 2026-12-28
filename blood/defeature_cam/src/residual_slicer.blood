@@ -2828,6 +2828,91 @@ pub fn coalesce_axis_slab_holes(
     out
 }
 
+/// Returns true iff two outer-island sets match 1-to-1 within exact `0`-gouge tolerances
+/// (`0.5%` area, `0.015mm` bbox on all 4 sides, and bidirectional `0.015mm` loop containment).
+priv fn rs_outer_slabs_match(
+    a: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    b: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+) -> bool {
+    let n = a.len()
+    if n == 0u64 || n != b.len() { return false }
+    let used: Vec<bool> = Vec.with_capacity(n)
+    let b_areas: Vec<f64> = Vec.with_capacity(n)
+    let b_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(n)
+    for j in 0..n {
+        used.push(false)
+        b_areas.push(d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(b[j].outer.view_of()).abs())
+        b_bbs.push(rs_pt2_bbox(b[j].outer.view_of()))
+    }
+    for i in 0..n {
+        let al = a[i].outer.view_of()
+        if al.len() < 3 { return false }
+        let aa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(al).abs()
+        let abb = rs_pt2_bbox(al)
+        let matched = false
+        for j in 0..n {
+            if used[j] { continue }
+            let bl = b[j].outer.view_of()
+            if bl.len() < 3 { continue }
+            let max_a = std.f64.max(aa, b_areas[j])
+            if max_a <= 1e-6 || (aa - b_areas[j]).abs() > 0.005 * max_a { continue }
+            let bbb = b_bbs[j]
+            if (abb.0 - bbb.0).abs() > 0.015 || (abb.1 - bbb.1).abs() > 0.015 ||
+               (abb.2 - bbb.2).abs() > 0.015 || (abb.3 - bbb.3).abs() > 0.015 {
+                continue
+            }
+            let a_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(al)]
+            let a_bb_wrap: Vec<(f64, f64, f64, f64)> = [abb]
+            let b_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(bl)]
+            let b_bb_wrap: Vec<(f64, f64, f64, f64)> = [bbb]
+            if rs_loop_contained_in_union(al, b_wrap.view_of(), b_bb_wrap.view_of(), 0.002) &&
+               rs_loop_contained_in_union(bl, a_wrap.view_of(), a_bb_wrap.view_of(), 0.015) {
+                used[j] = true
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+/// Coalesces consecutive Z-slabs with identical outer-perimeter island silhouettes into single
+/// continuous full-depth passes (capped at `max_depth_mm` for realistic tool flute length).
+/// Keeps vertical outer walls seam-free and cuts redundant horizontal/rest passes (`#1547 §2`).
+/// Hole pockets are coalesced independently from the original un-coalesced slabs.
+pub fn coalesce_axis_outer_slabs(slabs: [SlabPlan], max_depth_mm: f64) -> Vec<SlabPlan> {
+    let out: Vec<SlabPlan> = []
+    if slabs.is_empty() { return out }
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        let cur = SlabPlan {
+            w_top: slabs[i].w_top,
+            w_bot: slabs[i].w_bot,
+            depth: slabs[i].depth,
+            outer_islands: rs_clone_regions(slabs[i].outer_islands.view_of()),
+            free_holes: [],
+        }
+        let j = i + 1u64
+        while j < slabs.len() {
+            if (cur.w_bot - slabs[j].w_top).abs() > 0.05 { break }
+            let new_depth = cur.w_top - slabs[j].w_bot
+            if max_depth_mm > 0.0 && new_depth > max_depth_mm { break }
+            if !rs_outer_slabs_match(cur.outer_islands.view_of(), slabs[j].outer_islands.view_of()) {
+                break
+            }
+            cur.w_bot = slabs[j].w_bot
+            cur.depth = new_depth
+            // Always retain the lower (monotonically widest) cumulative keep-out islands (`0`-gouge!).
+            cur.outer_islands = rs_clone_regions(slabs[j].outer_islands.view_of())
+            j += 1u64
+        }
+        out.push(move cur)
+        i = j
+    }
+    out
+}
+
 /// Targeted curvature-driven micro rest-machining window (`D6.0 / D3.0 / D1.5mm`, `#1410`)
 /// emitted strictly over concave island corners where a roughing end mill leaves an uncut cusp.
 @derive(Copy, Default, Eq, Show)
@@ -3204,9 +3289,13 @@ pub fn synthesize_residual_slicer_from_tris(
     let eff_ext_dia = if ext_dia >= 2.0 { ext_dia } else { 6.0 }
     let (ext_rpm, ext_feed) = rs_calc_rpm_feed(eff_ext_dia)
 
-    // --- Emit Op 1 (+Z) slabs ---
-    for si in 0..op1_slabs.len() {
-        let sl = op1_slabs[si]
+    let max_outer_merge_depth = std.f64.max(eff_ext_dia * 4.5, 16.0)
+
+    // --- Emit Op 1 (+Z) slabs (coalesce identical outer-perimeter depth slices!) ---
+    let op1_emit = coalesce_axis_outer_slabs(op1_slabs.view_of(), max_outer_merge_depth)
+    mut_summary.op1_slabs = op1_emit.len()
+    for si in 0..op1_emit.len() {
+        let sl = op1_emit[si]
         let req_fl = sl.depth + 4.0
         let req_rc = (-sl.w_bot) + 4.0
         let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
@@ -3299,8 +3388,9 @@ pub fn synthesize_residual_slicer_from_tris(
         if slabs.is_empty() { continue }
         let bb = side_bbs_all[ai]
         let pad_xy = eff_ext_dia + 2.0
-        for si in 0..slabs.len() {
-            let sl = slabs[si]
+        let side_emit = coalesce_axis_outer_slabs(slabs, max_outer_merge_depth)
+        for si in 0..side_emit.len() {
+            let sl = side_emit[si]
             let req_fl = sl.depth + 4.0
             let req_rc = (bb.5 - sl.w_bot) + 4.0
             let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
@@ -3390,9 +3480,11 @@ pub fn synthesize_residual_slicer_from_tris(
         }
     }
 
-    // --- Emit Op 2 (-Z flipped) slabs ---
-    for si in 0..op2_slabs.len() {
-        let sl = op2_slabs[si]
+    // --- Emit Op 2 (-Z flipped) slabs (coalesce identical outer-perimeter depth slices!) ---
+    let op2_emit = coalesce_axis_outer_slabs(op2_slabs.view_of(), max_outer_merge_depth)
+    mut_summary.op2_slabs = op2_emit.len()
+    for si in 0..op2_emit.len() {
+        let sl = op2_emit[si]
         let req_fl = sl.depth + 4.0
         let req_rc = (-sl.w_bot) + 4.0
         let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
