@@ -1541,17 +1541,29 @@ pub fn synthesize_analytical_prismatic(
                 // `area(C) + 0.05 >= area(H)`, `C` covers all vertices of `H`, AND NO vertex of `C`
                 // lies strictly inside `H` (with 0.05mm margin so inner U-channel corners fail!).
                 let cur_strictly_covers = false
-                if cur_list.len() == 1 && cum_hull.len() == 1 {
+                if cur_list.len() == 1 && !cum_hull.is_empty() {
                     let a_cur = d2cnc_defeature_cam.cam_common.poly_area_sum(cur_list.view_of())
                     let a_cum = d2cnc_defeature_cam.cam_common.poly_area_sum(cum_hull.view_of())
                     if a_cur + 0.05 >= a_cum && pa_polys_cover_all_pts(cur_list.view_of(), cum_hull.view_of(), 0.05) {
-                        let h_lp = pa_poly_to_loop2d(cum_hull[0].view_of())
                         let c_inside = false
-                        for cp in cur_list[0] {
-                            if d2cnc_defeature_cam.cam_common.loop2_contains_pt(h_lp, cp.x, cp.y) && d2cnc_defeature_cam.cam_common.loop2_boundary_dist(h_lp, cp.x, cp.y) > 0.05 {
-                                c_inside = true
-                                break
+                        let nc_pt = cur_list[0].len()
+                        for hi_c in 0..cum_hull.len() {
+                            let h_lp = pa_poly_to_loop2d(cum_hull[hi_c].view_of())
+                            for ci_p in 0..nc_pt {
+                                let cp = cur_list[0][ci_p]
+                                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(h_lp, cp.x, cp.y) && d2cnc_defeature_cam.cam_common.loop2_boundary_dist(h_lp, cp.x, cp.y) > 0.05 {
+                                    c_inside = true
+                                    break
+                                }
+                                let cn = cur_list[0][(ci_p + 1u64) % nc_pt]
+                                let mx = 0.5 * (cp.x + cn.x)
+                                let my = 0.5 * (cp.y + cn.y)
+                                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(h_lp, mx, my) && d2cnc_defeature_cam.cam_common.loop2_boundary_dist(h_lp, mx, my) > 0.05 {
+                                    c_inside = true
+                                    break
+                                }
                             }
+                            if c_inside { break }
                         }
                         if !c_inside { cur_strictly_covers = true }
                     }
@@ -4139,9 +4151,9 @@ priv fn pa_has_island_concave_corner(pts: [d2cnc_brep_core.geom.Pt2]) -> bool {
     false
 }
 
-/// Checks whether every vertex of every polygon in `sub_list` lies inside or within `tol` of
-/// at least one polygon in `outer_list`. Guards against `boolean_2d(.Union)` silently dropping
-/// a wider chamfer/taper slice.
+/// Checks whether every vertex AND edge midpoint of every polygon in `sub_list` lies inside or
+/// within `tol` of at least one polygon in `outer_list`. Guards against `boolean_2d(.Union)`
+/// silently dropping a wider chamfer/taper slice OR a solid bridge spanning between split islands!
 priv fn pa_polys_cover_all_pts(
     outer_list: [Vec<d2cnc_brep_core.geom.Pt2>],
     sub_list: [Vec<d2cnc_brep_core.geom.Pt2>],
@@ -4154,7 +4166,9 @@ priv fn pa_polys_cover_all_pts(
         outer_lps.push(pa_poly_to_loop2d(ply.view_of()))
     }
     for sp in sub_list {
-        for pt in sp {
+        let ns = sp.len()
+        for si in 0..ns {
+            let pt = sp[si]
             let ok = false
             for lp in outer_lps {
                 if d2cnc_defeature_cam.cam_common.loop2_contains_pt(lp, pt.x, pt.y) || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(lp, pt.x, pt.y) <= tol {
@@ -4163,12 +4177,68 @@ priv fn pa_polys_cover_all_pts(
                 }
             }
             if !ok { return false }
+            let pn = sp[(si + 1u64) % ns]
+            let mx = 0.5 * (pt.x + pn.x)
+            let my = 0.5 * (pt.y + pn.y)
+            let ok_m = false
+            for lp in outer_lps {
+                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(lp, mx, my) || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(lp, mx, my) <= tol {
+                    ok_m = true
+                    break
+                }
+            }
+            if !ok_m { return false }
         }
     }
     true
 }
 
+/// Tiny outward edge-normal offset (`eps ~ 0.005mm`) used strictly as a retry perturbation
+/// when exact collinear overlapping segments cause `boolean_2d(.Union)` to drop a region.
+priv fn pa_nudge_polys_outward(
+    polys: [Vec<d2cnc_brep_core.geom.Pt2>],
+    eps: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(polys.len())
+    for ply in polys {
+        let n = ply.len()
+        if n < 3 {
+            out.push(ply.clone())
+            continue
+        }
+        let sgn = if d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ply.view_of()) >= 0.0 { 1.0 } else { -1.0 }
+        let np: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        for i in 0..n {
+            let pp = ply[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+            let pc = ply[i]
+            let pn = ply[(i + 1u64) % n]
+            let d0x = pc.x - pp.x; let d0y = pc.y - pp.y
+            let d1x = pn.x - pc.x; let d1y = pn.y - pc.y
+            let l0 = (d0x * d0x + d0y * d0y).sqrt()
+            let l1 = (d1x * d1x + d1y * d1y).sqrt()
+            let n0x = if l0 > 1e-9 { sgn * d0y / l0 } else { 0.0 }
+            let n0y = if l0 > 1e-9 { -sgn * d0x / l0 } else { 0.0 }
+            let n1x = if l1 > 1e-9 { sgn * d1y / l1 } else { 0.0 }
+            let n1y = if l1 > 1e-9 { -sgn * d1x / l1 } else { 0.0 }
+            let bx = n0x + n1x; let by = n0y + n1y
+            let bl = (bx * bx + by * by).sqrt()
+            if bl > 1e-6 {
+                let ux = bx / bl; let uy = by / bl
+                let d = (ux * n0x + uy * n0y).max(0.5)
+                np.push(d2cnc_brep_core.geom.Pt2.new(pc.x + ux * (eps / d), pc.y + uy * (eps / d)))
+            } else {
+                np.push(d2cnc_brep_core.geom.Pt2.new(pc.x + n0x * eps, pc.y + n0y * eps))
+            }
+        }
+        out.push(np)
+    }
+    out
+}
+
 /// Unions two lists of CCW outer silhouette polygons into disjoint outer `PolyRegion2D` outers.
+/// Verifies both vertex and edge-midpoint containment; if exact collinear overlaps cause
+/// `boolean_2d(.Union)` to drop part of either input, retries once with a `0.005mm` outward
+/// perturbation on `b_list` (strictly non-undercutting).
 priv fn pa_union_outer_polys(
     move a_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
     move b_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
@@ -4176,22 +4246,49 @@ priv fn pa_union_outer_polys(
     if a_list.is_empty() { return b_list }
     if b_list.is_empty() { return a_list }
     let fallback_b = d2cnc_defeature_cam.cam_common.poly_area_sum(b_list.view_of()) > d2cnc_defeature_cam.cam_common.poly_area_sum(a_list.view_of())
+    let first_ok = false
+    let first_out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     match d2cnc_brep_core.section_bool2d.boolean_2d(a_list.clone(), b_list.clone(), .Union) {
         .Ok(regs) => {
-            if regs.is_empty() { return if fallback_b { b_list } else { a_list } }
-            let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
             for r in regs {
                 if r.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= 0.05 {
-                    out.push(r.outer.clone())
+                    first_out.push(r.outer.clone())
                 }
             }
-            if out.is_empty() {
-                if fallback_b { b_list } else { a_list }
-            } else {
-                out
+            if !first_out.is_empty()
+                && pa_polys_cover_all_pts(first_out.view_of(), a_list.view_of(), 0.05)
+                && pa_polys_cover_all_pts(first_out.view_of(), b_list.view_of(), 0.05)
+            {
+                first_ok = true
             }
         }
-        .Err(_) => if fallback_b { b_list } else { a_list },
+        .Err(_) => {}
+    }
+    if first_ok { return first_out }
+    let b_nudged = pa_nudge_polys_outward(b_list.view_of(), 0.005)
+    match d2cnc_brep_core.section_bool2d.boolean_2d(a_list.clone(), b_nudged, .Union) {
+        .Ok(regs2) => {
+            let out2: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+            for r in regs2 {
+                if r.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= 0.05 {
+                    out2.push(r.outer.clone())
+                }
+            }
+            if !out2.is_empty()
+                && pa_polys_cover_all_pts(out2.view_of(), a_list.view_of(), 0.05)
+                && pa_polys_cover_all_pts(out2.view_of(), b_list.view_of(), 0.05)
+            {
+                return out2
+            }
+        }
+        .Err(_) => {}
+    }
+    if !first_out.is_empty() {
+        first_out
+    } else if fallback_b {
+        b_list
+    } else {
+        a_list
     }
 }
 
