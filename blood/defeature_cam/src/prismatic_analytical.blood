@@ -1795,27 +1795,52 @@ pub fn synthesize_analytical_prismatic(
             if cum_hull.is_empty() {
                 cum_hull = cur_list
             } else {
-                // Always union with `cum_hull` (vertex-only point-in-polygon can falsely claim a
-                // concave/U-shaped lower tier covers a solid upper plate when all outer corners
-                // coincide, causing a `+Z` roof crash underneath the upper overhang!).
-                let merged_h = pa_union_outer_polys(cum_hull.clone(), cur_list.clone())
-                let req_area = pa_poly_area_sum(cum_hull.view_of()).max(pa_poly_area_sum(cur_list.view_of()))
-                if !merged_h.is_empty()
-                    && pa_poly_area_sum(merged_h.view_of()) + 0.15 >= req_area
-                    && pa_polys_cover_all_pts(merged_h.view_of(), cum_hull.view_of(), 0.10)
-                    && pa_polys_cover_all_pts(merged_h.view_of(), cur_list.view_of(), 0.10)
-                {
-                    let nh_extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
-                    for ei_m in 1..merged_h.len() { nh_extras.push(merged_h[ei_m].clone()) }
-                    outer_tiers[ti_h].poly_pts = merged_h[0].clone()
-                    outer_tiers[ti_h].extra_islands = nh_extras
-                    cum_hull = merged_h
+                // Exact `H ⊆ C` fast-path (avoids `boolean_2d(.Union)` chord drops on concentric
+                // widening tapers like `R=44 → R=45`, while remaining 100% safe for concave/U-shaped
+                // undercuts!): `cur_list` strictly contains `cum_hull` iff both are single polygons,
+                // `area(C) + 0.05 >= area(H)`, `C` covers all vertices of `H`, AND NO vertex of `C`
+                // lies strictly inside `H` (with 0.05mm margin so inner U-channel corners fail!).
+                let cur_strictly_covers = false
+                if cur_list.len() == 1 && cum_hull.len() == 1 {
+                    let a_cur = pa_poly_area_sum(cur_list.view_of())
+                    let a_cum = pa_poly_area_sum(cum_hull.view_of())
+                    if a_cur + 0.05 >= a_cum && pa_polys_cover_all_pts(cur_list.view_of(), cum_hull.view_of(), 0.05) {
+                        let h_lp = pa_poly_to_loop2d(cum_hull[0].view_of())
+                        let c_inside = false
+                        for cp in cur_list[0] {
+                            if pa_loop_contains_pt(h_lp, cp.x, cp.y) && pa_loop_boundary_dist(h_lp, cp.x, cp.y) > 0.05 {
+                                c_inside = true
+                                break
+                            }
+                        }
+                        if !c_inside { cur_strictly_covers = true }
+                    }
+                }
+                if cur_strictly_covers {
+                    cum_hull = cur_list
                 } else {
-                    // Fail safe: use the cumulative upper hull so `+Z` NEVER undercuts an overhang!
-                    let fh_extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
-                    for ei_m in 1..cum_hull.len() { fh_extras.push(cum_hull[ei_m].clone()) }
-                    outer_tiers[ti_h].poly_pts = cum_hull[0].clone()
-                    outer_tiers[ti_h].extra_islands = fh_extras
+                    // Always union with `cum_hull` (vertex-only point-in-polygon can falsely claim a
+                    // concave/U-shaped lower tier covers a solid upper plate when all outer corners
+                    // coincide, causing a `+Z` roof crash underneath the upper overhang!).
+                    let merged_h = pa_union_outer_polys(cum_hull.clone(), cur_list.clone())
+                    let req_area = pa_poly_area_sum(cum_hull.view_of()).max(pa_poly_area_sum(cur_list.view_of()))
+                    if !merged_h.is_empty()
+                        && pa_poly_area_sum(merged_h.view_of()) + 0.15 >= req_area
+                        && pa_polys_cover_all_pts(merged_h.view_of(), cum_hull.view_of(), 0.10)
+                        && pa_polys_cover_all_pts(merged_h.view_of(), cur_list.view_of(), 0.10)
+                    {
+                        let nh_extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                        for ei_m in 1..merged_h.len() { nh_extras.push(merged_h[ei_m].clone()) }
+                        outer_tiers[ti_h].poly_pts = merged_h[0].clone()
+                        outer_tiers[ti_h].extra_islands = nh_extras
+                        cum_hull = merged_h
+                    } else {
+                        // Fail safe: use the cumulative upper hull so `+Z` NEVER undercuts an overhang!
+                        let fh_extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                        for ei_m in 1..cum_hull.len() { fh_extras.push(cum_hull[ei_m].clone()) }
+                        outer_tiers[ti_h].poly_pts = cum_hull[0].clone()
+                        outer_tiers[ti_h].extra_islands = fh_extras
+                    }
                 }
             }
             // Recompute inter-island tool diameter after Step 3c hull propagation so a wider upper
