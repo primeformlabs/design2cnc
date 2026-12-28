@@ -1255,12 +1255,18 @@ priv fn refine_curved_face_2to4(
     // strictly ahead of sagitta-only refinement so thin curved strips never starve wide chords!
     let total_splits: u64 = 0
     let wide_phase = is_periodic
+    let is_nurbs = surf is .NurbsSurf { .. }
     let wide_tier: u64 = 0
     let tier_passes: u64 = 0
     let sag_passes: u64 = 0
     for pass in 0..pass_cap {
         if !wide_phase {
-            if preview_mode || sag_passes >= 12 { break }
+            let max_sag = if preview_mode {
+                if is_nurbs { 4u64 } else { 0u64 }
+            } else {
+                12u64
+            }
+            if sag_passes >= max_sag { break }
             sag_passes += 1
         } else {
             if tier_passes >= 6 {
@@ -2358,8 +2364,84 @@ priv fn try_tessellate_nurbs_seam_band(
     .Some((out_tris, uv_map))
 }
 
+/// Estimates average `(su, sv) = (|dS/du|, |dS/dv|)` across a face's UV bbox so UV ear clipping
+/// operates in approximately isometric 3D metric units on `NurbsSurf`, `Extrusion`, and
+/// `Revolution` surfaces (preventing extreme UV anisotropy from collapsing thin curved ribbons
+/// into bore-crossing corner fans).
+priv fn surface_uv_metric_scale_for_bbox(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+) -> (f64, f64) {
+    let is_general = match surf {
+        .NurbsSurf { .. } => true
+        .Extrusion { .. } => true
+        .Revolution { .. } => true
+        _ => false
+    }
+    if !is_general {
+        return surface_uv_metric_scale(surf, 0.5 * (v_min + v_max))
+    }
+    let du_span = u_max - u_min
+    let dv_span = v_max - v_min
+    if !du_span.is_finite() || !dv_span.is_finite() || du_span <= 1e-12 || dv_span <= 1e-12 {
+        return (1.0, 1.0)
+    }
+    let eps_u = std.f64.max(1e-6, 1e-3 * du_span)
+    let eps_v = std.f64.max(1e-6, 1e-3 * dv_span)
+    let sum_su: f64 = 0.0
+    let sum_sv: f64 = 0.0
+    let cnt_u: u64 = 0
+    let cnt_v: u64 = 0
+    let fracs: [f64; 3] = [0.2, 0.5, 0.8]
+    for iu in 0..3u64 {
+        let u = u_min + fracs[iu] * du_span
+        let u0 = std.f64.max(u_min, u - eps_u)
+        let u1 = std.f64.min(u_max, u + eps_u)
+        let h_u = u1 - u0
+        for iv in 0..3u64 {
+            let v = v_min + fracs[iv] * dv_span
+            let v0 = std.f64.max(v_min, v - eps_v)
+            let v1 = std.f64.min(v_max, v + eps_v)
+            let h_v = v1 - v0
+            if h_u > 1e-12 {
+                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u0, v, curves3) is .Ok(p0) {
+                    if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u1, v, curves3) is .Ok(p1) {
+                        let d = p1.distance(p0) / h_u
+                        if d.is_finite() && d > 1e-9 {
+                            sum_su += d
+                            cnt_u += 1
+                        }
+                    }
+                }
+            }
+            if h_v > 1e-12 {
+                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v0, curves3) is .Ok(q0) {
+                    if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v1, curves3) is .Ok(q1) {
+                        let d = q1.distance(q0) / h_v
+                        if d.is_finite() && d > 1e-9 {
+                            sum_sv += d
+                            cnt_v += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cnt_u == 0 || cnt_v == 0 {
+        return (1.0, 1.0)
+    }
+    let su = std.f64.clamp(sum_su / cnt_u.to_f64(), 1e-3, 1e6)
+    let sv = std.f64.clamp(sum_sv / cnt_v.to_f64(), 1e-3, 1e6)
+    (su, sv)
+}
+
 priv fn triangulate_explicit_uv_face(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
     loops: [LoopChain],
     positions: [d2cnc_brep_core.geom.Pt3],
 ) -> Result<(Vec<MeshTri>, Vec<TriUv>, Map<u64, d2cnc_brep_core.geom.Pt2>, Map<u64, bool>), d2cnc_brep_core.error.CadError> {
@@ -2461,7 +2543,11 @@ priv fn triangulate_explicit_uv_face(
 
     let o_u_mid = 0.5 * (loops[oi].u_min + loops[oi].u_max)
     let o_v_mid = 0.5 * (loops[oi].v_min + loops[oi].v_max)
-    let (su, sv) = surface_uv_metric_scale(surf, o_v_mid)
+    let (su, sv) = surface_uv_metric_scale_for_bbox(
+        surf, curves3,
+        loops[oi].u_min, loops[oi].u_max,
+        loops[oi].v_min, loops[oi].v_max,
+    )
 
     let outer_scaled: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(outer_uvs.len())
     for p in outer_uvs {
@@ -3333,7 +3419,7 @@ priv fn evaluate_tessellation_inner(
         }
 
         if !did_periodic {
-            let (etris, euvs, emap, ebkeys) = triangulate_explicit_uv_face(surf, loops.view_of(), positions.view_of())?
+            let (etris, euvs, emap, ebkeys) = triangulate_explicit_uv_face(surf, snap.curves3.view_of(), loops.view_of(), positions.view_of())?
             face_tris = etris
             face_tri_uvs = euvs
             uv_by_vid = emap

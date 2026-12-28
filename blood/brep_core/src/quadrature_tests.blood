@@ -298,3 +298,35 @@ test "triangulate_uv_polygon 32-gon circular annulus" {
     // N_total = 64, H = 1 -> 64 + 2 - 2 = 64 triangles.
     verify_triangulation(t, 64, exact_outer - exact_hole, 1e-12)
 }
+
+test "triangulate_uv_polygon uneven 52-vertex strip avoids corner-fanning" {
+    // Models an isometrically scaled thin curved ribbon (width 0.93, length 26.0) with
+    // uneven boundary subdivisions (17 verts on one side, 33 verts on the opposite side).
+    let w: f64 = 0.93
+    let len: f64 = 26.0
+    let n1: u64 = 16
+    let n2: u64 = 32
+    let strip: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n1 + n2 + 2)
+    for i in 0..=n1 {
+        strip.push(d2cnc_brep_core.geom.Pt2.new(0.0, len * (n1 - i).to_f64() / n1.to_f64()))
+    }
+    for j in 0..=n2 {
+        strip.push(d2cnc_brep_core.geom.Pt2.new(w, len * j.to_f64() / n2.to_f64()))
+    }
+    let tri = d2cnc_brep_core.quadrature.triangulate_uv_polygon(strip.view_of(), [])?
+    verify_triangulation(tri, 48, w * len, 1e-9)
+    // Every triangle must bridge narrowly along the strip rather than spanning corner-to-corner.
+    let max_dy: f64 = 0.0
+    for t in tri.triangles {
+        let p0 = tri.points[t.i0.to_u64()]
+        let p1 = tri.points[t.i1.to_u64()]
+        let p2 = tri.points[t.i2.to_u64()]
+        let dy01 = (p0.y - p1.y).abs()
+        let dy12 = (p1.y - p2.y).abs()
+        let dy20 = (p2.y - p0.y).abs()
+        if dy01 > max_dy { max_dy = dy01 }
+        if dy12 > max_dy { max_dy = dy12 }
+        if dy20 > max_dy { max_dy = dy20 }
+    }
+    assert max_dy <= 2.5
+}
