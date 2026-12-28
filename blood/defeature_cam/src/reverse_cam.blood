@@ -99,6 +99,7 @@ priv struct ProfilePt {
 
 priv struct CavityCluster {
     source_step: u32
+    source_face_count: u32 = 0u32
     is_helical: bool
     repeat_count: u32
     merged_count: u32
@@ -3505,8 +3506,22 @@ priv fn rc_emit_mill_turn(
                 src.push("}\n\n")
             }
             let rb_pts = build_rear_bore_profile_pts(rear_bores.view_of(), part_len, chamfers.view_of(), rear_bore_tooth_cap_dia, full_id_gear_tip_dia, full_id_gear_z_end)
-            src.push(render_profile_block("rear_bore", "id", rb_pts.view_of()))
-            src.push("\n")
+            let od_rear_entry_chk = od_at_z_mach(target_od_bins.view_of(), part_len, -part_len + 0.5, part_dia)
+            let rb_blocked_by_rear_od = false
+            if !rear_bores.is_empty() {
+                let all_blocked = true
+                for rb_chk in rear_bores {
+                    if !(rb_chk.dia_mm >= od_rear_entry_chk - 0.5 && rb_chk.z_back_mach > -part_len + 2.0) {
+                        all_blocked = false
+                        break
+                    }
+                }
+                rb_blocked_by_rear_od = all_blocked
+            }
+            if !rb_blocked_by_rear_od && !rb_pts.is_empty() {
+                src.push(render_profile_block("rear_bore", "id", rb_pts.view_of()))
+                src.push("\n")
+            }
         }
         for h in holes {
             if h.is_revolved_boss && !h.boss_prof_name.is_empty() && h.boss_profile_z_dia.len() >= 2u64 {
@@ -5051,39 +5066,49 @@ priv fn rc_emit_mill_turn(
                 src.push("      coolant: flood\n")
                 src.push("    }\n")
             }
-            // Only add 2.0mm breakthrough overcut when the rear bore meets an existing front axial bore;
-            // otherwise a blind rear bore plunges past its solid floor.
-            let rear_meets_front = match front_bore_opt {
-                .Some(fb) => fb.z_back_mach <= (-part_len + pilot_rear_depth) + 2.0,
-                .None => false,
+            let od_rear_entry_em = od_at_z_mach(target_od_bins.view_of(), part_len, -part_len + 0.5, part_dia)
+            let rb_emit_ok = false
+            for rb_chk in rear_bores {
+                if !(rb_chk.dia_mm >= od_rear_entry_em - 0.5 && rb_chk.z_back_mach > -part_len + 2.0) {
+                    rb_emit_ok = true
+                    break
+                }
             }
-            let pr_depth_emit = if rear_meets_front { pilot_rear_depth + 2.0 } else { pilot_rear_depth }
-            let pr_peck = clamp_f(pilot_rear_dia * 0.35, 3.0, 10.0)
-            let pr_rpm = clamp_f((1000.0 * mat.drill_vc) / (std.f64.PI * std.f64.max(pilot_rear_dia, 4.0)), 300.0, mat.max_rpm_turn)
-            src.push("    drill {\n")
-            src.push("      tool:    ${pilot_rear_name}\n")
-            src.push("      depth:   ${fmt_2(pr_depth_emit)}mm\n")
-            src.push("      peck:    ${fmt_2(pr_peck)}mm\n")
-            src.push("      speed:   ${fmt_int(pr_rpm)} rpm\n")
-            src.push("      feed:    0.16 mm/rev\n")
-            src.push("      coolant: through_spindle\n")
-            src.push("    }\n")
-            src.push("    bore_rough {\n")
-            src.push("      tool:      ${bore_rear_name}\n")
-            src.push("      profile:   rear_bore\n")
-            src.push("      doc:       1.5mm\n")
-            src.push("      leave_dia: 0.4mm\n")
-            src.push("      speed:     ${fmt_int(mat.bore_vc)} m/min\n")
-            src.push("      feed:      0.16 mm/rev\n")
-            src.push("      coolant:   flood\n")
-            src.push("    }\n")
-            src.push("    bore_finish {\n")
-            src.push("      tool:    ${bore_rear_name}\n")
-            src.push("      profile: rear_bore\n")
-            src.push("      speed:   ${fmt_int(mat.bore_vc * 1.15)} m/min\n")
-            src.push("      feed:    0.12 mm/rev\n")
-            src.push("      coolant: flood\n")
-            src.push("    }\n")
+            if rb_emit_ok {
+                // Only add 2.0mm breakthrough overcut when the rear bore meets an existing front axial bore;
+                // otherwise a blind rear bore plunges past its solid floor.
+                let rear_meets_front = match front_bore_opt {
+                    .Some(fb) => fb.z_back_mach <= (-part_len + pilot_rear_depth) + 2.0,
+                    .None => false,
+                }
+                let pr_depth_emit = if rear_meets_front { pilot_rear_depth + 2.0 } else { pilot_rear_depth }
+                let pr_peck = clamp_f(pilot_rear_dia * 0.35, 3.0, 10.0)
+                let pr_rpm = clamp_f((1000.0 * mat.drill_vc) / (std.f64.PI * std.f64.max(pilot_rear_dia, 4.0)), 300.0, mat.max_rpm_turn)
+                src.push("    drill {\n")
+                src.push("      tool:    ${pilot_rear_name}\n")
+                src.push("      depth:   ${fmt_2(pr_depth_emit)}mm\n")
+                src.push("      peck:    ${fmt_2(pr_peck)}mm\n")
+                src.push("      speed:   ${fmt_int(pr_rpm)} rpm\n")
+                src.push("      feed:    0.16 mm/rev\n")
+                src.push("      coolant: through_spindle\n")
+                src.push("    }\n")
+                src.push("    bore_rough {\n")
+                src.push("      tool:      ${bore_rear_name}\n")
+                src.push("      profile:   rear_bore\n")
+                src.push("      doc:       1.5mm\n")
+                src.push("      leave_dia: 0.4mm\n")
+                src.push("      speed:     ${fmt_int(mat.bore_vc)} m/min\n")
+                src.push("      feed:      0.16 mm/rev\n")
+                src.push("      coolant:   flood\n")
+                src.push("    }\n")
+                src.push("    bore_finish {\n")
+                src.push("      tool:    ${bore_rear_name}\n")
+                src.push("      profile: rear_bore\n")
+                src.push("      speed:   ${fmt_int(mat.bore_vc * 1.15)} m/min\n")
+                src.push("      feed:    0.12 mm/rev\n")
+                src.push("      coolant: flood\n")
+                src.push("    }\n")
+            }
             src.push("  }\n")
             for rb in rear_bores {
                 cum_vol = push_cam_step(
@@ -9950,6 +9975,7 @@ pub fn synthesize_reverse_cam(
                     is_exterior_silhouette_notch: g.is_exterior_silhouette_notch,
                     has_freeform_flanks: st.has_freeform_flanks,
                     source_step: st.step_index,
+                    source_face_count: st.source_face_ids.len().to_u32(),
                     is_helical: is_hel,
                     repeat_count: rep0,
                     merged_count: rep0,
@@ -11493,6 +11519,41 @@ pub fn synthesize_reverse_cam(
             rotate_contour_segs_b90(c.contour_segs.view_of(), flip_z)
         } else {
             clone_contour_segs_rc(c.contour_segs.view_of())
+        }
+        // Reject crude 4-vertex axis-aligned bounding-box rectangles wrapped across complex
+        // multi-face open-both-ends radial cavities (e.g. curved 3-lobed housing reliefs where a
+        // bbox fallback plows straight through adjacent walls & bolt holes).
+        if is_cyl && flavor == "mill_turn"
+            && !c.is_axial_prismatic_od && !c.is_internal_axial_gear && !c.is_helical
+            && c.open_front && c.open_back
+            && wp_segs.len() == 4u64
+            && c.source_face_count >= 8u32 * (if c.repeat_count >= 1u32 { c.repeat_count } else { 1u32 })
+        {
+            let rect_pts: Vec<(f64, f64)> = []
+            let all_lin = true
+            for seg_r in wp_segs {
+                match seg_r {
+                    .Start { x, y } => rect_pts.push((x, y)),
+                    .Line { x, y } => rect_pts.push((x, y)),
+                    _ => { all_lin = false; break }
+                }
+            }
+            if all_lin && rect_pts.len() == 4u64 {
+                let is_aabb_rect = true
+                for ri_b in 0..4u64 {
+                    let rj_b = (ri_b + 1u64) % 4u64
+                    let dx_b = (rect_pts[rj_b].0 - rect_pts[ri_b].0).abs()
+                    let dy_b = (rect_pts[rj_b].1 - rect_pts[ri_b].1).abs()
+                    if dx_b > 0.05 && dy_b > 0.05 {
+                        is_aabb_rect = false
+                        break
+                    }
+                }
+                if is_aabb_rect {
+                    cavities[ci].contour_name = ""
+                    continue
+                }
+            }
         }
         let rendered_exact = if has_exact_segs {
             render_contour_from_segs_mode("cav_${ci + 1}", wp_segs.view_of(), flavor == "mill_turn" && is_cyl)
