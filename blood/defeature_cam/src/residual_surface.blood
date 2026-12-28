@@ -1132,7 +1132,7 @@ priv fn build_surface_patch_inner(
     let min_sp = min_f(span_u, span_v)
     let max_sp = max_f(span_u, span_v)
     let max_g = if is_thin_bev && min_sp <= 6.5 && max_sp <= 15.0 {
-        max_f(cfg.max_grid_dim.to_f64(), 84.0)
+        max_f(cfg.max_grid_dim.to_f64(), 104.0)
     } else if is_thin_bev {
         max_f(cfg.max_grid_dim.to_f64(), 48.0)
     } else if min_sp <= 8.0 && max_sp >= 15.0 && max_sp >= 2.5 * min_sp {
@@ -1994,6 +1994,15 @@ priv fn build_lofted_5x_patch_for_face(
     tris_cnc: [TriCnc],
     cfg: ResidualSurfaceConfig,
 ) -> Option<ResidualSurfacePatch> {
+    build_lofted_5x_patch_inner(face, tris_cnc, cfg, 10.0)
+}
+
+priv fn build_lofted_5x_patch_inner(
+    face: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    cfg: ResidualSurfaceConfig,
+    max_grid_dim_f: f64,
+) -> Option<ResidualSurfacePatch> {
     let n_pts = face.pts_cnc.len()
     if !face.is_curved_or_tilted || n_pts < 6u64 || face.norms_cnc.len() != n_pts {
         return .None
@@ -2070,9 +2079,11 @@ priv fn build_lofted_5x_patch_for_face(
     let span_v = v_hi - v_lo
     if span_u < 1.5 || span_v < 1.5 { return .None }
 
-    // Crisp `6..10` grid keeps ClearNC lofted CSG fast while MLS eliminates IDW border shrinkage.
-    let nu = clamp_f((span_u / 1.8).ceil() + 1.0, 6.0, 10.0).to_u64()
-    let nv = clamp_f((span_v / 1.8).ceil() + 1.0, 6.0, 10.0).to_u64()
+    // Crisp `6..10` grid for single faces (`6..12` for larger multi-face continuous sheets)
+    // keeps ClearNC lofted CSG fast while MLS eliminates IDW border shrinkage.
+    let eff_max_g = if max_f(span_u, span_v) >= 12.0 { max_grid_dim_f } else { min_f(max_grid_dim_f, 10.0) }
+    let nu = clamp_f((span_u / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
+    let nv = clamp_f((span_v / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
     let du0 = span_u / (nu - 1u64).to_f64()
     let dv0 = span_v / (nv - 1u64).to_f64()
     let max_d = max_f(du0, dv0) * 2.25
@@ -2241,13 +2252,15 @@ priv fn build_lofted_5x_patch_for_face(
         }
         if vise_bad { continue }
 
-        // Try tallest collision-free loft heights first (`8.0 -> 4.0 -> 2.0 -> 1.0 -> 0.40mm`).
+        // Try tallest collision-free loft heights first (`8.0 -> 4.0 -> 2.0 -> 1.0 -> 0.40`,
+        // plus `0.20mm` for tight concave fillets with `R <= 2.5mm`).
         // In exact MLS mode (`use_mls`), allow up to 6 adaptive per-node boundary/corner lift passes
         // (`<= 0.35mm` total per node) so grazing concave neighbor walls lift ONLY the colliding
         // perimeter corner(s) instead of abandoning exact MLS for shrunken IDW (`#1640`).
-        let clr_tries: [f64; 5] = [8.0, 4.0, 2.0, 1.0, 0.40]
+        let clr_tries: [f64; 6] = [8.0, 4.0, 2.0, 1.0, 0.40, 0.20]
+        let n_clr_tries: u64 = if face.is_concave && face.min_concave_r_mm <= 2.5 { 6u64 } else { 5u64 }
         let max_lift_passes: u64 = if use_mls { 6u64 } else { 1u64 }
-        for ci_t in 0..5u64 {
+        for ci_t in 0..n_clr_tries {
             let clr_h = clr_tries[ci_t]
             let n_lift: Vec<f64> = Vec.with_capacity(nu * nv)
             for _ in 0..(nu * nv) { n_lift.push(0.0) }
@@ -2438,7 +2451,12 @@ priv fn build_lofted_5x_patch_for_face(
                 if !any_lift { break }
             }
             if converged {
-                let dia = clamp_f(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), max_f(cfg.min_ball_dia_mm, 1.0), 4.0)
+                let min_dia_l5x = if face.is_concave && face.min_concave_r_mm < 1.0 {
+                    max_f(cfg.min_ball_dia_mm, 0.5)
+                } else {
+                    max_f(cfg.min_ball_dia_mm, 1.0)
+                }
+                let dia = clamp_f(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), min_dia_l5x, 4.0)
                 return .Some(ResidualSurfacePatch {
                     face_ids: [face.face_id],
                     axis_label: "L5X",
@@ -2465,6 +2483,135 @@ priv fn build_lofted_5x_patch_for_face(
         }
     }
     .None
+}
+
+/// Computes minimum 3D Euclidean gap between two `[x0, x1, y0, y1, z0, z1]` bounding boxes.
+priv fn bbox3_gap(a: [f64; 6], b: [f64; 6]) -> f64 {
+    let gx = max_f(0.0, max_f(a[0] - b[1], b[0] - a[1]))
+    let gy = max_f(0.0, max_f(a[2] - b[3], b[2] - a[3]))
+    let gz = max_f(0.0, max_f(a[4] - b[5], b[4] - a[5]))
+    (gx * gx + gy * gy + gz * gz).sqrt()
+}
+
+/// Clusters adjacent tangent-continuous uncovered curved/tilted faces (`gap_3d <= 1.5mm`,
+/// `dot >= 0.72`, merged 3D bbox diagonal `<= 45.0mm`, `<= 16` faces, `<= 400` samples) into
+/// multi-face continuous 5-axis `L5X` (`top_rows`) sheets, ordered by ROI score descending.
+priv fn build_lofted_5x_clusters(
+    faces: [UncutFacePacket],
+    covered_mask: [bool],
+) -> Vec<Vec<u64>> {
+    let c_fis: Vec<u64> = []
+    let c_mn: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let c_bb: Vec<[f64; 6]> = []
+    let c_area: Vec<f64> = []
+    for fi in 0..faces.len() {
+        if covered_mask[fi] { continue }
+        let f = faces[fi]
+        if !f.is_curved_or_tilted || f.pts_cnc.len() < 4u64 || f.norms_cnc.len() != f.pts_cnc.len() {
+            continue
+        }
+        let sx = 0.0; let sy = 0.0; let sz = 0.0
+        for nm in f.norms_cnc { sx += nm[0]; sy += nm[1]; sz += nm[2] }
+        let m_raw = (sx * sx + sy * sy + sz * sz).sqrt()
+        if m_raw < 1e-6 || (m_raw / f.norms_cnc.len().to_f64()) < 0.45 { continue }
+        let mn = d2cnc_brep_core.geom.Vec3.new(sx / m_raw, sy / m_raw, sz / m_raw)
+        let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
+        let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
+        let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
+        for p in f.pts_cnc {
+            if p[0] < x0 { x0 = p[0] }; if p[0] > x1 { x1 = p[0] }
+            if p[1] < y0 { y0 = p[1] }; if p[1] > y1 { y1 = p[1] }
+            if p[2] < z0 { z0 = p[2] }; if p[2] > z1 { z1 = p[2] }
+        }
+        let dx = x1 - x0; let dy = y1 - y0; let dz = z1 - z0
+        c_fis.push(fi)
+        c_mn.push(mn)
+        c_bb.push([x0, x1, y0, y1, z0, z1])
+        c_area.push(dx * dy + dy * dz + dx * dz)
+    }
+    let n_c = c_fis.len()
+    if n_c < 2u64 { return [] }
+    // Seed clusters from largest-area faces descending for coherent sheets.
+    let ord: Vec<u64> = Vec.with_capacity(n_c)
+    for k in 0..n_c { ord.push(k) }
+    for i in 1..n_c {
+        let key = ord[i]
+        let ka = c_area[key]
+        let j = i
+        while j > 0u64 && c_area[ord[j - 1u64]] < ka {
+            ord[j] = ord[j - 1u64]
+            j -= 1u64
+        }
+        ord[j] = key
+    }
+    let used: Vec<bool> = Vec.with_capacity(n_c)
+    for _ in 0..n_c { used.push(false) }
+    let out_grps: Vec<Vec<u64>> = []
+    let out_areas: Vec<f64> = []
+    for oi in 0..n_c {
+        let seed = ord[oi]
+        if used[seed] { continue }
+        used[seed] = true
+        let grp_k: Vec<u64> = [seed]
+        let g_bb = c_bb[seed]
+        let seed_mn = c_mn[seed]
+        let nsx = seed_mn.x; let nsy = seed_mn.y; let nsz = seed_mn.z
+        let g_pts = faces[c_fis[seed]].pts_cnc.len()
+        let qi = 0u64
+        while qi < grp_k.len() && grp_k.len() < 16u64 {
+            let cur_bb = c_bb[grp_k[qi]]
+            qi += 1u64
+            let gl = (nsx * nsx + nsy * nsy + nsz * nsz).sqrt()
+            if gl < 1e-6 { break }
+            let g_mn = d2cnc_brep_core.geom.Vec3.new(nsx / gl, nsy / gl, nsz / gl)
+            for ok in 0..n_c {
+                let cand = ord[ok]
+                if used[cand] { continue }
+                if grp_k.len() >= 16u64 { break }
+                let cf_pts = faces[c_fis[cand]].pts_cnc.len()
+                if g_pts + cf_pts > 400u64 { continue }
+                let mn_c = c_mn[cand]
+                if seed_mn.dot(mn_c) < 0.72 || g_mn.dot(mn_c) < 0.72 { continue }
+                let bb_c = c_bb[cand]
+                if bbox3_gap(cur_bb, bb_c) > 1.5 { continue }
+                let nx0 = min_f(g_bb[0], bb_c[0]); let nx1 = max_f(g_bb[1], bb_c[1])
+                let ny0 = min_f(g_bb[2], bb_c[2]); let ny1 = max_f(g_bb[3], bb_c[3])
+                let nz0 = min_f(g_bb[4], bb_c[4]); let nz1 = max_f(g_bb[5], bb_c[5])
+                let ddx = nx1 - nx0; let ddy = ny1 - ny0; let ddz = nz1 - nz0
+                if (ddx * ddx + ddy * ddy + ddz * ddz).sqrt() > 45.0 { continue }
+                used[cand] = true
+                grp_k.push(cand)
+                g_bb = [nx0, nx1, ny0, ny1, nz0, nz1]
+                nsx += mn_c.x; nsy += mn_c.y; nsz += mn_c.z
+                g_pts += cf_pts
+            }
+        }
+        if grp_k.len() >= 2u64 {
+            let fids_idx: Vec<u64> = Vec.with_capacity(grp_k.len())
+            for gk in grp_k { fids_idx.push(c_fis[gk]) }
+            let ddx = g_bb[1] - g_bb[0]; let ddy = g_bb[3] - g_bb[2]; let ddz = g_bb[5] - g_bb[4]
+            out_grps.push(fids_idx)
+            out_areas.push(ddx * ddy + ddy * ddz + ddx * ddz)
+        }
+    }
+    // Sort multi-face clusters by ROI score descending (`face_count * sqrt(max(1, area))`).
+    let m = out_grps.len()
+    if m <= 1u64 { return out_grps }
+    let gord: Vec<u64> = Vec.with_capacity(m)
+    for k in 0..m { gord.push(k) }
+    for i in 1..m {
+        let key = gord[i]
+        let ks = cluster_roi_score(out_grps[key].len(), out_areas[key])
+        let j = i
+        while j > 0u64 && cluster_roi_score(out_grps[gord[j - 1u64]].len(), out_areas[gord[j - 1u64]]) < ks {
+            gord[j] = gord[j - 1u64]
+            j -= 1u64
+        }
+        gord[j] = key
+    }
+    let sorted: Vec<Vec<u64>> = Vec.with_capacity(m)
+    for k in gord { sorted.push(out_grps[k].clone()) }
+    sorted
 }
 
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
@@ -2984,33 +3131,109 @@ pub fn plan_residual_surface_finish(
     // rescue remaining uncovered curved/twisted faces with wide normal spread (>= 20deg).
     if cfg.enable_lofted_5x && cfg.max_lofted_patches > 0u32 {
         let covered_mask: Vec<bool> = Vec.with_capacity(faces.len())
-        for _ in 0..faces.len() { covered_mask.push(false) }
+        let in_any_patch: Vec<bool> = Vec.with_capacity(faces.len())
+        for _ in 0..faces.len() {
+            covered_mask.push(false)
+            in_any_patch.push(false)
+        }
+        // Only lock a face out of continuous 5-axis `L5X` refinement when it is well-aligned with
+        // its owning patch. Faces absorbed into a coarse rigid multi-face `3+2` `Op 1` `merge_sheet`
+        // with severe slope drag (`dot(n, w) < 0.85`) or wide internal curvature (`min_dot < 0.866`)
+        // remain eligible for seamless multi-face / single-face `L5X` (`top_rows`) refinement.
         for p in patches {
+            let is_merged_op1 = p.face_ids.len() >= 2u64 && !p.is_op2 && p.top_rows.is_empty()
+            let (_, _, pw) = trunnion_ac_basis(p.tilt_a_deg, p.rotate_c_deg)
             for pfid in p.face_ids {
                 for fi in 0..faces.len() {
-                    if faces[fi].face_id == pfid { covered_mask[fi] = true }
+                    if faces[fi].face_id != pfid { continue }
+                    in_any_patch[fi] = true
+                    if !is_merged_op1 || faces[fi].norms_cnc.is_empty() {
+                        covered_mask[fi] = true
+                    } else {
+                        let fmn = mean_unit_normal(faces[fi].norms_cnc.view_of())
+                        let f_md = 1.0
+                        for nm in faces[fi].norms_cnc {
+                            let d = nm[0] * fmn.x + nm[1] * fmn.y + nm[2] * fmn.z
+                            if d < f_md { f_md = d }
+                        }
+                        if fmn.dot(pw) >= 0.85 && f_md >= 0.866 {
+                            covered_mask[fi] = true
+                        }
+                    }
                 }
             }
         }
         for sw in swarf_strips {
             for sfid in sw.face_ids {
                 for fi in 0..faces.len() {
-                    if faces[fi].face_id == sfid { covered_mask[fi] = true }
+                    if faces[fi].face_id == sfid {
+                        covered_mask[fi] = true
+                        in_any_patch[fi] = true
+                    }
                 }
             }
         }
         let loft_added = 0u32
         let remaining_skipped: Vec<u32> = []
+        // Pass 1: multi-face continuous 5-axis `L5X` sheets across adjacent tangent curved faces
+        // (eliminates inter-face seam gaps and lifts gentle <20deg facets that span >=20deg together).
+        let l5x_clusters = build_lofted_5x_clusters(faces, covered_mask.view_of())
+        for grp in l5x_clusters {
+            if loft_added >= cfg.max_lofted_patches { break }
+            let m_pts: Vec<[f64; 3]> = []
+            let m_norms: Vec<[f64; 3]> = []
+            let m_fids: Vec<u32> = []
+            let m_concave = false
+            let m_min_r = std.f64.INFINITY
+            for mfi in grp {
+                let mf = faces[mfi]
+                let dup_id = false
+                for ef in m_fids { if ef == mf.face_id { dup_id = true; break } }
+                if !dup_id { m_fids.push(mf.face_id) }
+                if mf.is_concave { m_concave = true }
+                if mf.min_concave_r_mm < m_min_r { m_min_r = mf.min_concave_r_mm }
+                for p in mf.pts_cnc { m_pts.push(p) }
+                for n in mf.norms_cnc { m_norms.push(n) }
+            }
+            if m_fids.is_empty() { continue }
+            let merged_sheet = UncutFacePacket {
+                face_id: m_fids[0u64],
+                is_curved_or_tilted: true,
+                is_concave: m_concave,
+                min_concave_r_mm: m_min_r,
+                pts_cnc: m_pts,
+                norms_cnc: m_norms,
+            }
+            if build_lofted_5x_patch_inner(merged_sheet, tris_cnc, cfg, 12.0) is .Some(lp) {
+                let l_tool = intern_ball_tool(mut tools, lp.tool_dia_mm, lp.reach_needed_mm)
+                let lp_mut = lp
+                lp_mut.tool_name = l_tool
+                lp_mut.face_ids = m_fids.clone()
+                patches.push(lp_mut)
+                for mfi in grp {
+                    covered_mask[mfi] = true
+                    if !in_any_patch[mfi] {
+                        in_any_patch[mfi] = true
+                        covered += 1u32
+                    }
+                }
+                loft_added += 1u32
+            }
+        }
+        // Pass 2: zero-loss single-face fallback for every remaining uncovered curved face.
         for fi in 0..faces.len() {
             if loft_added >= cfg.max_lofted_patches { break }
             if !faces[fi].is_curved_or_tilted || covered_mask[fi] { continue }
-            if build_lofted_5x_patch_for_face(faces[fi], tris_cnc, cfg) is .Some(lp) {
+            if build_lofted_5x_patch_inner(faces[fi], tris_cnc, cfg, 10.0) is .Some(lp) {
                 let l_tool = intern_ball_tool(mut tools, lp.tool_dia_mm, lp.reach_needed_mm)
                 let lp_mut = lp
                 lp_mut.tool_name = l_tool
                 patches.push(lp_mut)
                 covered_mask[fi] = true
-                covered += 1u32
+                if !in_any_patch[fi] {
+                    in_any_patch[fi] = true
+                    covered += 1u32
+                }
                 loft_added += 1u32
             }
         }
@@ -4044,4 +4267,70 @@ test "residual_surface isolates Z-thin horizontal bevel from merge_sheet with ti
         }
     }
     assert found_tight
+}
+
+test "residual_surface builds multi-face continuous L5X sheet across gentle adjacent faces" {
+    // Two adjacent 25deg cylindrical strips (individually half-angle 12.5deg -> min_dot 0.976 > 0.94
+    // so single-face L5X skips both; together 50deg -> min_dot 0.906 < 0.94 so multi-face L5X builds one sheet!).
+    let pts_a: Vec<[f64; 3]> = []
+    let norms_a: Vec<[f64; 3]> = []
+    let pts_b: Vec<[f64; 3]> = []
+    let norms_b: Vec<[f64; 3]> = []
+    for ai in 0..4u64 {
+        let ang_a = -0.436332 + ai.to_f64() * (0.436332 / 3.0)
+        let ang_b = ai.to_f64() * (0.436332 / 3.0)
+        for zi in 0..4u64 {
+            let z = -6.0 + zi.to_f64() * 2.0
+            pts_a.push([10.0 * ang_a.sin(), 10.0 * ang_a.cos(), z])
+            norms_a.push([ang_a.sin(), ang_a.cos(), 0.0])
+            pts_b.push([10.0 * ang_b.sin(), 10.0 * ang_b.cos(), z])
+            norms_b.push([ang_b.sin(), ang_b.cos(), 0.0])
+        }
+    }
+    let fa = UncutFacePacket { face_id: 201u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0, pts_cnc: pts_a, norms_cnc: norms_a }
+    let fb = UncutFacePacket { face_id: 202u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0, pts_cnc: pts_b, norms_cnc: norms_b }
+    let empty_tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { max_patches: 0u32, enable_swarf: false, enable_lofted_5x: true }
+    // Individually both are rejected (<20deg spread).
+    assert build_lofted_5x_patch_for_face(fa.clone(), empty_tris.view_of(), cfg) is .None
+    assert build_lofted_5x_patch_for_face(fb.clone(), empty_tris.view_of(), cfg) is .None
+    // Together, build_lofted_5x_clusters groups them and emits ONE continuous L5X patch covering both.
+    let cl = build_lofted_5x_clusters([fa.clone(), fb.clone()], [false, false])
+    assert cl.len() == 1u64
+    assert cl[0u64].len() == 2u64
+    let plan = plan_residual_surface_finish([fa, fb], empty_tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    assert plan.patches[0u64].axis_label == "L5X"
+    assert plan.patches[0u64].face_ids.len() == 2u64
+    assert !plan.patches[0u64].top_rows.is_empty()
+}
+
+test "residual_surface multi-face L5X cluster falls back cleanly to single-face when sibling occluded" {
+    let pts_a: Vec<[f64; 3]> = []
+    let norms_a: Vec<[f64; 3]> = []
+    let pts_b: Vec<[f64; 3]> = []
+    let norms_b: Vec<[f64; 3]> = []
+    for ai in 0..5u64 {
+        let ang_a = -0.82 + ai.to_f64() * (0.80 / 4.0)
+        let ang_b = 0.02 + ai.to_f64() * (0.80 / 4.0)
+        for zi in 0..4u64 {
+            let z = -6.0 + zi.to_f64() * 2.0
+            pts_a.push([10.0 * ang_a.sin(), 10.0 * ang_a.cos(), z])
+            norms_a.push([ang_a.sin(), ang_a.cos(), 0.0])
+            pts_b.push([10.0 * ang_b.sin(), 10.0 * ang_b.cos(), z])
+            norms_b.push([ang_b.sin(), ang_b.cos(), 0.0])
+        }
+    }
+    let fa = UncutFacePacket { face_id: 211u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0, pts_cnc: pts_a, norms_cnc: norms_a }
+    let fb = UncutFacePacket { face_id: 212u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0, pts_cnc: pts_b, norms_cnc: norms_b }
+    // Overhang strictly blocks face B (x > 2.5, r = 10.15mm) while leaving face A completely clear.
+    let obs_tris: Vec<TriCnc> = [
+        TriCnc { ax: 2.5, ay: 9.8, az: -4.0, bx: 5.0, by: 9.0, bz: -4.0, cx: 3.5, cy: 9.5, cz: -1.0, face_id: 213u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { max_patches: 0u32, enable_swarf: false, enable_lofted_5x: true }
+    let plan = plan_residual_surface_finish([fa, fb], obs_tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    assert plan.patches[0u64].axis_label == "L5X"
+    assert plan.patches[0u64].face_ids.len() == 1u64
+    assert plan.patches[0u64].face_ids[0u64] == 211u32
 }
