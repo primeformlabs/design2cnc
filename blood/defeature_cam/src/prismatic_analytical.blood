@@ -1090,7 +1090,7 @@ pub fn synthesize_analytical_prismatic(
         snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(),
         part_dx, part_dy, op1_z_top, op1_z_bot,
         top_plane_faces.view_of(), bot_plane_faces.view_of(),
-        outer_tiers.view_of(), mut holes, mut pockets, mut tools,
+        outer_tiers.view_of(), mut holes, mut pockets, mut covered, mut tools,
     )
     let (obl_pockets, obl_axes) = pa_stage_oblique_bevels(
         snap, stock_to_op1, cfg, op1_tris.view_of(),
@@ -1664,6 +1664,32 @@ priv fn pa_stage_outer_tiers(
                         outer_tiers[ti_h].poly_pts = cum_hull[0].clone()
                         outer_tiers[ti_h].extra_islands = fh_extras
                     }
+                    // Step 3c modified this tier's contour: drop any `covered_faces` that no longer
+                    // lie on the final emitted contour boundary (e.g., side keyways/notches hidden
+                    // underneath a wider upper tier) so 3+2 side-milling stages still see them!
+                    let fin_lps: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = [pa_poly_to_loop2d(outer_tiers[ti_h].poly_pts.view_of())]
+                    for ei_f in 0..outer_tiers[ti_h].extra_islands.len() {
+                        fin_lps.push(pa_poly_to_loop2d(outer_tiers[ti_h].extra_islands[ei_f].view_of()))
+                    }
+                    let kept_cov: Vec<u32> = []
+                    for old_fid in outer_tiers[ti_h].covered_faces {
+                        let fpts_k = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, old_fid)
+                        if fpts_k.is_empty() { continue }
+                        let still_on = true
+                        for pw_k in fpts_k {
+                            let pk = pa_world_to_frame_pt(stock_to_op1, pw_k)
+                            let hit_k = false
+                            for flp in fin_lps {
+                                if d2cnc_defeature_cam.cam_common.loop2_boundary_dist(flp, pk.x, pk.y) <= 0.08 {
+                                    hit_k = true
+                                    break
+                                }
+                            }
+                            if !hit_k { still_on = false; break }
+                        }
+                        if still_on { kept_cov.push(old_fid) }
+                    }
+                    outer_tiers[ti_h].covered_faces = kept_cov
                 }
             }
             // Recompute inter-island tool diameter after Step 3c hull propagation so a wider upper
@@ -2417,6 +2443,7 @@ priv fn pa_stage_thru_and_open_pockets(
     outer_tiers: [OuterTierOp],
     mut holes: Vec<CylHoleFeat>,
     mut pockets: Vec<PlanarPocketOp>,
+    mut covered: Vec<bool>,
     mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
 ) {
     let nf = snap.faces.len()
@@ -2502,6 +2529,14 @@ priv fn pa_stage_thru_and_open_pockets(
             let depth = (op1_z_top - op1_z_bot).max(0.5)
             let tn = pa_register_tool(mut tools, td, depth)
             let p_idx = pockets.len() + 1
+            let cov_t: Vec<u32> = []
+            for fi2 in 0..nf {
+                if covered[fi2] { continue }
+                if pa_face_matches_seg_wall(snap, stock_to_op1, fi2, tlp.segs.view_of(), uz_t, vz_t, wz_t, op1_z_top, op1_z_bot, cfg.plane_z_tol_mm) {
+                    cov_t.push(fi2.to_u32())
+                    covered[fi2] = true
+                }
+            }
             thru_added.push(tlp.clone())
             pockets.push(PlanarPocketOp {
                 floor_face: tfi,
@@ -2514,7 +2549,7 @@ priv fn pa_stage_thru_and_open_pockets(
                 tool_name: tn,
                 cname: "pa_thru_${p_idx}",
                 island_cnames: [],
-                covered_faces: [],
+                covered_faces: cov_t,
             })
         }
     }
@@ -2641,7 +2676,7 @@ priv fn pa_stage_thru_and_open_pockets(
                 let h_lo = hs0.min(hs1)
                 let h_hi = hs0.max(hs1)
                 let h_area = std.f64.PI * holes[hi_s].radius * holes[hi_s].radius
-                if h_hi >= w_bot_s - 0.15 && h_lo <= w_face + 0.15
+                if h_lo >= w_bot_s - 0.15 && h_hi <= z_top_s + 0.15
                     && (holes[hi_s].radius - span_s * 0.5).abs() <= 0.15
                     && (slp.signed_area).abs() <= h_area * 4.0
                     && d2cnc_defeature_cam.cam_common.loop2_contains_pt(slp, hu, hv)
@@ -2650,6 +2685,14 @@ priv fn pa_stage_thru_and_open_pockets(
                 }
             }
             let p_idx_s = pockets.len() + 1
+            let cov_s: Vec<u32> = []
+            for fi2 in 0..nf {
+                if covered[fi2] { continue }
+                if pa_face_matches_seg_wall(snap, stock_to_op1, fi2, slp.segs.view_of(), ca_s.u, ca_s.v, ca_s.w, z_top_s, z_bot_s, cfg.plane_z_tol_mm) {
+                    cov_s.push(fi2.to_u32())
+                    covered[fi2] = true
+                }
+            }
             pockets.push(PlanarPocketOp {
                 floor_face: fi_s.to_u32(),
                 axis_idx: ax_i_s,
@@ -2661,7 +2704,7 @@ priv fn pa_stage_thru_and_open_pockets(
                 tool_name: tn_s,
                 cname: "pa_slot_${p_idx_s}",
                 island_cnames: [],
-                covered_faces: [],
+                covered_faces: cov_s,
             })
         }
     }
