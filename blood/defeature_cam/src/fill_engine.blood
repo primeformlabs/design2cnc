@@ -8850,6 +8850,143 @@ priv fn fe_phase_a_inner_holes(
                     []
                 }
                 let eff_ap_h = if is_boss_h { boss_dir_h } else { f0.approach_dir }
+                // Split axial cylindrical hole groups whose members disagree on exact `(dia, rpos)`
+                // by > 0.12mm (e.g. an 8x D4.4mm bolt circle merged with a 1x D3.6mm dowel at +0.5mm radius).
+                let h_cl_dia: Vec<f64> = []
+                let h_cl_rpos: Vec<f64> = []
+                let h_cl_z0: Vec<f64> = []
+                let h_cl_z1: Vec<f64> = []
+                let h_cl_angs: Vec<Vec<f64>> = []
+                let h_cl_faces: Vec<Vec<u32>> = []
+                let h_cl_entry: Vec<d2cnc_brep_core.geom.Pt3> = []
+                if is_cyl && !is_boss_h && g.member_indices.len() >= 2u64
+                    && f0.approach_dir.dot(frame.z_dir).abs() >= 0.98
+                {
+                    for m_idx_sp in g.member_indices {
+                        let fm_sp = sg.features[m_idx_sp.to_u64()]
+                        let m_d = fm_sp.dia_mm
+                        let m_rp = fm_sp.radial_pos_mm
+                        let m_ang = std.f64.rem_euclid(fm_sp.theta_center_deg, 360.0)
+                        for fi_sp in fm_sp.faces {
+                            let .Some(fr_sp) = init_snap.get_face(fi_sp.to_u64()) else { continue }
+                            if fr_sp.forward { continue }
+                            match init_snap.surfaces[fr_sp.surf_id.to_u64()] {
+                                .Cylinder { frame: cf_sp, radius: r_sp } => {
+                                    if cf_sp.z_dir.dot(frame.z_dir).abs() >= 0.98 && r_sp >= 0.4 {
+                                        let (rp_sp, th_sp, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, cf_sp.origin)
+                                        m_d = 2.0 * r_sp
+                                        m_rp = rp_sp
+                                        m_ang = std.f64.rem_euclid(th_sp * (180.0 / std.f64.PI), 360.0)
+                                        break
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let matched_ci: Option<u64> = .None
+                        for ci in 0..h_cl_dia.len() {
+                            if (h_cl_dia[ci] - m_d).abs() <= 0.12 && (h_cl_rpos[ci] - m_rp).abs() <= 0.12 {
+                                matched_ci = .Some(ci)
+                                break
+                            }
+                        }
+                        if matched_ci is .Some(ci) {
+                            let dup_ang = false
+                            for ea in h_cl_angs[ci] {
+                                let da = std.f64.rem_euclid((ea - m_ang).abs(), 360.0)
+                                if std.f64.min(da, 360.0 - da) <= 0.5 { dup_ang = true; break }
+                            }
+                            if !dup_ang { h_cl_angs[ci].push(m_ang) }
+                            if fm_sp.z_min_mm < h_cl_z0[ci] { h_cl_z0[ci] = fm_sp.z_min_mm }
+                            if fm_sp.z_max_mm > h_cl_z1[ci] { h_cl_z1[ci] = fm_sp.z_max_mm }
+                            for fid_sp in fm_sp.faces { h_cl_faces[ci].push(fid_sp) }
+                        } else {
+                            h_cl_dia.push(m_d)
+                            h_cl_rpos.push(m_rp)
+                            h_cl_z0.push(fm_sp.z_min_mm)
+                            h_cl_z1.push(fm_sp.z_max_mm)
+                            h_cl_angs.push([m_ang])
+                            let fcs_new: Vec<u32> = []
+                            for fid_sp in fm_sp.faces { fcs_new.push(fid_sp) }
+                            h_cl_faces.push(fcs_new)
+                            h_cl_entry.push(fm_sp.entry_pt)
+                        }
+                    }
+                }
+                if h_cl_dia.len() >= 2u64 {
+                    let tot_cnt_sp: u64 = 0u64
+                    for ci in 0..h_cl_dia.len() { tot_cnt_sp += h_cl_angs[ci].len() }
+                    let used_dv_sp: f64 = 0.0
+                    for ci in 0..h_cl_dia.len() {
+                        let c_cnt_u = h_cl_angs[ci].len()
+                        let c_cnt = c_cnt_u.to_u32()
+                        let c_dv = if ci + 1u64 == h_cl_dia.len() {
+                            std.f64.max(0.0, eff_dv - used_dv_sp)
+                        } else if tot_cnt_sp > 0u64 {
+                            eff_dv * (c_cnt_u.to_f64() / tot_cnt_sp.to_f64())
+                        } else {
+                            0.0
+                        }
+                        used_dv_sp += c_dv
+                        let c_angs = d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut h_cl_angs[ci].clone())
+                        let c_pitch = if c_cnt > 1u32 { 360.0 / c_cnt.to_f64() } else { 0.0 }
+                        let c_sa = c_angs[0u64]
+                        let c_d = h_cl_dia[ci]
+                        let c_rp = h_cl_rpos[ci]
+                        let c_z0 = h_cl_z0[ci]
+                        let c_z1 = h_cl_z1[ci]
+                        let c_dep = std.f64.max(0.1, c_z1 - c_z0)
+                        let c_lbl = if c_cnt > 1u32 {
+                            "Fill ${c_cnt}x inner-loop hole D${c_d.round().to_i64()}mm"
+                        } else {
+                            "Fill inner-loop hole D${c_d.round().to_i64()}mm"
+                        }
+                        let (nv_c, pushed_c) = push_step_checked(
+                            mut steps,
+                            cur_vol,
+                            stock_vol,
+                            c_lbl,
+                            "inner_loop_delete",
+                            "drill",
+                            d2cnc_defeature_cam.surface_graph.feature_kind_name(g.kind),
+                            if c_cnt > 1u32 { "polar" } else { "single" },
+                            c_cnt,
+                            c_pitch,
+                            h_cl_faces[ci].len(),
+                            g.has_pierced_member,
+                            g.has_freeform_flanks,
+                            c_dv,
+                            StepGeomSummary {
+                                dia_mm: c_d,
+                                outer_dia_mm: c_d,
+                                depth_mm: c_dep,
+                                width_mm: c_d,
+                                min_corner_r_mm: 0.5 * c_d,
+                                z_start_mm: c_z0,
+                                z_end_mm: c_z1,
+                                radial_pos_mm: c_rp,
+                                start_angle_deg: c_sa,
+                                helix_angle_deg: 0.0,
+                                approach_dir: vec3_to_list(f0.approach_dir),
+                                entry_pt: pt3_to_list(h_cl_entry[ci]),
+                                is_through: f0.is_through,
+                                turned_profile_z_dia: [],
+                                cavity_outline_uv: [],
+                                cavity_segments: [],
+                                member_angles_deg: c_angs,
+                                pattern_kind: if c_cnt >= 3u32 { "bolt_circle" } else { "none" },
+                                pattern_center_x_mm: 0.0,
+                                pattern_center_y_mm: 0.0,
+                                pattern_bcd_dia_mm: if c_rp > 0.5 { 2.0 * c_rp } else { 0.0 },
+                                pattern_repeat_count: c_cnt,
+                            },
+                        )
+                        if pushed_c {
+                            cur_vol = nv_c
+                            steps[steps.len() - 1u64].source_face_ids = clone_vec_u32(h_cl_faces[ci].view_of())
+                        }
+                    }
+                } else {
                 let (nv, pushed) = push_step_checked(
                     mut steps,
                     cur_vol,
@@ -8907,6 +9044,7 @@ priv fn fe_phase_a_inner_holes(
                 if pushed {
                     cur_vol = nv
                     steps[steps.len() - 1u64].source_face_ids = clone_vec_u32(g.total_faces.view_of())
+                }
                 }
             }
             seen_hole_sigs.push((f0.dia_mm, f0.radial_pos_mm, f0.z_min_mm, f0.z_max_mm, f0.theta_center_deg, g.repeat_count))
