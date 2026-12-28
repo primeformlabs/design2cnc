@@ -2559,21 +2559,23 @@ priv fn pa_stage_thru_and_open_pockets(
             if l_idx == ol_s { continue }
             let .Some(slp) = pa_extract_loop_2d(snap, stock_to_op1, l_idx, ca_s.u, ca_s.v, ca_s.w) else { continue }
             if slp.is_full_circle || (slp.signed_area).abs() < cfg.min_pocket_area_mm2 { continue }
-            // Must contain at least one circular arc (stadium/slot/rounded cutout; avoids stealing rectangular pockets).
-            let has_arc = false
-            for sg_a in slp.segs {
-                if sg_a.is_arc { has_arc = true; break }
-            }
-            if !has_arc { continue }
-            // Skip duplicate already emitted on this exact axis & bbox.
+            // Allow both rounded/stadium AND rectangular stepped through-cutouts
+            // (guarded against duplicating Step 5 pockets via `dup_s` + opposite-Z dedup,
+            // requiring clear-sky entry, open-air planar exit below `w_face`, and 0 gouge).
+            // Skip duplicate already emitted on this axis (or mirrored opposite Z axis for through-cutouts).
             let dup_s = false
             for ep in pockets {
-                if ep.axis_idx == ax_i_s
+                let same_ax = ep.axis_idx == ax_i_s
                     && (ep.outer.min_x - slp.min_x).abs() <= 0.08
                     && (ep.outer.max_x - slp.max_x).abs() <= 0.08
                     && (ep.outer.min_y - slp.min_y).abs() <= 0.08
                     && (ep.outer.max_y - slp.max_y).abs() <= 0.08
-                {
+                let opp_z = ((ca_s.is_op1_z && ep.axis_idx == 1u8) || (ca_s.is_op2_z && ep.axis_idx == 0u8))
+                    && (ep.outer.min_x - slp.min_x).abs() <= 0.08
+                    && (ep.outer.max_x - slp.max_x).abs() <= 0.08
+                    && (ep.outer.min_y + slp.max_y).abs() <= 0.08
+                    && (ep.outer.max_y + slp.min_y).abs() <= 0.08
+                if same_ax || opp_z {
                     dup_s = true
                     break
                 }
@@ -2616,8 +2618,15 @@ priv fn pa_stage_thru_and_open_pockets(
             for s_a in slp.segs {
                 if s_a.is_arc && s_a.rad > 0.1 && s_a.rad < min_rs { min_rs = s_a.rad }
             }
-            let td_s = pa_pick_tool((min_rs * 2.0).min(12.0).max(0.8), 6.0).dia_mm
             let depth_s = (z_top_s - z_bot_s).max(0.5)
+            // Law 1 rigid corner-finish sizing for sharp internal corners (matches Step 5).
+            let n_sharp_s = pa_count_sharp_concave_corners(slp)
+            let td_s = if n_sharp_s > 0u64 && (slp.signed_area).abs() <= 600.0 {
+                let d_rigid_s = (depth_s / 6.0).max(1.5)
+                pa_pick_tool(d_rigid_s.min(min_rs * 2.0).max(1.5), depth_s).dia_mm
+            } else {
+                pa_pick_tool((min_rs * 2.0).min(12.0).max(0.8), depth_s).dia_mm
+            }
             let tn_s = pa_register_tool(mut tools, td_s, depth_s)
             // Suppress redundant pinched end-cap circles strictly enclosed inside this stadium slot!
             for hi_s in 0..holes.len() {
