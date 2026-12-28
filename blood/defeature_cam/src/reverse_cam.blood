@@ -2202,7 +2202,27 @@ priv fn build_monotonic_od_profile_pts(
                     simp.push(ProfilePt { dia_mm: safe_d, z_mm: step_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
                     simp.push(ProfilePt { dia_mm: safe_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 } else {
-                    simp.push(ProfilePt { dia_mm: prev.dia_mm, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                    // When a sharp vertical step immediately follows a rising cone/taper, extrapolate
+                    // the cone diameter to `safe_z` instead of inserting a flat shelf that clips the cone.
+                    let step_d = if simp.len() >= 2u64 {
+                        let p2 = simp[simp.len() - 2u64]
+                        let dd_p = prev.dia_mm - p2.dia_mm
+                        let dz_p = p2.z_mm - prev.z_mm
+                        if dd_p > 0.5 && dz_p > 0.1 && (prev.z_mm - safe_z) > 0.0 {
+                            let slope = dd_p / dz_p
+                            clamp_f(prev.dia_mm + slope * (prev.z_mm - safe_z), prev.dia_mm, safe_d)
+                        } else {
+                            prev.dia_mm
+                        }
+                    } else {
+                        prev.dia_mm
+                    }
+                    if step_d > prev.dia_mm + 0.02 {
+                        let last_idx = simp.len() - 1u64
+                        simp[last_idx] = ProfilePt { dia_mm: step_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 }
+                    } else {
+                        simp.push(ProfilePt { dia_mm: prev.dia_mm, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                    }
                     simp.push(ProfilePt { dia_mm: safe_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 }
             } else {
@@ -2268,8 +2288,18 @@ priv fn snap_profile_shoulders_to_exact_zs(
         let z_lo_lim = std.f64.min(z_a, z_b) + 0.02
         let z_hi_lim = std.f64.max(z_a, z_b) - 0.02
         if best_z <= z_hi_lim && best_z >= z_lo_lim {
+            // Preserve rising cone/taper slope when snapping the shoulder Z coordinate.
+            if k >= 2u64 {
+                let p_prev = pts[k - 1u64]
+                let dd_c = pts[k].dia_mm - p_prev.dia_mm
+                let dz_c = p_prev.z_mm - pts[k].z_mm
+                if dd_c > 0.5 && dz_c > 0.1 && (pts[k].z_mm - best_z) > 0.0 {
+                    let slope_c = dd_c / dz_c
+                    pts[k].dia_mm = clamp_f(pts[k].dia_mm + slope_c * (pts[k].z_mm - best_z), pts[k].dia_mm, pts[k + 1u64].dia_mm)
+                }
+            }
             pts[k].z_mm = best_z
-            pts[k + 1].z_mm = best_z
+            pts[k + 1u64].z_mm = best_z
         }
     }
 }
