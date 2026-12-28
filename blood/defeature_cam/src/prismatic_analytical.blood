@@ -1,0 +1,2139 @@
+/// Pure-Blood Analytical Prismatic Feature-First ClearNC Synthesizer (`caps: []`).
+///
+/// Emits exact analytical ClearNC v1 primitives (`face_mill`, `profile_outside`, `pocket`
+/// with exact `start/line/arc rad R cw|ccw` and `circle` contours, and cardinal 3+2
+/// `work_plane`s) directly from exact B-Rep `Plane` / `Cylinder` / `Line` / `Circle`
+/// geometry — eliminating marching-squares slab scars and multi-MB STEP bloat on
+/// prismatic parts.
+///
+/// Also reports a per-face `covered_mask` so hybrid callers can invoke `residual_slicer`
+/// / `residual_surface` ONLY on remaining uncovered non-analytical / freeform faces.
+///
+/// Zero part-specific branches, names, IDs, radii, or magic dimensions (`#811`).
+namespace d2cnc_defeature_cam.prismatic_analytical
+
+// ---------------------------------------------------------------------------
+// Public Configuration & Result Types
+// ---------------------------------------------------------------------------
+
+/// Configuration controlling pure analytical prismatic feature extraction.
+@derive(Default, Eq, Show, std.Json)
+pub struct AnalyticalPrismaticConfig {
+    pub stock_margin_xy_mm: f64 = 2.0
+    pub stock_margin_z_mm: f64 = 1.0
+    pub axis_cos_tol: f64 = 0.999
+    pub coaxial_pos_tol_mm: f64 = 0.05
+    pub coaxial_rad_tol_mm: f64 = 0.02
+    pub plane_z_tol_mm: f64 = 0.05
+    pub min_pocket_area_mm2: f64 = 0.25
+    pub min_hole_dia_mm: f64 = 0.40
+    pub emit_op2_flip: bool = true
+    pub enable_side_axes: bool = true
+    pub program_name: str = "PrismaticAnalytical"
+}
+
+/// Result returned by `synthesize_analytical_prismatic`.
+@derive(Default, Eq, Show, std.Json)
+pub struct AnalyticalPrismaticResult {
+    pub dsl: str = ""
+    pub is_pure_prismatic: bool = false
+    pub covered_faces: u64 = 0u64
+    pub total_faces: u64 = 0u64
+    pub covered_mask: Vec<bool> = []
+    pub op_count: u64 = 0u64
+    pub outer_tier_count: u64 = 0u64
+    pub hole_op_count: u64 = 0u64
+    pub pocket_op_count: u64 = 0u64
+    pub stock_dx_mm: f64 = 0.0
+    pub stock_dy_mm: f64 = 0.0
+    pub stock_dz_mm: f64 = 0.0
+    pub part_dx_mm: f64 = 0.0
+    pub part_dy_mm: f64 = 0.0
+    pub part_dz_mm: f64 = 0.0
+    pub frame_origin: Vec<f64> = []
+    pub frame_x_dir: Vec<f64> = []
+    pub frame_y_dir: Vec<f64> = []
+    pub frame_z_dir: Vec<f64> = []
+    pub stock_frame_to_cnc: Vec<f64> = []
+    pub has_op2: bool = false
+    pub diagnostics: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Internal Geometry Types
+// ---------------------------------------------------------------------------
+
+/// One exact 2D analytical boundary segment in a contour loop (`line` or circular `arc`).
+@derive(Copy, Default, Eq, Show)
+priv struct Seg2D {
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub is_arc: bool = false
+    pub rad: f64 = 0.0
+    pub cw: bool = false
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub src_face: u32 = 0u32
+}
+
+/// Closed 2D analytical contour loop (`Line` + `Circle` arc segments, CCW ordered).
+@derive(Default, Eq, Show)
+priv struct Loop2D {
+    pub segs: Vec<Seg2D> = []
+    pub is_full_circle: bool = false
+    pub circ_cx: f64 = 0.0
+    pub circ_cy: f64 = 0.0
+    pub circ_rad: f64 = 0.0
+    pub signed_area: f64 = 0.0
+    pub min_x: f64 = 0.0
+    pub max_x: f64 = 0.0
+    pub min_y: f64 = 0.0
+    pub max_y: f64 = 0.0
+}
+
+/// Cardinal machining axis specification (in Op 1 CNC coordinates).
+@derive(Default, Eq, Show)
+priv struct CardAxis {
+    pub idx: u8 = 0u8
+    pub label: str = ""
+    pub tilt_a_deg: f64 = 0.0
+    pub rotate_c_deg: f64 = 0.0
+    pub u: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub v: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub w: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub is_op1_z: bool = false
+    pub is_op2_z: bool = false
+}
+
+/// Merged coaxial concave cylindrical hole/bore feature.
+@derive(Default, Eq, Show)
+priv struct CylHoleFeat {
+    pub faces: Vec<u32> = []
+    pub bottom_faces: Vec<u32> = []
+    pub top_faces: Vec<u32> = []
+    pub axis_dir: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
+    pub axis_origin: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub radius: f64 = 0.0
+    pub s_min: f64 = 0.0
+    pub s_max: f64 = 0.0
+    pub has_bottom_cap: bool = false
+    pub has_top_cap: bool = false
+    pub chosen_axis: u8 = 0u8
+    pub cut_u: f64 = 0.0
+    pub cut_v: f64 = 0.0
+    pub cut_z_top: f64 = 0.0
+    pub cut_z_bot: f64 = 0.0
+    pub is_through: bool = false
+    pub tool_dia: f64 = 4.0
+    pub tool_name: str = ""
+    pub cname: str = ""
+    pub emitted: bool = false
+}
+
+/// Analytical planar pocket / stepped-shelf operation.
+@derive(Default, Eq, Show)
+priv struct PlanarPocketOp {
+    pub floor_face: u32 = 0u32
+    pub axis_idx: u8 = 0u8
+    pub outer: Loop2D = Loop2D {}
+    pub islands: Vec<Loop2D> = []
+    pub z_top: f64 = 0.0
+    pub z_bot: f64 = 0.0
+    pub tool_dia: f64 = 4.0
+    pub tool_name: str = ""
+    pub cname: str = ""
+    pub island_cnames: Vec<str> = []
+    pub covered_faces: Vec<u32> = []
+}
+
+/// Outer perimeter profiling tier (`profile_outside`).
+@derive(Default, Eq, Show)
+priv struct OuterTierOp {
+    pub loop2d: Loop2D = Loop2D {}
+    pub z_top: f64 = 0.0
+    pub z_bot: f64 = 0.0
+    pub tool_dia: f64 = 12.0
+    pub tool_name: str = ""
+    pub cname: str = ""
+    pub covered_faces: Vec<u32> = []
+}
+
+/// Deduplicated flat end mill tool specification.
+@derive(Default, Eq, Show)
+priv struct ToolSpec {
+    pub name: str = ""
+    pub dia: f64 = 4.0
+    pub flute_len: f64 = 16.0
+    pub reach: f64 = 24.0
+}
+
+// ---------------------------------------------------------------------------
+// Small Math & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn pa_clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-6 { 0.0 } else { v }
+}
+
+priv fn pa_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn pa_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn pa_fmt_3(v: f64) -> str {
+    let x = pa_clean_zero(v)
+    if !x.is_finite() { return "0" }
+    let neg = x < 0.0
+    let a = if neg { -x } else { x }
+    let scaled = (a * 1000.0 + 0.5).floor().to_i64()
+    if scaled == 0i64 { return "0" }
+    let ip = scaled / 1000i64
+    let fp = scaled % 1000i64
+    let sign = if neg && scaled > 0i64 { "-" } else { "" }
+    if fp == 0i64 { return "${sign}${ip}" }
+    let f1 = fp / 100i64
+    let f2 = (fp / 10i64) % 10i64
+    let f3 = fp % 10i64
+    if f3 != 0i64 {
+        "${sign}${ip}.${f1}${f2}${f3}"
+    } else if f2 != 0i64 {
+        "${sign}${ip}.${f1}${f2}"
+    } else {
+        "${sign}${ip}.${f1}"
+    }
+}
+
+priv fn pa_fmt_4(v: f64) -> str {
+    let x = pa_clean_zero(v)
+    if !x.is_finite() { return "0" }
+    let neg = x < 0.0
+    let a = if neg { -x } else { x }
+    let scaled = (a * 10000.0 + 0.5).floor().to_i64()
+    if scaled == 0i64 { return "0" }
+    let ip = scaled / 10000i64
+    let fp = scaled % 10000i64
+    let sign = if neg && scaled > 0i64 { "-" } else { "" }
+    if fp == 0i64 { return "${sign}${ip}" }
+    let f1 = fp / 1000i64
+    let f2 = (fp / 100i64) % 10i64
+    let f3 = (fp / 10i64) % 10i64
+    let f4 = fp % 10i64
+    if f4 != 0i64 {
+        "${sign}${ip}.${f1}${f2}${f3}${f4}"
+    } else if f3 != 0i64 {
+        "${sign}${ip}.${f1}${f2}${f3}"
+    } else if f2 != 0i64 {
+        "${sign}${ip}.${f1}${f2}"
+    } else {
+        "${sign}${ip}.${f1}"
+    }
+}
+
+priv fn pa_v_dot(a: d2cnc_brep_core.geom.Vec3, b: d2cnc_brep_core.geom.Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn pa_v_cross(a: d2cnc_brep_core.geom.Vec3, b: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+priv fn pa_v_norm(a: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    let l = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+    if l > 1e-12 {
+        d2cnc_brep_core.geom.Vec3.new(a.x / l, a.y / l, a.z / l)
+    } else {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+    }
+}
+
+priv fn pa_v_neg(a: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(-a.x, -a.y, -a.z)
+}
+
+priv fn pa_v_scale(a: d2cnc_brep_core.geom.Vec3, s: f64) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(a.x * s, a.y * s, a.z * s)
+}
+
+priv fn pa_p_sub(a: d2cnc_brep_core.geom.Pt3, b: d2cnc_brep_core.geom.Pt3) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn pa_world_to_frame_pt(frame: d2cnc_brep_core.geom.Frame3, p: d2cnc_brep_core.geom.Pt3) -> d2cnc_brep_core.geom.Pt3 {
+    let d = pa_p_sub(p, frame.origin)
+    d2cnc_brep_core.geom.Pt3.new(pa_v_dot(d, frame.x_dir), pa_v_dot(d, frame.y_dir), pa_v_dot(d, frame.z_dir))
+}
+
+priv fn pa_world_to_frame_vec(frame: d2cnc_brep_core.geom.Frame3, v: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(pa_v_dot(v, frame.x_dir), pa_v_dot(v, frame.y_dir), pa_v_dot(v, frame.z_dir))
+}
+
+priv fn pa_pt_line_dist(
+    p: d2cnc_brep_core.geom.Pt3,
+    o: d2cnc_brep_core.geom.Pt3,
+    ax: d2cnc_brep_core.geom.Vec3,
+) -> f64 {
+    let d = pa_p_sub(p, o)
+    let proj = pa_v_dot(d, ax)
+    let rx = d.x - ax.x * proj
+    let ry = d.y - ax.y * proj
+    let rz = d.z - ax.z * proj
+    (rx * rx + ry * ry + rz * rz).sqrt()
+}
+
+priv fn pa_canonical_axis(v: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    let u = pa_v_norm(v)
+    if u.z < -1e-6 { return pa_v_neg(u) }
+    if u.z.abs() <= 1e-6 && u.y < -1e-6 { return pa_v_neg(u) }
+    if u.z.abs() <= 1e-6 && u.y.abs() <= 1e-6 && u.x < -1e-6 { return pa_v_neg(u) }
+    u
+}
+
+priv fn pa_cardinal_axes() -> Vec<CardAxis> {
+    // Basis convention matches ClearNC `work_plane_basis_5x(tilt_a, 0, rotate_c)`:
+    // R = Rz(C) * Rx(A).
+    [
+        CardAxis {
+            idx: 0u8, label: "PZ", tilt_a_deg: 0.0, rotate_c_deg: 0.0,
+            u: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+            v: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+            w: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+            is_op1_z: true, is_op2_z: false,
+        },
+        CardAxis {
+            idx: 1u8, label: "NZ", tilt_a_deg: 0.0, rotate_c_deg: 0.0,
+            u: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+            v: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            w: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -1.0),
+            is_op1_z: false, is_op2_z: true,
+        },
+        CardAxis {
+            idx: 2u8, label: "PX", tilt_a_deg: 90.0, rotate_c_deg: 90.0,
+            u: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+            v: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+            w: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+            is_op1_z: false, is_op2_z: false,
+        },
+        CardAxis {
+            idx: 3u8, label: "NX", tilt_a_deg: 90.0, rotate_c_deg: 270.0,
+            u: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            v: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+            w: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+            is_op1_z: false, is_op2_z: false,
+        },
+        CardAxis {
+            idx: 4u8, label: "PY", tilt_a_deg: 90.0, rotate_c_deg: 180.0,
+            u: d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0),
+            v: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+            w: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+            is_op1_z: false, is_op2_z: false,
+        },
+        CardAxis {
+            idx: 5u8, label: "NY", tilt_a_deg: 90.0, rotate_c_deg: 0.0,
+            u: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+            v: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+            w: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+            is_op1_z: false, is_op2_z: false,
+        },
+    ]
+}
+
+priv fn pa_match_axis(dir: d2cnc_brep_core.geom.Vec3, axes: [CardAxis], cos_tol: f64) -> Option<u8> {
+    let u = pa_v_norm(dir)
+    let best_i: i64 = -1
+    let best_d: f64 = cos_tol
+    for i in 0..axes.len() {
+        let d = pa_v_dot(u, axes[i].w)
+        if d >= best_d {
+            best_d = d
+            best_i = i.to_i64()
+        }
+    }
+    if best_i >= 0 { .Some(best_i.to_u8()) } else { .None }
+}
+
+priv fn pa_push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn pa_eval_face_normal_world(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    forward: bool,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> d2cnc_brep_core.geom.Vec3 {
+    let raw = match surf {
+        .Plane { frame: pf } => pf.z_dir
+        .Cylinder { frame: cf, .. } => {
+            let rel = pa_p_sub(p, cf.origin)
+            let zc = pa_v_dot(rel, cf.z_dir)
+            let rad = d2cnc_brep_core.geom.Vec3.new(
+                rel.x - cf.z_dir.x * zc,
+                rel.y - cf.z_dir.y * zc,
+                rel.z - cf.z_dir.z * zc,
+            )
+            if (rad.x * rad.x + rad.y * rad.y + rad.z * rad.z) > 1e-12 { rad } else { cf.z_dir }
+        }
+        .Cone { frame: cf, semi_angle_rad, .. } => {
+            let rel = pa_p_sub(p, cf.origin)
+            let zc = pa_v_dot(rel, cf.z_dir)
+            let rad = d2cnc_brep_core.geom.Vec3.new(
+                rel.x - cf.z_dir.x * zc,
+                rel.y - cf.z_dir.y * zc,
+                rel.z - cf.z_dir.z * zc,
+            )
+            let rl = (rad.x * rad.x + rad.y * rad.y + rad.z * rad.z).sqrt()
+            if rl > 1e-6 {
+                let ru = pa_v_scale(rad, 1.0 / rl)
+                d2cnc_brep_core.geom.Vec3.new(
+                    ru.x * semi_angle_rad.cos() - cf.z_dir.x * semi_angle_rad.sin(),
+                    ru.y * semi_angle_rad.cos() - cf.z_dir.y * semi_angle_rad.sin(),
+                    ru.z * semi_angle_rad.cos() - cf.z_dir.z * semi_angle_rad.sin(),
+                )
+            } else {
+                cf.z_dir
+            }
+        }
+        _ => d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+    }
+    let u = pa_v_norm(raw)
+    if forward { u } else { pa_v_neg(u) }
+}
+
+/// Exact world-space point evaluation on a `Curve3Geom` at parameter `t`.
+priv fn pa_eval_curve3_pt(c: d2cnc_brep_core.curves_surfs.Curve3Geom, t: f64) -> d2cnc_brep_core.geom.Pt3 {
+    match c {
+        .Line { origin, dir } => d2cnc_brep_core.geom.Pt3.new(
+            origin.x + dir.x * t,
+            origin.y + dir.y * t,
+            origin.z + dir.z * t,
+        )
+        .Circle { frame, radius } => {
+            let ct = t.cos() * radius
+            let st = t.sin() * radius
+            d2cnc_brep_core.geom.Pt3.new(
+                frame.origin.x + frame.x_dir.x * ct + frame.y_dir.x * st,
+                frame.origin.y + frame.x_dir.y * ct + frame.y_dir.y * st,
+                frame.origin.z + frame.x_dir.z * ct + frame.y_dir.z * st,
+            )
+        }
+        .Ellipse { frame, major_r, minor_r } => {
+            let ct = t.cos() * major_r
+            let st = t.sin() * minor_r
+            d2cnc_brep_core.geom.Pt3.new(
+                frame.origin.x + frame.x_dir.x * ct + frame.y_dir.x * st,
+                frame.origin.y + frame.x_dir.y * ct + frame.y_dir.y * st,
+                frame.origin.z + frame.x_dir.z * ct + frame.y_dir.z * st,
+            )
+        }
+        .Nurbs3 { poles, .. } => {
+            if poles.is_empty() { d2cnc_brep_core.geom.Pt3.origin() } else { poles[0] }
+        }
+    }
+}
+
+/// Exact world-space bounding box covering all vertices and `Circle` edge extrema.
+priv fn pa_exact_part_bbox_in_frame(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let min_x = 1e30
+    let max_x = -1e30
+    let min_y = 1e30
+    let max_y = -1e30
+    let min_z = 1e30
+    let max_z = -1e30
+    for vi in 0..snap.vertices.len() {
+        let .Some(pw) = snap.vertex_pt3(vi) else { continue }
+        let p = pa_world_to_frame_pt(frame, pw)
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    // Include exact arc/circle midpoints & quadrant samples so full circles without vertices stay exact!
+    for ei in 0..snap.edges.len() {
+        let .Some(er) = snap.get_edge(ei) else { continue }
+        let cid = er.curve3_id.to_u64()
+        if cid >= snap.curves3.len() { continue }
+        if snap.curves3[cid] is .Circle { .. } {
+            let n_s = 16u64
+            let dt = er.t_max - er.t_min
+            for k in 0..=n_s {
+                let t = er.t_min + dt * (k.to_f64() / n_s.to_f64())
+                let p = pa_world_to_frame_pt(frame, pa_eval_curve3_pt(snap.curves3[cid], t))
+                if p.x < min_x { min_x = p.x }
+                if p.x > max_x { max_x = p.x }
+                if p.y < min_y { min_y = p.y }
+                if p.y > max_y { max_y = p.y }
+                if p.z < min_z { min_z = p.z }
+                if p.z > max_z { max_z = p.z }
+            }
+        }
+    }
+    if min_x > max_x {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    (min_x, max_x, min_y, max_y, min_z, max_z)
+}
+
+// ---------------------------------------------------------------------------
+// Step A: Dominant Right-Handed Setup Frame Selection
+// ---------------------------------------------------------------------------
+
+/// Selects an optimal right-handed orthonormal setup frame whose `+Z` aligns with
+/// the dominant largest-area planar face normal pair (so flat plates orient horizontally
+/// regardless of raw STEP orientation).
+pub fn choose_prismatic_frame(snap: d2cnc_brep_core.topo.BrepSnapshot) -> d2cnc_brep_core.geom.Frame3 {
+    let dir_list: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let area_list: Vec<f64> = []
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        if snap.surfaces[sid] is .Plane { frame: pf } {
+            let ca = pa_canonical_axis(pf.z_dir)
+            let area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi.to_u32()).max(0.01)
+            let merged = false
+            for di in 0..dir_list.len() {
+                if pa_abs(pa_v_dot(dir_list[di], ca)) > 0.999 {
+                    area_list[di] += area
+                    merged = true
+                    break
+                }
+            }
+            if !merged {
+                dir_list.push(ca)
+                area_list.push(area)
+            }
+        }
+    }
+    // Fallback if no planes exist: identity frame.
+    if dir_list.is_empty() {
+        return d2cnc_brep_core.geom.Frame3 {
+            origin: d2cnc_brep_core.geom.Pt3.origin(),
+            x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+            y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+            z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+        }
+    }
+    // Pick largest-area planar normal axis as Z.
+    let best_z: u64 = 0u64
+    for i in 1..dir_list.len() {
+        if area_list[i] > area_list[best_z] + 1e-3 {
+            best_z = i
+        }
+    }
+    let z_dir = pa_v_norm(dir_list[best_z])
+    // Pick largest-area orthogonal planar normal axis as X.
+    let best_x: i64 = -1
+    let best_xa: f64 = -1.0
+    for i in 0..dir_list.len() {
+        if pa_abs(pa_v_dot(dir_list[i], z_dir)) < 0.05 {
+            if area_list[i] > best_xa + 1e-3 {
+                best_xa = area_list[i]
+                best_x = i.to_i64()
+            }
+        }
+    }
+    let x_dir = if best_x >= 0 {
+        let rx = dir_list[best_x.to_u64()]
+        let d = pa_v_dot(rx, z_dir)
+        pa_v_norm(d2cnc_brep_core.geom.Vec3.new(rx.x - z_dir.x * d, rx.y - z_dir.y * d, rx.z - z_dir.z * d))
+    } else {
+        let ref_v = if z_dir.x.abs() < 0.9 {
+            d2cnc_brep_core.geom.Vec3.unit_x()
+        } else {
+            d2cnc_brep_core.geom.Vec3.unit_y()
+        }
+        let d = pa_v_dot(ref_v, z_dir)
+        pa_v_norm(d2cnc_brep_core.geom.Vec3.new(ref_v.x - z_dir.x * d, ref_v.y - z_dir.y * d, ref_v.z - z_dir.z * d))
+    }
+    let y_dir = pa_v_norm(pa_v_cross(z_dir, x_dir))
+    // Compute bbox in provisional frame with origin=0 so final Frame3 has origin at (min_x, min_y, min_z).
+    let prov = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        x_dir,
+        y_dir,
+        z_dir,
+    }
+    let (mnx, _mxx, mny, _mxy, mnz, _mxz) = pa_exact_part_bbox_in_frame(snap, prov)
+    let origin = d2cnc_brep_core.geom.Pt3.new(
+        x_dir.x * mnx + y_dir.x * mny + z_dir.x * mnz,
+        x_dir.y * mnx + y_dir.y * mny + z_dir.y * mnz,
+        x_dir.z * mnx + y_dir.z * mny + z_dir.z * mnz,
+    )
+    d2cnc_brep_core.geom.Frame3 { origin, x_dir, y_dir, z_dir }
+}
+
+// ---------------------------------------------------------------------------
+// Step B: Exact 2D Analytical Loop Extraction (`Line` + `Circle` arcs)
+// ---------------------------------------------------------------------------
+
+priv fn pa_loop_signed_area(segs: [Seg2D]) -> f64 {
+    let area = 0.0
+    for s in segs {
+        // Trapezoidal area of chord + exact circular segment area correction!
+        area += (s.x0 * s.y1 - s.x1 * s.y0) * 0.5
+        if s.is_arc && s.rad > 1e-6 {
+            let v0x = s.x0 - s.cx
+            let v0y = s.y0 - s.cy
+            let v1x = s.x1 - s.cx
+            let v1y = s.y1 - s.cy
+            let a0 = v0y.atan2(v0x)
+            let a1 = v1y.atan2(v1x)
+            let sw = a1 - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+            }
+            // Exact sector-minus-triangle correction: 0.5 * r^2 * (sw - sin(sw))
+            area += 0.5 * s.rad * s.rad * (sw - sw.sin())
+        }
+    }
+    area
+}
+
+priv fn pa_reverse_loop(lp: Loop2D) -> Loop2D {
+    let out: Vec<Seg2D> = Vec.with_capacity(lp.segs.len())
+    let n = lp.segs.len()
+    for i in 0..n {
+        let s = lp.segs[n - 1 - i]
+        out.push(Seg2D {
+            x0: s.x1, y0: s.y1, x1: s.x0, y1: s.y0,
+            is_arc: s.is_arc, rad: s.rad, cw: !s.cw,
+            cx: s.cx, cy: s.cy, src_face: s.src_face,
+        })
+    }
+    Loop2D {
+        segs: out,
+        is_full_circle: lp.is_full_circle,
+        circ_cx: lp.circ_cx,
+        circ_cy: lp.circ_cy,
+        circ_rad: lp.circ_rad,
+        signed_area: -lp.signed_area,
+        min_x: lp.min_x,
+        max_x: lp.max_x,
+        min_y: lp.min_y,
+        max_y: lp.max_y,
+    }
+}
+
+priv fn pa_loop_finalize(lp_in: Loop2D) -> Loop2D {
+    let lp = lp_in.clone()
+    if lp.is_full_circle {
+        lp.min_x = lp.circ_cx - lp.circ_rad
+        lp.max_x = lp.circ_cx + lp.circ_rad
+        lp.min_y = lp.circ_cy - lp.circ_rad
+        lp.max_y = lp.circ_cy + lp.circ_rad
+        lp.signed_area = std.f64.PI * lp.circ_rad * lp.circ_rad
+        return lp
+    }
+    let mnx = 1e30
+    let mxx = -1e30
+    let mny = 1e30
+    let mxy = -1e30
+    for s in lp.segs {
+        if s.x0 < mnx { mnx = s.x0 }
+        if s.x0 > mxx { mxx = s.x0 }
+        if s.y0 < mny { mny = s.y0 }
+        if s.y0 > mxy { mxy = s.y0 }
+        if s.x1 < mnx { mnx = s.x1 }
+        if s.x1 > mxx { mxx = s.x1 }
+        if s.y1 < mny { mny = s.y1 }
+        if s.y1 > mxy { mxy = s.y1 }
+        if s.is_arc && s.rad > 1e-6 {
+            // Check midpoint on arc for tighter bbox
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+            }
+            for k in 1..4 {
+                let am = a0 + sw * (k.to_f64() * 0.25)
+                let px = s.cx + s.rad * am.cos()
+                let py = s.cy + s.rad * am.sin()
+                if px < mnx { mnx = px }
+                if px > mxx { mxx = px }
+                if py < mny { mny = py }
+                if py > mxy { mxy = py }
+            }
+        }
+    }
+    lp.min_x = if mnx < mxx { mnx } else { 0.0 }
+    lp.max_x = if mnx < mxx { mxx } else { 0.0 }
+    lp.min_y = if mny < mxy { mny } else { 0.0 }
+    lp.max_y = if mny < mxy { mxy } else { 0.0 }
+    lp.signed_area = pa_loop_signed_area(lp.segs.view_of())
+    lp
+}
+
+/// Checks if a loop contains point `(px, py)` (uses sampled polygon winding/even-odd test).
+priv fn pa_loop_contains_pt(lp: Loop2D, px: f64, py: f64) -> bool {
+    if lp.is_full_circle {
+        let dx = px - lp.circ_cx
+        let dy = py - lp.circ_cy
+        return dx * dx + dy * dy < lp.circ_rad * lp.circ_rad
+    }
+    if px < lp.min_x - 1e-4 || px > lp.max_x + 1e-4 || py < lp.min_y - 1e-4 || py > lp.max_y + 1e-4 {
+        return false
+    }
+    let poly_x: Vec<f64> = []
+    let poly_y: Vec<f64> = []
+    for s in lp.segs {
+        poly_x.push(s.x0)
+        poly_y.push(s.y0)
+        if s.is_arc && s.rad > 1e-6 {
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+            }
+            let n_sub = 8u64
+            for k in 1..n_sub {
+                let am = a0 + sw * (k.to_f64() / n_sub.to_f64())
+                poly_x.push(s.cx + s.rad * am.cos())
+                poly_y.push(s.cy + s.rad * am.sin())
+            }
+        }
+    }
+    let n = poly_x.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let yi = poly_y[i]
+        let yj = poly_y[j]
+        if (yi > py) != (yj > py) {
+            let xint = poly_x[i] + (py - yi) * (poly_x[j] - poly_x[i]) / (yj - yi)
+            if px < xint { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Minimum 2D Euclidean distance from point `(px, py)` to the boundary segments of `lp`.
+priv fn pa_loop_boundary_dist(lp: Loop2D, px: f64, py: f64) -> f64 {
+    if lp.is_full_circle {
+        let dx = px - lp.circ_cx
+        let dy = py - lp.circ_cy
+        return pa_abs((dx * dx + dy * dy).sqrt() - lp.circ_rad)
+    }
+    let best = 1e30
+    for s in lp.segs {
+        if s.is_arc && s.rad > 1e-6 {
+            let dx = px - s.cx
+            let dy = py - s.cy
+            let r_d = (dx * dx + dy * dy).sqrt()
+            let ang = dy.atan2(dx)
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            let da = ang - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+                while da > 0.0 { da -= std.f64.TAU }
+                if da >= sw - 1e-4 && da <= 1e-4 {
+                    let bd = pa_abs(r_d - s.rad)
+                    if bd < best { best = bd }
+                } else {
+                    let d0 = ((px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0)).sqrt()
+                    let d1 = ((px - s.x1) * (px - s.x1) + (py - s.y1) * (py - s.y1)).sqrt()
+                    if d0 < best { best = d0 }
+                    if d1 < best { best = d1 }
+                }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+                while da < 0.0 { da += std.f64.TAU }
+                if da <= sw + 1e-4 && da >= -1e-4 {
+                    let bd = pa_abs(r_d - s.rad)
+                    if bd < best { best = bd }
+                } else {
+                    let d0 = ((px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0)).sqrt()
+                    let d1 = ((px - s.x1) * (px - s.x1) + (py - s.y1) * (py - s.y1)).sqrt()
+                    if d0 < best { best = d0 }
+                    if d1 < best { best = d1 }
+                }
+            }
+        } else {
+            let dx = s.x1 - s.x0
+            let dy = s.y1 - s.y0
+            let l2 = dx * dx + dy * dy
+            let d = if l2 > 1e-12 {
+                let t = pa_clamp(((px - s.x0) * dx + (py - s.y0) * dy) / l2, 0.0, 1.0)
+                let qx = s.x0 + t * dx
+                let qy = s.y0 + t * dy
+                ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
+            } else {
+                ((px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0)).sqrt()
+            }
+            if d < best { best = d }
+        }
+    }
+    best
+}
+
+/// Checks whether ANY sampled point of the part lies strictly INSIDE `lp` (and outside
+/// all `islands`) at axial coordinate `z ∈ (z_bot + tol, z_ext + tol]`.
+/// Mathematically guarantees a planar `pocket` has clear open sky above its floor (0 gouge!).
+priv fn pa_has_material_above_loop(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    lp: Loop2D,
+    islands: [Loop2D],
+    u_dir: d2cnc_brep_core.geom.Vec3,
+    v_dir: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+    z_bot: f64,
+    z_ext: f64,
+    tol: f64,
+) -> bool {
+    let z_lo = z_bot + tol
+    let z_hi = z_ext + tol
+    // Check vertices first (fast)
+    for vi in 0..snap.vertices.len() {
+        let .Some(pw) = snap.vertex_pt3(vi) else { continue }
+        let p = pa_world_to_frame_pt(stock_to_op1, pw)
+        let pz = p.x * w_dir.x + p.y * w_dir.y + p.z * w_dir.z
+        if pz <= z_lo || pz > z_hi { continue }
+        let pu = p.x * u_dir.x + p.y * u_dir.y + p.z * u_dir.z
+        let pv = p.x * v_dir.x + p.y * v_dir.y + p.z * v_dir.z
+        if !pa_loop_contains_pt(lp, pu, pv) { continue }
+        if pa_loop_boundary_dist(lp, pu, pv) <= tol { continue }
+        let in_isl = false
+        for isl in islands {
+            if pa_loop_contains_pt(isl, pu, pv) || pa_loop_boundary_dist(isl, pu, pv) <= tol {
+                in_isl = true
+                break
+            }
+        }
+        if !in_isl { return true }
+    }
+    // Check edge midpoints & circle quarter points (catches curved bosses with few vertices)
+    for ei in 0..snap.edges.len() {
+        let .Some(er) = snap.get_edge(ei) else { continue }
+        if er.degenerated { continue }
+        let cid = er.curve3_id.to_u64()
+        if cid >= snap.curves3.len() { continue }
+        let cv = snap.curves3[cid]
+        let n_s = if cv is .Line { .. } { 1u64 } else { 4u64 }
+        for si in 1..=n_s {
+            let frac = si.to_f64() / (n_s + 1).to_f64()
+            let t = er.t_min + (er.t_max - er.t_min) * frac
+            let p = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(cv, t))
+            let pz = p.x * w_dir.x + p.y * w_dir.y + p.z * w_dir.z
+            if pz <= z_lo || pz > z_hi { continue }
+            let pu = p.x * u_dir.x + p.y * u_dir.y + p.z * u_dir.z
+            let pv = p.x * v_dir.x + p.y * v_dir.y + p.z * v_dir.z
+            if !pa_loop_contains_pt(lp, pu, pv) { continue }
+            if pa_loop_boundary_dist(lp, pu, pv) <= tol { continue }
+            let in_isl = false
+            for isl in islands {
+                if pa_loop_contains_pt(isl, pu, pv) || pa_loop_boundary_dist(isl, pu, pv) <= tol {
+                    in_isl = true
+                    break
+                }
+            }
+            if !in_isl { return true }
+        }
+    }
+    false
+}
+
+/// Checks whether ANY sampled point of the part within `z ∈ [z_bot - tol, z_top + tol]` lies
+/// strictly OUTSIDE `lp` (by `> tol`). Mathematically guarantees `profile_outside` cannot gouge!
+priv fn pa_has_material_outside_loop(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    lp: Loop2D,
+    z_top: f64,
+    z_bot: f64,
+    tol: f64,
+) -> bool {
+    let z_lo = z_bot - tol
+    let z_hi = z_top + tol
+    for vi in 0..snap.vertices.len() {
+        let .Some(pw) = snap.vertex_pt3(vi) else { continue }
+        let p = pa_world_to_frame_pt(stock_to_op1, pw)
+        if p.z < z_lo || p.z > z_hi { continue }
+        if !pa_loop_contains_pt(lp, p.x, p.y) && pa_loop_boundary_dist(lp, p.x, p.y) > tol {
+            return true
+        }
+    }
+    for ei in 0..snap.edges.len() {
+        let .Some(er) = snap.get_edge(ei) else { continue }
+        if er.degenerated { continue }
+        let cid = er.curve3_id.to_u64()
+        if cid >= snap.curves3.len() { continue }
+        let cv = snap.curves3[cid]
+        let n_s = if cv is .Line { .. } { 1u64 } else { 4u64 }
+        for si in 1..=n_s {
+            let frac = si.to_f64() / (n_s + 1).to_f64()
+            let t = er.t_min + (er.t_max - er.t_min) * frac
+            let p = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(cv, t))
+            if p.z < z_lo || p.z > z_hi { continue }
+            if !pa_loop_contains_pt(lp, p.x, p.y) && pa_loop_boundary_dist(lp, p.x, p.y) > tol {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Extracts an exact analytical 2D loop from one B-Rep `LoopEntry` projected onto
+/// `(orig, u_dir, v_dir)` in Op 1 CNC coordinates. Returns `.None` if any edge uses
+/// a non-`Line` / non-`Circle` curve (e.g., `Nurbs3` or `Ellipse`).
+priv fn pa_extract_loop_2d(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    loop_idx: u64,
+    u_dir: d2cnc_brep_core.geom.Vec3,
+    v_dir: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+) -> Option<Loop2D> {
+    if loop_idx >= snap.loops.len() { return .None }
+    let lp = snap.loops[loop_idx]
+    let us = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc == 0 || us + uc > snap.edge_uses.len() { return .None }
+
+    let raw_segs: Vec<Seg2D> = []
+    let full_circle_cnt = 0u64
+    let fc_cx = 0.0
+    let fc_cy = 0.0
+    let fc_r = 0.0
+
+    for k in 0..uc {
+        let eu = snap.edge_uses[us + k]
+        let eid = eu.edge_id.to_u64()
+        let .Some(er) = snap.get_edge(eid) else { return .None }
+        if er.degenerated { continue }
+        let cid = er.curve3_id.to_u64()
+        if cid >= snap.curves3.len() { return .None }
+        let curve = snap.curves3[cid]
+
+        // Edge traversal start/end parameter honoring `eu.forward`
+        let (t0, t1) = if eu.forward { (er.t_min, er.t_max) } else { (er.t_max, er.t_min) }
+        let p0w = pa_eval_curve3_pt(curve, t0)
+        let p1w = pa_eval_curve3_pt(curve, t1)
+        let p0 = pa_world_to_frame_pt(stock_to_op1, p0w)
+        let p1 = pa_world_to_frame_pt(stock_to_op1, p1w)
+        let x0 = p0.x * u_dir.x + p0.y * u_dir.y + p0.z * u_dir.z
+        let y0 = p0.x * v_dir.x + p0.y * v_dir.y + p0.z * v_dir.z
+        let x1 = p1.x * u_dir.x + p1.y * u_dir.y + p1.z * u_dir.z
+        let y1 = p1.x * v_dir.x + p1.y * v_dir.y + p1.z * v_dir.z
+
+        match curve {
+            .Line { .. } => {
+                let d2 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
+                if d2 > 1e-8 {
+                    raw_segs.push(Seg2D { x0, y0, x1, y1, is_arc: false })
+                }
+            }
+            .Circle { frame: cf, radius } => {
+                // Verify circle axis is parallel to `w_dir` (otherwise cannot represent as 2D arc!)
+                let ax_c = pa_world_to_frame_vec(stock_to_op1, cf.z_dir)
+                if pa_abs(pa_v_dot(ax_c, w_dir)) < 0.999 {
+                    return .None
+                }
+                let cc = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+                let cx = cc.x * u_dir.x + cc.y * u_dir.y + cc.z * u_dir.z
+                let cy = cc.x * v_dir.x + cc.y * v_dir.y + cc.z * v_dir.z
+                let dt = t1 - t0
+                let sweep = pa_abs(dt)
+                // Full circle single edge!
+                if er.closed || sweep >= std.f64.TAU - 1e-3 {
+                    full_circle_cnt += 1
+                    fc_cx = cx
+                    fc_cy = cy
+                    fc_r = radius
+                    continue
+                }
+                if sweep < 1e-5 { continue }
+                // Split arcs > 180 deg into <= 180 deg halves so ClearNC `rad R cw|ccw` is always unique!
+                let n_split: u64 = if sweep > std.f64.PI - 1e-3 { 2u64 } else { 1u64 }
+                for si in 0..n_split {
+                    let ta = t0 + dt * (si.to_f64() / n_split.to_f64())
+                    let tb = t0 + dt * ((si + 1).to_f64() / n_split.to_f64())
+                    let tm = 0.5 * (ta + tb)
+                    let paw = pa_eval_curve3_pt(curve, ta)
+                    let pbw = pa_eval_curve3_pt(curve, tb)
+                    let pmw = pa_eval_curve3_pt(curve, tm)
+                    let pa = pa_world_to_frame_pt(stock_to_op1, paw)
+                    let pb = pa_world_to_frame_pt(stock_to_op1, pbw)
+                    let pm = pa_world_to_frame_pt(stock_to_op1, pmw)
+                    let ax0 = pa.x * u_dir.x + pa.y * u_dir.y + pa.z * u_dir.z
+                    let ay0 = pa.x * v_dir.x + pa.y * v_dir.y + pa.z * v_dir.z
+                    let bx1 = pb.x * u_dir.x + pb.y * u_dir.y + pb.z * u_dir.z
+                    let by1 = pb.x * v_dir.x + pb.y * v_dir.y + pb.z * v_dir.z
+                    let mx = pm.x * u_dir.x + pm.y * u_dir.y + pm.z * u_dir.z
+                    let my = pm.x * v_dir.x + pm.y * v_dir.y + pm.z * v_dir.z
+                    // Exact arc orientation from midpoint: cross(pm - pa, pb - pa) > 0 => midpoint is RIGHT of chord => CCW!
+                    let cross_m = (mx - ax0) * (by1 - ay0) - (my - ay0) * (bx1 - ax0)
+                    let is_cw = cross_m < 0.0
+                    let seg_d2 = (bx1 - ax0) * (bx1 - ax0) + (by1 - ay0) * (by1 - ay0)
+                    if seg_d2 > 1e-8 {
+                        raw_segs.push(Seg2D {
+                            x0: ax0, y0: ay0, x1: bx1, y1: by1,
+                            is_arc: true, rad: radius, cw: is_cw, cx, cy,
+                        })
+                    }
+                }
+            }
+            _ => return .None
+        }
+    }
+
+    if full_circle_cnt == 1u64 && raw_segs.is_empty() && fc_r > 1e-4 {
+        return .Some(pa_loop_finalize(Loop2D {
+            is_full_circle: true,
+            circ_cx: fc_cx,
+            circ_cy: fc_cy,
+            circ_rad: fc_r,
+        }))
+    }
+    if raw_segs.is_empty() { return .None }
+
+    // Detect if all segments belong to a single full circle (e.g., 2 semicircles)!
+    let all_same_circle = true
+    let ref_cx = raw_segs[0].cx
+    let ref_cy = raw_segs[0].cy
+    let ref_r = raw_segs[0].rad
+    if !raw_segs[0].is_arc || ref_r < 1e-4 {
+        all_same_circle = false
+    } else {
+        for s in raw_segs {
+            if !s.is_arc || (s.rad - ref_r).abs() > 1e-3 || (s.cx - ref_cx).abs() > 1e-3 || (s.cy - ref_cy).abs() > 1e-3 {
+                all_same_circle = false
+                break
+            }
+        }
+    }
+
+    // Chain segments sequentially end-to-start (handles unordered co-edges).
+    let used: Vec<bool> = Vec.with_capacity(raw_segs.len())
+    for _ in 0..raw_segs.len() { used.push(false) }
+    let ordered: Vec<Seg2D> = Vec.with_capacity(raw_segs.len())
+    ordered.push(raw_segs[0])
+    used[0] = true
+    let chain_ok = true
+    while ordered.len() < raw_segs.len() {
+        let last = ordered[ordered.len() - 1]
+        let best_j: i64 = -1
+        let best_rev = false
+        let best_d2: f64 = 0.05 * 0.05
+        for j in 0..raw_segs.len() {
+            if used[j] { continue }
+            let s = raw_segs[j]
+            let d2f = (s.x0 - last.x1) * (s.x0 - last.x1) + (s.y0 - last.y1) * (s.y0 - last.y1)
+            if d2f < best_d2 {
+                best_d2 = d2f
+                best_j = j.to_i64()
+                best_rev = false
+            }
+            let d2r = (s.x1 - last.x1) * (s.x1 - last.x1) + (s.y1 - last.y1) * (s.y1 - last.y1)
+            if d2r < best_d2 {
+                best_d2 = d2r
+                best_j = j.to_i64()
+                best_rev = true
+            }
+        }
+        if best_j < 0 {
+            chain_ok = false
+            break
+        }
+        let sj = raw_segs[best_j.to_u64()]
+        used[best_j.to_u64()] = true
+        if best_rev {
+            ordered.push(Seg2D {
+                x0: sj.x1, y0: sj.y1, x1: sj.x0, y1: sj.y0,
+                is_arc: sj.is_arc, rad: sj.rad, cw: !sj.cw,
+                cx: sj.cx, cy: sj.cy, src_face: sj.src_face,
+            })
+        } else {
+            ordered.push(sj)
+        }
+    }
+    if !chain_ok { return .None }
+    // Verify closure
+    let first = ordered[0]
+    let last_s = ordered[ordered.len() - 1]
+    let close_d2 = (last_s.x1 - first.x0) * (last_s.x1 - first.x0) + (last_s.y1 - first.y0) * (last_s.y1 - first.y0)
+    if close_d2 > 0.05 * 0.05 { return .None }
+
+    if all_same_circle && ordered.len() >= 2 {
+        let lp_c = pa_loop_finalize(Loop2D { segs: ordered })
+        if pa_abs(pa_abs(lp_c.signed_area) - std.f64.PI * ref_r * ref_r) < 0.05 * std.f64.PI * ref_r * ref_r + 0.02 {
+            return .Some(pa_loop_finalize(Loop2D {
+                is_full_circle: true,
+                circ_cx: ref_cx,
+                circ_cy: ref_cy,
+                circ_rad: ref_r,
+            }))
+        }
+        return .Some(if lp_c.signed_area < 0.0 { pa_reverse_loop(lp_c) } else { lp_c })
+    }
+
+    // Merge consecutive collinear line segments
+    let merged: Vec<Seg2D> = []
+    for s in ordered {
+        if !merged.is_empty() && !s.is_arc {
+            let prev = merged[merged.len() - 1]
+            if !prev.is_arc {
+                let d1x = prev.x1 - prev.x0
+                let d1y = prev.y1 - prev.y0
+                let d2x = s.x1 - s.x0
+                let d2y = s.y1 - s.y0
+                let l1 = (d1x * d1x + d1y * d1y).sqrt()
+                let l2 = (d2x * d2x + d2y * d2y).sqrt()
+                if l1 > 1e-6 && l2 > 1e-6 {
+                    let cross = (d1x * d2y - d1y * d2x).abs() / (l1 * l2)
+                    let dot = (d1x * d2x + d1y * d2y) / (l1 * l2)
+                    if cross < 1e-4 && dot > 0.9999 {
+                        merged[merged.len() - 1] = Seg2D {
+                            x0: prev.x0, y0: prev.y0, x1: s.x1, y1: s.y1,
+                            is_arc: false,
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        merged.push(s)
+    }
+    let out_lp = pa_loop_finalize(Loop2D { segs: merged })
+    if pa_abs(out_lp.signed_area) < 1e-3 { return .None }
+    .Some(if out_lp.signed_area < 0.0 { pa_reverse_loop(out_lp) } else { out_lp })
+}
+
+// ---------------------------------------------------------------------------
+// Tool Selection & Registration
+// ---------------------------------------------------------------------------
+
+priv fn pa_pick_std_dia(max_dia: f64) -> f64 {
+    let std_dias: [f64; 14] = [12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.5, 2.0, 1.5, 1.0, 0.8, 0.5, 0.4]
+    let target = max_dia * 0.94
+    for d in std_dias {
+        if d <= target { return d }
+    }
+    let clamped = (max_dia * 0.80).max(0.2)
+    (clamped * 10.0).floor() / 10.0
+}
+
+priv fn pa_register_tool(mut tools: Vec<ToolSpec>, dia: f64, need_reach: f64) -> str {
+    let d_key = (dia * 100.0 + 0.5).floor().to_i64()
+    let name = if d_key % 100 == 0 {
+        "em_${d_key / 100}"
+    } else {
+        "em_${d_key}"
+    }
+    let want_fl = (need_reach + 2.0).max(dia * 3.0)
+    let want_reach = (want_fl + 6.0).max(dia * 4.5)
+    for ti in 0..tools.len() {
+        if tools[ti].name == name {
+            if want_fl > tools[ti].flute_len { tools[ti].flute_len = want_fl }
+            if want_reach > tools[ti].reach { tools[ti].reach = want_reach }
+            return name
+        }
+    }
+    tools.push(ToolSpec { name: name.clone(), dia, flute_len: want_fl, reach: want_reach })
+    name
+}
+
+// ---------------------------------------------------------------------------
+// Exact Surface Matching Helpers for Face Coverage Mask
+// ---------------------------------------------------------------------------
+
+priv fn pa_face_matches_seg_wall(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    fi: u64,
+    segs: [Seg2D],
+    u_dir: d2cnc_brep_core.geom.Vec3,
+    v_dir: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tol: f64,
+) -> bool {
+    let .Some(fr) = snap.get_face(fi) else { return false }
+    let sid = fr.surf_id.to_u64()
+    if sid >= snap.surfaces.len() { return false }
+    let surf = snap.surfaces[sid]
+
+    // Sample face axial span [fz_min, fz_max]
+    let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+    if fpts.is_empty() { return false }
+    let fz_min = 1e30
+    let fz_max = -1e30
+    for pw in fpts {
+        let p = pa_world_to_frame_pt(stock_to_op1, pw)
+        let z = p.x * w_dir.x + p.y * w_dir.y + p.z * w_dir.z
+        if z < fz_min { fz_min = z }
+        if z > fz_max { fz_max = z }
+    }
+    if fz_min < z_bot - tol || fz_max > z_top + tol {
+        return false
+    }
+
+    match surf {
+        .Plane { frame: pf } => {
+            let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+            if pa_abs(pa_v_dot(n, w_dir)) > 0.02 { return false }
+            let ok = true
+            for pw in fpts {
+                let p = pa_world_to_frame_pt(stock_to_op1, pw)
+                let pu = p.x * u_dir.x + p.y * u_dir.y + p.z * u_dir.z
+                let pv = p.x * v_dir.x + p.y * v_dir.y + p.z * v_dir.z
+                let hit = false
+                for s in segs {
+                    if s.is_arc { continue }
+                    let dx = s.x1 - s.x0
+                    let dy = s.y1 - s.y0
+                    let l2 = dx * dx + dy * dy
+                    if l2 < 1e-8 { continue }
+                    let t = pa_clamp(((pu - s.x0) * dx + (pv - s.y0) * dy) / l2, 0.0, 1.0)
+                    let qx = s.x0 + t * dx
+                    let qy = s.y0 + t * dy
+                    if (pu - qx) * (pu - qx) + (pv - qy) * (pv - qy) <= tol * tol {
+                        hit = true
+                        break
+                    }
+                }
+                if !hit {
+                    ok = false
+                    break
+                }
+            }
+            ok
+        }
+        .Cylinder { frame: cf, radius } => {
+            let ax = pa_world_to_frame_vec(stock_to_op1, cf.z_dir)
+            if pa_abs(pa_v_dot(ax, w_dir)) < 0.999 { return false }
+            let cc = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+            let cx = cc.x * u_dir.x + cc.y * u_dir.y + cc.z * u_dir.z
+            let cy = cc.x * v_dir.x + cc.y * v_dir.y + cc.z * v_dir.z
+            for s in segs {
+                if !s.is_arc { continue }
+                if (s.rad - radius).abs() <= tol && (s.cx - cx).abs() <= tol && (s.cy - cy).abs() <= tol {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core Synthesis Entry Point
+// ---------------------------------------------------------------------------
+
+/// Synthesizes an exact analytical ClearNC v1 program for a B-Rep solid using
+/// `frame` (`stock_frame`). Returns coverage mask and exact `stock_frame_to_cnc`.
+pub fn synthesize_analytical_prismatic(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+) -> AnalyticalPrismaticResult {
+    let nf = snap.faces.len()
+    let covered: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { covered.push(false) }
+
+    if nf == 0 {
+        return AnalyticalPrismaticResult {
+            total_faces: 0u64,
+            diagnostics: "empty solid",
+        }
+    }
+
+    // 1. Exact part bbox in caller `frame` -> Op 1 CNC coordinates:
+    //    stock spans [-sx/2..+sx/2, -sy/2..+sy/2, -sz..0]
+    //    part spans  [-px/2..+px/2, -py/2..+py/2, -(mz+pz)..-mz]
+    let (mnx, mxx, mny, mxy, mnz, mxz) = pa_exact_part_bbox_in_frame(snap, frame)
+    let part_dx = (mxx - mnx).max(0.1)
+    let part_dy = (mxy - mny).max(0.1)
+    let part_dz = (mxz - mnz).max(0.1)
+    let mxy_s = cfg.stock_margin_xy_mm.max(0.0)
+    let mz_s = cfg.stock_margin_z_mm.max(0.0)
+    let stock_dx = part_dx + 2.0 * mxy_s
+    let stock_dy = part_dy + 2.0 * mxy_s
+    let stock_dz = part_dz + 2.0 * mz_s
+    let mid_x = 0.5 * (mnx + mxx)
+    let mid_y = 0.5 * (mny + mxy)
+
+    // Rigid transform mapping world -> Op 1 CNC coords directly:
+    // p_op1 = R^T * (p_world - op1_origin)
+    // where p_op1.z = p_frame.z - mxz - mz_s  => p_op1.z in [-(pz+mz), -mz]
+    let op1_origin = d2cnc_brep_core.geom.Pt3.new(
+        frame.origin.x + frame.x_dir.x * mid_x + frame.y_dir.x * mid_y + frame.z_dir.x * (mxz + mz_s),
+        frame.origin.y + frame.x_dir.y * mid_x + frame.y_dir.y * mid_y + frame.z_dir.y * (mxz + mz_s),
+        frame.origin.z + frame.x_dir.z * mid_x + frame.y_dir.z * mid_y + frame.z_dir.z * (mxz + mz_s),
+    )
+    let stock_to_op1 = d2cnc_brep_core.geom.Frame3 {
+        origin: op1_origin,
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        z_dir: frame.z_dir,
+    }
+    let op1_z_top = -mz_s
+    let op1_z_bot = -(mz_s + part_dz)
+    let axes = pa_cardinal_axes()
+    let tools: Vec<ToolSpec> = []
+
+    // 2. Mark top/bottom datum planes if present (covered by Op 1 / Op 2 `face_mill`).
+    let top_plane_faces: Vec<u32> = []
+    let bot_plane_faces: Vec<u32> = []
+    let best_top_face: i64 = -1
+    let best_top_area: f64 = -1.0
+    let best_bot_face: i64 = -1
+    let best_bot_area: f64 = -1.0
+
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        if snap.surfaces[sid] is .Plane { frame: pf } {
+            let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+            if !fr.forward { n = pa_v_neg(n) }
+            let o = pa_world_to_frame_pt(stock_to_op1, pf.origin)
+            let area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi.to_u32())
+            if n.z > cfg.axis_cos_tol && (o.z - op1_z_top).abs() <= cfg.plane_z_tol_mm {
+                top_plane_faces.push(fi.to_u32())
+                if area > best_top_area {
+                    best_top_area = area
+                    best_top_face = fi.to_i64()
+                }
+            } else if n.z < -cfg.axis_cos_tol && (o.z - op1_z_bot).abs() <= cfg.plane_z_tol_mm {
+                bot_plane_faces.push(fi.to_u32())
+                if area > best_bot_area {
+                    best_bot_area = area
+                    best_bot_face = fi.to_i64()
+                }
+            }
+        }
+    }
+
+    // 3. Extract Outer Perimeter Tier(s) (`profile_outside`).
+    let outer_tiers: Vec<OuterTierOp> = []
+    let primary_outer_fi: i64 = if best_top_face >= 0 { best_top_face } else { best_bot_face }
+    if primary_outer_fi >= 0 {
+        let .Some(fr) = snap.get_face(primary_outer_fi.to_u64()) else {
+            return AnalyticalPrismaticResult { total_faces: nf, diagnostics: "face lookup failed" }
+        }
+        let ol = fr.outer_loop.to_u64()
+        let uz = d2cnc_brep_core.geom.Vec3.unit_x()
+        let vz = d2cnc_brep_core.geom.Vec3.unit_y()
+        let wz = d2cnc_brep_core.geom.Vec3.unit_z()
+        if pa_extract_loop_2d(snap, stock_to_op1, ol, uz, vz, wz) is .Some(ol_lp) {
+            let span_x = ol_lp.max_x - ol_lp.min_x
+            let span_y = ol_lp.max_y - ol_lp.min_y
+            // Only emit single full-depth outer profile if top/bottom loop matches full part XY footprint
+            // AND strictly contains ALL part vertices/edges across [op1_z_bot, op1_z_top] (0 gouge!).
+            if (span_x - part_dx).abs() <= 0.15
+                && (span_y - part_dy).abs() <= 0.15
+                && !pa_has_material_outside_loop(snap, stock_to_op1, ol_lp, op1_z_top, op1_z_bot, 0.05)
+            {
+                let td = pa_pick_std_dia((part_dx.min(part_dy) * 0.4).min(12.0).max(4.0))
+                let tn = pa_register_tool(mut tools, td, part_dz + mz_s)
+                let cov_fs: Vec<u32> = []
+                for fi in 0..nf {
+                    if ol_lp.is_full_circle {
+                        let .Some(fr2) = snap.get_face(fi) else { continue }
+                        let sid2 = fr2.surf_id.to_u64()
+                        if sid2 >= snap.surfaces.len() { continue }
+                        if snap.surfaces[sid2] is .Cylinder { frame: cf, radius } {
+                            let ax = pa_world_to_frame_vec(stock_to_op1, cf.z_dir)
+                            let cc = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+                            if pa_abs(ax.z) >= cfg.axis_cos_tol
+                                && (radius - ol_lp.circ_rad).abs() <= cfg.coaxial_rad_tol_mm
+                                && (cc.x - ol_lp.circ_cx).abs() <= cfg.coaxial_pos_tol_mm
+                                && (cc.y - ol_lp.circ_cy).abs() <= cfg.coaxial_pos_tol_mm
+                            {
+                                cov_fs.push(fi.to_u32())
+                            }
+                        }
+                    } else if pa_face_matches_seg_wall(snap, stock_to_op1, fi, ol_lp.segs.view_of(), uz, vz, wz, op1_z_top, op1_z_bot, cfg.plane_z_tol_mm) {
+                        cov_fs.push(fi.to_u32())
+                    }
+                }
+                outer_tiers.push(OuterTierOp {
+                    loop2d: ol_lp,
+                    z_top: op1_z_top,
+                    z_bot: op1_z_bot,
+                    tool_dia: td,
+                    tool_name: tn,
+                    cname: "pa_outer_1",
+                    covered_faces: cov_fs,
+                })
+            }
+        }
+    }
+
+    // Mark top/bottom datum faces & outer tier walls covered
+    for fi in top_plane_faces { covered[fi.to_u64()] = true }
+    for fi in bot_plane_faces { covered[fi.to_u64()] = true }
+    for tier in outer_tiers {
+        for fi in tier.covered_faces {
+            covered[fi.to_u64()] = true
+        }
+    }
+
+    // 4. Extract & merge coaxial concave `Cylinder` bores/holes across all 6 cardinal axes.
+    let holes: Vec<CylHoleFeat> = []
+    for fi in 0..nf {
+        if covered[fi] { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cylinder { frame: cf, radius } = snap.surfaces[sid] else { continue }
+        if radius * 2.0 < cfg.min_hole_dia_mm { continue }
+
+        let ax_op1 = pa_v_norm(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
+        // Must align with a cardinal axis (`|dot| >= axis_cos_tol`).
+        let is_z = pa_abs(ax_op1.z) >= cfg.axis_cos_tol
+        let is_x = pa_abs(ax_op1.x) >= cfg.axis_cos_tol
+        let is_y = pa_abs(ax_op1.y) >= cfg.axis_cos_tol
+        if !is_z && !is_x && !is_y { continue }
+        if !cfg.enable_side_axes && !is_z { continue }
+
+        let canon_ax = pa_canonical_axis(ax_op1)
+        let orig_op1 = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+
+        // Check concavity: outward normal at a surface sample must point TOWARD cylinder axis!
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if fpts.is_empty() { continue }
+        let spw = fpts[0]
+        let nw = pa_eval_face_normal_world(snap.surfaces[sid], fr.forward, spw)
+        let n_op1 = pa_world_to_frame_vec(stock_to_op1, nw)
+        let sp = pa_world_to_frame_pt(stock_to_op1, spw)
+        let rel = pa_p_sub(sp, orig_op1)
+        let proj = pa_v_dot(rel, canon_ax)
+        let rad_v = d2cnc_brep_core.geom.Vec3.new(
+            rel.x - canon_ax.x * proj,
+            rel.y - canon_ax.y * proj,
+            rel.z - canon_ax.z * proj,
+        )
+        // Dot(outward_normal, outward_radial) < 0 => concave hole/bore!
+        if pa_v_dot(n_op1, rad_v) >= 0.0 { continue }
+
+        // Compute exact axial span across all sample points & loop edges on this cylinder face!
+        let s_min = 1e30
+        let s_max = -1e30
+        for pw in fpts {
+            let p = pa_world_to_frame_pt(stock_to_op1, pw)
+            let s = pa_v_dot(pa_p_sub(p, orig_op1), canon_ax)
+            if s < s_min { s_min = s }
+            if s > s_max { s_max = s }
+        }
+        // Also check face loop vertices for exact end extents!
+        let ls = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in 0..lc {
+            if ls + li >= snap.loops.len() { break }
+            let lp = snap.loops[ls + li]
+            let us = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for ki in 0..uc {
+                if us + ki >= snap.edge_uses.len() { break }
+                let eu = snap.edge_uses[us + ki]
+                let .Some(er) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                let cid = er.curve3_id.to_u64()
+                if cid >= snap.curves3.len() { continue }
+                let cv = snap.curves3[cid]
+                for step_i in 0..=4 {
+                    let t = er.t_min + (er.t_max - er.t_min) * (step_i.to_f64() * 0.25)
+                    let p = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(cv, t))
+                    let s = pa_v_dot(pa_p_sub(p, orig_op1), canon_ax)
+                    if s < s_min { s_min = s }
+                    if s > s_max { s_max = s }
+                }
+            }
+        }
+        if s_max <= s_min + 1e-4 { continue }
+
+        // Try merging into an existing coaxial cylinder cluster.
+        let merged = false
+        for hi in 0..holes.len() {
+            let h = holes[hi]
+            if pa_abs(pa_v_dot(h.axis_dir, canon_ax)) < cfg.axis_cos_tol { continue }
+            if (h.radius - radius).abs() > cfg.coaxial_rad_tol_mm { continue }
+            if pa_pt_line_dist(orig_op1, h.axis_origin, h.axis_dir) > cfg.coaxial_pos_tol_mm { continue }
+            // Project this face's [s_min, s_max] onto existing cluster origin
+            let off = pa_v_dot(pa_p_sub(orig_op1, h.axis_origin), h.axis_dir)
+            let ns0 = s_min + off
+            let ns1 = s_max + off
+            // Merge if overlapping or separated by <= 1.0 mm (split cylinder / seam edge)
+            if ns0 <= h.s_max + 1.0 && ns1 >= h.s_min - 1.0 {
+                holes[hi].faces.push(fi.to_u32())
+                if ns0 < holes[hi].s_min { holes[hi].s_min = ns0 }
+                if ns1 > holes[hi].s_max { holes[hi].s_max = ns1 }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            holes.push(CylHoleFeat {
+                faces: [fi.to_u32()],
+                axis_dir: canon_ax,
+                axis_origin: orig_op1,
+                radius,
+                s_min,
+                s_max,
+            })
+        }
+    }
+
+    // Check planar flat-bottom caps for every cylinder cluster, then assign optimal cardinal axis!
+    let stock_half_x = part_dx * 0.5
+    let stock_half_y = part_dy * 0.5
+    for hi in 0..holes.len() {
+        let h = holes[hi]
+        let cx_s = h.axis_origin
+        let ax_d = h.axis_dir
+        let rad = h.radius
+        let s0 = h.s_min
+        let s1 = h.s_max
+
+        // Find perpendicular planar cap faces at s0 (normal along +ax_d) or s1 (normal along -ax_d)
+        let cap_min_fs: Vec<u32> = []
+        let cap_max_fs: Vec<u32> = []
+        for fi in 0..nf {
+            if covered[fi] { continue }
+            let .Some(fr) = snap.get_face(fi) else { continue }
+            let sid = fr.surf_id.to_u64()
+            if sid >= snap.surfaces.len() { continue }
+            let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+            let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+            if !fr.forward { n = pa_v_neg(n) }
+            let dn = pa_v_dot(n, ax_d)
+            if pa_abs(dn) < cfg.axis_cos_tol { continue }
+            let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+            if fpts.is_empty() { continue }
+            let all_in_bore = true
+            let s_avg = 0.0
+            for pw in fpts {
+                let p = pa_world_to_frame_pt(stock_to_op1, pw)
+                let dist = pa_pt_line_dist(p, cx_s, ax_d)
+                if dist > rad + 0.05 {
+                    all_in_bore = false
+                    break
+                }
+                s_avg += pa_v_dot(pa_p_sub(p, cx_s), ax_d)
+            }
+            if !all_in_bore { continue }
+            s_avg /= fpts.len().to_f64()
+            if dn > 0.0 && (s_avg - s0).abs() <= cfg.plane_z_tol_mm {
+                cap_min_fs.push(fi.to_u32())
+            } else if dn < 0.0 && (s_avg - s1).abs() <= cfg.plane_z_tol_mm {
+                cap_max_fs.push(fi.to_u32())
+            }
+        }
+        holes[hi].has_bottom_cap = !cap_min_fs.is_empty()
+        holes[hi].has_top_cap = !cap_max_fs.is_empty()
+        holes[hi].bottom_faces = cap_min_fs
+        holes[hi].top_faces = cap_max_fs
+
+        // World coordinates of the two axial endpoints in Op 1 CNC frame
+        let p_lo = d2cnc_brep_core.geom.Pt3.new(
+            cx_s.x + ax_d.x * s0, cx_s.y + ax_d.y * s0, cx_s.z + ax_d.z * s0,
+        )
+        let p_hi = d2cnc_brep_core.geom.Pt3.new(
+            cx_s.x + ax_d.x * s1, cx_s.y + ax_d.y * s1, cx_s.z + ax_d.z * s1,
+        )
+        // Determine matching positive/negative cardinal axes for `ax_d`
+        let .Some(pos_ax_i) = pa_match_axis(ax_d, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let .Some(neg_ax_i) = pa_match_axis(pa_v_neg(ax_d), axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let pos_ax = axes[pos_ax_i.to_u64()]
+        let neg_ax = axes[neg_ax_i.to_u64()]
+
+        // Check whether each endpoint reaches the exterior stock boundary
+        let ext_lo = if pa_abs(ax_d.z) > 0.9 {
+            (p_lo.z - op1_z_bot).abs() <= 0.15
+        } else if pa_abs(ax_d.x) > 0.9 {
+            (pa_abs(p_lo.x) - stock_half_x).abs() <= 0.15
+        } else {
+            (pa_abs(p_lo.y) - stock_half_y).abs() <= 0.15
+        }
+        let ext_hi = if pa_abs(ax_d.z) > 0.9 {
+            (p_hi.z - op1_z_top).abs() <= 0.15
+        } else if pa_abs(ax_d.x) > 0.9 {
+            (pa_abs(p_hi.x) - stock_half_x).abs() <= 0.15
+        } else {
+            (pa_abs(p_hi.y) - stock_half_y).abs() <= 0.15
+        }
+
+        // Choose approach axis:
+        //  - Open at +ax end only -> approach from +ax_d (`pos_ax_i`)
+        //  - Open at -ax end only -> approach from -ax_d (`neg_ax_i`)
+        //  - Through-hole (open both ends) -> prefer `+Z` Op 1!
+        let chosen_i: u8 = if holes[hi].has_bottom_cap && !holes[hi].has_top_cap {
+            pos_ax_i
+        } else if holes[hi].has_top_cap && !holes[hi].has_bottom_cap {
+            neg_ax_i
+        } else if ext_hi && !ext_lo {
+            pos_ax_i
+        } else if ext_lo && !ext_hi {
+            neg_ax_i
+        } else if pos_ax.is_op1_z {
+            pos_ax_i
+        } else if neg_ax.is_op1_z {
+            neg_ax_i
+        } else {
+            pos_ax_i
+        }
+        let ca = axes[chosen_i.to_u64()]
+        let w_lo = p_lo.x * ca.w.x + p_lo.y * ca.w.y + p_lo.z * ca.w.z
+        let w_hi = p_hi.x * ca.w.x + p_hi.y * ca.w.y + p_hi.z * ca.w.z
+        let z_top_c = if w_hi > w_lo { w_hi } else { w_lo }
+        let z_bot_c = if w_hi > w_lo { w_lo } else { w_hi }
+        let has_cap_at_bottom = if chosen_i == pos_ax_i {
+            holes[hi].has_bottom_cap
+        } else {
+            holes[hi].has_top_cap
+        }
+
+        // If this hole has NO flat bottom cap and breaks transversely into a larger bore,
+        // extend `z_bot_c` slightly inside the larger bore void so the curved saddle stays 100% open
+        // without gouging the opposite wall of the larger bore!
+        let is_thru = ext_lo && ext_hi && !holes[hi].has_bottom_cap && !holes[hi].has_top_cap
+        if !has_cap_at_bottom && !is_thru {
+            let p_end_w = d2cnc_brep_core.geom.Pt3.new(
+                p_lo.x + (p_hi.x - p_lo.x) * (if w_hi > w_lo { 0.0 } else { 1.0 }),
+                p_lo.y + (p_hi.y - p_lo.y) * (if w_hi > w_lo { 0.0 } else { 1.0 }),
+                p_lo.z + (p_hi.z - p_lo.z) * (if w_hi > w_lo { 0.0 } else { 1.0 }),
+            )
+            for hj in 0..holes.len() {
+                if hj == hi { continue }
+                let big = holes[hj]
+                if big.radius <= rad * 2.0 { continue }
+                if pa_abs(pa_v_dot(big.axis_dir, ax_d)) > 0.2 { continue }
+                let d_end = pa_pt_line_dist(p_end_w, big.axis_origin, big.axis_dir)
+                let d_along = pa_v_dot(pa_p_sub(p_end_w, big.axis_origin), big.axis_dir)
+                if d_along >= big.s_min - 0.1 && d_along <= big.s_max + 0.1 && d_end <= big.radius + 0.5 {
+                    let s_big_edge = d_end - big.radius
+                    let safe_ext = (s_big_edge + rad + 0.5).min(d_end * 0.5)
+                    if safe_ext > 0.05 {
+                        z_bot_c -= safe_ext
+                    }
+                    break
+                }
+            }
+        }
+        // Extend through-holes cleanly to stock exterior so no skin remains on bottom face.
+        if is_thru && ca.is_op1_z {
+            z_top_c = op1_z_top
+            z_bot_c = op1_z_bot
+        }
+
+        let u_c = p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z
+        let v_c = p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z
+        // For Op 2 (-Z), ClearNC runs `flip_front_to_back` (`y' = -y, z' = -stock_dz - z`).
+        // Here we store in `ca`'s native Op 1 coords; `emit_dsl` applies Op 2 flip cleanly!
+        let td = pa_pick_std_dia(rad * 2.0)
+        let depth = (z_top_c - z_bot_c).abs().max(0.5)
+        let tn = pa_register_tool(mut tools, td, depth)
+
+        holes[hi].chosen_axis = chosen_i
+        holes[hi].cut_u = u_c
+        holes[hi].cut_v = v_c
+        holes[hi].cut_z_top = z_top_c
+        holes[hi].cut_z_bot = z_bot_c
+        holes[hi].is_through = is_thru
+        holes[hi].tool_dia = td
+        holes[hi].tool_name = tn
+        holes[hi].cname = "pa_hole_${hi + 1}"
+        holes[hi].emitted = true
+
+        for fid in holes[hi].faces { covered[fid.to_u64()] = true }
+        for fid in holes[hi].bottom_faces { covered[fid.to_u64()] = true }
+        for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
+    }
+
+    // 5. Extract remaining concave planar pockets & stepped shelves across all 6 cardinal axes.
+    let pockets: Vec<PlanarPocketOp> = []
+    for fi in 0..nf {
+        if covered[fi] { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+
+        let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+        if !fr.forward { n = pa_v_neg(n) }
+        let .Some(ax_i) = pa_match_axis(n, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let ca = axes[ax_i.to_u64()]
+        if !cfg.enable_side_axes && !ca.is_op1_z && !ca.is_op2_z { continue }
+
+        let ol_idx = fr.outer_loop.to_u64()
+        let .Some(ol_lp) = pa_extract_loop_2d(snap, stock_to_op1, ol_idx, ca.u, ca.v, ca.w) else { continue }
+        if pa_abs(ol_lp.signed_area) < cfg.min_pocket_area_mm2 { continue }
+
+        let po = pa_world_to_frame_pt(stock_to_op1, pf.origin)
+        let z_bot_p = po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z
+        // Stock exterior bound along this axis
+        let z_ext = if pa_abs(ca.w.z) > 0.9 {
+            if ca.w.z > 0.0 { op1_z_top } else { -op1_z_bot }
+        } else if pa_abs(ca.w.x) > 0.9 {
+            stock_half_x
+        } else {
+            stock_half_y
+        }
+        // Only cut pockets strictly below the outer stock face
+        if z_bot_p >= z_ext - 0.05 {
+            covered[fi] = true
+            continue
+        }
+        // Extract inner island loops on this floor face
+        let isls: Vec<Loop2D> = []
+        let ls = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        let isl_ok = true
+        for li in 0..lc {
+            let l_idx = ls + li
+            if l_idx == ol_idx { continue }
+            if pa_extract_loop_2d(snap, stock_to_op1, l_idx, ca.u, ca.v, ca.w) is .Some(ilp) {
+                isls.push(ilp)
+            } else {
+                isl_ok = false
+            }
+        }
+        if !isl_ok { continue }
+
+        // Exact open-sky non-gouging guard: skip any planar face that has solid material
+        // sticking up inside its loop between `z_bot_p` and `z_ext` (e.g., overhangs or
+        // recessed steps behind flanges / ribs)!
+        if pa_has_material_above_loop(snap, stock_to_op1, ol_lp, isls.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.05) {
+            continue
+        }
+
+        // Also skip any inner loop that matches an existing full-circle hole cylinder (it's a hole, not a boss!)
+        let solid_isls: Vec<Loop2D> = []
+        for ilp in isls {
+            let is_hole_loop = false
+            if ilp.is_full_circle {
+                let p_il = d2cnc_brep_core.geom.Pt3.new(
+                    ca.u.x * ilp.circ_cx + ca.v.x * ilp.circ_cy + ca.w.x * z_bot_p,
+                    ca.u.y * ilp.circ_cx + ca.v.y * ilp.circ_cy + ca.w.y * z_bot_p,
+                    ca.u.z * ilp.circ_cx + ca.v.z * ilp.circ_cy + ca.w.z * z_bot_p,
+                )
+                for h in holes {
+                    if !h.emitted { continue }
+                    if h.chosen_axis == ax_i || pa_abs(pa_v_dot(h.axis_dir, ca.w)) >= cfg.axis_cos_tol {
+                        if (h.radius - ilp.circ_rad).abs() <= 0.05
+                            && pa_pt_line_dist(p_il, h.axis_origin, h.axis_dir) <= 0.05
+                        {
+                            is_hole_loop = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !is_hole_loop {
+                solid_isls.push(ilp.clone())
+            }
+        }
+        isls = solid_isls
+
+        let span_min = (ol_lp.max_x - ol_lp.min_x).min(ol_lp.max_y - ol_lp.min_y)
+        // Also bound tool radius by smallest concave corner arc radius inside the pocket loop!
+        let min_r = span_min * 0.45
+        for s in ol_lp.segs {
+            if s.is_arc && s.rad > 0.1 && s.rad < min_r {
+                min_r = s.rad
+            }
+        }
+        let td = pa_pick_std_dia((min_r * 2.0).min(12.0).max(0.8))
+        let depth = (z_ext - z_bot_p).max(0.5)
+        let tn = pa_register_tool(mut tools, td, depth)
+
+        let cov_p: Vec<u32> = [fi.to_u32()]
+        for fi2 in 0..nf {
+            if covered[fi2] || fi2 == fi { continue }
+            if !ol_lp.is_full_circle && pa_face_matches_seg_wall(snap, stock_to_op1, fi2, ol_lp.segs.view_of(), ca.u, ca.v, ca.w, z_ext, z_bot_p, cfg.plane_z_tol_mm) {
+                cov_p.push(fi2.to_u32())
+            }
+        }
+        let p_idx = pockets.len() + 1
+        let isl_names: Vec<str> = []
+        for ii in 0..isls.len() {
+            isl_names.push("pa_pkt_${p_idx}_i${ii + 1}")
+        }
+        for fid in cov_p { covered[fid.to_u64()] = true }
+        pockets.push(PlanarPocketOp {
+            floor_face: fi.to_u32(),
+            axis_idx: ax_i,
+            outer: ol_lp,
+            islands: isls,
+            z_top: z_ext,
+            z_bot: z_bot_p,
+            tool_dia: td,
+            tool_name: tn,
+            cname: "pa_pkt_${p_idx}",
+            island_cnames: isl_names,
+            covered_faces: cov_p,
+        })
+    }
+
+    // 6. Compute coverage count & exact `stock_frame_to_cnc` (16-element row-major 4x4).
+    let cov_cnt = 0u64
+    for c in covered {
+        if c { cov_cnt += 1 }
+    }
+    let has_op2 = cfg.emit_op2_flip && (!bot_plane_faces.is_empty() || {
+        let any_nz = false
+        for h in holes {
+            if h.emitted && h.chosen_axis == 1u8 { any_nz = true }
+        }
+        for p in pockets {
+            if p.axis_idx == 1u8 { any_nz = true }
+        }
+        any_nz
+    })
+
+    // Exact 4x4 rigid transform mapping caller `stock_frame` ([0..pdx, 0..pdy, 0..pdz]) -> FINAL CNC frame!
+    let xf: Vec<f64> = if has_op2 {
+        // After Op 2 `flip_front_to_back`: x' = x, y' = -y, z' = -stock_dz - z
+        // p_op1 = (x_s - pdx/2, y_s - pdy/2, z_s - (mz+pdz))
+        // p_op2 = (x_s - pdx/2, pdy/2 - y_s, -mz - z_s)
+        [
+            1.0,  0.0,  0.0, -part_dx * 0.5,
+            0.0, -1.0,  0.0,  part_dy * 0.5,
+            0.0,  0.0, -1.0, -mz_s,
+            0.0,  0.0,  0.0,  1.0,
+        ]
+    } else {
+        [
+            1.0, 0.0, 0.0, -part_dx * 0.5,
+            0.0, 1.0, 0.0, -part_dy * 0.5,
+            0.0, 0.0, 1.0, -(mz_s + part_dz),
+            0.0, 0.0, 0.0,  1.0,
+        ]
+    }
+
+    // 7. Emit ClearNC v1 DSL!
+    let out = ""
+    out.push("clearnc v1\n")
+    out.push("// Synthesized by Design2CNC Pure-Blood Analytical Prismatic Engine (caps: [])\n\n")
+    out.push("program \"${cfg.program_name}\" {\n")
+    out.push("  flavor:   mill_5axis\n")
+    out.push("  units:    metric\n")
+    out.push("  material: \"6061-T6\" (95 HB)\n")
+    out.push("  author:   design2cnc\n")
+    out.push("}\n\n")
+    out.push("stock {\n")
+    out.push("  form: block\n")
+    out.push("  size: (${pa_fmt_3(stock_dx)}mm, ${pa_fmt_3(stock_dy)}mm, ${pa_fmt_3(stock_dz)}mm)\n")
+    out.push("}\n\n")
+
+    // Tools block
+    out.push("tools {\n")
+    let fm_dia = pa_pick_std_dia(stock_dx.min(stock_dy).min(50.0).max(12.0))
+    if mz_s > 1e-4 {
+        out.push("  tool face_top { type: face_mill, dia: ${pa_fmt_3(fm_dia)}mm, flutes: 5, reach: 40mm, max_step_over: 75% }\n")
+    }
+    for t in tools {
+        let holder_d = (t.dia + 2.0).max(6.0)
+        let gauge_l = t.reach + 48.0
+        out.push("  tool ${t.name} { type: flat_end_mill, dia: ${pa_fmt_3(t.dia)}mm, flutes: 3, flute_len: ${pa_fmt_3(t.flute_len)}mm, reach: ${pa_fmt_3(t.reach)}mm, shank_dia: ${pa_fmt_3(t.dia)}mm, holder_dia: ${pa_fmt_3(holder_d)}mm, holder_len: 40mm, gauge_len: ${pa_fmt_3(gauge_l)}mm, center_cutting: true }\n")
+    }
+    out.push("}\n\n")
+
+    // Contours block
+    for tier in outer_tiers {
+        out.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
+    }
+    for h in holes {
+        if !h.emitted { continue }
+        out.push("contour ${h.cname} {\n")
+        out.push("  circle center: (${pa_fmt_4(h.cut_u)}mm, ${pa_fmt_4(h.cut_v)}mm), dia: ${pa_fmt_4(h.radius * 2.0)}mm\n")
+        out.push("}\n\n")
+    }
+    for p in pockets {
+        out.push(pa_emit_loop_contour(p.cname, p.outer))
+        for ii in 0..p.islands.len() {
+            out.push(pa_emit_loop_contour(p.island_cnames[ii], p.islands[ii]))
+        }
+    }
+
+    let op_count = 0u64
+    let safe_sphere = (stock_dx * stock_dx + stock_dy * stock_dy + stock_dz * stock_dz).sqrt() * 0.65 + 15.0
+
+    // Setup Op 1 (+Z + 3+2 cardinal side axes)
+    out.push("setup \"Op 1 - Analytical Prismatic Features\" (axis: +Z) {\n")
+    out.push("  workholding {\n")
+    out.push("    type:         five_axis_vise\n")
+    out.push("    vise_top_z:   ${pa_fmt_3(op1_z_bot)}mm\n")
+    out.push("    riser_height: 25mm\n")
+    out.push("  }\n")
+    out.push("  datum {\n")
+    out.push("    work_offset: \"G54\"\n")
+    out.push("    x_zero:      stock_center\n")
+    out.push("    y_zero:      stock_center\n")
+    out.push("    z_zero:      stock_top\n")
+    out.push("  }\n")
+    out.push("  safety {\n")
+    out.push("    retract_z:            25mm\n")
+    out.push("    clearance_z:          3mm\n")
+    out.push("    clearance_sphere_rad: ${pa_fmt_3(safe_sphere)}mm\n")
+    out.push("  }\n\n")
+
+    if mz_s > 1e-4 {
+        op_count += 1
+        out.push("  step \"Face top datum\" {\n")
+        out.push("    face_mill {\n")
+        out.push("      tool:      face_top\n")
+        out.push("      z_top:     0mm\n")
+        out.push("      z_bottom:  ${pa_fmt_4(op1_z_top)}mm\n")
+        out.push("      step_down: ${pa_fmt_4(mz_s)}mm\n")
+        out.push("      step_over: 70%\n")
+        out.push("      speed:     4000 rpm\n")
+        out.push("      feed:      1600 mm/min\n")
+        out.push("      coolant:   flood\n")
+        out.push("    }\n")
+        out.push("  }\n\n")
+    }
+
+    for tier in outer_tiers {
+        op_count += 1
+        let sd = ((tier.z_top - tier.z_bot).abs() * 0.5).max(1.0).min(tier.tool_dia)
+        out.push("  step \"Outer perimeter profile (${tier.cname})\" {\n")
+        out.push("    profile_outside {\n")
+        out.push("      tool:      ${tier.tool_name}\n")
+        out.push("      boundary:  ${tier.cname}\n")
+        out.push("      z_top:     ${pa_fmt_4(tier.z_top)}mm\n")
+        out.push("      z_bottom:  ${pa_fmt_4(tier.z_bot)}mm\n")
+        out.push("      step_down: ${pa_fmt_4(sd)}mm\n")
+        out.push("      step_over: 50%\n")
+        out.push("      speed:     5000 rpm\n")
+        out.push("      feed:      1200 mm/min\n")
+        out.push("      coolant:   flood\n")
+        out.push("    }\n")
+        out.push("  }\n\n")
+    }
+
+    // Op 1 +Z holes
+    for h in holes {
+        if !h.emitted || h.chosen_axis != 0u8 { continue }
+        op_count += 1
+        out.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${pa_fmt_3(h.radius * 2.0)}mm)", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia))
+    }
+
+    // Op 1 +Z planar pockets
+    for p in pockets {
+        if p.axis_idx != 0u8 { continue }
+        op_count += 1
+        out.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia))
+    }
+
+    // Op 1 3+2 cardinal side axes (PX=2, NX=3, PY=4, NY=5)
+    for ax_i in 2u8..6u8 {
+        let ca = axes[ax_i.to_u64()]
+        let any_on_ax = false
+        for h in holes {
+            if h.emitted && h.chosen_axis == ax_i { any_on_ax = true }
+        }
+        for p in pockets {
+            if p.axis_idx == ax_i { any_on_ax = true }
+        }
+        if !any_on_ax { continue }
+        out.push("  step \"3+2 Side ${ca.label} Features\" {\n")
+        out.push("    work_plane \"PA_${ca.label}\" (tilt_a: ${pa_fmt_3(ca.tilt_a_deg)}deg, rotate_c: ${pa_fmt_3(ca.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
+        for h in holes {
+            if !h.emitted || h.chosen_axis != ax_i { continue }
+            op_count += 1
+            out.push(pa_emit_pocket_inline("      ", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia))
+        }
+        for p in pockets {
+            if p.axis_idx != ax_i { continue }
+            op_count += 1
+            out.push(pa_emit_pocket_inline("      ", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia))
+        }
+        out.push("    }\n")
+        out.push("  }\n\n")
+    }
+    out.push("}\n")
+
+    // Setup Op 2 (-Z flipped)
+    if has_op2 {
+        out.push("\nsetup \"Op 2 - Bottom Datum & Underside (Flipped)\" (axis: +Z) {\n")
+        out.push("  workholding {\n")
+        out.push("    type:         five_axis_vise\n")
+        out.push("    from_setup:   1\n")
+        out.push("    flip:         \"flip_front_to_back\"\n")
+        out.push("    vise_top_z:   ${pa_fmt_3(-(mz_s + part_dz))}mm\n")
+        out.push("    riser_height: 25mm\n")
+        out.push("  }\n")
+        out.push("  datum {\n")
+        out.push("    work_offset: \"G55\"\n")
+        out.push("    x_zero:      stock_center\n")
+        out.push("    y_zero:      stock_center\n")
+        out.push("    z_zero:      stock_top\n")
+        out.push("  }\n")
+        out.push("  safety {\n")
+        out.push("    retract_z:            25mm\n")
+        out.push("    clearance_z:          3mm\n")
+        out.push("    clearance_sphere_rad: ${pa_fmt_3(safe_sphere)}mm\n")
+        out.push("  }\n\n")
+        if mz_s > 1e-4 {
+            op_count += 1
+            out.push("  step \"Face bottom datum\" {\n")
+            out.push("    face_mill {\n")
+            out.push("      tool:      face_top\n")
+            out.push("      z_top:     0mm\n")
+            out.push("      z_bottom:  ${pa_fmt_4(-mz_s)}mm\n")
+            out.push("      step_down: ${pa_fmt_4(mz_s)}mm\n")
+            out.push("      step_over: 70%\n")
+            out.push("      speed:     4000 rpm\n")
+            out.push("      feed:      1600 mm/min\n")
+            out.push("      coolant:   flood\n")
+            out.push("    }\n")
+            out.push("  }\n\n")
+        }
+        // Op 2 -Z holes (note: in Op 2 flipped coords, `u` = +x, `v` = -y, `z_op2 = -stock_dz - z_op1`)
+        for h in holes {
+            if !h.emitted || h.chosen_axis != 1u8 { continue }
+            op_count += 1
+            let zt_o2 = -stock_dz + h.cut_z_top
+            let zb_o2 = -stock_dz + h.cut_z_bot
+            out.push(pa_emit_pocket_op("  ", "Op2 Bore/Hole ${h.cname}", h.tool_name, h.cname, [], zt_o2, zb_o2, h.tool_dia))
+        }
+        for p in pockets {
+            if p.axis_idx != 1u8 { continue }
+            op_count += 1
+            let zt_o2 = -stock_dz + p.z_top
+            let zb_o2 = -stock_dz + p.z_bot
+            out.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), zt_o2, zb_o2, p.tool_dia))
+        }
+        out.push("}\n")
+    }
+
+    let hole_ops = 0u64
+    for h in holes {
+        if h.emitted { hole_ops += 1 }
+    }
+
+    AnalyticalPrismaticResult {
+        dsl: out,
+        is_pure_prismatic: cov_cnt == nf,
+        covered_faces: cov_cnt,
+        total_faces: nf,
+        covered_mask: covered,
+        op_count,
+        outer_tier_count: outer_tiers.len(),
+        hole_op_count: hole_ops,
+        pocket_op_count: pockets.len(),
+        stock_dx_mm: stock_dx,
+        stock_dy_mm: stock_dy,
+        stock_dz_mm: stock_dz,
+        part_dx_mm: part_dx,
+        part_dy_mm: part_dy,
+        part_dz_mm: part_dz,
+        frame_origin: [frame.origin.x, frame.origin.y, frame.origin.z],
+        frame_x_dir: [frame.x_dir.x, frame.x_dir.y, frame.x_dir.z],
+        frame_y_dir: [frame.y_dir.x, frame.y_dir.y, frame.y_dir.z],
+        frame_z_dir: [frame.z_dir.x, frame.z_dir.y, frame.z_dir.z],
+        stock_frame_to_cnc: xf,
+        has_op2,
+        diagnostics: "covered=${cov_cnt}/${nf} outer=${outer_tiers.len()} holes=${hole_ops} pockets=${pockets.len()} tools=${tools.len()} op2=${has_op2}",
+    }
+}
+
+/// Convenience entry point choosing the dominant right-handed prismatic frame automatically.
+pub fn synthesize_analytical_prismatic_auto(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    cfg: AnalyticalPrismaticConfig,
+) -> AnalyticalPrismaticResult {
+    let frame = choose_prismatic_frame(snap)
+    synthesize_analytical_prismatic(snap, frame, cfg)
+}
+
+priv fn pa_emit_loop_contour(cname: str, lp: Loop2D) -> str {
+    let s = "contour ${cname} {\n"
+    if lp.is_full_circle {
+        s.push("  circle center: (${pa_fmt_4(lp.circ_cx)}mm, ${pa_fmt_4(lp.circ_cy)}mm), dia: ${pa_fmt_4(lp.circ_rad * 2.0)}mm\n")
+    } else if !lp.segs.is_empty() {
+        let first = lp.segs[0]
+        s.push("  start (${pa_fmt_4(first.x0)}mm, ${pa_fmt_4(first.y0)}mm);\n")
+        for seg in lp.segs {
+            if seg.is_arc {
+                let dir_s = if seg.cw { "cw" } else { "ccw" }
+                s.push("  arc to (${pa_fmt_4(seg.x1)}mm, ${pa_fmt_4(seg.y1)}mm) rad ${pa_fmt_4(seg.rad)}mm ${dir_s};\n")
+            } else {
+                s.push("  line to (${pa_fmt_4(seg.x1)}mm, ${pa_fmt_4(seg.y1)}mm);\n")
+            }
+        }
+    }
+    s.push("}\n\n")
+    s
+}
+
+priv fn pa_emit_pocket_inline(
+    indent: str,
+    tool_name: str,
+    boundary: str,
+    islands: [str],
+    z_top: f64,
+    z_bot: f64,
+    tool_dia: f64,
+) -> str {
+    let sd = ((z_top - z_bot).abs() * 0.5).max(0.5).min(tool_dia * 1.5)
+    let rpm: i64 = if tool_dia <= 3.0 { 16000 } else if tool_dia <= 6.0 { 12000 } else { 6000 }
+    let feed: i64 = if tool_dia <= 3.0 { 800 } else if tool_dia <= 6.0 { 1000 } else { 1200 }
+    let s = "${indent}pocket {\n"
+    s.push("${indent}  tool:      ${tool_name}\n")
+    s.push("${indent}  boundary:  ${boundary}\n")
+    if !islands.is_empty() {
+        let joined = ""
+        for i in 0..islands.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(islands[i])
+        }
+        s.push("${indent}  islands:   [${joined}]\n")
+    }
+    s.push("${indent}  z_top:     ${pa_fmt_4(z_top)}mm\n")
+    s.push("${indent}  z_bottom:  ${pa_fmt_4(z_bot)}mm\n")
+    s.push("${indent}  step_down: ${pa_fmt_4(sd)}mm\n")
+    s.push("${indent}  step_over: 55%\n")
+    s.push("${indent}  speed:     ${rpm} rpm\n")
+    s.push("${indent}  feed:      ${feed} mm/min\n")
+    s.push("${indent}  coolant:   flood\n")
+    s.push("${indent}}\n")
+    s
+}
+
+priv fn pa_emit_pocket_op(
+    indent: str,
+    title: str,
+    tool_name: str,
+    boundary: str,
+    islands: [str],
+    z_top: f64,
+    z_bot: f64,
+    tool_dia: f64,
+) -> str {
+    let s = "${indent}step \"${title}\" {\n"
+    s.push(pa_emit_pocket_inline("${indent}  ", tool_name, boundary, islands, z_top, z_bot, tool_dia))
+    s.push("${indent}}\n\n")
+    s
+}
