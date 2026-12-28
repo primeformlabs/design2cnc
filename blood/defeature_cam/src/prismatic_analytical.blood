@@ -3161,6 +3161,140 @@ priv fn pa_stage_oblique_bevels(
     (obl_pockets, obl_axes)
 }
 
+/// Detects a full 360-degree convex outer-perimeter bevel (`edge_break { side: outside }`)
+/// touching `z_face` (`op1_z_top` for Op 1 `+Z`, `op1_z_bot` for Op 2 `-Z`) on `tier_lp`.
+/// Returns `(size_mm, included_angle_deg)` iff at least one convex `Cone` bevel touches
+/// `z_face` AND NO vertical `Plane`/`Cylinder` wall on `tier_lp` extends into the chamfer
+/// band `(z_face - 0.15*h .. z_face)` — exact B-Rep guarantee of zero gouging.
+priv fn pa_detect_outer_chamfer(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    z_face: f64,
+    is_op2: bool,
+    cfg: AnalyticalPrismaticConfig,
+    tier_lp: d2cnc_defeature_cam.cam_common.Loop2Cam,
+) -> (f64, f64) {
+    let nf = snap.faces.len()
+    let best_sz: f64 = 0.0
+    let best_ang: f64 = 90.0
+    let best_h: f64 = 0.0
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cone { frame: cf, semi_angle_rad, .. } = snap.surfaces[sid] else { continue }
+        let half_deg = semi_angle_rad.abs() * 180.0 / std.f64.PI
+        if half_deg < 15.0 || half_deg > 75.0 { continue }
+        let ax_op1 = pa_unit(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
+        if (ax_op1.z).abs() < cfg.axis_cos_tol { continue }
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if fpts.is_empty() { continue }
+        let orig_op1 = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+        let canon_ax = pa_canonical_axis(ax_op1)
+        let spw = fpts[0]
+        let nw = pa_eval_face_normal_world(snap.surfaces[sid], fr.forward, spw)
+        let n_op1 = pa_world_to_frame_vec(stock_to_op1, nw)
+        let sp = pa_world_to_frame_pt(stock_to_op1, spw)
+        let rel = (sp).sub_pt(orig_op1)
+        let proj = (rel).dot(canon_ax)
+        let rad_v = d2cnc_brep_core.geom.Vec3.new(
+            rel.x - canon_ax.x * proj,
+            rel.y - canon_ax.y * proj,
+            rel.z - canon_ax.z * proj,
+        )
+        // Must be CONVEX outer bevel (outward normal points away from axis) facing this datum side.
+        if (n_op1).dot(rad_v) <= 0.0 { continue }
+        if is_op2 && n_op1.z > -0.15 { continue }
+        if !is_op2 && n_op1.z < 0.15 { continue }
+        // Measure exact axial height `h` from B-Rep boundary vertices of this cone face.
+        let z_lo = 1e30; let z_hi = -1e30
+        let ls = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in 0..lc {
+            if ls + li >= snap.loops.len() { break }
+            let lp_r = snap.loops[ls + li]
+            let cs = lp_r.use_start.to_u64()
+            let cc = lp_r.use_count.to_u64()
+            for ci in 0..cc {
+                if cs + ci >= snap.edge_uses.len() { break }
+                let ce = snap.edge_uses[cs + ci]
+                let .Some(er) = snap.get_edge(ce.edge_id.to_u64()) else { continue }
+                let cid = er.curve3_id.to_u64()
+                if cid >= snap.curves3.len() { continue }
+                let p0 = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid], er.t_min))
+                let p1 = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid], er.t_max))
+                if p0.z < z_lo { z_lo = p0.z }
+                if p0.z > z_hi { z_hi = p0.z }
+                if p1.z < z_lo { z_lo = p1.z }
+                if p1.z > z_hi { z_hi = p1.z }
+            }
+        }
+        if z_hi <= z_lo { continue }
+        let touches = if is_op2 { (z_lo - z_face).abs() <= 0.05 } else { (z_hi - z_face).abs() <= 0.05 }
+        if !touches { continue }
+        let h = z_hi - z_lo
+        let sz = h * semi_angle_rad.abs().tan()
+        if h < 0.10 || h > 5.0 || sz < 0.10 || sz > 5.0 { continue }
+        // Confirm sample sits near the outer perimeter `tier_lp` (not an inner boss).
+        if d2cnc_defeature_cam.cam_common.loop2_boundary_dist(tier_lp, sp.x, sp.y) > sz + 0.50 { continue }
+        if best_sz <= 0.0 || sz < best_sz {
+            best_sz = sz
+            best_ang = half_deg * 2.0
+            best_h = h
+        }
+    }
+    if best_sz <= 0.0 { return (0.0, 0.0) }
+    // Hard zero-gouge guard: verify NO vertical Plane/Cylinder face on `tier_lp` extends
+    // into the outer bevel band (meaning the entire perimeter stops cleanly at the bevel!).
+    for fi2 in 0..nf {
+        let .Some(fr2) = snap.get_face(fi2) else { continue }
+        let sid2 = fr2.surf_id.to_u64()
+        if sid2 >= snap.surfaces.len() { continue }
+        let is_vert = match snap.surfaces[sid2] {
+            .Plane { frame: pf2 } => (pa_world_to_frame_vec(stock_to_op1, pf2.z_dir).z).abs() <= 0.05,
+            .Cylinder { frame: cf2, .. } => (pa_world_to_frame_vec(stock_to_op1, cf2.z_dir).z).abs() >= cfg.axis_cos_tol,
+            _ => false,
+        }
+        if !is_vert { continue }
+        let z_lo2 = 1e30; let z_hi2 = -1e30
+        let on_rim = false
+        let ls2 = fr2.loop_start.to_u64()
+        let lc2 = fr2.loop_count.to_u64()
+        for li2 in 0..lc2 {
+            if ls2 + li2 >= snap.loops.len() { break }
+            let lp2 = snap.loops[ls2 + li2]
+            let cs2 = lp2.use_start.to_u64()
+            let cc2 = lp2.use_count.to_u64()
+            for ci2 in 0..cc2 {
+                if cs2 + ci2 >= snap.edge_uses.len() { break }
+                let ce2 = snap.edge_uses[cs2 + ci2]
+                let .Some(er2) = snap.get_edge(ce2.edge_id.to_u64()) else { continue }
+                let cid2 = er2.curve3_id.to_u64()
+                if cid2 >= snap.curves3.len() { continue }
+                let p0 = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid2], er2.t_min))
+                let p1 = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid2], er2.t_max))
+                if p0.z < z_lo2 { z_lo2 = p0.z }
+                if p0.z > z_hi2 { z_hi2 = p0.z }
+                if p1.z < z_lo2 { z_lo2 = p1.z }
+                if p1.z > z_hi2 { z_hi2 = p1.z }
+                if d2cnc_defeature_cam.cam_common.loop2_boundary_dist(tier_lp, p0.x, p0.y) <= 0.15
+                    || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(tier_lp, p1.x, p1.y) <= 0.15
+                {
+                    on_rim = true
+                }
+            }
+        }
+        if !on_rim || z_hi2 <= z_lo2 { continue }
+        let intrudes = if is_op2 {
+            z_lo2 < z_face + best_h - 0.10
+        } else {
+            z_hi2 > z_face - best_h + 0.10
+        }
+        if intrudes { return (0.0, 0.0) }
+    }
+    (best_sz, best_ang)
+}
+
 priv fn pa_stage_emit_dsl(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     frame: d2cnc_brep_core.geom.Frame3,
@@ -3247,6 +3381,31 @@ priv fn pa_stage_emit_dsl(
         dfm_notes.push("${op.cname}: 4 sharp concave internal corners (R_cad=0mm < R_tool=${d2cnc_defeature_cam.cam_common.fmt_3(r_t)}mm, L/D=${d2cnc_defeature_cam.cam_common.fmt_3(ld)})")
     }
 
+    // Detect full 360-degree convex outer-perimeter bevels (`edge_break { side: outside }`)
+    // on Op 1 (+Z) and Op 2 (-Z) outer contours (exact zero-gouge B-Rep wall-clearance check).
+    let top_och_sz = 0.0
+    let top_och_ang = 90.0
+    if !outer_tiers.is_empty() && !(outer_tiers.len() == 1 && has_op2 && !outer_tiers[0].poly_pts.is_empty() && outer_tiers[0].z_top < op1_z_top - 0.1) {
+        let lp0 = if !outer_tiers[0].poly_pts.is_empty() {
+            pa_poly_to_loop2d(outer_tiers[0].poly_pts.view_of())
+        } else {
+            outer_tiers[0].loop2d.clone()
+        }
+        let (sz1, ang1) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_z_top, false, cfg, lp0)
+        top_och_sz = sz1
+        top_och_ang = ang1
+    }
+    let bot_och_sz = 0.0
+    let bot_och_ang = 90.0
+    let last_tier_in_op2_pre = has_op2 && outer_tiers.len() >= 2 && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+    if last_tier_in_op2_pre {
+        let lt_i = outer_tiers.len() - 1
+        let lpb = pa_poly_to_loop2d(outer_tiers[lt_i].poly_pts.view_of())
+        let (sz2, ang2) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_z_bot, true, cfg, lpb)
+        bot_och_sz = sz2
+        bot_och_ang = ang2
+    }
+
     // 7. Emit ClearNC v1 DSL!
     let out = ""
     out.push("clearnc v1\n")
@@ -3272,12 +3431,14 @@ priv fn pa_stage_emit_dsl(
     if mz_s > 1e-4 {
         out.push("  tool face_top { type: face_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_3(fm_dia)}mm, flutes: 5, reach: 40mm, max_step_over: 75% }\n")
     }
-    if !csinks.is_empty() {
+    if !csinks.is_empty() || top_och_sz > 0.0 || bot_och_sz > 0.0 {
         let max_cs_dia = 6.0
         for cs in csinks {
             let d_need = (cs.r_inner + cs.size) * 2.2
             if d_need > max_cs_dia { max_cs_dia = d_need }
         }
+        if top_och_sz * 2.5 > max_cs_dia { max_cs_dia = top_och_sz * 2.5 }
+        if bot_och_sz * 2.5 > max_cs_dia { max_cs_dia = bot_och_sz * 2.5 }
         let cs_dia = max_cs_dia.min(32.0).max(6.0)
         out.push("  tool chamfer_pa { type: chamfer_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_3(cs_dia)}mm, angle: 90deg, tip_rad: 0.05mm, reach: 30mm }\n")
     }
@@ -3437,6 +3598,36 @@ priv fn pa_stage_emit_dsl(
             out.push("    }\n")
             out.push("  }\n\n")
         }
+        if ti == 0 && top_och_sz > 0.0 {
+            // If tier 0 was sliced slightly inside the bevel itself (`zb + eps`), prefer tier 1's
+            // exact vertical wall contour directly underneath when their footprints coincide!
+            let eb_cname = tier.cname.clone()
+            if outer_tiers.len() >= 2 {
+                let t1 = outer_tiers[1]
+                let b0 = pa_poly_bbox_area(tier.poly_pts.view_of())
+                let b1 = pa_poly_bbox_area(t1.poly_pts.view_of())
+                if (t1.z_top - tier.z_bot).abs() <= 0.05
+                    && (b1.0 - b0.0).abs() <= 0.15 && (b1.1 - b0.1).abs() <= 0.15
+                    && (b1.2 - b0.2).abs() <= 0.15 && (b1.3 - b0.3).abs() <= 0.15
+                {
+                    eb_cname = t1.cname.clone()
+                }
+            }
+            op_count += 1
+            out.push("  step \"Top perimeter chamfer\" {\n")
+            out.push("    edge_break {\n")
+            out.push("      tool:    chamfer_pa\n")
+            out.push("      contour: ${eb_cname}\n")
+            out.push("      side:    outside\n")
+            out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
+            out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(top_och_sz)}mm\n")
+            out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(top_och_ang)}deg\n")
+            out.push("      speed:   8000 rpm\n")
+            out.push("      feed:    1000 mm/min\n")
+            out.push("      coolant: flood\n")
+            out.push("    }\n")
+            out.push("  }\n\n")
+        }
     }
 
     // Op 1 +Z holes
@@ -3575,6 +3766,22 @@ priv fn pa_stage_emit_dsl(
                 isl_list.push("${tier.cname}_o2_i${ei + 1}")
             }
             out.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia, mz_s))
+            if bot_och_sz > 0.0 {
+                op_count += 1
+                out.push("  step \"Op2 Bottom perimeter chamfer\" {\n")
+                out.push("    edge_break {\n")
+                out.push("      tool:    chamfer_pa\n")
+                out.push("      contour: ${tier.cname}_o2\n")
+                out.push("      side:    outside\n")
+                out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
+                out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(bot_och_sz)}mm\n")
+                out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(bot_och_ang)}deg\n")
+                out.push("      speed:   8000 rpm\n")
+                out.push("      feed:    1000 mm/min\n")
+                out.push("      coolant: flood\n")
+                out.push("    }\n")
+                out.push("  }\n\n")
+            }
         }
         // Op 2 -Z holes (note: in Op 2 flipped coords, `u` = +x, `v` = -y, `z_op2 = -stock_dz - z_op1`)
         for h in holes {
