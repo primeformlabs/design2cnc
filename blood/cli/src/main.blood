@@ -1249,6 +1249,95 @@ priv fn cb_bore_axis_clear(
     true
 }
 
+priv fn cb_has_flat_shoulder_plane(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+    my: f64,
+    mz: f64,
+    bot_pt: d2cnc_brep_core.geom.Pt3,
+    app_dir: d2cnc_brep_core.geom.Vec3,
+    radius: f64,
+) -> bool {
+    let nf = snap.faces.len()
+    let n_pos = cpos.len()
+    let n_tri = mesh.triangles.len()
+    for fr in mesh.face_triangle_ranges {
+        let fi = fr.face_id.idx.to_u64()
+        if fi >= nf { continue }
+        let .Some(frec) = snap.get_face(fi) else { continue }
+        let sid = frec.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let pf = match snap.surfaces[sid] {
+            .Plane { frame: pff } => pff,
+            _ => { continue }
+        }
+        let n_raw = d2cnc_brep_core.geom.Vec3.new(
+            pf.z_dir.dot(frame.x_dir),
+            pf.z_dir.dot(frame.y_dir) * my,
+            pf.z_dir.dot(frame.z_dir) * mz,
+        )
+        let n_cnc = match n_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        if n_cnc.dot(app_dir).abs() < 0.99 { continue }
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        let has_in = false
+        let has_out = false
+        for k in 0..c0 {
+            let ti = s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let ids: [u64; 3] = [t.v0.to_u64(), t.v1.to_u64(), t.v2.to_u64()]
+            for vid in ids {
+                if vid >= n_pos { continue }
+                let rel = cpos[vid].sub_pt(bot_pt)
+                let ax = rel.dot(app_dir)
+                if ax.abs() > 0.15 { continue }
+                let rad_v = rel.sub(app_dir.scale(ax)).norm()
+                if rad_v <= radius + 0.15 {
+                    if rad_v >= 0.05 * radius && rad_v < radius - 0.15 {
+                        has_in = true
+                    } else if rad_v >= radius - 0.15 {
+                        has_out = true
+                    }
+                    if has_in && has_out {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn lower_nth_vise_top_z_dsl(cnc: str, target_occ: u64, new_vz: f64) -> str {
+    let out = ""
+    let occ: u64 = 0u64
+    let lines = cnc.split("\n")
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        let replaced = false
+        if ln.contains("vise_top_z:") {
+            if occ == target_occ {
+                out.push("    vise_top_z:   ${fmt_cb_fixed(new_vz, 2u32)}mm")
+                replaced = true
+            }
+            occ += 1u64
+        }
+        if !replaced {
+            out.push(ln)
+        }
+        if li + 1u64 < lines.len() {
+            out.push("\n")
+        }
+    }
+    out
+}
+
 priv fn synthesize_missed_cyl_bores_dsl(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     frame: d2cnc_brep_core.geom.Frame3,
@@ -1266,7 +1355,8 @@ priv fn synthesize_missed_cyl_bores_dsl(
     op1_vz: f64,
     op2_vz: f64,
     has_op2: bool,
-) -> (str, str, str, str, u64) {
+    is_five_axis_vise: bool,
+) -> (str, str, str, str, u64, f64, f64) {
     let nf = snap.faces.len()
     let n_pos = cpos.len()
     let n_tri = mesh.triangles.len()
@@ -1415,6 +1505,8 @@ priv fn synthesize_missed_cyl_bores_dsl(
     let op1_dsl = ""
     let op2_dsl = ""
     let emitted: u64 = 0u64
+    let eff_op1_vz = op1_vz
+    let eff_op2_vz = op2_vz
 
     for bi in 0..bores.len() {
         let br = bores[bi]
@@ -1470,15 +1562,19 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let cone_h = 0.3004 * dia
         let tip_clr = cb_bore_axis_clear(br.origin_cnc, app_dir.neg(), br.radius, -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot }), -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot }) + cone_h + 0.25, cpos)
         let is_through = clr_hi && clr_lo && tip_clr
+        let has_flat_shoulder = !is_through && cb_has_flat_shoulder_plane(
+            snap, frame, mesh, cpos, my, mz, bot_pt, app_dir, br.radius,
+        )
         let z_lo_br = std.f64.min(mouth_pt.z, bot_pt.z)
         let split_through_pocket = is_through && dia >= 2.0 && app_dir.z.abs() > 0.95 && z_lo_br < op1_vz + 0.25 + cone_h
-        let is_pocket = dia >= 5.5 || split_through_pocket
+        let is_pocket = dia >= 5.5 || split_through_pocket || has_flat_shoulder
         // Require near-complete circular arc for full 360-deg pocket bores so partial
         // fillets/corner arcs don't gouge surrounding walls.
         let min_cov: u64 = if is_pocket { 24u64 } else { 15u64 }
         if br.ang_cov < min_cov { continue }
-        let t_dia = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
-        let d_tag = (t_dia * 100.0 + 0.5).floor().to_i64()
+        let t_dia_raw = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
+        let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
+        let t_dia = d_tag.to_f64() / 100.0
         let req_fl = std.f64.max(dep + 4.0, t_dia * 2.0)
         let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
         let rc = r_bucket.to_f64()
@@ -1495,13 +1591,22 @@ priv fn synthesize_missed_cyl_bores_dsl(
             let z_hi = std.f64.max(mouth_pt.z, bot_pt.z)
             let z_lo = std.f64.min(mouth_pt.z, bot_pt.z)
             let did_any = false
-            // Op 1 (+Z): safe only if top is accessible and bottom (or clamped partial for through-hole) clears vise.
+            // Op 1 (+Z): safe if bottom clears vise, or if an interior blind pocket is inset
+            // from the outer perimeter vise jaws (>= 2.0mm XY wall clearance) while retaining
+            // >= 1.5mm solid perimeter vise grip below the lowered vise_top_z.
+            let wall_clr_xy = std.f64.min(hx - mouth_pt.x.abs() - br.radius, hy - mouth_pt.y.abs() - br.radius)
+            let min_vise_top_lim = -sdz + 1.5
+            let interior_blind_op1_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z_lo >= min_vise_top_lim + 0.25
             let op1_floor = if is_pocket { op1_vz + 0.25 } else { op1_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
-            if app_dir.z > 0.95 && z_hi > op1_floor + 0.35 && (z_lo >= op1_floor || is_through) {
+            let op1_z_bot_lim = if interior_blind_op1_ok { min_vise_top_lim + 0.25 } else { op1_floor }
+            if app_dir.z > 0.95 && z_hi > op1_floor + 0.35 && (z_lo >= op1_z_bot_lim || is_through) {
                 let z_top = z_hi + 0.05
-                let z_bot = std.f64.max(z_lo, op1_floor)
+                let z_bot = std.f64.max(z_lo, op1_z_bot_lim)
                 let d_cut = z_top - z_bot
                 if d_cut >= 0.35 {
+                    if interior_blind_op1_ok && z_bot - 0.25 < eff_op1_vz {
+                        eff_op1_vz = std.f64.max(min_vise_top_lim, z_bot - 0.25)
+                    }
                     emitted += 1u64
                     did_any = true
                     if is_pocket {
@@ -1520,12 +1625,17 @@ priv fn synthesize_missed_cyl_bores_dsl(
             if has_op2 && need_op2 {
                 let z2_hi = -z_lo - sdz
                 let z2_lo = -z_hi - sdz
+                let interior_blind_op2_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z2_lo >= min_vise_top_lim + 0.25
                 let op2_floor = if is_pocket { op2_vz + 0.25 } else { op2_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
-                if z2_hi > op2_floor + 0.35 && (z2_lo >= op2_floor || is_through) {
+                let op2_z_bot_lim = if interior_blind_op2_ok { min_vise_top_lim + 0.25 } else { op2_floor }
+                if z2_hi > op2_floor + 0.35 && (z2_lo >= op2_z_bot_lim || is_through) {
                     let z2_top = z2_hi + 0.05
-                    let z2_bot = std.f64.max(z2_lo, op2_floor)
+                    let z2_bot = std.f64.max(z2_lo, op2_z_bot_lim)
                     let d2_cut = z2_top - z2_bot
                     if d2_cut >= 0.35 {
+                        if interior_blind_op2_ok && z2_bot - 0.25 < eff_op2_vz {
+                            eff_op2_vz = std.f64.max(min_vise_top_lim, z2_bot - 0.25)
+                        }
                         emitted += 1u64
                         did_any = true
                         let x2 = mouth_pt.x
@@ -1559,7 +1669,7 @@ priv fn synthesize_missed_cyl_bores_dsl(
             }
         }
     }
-    (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted)
+    (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted, eff_op1_vz, eff_op2_vz)
 }
 
 priv fn synthesize_missed_cone_chamfers_dsl(
@@ -2081,12 +2191,21 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
 
     if opts.cyl_bores {
         let is_round_bar = cnc_out.contains("round_bar")
-        let can_create_op2 = !has_op2 && !opts.no_op2 && cnc_out.contains("five_axis_vise")
-        let (cb_tools, cb_contours, cb_op1, cb_op2, cb_cnt) = synthesize_missed_cyl_bores_dsl(
+        let is_five_axis_vise = cnc_out.contains("five_axis_vise")
+        let can_create_op2 = !has_op2 && !opts.no_op2 && is_five_axis_vise
+        let (cb_tools, cb_contours, cb_op1, cb_op2, cb_cnt, new_op1_vz, new_op2_vz) = synthesize_missed_cyl_bores_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_five_axis_vise,
         )
         if cb_cnt > 0u64 {
+            if is_five_axis_vise && new_op1_vz < op1_vz - 1e-4 {
+                cnc_out = lower_nth_vise_top_z_dsl(cnc_out, 0u64, new_op1_vz)
+                op1_vz = new_op1_vz
+            }
+            if is_five_axis_vise && has_op2 && new_op2_vz < op2_vz - 1e-4 {
+                cnc_out = lower_nth_vise_top_z_dsl(cnc_out, 1u64, new_op2_vz)
+                op2_vz = new_op2_vz
+            }
             cnc_out = splice_unique_tools_dsl(cnc_out, cb_tools)
             if !cb_contours.is_empty() {
                 cnc_out = splice_before_first_setup(cnc_out, cb_contours)
