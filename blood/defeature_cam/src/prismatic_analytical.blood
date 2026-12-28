@@ -3836,7 +3836,7 @@ priv fn pa_arc_sweep_info(pts: [d2cnc_brep_core.geom.Pt2], cx: f64, cy: f64) -> 
 /// Converts a closed mesh-sliced polygon into exact analytical `line` + `arc` segments
 /// (`start/line/arc rad R cw|ccw`) so ClearNC `ab07a7b` exact arc provenance produces
 /// smooth `CYLINDRICAL_SURFACE` faces with zero vertical chord lines!
-priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2]) -> Option<Vec<Seg2D>> {
+priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> Option<Vec<Seg2D>> {
     let n = pts.len()
     if n < 6 { return .None }
     // Rotate polygon so index 0 starts at the longest straight segment (avoids splitting an arc at wrap!).
@@ -3856,11 +3856,50 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2]) -> Option<Ve
     let found_arc = false
     while i < n {
         // Greedy longest circular arc starting at `rot[i]` (need >= 4 pts = 3 chords to distinguish from line).
-        // Reject any triple whose two adjacent chords are collinear OR have wildly mismatched lengths
-        // (prevents giant fake R=100+mm arcs from swallowing a straight edge into an adjacent fillet!).
+        // First try direct sawtooth-immune matching against exact coaxial vertical B-Rep `Cylinder`s
+        // (eliminates `boolean_2d(.Union)` 0.03-0.04mm micro-zigzags on arcs like `R27.05`!).
         let best_end = i
         let best_cx = 0.0; let best_cy = 0.0; let best_r = 0.0; let best_cw = false; let best_sw = 0.0
-        if i + 4 <= n {
+        if i + 4 <= n && !brep_cyls.is_empty() {
+            let b_tol = 0.06
+            for bc in brep_cyls {
+                if bc.r < 0.5 { continue }
+                let d_s = (((rot[i].x - bc.cx) * (rot[i].x - bc.cx) + (rot[i].y - bc.cy) * (rot[i].y - bc.cy)).sqrt() - bc.r).abs()
+                if d_s > b_tol { continue }
+                let max_b = n
+                if max_b - i > 400u64 { max_b = i + 400u64 }
+                let cum_a = 0.0
+                let j_b = i
+                while j_b < max_b {
+                    let p0 = rot[j_b]; let p1 = rot[j_b + 1]
+                    let d1 = (((p1.x - bc.cx) * (p1.x - bc.cx) + (p1.y - bc.cy) * (p1.y - bc.cy)).sqrt() - bc.r).abs()
+                    if d1 > b_tol { break }
+                    let pmx = 0.5 * (p0.x + p1.x); let pmy = 0.5 * (p0.y + p1.y)
+                    let dm = (((pmx - bc.cx) * (pmx - bc.cx) + (pmy - bc.cy) * (pmy - bc.cy)).sqrt() - bc.r).abs()
+                    if dm > b_tol + 0.02 { break }
+                    let ax = p0.x - bc.cx; let ay = p0.y - bc.cy
+                    let bx = p1.x - bc.cx; let by = p1.y - bc.cy
+                    let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
+                    if (cum_a + da).abs() > 3.16 { break }
+                    cum_a += da
+                    j_b += 1
+                }
+                if j_b >= i + 4 && cum_a.abs() >= 0.25 && j_b > best_end {
+                    let p_s0 = rot[i]; let p_e0 = rot[j_b]
+                    let chord = ((p_e0.x - p_s0.x) * (p_e0.x - p_s0.x) + (p_e0.y - p_s0.y) * (p_e0.y - p_s0.y)).sqrt()
+                    let sag_b = bc.r * (1.0 - (cum_a.abs() * 0.5).cos())
+                    if chord > 0.2 && sag_b >= 0.04 {
+                        best_end = j_b
+                        best_cx = bc.cx; best_cy = bc.cy; best_r = bc.r
+                        best_cw = cum_a < 0.0
+                        best_sw = cum_a.abs()
+                    }
+                }
+            }
+        }
+        // Fallback: reject any triple whose two adjacent chords are collinear OR have wildly mismatched lengths
+        // (prevents giant fake R=100+mm arcs from swallowing a straight edge into an adjacent fillet!).
+        if best_end == i && i + 4 <= n {
             // Quick check: first vertex `rot[i+1]` must actually bend AND not jump from a long straight wall!
             let d0x = rot[i + 1].x - rot[i].x; let d0y = rot[i + 1].y - rot[i].y
             let d1x = rot[i + 2].x - rot[i + 1].x; let d1y = rot[i + 2].y - rot[i + 1].y
@@ -4035,7 +4074,7 @@ priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2], brep_c
         s.push("}\n\n")
         return s
     }
-    if pa_poly_to_analytical_segs(pts) is .Some(asegs) {
+    if pa_poly_to_analytical_segs(pts, brep_cyls) is .Some(asegs) {
         let n_s = asegs.len()
         for si in 0..n_s {
             if !asegs[si].is_arc { continue }
