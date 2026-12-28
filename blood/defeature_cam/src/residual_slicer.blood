@@ -45,6 +45,7 @@ pub struct ResidualSlicerConfig {
     pub max_holes_per_slab: u64 = 96u64
     pub max_overhang_exact_tris: u64 = 600u64
     pub max_poly_pts: u64 = 128u64
+    pub hole_chord_guard_mm: f64 = 0.018
 }
 
 /// Triangle in working CNC frame coordinates.
@@ -285,6 +286,58 @@ priv fn rs_simplify_closed_collinear(pts: [d2cnc_brep_core.geom.Pt2], tol: f64, 
         i += 1u64
     }
     if out.len() >= 3 { out } else { work }
+}
+
+/// Conservatively insets a simple CCW hole-pocket boundary inward by `offset` mm (miter clamped
+/// to `2.0 * offset`). Used solely on `preview`-tessellated mega-meshes (`> 220k` tris) where
+/// coarse arc chords can sag `0.020..0.035mm` past true curved cylinder walls. Returns `[]` if
+/// the loop collapses or self-intersects even at `0.5 * offset` (never emits a gouging loop).
+priv fn rs_inset_ccw_loop(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    offset: f64,
+    min_area: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    if offset <= 1e-6 || pts.len() < 3 { return rs_clone_pt2_vec(pts) }
+    let ccw = rs_ensure_winding(pts, true)
+    let n = ccw.len()
+    for attempt in 0..2 {
+        let d = if attempt == 0 { offset } else { 0.5 * offset }
+        let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p_prev = ccw[(i + n - 1u64) % n]
+            let p_cur = ccw[i]
+            let p_next = ccw[(i + 1u64) % n]
+            let dx0 = p_cur.x - p_prev.x; let dy0 = p_cur.y - p_prev.y
+            let l0 = std.f64.hypot(dx0, dy0)
+            let dx1 = p_next.x - p_cur.x; let dy1 = p_next.y - p_cur.y
+            let l1 = std.f64.hypot(dx1, dy1)
+            if l0 <= 1e-9 || l1 <= 1e-9 {
+                out.push(p_cur)
+                continue
+            }
+            // Inward unit normals of a CCW loop are `(-dy/l, dx/l)`.
+            let nx0 = -dy0 / l0; let ny0 = dx0 / l0
+            let nx1 = -dy1 / l1; let ny1 = dx1 / l1
+            let bx = nx0 + nx1; let by = ny0 + ny1
+            let bl = std.f64.hypot(bx, by)
+            if bl <= 1e-6 {
+                out.push(d2cnc_brep_core.geom.Pt2.new(p_cur.x + nx1 * d, p_cur.y + ny1 * d))
+                continue
+            }
+            let denom = bx * nx1 + by * ny1
+            let scale = if denom < 0.25 {
+                (2.0 * d) / bl
+            } else {
+                rs_clamp(d / denom, 0.0, (2.0 * d) / bl)
+            }
+            out.push(d2cnc_brep_core.geom.Pt2.new(p_cur.x + bx * scale, p_cur.y + by * scale))
+        }
+        let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(out.view_of())
+        if area >= min_area && rs_is_simple_loop(out.view_of()) {
+            return out
+        }
+    }
+    []
 }
 
 /// Ensures a closed loop has the requested winding (`want_ccw = true` -> positive signed area).
@@ -1409,6 +1462,40 @@ priv fn rs_pt_in_union_fast(
     !(d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, hit_loops, tol) is .Outside)
 }
 
+/// Checks every vertex AND sampled interior edge points (`<= 0.5mm` spacing, capped at 24/edge)
+/// so a broken `boolean_2d` union or simplification can never carve a notch through the middle of
+/// a long solid edge whose endpoints remain inside (`gmn50_impeller` `PX s6->s7` `13.65mm` edge!).
+priv fn rs_loop_contained_in_union(
+    lp: [d2cnc_brep_core.geom.Pt2],
+    u_loops: [Vec<d2cnc_brep_core.geom.Pt2>],
+    u_bbs: [(f64, f64, f64, f64)],
+    tol: f64,
+) -> bool {
+    let n = lp.len()
+    if n == 0u64 { return true }
+    for i in 0..n {
+        let a = lp[i]
+        if !rs_pt_in_union_fast(a, u_loops, u_bbs, tol) {
+            return false
+        }
+        let b = lp[(i + 1u64) % n]
+        let elen = a.distance(b)
+        if elen > 0.5 {
+            let segs = rs_clamp((elen / 0.5).ceil(), 2.0, 24.0).to_i64()
+            let k: i64 = 1i64
+            while k < segs {
+                let f = k.to_f64() / segs.to_f64()
+                let mp = d2cnc_brep_core.geom.Pt2.new(a.x + f * (b.x - a.x), a.y + f * (b.y - a.y))
+                if !rs_pt_in_union_fast(mp, u_loops, u_bbs, tol) {
+                    return false
+                }
+                k += 1i64
+            }
+        }
+    }
+    true
+}
+
 priv fn rs_is_simple_loop(lp: [d2cnc_brep_core.geom.Pt2]) -> bool {
     let n = lp.len()
     if n < 4 || n > 512 { return true }
@@ -1490,11 +1577,9 @@ priv fn rs_union_result_preserves_inputs(
             if ux0 > ix0 + 0.01 || ux1 < ix1 - 0.01 || uy0 > iy0 + 0.01 || uy1 < iy1 - 0.01 {
                 return false
             }
-            // Check EVERY vertex of every input polygon lies inside/on `u`!
-            for p in lp {
-                if !rs_pt_in_union_fast(p, u_loops.view_of(), u_bbs.view_of(), 0.02) {
-                    return false
-                }
+            // Check EVERY vertex AND sampled edge interiors lie inside/on `u`!
+            if !rs_loop_contained_in_union(lp, u_loops.view_of(), u_bbs.view_of(), 0.02) {
+                return false
             }
         }
     }
@@ -2044,19 +2129,13 @@ pub fn compute_upper_envelope_shadow_band(
         }
     }
     // Exact monotonic cumulative invariant (`K_outer(w_k) >= K_outer(w_{k-1})`):
-    // if ANY vertex of a previous slab island lies outside `k_clean` (beyond 0.05mm),
-    // preserve that previous island so upper rims can never disappear (`#994` §4 NY s4->s5!).
+    // if ANY vertex or sampled edge point of a previous slab island lies outside `k_clean`
+    // (beyond 0.05mm), preserve that previous island so upper rims & long edges can never
+    // disappear (`#994` §4 NY s4->s5, `gmn50_impeller` PX s6->s7!).
     for i in 0..prev_k_outer.len() {
         let plp = prev_k_outer[i].outer.view_of()
         if plp.len() < 3 { continue }
-        let missing = false
-        for p in plp {
-            if !rs_pt_in_union_fast(p, k_clean_loops.view_of(), k_clean_bbs.view_of(), 0.05) {
-                missing = true
-                break
-            }
-        }
-        if missing {
+        if !rs_loop_contained_in_union(plp, k_clean_loops.view_of(), k_clean_bbs.view_of(), 0.05) {
             let ccw = rs_ensure_winding(plp, true)
             let bb = rs_pt2_bbox(ccw.view_of())
             k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
@@ -2194,6 +2273,29 @@ pub fn compute_upper_envelope_shadow_band(
         }
     }
 
+    // Optional tessellation chord-sag guard for curved micro-holes (`>= 12` verts AND
+    // `hydraulic_span <= 2.5mm`, or all holes on `preview`-tessellated mega-meshes).
+    // Precision larger bores (`D >= 3mm`) and sharp rectilinear slots stay exact!
+    if cfg.hole_chord_guard_mm > 0.0 && !free_holes.is_empty() {
+        let guard_all = cfg.hole_chord_guard_mm > 0.02
+        let guarded: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = Vec.with_capacity(free_holes.len())
+        for fi in 0..free_holes.len() {
+            let hp = free_holes[fi].outer.view_of()
+            if !guard_all && (hp.len() < 12u64 || loop_hydraulic_span(hp) > 2.5) {
+                guarded.push(rs_clone_region(free_holes[fi]))
+                continue
+            }
+            let ins = rs_inset_ccw_loop(hp, cfg.hole_chord_guard_mm, cfg.min_hole_area_mm2)
+            if ins.len() >= 3 {
+                guarded.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: ins,
+                    holes: rs_clone_holes(free_holes[fi].holes.view_of()),
+                })
+            }
+        }
+        free_holes = guarded
+    }
+
     (k_clean, free_holes)
 }
 
@@ -2243,7 +2345,7 @@ priv fn extract_cnc_triangles(
     stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
     cfg: ResidualSlicerConfig,
     mut fuel: d2cnc_brep_core.error.CancelToken,
-) -> Result<(Vec<Tri3>, f64, f64, f64, f64), str> {
+) -> Result<(Vec<Tri3>, f64, f64, f64, f64, bool), str> {
     let bb0 = d2cnc_defeature_cam.surface_graph.fast_part_bbox(brep.snap)
     let body_diag = std.f64.max(bb0.diagonal(), 10.0)
     let tol = d2cnc_tess_core.mesh.MeshTolerance {
@@ -2260,6 +2362,7 @@ priv fn extract_cnc_triangles(
         .Err(e) => { return .Err("evaluate_tessellation failed: ${e}") }
     }
     let mesh = cert.mesh
+    let used_preview = false
     // Mega-mesh guard: if full `sag_passes` tessellation exceeds 220k triangles (e.g.
     // `gmn50_impeller` 739 curved faces blew `13.5s -> >180s` after `fe23ba4`!), fall back
     // to `evaluate_tessellation_preview` while keeping full exact tessellation on all
@@ -2268,7 +2371,7 @@ priv fn extract_cnc_triangles(
         match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, body_diag) {
             .Ok(p2) => {
                 match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move p2, mut fuel) {
-                    .Ok(c2) => { mesh = c2.mesh }
+                    .Ok(c2) => { mesh = c2.mesh; used_preview = true }
                     .Err(_) => {}
                 }
             }
@@ -2321,7 +2424,7 @@ priv fn extract_cnc_triangles(
         if len <= 1e-12 { continue }
         tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len })
     }
-    .Ok((tris, stock_dx, stock_dy, stock_dz, part_dz))
+    .Ok((tris, stock_dx, stock_dy, stock_dz, part_dz, used_preview))
 }
 
 // ---------------------------------------------------------------------------
@@ -2480,8 +2583,12 @@ pub fn synthesize_residual_slicer_cnc(
     cfg: ResidualSlicerConfig,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<(str, ResidualSlicerSummary), str> {
-    let (op1_tris, stock_dx, stock_dy, stock_dz, _part_dz) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
-    synthesize_residual_slicer_from_tris(op1_tris.view_of(), stock_dx, stock_dy, stock_dz, part_name, cfg)
+    let (op1_tris, stock_dx, stock_dy, stock_dz, _part_dz, used_preview) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
+    let eff_cfg = cfg
+    if used_preview && eff_cfg.hole_chord_guard_mm < 0.036 {
+        eff_cfg.hole_chord_guard_mm = std.f64.max(cfg.tess_deflection_mm * 2.4, 0.036)
+    }
+    synthesize_residual_slicer_from_tris(op1_tris.view_of(), stock_dx, stock_dy, stock_dz, part_name, eff_cfg)
 }
 
 /// Conservative rotated AABB travel check returning tier:
@@ -3227,7 +3334,7 @@ priv fn extract_cnc_triangles_with_matrix(
     xf: [f64; 16],
     cfg: ResidualSlicerConfig,
     mut fuel: d2cnc_brep_core.error.CancelToken,
-) -> Result<(Vec<Tri3>, f64, f64, f64), str> {
+) -> Result<(Vec<Tri3>, f64, f64, f64, bool), str> {
     let bb0 = d2cnc_defeature_cam.surface_graph.fast_part_bbox(brep.snap)
     let body_diag = std.f64.max(bb0.diagonal(), 10.0)
     let tol = d2cnc_tess_core.mesh.MeshTolerance {
@@ -3244,6 +3351,7 @@ priv fn extract_cnc_triangles_with_matrix(
         .Err(e) => { return .Err("evaluate_tessellation failed: ${e}") }
     }
     let mesh = cert.mesh
+    let used_preview = false
     // Mega-mesh guard: if full `sag_passes` tessellation exceeds 220k triangles (e.g.
     // `gmn50_impeller` 739 curved faces blew `13.5s -> >180s` after `fe23ba4`!), fall back
     // to `evaluate_tessellation_preview` while keeping full exact tessellation on all
@@ -3252,7 +3360,7 @@ priv fn extract_cnc_triangles_with_matrix(
         match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, body_diag) {
             .Ok(p2) => {
                 match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move p2, mut fuel) {
-                    .Ok(c2) => { mesh = c2.mesh }
+                    .Ok(c2) => { mesh = c2.mesh; used_preview = true }
                     .Err(_) => {}
                 }
             }
@@ -3294,7 +3402,7 @@ priv fn extract_cnc_triangles_with_matrix(
         if len <= 1e-12 { continue }
         tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len })
     }
-    .Ok((tris, stock_dx, stock_dy, stock_dz))
+    .Ok((tris, stock_dx, stock_dy, stock_dz, used_preview))
 }
 
 /// Generates a collision-free, target-filtered Pillar A DSL fragment directly from CNC-frame triangles
@@ -3625,14 +3733,18 @@ pub fn synthesize_residual_slicer_for_targets(
     opts: CompoundSlicerOptions,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<CompoundSlicerFragment, str> {
-    let (tris, est_dx, est_dy, est_dz) = if opts.has_custom_frame {
+    let (tris, est_dx, est_dy, est_dz, used_preview) = if opts.has_custom_frame {
         extract_cnc_triangles_with_matrix(brep, stock, opts.stock_frame_to_cnc, cfg, mut fuel)?
     } else {
-        let (ts, sdx, sdy, sdz, _pdz) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
-        (ts, sdx, sdy, sdz)
+        let (ts, sdx, sdy, sdz, _pdz, up) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
+        (ts, sdx, sdy, sdz, up)
+    }
+    let eff_cfg = cfg
+    if used_preview && eff_cfg.hole_chord_guard_mm < 0.036 {
+        eff_cfg.hole_chord_guard_mm = std.f64.max(cfg.tess_deflection_mm * 2.4, 0.036)
     }
     let dx = if opts.stock_dx_mm > 0.1 { opts.stock_dx_mm } else { est_dx }
     let dy = if opts.stock_dy_mm > 0.1 { opts.stock_dy_mm } else { est_dy }
     let dz = if opts.stock_dz_mm > 0.1 { opts.stock_dz_mm } else { est_dz }
-    extract_compound_fragment_from_tris(tris.view_of(), dx, dy, dz, cfg, opts)
+    extract_compound_fragment_from_tris(tris.view_of(), dx, dy, dz, eff_cfg, opts)
 }
