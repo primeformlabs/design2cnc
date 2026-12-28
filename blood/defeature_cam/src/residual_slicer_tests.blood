@@ -492,3 +492,73 @@ test "residual_slicer strips needle-thin concave spikes on CCW islands" {
     let out_w = d2cnc_defeature_cam.residual_slicer.rs_strip_concave_spikes_ccw(wide.view_of())
     assert(out_w.len() == 7u64)
 }
+
+test "residual_slicer coalesces identical vertical holes but splits tapered/filleted holes" {
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let s1 = d2cnc_defeature_cam.residual_slicer.SlabPlan {
+        w_top: 0.0,
+        w_bot: -5.0,
+        depth: 5.0,
+        outer_islands: [],
+        free_holes: [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: [
+                d2cnc_brep_core.geom.Pt2.new(-5.0, -5.0),
+                d2cnc_brep_core.geom.Pt2.new(5.0, -5.0),
+                d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+                d2cnc_brep_core.geom.Pt2.new(-5.0, 5.0),
+            ],
+            holes: [],
+        }],
+    }
+    // Identical lower hole -> MUST coalesce into 1 pocket [0..-10].
+    let s2_same = d2cnc_defeature_cam.residual_slicer.SlabPlan {
+        w_top: -5.0,
+        w_bot: -10.0,
+        depth: 5.0,
+        outer_islands: [],
+        free_holes: [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: [
+                d2cnc_brep_core.geom.Pt2.new(-5.0, -5.0),
+                d2cnc_brep_core.geom.Pt2.new(5.0, -5.0),
+                d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+                d2cnc_brep_core.geom.Pt2.new(-5.0, 5.0),
+            ],
+            holes: [],
+        }],
+    }
+    let c_same = d2cnc_defeature_cam.residual_slicer.coalesce_axis_slab_holes([s1, s2_same], cfg, false)
+    assert(c_same.len() == 1u64 && (c_same[0].w_bot - (-10.0)).abs() < 1e-6)
+    // Lower hole narrower by 0.08mm/side (within old 0.20mm / 10% bug!) -> MUST stay 2 pockets!
+    let s1b = d2cnc_defeature_cam.residual_slicer.SlabPlan {
+        w_top: 0.0,
+        w_bot: -5.0,
+        depth: 5.0,
+        outer_islands: [],
+        free_holes: [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: [
+                d2cnc_brep_core.geom.Pt2.new(-5.0, -5.0),
+                d2cnc_brep_core.geom.Pt2.new(5.0, -5.0),
+                d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+                d2cnc_brep_core.geom.Pt2.new(-5.0, 5.0),
+            ],
+            holes: [],
+        }],
+    }
+    let s2_taper = d2cnc_defeature_cam.residual_slicer.SlabPlan {
+        w_top: -5.0,
+        w_bot: -10.0,
+        depth: 5.0,
+        outer_islands: [],
+        free_holes: [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: [
+                d2cnc_brep_core.geom.Pt2.new(-4.92, -4.92),
+                d2cnc_brep_core.geom.Pt2.new(4.92, -4.92),
+                d2cnc_brep_core.geom.Pt2.new(4.92, 4.92),
+                d2cnc_brep_core.geom.Pt2.new(-4.92, 4.92),
+            ],
+            holes: [],
+        }],
+    }
+    let c_taper = d2cnc_defeature_cam.residual_slicer.coalesce_axis_slab_holes([s1b, s2_taper], cfg, false)
+    assert(c_taper.len() == 2u64)
+}
