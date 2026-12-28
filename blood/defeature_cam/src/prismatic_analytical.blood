@@ -1475,6 +1475,34 @@ priv fn pa_stage_outer_tiers(
             // outward onto the exact band-max cone radius `r_band` (0-gouge, eliminates coarse
             // conical tessellation chord gouges like `14mm` chords cutting into 45° bevels!).
             u_all = pa_project_band_to_convex_cones(snap, stock_to_op1, cfg, u_all, zb, zt)
+            // Snap outer-tier polygon vertices within 0.025mm inside the exact part bounding
+            // walls (±part_dx/2, ±part_dy/2) strictly outward to eliminate sub-0.03mm mesh-chord
+            // gouges on outer vertical planes/tangents (e.g., 0.0202mm on R=56.5mm tangent walls).
+            let hx_wall = part_dx * 0.5
+            let hy_wall = part_dy * 0.5
+            for pi_w in 0..u_all.len() {
+                for qi_w in 0..u_all[pi_w].len() {
+                    let wx = u_all[pi_w][qi_w].x
+                    let wy = u_all[pi_w][qi_w].y
+                    let nwx = if wx > hx_wall - 0.025 && wx < hx_wall {
+                        hx_wall
+                    } else if wx < -hx_wall + 0.025 && wx > -hx_wall {
+                        -hx_wall
+                    } else {
+                        wx
+                    }
+                    let nwy = if wy > hy_wall - 0.025 && wy < hy_wall {
+                        hy_wall
+                    } else if wy < -hy_wall + 0.025 && wy > -hy_wall {
+                        -hy_wall
+                    } else {
+                        wy
+                    }
+                    if nwx != wx || nwy != wy {
+                        u_all[pi_w][qi_w] = d2cnc_brep_core.geom.Pt2.new(nwx, nwy)
+                    }
+                }
+            }
             // Merge with previous band if silhouette matches identically!
             let merged_prev = false
             if !band_polys.is_empty() && pa_poly_lists_match(band_polys[band_polys.len() - 1].view_of(), u_all.view_of()) {
@@ -3876,12 +3904,26 @@ priv fn pa_stage_emit_dsl(
         for cs in csinks {
             if cs.axis_idx != ax_i { continue }
             op_count += 1
+            // Account for `chamfer_pa` tip_rad (0.05mm) when a flat pocket floor lies right at
+            // `cs.z_face - cs.size` under the countersink so the tip never gouges the floor.
+            let cs_sz_eff = cs.size
+            for pk_f in pockets {
+                if pk_f.axis_idx == ax_i && (pk_f.z_bot - (cs.z_face - cs.size)).abs() <= 0.05 {
+                    let r_chk = cs.r_inner + cs.size
+                    if cs.cut_u + r_chk >= pk_f.outer.min_x - 0.5 && cs.cut_u - r_chk <= pk_f.outer.max_x + 0.5
+                        && cs.cut_v + r_chk >= pk_f.outer.min_y - 0.5 && cs.cut_v - r_chk <= pk_f.outer.max_y + 0.5
+                    {
+                        cs_sz_eff = (cs.size - 0.05).max(0.05)
+                        break
+                    }
+                }
+            }
             out.push("      edge_break {\n")
             out.push("        tool:    chamfer_pa\n")
             out.push("        contour: ${cs.cname}\n")
             out.push("        side:    inside\n")
             out.push("        z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
-            out.push("        size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
+            out.push("        size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs_sz_eff)}mm\n")
             out.push("        angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
             out.push("        speed:   8000 rpm\n")
             out.push("        feed:    1000 mm/min\n")
