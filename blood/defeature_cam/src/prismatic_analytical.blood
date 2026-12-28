@@ -1062,12 +1062,83 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    // Execute the 7 typed analytical CAM synthesis stages (Phase B2, #1957).
+    let (outer_tiers, outer_ok) = pa_stage_outer_tiers(
+        snap, stock_to_op1, cfg, op1_tris.view_of(),
+        part_dx, part_dy, part_dz, stock_dx, stock_dy, op1_z_top, op1_z_bot, mz_s,
+        top_plane_faces.view_of(), bot_plane_faces.view_of(),
+        best_top_face, best_bot_face,
+        mut covered, mut tools,
+    )
+    if !outer_ok {
+        return AnalyticalPrismaticResult { total_faces: nf, diagnostics: "face lookup failed" }
+    }
+    let holes = pa_stage_cyl_holes(
+        snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(),
+        part_dx, part_dy, op1_z_top, op1_z_bot,
+        mut covered, mut tools,
+    )
+    let csinks = pa_stage_cone_csinks(
+        snap, stock_to_op1, cfg, axes.view_of(), holes.view_of(), mut covered,
+    )
+    let pockets = pa_stage_planar_pockets(
+        snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(),
+        part_dx, part_dy, op1_z_top, op1_z_bot, outer_tiers.view_of(), holes.view_of(),
+        mut covered, mut tools,
+    )
+    pa_stage_thru_and_open_pockets(
+        snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(),
+        part_dx, part_dy, op1_z_top, op1_z_bot,
+        top_plane_faces.view_of(), bot_plane_faces.view_of(),
+        outer_tiers.view_of(), mut holes, mut pockets, mut tools,
+    )
+    let (obl_pockets, obl_axes) = pa_stage_oblique_bevels(
+        snap, stock_to_op1, cfg, op1_tris.view_of(),
+        part_dx, part_dy, stock_dz, op1_z_top, op1_z_bot,
+        mut covered, mut tools,
+    )
+    pa_stage_emit_dsl(
+        snap, frame, stock_to_op1, cfg, axes.view_of(),
+        part_dx, part_dy, part_dz, stock_dx, stock_dy, stock_dz,
+        mid_x, mid_y, mnz, mxz, mz_s, op1_z_top, op1_z_bot,
+        top_plane_faces.view_of(), bot_plane_faces.view_of(),
+        outer_tiers.view_of(), holes.view_of(), csinks.view_of(),
+        pockets.view_of(), obl_pockets.view_of(), obl_axes.view_of(),
+        tools.view_of(), covered,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Phase B2 Typed Synthesis Stages (extracted verbatim from orchestrator)
+// ---------------------------------------------------------------------------
+
+priv fn pa_stage_outer_tiers(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
+    part_dz: f64,
+    stock_dx: f64,
+    stock_dy: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    mz_s: f64,
+    top_plane_faces: [u32],
+    bot_plane_faces: [u32],
+    best_top_face: i64,
+    best_bot_face: i64,
+    mut covered: Vec<bool>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) -> (Vec<OuterTierOp>, bool) {
+    let nf = snap.faces.len()
     // 3. Extract Outer Perimeter Tier(s) (`profile_outside`).
     let outer_tiers: Vec<OuterTierOp> = []
     let primary_outer_fi: i64 = if best_top_face >= 0 { best_top_face } else { best_bot_face }
     if primary_outer_fi >= 0 {
         let .Some(fr) = snap.get_face(primary_outer_fi.to_u64()) else {
-            return AnalyticalPrismaticResult { total_faces: nf, diagnostics: "face lookup failed" }
+            return ([], false)
         }
         let ol = fr.outer_loop.to_u64()
         let uz = d2cnc_brep_core.geom.Vec3.unit_x()
@@ -1243,9 +1314,9 @@ pub fn synthesize_analytical_prismatic(
             let h = zt - zb
             if h < 0.05 { continue }
             let eps = (h * 0.05).min(0.05).max(0.005)
-            let p_hi = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), zt - eps)
-            let p_mid = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), 0.5 * (zt + zb))
-            let p_lo = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), zb + eps)
+            let p_hi = pa_slice_tris_outer_polys_at_z(op1_tris, zt - eps)
+            let p_mid = pa_slice_tris_outer_polys_at_z(op1_tris, 0.5 * (zt + zb))
+            let p_lo = pa_slice_tris_outer_polys_at_z(op1_tris, zb + eps)
             let p_hi_chk = p_hi.clone()
             let p_mid_chk = p_mid.clone()
             let p_lo_chk = p_lo.clone()
@@ -1658,6 +1729,23 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    (outer_tiers, true)
+}
+
+priv fn pa_stage_cyl_holes(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    axes: [CardAxis],
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    mut covered: Vec<bool>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) -> Vec<CylHoleFeat> {
+    let nf = snap.faces.len()
     // 4. Extract & merge coaxial concave `Cylinder` bores/holes across all 6 cardinal axes.
     let holes: Vec<CylHoleFeat> = []
     for fi in 0..nf {
@@ -1821,8 +1909,8 @@ pub fn synthesize_analytical_prismatic(
             cx_s.x + ax_d.x * s1, cx_s.y + ax_d.y * s1, cx_s.z + ax_d.z * s1,
         )
         // Determine matching positive/negative cardinal axes for `ax_d`
-        let .Some(pos_ax_i) = pa_match_axis(ax_d, axes.view_of(), cfg.axis_cos_tol) else { continue }
-        let .Some(neg_ax_i) = pa_match_axis((ax_d).neg(), axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let .Some(pos_ax_i) = pa_match_axis(ax_d, axes, cfg.axis_cos_tol) else { continue }
+        let .Some(neg_ax_i) = pa_match_axis((ax_d).neg(), axes, cfg.axis_cos_tol) else { continue }
         let pos_ax = axes[pos_ax_i.to_u64()]
         let neg_ax = axes[neg_ax_i.to_u64()]
 
@@ -1901,7 +1989,7 @@ pub fn synthesize_analytical_prismatic(
             let uc_c = p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z
             let vc_c = p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z
             let blk_c = z_top_c + 0.25 < w_ext_c
-                && d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris.view_of(), ca.u, ca.v, ca.w, uc_c, vc_c, rad, z_top_c, w_ext_c, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol })
+                && d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca.u, ca.v, ca.w, uc_c, vc_c, rad, z_top_c, w_ext_c, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol })
             if blk_c {
                 let alt_i = if chosen_i == pos_ax_i { neg_ax_i } else { pos_ax_i }
                 let ca_a = axes[alt_i.to_u64()]
@@ -1915,7 +2003,7 @@ pub fn synthesize_analytical_prismatic(
                 let uc_a = p_lo.x * ca_a.u.x + p_lo.y * ca_a.u.y + p_lo.z * ca_a.u.z
                 let vc_a = p_lo.x * ca_a.v.x + p_lo.y * ca_a.v.y + p_lo.z * ca_a.v.z
                 let blk_a = za_top + 0.25 < w_ext_a
-                    && d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris.view_of(), ca_a.u, ca_a.v, ca_a.w, uc_a, vc_a, rad, za_top, w_ext_a, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol })
+                    && d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca_a.u, ca_a.v, ca_a.w, uc_a, vc_a, rad, za_top, w_ext_a, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_app_tol })
                 if !blk_a {
                     chosen_i = alt_i
                     ca = ca_a
@@ -1941,7 +2029,7 @@ pub fn synthesize_analytical_prismatic(
         let w_orig_lo = z_bot_c
         let w_orig_hi = z_top_c
         let r_tol = (rad * 0.05).max(0.25).min(1.5)
-        if d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris.view_of(), ca.u, ca.v, ca.w, p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z, p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z, rad, w_orig_lo, w_orig_hi, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_tol }) {
+        if d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca.u, ca.v, ca.w, p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z, p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z, rad, w_orig_lo, w_orig_hi, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_tol }) {
             continue
         }
 
@@ -2002,6 +2090,18 @@ pub fn synthesize_analytical_prismatic(
         for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
     }
 
+    holes
+}
+
+priv fn pa_stage_cone_csinks(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    axes: [CardAxis],
+    holes: [CylHoleFeat],
+    mut covered: Vec<bool>,
+) -> Vec<ConeChamferFeat> {
+    let nf = snap.faces.len()
     // 4b. Extract coaxial concave `Cone` countersinks / hole chamfers across all 6 cardinal axes.
     let csinks: Vec<ConeChamferFeat> = []
     for fi in 0..nf {
@@ -2048,7 +2148,7 @@ pub fn synthesize_analytical_prismatic(
         if r_min < 0.1 || sz < 0.05 || sz > 20.0 { continue }
         // Approach axis points from `s_at_rmin` toward wider mouth `s_at_rmax`!
         let mouth_dir = if s_at_rmax >= s_at_rmin { canon_ax } else { (canon_ax).neg() }
-        let .Some(ax_i) = pa_match_axis(mouth_dir, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let .Some(ax_i) = pa_match_axis(mouth_dir, axes, cfg.axis_cos_tol) else { continue }
         let ca = axes[ax_i.to_u64()]
         let p_mouth = d2cnc_brep_core.geom.Pt3.new(
             orig_op1.x + canon_ax.x * s_at_rmax,
@@ -2072,6 +2172,27 @@ pub fn synthesize_analytical_prismatic(
         covered[fi] = true
     }
 
+    csinks
+}
+
+priv fn pa_stage_planar_pockets(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    axes: [CardAxis],
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    outer_tiers: [OuterTierOp],
+    holes: [CylHoleFeat],
+    mut covered: Vec<bool>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) -> Vec<PlanarPocketOp> {
+    let nf = snap.faces.len()
+    let stock_half_x = part_dx * 0.5
+    let stock_half_y = part_dy * 0.5
     // 5. Extract remaining concave planar pockets & stepped shelves across all 6 cardinal axes.
     let pockets: Vec<PlanarPocketOp> = []
     for fi in 0..nf {
@@ -2083,7 +2204,7 @@ pub fn synthesize_analytical_prismatic(
 
         let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
         if !fr.forward { n = (n).neg() }
-        let .Some(ax_i) = pa_match_axis(n, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let .Some(ax_i) = pa_match_axis(n, axes, cfg.axis_cos_tol) else { continue }
         let ca = axes[ax_i.to_u64()]
         if !cfg.enable_side_axes && !ca.is_op1_z && !ca.is_op2_z { continue }
 
@@ -2179,7 +2300,7 @@ pub fn synthesize_analytical_prismatic(
         if pa_has_material_above_loop(snap, stock_to_op1, ol_lp, isls.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.05) {
             continue
         }
-        if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), ol_lp, isls.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+        if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, ol_lp, isls.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
             continue
         }
 
@@ -2210,7 +2331,7 @@ pub fn synthesize_analytical_prismatic(
                 // a planar floor face have 100% open air across `[z_bot_p+0.05, z_ext+0.05]`,
                 // whereas real solid boss islands (even short 1mm raised tabs whose top cap sits
                 // at `z_ext`) contain solid mesh triangles in `[z_bot_p+0.05, z_ext+0.05]`!
-                if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), ilp, [], ca.u, ca.v, ca.w, z_bot_p + 0.05, z_ext + 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 }) {
+                if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, ilp, [], ca.u, ca.v, ca.w, z_bot_p + 0.05, z_ext + 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 }) {
                     is_hole_loop = true
                 }
             }
@@ -2258,7 +2379,7 @@ pub fn synthesize_analytical_prismatic(
         // pocket (e.g. open-ended side U-channel) outward by `tool_r + 0.25mm` so no rounded
         // cutter radius or lip seam forms at the open mouth (strictly guarded by `cam_common.tris_block_prism`).
         let pkt_outer = if isls.is_empty() && !ol_lp.is_full_circle && !op1_tris.is_empty() {
-            d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris.view_of(), ca.u, ca.v, ca.w, z_bot_p, z_ext, ol_lp, td * 0.5 + 0.25, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+            d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, ca.u, ca.v, ca.w, z_bot_p, z_ext, ol_lp, td * 0.5 + 0.25, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
         } else {
             ol_lp
         }
@@ -2277,6 +2398,29 @@ pub fn synthesize_analytical_prismatic(
         })
     }
 
+    pockets
+}
+
+priv fn pa_stage_thru_and_open_pockets(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    axes: [CardAxis],
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    top_plane_faces: [u32],
+    bot_plane_faces: [u32],
+    outer_tiers: [OuterTierOp],
+    mut holes: Vec<CylHoleFeat>,
+    mut pockets: Vec<PlanarPocketOp>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) {
+    let nf = snap.faces.len()
+    let stock_half_x = part_dx * 0.5
+    let stock_half_y = part_dy * 0.5
     // 5b. Extract exact analytical THROUGH-CUTOUT loops (stadium slots, polygons, keyways,
     //     non-circular cutouts) from inner loops of top/bottom datum planes!
     //     A through-cutout has NO horizontal floor face, so Step 5 alone misses it;
@@ -2343,7 +2487,7 @@ pub fn synthesize_analytical_prismatic(
             if pa_has_material_above_loop(snap, stock_to_op1, tlp, [], uz_t, vz_t, wz_t, op1_z_bot, op1_z_top, 0.05) {
                 continue
             }
-            if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), tlp, [], uz_t, vz_t, wz_t, op1_z_bot, op1_z_top, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+            if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, tlp, [], uz_t, vz_t, wz_t, op1_z_bot, op1_z_top, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
                 continue
             }
             let span_min = (tlp.max_x - tlp.min_x).min(tlp.max_y - tlp.min_y)
@@ -2387,7 +2531,7 @@ pub fn synthesize_analytical_prismatic(
         let .Plane { frame: pf_s } = snap.surfaces[sid_s] else { continue }
         let n_s = pa_world_to_frame_vec(stock_to_op1, pf_s.z_dir)
         if !fr_s.forward { n_s = (n_s).neg() }
-        let .Some(ax_i_s) = pa_match_axis(n_s, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let .Some(ax_i_s) = pa_match_axis(n_s, axes, cfg.axis_cos_tol) else { continue }
         let ca_s = axes[ax_i_s.to_u64()]
         if !cfg.enable_side_axes && !ca_s.is_op1_z && !ca_s.is_op2_z { continue }
         let ol_s = fr_s.outer_loop.to_u64()
@@ -2438,7 +2582,7 @@ pub fn synthesize_analytical_prismatic(
             // Verify clear-sky entry strictly above `w_face` through `w_ext_s + 0.05` (Law-2 safe!
             // Using `+0.05` catches top-cap triangles of short raised bosses sitting flush at `w_ext_s`!).
             if w_ext_s > w_face + 0.08
-                && d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), slp, [], ca_s.u, ca_s.v, ca_s.w, w_face + 0.05, w_ext_s + 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 })
+                && d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, slp, [], ca_s.u, ca_s.v, ca_s.w, w_face + 0.05, w_ext_s + 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 })
             {
                 continue
             }
@@ -2455,7 +2599,7 @@ pub fn synthesize_analytical_prismatic(
                 let w_j = po_j.x * ca_s.w.x + po_j.y * ca_s.w.y + po_j.z * ca_s.w.z
                 if w_j >= w_face - 0.15 || w_j < w_opp_s - 0.05 { continue }
                 if w_j < w_bot_s
-                    && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), slp, [], ca_s.u, ca_s.v, ca_s.w, w_j + 0.05, w_face - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 })
+                    && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, slp, [], ca_s.u, ca_s.v, ca_s.w, w_j + 0.05, w_face - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 })
                 {
                     w_bot_s = w_j
                 }
@@ -2678,6 +2822,24 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+}
+
+priv fn pa_stage_oblique_bevels(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
+    stock_dz: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    mut covered: Vec<bool>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) -> (Vec<PlanarPocketOp>, Vec<CardAxis>) {
+    let nf = snap.faces.len()
+    let stock_half_x = part_dx * 0.5
+    let stock_half_y = part_dy * 0.5
     // 5d. Automatic open-side tilted `3+2` `work_plane` routing for undercut cavities (`#1815`):
     //     Clusters connected uncovered planar faces whose outward normals sum to a non-zero
     //     open-mouth vector `w_open` (opposing side walls cancel cleanly!), verifies full
@@ -2798,11 +2960,11 @@ pub fn synthesize_analytical_prismatic(
                                             }
                                         }
                                     }
-                                    if w_ext_s > w_f + 0.08 && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), s_lp, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                                    if w_ext_s > w_f + 0.08 && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
                                         let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
                                         let td_s = pa_pick_tool((span_s * 0.80).min(6.0).max(0.5), 6.0).dia_mm
                                         // Law 1 open-air lip clearing (`#1910`/`#1944`): unified 4-edge open-air pad.
-                                        s_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris.view_of(), u_s, v_s, n_s, w_f, w_ext_s, s_lp, td_s * 0.5 + 0.25, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+                                        s_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, u_s, v_s, n_s, w_f, w_ext_s, s_lp, td_s * 0.5 + 0.25, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
                                         let depth_s = (w_ext_s - w_f).max(0.5)
                                         let tn_s = pa_register_tool(mut tools, td_s, depth_s)
                                         let o_idx_s = obl_pockets.len() + 1
@@ -2881,7 +3043,7 @@ pub fn synthesize_analytical_prismatic(
                     d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0, y0: v1, x1: u0, y1: v0, is_arc: false },
                 ]
                 let r_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: rect_segs })
-                if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), r_lp, [], u_op, v_op, w_op, w0 + 0.08, w_ext - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, r_lp, [], u_op, v_op, w_op, w0 + 0.08, w_ext - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
                     continue
                 }
                 let depth_o = (w_ext - w0).max(0.5)
@@ -2949,7 +3111,7 @@ pub fn synthesize_analytical_prismatic(
                                 d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1_m, y0: v1_m, x1: u0_m, y1: v1_m, is_arc: false },
                                 d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0_m, y0: v1_m, x1: u0_m, y1: v0_m, is_arc: false },
                             ]})
-                            if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris.view_of(), uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                            if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
                                 continue
                             }
                             let span_m = (u1_m - u0_m).min(v1_m - v0_m)
@@ -2958,7 +3120,7 @@ pub fn synthesize_analytical_prismatic(
                             // Re-pad open-air edges for the delta to the larger merged tool radius (unified helper).
                             let prev_td = obl_pockets[ai].tool_dia.max(obl_pockets[bi].tool_dia)
                             let pad_delta = ((td_m - prev_td) * 0.5).max(0.0)
-                            uni_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris.view_of(), ax_a.u, ax_a.v, ax_a.w, w_f_m, w_ext_m, uni_lp, pad_delta, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+                            uni_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, ax_a.u, ax_a.v, ax_a.w, w_f_m, w_ext_m, uni_lp, pad_delta, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
                             obl_pockets[ai].outer = uni_lp
                             obl_pockets[ai].z_bot = w_f_m
                             obl_pockets[ai].z_top = w_ext_m
@@ -2987,6 +3149,40 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    (obl_pockets, obl_axes)
+}
+
+priv fn pa_stage_emit_dsl(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    axes: [CardAxis],
+    part_dx: f64,
+    part_dy: f64,
+    part_dz: f64,
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    mid_x: f64,
+    mid_y: f64,
+    mnz: f64,
+    mxz: f64,
+    mz_s: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    top_plane_faces: [u32],
+    bot_plane_faces: [u32],
+    outer_tiers: [OuterTierOp],
+    holes: [CylHoleFeat],
+    csinks: [ConeChamferFeat],
+    pockets: [PlanarPocketOp],
+    obl_pockets: [PlanarPocketOp],
+    obl_axes: [CardAxis],
+    tools: [d2cnc_defeature_cam.cam_common.RigidToolSpec],
+    covered: Vec<bool>,
+) -> AnalyticalPrismaticResult {
+    let nf = snap.faces.len()
     // 6. Compute coverage count & exact `stock_frame_to_cnc` (16-element row-major 4x4).
     let cov_cnt = 0u64
     for c in covered {
@@ -3421,7 +3617,7 @@ pub fn synthesize_analytical_prismatic(
         is_pure_prismatic: cov_cnt == nf,
         covered_faces: cov_cnt,
         total_faces: nf,
-        covered_mask: covered,
+        covered_mask: covered.clone(),
         op_count,
         outer_tier_count: outer_tiers.len(),
         hole_op_count: hole_ops,
