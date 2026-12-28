@@ -1103,7 +1103,7 @@ pub fn synthesize_analytical_prismatic(
         any_nz
     })
     if has_op2_pre {
-        pa_stage_split_thru_pockets(op1_z_top, op1_z_bot, mut pockets, mut tools)
+        pa_stage_split_thru_pockets(op1_z_top, op1_z_bot, outer_tiers.view_of(), mut pockets, mut tools)
     }
     let (obl_pockets, obl_axes) = pa_stage_oblique_bevels(
         snap, stock_to_op1, cfg, op1_tris.view_of(),
@@ -4766,12 +4766,49 @@ priv fn pa_pick_min_rigid_dia(min_dia_mm: f64, max_dia_mm: f64) -> f64 {
 }
 
 /// Textbook 2-setup machining: when an Op 2 flip (`flip_front_to_back`) already exists,
-/// split deep sharp-corner `+Z` through-pockets (`depth >= 12mm`) into two opposing
-/// half-depth passes (`+0.20mm` overlap each -> `0.40mm` center overlap) so a strictly
-/// rigid smaller standard endmill (`cut L/D <= 6.0`) clears sharp internal corners cleanly.
+/// split deep sharp-corner `+Z` through-pockets (`web_h >= 8mm`, full `depth >= 12mm`) into
+/// two opposing half-web passes (`+0.20mm` overlap each -> `0.40mm` center overlap) using
+/// sequential stock-state clearing from already-staged outer tiers so a strictly rigid
+/// smaller standard endmill (`cut L/D <= 6.0`) clears sharp internal corners cleanly.
+priv fn pa_loop_outside_outer_tier(
+    lp: d2cnc_defeature_cam.cam_common.Loop2Cam,
+    tier: OuterTierOp,
+    margin: f64,
+) -> bool {
+    let tlps: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = []
+    if !tier.poly_pts.is_empty() {
+        tlps.push(pa_poly_to_loop2d(tier.poly_pts.view_of()))
+        for ei in 0..tier.extra_islands.len() {
+            tlps.push(pa_poly_to_loop2d(tier.extra_islands[ei].view_of()))
+        }
+    } else if !tier.loop2d.segs.is_empty() || tier.loop2d.is_full_circle {
+        tlps.push(tier.loop2d.clone())
+    } else {
+        return false
+    }
+    for s in lp.segs {
+        let pts_chk = if s.is_arc {
+            [(s.x0, s.y0), (s.x1, s.y1)]
+        } else {
+            [(s.x0, s.y0), (0.5 * (s.x0 + s.x1), 0.5 * (s.y0 + s.y1))]
+        }
+        for (px, py) in pts_chk {
+            for tlp in tlps {
+                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(tlp, px, py)
+                    || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(tlp, px, py) < margin
+                {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
 priv fn pa_stage_split_thru_pockets(
     op1_z_top: f64,
     op1_z_bot: f64,
+    outer_tiers: [OuterTierOp],
     mut pockets: Vec<PlanarPocketOp>,
     mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
 ) {
@@ -4786,7 +4823,35 @@ priv fn pa_stage_split_thru_pockets(
         if depth_full < 12.0 { continue }
         if pa_count_sharp_concave_corners(pockets[pi].outer) == 0u64 { continue }
         if (pockets[pi].outer.signed_area).abs() > 600.0 { continue }
-        let depth_half = 0.5 * depth_full + 0.2
+        // Advance `z_top_eff` downward across contiguous Op 1 outer tiers that already
+        // cleared this pocket's XY footprint to open air (sequential stock-state clearing).
+        let z_top_eff = zt
+        for ti in 0..outer_tiers.len() {
+            if outer_tiers[ti].z_top >= z_top_eff - 0.05 && outer_tiers[ti].z_bot < z_top_eff - 0.05 {
+                if pa_loop_outside_outer_tier(pockets[pi].outer, outer_tiers[ti], 0.25) {
+                    z_top_eff = outer_tiers[ti].z_bot
+                } else {
+                    break
+                }
+            }
+        }
+        // Symmetrically advance `z_bot_eff` upward across contiguous bottom outer tiers
+        // (in Op 1 coordinates) that exclude this pocket's XY footprint.
+        let z_bot_eff = zb
+        let nt = outer_tiers.len()
+        for rev_i in 0..nt {
+            let ti = nt - 1u64 - rev_i
+            if outer_tiers[ti].z_bot <= z_bot_eff + 0.05 && outer_tiers[ti].z_top > z_bot_eff + 0.05 {
+                if pa_loop_outside_outer_tier(pockets[pi].outer, outer_tiers[ti], 0.25) {
+                    z_bot_eff = outer_tiers[ti].z_top
+                } else {
+                    break
+                }
+            }
+        }
+        let web_h = z_top_eff - z_bot_eff
+        if web_h < 1.0 { continue }
+        let depth_half = 0.5 * web_h + 0.2
         let span_min = (pockets[pi].outer.max_x - pockets[pi].outer.min_x)
             .min(pockets[pi].outer.max_y - pockets[pi].outer.min_y)
         let min_r = span_min * 0.45
@@ -4795,7 +4860,8 @@ priv fn pa_stage_split_thru_pockets(
                 min_r = s.rad
             }
         }
-        let d_min_rigid = (depth_half / 6.0).max(1.5)
+        let floor_d = if web_h < depth_full - 0.5 { 1.0 } else { 1.5 }
+        let d_min_rigid = (depth_half / 6.0).max(floor_d)
         let old_td = pockets[pi].tool_dia
         let td_new = pa_pick_min_rigid_dia(d_min_rigid, (min_r * 2.0).min(old_td))
         if td_new <= 0.0 || td_new >= old_td - 0.05 { continue }
@@ -4803,7 +4869,8 @@ priv fn pa_stage_split_thru_pockets(
         let o2_lp = pa_flip_loop_y_ccw(pockets[pi].outer)
         let cname_o2 = "${pockets[pi].cname}_o2"
         let ff = pockets[pi].floor_face
-        pockets[pi].z_bot = zt - depth_half
+        pockets[pi].z_top = z_top_eff
+        pockets[pi].z_bot = z_top_eff - depth_half
         pockets[pi].tool_dia = td_new
         pockets[pi].tool_name = tn_new.clone()
         pockets.push(PlanarPocketOp {
@@ -4811,8 +4878,8 @@ priv fn pa_stage_split_thru_pockets(
             axis_idx: 1u8,
             outer: o2_lp,
             islands: [],
-            z_top: -zb,
-            z_bot: -(zb + depth_half),
+            z_top: -z_bot_eff,
+            z_bot: -(z_bot_eff + depth_half),
             tool_dia: td_new,
             tool_name: tn_new,
             cname: cname_o2,
