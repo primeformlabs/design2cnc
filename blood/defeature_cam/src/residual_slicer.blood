@@ -1902,6 +1902,12 @@ pub fn compute_upper_envelope_shadow_band(
     cfg: ResidualSlicerConfig,
 ) -> (Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>, Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>) {
     let w_slice = w_bot + cfg.slice_offset_mm
+    let is_shallow = (w_prev_hi - w_bot) <= 0.35
+    let eff_min_hole_area = if is_shallow {
+        std.f64.min(cfg.min_hole_area_mm2, 0.12)
+    } else {
+        cfg.min_hole_area_mm2
+    }
     let base_regs = slice_tris_at_w(tris, w_slice)
     let outer_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(prev_k_outer)
     let raw_holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
@@ -1916,7 +1922,7 @@ pub fn compute_upper_envelope_shadow_band(
         for hi in 0..base_regs[i].holes.len() {
             let hp = base_regs[i].holes[hi].view_of()
             let ha = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hp).abs()
-            if ha >= cfg.min_hole_area_mm2 {
+            if ha >= eff_min_hole_area {
                 raw_holes.push(rs_ensure_winding(hp, true))
             }
         }
@@ -2085,7 +2091,10 @@ pub fn compute_upper_envelope_shadow_band(
         } else if oh_span <= 80.0 {
             320i64
         } else {
-            180i64
+            // Large-part overhang raster resolution: keep `~0.25mm` cells on `80-240mm` parts
+            // (`gmn50_impeller`, `simjeb_0`) and `~0.8mm` on `500-900mm` parts (`nist_ctc_02/04`),
+            // slashing `1.0-2.0mm` staircase bloat by `2.2-4.1×`!
+            rs_clamp((oh_span / 0.25).ceil(), 320.0, 960.0).to_i64()
         }
         let oh_min_c: f64 = if oh_span >= 15.0 && oh_span <= 80.0 { 0.04 } else { 0.12 }
         let cover = rs_conservative_cell_cover_min(overhang_outer.view_of(), oh_cells, oh_min_c)
@@ -2153,7 +2162,7 @@ pub fn compute_upper_envelope_shadow_band(
         if hole_roof_blocked[hi] { continue }
         if hole_shadows[hi].is_empty() {
             let simp = rs_simplify_closed_collinear(raw_holes[hi].view_of(), 0.008, 0.010)
-            if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= cfg.min_hole_area_mm2 {
+            if simp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs() >= eff_min_hole_area {
                 free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                     outer: rs_ensure_winding(simp.view_of(), true),
                     holes: [],
@@ -2184,7 +2193,7 @@ pub fn compute_upper_envelope_shadow_band(
                     .Ok(diffs) => {
                         let next_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
                         for dr in diffs {
-                            if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= cfg.min_hole_area_mm2 {
+                            if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= eff_min_hole_area {
                                 next_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                                     outer: rs_ensure_winding(dr.outer.view_of(), true),
                                     holes: rs_clone_holes(dr.holes.view_of()),
@@ -2208,7 +2217,7 @@ pub fn compute_upper_envelope_shadow_band(
                             .Ok(diffs) => {
                                 let next_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
                                 for dr in diffs {
-                                    if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= cfg.min_hole_area_mm2 {
+                                    if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= eff_min_hole_area {
                                         next_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                                             outer: rs_ensure_winding(dr.outer.view_of(), true),
                                             holes: rs_clone_holes(dr.holes.view_of()),
@@ -2229,7 +2238,7 @@ pub fn compute_upper_envelope_shadow_band(
                 for cr in cur_regs {
                     let simp = rs_simplify_closed_collinear(cr.outer.view_of(), 0.008, 0.010)
                     let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
-                    if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
+                    if simp.len() >= 3 && da >= eff_min_hole_area {
                         free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                             outer: rs_ensure_winding(simp.view_of(), true),
                             holes: rs_clone_holes(cr.holes.view_of()),
@@ -2260,7 +2269,7 @@ pub fn compute_upper_envelope_shadow_band(
                     for dr in diffs {
                         let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.008, 0.010)
                         let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
-                        if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
+                        if simp.len() >= 3 && da >= eff_min_hole_area {
                             free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                                 outer: rs_ensure_winding(simp.view_of(), true),
                                 holes: rs_clone_holes(dr.holes.view_of()),
@@ -2285,7 +2294,7 @@ pub fn compute_upper_envelope_shadow_band(
                 guarded.push(rs_clone_region(free_holes[fi]))
                 continue
             }
-            let ins = rs_inset_ccw_loop(hp, cfg.hole_chord_guard_mm, cfg.min_hole_area_mm2)
+            let ins = rs_inset_ccw_loop(hp, cfg.hole_chord_guard_mm, eff_min_hole_area)
             if ins.len() >= 3 {
                 guarded.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                     outer: ins,
@@ -2317,7 +2326,7 @@ pub fn loop_hydraulic_span(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
 
 /// Picks the largest standard flat end mill diameter fitting strictly inside `max_span`.
 pub fn pick_standard_end_mill_dia(max_span: f64, min_dia: f64) -> f64 {
-    let cands: [f64; 13] = [12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.6, 0.5]
+    let cands: [f64; 15] = [12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.6, 0.5, 0.4, 0.3]
     for d in cands {
         if d <= 0.85 * max_span && d >= min_dia {
             return d
@@ -2684,7 +2693,12 @@ pub fn coalesce_axis_slab_holes(
         for k in 0..lim {
             let hi = order[k]
             let hp = sl.free_holes[hi].outer.view_of()
-            let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
+            let eff_min_dia = if (zt - sl.w_bot) <= 0.35 {
+                std.f64.min(cfg.min_tool_dia_mm, 0.3)
+            } else {
+                cfg.min_tool_dia_mm
+            }
+            let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), eff_min_dia)
             if hd <= 0.0 { continue }
             let ha = areas[hi]
             let hbb = rs_pt2_bbox(hp)
