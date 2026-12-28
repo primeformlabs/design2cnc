@@ -2482,6 +2482,144 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    // 5b2. Complete closed non-circular through-slot / stadium cutout extraction (`#1859`)
+    //      across ALL 6 cardinal planar faces (both primary ±Z and 3+2 side faces PX/NX/PY/NY),
+    //      regardless of `covered_by_outer`! Extracts each stadium (2 semicircular arcs + 2
+    //      tangent straight walls) as ONE clean `pocket`, starts cleanly outside the outer
+    //      wall skin when clear sky exists, breaks cleanly through the far face, and suppresses
+    //      redundant pinched end-cap circles from `holes[]`.
+    for fi_s in 0..nf {
+        let .Some(fr_s) = snap.get_face(fi_s) else { continue }
+        let sid_s = fr_s.surf_id.to_u64()
+        if sid_s >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf_s } = snap.surfaces[sid_s] else { continue }
+        let n_s = pa_world_to_frame_vec(stock_to_op1, pf_s.z_dir)
+        if !fr_s.forward { n_s = pa_v_neg(n_s) }
+        let .Some(ax_i_s) = pa_match_axis(n_s, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let ca_s = axes[ax_i_s.to_u64()]
+        if !cfg.enable_side_axes && !ca_s.is_op1_z && !ca_s.is_op2_z { continue }
+        let ol_s = fr_s.outer_loop.to_u64()
+        let ls_s = fr_s.loop_start.to_u64()
+        let lc_s = fr_s.loop_count.to_u64()
+        if lc_s <= 1 { continue }
+        let po_s = pa_world_to_frame_pt(stock_to_op1, pf_s.origin)
+        let w_face = po_s.x * ca_s.w.x + po_s.y * ca_s.w.y + po_s.z * ca_s.w.z
+        let w_ext_s = if pa_abs(ca_s.w.z) > 0.9 {
+            if ca_s.w.z > 0.0 { op1_z_top } else { -op1_z_bot }
+        } else if pa_abs(ca_s.w.x) > 0.9 {
+            stock_half_x
+        } else {
+            stock_half_y
+        }
+        let w_opp_s = if pa_abs(ca_s.w.z) > 0.9 {
+            if ca_s.w.z > 0.0 { op1_z_bot } else { -op1_z_top }
+        } else if pa_abs(ca_s.w.x) > 0.9 {
+            -stock_half_x
+        } else {
+            -stock_half_y
+        }
+        for li in 0..lc_s {
+            let l_idx = ls_s + li
+            if l_idx == ol_s { continue }
+            let .Some(slp) = pa_extract_loop_2d(snap, stock_to_op1, l_idx, ca_s.u, ca_s.v, ca_s.w) else { continue }
+            if slp.is_full_circle || pa_abs(slp.signed_area) < cfg.min_pocket_area_mm2 { continue }
+            // Must contain at least one circular arc (stadium/slot/rounded cutout; avoids stealing rectangular pockets).
+            let has_arc = false
+            for sg_a in slp.segs {
+                if sg_a.is_arc { has_arc = true; break }
+            }
+            if !has_arc { continue }
+            // Skip duplicate already emitted on this exact axis & bbox.
+            let dup_s = false
+            for ep in pockets {
+                if ep.axis_idx == ax_i_s
+                    && (ep.outer.min_x - slp.min_x).abs() <= 0.08
+                    && (ep.outer.max_x - slp.max_x).abs() <= 0.08
+                    && (ep.outer.min_y - slp.min_y).abs() <= 0.08
+                    && (ep.outer.max_y - slp.max_y).abs() <= 0.08
+                {
+                    dup_s = true
+                    break
+                }
+            }
+            if dup_s { continue }
+            // Verify clear-sky entry strictly above `w_face` through `w_ext_s + 0.05` (Law-2 safe!
+            // Using `+0.05` catches top-cap triangles of short raised bosses sitting flush at `w_ext_s`!).
+            if w_ext_s > w_face + 0.08
+                && pa_tris_block_prism(op1_tris.view_of(), slp, [], ca_s.u, ca_s.v, ca_s.w, w_face + 0.05, w_ext_s + 0.05, 0.02)
+            {
+                continue
+            }
+            // Find exact deepest open-air planar exit depth `w_bot_s < w_face` (matches far wall face!).
+            let w_bot_s = w_face
+            for fj in 0..nf {
+                let .Some(fr_j) = snap.get_face(fj) else { continue }
+                let sid_j = fr_j.surf_id.to_u64()
+                if sid_j >= snap.surfaces.len() { continue }
+                let .Plane { frame: pf_j } = snap.surfaces[sid_j] else { continue }
+                let n_j = pa_world_to_frame_vec(stock_to_op1, pf_j.z_dir)
+                if pa_abs(pa_v_dot(n_j, ca_s.w)) < cfg.axis_cos_tol { continue }
+                let po_j = pa_world_to_frame_pt(stock_to_op1, pf_j.origin)
+                let w_j = po_j.x * ca_s.w.x + po_j.y * ca_s.w.y + po_j.z * ca_s.w.z
+                if w_j >= w_face - 0.15 || w_j < w_opp_s - 0.05 { continue }
+                if w_j < w_bot_s
+                    && !pa_tris_block_prism(op1_tris.view_of(), slp, [], ca_s.u, ca_s.v, ca_s.w, w_j + 0.05, w_face - 0.05, 0.05)
+                {
+                    w_bot_s = w_j
+                }
+            }
+            if w_bot_s >= w_face - 0.15 { continue }
+            // Hard double-check zero gouging across the full slot cut depth.
+            if pa_has_material_above_loop(snap, stock_to_op1, slp, [], ca_s.u, ca_s.v, ca_s.w, w_bot_s, w_face, 0.05) {
+                continue
+            }
+            let z_top_s = w_ext_s.max(w_face + 0.02)
+            let z_bot_s = w_bot_s
+            let span_s = (slp.max_x - slp.min_x).min(slp.max_y - slp.min_y)
+            let min_rs = span_s * 0.45
+            for s_a in slp.segs {
+                if s_a.is_arc && s_a.rad > 0.1 && s_a.rad < min_rs { min_rs = s_a.rad }
+            }
+            let td_s = pa_pick_std_dia((min_rs * 2.0).min(12.0).max(0.8))
+            let depth_s = (z_top_s - z_bot_s).max(0.5)
+            let tn_s = pa_register_tool(mut tools, td_s, depth_s)
+            // Suppress redundant pinched end-cap circles strictly enclosed inside this stadium slot!
+            for hi_s in 0..holes.len() {
+                if !holes[hi_s].emitted { continue }
+                if pa_abs(pa_v_dot(holes[hi_s].axis_dir, ca_s.w)) < cfg.axis_cos_tol { continue }
+                let ho = holes[hi_s].axis_origin
+                let hu = ho.x * ca_s.u.x + ho.y * ca_s.u.y + ho.z * ca_s.u.z
+                let hv = ho.x * ca_s.v.x + ho.y * ca_s.v.y + ho.z * ca_s.v.z
+                let hs0 = ho.x * ca_s.w.x + ho.y * ca_s.w.y + ho.z * ca_s.w.z + holes[hi_s].s_min * (if pa_v_dot(holes[hi_s].axis_dir, ca_s.w) > 0.0 { 1.0 } else { -1.0 })
+                let hs1 = ho.x * ca_s.w.x + ho.y * ca_s.w.y + ho.z * ca_s.w.z + holes[hi_s].s_max * (if pa_v_dot(holes[hi_s].axis_dir, ca_s.w) > 0.0 { 1.0 } else { -1.0 })
+                let h_lo = hs0.min(hs1)
+                let h_hi = hs0.max(hs1)
+                let h_area = std.f64.PI * holes[hi_s].radius * holes[hi_s].radius
+                if h_hi >= w_bot_s - 0.15 && h_lo <= w_face + 0.15
+                    && (holes[hi_s].radius - span_s * 0.5).abs() <= 0.15
+                    && pa_abs(slp.signed_area) <= h_area * 4.0
+                    && pa_loop_contains_pt(slp, hu, hv)
+                {
+                    holes[hi_s].emitted = false
+                }
+            }
+            let p_idx_s = pockets.len() + 1
+            pockets.push(PlanarPocketOp {
+                floor_face: fi_s.to_u32(),
+                axis_idx: ax_i_s,
+                outer: slp,
+                islands: [],
+                z_top: z_top_s,
+                z_bot: z_bot_s,
+                tool_dia: td_s,
+                tool_name: tn_s,
+                cname: "pa_slot_${p_idx_s}",
+                island_cnames: [],
+                covered_faces: [],
+            })
+        }
+    }
+
     // 5c. Textbook CNC open-pocket overcut: when an Op 1 (+Z) or Op 2 (-Z) pocket segment
     //     sits EXACTLY coincident with a full-depth `outer_tiers[0]` exterior perimeter wall
     //     (where open air already exists outside from `pa_outer_1`), offset that open arc or
