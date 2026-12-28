@@ -1387,6 +1387,7 @@ priv fn cb_bore_axis_clear_tris(
     radius: f64,
     s_start: f64,
     s_end: f64,
+    s_mid_start: f64,
     mesh: d2cnc_tess_core.mesh.MeshOutput,
     cpos: [d2cnc_brep_core.geom.Pt3],
     skip_face_ids: [u32],
@@ -1441,13 +1442,14 @@ priv fn cb_bore_axis_clear_tris(
             if sa > s_start && sa < s_end && ua * ua + va * va < r_blk_sq { return false }
             if sb > s_start && sb < s_end && ub * ub + vb * vb < r_blk_sq { return false }
             if sc > s_start && sc < s_end && uc * uc + vc * vc < r_blk_sq { return false }
-            // 2. Edge midpoint inside interior bore cylinder (catches intruding flat ledges).
+            // 2. Edge midpoint inside bore cylinder (gated by s_mid_start so chord sag on an
+            //    open circular rim right at s_start does not false-positive).
             let sab = 0.5 * (sa + sb); let uab = 0.5 * (ua + ub); let vab = 0.5 * (va + vb)
-            if sab > s_start && sab < s_end && uab * uab + vab * vab < r_blk_sq { return false }
+            if sab > s_mid_start && sab < s_end && uab * uab + vab * vab < r_blk_sq { return false }
             let sbc = 0.5 * (sb + sc); let ubc = 0.5 * (ub + uc); let vbc = 0.5 * (vb + vc)
-            if sbc > s_start && sbc < s_end && ubc * ubc + vbc * vbc < r_blk_sq { return false }
+            if sbc > s_mid_start && sbc < s_end && ubc * ubc + vbc * vbc < r_blk_sq { return false }
             let sca = 0.5 * (sc + sa); let uca = 0.5 * (uc + ua); let vca = 0.5 * (vc + va)
-            if sca > s_start && sca < s_end && uca * uca + vca * vca < r_blk_sq { return false }
+            if sca > s_mid_start && sca < s_end && uca * uca + vca * vca < r_blk_sq { return false }
             // 3. Exact Moller-Trumbore ray hit along bore axis (catches large spanning walls).
             let e1 = p1.sub_pt(p0)
             let e2 = p2.sub_pt(p0)
@@ -1835,8 +1837,8 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let s_mouth = br.s_max
         let s_bot = br.s_min
         let far_d = std.f64.max(sdx, std.f64.max(sdy, sdz))
-        let clr_hi = cb_bore_axis_clear(br.origin_cnc, br.axis_cnc, br.radius, br.s_max, br.s_max + far_d, cpos)
-        let clr_lo = cb_bore_axis_clear(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_min, -br.s_min + far_d, cpos)
+        let clr_hi = cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc, br.radius, br.s_max - 0.05, br.s_max + far_d, br.s_max + 0.05, mesh, cpos, br.face_ids.view_of())
+        let clr_lo = cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_min - 0.05, -br.s_min + far_d, -br.s_min + 0.05, mesh, cpos, br.face_ids.view_of())
         if !clr_hi && !clr_lo { continue }
         if clr_hi && clr_lo {
             if margin_lo > margin_hi {
@@ -1851,9 +1853,9 @@ priv fn synthesize_missed_cyl_bores_dsl(
         }
         // Also verify bore interior itself is empty (no solid island blocking inside!).
         let interior_clr = if app_dir.dot(br.axis_cnc) > 0.0 {
-            cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc, br.radius, br.s_min + 0.05, br.s_max - 0.05, mesh, cpos, br.face_ids.view_of())
+            cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc, br.radius, br.s_min + 0.05, br.s_max - 0.05, br.s_min + 0.05, mesh, cpos, br.face_ids.view_of())
         } else {
-            cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_max + 0.05, -br.s_min - 0.05, mesh, cpos, br.face_ids.view_of())
+            cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_max + 0.05, -br.s_min - 0.05, -br.s_max + 0.05, mesh, cpos, br.face_ids.view_of())
         }
         if !interior_clr { continue }
 
@@ -1861,7 +1863,8 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let bot_pt = br.origin_cnc.add_vec(br.axis_cnc.scale(s_bot))
         // Check if drill cone tip (0.3004 * D) clears beyond s_bot without hitting solid.
         let cone_h = 0.3004 * dia
-        let tip_clr = cb_bore_axis_clear(br.origin_cnc, app_dir.neg(), br.radius, -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot }), -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot }) + cone_h + 0.25, cpos)
+        let s_bot_opp = -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot })
+        let tip_clr = cb_bore_axis_clear_tris(br.origin_cnc, app_dir.neg(), br.radius, s_bot_opp - 0.05, s_bot_opp + cone_h + 0.25, s_bot_opp + 0.05, mesh, cpos, br.face_ids.view_of())
         let is_through = clr_hi && clr_lo && tip_clr
         let has_flat_shoulder = !is_through && cb_has_flat_shoulder_plane(
             snap, frame, mesh, cpos, my, mz, bot_pt, app_dir, br.radius,
