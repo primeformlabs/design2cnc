@@ -3562,7 +3562,7 @@ priv fn rc_emit_mill_turn(
                 }
                 rb_blocked_by_rear_od = all_blocked
             }
-            if !rb_blocked_by_rear_od && !rb_pts.is_empty() {
+            if !rear_bores.is_empty() && !rb_blocked_by_rear_od && !rb_pts.is_empty() {
                 src.push(render_profile_block("rear_bore", "id", rb_pts.view_of()))
                 src.push("\n")
             }
@@ -9918,6 +9918,10 @@ pub fn synthesize_reverse_cam(
                     let p_ph = 360.0 / c.repeat_count.to_u64().to_f64()
                     let d_ph = std.f64.rem_euclid(s_ang_cand - c.start_angle_deg + 0.5 * p_ph, p_ph) - 0.5 * p_ph
                     d_ph.abs() <= 6.0
+                } else if !is_hel && st.repeat_count == 1u32 && c.repeat_count == 1u32 && (g.is_internal_axial_gear || c.is_internal_axial_gear) {
+                    let r_ref_ph = std.f64.max(std.f64.min(c.r_min_mm, r_min), 1.0)
+                    let hw_deg_ph = (0.5 * std.f64.max(c.width_mm, width) / r_ref_ph) * RAD_TO_DEG
+                    circ_angle_diff_deg(s_ang_cand, c.start_angle_deg).abs() <= std.f64.max(6.0, hw_deg_ph + 2.0)
                 } else {
                     true
                 }
@@ -10864,7 +10868,14 @@ pub fn synthesize_reverse_cam(
     let cutoff_name = "cutoff"
 
     let is_turn_flavor = flavor == "mill_turn" || flavor == "lathe"
-    let use_sub_spindle = flavor == "mill_turn" && !rear_bores.is_empty() && part_len <= 400.0
+    let has_rear_internal_notch = false
+    for c_rn in cavities {
+        if c_rn.is_internal_axial_gear && c_rn.axial_access_from_rear && c_rn.axial_xy_contour.len() >= 4u64 {
+            has_rear_internal_notch = true
+            break
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)
@@ -11013,7 +11024,7 @@ pub fn synthesize_reverse_cam(
             let mr = std.f64.max(safe_fd + 8.0, 35.0)
             let _ = register_turning_tool(mut tools, bore_front_name, "id_bore", mb, mr, mr, "Front axial bore D${fmt_int(fb.dia_mm)}mm")
         }
-        if use_sub_spindle {
+        if use_sub_spindle && !rear_bores.is_empty() {
             let rb_pts_pre = build_rear_bore_profile_pts(rear_bores.view_of(), part_len, chamfers.view_of(), 0.0, 0.0, -part_len)
             let min_rb_d = rear_bores[0].dia_mm
             let z_lo_rb = rb_pts_pre[0].z_mm
@@ -11120,7 +11131,7 @@ pub fn synthesize_reverse_cam(
         // Cap rear_bore against any internal straight spur gear tip diameter overlapping its Z band
         // so rear boring never wipes out internal gear teeth!
         for c_ig in cavities {
-            if c_ig.is_internal_axial_gear && c_ig.internal_gear_tip_dia_mm > 4.0 {
+            if c_ig.is_internal_axial_gear && c_ig.internal_gear_tooth_count >= 12u32 && c_ig.internal_gear_tip_dia_mm > 4.0 {
                 if c_ig.axial_access_from_rear || c_ig.z_min_mach <= -part_len + 10.0 {
                     if rear_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < rear_bore_tooth_cap_dia {
                         rear_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
@@ -11149,7 +11160,7 @@ pub fn synthesize_reverse_cam(
     }
     let front_bore_tooth_cap_dia: f64 = 0.0
     for c_ig in cavities {
-        if c_ig.is_internal_axial_gear && c_ig.internal_gear_tip_dia_mm > 4.0 {
+        if c_ig.is_internal_axial_gear && c_ig.internal_gear_tooth_count >= 12u32 && c_ig.internal_gear_tip_dia_mm > 4.0 {
             if !c_ig.axial_access_from_rear || c_ig.z_max_mach >= -10.0 {
                 if front_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < front_bore_tooth_cap_dia {
                     front_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
@@ -11719,7 +11730,10 @@ pub fn synthesize_reverse_cam(
                 }
                 std.f64.min(x_hi - x_lo, y_hi - y_lo)
             }
-            let max_ax_dia = if c.is_internal_axial_gear && c.internal_gear_slot_width_mm > 0.2 {
+            let max_ax_dia = if c.is_internal_axial_gear && c.internal_gear_tooth_count == 0u32 && c.repeat_count == 1u32 && c.internal_gear_slot_width_mm > 0.2 {
+                let dz_nb = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
+                if dz_nb <= 12.0 { 1.5 } else { clamp_f(round_01(0.35 * c.internal_gear_slot_width_mm), 1.5, 2.0) }
+            } else if c.is_internal_axial_gear && c.internal_gear_slot_width_mm > 0.2 {
                 clamp_f(round_01(0.75 * c.internal_gear_slot_width_mm), 0.4, 4.0)
             } else if c_min_cr > 0.15 {
                 clamp_f(c_min_cr * 1.5, 0.8, 5.0)
@@ -11728,7 +11742,7 @@ pub fn synthesize_reverse_cam(
             } else {
                 4.0
             }
-            let ax_d = if max_ax_dia < 1.5 { round_01(std.f64.max(max_ax_dia, 0.4)) } else { pick_standard_end_mill_dia(max_ax_dia, true) }
+            let ax_d = if max_ax_dia <= 1.5 { round_01(std.f64.max(max_ax_dia, 0.4)) } else { pick_standard_end_mill_dia(max_ax_dia, true) }
             let ax_int_n = if c.is_internal_axial_gear && c.internal_gear_tooth_count >= 12u32 { c.internal_gear_tooth_count } else { 0u32 }
             let dz_ax = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
             let ax_reach = if c.axial_access_from_rear {
@@ -12242,7 +12256,7 @@ pub fn synthesize_reverse_cam(
                 }
             }
             // (B) Solid axial-hole lug check (never mill a radial pocket straight through a drilled lug!)
-            if !drop_c && !c.is_axial_prismatic_od {
+            if !drop_c && !c.is_axial_prismatic_od && !c.is_internal_axial_gear {
                 let half_ang_c = (0.5 * c.rect_h / r_mid_c) * RAD_TO_DEG
                 if c.repeat_count >= 2u32 {
                     let p_c = 360.0 / c.repeat_count.to_u64().to_f64()

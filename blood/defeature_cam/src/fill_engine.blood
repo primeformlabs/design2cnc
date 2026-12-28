@@ -4907,6 +4907,136 @@ priv fn is_gullet_radially_open_to_od(
     true
 }
 
+/// Extracts the exact 2D `(x_rad, y_tan)` contour of an open-front or open-back flat-walled
+/// internal bore-wall axial pocket/notch (e.g. a keyway or rim cutout opening into a coaxial bore
+/// while bounded radially inside a solid outer OD rim). Returns
+/// `(ok, contour_xy, outer_dia_mm, inner_dia_mm, slot_width_mm, theta_ref_deg)`.
+priv fn extract_internal_bore_notch_xy(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    f: d2cnc_defeature_cam.surface_graph.FeatureCandidate,
+    frame: d2cnc_brep_core.geom.Frame3,
+    r_in_c: f64,
+    r_local_od: f64,
+) -> (bool, Vec<Vec<f64>>, f64, f64, f64, f64) {
+    let empty: Vec<Vec<f64>> = []
+    let outer_n_sum = d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 0.0)
+    let outer_cnt: u64 = 0u64
+    let vert_faces: Vec<u32> = []
+    for fi in f.faces {
+        let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        match s {
+            .Plane { frame: pf } => {
+                let nz = pf.z_dir.dot(frame.z_dir).abs()
+                if nz >= 0.98 {
+                    continue
+                }
+                if nz > 0.05 {
+                    return (false, empty, 0.0, 0.0, 0.0, 0.0)
+                }
+                let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+                if pts.is_empty() { continue }
+                let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                let nr_sum = 0.0
+                let r_sum = 0.0
+                for p in pts {
+                    let (rr, th, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+                    let r_hat = frame.x_dir.scale(th.cos()).add(frame.y_dir.scale(th.sin()))
+                    nr_sum += n_out.dot(r_hat)
+                    r_sum += rr
+                }
+                let inv_n = 1.0 / pts.len().to_f64()
+                let nr_avg = nr_sum * inv_n
+                let r_avg = r_sum * inv_n
+                if nr_avg <= -0.75 && r_avg < r_local_od - 0.5 {
+                    outer_n_sum = outer_n_sum.add(n_out)
+                    outer_cnt += 1u64
+                }
+                vert_faces.push(fi)
+            }
+            _ => {
+                return (false, empty, 0.0, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+    if outer_cnt == 0u64 || vert_faces.len() < 3u64 {
+        return (false, empty, 0.0, 0.0, 0.0, 0.0)
+    }
+    let outer_n_len = outer_n_sum.dot(outer_n_sum).sqrt()
+    if outer_n_len < 1e-6 {
+        return (false, empty, 0.0, 0.0, 0.0, 0.0)
+    }
+    let r_ref = outer_n_sum.scale(-1.0 / outer_n_len)
+    let t_ref = frame.z_dir.cross(r_ref)
+    let theta_ref_deg = std.f64.rem_euclid(
+        std.f64.atan2(r_ref.dot(frame.y_dir), r_ref.dot(frame.x_dir)) * (180.0 / std.f64.PI),
+        360.0,
+    )
+    let fo = frame.origin
+    let u_outer = std.f64.NEG_INFINITY
+    let u_side_min = std.f64.INFINITY
+    let v_lo = std.f64.INFINITY
+    let v_hi = std.f64.NEG_INFINITY
+    let has_pos_t = false
+    let has_neg_t = false
+    for fi in vert_faces {
+        let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        let .Plane { frame: pf } = s else { continue }
+        let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+        let dr = n_out.dot(r_ref)
+        let dt = n_out.dot(t_ref)
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+        if pts.is_empty() { continue }
+        if dr <= -0.98 {
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let uu = d_p.dot(r_ref)
+                if uu > u_outer { u_outer = uu }
+            }
+        } else if dt >= 0.95 {
+            has_pos_t = true
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let uu = d_p.dot(r_ref)
+                let vv = d_p.dot(t_ref)
+                if uu < u_side_min { u_side_min = uu }
+                if vv < v_lo { v_lo = vv }
+            }
+        } else if dt <= -0.95 {
+            has_neg_t = true
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let uu = d_p.dot(r_ref)
+                let vv = d_p.dot(t_ref)
+                if uu < u_side_min { u_side_min = uu }
+                if vv > v_hi { v_hi = vv }
+            }
+        } else {
+            return (false, empty, 0.0, 0.0, 0.0, 0.0)
+        }
+    }
+    if !has_pos_t || !has_neg_t || !u_outer.is_finite() || !v_lo.is_finite() || !v_hi.is_finite() {
+        return (false, empty, 0.0, 0.0, 0.0, 0.0)
+    }
+    let slot_w = v_hi - v_lo
+    let u_inner = std.f64.max(r_in_c - 0.5, 2.0)
+    if u_outer >= r_local_od - 0.5 || u_outer <= r_in_c + 1.0 || slot_w < 1.5 || u_side_min > r_in_c + 1.5 {
+        return (false, empty, 0.0, 0.0, 0.0, 0.0)
+    }
+    let v_mid = 0.5 * (v_lo + v_hi)
+    if v_mid.abs() > 0.25 {
+        return (false, empty, 0.0, 0.0, 0.0, 0.0)
+    }
+    let xy: Vec<Vec<f64>> = [
+        [u_inner, v_lo],
+        [u_outer, v_lo],
+        [u_outer, v_hi],
+        [u_inner, v_hi],
+    ]
+    (true, xy, 2.0 * u_outer, 2.0 * u_inner, slot_w, theta_ref_deg)
+}
+
 priv fn extract_axial_prismatic_gullet_xy(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     f: d2cnc_defeature_cam.surface_graph.FeatureCandidate,
@@ -10621,6 +10751,61 @@ priv fn fe_phase_d_stock_closure(
                     steps[si].geom.axial_xy_contour = ig_xy
                     steps[si].geom.start_angle_deg = ref_a
                     steps[si].repeat_count = n_t
+                }
+            }
+        }
+
+        // Separate pass for single-instance (`repeat_count == 1`) open-front or open-back
+        // flat-walled internal bore-wall axial pockets/notches (zero side effects on existing
+        // open_z_min/open_z_max/helix_angle resolution above).
+        for si in 0..steps.len() {
+            if steps[si].operator_kind != "cavity_envelope_fill"
+                || steps[si].repeat_count != 1u32
+                || (steps[si].geom.open_z_min == steps[si].geom.open_z_max)
+                || steps[si].geom.is_axial_prismatic_od
+                || steps[si].geom.is_internal_axial_gear
+                || steps[si].required_operation_hint == "helical_5axis_channel"
+                || steps[si].geom.helix_angle_deg.abs() > 5.0
+            {
+                continue
+            }
+            let z0_nb = steps[si].geom.z_start_mm
+            let z1_nb = steps[si].geom.z_end_mm
+            if (z1_nb - z0_nb) < 2.0 { continue }
+            let r_in_nb = 0.5 * steps[si].geom.dia_mm
+            let r_out_nb = 0.5 * steps[si].geom.outer_dia_mm
+            let r_od_nb = r_out_nb
+            let bi_lo_nb = std.f64.clamp((z0_nb - stock.z_min_mm) / dz_bin, 0.0, (n_bins - 1u64).to_f64()).floor().to_u64()
+            let bi_hi_nb = std.f64.clamp((z1_nb - stock.z_min_mm) / dz_bin, 0.0, (n_bins - 1u64).to_f64()).floor().to_u64()
+            for bi in bi_lo_nb..=bi_hi_nb {
+                if prof[bi] > r_od_nb { r_od_nb = prof[bi] }
+            }
+            if r_out_nb >= r_od_nb - 0.5 { continue }
+            let use_rear_nb = steps[si].geom.open_z_min && !steps[si].geom.open_z_max
+            let s_ang_nb = steps[si].geom.start_angle_deg
+            for gi in 0..sg.symmetry_groups.len() {
+                let gs = sg.symmetry_groups[gi]
+                if !(gs.kind is .OpenCavityOrChannel) || gs.repeat_count != 1u32 { continue }
+                let fs = sg.features[gs.canonical_idx.to_u64()]
+                let d_ang_nb = std.f64.rem_euclid(fs.theta_center_deg - s_ang_nb + 180.0, 360.0) - 180.0
+                if (fs.z_min_mm - z0_nb).abs() <= 0.5 && (fs.z_max_mm - z1_nb).abs() <= 0.5
+                    && (fs.r_max_mm - r_out_nb).abs() <= 1.0
+                    && d_ang_nb.abs() <= 5.0
+                {
+                    let (ok_nb, xy_nb, d_out_nb, d_in_nb, sw_nb, ang_nb) = extract_internal_bore_notch_xy(
+                        init_snap, fs, frame, r_in_nb, r_od_nb,
+                    )
+                    if ok_nb && xy_nb.len() == 4u64 {
+                        steps[si].geom.is_internal_axial_gear = true
+                        steps[si].geom.internal_gear_tooth_count = 0u32
+                        steps[si].geom.internal_gear_root_dia_mm = d_out_nb
+                        steps[si].geom.internal_gear_tip_dia_mm = d_in_nb
+                        steps[si].geom.internal_gear_slot_width_mm = sw_nb
+                        steps[si].geom.axial_access_from_rear = use_rear_nb
+                        steps[si].geom.axial_xy_contour = xy_nb
+                        steps[si].geom.start_angle_deg = ang_nb
+                        break
+                    }
                 }
             }
         }
