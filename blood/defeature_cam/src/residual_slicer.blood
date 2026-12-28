@@ -1234,7 +1234,7 @@ pub fn extract_oblique_planar_ops(
         let t = tris[ti]
         // Strictly cluster true analytical planar CAD faces — never tessellated cylinder/cone/fillet facets.
         if !t.is_planar { continue }
-        if t.area < 0.05 { continue }
+        if t.area < 0.02 { continue }
         let .Ok(n) = t.normal.normalize() else { continue }
         if !n.is_finite() { continue }
         // Exclude near-cardinal faces (already handled by Op 1 / Op 2 / PX/NX/PY/NY).
@@ -1291,8 +1291,8 @@ pub fn extract_oblique_planar_ops(
     for k in 0..m {
         if out.len() >= max_faces { break }
         let ci = order[k]
-        if areas[ci] < 2.0 { break }
-        if tri_lists[ci].len() < 2u64 && areas[ci] < 4.0 { continue }
+        if areas[ci] < 0.25 { break }
+        if tri_lists[ci].len() < 2u64 && areas[ci] < 1.0 { continue }
         let ax = build_work_axis("${pfx}_${out.len() + 1}", dirs[ci], is_op2, false, true)
         if ax.tilt_a_deg > 93.0 { continue }
         let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
@@ -1437,9 +1437,13 @@ pub fn extract_oblique_planar_ops(
             let simp = rs_simplify_closed_collinear(fr.outer.view_of(), 0.008, 0.010)
             if simp.len() < 3u64 { continue }
             let fa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
-            if fa < 0.35 { continue }
+            if fa < 0.08 { continue }
             let h_span = rs_loop_min_span(simp.view_of())
-            let dia = pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.8))
+            let dia = if fa >= 0.35 {
+                pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.8))
+            } else {
+                0.0
+            }
             let bnd_out = rs_ensure_winding(simp.view_of(), true)
             let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
             for hi in 0..fr.holes.len() {
@@ -1454,7 +1458,7 @@ pub fn extract_oblique_planar_ops(
             // with the largest rigid standard flat endmill whose swept prism stays clear (Law 1+2).
             if isls.is_empty() && (dia <= 0.0 || h_span < 1.8) {
                 let rbb = rs_pt2_bbox(simp.view_of())
-                let cand_ds: [f64; 4] = [3.0, 2.0, 1.5, 1.0]
+                let cand_ds: [f64; 5] = [3.0, 2.0, 1.5, 1.0, 0.8]
                 for cd in cand_ds {
                     if cd < cfg.min_tool_dia_mm { continue }
                     let r = 0.5 * cd
