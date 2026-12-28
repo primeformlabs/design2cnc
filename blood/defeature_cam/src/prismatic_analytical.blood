@@ -3069,8 +3069,43 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2]) -> Option<Ve
             }
         }
         if best_end >= i + 3 {
+            // Extend `best_end` forward across any remaining vertices lying squarely on the
+            // exact fitted circle `(best_cx, best_cy, best_r)` (absorbs tiny end-slivers right
+            // up to the tangent corner without ever needing a giant radius!).
+            let snap_tol = (best_r * 0.002).max(0.008).min(0.015)
+            while best_end < n && best_sw < 3.16 {
+                let p_cur = rot[best_end]; let p_nxt = rot[best_end + 1]
+                let d_nxt = (((p_nxt.x - best_cx) * (p_nxt.x - best_cx) + (p_nxt.y - best_cy) * (p_nxt.y - best_cy)).sqrt() - best_r).abs()
+                if d_nxt > snap_tol { break }
+                let ax = p_cur.x - best_cx; let ay = p_cur.y - best_cy
+                let bx = p_nxt.x - best_cx; let by = p_nxt.y - best_cy
+                let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
+                if (best_cw && da > 1e-4) || (!best_cw && da < -1e-4) { break }
+                if best_sw + pa_abs(da) > 3.20 { break }
+                best_sw += pa_abs(da)
+                best_end += 1
+            }
+            // Also check if the immediately preceding emitted `line` segment actually started
+            // ON this exact fitted circle (absorbs leading end-slivers right off a tangent wall!).
+            let start_pt = rot[i]
+            while !out.is_empty() && !out[out.len() - 1].is_arc && best_sw < 3.16 {
+                let prev_l = out[out.len() - 1]
+                let d_p0 = (((prev_l.x0 - best_cx) * (prev_l.x0 - best_cx) + (prev_l.y0 - best_cy) * (prev_l.y0 - best_cy)).sqrt() - best_r).abs()
+                if d_p0 > snap_tol { break }
+                let ax = prev_l.x0 - best_cx; let ay = prev_l.y0 - best_cy
+                let bx = prev_l.x1 - best_cx; let by = prev_l.y1 - best_cy
+                let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
+                if (best_cw && da > 1e-4) || (!best_cw && da < -1e-4) { break }
+                if best_sw + pa_abs(da) > 3.20 { break }
+                best_sw += pa_abs(da)
+                start_pt = d2cnc_brep_core.geom.Pt2.new(prev_l.x0, prev_l.y0)
+                // Pop last segment by rebuilding trimmed vec (Blood `Vec.pop` is fallible).
+                let trimmed: Vec<Seg2D> = Vec.with_capacity(out.len() - 1)
+                for ti in 0..(out.len() - 1) { trimmed.push(out[ti]) }
+                out = trimmed
+            }
             found_arc = true
-            let p_s = rot[i]; let p_e = rot[best_end]
+            let p_s = start_pt; let p_e = rot[best_end]
             // Split arcs > 170 deg cleanly into two equal halves using exact fitted circle center!
             if best_sw > 2.967 {
                 let a0 = (p_s.y - best_cy).atan2(p_s.x - best_cx)
