@@ -871,8 +871,21 @@ priv fn apply_sample_lift(
         let a10 = if !on_u0 && !on_v1 && w10 < need { s * (1.0 - t) } else { 0.0 }
         let a01 = if !on_u1 && !on_v0 && w01 < need { (1.0 - s) * t } else { 0.0 }
         let a11 = if !on_u0 && !on_v0 && w11 < need { s * t } else { 0.0 }
+        let n_act = (if a00 > 0.0 { 1u32 } else { 0u32 })
+            + (if a10 > 0.0 { 1u32 } else { 0u32 })
+            + (if a01 > 0.0 { 1u32 } else { 0u32 })
+            + (if a11 > 0.0 { 1u32 } else { 0u32 })
         let a_sum = a00 + a10 + a01 + a11
-        if a_sum > 1e-8 {
+        if n_act == 1u32 {
+            // Single-corner cliff drop (e.g. steep step cell where 3 corners already clear `need`):
+            // divide by exact minimum barycentric weight so convergence finishes in 1 pass instead
+            // of stalling just shy of `need` across fixed relaxation sweeps (`upper_a cell(9,14)`).
+            let coeff = max_f(min_f(a_sum, min_f(max_f(1.0 - s, 1.0 - t), 1.0)), 0.05)
+            if a00 > 0.0 { lift[i00] += min_f(need - w00, d_lift / coeff) }
+            else if a10 > 0.0 { lift[i10] += min_f(need - w10, d_lift / coeff) }
+            else if a01 > 0.0 { lift[i01] += min_f(need - w01, d_lift / coeff) }
+            else if a11 > 0.0 { lift[i11] += min_f(need - w11, d_lift / coeff) }
+        } else if a_sum > 1e-8 {
             if a00 > 0.0 {
                 let dl = min_f(need - w00, d_lift * (a00 / a_sum) * 1.15)
                 if dl > 1e-6 { lift[i00] += dl }
@@ -1213,8 +1226,8 @@ priv fn build_surface_patch_inner(
     if (!tri_idx.tris.is_empty() || !fpts_uvw.is_empty()) && nu >= 2u64 && nv >= 2u64 {
         let lift: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { lift.push(0.0) }
-        // Run 5 relaxation sweeps so capped active-deficit corner lifts converge monotonically.
-        for _pass in 0..5u64 {
+        // Run up to 16 relaxation sweeps (early-break on `!any_lift`) so steep cliff corners converge.
+        for _pass in 0..16u64 {
             let any_lift = false
             for q in fpts_uvw {
                 if apply_sample_lift(
@@ -3627,6 +3640,29 @@ test "residual_surface builds zero-gouge 5-axis swarf strip and rejects collidin
         ],
     }
     assert build_swarf_strip_for_face(twist_flank, empty_neighbors.view_of(), clean_tris.view_of(), 0.012, 0.5) is .None
+}
+
+test "residual_surface single-corner cliff lift converges without gouging diagonal" {
+    let rows: Vec<Vec<[f64; 3]>> = [
+        [[0.0, 0.0, -28.6], [0.0, 1.0, -20.875]],
+        [[1.0, 0.0, -20.895], [1.0, 1.0, -20.741]],
+    ]
+    let lift: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let s = 0.69
+    let t = 0.81
+    let tw = -21.052
+    let pad = 0.012
+    for _ in 0..16u64 {
+        if !apply_sample_lift(s, t, tw, 0.0, 0.0, 1.0, 1.0, 2u64, 2u64, pad, rows.view_of(), mut lift) {
+            break
+        }
+    }
+    let w00 = rows[0u64][0u64][2] + lift[0u64]
+    let w01 = rows[0u64][1u64][2] + lift[1u64]
+    let w11 = rows[1u64][1u64][2] + lift[3u64]
+    // Diagonal (00, 01, 11) evaluated at (s=0.69, t=0.81) must stay strictly >= tw + pad!
+    let w_diag = w00 + t * (w01 - w00) + s * (w11 - w01)
+    assert w_diag >= tw + pad - 1e-4
 }
 
 test "residual_surface builds continuous 5-axis lofted top_rows patch and rejects colliding overhang" {
