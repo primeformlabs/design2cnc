@@ -2185,6 +2185,103 @@ pub fn synthesize_analytical_prismatic(
         })
     }
 
+    // 5b. Extract exact analytical THROUGH-CUTOUT loops (stadium slots, polygons, keyways,
+    //     non-circular cutouts) from inner loops of top/bottom datum planes!
+    //     A through-cutout has NO horizontal floor face, so Step 5 alone misses it;
+    //     checking `pa_tris_block_prism` across `(op1_z_bot + 0.05, op1_z_top - 0.05)`
+    //     mathematically guarantees 100% open air end-to-end (ZERO gouge!).
+    let uz_t = d2cnc_brep_core.geom.Vec3.unit_x()
+    let vz_t = d2cnc_brep_core.geom.Vec3.unit_y()
+    let wz_t = d2cnc_brep_core.geom.Vec3.unit_z()
+    let thru_added: Vec<Loop2D> = []
+    for tfi in top_plane_faces {
+        let .Some(fr_t) = snap.get_face(tfi.to_u64()) else { continue }
+        let ol_t = fr_t.outer_loop.to_u64()
+        let ls_t = fr_t.loop_start.to_u64()
+        let lc_t = fr_t.loop_count.to_u64()
+        for li in 0..lc_t {
+            let l_idx = ls_t + li
+            if l_idx == ol_t { continue }
+            let .Some(tlp) = pa_extract_loop_2d(snap, stock_to_op1, l_idx, uz_t, vz_t, wz_t) else { continue }
+            if pa_abs(tlp.signed_area) < cfg.min_pocket_area_mm2 { continue }
+            // Skip full circles already emitted as `CylHoleFeat` bores.
+            if tlp.is_full_circle {
+                let p_c = d2cnc_brep_core.geom.Pt3.new(tlp.circ_cx, tlp.circ_cy, op1_z_top)
+                let dup_h = false
+                for h in holes {
+                    if !h.emitted { continue }
+                    if pa_abs(h.axis_dir.z) >= cfg.axis_cos_tol
+                        && (h.radius - tlp.circ_rad).abs() <= 0.05
+                        && pa_pt_line_dist(p_c, h.axis_origin, h.axis_dir) <= 0.05
+                    {
+                        dup_h = true
+                        break
+                    }
+                }
+                if dup_h { continue }
+            }
+            // Skip if an existing emitted Op 1 pocket already covers this exact bbox.
+            let dup_p = false
+            for ep in pockets {
+                if ep.axis_idx == 0u8
+                    && (ep.outer.min_x - tlp.min_x).abs() <= 0.08
+                    && (ep.outer.max_x - tlp.max_x).abs() <= 0.08
+                    && (ep.outer.min_y - tlp.min_y).abs() <= 0.08
+                    && (ep.outer.max_y - tlp.max_y).abs() <= 0.08
+                {
+                    dup_p = true
+                    break
+                }
+            }
+            if dup_p { continue }
+            // Skip duplicate already added in this pass.
+            let dup_t = false
+            for prev in thru_added {
+                if (prev.min_x - tlp.min_x).abs() <= 0.08
+                    && (prev.max_x - tlp.max_x).abs() <= 0.08
+                    && (prev.min_y - tlp.min_y).abs() <= 0.08
+                    && (prev.max_y - tlp.max_y).abs() <= 0.08
+                {
+                    dup_t = true
+                    break
+                }
+            }
+            if dup_t { continue }
+            // Hard watertight clearance check: MUST be 100% empty air from `op1_z_bot` to `op1_z_top`!
+            if pa_has_material_above_loop(snap, stock_to_op1, tlp, [], uz_t, vz_t, wz_t, op1_z_bot, op1_z_top, 0.05) {
+                continue
+            }
+            if pa_tris_block_prism(op1_tris.view_of(), tlp, [], uz_t, vz_t, wz_t, op1_z_bot, op1_z_top, 0.05) {
+                continue
+            }
+            let span_min = (tlp.max_x - tlp.min_x).min(tlp.max_y - tlp.min_y)
+            let min_r = span_min * 0.45
+            for s in tlp.segs {
+                if s.is_arc && s.rad > 0.1 && s.rad < min_r {
+                    min_r = s.rad
+                }
+            }
+            let td = pa_pick_std_dia((min_r * 2.0).min(12.0).max(0.8))
+            let depth = (op1_z_top - op1_z_bot).max(0.5)
+            let tn = pa_register_tool(mut tools, td, depth)
+            let p_idx = pockets.len() + 1
+            thru_added.push(tlp.clone())
+            pockets.push(PlanarPocketOp {
+                floor_face: tfi,
+                axis_idx: 0u8,
+                outer: tlp,
+                islands: [],
+                z_top: op1_z_top,
+                z_bot: op1_z_bot,
+                tool_dia: td,
+                tool_name: tn,
+                cname: "pa_thru_${p_idx}",
+                island_cnames: [],
+                covered_faces: [],
+            })
+        }
+    }
+
     // 6. Compute coverage count & exact `stock_frame_to_cnc` (16-element row-major 4x4).
     let cov_cnt = 0u64
     for c in covered {
