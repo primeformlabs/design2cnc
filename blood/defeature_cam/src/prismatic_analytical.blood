@@ -4241,6 +4241,56 @@ priv fn pa_snap_pt_to_circle(x: f64, y: f64, cx: f64, cy: f64, r: f64, max_shift
     (cx + dx * s, cy + dy * s, true)
 }
 
+/// Computes the exact intersection or tangency point of two circles `(c1, r1)` and `(c2, r2)`
+/// closest to seed point `(px, py)`. Returns `(x, y, true)` iff within `max_shift`.
+priv fn pa_intersect_two_circles_near(
+    c1x: f64, c1y: f64, r1: f64,
+    c2x: f64, c2y: f64, r2: f64,
+    px: f64, py: f64,
+    max_shift: f64,
+) -> (f64, f64, bool) {
+    let dx = c2x - c1x
+    let dy = c2y - c1y
+    let d = (dx * dx + dy * dy).sqrt()
+    if d < 1e-6 { return (px, py, false) }
+    let ux = dx / d
+    let uy = dy / d
+    // External tangency (`d ≈ r1 + r2`) or internal tangency (`d ≈ |r1 - r2|`).
+    // Tangent points are mathematically unique, so allow a wider shift when the two B-Rep
+    // circles are truly tangent (`|err| <= 0.05mm`) and the seed vertex drifted along the arc.
+    let tan_shift = if (d - (r1 + r2)).abs() <= 0.05 { 0.85 } else { max_shift }
+    if (d - (r1 + r2)).abs() <= 0.15 {
+        let tx = c1x + ux * (r1 + (d - (r1 + r2)) * 0.5)
+        let ty = c1y + uy * (r1 + (d - (r1 + r2)) * 0.5)
+        if ((tx - px) * (tx - px) + (ty - py) * (ty - py)).sqrt() <= tan_shift {
+            return (tx, ty, true)
+        }
+    }
+    let dr = (r1 - r2).abs()
+    let itan_shift = if (d - dr).abs() <= 0.05 { 0.85 } else { max_shift }
+    if (d - dr).abs() <= 0.15 {
+        let sgn = if r1 >= r2 { 1.0 } else { -1.0 }
+        let tx = c1x + ux * (sgn * r1)
+        let ty = c1y + uy * (sgn * r1)
+        if ((tx - px) * (tx - px) + (ty - py) * (ty - py)).sqrt() <= itan_shift {
+            return (tx, ty, true)
+        }
+    }
+    // General two-point circle-circle intersection.
+    if d > r1 + r2 || d < dr { return (px, py, false) }
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+    let h2 = r1 * r1 - a * a
+    let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+    let mx = c1x + a * ux
+    let my = c1y + a * uy
+    let p1x = mx - h * uy; let p1y = my + h * ux
+    let p2x = mx + h * uy; let p2y = my - h * ux
+    let d1 = (p1x - px) * (p1x - px) + (p1y - py) * (p1y - py)
+    let d2 = (p2x - px) * (p2x - px) + (p2y - py) * (p2y - py)
+    let (bx, by, bd) = if d1 <= d2 { (p1x, p1y, d1.sqrt()) } else { (p2x, p2y, d2.sqrt()) }
+    if bd <= max_shift { (bx, by, true) } else { (px, py, false) }
+}
+
 priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
     if pa_fit_circle_to_poly(pts, 0.03) is .Some((cx, cy, r)) {
         let (scx, scy, sr, _sn) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
@@ -4251,26 +4301,42 @@ priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2], brep_c
     }
     if pa_poly_to_analytical_segs(pts, brep_cyls) is .Some(asegs) {
         let n_s = asegs.len()
+        // Pass 1: snap arc centers/radii to exact B-Rep cylinders (only if both endpoints are nearby).
+        let is_snapped: Vec<bool> = Vec.with_capacity(n_s)
+        for _ in 0..n_s { is_snapped.push(false) }
         for si in 0..n_s {
             if !asegs[si].is_arc { continue }
             let (scx, scy, sr, hit) = pa_snap_circle_to_brep(asegs[si].cx, asegs[si].cy, asegs[si].rad, brep_cyls)
             if !hit { continue }
-            let prev_i = if si == 0u64 { n_s - 1u64 } else { si - 1u64 }
-            let next_i = (si + 1u64) % n_s
-            let (nx0, ny0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, 0.065)
-            let (nx1, ny1, ok1) = pa_snap_pt_to_circle(asegs[si].x1, asegs[si].y1, scx, scy, sr, 0.065)
-            // Only commit the B-Rep cylinder snap when BOTH endpoints project cleanly onto the
-            // exact snapped circle (`|dr| <= 0.065mm`, matching `pa_poly_to_analytical_segs`'s
-            // B-Rep matcher tolerance) — prevents chord-endpoint radius mismatch from shifting
-            // the reconstructed arc center!
+            let (_x0, _y0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, 0.085)
+            let (_x1, _y1, ok1) = pa_snap_pt_to_circle(asegs[si].x1, asegs[si].y1, scx, scy, sr, 0.085)
             if !ok0 || !ok1 { continue }
             let s0 = asegs[si]
             s0.cx = scx; s0.cy = scy; s0.rad = sr
-            s0.x0 = nx0; s0.y0 = ny0
-            let sp = asegs[prev_i]; sp.x1 = nx0; sp.y1 = ny0; asegs[prev_i] = sp
-            s0.x1 = nx1; s0.y1 = ny1
-            let sn = asegs[next_i]; sn.x0 = nx1; sn.y0 = ny1; asegs[next_i] = sn
             asegs[si] = s0
+            is_snapped[si] = true
+        }
+        // Pass 2: solve each shared vertex EXACTLY — adjacent snapped arcs use their exact
+        // circle-circle intersection/tangency so neither arc overwrites and shifts the other!
+        for si in 0..n_s {
+            let prev_i = if si == 0u64 { n_s - 1u64 } else { si - 1u64 }
+            let sp = asegs[prev_i]
+            let sc = asegs[si]
+            let same_circ = (sp.cx - sc.cx) * (sp.cx - sc.cx) + (sp.cy - sc.cy) * (sp.cy - sc.cy) <= 1e-4
+                && (sp.rad - sc.rad).abs() <= 1e-3
+            let (nx, ny, ok) = if is_snapped[prev_i] && is_snapped[si] && !same_circ {
+                pa_intersect_two_circles_near(sp.cx, sp.cy, sp.rad, sc.cx, sc.cy, sc.rad, sc.x0, sc.y0, 0.15)
+            } else if is_snapped[si] {
+                pa_snap_pt_to_circle(sc.x0, sc.y0, sc.cx, sc.cy, sc.rad, 0.065)
+            } else if is_snapped[prev_i] {
+                pa_snap_pt_to_circle(sp.x1, sp.y1, sp.cx, sp.cy, sp.rad, 0.065)
+            } else {
+                (sc.x0, sc.y0, false)
+            }
+            if ok {
+                sp.x1 = nx; sp.y1 = ny; asegs[prev_i] = sp
+                sc.x0 = nx; sc.y0 = ny; asegs[si] = sc
+            }
         }
         return pa_emit_loop_contour(cname, d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: asegs }))
     }
