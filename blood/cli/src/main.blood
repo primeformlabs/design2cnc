@@ -1517,12 +1517,66 @@ priv fn synthesize_missed_cyl_bores_dsl(
     let nf = snap.faces.len()
     let n_pos = cpos.len()
     let n_tri = mesh.triangles.len()
+    // Collect canonical vertices of MISSED_LEFTOVER horizontal planar faces so a coaxial
+    // bore whose cylindrical wall sampled EXACT still pierces its missed bottom/step shelf
+    // (e.g. thin web caps between Op 1 and Op 2 stepped bores).
+    let missed_plane_vids: Map<u64, bool> = Map.new()
+    for fr_m in mesh.face_triangle_ranges {
+        let fi_m = fr_m.face_id.idx.to_u64()
+        if fi_m >= nf || fi_m >= need_face.len() || !need_face[fi_m] { continue }
+        let .Some(frec_m) = snap.get_face(fi_m) else { continue }
+        let sid_m = frec_m.surf_id.to_u64()
+        if sid_m >= snap.surfaces.len() { continue }
+        let pf_m = match snap.surfaces[sid_m] {
+            .Plane { frame: pff } => pff,
+            _ => { continue }
+        }
+        let n_m_raw = d2cnc_brep_core.geom.Vec3.new(
+            pf_m.z_dir.dot(frame.x_dir),
+            pf_m.z_dir.dot(frame.y_dir) * my,
+            pf_m.z_dir.dot(frame.z_dir) * mz,
+        )
+        let n_m = match n_m_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        if n_m.z.abs() < 0.99 { continue }
+        let s0_m = fr_m.start.to_u64()
+        let c0_m = fr_m.count.to_u64()
+        for k_m in 0..c0_m {
+            let ti_m = s0_m + k_m
+            if ti_m >= n_tri { continue }
+            let tm = mesh.triangles[ti_m]
+            missed_plane_vids.insert(tm.v0.to_u64(), true)
+            missed_plane_vids.insert(tm.v1.to_u64(), true)
+            missed_plane_vids.insert(tm.v2.to_u64(), true)
+        }
+    }
     let bores: Vec<MissedCylBore> = []
 
     for fr in mesh.face_triangle_ranges {
         let fi_u = fr.face_id.idx
         let fi = fi_u.to_u64()
-        if fi >= nf || fi >= need_face.len() || !need_face[fi] { continue }
+        if fi >= nf || fi >= need_face.len() { continue }
+        let is_needed = need_face[fi]
+        if !is_needed {
+            if missed_plane_vids.is_empty() { continue }
+            let touches_missed_plane = false
+            let s0_t = fr.start.to_u64()
+            let c0_t = fr.count.to_u64()
+            for k_t in 0..c0_t {
+                let ti_t = s0_t + k_t
+                if ti_t >= n_tri { continue }
+                let tt = mesh.triangles[ti_t]
+                if (missed_plane_vids.lookup(tt.v0.to_u64()) ?? false)
+                    || (missed_plane_vids.lookup(tt.v1.to_u64()) ?? false)
+                    || (missed_plane_vids.lookup(tt.v2.to_u64()) ?? false) {
+                    touches_missed_plane = true
+                    break
+                }
+            }
+            if !touches_missed_plane { continue }
+        }
         let .Some(frec) = snap.get_face(fi) else { continue }
         let sid = frec.surf_id.to_u64()
         if sid >= snap.surfaces.len() { continue }
@@ -1756,9 +1810,15 @@ priv fn synthesize_missed_cyl_bores_dsl(
             let interior_blind_op1_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z_lo >= min_vise_top_lim + 0.25
             let op1_floor = if is_pocket { op1_vz + 0.25 } else { op1_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
             let op1_z_bot_lim = if interior_blind_op1_ok { min_vise_top_lim + 0.25 } else { op1_floor }
-            if app_dir.z > 0.95 && z_hi > op1_floor + 0.35 && (z_lo >= op1_z_bot_lim || is_through) {
-                let z_top = z_hi + 0.05
-                let z_bot = std.f64.max(z_lo, op1_z_bot_lim)
+            // Symmetric Op 1 + Op 2 through-bore pierce: prevents middle web caps on stepped
+            // concentric bores whose innermost cylinder faces the opposite setup.
+            // Keep the primary side bounded to [z_lo, z_hi] and only extend the opposite side
+            // 0.5mm past the interface so we never over-plunge past the true bore span.
+            let need_op1_opp = is_through && is_pocket && has_op2 && app_dir.z < -0.95 && z_hi > op1_floor + 0.35
+            let need_op1 = app_dir.z > 0.95 || need_op1_opp
+            if need_op1 && (z_hi > op1_floor + 0.35 || need_op1_opp) && (z_lo >= op1_z_bot_lim || is_through) {
+                let z_top = if need_op1_opp { 0.05 } else { z_hi + 0.05 }
+                let z_bot = std.f64.max(if need_op1_opp { z_hi - 0.5 } else { z_lo }, op1_z_bot_lim)
                 let d_cut = z_top - z_bot
                 if d_cut >= 0.35 {
                     if interior_blind_op1_ok && z_bot - 0.25 < eff_op1_vz {
@@ -1782,12 +1842,13 @@ priv fn synthesize_missed_cyl_bores_dsl(
             if has_op2 && need_op2 {
                 let z2_hi = -z_lo - sdz
                 let z2_lo = -z_hi - sdz
+                let need_op2_opp = is_through && is_pocket && app_dir.z > 0.95
                 let interior_blind_op2_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z2_lo >= min_vise_top_lim + 0.25
                 let op2_floor = if is_pocket { op2_vz + 0.25 } else { op2_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
                 let op2_z_bot_lim = if interior_blind_op2_ok { min_vise_top_lim + 0.25 } else { op2_floor }
-                if z2_hi > op2_floor + 0.35 && (z2_lo >= op2_z_bot_lim || is_through) {
-                    let z2_top = z2_hi + 0.05
-                    let z2_bot = std.f64.max(z2_lo, op2_z_bot_lim)
+                if (z2_hi > op2_floor + 0.35 || need_op2_opp) && (z2_lo >= op2_z_bot_lim || is_through) {
+                    let z2_top = if need_op2_opp { 0.05 } else { z2_hi + 0.05 }
+                    let z2_bot = std.f64.max(if need_op2_opp { z2_hi - 0.5 } else { z2_lo }, op2_z_bot_lim)
                     let d2_cut = z2_top - z2_bot
                     if d2_cut >= 0.35 {
                         if interior_blind_op2_ok && z2_bot - 0.25 < eff_op2_vz {
