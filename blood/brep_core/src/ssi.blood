@@ -1732,6 +1732,143 @@ priv fn clone_ssi_curve(sc: SsiCurve) -> SsiCurve {
     }
 }
 
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Circle` curve intersects
+/// the linear boundary edges of a coplanar `.Plane` face so narrow planar strips (< 2*pi*R/128)
+/// are never stepped over by uniform coarse trimming.
+priv fn collect_circle_plane_edge_params(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    cf: d2cnc_brep_core.geom.Frame3,
+    radius: f64,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    if !(surf is .Plane { .. }) || radius <= 1e-9 { return }
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+            let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+            let a = cf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
+            let b = cf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v1.px, v1.py, v1.pz))
+            if a.z.abs() > 1e-2 || b.z.abs() > 1e-2 { continue }
+            let dx = b.x - a.x; let dy = b.y - a.y
+            let l2 = dx * dx + dy * dy
+            if l2 <= 1e-16 { continue }
+            let bb = 2.0 * (a.x * dx + a.y * dy)
+            let cc = a.x * a.x + a.y * a.y - radius * radius
+            let disc = bb * bb - 4.0 * l2 * cc
+            if disc < -1e-6 * l2 { continue }
+            let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+            let s_cands: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+            for si in 0..2u64 {
+                let s = s_cands[si]
+                if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                    let qx = a.x + s * dx; let qy = a.y + s * dy
+                    let raw_t = std.f64.atan2(qy, qx)
+                    let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                    if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(base, t_min, t_max))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Line` curve intersects
+/// the linear or circular boundary edges of a coplanar `.Plane` face so arbitrarily narrow
+/// planar strips/wedges (< span/64) are never stepped over by uniform coarse trimming.
+priv fn collect_line_plane_edge_params(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    lo: d2cnc_brep_core.geom.Pt3,
+    ld: d2cnc_brep_core.geom.Vec3,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    let .Plane { frame: pf } = surf else { return }
+    let o_loc = pf.to_local_point(lo)
+    let d_loc = d2cnc_brep_core.geom.Vec3.new(ld.dot(pf.x_dir), ld.dot(pf.y_dir), ld.dot(pf.z_dir))
+    if o_loc.z.abs() > 1e-2 || d_loc.z.abs() > 1e-2 { return }
+    let d2_sq = d_loc.x * d_loc.x + d_loc.y * d_loc.y
+    if d2_sq <= 1e-16 { return }
+    let d2_len = d2_sq.sqrt()
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let c3 = snap.curves3[ed.curve3_id.to_u64()]
+            if c3 is .Circle { frame: cf, radius } {
+                let c_loc = pf.to_local_point(cf.origin)
+                let rx = o_loc.x - c_loc.x
+                let ry = o_loc.y - c_loc.y
+                let qb = 2.0 * (rx * d_loc.x + ry * d_loc.y)
+                let qc = rx * rx + ry * ry - radius * radius
+                let disc = qb * qb - 4.0 * d2_sq * qc
+                if disc >= -1e-6 * d2_sq {
+                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                    let ts2: [f64; 2] = [(-qb - sd) / (2.0 * d2_sq), (-qb + sd) / (2.0 * d2_sq)]
+                    for ti in 0..2u64 {
+                        let t = ts2[ti]
+                        if t >= t_min - 1e-9 && t <= t_max + 1e-9 {
+                            out_ts.push(std.f64.clamp(t, t_min, t_max))
+                        }
+                    }
+                }
+                continue
+            }
+            let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+            let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+            let a = pf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
+            let b = pf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v1.px, v1.py, v1.pz))
+            let ex = b.x - a.x
+            let ey = b.y - a.y
+            let det = d_loc.x * ey - d_loc.y * ex
+            let ax = a.x - o_loc.x
+            let ay = a.y - o_loc.y
+            if det.abs() > 1e-12 {
+                let s = (ax * d_loc.y - ay * d_loc.x) / det
+                if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                    let t = (ax * ey - ay * ex) / det
+                    if t >= t_min - 1e-9 && t <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(t, t_min, t_max))
+                    }
+                }
+            } else {
+                let perp = (ax * d_loc.y - ay * d_loc.x).abs() / d2_len
+                if perp <= 1e-2 {
+                    let ta = (ax * d_loc.x + ay * d_loc.y) / d2_sq
+                    let tb = ((b.x - o_loc.x) * d_loc.x + (b.y - o_loc.y) * d_loc.y) / d2_sq
+                    if ta >= t_min - 1e-9 && ta <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(ta, t_min, t_max))
+                    }
+                    if tb >= t_min - 1e-9 && tb <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(tb, t_min, t_max))
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn trim_curve_to_faces(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
@@ -1753,15 +1890,70 @@ priv fn trim_curve_to_faces(
     } else {
         std.f64.max(64.0, (sc.sample_pts.len() * 2).to_f64()).to_u64()
     }
-    let ts: Vec<f64> = Vec.with_capacity(n_sub + 1)
-    let ins: Vec<bool> = Vec.with_capacity(n_sub + 1)
-    let all_in = true
+    let raw_ts: Vec<f64> = Vec.with_capacity(n_sub + 16)
     for i in 0..=n_sub {
+        raw_ts.push(sc.t_min + (i.to_f64() / n_sub.to_f64()) * span)
+    }
+    // Inject exact circle/line-edge intersection parameters + their midpoints so arbitrarily
+    // narrow planar strip/wedge faces (< span/n_sub) are never stepped over by uniform sampling.
+    let hit_ts: Vec<f64> = []
+    match sc.curve3 {
+        .Circle { frame: cf, radius } => {
+            collect_circle_plane_edge_params(snap_a, face_a, surf_a, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+            collect_circle_plane_edge_params(snap_b, face_b, surf_b, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        .Line { origin: lo, dir: ld } => {
+            collect_line_plane_edge_params(snap_a, face_a, surf_a, lo, ld, sc.t_min, sc.t_max, mut hit_ts)
+            collect_line_plane_edge_params(snap_b, face_b, surf_b, lo, ld, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        _ => {}
+    }
+    if !hit_ts.is_empty() {
+        for i in 1..hit_ts.len() {
+            let key = hit_ts[i]
+            let j = i
+            while j > 0 && hit_ts[j - 1] > key {
+                hit_ts[j] = hit_ts[j - 1]
+                j -= 1
+            }
+            hit_ts[j] = key
+        }
+        for i in 0..hit_ts.len() {
+            raw_ts.push(hit_ts[i])
+            if i + 1u64 < hit_ts.len() && hit_ts[i + 1u64] - hit_ts[i] > 1e-8 {
+                raw_ts.push(0.5 * (hit_ts[i] + hit_ts[i + 1u64]))
+            }
+        }
+        if sc.closed && hit_ts.len() >= 2u64 {
+            let wrap_mid = 0.5 * (hit_ts[hit_ts.len() - 1u64] + (hit_ts[0] + span))
+            let wm = sc.t_min + std.f64.rem_euclid(wrap_mid - sc.t_min, span)
+            raw_ts.push(wm)
+        }
+    }
+    // Sort and deduplicate `raw_ts` into `ts`.
+    for i in 1..raw_ts.len() {
+        let key = raw_ts[i]
+        let j = i
+        while j > 0 && raw_ts[j - 1] > key {
+            raw_ts[j] = raw_ts[j - 1]
+            j -= 1
+        }
+        raw_ts[j] = key
+    }
+    let ts: Vec<f64> = Vec.with_capacity(raw_ts.len())
+    for i in 0..raw_ts.len() {
+        if ts.is_empty() || raw_ts[i] - ts[ts.len() - 1u64] > 1e-9 {
+            ts.push(raw_ts[i])
+        }
+    }
+    let m_last = ts.len() - 1u64
+    let ins: Vec<bool> = Vec.with_capacity(ts.len())
+    let all_in = true
+    for i in 0..=m_last {
         fuel.consume(1, "ssi_trim_sample")?
-        let t = sc.t_min + (i.to_f64() / n_sub.to_f64()) * span
+        let t = ts[i]
         let ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, t, tol_mm, coarse_uv, mut fuel)?
         if !ok { all_in = false }
-        ts.push(t)
         ins.push(ok)
     }
 
@@ -1771,7 +1963,7 @@ priv fn trim_curve_to_faces(
 
     let intervals: Vec<(f64, f64)> = []
     let i = 0u64
-    while i <= n_sub {
+    while i <= m_last {
         if !ins[i] {
             i += 1
             continue
@@ -1782,10 +1974,10 @@ priv fn trim_curve_to_faces(
             ts[i]
         }
         let j = i
-        while j + 1 <= n_sub && ins[j + 1] {
+        while j + 1 <= m_last && ins[j + 1] {
             j += 1
         }
-        let t_end = if j < n_sub && !ins[j + 1] {
+        let t_end = if j < m_last && !ins[j + 1] {
             bisect_trim_boundary(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, ts[j], ts[j + 1], mut fuel, tol_mm)?
         } else {
             ts[j]

@@ -1339,3 +1339,51 @@ test "boolean3d_wave5_cylinder_iso_v_step_cut_exact" {
     let expected = std.f64.PI * 100.0 * 10.0 - 0.5 * std.f64.PI * 100.0 * 2.0
     assert approx(mp.volume_mm3, expected, 0.5)
 }
+
+test "boolean3d_wave6_pure_line_narrow_tab_cut_exact" {
+    // Pure-Line planar wall with a 0.03mm-wide vertical tab cut cleanly by a horizontal plane:
+    // verifies unconditional `snap_cutter_poly_endpoints_uv` on pure-Line planar faces.
+    let block = make_box_at(0.0, 0.0, -10.0, 20.0, 20.0, 10.0)
+    let notch = make_box_at(0.03, 0.0, -10.0, 10.0, 5.0, 10.0)
+    let (s1, _) = run_bool_and_validate(block, notch, .Cut)
+    assert s1.is_manifold_closed
+    let horiz = make_box_at(-2.0, -2.0, -4.0, 15.0, 8.0, 5.0)
+    let (s2, _) = run_bool_and_validate(s1, horiz, .Cut)
+    assert s2.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s2, 1e-4) else { assert false; return }
+    let expected = 20.0 * 20.0 * 10.0 - 10.0 * 5.0 * 10.0 - (13.0 * 6.0 * 4.0 - 10.0 * 5.0 * 4.0)
+    assert approx(mp.volume_mm3, expected, 0.5)
+}
+
+test "boolean3d_wave6_narrow_planar_strip_circle_trim_exact" {
+    // A 0.2mm-wide planar strip on a block cut by an R=10mm cylinder (0.2mm < 2*pi*R/128 = 0.49mm):
+    // verifies `ssi.blood::collect_circle_plane_edge_params` exact circle-edge trim seeding.
+    let base = make_box_at(-20.0, -20.0, -10.0, 40.0, 40.0, 10.0)
+    let step_a = make_box_at(-20.0, -20.0, -2.0, 40.0, 19.9, 3.0)
+    let (s1, _) = run_bool_and_validate(base, step_a, .Cut)
+    assert s1.is_manifold_closed
+    let step_b = make_box_at(-20.0, 0.1, -2.0, 40.0, 20.0, 3.0)
+    let (s2, _) = run_bool_and_validate(s1, step_b, .Cut)
+    assert s2.is_manifold_closed
+    // Now a 0.2mm-wide ridge spans y in [-0.1, +0.1] at z=0. Cut it with an R=10mm cylinder!
+    let bore = make_cyl_z(0.0, 0.0, -12.0, 10.0, 14.0)
+    let (s3, _) = run_bool_and_validate(s2, bore, .Cut)
+    assert s3.is_manifold_closed
+}
+
+test "boolean3d_wave6_narrow_planar_ledge_line_trim_exact" {
+    // A 0.01mm-wide horizontal ledge on a 100mm-long plate cut orthogonally by a vertical pocket
+    // (0.01mm << 100/64 = 1.56mm): verifies `ssi.blood::collect_line_plane_edge_params` exact
+    // line-edge trim seeding never steps over narrow planar ledges.
+    let plate = make_box_at(-50.0, -20.0, -10.0, 100.0, 40.0, 10.0)
+    let upper = make_box_at(-50.0, 0.0, -5.0, 100.0, 25.0, 6.0)
+    let (s1, _) = run_bool_and_validate(plate, upper, .Cut)
+    assert s1.is_manifold_closed
+    let lower = make_box_at(-50.0, 0.01, -12.0, 100.0, 25.0, 7.0)
+    let (s2, _) = run_bool_and_validate(s1, lower, .Cut)
+    assert s2.is_manifold_closed
+    // Ledge is now y in [0.0, 0.01] at z=-5.0 across x in [-50, +50]. Cut orthogonally at x=0!
+    let orth = make_box_at(0.0, -25.0, -12.0, 60.0, 50.0, 14.0)
+    let (s3, _) = run_bool_and_validate(s2, orth, .Cut)
+    assert s3.is_manifold_closed
+}

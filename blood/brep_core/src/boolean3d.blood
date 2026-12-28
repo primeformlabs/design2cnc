@@ -488,6 +488,55 @@ priv fn extract_face_piece(
     })
 }
 
+/// Inserts an exact short linear bridge edge whenever consecutive edges in a loop have a
+/// corner gap in `(SEW_TOL_MM * 0.5, 1e-2]` (e.g. a `.Line` ending at a tangent apex `A`
+/// while the adjacent `.Ellipse` starts `0.000107mm` away at `C`), preventing
+/// `face_piece_to_snapshot` from silently rewriting `edge[k].v_end` from `A` to `C`.
+priv fn close_piece_loop_gaps(edges: [PieceEdge]) -> Vec<PieceEdge> {
+    let n = edges.len()
+    if n < 2u64 {
+        let out: Vec<PieceEdge> = Vec.with_capacity(n)
+        for i in 0..n { out.push(clone_piece_edge(edges[i])) }
+        return out
+    }
+    let out: Vec<PieceEdge> = Vec.with_capacity(n + 2u64)
+    for k in 0..n {
+        let e = edges[k]
+        out.push(clone_piece_edge(e))
+        if e.closed { continue }
+        let nxt = edges[(k + 1u64) % n]
+        if nxt.closed { continue }
+        let p_tail = if e.forward { e.p_end } else { e.p_start }
+        let p_head = if nxt.forward { nxt.p_start } else { nxt.p_end }
+        let gap = p_tail.distance(p_head)
+        if gap > SEW_TOL_MM && gap <= 1e-2 {
+            let pt_e = if e.forward { e.p_t_max } else { e.p_t_min }
+            let pt_n = if nxt.forward { nxt.p_t_min } else { nxt.p_t_max }
+            if d2cnc_brep_core.curves_surfs.eval_curve2_point(e.pcurve, pt_e) is .Ok(uv_a) {
+                if d2cnc_brep_core.curves_surfs.eval_curve2_point(nxt.pcurve, pt_n) is .Ok(uv_b) {
+                    if uv_a.distance(uv_b) <= 0.1 {
+                        out.push(PieceEdge {
+                            curve3: .Line { origin: p_tail, dir: p_head.sub_pt(p_tail) },
+                            t_min: 0.0,
+                            t_max: 1.0,
+                            p_start: p_tail,
+                            p_end: p_head,
+                            closed: false,
+                            degenerated: false,
+                            pcurve: .Line2 { origin: uv_a, dir: uv_b.sub_pt(uv_a) },
+                            p_t_min: 0.0,
+                            p_t_max: 1.0,
+                            forward: true,
+                            tol_mm: std.f64.max(e.tol_mm, SEW_TOL_MM),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn face_piece_to_snapshot(fp: FacePiece) -> d2cnc_brep_core.topo.BrepSnapshot {
     let b = d2cnc_brep_core.topo.BrepBuilder.new()
     let s_id = b.add_surface(d2cnc_brep_core.curves_surfs.clone_surface(fp.surf))
@@ -496,18 +545,19 @@ priv fn face_piece_to_snapshot(fp: FacePiece) -> d2cnc_brep_core.topo.BrepSnapsh
 
     for li in 0..fp.loops.len() {
         let lp = fp.loops[li]
-        let n = lp.edges.len()
+        let closed_es = close_piece_loop_gaps(lp.edges.view_of())
+        let n = closed_es.len()
         // Create loop vertices so consecutive edge endpoints share identical VertexId cleanly.
         let v_ids: Vec<u32> = Vec.with_capacity(n)
         for k in 0..n {
-            let e = lp.edges[k]
+            let e = closed_es[k]
             let p_head = if e.forward { e.p_start } else { e.p_end }
             let vid = b.add_vertex(p_head, std.f64.max(e.tol_mm, 1e-7))
             v_ids.push(vid.idx)
         }
         let us = b.edge_uses.len().to_u32()
         for k in 0..n {
-            let e = lp.edges[k]
+            let e = closed_es[k]
             let va_loop = v_ids[k]
             let vb_loop = if e.closed || n == 1 { va_loop } else { v_ids[(k + 1) % n] }
             let v_s = if e.forward { va_loop } else { vb_loop }
@@ -4175,25 +4225,11 @@ priv fn split_face_general_uv(
         }
     }
 
-    let need_ep_snap = match fp.surf {
-        .Plane { .. } => {
-            if !plane_circles.is_empty() {
-                true
-            } else {
-                for ci in 0..cutters.len() {
-                    match cutters[ci].curve3 { .Line { .. } | .Circle { .. } => {}, _ => { break true } }
-                } else { false }
-            }
-        }
-        _ => true
-    }
-    if need_ep_snap {
-        let has_nurbs_cut = for ci in 0..cutters.len() {
-            if cutters[ci].curve3 is .Nurbs3 { .. } { break true }
-        } else { false }
-        let snap_tol3 = if (fp.surf is .Cone { .. }) || has_nurbs_cut { 3e-4 } else { SEW_TOL_MM }
-        snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys, snap_tol3)
-    }
+    let has_nurbs_cut = for ci in 0..cutters.len() {
+        if cutters[ci].curve3 is .Nurbs3 { .. } { break true }
+    } else { false }
+    let snap_tol3 = if (fp.surf is .Cone { .. }) || has_nurbs_cut { 3e-4 } else { SEW_TOL_MM }
+    snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys, snap_tol3)
 
     let .Ok(regions) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(
         outer_uv,
