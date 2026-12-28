@@ -2269,6 +2269,22 @@ priv fn pa_stage_planar_pockets(
             }
         }
         if !isl_ok { continue }
+        // Guard against inverted B-Rep loop topology where an inner loop encloses or exceeds
+        // the declared outer loop (e.g., plunging a small inner circle straight through a solid!).
+        let ol_area_abs = (ol_lp.signed_area).abs()
+        let bad_isl = false
+        for ilp_chk in isls {
+            if (ilp_chk.signed_area).abs() >= ol_area_abs * 0.999
+                || ilp_chk.min_x < ol_lp.min_x - 0.10
+                || ilp_chk.max_x > ol_lp.max_x + 0.10
+                || ilp_chk.min_y < ol_lp.min_y - 0.10
+                || ilp_chk.max_y > ol_lp.max_y + 0.10
+            {
+                bad_isl = true
+                break
+            }
+        }
+        if bad_isl { continue }
 
         // If multi-tier `outer_tiers` already trimmed the full Z-height outer silhouette,
         // skip any `+Z`/`-Z` planar face whose outer loop extends outside (or flush with)
@@ -4369,7 +4385,45 @@ priv fn pa_intersect_two_circles_near(
     if bd <= max_shift { (bx, by, true) } else { (px, py, false) }
 }
 
-priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
+priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let n = pts.len()
+    if n < 16 {
+        let copy: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        for p in pts { copy.push(p) }
+        return copy
+    }
+    let min_d2 = min_step_mm * min_step_mm
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    out.push(pts[0])
+    for i in 1..n {
+        let prev = out[out.len() - 1]
+        let dx = pts[i].x - prev.x
+        let dy = pts[i].y - prev.y
+        if dx * dx + dy * dy >= min_d2 {
+            out.push(pts[i])
+        }
+    }
+    if out.len() >= 4 {
+        let f = out[0]
+        let l = out[out.len() - 1]
+        let dx = l.x - f.x
+        let dy = l.y - f.y
+        if dx * dx + dy * dy < min_d2 {
+            let trimmed: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(out.len() - 1)
+            for k in 0..(out.len() - 1) { trimmed.push(out[k]) }
+            out = trimmed
+        }
+    }
+    if out.len() >= 3 { out } else {
+        let copy: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        for p in pts { copy.push(p) }
+        copy
+    }
+}
+
+priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
+    let clean_pts = pa_dedup_micro_pts(pts_in, 0.02)
+    let pts = clean_pts.view_of()
     if pa_fit_circle_to_poly(pts, 0.03) is .Some((cx, cy, r)) {
         let (scx, scy, sr, _sn) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
         let s = "contour ${cname} {\n"
