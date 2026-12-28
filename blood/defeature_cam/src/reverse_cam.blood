@@ -4048,7 +4048,7 @@ priv fn rc_emit_mill_turn(
                 } else {
                     "${fmt_5(s_ang_ax)}deg + i * (360deg / ${cnt_ax})"
                 }
-                let dz_ax_cut = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0) + if c.open_back { 0.9 } else { 0.0 }
+                let dz_ax_cut = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0) + if c.open_back && c.z_min_mach <= -part_len + 0.5 { 0.9 } else { 0.0 }
                 let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.5, dz_ax_cut)
                 let gear_kind_lbl = if c.is_internal_axial_gear { "Internal Straight Spur Gear" } else { "Axial Spur Gear" }
                 src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} (${cnt_ax}x, B0, D${fmt_num(t_dia)}mm)\" {\n")
@@ -10267,6 +10267,7 @@ pub fn synthesize_reverse_cam(
                             cavities[ci].internal_gear_slot_width_mm = g.internal_gear_slot_width_mm
                             if g.internal_gear_tooth_count >= 8u32 { cavities[ci].repeat_count = g.internal_gear_tooth_count }
                         }
+                        cavities[ci].start_angle_deg = s_ang_cand
                         cavities[ci].axial_access_from_rear = if flip_z { !g.axial_access_from_rear } else { g.axial_access_from_rear }
                         let ax_pts: Vec<(f64, f64)> = []
                         if flip_z {
@@ -11243,6 +11244,90 @@ pub fn synthesize_reverse_cam(
             break
         }
     }
+    // Synthesize front/rear lead-in counterbore steps for recessed straight internal axial gears
+    // proven axially open behind a wider coaxial bore (zero solid interference in [0..z_max] / [-L..z_min]).
+    if is_cyl && flavor == "mill_turn" {
+        for c_ig_cb in cavities {
+            if !c_ig_cb.is_internal_axial_gear
+                || c_ig_cb.internal_gear_tooth_count < 8u32
+                || c_ig_cb.internal_gear_root_dia_mm <= c_ig_cb.internal_gear_tip_dia_mm + 0.5
+                || c_ig_cb.internal_gear_tip_dia_mm <= 4.0
+            {
+                continue
+            }
+            let d_root_cb = c_ig_cb.internal_gear_root_dia_mm
+            let d_tip_cb = c_ig_cb.internal_gear_tip_dia_mm
+            let has_front_cb = c_ig_cb.open_front && c_ig_cb.z_max_mach < -0.5
+            let has_rear_cb = c_ig_cb.open_back && c_ig_cb.z_min_mach > -part_len + 0.5
+            if has_front_cb {
+                let already_fc = false
+                for fbs_e in front_bores {
+                    if fbs_e.z_front_mach >= -0.5 && fbs_e.dia_mm >= d_root_cb - 0.5 {
+                        already_fc = true
+                        break
+                    }
+                }
+                if !already_fc {
+                    let cb_seg = BoreSeg {
+                        source_step: c_ig_cb.source_step,
+                        dia_mm: d_root_cb,
+                        outer_dia_mm: d_root_cb,
+                        z_front_mach: 0.0,
+                        z_back_mach: c_ig_cb.z_max_mach,
+                        depth_mm: c_ig_cb.z_max_mach.abs(),
+                        volume_mm3: 0.0,
+                        label: "Lead-in counterbore for recessed internal gear",
+                        is_rear: false,
+                    }
+                    let tip_seg = BoreSeg {
+                        source_step: c_ig_cb.source_step,
+                        dia_mm: d_tip_cb,
+                        outer_dia_mm: d_tip_cb,
+                        z_front_mach: c_ig_cb.z_max_mach,
+                        z_back_mach: c_ig_cb.z_min_mach,
+                        depth_mm: (c_ig_cb.z_max_mach - c_ig_cb.z_min_mach).abs(),
+                        volume_mm3: 0.0,
+                        label: "Minor bore for recessed internal gear",
+                        is_rear: false,
+                    }
+                    front_bores = [cb_seg, tip_seg]
+                    front_bore_opt = .Some(BoreSeg {
+                        source_step: c_ig_cb.source_step,
+                        dia_mm: d_root_cb,
+                        outer_dia_mm: d_root_cb,
+                        z_front_mach: 0.0,
+                        z_back_mach: c_ig_cb.z_min_mach,
+                        depth_mm: c_ig_cb.z_min_mach.abs(),
+                        volume_mm3: 0.0,
+                        label: "Stepped bore for recessed internal gear",
+                        is_rear: false,
+                    })
+                }
+            }
+            if has_rear_cb {
+                let already_rc = false
+                for rbs_e in rear_bores {
+                    if rbs_e.z_back_mach <= -part_len + 0.5 && rbs_e.dia_mm >= d_root_cb - 0.5 {
+                        already_rc = true
+                        break
+                    }
+                }
+                if !already_rc {
+                    rear_bores.push(BoreSeg {
+                        source_step: c_ig_cb.source_step,
+                        dia_mm: d_root_cb,
+                        outer_dia_mm: d_root_cb,
+                        z_front_mach: c_ig_cb.z_min_mach,
+                        z_back_mach: -part_len,
+                        depth_mm: (-part_len - c_ig_cb.z_min_mach).abs(),
+                        volume_mm3: 0.0,
+                        label: "Op 2 rear lead-in counterbore for recessed internal gear",
+                        is_rear: true,
+                    })
+                }
+            }
+        }
+    }
     let has_rear_csk = false
     for h_rc_chk in holes {
         if h_rc_chk.is_countersink && h_rc_chk.is_axial
@@ -11509,7 +11594,9 @@ pub fn synthesize_reverse_cam(
         // so rear boring never wipes out internal gear teeth!
         for c_ig in cavities {
             if c_ig.is_internal_axial_gear && c_ig.internal_gear_tooth_count >= 8u32 && c_ig.internal_gear_tip_dia_mm > 4.0 {
-                if c_ig.axial_access_from_rear || c_ig.z_min_mach <= -part_len + 10.0 {
+                // Do not cap rear counterbore when it stops strictly short of a recessed internal gear.
+                let is_recessed_rear_cb = c_ig.open_back && c_ig.z_min_mach > -part_len + 0.5 && rear_bore_inner_z <= c_ig.z_min_mach + 0.25
+                if !is_recessed_rear_cb && (c_ig.axial_access_from_rear || c_ig.z_min_mach <= -part_len + 10.0) {
                     if rear_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < rear_bore_tooth_cap_dia {
                         rear_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
                     }
@@ -11563,7 +11650,9 @@ pub fn synthesize_reverse_cam(
     let front_bore_tooth_cap_dia: f64 = 0.0
     for c_ig in cavities {
         if c_ig.is_internal_axial_gear && c_ig.internal_gear_tooth_count >= 8u32 && c_ig.internal_gear_tip_dia_mm > 4.0 {
-            if !c_ig.axial_access_from_rear || c_ig.z_max_mach >= -10.0 {
+            // Do not cap a stepped front lead-in counterbore that steps down to tip_dia at z_max_mach.
+            let is_stepped_recessed_fb = front_bores.len() >= 2u64 && c_ig.open_front && c_ig.z_max_mach < -0.5
+            if !is_stepped_recessed_fb && (!c_ig.axial_access_from_rear || c_ig.z_max_mach >= -10.0) {
                 if front_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < front_bore_tooth_cap_dia {
                     front_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
                 }
@@ -13350,6 +13439,9 @@ pub fn synthesize_reverse_cam(
                 if tools[ti].dsl_name == tname_sc {
                     let slim_hd_sc = std.f64.max(tools[ti].dia_mm + 4.0, 9.0)
                     if slim_hd_sc < tools[ti].holder_dia_mm { tools[ti].holder_dia_mm = slim_hd_sc }
+                    if req_rc_sc > tools[ti].flute_len_mm { tools[ti].flute_len_mm = req_rc_sc }
+                    if req_rc_sc + 2.0 > tools[ti].reach_mm { tools[ti].reach_mm = req_rc_sc + 2.0 }
+                    if req_rc_sc + 2.0 > tools[ti].max_depth_mm { tools[ti].max_depth_mm = req_rc_sc + 2.0 }
                     break
                 }
             }

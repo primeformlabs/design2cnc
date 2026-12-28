@@ -5582,6 +5582,53 @@ priv fn extract_axial_prismatic_gullet_xy(
 /// Detects and extracts exact tooth count `N`, root/tip diameters, mid-height gullet slot width,
 /// and a single-gullet 2D `(x_rad, y_tan)` CCW contour (closed inward past `r_tip`) for any
 /// open-ended internal straight spur gear or axial spline ring (`helix_angle ≈ 0°`).
+// Returns true if the internal radial annulus `[r_in_c, r_out_c]` across axial band `[z_lo, z_hi]`
+// is completely clear of solid faces (allowing axial end-mill / boring-bar entry from a wider bore).
+priv fn is_internal_annulus_axially_open(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    r_in_c: f64,
+    r_out_c: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> bool {
+    if z_hi <= z_lo + 0.05 || r_out_c <= r_in_c + 0.25 {
+        return false
+    }
+    let r_lo_chk = r_in_c + 0.05
+    let r_hi_chk = r_out_c - 0.15
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let s = snap.surfaces[sid]
+        let is_z_plane = match s {
+            .Plane { frame: pf } => pf.z_dir.dot(frame.z_dir).abs() >= 0.90,
+            _ => false,
+        }
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if fpts.is_empty() { continue }
+        let fr_lo = std.f64.INFINITY
+        let fr_hi = std.f64.NEG_INFINITY
+        let hits_z = false
+        for p in fpts {
+            let (rr, _, zz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+            if zz >= z_lo && zz <= z_hi {
+                hits_z = true
+                if rr >= r_lo_chk && rr <= r_hi_chk {
+                    return false
+                }
+                if rr < fr_lo { fr_lo = rr }
+                if rr > fr_hi { fr_hi = rr }
+            }
+        }
+        if is_z_plane && hits_z && fr_lo < r_hi_chk && fr_hi > r_lo_chk {
+            return false
+        }
+    }
+    true
+}
+
 priv fn extract_internal_axial_gear(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     frame: d2cnc_brep_core.geom.Frame3,
@@ -11034,32 +11081,48 @@ priv fn fe_phase_d_stock_closure(
             }
 
             // Check open-ended internal straight spur gears / axial spline rings (`r_out < r_local_od`,
-            // `helix_angle ≈ 0°`). Recovers exact tooth count `N` (not sub-patch count), root/tip
-            // diameters, mid-height gullet slot width, and inward-closed 2D single-gullet contour.
+            // `helix_angle ≈ 0°`). Also detect rings recessed behind a wider coaxial counterbore
+            // (e.g. D65 bore opening onto a D58..D65 toothed center ring) via exact annulus clearance.
             let min_tooth_depth_int = std.f64.min(3.0, std.f64.max(0.25, 0.025 * r_part))
-            if (steps[si].geom.open_z_min || steps[si].geom.open_z_max)
-                && !steps[si].geom.is_axial_prismatic_od
+            if !steps[si].geom.is_axial_prismatic_od
                 && steps[si].repeat_count >= 6u32
                 && steps[si].required_operation_hint != "helical_5axis_channel"
                 && (r_out_c - r_in_c) >= min_tooth_depth_int
                 && (z1 - z0) >= 2.0
                 && r_out_c < r_local_od - 1.5
             {
-                let use_rear_int = !steps[si].geom.open_z_max && steps[si].geom.open_z_min
-                let z_plane_int = if use_rear_int { z0 } else { z1 }
-                let (ok_ig, n_t, d_root, d_tip, slot_w, ref_a, ig_xy) = extract_internal_axial_gear(
-                    init_snap, frame, r_in_c, r_out_c, z0, z1, z_plane_int,
-                )
-                if ok_ig && n_t >= 8u32 && (steps[si].repeat_count % n_t == 0u32) {
-                    steps[si].geom.is_internal_axial_gear = true
-                    steps[si].geom.internal_gear_tooth_count = n_t
-                    steps[si].geom.internal_gear_root_dia_mm = d_root
-                    steps[si].geom.internal_gear_tip_dia_mm = d_tip
-                    steps[si].geom.internal_gear_slot_width_mm = slot_w
-                    steps[si].geom.axial_access_from_rear = use_rear_int
-                    steps[si].geom.axial_xy_contour = ig_xy
-                    steps[si].geom.start_angle_deg = ref_a
-                    steps[si].repeat_count = n_t
+                let int_open_max = steps[si].geom.open_z_max
+                let int_open_min = steps[si].geom.open_z_min
+                let recessed_check = !int_open_max && !int_open_min
+                if recessed_check {
+                    if z1 < stock.z_max_mm - 0.25 {
+                        int_open_max = is_internal_annulus_axially_open(init_snap, frame, r_in_c, r_out_c, z1 + 0.15, stock.z_max_mm - 0.10)
+                    }
+                    if z0 > stock.z_min_mm + 0.25 {
+                        int_open_min = is_internal_annulus_axially_open(init_snap, frame, r_in_c, r_out_c, stock.z_min_mm + 0.10, z0 - 0.15)
+                    }
+                }
+                if int_open_max || int_open_min {
+                    let use_rear_int = !int_open_max && int_open_min
+                    let z_plane_int = if use_rear_int { z0 } else { z1 }
+                    let (ok_ig, n_t, d_root, d_tip, slot_w, ref_a, ig_xy) = extract_internal_axial_gear(
+                        init_snap, frame, r_in_c, r_out_c, z0, z1, z_plane_int,
+                    )
+                    if ok_ig && n_t >= 8u32 && (steps[si].repeat_count % n_t == 0u32) {
+                        steps[si].geom.is_internal_axial_gear = true
+                        steps[si].geom.internal_gear_tooth_count = n_t
+                        steps[si].geom.internal_gear_root_dia_mm = d_root
+                        steps[si].geom.internal_gear_tip_dia_mm = d_tip
+                        steps[si].geom.internal_gear_slot_width_mm = slot_w
+                        steps[si].geom.axial_access_from_rear = use_rear_int
+                        steps[si].geom.axial_xy_contour = ig_xy
+                        steps[si].geom.start_angle_deg = ref_a
+                        steps[si].repeat_count = n_t
+                        if recessed_check {
+                            if int_open_max { steps[si].geom.open_z_max = true }
+                            if int_open_min { steps[si].geom.open_z_min = true }
+                        }
+                    }
                 }
             }
         }
