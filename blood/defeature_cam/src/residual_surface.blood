@@ -1073,6 +1073,22 @@ pub fn build_surface_patch_for_face(
     build_surface_patch_inner(face, axis, tri_idx, tool_name, tool_dia_mm, cfg, false)
 }
 
+/// True when `f` is a razor-thin horizontal `45deg`-class bevel/chamfer (`0.35 <= |nz| <= 0.90`,
+/// world `Z`-span `<= 0.30mm`). Invariant to `work_plane` `(tilt_a, rotate_c)` and `Op 2` flip.
+priv fn is_thin_horiz_bevel(f: UncutFacePacket) -> bool {
+    if f.pts_cnc.len() < 3u64 || f.norms_cnc.is_empty() { return false }
+    let mn = mean_unit_normal(f.norms_cnc.view_of())
+    let az = mn.z.abs()
+    if az < 0.35 || az > 0.90 { return false }
+    let z0 = std.f64.INFINITY
+    let z1 = std.f64.NEG_INFINITY
+    for pt in f.pts_cnc {
+        if pt[2] < z0 { z0 = pt[2] }
+        if pt[2] > z1 { z1 = pt[2] }
+    }
+    (z1 - z0) <= 0.30
+}
+
 priv fn build_surface_patch_inner(
     face: UncutFacePacket,
     axis: SurfaceAxisSpec,
@@ -1103,14 +1119,23 @@ priv fn build_surface_patch_inner(
         return .None
     }
     let eff_r = min_f(face.min_concave_r_mm, max_f(min_f(span_u, span_v) * 0.50, 0.25))
-    let step_mm = adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
+    let is_thin_bev = axis.tilt_a_deg > 10.0 && axis.tilt_a_deg < 80.0 && is_thin_horiz_bevel(face)
+    let step_mm = if is_thin_bev {
+        min_f(adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm), 0.12)
+    } else {
+        adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
+    }
     let min_g = cfg.min_grid_dim.to_f64()
-    // Allow finer resolution along the long axis of narrow bevels/strips (`min_span <= 2.5mm`)
-    // and elongated chamfer/fillet ribbons (`min_span <= 8.0mm, max_span >= 15.0mm, aspect >= 2.5`)
-    // without bloating square patches.
+    // Allow finer resolution along the long axis of narrow bevels/strips (`min_span <= 2.5mm`),
+    // isolated Z-thin horizontal chamfers (`<= 15mm x 6.5mm`), and elongated chamfer/fillet ribbons
+    // (`min_span <= 8.0mm, max_span >= 15.0mm, aspect >= 2.5`) without bloating square patches.
     let min_sp = min_f(span_u, span_v)
     let max_sp = max_f(span_u, span_v)
-    let max_g = if min_sp <= 8.0 && max_sp >= 15.0 && max_sp >= 2.5 * min_sp {
+    let max_g = if is_thin_bev && min_sp <= 6.5 && max_sp <= 15.0 {
+        max_f(cfg.max_grid_dim.to_f64(), 84.0)
+    } else if is_thin_bev {
+        max_f(cfg.max_grid_dim.to_f64(), 48.0)
+    } else if min_sp <= 8.0 && max_sp >= 15.0 && max_sp >= 2.5 * min_sp {
         max_f(cfg.max_grid_dim.to_f64(), 64.0)
     } else if min_sp <= 2.5 {
         max_f(cfg.max_grid_dim.to_f64(), 44.0)
@@ -2593,6 +2618,7 @@ pub fn plan_residual_surface_finish(
             let f_work = if ax_eff.is_op2 { flip_face_op2(f_raw, op2_z_offset_mm) } else { f_raw }
             let f_mn = mean_unit_normal(f_work.norms_cnc.view_of())
             let is_narrow = min_f(su, sv) < 1.5
+            let is_thin_bev = is_thin_horiz_bevel(f_work)
             let eff_gap = if use_sheet_mode { max_f(cfg.merge_gap_mm, cfg.sheet_merge_gap_mm) } else { cfg.merge_gap_mm }
             let eff_min_dot = if use_sheet_mode { cfg.sheet_min_normal_dot } else { 0.94 }
             let eff_w_gap = if is_narrow {
@@ -2601,36 +2627,39 @@ pub fn plan_residual_surface_finish(
                 cfg.merge_w_gap_mm
             }
             let merged_gi = grp_ai.len()
-            for gi in start_g..grp_ai.len() {
-                let bb = grp_bb[gi]
-                let nu0 = min_f(bb[0], u0); let nu1 = max_f(bb[1], u1)
-                let nv0 = min_f(bb[2], v0); let nv1 = max_f(bb[3], v1)
-                let nw0 = min_f(bb[4], w0); let nw1 = max_f(bb[5], w1)
-                let gap_u = max_f(0.0, max_f(bb[0] - u1, u0 - bb[1]))
-                let gap_v = max_f(0.0, max_f(bb[2] - v1, v0 - bb[3]))
-                let gap_w = max_f(0.0, max_f(bb[4] - w1, w0 - bb[5]))
-                // Overlap-aware same-axis deduplication: faces that already overlap in `(u, v)`
-                // share one heightfield sheet regardless of tilt difference (saving `20-35%` of
-                // patch slots and ClearNC audit time on dense curved housings!).
-                let overlaps_uv = use_sheet_mode && gap_u <= 0.5 && gap_v <= 0.5
-                let min_dot_here = if overlaps_uv { 0.0 } else { eff_min_dot }
-                let w_gap_here = if overlaps_uv { max_f(eff_w_gap, 10.0) } else { eff_w_gap }
-                if grp_mn[gi].dot(f_mn) < min_dot_here { continue }
-                if gap_u <= eff_gap && gap_v <= eff_gap && gap_w <= w_gap_here
-                    && (nu1 - nu0) <= eff_max_span && (nv1 - nv0) <= eff_max_span
-                    && (nw1 - nw0) <= w_gap_here * 2.0
-                {
-                    merged_gi = gi
-                    grp_bb[gi] = [nu0, nu1, nv0, nv1, nw0, nw1]
-                    grp_area[gi] = (nu1 - nu0) * (nv1 - nv0)
-                    grp_fids[gi].push(f_work.face_id)
-                    grp_members[gi].push(fi)
-                    for p in f_work.pts_cnc { grp_pts[gi].push(p) }
-                    for n in f_work.norms_cnc { grp_norms[gi].push(n) }
-                    grp_mn[gi] = mean_unit_normal(grp_norms[gi].view_of())
-                    if f_work.min_concave_r_mm < grp_min_r[gi] { grp_min_r[gi] = f_work.min_concave_r_mm }
-                    if f_work.is_concave { grp_concave[gi] = true }
-                    break
+            if !is_thin_bev {
+                for gi in start_g..grp_ai.len() {
+                    let bb = grp_bb[gi]
+                    if grp_members[gi].len() == 1u64 && is_thin_horiz_bevel(faces[grp_members[gi][0u64]]) { continue }
+                    let nu0 = min_f(bb[0], u0); let nu1 = max_f(bb[1], u1)
+                    let nv0 = min_f(bb[2], v0); let nv1 = max_f(bb[3], v1)
+                    let nw0 = min_f(bb[4], w0); let nw1 = max_f(bb[5], w1)
+                    let gap_u = max_f(0.0, max_f(bb[0] - u1, u0 - bb[1]))
+                    let gap_v = max_f(0.0, max_f(bb[2] - v1, v0 - bb[3]))
+                    let gap_w = max_f(0.0, max_f(bb[4] - w1, w0 - bb[5]))
+                    // Overlap-aware same-axis deduplication: faces that already overlap in `(u, v)`
+                    // share one heightfield sheet regardless of tilt difference (saving `20-35%` of
+                    // patch slots and ClearNC audit time on dense curved housings!).
+                    let overlaps_uv = use_sheet_mode && gap_u <= 0.5 && gap_v <= 0.5
+                    let min_dot_here = if overlaps_uv { 0.0 } else { eff_min_dot }
+                    let w_gap_here = if overlaps_uv { max_f(eff_w_gap, 10.0) } else { eff_w_gap }
+                    if grp_mn[gi].dot(f_mn) < min_dot_here { continue }
+                    if gap_u <= eff_gap && gap_v <= eff_gap && gap_w <= w_gap_here
+                        && (nu1 - nu0) <= eff_max_span && (nv1 - nv0) <= eff_max_span
+                        && (nw1 - nw0) <= w_gap_here * 2.0
+                    {
+                        merged_gi = gi
+                        grp_bb[gi] = [nu0, nu1, nv0, nv1, nw0, nw1]
+                        grp_area[gi] = (nu1 - nu0) * (nv1 - nv0)
+                        grp_fids[gi].push(f_work.face_id)
+                        grp_members[gi].push(fi)
+                        for p in f_work.pts_cnc { grp_pts[gi].push(p) }
+                        for n in f_work.norms_cnc { grp_norms[gi].push(n) }
+                        grp_mn[gi] = mean_unit_normal(grp_norms[gi].view_of())
+                        if f_work.min_concave_r_mm < grp_min_r[gi] { grp_min_r[gi] = f_work.min_concave_r_mm }
+                        if f_work.is_concave { grp_concave[gi] = true }
+                        break
+                    }
                 }
             }
             if merged_gi == grp_ai.len() {
@@ -3962,4 +3991,57 @@ test "residual_surface F2 rescue never flips upward-facing Op1 faces past 93deg 
             assert p.tilt_a_deg <= 93.0
         }
     }
+}
+
+test "residual_surface isolates Z-thin horizontal bevel from merge_sheet with tight grid" {
+    let bevel = UncutFacePacket {
+        face_id: 630u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [
+            [0.0, 0.0, -1.06],
+            [6.0, 0.0, -1.06],
+            [6.0, 0.20, -1.16],
+            [0.0, 0.20, -1.16],
+        ],
+        norms_cnc: [
+            [0.0, 0.7071, 0.7071],
+            [0.0, 0.7071, 0.7071],
+            [0.0, 0.7071, 0.7071],
+            [0.0, 0.7071, 0.7071],
+        ],
+    }
+    let big_wall = UncutFacePacket {
+        face_id: 629u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [
+            [0.0, 0.0, -1.06],
+            [6.0, 0.0, -1.06],
+            [6.0, 2.0, -3.06],
+            [0.0, 2.0, -3.06],
+        ],
+        norms_cnc: [
+            [0.0, 0.7071, 0.7071],
+            [0.0, 0.7071, 0.7071],
+            [0.0, 0.7071, 0.7071],
+            [0.0, 0.7071, 0.7071],
+        ],
+    }
+    assert is_thin_horiz_bevel(bevel.clone())
+    assert !is_thin_horiz_bevel(big_wall.clone())
+    let empty_tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { enable_swarf: false, enable_lofted_5x: false }
+    let plan = plan_residual_surface_finish([bevel, big_wall], empty_tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 2u64
+    let found_tight = false
+    for p in plan.patches {
+        if p.face_ids.len() == 1u64 && p.face_ids[0u64] == 630u32 {
+            assert p.grid_step_mm <= 0.14
+            found_tight = true
+        }
+    }
+    assert found_tight
 }
