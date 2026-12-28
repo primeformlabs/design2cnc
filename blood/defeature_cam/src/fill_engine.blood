@@ -4805,6 +4805,64 @@ priv fn detect_helical_bolt_circle(
 /// (e.g. external spur gear / axial spline teeth) and extracts the exact smooth 2D `(x_rad, y_tan)`
 /// cross-section contour of ONE gullet centered on `f.theta_center_deg`, extended radially outward
 /// past `r_hi + 3.0mm` so a live axial `B=0`/`B=180` end mill cuts silky-smooth involute flanks.
+/// Collects all Z-vertical wall faces inside one periodic angular sector `[th_mid - half_pitch, th_mid + half_pitch]`
+/// strictly inside `r_local_od - 0.02` so mirrored half-gullet symmetry groups (e.g. `2N` root fillets
+/// on an `N`-tooth timing pulley) reconstruct the complete, unbroken `N`-tooth gullet contour.
+priv fn collect_sector_axial_gullet_faces(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    z0: f64,
+    z1: f64,
+    r_local_od: f64,
+    th_mid_deg: f64,
+    half_pitch_deg: f64,
+) -> (Vec<u32>, f64, f64) {
+    let th_ref = th_mid_deg * (std.f64.PI / 180.0)
+    let lim_rad = std.f64.max(1.0, half_pitch_deg - 0.5) * (std.f64.PI / 180.0)
+    let r_min_s = std.f64.INFINITY
+    let r_max_s = std.f64.NEG_INFINITY
+    let out: Vec<u32> = []
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        let is_z_wall = match s {
+            .Plane { frame: pf } => pf.z_dir.dot(frame.z_dir).abs() < 0.20,
+            .Cylinder { frame: cf, .. } => cf.z_dir.dot(frame.z_dir).abs() >= 0.90,
+            .Cone { frame: cf, .. } => cf.z_dir.dot(frame.z_dir).abs() >= 0.90,
+            .Extrusion { dir, .. } => dir.dot(frame.z_dir).abs() >= 0.90,
+            .NurbsSurf { .. } => true,
+            _ => false,
+        }
+        if !is_z_wall { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.is_empty() { continue }
+        let in_z = false
+        let z_ok = true
+        let th_ok = true
+        let f_rmin = std.f64.INFINITY
+        let f_rmax = std.f64.NEG_INFINITY
+        for p in pts {
+            let (rr, th, zz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+            if zz < z0 - 0.15 || zz > z1 + 0.15 { z_ok = false; break }
+            if zz >= z0 && zz <= z1 { in_z = true }
+            let dth = (d2cnc_defeature_cam.surface_graph.unwrap_angle_near(th, th_ref) - th_ref).abs()
+            if dth > lim_rad { th_ok = false; break }
+            if rr < f_rmin { f_rmin = rr }
+            if rr > f_rmax { f_rmax = rr }
+        }
+        let is_od_tip_cyl = match s {
+            .Cylinder { frame: cf, .. } => cf.z_dir.dot(frame.z_dir).abs() >= 0.90 && f_rmin >= r_local_od - 0.03,
+            _ => false,
+        }
+        if z_ok && in_z && th_ok && !is_od_tip_cyl && f_rmin < r_local_od - 0.05 {
+            out.push(fi.to_u32())
+            if f_rmin < r_min_s { r_min_s = f_rmin }
+            if f_rmax > r_max_s { r_max_s = f_rmax }
+        }
+    }
+    (out, r_min_s, r_max_s)
+}
+
 /// Verifies a horizontal radial ray from a candidate external gear/sprocket gullet at
 /// `theta_center_deg` exits to free air (`r > r_hi + 0.3mm`) over `z ∈ [z0 + 0.2, z1 - 0.2]`
 /// without hitting any non-Z-cap B-Rep face (rejects enclosed pockets inside a solid outer rim).
@@ -4826,14 +4884,22 @@ priv fn is_gullet_radially_open_to_od(
             continue
         }
         let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        let f_zmin = std.f64.INFINITY
+        let f_zmax = std.f64.NEG_INFINITY
+        let ang_rad_hit = false
         for p in pts {
             let (rr, th, zz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
-            if zz < z0 + z_pad || zz > z1 - z_pad { continue }
-            if rr <= r_hi + 0.3 { continue }
-            let dth = (d2cnc_defeature_cam.surface_graph.unwrap_angle_near(th, th_ref) - th_ref).abs()
-            if dth <= dth_lim {
-                return false
+            if zz < f_zmin { f_zmin = zz }
+            if zz > f_zmax { f_zmax = zz }
+            if rr > r_hi + 0.3 {
+                let dth = (d2cnc_defeature_cam.surface_graph.unwrap_angle_near(th, th_ref) - th_ref).abs()
+                if dth <= dth_lim {
+                    ang_rad_hit = true
+                }
             }
+        }
+        if ang_rad_hit && f_zmax >= z0 + z_pad && f_zmin <= z1 - z_pad {
+            return false
         }
     }
     true
@@ -10313,6 +10379,67 @@ priv fn fe_phase_d_stock_closure(
                                 }
                             }
                             break
+                        }
+                    }
+                    // Fallback/upgrade for mirrored `2N`-member fillet pairs (e.g. timing pulleys where
+                    // each tooth contributes two symmetric root fillets around a true `N`-tooth pitch):
+                    // collapse to `N = round(360 / pitch_deg)`, disambiguate the open gullet midpoint
+                    // via the radial-exit ray check, and extract the complete sector gullet contour
+                    // whenever the sector spans strictly more of the gullet than the single fillet.
+                    if steps[si].geom.pattern_motif_angles_deg.len() == 2u64
+                        && steps[si].pitch_deg > 1.0
+                    {
+                        let n_t_f = (360.0 / steps[si].pitch_deg).round()
+                        let n_t = n_t_f.to_u32()
+                        if n_t >= 6u32 && steps[si].repeat_count == 2u32 * n_t
+                            && (360.0 / n_t_f - steps[si].pitch_deg).abs() <= 0.5
+                        {
+                            let pitch_t = 360.0 / n_t_f
+                            let ma0 = steps[si].geom.pattern_motif_angles_deg[0u64]
+                            let ma1 = steps[si].geom.pattern_motif_angles_deg[1u64]
+                            let d_ma = std.f64.rem_euclid(ma1 - ma0 + 0.5 * pitch_t, pitch_t) - 0.5 * pitch_t
+                            let mid_a = std.f64.rem_euclid(ma0 + 0.5 * d_ma, 360.0)
+                            let mid_b = std.f64.rem_euclid(mid_a + 0.5 * pitch_t, 360.0)
+                            let (sec_a, ra_min, ra_max) = collect_sector_axial_gullet_faces(init_snap, frame, z0, z1, r_local_od, mid_a, 0.5 * pitch_t)
+                            let (sec_b, rb_min, rb_max) = collect_sector_axial_gullet_faces(init_snap, frame, z0, z1, r_local_od, mid_b, 0.5 * pitch_t)
+                            let open_a = is_gullet_radially_open_to_od(init_snap, frame, z0, z1, r_out_c, mid_a)
+                            let open_b = is_gullet_radially_open_to_od(init_snap, frame, z0, z1, r_out_c, mid_b)
+                            let na = sec_a.len()
+                            let nb = sec_b.len()
+                            let pick_b = (open_b && !open_a) || (open_b == open_a && nb > na)
+                            let th_open = if pick_b { mid_b } else { mid_a }
+                            let sec_faces = if pick_b { sec_b.clone() } else { sec_a.clone() }
+                            let r_sec_min = if pick_b { rb_min } else { ra_min }
+                            let r_sec_max = if pick_b { rb_max } else { ra_max }
+                            let n_sec = sec_faces.len()
+                            if (open_a || open_b) {
+                                let expands_gullet = !steps[si].geom.is_axial_prismatic_od
+                                    || (n_sec >= 3u64 && (r_sec_max > r_out_c + 0.05 || r_sec_min < r_in_c - 0.01))
+                                if expands_gullet && n_sec >= 2u64 && r_sec_max > r_sec_min + min_tooth_depth {
+                                    let f_sec = d2cnc_defeature_cam.surface_graph.FeatureCandidate {
+                                        faces: sec_faces,
+                                        theta_center_deg: th_open,
+                                        r_min_mm: r_sec_min,
+                                        r_max_mm: r_sec_max,
+                                        z_min_mm: z0,
+                                        z_max_mm: z1,
+                                    }
+                                    let (ok_sec, xy_sec, ang_sec) = extract_axial_prismatic_gullet_xy(
+                                        init_snap, f_sec, frame, r_sec_min, r_sec_max, z_plane,
+                                    )
+                                    if ok_sec && xy_sec.len() >= 4u64 {
+                                        steps[si].repeat_count = n_t
+                                        steps[si].pitch_deg = pitch_t
+                                        steps[si].geom.dia_mm = 2.0 * r_sec_min
+                                        steps[si].geom.outer_dia_mm = 2.0 * r_sec_max
+                                        steps[si].geom.depth_mm = r_sec_max - r_sec_min
+                                        steps[si].geom.is_axial_prismatic_od = true
+                                        steps[si].geom.axial_access_from_rear = use_rear
+                                        steps[si].geom.axial_xy_contour = xy_sec
+                                        steps[si].geom.start_angle_deg = ang_sec
+                                    }
+                                }
+                            }
                         }
                     }
                 }
