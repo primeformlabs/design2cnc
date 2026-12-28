@@ -1466,6 +1466,84 @@ pub fn synthesize_analytical_prismatic(
                         if !dup { z_levels.push(o.z) }
                     }
                 }
+            } else if snap.surfaces[sid] is .Cylinder { frame: sf_c, .. } {
+                if pa_abs(pa_world_to_frame_vec(stock_to_op1, sf_c.z_dir).z) >= cfg.axis_cos_tol {
+                    let fpts_z = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                    if !fpts_z.is_empty() {
+                        let fz_lo = 1e30; let fz_hi = -1e30
+                        for pw in fpts_z {
+                            let pz = pa_world_to_frame_pt(stock_to_op1, pw).z
+                            if pz < fz_lo { fz_lo = pz }
+                            if pz > fz_hi { fz_hi = pz }
+                        }
+                        if fz_lo > op1_z_bot + 0.05 && fz_lo < op1_z_top - 0.05 {
+                            let dup = false
+                            for zl in z_levels {
+                                if (zl - fz_lo).abs() <= 0.05 { dup = true; break }
+                            }
+                            if !dup { z_levels.push(fz_lo) }
+                        }
+                        if fz_hi > op1_z_bot + 0.05 && fz_hi < op1_z_top - 0.05 {
+                            let dup = false
+                            for zl in z_levels {
+                                if (zl - fz_hi).abs() <= 0.05 { dup = true; break }
+                            }
+                            if !dup { z_levels.push(fz_hi) }
+                        }
+                    }
+                }
+            } else if snap.surfaces[sid] is .Torus { frame: sf_t, .. } {
+                if pa_abs(pa_world_to_frame_vec(stock_to_op1, sf_t.z_dir).z) >= cfg.axis_cos_tol {
+                    let fpts_z = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                    if !fpts_z.is_empty() {
+                        let fz_lo = 1e30; let fz_hi = -1e30
+                        for pw in fpts_z {
+                            let pz = pa_world_to_frame_pt(stock_to_op1, pw).z
+                            if pz < fz_lo { fz_lo = pz }
+                            if pz > fz_hi { fz_hi = pz }
+                        }
+                        if fz_lo > op1_z_bot + 0.05 && fz_lo < op1_z_top - 0.05 {
+                            let dup = false
+                            for zl in z_levels {
+                                if (zl - fz_lo).abs() <= 0.05 { dup = true; break }
+                            }
+                            if !dup { z_levels.push(fz_lo) }
+                        }
+                        if fz_hi > op1_z_bot + 0.05 && fz_hi < op1_z_top - 0.05 {
+                            let dup = false
+                            for zl in z_levels {
+                                if (zl - fz_hi).abs() <= 0.05 { dup = true; break }
+                            }
+                            if !dup { z_levels.push(fz_hi) }
+                        }
+                    }
+                }
+            } else if snap.surfaces[sid] is .Cone { frame: sf_k, .. } {
+                if pa_abs(pa_world_to_frame_vec(stock_to_op1, sf_k.z_dir).z) >= cfg.axis_cos_tol {
+                    let fpts_z = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                    if !fpts_z.is_empty() {
+                        let fz_lo = 1e30; let fz_hi = -1e30
+                        for pw in fpts_z {
+                            let pz = pa_world_to_frame_pt(stock_to_op1, pw).z
+                            if pz < fz_lo { fz_lo = pz }
+                            if pz > fz_hi { fz_hi = pz }
+                        }
+                        if fz_lo > op1_z_bot + 0.05 && fz_lo < op1_z_top - 0.05 {
+                            let dup = false
+                            for zl in z_levels {
+                                if (zl - fz_lo).abs() <= 0.05 { dup = true; break }
+                            }
+                            if !dup { z_levels.push(fz_lo) }
+                        }
+                        if fz_hi > op1_z_bot + 0.05 && fz_hi < op1_z_top - 0.05 {
+                            let dup = false
+                            for zl in z_levels {
+                                if (zl - fz_hi).abs() <= 0.05 { dup = true; break }
+                            }
+                            if !dup { z_levels.push(fz_hi) }
+                        }
+                    }
+                }
             }
         }
         // Sort descending (`op1_z_top -> op1_z_bot`).
@@ -1479,13 +1557,13 @@ pub fn synthesize_analytical_prismatic(
                 }
             }
         }
-        // Reuse watertight Op 1 mesh built once above (0.004mm / 0.03rad sagitta).
-        // Cap to at most 12 bands for crisp runtime
+        // Reuse watertight Op 1 mesh built once above (0.008mm / 0.06rad sagitta).
+        // Cap to at most 24 bands for crisp runtime.
         let band_polys: Vec<Vec<Vec<d2cnc_brep_core.geom.Pt2>>> = []
         let band_zt: Vec<f64> = []
         let band_zb: Vec<f64> = []
         let n_bands = if nz > 1 { nz - 1 } else { 0 }
-        if n_bands > 12 { n_bands = 12 }
+        if n_bands > 24 { n_bands = 24 }
         for bi in 0..n_bands {
             let zt = z_levels[bi]
             let zb = z_levels[bi + 1]
@@ -1495,18 +1573,29 @@ pub fn synthesize_analytical_prismatic(
             let p_hi = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), zt - eps)
             let p_mid = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), 0.5 * (zt + zb))
             let p_lo = pa_slice_tris_outer_polys_at_z(op1_tris.view_of(), zb + eps)
+            let p_hi_chk = p_hi.clone()
+            let p_mid_chk = p_mid.clone()
+            let p_lo_chk = p_lo.clone()
             // Avoid redundant `boolean_2d` micro-slivers when top/mid/bottom slices already match!
             let u1 = if pa_poly_lists_match(p_hi.view_of(), p_mid.view_of()) {
-                p_mid
+                if pa_poly_area_sum(p_hi.view_of()) > pa_poly_area_sum(p_mid.view_of()) { p_hi } else { p_mid }
             } else {
                 pa_union_outer_polys(move p_hi, move p_mid)
             }
             let u_all = if pa_poly_lists_match(u1.view_of(), p_lo.view_of()) {
-                u1
+                if pa_poly_area_sum(p_lo.view_of()) > pa_poly_area_sum(u1.view_of()) { p_lo } else { u1 }
             } else {
                 pa_union_outer_polys(move u1, move p_lo)
             }
             if u_all.is_empty() { continue }
+            // Hard safety check: if `boolean_2d(.Union)` dropped any slice vertex (e.g., chamfer/taper
+            // edge where `p_lo` extends strictly wider than `p_hi`), NEVER emit an undercut silhouette!
+            if !pa_polys_cover_all_pts(u_all.view_of(), p_hi_chk.view_of(), 0.10)
+                || !pa_polys_cover_all_pts(u_all.view_of(), p_mid_chk.view_of(), 0.10)
+                || !pa_polys_cover_all_pts(u_all.view_of(), p_lo_chk.view_of(), 0.10)
+            {
+                continue
+            }
             // Merge with previous band if silhouette matches identically!
             let merged_prev = false
             if !band_polys.is_empty() && pa_poly_lists_match(band_polys[band_polys.len() - 1].view_of(), u_all.view_of()) {
@@ -2586,20 +2675,46 @@ pub fn synthesize_analytical_prismatic(
     let last_tier_in_op2 = has_op2 && outer_tiers.len() >= 2 && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
     let last_tier_idx = if outer_tiers.len() > 0 { outer_tiers.len() - 1 } else { 0 }
 
+    // Collect exact vertical B-Rep `Cylinder` axes/radii in Op 1 (and Y-mirrored Op 2) coordinates
+    // so mesh-sliced `circle`/`arc` contours snap to literal CAD precision (`#1789`).
+    let brep_cyls_op1: Vec<BrepCyl2D> = []
+    let brep_cyls_op2: Vec<BrepCyl2D> = []
+    for fi_b in 0..nf {
+        let .Some(fr_b) = snap.get_face(fi_b) else { continue }
+        let sid_b = fr_b.surf_id.to_u64()
+        if sid_b >= snap.surfaces.len() { continue }
+        if snap.surfaces[sid_b] is .Cylinder { frame: cf_b, radius: r_b } {
+            let az_b = pa_world_to_frame_vec(stock_to_op1, cf_b.z_dir)
+            if pa_abs(az_b.z) < cfg.axis_cos_tol || r_b < 0.1 { continue }
+            let oc_b = pa_world_to_frame_pt(stock_to_op1, cf_b.origin)
+            let dup_b = false
+            for ec in brep_cyls_op1 {
+                if (ec.cx - oc_b.x).abs() <= 0.005 && (ec.cy - oc_b.y).abs() <= 0.005 && (ec.r - r_b).abs() <= 0.005 {
+                    dup_b = true
+                    break
+                }
+            }
+            if !dup_b {
+                brep_cyls_op1.push(BrepCyl2D { cx: oc_b.x, cy: oc_b.y, r: r_b })
+                brep_cyls_op2.push(BrepCyl2D { cx: oc_b.x, cy: -oc_b.y, r: r_b })
+            }
+        }
+    }
+
     for ti in 0..outer_tiers.len() {
         let tier = outer_tiers[ti]
         if !tier.poly_pts.is_empty() {
             if last_tier_in_op2 && ti == last_tier_idx {
                 let fp = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
-                out.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of()))
+                out.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of(), brep_cyls_op2.view_of()))
                 for ei in 0..tier.extra_islands.len() {
                     let fe = pa_flip_poly_y_ccw(tier.extra_islands[ei].view_of())
-                    out.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of()))
+                    out.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of(), brep_cyls_op2.view_of()))
                 }
             } else {
-                out.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of()))
+                out.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of(), brep_cyls_op1.view_of()))
                 for ei in 0..tier.extra_islands.len() {
-                    out.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of()))
+                    out.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of(), brep_cyls_op1.view_of()))
                 }
             }
         } else {
@@ -3322,14 +3437,75 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2]) -> Option<Ve
     if found_arc && out.len() >= 2 { .Some(out) } else { .None }
 }
 
-priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2]) -> str {
+@derive(Copy, Default, Eq, Show)
+priv struct BrepCyl2D {
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub r: f64 = 0.0
+}
+
+priv fn pa_snap_circle_to_brep(cx: f64, cy: f64, r: f64, cyls: [BrepCyl2D]) -> (f64, f64, f64, bool) {
+    let best_d = 1e30
+    let best_cx = cx
+    let best_cy = cy
+    let best_r = r
+    let hit = false
+    for c in cyls {
+        let dc = ((cx - c.cx) * (cx - c.cx) + (cy - c.cy) * (cy - c.cy)).sqrt()
+        let dr = (r - c.r).abs()
+        if dc <= 0.025 && dr <= 0.025 {
+            let sc = dc + dr
+            if sc < best_d {
+                best_d = sc
+                best_cx = c.cx
+                best_cy = c.cy
+                best_r = c.r
+                hit = true
+            }
+        }
+    }
+    (best_cx, best_cy, best_r, hit)
+}
+
+priv fn pa_snap_pt_to_circle(x: f64, y: f64, cx: f64, cy: f64, r: f64, max_shift: f64) -> (f64, f64, bool) {
+    let dx = x - cx
+    let dy = y - cy
+    let d = (dx * dx + dy * dy).sqrt()
+    if d < 1e-6 || (d - r).abs() > max_shift { return (x, y, false) }
+    let s = r / d
+    (cx + dx * s, cy + dy * s, true)
+}
+
+priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
     if pa_fit_circle_to_poly(pts, 0.03) is .Some((cx, cy, r)) {
+        let (scx, scy, sr, _sn) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
         let s = "contour ${cname} {\n"
-        s.push("  circle center: (${pa_fmt_4(cx)}mm, ${pa_fmt_4(cy)}mm), dia: ${pa_fmt_4(r * 2.0)}mm\n")
+        s.push("  circle center: (${pa_fmt_4(scx)}mm, ${pa_fmt_4(scy)}mm), dia: ${pa_fmt_4(sr * 2.0)}mm\n")
         s.push("}\n\n")
         return s
     }
     if pa_poly_to_analytical_segs(pts) is .Some(asegs) {
+        let n_s = asegs.len()
+        for si in 0..n_s {
+            if !asegs[si].is_arc { continue }
+            let (scx, scy, sr, hit) = pa_snap_circle_to_brep(asegs[si].cx, asegs[si].cy, asegs[si].rad, brep_cyls)
+            if !hit { continue }
+            let prev_i = if si == 0u64 { n_s - 1u64 } else { si - 1u64 }
+            let next_i = (si + 1u64) % n_s
+            let (nx0, ny0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, 0.025)
+            let (nx1, ny1, ok1) = pa_snap_pt_to_circle(asegs[si].x1, asegs[si].y1, scx, scy, sr, 0.025)
+            // Only commit the B-Rep cylinder snap when BOTH endpoints project cleanly onto the
+            // exact snapped circle (`|dr| <= 0.025mm`) — prevents chord-endpoint radius mismatch
+            // from shifting the arc center by `d / cos(alpha)`!
+            if !ok0 || !ok1 { continue }
+            let s0 = asegs[si]
+            s0.cx = scx; s0.cy = scy; s0.rad = sr
+            s0.x0 = nx0; s0.y0 = ny0
+            let sp = asegs[prev_i]; sp.x1 = nx0; sp.y1 = ny0; asegs[prev_i] = sp
+            s0.x1 = nx1; s0.y1 = ny1
+            let sn = asegs[next_i]; sn.x0 = nx1; sn.y0 = ny1; asegs[next_i] = sn
+            asegs[si] = s0
+        }
         return pa_emit_loop_contour(cname, pa_loop_finalize(Loop2D { segs: asegs }))
     }
     let s = "contour ${cname} {\n"
@@ -3608,6 +3784,43 @@ priv fn pa_slice_tris_outer_polys_at_z(
     outers
 }
 
+priv fn pa_poly_area_sum(plist: [Vec<d2cnc_brep_core.geom.Pt2>]) -> f64 {
+    let tot = 0.0
+    for ply in plist {
+        tot += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ply.view_of()).abs()
+    }
+    tot
+}
+
+/// Checks whether every vertex of every polygon in `sub_list` lies inside or within `tol` of
+/// at least one polygon in `outer_list`. Guards against `boolean_2d(.Union)` silently dropping
+/// a wider chamfer/taper slice.
+priv fn pa_polys_cover_all_pts(
+    outer_list: [Vec<d2cnc_brep_core.geom.Pt2>],
+    sub_list: [Vec<d2cnc_brep_core.geom.Pt2>],
+    tol: f64,
+) -> bool {
+    if sub_list.is_empty() { return true }
+    if outer_list.is_empty() { return false }
+    let outer_lps: Vec<Loop2D> = Vec.with_capacity(outer_list.len())
+    for ply in outer_list {
+        outer_lps.push(pa_poly_to_loop2d(ply.view_of()))
+    }
+    for sp in sub_list {
+        for pt in sp {
+            let ok = false
+            for lp in outer_lps {
+                if pa_loop_contains_pt(lp, pt.x, pt.y) || pa_loop_boundary_dist(lp, pt.x, pt.y) <= tol {
+                    ok = true
+                    break
+                }
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
 /// Unions two lists of CCW outer silhouette polygons into disjoint outer `PolyRegion2D` outers.
 priv fn pa_union_outer_polys(
     move a_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
@@ -3615,18 +3828,23 @@ priv fn pa_union_outer_polys(
 ) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
     if a_list.is_empty() { return b_list }
     if b_list.is_empty() { return a_list }
+    let fallback_b = pa_poly_area_sum(b_list.view_of()) > pa_poly_area_sum(a_list.view_of())
     match d2cnc_brep_core.section_bool2d.boolean_2d(a_list.clone(), b_list.clone(), .Union) {
         .Ok(regs) => {
-            if regs.is_empty() { return a_list }
+            if regs.is_empty() { return if fallback_b { b_list } else { a_list } }
             let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
             for r in regs {
                 if r.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= 0.05 {
                     out.push(r.outer.clone())
                 }
             }
-            if out.is_empty() { a_list } else { out }
+            if out.is_empty() {
+                if fallback_b { b_list } else { a_list }
+            } else {
+                out
+            }
         }
-        .Err(_) => a_list,
+        .Err(_) => if fallback_b { b_list } else { a_list },
     }
 }
 
@@ -3640,9 +3858,9 @@ priv fn pa_poly_lists_match(
         let matched = false
         for j in 0..b_list.len() {
             let (bx0, bx1, by0, by1, ba) = pa_poly_bbox_area(b_list[j].view_of())
-            if (ax0 - bx0).abs() <= 0.06 && (ax1 - bx1).abs() <= 0.06
-                && (ay0 - by0).abs() <= 0.06 && (ay1 - by1).abs() <= 0.06
-                && (aa - ba).abs() <= 0.15 + 0.005 * aa
+            if (ax0 - bx0).abs() <= 0.025 && (ax1 - bx1).abs() <= 0.025
+                && (ay0 - by0).abs() <= 0.025 && (ay1 - by1).abs() <= 0.025
+                && (aa - ba).abs() <= 0.15 + 0.001 * aa
             {
                 matched = true
                 break
