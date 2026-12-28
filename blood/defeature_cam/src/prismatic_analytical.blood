@@ -1614,6 +1614,73 @@ pub fn synthesize_analytical_prismatic(
             {
                 continue
             }
+            // Snap tier boundary vertices that were inset by `eps` (on sloped faces meeting `zb`/`zt`,
+            // e.g. 45° bevel rabbet notches `#1979`) outward to exact B-Rep vertices OR `.Line` edge
+            // crossings at `zb`/`zt` within `eps + 0.015mm` — strictly outward so zero gouge and
+            // zero low-eps boolean_2d slivers!
+            let snap_tol = eps + 0.015
+            let exact_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+            for vi_s in 0..snap.vertices.len() {
+                let .Some(pw_s) = snap.vertex_pt3(vi_s) else { continue }
+                let pb_s = pa_world_to_frame_pt(stock_to_op1, pw_s)
+                if (pb_s.z - zb).abs() <= 0.02 || (pb_s.z - zt).abs() <= 0.02 {
+                    exact_pts.push(d2cnc_brep_core.geom.Pt2.new(pb_s.x, pb_s.y))
+                }
+            }
+            for ei_s in 0..snap.edges.len() {
+                let .Some(er_s) = snap.get_edge(ei_s) else { continue }
+                if er_s.degenerated { continue }
+                let cid_s = er_s.curve3_id.to_u64()
+                if cid_s >= snap.curves3.len() { continue }
+                if !(snap.curves3[cid_s] is .Line { .. }) { continue }
+                let q0_s = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid_s], er_s.t_min))
+                let q1_s = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid_s], er_s.t_max))
+                let dz_e = q1_s.z - q0_s.z
+                if dz_e.abs() < 0.1 { continue }
+                let dxy_e = ((q1_s.x - q0_s.x) * (q1_s.x - q0_s.x) + (q1_s.y - q0_s.y) * (q1_s.y - q0_s.y)).sqrt()
+                if dxy_e < 0.05 { continue }
+                for zp in [zb, zt] {
+                    let tf = (zp - q0_s.z) / dz_e
+                    if tf > 0.0 && tf < 1.0 {
+                        exact_pts.push(d2cnc_brep_core.geom.Pt2.new(q0_s.x + (q1_s.x - q0_s.x) * tf, q0_s.y + (q1_s.y - q0_s.y) * tf))
+                    }
+                }
+            }
+            if !exact_pts.is_empty() {
+                for pi_s in 0..u_all.len() {
+                    let ply_n = u_all[pi_s].len()
+                    if ply_n < 3 { continue }
+                    let ply_lp = pa_poly_to_loop2d(u_all[pi_s].view_of())
+                    for qi_s in 0..ply_n {
+                        let p_pr = u_all[pi_s][(qi_s + ply_n - 1) % ply_n]
+                        let qx = u_all[pi_s][qi_s].x
+                        let qy = u_all[pi_s][qi_s].y
+                        let p_nx = u_all[pi_s][(qi_s + 1) % ply_n]
+                        let lp_s = ((qx - p_pr.x) * (qx - p_pr.x) + (qy - p_pr.y) * (qy - p_pr.y)).sqrt()
+                        let ln_s = ((p_nx.x - qx) * (p_nx.x - qx) + (p_nx.y - qy) * (p_nx.y - qy)).sqrt()
+                        if lp_s < 0.5 || ln_s < 0.5 { continue }
+                        let best_d = snap_tol
+                        let best_x = qx
+                        let best_y = qy
+                        let snapped = false
+                        for ep in exact_pts {
+                            let dx_s = ep.x - qx
+                            let dy_s = ep.y - qy
+                            let d_s = (dx_s * dx_s + dy_s * dy_s).sqrt()
+                            if d_s < 1e-4 || d_s > best_d { continue }
+                            if !pa_loop_contains_pt(ply_lp, ep.x, ep.y) {
+                                best_d = d_s
+                                best_x = ep.x
+                                best_y = ep.y
+                                snapped = true
+                            }
+                        }
+                        if snapped {
+                            u_all[pi_s][qi_s] = d2cnc_brep_core.geom.Pt2.new(best_x, best_y)
+                        }
+                    }
+                }
+            }
             // Merge with previous band if silhouette matches identically!
             let merged_prev = false
             if !band_polys.is_empty() && pa_poly_lists_match(band_polys[band_polys.len() - 1].view_of(), u_all.view_of()) {
