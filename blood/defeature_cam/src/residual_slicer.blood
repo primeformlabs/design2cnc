@@ -3825,50 +3825,74 @@ priv fn rs_emit_slab_rest_ops(
                 let pad = f_dia + 0.5
                 let bnm = "${id_prefix}_rf"
                 emit_rect_contour(mut contours, bnm.clone(), ux0 - pad, ux1 + pad, uy0 - pad, uy1 + pad)
-                let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, f_dia, depth + 1.5, fin_rc)
-                let (rrpm, rfeed) = rs_calc_rpm_feed(f_dia)
-                let rsd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(f_dia * 0.6, depth), 0.5, depth) }
-                steps_out.push("\n  step \"${label_prefix} Rest Finish (D${rs_fmt_2(f_dia)}mm)\" {\n")
-                if !wp_header.is_empty() {
-                    steps_out.push("    ${wp_header} {\n")
-                    steps_out.push("      pocket {\n")
-                    steps_out.push("        tool:      ${rt}\n")
-                    steps_out.push("        boundary:  ${bnm}\n")
-                    steps_out.push("        islands:   [")
-                    for k in 0..isl_names.len() {
-                        if k > 0u64 { steps_out.push(", ") }
-                        steps_out.push(isl_names[k].clone())
+                let t_dias: Vec<f64> = [f_dia]
+                let t_bots: Vec<f64> = [z_bot]
+                let t_rcs: Vec<f64> = [fin_rc]
+                if f_dia >= 1.5 && depth > 1.2 {
+                    let top_clr = fin_rc - depth
+                    let u_cands: [f64; 7] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
+                    for cd in u_cands {
+                        if cd < cfg.min_tool_dia_mm { continue }
+                        if cd >= f_dia - 0.15 { continue }
+                        let max_ld = if cd < 1.0 { 5.0 } else { 6.0 }
+                        let sub_d = std.f64.min(depth, std.f64.min(max_ld * cd, 12.0 * cd - top_clr))
+                        if sub_d < 0.8 || sub_d >= depth - 0.20 { continue }
+                        t_dias.push(cd)
+                        t_bots.push(z_top - sub_d)
+                        t_rcs.push(top_clr + sub_d)
+                        break
                     }
-                    steps_out.push("]\n")
-                    steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
-                    steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
-                    steps_out.push("        step_down: ${rs_fmt_3(rsd)}mm\n")
-                    steps_out.push("        step_over: 50%\n")
-                    steps_out.push("        speed:     ${rs_fmt_int(rrpm)} rpm\n")
-                    steps_out.push("        feed:      ${rs_fmt_int(rfeed)} mm/min\n")
-                    steps_out.push("        coolant:   flood\n")
-                    steps_out.push("      }\n")
-                    steps_out.push("    }\n")
-                } else {
-                    steps_out.push("    pocket {\n")
-                    steps_out.push("      tool:      ${rt}\n")
-                    steps_out.push("      boundary:  ${bnm}\n")
-                    steps_out.push("      islands:   [")
-                    for k in 0..isl_names.len() {
-                        if k > 0u64 { steps_out.push(", ") }
-                        steps_out.push(isl_names[k].clone())
-                    }
-                    steps_out.push("]\n")
-                    steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
-                    steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
-                    steps_out.push("      step_down: ${rs_fmt_3(rsd)}mm\n")
-                    steps_out.push("      step_over: 50%\n")
-                    steps_out.push("      speed:     ${rs_fmt_int(rrpm)} rpm\n")
-                    steps_out.push("      feed:      ${rs_fmt_int(rfeed)} mm/min\n")
-                    steps_out.push("      coolant:   flood\n")
-                    steps_out.push("    }\n")
                 }
-                steps_out.push("  }\n")
+                for ti in 0..t_dias.len() {
+                    let tdia = t_dias[ti]
+                    let tbot = t_bots[ti]
+                    let trc = t_rcs[ti]
+                    let td = z_top - tbot
+                    let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, td + 1.5, trc)
+                    let (rrpm, rfeed) = rs_calc_rpm_feed(tdia)
+                    let rsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.6, td), 0.5, td) }
+                    steps_out.push("\n  step \"${label_prefix} Rest Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
+                    if !wp_header.is_empty() {
+                        steps_out.push("    ${wp_header} {\n")
+                        steps_out.push("      pocket {\n")
+                        steps_out.push("        tool:      ${rt}\n")
+                        steps_out.push("        boundary:  ${bnm}\n")
+                        steps_out.push("        islands:   [")
+                        for k in 0..isl_names.len() {
+                            if k > 0u64 { steps_out.push(", ") }
+                            steps_out.push(isl_names[k].clone())
+                        }
+                        steps_out.push("]\n")
+                        steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
+                        steps_out.push("        z_bottom:  ${rs_fmt_3(tbot)}mm\n")
+                        steps_out.push("        step_down: ${rs_fmt_3(rsd)}mm\n")
+                        steps_out.push("        step_over: 50%\n")
+                        steps_out.push("        speed:     ${rs_fmt_int(rrpm)} rpm\n")
+                        steps_out.push("        feed:      ${rs_fmt_int(rfeed)} mm/min\n")
+                        steps_out.push("        coolant:   flood\n")
+                        steps_out.push("      }\n")
+                        steps_out.push("    }\n")
+                    } else {
+                        steps_out.push("    pocket {\n")
+                        steps_out.push("      tool:      ${rt}\n")
+                        steps_out.push("      boundary:  ${bnm}\n")
+                        steps_out.push("      islands:   [")
+                        for k in 0..isl_names.len() {
+                            if k > 0u64 { steps_out.push(", ") }
+                            steps_out.push(isl_names[k].clone())
+                        }
+                        steps_out.push("]\n")
+                        steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
+                        steps_out.push("      z_bottom:  ${rs_fmt_3(tbot)}mm\n")
+                        steps_out.push("      step_down: ${rs_fmt_3(rsd)}mm\n")
+                        steps_out.push("      step_over: 50%\n")
+                        steps_out.push("      speed:     ${rs_fmt_int(rrpm)} rpm\n")
+                        steps_out.push("      feed:      ${rs_fmt_int(rfeed)} mm/min\n")
+                        steps_out.push("      coolant:   flood\n")
+                        steps_out.push("    }\n")
+                    }
+                    steps_out.push("  }\n")
+                }
                 return
             }
         }
