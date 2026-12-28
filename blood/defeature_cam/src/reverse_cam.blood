@@ -985,6 +985,75 @@ priv fn hole_angles_covered_by(sub: HoleOpInfo, sup: HoleOpInfo, tol_deg: f64) -
     true
 }
 
+/// Checks whether every slot on a uniform bolt-circle lattice (`start_c_deg + k * 360/cnt`)
+/// is occupied by either `h.member_angles_deg` or a matching sibling step in `plan_steps`
+/// (same diameter ±0.3mm, same BCD radius ±0.5mm, overlapping/touching Z ±0.5mm).
+/// Returns `(true, snapped_occupied_angles)` only when at least one lattice slot is genuinely empty,
+/// preventing phantom drills into missing slots while keeping exact lattice angles (zero centroid drift).
+priv fn collect_occupied_bcd_angles(
+    h: HoleOpInfo,
+    plan_steps: [d2cnc_defeature_cam.fill_engine.DefeatureStep],
+    z_min: f64,
+    z_max: f64,
+    flip_z: bool,
+) -> (bool, Vec<f64>) {
+    let cnt = h.repeat_count.to_u64()
+    if cnt < 3u64 || h.member_angles_deg.len() < 2u64 || h.member_angles_deg.len() >= cnt {
+        return (false, [])
+    }
+    let pitch = 360.0 / cnt.to_f64()
+    let occupied: Vec<f64> = []
+    for s in 0..cnt {
+        let slot_ang = std.f64.rem_euclid(h.start_c_deg + s.to_f64() * pitch, 360.0)
+        let hit = false
+        for a in h.member_angles_deg {
+            let d = std.f64.rem_euclid(a - slot_ang + 180.0, 360.0) - 180.0
+            if d.abs() <= 2.5 {
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            for st2 in plan_steps {
+                let g2 = st2.geom
+                if (g2.dia_mm - h.dia_mm).abs() > 0.3 { continue }
+                let rp2 = std.f64.max(0.5 * g2.pattern_bcd_dia_mm, g2.radial_pos_mm)
+                if (rp2 - h.radial_pos_mm).abs() > 0.5 { continue }
+                let z2a = stock_z_to_mach(g2.z_start_mm, z_min, z_max, flip_z)
+                let z2b = stock_z_to_mach(g2.z_end_mm, z_min, z_max, flip_z)
+                let z2_lo = std.f64.min(z2a, z2b)
+                let z2_hi = std.f64.max(z2a, z2b)
+                if z2_hi < h.z_end_mach - 0.5 || z2_lo > h.z_start_mach + 0.5 { continue }
+                if !g2.member_angles_deg.is_empty() {
+                    for ma2 in g2.member_angles_deg {
+                        let a2 = if flip_z { std.f64.rem_euclid(-ma2, 360.0) } else { std.f64.rem_euclid(ma2, 360.0) }
+                        let d2 = std.f64.rem_euclid(a2 - slot_ang + 180.0, 360.0) - 180.0
+                        if d2.abs() <= 2.5 {
+                            hit = true
+                            break
+                        }
+                    }
+                } else {
+                    let a2 = if flip_z { std.f64.rem_euclid(-g2.start_angle_deg, 360.0) } else { std.f64.rem_euclid(g2.start_angle_deg, 360.0) }
+                    let d2 = std.f64.rem_euclid(a2 - slot_ang + 180.0, 360.0) - 180.0
+                    if d2.abs() <= 2.5 {
+                        hit = true
+                    }
+                }
+                if hit { break }
+            }
+        }
+        if hit {
+            occupied.push(slot_ang)
+        }
+    }
+    if !occupied.is_empty() && occupied.len() < cnt {
+        (true, occupied)
+    } else {
+        (false, [])
+    }
+}
+
 /// Maps a world vector into the aligned machine frame (stock `z_dir` -> machine `+Z`,
 /// optionally flipped 180° around X so the heavier flange sits in the chuck at `-L`).
 priv fn hole_uses_explicit_angles(h: HoleOpInfo) -> bool {
@@ -7704,15 +7773,21 @@ pub fn synthesize_reverse_cam(
                     safe_depth = jaw_safe_depth
                     peck = clamp_f(std.f64.min(h.dia_mm, 0.5 * safe_depth), 1.0, safe_depth)
                 }
-                let use_explicit = !is_center_hole && hole_uses_explicit_angles(h)
-                let is_bcd = !is_center_hole && cnt >= 3u32 && (h.pattern_kind == "bolt_circle" || !use_explicit)
-                let step_title = if is_bcd {
-                    "B0 Axial Drill ${cnt}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(bcd)}mm)"
+                let (is_partial_bcd, pbc_angs): (bool, Vec<f64>) = if !is_center_hole {
+                    collect_occupied_bcd_angles(h, plan.steps.view_of(), z_min, z_max, flip_z)
                 } else {
-                    "B0 Axial Drill ${cnt}x D${fmt_num(h.dia_mm)}mm"
+                    (false, [])
                 }
-                let wp_z_ax = if !is_bcd && z_drill_face < -1.0 { 0.0 } else { z_drill_face }
-                let eff_d_ax = if !is_bcd && z_drill_face < -1.0 {
+                let use_explicit = !is_center_hole && (is_partial_bcd || hole_uses_explicit_angles(h))
+                let is_bcd = !is_center_hole && !is_partial_bcd && cnt >= 3u32 && (h.pattern_kind == "bolt_circle" || !use_explicit)
+                let emit_cnt = if is_partial_bcd { pbc_angs.len().to_u32() } else { cnt }
+                let step_title = if is_bcd {
+                    "B0 Axial Drill ${emit_cnt}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(bcd)}mm)"
+                } else {
+                    "B0 Axial Drill ${emit_cnt}x D${fmt_num(h.dia_mm)}mm"
+                }
+                let wp_z_ax = if !is_bcd && !is_partial_bcd && z_drill_face < -1.0 { 0.0 } else { z_drill_face }
+                let eff_d_ax = if !is_bcd && !is_partial_bcd && z_drill_face < -1.0 {
                     let jaw_safe_full = -(jaw_face_z + jaw_margin + 0.5)
                     clamp_f(safe_depth + z_drill_face.abs(), 1.5, std.f64.min(45.0, jaw_safe_full))
                 } else {
@@ -7742,9 +7817,11 @@ pub fn synthesize_reverse_cam(
                     if is_center_hole {
                         src.push("(0mm, 0mm)")
                     } else {
-                        for k in 0..cnt {
+                        for k in 0..emit_cnt {
                             if k > 0u32 { src.push(", ") }
-                            let ang_deg = if use_explicit {
+                            let ang_deg = if is_partial_bcd {
+                                pbc_angs[k.to_u64()]
+                            } else if use_explicit {
                                 h.member_angles_deg[k.to_u64()]
                             } else {
                                 h.start_c_deg + k.to_u64().to_f64() * h.pitch_deg
@@ -8586,12 +8663,18 @@ pub fn synthesize_reverse_cam(
                     clamp_f(raw_bcd_r, h.dia_mm + 1.0, std.f64.max(part_dia - h.dia_mm - 2.0, h.dia_mm + 1.0))
                 }
                 let z_entry = h.z_entry_rear_mach
-                let use_explicit_r = !is_center_hole_r && hole_uses_explicit_angles(h)
-                let is_rear_bcd = !is_center_hole_r && cnt >= 3u32 && (h.pattern_kind == "bolt_circle" || !use_explicit_r)
+                let (is_partial_bcd_r, pbc_angs_r): (bool, Vec<f64>) = if !is_center_hole_r {
+                    collect_occupied_bcd_angles(h, plan.steps.view_of(), z_min, z_max, flip_z)
+                } else {
+                    (false, [])
+                }
+                let use_explicit_r = !is_center_hole_r && (is_partial_bcd_r || hole_uses_explicit_angles(h))
+                let is_rear_bcd = !is_center_hole_r && !is_partial_bcd_r && cnt >= 3u32 && (h.pattern_kind == "bolt_circle" || !use_explicit_r)
+                let emit_cnt_r = if is_partial_bcd_r { pbc_angs_r.len().to_u32() } else { cnt }
                 let step_title_r = if is_center_hole_r {
                     "Op 2 Rear-Face Center Drill D${fmt_num(h.dia_mm)}mm"
                 } else {
-                    "Op 2 Rear-Face Drill ${cnt}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(bcd)}mm)"
+                    "Op 2 Rear-Face Drill ${emit_cnt_r}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(bcd)}mm)"
                 }
                 src.push("\n  step \"${step_title_r}\" {\n")
                 src.push("    work_plane \"Rear_Face_BCD_${rhi + 1}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_2(z_entry)}mm)) {\n")
@@ -8640,9 +8723,11 @@ pub fn synthesize_reverse_cam(
                     if is_center_hole_r {
                         src.push("(0mm, 0mm)")
                     } else {
-                        for k in 0..cnt {
+                        for k in 0..emit_cnt_r {
                             if k > 0u32 { src.push(", ") }
-                            let ang_deg = if use_explicit_r {
+                            let ang_deg = if is_partial_bcd_r {
+                                pbc_angs_r[k.to_u64()]
+                            } else if use_explicit_r {
                                 h.member_angles_deg[k.to_u64()]
                             } else {
                                 h.start_c_deg + k.to_u64().to_f64() * h.pitch_deg
