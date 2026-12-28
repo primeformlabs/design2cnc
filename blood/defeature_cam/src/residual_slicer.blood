@@ -1217,6 +1217,39 @@ pub struct ObliquePlanarOp {
     pub area: f64 = 0.0
 }
 
+priv fn rs_has_tri_above_w_in_rect(
+    tris: [Tri3],
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    ax: WorkAxisSpec,
+    w_clip: f64,
+    rect: (f64, f64, f64, f64),
+) -> bool {
+    for t in tris {
+        let da = t.a.sub_pt(wp_origin)
+        let db = t.b.sub_pt(wp_origin)
+        let dc = t.c.sub_pt(wp_origin)
+        let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
+        if std.f64.max(wa, std.f64.max(wb, wc)) <= w_clip { continue }
+        let pa = d2cnc_brep_core.geom.Pt3.new(da.dot(ax.u_dir), da.dot(ax.v_dir), wa)
+        let pb = d2cnc_brep_core.geom.Pt3.new(db.dot(ax.u_dir), db.dot(ax.v_dir), wb)
+        let pc = d2cnc_brep_core.geom.Pt3.new(dc.dot(ax.u_dir), dc.dot(ax.v_dir), wc)
+        let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
+        let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
+        let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
+        let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
+        if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), rect, 0.05) { continue }
+        let t_ax = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
+        let proj = clip_tri_above_w_proj2d(t_ax, w_clip)
+        if proj.len() >= 3u64 {
+            let pbb = rs_pt2_bbox(proj.view_of())
+            if rs_bbox_overlaps(pbb, rect, 0.05) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Discovers truly coplanar non-cardinal oblique planar face clusters in a setup frame
 /// (`Op 1` or flipped `Op 2`), subtracts ALL geometry strictly above each plane
 /// (`w > w_face + 0.008mm`) using exact/CW-hole-preserving Boolean difference, checks vise
@@ -1448,7 +1481,7 @@ pub fn extract_oblique_planar_ops(
             if fa < 0.35 { continue }
             let h_span = loop_hydraulic_span(simp.view_of())
             let dia = pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.8))
-            if dia <= 0.0 { continue }
+            let bnd_out = rs_ensure_winding(simp.view_of(), true)
             let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
             for hi in 0..fr.holes.len() {
                 let hp = fr.holes[hi].view_of()
@@ -1456,11 +1489,37 @@ pub fn extract_oblique_planar_ops(
                     isls.push(rs_ensure_winding(hp, true))
                 }
             }
+            // Open-sky narrow bevel/chamfer clearing (0-gouge half-space prism theorem):
+            // when a narrow flat oblique strip has no geometry anywhere above `w_face + 0.012mm`
+            // within an expanded rectangle `[u0-e, u1+e] x [v0-e, v1+e]`, face it edge-to-edge
+            // with the largest rigid standard flat endmill whose swept prism stays clear (Law 1+2).
+            if isls.is_empty() && (dia <= 0.0 || h_span < 1.8) {
+                let rbb = rs_pt2_bbox(simp.view_of())
+                let cand_ds: [f64; 4] = [3.0, 2.0, 1.5, 1.0]
+                for cd in cand_ds {
+                    if cd < cfg.min_tool_dia_mm { continue }
+                    let r = 0.5 * cd
+                    let e = r + 0.15
+                    let exp_rect = (rbb.0 - e, rbb.1 + e, rbb.2 - e, rbb.3 + e)
+                    if !rs_has_tri_above_w_in_rect(tris, wp_origin, ax.clone(), w_face + 0.012, exp_rect) {
+                        let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+                            d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.2),
+                            d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.2),
+                            d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.3),
+                            d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.3),
+                        ]
+                        dia = cd
+                        bnd_out = rect_pts
+                        break
+                    }
+                }
+            }
+            if dia <= 0.0 { continue }
             out.push(ObliquePlanarOp {
                 axis: ax.clone(),
                 w_top,
                 w_face,
-                boundary: rs_ensure_winding(simp.view_of(), true),
+                boundary: bnd_out,
                 islands: isls,
                 dia,
                 area: fa,
