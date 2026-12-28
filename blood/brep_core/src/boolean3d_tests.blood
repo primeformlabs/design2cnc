@@ -1387,3 +1387,51 @@ test "boolean3d_wave6_narrow_planar_ledge_line_trim_exact" {
     let (s3, _) = run_bool_and_validate(s2, orth, .Cut)
     assert s3.is_manifold_closed
 }
+
+test "boolean3d_wave7_coplanar_planar_face_merge_and_collinear_simplify" {
+    // Two sequential coplanar cuts along the front wall of a block would leave redundant
+    // split lines without `merge_coplanar_planar_faces`; verify they merge cleanly into
+    // minimal planar faces with exact volume and strict 2-manifold closure.
+    let block = make_box_at(0.0, 0.0, -10.0, 30.0, 20.0, 10.0)
+    let cut1 = make_box_at(5.0, 0.0, -4.0, 8.0, 10.0, 6.0)
+    let (s1, _) = run_bool_and_validate(block, cut1, .Cut)
+    assert s1.is_manifold_closed
+    let cut2 = make_box_at(13.0, 0.0, -4.0, 8.0, 10.0, 6.0)
+    let (s2, _) = run_bool_and_validate(s1, cut2, .Cut)
+    assert s2.is_manifold_closed
+    // A rectangular notch in a box has only 10 planar faces after coplanar merging (vs 14+ unmerged).
+    assert s2.snap.face_count() <= 10u64
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s2, 1e-4) else { assert false; return }
+    let expected = 30.0 * 20.0 * 10.0 - 16.0 * 10.0 * 4.0
+    assert approx(mp.volume_mm3, expected, 0.5)
+}
+
+test "boolean3d_wave7_near_tangent_internal_circle_guard" {
+    // A small R=0.43mm circular pocket sitting 0.0032mm inside a large R=32.8mm outer disk:
+    // verifies adaptive `b +/- sqrt(4*gap/R)` chord-sagitta bracketing prevents false chord crossings.
+    let disk = make_cyl_z(0.0, 0.0, -8.0, 32.8, 8.0)
+    let hole = make_cyl_z(32.3668, 0.0, -9.0, 0.43, 10.0)
+    let (res, _) = run_bool_and_validate(disk, hole, .Cut)
+    assert res.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-4) else { assert false; return }
+    let expected = std.f64.PI * (32.8 * 32.8 - 0.43 * 0.43) * 8.0
+    assert approx(mp.volume_mm3, expected, 1.0)
+}
+
+test "boolean3d_wave7_coplanar_merge_preserves_inner_hole_loop" {
+    // Merging two coplanar planar faces where one carries a circular inner through-hole must
+    // preserve exact `.Circle2` pcurve isometry and full-precision trim-gap closure (`Full`).
+    let block = make_box_at(0.0, 0.0, -10.0, 30.0, 20.0, 10.0)
+    let bore = make_cyl_z(22.0, 10.0, -12.0, 3.0, 14.0)
+    let (s1, _) = run_bool_and_validate(block, bore, .Cut)
+    assert s1.is_manifold_closed
+    let cut_a = make_box_at(0.0, 0.0, -4.0, 8.0, 10.0, 6.0)
+    let (s2, _) = run_bool_and_validate(s1, cut_a, .Cut)
+    assert s2.is_manifold_closed
+    let cut_b = make_box_at(8.0, 0.0, -4.0, 6.0, 10.0, 6.0)
+    let (s3, _) = run_bool_and_validate(s2, cut_b, .Cut)
+    assert s3.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s3, 1e-4) else { assert false; return }
+    let expected = 30.0 * 20.0 * 10.0 - std.f64.PI * 9.0 * 10.0 - 14.0 * 10.0 * 4.0
+    assert approx(mp.volume_mm3, expected, 0.5)
+}
