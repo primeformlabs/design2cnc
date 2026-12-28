@@ -1829,6 +1829,30 @@ pub fn synthesize_analytical_prismatic(
             }
         }
     }
+    // Law 1 rigid corner-finish sizing (applies even to single-tier Op 1 parts!):
+    // if an outer-tier island has sharp concave corners (`cross < -0.25*l0*l1`, both arms >= 2mm)
+    // and depth <= 22mm, downsize to the smallest rigid standard flat endmill with `L/D <= 5.5`
+    // (floor `2.0mm`) so corner fillets stay tight under real Law 1 cutter physics!
+    for ti_c in 0..op1_hull_last {
+        if outer_tiers[ti_c].poly_pts.is_empty() { continue }
+        let tier_depth_c = (op1_z_top - outer_tiers[ti_c].z_bot).abs()
+        if tier_depth_c <= 22.0 && outer_tiers[ti_c].tool_dia > 2.0 && pa_has_island_concave_corner(outer_tiers[ti_c].poly_pts.view_of()) {
+            let min_rig_d = (tier_depth_c / 5.5).max(2.0)
+            let rig_std: [f64; 6] = [2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+            let td_fin = outer_tiers[ti_c].tool_dia
+            for rd in rig_std {
+                if rd >= min_rig_d {
+                    td_fin = rd
+                    break
+                }
+            }
+            if td_fin < outer_tiers[ti_c].tool_dia {
+                let fin_tn = pa_register_tool(mut tools, td_fin, tier_depth_c + mz_s)
+                outer_tiers[ti_c].tool_dia = td_fin
+                outer_tiers[ti_c].tool_name = fin_tn
+            }
+        }
+    }
 
     // Mark top/bottom datum faces & outer tier walls covered
     for fi in top_plane_faces { covered[fi.to_u64()] = true }
@@ -4469,6 +4493,28 @@ priv fn pa_slice_tris_outer_polys_at_z(
         }
     }
     outers
+}
+
+priv fn pa_has_island_concave_corner(pts: [d2cnc_brep_core.geom.Pt2]) -> bool {
+    let n = pts.len()
+    if n < 4 { return false }
+    for i in 0..n {
+        let p_prev = pts[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1u64) % n]
+        let d0x = p_cur.x - p_prev.x
+        let d0y = p_cur.y - p_prev.y
+        let d1x = p_next.x - p_cur.x
+        let d1y = p_next.y - p_cur.y
+        let l0 = (d0x * d0x + d0y * d0y).sqrt()
+        let l1 = (d1x * d1x + d1y * d1y).sqrt()
+        if l0 < 2.0 || l1 < 2.0 { continue }
+        let cross = d0x * d1y - d0y * d1x
+        if cross < -0.25 * l0 * l1 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn pa_poly_area_sum(plist: [Vec<d2cnc_brep_core.geom.Pt2>]) -> f64 {
