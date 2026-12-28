@@ -1363,41 +1363,32 @@ priv fn make_revol_full(
             u_hi = r_max
             v_lo = -r_max
             v_hi = r_max
-            if e0_opt is .Some(e0) {
-                let pc0 = b.add_curve2(.Circle2 {
-                    center: d2cnc_brep_core.geom.Pt2.origin(),
-                    x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
-                    radius: p0.x,
-                    ccw: true,
-                })
-                let us0 = b.edge_uses.len().to_u32()
-                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
-                    edge_id: e0, face_id: fid, has_pcurve: true, pcurve_id: pc0,
-                    p_t_min: 0.0, p_t_max: std.f64.TAU, forward: use0_fwd,
-                })
-                let l0 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
-                    face_id: fid, use_start: us0, use_count: 1u32, is_outer: p0.x >= p1.x,
-                })
-                if loop_count == 0u32 { loop_start = l0.idx }
-                loop_count += 1u32
-            }
-            if e1_opt is .Some(e1) {
-                let pc1 = b.add_curve2(.Circle2 {
-                    center: d2cnc_brep_core.geom.Pt2.origin(),
-                    x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
-                    radius: p1.x,
-                    ccw: true,
-                })
-                let us1 = b.edge_uses.len().to_u32()
-                b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
-                    edge_id: e1, face_id: fid, has_pcurve: true, pcurve_id: pc1,
-                    p_t_min: 0.0, p_t_max: std.f64.TAU, forward: use1_fwd,
-                })
-                let l1 = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
-                    face_id: fid, use_start: us1, use_count: 1u32, is_outer: p1.x > p0.x,
-                })
-                if loop_count == 0u32 { loop_start = l1.idx }
-                loop_count += 1u32
+            // Always emit the larger-radius outer boundary loop FIRST so `outer_loop == loop_start`
+            // and `loops[0]` is always the outer circle of any revolved horizontal annulus!
+            let first_is_e1 = e1_opt is .Some(_) && (e0_opt is .None || p1.x > p0.x)
+            for pass in 0..2u64 {
+                let use_e1 = (pass == 0u64) == first_is_e1
+                let e_opt = if use_e1 { e1_opt } else { e0_opt }
+                let rad = if use_e1 { p1.x } else { p0.x }
+                let u_fwd = if use_e1 { use1_fwd } else { use0_fwd }
+                if e_opt is .Some(eid) {
+                    let pc = b.add_curve2(.Circle2 {
+                        center: d2cnc_brep_core.geom.Pt2.origin(),
+                        x_axis: d2cnc_brep_core.geom.Vec2.unit_x(),
+                        radius: rad,
+                        ccw: true,
+                    })
+                    let us = b.edge_uses.len().to_u32()
+                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: eid, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: std.f64.TAU, forward: u_fwd,
+                    })
+                    let lp = b.add_loop(d2cnc_brep_core.topo.LoopEntry {
+                        face_id: fid, use_start: us, use_count: 1u32, is_outer: loop_count == 0u32,
+                    })
+                    if loop_count == 0u32 { loop_start = lp.idx }
+                    loop_count += 1u32
+                }
             }
         } else {
             if e0_opt is .Some(e0) {
@@ -2209,15 +2200,19 @@ pub fn sew_faces(
                 return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces face out of bounds" }))
             }
             let new_l_start = b.loops.len().to_u32()
+            let save_eu_len = b.edge_uses.len()
             let new_outer_loop = new_l_start
             let new_l_count = 0u32
+            let outer_collapsed = false
             let l0 = f.loop_start.to_u64()
             let lc = f.loop_count.to_u64()
+            let face_loop_uses: Vec<Vec<d2cnc_brep_core.topo.EdgeUseEntry>> = Vec.with_capacity(lc)
+            let face_loop_outer: Vec<bool> = Vec.with_capacity(lc)
             for li in l0..(l0 + lc) {
                 let lp = part.loops[li]
-                let new_u_start = b.edge_uses.len().to_u32()
                 let u0 = lp.use_start.to_u64()
                 let uc = lp.use_count.to_u64()
+                let raw_uses: Vec<d2cnc_brep_core.topo.EdgeUseEntry> = Vec.with_capacity(uc)
                 for k in 0..uc {
                     let eu = part.edge_uses[u0 + k]
                     let ei = eu.edge_id.to_u64()
@@ -2226,9 +2221,9 @@ pub fn sew_faces(
                     let pt0 = if flip { eu.p_t_max } else { eu.p_t_min }
                     let pt1 = if flip { eu.p_t_min } else { eu.p_t_max }
                     let fwd = if flip { !eu.forward } else { eu.forward }
-                    b.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                    raw_uses.push(d2cnc_brep_core.topo.EdgeUseEntry {
                         edge_id: e_map[ei],
-                        face_id: fi.to_u32() + f_off,
+                        face_id: b.faces.len().to_u32(),
                         has_pcurve: eu.has_pcurve,
                         pcurve_id: if eu.has_pcurve { eu.pcurve_id + c2_off } else { 0u32 },
                         p_t_min: pt0,
@@ -2236,17 +2231,104 @@ pub fn sew_faces(
                         forward: fwd,
                     })
                 }
+                face_loop_uses.push(raw_uses)
+                face_loop_outer.push(lp.is_outer)
+            }
+            // Cross-loop zero-width bridge splicing: if an inner hole loop touches the outer loop
+            // (or another loop) along the same canonical edge with opposite sense, splice them
+            // into one simple loop so the zero-width slit disappears cleanly.
+            let spliced = true
+            while spliced && face_loop_uses.len() >= 2u64 {
+                spliced = false
+                let nl = face_loop_uses.len()
+                let found_pair: Option<(u64, u64, u64, u64)> = .None
+                for la in 0..nl {
+                    if face_loop_uses[la].is_empty() { continue }
+                    for lb in (la + 1u64)..nl {
+                        if face_loop_uses[lb].is_empty() { continue }
+                        for ia in 0..face_loop_uses[la].len() {
+                            let ea = face_loop_uses[la][ia]
+                            for ib in 0..face_loop_uses[lb].len() {
+                                let eb = face_loop_uses[lb][ib]
+                                if ea.edge_id == eb.edge_id && ea.forward != eb.forward {
+                                    found_pair = .Some((la, ia, lb, ib))
+                                    break
+                                }
+                            }
+                            if found_pair is .Some(_) { break }
+                        }
+                        if found_pair is .Some(_) { break }
+                    }
+                    if found_pair is .Some(_) { break }
+                }
+                if found_pair is .Some((la, ia, lb, ib)) {
+                    let ma = face_loop_uses[la].len()
+                    let mb = face_loop_uses[lb].len()
+                    let merged: Vec<d2cnc_brep_core.topo.EdgeUseEntry> = Vec.with_capacity(ma + mb - 2u64)
+                    for k in 0..ia { merged.push(face_loop_uses[la][k]) }
+                    for k in (ib + 1u64)..mb { merged.push(face_loop_uses[lb][k]) }
+                    for k in 0..ib { merged.push(face_loop_uses[lb][k]) }
+                    for k in (ia + 1u64)..ma { merged.push(face_loop_uses[la][k]) }
+                    let keep_outer = face_loop_outer[la] || face_loop_outer[lb]
+                    face_loop_uses[la] = merged
+                    face_loop_outer[la] = keep_outer
+                    face_loop_uses[lb] = []
+                    face_loop_outer[lb] = false
+                    spliced = true
+                }
+            }
+            for fli in 0..face_loop_uses.len() {
+                let raw_uses = face_loop_uses[fli].clone()
+                let is_out_lp = face_loop_outer[fli]
+                // Iteratively cancel adjacent opposite-sense pairs `(E, fwd), (E, !fwd)` cyclically:
+                // collapses zero-width welded sliver faces (<= tol_mm wide) to 0 edges and snips
+                // zero-area needle spurs cleanly off valid face loops!
+                let reduced = true
+                while reduced && raw_uses.len() >= 2u64 {
+                    reduced = false
+                    let m = raw_uses.len()
+                    let del_a: Option<u64> = .None
+                    for k in 0..m {
+                        let nxt = (k + 1u64) % m
+                        if raw_uses[k].edge_id == raw_uses[nxt].edge_id
+                            && raw_uses[k].forward != raw_uses[nxt].forward
+                        {
+                            del_a = .Some(k)
+                            break
+                        }
+                    }
+                    if del_a is .Some(ka) {
+                        let kb = (ka + 1u64) % m
+                        let next_uses: Vec<d2cnc_brep_core.topo.EdgeUseEntry> = Vec.with_capacity(m - 2u64)
+                        for k in 0..m {
+                            if k != ka && k != kb { next_uses.push(raw_uses[k]) }
+                        }
+                        raw_uses = next_uses
+                        reduced = true
+                    }
+                }
+                let new_u_start = b.edge_uses.len().to_u32()
+                for ru in raw_uses { b.add_edge_use(ru) }
                 let new_u_count = b.edge_uses.len().to_u32() - new_u_start
-                if new_u_count == 0u32 && !lp.is_outer { continue }
+                if new_u_count == 0u32 {
+                    if is_out_lp { outer_collapsed = true }
+                    continue
+                }
                 let lid = b.loops.len().to_u32()
-                if li.to_u32() == f.outer_loop { new_outer_loop = lid }
+                if is_out_lp { new_outer_loop = lid }
                 b.add_loop(d2cnc_brep_core.topo.LoopEntry {
-                    face_id: fi.to_u32() + f_off,
+                    face_id: b.faces.len().to_u32(),
                     use_start: new_u_start,
                     use_count: new_u_count,
-                    is_outer: lp.is_outer,
+                    is_outer: is_out_lp,
                 })
                 new_l_count += 1u32
+            }
+            if outer_collapsed || new_l_count == 0u32 {
+                // Entire sliver face collapsed to a single welded vertex -> roll back and drop face cleanly!
+                while b.loops.len() > new_l_start.to_u64() { try { let _ = b.loops.pop()? } catch { std.NotFound { .. } => {} } }
+                while b.edge_uses.len() > save_eu_len { try { let _ = b.edge_uses.pop()? } catch { std.NotFound { .. } => {} } }
+                continue
             }
             let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
                 surf_id: f.surf_id + s_off,

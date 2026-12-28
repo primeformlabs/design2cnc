@@ -838,3 +838,318 @@ test "boolean3d_chamfer_inside_pocket_rounded_rect" {
     }
     assert s4.is_manifold_closed
 }
+
+test "boolean3d_revolved_hub_coplanar_shoulder_groove" {
+    // Stepped turned shaft with fillet + coplanar shoulder groove (z=-24..-21, r=10.25).
+    let hub_pts: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10.5, 0.0), (12.0, -1.5), (12.0, -22.0),
+        (12.3, -22.8), (13.0, -23.6), (14.0, -24.0),
+        (18.0, -24.0), (18.0, -52.0), (23.0, -52.0), (23.0, -82.0), (0.0, -82.0),
+    ]
+    let hub_segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = []
+    let nh = hub_pts.len()
+    for i in 0..nh {
+        let a = hub_pts[i]; let b = hub_pts[(i + 1u64) % nh]
+        hub_segs.push(.LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(a.0, a.1), p1: d2cnc_brep_core.geom.Pt2.new(b.0, b.1) })
+    }
+    let .Ok(raw_hub) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(), d2cnc_brep_core.geom.Vec3.unit_z(),
+        d2cnc_brep_core.build.ProfileWire2 { segments: hub_segs, closed: true }, std.f64.TAU,
+    ) else { assert false; return }
+    let hub = validate_closed_full(move raw_hub)
+
+    let g_segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = [
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(10.25, -24.0), p1: d2cnc_brep_core.geom.Pt2.new(60.0, -24.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(60.0, -24.0), p1: d2cnc_brep_core.geom.Pt2.new(60.0, -21.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(60.0, -21.0), p1: d2cnc_brep_core.geom.Pt2.new(10.25, -21.0) },
+        .LineSeg2 { p0: d2cnc_brep_core.geom.Pt2.new(10.25, -21.0), p1: d2cnc_brep_core.geom.Pt2.new(10.25, -24.0) },
+    ]
+    let .Ok(raw_g) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(), d2cnc_brep_core.geom.Vec3.unit_z(),
+        d2cnc_brep_core.build.ProfileWire2 { segments: g_segs, closed: true }, std.f64.TAU,
+    ) else { assert false; return }
+    let groove = validate_closed_full(move raw_g)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw_res) = d2cnc_brep_core.boolean3d.boolean_3d(hub, groove, .Cut, mut fuel) else { assert false; return }
+    let res = match d2cnc_brep_core.validate.validate_brep(move raw_res, .Full, mut fuel) {
+        .Ok(v) => move v
+        .Err((bad, err)) => { let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad); assert "g_err=${err}" == ""; return }
+    }
+    if !res.is_manifold_closed {
+        let diag = "f=${res.snap.face_count()} e=${res.snap.edge_count()}:"
+        for fi in 0..res.snap.face_count() {
+            let .Some(face) = res.snap.get_face(fi) else { continue }
+            for li in face.loop_start.to_u64()..(face.loop_start.to_u64() + face.loop_count.to_u64()) {
+                let lp = res.snap.loops[li]
+                for k in 0..lp.use_count.to_u64() {
+                    let eu = res.snap.edge_uses[lp.use_start.to_u64() + k]
+                    let ei = eu.edge_id.to_u64()
+                    let uses: u64 = 0u64
+                    for ui in 0..res.snap.edge_uses.len() { if res.snap.edge_uses[ui].edge_id.to_u64() == ei { uses += 1u64 } }
+                    if uses != 2u64 {
+                        let .Some(ed) = res.snap.get_edge(ei) else { continue }
+                        let c = res.snap.curves3[ed.curve3_id.to_u64()]
+                        let cname = match c { .Circle { frame, radius } => "C(r=${radius},z=${frame.origin.z})", _ => "O" }
+                        let sname = match res.snap.surfaces[face.surf_id.to_u64()] { .Plane { frame } => "P(z=${frame.origin.z},fwd=${face.forward})", .Cylinder { radius, .. } => "Cyl(${radius})", .Cone { .. } => "Cone", _ => "S" }
+                        diag = "${diag} [f${fi}:${sname} e${ei}:u=${uses}:${cname}]"
+                    }
+                }
+            }
+        }
+        assert diag == ""
+    }
+    assert res.is_manifold_closed
+}
+
+test "boolean3d_angled_45deg_drill_into_cylinder" {
+    // Reproduces B45 angled grease port (dia=5mm) piercing an OD=46mm (R=23mm) turned cylinder!
+    let f_main = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -82.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(r_cyl) = d2cnc_brep_core.build.make_cylinder(f_main, 23.0, 30.0, std.f64.TAU) else { assert false; return }
+    let shaft = validate_closed_full(move r_cyl)
+
+    // B45 C270 at (0, -23, -56): drill axis points inward along (0, +cos45, -sin45) from outside.
+    let s45 = 0.7071067811865476
+    let .Ok(f_drill) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, -23.0 - 2.0 * s45, -56.0 + 2.0 * s45),
+        d2cnc_brep_core.geom.Vec3.new(0.0, s45, -s45),
+    ) else { assert false; return }
+    let .Ok(r_dr) = d2cnc_brep_core.build.make_cylinder(f_drill, 2.5, 16.0, std.f64.TAU) else { assert false; return }
+    let drill = validate_closed_full(move r_dr)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw_res) = d2cnc_brep_core.boolean3d.boolean_3d(shaft, drill, .Cut, mut fuel) else { assert false; return }
+    let res = match d2cnc_brep_core.validate.validate_brep(move raw_res, .Full, mut fuel) {
+        .Ok(v) => move v
+        .Err((bad, err)) => { let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad); assert "b45_err=${err}" == ""; return }
+    }
+    if !res.is_manifold_closed {
+        let diag = "b45:"
+        for fi in 0..res.snap.face_count() {
+            let .Some(face) = res.snap.get_face(fi) else { continue }
+            for li in face.loop_start.to_u64()..(face.loop_start.to_u64() + face.loop_count.to_u64()) {
+                let lp = res.snap.loops[li]
+                for k in 0..lp.use_count.to_u64() {
+                    let ei = res.snap.edge_uses[lp.use_start.to_u64() + k].edge_id.to_u64()
+                    let uses: u64 = 0u64
+                    for ui in 0..res.snap.edge_uses.len() { if res.snap.edge_uses[ui].edge_id.to_u64() == ei { uses += 1u64 } }
+                    if uses != 2u64 {
+                        let .Some(ed) = res.snap.get_edge(ei) else { continue }
+                        let c = res.snap.curves3[ed.curve3_id.to_u64()]
+                        let cname = match c { .Line { .. } => "L", .Circle { .. } => "C", .Nurbs3 { .. } => "N", _ => "O" }
+                        let .Ok(p0) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c, ed.t_min) else { continue }
+                        let .Ok(p1) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c, ed.t_max) else { continue }
+                        diag = "${diag} [f${fi}:e${ei}:${cname}:v=${ed.v_start}->${ed.v_end}:d=${p0.distance(p1)}]"
+                    }
+                }
+            }
+        }
+        assert diag == ""
+    }
+    assert res.is_manifold_closed
+}
+
+test "boolean3d_op2_face_off_carrier_tab_and_blind_hole" {
+    // Reproduces the #1 Pareto failure across 53 D2CNC parts (6/11 NonManifoldEdge use_count=4):
+    // Op1 cuts outer tier + blind hole down to z=-6 on a 7mm stock (leaving a 1mm carrier tab),
+    // flips 180 deg into Op2, and faces off the 1mm carrier tab (z=0..-1, exact coplanar with z=-6!).
+    let blk = make_box_at(-20.0, -20.0, -7.0, 40.0, 40.0, 7.0)
+    let f1 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -6.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad) = d2cnc_brep_core.build.ProfileWire2.rectangle(-40.0, -40.0, 80.0, 80.0) else { assert false; return }
+    let .Ok(isl) = d2cnc_brep_core.build.ProfileWire2.rectangle(-12.0, -10.0, 24.0, 20.0) else { assert false; return }
+    let .Ok(rp1) = d2cnc_brep_core.build.make_prism(f1, pad, [isl], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 7.0)) else { assert false; return }
+    let cut1 = validate_closed_full(move rp1)
+    let (s1, _) = run_bool_and_validate(blk, cut1, .Cut)
+
+    // Blind hole stopping at z=-6 (coplanar with carrier tab floor!).
+    let hole = make_cyl_z(0.0, 0.0, -6.0, 3.0, 7.0)
+    let (s2, _) = run_bool_and_validate(s1, hole, .Cut)
+
+    // Flip 180 deg about X: z in [-7, 0] -> z in [-7, 0] (mapping z=-7 -> 0, z=-6 -> -1, z=0 -> -7).
+    let rot_x = d2cnc_brep_core.geom.Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: -1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: -1.0,
+    }
+    let trsf = d2cnc_brep_core.geom.RigidTrsf {
+        rot: rot_x,
+        trans: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -7.0),
+        scale: 1.0,
+        is_mirrored: false,
+    }
+    let .Ok(tsnap) = d2cnc_brep_core.topo.transform_brep(s2.snap, trsf) else { assert false; return }
+    let s2_flip = validate_closed_full(d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move tsnap))
+
+    // Op2 face_mill: box [-40, 40]^2 x [-1.0, +0.5] removing the 1mm carrier tab!
+    let face_cut = make_box_at(-40.0, -40.0, -1.0, 80.0, 80.0, 1.5)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw3) = d2cnc_brep_core.boolean3d.boolean_3d(s2_flip, face_cut, .Cut, mut fuel) else { assert false; return }
+    let s3 = match d2cnc_brep_core.validate.validate_brep(move raw3, .Full, mut fuel) {
+        .Ok(v) => move v
+        .Err((bad, err)) => {
+            let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert "op2_err=${err} f=${snap.face_count()} e=${snap.edge_count()}" == ""
+            return
+        }
+    }
+    assert s3.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s3, 1e-6) else { assert false; return }
+    let want_v = (24.0 * 20.0 - 9.0 * std.f64.PI) * 6.0
+    assert approx(mp.volume_mm3, want_v, 1e-2)
+}
+
+test "boolean3d_op2_overhanging_flange_coplanar_ledge" {
+    // Op1 cuts pa_outer_2 (small) to z=-7.5 on 10.5mm stock, flips 180 deg into Op2,
+    // faces off z=0..-1, then cuts Op2 outer tier (larger pentagon) from z=-1 to z=-3 (coplanar!).
+    let blk = make_box_at(-17.25, -12.0, -10.5, 34.5, 24.0, 10.5)
+    let f1 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -7.5),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad1) = d2cnc_brep_core.build.ProfileWire2.rectangle(-29.25, -24.0, 58.5, 48.0) else { assert false; return }
+    let .Ok(isl1) = d2cnc_brep_core.build.ProfileWire2.rectangle(-11.82, -6.92, 25.49, 11.84) else { assert false; return }
+    let .Ok(rp1) = d2cnc_brep_core.build.make_prism(f1, pad1, [isl1], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 8.5)) else { assert false; return }
+    let cut1 = validate_closed_full(move rp1)
+    let (s1, _) = run_bool_and_validate(blk, cut1, .Cut)
+
+    // Flip 180 deg about X: z in [-10.5, 0] -> [-10.5, 0] (z=-7.5 -> z=-3.0).
+    let rot_x = d2cnc_brep_core.geom.Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: -1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: -1.0,
+    }
+    let trsf = d2cnc_brep_core.geom.RigidTrsf {
+        rot: rot_x,
+        trans: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -10.5),
+        scale: 1.0,
+        is_mirrored: false,
+    }
+    let .Ok(tsnap) = d2cnc_brep_core.topo.transform_brep(s1.snap, trsf) else { assert false; return }
+    let s1_flip = validate_closed_full(d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move tsnap))
+
+    // Op2 face_mill z=0..-1
+    let fm = make_box_at(-29.25, -24.0, -1.0, 58.5, 48.0, 1.5)
+    let (s2, _) = run_bool_and_validate(s1_flip, fm, .Cut)
+
+    // Op2 outer tier: pa_stock_pad minus larger pentagon island, z=-3.0..-1.0 (exact_z_top -> +0.005)!
+    let f2 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -3.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad2) = d2cnc_brep_core.build.ProfileWire2.rectangle(-29.25, -24.0, 58.5, 48.0) else { assert false; return }
+    let .Ok(isl2) = d2cnc_brep_core.build.ProfileWire2.from_polygon([
+        d2cnc_brep_core.geom.Pt2.new(-15.25, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(-15.25, -6.0),
+        d2cnc_brep_core.geom.Pt2.new(-11.25, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(15.25, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(15.25, 10.0),
+    ]) else { assert false; return }
+    let .Ok(rp2) = d2cnc_brep_core.build.make_prism(f2, pad2, [isl2], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 2.005)) else { assert false; return }
+    let cut2 = validate_closed_full(move rp2)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw3) = d2cnc_brep_core.boolean3d.boolean_3d(s2, cut2, .Cut, mut fuel) else { assert false; return }
+    let s3 = match d2cnc_brep_core.validate.validate_brep(move raw3, .Full, mut fuel) {
+        .Ok(v) => move v
+        .Err((bad, err)) => {
+            let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert "flange_err=${err} f=${snap.face_count()} e=${snap.edge_count()}" == ""
+            return
+        }
+    }
+    assert s3.is_manifold_closed
+}
+
+test "boolean3d_internally_tangent_bolt_circle_on_chamfer_rim" {
+    // Revolved cylinder with R=10.5mm top chamfer rim + 2 axial drills (R=2.5mm) at (8,0) and (0,8),
+    // both internally tangent to R=10.5mm (8 + 2.5 == 10.5) on the z=0 front face!
+    // Verifies span-invariant local dyadic sagitta refinement + full-circle a0 frame alignment.
+    let .Ok(prof) = d2cnc_brep_core.build.ProfileWire2.from_polygon([
+        d2cnc_brep_core.geom.Pt2.new(0.0, -20.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, -20.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, -1.5),
+        d2cnc_brep_core.geom.Pt2.new(10.5, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+    ]) else { assert false; return }
+    let .Ok(raw_hub) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        prof,
+        std.f64.TAU,
+    ) else { assert false; return }
+    let hub = validate_closed_full(move raw_hub)
+
+    let .Ok(fd1) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(8.0, 0.0, -10.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+    let .Ok(raw_d1) = d2cnc_brep_core.build.make_cylinder(fd1, 2.5, 12.0, std.f64.TAU) else { assert false; return }
+    let d1 = validate_closed_full(move raw_d1)
+    let (s1, _) = run_bool_and_validate(hub, d1, .Cut)
+
+    let .Ok(fd2) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 8.0, -10.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+    ) else { assert false; return }
+    let .Ok(raw_d2) = d2cnc_brep_core.build.make_cylinder(fd2, 2.5, 12.0, std.f64.TAU) else { assert false; return }
+    let d2 = validate_closed_full(move raw_d2)
+    let (s2, _) = run_bool_and_validate(s1, d2, .Cut)
+    assert s2.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s2, 1e-6) else { assert false; return }
+    // Frustum volume + lower cylinder volume - 2 blind holes (R=2.5, depth=10.0).
+    let v_hub = std.f64.PI * 144.0 * 18.5 + (std.f64.PI * 1.5 / 3.0) * (144.0 + 126.0 + 110.25)
+    let v_want = v_hub - 2.0 * (std.f64.PI * 6.25 * 10.0)
+    assert approx(mp.volume_mm3, v_want, 1e-1)
+}
+
+test "boolean3d_large_radius_arc_profile_then_op2_face_off" {
+    // Large-radius R=45mm outer profile with slightly offset adjacent arc centers (4.7e-5mm),
+    // flipped 180 deg into Op2 and faced off coplanarly at z=-1.0mm.
+    // Verifies dimensionless `sig_chords >= 2` rejects sub-tol sliver end-stubs without losing arcs.
+    let blk = make_box_at(-48.0, -47.0, -12.0, 96.0, 94.0, 12.0)
+    let f1 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -11.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad) = d2cnc_brep_core.build.ProfileWire2.rectangle(-56.0, -55.0, 112.0, 110.0) else { assert false; return }
+    let .Ok(outer_disk) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.new(1.0, 0.0), 45.0) else { assert false; return }
+    let .Ok(rp1) = d2cnc_brep_core.build.make_prism(f1, pad, [outer_disk], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 12.0)) else { assert false; return }
+    let cut1 = validate_closed_full(move rp1)
+    let (s1, _) = run_bool_and_validate(blk, cut1, .Cut)
+
+    // Flip 180 deg about X: z in [-12, 0] -> [-12, 0], carrier tab now in [-1, 0].
+    let rot_x = d2cnc_brep_core.geom.Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: -1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: -1.0,
+    }
+    let trsf = d2cnc_brep_core.geom.RigidTrsf {
+        rot: rot_x,
+        trans: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, -12.0),
+        scale: 1.0,
+        is_mirrored: false,
+    }
+    let .Ok(tsnap) = d2cnc_brep_core.topo.transform_brep(s1.snap, trsf) else { assert false; return }
+    let s1_flip = validate_closed_full(d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move tsnap))
+
+    let fm = make_box_at(-56.0, -55.0, -1.0, 112.0, 110.0, 1.5)
+    let (s2, _) = run_bool_and_validate(s1_flip, fm, .Cut)
+    assert s2.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s2, 1e-6) else { assert false; return }
+    assert approx(mp.volume_mm3, std.f64.PI * 45.0 * 45.0 * 11.0, 1.0)
+}

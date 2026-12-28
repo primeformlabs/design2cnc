@@ -408,6 +408,21 @@ priv fn extract_face_piece(
         }
         loops.push(PieceLoop { edges, is_outer: lp.is_outer })
     }
+    // Guarantee `loops[0]` is always the outer boundary loop (defends against imported STEP/revolved faces
+    // whose inner hole loops precede `outer_loop`).
+    if loops.len() >= 2u64 && !loops[0].is_outer {
+        for li in 1..loops.len() {
+            if loops[li].is_outer {
+                let reordered: Vec<PieceLoop> = Vec.with_capacity(loops.len())
+                reordered.push(clone_piece_loop(loops[li]))
+                for k in 0..loops.len() {
+                    if k != li { reordered.push(clone_piece_loop(loops[k])) }
+                }
+                loops = reordered
+                break
+            }
+        }
+    }
     .Ok(FacePiece {
         surf,
         u_min: face.u_min,
@@ -1745,7 +1760,14 @@ priv fn make_plane_circle_arc_edge(
         z_dir: plane.z_dir,
     }
     if total_da.abs() >= std.f64.TAU - 1e-4 {
-        return make_plane_circle_edge(plane, cf, radius, total_da > 0.0)
+        let (sa0, ca0) = a0.sin_cos()
+        let cf_a0 = d2cnc_brep_core.geom.Frame3 {
+            origin: cf.origin,
+            x_dir: plane.x_dir.scale(ca0).add(plane.y_dir.scale(sa0)),
+            y_dir: plane.x_dir.scale(-sa0).add(plane.y_dir.scale(ca0)),
+            z_dir: plane.z_dir,
+        }
+        return make_plane_circle_edge(plane, cf_a0, radius, total_da > 0.0)
     }
     let forward = total_da > 0.0
     let t_min = if forward { a0 } else { a0 + total_da }
@@ -1776,21 +1798,70 @@ priv fn match_chord_to_circle(
 ) -> Option<(u64, f64)> {
     let chord_len = a.distance(b)
     if chord_len <= 1e-9 { return .None }
+    let chord_hat = b.sub_pt(a).scale(1.0 / chord_len)
+    let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+    let best_ci: Option<u64> = .None
+    let best_da = 0.0
+    let best_err = 1e-4
     for ci in 0..circles.len() {
         let c = circles[ci]
         if c.radius <= 1e-5 { continue }
-        if (a.distance(c.center) - c.radius).abs() > 1e-4 { continue }
-        if (b.distance(c.center) - c.radius).abs() > 1e-4 { continue }
+        let ea = (a.distance(c.center) - c.radius).abs()
+        if ea > best_err { continue }
+        let eb = (b.distance(c.center) - c.radius).abs()
+        if eb > best_err { continue }
+        // Exact Euclidean invariant: for any true chord of a circle, (b - a) ⊥ (mid - center).
+        // Rejects sub-tol radial sliver end-stubs connecting two slightly offset copies of a circle!
+        let rv = mid.sub_pt(c.center)
+        let rlen = rv.norm()
+        if rlen <= 1e-9 || (chord_hat.dot(rv) / rlen).abs() > 0.08 { continue }
         let aa = (a.y - c.center.y).atan2(a.x - c.center.x)
         let ab = (b.y - c.center.y).atan2(b.x - c.center.x)
         let da = ab - aa
         while da > std.f64.PI { da -= std.f64.TAU }
         while da <= -std.f64.PI { da += std.f64.TAU }
-        if da.abs() > 1e-5 && da.abs() <= 0.45 {
-            return .Some((ci, da))
+        if da.abs() > 1e-7 && da.abs() <= 0.65 {
+            let err = std.f64.max(ea, eb)
+            if err < best_err || best_ci is .None {
+                best_err = err
+                best_ci = .Some(ci)
+                best_da = da
+            }
         }
     }
-    .None
+    if best_ci is .Some(ci) {
+        .Some((ci, best_da))
+    } else {
+        .None
+    }
+}
+
+priv fn chord_fits_circle(
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    c: CircleCut2D,
+    want_pos: bool,
+) -> Option<f64> {
+    let chord_len = a.distance(b)
+    if chord_len <= 1e-9 { return .None }
+    if c.radius <= 1e-5 { return .None }
+    if (a.distance(c.center) - c.radius).abs() > 1e-4 { return .None }
+    if (b.distance(c.center) - c.radius).abs() > 1e-4 { return .None }
+    let chord_hat = b.sub_pt(a).scale(1.0 / chord_len)
+    let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+    let rv = mid.sub_pt(c.center)
+    let rlen = rv.norm()
+    if rlen <= 1e-9 || (chord_hat.dot(rv) / rlen).abs() > 0.08 { return .None }
+    let aa = (a.y - c.center.y).atan2(a.x - c.center.x)
+    let ab = (b.y - c.center.y).atan2(b.x - c.center.x)
+    let da = ab - aa
+    while da > std.f64.PI { da -= std.f64.TAU }
+    while da <= -std.f64.PI { da += std.f64.TAU }
+    if da.abs() > 1e-7 && da.abs() <= 0.65 && (da > 0.0) == want_pos {
+        .Some(da)
+    } else {
+        .None
+    }
 }
 
 priv fn build_plane_loop_edges_exact(
@@ -1856,15 +1927,36 @@ priv fn build_plane_loop_edges_exact(
         let tag = c_tag[k]
         if tag > 0u64 {
             let sgn = c_da[k] > 0.0
+            let c_active = circles[tag - 1u64]
             let run = 1u64
             let sum_da = c_da[k]
+            let run_das: Vec<f64> = [c_da[k]]
             while walked + run < n {
                 let nxt = (start_k + walked + run) % n
-                if c_tag[nxt] != tag || (c_da[nxt] > 0.0) != sgn { break }
-                sum_da += c_da[nxt]
-                run += 1u64
+                if c_tag[nxt] == tag && (c_da[nxt] > 0.0) == sgn {
+                    sum_da += c_da[nxt]
+                    run_das.push(c_da[nxt])
+                    run += 1u64
+                } else if c_tag[nxt] > 0u64 {
+                    if chord_fits_circle(pts[nxt], pts[(nxt + 1u64) % n], c_active, sgn) is .Some(da_fit) {
+                        sum_da += da_fit
+                        run_das.push(da_fit)
+                        run += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
             }
-            if run >= 2u64 {
+            // Require >= 2 chords that each carry a non-trivial share (>= 0.1%) of the arc span
+            // so a single chord plus a sub-tol sliver end-stub never reconstructs a phantom Circle!
+            let sig_chords = 0u64
+            let min_share = std.f64.max(1e-6, sum_da.abs() * 1e-3)
+            for s in 0..run_das.len() {
+                if run_das[s].abs() >= min_share { sig_chords += 1u64 }
+            }
+            if run >= 2u64 && sig_chords >= 2u64 {
                 let c = circles[tag - 1u64]
                 let p0 = pts[k]
                 let a0 = (p0.y - c.center.y).atan2(p0.x - c.center.x)
@@ -2055,26 +2147,77 @@ priv fn sample_canonical_plane_circle_arc(
     a_start: f64,
     a_end: f64,
     special_angles: [f64],
+    cc_angles: [f64],
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let span = a_end - a_start
     let asc = span >= 0.0
     let lo = if asc { a_start } else { a_end }
     let hi = if asc { a_end } else { a_start }
-    let inner: Vec<f64> = []
     let n_grid: u64 = 48
     let step = std.f64.TAU / n_grid.to_f64()
-    let k0 = (lo / step).floor().to_i64() - 1i64
-    let k1 = (hi / step).ceil().to_i64() + 1i64
-    let ki = k0
-    while ki <= k1 {
-        let th = ki.to_f64() * step
-        if th > lo + 1e-6 && th < hi - 1e-6 {
-            inner.push(th)
-        }
-        ki += 1i64
+
+    // Build a 100% span-invariant canonical angle set on [0, TAU) so ANY two arcs (short or
+    // full-circle) on the same analytic circle produce bit-identical vertices on their overlap.
+    let global_angs: Vec<f64> = []
+    for k in 0..n_grid {
+        global_angs.push(k.to_f64() * step)
     }
+    let max_dth = if radius > 0.001 {
+        let c_val = std.f64.clamp(1.0 - 0.0005 / radius, -1.0, 1.0)
+        std.f64.clamp(2.0 * c_val.acos(), 0.008, step)
+    } else {
+        step
+    }
+    let spec_mod: Vec<f64> = []
     for sa in special_angles {
-        let base = wrap_into_range(sa, lo)
+        let a = wrap_into_range(sa, 0.0)
+        push_unique_angle(mut spec_mod, a)
+        push_unique_angle(mut global_angs, a)
+    }
+    // Local dyadic sagitta refinement ONLY around circle-circle intersection/tangency angles
+    // (where large-radius chord sagitta could otherwise cross a smaller tangent/nearby circle).
+    for ca in cc_angles {
+        let a = wrap_into_range(ca, 0.0)
+        let d_off = step * 0.5
+        let lvl = 0u32
+        while d_off >= max_dth && lvl < 4u32 {
+            push_unique_angle(mut global_angs, a - d_off)
+            push_unique_angle(mut global_angs, a + d_off)
+            d_off *= 0.5
+            lvl += 1u32
+        }
+    }
+    // Sort `spec_mod` ascending on [0, TAU) and guarantee >= 1 interior sample between EVERY
+    // adjacent pair of special angles (so every trimmed sub-arc has >= 2 chords for Circle fit).
+    for i in 1..spec_mod.len() {
+        let key = spec_mod[i]
+        let j = i
+        while j > 0 && spec_mod[j - 1] > key {
+            spec_mod[j] = spec_mod[j - 1]
+            j -= 1
+        }
+        spec_mod[j] = key
+    }
+    let ns = spec_mod.len()
+    if ns >= 2u64 {
+        for i in 0..ns {
+            let ta = spec_mod[i]
+            let tb = if i + 1u64 < ns { spec_mod[i + 1u64] } else { spec_mod[0] + std.f64.TAU }
+            if tb - ta <= 2e-5 { continue }
+            let has_mid = for g in global_angs {
+                let gw = wrap_into_range(g, ta)
+                if gw > ta + 1e-6 && gw < tb - 1e-6 { break true }
+            } else { false }
+            if !has_mid {
+                push_unique_angle(mut global_angs, 0.5 * (ta + tb))
+            }
+        }
+    }
+
+    // Slice the global canonical angle set strictly into (lo + 1e-6, hi - 1e-6).
+    let inner: Vec<f64> = []
+    for g in global_angs {
+        let base = wrap_into_range(g, lo)
         for m in 0..2u64 {
             let th = base + m.to_f64() * std.f64.TAU
             if th > lo + 1e-6 && th < hi - 1e-6 {
@@ -2123,6 +2266,7 @@ priv fn extract_plane_loop_uv_canonical(
     lp: PieceLoop,
     plane_circles: [CircleCut2D],
     special_angles: [Vec<f64>],
+    cc_angles: [Vec<f64>],
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
     for ei in 0..lp.edges.len() {
@@ -2140,7 +2284,7 @@ priv fn extract_plane_loop_uv_canonical(
                     let a_start = std.f64.atan2(la.y - center.y, la.x - center.x)
                     let span = (t_b - t_a) * (if ccw_in_plane { 1.0 } else { -1.0 })
                     let a_end = a_start + span
-                    let arc_pts = sample_canonical_plane_circle_arc(center, r, a_start, a_end, special_angles[ci].view_of())
+                    let arc_pts = sample_canonical_plane_circle_arc(center, r, a_start, a_end, special_angles[ci].view_of(), cc_angles[ci].view_of())
                     let start_k = if pts.is_empty() { 0u64 } else { 1u64 }
                     for k in start_k..arc_pts.len() { pts.push(arc_pts[k]) }
                     let _ = pb3
@@ -2170,6 +2314,110 @@ priv fn extract_plane_loop_uv_canonical(
     pts
 }
 
+priv fn closest_pt_on_seg_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> d2cnc_brep_core.geom.Pt2 {
+    let ab = b.sub_pt(a)
+    let l2 = ab.norm_sq()
+    if l2 <= 1e-28 { return a }
+    let t = std.f64.clamp(p.sub_pt(a).dot(ab) / l2, 0.0, 1.0)
+    a.add_vec(ab.scale(t))
+}
+
+/// Snaps open `cutter_polys` endpoints that coincide within `SEW_TOL_MM` in 3D (e.g. a
+/// `Nurbs3` cylinder-cylinder curve meeting an `Ellipse` plane-cylinder curve at a triple point,
+/// or a trimmed SSI curve stopping `~1e-5mm` short of a face boundary) so `section_bool2d`'s
+/// `1e-7` DCEL arrangement connects them cleanly instead of pruning them as dangling spurs.
+priv fn snap_cutter_poly_endpoints_uv(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    outer_uv: [d2cnc_brep_core.geom.Pt2],
+    holes_uv: [Vec<d2cnc_brep_core.geom.Pt2>],
+    mut cutter_polys: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+) {
+    let nc = cutter_polys.len()
+    if nc == 0 { return }
+    let tol3 = SEW_TOL_MM
+
+    // 1. Snap open (non-closed) endpoints onto existing face boundary segments (`outer_uv` + `holes_uv`).
+    for ci in 0..nc {
+        let m = cutter_polys[ci].len()
+        if m < 2 { continue }
+        // Never disturb closed cutter loops!
+        if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let ends: [u64; 2] = [0u64, m - 1u64]
+        for ei in 0..2u64 {
+            let idx = ends[ei]
+            let p = cutter_polys[ci][idx]
+            let .Ok(p3) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, p.x, p.y, []) else { continue }
+            let best_q = p
+            let best_d = tol3
+            let found = false
+            let no = outer_uv.len()
+            for k in 0..no {
+                let q = closest_pt_on_seg_2d(p, outer_uv[k], outer_uv[(k + 1u64) % no])
+                if p.distance(q) > 0.05 { continue }
+                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
+                    let d = p3.distance(q3)
+                    if d < best_d {
+                        best_d = d
+                        best_q = q
+                        found = true
+                    }
+                }
+            }
+            for hi in 0..holes_uv.len() {
+                let h = holes_uv[hi].view_of()
+                let nh = h.len()
+                for k in 0..nh {
+                    let q = closest_pt_on_seg_2d(p, h[k], h[(k + 1u64) % nh])
+                    if p.distance(q) > 0.05 { continue }
+                    if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
+                        let d = p3.distance(q3)
+                        if d < best_d {
+                            best_d = d
+                            best_q = q
+                            found = true
+                        }
+                    }
+                }
+            }
+            if found {
+                cutter_polys[ci][idx] = best_q
+            }
+        }
+    }
+
+    // 2. Weld near-coincident open cutter endpoints to each other (first-wins canonical cluster).
+    let canon_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let canon_p3: Vec<d2cnc_brep_core.geom.Pt3> = []
+    for ci in 0..nc {
+        let m = cutter_polys[ci].len()
+        if m < 2 { continue }
+        if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let ends: [u64; 2] = [0u64, m - 1u64]
+        for ei in 0..2u64 {
+            let idx = ends[ei]
+            let p = cutter_polys[ci][idx]
+            let .Ok(p3) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, p.x, p.y, []) else { continue }
+            let matched = false
+            for k in 0..canon_uv.len() {
+                let d3 = p3.distance(canon_p3[k])
+                if p.distance(canon_uv[k]) <= 0.05 && d3 <= tol3 {
+                    cutter_polys[ci][idx] = canon_uv[k]
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                canon_uv.push(p)
+                canon_p3.push(p3)
+            }
+        }
+    }
+}
+
 priv fn split_face_general_uv(
     fp: FacePiece,
     cutters: [d2cnc_brep_core.ssi.SsiCurve],
@@ -2182,6 +2430,7 @@ priv fn split_face_general_uv(
     // one bit-identical canonical angular grid (eliminating chord-weaving lens slivers!).
     let plane_circles: Vec<CircleCut2D> = []
     let circle_special_angles: Vec<Vec<f64>> = []
+    let circle_cc_angles: Vec<Vec<f64>> = []
     if fp.surf is .Plane { frame: pf } {
         for ci in 0..cutters.len() {
             if cutters[ci].curve3 is .Circle { frame: cf, radius } {
@@ -2189,6 +2438,7 @@ priv fn split_face_general_uv(
                     if find_plane_circle_idx(plane_circles.view_of(), center, r) is .None {
                         plane_circles.push(CircleCut2D { cf, center, radius: r })
                         circle_special_angles.push([])
+                        circle_cc_angles.push([])
                     }
                 }
             }
@@ -2200,13 +2450,14 @@ priv fn split_face_general_uv(
                         if find_plane_circle_idx(plane_circles.view_of(), center, r) is .None {
                             plane_circles.push(CircleCut2D { cf, center, radius: r })
                             circle_special_angles.push([])
+                            circle_cc_angles.push([])
                         }
                     }
                 }
             }
         }
         if !plane_circles.is_empty() {
-            // 1. Exact circle-circle intersection angles.
+            // 1. Exact circle-circle intersection/tangency angles.
             for i in 0..plane_circles.len() {
                 for j in (i + 1)..plane_circles.len() {
                     let c1 = plane_circles[i].center; let r1 = plane_circles[i].radius
@@ -2223,6 +2474,12 @@ priv fn split_face_general_uv(
                         let da2 = ca2.acos()
                         push_unique_angle(mut circle_special_angles[j], b2 + da2)
                         push_unique_angle(mut circle_special_angles[j], b2 - da2)
+                        if d > 1e-2 || (r1 - r2).abs() > 1e-2 {
+                            push_unique_angle(mut circle_cc_angles[i], b1 + da1)
+                            push_unique_angle(mut circle_cc_angles[i], b1 - da1)
+                            push_unique_angle(mut circle_cc_angles[j], b2 + da2)
+                            push_unique_angle(mut circle_cc_angles[j], b2 - da2)
+                        }
                     }
                 }
             }
@@ -2307,6 +2564,28 @@ priv fn split_face_general_uv(
                     }
                 }
             }
+            // 4. Exact endpoint angles of non-line/non-circle cutters (e.g. Ellipse/Nurbs3)
+            //    that terminate on a planar circle, eliminating 48-gon chord sagitta shift at triple points!
+            for ci in 0..cutters.len() {
+                let sc = cutters[ci]
+                let is_general = match sc.curve3 { .Line { .. } | .Circle { .. } => false, _ => true }
+                if !is_general { continue }
+                let end_ts: [f64; 2] = [sc.t_min, sc.t_max]
+                for eti in 0..2u64 {
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, end_ts[eti]) is .Ok(p3) {
+                        let lp = pf.to_local_point(p3)
+                        if lp.z.abs() > 0.02 { continue }
+                        let q = d2cnc_brep_core.geom.Pt2.new(lp.x, lp.y)
+                        for pci in 0..plane_circles.len() {
+                            let c = plane_circles[pci].center
+                            let r = plane_circles[pci].radius
+                            if (q.distance(c) - r).abs() <= 0.02 {
+                                push_unique_angle(mut circle_special_angles[pci], std.f64.atan2(q.y - c.y, q.x - c.x))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2331,9 +2610,9 @@ priv fn split_face_general_uv(
             }
         }
     } else if fp.surf is .Plane { frame: pf } && !plane_circles.is_empty() {
-        outer_uv = extract_plane_loop_uv_canonical(pf, fp.loops[0], plane_circles.view_of(), circle_special_angles.view_of())
+        outer_uv = extract_plane_loop_uv_canonical(pf, fp.loops[0], plane_circles.view_of(), circle_special_angles.view_of(), circle_cc_angles.view_of())
         for li in 1..fp.loops.len() {
-            let h = extract_plane_loop_uv_canonical(pf, fp.loops[li], plane_circles.view_of(), circle_special_angles.view_of())
+            let h = extract_plane_loop_uv_canonical(pf, fp.loops[li], plane_circles.view_of(), circle_special_angles.view_of(), circle_cc_angles.view_of())
             if h.len() >= 3 {
                 candidate_hole_loops.push(clone_piece_loop(fp.loops[li]))
                 candidate_hole_uvs.push(h)
@@ -2368,7 +2647,7 @@ priv fn split_face_general_uv(
                         let la = pf.to_local_point(pa3)
                         let a_start = std.f64.atan2(la.y - center.y, la.x - center.x)
                         let span = (sc.t_max - sc.t_min) * (if ccw_in_plane { 1.0 } else { -1.0 })
-                        let pts = sample_canonical_plane_circle_arc(center, r, a_start, a_start + span, circle_special_angles[idx].view_of())
+                        let pts = sample_canonical_plane_circle_arc(center, r, a_start, a_start + span, circle_special_angles[idx].view_of(), circle_cc_angles[idx].view_of())
                         if pts.len() >= 2 {
                             cutter_polys.push(pts)
                         }
@@ -2431,6 +2710,18 @@ priv fn split_face_general_uv(
         } else {
             holes_uv.push(clone_pt2_vec(huv))
         }
+    }
+
+    let need_ep_snap = match fp.surf {
+        .Plane { .. } => {
+            for ci in 0..cutters.len() {
+                match cutters[ci].curve3 { .Line { .. } | .Circle { .. } => {}, _ => { break true } }
+            } else { false }
+        }
+        _ => true
+    }
+    if need_ep_snap {
+        snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys)
     }
 
     let .Ok(regions) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(
