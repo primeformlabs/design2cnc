@@ -118,8 +118,10 @@ pub struct ResidualSurfaceConfig {
     pub enable_tilted_axes: bool = true
     /// Maximum number of extra tilted clusters added beyond the 6 orthogonal axes.
     pub max_tilted_axes: u32 = 10u32
-    /// Maximum total surface patches emitted per plan (`64` balances 5-axis coverage vs 120s CSG audit budget).
-    pub max_patches: u32 = 64u32
+    /// Maximum total surface patches emitted per plan (`128` doubles 5-axis coverage; bounded by `max_total_nodes`).
+    pub max_patches: u32 = 128u32
+    /// Maximum total heightfield grid nodes emitted per plan to bound CSG audit memory & runtime.
+    pub max_total_nodes: u64 = 44000u64
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub min_ball_dia_mm: f64 = 0.5
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
@@ -1829,8 +1831,9 @@ pub fn plan_residual_surface_finish(
         axis_idx_list.push(UvwTriIndex {})
     }
 
+    let total_nodes: u64 = 0u64
     for oi in 0..order.len() {
-        if patches.len() >= cfg.max_patches.to_u64() { break }
+        if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes { break }
         let gi = order[oi]
         let ai = grp_ai[gi]
         let ax = axes[ai]
@@ -1869,6 +1872,7 @@ pub fn plan_residual_surface_finish(
                 p_mut.tool_name = exact_name
                 p_mut.face_ids = grp_fids[gi].clone()
                 covered += p_mut.face_ids.len().to_u32()
+                total_nodes += p_mut.nu.to_u64() * p_mut.nv.to_u64()
                 patches.push(p_mut)
             }
             .None => {
@@ -1876,7 +1880,7 @@ pub fn plan_residual_surface_finish(
                 // each member face individually so one obstructed sibling never drops the cluster!
                 if grp_members[gi].len() > 1u64 {
                     for m_fi in grp_members[gi] {
-                        if patches.len() >= cfg.max_patches.to_u64() {
+                        if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes {
                             skipped_occluded.push(faces[m_fi].face_id)
                             continue
                         }
@@ -1902,10 +1906,11 @@ pub fn plan_residual_surface_finish(
                                 mp_mut.tool_name = mname
                                 mp_mut.face_ids = [mf_raw.face_id]
                                 covered += 1u32
+                                total_nodes += mp_mut.nu.to_u64() * mp_mut.nv.to_u64()
                                 patches.push(mp_mut)
                             }
                             .None => {
-                                if occ_fallback_fis.len() < 12u64 {
+                                if occ_fallback_fis.len() < 24u64 {
                                     occ_fallback_fis.push(m_fi)
                                 } else {
                                     skipped_occluded.push(mf_raw.face_id)
@@ -1914,7 +1919,7 @@ pub fn plan_residual_surface_finish(
                         }
                     }
                 } else {
-                    if grp_members[gi].len() == 1u64 && occ_fallback_fis.len() < 12u64 {
+                    if grp_members[gi].len() == 1u64 && occ_fallback_fis.len() < 24u64 {
                         occ_fallback_fis.push(grp_members[gi][0u64])
                     } else {
                         for fid_sk in grp_fids[gi] {
@@ -1927,13 +1932,13 @@ pub fn plan_residual_surface_finish(
     }
 
     // Oblique `±40deg` `3+2` visibility fallback: rescue recessed faces occluded straight-on from
-    // their primary axis (bounded to 12 faces × 4 diagonal approaches for crisp runtime).
-    if cfg.enable_tilted_axes && !occ_fallback_fis.is_empty() && patches.len() < cfg.max_patches.to_u64() {
+    // their primary axis (bounded to 24 faces × 4 diagonal approaches for crisp runtime).
+    if cfg.enable_tilted_axes && !occ_fallback_fis.is_empty() && patches.len() < cfg.max_patches.to_u64() && total_nodes < cfg.max_total_nodes {
         let tris_op2_ready = need_op2
         for obi in 0..occ_fallback_fis.len() {
             let ofi = occ_fallback_fis[obi]
             let of_raw = faces[ofi]
-            if patches.len() >= cfg.max_patches.to_u64() {
+            if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes {
                 skipped_occluded.push(of_raw.face_id)
                 continue
             }
@@ -1969,6 +1974,7 @@ pub fn plan_residual_surface_finish(
                     op_mut.tool_name = oname
                     op_mut.face_ids = [of_raw.face_id]
                     covered += 1u32
+                    total_nodes += op_mut.nu.to_u64() * op_mut.nv.to_u64()
                     patches.push(op_mut)
                     rescued = true
                     break
@@ -2423,9 +2429,10 @@ test "residual_surface caps ball tool diameter by narrow patch span for planar b
     assert plan.patches[0u64].tool_dia_mm <= 1.5 + 1e-6
 }
 
-test "residual_surface prioritizes multi-face clusters via ROI score and allows 64 patches" {
+test "residual_surface prioritizes multi-face clusters via ROI score and allows 128 patches" {
     let cfg = ResidualSurfaceConfig {}
-    assert cfg.max_patches == 64u32
+    assert cfg.max_patches == 128u32
+    assert cfg.max_total_nodes == 44000u64
     // 4-face cluster covering 100mm2 beats a sparse 1-face sliver with a 900mm2 bbox!
     let s_multi = cluster_roi_score(4u64, 100.0)
     let s_sliver = cluster_roi_score(1u64, 900.0)
