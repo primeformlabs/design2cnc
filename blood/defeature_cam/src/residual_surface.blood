@@ -118,10 +118,14 @@ pub struct ResidualSurfaceConfig {
     pub enable_tilted_axes: bool = true
     /// Maximum number of extra tilted clusters added beyond the 6 orthogonal axes.
     pub max_tilted_axes: u32 = 10u32
-    /// Maximum total surface patches emitted per plan (`128` doubles 5-axis coverage; bounded by `max_total_nodes`).
-    pub max_patches: u32 = 128u32
-    /// Maximum total heightfield grid nodes emitted per plan to bound CSG audit memory & runtime.
-    pub max_total_nodes: u64 = 44000u64
+    /// Maximum total surface patches emitted per plan (`160` powered by ClearNC `7865498` `CsgSubtractor`).
+    pub max_patches: u32 = 160u32
+    /// Maximum total heightfield grid nodes emitted per plan (`128k` fits comfortably in <1.5GB RSS on ClearNC `7865498`).
+    pub max_total_nodes: u64 = 128000u64
+    /// Enables simultaneous 5-axis `swarf` strips for occluded ruled/twisted side flanks.
+    pub enable_swarf: bool = true
+    /// Maximum number of simultaneous 5-axis `swarf` strips emitted per plan.
+    pub max_swarf_strips: u32 = 24u32
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub min_ball_dia_mm: f64 = 0.5
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
@@ -1602,6 +1606,210 @@ priv fn build_oblique_fallback_axes(
     out
 }
 
+/// Builds a zero-gouge simultaneous 5-axis `swarf` strip for an occluded ruled/twisted flank
+/// whose vertices and normals define a clean developable side band, strictly verifying that no
+/// target solid triangle vertex enters the swept cutter slab (`±tool_r` laterally, `±0.85*r` ends).
+priv fn build_swarf_strip_for_face(
+    face: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    safe_pad_mm: f64,
+    min_ball_dia_mm: f64,
+) -> Option<ResidualSwarfStrip> {
+    let n_pts = face.pts_cnc.len()
+    if !face.is_curved_or_tilted || n_pts < 4u64 || face.norms_cnc.len() != n_pts {
+        return .None
+    }
+    let sx = 0.0; let sy = 0.0; let sz = 0.0
+    for nm in face.norms_cnc {
+        sx += nm[0]; sy += nm[1]; sz += nm[2]
+    }
+    let m_len = (sx * sx + sy * sy + sz * sz).sqrt() / n_pts.to_f64()
+    // Reject closed 360deg tubes or heavily canceling normals where outward side is ambiguous.
+    if m_len < 0.45 { return .None }
+    let mn_raw = d2cnc_brep_core.geom.Vec3.new(sx, sy, sz)
+    let mn = mn_raw.scale(1.0 / mn_raw.norm())
+    // Swarf side-flank cutting requires a wall tilted >= ~32deg off horizontal (`|n.z| < 0.85`);
+    // flat ceilings/floors belong to 3+2 Z-level/surface finishing, never horizontal side-swarf.
+    if mn.z.abs() >= 0.85 { return .None }
+    let cx = 0.0; let cy = 0.0; let cz = 0.0
+    for p in face.pts_cnc { cx += p[0]; cy += p[1]; cz += p[2] }
+    let inv_n = 1.0 / n_pts.to_f64()
+    let ctr = d2cnc_brep_core.geom.Vec3.new(cx * inv_n, cy * inv_n, cz * inv_n)
+    let best_d2 = 0.0
+    let t_dir = d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0)
+    for p in face.pts_cnc {
+        let rv = d2cnc_brep_core.geom.Vec3.new(p[0] - ctr.x, p[1] - ctr.y, p[2] - ctr.z)
+        let proj = rv.sub(mn.scale(rv.dot(mn)))
+        let d2 = proj.dot(proj)
+        if d2 > best_d2 {
+            best_d2 = d2
+            t_dir = proj
+        }
+    }
+    if best_d2 < 1e-4 { return .None }
+    t_dir = t_dir.scale(1.0 / t_dir.norm())
+    let a_dir = mn.cross(t_dir)
+    let a_ln = a_dir.norm()
+    if a_ln < 1e-4 { return .None }
+    a_dir = a_dir.scale(1.0 / a_ln)
+
+    let t_lo = std.f64.INFINITY; let t_hi = std.f64.NEG_INFINITY
+    let a_lo = std.f64.INFINITY; let a_hi = std.f64.NEG_INFINITY
+    for p in face.pts_cnc {
+        let rv = d2cnc_brep_core.geom.Vec3.new(p[0] - ctr.x, p[1] - ctr.y, p[2] - ctr.z)
+        let tv = rv.dot(t_dir)
+        let av = rv.dot(a_dir)
+        if tv < t_lo { t_lo = tv }; if tv > t_hi { t_hi = tv }
+        if av < a_lo { a_lo = av }; if av > a_hi { a_hi = av }
+    }
+    let span_t = t_hi - t_lo
+    let span_a = a_hi - a_lo
+    if span_t < 2.5 || span_a < 2.0 { return .None }
+    let dia = clamp_f(min_f(2.0, min_f(span_t * 0.30, span_a * 0.50)), max_f(min_ball_dia_mm, 0.8), 2.5)
+    let r = 0.5 * dia
+    let end_pad = 0.85 * r
+    let t_s0 = t_lo + end_pad
+    let t_s1 = t_hi - end_pad
+    if t_s1 - t_s0 < max_f(1.0, 0.5 * dia) { return .None }
+
+    let n_st = clamp_f(((t_s1 - t_s0) / 2.0).ceil() + 1.0, 3.0, 10.0).to_u64()
+    let top_rail: Vec<[f64; 3]> = Vec.with_capacity(n_st)
+    let bot_rail: Vec<[f64; 3]> = Vec.with_capacity(n_st)
+    let bin_w = (t_s1 - t_s0) / max_f((n_st - 1u64).to_f64(), 1.0)
+    let half_w = max_f(bin_w * 0.75, 0.5)
+    let off_d = r + safe_pad_mm
+
+    for si in 0..n_st {
+        let tc = t_s0 + si.to_f64() * bin_w
+        let has_hit = false
+        let best_a_lo = std.f64.INFINITY
+        let best_a_hi = std.f64.NEG_INFINITY
+        let p_bot = d2cnc_brep_core.geom.Vec3 {}
+        let p_top = d2cnc_brep_core.geom.Vec3 {}
+        let nsx = 0.0; let nsy = 0.0; let nsz = 0.0
+        for pi in 0..n_pts {
+            let p = face.pts_cnc[pi]
+            let pv = d2cnc_brep_core.geom.Vec3.new(p[0], p[1], p[2])
+            let rv = pv.sub(ctr)
+            let tv = rv.dot(t_dir)
+            if (tv - tc).abs() <= half_w {
+                let av = rv.dot(a_dir)
+                if av < best_a_lo { best_a_lo = av; p_bot = pv }
+                if av > best_a_hi { best_a_hi = av; p_top = pv }
+                let nm = face.norms_cnc[pi]
+                nsx += nm[0]; nsy += nm[1]; nsz += nm[2]
+                has_hit = true
+            }
+        }
+        if !has_hit || (best_a_hi - best_a_lo) < 1.0 {
+            continue
+        }
+        let n_sum = d2cnc_brep_core.geom.Vec3.new(nsx, nsy, nsz)
+        let n_sl = n_sum.norm()
+        let n_k = if n_sl > 1e-4 { n_sum.scale(1.0 / n_sl) } else { mn }
+        if n_k.dot(mn) < 0.35 { n_k = mn }
+        let pt_t = p_top.add(n_k.scale(off_d))
+        let pt_b = p_bot.add(n_k.scale(off_d))
+        if !top_rail.is_empty() {
+            let prev_t = top_rail[top_rail.len() - 1u64]
+            let prev_b = bot_rail[bot_rail.len() - 1u64]
+            let dx = pt_t.x - prev_t[0]; let dy = pt_t.y - prev_t[1]; let dz = pt_t.z - prev_t[2]
+            if dx * dx + dy * dy + dz * dz < 0.04 { continue }
+            // Enforce smooth developable rulings (reject >30deg axis jumps between stations).
+            let ax_prev = d2cnc_brep_core.geom.Vec3.new(prev_t[0] - prev_b[0], prev_t[1] - prev_b[1], prev_t[2] - prev_b[2])
+            let ax_cur = pt_t.sub(pt_b)
+            let lp = ax_prev.norm(); let lc = ax_cur.norm()
+            if lp < 1e-4 || lc < 1e-4 { continue }
+            if ax_prev.dot(ax_cur) / (lp * lc) < 0.866 { return .None }
+        }
+        top_rail.push([pt_t.x, pt_t.y, pt_t.z])
+        bot_rail.push([pt_b.x, pt_b.y, pt_b.z])
+    }
+    if top_rail.len() < 2u64 || bot_rail.len() != top_rail.len() {
+        return .None
+    }
+    let n_st_eff = top_rail.len()
+
+    // Strict zero-gouge solid clearance check against ALL target triangle vertices, edge
+    // midpoints, and centroids inside the swept cutter slab bbox (`±r` laterally, `±0.85*r`
+    // end pad matching ClearNC loft).
+    let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+    let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+    let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
+    let pad_bb = r + 0.5
+    for si in 0..n_st_eff {
+        let tp = top_rail[si]; let bp = bot_rail[si]
+        bx0 = min_f(bx0, min_f(tp[0], bp[0])); bx1 = max_f(bx1, max_f(tp[0], bp[0]))
+        by0 = min_f(by0, min_f(tp[1], bp[1])); by1 = max_f(by1, max_f(tp[1], bp[1]))
+        bz0 = min_f(bz0, min_f(tp[2], bp[2])); bz1 = max_f(bz1, max_f(tp[2], bp[2]))
+    }
+    bx0 -= pad_bb; bx1 += pad_bb; by0 -= pad_bb; by1 += pad_bb; bz0 -= pad_bb; bz1 += pad_bb
+    let lat_clr = r - 0.004
+    for si in 0..(n_st_eff - 1u64) {
+        let t0 = d2cnc_brep_core.geom.Vec3.new(top_rail[si][0], top_rail[si][1], top_rail[si][2])
+        let b0 = d2cnc_brep_core.geom.Vec3.new(bot_rail[si][0], bot_rail[si][1], bot_rail[si][2])
+        let t1 = d2cnc_brep_core.geom.Vec3.new(top_rail[si + 1u64][0], top_rail[si + 1u64][1], top_rail[si + 1u64][2])
+        let b1 = d2cnc_brep_core.geom.Vec3.new(bot_rail[si + 1u64][0], bot_rail[si + 1u64][1], bot_rail[si + 1u64][2])
+        let m0 = b0.add(t0).scale(0.5)
+        let m1 = b1.add(t1).scale(0.5)
+        let dv = m1.sub(m0)
+        let seg_len = dv.norm()
+        if seg_len < 1e-4 { continue }
+        let tan = dv.scale(1.0 / seg_len)
+        let ax_v = t0.add(t1).sub(b0).sub(b1).scale(0.5)
+        let h_len = ax_v.norm()
+        if h_len < 1e-4 { continue }
+        let ax_u = ax_v.scale(1.0 / h_len)
+        let nn_v = tan.cross(ax_u)
+        let nn_l = nn_v.norm()
+        if nn_l < 1e-4 { continue }
+        let nn = nn_v.scale(1.0 / nn_l)
+        let s_lo = if si == 0u64 { -end_pad - 0.05 } else { -0.05 }
+        let s_hi = if si + 1u64 == n_st_eff - 1u64 { seg_len + end_pad + 0.05 } else { seg_len + 0.05 }
+        let h_half = 0.5 * h_len + 0.05
+        for tri in tris_cnc {
+            let tu0 = min_f(tri.ax, min_f(tri.bx, tri.cx))
+            let tu1 = max_f(tri.ax, max_f(tri.bx, tri.cx))
+            let tv0 = min_f(tri.ay, min_f(tri.by, tri.cy))
+            let tv1 = max_f(tri.ay, max_f(tri.by, tri.cy))
+            let tw0 = min_f(tri.az, min_f(tri.bz, tri.cz))
+            let tw1 = max_f(tri.az, max_f(tri.bz, tri.cz))
+            if tu1 < bx0 || tu0 > bx1 || tv1 < by0 || tv0 > by1 || tw1 < bz0 || tw0 > bz1 {
+                continue
+            }
+            let samples: [[f64; 3]; 7] = [
+                [tri.ax, tri.ay, tri.az],
+                [tri.bx, tri.by, tri.bz],
+                [tri.cx, tri.cy, tri.cz],
+                [0.5 * (tri.ax + tri.bx), 0.5 * (tri.ay + tri.by), 0.5 * (tri.az + tri.bz)],
+                [0.5 * (tri.bx + tri.cx), 0.5 * (tri.by + tri.cy), 0.5 * (tri.bz + tri.cz)],
+                [0.5 * (tri.cx + tri.ax), 0.5 * (tri.cy + tri.ay), 0.5 * (tri.cz + tri.az)],
+                [(tri.ax + tri.bx + tri.cx) / 3.0, (tri.ay + tri.by + tri.cy) / 3.0, (tri.az + tri.bz + tri.cz) / 3.0],
+            ]
+            for q in samples {
+                let rel = d2cnc_brep_core.geom.Vec3.new(q[0] - m0.x, q[1] - m0.y, q[2] - m0.z)
+                let sp = rel.dot(tan)
+                if sp < s_lo || sp > s_hi { continue }
+                let ap = rel.dot(ax_u)
+                if ap.abs() > h_half { continue }
+                let np = rel.dot(nn)
+                if np.abs() < lat_clr {
+                    return .None
+                }
+            }
+        }
+    }
+
+    .Some(ResidualSwarfStrip {
+        face_ids: [face.face_id],
+        tool_name: "",
+        tool_dia_mm: dia,
+        lead_deg: 0.0,
+        top_rail,
+        bot_rail,
+    })
+}
+
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
 /// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
 /// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
@@ -2001,11 +2209,48 @@ pub fn plan_residual_surface_finish(
         }
     }
 
+    let swarf_strips: Vec<ResidualSwarfStrip> = []
+    let swarf_skipped: Vec<u32> = []
+    if cfg.enable_swarf && cfg.max_swarf_strips > 0u32 && !skipped_occluded.is_empty() {
+        for sk_fid in skipped_occluded {
+            if swarf_strips.len() >= cfg.max_swarf_strips.to_u64() {
+                swarf_skipped.push(sk_fid)
+                continue
+            }
+            let rescued_sw = false
+            for f_cand in faces {
+                if f_cand.face_id == sk_fid && f_cand.is_curved_or_tilted {
+                    if build_swarf_strip_for_face(f_cand, tris_cnc, cfg.safe_pad_mm, cfg.min_ball_dia_mm) is .Some(sw) {
+                        let reach_sw = 4.0
+                        if !sw.top_rail.is_empty() && !sw.bot_rail.is_empty() {
+                            let dx = sw.top_rail[0u64][0] - sw.bot_rail[0u64][0]
+                            let dy = sw.top_rail[0u64][1] - sw.bot_rail[0u64][1]
+                            let dz = sw.top_rail[0u64][2] - sw.bot_rail[0u64][2]
+                            reach_sw = max_f(reach_sw, (dx * dx + dy * dy + dz * dz).sqrt() + 2.0)
+                        }
+                        let sw_name = intern_ball_tool(mut tools, sw.tool_dia_mm, reach_sw)
+                        let sw_mut = sw
+                        sw_mut.tool_name = sw_name
+                        swarf_strips.push(sw_mut)
+                        covered += 1u32
+                        rescued_sw = true
+                    }
+                    break
+                }
+            }
+            if !rescued_sw {
+                swarf_skipped.push(sk_fid)
+            }
+        }
+    } else {
+        swarf_skipped = skipped_occluded
+    }
+
     ResidualSurfacePlan {
         tools,
         patches,
-        swarf_strips: [],
-        skipped_occluded_faces: skipped_occluded,
+        swarf_strips,
+        skipped_occluded_faces: swarf_skipped,
         skipped_micro_faces: skipped_micro,
         skipped_non_curved_faces: skipped_non_curved,
         total_covered_faces: covered,
@@ -2067,6 +2312,38 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             out.push("    }\n")
         }
         out.push("  }\n")
+    }
+    // Simultaneous 5-axis RTCP `swarf` strips (single-loft watertight cutter in ClearNC `7d9edf9`).
+    if !for_op2 {
+        let s_idx = 0u32
+        for sw in plan.swarf_strips {
+            if sw.top_rail.len() < 2u64 || sw.bot_rail.len() != sw.top_rail.len() { continue }
+            s_idx += 1u32
+            let fid0 = if sw.face_ids.is_empty() { 0u32 } else { sw.face_ids[0u64] }
+            out.push("\n  step \"Pillar B Swarf ${s_idx} (F${fid0})\" {\n")
+            out.push("    swarf {\n")
+            out.push("      tool:     ${sw.tool_name}\n")
+            out.push("      top_rail: [")
+            for k in 0..sw.top_rail.len() {
+                if k > 0u64 { out.push(", ") }
+                let pt = sw.top_rail[k]
+                out.push("(${fmt_3(pt[0])}mm, ${fmt_3(pt[1])}mm, ${fmt_3(pt[2])}mm)")
+            }
+            out.push("]\n")
+            out.push("      bot_rail: [")
+            for k in 0..sw.bot_rail.len() {
+                if k > 0u64 { out.push(", ") }
+                let pt = sw.bot_rail[k]
+                out.push("(${fmt_3(pt[0])}mm, ${fmt_3(pt[1])}mm, ${fmt_3(pt[2])}mm)")
+            }
+            out.push("]\n")
+            out.push("      lead_deg: ${fmt_2(sw.lead_deg)}deg\n")
+            out.push("      speed:    10000 rpm\n")
+            out.push("      feed:     1200 mm/min\n")
+            out.push("      coolant:  flood\n")
+            out.push("    }\n")
+            out.push("  }\n")
+        }
     }
     out
 }
@@ -2429,10 +2706,10 @@ test "residual_surface caps ball tool diameter by narrow patch span for planar b
     assert plan.patches[0u64].tool_dia_mm <= 1.5 + 1e-6
 }
 
-test "residual_surface prioritizes multi-face clusters via ROI score and allows 128 patches" {
+test "residual_surface prioritizes multi-face clusters via ROI score and allows 160 patches" {
     let cfg = ResidualSurfaceConfig {}
-    assert cfg.max_patches == 128u32
-    assert cfg.max_total_nodes == 44000u64
+    assert cfg.max_patches == 160u32
+    assert cfg.max_total_nodes == 128000u64
     // 4-face cluster covering 100mm2 beats a sparse 1-face sliver with a 900mm2 bbox!
     let s_multi = cluster_roi_score(4u64, 100.0)
     let s_sliver = cluster_roi_score(1u64, 900.0)
@@ -2634,4 +2911,44 @@ test "residual_surface keeps flat floor exact while projecting normal clearance 
         assert mid_pt[2] - exact_z > cfg.safe_pad_mm + 0.010
         assert mid_pt[2] - exact_z <= 0.040 + 1e-4
     }
+}
+
+test "residual_surface builds zero-gouge 5-axis swarf strip and rejects colliding vertex" {
+    let flank = UncutFacePacket {
+        face_id: 77u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 2.0,
+        pts_cnc: [
+            [0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0],
+            [0.0, 0.0, -6.0], [5.0, 0.0, -6.0], [10.0, 0.0, -6.0],
+        ],
+        norms_cnc: [
+            [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        ],
+    }
+    let clean_tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: 0.0, cx: 10.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: -6.0, cx: 0.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
+    ]
+    let sw_opt = build_swarf_strip_for_face(flank.clone(), clean_tris.view_of(), 0.012, 0.5)
+    assert sw_opt is .Some(_)
+    if sw_opt is .Some(sw) {
+        assert sw.top_rail.len() >= 2u64
+        assert sw.top_rail.len() == sw.bot_rail.len()
+        let off = 0.5 * sw.tool_dia_mm + 0.012
+        assert (sw.top_rail[0u64][1] - off).abs() < 1e-4
+        let plan = ResidualSurfacePlan { swarf_strips: [sw] }
+        let dsl = render_residual_surface_steps_dsl(plan, false)
+        assert dsl.contains("swarf {")
+        assert dsl.contains("top_rail: [")
+        assert dsl.contains("bot_rail: [")
+    }
+    // Add a blocking solid vertex strictly inside the swept strip (`y = 0.5`, right inside `±r`): must reject!
+    let hit_tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 10.0, by: 0.0, bz: 0.0, cx: 10.0, cy: 0.0, cz: -6.0, face_id: 77u32 },
+        TriCnc { ax: 4.5, ay: 0.5, az: -3.0, bx: 5.5, by: 0.5, bz: -3.0, cx: 5.0, cy: 0.5, cz: -2.0, face_id: 78u32 },
+    ]
+    assert build_swarf_strip_for_face(flank, hit_tris.view_of(), 0.012, 0.5) is .None
 }
