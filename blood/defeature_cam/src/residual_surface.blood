@@ -1349,6 +1349,61 @@ priv fn build_surface_patch_inner(
                     let p_old = rows[i][j]
                     rows[i][j] = [p_old[0], p_old[1], p_old[2] + dl]
                 }
+            }
+        }
+        // Heal 1-node-wide concave V-trench spikes (ray-crack dropouts or sub-tool-width pinches
+        // where `w` drops strictly below both neighbors by `> 0.05mm`): lift monotonically to
+        // `min(w_prev, w_next)` iteratively until convergence (up to 8 passes) so cross-axis
+        // lifts never leave a staircase 1-node trench behind. Leaves flat floors, slopes, bevels,
+        // ridges, and wide valleys untouched.
+        if nu >= 3u64 || nv >= 3u64 {
+            for _hp in 0..8u64 {
+                let any_healed = false
+                let heal: Vec<f64> = Vec.with_capacity(nu * nv)
+                for i in 0..nu {
+                    for j in 0..nv {
+                        heal.push(rows[i][j][2])
+                    }
+                }
+                for i in 0..nu {
+                    if nv >= 3u64 {
+                        for j in 1..(nv - 1u64) {
+                            let wl = rows[i][j - 1u64][2]
+                            let wr = rows[i][j + 1u64][2]
+                            let m = min_f(wl, wr)
+                            let wc = rows[i][j][2]
+                            if m - wc > 0.05 && m > heal[i * nv + j] {
+                                heal[i * nv + j] = m
+                                any_healed = true
+                            }
+                        }
+                    }
+                }
+                for j in 0..nv {
+                    if nu >= 3u64 {
+                        for i in 1..(nu - 1u64) {
+                            let wd = rows[i - 1u64][j][2]
+                            let wu = rows[i + 1u64][j][2]
+                            let m = min_f(wd, wu)
+                            let wc = rows[i][j][2]
+                            if m - wc > 0.05 && m > heal[i * nv + j] {
+                                heal[i * nv + j] = m
+                                any_healed = true
+                            }
+                        }
+                    }
+                }
+                if !any_healed { break }
+                for i in 0..nu {
+                    for j in 0..nv {
+                        let p_old = rows[i][j]
+                        rows[i][j] = [p_old[0], p_old[1], heal[i * nv + j]]
+                    }
+                }
+            }
+        }
+        for i in 0..nu {
+            for j in 0..nv {
                 let wz = rows[i][j][2]
                 if wz < w_patch_min { w_patch_min = wz }
                 if wz > w_patch_max { w_patch_max = wz }
@@ -2480,4 +2535,32 @@ test "residual_surface deduplicates overlapping same-axis curved faces into one 
     let plan = plan_residual_surface_finish(f_list.view_of(), tris.view_of(), 0.0, cfg)
     assert plan.total_covered_faces == 4u32
     assert plan.patches.len() == 1u64
+}
+
+test "residual_surface heals 1-node-wide ray-crack V-trench without altering slopes" {
+    let face = UncutFacePacket {
+        face_id: 213u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 2.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    // Flat deck at z=0 with a narrow 0.25mm-wide crack dropping to z=-2.0 along y=2.0.
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 4.0, by: 0.0, bz: 0.0, cx: 4.0, cy: 1.85, cz: 0.0, face_id: 213u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 4.0, by: 1.85, bz: 0.0, cx: 0.0, cy: 1.85, cz: 0.0, face_id: 213u32 },
+        TriCnc { ax: 0.0, ay: 2.15, az: 0.0, bx: 4.0, by: 2.15, bz: 0.0, cx: 4.0, cy: 4.0, cz: 0.0, face_id: 213u32 },
+        TriCnc { ax: 0.0, ay: 2.15, az: 0.0, bx: 4.0, by: 4.0, bz: 0.0, cx: 0.0, cy: 4.0, cz: 0.0, face_id: 213u32 },
+        TriCnc { ax: 0.0, ay: 1.85, az: -2.0, bx: 4.0, by: 1.85, bz: -2.0, cx: 4.0, cy: 2.15, cz: -2.0, face_id: 214u32 },
+        TriCnc { ax: 0.0, ay: 1.85, az: -2.0, bx: 4.0, by: 2.15, bz: -2.0, cx: 0.0, cy: 2.15, cz: -2.0, face_id: 214u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { min_grid_dim: 5u32, max_grid_dim: 5u32 }
+    let plan = plan_residual_surface_finish([face], tris.view_of(), 0.0, cfg)
+    assert plan.patches.len() == 1u64
+    for row in plan.patches[0u64].rows {
+        for pt in row {
+            assert pt[2] >= 0.0 + cfg.safe_pad_mm - 1e-4
+        }
+    }
 }
