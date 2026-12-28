@@ -159,6 +159,7 @@ priv struct CavityCluster {
     uv_origin_mach: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
     z_top_raw_mm: f64 = 0.0
     raw_depth_mm: f64 = 0.0
+    raw_width_mm: f64 = 0.0
     is_exterior_silhouette_notch: bool = false
     safe_floor_z_valid: bool = false
     safe_floor_z_mm: f64 = 0.0
@@ -223,6 +224,7 @@ priv struct HoleOpInfo {
     cone_valley_specs_mach: Vec<f64> = []
     z_top_raw_mm: f64 = 0.0
     raw_depth_mm: f64 = 0.0
+    raw_width_mm: f64 = 0.0
 }
 
 @derive(Eq, Show)
@@ -3424,6 +3426,7 @@ pub fn synthesize_reverse_cam(
                     if z_hi > cavities[ci].z_max_mach { cavities[ci].z_max_mach = z_hi }
                     if depth > cavities[ci].depth_mm { cavities[ci].depth_mm = depth }
                     if width > cavities[ci].width_mm { cavities[ci].width_mm = width }
+                    if g.width_mm > cavities[ci].raw_width_mm { cavities[ci].raw_width_mm = g.width_mm }
                     if g.helix_angle_deg.abs() > cavities[ci].helix_angle_deg.abs() {
                         cavities[ci].helix_angle_deg = clamp_f(g.helix_angle_deg, -60.0, 60.0)
                     }
@@ -3539,6 +3542,7 @@ pub fn synthesize_reverse_cam(
                     z_max_mach: z_hi,
                     depth_mm: depth,
                     width_mm: width,
+                    raw_width_mm: g.width_mm,
                     min_corner_r_mm: g.min_corner_r_mm,
                     helix_angle_deg: clamp_f(g.helix_angle_deg, -60.0, 60.0),
                     start_angle_deg: s_ang,
@@ -6894,6 +6898,17 @@ pub fn synthesize_reverse_cam(
                 if is_rear_cav { continue }
                 // Skip truncated single-instance full-circumference wrap rings (already represented by discrete polar rings).
                 if c.repeat_count <= 1u32 && c.width_mm > 100.0 { continue }
+                // Never inflate a degenerate sub-0.25mm hairline freeform seam into a 3.0mm-wide,
+                // 1.0mm-deep helical trench (sweeping at high helix angle shreds adjacent ribs).
+                if c.raw_width_mm < 0.25 && c.inner_width_mm < 0.25 && c.raw_depth_mm < 1.0 {
+                    cum_vol = push_cam_step(
+                        mut cam_steps, cum_vol, total_vol_removed,
+                        c.source_step, "internal_helical_note", "", c.repeat_count, c.volume_mm3,
+                        "Hairline freeform seam skipped (width < 0.25mm, depth < 1.0mm)",
+                        c.label.clone(),
+                    )
+                    continue
+                }
                 if c.tool_name.is_empty() {
                     cum_vol = push_cam_step(
                         mut cam_steps, cum_vol, total_vol_removed,
@@ -7814,12 +7829,41 @@ pub fn synthesize_reverse_cam(
                         }
                         src.push("    }\n")
                     } else {
+                        let app_xy_len = std.f64.hypot(h.approach_mach.x, h.approach_mach.y)
                         for k in 0..cnt {
                             let ak = h.member_angles_deg[k.to_u64()]
                             let c_rad = ak * DEG_TO_RAD
                             let ox = clean_zero(surf_r * c_rad.cos())
                             let oy = clean_zero(surf_r * c_rad.sin())
-                            src.push("    work_plane \"Rad_Drill_${hi + 1}_${k}\" (tilt_b: ${fmt_2(tilt_b)}deg, rotate_c: ${fmt_2(ak)}deg, origin: (${fmt_2(ox)}mm, ${fmt_2(oy)}mm, ${fmt_2(z_h)}mm)) {\n")
+                            let rc_k = ak
+                            // Align off-axis horizontal B90 holes to their true cylinder approach axis
+                            // instead of aiming radially at the spindle centerline (0, 0).
+                            if tilt_b >= 85.0 && app_xy_len > 0.25 && cnt == 2u32 {
+                                let a0 = h.member_angles_deg[0u64] * DEG_TO_RAD
+                                let a1 = h.member_angles_deg[1u64] * DEG_TO_RAD
+                                let mirror_x = (a0.sin() - a1.sin()).abs() < 0.05 && (a0.cos() + a1.cos()).abs() < 0.05
+                                let mirror_y = (a0.cos() - a1.cos()).abs() < 0.05 && (a0.sin() + a1.sin()).abs() < 0.05
+                                let ux0 = h.approach_mach.x / app_xy_len
+                                let uy0 = h.approach_mach.y / app_xy_len
+                                let d_miss = (h.entry_mach.x * uy0 - h.entry_mach.y * ux0).abs()
+                                if d_miss > 1.0 && (mirror_x || mirror_y) {
+                                    let ex_k = if k == 0u32 { h.entry_mach.x } else if mirror_x { -h.entry_mach.x } else { h.entry_mach.x }
+                                    let ey_k = if k == 0u32 { h.entry_mach.y } else if mirror_y { -h.entry_mach.y } else { h.entry_mach.y }
+                                    let ux_k = if k == 0u32 { ux0 } else if mirror_x { -ux0 } else { ux0 }
+                                    let uy_k = if k == 0u32 { uy0 } else if mirror_y { -uy0 } else { uy0 }
+                                    let sign_out = if ex_k * ux_k + ey_k * uy_k < 0.0 { -1.0 } else { 1.0 }
+                                    let ox_u = sign_out * ux_k
+                                    let oy_u = sign_out * uy_k
+                                    let b_dot = ex_k * ox_u + ey_k * oy_u
+                                    let c_val = ex_k * ex_k + ey_k * ey_k - surf_r * surf_r
+                                    let disc = b_dot * b_dot - c_val
+                                    let t_exit = if disc >= 0.0 { std.f64.max(-b_dot + disc.sqrt(), 0.0) } else { 0.0 }
+                                    ox = clean_zero(ex_k + t_exit * ox_u)
+                                    oy = clean_zero(ey_k + t_exit * oy_u)
+                                    rc_k = std.f64.rem_euclid(std.f64.atan2(oy_u, ox_u) * RAD_TO_DEG, 360.0)
+                                }
+                            }
+                            src.push("    work_plane \"Rad_Drill_${hi + 1}_${k}\" (tilt_b: ${fmt_2(tilt_b)}deg, rotate_c: ${fmt_2(rc_k)}deg, origin: (${fmt_2(ox)}mm, ${fmt_2(oy)}mm, ${fmt_2(z_h)}mm)) {\n")
                             src.push("      drill {\n")
                             src.push("        tool:    ${h.tool_name}\n")
                             src.push("        at:      [(0mm, 0mm)]\n")
@@ -7861,7 +7905,26 @@ pub fn synthesize_reverse_cam(
                     let c_rad = s_ang * DEG_TO_RAD
                     let ox = clean_zero(surf_r * c_rad.cos())
                     let oy = clean_zero(surf_r * c_rad.sin())
-                    src.push("    work_plane \"Rad_Drill_${hi + 1}_C${fmt_int(s_ang)}\" (tilt_b: ${fmt_2(tilt_b)}deg, rotate_c: ${fmt_2(s_ang)}deg, origin: (${fmt_2(ox)}mm, ${fmt_2(oy)}mm, ${fmt_2(z_h)}mm)) {\n")
+                    let rc_s = s_ang
+                    let app_xy_s = std.f64.hypot(h.approach_mach.x, h.approach_mach.y)
+                    if tilt_b >= 85.0 && app_xy_s > 0.25 {
+                        let ux_s = h.approach_mach.x / app_xy_s
+                        let uy_s = h.approach_mach.y / app_xy_s
+                        let d_miss_s = (h.entry_mach.x * uy_s - h.entry_mach.y * ux_s).abs()
+                        if d_miss_s > 1.0 {
+                            let sign_out_s = if h.entry_mach.x * ux_s + h.entry_mach.y * uy_s < 0.0 { -1.0 } else { 1.0 }
+                            let ox_us = sign_out_s * ux_s
+                            let oy_us = sign_out_s * uy_s
+                            let b_dot_s = h.entry_mach.x * ox_us + h.entry_mach.y * oy_us
+                            let c_val_s = h.entry_mach.x * h.entry_mach.x + h.entry_mach.y * h.entry_mach.y - surf_r * surf_r
+                            let disc_s = b_dot_s * b_dot_s - c_val_s
+                            let t_exit_s = if disc_s >= 0.0 { std.f64.max(-b_dot_s + disc_s.sqrt(), 0.0) } else { 0.0 }
+                            ox = clean_zero(h.entry_mach.x + t_exit_s * ox_us)
+                            oy = clean_zero(h.entry_mach.y + t_exit_s * oy_us)
+                            rc_s = std.f64.rem_euclid(std.f64.atan2(oy_us, ox_us) * RAD_TO_DEG, 360.0)
+                        }
+                    }
+                    src.push("    work_plane \"Rad_Drill_${hi + 1}_C${fmt_int(rc_s)}\" (tilt_b: ${fmt_2(tilt_b)}deg, rotate_c: ${fmt_2(rc_s)}deg, origin: (${fmt_2(ox)}mm, ${fmt_2(oy)}mm, ${fmt_2(z_h)}mm)) {\n")
                     src.push("      drill {\n")
                     src.push("        tool:    ${h.tool_name}\n")
                     src.push("        at:      [(0mm, 0mm)]\n")
@@ -9569,6 +9632,17 @@ pub fn synthesize_reverse_cam(
                 if is_rear_cav { continue }
                 // Skip truncated single-instance full-circumference wrap rings (already represented by discrete polar rings).
                 if c.repeat_count <= 1u32 && c.width_mm > 100.0 { continue }
+                // Never inflate a degenerate sub-0.25mm hairline freeform seam into a 3.0mm-wide,
+                // 1.0mm-deep helical trench (sweeping at high helix angle shreds adjacent ribs).
+                if c.raw_width_mm < 0.25 && c.inner_width_mm < 0.25 && c.raw_depth_mm < 1.0 {
+                    cum_vol = push_cam_step(
+                        mut cam_steps, cum_vol, total_vol_removed,
+                        c.source_step, "internal_helical_note", "", c.repeat_count, c.volume_mm3,
+                        "Hairline freeform seam skipped (width < 0.25mm, depth < 1.0mm)",
+                        c.label.clone(),
+                    )
+                    continue
+                }
                 if c.tool_name.is_empty() {
                     cum_vol = push_cam_step(
                         mut cam_steps, cum_vol, total_vol_removed,
