@@ -1771,29 +1771,36 @@ priv fn pa_stage_outer_tiers(
             }
         }
     }
-    // Law 1 rigid corner-finish sizing (applies even to single-tier Op 1 parts!):
-    // if an outer-tier island has sharp concave corners (`cross < -0.25*l0*l1`, both arms >= 2mm)
-    // and depth <= 22mm, downsize to the smallest rigid standard flat endmill with `L/D <= 5.5`
-    // (floor `2.0mm`) so corner fillets stay tight under real Law 1 cutter physics!
+    // Law 1 rigid corner-finish sizing (applies to BOTH multi-tier `poly_pts` AND exact
+    // single-tier B-Rep `loop2d` `profile_outside` contours!):
+    // if an outer-tier island has sharp concave corners (`cross < -0.25*l0*l1`, arms >= 0.4mm)
+    // and depth <= 22mm, downsize to the smallest rigid standard flat endmill with `L/D <= 5.6`
+    // (`0.5mm` floor for shallow `<= 2.8mm`, `1.0mm` for `<= 6.5mm`, `2.0mm` otherwise) so
+    // sharp line-line and line-arc exterior junctions clear honestly under Law 1 cutter physics!
     for ti_c in 0..outer_tiers.len() {
-        if outer_tiers[ti_c].poly_pts.is_empty() { continue }
         let tier_depth_c = if ti_c >= op1_hull_last {
             (outer_tiers[ti_c].z_top - outer_tiers[ti_c].z_bot).abs()
         } else {
             (op1_z_top - outer_tiers[ti_c].z_bot).abs()
         }
-        if tier_depth_c <= 22.0 && outer_tiers[ti_c].tool_dia > 1.0 && pa_has_island_concave_corner(outer_tiers[ti_c].poly_pts.view_of()) {
-            let floor_d = if tier_depth_c <= 6.5 { 1.0 } else { 2.0 }
-            let min_rig_d = (tier_depth_c / 5.5).max(floor_d)
-            let rig_std: [f64; 8] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+        if tier_depth_c > 22.0 || outer_tiers[ti_c].tool_dia <= 0.5 { continue }
+        let has_conc = if !outer_tiers[ti_c].poly_pts.is_empty() {
+            pa_has_island_concave_corner(outer_tiers[ti_c].poly_pts.view_of())
+        } else {
+            pa_loop_has_outer_concave_corner(outer_tiers[ti_c].loop2d)
+        }
+        if has_conc {
+            let floor_d = if tier_depth_c <= 2.85 { 0.5 } else if tier_depth_c <= 6.5 { 1.0 } else { 2.0 }
+            let min_rig_d = (tier_depth_c / 5.6).max(floor_d)
+            let rig_std: [f64; 11] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
             let td_fin = outer_tiers[ti_c].tool_dia
             for rd in rig_std {
-                if rd >= min_rig_d {
+                if rd >= min_rig_d - 1e-6 {
                     td_fin = rd
                     break
                 }
             }
-            if td_fin < outer_tiers[ti_c].tool_dia {
+            if td_fin < outer_tiers[ti_c].tool_dia - 1e-6 {
                 let fin_tn = pa_register_tool(mut tools, td_fin, tier_depth_c + mz_s)
                 outer_tiers[ti_c].tool_dia = td_fin
                 outer_tiers[ti_c].tool_name = fin_tn
@@ -5062,17 +5069,67 @@ priv fn pa_slice_tris_outer_polys_at_z(
 
 /// Unified Law 1 open-air edge padding (`#1944`): for any axis-aligned rectangular pocket or
 /// bevel loop, independently tests each of the 4 exterior strips of width `pad` over
+/// Returns true if a closed CCW outer keep-out `Loop2Cam` has any sharp concave corner
+/// (right-hand / CW turn between outgoing end tangent of `s0` and incoming start tangent of `s1`,
+/// covering `line->line`, `line->arc`, `arc->line`, and `arc->arc` junctions).
+priv fn pa_loop_has_outer_concave_corner(lp: d2cnc_defeature_cam.cam_common.Loop2Cam) -> bool {
+    if lp.is_full_circle { return false }
+    let n = lp.segs.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        let s0 = lp.segs[i]
+        let s1 = lp.segs[(i + 1u64) % n]
+        let t0x = if s0.is_arc {
+            let rx = s0.x1 - s0.cx; let ry = s0.y1 - s0.cy
+            if s0.cw { ry } else { -ry }
+        } else { s0.x1 - s0.x0 }
+        let t0y = if s0.is_arc {
+            let rx = s0.x1 - s0.cx; let ry = s0.y1 - s0.cy
+            if s0.cw { -rx } else { rx }
+        } else { s0.y1 - s0.y0 }
+        let t1x = if s1.is_arc {
+            let rx = s1.x0 - s1.cx; let ry = s1.y0 - s1.cy
+            if s1.cw { ry } else { -ry }
+        } else { s1.x1 - s1.x0 }
+        let t1y = if s1.is_arc {
+            let rx = s1.x0 - s1.cx; let ry = s1.y0 - s1.cy
+            if s1.cw { -rx } else { rx }
+        } else { s1.y1 - s1.y0 }
+        let l0 = (t0x * t0x + t0y * t0y).sqrt()
+        let l1 = (t1x * t1x + t1y * t1y).sqrt()
+        if l0 < 0.05 || l1 < 0.05 { continue }
+        let cross = t0x * t1y - t0y * t1x
+        if cross < -0.25 * l0 * l1 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn pa_has_island_concave_corner(pts: [d2cnc_brep_core.geom.Pt2]) -> bool {
     let n = pts.len()
     if n < 4 { return false }
     for i in 0..n {
-        let p_prev = pts[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
-        let p_cur = pts[i]
-        let p_next = pts[(i + 1u64) % n]
-        let d0x = p_cur.x - p_prev.x
-        let d0y = p_cur.y - p_prev.y
-        let d1x = p_next.x - p_cur.x
-        let d1y = p_next.y - p_cur.y
+        let j_p = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+        let d0x = pts[i].x - pts[j_p].x
+        let d0y = pts[i].y - pts[j_p].y
+        let steps_p = 0u64
+        while d0x * d0x + d0y * d0y < 0.16 && steps_p < 8u64 {
+            j_p = if j_p == 0u64 { n - 1u64 } else { j_p - 1u64 }
+            d0x = pts[i].x - pts[j_p].x
+            d0y = pts[i].y - pts[j_p].y
+            steps_p += 1u64
+        }
+        let j_n = (i + 1u64) % n
+        let d1x = pts[j_n].x - pts[i].x
+        let d1y = pts[j_n].y - pts[i].y
+        let steps_n = 0u64
+        while d1x * d1x + d1y * d1y < 0.16 && steps_n < 8u64 {
+            j_n = (j_n + 1u64) % n
+            d1x = pts[j_n].x - pts[i].x
+            d1y = pts[j_n].y - pts[i].y
+            steps_n += 1u64
+        }
         let l0 = (d0x * d0x + d0y * d0y).sqrt()
         let l1 = (d1x * d1x + d1y * d1y).sqrt()
         if l0 < 0.4 || l1 < 0.4 { continue }
