@@ -164,6 +164,7 @@ priv struct CavityCluster {
     safe_floor_z_valid: bool = false
     safe_floor_z_mm: f64 = 0.0
     has_raised_island: bool = false
+    has_freeform_flanks: bool = false
     island_loops_uv: Vec<Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2>> = []
     island_top_z_mm: f64 = 0.0
     island_contour_names: Vec<str> = []
@@ -3470,6 +3471,7 @@ pub fn synthesize_reverse_cam(
                     if g.floor_fillet_rad_mm > 0.1 && (cavities[ci].floor_fillet_rad_mm <= 0.1 || g.floor_fillet_rad_mm < cavities[ci].floor_fillet_rad_mm) {
                         cavities[ci].floor_fillet_rad_mm = g.floor_fillet_rad_mm
                     }
+                    if st.has_freeform_flanks { cavities[ci].has_freeform_flanks = true }
                     if (g.is_axial_prismatic_od || g.is_internal_axial_gear) && g.axial_xy_contour.len() >= 4 && !cavities[ci].is_axial_prismatic_od && !cavities[ci].is_internal_axial_gear {
                         if g.is_axial_prismatic_od { cavities[ci].is_axial_prismatic_od = true }
                         if g.is_internal_axial_gear {
@@ -3534,6 +3536,7 @@ pub fn synthesize_reverse_cam(
                 let open_b0 = if flip_z { g.open_z_max } else { g.open_z_min }
                 cavities.push(CavityCluster {
                     is_exterior_silhouette_notch: g.is_exterior_silhouette_notch,
+                    has_freeform_flanks: st.has_freeform_flanks,
                     source_step: st.step_index,
                     is_helical: is_hel,
                     repeat_count: rep0,
@@ -3671,6 +3674,10 @@ pub fn synthesize_reverse_cam(
                 })
             }
         } else if opk == "inner_loop_delete" {
+            // Skip zero-tip countersink / drill-point cones (`D0 -> D_outer`): not a drillable cylindrical hole.
+            if st.required_operation_hint == "chamfer_mill" && g.dia_mm <= 0.1 {
+                continue
+            }
             let d_hole = clamp_f(g.dia_mm, 1.5, 160.0)
             let zm0 = stock_z_to_mach(g.z_start_mm, z_min, z_max, flip_z)
             let zm1 = stock_z_to_mach(g.z_end_mm, z_min, z_max, flip_z)
@@ -3685,7 +3692,7 @@ pub fn synthesize_reverse_cam(
                 let z_f_b = std.f64.max(zm0, zm1)
                 let z_b_b = std.f64.min(zm0, zm1)
                 let dp_b = std.f64.max((z_f_b - z_b_b).abs(), std.f64.max(g.depth_mm, 2.0))
-                if g.is_through && (z_f_b < -part_len + 1.0 || z_b_b > -1.0 || z_f_b < -1.0) {
+                if g.is_through && dp_b >= part_len - 2.0 && (z_f_b < -part_len + 1.0 || z_b_b > -1.0 || z_f_b < -1.0) {
                     z_f_b = 0.0
                     z_b_b = -part_len
                     dp_b = part_len
@@ -3954,6 +3961,32 @@ pub fn synthesize_reverse_cam(
             }
             for bi in 0..N_STOCK_BINS { target_od_bins[bi] = filtered_bins[bi] }
         }
+        // Preserve solid outer rim when a non-helical polar slot/notch array cuts across `[r_min, r_max]`
+        // around the OD band (prevents min-radius meridian collapse from turning off rim teeth/lugs).
+        if has_full_meridian && !cavities.is_empty() {
+            let dz_rim = part_len / N_STOCK_BINS.to_f64()
+            for bi in 0..N_STOCK_BINS {
+                let z_hi_r = -bi.to_f64() * dz_rim
+                let z_lo_r = -(bi.to_f64() + 1.0) * dz_rim
+                let td_r = target_od_bins[bi]
+                if td_r >= part_dia - 1.0 { continue }
+                let rim_cut = false
+                for c_r in cavities {
+                    if !c_r.is_helical
+                        && c_r.repeat_count >= 4u32
+                        && (c_r.z_max_mach - c_r.z_min_mach) >= 1.5
+                        && z_lo_r <= c_r.z_max_mach + 0.5
+                        && z_hi_r >= c_r.z_min_mach - 0.5
+                        && c_r.r_min_mm <= 0.5 * td_r + 1.0
+                        && c_r.r_max_mm > 0.5 * td_r + 1.0
+                    {
+                        rim_cut = true
+                        break
+                    }
+                }
+                if rim_cut { target_od_bins[bi] = part_dia }
+            }
+        }
         let run_max: f64 = 0.0
         for bi in 0..N_STOCK_BINS {
             let td = clamp_f(target_od_bins[bi], 2.0, part_dia)
@@ -4070,6 +4103,33 @@ pub fn synthesize_reverse_cam(
                 }
             }
         }
+        // Drop explicit/auto OD grooves whose band overlaps a non-helical polar rim-notch array
+        // (prevents turning plunge grooves straight through toothed/notched outer rims).
+        if !cavities.is_empty() && !grooves.is_empty() {
+            let kept_gr: Vec<GrooveOpInfo> = []
+            for gr_c in grooves {
+                let g_hi_c = gr_c.z_start_mach
+                let g_lo_c = gr_c.z_start_mach - gr_c.width_mm
+                let hits_rim = false
+                for c_r in cavities {
+                    if !c_r.is_helical
+                        && c_r.repeat_count >= 4u32
+                        && (c_r.z_max_mach - c_r.z_min_mach) >= 1.5
+                        && g_lo_c <= c_r.z_max_mach + 0.5
+                        && g_hi_c >= c_r.z_min_mach - 0.5
+                        && c_r.r_min_mm <= 0.5 * gr_c.root_dia_mm + 1.0
+                        && c_r.r_max_mm > 0.5 * gr_c.root_dia_mm + 1.0
+                    {
+                        hits_rim = true
+                        break
+                    }
+                }
+                if !hits_rim {
+                    kept_gr.push(gr_c.clone())
+                }
+            }
+            grooves = kept_gr
+        }
         // Sort grooves front-to-back (highest z_start_mach descending)
         for i in 1..grooves.len() {
             let key = grooves[i].clone()
@@ -4166,11 +4226,16 @@ pub fn synthesize_reverse_cam(
     let front_bore_opt: Option<BoreSeg> = .None
     let front_bores: Vec<BoreSeg> = []
     let rear_bores: Vec<BoreSeg> = []
+    let has_front_touching_bore = false
+    for bf_chk in bores {
+        if bf_chk.z_front_mach >= -2.0 { has_front_touching_bore = true; break }
+    }
     for b in bores {
         let od_front_b = od_at_z_mach(target_od_bins.view_of(), part_len, -0.5, part_dia)
         let od_rear_b = od_at_z_mach(target_od_bins.view_of(), part_len, -part_len + 0.5, part_dia)
         let blocked_at_front = is_cyl && b.dia_mm >= od_front_b - 0.5 && b.dia_mm < od_rear_b - 2.0
-        if blocked_at_front {
+        let is_rear_only_bore = has_front_touching_bore && b.z_front_mach < -2.0 && b.z_back_mach <= -part_len + 2.0
+        if blocked_at_front || is_rear_only_bore {
             rear_bores.push(b.clone())
         } else if front_bore_opt.is_none() && b.z_front_mach >= -12.0 {
             front_bore_opt = .Some(b.clone())
@@ -4481,7 +4546,7 @@ pub fn synthesize_reverse_cam(
                         rear_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
                     }
                 }
-            } else if c_ig.is_helical
+            } else if (c_ig.is_helical || (c_ig.has_freeform_flanks && c_ig.width_mm > 100.0))
                 && c_ig.r_min_mm > 2.0
                 && c_ig.z_min_mach <= -part_len + 2.0
                 && 2.0 * c_ig.r_min_mm >= 0.5 * rear_bore_min_dia
