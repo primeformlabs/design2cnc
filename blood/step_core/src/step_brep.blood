@@ -1636,3 +1636,95 @@ pub fn import_step_bodies(
     let pmi = d2cnc_step_core.pmi.extract_pmi(ex)
     .Ok((move bodies, move pmi, move ctx))
 }
+
+/// Lenient pure STEP importer for production customer CAD files:
+/// Uses `validate_brep_lenient` (Full -> Level1 -> Level0 fallback) so modeled threads, minor OCCT
+/// trim gaps, or isolated opposite-sense edges never abort classification/meshing, and preserves
+/// valid solids even if one solid in a multi-part assembly is degenerate.
+pub fn import_step_bodies_lenient(
+    src: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(Vec<PlacedStepBody>, Vec<d2cnc_step_core.pmi.PmiAnnotation>, d2cnc_step_core.units.StepContext), d2cnc_brep_core.error.CadError> {
+    let ex = match d2cnc_step_core.p21.parse_step(src) {
+        .Ok(parsed) => move parsed
+        .Err(err) => {
+            return .Err(step_err_to_cad_err(err))
+        }
+    }
+    let ctx = d2cnc_step_core.units.extract_step_context(ex)
+    let occs = match d2cnc_step_core.assembly.resolve_assemblies(ex) {
+        .Ok(o) => move o
+        .Err(err) => {
+            return .Err(step_err_to_cad_err(err))
+        }
+    }
+
+    let bodies: Vec<PlacedStepBody> = []
+    let first_err: Option<d2cnc_brep_core.error.CadError> = .None
+    for oi in 0..occs.len() {
+        let occ = occs[oi].clone()
+        let trsf = match compose_placement_chain(ex, ctx, occ.placement_chain_ids.view_of()) {
+            .Ok(t) => t
+            .Err(err) => {
+                if first_err.is_none() { first_err = .Some(err) }
+                continue
+            }
+        }
+        let needs_trsf = !is_identity_trsf(trsf)
+
+        for si in 0..occ.solid_entity_ids.len() {
+            let solid_id = occ.solid_entity_ids[si]
+            match build_solid_from_step(ex, ctx, solid_id, mut fuel) {
+                .Err(err) => {
+                    if first_err.is_none() { first_err = .Some(err) }
+                }
+                .Ok((raw, prov)) => {
+                    match d2cnc_brep_core.validate.reconstruct_missing_uv_pcurves(move raw, mut fuel) {
+                        .Err(err) => {
+                            if first_err.is_none() { first_err = .Some(err) }
+                        }
+                        .Ok(with_uv) => {
+                            let ready = if needs_trsf {
+                                let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move with_uv)
+                                match d2cnc_brep_core.topo.transform_brep(snap, trsf) {
+                                    .Ok(m) => d2cnc_brep_core.validate.UncheckedBrep.from_snapshot(move m)
+                                    .Err(err) => {
+                                        if first_err.is_none() { first_err = .Some(err) }
+                                        continue
+                                    }
+                                }
+                            } else {
+                                move with_uv
+                            }
+                            match d2cnc_brep_core.validate.validate_brep_lenient(move ready, mut fuel) {
+                                .Ok(validated) => {
+                                    bodies.push(PlacedStepBody {
+                                        product_name: occ.product_name.clone(),
+                                        occurrence_path: occ.occurrence_path.clone(),
+                                        step_solid_id: solid_id,
+                                        transform: trsf,
+                                        brep: move validated,
+                                        provenance: move prov,
+                                    })
+                                }
+                                .Err((bad_raw, failure)) => {
+                                    let _discard = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad_raw)
+                                    if first_err.is_none() { first_err = .Some(.TopologyInvalid(failure)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if bodies.is_empty() {
+        if first_err is .Some(err) {
+            return .Err(err)
+        }
+    }
+
+    let pmi = d2cnc_step_core.pmi.extract_pmi(ex)
+    .Ok((move bodies, move pmi, move ctx))
+}

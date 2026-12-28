@@ -9,7 +9,7 @@ priv const HOLE_AXIS_TOL_MM: f64 = 0.05
 priv const CAP_NORMAL_DOT: f64 = 0.995
 priv const CAP_AXIAL_TOL_MM: f64 = 0.15
 priv const MIN_SHEET_THICKNESS_MM: f64 = 0.05
-priv const MAX_SHEET_THICKNESS_MM: f64 = 20.0
+priv const MAX_SHEET_THICKNESS_MM: f64 = 25.0
 priv const THICKNESS_BUCKET_TOL_MM: f64 = 0.08
 
 /// Classification of a recognized cylindrical hole feature.
@@ -52,7 +52,7 @@ pub struct PocketFeature {
     pub is_through_cutout: bool
 }
 
-/// Concentric cylindrical sheet-metal bend pair.
+/// Concentric cylindrical or sharp-miter sheet-metal bend pair.
 @derive(Eq, Show)
 pub struct SheetBend {
     pub outer_face: d2cnc_brep_core.topo.FaceId
@@ -63,6 +63,8 @@ pub struct SheetBend {
     pub bend_angle_deg: f64
     pub axis_origin: d2cnc_brep_core.geom.Pt3
     pub axis_dir: d2cnc_brep_core.geom.Vec3
+    pub bend_length_mm: f64 = 0.0
+    pub is_sharp_bend: bool = false
 }
 
 /// Structural sheet-metal model extracted directly from `d2cnc_brep_core.face_pair`.
@@ -73,6 +75,7 @@ pub struct SheetModel {
     pub panel_pairs: Vec<d2cnc_brep_core.face_pair.FacingPlanePair>
     pub bends: Vec<SheetBend>
     pub uniform_thickness_area_fraction: f64
+    pub is_flat_cut_plate: bool = false
 }
 
 /// Recognized spatial pattern among identical holes.
@@ -694,7 +697,7 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
     let cand_planes: Vec<d2cnc_brep_core.face_pair.FacingPlanePair> = []
     let cand_overlaps: Vec<f64> = []
     for p in raw_planes {
-        if p.thickness_mm < MIN_SHEET_THICKNESS_MM || p.thickness_mm > MAX_SHEET_THICKNESS_MM {
+        if p.thickness_mm < MIN_SHEET_THICKNESS_MM || p.thickness_mm > 12.0 {
             continue
         }
         let fa_i = p.face_a.idx.to_u64()
@@ -714,7 +717,7 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
 
     let cand_bends: Vec<SheetBend> = []
     for cp in raw_cyls {
-        if cp.thickness_mm < MIN_SHEET_THICKNESS_MM || cp.thickness_mm > MAX_SHEET_THICKNESS_MM {
+        if cp.thickness_mm < MIN_SHEET_THICKNESS_MM || cp.thickness_mm > 12.0 {
             continue
         }
         let oi = cp.outer_face.idx.to_u64()
@@ -745,7 +748,131 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
             bend_angle_deg: angle,
             axis_origin: cp.axis_origin,
             axis_dir: cp.axis_dir,
+            bend_length_mm: ax_overlap,
+            is_sharp_bend: false,
         })
+    }
+
+    // Complete-boundary flat cut-only plate check (Rust `thin_plate.rs` parity):
+    // Detects flat plates / laser-cut gears / sprockets up to 30.5 mm thick (including 3D-rotated plates!)
+    // where 2 parallel skins span the entire thickness and ALL remaining faces are straight extruded
+    // cut walls perp to `n_skin`, coaxial countersink cones, or small edge chamfers.
+    let flat_cut_pair: Option<d2cnc_brep_core.face_pair.FacingPlanePair> = .None
+    let best_flat_area = 0.0
+    for p in raw_planes {
+        if p.thickness_mm < MIN_SHEET_THICKNESS_MM || p.thickness_mm > 30.5 {
+            continue
+        }
+        let fa_i = p.face_a.idx.to_u64()
+        let fb_i = p.face_b.idx.to_u64()
+        if fa_i >= faces.len() || fb_i >= faces.len() { continue }
+        let fa = faces[fa_i]
+        let fb = faces[fb_i]
+        let n_skin = fa.outward_normal
+        let za = fa.centroid_mm.to_vec().dot(n_skin)
+        let zb = fb.centroid_mm.to_vec().dot(n_skin)
+        let b_lo = std.f64.min(za, zb)
+        let b_hi = std.f64.max(za, zb)
+        if ((b_hi - b_lo) - p.thickness_mm).abs() > 0.25 {
+            continue
+        }
+        // Verify every other face is either coplanar with one of the two skins, a vertical cut wall,
+        // a coaxial countersink cone, or a tiny edge chamfer/bevel (Rust `sheet_countersinks.rs` parity).
+        let skin_area = fa.area_mm2 + fb.area_mm2
+        let all_walls_perp = true
+        for fi in 0..faces.len() {
+            if fi == fa_i || fi == fb_i { continue }
+            let f = faces[fi]
+            let zf = f.centroid_mm.to_vec().dot(n_skin)
+            if zf < b_lo - 0.30 || zf > b_hi + 0.30 {
+                all_walls_perp = false
+                break
+            }
+            match f.kind {
+                .Plane => {
+                    let d = f.outward_normal.dot(n_skin).abs()
+                    if d > 0.05 {
+                        // Allow coplanar split skin faces at b_lo or b_hi
+                        if d >= 0.995 {
+                            if (zf - b_hi).abs() > 0.2 && (zf - b_lo).abs() > 0.2 {
+                                all_walls_perp = false
+                                break
+                            }
+                        } else if d < 0.95 && f.area_mm2 <= skin_area * 0.03 {
+                            // Small edge chamfer/bevel on a flat laser-cut plate (already checked zf within [b_lo, b_hi])
+                        } else {
+                            all_walls_perp = false
+                            break
+                        }
+                    }
+                }
+                .Cylinder | .Extrusion => {
+                    if f.axis_dir.dot(n_skin).abs() < 0.98 {
+                        all_walls_perp = false
+                        break
+                    }
+                }
+                .Cone => {
+                    // Allow concave coaxial countersink cones on flat sheet-metal plates.
+                    if !f.is_concave || f.axis_dir.dot(n_skin).abs() < 0.98 {
+                        all_walls_perp = false
+                        break
+                    }
+                }
+                .Sphere | .Torus => {
+                    all_walls_perp = false
+                    break
+                }
+                .Revolution | .Freeform => {
+                    // Extruded involute/spline tooth walls span [b_lo, b_hi] with constant profile.
+                    let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, n_skin)
+                    if (flo - b_lo).abs() > 0.35 || (fhi - b_hi).abs() > 0.35 {
+                        all_walls_perp = false
+                        break
+                    }
+                }
+            }
+        }
+        if all_walls_perp && skin_area > best_flat_area {
+            best_flat_area = skin_area
+            flat_cut_pair = .Some(p)
+        }
+    }
+    if flat_cut_pair is .Some(fp) {
+        let total_a = if t0.mass.area_mm2 > 1e-6 { t0.mass.area_mm2 } else { 1.0 }
+        let frac_f = std.f64.clamp(best_flat_area / total_a, 0.0, 1.0)
+        // Reject pure round turned shafts/discs whose diameter < 1.35 * thickness (short round pins/rods).
+        let ext = t0.bbox.extents()
+        let ext_a: Vec<f64> = [ext.x, ext.y, ext.z]
+        let ext_s = sort_f64_asc(ext_a.view_of())
+        let mid_s = ext_s[1]
+        let max_s = ext_s[2]
+        let is_pin_rod = max_s < fp.thickness_mm * 1.35 && faces.len() <= 6
+        // For thick plates (> 12 mm up to 25 mm, e.g. 22 mm laser-cut flat gears like PT-15214,
+        // or 25–30.5 mm wide plates like PT-10681/PT-8826 with mid_s >= 4*t), match Rust `thin_plate.rs`
+        // while rejecting simple drilled blocks (`faces <= 14` with small deep holes `< 0.50 * t`).
+        let thick_plate_ok = if fp.thickness_mm > 25.0 {
+            mid_s >= fp.thickness_mm * 4.0 && faces.len() <= 10
+        } else if fp.thickness_mm > 12.0 {
+            let has_small_hole = faces.len() <= 14 && (for f in faces {
+                if f.kind == .Cylinder && f.is_concave && f.angular_span_deg >= 350.0 && f.radius_mm > 0.0 && (f.radius_mm * 2.0) < fp.thickness_mm * 0.50 {
+                    break true
+                }
+            } else { false })
+            mid_s > fp.thickness_mm + 0.5 && !has_small_hole
+        } else {
+            true
+        }
+        if !is_pin_rod && thick_plate_ok {
+            return SheetModel {
+                is_sheet_candidate: true,
+                thickness_mm: .Some(fp.thickness_mm),
+                panel_pairs: [fp],
+                bends: [],
+                uniform_thickness_area_fraction: std.f64.max(frac_f, 0.50),
+                is_flat_cut_plate: true,
+            }
+        }
     }
 
     if cand_planes.is_empty() && cand_bends.is_empty() {
@@ -755,6 +882,7 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
             panel_pairs: [],
             bends: [],
             uniform_thickness_area_fraction: 0.0,
+            is_flat_cut_plate: false,
         }
     }
 
@@ -860,7 +988,82 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
             bend_angle_deg: b.bend_angle_deg,
             axis_origin: b.axis_origin,
             axis_dir: b.axis_dir,
+            bend_length_mm: b.bend_length_mm,
+            is_sharp_bend: false,
         })
+    }
+
+    // Sharp-corner (zero-fillet) panel-to-panel bend detection for thin sheet-metal brackets/boxes
+    // modeled without cylindrical bend reliefs (e.g. `l_bracket`, `ebox_shallow`, <= 6 mm gauge).
+    // Thick sharp-corner L/U profiles (> 6 mm, e.g. 12 mm angle iron) are structural sections, not bent sheet!
+    if bends.is_empty() && panel_pairs.len() >= 2 && best_t <= 6.0 {
+        let np_sel = panel_pairs.len()
+        for pi in 0..np_sel {
+            let pa = panel_pairs[pi]
+            let na = faces[pa.face_a.idx.to_u64()].outward_normal
+            for pj in (pi + 1)..np_sel {
+                let pb = panel_pairs[pj]
+                let nb = faces[pb.face_a.idx.to_u64()].outward_normal
+                let cos_ab = na.dot(nb).abs()
+                if cos_ab >= 0.985 { continue }
+                // Check whether any skin face of `pa` is topologically adjacent to any skin face of `pb`.
+                let pa_faces: [u32; 2] = [pa.face_a.idx, pa.face_b.idx]
+                let pb_faces: [u32; 2] = [pb.face_a.idx, pb.face_b.idx]
+                let shared_edge: Option<(u32, u32, u32)> = .None
+                for fa_id in pa_faces {
+                    let fa_s = faces[fa_id.to_u64()]
+                    for fb_id in pb_faces {
+                        let touches = for nf in fa_s.incident_face_ids {
+                            if nf.idx == fb_id { break true }
+                        } else { false }
+                        if touches {
+                            // Find shared edge index for length & axis origin
+                            let fa_edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, fa_id)
+                            for ei in fa_edges {
+                                let efs = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
+                                let has_b = for ef in efs { if ef == fb_id { break true } } else { false }
+                                if has_b {
+                                    shared_edge = .Some((fa_id, fb_id, ei))
+                                    break
+                                }
+                            }
+                        }
+                        if shared_edge.is_some() { break }
+                    }
+                    if shared_edge.is_some() { break }
+                }
+                if shared_edge is .Some((fa_id, fb_id, ei)) {
+                    let axis_dir = match na.cross(nb).normalize() {
+                        .Ok(d) => d
+                        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_x()
+                    }
+                    let bend_len = 0.0
+                    let axis_origin = d2cnc_brep_core.geom.Pt3.origin()
+                    if t0.brep.snap.get_edge(ei.to_u64()) is .Some(erow) {
+                        if t0.brep.snap.vertex_pt3(erow.v_start.to_u64()) is .Some(p0)
+                            && t0.brep.snap.vertex_pt3(erow.v_end.to_u64()) is .Some(p1)
+                        {
+                            bend_len = p1.sub_pt(p0).norm()
+                            axis_origin = d2cnc_brep_core.geom.Pt3.lerp(p0, p1, 0.5)
+                        }
+                    }
+                    let angle_deg = std.f64.acos(std.f64.clamp(cos_ab, 0.0, 1.0)) * 57.29577951308232
+                    let eff_angle = if angle_deg < 1.0 { 90.0 } else { angle_deg }
+                    bends.push(SheetBend {
+                        outer_face: d2cnc_brep_core.topo.FaceId { idx: fa_id },
+                        inner_face: d2cnc_brep_core.topo.FaceId { idx: fb_id },
+                        inner_radius_mm: best_t,
+                        outer_radius_mm: best_t * 2.0,
+                        thickness_mm: best_t,
+                        bend_angle_deg: eff_angle,
+                        axis_origin,
+                        axis_dir,
+                        bend_length_mm: bend_len,
+                        is_sharp_bend: true,
+                    })
+                }
+            }
+        }
     }
 
     let total_area = if t0.mass.area_mm2 > 1e-6 { t0.mass.area_mm2 } else { 1.0 }
@@ -873,6 +1076,7 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
         panel_pairs,
         bends,
         uniform_thickness_area_fraction: frac,
+        is_flat_cut_plate: false,
     }
 }
 

@@ -1,0 +1,498 @@
+/// Conservative structural stock-section (CHS / SHS / RHS / Angle / Channel / Bent Tube)
+/// and rolled sheet shell (`plate_rolling`) recognizer — pure-Blood port of Rust `section.rs`.
+namespace d2cnc_classifier.section
+
+/// Result of structural stock-section recognition.
+@derive(Eq, Show)
+pub struct SectionEvidence {
+    pub kind: str
+    pub wall_mm: f64
+    pub size_desc: str
+    pub length_mm: f64
+}
+
+/// Result of rolled cylindrical or conical sheet-metal shell recognition (`plate_rolling`).
+@derive(Eq, Show)
+pub struct RolledShellEvidence {
+    pub kind: str
+    pub thickness_mm: f64
+}
+
+priv const PARALLEL_DOT: f64 = 0.995
+priv const PERP_DOT: f64 = 0.03
+priv const AXIS_LINE_TOL_MM: f64 = 0.25
+priv const SHARP_ANGLE_MIN_WALL_TO_LONG_LEG: f64 = 0.05
+priv const SHARP_ANGLE_MAX_WALL_TO_SHORT_LEG: f64 = 0.25
+
+priv fn vec_contains_u32(list: [u32], val: u32) -> bool {
+    for x in list {
+        if x == val { return true }
+    }
+    false
+}
+
+priv fn round1_str(v: f64) -> str {
+    let r = std.f64.round_ties_even(v * 10.0) / 10.0
+    "$r"
+}
+
+/// Detects bent round hollow tubes (concentric inner+outer torus elbows + straight round tube segments),
+/// matching Rust `section.rs::_bent_tube` (e.g. `PT-764` u-handrail, `PT-739` rounded-tube frame).
+priv fn detect_bent_tube(m: d2cnc_mfg_model.model.MfgPartModel) -> Option<SectionEvidence> {
+    let faces = m.tier0.faces.view_of()
+    let nf = faces.len()
+    let torus_ids: Vec<u64> = []
+    for i in 0..nf {
+        if faces[i].kind == .Torus && faces[i].major_r_mm > 1e-3 && faces[i].minor_r_mm > 1e-3 {
+            torus_ids.push(i)
+        }
+    }
+    if torus_ids.len() < 2 {
+        return .None
+    }
+
+    // Group concentric torus faces by (axis_origin, axis_dir, major_r_mm).
+    let used: Vec<bool> = Vec.with_capacity(torus_ids.len())
+    for _ in 0..torus_ids.len() { used.push(false) }
+
+    let found_pairs: u32 = 0u32
+    let ref_wall = 0.0
+    let ref_od = 0.0
+    let skin_area = 0.0
+    let tube_face_ids: Vec<u32> = []
+
+    for a in 0..torus_ids.len() {
+        if used[a] { continue }
+        let fa = faces[torus_ids[a]]
+        let grp: Vec<u64> = [torus_ids[a]]
+        used[a] = true
+        for b in (a + 1)..torus_ids.len() {
+            if used[b] { continue }
+            let fb = faces[torus_ids[b]]
+            if fa.axis_dir.dot(fb.axis_dir).abs() >= PARALLEL_DOT
+                && fa.axis_origin.distance(fb.axis_origin) <= 0.5
+                && (fa.major_r_mm - fb.major_r_mm).abs() <= 0.5
+            {
+                grp.push(torus_ids[b])
+                used[b] = true
+            }
+        }
+        let min_r = std.f64.INFINITY
+        let max_r = 0.0
+        let has_in = false
+        let has_out = false
+        for idx in grp {
+            let f = faces[idx]
+            let mr = f.minor_r_mm.abs()
+            if mr < min_r { min_r = mr }
+            if mr > max_r { max_r = mr }
+            if f.is_concave { has_in = true } else { has_out = true }
+        }
+        let wall = max_r - min_r
+        if !has_in || !has_out || wall <= 0.2 || wall > std.f64.min(0.25 * max_r, 6.5) + 0.05 {
+            continue
+        }
+        if fa.major_r_mm <= max_r + 0.1 { continue }
+        if found_pairs == 0u32 {
+            ref_wall = wall
+            ref_od = max_r * 2.0
+        } else {
+            if (wall - ref_wall).abs() > 0.35 || (max_r * 2.0 - ref_od).abs() > 0.5 {
+                return .None
+            }
+        }
+        found_pairs += 1u32
+        for idx in grp {
+            skin_area += faces[idx].area_mm2
+            tube_face_ids.push(faces[idx].face_id.idx)
+        }
+    }
+
+    if found_pairs == 0u32 {
+        return .None
+    }
+
+    // Accumulate matching coaxial cylinder segments (same OD & wall).
+    for i in 0..nf {
+        let f = faces[i]
+        if f.kind == .Cylinder && f.radius_mm > 1e-3 {
+            let d = f.radius_mm * 2.0
+            let id_exp = ref_od - 2.0 * ref_wall
+            if (d - ref_od).abs() <= 0.5 || (d - id_exp).abs() <= 0.5 {
+                skin_area += f.area_mm2
+                tube_face_ids.push(f.face_id.idx)
+            }
+        }
+    }
+
+    let total_area = if m.tier0.mass.area_mm2 > 1e-6 { m.tier0.mass.area_mm2 } else { 1.0 }
+    if skin_area / total_area < 0.78 {
+        return .None
+    }
+    // Reject non-tube milled parts that merely have a pair of concentric fillets.
+    let non_tube_non_plane_area = 0.0
+    for i in 0..nf {
+        let f = faces[i]
+        if vec_contains_u32(tube_face_ids.view_of(), f.face_id.idx) { continue }
+        if f.kind != .Plane && f.kind != .Cylinder {
+            non_tube_non_plane_area += f.area_mm2
+        }
+    }
+    if non_tube_non_plane_area / total_area > 0.08 {
+        return .None
+    }
+    let ext = m.tier0.bbox.extents()
+    let max_len = std.f64.max(ext.x, std.f64.max(ext.y, ext.z))
+    .Some(SectionEvidence {
+        kind: "bent_round_tube",
+        wall_mm: ref_wall,
+        size_desc: "OD${round1_str(ref_od)}x${round1_str(ref_wall)}",
+        length_mm: max_len,
+    })
+}
+
+/// Detects straight circular hollow section (CHS / round tube, including miter-cut / coped ends),
+/// matching Rust `section.rs::_full_tube` (e.g. `PT-690`, `PT-687`, `PT-686`, `PT-685`, `PT-684`).
+priv fn detect_round_tube(m: d2cnc_mfg_model.model.MfgPartModel) -> Option<SectionEvidence> {
+    let faces = m.tier0.faces.view_of()
+    let nf = faces.len()
+    let total_area = if m.tier0.mass.area_mm2 > 1e-6 { m.tier0.mass.area_mm2 } else { 1.0 }
+
+    let .Some(dom) = m.tier0.coaxial.dominant_axis() else {
+        return .None
+    }
+    let ax = dom.dir
+    let orig = dom.origin
+
+    let in_r = std.f64.INFINITY
+    let out_r = 0.0
+    let in_span = 0.0
+    let out_span = 0.0
+    let tube_area = 0.0
+    let tube_fids: Vec<u32> = []
+
+    for i in 0..nf {
+        let f = faces[i]
+        if f.kind != .Cylinder || f.radius_mm <= 1e-3 { continue }
+        if f.axis_dir.dot(ax).abs() < PARALLEL_DOT { continue }
+        if d2cnc_mfg_model.tier0.point_to_line_distance(f.axis_origin, orig, ax) > AXIS_LINE_TOL_MM {
+            continue
+        }
+        if f.is_concave {
+            if f.radius_mm < in_r { in_r = f.radius_mm }
+        } else {
+            if f.radius_mm > out_r { out_r = f.radius_mm }
+        }
+    }
+    if !(in_r.is_finite()) || out_r <= in_r {
+        return .None
+    }
+    let wall = out_r - in_r
+    if wall < 0.25 || wall > std.f64.min(0.22 * out_r, 6.5) + 0.05 {
+        return .None
+    }
+    for i in 0..nf {
+        let f = faces[i]
+        if f.kind != .Cylinder || f.radius_mm <= 1e-3 { continue }
+        if f.axis_dir.dot(ax).abs() < PARALLEL_DOT { continue }
+        if d2cnc_mfg_model.tier0.point_to_line_distance(f.axis_origin, orig, ax) > AXIS_LINE_TOL_MM {
+            continue
+        }
+        if (f.radius_mm - in_r).abs() <= 0.15 && f.is_concave {
+            in_span += f.angular_span_deg
+            tube_area += f.area_mm2
+            tube_fids.push(f.face_id.idx)
+        } else if (f.radius_mm - out_r).abs() <= 0.15 && !f.is_concave {
+            out_span += f.angular_span_deg
+            tube_area += f.area_mm2
+            tube_fids.push(f.face_id.idx)
+        } else {
+            // Multiple coaxial steps/shoulders -> turned shaft/sleeve, not a uniform tube!
+            return .None
+        }
+    }
+    if in_span < 350.0 || out_span < 350.0 {
+        return .None
+    }
+    if tube_area / total_area < 0.80 {
+        return .None
+    }
+
+    // All remaining faces must be end planes (square or mitered) or transverse drilled holes/copes.
+    for i in 0..nf {
+        let f = faces[i]
+        if vec_contains_u32(tube_fids.view_of(), f.face_id.idx) { continue }
+        match f.kind {
+            .Plane => {
+                // End plane cannot be parallel to tube axis (which would be a milled flat!).
+                if f.outward_normal.dot(ax).abs() < 0.08 {
+                    return .None
+                }
+            }
+            .Cylinder => {
+                // Transverse drilled hole OR angled/perpendicular saddle cope at tube end (e.g. PT-685).
+                let is_transverse_hole = f.is_concave && f.axis_dir.dot(ax).abs() <= 0.25
+                let is_end_cope = f.is_concave && f.axis_dir.dot(ax).abs() < 0.98 && (f.radius_mm - out_r).abs() <= 5.0
+                if !is_transverse_hole && !is_end_cope {
+                    return .None
+                }
+            }
+            _ => {
+                // Allow small saddle-cope/miter end faces (< 5% area) when tube cylinders cover >= 90%.
+                if tube_area / total_area < 0.90 || f.area_mm2 / total_area > 0.05 {
+                    return .None
+                }
+            }
+        }
+    }
+
+    let (alo, ahi) = d2cnc_mfg_model.tier0.project_bbox(m.tier0.bbox, ax)
+    let length = ahi - alo
+    let od = out_r * 2.0
+    if od <= 1e-3 || length / od < 3.5 {
+        return .None
+    }
+    .Some(SectionEvidence {
+        kind: "round_tube",
+        wall_mm: wall,
+        size_desc: "OD${round1_str(od)}x${round1_str(wall)}",
+        length_mm: length,
+    })
+}
+
+/// Detects closed square/rectangular hollow sections (SHS / RHS) and open rolled angles/channels,
+/// matching Rust `section.rs::_closed_four_corner_ring` and `_open_rolled_kind`.
+priv fn detect_prismatic_section(m: d2cnc_mfg_model.model.MfgPartModel) -> Option<SectionEvidence> {
+    let faces = m.tier0.faces.view_of()
+    let nf = faces.len()
+    let pairs = m.sheet.panel_pairs.view_of()
+    if pairs.len() < 2 {
+        return .None
+    }
+    let wall = match m.sheet.thickness_mm {
+        .Some(t) => t
+        .None => return .None
+    }
+    if wall < 0.5 || wall > 16.0 {
+        return .None
+    }
+
+    // Collect distinct normal directions among panel pairs; an extruded section has all panel normals
+    // perpendicular to a single extrusion axis `ax`!
+    let p_normals: Vec<d2cnc_brep_core.geom.Vec3> = []
+    for p in pairs {
+        let fa_i = p.face_a.idx.to_u64()
+        if fa_i >= nf { continue }
+        let n = faces[fa_i].outward_normal
+        let seen = for ex in p_normals {
+            if ex.dot(n).abs() >= PARALLEL_DOT { break true }
+        } else { false }
+        if !seen { p_normals.push(n) }
+    }
+    if p_normals.len() != 2 {
+        return .None
+    }
+    if p_normals[0].dot(p_normals[1]).abs() > PERP_DOT {
+        return .None
+    }
+    let .Ok(ax) = p_normals[0].cross(p_normals[1]).normalize() else {
+        return .None
+    }
+
+    let (alo, ahi) = d2cnc_mfg_model.tier0.project_bbox(m.tier0.bbox, ax)
+    let length = ahi - alo
+    let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(m.tier0.bbox, p_normals[0])
+    let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(m.tier0.bbox, p_normals[1])
+    let su = u1 - u0
+    let sv = v1 - v0
+    let max_sz = std.f64.max(su, sv)
+    let min_sz = std.f64.min(su, sv)
+    if min_sz <= 1e-3 || length <= 1e-3 {
+        return .None
+    }
+
+    // Verify longitudinal profile faces cover >= 75% of total surface area and every panel pair spans the extrusion.
+    let total_area = if m.tier0.mass.area_mm2 > 1e-6 { m.tier0.mass.area_mm2 } else { 1.0 }
+    let long_area = 0.0
+    let paired_fids: Vec<u32> = []
+    for p in pairs {
+        paired_fids.push(p.face_a.idx)
+        paired_fids.push(p.face_b.idx)
+    }
+    for i in 0..nf {
+        let f = faces[i]
+        let is_long = (f.kind == .Plane && f.outward_normal.dot(ax).abs() <= PERP_DOT)
+            || (f.kind == .Cylinder && f.axis_dir.dot(ax).abs() >= PARALLEL_DOT)
+        if is_long {
+            long_area += f.area_mm2
+        } else if f.kind == .Plane {
+            // End cap plane must sit near alo or ahi (not an interior pocket floor).
+            let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, ax)
+            let mid = 0.5 * (flo + fhi)
+            let near_end = (mid - alo).abs() <= 0.35 * length || (mid - ahi).abs() <= 0.35 * length
+            if !near_end {
+                return .None
+            }
+        } else if f.kind == .Cylinder {
+            // Transverse hole through a wall (must be concave & perp to ax).
+            if !f.is_concave || f.axis_dir.dot(ax).abs() > 0.15 {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if long_area / total_area < 0.72 {
+        return .None
+    }
+
+    // Case A: Closed 4-wall hollow section (SHS / RHS — e.g. `PT-4096` 25x25x525, `PT-732` 40x40x680).
+    // 4 panel pairs (2 along u, 2 along v), wall <= 0.30 * min_sz, length / max_sz >= 3.5.
+    if pairs.len() == 4 && wall <= min_sz * 0.30 + 0.1 && length / max_sz >= 3.5 {
+        // Confirm all 4 panel pairs span most of the tube length (rejects a short sheet-metal box!).
+        let all_long = true
+        for p in pairs {
+            let fa = faces[p.face_a.idx.to_u64()]
+            let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox(fa.bbox, ax)
+            if (fhi - flo) < 0.65 * length {
+                all_long = false
+                break
+            }
+        }
+        if all_long {
+            let kind = if (su - sv).abs() <= 0.5 { "square_hollow_section" } else { "rectangular_hollow_section" }
+            return .Some(SectionEvidence {
+                kind,
+                wall_mm: wall,
+                size_desc: "${round1_str(su)}x${round1_str(sv)}x${round1_str(wall)}",
+                length_mm: length,
+            })
+        }
+    }
+
+    // Case B: Open rolled sharp-corner L-angle (2 pairs, zero cylindrical bend pairs) matching Rust `section.rs`
+    // (`SHARP_ANGLE_MIN_WALL_TO_LONG_LEG = 0.05`, `SHARP_ANGLE_MAX_WALL_TO_SHORT_LEG = 0.25`, `planes <= 14`).
+    // Thin short brackets (<= 4mm, L/leg < 3.5 like `l_bracket` / `PT-2378` / `PT-2218`) stay `sheet_metal`;
+    // thick angles (>= 5mm, e.g. `PT-14685`) and long rolled angle rails (`L/leg >= 3.5`, e.g. `PT-706`) -> `section`.
+    let plane_count: u32 = 0u32
+    for f in faces {
+        if f.kind == .Plane { plane_count += 1u32 }
+    }
+    let has_cyl_bends = for b in m.sheet.bends {
+        if !b.is_sharp_bend { break true }
+    } else { false }
+    if pairs.len() == 2 && !has_cyl_bends
+        && plane_count <= 14u32
+        && (wall >= 5.0 || (wall >= 2.5 && length / max_sz >= 3.5))
+        && wall >= SHARP_ANGLE_MIN_WALL_TO_LONG_LEG * max_sz - 0.05
+        && wall <= SHARP_ANGLE_MAX_WALL_TO_SHORT_LEG * min_sz + 0.05
+        && length >= wall - 0.1
+    {
+        return .Some(SectionEvidence {
+            kind: "angle",
+            wall_mm: wall,
+            size_desc: "${round1_str(su)}x${round1_str(sv)}x${round1_str(wall)}",
+            length_mm: length,
+        })
+    }
+
+    .None
+}
+
+/// Top-level structural stock-section recognizer (CHS, Bent Tube, SHS/RHS, Angle).
+pub fn detect_section_profile(m: d2cnc_mfg_model.model.MfgPartModel) -> Option<SectionEvidence> {
+    if detect_bent_tube(m) is .Some(b) {
+        return .Some(b)
+    }
+    if detect_round_tube(m) is .Some(rt) {
+        return .Some(rt)
+    }
+    detect_prismatic_section(m)
+}
+
+/// Detects thin-walled rolled conical or cylindrical sheet-metal shells (`operation_mode = "plate_rolling"`),
+/// e.g. `PT-691` conical hopper shell and `PT-693` 114x80 rolled outlet sleeve.
+pub fn detect_plate_rolling(m: d2cnc_mfg_model.model.MfgPartModel) -> Option<RolledShellEvidence> {
+    let faces = m.tier0.faces.view_of()
+    let nf = faces.len()
+    if nf < 4 || nf > 16 {
+        return .None
+    }
+    let total_area = if m.tier0.mass.area_mm2 > 1e-6 { m.tier0.mass.area_mm2 } else { 1.0 }
+
+    // Case 1: Thin-walled conical shell (1+ inner concave cone + 1+ outer convex cone, same axis & semi-angle).
+    let cones_in: Vec<u64> = []
+    let cones_out: Vec<u64> = []
+    for i in 0..nf {
+        if faces[i].kind == .Cone {
+            if faces[i].is_concave { cones_in.push(i) } else { cones_out.push(i) }
+        }
+    }
+    if !cones_in.is_empty() && !cones_out.is_empty() {
+        let fi = faces[cones_in[0]]
+        let fo = faces[cones_out[0]]
+        if fi.axis_dir.dot(fo.axis_dir).abs() >= PARALLEL_DOT
+            && (fi.semi_angle_rad - fo.semi_angle_rad).abs() <= 0.05
+        {
+            let cone_area = 0.0
+            for idx in cones_in { cone_area += faces[idx].area_mm2 }
+            for idx in cones_out { cone_area += faces[idx].area_mm2 }
+            if cone_area / total_area >= 0.85 && m.tier0.mass.volume_mm3 > 0.0 {
+                let eff_t = (2.0 * m.tier0.mass.volume_mm3) / total_area
+                let ext = m.tier0.bbox.extents()
+                let max_d = std.f64.max(ext.x, std.f64.max(ext.y, ext.z))
+                if eff_t >= 0.4 && eff_t <= 10.0 && eff_t <= max_d * 0.08 {
+                    return .Some(RolledShellEvidence {
+                        kind: "conical_rolled_shell",
+                        thickness_mm: eff_t,
+                    })
+                }
+            }
+        }
+    }
+
+    // Case 2: Thin-walled short rolled cylindrical sleeve (OD >= 60 mm, wall <= 6 mm, wall <= 0.10 * OD,
+    // L / OD < 3.5, 2 concentric full cylinders + 2 end planes, e.g. `PT-693` 114x80 outlet sleeve).
+    let .Some(dom) = m.tier0.coaxial.dominant_axis() else {
+        return .None
+    }
+    let ax = dom.dir
+    let orig = dom.origin
+    let in_r = std.f64.INFINITY
+    let out_r = 0.0
+    let cyl_area = 0.0
+    let cyl_count: u32 = 0u32
+    for i in 0..nf {
+        let f = faces[i]
+        if f.kind == .Cylinder && f.axis_dir.dot(ax).abs() >= PARALLEL_DOT
+            && d2cnc_mfg_model.tier0.point_to_line_distance(f.axis_origin, orig, ax) <= AXIS_LINE_TOL_MM
+        {
+            cyl_count += 1u32
+            cyl_area += f.area_mm2
+            if f.is_concave {
+                if f.radius_mm < in_r { in_r = f.radius_mm }
+            } else {
+                if f.radius_mm > out_r { out_r = f.radius_mm }
+            }
+        } else if f.kind != .Plane {
+            return .None
+        }
+    }
+    if cyl_count >= 2u32 && in_r.is_finite() && out_r > in_r {
+        let wall = out_r - in_r
+        let od = out_r * 2.0
+        let (alo, ahi) = d2cnc_mfg_model.tier0.project_bbox(m.tier0.bbox, ax)
+        let length = ahi - alo
+        if od >= 60.0 && wall >= 0.4 && wall <= 6.0 && wall <= od * 0.10
+            && length / od >= 0.35 && length / od < 3.5
+            && cyl_area / total_area >= 0.85
+        {
+            return .Some(RolledShellEvidence {
+                kind: "cylindrical_rolled_shell",
+                thickness_mm: wall,
+            })
+        }
+    }
+
+    .None
+}

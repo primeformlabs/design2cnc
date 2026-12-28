@@ -1,0 +1,785 @@
+/// Pure-Blood D2O production CLI commands:
+/// 1. `classify <file.step>` — lenient multi-body STEP import -> full 3D B-Rep `MfgPartModel` +
+///    `d2cnc_classifier` + mass/moments + PMI JSON (`D2cncClassifyResponse` contract).
+/// 2. `export-glb <file.step> <out.glb> [--deflection <mm>]` — real glTF 2.0 / GLB v4 binary with
+///    `KHR_mesh_quantization` signed-short positions, int8 normals, `faceRanges`, `edgeOffsets`,
+///    `edgePoints`, and `scenes[0].extras.d2o.{schema: 4, units: "mm", tree}`.
+/// 3. `export-stl <file.step> <out.stl> [--deflection <mm>]` — binary STL for 3D thumbnail rendering.
+namespace d2cnc_cli.d2o_commands
+
+priv const D2O_ENGINE_VER: str = "0.8.35-blood"
+priv const GLB_V4_SCHEMA: u32 = 4u32
+priv const GLB_COMP_BYTE: u32 = 5120u32
+priv const GLB_COMP_SHORT: u32 = 5122u32
+priv const GLB_COMP_USHORT: u32 = 5123u32
+priv const GLB_COMP_UINT: u32 = 5125u32
+priv const GLB_TARGET_ARRAY: u32 = 34962u32
+priv const GLB_TARGET_ELEMENT: u32 = 34963u32
+priv const GLB_QUANT_STEPS: f64 = 65534.0
+
+// =============================================================================
+// DTOs matching `d2o_cad_bridge.D2cncClassifyResponse`
+// =============================================================================
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliFeatJson {
+    pub kind: str = ""
+    pub label: str = ""
+    pub face_ids: Vec<u32> = []
+    pub depth_mm: f64 = 0.0
+    pub diameter_or_width_mm: f64 = 0.0
+    pub axis_origin: Vec<f64> = []
+    pub axis_dir: Vec<f64> = []
+    pub centroid_mm: Vec<f64> = []
+    pub obstructed: bool = false
+    pub obstruction_reason: str = ""
+    pub countersink_dia_mm: f64 = 0.0
+    pub countersink_angle_deg: f64 = 0.0
+    pub counterbore_dia_mm: f64 = 0.0
+    pub counterbore_depth_mm: f64 = 0.0
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliBendJson {
+    pub bend_id: str = ""
+    pub inner_face: u32 = 0u32
+    pub outer_face: u32 = 0u32
+    pub inner_radius_mm: f64 = 0.0
+    pub outer_radius_mm: f64 = 0.0
+    pub thickness_mm: f64 = 0.0
+    pub bend_angle_deg: f64 = 90.0
+    pub bend_length_mm: f64 = 0.0
+    pub axis_origin: Vec<f64> = []
+    pub axis_dir: Vec<f64> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliEccJson {
+    pub axis_origin: Vec<f64> = []
+    pub axis_dir: Vec<f64> = []
+    pub offset_mm: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub max_diameter_mm: f64 = 0.0
+    pub face_ids: Vec<u32> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliTurnJson {
+    pub is_turning_dominant: bool = false
+    pub coaxial_area_fraction: f64 = 0.0
+    pub stock_diameter_min_mm: f64 = 0.0
+    pub part_length_mm: f64 = 0.0
+    pub primary_axis: Vec<f64> = []
+    pub primary_origin: Vec<f64> = []
+    pub has_non_turning_features: bool = false
+    pub has_modeled_threads: bool = false
+    pub has_gear_teeth: bool = false
+    pub eccentric_setups: Vec<CliEccJson> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliEdmJson {
+    pub sharp_internal_corner_count: u32 = 0u32
+    pub deep_narrow_cavity_count: u32 = 0u32
+    pub needs_wire_edm: bool = false
+    pub needs_sinker_edm: bool = false
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliClassifiedBodyJson {
+    pub node_id: str = "0.0"
+    pub product_name: str = ""
+    pub status: str = "classified"
+    pub family: str = "milling"
+    pub raw_family: str = "mill_3axis"
+    pub confidence: f64 = 0.85
+    pub evidence: str = ""
+    pub reasons: Vec<str> = []
+    pub operation_mode: str = ""
+    pub is_sheet_metal: bool = false
+    pub sheet_thickness_mm: Option<f64> = .None
+    pub sheet_bend_count: u32 = 0u32
+    pub flat_blank_length_mm: f64 = 0.0
+    pub flat_blank_width_mm: f64 = 0.0
+    pub bends: Vec<CliBendJson> = []
+    pub turning: CliTurnJson = CliTurnJson {}
+    pub edm: CliEdmJson = CliEdmJson {}
+    pub features: Vec<CliFeatJson> = []
+    pub faces: u64 = 0u64
+    pub edges: u64 = 0u64
+    pub vertices: u64 = 0u64
+    pub free_edges: u64 = 0u64
+    pub is_manifold_closed: bool = false
+    pub validation_level: str = "full"
+    pub bbox_min_mm: Vec<f64> = []
+    pub bbox_max_mm: Vec<f64> = []
+    pub center_of_mass_mm: Vec<f64> = []
+    pub principal_moments: Vec<f64> = []
+    pub volume_mm3: f64 = 0.0
+    pub area_mm2: f64 = 0.0
+    pub section_standard: str = ""
+    pub section_size: str = ""
+    pub linked_pmi_count: u64 = 0u64
+    pub warnings: Vec<str> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct CliClassifyResponseJson {
+    pub ok: bool = true
+    pub error: Option<str> = .None
+    pub engine_version: str = ""
+    pub schema: str = ""
+    pub declared_unit: str = "mm"
+    pub body_count: u64 = 0u64
+    pub pmi_count: u64 = 0u64
+    pub bodies: Vec<CliClassifiedBodyJson> = []
+}
+
+priv fn canon_d2o_family(fam: d2cnc_classifier.types.ProcessFamily) -> str {
+    match fam {
+        .CncTurning => "turning"
+        .TurnMill => "turn_mill"
+        .CncMilling3Axis => "milling"
+        .CncMilling5Axis => "mill_5axis"
+        .SheetMetal => "sheet_metal"
+        .LaserCutting => "sheet_metal"
+        .Section => "section"
+        .WireEdm => "wire_edm"
+        .SinkerEdm => "milling"
+    }
+}
+
+priv fn declared_unit_str(scale_mm: f64) -> str {
+    if (scale_mm - 25.4).abs() < 0.05 { "in" }
+    else if (scale_mm - 1000.0).abs() < 0.5 { "m" }
+    else if (scale_mm - 10.0).abs() < 0.05 { "cm" }
+    else { "mm" }
+}
+
+priv fn val_level_str(lvl: d2cnc_brep_core.error.CheckLevel) -> str {
+    match lvl {
+        .Full => "full"
+        .Level0 => "level0"
+    }
+}
+
+priv fn glb_join_arr(arr: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(91u8)
+    for i in 0u64..arr.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(arr[i])
+    }
+    b.push_byte(93u8)
+    b.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn clone_pmi_list(src: [d2cnc_step_core.pmi.PmiAnnotation]) -> Vec<d2cnc_step_core.pmi.PmiAnnotation> {
+    let out: Vec<d2cnc_step_core.pmi.PmiAnnotation> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+/// Runs pure end-to-end lenient STEP import + full 3D B-Rep classification for every solid body.
+pub fn run_classify_pure(step_src: str) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, pmi_all, ctx) = match d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel) {
+        .Ok(res) => move res
+        .Err(err) => {
+            let msg = match err {
+                .TopologyInvalid(f) => "topology invalid: ${f}"
+                .DegenerateGeometry(m) => "degenerate geometry: ${m}"
+                .StepSyntaxError { line, msg } => "STEP syntax error at line ${line}: ${msg}"
+                .FuelExhausted(m) => "fuel exhausted: ${m}"
+                .UnsupportedFeature(m) => "unsupported feature: ${m}"
+            }
+            let e = CliClassifyResponseJson { ok: false, error: .Some(msg), engine_version: D2O_ENGINE_VER }
+            return (1u8, "${std.json.encode(e)}\n")
+        }
+    }
+
+    let out_bodies: Vec<CliClassifiedBodyJson> = Vec.with_capacity(placed.len())
+    for bi in 0u64..placed.len() {
+        let body = placed[bi]
+        let node_id = "0.$bi"
+        let model = match d2cnc_mfg_model.model.build_mfg_part_model(body.brep, mut fuel) {
+            .Ok(m) => move m
+            .Err(err) => {
+                let warn_msg = match err {
+                    .TopologyInvalid(f) => "topology invalid: ${f}"
+                    .DegenerateGeometry(m) => "degenerate geometry: ${m}"
+                    .StepSyntaxError { line, msg } => "STEP syntax error at line ${line}: ${msg}"
+                    .FuelExhausted(m) => "fuel exhausted: ${m}"
+                    .UnsupportedFeature(m) => "unsupported feature: ${m}"
+                }
+                out_bodies.push(CliClassifiedBodyJson {
+                    node_id,
+                    product_name: body.product_name.clone(),
+                    status: "error",
+                    family: "ambiguous",
+                    raw_family: "ambiguous",
+                    confidence: 0.0,
+                    warnings: [warn_msg],
+                })
+                continue
+            }
+        }
+        let rep = d2cnc_classifier.classify.classify_mfg_model(model)
+        let fam_str = canon_d2o_family(rep.family)
+        let raw_fam = rep.family.code()
+        let is_sheet = fam_str == "sheet_metal"
+        let op_mode = if is_sheet {
+            if rep.is_plate_rolling { "plate_rolling" }
+            else if rep.sheet_bend_count > 0u32 { "cut_and_bend" }
+            else { "cut_only" }
+        } else {
+            ""
+        }
+        let evidence = if fam_str == "section" {
+            "constant_section_profile"
+        } else if rep.is_plate_rolling {
+            "rolled_shell"
+        } else if fam_str == "turn_mill" {
+            if rep.turning.has_gear_teeth { "gear_teeth_require_secondary_cutting" }
+            else { "partial_rotational_volume_overlap" }
+        } else if fam_str == "turning" {
+            "rotational_volume_overlap"
+        } else if fam_str == "sheet_metal" && rep.sheet_bend_count > 0u32 {
+            "connected_developable_shell"
+        } else if fam_str == "sheet_metal" {
+            "flat_cut_only_blank"
+        } else if fam_str == "mill_5axis" {
+            "non_orthogonal_setup_axis"
+        } else {
+            "positive_internal_cut_evidence"
+        }
+
+        let feats_out: Vec<CliFeatJson> = Vec.with_capacity(rep.feature_register.len())
+        for fi in 0u64..rep.feature_register.len() {
+            let fe = rep.feature_register[fi]
+            let fids: Vec<u32> = Vec.with_capacity(fe.face_ids.len())
+            for fid in fe.face_ids { fids.push(fid.idx) }
+            feats_out.push(CliFeatJson {
+                kind: fe.kind.code(),
+                label: fe.label.clone(),
+                face_ids: fids,
+                depth_mm: fe.depth_mm,
+                diameter_or_width_mm: fe.diameter_or_width_mm,
+                axis_origin: [fe.axis_origin.x, fe.axis_origin.y, fe.axis_origin.z],
+                axis_dir: [fe.axis_dir.x, fe.axis_dir.y, fe.axis_dir.z],
+                centroid_mm: [fe.centroid_mm.x, fe.centroid_mm.y, fe.centroid_mm.z],
+                obstructed: fe.obstructed,
+                obstruction_reason: fe.obstruction_reason.clone(),
+                countersink_dia_mm: fe.countersink_dia_mm,
+                countersink_angle_deg: if fe.countersink_dia_mm > 0.0 { 90.0 } else { 0.0 },
+                counterbore_dia_mm: fe.counterbore_dia_mm,
+                counterbore_depth_mm: fe.counterbore_depth_mm,
+            })
+        }
+
+        let bends_out: Vec<CliBendJson> = Vec.with_capacity(model.sheet.bends.len())
+        if is_sheet && rep.sheet_bend_count > 0u32 {
+            for b_i in 0u64..model.sheet.bends.len() {
+                let b = model.sheet.bends[b_i]
+                bends_out.push(CliBendJson {
+                    bend_id: "bend_${b_i + 1u64}",
+                    inner_face: b.inner_face.idx,
+                    outer_face: b.outer_face.idx,
+                    inner_radius_mm: b.inner_radius_mm,
+                    outer_radius_mm: b.outer_radius_mm,
+                    thickness_mm: b.thickness_mm,
+                    bend_angle_deg: b.bend_angle_deg,
+                    bend_length_mm: b.bend_length_mm,
+                    axis_origin: [b.axis_origin.x, b.axis_origin.y, b.axis_origin.z],
+                    axis_dir: [b.axis_dir.x, b.axis_dir.y, b.axis_dir.z],
+                })
+            }
+        }
+
+        let ecc_out: Vec<CliEccJson> = Vec.with_capacity(rep.turning.eccentric_setups.len())
+        for ei in 0u64..rep.turning.eccentric_setups.len() {
+            let es = rep.turning.eccentric_setups[ei]
+            let efids: Vec<u32> = Vec.with_capacity(es.face_ids.len())
+            for fid in es.face_ids { efids.push(fid.idx) }
+            ecc_out.push(CliEccJson {
+                axis_origin: [es.axis_origin.x, es.axis_origin.y, es.axis_origin.z],
+                axis_dir: [es.axis_dir.x, es.axis_dir.y, es.axis_dir.z],
+                offset_mm: es.offset_mm,
+                angle_deg: es.angle_deg,
+                max_diameter_mm: es.max_diameter_mm,
+                face_ids: efids,
+            })
+        }
+
+        let turn_out = CliTurnJson {
+            is_turning_dominant: rep.turning.is_turning_dominant,
+            coaxial_area_fraction: rep.turning.coaxial_area_fraction,
+            stock_diameter_min_mm: rep.turning.stock_diameter_min_mm,
+            part_length_mm: rep.turning.part_length_mm,
+            primary_axis: [rep.turning.primary_axis.x, rep.turning.primary_axis.y, rep.turning.primary_axis.z],
+            primary_origin: [rep.turning.primary_origin.x, rep.turning.primary_origin.y, rep.turning.primary_origin.z],
+            has_non_turning_features: rep.turning.has_non_turning_features,
+            has_modeled_threads: rep.turning.has_modeled_threads,
+            has_gear_teeth: rep.turning.has_gear_teeth,
+            eccentric_setups: ecc_out,
+        }
+
+        let edm_out = CliEdmJson {
+            sharp_internal_corner_count: rep.edm.sharp_internal_corner_count,
+            deep_narrow_cavity_count: rep.edm.deep_narrow_cavity_count,
+            needs_wire_edm: rep.edm.needs_wire_edm,
+            needs_sinker_edm: rep.edm.needs_sinker_edm,
+        }
+
+        let free_edges: u64 = 0u64
+        for ei in 0u64..body.brep.snap.edge_count() {
+            if d2cnc_brep_core.adjacency.is_free_edge(model.tier0.adj, ei.to_u32()) {
+                free_edges += 1u64
+            }
+        }
+        let linked = d2cnc_step_core.step_brep.link_pmi_to_brep(clone_pmi_list(pmi_all.view_of()), body.provenance)
+        let linked_cnt: u64 = 0u64
+        for item in linked {
+            if !item.face_ids.is_empty() || !item.edge_ids.is_empty() { linked_cnt += 1u64 }
+        }
+        let bb = model.tier0.bbox
+        let mp = model.tier0.mass
+        let pm0 = mp.principal_moments[0]
+        let pm1 = mp.principal_moments[1]
+        let pm2 = mp.principal_moments[2]
+
+        out_bodies.push(CliClassifiedBodyJson {
+            node_id,
+            product_name: body.product_name.clone(),
+            status: "classified",
+            family: fam_str,
+            raw_family: raw_fam,
+            confidence: rep.confidence,
+            evidence,
+            reasons: rep.reasons,
+            operation_mode: op_mode,
+            is_sheet_metal: is_sheet,
+            sheet_thickness_mm: rep.sheet_thickness_mm,
+            sheet_bend_count: rep.sheet_bend_count,
+            flat_blank_length_mm: rep.flat_blank_length_mm,
+            flat_blank_width_mm: rep.flat_blank_width_mm,
+            bends: bends_out,
+            turning: turn_out,
+            edm: edm_out,
+            features: feats_out,
+            faces: body.brep.snap.face_count(),
+            edges: body.brep.snap.edge_count(),
+            vertices: body.brep.snap.vertex_count(),
+            free_edges,
+            is_manifold_closed: body.brep.is_manifold_closed,
+            validation_level: val_level_str(body.brep.level),
+            bbox_min_mm: [bb.min.x, bb.min.y, bb.min.z],
+            bbox_max_mm: [bb.max.x, bb.max.y, bb.max.z],
+            center_of_mass_mm: [mp.centroid_mm.x, mp.centroid_mm.y, mp.centroid_mm.z],
+            principal_moments: [pm0, pm1, pm2],
+            volume_mm3: mp.volume_mm3,
+            area_mm2: mp.area_mm2,
+            section_standard: rep.section_standard.clone(),
+            section_size: rep.section_size.clone(),
+            linked_pmi_count: linked_cnt,
+            warnings: [],
+        })
+    }
+
+    let resp = CliClassifyResponseJson {
+        ok: true,
+        error: .None,
+        engine_version: D2O_ENGINE_VER,
+        schema: ctx.schema,
+        declared_unit: declared_unit_str(ctx.length_scale_to_mm),
+        body_count: out_bodies.len(),
+        pmi_count: pmi_all.len(),
+        bodies: out_bodies,
+    }
+    (0u8, "${std.json.encode(resp)}\n")
+}
+
+// =============================================================================
+// Native GLB v4 & Binary STL Exporters (using `d2cnc_tess_core`)
+// =============================================================================
+
+priv fn glb_esc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b >= 32u8 { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn push_u16_le(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte((v & 0x00FFu16).to_u8())
+    buf.push_byte(((v >> 8u16) & 0x00FFu16).to_u8())
+}
+
+priv fn push_i16_le(mut buf: std.bytes.Bytes, v: i64) {
+    let c = if v < -32767i64 { -32767i64 } else if v > 32767i64 { 32767i64 } else { v }
+    let bits: u16 = if c < 0i64 { (65536i64 + c).to_u64().to_u16() } else { c.to_u64().to_u16() }
+    push_u16_le(mut buf, bits)
+}
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i8(mut buf: std.bytes.Bytes, v: i64) {
+    let c = if v < -127i64 { -127i64 } else if v > 127i64 { 127i64 } else { v }
+    let b: u8 = if c < 0i64 { (256i64 + c).to_u64().to_u8() } else { c.to_u64().to_u8() }
+    buf.push_byte(b)
+}
+
+priv fn pad4(mut buf: std.bytes.Bytes, pad_b: u8) {
+    let rem = buf.len() % 4u64
+    if rem != 0u64 {
+        for _ in 0u64..(4u64 - rem) { buf.push_byte(pad_b) }
+    }
+}
+
+priv fn push_view(mut bin: std.bytes.Bytes, mut views: Vec<str>, data: [u8], target: u32, stride: u32) -> u64 {
+    pad4(mut bin, 0u8)
+    let off = bin.len()
+    bin.push_bytes(data)
+    let tp = if target > 0u32 { ",\"target\":$target" } else { "" }
+    let sp = if stride > 0u32 { ",\"byteStride\":$stride" } else { "" }
+    views.push("{\"buffer\":0,\"byteOffset\":$off,\"byteLength\":${data.len()}$tp$sp}")
+    views.len() - 1u64
+}
+
+priv fn f64_to_f32_bits(val: f64) -> u32 {
+    if val.is_nan() { return 0x7FC00000u32 }
+    let sign_bit: u32 = if val < 0.0 { 0x80000000u32 } else { 0u32 }
+    let a = val.abs()
+    if a == 0.0 { return sign_bit }
+    if a.is_infinite() { return sign_bit | 0x7F800000u32 }
+    let e: i64 = 0
+    let m = a
+    while m >= 2.0 && e < 128 { m = m * 0.5; e += 1 }
+    while m < 1.0 && e > -150 { m = m * 2.0; e -= 1 }
+    let exp_biased = e + 127
+    if exp_biased >= 255 { return sign_bit | 0x7F800000u32 }
+    if exp_biased <= 0 { return sign_bit }
+    let mant = ((m - 1.0) * 8388608.0 + 0.5).floor().to_u64()
+    if mant >= 0x800000 {
+        let e2 = exp_biased + 1
+        if e2 >= 255 { return sign_bit | 0x7F800000u32 }
+        return sign_bit | (e2.to_u64().to_u32() << 23u32)
+    }
+    sign_bit | (exp_biased.to_u64().to_u32() << 23u32) | mant.to_u32()
+}
+
+/// Builds a real D2O Display Mesh GLB v4 binary from STEP source text.
+/// Returns `.Ok((glb_bytes, summary_json))` or `.Err(msg)`.
+pub fn build_display_mesh_glb_v4_from_step(
+    step_src: str,
+    deflection_mm: f64,
+) -> Result<(Vec<u8>, str), str> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel) {
+        .Ok(res) => move res
+        .Err(err) => return .Err("step import failed: ${err}")
+    }
+    if placed.is_empty() {
+        return .Err("no solids found in STEP file")
+    }
+    let bin = std.bytes.Bytes.with_capacity(32768u64)
+    let views: Vec<str> = []
+    let accessors: Vec<str> = []
+    let gltf_meshes: Vec<str> = []
+    let nodes: Vec<str> = []
+    let tree_children: Vec<str> = []
+    let total_verts: u64 = 0u64
+    let total_tris: u64 = 0u64
+
+    for bi in 0u64..placed.len() {
+        let body = placed[bi]
+        let node_id = "0.$bi"
+        let pname = if !body.product_name.trim().is_empty() { body.product_name.trim() } else { "Part ${bi + 1u64}" }
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b
+            .Err(_) => continue
+        }
+        let diag = bb.diagonal()
+        let eff_defl = if deflection_mm > 0.0 {
+            deflection_mm
+        } else {
+            std.f64.clamp(diag * 0.0025, 0.02, 0.5)
+        }
+        let tol = d2cnc_tess_core.mesh.MeshTolerance {
+            linear_deflection_mm: eff_defl,
+            angular_deflection_rad: if placed.len() > 30u64 { 0.45 } else { 0.25 },
+            relative: false,
+        }
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, diag) {
+            .Ok(p) => move p
+            .Err(_) => continue
+        }
+        let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+            .Ok(c) => move c
+            .Err(_) => continue
+        }
+        let m = cert.mesh
+        let vcount = m.positions.len()
+        let tcount = m.triangles.len()
+        if vcount == 0u64 || tcount == 0u64 { continue }
+        total_verts += vcount
+        total_tris += tcount
+
+        let feat_fields: Vec<str> = []
+        if !m.face_triangle_ranges.is_empty() {
+            let fr_bytes = std.bytes.Bytes.with_capacity(m.face_triangle_ranges.len() * 8u64)
+            for fr in m.face_triangle_ranges {
+                push_u32_le(mut fr_bytes, fr.start)
+                push_u32_le(mut fr_bytes, fr.count)
+            }
+            let bv = push_view(mut bin, mut views, fr_bytes.view_of(), 0u32, 0u32)
+            let acc = accessors.len()
+            accessors.push("{\"bufferView\":$bv,\"componentType\":$GLB_COMP_UINT,\"count\":${m.face_triangle_ranges.len()},\"type\":\"VEC2\"}")
+            feat_fields.push("\"faceRanges\":$acc")
+        }
+
+        let eo_bytes = std.bytes.Bytes.with_capacity((m.edge_polylines.len() + 1u64) * 4u64)
+        let ep_indices: Vec<u32> = []
+        push_u32_le(mut eo_bytes, 0u32)
+        for ep in m.edge_polylines {
+            for vi in ep.vertex_indices {
+                ep_indices.push(vi)
+            }
+            push_u32_le(mut eo_bytes, ep_indices.len().to_u32())
+        }
+        let bv_eo = push_view(mut bin, mut views, eo_bytes.view_of(), 0u32, 0u32)
+        let acc_eo = accessors.len()
+        accessors.push("{\"bufferView\":$bv_eo,\"componentType\":$GLB_COMP_UINT,\"count\":${m.edge_polylines.len() + 1u64},\"type\":\"SCALAR\"}")
+        feat_fields.push("\"edgeOffsets\":$acc_eo")
+
+        let small_v = vcount < 65536u64
+        if !ep_indices.is_empty() {
+            let ep_bytes = std.bytes.Bytes.with_capacity(ep_indices.len() * (if small_v { 2u64 } else { 4u64 }))
+            for vi in ep_indices {
+                if small_v { push_u16_le(mut ep_bytes, vi.to_u16()) } else { push_u32_le(mut ep_bytes, vi) }
+            }
+            let bv_ep = push_view(mut bin, mut views, ep_bytes.view_of(), 0u32, 0u32)
+            let acc_ep = accessors.len()
+            let comp_ep = if small_v { GLB_COMP_USHORT } else { GLB_COMP_UINT }
+            accessors.push("{\"bufferView\":$bv_ep,\"componentType\":$comp_ep,\"count\":${ep_indices.len()},\"type\":\"SCALAR\"}")
+            feat_fields.push("\"edgePoints\":$acc_ep")
+        }
+
+        let low_x = std.f64.INFINITY; let low_y = std.f64.INFINITY; let low_z = std.f64.INFINITY
+        let hi_x = std.f64.NEG_INFINITY; let hi_y = std.f64.NEG_INFINITY; let hi_z = std.f64.NEG_INFINITY
+        for p in m.positions {
+            if p.x < low_x { low_x = p.x }; if p.x > hi_x { hi_x = p.x }
+            if p.y < low_y { low_y = p.y }; if p.y > hi_y { hi_y = p.y }
+            if p.z < low_z { low_z = p.z }; if p.z > hi_z { hi_z = p.z }
+        }
+        let sx = if hi_x > low_x { (hi_x - low_x) / GLB_QUANT_STEPS } else { 1.0 }
+        let sy = if hi_y > low_y { (hi_y - low_y) / GLB_QUANT_STEPS } else { 1.0 }
+        let sz = if hi_z > low_z { (hi_z - low_z) / GLB_QUANT_STEPS } else { 1.0 }
+        let tx = low_x + 32767.0 * sx
+        let ty = low_y + 32767.0 * sy
+        let tz = low_z + 32767.0 * sz
+
+        let q_min_x: i64 = 32767i64; let q_min_y: i64 = 32767i64; let q_min_z: i64 = 32767i64
+        let q_max_x: i64 = -32767i64; let q_max_y: i64 = -32767i64; let q_max_z: i64 = -32767i64
+        let q_bytes = std.bytes.Bytes.with_capacity(vcount * 8u64)
+        for p in m.positions {
+            let qx = std.f64.round_ties_even((p.x - low_x) / sx).to_i64() - 32767i64
+            let qy = std.f64.round_ties_even((p.y - low_y) / sy).to_i64() - 32767i64
+            let qz = std.f64.round_ties_even((p.z - low_z) / sz).to_i64() - 32767i64
+            let cx = if qx < -32767i64 { -32767i64 } else if qx > 32767i64 { 32767i64 } else { qx }
+            let cy = if qy < -32767i64 { -32767i64 } else if qy > 32767i64 { 32767i64 } else { qy }
+            let cz = if qz < -32767i64 { -32767i64 } else if qz > 32767i64 { 32767i64 } else { qz }
+            if cx < q_min_x { q_min_x = cx }; if cx > q_max_x { q_max_x = cx }
+            if cy < q_min_y { q_min_y = cy }; if cy > q_max_y { q_max_y = cy }
+            if cz < q_min_z { q_min_z = cz }; if cz > q_max_z { q_max_z = cz }
+            push_i16_le(mut q_bytes, cx)
+            push_i16_le(mut q_bytes, cy)
+            push_i16_le(mut q_bytes, cz)
+            push_u16_le(mut q_bytes, 0u16)
+        }
+
+        let n_bytes = std.bytes.Bytes.with_capacity(vcount * 4u64)
+        let has_norms = m.normals.len() == vcount
+        for vi in 0u64..vcount {
+            if has_norms {
+                let n = m.normals[vi]
+                let nl = n.norm()
+                if nl > 1e-12 {
+                    push_i8(mut n_bytes, std.f64.round_ties_even((n.x / nl) * 127.0).to_i64())
+                    push_i8(mut n_bytes, std.f64.round_ties_even((n.y / nl) * 127.0).to_i64())
+                    push_i8(mut n_bytes, std.f64.round_ties_even((n.z / nl) * 127.0).to_i64())
+                } else {
+                    push_i8(mut n_bytes, 0i64); push_i8(mut n_bytes, 0i64); push_i8(mut n_bytes, 127i64)
+                }
+            } else {
+                push_i8(mut n_bytes, 0i64); push_i8(mut n_bytes, 0i64); push_i8(mut n_bytes, 127i64)
+            }
+            n_bytes.push_byte(0u8)
+        }
+
+        let idx_bytes = std.bytes.Bytes.with_capacity(tcount * 3u64 * (if small_v { 2u64 } else { 4u64 }))
+        for t in m.triangles {
+            if small_v {
+                push_u16_le(mut idx_bytes, t.v0.to_u16())
+                push_u16_le(mut idx_bytes, t.v1.to_u16())
+                push_u16_le(mut idx_bytes, t.v2.to_u16())
+            } else {
+                push_u32_le(mut idx_bytes, t.v0)
+                push_u32_le(mut idx_bytes, t.v1)
+                push_u32_le(mut idx_bytes, t.v2)
+            }
+        }
+
+        let bv_pos = push_view(mut bin, mut views, q_bytes.view_of(), GLB_TARGET_ARRAY, 8u32)
+        let acc_pos = accessors.len()
+        accessors.push("{\"bufferView\":$bv_pos,\"componentType\":$GLB_COMP_SHORT,\"count\":$vcount,\"type\":\"VEC3\",\"min\":[$q_min_x,$q_min_y,$q_min_z],\"max\":[$q_max_x,$q_max_y,$q_max_z]}")
+
+        let bv_norm = push_view(mut bin, mut views, n_bytes.view_of(), GLB_TARGET_ARRAY, 4u32)
+        let acc_norm = accessors.len()
+        accessors.push("{\"bufferView\":$bv_norm,\"componentType\":$GLB_COMP_BYTE,\"normalized\":true,\"count\":$vcount,\"type\":\"VEC3\"}")
+
+        let bv_idx = push_view(mut bin, mut views, idx_bytes.view_of(), GLB_TARGET_ELEMENT, 0u32)
+        let acc_idx = accessors.len()
+        let comp_idx = if small_v { GLB_COMP_USHORT } else { GLB_COMP_UINT }
+        accessors.push("{\"bufferView\":$bv_idx,\"componentType\":$comp_idx,\"count\":${tcount * 3u64},\"type\":\"SCALAR\"}")
+
+        let feat_buf = std.bytes.Bytes.with_capacity(128u64)
+        feat_buf.push_byte(123u8)
+        for fi in 0u64..feat_fields.len() {
+            if fi > 0u64 { feat_buf.push_byte(44u8) }
+            feat_buf.push_str(feat_fields[fi])
+        }
+        feat_buf.push_byte(125u8)
+        let feat_j = feat_buf.to_str() catch { std.Malformed { .. } => "{}" }
+
+        let mesh_idx = gltf_meshes.len()
+        gltf_meshes.push("{\"name\":${glb_esc(node_id)},\"primitives\":[{\"mode\":4,\"attributes\":{\"POSITION\":$acc_pos,\"NORMAL\":$acc_norm},\"indices\":$acc_idx}]}")
+        nodes.push("{\"name\":${glb_esc(node_id)},\"mesh\":$mesh_idx,\"scale\":[$sx,$sy,$sz],\"translation\":[$tx,$ty,$tz],\"extras\":{\"d2o\":$feat_j}}")
+        tree_children.push("{\"id\":${glb_esc(node_id)},\"name\":${glb_esc(pname)},\"meshIndices\":[$mesh_idx],\"children\":[],\"kind\":\"solid\"}")
+    }
+
+    if nodes.is_empty() {
+        return .Err("tessellation produced 0 renderable meshes")
+    }
+    pad4(mut bin, 0u8)
+
+    let node_idxs = std.bytes.Bytes.with_capacity(32u64)
+    node_idxs.push_byte(91u8)
+    for i in 0u64..nodes.len() {
+        if i > 0u64 { node_idxs.push_byte(44u8) }
+        node_idxs.push_str("$i")
+    }
+    node_idxs.push_byte(93u8)
+    let node_idx_j = node_idxs.to_str() catch { std.Malformed { .. } => "[]" }
+    let tree_j = "{\"id\":\"0\",\"name\":\"root\",\"meshIndices\":[],\"children\":${glb_join_arr(tree_children.view_of())}}"
+
+    let doc = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"D2O display mesh v$GLB_V4_SCHEMA\"},\"extensionsUsed\":[\"KHR_mesh_quantization\"],\"extensionsRequired\":[\"KHR_mesh_quantization\"],\"scene\":0,\"scenes\":[{\"nodes\":$node_idx_j,\"extras\":{\"d2o\":{\"schema\":$GLB_V4_SCHEMA,\"units\":\"mm\",\"tree\":$tree_j}}}],\"nodes\":${glb_join_arr(nodes.view_of())},\"meshes\":${glb_join_arr(gltf_meshes.view_of())},\"accessors\":${glb_join_arr(accessors.view_of())},\"bufferViews\":${glb_join_arr(views.view_of())},\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+
+    let jchunk = std.bytes.Bytes.with_capacity(doc.len() + 4u64)
+    jchunk.push_str(doc)
+    pad4(mut jchunk, 32u8)
+
+    let total_len = (12u64 + 8u64 + jchunk.len() + 8u64 + bin.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_str("glTF")
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, total_len)
+    push_u32_le(mut out, jchunk.len().to_u32())
+    out.push_str("JSON")
+    out.push_bytes(jchunk.view_of())
+    push_u32_le(mut out, bin.len().to_u32())
+    out.push_byte(66u8); out.push_byte(73u8); out.push_byte(78u8); out.push_byte(0u8)
+    out.push_bytes(bin.view_of())
+
+    let summary = "{\"ok\":true,\"schema\":$GLB_V4_SCHEMA,\"body_count\":${nodes.len()},\"vertex_count\":$total_verts,\"triangle_count\":$total_tris,\"bytes\":${out.len()},\"tree\":$tree_j}"
+    .Ok((out.view_of().to_vec(), summary))
+}
+
+/// Builds a binary STL buffer from STEP source text (for crisp 3D software thumbnail rendering).
+pub fn build_binary_stl_from_step(
+    step_src: str,
+    deflection_mm: f64,
+) -> Result<(Vec<u8>, u64), str> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel) {
+        .Ok(res) => move res
+        .Err(err) => return .Err("step import failed: ${err}")
+    }
+    let tri_chunks: Vec<std.bytes.Bytes> = []
+    let total_tris: u64 = 0u64
+
+    for bi in 0u64..placed.len() {
+        let body = placed[bi]
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b
+            .Err(_) => continue
+        }
+        let diag = bb.diagonal()
+        let eff_defl = if deflection_mm > 0.0 { deflection_mm } else { std.f64.clamp(diag * 0.004, 0.05, 0.8) }
+        let tol = d2cnc_tess_core.mesh.MeshTolerance {
+            linear_deflection_mm: eff_defl,
+            angular_deflection_rad: 0.30,
+            relative: false,
+        }
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, diag) {
+            .Ok(p) => move p
+            .Err(_) => continue
+        }
+        let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+            .Ok(c) => move c
+            .Err(_) => continue
+        }
+        let m = cert.mesh
+        let npos = m.positions.len()
+        let buf = std.bytes.Bytes.with_capacity(m.triangles.len() * 50u64)
+        for t in m.triangles {
+            let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+            if i0 >= npos || i1 >= npos || i2 >= npos { continue }
+            let p0 = m.positions[i0]; let p1 = m.positions[i1]; let p2 = m.positions[i2]
+            let n_raw = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+            let nl = n_raw.norm()
+            let nx: f64 = if nl > 1e-12 { n_raw.x / nl } else { 0.0 }
+            let ny: f64 = if nl > 1e-12 { n_raw.y / nl } else { 0.0 }
+            let nz: f64 = if nl > 1e-12 { n_raw.z / nl } else { 1.0 }
+            push_u32_le(mut buf, f64_to_f32_bits(nx))
+            push_u32_le(mut buf, f64_to_f32_bits(ny))
+            push_u32_le(mut buf, f64_to_f32_bits(nz))
+            push_u32_le(mut buf, f64_to_f32_bits(p0.x))
+            push_u32_le(mut buf, f64_to_f32_bits(p0.y))
+            push_u32_le(mut buf, f64_to_f32_bits(p0.z))
+            push_u32_le(mut buf, f64_to_f32_bits(p1.x))
+            push_u32_le(mut buf, f64_to_f32_bits(p1.y))
+            push_u32_le(mut buf, f64_to_f32_bits(p1.z))
+            push_u32_le(mut buf, f64_to_f32_bits(p2.x))
+            push_u32_le(mut buf, f64_to_f32_bits(p2.y))
+            push_u32_le(mut buf, f64_to_f32_bits(p2.z))
+            push_u16_le(mut buf, 0u16)
+            total_tris += 1u64
+        }
+        tri_chunks.push(buf)
+    }
+
+    if total_tris == 0u64 {
+        return .Err("tessellation produced 0 STL triangles")
+    }
+    let out = std.bytes.Bytes.with_capacity(84u64 + total_tris * 50u64)
+    let hdr = "D2O pure-Blood binary STL"
+    out.push_str(hdr)
+    for _ in hdr.len()..80u64 { out.push_byte(0u8) }
+    push_u32_le(mut out, total_tris.to_u32())
+    for c in tri_chunks {
+        out.push_bytes(c.view_of())
+    }
+    .Ok((out.view_of().to_vec(), total_tris))
+}

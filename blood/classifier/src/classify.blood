@@ -323,6 +323,9 @@ pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifie
         && (revolved_area / total_area) >= 0.12
 
     let turning_area = ecc_area
+    let helical_area = 0.0
+    let helical_face_count: u32 = 0u32
+    let non_turning_planar_or_cyl_area = 0.0
     let has_non_turning = false
 
     for f in faces {
@@ -335,39 +338,99 @@ pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifie
         }
         if f.kind == .Plane && f.outward_normal.dot(primary_dir).abs() >= 1.0 - PERP_DOT_TOL {
             // Perpendicular end-face / shoulder on a solid with coaxial OD geometry.
-            if has_primary_od {
+            if has_primary_od || !dom.member_face_ids.is_empty() {
                 turning_area += f.area_mm2
             }
             continue
         }
+        // Check for coaxial helical/swept thread or worm-gear freeform/revolution faces wrapping around primary_axis.
+        if (f.kind == .Freeform || f.kind == .Revolution || f.kind == .Extrusion) && max_r > 1e-3 {
+            let (u_c, v_c) = radial_frame(primary_dir)
+            let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, primary_origin, u_c)
+            let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, primary_origin, v_c)
+            let r_bb = std.f64.hypot(std.f64.max(u0.abs(), u1.abs()), std.f64.max(v0.abs(), v1.abs()))
+            if r_bb <= max_r * 1.45 + 0.5 {
+                helical_area += f.area_mm2
+                helical_face_count += 1u32
+                continue
+            }
+        }
         // Any remaining face is non-turning (flat, cross-hole, keyway, D-bore wall, pocket, etc.).
+        non_turning_planar_or_cyl_area += f.area_mm2
+        has_non_turning = true
+    }
+
+    // Detect modeled helical threads (leadscrews, threaded rods, threaded hydraulic glands) vs worm gears:
+    // Radial envelope is symmetric around `primary_dir`, coaxial end caps / OD exist, and helical freeform faces wrap axis.
+    let (u_all, v_all) = radial_frame(primary_dir)
+    let (au0, au1) = d2cnc_mfg_model.tier0.project_bbox_rel(m.tier0.bbox, primary_origin, u_all)
+    let (av0, av1) = d2cnc_mfg_model.tier0.project_bbox_rel(m.tier0.bbox, primary_origin, v_all)
+    let radial_sym = ((au1 - au0) - (av1 - av0)).abs() <= std.f64.max(max_r * 0.08, 0.5)
+    let has_modeled_threads = radial_sym
+        && helical_face_count >= 1u32
+        && (helical_area / total_area) >= 0.05
+        && (!dom.od_face_ids.is_empty() || !dom.id_face_ids.is_empty() || turning_area / total_area >= 0.12)
+    let has_gear_teeth = has_modeled_threads && (helical_face_count >= 16u32 || (non_turning_planar_or_cyl_area / total_area) >= 0.05)
+
+    if has_modeled_threads {
+        turning_area += helical_area
+        if has_gear_teeth {
+            has_non_turning = true
+        } else if (non_turning_planar_or_cyl_area / total_area) < 0.025 {
+            // Tiny thread-runout/chamfer slivers (< 2.5% area) do not turn a single-point threaded shaft into turn-mill.
+            has_non_turning = false
+        }
+    } else if helical_face_count > 0u32 {
         has_non_turning = true
     }
 
     // Also flag non-coaxial drilled holes explicitly.
+    let has_non_coax_hole = false
     for h in m.holes {
         let parallel = h.axis_dir.dot(primary_dir).abs() >= PARALLEL_DOT
         let dist = d2cnc_mfg_model.tier0.point_to_line_distance(h.axis_origin, primary_origin, primary_dir)
         if !parallel || dist > AXIS_COLLINEAR_TOL_MM {
             has_non_turning = true
+            has_non_coax_hole = true
         }
     }
+    // Tiny sliver/chamfer/fillet faces (< 4% area) on a >= 95% coaxial shaft with zero off-axis holes/pockets
+    // stay pure `CncTurning` (e.g. `PT-3911`).
+    if has_non_turning && !has_gear_teeth && !has_non_coax_hole && ecc_setups.is_empty()
+        && m.pockets.is_empty()
+        && (turning_area / total_area) >= 0.95
+        && (non_turning_planar_or_cyl_area / total_area) < 0.04
+    {
+        has_non_turning = false
+    }
 
-    let effective_coax_frac = if has_primary_od {
+    let eff_primary_od = has_primary_od || has_modeled_threads
+    let effective_coax_frac = if eff_primary_od {
         std.f64.clamp(turning_area / total_area, 0.0, 1.0)
     } else {
         dom.coaxial_area_fraction
     }
     let reported_coax_frac = std.f64.max(dom.coaxial_area_fraction, effective_coax_frac)
 
-    // Flat sheet disc guard: thin wide disc should not be forced onto a lathe.
+    // Flat sheet disc guard: thin wide disc should not be forced onto a lathe when it is a flat cut plate.
     let aspect_ratio = if stock_diameter_min_mm > 1e-6 {
         part_length_mm / stock_diameter_min_mm
     } else {
         0.0
     }
-    let is_flat_disc = aspect_ratio < FLAT_DISC_ASPECT_LIMIT && m.sheet.is_sheet_candidate
-    let is_dominant = !is_flat_disc && has_primary_od && effective_coax_frac >= TURN_MILL_COAX_MIN
+    let is_flat_disc = aspect_ratio < FLAT_DISC_ASPECT_LIMIT && m.sheet.is_flat_cut_plate
+    // Axis-centering & radial symmetry guard (rejects off-center corner arcs like PT-14669
+    // where stock_dia >> part span, and asymmetric plates/uprights like PT-2612 77x170mm).
+    let span_u = (au1 - au0).abs()
+    let span_v = (av1 - av0).abs()
+    let max_lat = std.f64.max(span_u, span_v)
+    let min_lat = std.f64.min(span_u, span_v)
+    let axis_centered = max_lat > 1e-3 && stock_diameter_min_mm <= max_lat * 1.85 + 1.0
+    let env_symmetric = !ecc_setups.is_empty() || (min_lat > 1e-3 && max_lat <= min_lat * 1.45)
+    // Hex-head bolts / seal plugs (e.g. 2283_seal_plug, coax ~ 0.48) with coaxial turned body + wrench flats
+    // qualify as turning-dominant turn-mill when coax >= 0.45 and stock cylinder exists.
+    let min_turn_coax = if !dom.od_face_ids.is_empty() && aspect_ratio >= 0.6 { 0.45 } else { TURN_MILL_COAX_MIN }
+    let is_dominant = !is_flat_disc && eff_primary_od && axis_centered && env_symmetric && effective_coax_frac >= min_turn_coax
 
     d2cnc_classifier.types.TurningSummary {
         is_turning_dominant: is_dominant,
@@ -377,6 +440,9 @@ pub fn analyze_turning(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classifie
         primary_axis: primary_dir,
         eccentric_setups: ecc_setups,
         has_non_turning_features: has_non_turning,
+        primary_origin,
+        has_modeled_threads,
+        has_gear_teeth,
     }
 }
 
@@ -824,7 +890,7 @@ pub fn analyze_features_and_edm(
     let snap = m.tier0.brep.snap
     let adj = m.tier0.adj
 
-    // 1. Holes
+    // 1. Holes (with local tool/holder-clearance obstruction detection)
     for h in m.holes {
         let kind: d2cnc_classifier.types.FeatureKind = match h.kind {
             .Through => .ThroughHole
@@ -832,12 +898,57 @@ pub fn analyze_features_and_edm(
             .Counterbore => .Counterbore
             .Countersink => .Countersink
         }
+        let h_mid = d2cnc_brep_core.geom.Pt3.lerp(h.entry_point, h.exit_point, 0.5)
+        // Local tool/holder-clearance obstruction detection (Rust `d2cnc-classifier` parity):
+        // Project every non-hole face bbox into the hole's radial frame `(u_h, v_h)` and axial axis `h.axis_dir`.
+        // Flag obstruction if a face enters the drill-holder clearance cylinder (`r_hole + 6 mm`)
+        // AND extends strictly beyond the hole mouth (tall enclosing walls/ribs/hubs > max(2.5*depth, 10 mm),
+        // e.g. `PT-015254` 4 × Ø3.8mm holes inside the 37mm deep ribbed rotor housing).
+        let h_ax_en = h.entry_point.sub_pt(h.axis_origin).dot(h.axis_dir)
+        let h_ax_ex = h.exit_point.sub_pt(h.axis_origin).dot(h.axis_dir)
+        let h_lo = std.f64.min(h_ax_en, h_ax_ex)
+        let h_hi = std.f64.max(h_ax_en, h_ax_ex)
+        let (u_h, v_h) = radial_frame(h.axis_dir)
+        let clear_r = h.diameter_mm * 0.5 + 6.0
+        let tall_thresh = std.f64.max(h.depth_mm * 2.5, 10.0)
+        let entry_blocked = false
+        let exit_blocked = false
+        let tall_side_obstructed = false
+        for f in faces {
+            if vec_contains_face(h.face_ids.view_of(), f.face_id) { continue }
+            let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, h.axis_origin, h.axis_dir)
+            let (fu0, fu1) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, h.axis_origin, u_h)
+            let (fv0, fv1) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, h.axis_origin, v_h)
+            let du = if fu0 > 0.0 { fu0 } else if fu1 < 0.0 { -fu1 } else { 0.0 }
+            let dv = if fv0 > 0.0 { fv0 } else if fv1 < 0.0 { -fv1 } else { 0.0 }
+            let rad_d = std.f64.hypot(du, dv)
+            if rad_d < clear_r {
+                if flo > h_hi + 0.5 { exit_blocked = true }
+                if fhi < h_lo - 0.5 { entry_blocked = true }
+                if (fhi - h_hi) > tall_thresh || (h_lo - flo) > tall_thresh {
+                    tall_side_obstructed = true
+                }
+            }
+        }
+        let is_obstructed = match h.kind {
+            .Through => (entry_blocked && exit_blocked) || tall_side_obstructed
+            _ => entry_blocked || tall_side_obstructed
+        }
+        let obs_reason = if is_obstructed { "local_holder_clearance_obstructed" } else { "" }
         entries.push(d2cnc_classifier.types.FeatureRegisterEntry {
             kind,
             label: kind.code(),
             face_ids: clone_face_ids(h.face_ids.view_of()),
             depth_mm: h.depth_mm,
             diameter_or_width_mm: h.diameter_mm,
+            axis_origin: h.axis_origin,
+            axis_dir: h.axis_dir,
+            centroid_mm: h_mid,
+            obstructed: is_obstructed,
+            obstruction_reason: obs_reason,
+            countersink_dia_mm: h.countersink_dia_mm,
+            counterbore_dia_mm: h.counterbore_dia_mm,
+            counterbore_depth_mm: h.counterbore_depth_mm,
         })
     }
 
@@ -1013,13 +1124,53 @@ priv fn needs_five_axis(m: d2cnc_mfg_model.model.MfgPartModel) -> bool {
     for p in m.pockets {
         push_unique_axis(mut setup_axes, p.normal)
     }
-    // Check if any setup direction is significantly oblique to the world orthogonal frame
-    // (pure 3+2 / 5-axis indexing rather than standard 3-axis / flipped orthogonal faces).
+    // Check if any hole or pocket setup direction is significantly oblique to the world orthogonal frame.
     for ax in setup_axes {
         let max_c = std.f64.max(ax.x.abs(), std.f64.max(ax.y.abs(), ax.z.abs()))
         if max_c < 0.995 {
             return true
         }
+    }
+    // Check oblique planar walls (dovetail undercuts / compound-angle 3+2 faces) & freeform area,
+    // matching Rust `d2cnc-classifier/src/five_axis.rs`.
+    let faces = m.tier0.faces.view_of()
+    let total_area = if m.tier0.mass.area_mm2 > 1e-6 { m.tier0.mass.area_mm2 } else { 1.0 }
+    let oblique_dirs: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let freeform_area = 0.0
+    for f in faces {
+        if f.kind == .Freeform {
+            freeform_area += f.area_mm2
+            continue
+        }
+        if f.kind != .Plane { continue }
+        let n = f.outward_normal
+        let max_c = std.f64.max(n.x.abs(), std.f64.max(n.y.abs(), n.z.abs()))
+        if max_c >= 0.995 { continue }
+        // Skip small edge chamfers (< 2% of total surface area or <= 25 mm^2)
+        if f.area_mm2 < 25.0 || f.area_mm2 < total_area * 0.015 { continue }
+        // Detect acute dovetail undercut: oblique planar wall meeting an adjacent cardinal floor
+        // with a concave edge and overhanging normal (`dot(n_wall, n_floor) < -0.05`).
+        for nfid in f.incident_face_ids {
+            let ni = nfid.idx.to_u64()
+            if ni >= faces.len() { continue }
+            let nf = faces[ni]
+            if nf.kind != .Plane { continue }
+            let nmax = std.f64.max(nf.outward_normal.x.abs(), std.f64.max(nf.outward_normal.y.abs(), nf.outward_normal.z.abs()))
+            if nmax >= 0.995 && n.dot(nf.outward_normal) < -0.05 && f.concave_edge_count > 0u32 {
+                return true
+            }
+        }
+        // 2.5D vertical walls (e.g. hex-head wrench flats around Z where n.z == 0) are machinable
+        // in 3-axis milling / C-axis turn-mill, NOT 5-axis compound-angle faces.
+        let min_c = std.f64.min(n.x.abs(), std.f64.min(n.y.abs(), n.z.abs()))
+        if min_c < 0.02 { continue }
+        push_unique_axis(mut oblique_dirs, n)
+    }
+    if oblique_dirs.len() >= 2u64 {
+        return true
+    }
+    if (freeform_area / total_area) >= 0.25 && oblique_dirs.len() >= 1u64 {
+        return true
     }
     false
 }
@@ -1049,19 +1200,84 @@ pub fn classify_mfg_model(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classi
     let confidence: f64 = 0.85
     let route: Vec<str> = []
     let reasons: Vec<str> = []
+    let sec_std: str = ""
+    let sec_size: str = ""
+    let is_plate_rolling: bool = false
 
-    // 1. Sheet Metal / Laser Cutting
-    let is_qualified_sheet = m.sheet.is_sheet_candidate
-        && m.sheet.uniform_thickness_area_fraction >= SHEET_MIN_AREA_FRACTION
+    // 0. Structural Stock Sections (CHS, Bent Tube, SHS/RHS, Open Rolled Angle/Channel)
+    let section_ev = d2cnc_classifier.section.detect_section_profile(m)
+    let rolled_ev: Option<d2cnc_classifier.section.RolledShellEvidence> = if section_ev.is_none() {
+        d2cnc_classifier.section.detect_plate_rolling(m)
+    } else {
+        .None
+    }
+
+    // Reject closed hems (`inner_radius < 0.15 * thickness`) from press-brake sheet metal
+    // so they fall through to milling/review matching Rust `0.8.35` (e.g. PT-15226 `closed_hem`).
+    let has_closed_hem = for b in m.sheet.bends {
+        if !b.is_sharp_bend && b.thickness_mm > 0.0 && b.inner_radius_mm < b.thickness_mm * 0.15 {
+            break true
+        }
+    } else { false }
+
+    // Detect blind machined cavities / counterbores / blind holes that disqualify flat laser/bent sheet metal.
+    let has_blind_pocket = for p in m.pockets {
+        if !p.is_through_cutout && !p.is_open && p.depth_mm > 0.5 { break true }
+    } else { false }
+    let has_blind_or_cbore_hole = for h in m.holes {
+        if h.kind == .Blind || h.kind == .Counterbore { break true }
+    } else { false }
+
+    // Volume-to-area shell invariant: for any true constant-thickness sheet of thickness `t`,
+    // `2 * volume / surface_area <= t` (bounded at `<= 1.18 * t`). Rejects solid machined blocks/housings!
+    let eff_shell_t = if m.tier0.mass.area_mm2 > 1e-6 && m.tier0.mass.volume_mm3 > 0.0 {
+        (2.0 * m.tier0.mass.volume_mm3) / m.tier0.mass.area_mm2
+    } else {
+        0.0
+    }
+
+    // 1. Sheet Metal / Laser Cutting (including complete-boundary flat cut-only plates up to 30.5 mm)
+    let max_t_allowed = if m.sheet.is_flat_cut_plate { 30.5 } else if raw_bend_count > 0u32 { 8.0 } else { SHEET_MAX_THICKNESS_MM }
+    let thick_turned_ring = m.sheet.is_flat_cut_plate
+        && turning.is_turning_dominant
+        && m.tier0.faces.len() > 6
+        && match raw_sheet_t { .Some(t) => t > 12.0, .None => false }
+    let shell_vol_ok = match raw_sheet_t {
+        .Some(t) => eff_shell_t <= 0.0 || eff_shell_t <= t * 1.18 + 0.15
+        .None => false
+    }
+    // Flat (`bend_count == 0`) sheet metal MUST pass complete-boundary `is_flat_cut_plate`
+    // (zero blind pockets/steps/counterbores!). Bent sheet metal requires `<= 40` bends (rejecting
+    // 167-facet carved bowls `PT-2978`/`3601`/`2714` and 322-facet carved Yantra reliefs `PT-2257`)
+    // and >= 52% paired skin coverage.
+    let sheet_purity_ok = if raw_bend_count == 0u32 {
+        m.sheet.is_flat_cut_plate && !has_blind_pocket && !has_blind_or_cbore_hole
+    } else {
+        raw_bend_count <= 40u32 && m.sheet.uniform_thickness_area_fraction >= 0.52
+    }
+    let is_qualified_sheet = section_ev.is_none()
+        && rolled_ev.is_none()
+        && !has_closed_hem
+        && !thick_turned_ring
+        && m.sheet.is_sheet_candidate
+        && shell_vol_ok
+        && sheet_purity_ok
         && match raw_sheet_t {
-            .Some(t) => t > 0.0 && t <= SHEET_MAX_THICKNESS_MM
+            .Some(t) => t > 0.0 && t <= max_t_allowed
             .None => false
         }
-        && (!turning.is_turning_dominant || (turning.stock_diameter_min_mm > 1e-6
+        && (m.sheet.is_flat_cut_plate || !turning.is_turning_dominant || (turning.stock_diameter_min_mm > 1e-6
             && turning.part_length_mm / turning.stock_diameter_min_mm < 0.25))
 
-    let sheet_t: Option<f64> = if is_qualified_sheet { raw_sheet_t } else { .None }
+    let sheet_t: Option<f64> = if rolled_ev is .Some(rs) {
+        .Some(rs.thickness_mm)
+    } else if is_qualified_sheet {
+        raw_sheet_t
+    } else {
+        .None
+    }
     let bend_count: u32 = if is_qualified_sheet { raw_bend_count } else { 0u32 }
+
     if is_qualified_sheet {
         for b in m.sheet.bends {
             features.push(d2cnc_classifier.types.FeatureRegisterEntry {
@@ -1070,11 +1286,63 @@ pub fn classify_mfg_model(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classi
                 face_ids: [b.inner_face, b.outer_face],
                 depth_mm: b.thickness_mm,
                 diameter_or_width_mm: b.inner_radius_mm * 2.0,
+                axis_origin: b.axis_origin,
+                axis_dir: b.axis_dir,
             })
         }
     }
 
+    // Estimate unfolded flat blank length & width for sheet metal parts
+    let flat_l = 0.0
+    let flat_w = 0.0
     if is_qualified_sheet {
+        let s_max = std.f64.max(ext.x, std.f64.max(ext.y, ext.z))
+        let s_min = std.f64.min(ext.x, std.f64.min(ext.y, ext.z))
+        let s_mid = ext.x + ext.y + ext.z - s_max - s_min
+        if bend_count == 0u32 {
+            flat_l = s_max
+            flat_w = s_mid
+        } else {
+            let t_val = sheet_t ?? 1.0
+            let panel_skin_area = 0.0
+            for pp in m.sheet.panel_pairs {
+                let fa_i = pp.face_a.idx.to_u64()
+                let fb_i = pp.face_b.idx.to_u64()
+                if fa_i < m.tier0.faces.len() && fb_i < m.tier0.faces.len() {
+                    panel_skin_area += 0.5 * (m.tier0.faces[fa_i].area_mm2 + m.tier0.faces[fb_i].area_mm2)
+                }
+            }
+            let bend_allowance_area = 0.0
+            let max_bend_len = 0.0
+            for b in m.sheet.bends {
+                let ba = std.f64.PI * (b.inner_radius_mm + 0.4 * t_val) * (b.bend_angle_deg / 180.0)
+                let bl = if b.bend_length_mm > 0.1 { b.bend_length_mm } else { s_max }
+                bend_allowance_area += ba * bl
+                if bl > max_bend_len { max_bend_len = bl }
+            }
+            let total_dev_area = panel_skin_area + bend_allowance_area
+            let ref_w = if max_bend_len > 1.0 { max_bend_len } else { s_max }
+            let est_l = if ref_w > 1e-3 && total_dev_area > 1.0 { total_dev_area / ref_w } else { s_max + s_mid }
+            flat_l = std.f64.max(est_l, ref_w)
+            flat_w = std.f64.min(est_l, ref_w)
+        }
+    }
+
+    if section_ev is .Some(sec) {
+        family = .Section
+        confidence = 0.96
+        sec_std = sec.kind.clone()
+        sec_size = sec.size_desc.clone()
+        route.push("section")
+        reasons.push("constant-section structural profile (${sec.kind})")
+    } else if rolled_ev is .Some(rs) {
+        family = .SheetMetal
+        confidence = 0.92
+        is_plate_rolling = true
+        route.push("laser_cutting")
+        route.push("plate_rolling")
+        reasons.push("thin-walled rolled sheet shell (${rs.kind})")
+    } else if is_qualified_sheet {
         if bend_count >= 1u32 {
             family = .SheetMetal
             confidence = 0.92
@@ -1162,6 +1430,11 @@ pub fn classify_mfg_model(m: d2cnc_mfg_model.model.MfgPartModel) -> d2cnc_classi
         volume_mm3: m.tier0.mass.volume_mm3,
         surface_area_mm2: m.tier0.mass.area_mm2,
         face_count: m.tier0.faces.len().to_u32(),
+        flat_blank_length_mm: flat_l,
+        flat_blank_width_mm: flat_w,
+        section_standard: sec_std,
+        section_size: sec_size,
+        is_plate_rolling,
     }
 }
 
@@ -1174,6 +1447,21 @@ pub fn classify_step(
     let out: Vec<d2cnc_classifier.types.ClassificationReport> = Vec.with_capacity(models.len())
     for i in 0..models.len() {
         out.push(classify_mfg_model(models[i]))
+    }
+    .Ok(out)
+}
+
+/// Lenient STEP -> `MfgPartModel` -> `ClassificationReport` pipeline for production CAD files
+/// (uses `import_step_bodies_lenient` to handle minor OCCT trim gaps & edge-sense issues).
+pub fn classify_step_lenient(
+    step_src: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<d2cnc_classifier.types.ClassificationReport>, d2cnc_brep_core.error.CadError> {
+    let (bodies, _, _) = d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel)?
+    let out: Vec<d2cnc_classifier.types.ClassificationReport> = Vec.with_capacity(bodies.len())
+    for i in 0..bodies.len() {
+        let model = d2cnc_mfg_model.model.build_mfg_part_model(bodies[i].brep, mut fuel)?
+        out.push(classify_mfg_model(model))
     }
     .Ok(out)
 }

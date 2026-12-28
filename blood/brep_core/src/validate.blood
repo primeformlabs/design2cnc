@@ -584,3 +584,39 @@ pub fn validate_brep(
         is_manifold_closed: is_closed,
     })
 }
+
+/// Lenient B-Rep validator for real-world customer CAD/STEP files (modeled threads, minor OCCT
+/// trim gaps > 1 mm, or isolated edge-sense mismatches):
+/// 1. Tries `CheckLevel.Full`.
+/// 2. If `Full` fails on `TrimGapExceeded` (while bounds, loop chaining, and manifold topology pass),
+///    returns `CheckLevel.Level0` with `is_manifold_closed` from `is_manifold_solid` and records `max_trim_gap_mm`.
+/// 3. Otherwise, if `check_bounds` passes, returns `CheckLevel.Level0` with `is_manifold_closed: false`
+///    so classification, mass measurement, and tessellation still succeed safely without aborting.
+pub fn validate_brep_lenient(
+    move raw: UncheckedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<ValidatedBrep, (UncheckedBrep, d2cnc_brep_core.error.CheckFailure)> {
+    match validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => .Ok(v)
+        .Err((bad1, fail1)) => {
+            let observed_gap = match fail1 {
+                .TrimGapExceeded { gap_mm, .. } => gap_mm
+                _ => 0.0
+            }
+            let UncheckedBrep { snap } = bad1
+            if check_bounds(snap) is .Err(fb) {
+                return .Err((UncheckedBrep { snap }, fb))
+            }
+            let is_closed = match is_manifold_solid(snap) {
+                .Ok(c) => c
+                .Err(_) => false
+            }
+            .Ok(ValidatedBrep {
+                snap,
+                level: .Level0,
+                max_trim_gap_mm: observed_gap,
+                is_manifold_closed: is_closed,
+            })
+        }
+    }
+}

@@ -457,7 +457,13 @@ priv fn build_face_summaries(
             return .Err(.TopologyInvalid(.DanglingIndex { msg: "build_face_summaries surf_id out of bounds" }))
         }
         let surf = snap.surfaces[si]
-        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi_u32, true)?
+        let fbb = match d2cnc_brep_core.measure.compute_face_bbox(snap, fi_u32, true) {
+            .Ok(b) => b
+            .Err(_) => match d2cnc_brep_core.measure.compute_face_bbox(snap, fi_u32, false) {
+                .Ok(b2) => b2
+                .Err(_) => d2cnc_brep_core.geom.BBox3.empty()
+            }
+        }
         let area = match d2cnc_brep_core.measure.compute_face_area(snap, fi_u32) {
             .Ok(a) => a.abs()
             .Err(_) => 0.0
@@ -546,6 +552,33 @@ priv fn build_face_summaries(
         )
 
         let raw_edges = d2cnc_brep_core.adjacency.face_edges(adj, fi_u32)
+        // Analytical 360° fallback for seamless 2-loop full-circle Parasolid/SolidWorks cylinders
+        // (e.g. `ADVANCED_FACE('',(#top_circle,#bot_circle),#cyl,.F.)` with no seam edge, where
+        // UV area integration can yield ~0): any closed coaxial Circle edge proves a full 360° wrap.
+        if kind == .Cylinder && radius_mm > 1e-6 && span_deg < 175.0 {
+            let has_full_circle_edge = for ei in raw_edges {
+                let .Some(erow) = snap.get_edge(ei.to_u64()) else { continue }
+                if !erow.closed { continue }
+                let ci = erow.curve3_id.to_u64()
+                if ci < snap.curves3.len() {
+                    if snap.curves3[ci] is .Circle { frame, radius: cr } {
+                        if frame.z_dir.dot(axis_dir).abs() >= 0.98 && (cr - radius_mm).abs() <= std.f64.max(radius_mm * 0.05, 0.2) {
+                            break true
+                        }
+                    }
+                }
+            } else { false }
+            if has_full_circle_edge {
+                span_deg = 360.0
+                if area <= 1e-6 {
+                    let (ax_lo, ax_hi) = project_bbox_rel(fbb, axis_origin, axis_dir)
+                    let ax_len = ax_hi - ax_lo
+                    if ax_len > 1e-6 {
+                        area = 2.0 * std.f64.PI * radius_mm * ax_len
+                    }
+                }
+            }
+        }
         let eids: Vec<d2cnc_brep_core.topo.EdgeId> = Vec.with_capacity(raw_edges.len())
         let c_conv: u32 = 0u32
         let c_conc: u32 = 0u32

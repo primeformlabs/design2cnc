@@ -137,6 +137,9 @@ Design2CNC Blood CAD & CAM CLI (${d2cnc_brep_core.KERNEL_VERSION})
 Usage:
   d2cnc_cli version
   d2cnc_cli inspect <file.step>
+  d2cnc_cli classify <file.step>
+  d2cnc_cli export-glb <file.step> <out.glb> [--deflection <mm>]
+  d2cnc_cli export-stl <file.step> <out.stl> [--deflection <mm>]
   d2cnc_cli mesh <file.step> [--deflection <mm>]
   d2cnc_cli section <file.step> [--z <mm>]
   d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--cnc-only]
@@ -3064,6 +3067,15 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             }
             run_inspect(src)
         }
+        "classify" => {
+            if args.len() < 2 {
+                return err_out(2u8, "classify requires <file.step>")
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for classify")
+            }
+            d2cnc_cli.d2o_commands.run_classify_pure(src)
+        }
         "mesh" => {
             if args.len() < 2 {
                 return err_out(2u8, "mesh requires <file.step> [--deflection <mm>]")
@@ -3761,10 +3773,77 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
         }
     }
+    if args.len() >= 3 && (args[0] == "export-glb" || args[0] == "export-stl") {
+        let is_glb = args[0] == "export-glb"
+        let defl = 0.0
+        let ai: u64 = 3u64
+        while ai < args.len() {
+            if args[ai] == "--deflection" && ai + 1u64 < args.len() {
+                if parse_f64_flag(args[ai + 1u64]) is .Some(v) {
+                    if v > 0.0 { defl = v }
+                }
+                ai += 2u64
+            } else {
+                ai += 1u64
+            }
+        }
+        let step_res: Result<str, str> = try {
+            let raw = std.sys.Fs.read(args[1])?
+            .Ok(decode_step_bytes(raw.view_of()))
+        } catch {
+            std.sys.IoError { path: p, kind } => .Err("cannot read '${p}': ${kind.message()}"),
+        }
+        let ss = match step_res {
+            .Ok(s) => s
+            .Err(msg) => {
+                let (_, ej) = err_out(1u8, msg)
+                let _: i32 = try { std.sys.Stdio.write_out(ej)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                return 1u8
+            }
+        }
+        if is_glb {
+            match d2cnc_cli.d2o_commands.build_display_mesh_glb_v4_from_step(ss, defl) {
+                .Ok((bytes, summary)) => {
+                    let w_ok = try { std.sys.Fs.write(args[2], bytes)?; true } catch { std.sys.IoError { .. } => false }
+                    if !w_ok {
+                        let (_, ej) = err_out(1u8, "failed to write GLB output '${args[2]}'")
+                        let _: i32 = try { std.sys.Stdio.write_out(ej)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                        return 1u8
+                    }
+                    let _: i32 = try { std.sys.Stdio.write_out("${summary}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return 0u8
+                }
+                .Err(msg) => {
+                    let (_, ej) = err_out(1u8, msg)
+                    let _: i32 = try { std.sys.Stdio.write_out(ej)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return 1u8
+                }
+            }
+        } else {
+            match d2cnc_cli.d2o_commands.build_binary_stl_from_step(ss, defl) {
+                .Ok((bytes, tris)) => {
+                    let nbytes = bytes.len()
+                    let w_ok = try { std.sys.Fs.write(args[2], bytes)?; true } catch { std.sys.IoError { .. } => false }
+                    if !w_ok {
+                        let (_, ej) = err_out(1u8, "failed to write STL output '${args[2]}'")
+                        let _: i32 = try { std.sys.Stdio.write_out(ej)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                        return 1u8
+                    }
+                    let _: i32 = try { std.sys.Stdio.write_out("{\"ok\":true,\"triangles\":$tris,\"bytes\":$nbytes}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return 0u8
+                }
+                .Err(msg) => {
+                    let (_, ej) = err_out(1u8, msg)
+                    let _: i32 = try { std.sys.Stdio.write_out(ej)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    return 1u8
+                }
+            }
+        }
+    }
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
+        if cmd == "inspect" || cmd == "classify" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 let raw = std.sys.Fs.read(path)?
