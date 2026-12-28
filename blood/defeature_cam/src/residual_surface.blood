@@ -1043,6 +1043,18 @@ pub fn build_surface_patch_for_face(
     tool_dia_mm: f64,
     cfg: ResidualSurfaceConfig,
 ) -> Option<ResidualSurfacePatch> {
+    build_surface_patch_inner(face, axis, tri_idx, tool_name, tool_dia_mm, cfg, false)
+}
+
+priv fn build_surface_patch_inner(
+    face: UncutFacePacket,
+    axis: SurfaceAxisSpec,
+    tri_idx: UvwTriIndex,
+    tool_name: str,
+    tool_dia_mm: f64,
+    cfg: ResidualSurfaceConfig,
+    strict_occ: bool,
+) -> Option<ResidualSurfacePatch> {
     if face.pts_cnc.len() < 3u64 { return .None }
     let fpts_uvw: Vec<[f64; 3]> = Vec.with_capacity(face.pts_cnc.len())
     let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
@@ -1116,11 +1128,17 @@ pub fn build_surface_patch_for_face(
             for j in 0..nv {
                 let gv = cur_v_lo + j.to_f64() * dv
                 let w_tgt = idw_target_w(gu, gv, fpts_uvw.view_of())
-                // Check true overhang occlusion against the face's own ceiling `w_hi` so a
-                // steep `45deg` chamfer or curved ramp NEVER falsely self-occludes between corner pts.
+                // Check true overhang occlusion: primary axes check against face ceiling `w_hi`
+                // so steep `45deg` chamfers never falsely self-occlude; oblique `±40deg` fallback
+                // checks strictly against local `w_tgt` so tilted wide faces can never punch
+                // straight through an overhead roof canopy!
                 let (w_safe, occ) = match ray_max_w_indexed(gu, gv, tri_idx) {
                     .Some(w_ray) => {
-                        let is_occ = w_ray > w_hi + cfg.occlusion_tol_mm
+                        let is_occ = if strict_occ {
+                            w_ray > w_tgt + cfg.occlusion_tol_mm + 0.25
+                        } else {
+                            w_ray > w_hi + cfg.occlusion_tol_mm
+                        }
                         // When hitting the face itself (not occluded by a higher overhang), trust
                         // the exact ray-hit elevation directly instead of sparse-corner IDW!
                         let ws = if !is_occ { w_ray + cfg.safe_pad_mm } else { max_f(w_tgt, w_ray) + cfg.safe_pad_mm }
@@ -1469,6 +1487,49 @@ priv fn split_wide_arc_faces(faces: [UncutFacePacket]) -> Vec<UncutFacePacket> {
     out
 }
 
+/// Builds 4 orthonormal `±40deg` oblique `3+2` approach axes tilted away from `n_raw`
+/// (`dot(n, w) ~= 0.766`) so recessed faces occluded straight-on along their primary axis
+/// can still be machined from a clear diagonal line of sight.
+priv fn build_oblique_fallback_axes(
+    n_raw: d2cnc_brep_core.geom.Vec3,
+    tag_idx: u64,
+) -> Vec<SurfaceAxisSpec> {
+    let ln = n_raw.norm()
+    if ln <= 1e-6 { return [] }
+    let n = d2cnc_brep_core.geom.Vec3.new(n_raw.x / ln, n_raw.y / ln, n_raw.z / ln)
+    let ref_v = if n.z.abs() < 0.90 {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let t1_raw = n.cross(ref_v)
+    let l1 = t1_raw.norm()
+    if l1 <= 1e-6 { return [] }
+    let t1 = d2cnc_brep_core.geom.Vec3.new(t1_raw.x / l1, t1_raw.y / l1, t1_raw.z / l1)
+    let t2 = n.cross(t1)
+    let k = 0.8390996311772799 // tan(40deg)
+    let cands: [d2cnc_brep_core.geom.Vec3; 4] = [
+        d2cnc_brep_core.geom.Vec3.new(n.x + k * t1.x, n.y + k * t1.y, n.z + k * t1.z),
+        d2cnc_brep_core.geom.Vec3.new(n.x - k * t1.x, n.y - k * t1.y, n.z - k * t1.z),
+        d2cnc_brep_core.geom.Vec3.new(n.x + k * t2.x, n.y + k * t2.y, n.z + k * t2.z),
+        d2cnc_brep_core.geom.Vec3.new(n.x - k * t2.x, n.y - k * t2.y, n.z - k * t2.z),
+    ]
+    let out: Vec<SurfaceAxisSpec> = Vec.with_capacity(4u64)
+    for ci in 0..4u64 {
+        let w = cands[ci]
+        let lw = w.norm()
+        if lw <= 1e-6 { continue }
+        let wn = d2cnc_brep_core.geom.Vec3.new(w.x / lw, w.y / lw, w.z / lw)
+        if wn.z < -0.05 {
+            let wf = d2cnc_brep_core.geom.Vec3.new(wn.x, -wn.y, -wn.z)
+            out.push(axis_spec_from_normal("OB_${tag_idx}_${ci}", wf, true))
+        } else {
+            out.push(axis_spec_from_normal("OB_${tag_idx}_${ci}", wn, false))
+        }
+    }
+    out
+}
+
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
 /// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
 /// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
@@ -1487,6 +1548,7 @@ pub fn plan_residual_surface_finish(
     let skipped_occluded: Vec<u32> = []
     let skipped_micro: Vec<u32> = []
     let skipped_non_curved: Vec<u32> = []
+    let occ_fallback_fis: Vec<u64> = []
     let covered = 0u32
 
     // Precompute flipped Op 2 triangle list only when needed.
@@ -1767,16 +1829,82 @@ pub fn plan_residual_surface_finish(
                                 patches.push(mp_mut)
                             }
                             .None => {
-                                skipped_occluded.push(mf_raw.face_id)
+                                if occ_fallback_fis.len() < 12u64 {
+                                    occ_fallback_fis.push(m_fi)
+                                } else {
+                                    skipped_occluded.push(mf_raw.face_id)
+                                }
                             }
                         }
                     }
                 } else {
-                    for fid_sk in grp_fids[gi] {
-                        skipped_occluded.push(fid_sk)
+                    if grp_members[gi].len() == 1u64 && occ_fallback_fis.len() < 12u64 {
+                        occ_fallback_fis.push(grp_members[gi][0u64])
+                    } else {
+                        for fid_sk in grp_fids[gi] {
+                            skipped_occluded.push(fid_sk)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    // Oblique `±40deg` `3+2` visibility fallback: rescue recessed faces occluded straight-on from
+    // their primary axis (bounded to 12 faces × 4 diagonal approaches for crisp runtime).
+    if cfg.enable_tilted_axes && !occ_fallback_fis.is_empty() && patches.len() < cfg.max_patches.to_u64() {
+        let tris_op2_ready = need_op2
+        for obi in 0..occ_fallback_fis.len() {
+            let ofi = occ_fallback_fis[obi]
+            let of_raw = faces[ofi]
+            if patches.len() >= cfg.max_patches.to_u64() {
+                skipped_occluded.push(of_raw.face_id)
+                continue
+            }
+            let of_mn = mean_unit_normal(of_raw.norms_cnc.view_of())
+            let ob_axes = build_oblique_fallback_axes(of_mn, obi + 1u64)
+            let rescued = false
+            for ob_ax in ob_axes {
+                if ob_ax.is_op2 && !tris_op2_ready {
+                    for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+                    tris_op2_ready = true
+                }
+                let f_try = if ob_ax.is_op2 { flip_face_op2(of_raw, op2_z_offset_mm) } else { of_raw.clone() }
+                let u0 = std.f64.INFINITY; let u1 = std.f64.NEG_INFINITY
+                let v0 = std.f64.INFINITY; let v1 = std.f64.NEG_INFINITY
+                for p in f_try.pts_cnc {
+                    let q = project_pt_uvw(p, ob_ax.u, ob_ax.v, ob_ax.w)
+                    if q[0] < u0 { u0 = q[0] }; if q[0] > u1 { u1 = q[0] }
+                    if q[1] < v0 { v0 = q[1] }; if q[1] > v1 { v1 = q[1] }
+                }
+                let min_sp = min_f(u1 - u0, v1 - v0)
+                if min_sp < 0.50 { continue }
+                let ob_idx = if ob_ax.is_op2 {
+                    build_uvw_tri_index(tris_op2.view_of(), ob_ax.u, ob_ax.v, ob_ax.w, 4.0)
+                } else {
+                    build_uvw_tri_index(tris_cnc, ob_ax.u, ob_ax.v, ob_ax.w, 4.0)
+                }
+                let odia = select_ball_tool_dia_for_span(
+                    f_try.min_concave_r_mm, min_sp, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
+                )
+                if build_surface_patch_inner(f_try, ob_ax, ob_idx, "", odia, cfg, true) is .Some(opatch) {
+                    let oname = intern_ball_tool(mut tools, odia, opatch.reach_needed_mm)
+                    let op_mut = opatch
+                    op_mut.tool_name = oname
+                    op_mut.face_ids = [of_raw.face_id]
+                    covered += 1u32
+                    patches.push(op_mut)
+                    rescued = true
+                    break
+                }
+            }
+            if !rescued {
+                skipped_occluded.push(of_raw.face_id)
+            }
+        }
+    } else {
+        for ofi in occ_fallback_fis {
+            skipped_occluded.push(faces[ofi].face_id)
         }
     }
 
@@ -2180,10 +2308,11 @@ test "residual_surface trims partially occluded patch and avoids leaking unused 
             assert pt[2] >= -2.0 + cfg.safe_pad_mm - 1e-4
         }
     }
-    // 2. Fully occluded face: must emit 0 patches AND 0 leaked ball tools!
+    // 2. Fully occluded face (wide canopy blocks straight-on AND ±40deg oblique rays):
+    // must emit 0 patches AND 0 leaked ball tools!
     let tris_full_occ: Vec<TriCnc> = [
-        TriCnc { ax: -1.0, ay: -1.0, az: 2.0, bx: 11.0, by: -1.0, bz: 2.0, cx: 11.0, cy: 5.0, cz: 2.0, face_id: 90u32 },
-        TriCnc { ax: -1.0, ay: -1.0, az: 2.0, bx: 11.0, by: 5.0, bz: 2.0, cx: -1.0, cy: 5.0, cz: 2.0, face_id: 90u32 },
+        TriCnc { ax: -20.0, ay: -20.0, az: 2.0, bx: 30.0, by: -20.0, bz: 2.0, cx: 30.0, cy: 24.0, cz: 2.0, face_id: 90u32 },
+        TriCnc { ax: -20.0, ay: -20.0, az: 2.0, bx: 30.0, by: 24.0, bz: 2.0, cx: -20.0, cy: 24.0, cz: 2.0, face_id: 90u32 },
     ]
     let plan_rej = plan_residual_surface_finish([face], tris_full_occ.view_of(), 0.0, cfg)
     assert plan_rej.patches.is_empty()
@@ -2295,4 +2424,28 @@ test "residual_surface splits 360deg horizontal cylindrical boss into multiple c
     }
     let split = split_wide_arc_faces([boss])
     assert split.len() >= 4u64
+}
+
+test "residual_surface rescues straight-on occluded face via oblique 3+2 fallback" {
+    // Target flat-ish patch at z=0 with normal +Z, completely blocked straight-on by a roof at z=5.
+    let target = UncutFacePacket {
+        face_id: 77u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: -2.0, ay: -2.0, az: 0.0, bx: 2.0, by: -2.0, bz: 0.0, cx: 2.0, cy: 2.0, cz: 0.0, face_id: 77u32 },
+        TriCnc { ax: -2.0, ay: -2.0, az: 0.0, bx: 2.0, by: 2.0, bz: 0.0, cx: -2.0, cy: 2.0, cz: 0.0, face_id: 77u32 },
+        // Small overhang roof at z=5 directly above [-2.5..2.5] x [-2.5..2.5] (100% blocks +Z, clear from ±40deg!)
+        TriCnc { ax: -2.5, ay: -2.5, az: 5.0, bx: 2.5, by: -2.5, bz: 5.0, cx: 2.5, cy: 2.5, cz: 5.0, face_id: 99u32 },
+        TriCnc { ax: -2.5, ay: -2.5, az: 5.0, bx: 2.5, by: 2.5, bz: 5.0, cx: -2.5, cy: 2.5, cz: 5.0, face_id: 99u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { enable_tilted_axes: true }
+    let plan = plan_residual_surface_finish([target], tris.view_of(), 0.0, cfg)
+    assert plan.total_covered_faces == 1u32
+    assert plan.patches.len() == 1u64
+    assert plan.patches[0u64].tilt_a_deg > 20.0
 }
