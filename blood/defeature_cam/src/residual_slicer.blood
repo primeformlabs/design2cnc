@@ -1870,6 +1870,106 @@ pub fn union_regions_arrangement(
     rs_union_dc(regs, bbs.view_of(), 0u64, false)
 }
 
+/// Checks whether any two outer CCW regions in `regs` strictly overlap (vertex or edge-midpoint
+/// of one lying strictly inside the other). Used to guard `pocket { islands: [...] }` against
+/// even-odd parity inversion on overlapping islands.
+priv fn rs_regions_have_overlap(
+    regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+) -> bool {
+    let n = regs.len()
+    if n < 2u64 { return false }
+    let bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n { bbs.push(rs_pt2_bbox(regs[i].outer.view_of())) }
+    for i in 0..n {
+        let li = regs[i].outer.view_of()
+        if li.len() < 3u64 { continue }
+        for j in (i + 1u64)..n {
+            if !rs_bbox_overlaps(bbs[i], bbs[j], -1e-2) { continue }
+            let lj = regs[j].outer.view_of()
+            if lj.len() < 3u64 { continue }
+            let lj_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(lj)]
+            for k in 0..li.len() {
+                let p = li[k]
+                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, lj_w.clone(), 0.0) is .Inside {
+                    return true
+                }
+                let q = li[(k + 1u64) % li.len()]
+                let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
+                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, lj_w.clone(), 0.0) is .Inside {
+                    return true
+                }
+            }
+            let li_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(li)]
+            for k in 0..lj.len() {
+                let p = lj[k]
+                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, li_w.clone(), 0.0) is .Inside {
+                    return true
+                }
+                let q = lj[(k + 1u64) % lj.len()]
+                let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
+                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, li_w.clone(), 0.0) is .Inside {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Merges overlapping CCW outer islands into strictly disjoint simple CCW islands (`0`-overlap
+/// theorem, `0`-gouge): first tries exact `union_regions_arrangement`; if any pairwise overlap
+/// still survives (degenerate co-edge), falls back to conservative raster cover on ONLY the
+/// overlapping cluster so non-overlapping islands stay razor-sharp.
+pub fn rs_enforce_disjoint_islands(
+    regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    min_area_mm2: f64,
+) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
+    if regs.len() < 2u64 { return rs_clone_regions(regs) }
+    if !rs_regions_have_overlap(regs) { return rs_clone_regions(regs) }
+    let exact = union_regions_arrangement(regs)
+    let clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    for r in exact {
+        if r.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= min_area_mm2 {
+            clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                outer: rs_strip_concave_spikes_ccw(rs_ensure_winding(r.outer.view_of(), true).view_of()),
+                holes: [],
+            })
+        }
+    }
+    if clean.len() < 2u64 || !rs_regions_have_overlap(clean.view_of()) {
+        return clean
+    }
+    // Exact arrangement left overlapping islands -> conservative raster cover on `clean` (keeps
+    // every original island strictly enclosed with zero pairwise overlap and zero even-odd flip!).
+    let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
+    for i in 0..clean.len() {
+        let bb = rs_pt2_bbox(clean[i].outer.view_of())
+        if bb.0 < x0 { x0 = bb.0 }
+        if bb.1 > x1 { x1 = bb.1 }
+        if bb.2 < y0 { y0 = bb.2 }
+        if bb.3 > y1 { y1 = bb.3 }
+    }
+    let span = std.f64.max(x1 - x0, y1 - y0)
+    let cells: i64 = if span <= 80.0 {
+        rs_clamp((span / 0.045).ceil(), 320.0, 1280.0).to_i64()
+    } else {
+        rs_clamp((span / 0.25).ceil(), 320.0, 960.0).to_i64()
+    }
+    let min_c: f64 = if span <= 80.0 { 0.04 } else { 0.12 }
+    let cov = rs_conservative_cell_cover_min(clean.view_of(), cells, min_c)
+    let out: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    for r in cov {
+        if r.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= min_area_mm2 {
+            out.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                outer: rs_strip_concave_spikes_ccw(rs_ensure_winding(r.outer.view_of(), true).view_of()),
+                holes: [],
+            })
+        }
+    }
+    out
+}
+
 /// Exact 2D polygon Boolean union preserving interior CW hole loops (mandatory for `hole_shadows`
 /// rings so a `360°` triangle ring around a bore never plugs the bore shut!).
 pub fn union_regions_with_holes(
@@ -2244,6 +2344,7 @@ pub fn compute_upper_envelope_shadow_band(
     // if ANY vertex or sampled edge point of a previous slab island lies outside `k_clean`
     // (beyond 0.05mm), preserve that previous island so upper rims & long edges can never
     // disappear (`#994` §4 NY s4->s5, `gmn50_impeller` PX s6->s7!).
+    let appended_prev = false
     for i in 0..prev_k_outer.len() {
         let plp = prev_k_outer[i].outer.view_of()
         if plp.len() < 3 { continue }
@@ -2256,7 +2357,14 @@ pub fn compute_upper_envelope_shadow_band(
                 outer: ccw,
                 holes: [],
             })
+            appended_prev = true
         }
+    }
+    // Enforce strict pairwise disjointness on emitted `k_clean` outer islands (`0`-overlap
+    // invariant): overlapping islands passed to `pocket { islands: [i1, i2] }` invert the
+    // overlap zone under even-odd parity and gouge interior solid walls (`63` parts in corpus!).
+    if k_clean.len() >= 2u64 && (appended_prev || dropped_sliver_area > 0.25 || rs_regions_have_overlap(k_clean.view_of())) {
+        k_clean = rs_enforce_disjoint_islands(k_clean.view_of(), cfg.min_island_area_mm2)
     }
 
     // Dual exact hole opening: `H_free = Hole(w_bot) \ UpperShadow`.
