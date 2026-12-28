@@ -1449,14 +1449,17 @@ priv fn refine_curved_face_2to4(
             let mid_vid = positions.len().to_u32()
             positions.push(best_pm)
 
-            // On wide Cylinder/Cone chords (du > 0.4 rad), a flat child triangle can temporarily
-            // cross near the axis even though the midpoint split strictly improves UV/3D quality;
-            // blocking it deadlocks refinement and freezes bore-spanning chords forever!
-            // Keep strict outward-normal preservation on Sphere, Torus, and NurbsSurf (polar
-            // spherical sectors are handled directly by `try_tessellate_polar_sphere_sector`).
+            // Allow high-sagitta midpoint splits on analytic curved surfaces (Cylinder, Cone,
+            // Sphere, Torus) when edge_len > 1.0mm and chord sag exceeds max(0.06, 4*deflection),
+            // even if a coarse child triangle temporarily tilts past the surface normal. Prevents
+            // deadlock on coarse curved chords (e.g. R=67mm torus bands & R=3mm sphere fillets)
+            // while preserving strict outward-normal checks on near-flat / micro-fillet edges.
             let is_ruled_rev = (surf is .Cylinder { .. }) || (surf is .Cone { .. })
+            let is_analytic_curved = is_ruled_rev || (surf is .Sphere { .. }) || (surf is .Torus { .. })
             let chord_sag = best_pm.distance(d2cnc_brep_core.geom.Pt3.lerp(positions[a.to_u64()], positions[b.to_u64()], 0.5))
-            let wide_chord = is_ruled_rev && u_per && (ub - ua).abs() > 0.4 && chord_sag > 2.0 * eff_deflection
+            let e_len = positions[a.to_u64()].distance(positions[b.to_u64()])
+            let wide_chord = (is_ruled_rev && u_per && (ub - ua).abs() > 0.4 && chord_sag > 2.0 * eff_deflection)
+                || (is_analytic_curved && chord_sag > std.f64.max(0.06, 4.0 * eff_deflection) && e_len > 1.0)
             if !wide_chord && !child_tris_preserve_outward_normal(snap, surf, face_idx, positions.view_of(), a, b, c, d, mid_vid) {
                 let _ = positions.pop() ?? d2cnc_brep_core.geom.Pt3.origin()
                 continue
