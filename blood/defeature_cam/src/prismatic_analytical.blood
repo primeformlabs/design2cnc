@@ -2335,8 +2335,17 @@ pub fn synthesize_analytical_prismatic(
                 min_r = s.rad
             }
         }
-        let td = pa_pick_std_dia((min_r * 2.0).min(12.0).max(0.8))
         let depth = (z_ext - z_bot_p).max(0.5)
+        let n_sharp = pa_count_sharp_concave_corners(ol_lp)
+        let pkt_area = pa_abs(ol_lp.signed_area)
+        // When a compact pocket has sharp internal corners (`R_cad = 0`), pick the smallest
+        // physically rigid standard flat endmill (`L/D <= 6.0`) to minimize Law 1 corner fillets!
+        let td = if n_sharp > 0u64 && pkt_area <= 600.0 && !ol_lp.is_full_circle {
+            let d_rigid = (depth / 6.0).max(1.5)
+            pa_pick_std_dia(d_rigid.min(min_r * 2.0).max(1.5))
+        } else {
+            pa_pick_std_dia((min_r * 2.0).min(12.0).max(0.8))
+        }
         let tn = pa_register_tool(mut tools, td, depth)
 
         let cov_p: Vec<u32> = [fi.to_u32()]
@@ -2630,6 +2639,161 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    // 5d. Automatic open-side tilted `3+2` `work_plane` routing for undercut cavities (`#1815`):
+    //     Clusters connected uncovered planar faces whose outward normals sum to a non-zero
+    //     open-mouth vector `w_open` (opposing side walls cancel cleanly!), verifies full
+    //     collision-free sky access along `+w_open`, and emits a real tilted `3+2` pocket.
+    let obl_pockets: Vec<PlanarPocketOp> = []
+    let obl_axes: Vec<CardAxis> = []
+    if cfg.enable_side_axes && !op1_tris.is_empty() {
+        let cand_fis: Vec<u64> = []
+        for fi in 0..nf {
+            if covered[fi] { continue }
+            let .Some(fr) = snap.get_face(fi) else { continue }
+            let sid = fr.surf_id.to_u64()
+            if sid >= snap.surfaces.len() { continue }
+            if snap.surfaces[sid] is .Plane { .. } {
+                cand_fis.push(fi)
+            }
+        }
+        let nc = cand_fis.len()
+        if nc >= 2 && nc <= 64 {
+            let c_norms: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(nc)
+            let c_pts: Vec<Vec<d2cnc_brep_core.geom.Pt3>> = Vec.with_capacity(nc)
+            for ci in 0..nc {
+                let fi = cand_fis[ci]
+                let .Some(fr) = snap.get_face(fi) else {
+                    c_norms.push(d2cnc_brep_core.geom.Vec3.unit_z())
+                    c_pts.push([])
+                    continue
+                }
+                let sid = fr.surf_id.to_u64()
+                let n = if snap.surfaces[sid] is .Plane { frame: pf } {
+                    let nv = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+                    if !fr.forward { pa_v_neg(nv) } else { nv }
+                } else {
+                    d2cnc_brep_core.geom.Vec3.unit_z()
+                }
+                c_norms.push(pa_v_norm(n))
+                let fpts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                let fpts_o: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(fpts_w.len())
+                for pw in fpts_w { fpts_o.push(pa_world_to_frame_pt(stock_to_op1, pw)) }
+                c_pts.push(fpts_o)
+            }
+            let visited: Vec<bool> = Vec.with_capacity(nc)
+            for _ in 0..nc { visited.push(false) }
+            for si in 0..nc {
+                if visited[si] || c_pts[si].is_empty() { continue }
+                let comp: Vec<u64> = [si]
+                visited[si] = true
+                let qh = 0u64
+                while qh < comp.len() {
+                    let cur = comp[qh]
+                    qh += 1
+                    for nj in 0..nc {
+                        if visited[nj] || c_pts[nj].is_empty() { continue }
+                        let touches = false
+                        for pa0 in c_pts[cur] {
+                            for pb0 in c_pts[nj] {
+                                let dx = pa0.x - pb0.x; let dy = pa0.y - pb0.y; let dz = pa0.z - pb0.z
+                                if dx * dx + dy * dy + dz * dz <= 0.0025 { touches = true; break }
+                            }
+                            if touches { break }
+                        }
+                        if touches {
+                            visited[nj] = true
+                            comp.push(nj)
+                        }
+                    }
+                }
+                if comp.len() < 2 { continue }
+                let sx = 0.0; let sy = 0.0; let sz = 0.0
+                for idx in comp {
+                    sx += c_norms[idx].x; sy += c_norms[idx].y; sz += c_norms[idx].z
+                }
+                let slen = (sx * sx + sy * sy + sz * sz).sqrt()
+                if slen < 0.25 { continue }
+                let w_op = d2cnc_brep_core.geom.Vec3.new(sx / slen, sy / slen, sz / slen)
+                if pa_abs(w_op.z) >= cfg.axis_cos_tol { continue }
+                let tilt_rad = w_op.z.max(-1.0).min(1.0).acos()
+                let rot_rad = w_op.x.atan2(-w_op.y)
+                let u_op = d2cnc_brep_core.geom.Vec3.new(rot_rad.cos(), rot_rad.sin(), 0.0)
+                let v_op = pa_v_norm(pa_v_cross(w_op, u_op))
+                let u0 = 1e30; let u1 = -1e30; let v0 = 1e30; let v1 = -1e30
+                let w0 = 1e30; let w1 = -1e30
+                for idx in comp {
+                    for p in c_pts[idx] {
+                        let pu = p.x * u_op.x + p.y * u_op.y + p.z * u_op.z
+                        let pv = p.x * v_op.x + p.y * v_op.y + p.z * v_op.z
+                        let pw = p.x * w_op.x + p.y * w_op.y + p.z * w_op.z
+                        if pu < u0 { u0 = pu }; if pu > u1 { u1 = pu }
+                        if pv < v0 { v0 = pv }; if pv > v1 { v1 = pv }
+                        if pw < w0 { w0 = pw }; if pw > w1 { w1 = pw }
+                    }
+                }
+                let du = u1 - u0; let dv = v1 - v0
+                if du < 1.0 || dv < 1.0 || w1 <= w0 + 0.5 { continue }
+                let w_ext = -1e30
+                for ix in 0..2 {
+                    let sx_c = if ix == 0 { -stock_half_x } else { stock_half_x }
+                    for iy in 0..2 {
+                        let sy_c = if iy == 0 { -stock_half_y } else { stock_half_y }
+                        for iz in 0..2 {
+                            let sz_c = if iz == 0 { -stock_dz } else { 0.0 }
+                            let w_c = sx_c * w_op.x + sy_c * w_op.y + sz_c * w_op.z
+                            if w_c > w_ext { w_ext = w_c }
+                        }
+                    }
+                }
+                if w_ext <= w0 + 0.5 { continue }
+                let rect_segs: Vec<Seg2D> = [
+                    Seg2D { x0: u0, y0: v0, x1: u1, y1: v0, is_arc: false },
+                    Seg2D { x0: u1, y0: v0, x1: u1, y1: v1, is_arc: false },
+                    Seg2D { x0: u1, y0: v1, x1: u0, y1: v1, is_arc: false },
+                    Seg2D { x0: u0, y0: v1, x1: u0, y1: v0, is_arc: false },
+                ]
+                let r_lp = pa_loop_finalize(Loop2D { segs: rect_segs })
+                if pa_tris_block_prism(op1_tris.view_of(), r_lp, [], u_op, v_op, w_op, w0 + 0.08, w_ext - 0.05, 0.05) {
+                    continue
+                }
+                let depth_o = (w_ext - w0).max(0.5)
+                let min_span = du.min(dv)
+                let d_rigid = (depth_o / 6.0).max(1.5)
+                let td_o = pa_pick_std_dia(d_rigid.min(min_span * 0.45).max(1.5))
+                let tn_o = pa_register_tool(mut tools, td_o, depth_o)
+                let o_idx = obl_pockets.len() + 1
+                let cov_o: Vec<u32> = []
+                for idx in comp {
+                    if pa_v_dot(c_norms[idx], w_op) > -0.05 {
+                        cov_o.push(cand_fis[idx].to_u32())
+                        covered[cand_fis[idx]] = true
+                    }
+                }
+                obl_axes.push(CardAxis {
+                    idx: (100u64 + o_idx - 1).to_u8(),
+                    label: "OBL_${o_idx}",
+                    tilt_a_deg: tilt_rad * (180.0 / std.f64.PI),
+                    rotate_c_deg: rot_rad * (180.0 / std.f64.PI),
+                    u: u_op, v: v_op, w: w_op,
+                    is_op1_z: false, is_op2_z: false,
+                })
+                obl_pockets.push(PlanarPocketOp {
+                    floor_face: cand_fis[comp[0]].to_u32(),
+                    axis_idx: (100u64 + o_idx - 1).to_u8(),
+                    outer: r_lp,
+                    islands: [],
+                    z_top: w_ext,
+                    z_bot: w0,
+                    tool_dia: td_o,
+                    tool_name: tn_o,
+                    cname: "pa_obl_${o_idx}",
+                    island_cnames: [],
+                    covered_faces: cov_o,
+                })
+            }
+        }
+    }
+
     // 6. Compute coverage count & exact `stock_frame_to_cnc` (16-element row-major 4x4).
     let cov_cnt = 0u64
     for c in covered {
@@ -2669,10 +2833,30 @@ pub fn synthesize_analytical_prismatic(
         ]
     }
 
+    // Collect honest DFM unmillable sharp-corner warnings (`#1815`)!
+    let dfm_notes: Vec<str> = []
+    for p in pockets {
+        let n_sh = pa_count_sharp_concave_corners(p.outer)
+        if n_sh > 0u64 {
+            let r_t = p.tool_dia * 0.5
+            let ld = (p.z_top - p.z_bot).abs() / p.tool_dia.max(0.1)
+            dfm_notes.push("${p.cname}: ${n_sh} sharp concave internal corners (R_cad=0mm < R_tool=${pa_fmt_3(r_t)}mm, L/D=${pa_fmt_3(ld)})")
+        }
+    }
+    for op in obl_pockets {
+        let r_t = op.tool_dia * 0.5
+        let ld = (op.z_top - op.z_bot).abs() / op.tool_dia.max(0.1)
+        dfm_notes.push("${op.cname}: 4 sharp concave internal corners (R_cad=0mm < R_tool=${pa_fmt_3(r_t)}mm, L/D=${pa_fmt_3(ld)})")
+    }
+
     // 7. Emit ClearNC v1 DSL!
     let out = ""
     out.push("clearnc v1\n")
-    out.push("// Synthesized by Design2CNC Pure-Blood Analytical Prismatic Engine (caps: [])\n\n")
+    out.push("// Synthesized by Design2CNC Pure-Blood Analytical Prismatic Engine (caps: [])\n")
+    for dn in dfm_notes {
+        out.push("// DFM_CORNER: ${dn}\n")
+    }
+    out.push("\n")
     out.push("program \"${cfg.program_name}\" {\n")
     out.push("  flavor:   mill_5axis\n")
     out.push("  units:    metric\n")
@@ -2780,6 +2964,9 @@ pub fn synthesize_analytical_prismatic(
         for ii in 0..p.islands.len() {
             out.push(pa_emit_loop_contour(p.island_cnames[ii], p.islands[ii]))
         }
+    }
+    for op in obl_pockets {
+        out.push(pa_emit_loop_contour(op.cname, op.outer))
     }
     for cs in csinks {
         out.push("contour ${cs.cname} {\n")
@@ -2933,6 +3120,17 @@ pub fn synthesize_analytical_prismatic(
         out.push("    }\n")
         out.push("  }\n\n")
     }
+    // Op 1 tilted 3+2 open-side undercut cavities (`#1815` Step 5d)
+    for oi in 0..obl_pockets.len() {
+        let op = obl_pockets[oi]
+        let oa = obl_axes[oi]
+        op_count += 1
+        out.push("  step \"3+2 Tilted Cavity ${op.cname} (${oa.label})\" {\n")
+        out.push("    work_plane \"PA_${oa.label}\" (tilt_a: ${pa_fmt_3(oa.tilt_a_deg)}deg, rotate_c: ${pa_fmt_3(oa.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
+        out.push(pa_emit_pocket_inline("      ", op.tool_name, op.cname, [], op.z_top, op.z_bot, op.tool_dia, true))
+        out.push("    }\n")
+        out.push("  }\n\n")
+    }
     out.push("}\n")
 
     // Setup Op 2 (-Z flipped)
@@ -3023,6 +3221,10 @@ pub fn synthesize_analytical_prismatic(
         if h.emitted { hole_ops += 1 }
     }
 
+    let diag_out = "covered=${cov_cnt}/${nf} outer=${outer_tiers.len()} holes=${hole_ops} pockets=${pockets.len()} obl=${obl_pockets.len()} tools=${tools.len()} op2=${has_op2} dfm_corners=${dfm_notes.len()}"
+    for dn in dfm_notes {
+        diag_out.push(" | DFM: ${dn}")
+    }
     AnalyticalPrismaticResult {
         dsl: out,
         is_pure_prismatic: cov_cnt == nf,
@@ -3032,7 +3234,7 @@ pub fn synthesize_analytical_prismatic(
         op_count,
         outer_tier_count: outer_tiers.len(),
         hole_op_count: hole_ops,
-        pocket_op_count: pockets.len(),
+        pocket_op_count: pockets.len() + obl_pockets.len(),
         stock_dx_mm: stock_dx,
         stock_dy_mm: stock_dy,
         stock_dz_mm: stock_dz,
@@ -3045,7 +3247,7 @@ pub fn synthesize_analytical_prismatic(
         frame_z_dir: [frame.z_dir.x, frame.z_dir.y, frame.z_dir.z],
         stock_frame_to_cnc: xf,
         has_op2,
-        diagnostics: "covered=${cov_cnt}/${nf} outer=${outer_tiers.len()} holes=${hole_ops} pockets=${pockets.len()} tools=${tools.len()} op2=${has_op2}",
+        diagnostics: diag_out,
     }
 }
 
@@ -3089,6 +3291,32 @@ priv fn pa_ray_hits_tri_uvw(
     if l1 < 1e-5 || l2 < 1e-5 || l3 < 1e-5 { return false }
     let w_hit = l1 * aw + l2 * bw + l3 * cw
     w_hit > z_lo && w_hit < z_hi
+}
+
+/// Counts sharp concave internal corners (`line` -> `line` turning CCW with interior
+/// angle `< 165 deg` and zero arc fillet) on a closed CCW pocket boundary.
+priv fn pa_count_sharp_concave_corners(lp: Loop2D) -> u64 {
+    if lp.is_full_circle { return 0u64 }
+    let n = lp.segs.len()
+    if n < 3 { return 0u64 }
+    let cnt = 0u64
+    for i in 0..n {
+        let s0 = lp.segs[i]
+        let s1 = lp.segs[(i + 1) % n]
+        if s0.is_arc || s1.is_arc { continue }
+        let d0x = s0.x1 - s0.x0; let d0y = s0.y1 - s0.y0
+        let d1x = s1.x1 - s1.x0; let d1y = s1.y1 - s1.y0
+        let l0 = (d0x * d0x + d0y * d0y).sqrt()
+        let l1 = (d1x * d1x + d1y * d1y).sqrt()
+        if l0 < 0.05 || l1 < 0.05 { continue }
+        let cr = (d0x * d1y - d0y * d1x) / (l0 * l1)
+        let dt = (d0x * d1x + d0y * d1y) / (l0 * l1)
+        // CCW turn (`cr > 0.05`) on a CCW pocket boundary = concave internal corner!
+        if cr > 0.05 && dt < 0.966 {
+            cnt += 1u64
+        }
+    }
+    cnt
 }
 
 /// Exact 3D watertight mesh guard for `PlanarPocketOp`: returns true if ANY solid mesh
