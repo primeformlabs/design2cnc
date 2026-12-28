@@ -1576,16 +1576,34 @@ pub fn synthesize_analytical_prismatic(
             let p_hi_chk = p_hi.clone()
             let p_mid_chk = p_mid.clone()
             let p_lo_chk = p_lo.clone()
-            // Avoid redundant `boolean_2d` micro-slivers when top/mid/bottom slices already match!
-            let u1 = if pa_poly_lists_match(p_hi.view_of(), p_mid.view_of()) {
-                if pa_poly_area_sum(p_hi.view_of()) > pa_poly_area_sum(p_mid.view_of()) { p_hi } else { p_mid }
+            // Avoid redundant `boolean_2d` micro-slivers & chord drops on concentric tapers/chamfers
+            // when one slice strictly contains all others (both vertex-cover AND area check!).
+            let a_hi = pa_poly_area_sum(p_hi.view_of())
+            let a_mid = pa_poly_area_sum(p_mid.view_of())
+            let a_lo = pa_poly_area_sum(p_lo.view_of())
+            let lo_wins = p_lo.len() == 1 && !p_lo.is_empty()
+                && a_lo + 0.05 >= a_hi && a_lo + 0.05 >= a_mid
+                && pa_polys_cover_all_pts(p_lo.view_of(), p_hi_chk.view_of(), 0.05)
+                && pa_polys_cover_all_pts(p_lo.view_of(), p_mid_chk.view_of(), 0.05)
+            let hi_wins = !lo_wins && p_hi.len() == 1 && !p_hi.is_empty()
+                && a_hi + 0.05 >= a_lo && a_hi + 0.05 >= a_mid
+                && pa_polys_cover_all_pts(p_hi.view_of(), p_lo_chk.view_of(), 0.05)
+                && pa_polys_cover_all_pts(p_hi.view_of(), p_mid_chk.view_of(), 0.05)
+            let u_all = if lo_wins {
+                p_lo
+            } else if hi_wins {
+                p_hi
             } else {
-                pa_union_outer_polys(move p_hi, move p_mid)
-            }
-            let u_all = if pa_poly_lists_match(u1.view_of(), p_lo.view_of()) {
-                if pa_poly_area_sum(p_lo.view_of()) > pa_poly_area_sum(u1.view_of()) { p_lo } else { u1 }
-            } else {
-                pa_union_outer_polys(move u1, move p_lo)
+                let u1 = if pa_poly_lists_match(p_hi.view_of(), p_mid.view_of()) {
+                    if a_hi > a_mid { p_hi } else { p_mid }
+                } else {
+                    pa_union_outer_polys(move p_hi, move p_mid)
+                }
+                if pa_poly_lists_match(u1.view_of(), p_lo.view_of()) {
+                    if a_lo > pa_poly_area_sum(u1.view_of()) { p_lo } else { u1 }
+                } else {
+                    pa_union_outer_polys(move u1, move p_lo)
+                }
             }
             if u_all.is_empty() { continue }
             // Hard safety check: if `boolean_2d(.Union)` dropped any slice vertex (e.g., chamfer/taper
