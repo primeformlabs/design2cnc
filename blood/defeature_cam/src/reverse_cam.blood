@@ -3045,6 +3045,89 @@ priv fn axial_point_covered_above(
     false
 }
 
+/// Applies slim collet-holder geometry to non-helical flat end mills for stepped-flange clearance.
+priv fn rc_apply_slim_cavity_holders(mut tools: Vec<PlannedTool>, cavities: [CavityCluster]) {
+    for c_sl in cavities {
+        if !c_sl.tool_name.is_empty() && !c_sl.is_helical {
+            for ti in 0..tools.len() {
+                if tools[ti].dsl_name == c_sl.tool_name && tools[ti].tool_type == "flat_end_mill" {
+                    if c_sl.parent_floor_r > 0.0 && tools[ti].dia_mm >= 6.0 {
+                        let slim_hd_sl = std.f64.max(tools[ti].dia_mm + 4.0, 10.0)
+                        if slim_hd_sl < tools[ti].holder_dia_mm {
+                            tools[ti].holder_dia_mm = slim_hd_sl
+                        }
+                    } else if tools[ti].dia_mm <= 6.0 {
+                        let slim_hd_sm = std.f64.max(tools[ti].dia_mm + 4.0, 6.0)
+                        if slim_hd_sm < tools[ti].holder_dia_mm {
+                            tools[ti].holder_dia_mm = slim_hd_sm
+                            // Provide modest collet-neck stickout for stepped-flange clearance.
+                            if tools[ti].flute_len_mm < 18.0 + tools[ti].dia_mm {
+                                tools[ti].flute_len_mm += 4.0
+                                tools[ti].reach_mm += 5.0
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Builds the monotonic `front_bore` ID turning profile DSL block (shared by `mill_turn` and `lathe`).
+priv fn rc_render_front_bore_block(
+    fb: BoreSeg,
+    front_bores: [BoreSeg],
+    part_len: f64,
+    pilot_drill_dia: f64,
+    front_bore_tooth_cap_dia: f64,
+    chamfers: [ChamferCluster],
+) -> str {
+    let safe_fd = if fb.depth_mm >= part_len - 0.5 {
+        part_len
+    } else {
+        std.f64.min(fb.depth_mm, part_len - 4.0)
+    }
+    let z_floor_fb = -std.f64.max(safe_fd, 0.25)
+    let fb_cap_d = if front_bore_tooth_cap_dia > 4.0 && front_bore_tooth_cap_dia < fb.dia_mm {
+        front_bore_tooth_cap_dia
+    } else {
+        fb.dia_mm
+    }
+    let fb_pts: Vec<ProfilePt> = []
+    if front_bores.len() >= 2u64 {
+        let min_fb_d = std.f64.max(pilot_drill_dia + 2.0, 4.0)
+        let cur_d = fb_cap_d
+        let cur_z: f64 = 0.0
+        fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 })
+        for fbi in 0..front_bores.len() {
+            let seg = front_bores[fbi]
+            let seg_d = clamp_f(std.f64.min(cur_d, seg.dia_mm), min_fb_d, cur_d)
+            let seg_z_back = clamp_f(seg.z_back_mach, z_floor_fb, cur_z)
+            if fbi > 0u64 && seg_d < cur_d - 0.4 {
+                fb_pts.push(ProfilePt { dia_mm: seg_d, z_mm: cur_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                cur_d = seg_d
+            }
+            if seg_z_back < cur_z - 0.5 {
+                fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: seg_z_back, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                cur_z = seg_z_back
+            }
+        }
+        if cur_z > z_floor_fb + 0.5 {
+            fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 })
+        }
+    }
+    if fb_pts.len() < 2u64 {
+        fb_pts = [
+            ProfilePt { dia_mm: fb_cap_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
+            ProfilePt { dia_mm: fb_cap_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        ]
+    }
+    match_chamfers_to_profile(mut fb_pts, chamfers)
+    let blk = render_profile_block("front_bore", "id", fb_pts.view_of())
+    "${blk}\n"
+}
+
 /// Synthesizes a complete, deterministic, ClearNC v1-verified forward-ordered CAM program
 /// by reversing `plan.steps` (`K-1 -> 0`) from raw stock down to the finished part.
 pub fn synthesize_reverse_cam(
@@ -6699,31 +6782,7 @@ pub fn synthesize_reverse_cam(
         src.push("}\n\n")
 
         src.push("tools {\n")
-        for c_sl in cavities {
-            if !c_sl.tool_name.is_empty() && !c_sl.is_helical {
-                for ti in 0..tools.len() {
-                    if tools[ti].dsl_name == c_sl.tool_name && tools[ti].tool_type == "flat_end_mill" {
-                        if c_sl.parent_floor_r > 0.0 && tools[ti].dia_mm >= 6.0 {
-                            let slim_hd_sl = std.f64.max(tools[ti].dia_mm + 4.0, 10.0)
-                            if slim_hd_sl < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sl
-                            }
-                        } else if tools[ti].dia_mm <= 6.0 {
-                            let slim_hd_sm = std.f64.max(tools[ti].dia_mm + 4.0, 6.0)
-                            if slim_hd_sm < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sm
-                                // Provide modest collet-neck stickout for stepped-flange clearance.
-                                if tools[ti].flute_len_mm < 18.0 + tools[ti].dia_mm {
-                                    tools[ti].flute_len_mm += 4.0
-                                    tools[ti].reach_mm += 5.0
-                                }
-                            }
-                        }
-                        break
-                    }
-                }
-            }
-        }
+        rc_apply_slim_cavity_holders(mut tools, cavities.view_of())
         for h_ax in holes {
             if h_ax.is_axial && (h_ax.z_start_mach < -1.0 || h_ax.is_through) && !h_ax.tool_name.is_empty() {
                 for ti in 0..tools.len() {
@@ -6797,49 +6856,9 @@ pub fn synthesize_reverse_cam(
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
-            let safe_fd = if fb.depth_mm >= part_len - 0.5 {
-                part_len
-            } else {
-                std.f64.min(fb.depth_mm, part_len - 4.0)
-            }
-            let z_floor_fb = -std.f64.max(safe_fd, 0.25)
-            let fb_cap_d = if front_bore_tooth_cap_dia > 4.0 && front_bore_tooth_cap_dia < fb.dia_mm {
-                front_bore_tooth_cap_dia
-            } else {
-                fb.dia_mm
-            }
-            let fb_pts: Vec<ProfilePt> = []
-            if front_bores.len() >= 2u64 {
-                let min_fb_d = std.f64.max(pilot_drill_dia + 2.0, 4.0)
-                let cur_d = fb_cap_d
-                let cur_z: f64 = 0.0
-                fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                for fbi in 0..front_bores.len() {
-                    let seg = front_bores[fbi]
-                    let seg_d = clamp_f(std.f64.min(cur_d, seg.dia_mm), min_fb_d, cur_d)
-                    let seg_z_back = clamp_f(seg.z_back_mach, z_floor_fb, cur_z)
-                    if fbi > 0u64 && seg_d < cur_d - 0.4 {
-                        fb_pts.push(ProfilePt { dia_mm: seg_d, z_mm: cur_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                        cur_d = seg_d
-                    }
-                    if seg_z_back < cur_z - 0.5 {
-                        fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: seg_z_back, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                        cur_z = seg_z_back
-                    }
-                }
-                if cur_z > z_floor_fb + 0.5 {
-                    fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                }
-            }
-            if fb_pts.len() < 2u64 {
-                fb_pts = [
-                    ProfilePt { dia_mm: fb_cap_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
-                    ProfilePt { dia_mm: fb_cap_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
-                ]
-            }
-            match_chamfers_to_profile(mut fb_pts, chamfers.view_of())
-            src.push(render_profile_block("front_bore", "id", fb_pts.view_of()))
-            src.push("\n")
+            src.push(rc_render_front_bore_block(
+                fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(),
+            ))
         }
         let rear_od_pts: Vec<ProfilePt> = []
         if use_sub_spindle {
@@ -9089,31 +9108,7 @@ pub fn synthesize_reverse_cam(
         src.push("  stick_out: ${fmt_2(stock_stickout)}mm\n")
         src.push("}\n\n")
         src.push("tools {\n")
-        for c_sl in cavities {
-            if !c_sl.tool_name.is_empty() && !c_sl.is_helical {
-                for ti in 0..tools.len() {
-                    if tools[ti].dsl_name == c_sl.tool_name && tools[ti].tool_type == "flat_end_mill" {
-                        if c_sl.parent_floor_r > 0.0 && tools[ti].dia_mm >= 6.0 {
-                            let slim_hd_sl = std.f64.max(tools[ti].dia_mm + 4.0, 10.0)
-                            if slim_hd_sl < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sl
-                            }
-                        } else if tools[ti].dia_mm <= 6.0 {
-                            let slim_hd_sm = std.f64.max(tools[ti].dia_mm + 4.0, 6.0)
-                            if slim_hd_sm < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sm
-                                // Provide modest collet-neck stickout for stepped-flange clearance.
-                                if tools[ti].flute_len_mm < 18.0 + tools[ti].dia_mm {
-                                    tools[ti].flute_len_mm += 4.0
-                                    tools[ti].reach_mm += 5.0
-                                }
-                            }
-                        }
-                        break
-                    }
-                }
-            }
-        }
+        rc_apply_slim_cavity_holders(mut tools, cavities.view_of())
         for t in tools { src.push(render_tool_decl(t)) }
         src.push("}\n\n")
         let od_pts = build_monotonic_od_profile_pts(
@@ -9128,49 +9123,9 @@ pub fn synthesize_reverse_cam(
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
-            let safe_fd = if fb.depth_mm >= part_len - 0.5 {
-                part_len
-            } else {
-                std.f64.min(fb.depth_mm, part_len - 4.0)
-            }
-            let z_floor_fb = -std.f64.max(safe_fd, 0.25)
-            let fb_cap_d = if front_bore_tooth_cap_dia > 4.0 && front_bore_tooth_cap_dia < fb.dia_mm {
-                front_bore_tooth_cap_dia
-            } else {
-                fb.dia_mm
-            }
-            let fb_pts: Vec<ProfilePt> = []
-            if front_bores.len() >= 2u64 {
-                let min_fb_d = std.f64.max(pilot_drill_dia + 2.0, 4.0)
-                let cur_d = fb_cap_d
-                let cur_z: f64 = 0.0
-                fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                for fbi in 0..front_bores.len() {
-                    let seg = front_bores[fbi]
-                    let seg_d = clamp_f(std.f64.min(cur_d, seg.dia_mm), min_fb_d, cur_d)
-                    let seg_z_back = clamp_f(seg.z_back_mach, z_floor_fb, cur_z)
-                    if fbi > 0u64 && seg_d < cur_d - 0.4 {
-                        fb_pts.push(ProfilePt { dia_mm: seg_d, z_mm: cur_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                        cur_d = seg_d
-                    }
-                    if seg_z_back < cur_z - 0.5 {
-                        fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: seg_z_back, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                        cur_z = seg_z_back
-                    }
-                }
-                if cur_z > z_floor_fb + 0.5 {
-                    fb_pts.push(ProfilePt { dia_mm: cur_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                }
-            }
-            if fb_pts.len() < 2u64 {
-                fb_pts = [
-                    ProfilePt { dia_mm: fb_cap_d, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
-                    ProfilePt { dia_mm: fb_cap_d, z_mm: z_floor_fb, chamfer_mm: 0.0, fillet_mm: 0.0 },
-                ]
-            }
-            match_chamfers_to_profile(mut fb_pts, chamfers.view_of())
-            src.push(render_profile_block("front_bore", "id", fb_pts.view_of()))
-            src.push("\n")
+            src.push(rc_render_front_bore_block(
+                fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(),
+            ))
         }
         src.push("setup \"Op 1 Turning\" {\n")
         src.push("  workholding {\n")
@@ -9290,31 +9245,7 @@ pub fn synthesize_reverse_cam(
         }
 
         src.push("tools {\n")
-        for c_sl in cavities {
-            if !c_sl.tool_name.is_empty() && !c_sl.is_helical {
-                for ti in 0..tools.len() {
-                    if tools[ti].dsl_name == c_sl.tool_name && tools[ti].tool_type == "flat_end_mill" {
-                        if c_sl.parent_floor_r > 0.0 && tools[ti].dia_mm >= 6.0 {
-                            let slim_hd_sl = std.f64.max(tools[ti].dia_mm + 4.0, 10.0)
-                            if slim_hd_sl < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sl
-                            }
-                        } else if tools[ti].dia_mm <= 6.0 {
-                            let slim_hd_sm = std.f64.max(tools[ti].dia_mm + 4.0, 6.0)
-                            if slim_hd_sm < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sm
-                                // Provide modest collet-neck stickout for stepped-flange clearance.
-                                if tools[ti].flute_len_mm < 18.0 + tools[ti].dia_mm {
-                                    tools[ti].flute_len_mm += 4.0
-                                    tools[ti].reach_mm += 5.0
-                                }
-                            }
-                        }
-                        break
-                    }
-                }
-            }
-        }
+        rc_apply_slim_cavity_holders(mut tools, cavities.view_of())
         let deep_tool_5 = ""
         let deep_reach_5: f64 = 0.0
         let prof_tier_tool_5 = ""
@@ -11383,31 +11314,7 @@ pub fn synthesize_reverse_cam(
         src.push("  size: (${fmt_2(sx)}mm, ${fmt_2(sy)}mm, ${fmt_2(sz)}mm)\n")
         src.push("}\n\n")
         src.push("tools {\n")
-        for c_sl in cavities {
-            if !c_sl.tool_name.is_empty() && !c_sl.is_helical {
-                for ti in 0..tools.len() {
-                    if tools[ti].dsl_name == c_sl.tool_name && tools[ti].tool_type == "flat_end_mill" {
-                        if c_sl.parent_floor_r > 0.0 && tools[ti].dia_mm >= 6.0 {
-                            let slim_hd_sl = std.f64.max(tools[ti].dia_mm + 4.0, 10.0)
-                            if slim_hd_sl < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sl
-                            }
-                        } else if tools[ti].dia_mm <= 6.0 {
-                            let slim_hd_sm = std.f64.max(tools[ti].dia_mm + 4.0, 6.0)
-                            if slim_hd_sm < tools[ti].holder_dia_mm {
-                                tools[ti].holder_dia_mm = slim_hd_sm
-                                // Provide modest collet-neck stickout for stepped-flange clearance.
-                                if tools[ti].flute_len_mm < 18.0 + tools[ti].dia_mm {
-                                    tools[ti].flute_len_mm += 4.0
-                                    tools[ti].reach_mm += 5.0
-                                }
-                            }
-                        }
-                        break
-                    }
-                }
-            }
-        }
+        rc_apply_slim_cavity_holders(mut tools, cavities.view_of())
         let deep_tool_3 = ""
         let deep_reach_3: f64 = 0.0
         let deep_arc_tool_3 = ""
