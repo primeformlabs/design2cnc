@@ -1310,11 +1310,14 @@ priv fn build_surface_patch_inner(
             }
             if !any_lift { break }
         }
-        // Exact twisted-quad clearance: the max vertical dip between a bilinear quad and either
-        // diagonal triangulation is strictly `0.25 * |(w00 + w11) - (w10 + w01)|`. Adding that
-        // exact margin (max-pooled per corner, capped at `0.035mm`) ONLY on twisted cells
-        // (`|twist| > 0.020mm`) keeps flat/planar-bevel cells untouched while eliminating
-        // concave-saddle micro-gouges.
+        // Slope-projected normal clearance + exact twisted-quad clearance:
+        // - Flat faces and bevels up to ~39deg (`gx^2 + gy^2 <= 0.65`) stay at exact
+        //   `cfg.safe_pad_mm` (`0.012mm`) so razor-exact planar bevels never lose tolerance.
+        // - On steeper curved/tilted cells, `+w` lift only creates `dw / sqrt(1 + gx^2 + gy^2)`
+        //   perpendicular clearance; adding the exact deficit (capped at `+0.028mm`) restores true
+        //   normal-space safety margin without exceeding ClearNC's `0.050mm` leftover tolerance.
+        // - On twisted saddles (`|twist| > 0.020mm`), max-pool exact `0.25 * |twist|` capped at
+        //   `0.040mm` total (`+0.028mm` extra, leaving `0.010mm` headroom under `0.050mm`).
         let spad_arr: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { spad_arr.push(0.0) }
         for ci in 0..(nu - 1u64) {
@@ -1327,15 +1330,24 @@ priv fn build_surface_patch_inner(
                 let tw10 = rows[ci + 1u64][cj][2] + lift[i10]
                 let tw01 = rows[ci][cj + 1u64][2] + lift[i01]
                 let tw11 = rows[ci + 1u64][cj + 1u64][2] + lift[i11]
+                let e_use = 0.0
                 let twist = ((tw00 + tw11) - (tw10 + tw01)).abs()
                 if twist > 0.020 {
-                    let e_use = min_f(0.025, min_f(0.035, 0.25 * twist) - cfg.safe_pad_mm)
-                    if e_use > 1e-4 {
-                        if spad_arr[i00] < e_use { spad_arr[i00] = e_use }
-                        if spad_arr[i10] < e_use { spad_arr[i10] = e_use }
-                        if spad_arr[i01] < e_use { spad_arr[i01] = e_use }
-                        if spad_arr[i11] < e_use { spad_arr[i11] = e_use }
-                    }
+                    let e_tw = min_f(0.028, min_f(0.040, 0.25 * twist) - cfg.safe_pad_mm)
+                    if e_tw > e_use { e_use = e_tw }
+                }
+                let gx = 0.5 * ((tw10 - tw00).abs() + (tw11 - tw01).abs()) / max_f(du, 1e-4)
+                let gy = 0.5 * ((tw01 - tw00).abs() + (tw11 - tw10).abs()) / max_f(dv, 1e-4)
+                let g2 = gx * gx + gy * gy
+                if g2 > 0.65 {
+                    let e_sl = min_f(0.028, cfg.safe_pad_mm * ((1.0 + g2).sqrt() - 1.0))
+                    if e_sl > e_use { e_use = e_sl }
+                }
+                if e_use > 1e-4 {
+                    if spad_arr[i00] < e_use { spad_arr[i00] = e_use }
+                    if spad_arr[i10] < e_use { spad_arr[i10] = e_use }
+                    if spad_arr[i01] < e_use { spad_arr[i01] = e_use }
+                    if spad_arr[i11] < e_use { spad_arr[i11] = e_use }
                 }
             }
         }
@@ -2562,5 +2574,57 @@ test "residual_surface heals 1-node-wide ray-crack V-trench without altering slo
         for pt in row {
             assert pt[2] >= 0.0 + cfg.safe_pad_mm - 1e-4
         }
+    }
+}
+
+test "residual_surface keeps flat floor exact while projecting normal clearance on steep wall" {
+    let flat_face = UncutFacePacket {
+        face_id: 1u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 2.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let flat_tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 4.0, by: 0.0, bz: 0.0, cx: 4.0, cy: 4.0, cz: 0.0, face_id: 1u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 4.0, by: 4.0, bz: 0.0, cx: 0.0, cy: 4.0, cz: 0.0, face_id: 1u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { min_grid_dim: 5u32, max_grid_dim: 5u32 }
+    let fp = plan_residual_surface_finish([flat_face], flat_tris.view_of(), 0.0, cfg)
+    assert fp.patches.len() == 1u64
+    let flat_z = fp.patches[0u64].rows[2u64][2u64][2]
+    assert (flat_z - cfg.safe_pad_mm).abs() < 1e-4
+
+    // Steep 70deg ramp along u (`z = 2.75 * x`): vertical lift must project normal clearance > 0.024mm.
+    let axis = SurfaceAxisSpec {
+        label: "+Z",
+        tilt_a_deg: 0.0,
+        rotate_c_deg: 0.0,
+        is_op2: false,
+        u: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        v: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+        w: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+    }
+    let steep_face = UncutFacePacket {
+        face_id: 2u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 2.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [2.0, 0.0, 5.5], [2.0, 2.0, 5.5], [0.0, 2.0, 0.0]],
+        norms_cnc: [[-0.94, 0.0, 0.34], [-0.94, 0.0, 0.34], [-0.94, 0.0, 0.34], [-0.94, 0.0, 0.34]],
+    }
+    let steep_tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 2.0, by: 0.0, bz: 5.5, cx: 2.0, cy: 2.0, cz: 5.5, face_id: 2u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 2.0, by: 2.0, bz: 5.5, cx: 0.0, cy: 2.0, cz: 0.0, face_id: 2u32 },
+    ]
+    let idx = build_uvw_tri_index(steep_tris.view_of(), axis.u, axis.v, axis.w, 1.0)
+    let sp = build_surface_patch_for_face(steep_face, axis, idx, "bm_sf_2", 2.0, cfg)
+    assert sp is .Some(_)
+    if sp is .Some(p) {
+        let mid_pt = p.rows[2u64][2u64]
+        let exact_z = 2.75 * mid_pt[0]
+        assert mid_pt[2] - exact_z > cfg.safe_pad_mm + 0.010
+        assert mid_pt[2] - exact_z <= 0.040 + 1e-4
     }
 }
