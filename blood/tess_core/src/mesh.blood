@@ -1515,8 +1515,12 @@ priv fn refine_curved_face_2to4(
             continue
         }
         let tu = tri_uvs[ti]
-        let uc = (tu.u0 + tu.u1 + tu.u2) / 3.0
-        let vc = (tu.v0 + tu.v1 + tu.v2) / 3.0
+        let u1w = if u_per { wrap_to_ref(tu.u1, tu.u0) } else { tu.u1 }
+        let u2w = if u_per { wrap_to_ref(tu.u2, tu.u0) } else { tu.u2 }
+        let v1w = if v_per { wrap_to_ref(tu.v1, tu.v0) } else { tu.v1 }
+        let v2w = if v_per { wrap_to_ref(tu.v2, tu.v0) } else { tu.v2 }
+        let uc = (tu.u0 + u1w + u2w) / 3.0
+        let vc = (tu.v0 + v1w + v2w) / 3.0
         let .Ok(pc_surf) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uc, vc, curves3) else {
             continue
         }
@@ -1535,13 +1539,13 @@ priv fn refine_curved_face_2to4(
         positions.push(pc_surf)
 
         tris[ti] = MeshTri { v0: t.v0, v1: t.v1, v2: mid_vid }
-        tri_uvs[ti] = TriUv { u0: tu.u0, v0: tu.v0, u1: tu.u1, v1: tu.v1, u2: uc, v2: vc }
+        tri_uvs[ti] = TriUv { u0: tu.u0, v0: tu.v0, u1: u1w, v1: v1w, u2: uc, v2: vc }
 
         tris.push(MeshTri { v0: t.v1, v1: t.v2, v2: mid_vid })
-        tri_uvs.push(TriUv { u0: tu.u1, v0: tu.v1, u1: tu.u2, v1: tu.v2, u2: uc, v2: vc })
+        tri_uvs.push(TriUv { u0: u1w, v0: v1w, u1: u2w, v1: v2w, u2: uc, v2: vc })
 
         tris.push(MeshTri { v0: t.v2, v1: t.v0, v2: mid_vid })
-        tri_uvs.push(TriUv { u0: tu.u2, v0: tu.v2, u1: tu.u0, v1: tu.v0, u2: uc, v2: vc })
+        tri_uvs.push(TriUv { u0: u2w, v0: v2w, u1: tu.u0, v1: tu.v0, u2: uc, v2: vc })
         c_splits += 1
         modified = true
     }
@@ -3141,6 +3145,389 @@ priv fn triangulate_periodic_band_with_holes(
     .Ok((out_tris, out_uvs, uv_by_vid, boundary_keys))
 }
 
+/// Checks whether a full-360° wrapping `LoopChain` advances monotonically in `u` without
+/// overhanging slot reversals or vertical edges (where `sort_ring_by_u` would destroy cyclic order).
+priv fn is_ring_u_monotone(lp: LoopChain) -> bool {
+    let n = lp.uvs.len()
+    if n < 3 {
+        return true
+    }
+    let sign = if lp.du_net >= 0.0 { 1.0 } else { -1.0 }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let p0 = lp.uvs[i]
+        let p1 = lp.uvs[j]
+        let du = wrap_to_ref(p1.x, p0.x) - p0.x
+        let dv = (p1.y - p0.y).abs()
+        if du * sign < -1e-4 {
+            return false
+        }
+        if du.abs() < 1e-6 && dv > 1e-4 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pt_on_seg_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> bool {
+    if d2cnc_brep_core.robust_pred.orient2d_sign(a, b, p) != 0i8 {
+        return false
+    }
+    let x_lo = if a.x < b.x { a.x } else { b.x }
+    let x_hi = if a.x > b.x { a.x } else { b.x }
+    let y_lo = if a.y < b.y { a.y } else { b.y }
+    let y_hi = if a.y > b.y { a.y } else { b.y }
+    p.x >= x_lo - 1e-10 && p.x <= x_hi + 1e-10 && p.y >= y_lo - 1e-10 && p.y <= y_hi + 1e-10
+}
+
+/// Unrolls a `wraps_u` ring continuously in `+u` order (net `+TAU`), preserving exact cyclic order.
+priv fn unroll_ring_positive_u(
+    lp: LoopChain,
+    v_shift: f64,
+) -> (Vec<u32>, Vec<d2cnc_brep_core.geom.Pt2>) {
+    let (vids, uvs) = dedup_loop_pair(lp.vids.view_of(), lp.uvs.view_of())
+    let n = vids.len()
+    if n < 3 {
+        return (vids, uvs)
+    }
+    let du_sum = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        du_sum += wrap_to_ref(uvs[j].x, uvs[i].x) - uvs[i].x
+    }
+    if du_sum < 0.0 {
+        reverse_loop_pair(mut vids, mut uvs)
+    }
+    let out_uvs: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    out_uvs.push(d2cnc_brep_core.geom.Pt2.new(uvs[0].x, uvs[0].y + v_shift))
+    for i in 1..n {
+        let prev_u = out_uvs[i - 1].x
+        let u_cur = wrap_to_ref(uvs[i].x, prev_u)
+        out_uvs.push(d2cnc_brep_core.geom.Pt2.new(u_cur, uvs[i].y + v_shift))
+    }
+    (vids, out_uvs)
+}
+
+/// Rotates an unrolled `+TAU` ring so index `0` is `start_idx`, anchored at `u_anchor`.
+priv fn rotate_unrolled_ring(
+    vids: [u32],
+    uvs: [d2cnc_brep_core.geom.Pt2],
+    start_idx: u64,
+    u_anchor: f64,
+) -> (Vec<u32>, Vec<d2cnc_brep_core.geom.Pt2>) {
+    let n = vids.len()
+    let rv: Vec<u32> = Vec.with_capacity(n)
+    let ruv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for k in 0..n {
+        let idx = (start_idx + k) % n
+        let u_cur = if k == 0 {
+            u_anchor
+        } else {
+            wrap_to_ref(uvs[idx].x, ruv[k - 1].x)
+        }
+        rv.push(vids[idx])
+        ruv.push(d2cnc_brep_core.geom.Pt2.new(u_cur, uvs[idx].y))
+    }
+    (rv, ruv)
+}
+
+/// Checks if slit `(pa, pb)` is strictly clear of a continuous `+TAU` ring anchored at index `0`
+/// (excluding the two edges incident to index `0` at shift `0`, and checking shifts `-TAU, 0, +TAU`).
+priv fn slit_clear_of_unrolled_ring(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    ring_uvs: [d2cnc_brep_core.geom.Pt2],
+) -> bool {
+    let n = ring_uvs.len()
+    let end_pt = d2cnc_brep_core.geom.Pt2.new(ring_uvs[0].x + std.f64.TAU, ring_uvs[0].y)
+    let shifts: [f64; 3] = [-std.f64.TAU, 0.0, std.f64.TAU]
+    for si in 0..3u64 {
+        let du = shifts[si]
+        for i in 0..n {
+            let skip_edge = si == 1u64 && (i == 0 || i == n - 1)
+            if skip_edge {
+                continue
+            }
+            let c0_raw = ring_uvs[i]
+            let c1_raw = if i + 1 < n { ring_uvs[i + 1] } else { end_pt }
+            let c0 = d2cnc_brep_core.geom.Pt2.new(c0_raw.x + du, c0_raw.y)
+            let c1 = d2cnc_brep_core.geom.Pt2.new(c1_raw.x + du, c1_raw.y)
+            if segs_cross_2d(pa, pb, c0, c1) {
+                return false
+            }
+            if !(si == 1u64 && i == 0) && pt_on_seg_2d(c0, pa, pb) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn slit_clear_of_hole_rings(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    holes: [LoopChain],
+) -> bool {
+    let shifts: [f64; 3] = [-std.f64.TAU, 0.0, std.f64.TAU]
+    for hi in 0..holes.len() {
+        let lp = holes[hi]
+        let n = lp.uvs.len()
+        if n < 3 { continue }
+        for si in 0..3u64 {
+            let du = shifts[si]
+            for i in 0..n {
+                let j = (i + 1) % n
+                let c0 = d2cnc_brep_core.geom.Pt2.new(lp.uvs[i].x + du, lp.uvs[i].y)
+                let c1 = d2cnc_brep_core.geom.Pt2.new(lp.uvs[j].x + du, lp.uvs[j].y)
+                if segs_cross_2d(pa, pb, c0, c1) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Triangulates a periodic band with two `wraps_u` rings when at least one ring is non-monotone
+/// in `u` (e.g. deep keyhole/C-shaped bearing slots or vertical-walled notches). Preserves the exact
+/// cyclic edge order of both rings by cutting the band along an unobstructed slit into a single
+/// simple 2D polygon and calling `triangulate_uv_with_holes_robust`.
+priv fn triangulate_nonmonotone_periodic_band(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    lp_a: LoopChain,
+    lp_b: LoopChain,
+    holes: [LoopChain],
+) -> Option<(Vec<MeshTri>, Vec<TriUv>, Map<u64, d2cnc_brep_core.geom.Pt2>, Map<u64, bool>)> {
+    let (_, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let sum_a = 0.0
+    for p in lp_a.uvs { sum_a += p.y }
+    let sum_b = 0.0
+    for p in lp_b.uvs { sum_b += p.y }
+    let va_mean = sum_a / lp_a.uvs.len().to_f64()
+    let vb_mean = sum_b / lp_b.uvs.len().to_f64()
+
+    let b_shift = if v_per {
+        let s = wrap_to_ref(vb_mean, va_mean) - vb_mean
+        s
+    } else {
+        0.0
+    }
+    let vb_adj = vb_mean + b_shift
+    let (lp_lo, lo_v_shift, lp_hi, hi_v_shift, v_mid) = if va_mean <= vb_adj {
+        let hi_s: f64 = if v_per && vb_adj <= va_mean + 1e-10 { b_shift + std.f64.TAU } else { b_shift }
+        (clone_loop_chain(lp_a), 0.0f64, clone_loop_chain(lp_b), hi_s, 0.5 * (va_mean + vb_mean + hi_s))
+    } else {
+        let lo_s: f64 = if v_per && va_mean <= vb_adj + 1e-10 { b_shift - std.f64.TAU } else { b_shift }
+        (clone_loop_chain(lp_b), lo_s, clone_loop_chain(lp_a), 0.0f64, 0.5 * (vb_mean + lo_s + va_mean))
+    }
+
+    let (lo_vids, lo_uvs) = unroll_ring_positive_u(lp_lo, lo_v_shift)
+    let (hi_vids, hi_uvs) = unroll_ring_positive_u(lp_hi, hi_v_shift)
+    let n_lo = lo_vids.len()
+    let n_hi = hi_vids.len()
+    if n_lo < 3 || n_hi < 3 {
+        return .None
+    }
+
+    let (su, sv) = surface_uv_metric_scale(surf, v_mid)
+    let inv_su = 1.0 / su
+    let inv_sv = 1.0 / sv
+
+    // Order `hi` candidates by ascending `v` (closest to `lo`) so deep pocket bottoms / inner crests
+    // are tried first and succeed immediately with a short, strictly unobstructed slit.
+    let hi_order: Vec<u64> = Vec.with_capacity(n_hi)
+    for i in 0..n_hi { hi_order.push(i) }
+    for i in 1..n_hi {
+        let ki = hi_order[i]
+        let kv = hi_uvs[ki].y
+        let j = i
+        while j > 0 && hi_uvs[hi_order[j - 1]].y > kv {
+            hi_order[j] = hi_order[j - 1]
+            j -= 1
+        }
+        hi_order[j] = ki
+    }
+
+    let max_hi_try = if n_hi <= 64 { n_hi } else { 64 }
+    let best_ia: u64 = 0
+    let best_ib: u64 = 0
+    let found_slit = false
+    let best_d2 = std.f64.INFINITY
+
+    for hk in 0..max_hi_try {
+        let ib = hi_order[hk]
+        let hi_pt = hi_uvs[ib]
+        // Collect up to 6 closest `lo` vertices in wrapped `u`.
+        let lo_best_idx: Vec<u64> = []
+        let lo_best_d: Vec<f64> = []
+        for ia in 0..n_lo {
+            let du = (wrap_to_ref(lo_uvs[ia].x, hi_pt.x) - hi_pt.x).abs() * su
+            let dv = (hi_pt.y - lo_uvs[ia].y) * sv
+            let d2 = du * du + dv * dv
+            if lo_best_idx.len() < 6 {
+                lo_best_idx.push(ia)
+                lo_best_d.push(d2)
+                let j = lo_best_idx.len() - 1
+                while j > 0 && lo_best_d[j - 1] > lo_best_d[j] {
+                    let td = lo_best_d[j - 1]; lo_best_d[j - 1] = lo_best_d[j]; lo_best_d[j] = td
+                    let ti = lo_best_idx[j - 1]; lo_best_idx[j - 1] = lo_best_idx[j]; lo_best_idx[j] = ti
+                    j -= 1
+                }
+            } else if d2 < lo_best_d[5] {
+                lo_best_idx[5] = ia
+                lo_best_d[5] = d2
+                let j: u64 = 5
+                while j > 0 && lo_best_d[j - 1] > lo_best_d[j] {
+                    let td = lo_best_d[j - 1]; lo_best_d[j - 1] = lo_best_d[j]; lo_best_d[j] = td
+                    let ti = lo_best_idx[j - 1]; lo_best_idx[j - 1] = lo_best_idx[j]; lo_best_idx[j] = ti
+                    j -= 1
+                }
+            }
+        }
+        for lk in 0..lo_best_idx.len() {
+            let ia = lo_best_idx[lk]
+            let d2 = lo_best_d[lk]
+            if found_slit && d2 >= best_d2 {
+                continue
+            }
+            let lo_u0 = lo_uvs[ia].x
+            let hi_u0 = wrap_to_ref(hi_uvs[ib].x, lo_u0)
+            let (_, lo_s) = rotate_unrolled_ring(lo_vids.view_of(), lo_uvs.view_of(), ia, lo_u0)
+            let (_, hi_s) = rotate_unrolled_ring(hi_vids.view_of(), hi_uvs.view_of(), ib, hi_u0)
+            let pa = lo_s[0]
+            let pb = hi_s[0]
+            if slit_clear_of_unrolled_ring(pa, pb, lo_s.view_of())
+                && slit_clear_of_unrolled_ring(pa, pb, hi_s.view_of())
+                && slit_clear_of_hole_rings(pa, pb, holes)
+            {
+                best_ia = ia
+                best_ib = ib
+                best_d2 = d2
+                found_slit = true
+                // Accept immediately if we succeeded on the lowest-`v` `hi` vertex.
+                if hk == 0 {
+                    break
+                }
+            }
+        }
+        if found_slit && hk == 0 {
+            break
+        }
+    }
+
+    if !found_slit {
+        return .None
+    }
+
+    let lo_u0 = lo_uvs[best_ia].x
+    let hi_u0 = wrap_to_ref(hi_uvs[best_ib].x, lo_u0)
+    let (lo_rv, lo_s) = rotate_unrolled_ring(lo_vids.view_of(), lo_uvs.view_of(), best_ia, lo_u0)
+    let (hi_rv, hi_s) = rotate_unrolled_ring(hi_vids.view_of(), hi_uvs.view_of(), best_ib, hi_u0)
+
+    let outer_vids: Vec<u32> = Vec.with_capacity(n_lo + n_hi + 2)
+    let outer_uvs: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n_lo + n_hi + 2)
+    for k in 0..n_lo {
+        outer_vids.push(lo_rv[k])
+        outer_uvs.push(lo_s[k])
+    }
+    outer_vids.push(lo_rv[0])
+    outer_uvs.push(d2cnc_brep_core.geom.Pt2.new(lo_s[0].x + std.f64.TAU, lo_s[0].y))
+
+    outer_vids.push(hi_rv[0])
+    outer_uvs.push(d2cnc_brep_core.geom.Pt2.new(hi_s[0].x + std.f64.TAU, hi_s[0].y))
+    for k in 0..n_hi {
+        let r = n_hi - 1 - k
+        outer_vids.push(hi_rv[r])
+        outer_uvs.push(hi_s[r])
+    }
+
+    let area = d2cnc_brep_core.quadrature.polygon_signed_area_2d(outer_uvs.view_of())
+    if area < 0.0 {
+        reverse_loop_pair(mut outer_vids, mut outer_uvs)
+    }
+
+    let uv_to_vid: Vec<u32> = Vec.with_capacity(outer_vids.len())
+    let uv_by_vid: Map<u64, d2cnc_brep_core.geom.Pt2> = Map.new()
+    let boundary_keys: Map<u64, bool> = Map.new()
+    for i in 0..outer_vids.len() {
+        uv_to_vid.push(outer_vids[i])
+        uv_by_vid.insert(outer_vids[i].to_u64(), outer_uvs[i])
+        let nxt = outer_vids[(i + 1) % outer_vids.len()]
+        boundary_keys.insert(undirected_edge_key(outer_vids[i], nxt), true)
+    }
+
+    let shift_base = std.f64.min(lo_u0, hi_u0)
+    let hole_uvs: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for hi in 0..holes.len() {
+        let lp = holes[hi]
+        if lp.vids.len() < 3 { continue }
+        let (hv, huv) = dedup_loop_pair(lp.vids.view_of(), lp.uvs.view_of())
+        if hv.len() < 3 { continue }
+        let h_area = d2cnc_brep_core.quadrature.polygon_signed_area_2d(huv.view_of())
+        if h_area.abs() <= 1e-24 { continue }
+        if h_area > 0.0 {
+            reverse_loop_pair(mut hv, mut huv)
+        }
+        let h_mid_raw = 0.5 * (lp.u_min + lp.u_max)
+        let h_mid_shifted = wrap_into_range(h_mid_raw, shift_base)
+        let du = h_mid_shifted - h_mid_raw
+        let shifted: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(huv.len())
+        for k in 0..hv.len() {
+            let sp = d2cnc_brep_core.geom.Pt2.new(huv[k].x + du, huv[k].y)
+            shifted.push(sp)
+            uv_to_vid.push(hv[k])
+            uv_by_vid.insert(hv[k].to_u64(), sp)
+            let nxt = hv[(k + 1) % hv.len()]
+            boundary_keys.insert(undirected_edge_key(hv[k], nxt), true)
+        }
+        hole_uvs.push(shifted)
+    }
+
+    let outer_scaled: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(outer_uvs.len())
+    for p in outer_uvs {
+        outer_scaled.push(d2cnc_brep_core.geom.Pt2.new(p.x * su, p.y * sv))
+    }
+    let hole_scaled: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(hole_uvs.len())
+    for hi in 0..hole_uvs.len() {
+        let hs: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(hole_uvs[hi].len())
+        for p in hole_uvs[hi] {
+            hs.push(d2cnc_brep_core.geom.Pt2.new(p.x * su, p.y * sv))
+        }
+        hole_scaled.push(hs)
+    }
+
+    let uv_tri = match triangulate_uv_with_holes_robust(outer_scaled.view_of(), hole_scaled, true, false) {
+        .Ok(t) => t
+        .Err(_) => { return .None }
+    }
+    let out_tris: Vec<MeshTri> = Vec.with_capacity(uv_tri.triangles.len())
+    let out_uvs: Vec<TriUv> = Vec.with_capacity(uv_tri.triangles.len())
+    for t in uv_tri.triangles {
+        let v0 = uv_to_vid[t.i0.to_u64()]
+        let v1 = uv_to_vid[t.i1.to_u64()]
+        let v2 = uv_to_vid[t.i2.to_u64()]
+        if v0 != v1 && v1 != v2 && v2 != v0 {
+            let p0 = uv_tri.points[t.i0.to_u64()]
+            let p1 = uv_tri.points[t.i1.to_u64()]
+            let p2 = uv_tri.points[t.i2.to_u64()]
+            out_tris.push(MeshTri { v0, v1, v2 })
+            out_uvs.push(TriUv {
+                u0: p0.x * inv_su, v0: p0.y * inv_sv,
+                u1: p1.x * inv_su, v1: p1.y * inv_sv,
+                u2: p2.x * inv_su, v2: p2.y * inv_sv,
+            })
+        }
+    }
+    if out_tris.is_empty() {
+        return .None
+    }
+    .Some((out_tris, out_uvs, uv_by_vid, boundary_keys))
+}
+
 /// Counts unmatched directed half-edges across all triangles in `tris`.
 /// A watertight closed manifold mesh has `open_boundary_edges == 0`.
 pub fn count_open_boundary_edges(tris: [MeshTri]) -> u32 {
@@ -3667,7 +4054,30 @@ priv fn evaluate_tessellation_inner(
 
         let other_empty = other_loops.is_empty()
         let band_is_wavy = wrap_loops.len() == 2 && (wrap_loops[0].v_span >= WRAP_TOL || wrap_loops[1].v_span >= WRAP_TOL)
-        let (has_band, band_a_vids, band_a_us, band_va, band_b_vids, band_b_us, band_vb, band_holes) = if wrap_loops.len() == 2 {
+        let band_is_nonmono = wrap_loops.len() == 2 && (!is_ring_u_monotone(wrap_loops[0]) || !is_ring_u_monotone(wrap_loops[1]))
+        if band_is_nonmono {
+            if triangulate_nonmonotone_periodic_band(
+                surf,
+                wrap_loops[0],
+                wrap_loops[1],
+                other_loops.view_of(),
+            ) is .Some((ntris, nuvs, nmap, nbkeys)) {
+                face_tris = ntris
+                face_tri_uvs = nuvs
+                uv_by_vid = nmap
+                boundary_keys = nbkeys
+                did_periodic = true
+                needs_curved_refine = true
+            }
+        }
+        let (has_band, band_a_vids, band_a_us, band_va, band_b_vids, band_b_us, band_vb, band_holes) = if did_periodic {
+            let e_av: Vec<u32> = []
+            let e_au: Vec<f64> = []
+            let e_bv: Vec<u32> = []
+            let e_bu: Vec<f64> = []
+            let e_hl: Vec<LoopChain> = []
+            (false, e_av, e_au, 0.0f64, e_bv, e_bu, 0.0f64, e_hl)
+        } else if wrap_loops.len() == 2 {
             let (av, au, va0) = sort_ring_by_u(wrap_loops[0].vids.view_of(), wrap_loops[0].uvs.view_of())
             let (bv, bu, vb0) = sort_ring_by_u(wrap_loops[1].vids.view_of(), wrap_loops[1].uvs.view_of())
             let (_, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
@@ -4061,9 +4471,9 @@ priv fn evaluate_tessellation_inner(
             )
             let first_tri_after = face_tris[0]
             if first_tri_after.v1 != first_tri_before.v1 && !face_tri_uvs.is_empty() {
-                for elem in mut face_tri_uvs {
-                    let tu = elem
-                    elem = TriUv {
+                for uvi in 0..face_tri_uvs.len() {
+                    let tu = face_tri_uvs[uvi]
+                    face_tri_uvs[uvi] = TriUv {
                         u0: tu.u0, v0: tu.v0,
                         u1: tu.u2, v1: tu.v2,
                         u2: tu.u1, v2: tu.v1,

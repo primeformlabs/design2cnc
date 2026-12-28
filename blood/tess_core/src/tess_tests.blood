@@ -1275,8 +1275,9 @@ test "tess_periodic_band_with_scalloped_ring_no_disk_plug" {
     let e_ring: Vec<d2cnc_brep_core.topo.EdgeId> = []
     let f_ring: Vec<bool> = []
     for k in 0..n_seg {
-        let nxt = (k + 1u64) % n_seg
-        e_ring.push(test_add_line(mut b, ring_pts[k], ring_pts[nxt], ring_vids[k], ring_vids[nxt]))
+        let idx = n_seg - 1u64 - k
+        let nxt = (idx + 1u64) % n_seg
+        e_ring.push(test_add_line(mut b, ring_pts[idx], ring_pts[nxt], ring_vids[idx], ring_vids[nxt]))
         f_ring.push(false)
     }
 
@@ -1446,4 +1447,122 @@ test "tess_reconcile_winding_flips_single_inverted_face" {
         assert tris[ti].v1 == cert.mesh.triangles[ti].v1
         assert tris[ti].v2 == cert.mesh.triangles[ti].v2
     }
+}
+
+/// Regression test for a periodic cylinder with one smooth bottom circle (`Z=0`) and one deeply
+/// notched/overhanging C-shaped top rim (non-monotone `u` moving backwards inside the slot):
+/// `sort_ring_by_u` would bridge straight across the slot opening, whereas the cyclic-order slit
+/// triangulation must keep every top-rim edge intact and emit zero chords bridging the slot mouth.
+test "tess_periodic_band_with_keyhole_slotted_rim" {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let r = 10.0
+    let z_lo = 0.0
+    let z_hi = 6.0
+    let z_slot = 2.0
+    let cyl_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_lo),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let s_cyl = b.add_surface(.Cylinder { frame: cyl_frame, radius: r })
+
+    // Closed circular bottom edge at Z = 0.
+    let v_b0 = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(r, 0.0, z_lo), 1e-7)
+    let c_bot = b.add_curve3(.Circle { frame: cyl_frame, radius: r })
+    let e_bot = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_bot, v_start: v_b0.idx, v_end: v_b0.idx,
+        t_min: 0.0, t_max: std.f64.TAU, tol_mm: 1e-7, closed: true, degenerated: false,
+    })
+    let l_bot = test_add_loop(mut b, 0u32, [e_bot], [true], false)
+
+    // Top rim with a C-shaped overhanging keyhole slot around angle 0:
+    //   p0 (a=+0.15, z=6.0) -> p1 (a=+0.15, z=5.0) -> p2 (a=+0.30, z=4.0) [overhang!]
+    //   -> p3 (a=0.0, z=2.0) -> p4 (a=-0.30, z=4.0) [overhang!]
+    //   -> p5 (a=-0.15, z=5.0) -> p6 (a=-0.15, z=6.0)
+    //   -> circular arc at z=6.0 back from a=-0.15 to a=+0.15 (long way around!).
+    let p0 = d2cnc_brep_core.geom.Pt3.new(r * 0.15_f64.cos(), r * 0.15_f64.sin(), z_hi)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(r * 0.15_f64.cos(), r * 0.15_f64.sin(), 5.0)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(r * 0.30_f64.cos(), r * 0.30_f64.sin(), 4.0)
+    let p3 = d2cnc_brep_core.geom.Pt3.new(r * 0.0_f64.cos(), r * 0.0_f64.sin(), z_slot)
+    let p4 = d2cnc_brep_core.geom.Pt3.new(r * (-0.30_f64).cos(), r * (-0.30_f64).sin(), 4.0)
+    let p5 = d2cnc_brep_core.geom.Pt3.new(r * (-0.15_f64).cos(), r * (-0.15_f64).sin(), 5.0)
+    let p6 = d2cnc_brep_core.geom.Pt3.new(r * (-0.15_f64).cos(), r * (-0.15_f64).sin(), z_hi)
+    let v0 = b.add_vertex(p0, 1e-7)
+    let v1 = b.add_vertex(p1, 1e-7)
+    let v2 = b.add_vertex(p2, 1e-7)
+    let v3 = b.add_vertex(p3, 1e-7)
+    let v4 = b.add_vertex(p4, 1e-7)
+    let v5 = b.add_vertex(p5, 1e-7)
+    let v6 = b.add_vertex(p6, 1e-7)
+
+    let e0 = test_add_line(mut b, p0, p1, v0, v1)
+    let e1 = test_add_line(mut b, p1, p2, v1, v2)
+    let e2 = test_add_line(mut b, p2, p3, v2, v3)
+    let e3 = test_add_line(mut b, p3, p4, v3, v4)
+    let e4 = test_add_line(mut b, p4, p5, v4, v5)
+    let e5 = test_add_line(mut b, p5, p6, v5, v6)
+    let top_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_hi),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let c_top = b.add_curve3(.Circle { frame: top_frame, radius: r })
+    let e_arc = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_top, v_start: v0.idx, v_end: v6.idx,
+        t_min: 0.15, t_max: std.f64.TAU - 0.15, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let l_top = test_add_loop(
+        mut b,
+        0u32,
+        [e0, e1, e2, e3, e4, e5, e_arc],
+        [true, true, true, true, true, true, false],
+        true,
+    )
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: z_lo, v_max: z_hi,
+        outer_loop: l_top, loop_start: l_bot, loop_count: 2u32, forward: true, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    let brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.08,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 20.0)
+    assert cert.mesh.triangles.len() >= 20u64
+    // No triangle edge may bridge across the keyhole slot opening (connecting `ang < -0.10` to
+    // `ang > +0.10` with short angular span `|da| < 1.0` at `z > 3.5`).
+    for t in cert.mesh.triangles {
+        let vs: [u32; 3] = [t.v0, t.v1, t.v2]
+        for ei in 0..3u64 {
+            let pa = cert.mesh.positions[vs[ei].to_u64()]
+            let pb = cert.mesh.positions[vs[(ei + 1u64) % 3u64].to_u64()]
+            if pa.z > 3.5 && pb.z > 3.5 {
+                let aa = std.f64.atan2(pa.y, pa.x)
+                let ab = std.f64.atan2(pb.y, pb.x)
+                let da = (aa - ab).abs()
+                let crosses = (aa < -0.10 && ab > 0.10) || (ab < -0.10 && aa > 0.10)
+                assert !(crosses && da < 1.0)
+            }
+        }
+    }
+    // Also verify the keyhole bottom vertex (0, 2) is actually emitted and present in the mesh.
+    let found_bottom = false
+    for p in cert.mesh.positions {
+        let ang = std.f64.atan2(p.y, p.x)
+        if ang.abs() < 0.02 && (p.z - z_slot).abs() < 0.02 {
+            found_bottom = true
+            break
+        }
+    }
+    assert found_bottom
 }
