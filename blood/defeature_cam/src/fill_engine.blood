@@ -379,6 +379,8 @@ pub struct DefeaturePlan {
     pub swarf_strips: Vec<SwarfStripSpec> = []
     /// Doubly-curved freeform patches with sampled 3D `patch_rows` for ClearNC `v0.29.49` `surface_finish` (`#641` §B3).
     pub sculpted_surfaces: Vec<SculptedSurfaceSpec> = []
+    /// Exact analytical Z-normal planar shoulder stations (radial span >= 0.5mm) for turned OD snapping.
+    pub exact_od_z_stations_mm: Vec<f64> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -11726,6 +11728,43 @@ pub fn plan_defeature_to_stock(
         mut steps,
     )
 
+    // Collect exact analytical Z-normal planar shoulder stations (radial span >= 0.5mm)
+    // so downstream turned OD profiles snap binned 90-degree shoulders to 0.000mm exact CAD Z
+    // even when symmetric ends merge into a single `od_step_turn_fill` span.
+    let exact_od_z_stations_mm: Vec<f64> = []
+    if stock.kind == "cylinder" {
+        for fi_ez in 0..init_snap.faces.len() {
+            let .Some(fr_ez) = init_snap.get_face(fi_ez) else { continue }
+            let sid_ez = fr_ez.surf_id.to_u64()
+            if sid_ez >= init_snap.surfaces.len() { continue }
+            match init_snap.surfaces[sid_ez] {
+                .Plane { frame: pf_ez } => {
+                    if pf_ez.z_dir.dot(frame.z_dir).abs() >= 0.99 {
+                        let z_ez = pf_ez.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                        if z_ez >= stock.z_min_mm + 0.15 && z_ez <= stock.z_max_mm - 0.15 {
+                            let pts_ez = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fi_ez.to_u32())
+                            let r0_ez = std.f64.INFINITY
+                            let r1_ez = std.f64.NEG_INFINITY
+                            for p_ez in pts_ez {
+                                let (rr_ez, _, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p_ez)
+                                if rr_ez < r0_ez { r0_ez = rr_ez }
+                                if rr_ez > r1_ez { r1_ez = rr_ez }
+                            }
+                            if r1_ez - r0_ez >= 0.5 {
+                                let dup_ez = false
+                                for ex_ez in exact_od_z_stations_mm {
+                                    if (ex_ez - z_ez).abs() < 0.005 { dup_ez = true; break }
+                                }
+                                if !dup_ez { exact_od_z_stations_mm.push(z_ez) }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     .Ok(DefeaturePlan {
         stock,
         initial_faces: init_faces,
@@ -11766,5 +11805,6 @@ pub fn plan_defeature_to_stock(
         engraves,
         swarf_strips,
         sculpted_surfaces,
+        exact_od_z_stations_mm,
     })
 }
