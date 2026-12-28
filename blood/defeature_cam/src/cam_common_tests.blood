@@ -1,0 +1,227 @@
+/// Unit tests for `d2cnc_defeature_cam.cam_common` (`caps: []`).
+namespace d2cnc_defeature_cam.cam_common_tests
+
+priv fn make_box_tris(
+    x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64,
+) -> Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> {
+    let p000 = d2cnc_brep_core.geom.Pt3.new(x0, y0, z0)
+    let p100 = d2cnc_brep_core.geom.Pt3.new(x1, y0, z0)
+    let p110 = d2cnc_brep_core.geom.Pt3.new(x1, y1, z0)
+    let p010 = d2cnc_brep_core.geom.Pt3.new(x0, y1, z0)
+    let p001 = d2cnc_brep_core.geom.Pt3.new(x0, y0, z1)
+    let p101 = d2cnc_brep_core.geom.Pt3.new(x1, y0, z1)
+    let p111 = d2cnc_brep_core.geom.Pt3.new(x1, y1, z1)
+    let p011 = d2cnc_brep_core.geom.Pt3.new(x0, y1, z1)
+    [
+        // -Z / +Z
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p000, b: p110, c: p100, face_idx: 0u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p000, b: p010, c: p110, face_idx: 0u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p001, b: p101, c: p111, face_idx: 1u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p001, b: p111, c: p011, face_idx: 1u32 },
+        // -Y / +Y
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p000, b: p100, c: p101, face_idx: 2u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p000, b: p101, c: p001, face_idx: 2u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p010, b: p111, c: p110, face_idx: 3u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p010, b: p011, c: p111, face_idx: 3u32 },
+        // -X / +X
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p000, b: p001, c: p011, face_idx: 4u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p000, b: p011, c: p010, face_idx: 4u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p100, b: p110, c: p111, face_idx: 5u32 },
+        d2cnc_defeature_cam.cam_common.Tri3Cam { a: p100, b: p111, c: p101, face_idx: 5u32 },
+    ]
+}
+
+test "cam_common formatting suppresses negative zero and pads decimals" {
+    assert d2cnc_defeature_cam.cam_common.fmt_2(-0.00000001) == "0.00"
+    assert d2cnc_defeature_cam.cam_common.fmt_3(12.005) == "12.005"
+    assert d2cnc_defeature_cam.cam_common.fmt_4(-1.0234) == "-1.0234"
+    assert d2cnc_defeature_cam.cam_common.fmt_5(0.00007) == "0.00007"
+    assert d2cnc_defeature_cam.cam_common.fmt_dia_ident(6.0) == "6"
+    assert d2cnc_defeature_cam.cam_common.fmt_dia_ident(2.5) == "2_5"
+    assert d2cnc_defeature_cam.cam_common.fmt_dia_ident_100(2.5) == "250"
+    assert d2cnc_defeature_cam.cam_common.fmt_dia_ident_100(6.0) == "6"
+}
+
+test "cam_common poly_area_2d and bbox_2d" {
+    let sq: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(1.0, 2.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 2.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 7.0),
+        d2cnc_brep_core.geom.Pt2.new(1.0, 7.0),
+    ]
+    assert (d2cnc_defeature_cam.cam_common.poly_area_2d(sq.view_of()) - 20.0).abs() < 1e-9
+    let bb = d2cnc_defeature_cam.cam_common.bbox_2d(sq.view_of())
+    assert bb.0 == 1.0 && bb.1 == 5.0 && bb.2 == 2.0 && bb.3 == 7.0
+    assert d2cnc_defeature_cam.cam_common.bbox_2d_overlaps(bb, (4.9, 8.0, 6.9, 9.0), 0.0)
+    assert !d2cnc_defeature_cam.cam_common.bbox_2d_overlaps(bb, (6.0, 8.0, 2.0, 7.0), 0.5)
+}
+
+test "cam_common pick_rigid_tool enforces CNC-MC01 rpm cap, CNC-5X03 reach, and L/D" {
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+    // Small tool on an 8100 rpm VF-2 must NEVER exceed 8100 rpm!
+    let t_vf2 = d2cnc_defeature_cam.cam_common.pick_rigid_tool(
+        d2cnc_defeature_cam.cam_common.ToolSizingRequest {
+            max_dia_mm: 2.5,
+            min_dia_mm: 0.4,
+            cut_depth_mm: 14.0,
+            machine_max_rpm: 8100.0,
+            max_l_over_d: 6.0,
+            span_fill_ratio: 0.90,
+            is_ball: false,
+            surface_speed_m_min: 180.0,
+        },
+        pol,
+    )
+    assert (t_vf2.dia_mm - 2.0).abs() < 1e-6
+    assert t_vf2.rpm <= 8100i64
+    assert t_vf2.flute_len_mm >= 16.0
+    assert t_vf2.reach_mm >= 20.0
+    assert t_vf2.exceeds_l_over_d_limit
+    let dsl = d2cnc_defeature_cam.cam_common.render_mill_tool_dsl(t_vf2)
+    assert dsl.contains("type: flat_end_mill")
+    assert dsl.contains("center_cutting: true")
+
+    // Intern deduplicates same-diameter tools and widens reach monotonically.
+    let tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec> = []
+    let n1 = d2cnc_defeature_cam.cam_common.intern_rigid_tool(mut tools, t_vf2)
+    let deeper = d2cnc_defeature_cam.cam_common.pick_rigid_tool(
+        d2cnc_defeature_cam.cam_common.ToolSizingRequest {
+            max_dia_mm: 2.5,
+            min_dia_mm: 0.4,
+            cut_depth_mm: 22.0,
+            machine_max_rpm: 12000.0,
+            max_l_over_d: 6.0,
+            span_fill_ratio: 0.90,
+            is_ball: false,
+            surface_speed_m_min: 180.0,
+        },
+        pol,
+    )
+    let n2 = d2cnc_defeature_cam.cam_common.intern_rigid_tool(mut tools, deeper)
+    assert n1 == n2
+    assert tools.len() == 1u64
+    assert tools[0].reach_mm >= 28.0
+    assert tools[0].rpm <= 8100i64
+}
+
+test "cam_common extend_open_edges_clear_sky extends only open mouth of U-channel" {
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+    let u = d2cnc_brep_core.geom.Vec3.unit_x()
+    let v = d2cnc_brep_core.geom.Vec3.unit_y()
+    let w = d2cnc_brep_core.geom.Vec3.unit_z()
+    // Build a U-channel pocket [0,10] x [0,10] x [0,5] enclosed on -X, +X, +Y walls, OPEN on -Y!
+    let tris: Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> = []
+    for t in make_box_tris(-4.0, 0.0, 0.0, 14.0, 0.0, 5.0) { tris.push(t) }   // -X wall
+    for t in make_box_tris(10.0, 14.0, 0.0, 14.0, 0.0, 5.0) { tris.push(t) }  // +X wall
+    for t in make_box_tris(0.0, 10.0, 10.0, 14.0, 0.0, 5.0) { tris.push(t) }  // +Y back wall
+    let pkt = d2cnc_defeature_cam.cam_common.loop2_rect(0.0, 0.0, 10.0, 10.0)
+    let res = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(
+        tris.view_of(), u, v, w, 0.0, 5.0, pkt, 1.5, pol,
+    )
+    // ONLY -Y mouth extends from 0.0 -> -1.5; -X, +X, +Y remain pinned exact!
+    assert (res.extended_loop.min_y - (-1.5)).abs() < 1e-6
+    assert (res.extended_loop.max_y - 10.0).abs() < 1e-6
+    assert (res.extended_loop.min_x - 0.0).abs() < 1e-6
+    assert (res.extended_loop.max_x - 10.0).abs() < 1e-6
+    assert res.extended_edge_flags.len() == 4u64
+    assert res.extended_edge_flags[0]
+    assert !res.extended_edge_flags[1]
+    assert !res.extended_edge_flags[2]
+    assert !res.extended_edge_flags[3]
+}
+
+test "cam_common extend_open_edges_clear_sky handles non-rectangular 5-edge pocket" {
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+    let u = d2cnc_brep_core.geom.Vec3.unit_x()
+    let v = d2cnc_brep_core.geom.Vec3.unit_y()
+    let w = d2cnc_brep_core.geom.Vec3.unit_z()
+    // 5-edge chamfered-back U-channel: open along -Y (0,0)->(10,0), walled on +X, chamfer, +Y, -X.
+    let tris: Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> = []
+    for t in make_box_tris(-4.0, 0.0, 0.0, 14.0, 0.0, 5.0) { tris.push(t) }   // -X wall
+    for t in make_box_tris(10.0, 14.0, 0.0, 14.0, 0.0, 5.0) { tris.push(t) }  // +X wall
+    for t in make_box_tris(0.0, 10.0, 10.0, 14.0, 0.0, 5.0) { tris.push(t) }  // +Y back wall
+    // Exact chamfer wall right on (10,7)->(7,10) closing the +X/+Y corner outside the pocket.
+    let c00 = d2cnc_brep_core.geom.Pt3.new(10.0, 7.0, 0.0)
+    let c10 = d2cnc_brep_core.geom.Pt3.new(7.0, 10.0, 0.0)
+    let c01 = d2cnc_brep_core.geom.Pt3.new(10.0, 7.0, 5.0)
+    let c11 = d2cnc_brep_core.geom.Pt3.new(7.0, 10.0, 5.0)
+    tris.push(d2cnc_defeature_cam.cam_common.Tri3Cam { a: c00, b: c10, c: c11, face_idx: 6u32 })
+    tris.push(d2cnc_defeature_cam.cam_common.Tri3Cam { a: c00, b: c11, c: c01, face_idx: 6u32 })
+    let poly: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 7.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+    let lp = d2cnc_defeature_cam.cam_common.loop2_from_poly(poly.view_of())
+    let res = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(
+        tris.view_of(), u, v, w, 0.0, 5.0, lp, 1.5, pol,
+    )
+    assert res.extended_edge_flags.len() == 5u64
+    assert res.extended_edge_flags[0]
+    assert !res.extended_edge_flags[1]
+    assert !res.extended_edge_flags[2]
+    assert !res.extended_edge_flags[3]
+    assert !res.extended_edge_flags[4]
+    assert (res.extended_loop.min_y - (-1.5)).abs() < 1e-6
+    assert (res.extended_loop.max_y - 10.0).abs() < 1e-6
+    assert (res.extended_loop.min_x - 0.0).abs() < 1e-6
+    assert (res.extended_loop.max_x - 10.0).abs() < 1e-6
+}
+
+test "cam_common tris_block_cylinder detects overhang and ignores hollow bore wall" {
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+    let u = d2cnc_brep_core.geom.Vec3.unit_x()
+    let v = d2cnc_brep_core.geom.Vec3.unit_y()
+    let w = d2cnc_brep_core.geom.Vec3.unit_z()
+    // Solid rib passing through center of cylinder (0,0) R=5, z in [0,10]: MUST block!
+    let rib = make_box_tris(-1.0, 1.0, -8.0, 8.0, 3.0, 7.0)
+    assert d2cnc_defeature_cam.cam_common.tris_block_cylinder(
+        rib.view_of(), u, v, w, 0.0, 0.0, 5.0, 0.0, 10.0, pol,
+    )
+    // Solid block strictly outside r >= 6.0: MUST NOT block R=5 cylinder!
+    let outside = make_box_tris(6.0, 10.0, -5.0, 5.0, 0.0, 10.0)
+    assert !d2cnc_defeature_cam.cam_common.tris_block_cylinder(
+        outside.view_of(), u, v, w, 0.0, 0.0, 5.0, 0.0, 10.0, pol,
+    )
+}
+
+test "cam_common closed pocket with huge spanning wall stays pinned and 2-open corner extends both" {
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+    let u = d2cnc_brep_core.geom.Vec3.unit_x()
+    let v = d2cnc_brep_core.geom.Vec3.unit_y()
+    let w = d2cnc_brep_core.geom.Vec3.unit_z()
+    let pkt = d2cnc_defeature_cam.cam_common.loop2_rect(0.0, 0.0, 10.0, 10.0)
+
+    // 1. Fully enclosed pocket bounded by HUGE 200mm spanning walls (centroids far outside pocket!).
+    let closed_tris: Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> = []
+    for t in make_box_tris(-100.0, 0.0, -100.0, 100.0, 0.0, 5.0) { closed_tris.push(t) }
+    for t in make_box_tris(10.0, 110.0, -100.0, 100.0, 0.0, 5.0) { closed_tris.push(t) }
+    for t in make_box_tris(-100.0, 110.0, -100.0, 0.0, 0.0, 5.0) { closed_tris.push(t) }
+    for t in make_box_tris(-100.0, 110.0, 10.0, 110.0, 0.0, 5.0) { closed_tris.push(t) }
+    let r_closed = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(
+        closed_tris.view_of(), u, v, w, 0.0, 5.0, pkt, 1.5, pol,
+    )
+    assert r_closed.applied_pad_mm == 0.0
+    assert (r_closed.extended_loop.min_x - 0.0).abs() < 1e-6
+    assert (r_closed.extended_loop.max_x - 10.0).abs() < 1e-6
+    assert (r_closed.extended_loop.min_y - 0.0).abs() < 1e-6
+    assert (r_closed.extended_loop.max_y - 10.0).abs() < 1e-6
+
+    // 2. Corner pocket walled on -X and +Y, OPEN on -Y and +X!
+    let corner_tris: Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> = []
+    for t in make_box_tris(-4.0, 0.0, 0.0, 14.0, 0.0, 5.0) { corner_tris.push(t) }
+    for t in make_box_tris(0.0, 10.0, 10.0, 14.0, 0.0, 5.0) { corner_tris.push(t) }
+    let r_corner = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(
+        corner_tris.view_of(), u, v, w, 0.0, 5.0, pkt, 1.5, pol,
+    )
+    assert (r_corner.extended_loop.min_y - (-1.5)).abs() < 1e-6
+    assert (r_corner.extended_loop.max_x - 11.5).abs() < 1e-6
+    assert (r_corner.extended_loop.min_x - 0.0).abs() < 1e-6
+    assert (r_corner.extended_loop.max_y - 10.0).abs() < 1e-6
+    assert r_corner.extended_edge_flags[0]
+    assert r_corner.extended_edge_flags[1]
+    assert !r_corner.extended_edge_flags[2]
+    assert !r_corner.extended_edge_flags[3]
+}
