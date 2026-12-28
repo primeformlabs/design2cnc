@@ -2008,6 +2008,41 @@ priv fn render_contour_from_segs_mode(
 priv fn match_chamfers_to_profile(mut pts: Vec<ProfilePt>, chamfers: [ChamferCluster]) {
     let m = pts.len()
     if m < 3 { return }
+    // Snap a bin-quantized front-face chamfer ramp (`pts[0..k]`) directly to the exact
+    // CAD `chamfer_heal` bevel `(d_in, 0) -> (d_out, -size)` so 1-bin quantization never
+    // leaves a clipped flat nose or oversized corner.
+    for ch in chamfers {
+        if ch.z_mach >= -ch.size_mm - 0.5
+            && ch.size_mm >= 0.3 && ch.size_mm <= 4.0
+            && ch.outer_dia_mm > ch.dia_mm + 0.5
+            && pts.len() >= 3u64
+            && pts[0].z_mm.abs() <= 0.01
+            && pts[0].dia_mm >= ch.dia_mm - 0.1
+            && pts[0].dia_mm < ch.outer_dia_mm - 0.1
+        {
+            let hit_k: u64 = 0u64
+            for k in 1..pts.len() {
+                if pts[k].z_mm < -(ch.size_mm + 0.6) { break }
+                if (pts[k].dia_mm - ch.outer_dia_mm).abs() <= 0.15 {
+                    hit_k = k
+                    break
+                }
+            }
+            if hit_k >= 1u64 && hit_k + 1u64 < pts.len() && pts[hit_k + 1u64].z_mm <= -ch.size_mm - 0.1 {
+                let next_d = pts[hit_k + 1u64].dia_mm
+                if (next_d - ch.outer_dia_mm).abs() <= 0.15 {
+                    pts[0] = ProfilePt { dia_mm: ch.dia_mm, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 }
+                    pts[hit_k] = ProfilePt { dia_mm: ch.outer_dia_mm, z_mm: -ch.size_mm, chamfer_mm: 0.0, fillet_mm: 0.0 }
+                    let rm_idx: u64 = 1u64
+                    while rm_idx < hit_k {
+                        let _ = pts.remove(1u64) ?? pts[0]
+                        rm_idx += 1u64
+                    }
+                    m = pts.len()
+                }
+            }
+        }
+    }
     for ch in chamfers {
         for i in 1..(m - 1) {
             let p_prev = pts[i - 1]
@@ -11149,13 +11184,38 @@ pub fn synthesize_reverse_cam(
                 }
             }
         }
-        // Also cap rear_bore against any smaller coaxial hole overlapping the rear end.
+        // Also cap rear_bore against any smaller coaxial hole truly opening at the rear entry;
+        // if it sits behind a wider rear counterbore, insert it as an inner bore step so the
+        // outer counterbore is preserved without gouging the narrower inner lip.
+        let inner_hole_rb_segs: Vec<BoreSeg> = []
         for h_rb in holes {
             if h_rb.is_axial && h_rb.radial_pos_mm <= 0.5 && h_rb.dia_mm >= 2.0 && h_rb.z_end_mach <= -part_len + 2.0 {
-                if rear_bore_tooth_cap_dia <= 0.0 || h_rb.dia_mm < rear_bore_tooth_cap_dia {
+                let behind_wider_cb = false
+                for rb_w in rear_bores {
+                    if rb_w.z_front_mach <= h_rb.z_end_mach + 0.05 && rb_w.dia_mm > h_rb.dia_mm + 0.5 {
+                        behind_wider_cb = true
+                        break
+                    }
+                }
+                if behind_wider_cb {
+                    inner_hole_rb_segs.push(BoreSeg {
+                        source_step: h_rb.source_step,
+                        dia_mm: h_rb.dia_mm,
+                        outer_dia_mm: h_rb.dia_mm,
+                        z_front_mach: h_rb.z_start_mach,
+                        z_back_mach: h_rb.z_end_mach,
+                        depth_mm: h_rb.depth_mm,
+                        volume_mm3: h_rb.volume_mm3,
+                        label: h_rb.label.clone(),
+                        is_rear: true,
+                    })
+                } else if rear_bore_tooth_cap_dia <= 0.0 || h_rb.dia_mm < rear_bore_tooth_cap_dia {
                     rear_bore_tooth_cap_dia = h_rb.dia_mm
                 }
             }
+        }
+        for ih_rb in inner_hole_rb_segs {
+            rear_bores.push(ih_rb.clone())
         }
     }
     let front_bore_tooth_cap_dia: f64 = 0.0
