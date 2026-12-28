@@ -1425,6 +1425,10 @@ priv fn pa_stage_outer_tiers(
                     }
                 }
             }
+            // Project coarse/sawtooth polygon chords on convex vertical `Cone` faces strictly
+            // outward onto the exact band-max cone radius `r_band` (0-gouge, eliminates coarse
+            // conical tessellation chord gouges like `14mm` chords cutting into 45° bevels!).
+            u_all = pa_project_band_to_convex_cones(snap, stock_to_op1, cfg, u_all, zb, zt)
             // Merge with previous band if silhouette matches identically!
             let merged_prev = false
             if !band_polys.is_empty() && pa_poly_lists_match(band_polys[band_polys.len() - 1].view_of(), u_all.view_of()) {
@@ -4383,6 +4387,171 @@ priv fn pa_intersect_two_circles_near(
     let d2 = (p2x - px) * (p2x - px) + (p2y - py) * (p2y - py)
     let (bx, by, bd) = if d1 <= d2 { (p1x, p1y, d1.sqrt()) } else { (p2x, p2y, d2.sqrt()) }
     if bd <= max_shift { (bx, by, true) } else { (px, py, false) }
+}
+
+/// Projects coarse or sawtooth polygon chords lying on convex vertical B-Rep `Cone` faces
+/// strictly outward onto the exact maximum cone radius `r_band` within `[zb, zt]`.
+/// Eliminates coarse conical tessellation chord gouges (e.g., 45° bevel bands) with zero
+/// risk of gouging adjacent flat/notch geometry.
+priv fn pa_project_band_to_convex_cones(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    polys_in: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    zb: f64,
+    zt: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let nf = snap.faces.len()
+    let c_cx: Vec<f64> = []
+    let c_cy: Vec<f64> = []
+    let c_rb: Vec<f64> = []
+    let c_angs: Vec<Vec<f64>> = []
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cone { frame: cf, semi_angle_rad, ref_radius } = snap.surfaces[sid] else { continue }
+        let ax = pa_world_to_frame_vec(stock_to_op1, cf.z_dir)
+        if (ax.z).abs() < cfg.axis_cos_tol { continue }
+        let tan_a = semi_angle_rad.tan().abs()
+        if tan_a < 0.05 || tan_a > 5.0 { continue }
+        let fpts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if fpts_w.is_empty() { continue }
+        let co = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+        // Check convexity from outward surface normal vs radial vector.
+        let sp0_w = fpts_w[0]
+        let nw = pa_eval_face_normal_world(snap.surfaces[sid], fr.forward, sp0_w)
+        let n_op = pa_world_to_frame_vec(stock_to_op1, nw)
+        let sp0 = pa_world_to_frame_pt(stock_to_op1, sp0_w)
+        let rx0 = sp0.x - co.x
+        let ry0 = sp0.y - co.y
+        if n_op.x * rx0 + n_op.y * ry0 <= 0.0 { continue }
+        // Determine axial overlap & exact radius slope sign from actual sample points.
+        let fz_lo = 1e30; let fz_hi = -1e30
+        let err_pos = 0.0; let err_neg = 0.0
+        let angs: Vec<f64> = []
+        for pw in fpts_w {
+            let p = pa_world_to_frame_pt(stock_to_op1, pw)
+            if p.z < fz_lo { fz_lo = p.z }
+            if p.z > fz_hi { fz_hi = p.z }
+            let dx = p.x - co.x; let dy = p.y - co.y
+            let rp = (dx * dx + dy * dy).sqrt()
+            let r_p = ref_radius + (p.z - co.z) * tan_a
+            let r_n = ref_radius - (p.z - co.z) * tan_a
+            let ep = (rp - r_p).abs()
+            let en = (rp - r_n).abs()
+            if ep > err_pos { err_pos = ep }
+            if en > err_neg { err_neg = en }
+            if p.z >= zb - 0.35 && p.z <= zt + 0.35 {
+                angs.push(dy.atan2(dx))
+            }
+        }
+        if fz_hi < zb - 0.05 || fz_lo > zt + 0.05 || fz_hi - fz_lo < 1.5 || angs.is_empty() { continue }
+        let sgn = if err_pos <= err_neg { 1.0 } else { -1.0 }
+        let best_err = if err_pos <= err_neg { err_pos } else { err_neg }
+        if best_err > 0.08 { continue }
+        let z0_ov = zb.max(fz_lo)
+        let z1_ov = zt.min(fz_hi)
+        let r0_ov = ref_radius + (z0_ov - co.z) * sgn * tan_a
+        let r1_ov = ref_radius + (z1_ov - co.z) * sgn * tan_a
+        let r_band = r0_ov.max(r1_ov)
+        if r_band < 1.5 { continue }
+        c_cx.push(co.x)
+        c_cy.push(co.y)
+        c_rb.push(r_band)
+        c_angs.push(angs)
+    }
+    if c_rb.is_empty() { return polys_in.clone() }
+
+    let out_all: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(polys_in.len())
+    for ply in polys_in {
+        let n = ply.len()
+        if n < 3 {
+            out_all.push(ply.clone())
+            continue
+        }
+        let res_ply: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p_prev = ply[(i + n - 1) % n]
+            let p0 = ply[i]
+            let p1 = ply[(i + 1) % n]
+            let dx_e = p1.x - p0.x
+            let dy_e = p1.y - p0.y
+            let ch = (dx_e * dx_e + dy_e * dy_e).sqrt()
+            let did_sub = false
+            // Only densify genuinely coarse chords (`ch >= 1.5mm`, `da > 0.06 rad`, `rm < rb - 0.04`)
+            // lying squarely on a convex vertical `Cone` face (never touches fine chamfers or notches!).
+            if ch >= 1.5 {
+                for ci in 0..c_rb.len() {
+                    let cx = c_cx[ci]; let cy = c_cy[ci]; let rb = c_rb[ci]
+                    let r0 = ((p0.x - cx) * (p0.x - cx) + (p0.y - cy) * (p0.y - cy)).sqrt()
+                    let r1 = ((p1.x - cx) * (p1.x - cx) + (p1.y - cy) * (p1.y - cy)).sqrt()
+                    let mx = 0.5 * (p0.x + p1.x); let my = 0.5 * (p0.y + p1.y)
+                    let rm = ((mx - cx) * (mx - cx) + (my - cy) * (my - cy)).sqrt()
+                    if r0 < rb - 0.45 || r0 > rb + 0.04 || r1 < rb - 0.45 || r1 > rb + 0.04 { continue }
+                    if rm >= rb - 0.04 { continue }
+                    let cross = (p0.x - cx) * (p1.y - cy) - (p0.y - cy) * (p1.x - cx)
+                    if cross <= 0.0 { continue }
+                    let a0 = (p0.y - cy).atan2(p0.x - cx)
+                    let a1 = (p1.y - cy).atan2(p1.x - cx)
+                    let da = a1 - a0
+                    while da <= 0.0 { da += std.f64.TAU }
+                    if da <= 0.06 || da >= 1.2 { continue }
+                    let am = a0 + da * 0.5
+                    let near_m = false; let near_0 = false; let near_1 = false
+                    for sa in c_angs[ci] {
+                        let dm = (sa - am).sin().atan2((sa - am).cos()).abs()
+                        if dm <= 0.25 { near_m = true }
+                        let d0 = (sa - a0).sin().atan2((sa - a0).cos()).abs()
+                        if d0 <= 0.25 { near_0 = true }
+                        let d1 = (sa - a1).sin().atan2((sa - a1).cos()).abs()
+                        if d1 <= 0.25 { near_1 = true }
+                        if near_m && near_0 && near_1 { break }
+                    }
+                    if !near_m || !near_0 || !near_1 { continue }
+                    let n_sub = (da / 0.05).ceil().to_u64()
+                    if n_sub < 2u64 { n_sub = 2u64 }
+                    for k in 0..n_sub {
+                        let ak = a0 + da * (k.to_f64() / n_sub.to_f64())
+                        res_ply.push(d2cnc_brep_core.geom.Pt2.new(cx + rb * ak.cos(), cy + rb * ak.sin()))
+                    }
+                    did_sub = true
+                    break
+                }
+            }
+            if !did_sub {
+                // Only snap an isolated mid-span sawtooth vertex outward when BOTH neighbors
+                // lie strictly on the same cone radius band (never touches corners/notches/chamfers!).
+                let snapped_v = false
+                for ci in 0..c_rb.len() {
+                    let cx = c_cx[ci]; let cy = c_cy[ci]; let rb = c_rb[ci]
+                    let r0 = ((p0.x - cx) * (p0.x - cx) + (p0.y - cy) * (p0.y - cy)).sqrt()
+                    if r0 >= rb - 0.45 && r0 < rb - 0.015 {
+                        let rp = ((p_prev.x - cx) * (p_prev.x - cx) + (p_prev.y - cy) * (p_prev.y - cy)).sqrt()
+                        let rn = ((p1.x - cx) * (p1.x - cx) + (p1.y - cy) * (p1.y - cy)).sqrt()
+                        if rp >= rb - 0.45 && rp <= rb + 0.04 && rn >= rb - 0.45 && rn <= rb + 0.04 {
+                            let a0 = (p0.y - cy).atan2(p0.x - cx)
+                            let near_0 = false
+                            for sa in c_angs[ci] {
+                                let d0 = (sa - a0).sin().atan2((sa - a0).cos()).abs()
+                                if d0 <= 0.25 { near_0 = true; break }
+                            }
+                            if near_0 {
+                                res_ply.push(d2cnc_brep_core.geom.Pt2.new(cx + rb * a0.cos(), cy + rb * a0.sin()))
+                                snapped_v = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if !snapped_v {
+                    res_ply.push(p0)
+                }
+            }
+        }
+        out_all.push(res_ply)
+    }
+    out_all
 }
 
 priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
