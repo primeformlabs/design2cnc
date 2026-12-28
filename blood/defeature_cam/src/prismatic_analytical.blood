@@ -4812,6 +4812,38 @@ priv fn pa_loop_outside_outer_tier(
     true
 }
 
+priv fn pa_has_sharp_interior_tip(lp: d2cnc_defeature_cam.cam_common.Loop2Cam) -> bool {
+    if lp.is_full_circle { return false }
+    let n = lp.segs.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        let s0 = lp.segs[i]
+        let s1 = lp.segs[(i + 1u64) % n]
+        let t0x = if s0.is_arc {
+            let rx = s0.x1 - s0.cx; let ry = s0.y1 - s0.cy
+            if s0.cw { ry } else { -ry }
+        } else { s0.x1 - s0.x0 }
+        let t0y = if s0.is_arc {
+            let rx = s0.x1 - s0.cx; let ry = s0.y1 - s0.cy
+            if s0.cw { -rx } else { rx }
+        } else { s0.y1 - s0.y0 }
+        let t1x = if s1.is_arc {
+            let rx = s1.x0 - s1.cx; let ry = s1.y0 - s1.cy
+            if s1.cw { ry } else { -ry }
+        } else { s1.x1 - s1.x0 }
+        let t1y = if s1.is_arc {
+            let rx = s1.x0 - s1.cx; let ry = s1.y0 - s1.cy
+            if s1.cw { -rx } else { rx }
+        } else { s1.y1 - s1.y0 }
+        let l0 = (t0x * t0x + t0y * t0y).sqrt()
+        let l1 = (t1x * t1x + t1y * t1y).sqrt()
+        if l0 < 0.05 || l1 < 0.05 { continue }
+        let dot = (t0x * t1x + t0y * t1y) / (l0 * l1)
+        if dot < 0.25 { return true }
+    }
+    false
+}
+
 priv fn pa_stage_split_thru_pockets(
     op1_z_top: f64,
     op1_z_bot: f64,
@@ -4827,8 +4859,8 @@ priv fn pa_stage_split_thru_pockets(
         let zb = pockets[pi].z_bot
         if zt < op1_z_top - 0.05 || zb > op1_z_bot + 0.05 { continue }
         let depth_full = zt - zb
-        if depth_full < 12.0 { continue }
-        if pa_count_sharp_concave_corners(pockets[pi].outer) == 0u64 { continue }
+        if depth_full < 6.0 { continue }
+        if pa_count_sharp_concave_corners(pockets[pi].outer) == 0u64 && !pa_has_sharp_interior_tip(pockets[pi].outer) { continue }
         if (pockets[pi].outer.signed_area).abs() > 600.0 { continue }
         // Advance `z_top_eff` downward across contiguous Op 1 outer tiers that already
         // cleared this pocket's XY footprint to open air (sequential stock-state clearing).
@@ -4867,7 +4899,7 @@ priv fn pa_stage_split_thru_pockets(
                 min_r = s.rad
             }
         }
-        let floor_d = if web_h < depth_full - 0.5 { 1.0 } else { 1.5 }
+        let floor_d = if web_h < depth_full - 0.5 || web_h <= 10.5 { 1.0 } else { 1.5 }
         let d_min_rigid = (depth_half / 6.0).max(floor_d)
         let old_td = pockets[pi].tool_dia
         let td_new = pa_pick_min_rigid_dia(d_min_rigid, (min_r * 2.0).min(old_td))
