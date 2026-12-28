@@ -1859,6 +1859,9 @@ pub fn synthesize_analytical_prismatic(
         // Choose approach axis:
         //  - Open at +ax end only -> approach from +ax_d (`pos_ax_i`)
         //  - Open at -ax end only -> approach from -ax_d (`neg_ax_i`)
+        //  - Interior coaxial step hole (`!ext_hi && !ext_lo`) -> approach from whichever end
+        //    meets a strictly larger coaxial bore (`big.radius > rad + 0.2`) so ClearNC opens
+        //    it directly from the larger bore's floor (never an enclosed internal bubble!)
         //  - Through-hole (open both ends) -> prefer `+Z` Op 1!
         let chosen_i: u8 = if holes[hi].has_bottom_cap && !holes[hi].has_top_cap {
             pos_ax_i
@@ -1868,12 +1871,34 @@ pub fn synthesize_analytical_prismatic(
             pos_ax_i
         } else if ext_lo && !ext_hi {
             neg_ax_i
-        } else if pos_ax.is_op1_z {
-            pos_ax_i
-        } else if neg_ax.is_op1_z {
-            neg_ax_i
         } else {
-            pos_ax_i
+            // Check larger coaxial bores overlapping or meeting `s0` (-ax) vs `s1` (+ax).
+            let parent_at_lo = false
+            let parent_at_hi = false
+            for hj in 0..holes.len() {
+                if hj == hi { continue }
+                let big = holes[hj]
+                if big.radius <= rad + 0.2 { continue }
+                if pa_abs(pa_v_dot(big.axis_dir, ax_d)) < cfg.axis_cos_tol { continue }
+                let d_axis = pa_pt_line_dist(cx_s, big.axis_origin, big.axis_dir)
+                if d_axis + rad > big.radius + 0.15 { continue }
+                let off_b = pa_v_dot(pa_p_sub(big.axis_origin, cx_s), ax_d)
+                let bs0 = big.s_min + off_b
+                let bs1 = big.s_max + off_b
+                if bs0 <= s0 + 0.15 && bs1 >= s0 - 0.15 && bs0 < s0 - 0.1 { parent_at_lo = true }
+                if bs1 >= s1 - 0.15 && bs0 <= s1 + 0.15 && bs1 > s1 + 0.1 { parent_at_hi = true }
+            }
+            if parent_at_lo && !parent_at_hi {
+                neg_ax_i
+            } else if parent_at_hi && !parent_at_lo {
+                pos_ax_i
+            } else if pos_ax.is_op1_z {
+                pos_ax_i
+            } else if neg_ax.is_op1_z {
+                neg_ax_i
+            } else {
+                pos_ax_i
+            }
         }
         let ca = axes[chosen_i.to_u64()]
         let w_lo = p_lo.x * ca.w.x + p_lo.y * ca.w.y + p_lo.z * ca.w.z
