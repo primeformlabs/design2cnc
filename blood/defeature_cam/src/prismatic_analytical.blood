@@ -1917,6 +1917,39 @@ pub fn synthesize_analytical_prismatic(
         }
         if !isl_ok { continue }
 
+        // If multi-tier `outer_tiers` already trimmed the full Z-height outer silhouette,
+        // skip any `+Z`/`-Z` planar face whose outer loop extends outside (or flush with)
+        // the band immediately above it — those exposed exterior shelves/gussets are already
+        // machined cleanly by `outer_tiers` (prevents double-cutting gussets/steps!).
+        if (ca.is_op1_z || ca.is_op2_z) && !outer_tiers.is_empty() && !outer_tiers[0].poly_pts.is_empty() {
+            let z_op1_f = if ca.is_op1_z { z_bot_p } else { -z_bot_p }
+            let covered_by_outer = false
+            for ot in outer_tiers {
+                if z_op1_f >= ot.z_bot - 0.10 && z_op1_f <= ot.z_top + 0.10 && !ot.poly_pts.is_empty() {
+                    let ot_lp = pa_poly_to_loop2d(ot.poly_pts.view_of())
+                    // Check if ALL vertices of `ol_lp` are outside (or on boundary of) `ot_lp`
+                    // (for `ca.is_op2_z`, mirror `y -> -y` since `ot.poly_pts` is in Op 1 coords).
+                    let any_strictly_inside = false
+                    for sg in ol_lp.segs {
+                        let px = sg.x0
+                        let py = if ca.is_op1_z { sg.y0 } else { -sg.y0 }
+                        if pa_loop_contains_pt(ot_lp, px, py) && pa_loop_boundary_dist(ot_lp, px, py) > 0.10 {
+                            any_strictly_inside = true
+                            break
+                        }
+                    }
+                    if !any_strictly_inside {
+                        covered_by_outer = true
+                        break
+                    }
+                }
+            }
+            if covered_by_outer {
+                covered[fi] = true
+                continue
+            }
+        }
+
         // Exact open-sky non-gouging guard: skip any planar face that has solid material
         // sticking up inside its loop between `z_bot_p` and `z_ext` (e.g., overhangs or
         // recessed steps behind flanges / ribs)!
