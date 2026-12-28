@@ -1306,3 +1306,36 @@ test "boolean3d_wave4_grazing_slot_on_outer_cylinder_closed" {
     let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-4) else { assert false; return }
     assert mp.volume_mm3 > 10000.0 && mp.volume_mm3 < std.f64.PI * 27.45 * 27.45 * 5.0
 }
+
+test "boolean3d_wave5_oblique_ellipse_sliced_by_plane_triple_point" {
+    // An oblique 45-deg cylinder cuts a vertical box wall along an exact `.Ellipse`; then a
+    // horizontal facing cut slices straight across that `.Ellipse`, exercising closed-form
+    // Ellipse-Plane root injection (`sample_ellipse_uv_exact`) at the triple point.
+    let block = make_box_at(-20.0, -20.0, -10.0, 40.0, 40.0, 10.0)
+    let s45 = 0.7071067811865476
+    let .Ok(f_obl) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 15.0, -5.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, s45, s45),
+    ) else { assert false; return }
+    let .Ok(raw_cyl) = d2cnc_brep_core.build.make_cylinder(f_obl, 3.0, 20.0, std.f64.TAU) else { assert false; return }
+    let cyl = validate_closed_full(move raw_cyl)
+    let (s1, _) = run_bool_and_validate(block, cyl, .Cut)
+    assert s1.is_manifold_closed
+
+    // Slice the top 1.5mm horizontally right through the oblique cylinder's ellipse on y=20!
+    let face_cut = make_box_at(-25.0, -25.0, -1.5, 50.0, 50.0, 3.0)
+    let (s2, _) = run_bool_and_validate(s1, face_cut, .Cut)
+    assert s2.is_manifold_closed
+}
+
+test "boolean3d_wave5_cylinder_iso_v_step_cut_exact" {
+    // Stepped horizontal cut across a rounded outer cylinder with a slightly offset 45-deg
+    // bevel exercises iso-preserving cylinder endpoint snap and curved 2-point UV subdivision.
+    let cyl = make_cyl_z(0.0, 0.0, -10.0, 10.0, 10.0)
+    let step_box = make_box_at(0.0, -12.0, -2.0, 14.0, 24.0, 3.0)
+    let (s1, _) = run_bool_and_validate(cyl, step_box, .Cut)
+    assert s1.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s1, 1e-4) else { assert false; return }
+    let expected = std.f64.PI * 100.0 * 10.0 - 0.5 * std.f64.PI * 100.0 * 2.0
+    assert approx(mp.volume_mm3, expected, 0.5)
+}

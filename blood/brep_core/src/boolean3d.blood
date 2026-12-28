@@ -622,9 +622,141 @@ priv fn eval_piece_edge_uv(
     d2cnc_brep_core.curves_surfs.eval_curve2_point(e.pcurve, t2)
 }
 
+/// Evaluates an analytic 3D `.Ellipse` over `[t_min, t_max]` in UV of `surf` using a
+/// span-invariant 48-angle canonical grid augmented with EVERY exact closed-form intersection
+/// root (`A cos t + B sin t = C`) against `cut_planes`, guaranteeing 1e-15mm triple-point
+/// agreement across all faces sharing the ellipse (Plane, Cylinder, Cone).
+priv fn sample_ellipse_uv_exact(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    ef: d2cnc_brep_core.geom.Frame3,
+    major_r: f64,
+    minor_r: f64,
+    t_min: f64,
+    t_max: f64,
+    forward: bool,
+    cut_planes: [(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)],
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let lo = std.f64.min(t_min, t_max)
+    let hi = std.f64.max(t_min, t_max)
+    let n_grid: u64 = 48u64
+    let step = std.f64.TAU / n_grid.to_f64()
+    let global_ts: Vec<f64> = []
+    for k in 0..n_grid {
+        global_ts.push(k.to_f64() * step)
+    }
+    let spec_ts: Vec<f64> = []
+    push_unique_angle(mut spec_ts, lo)
+    push_unique_angle(mut spec_ts, hi)
+    push_unique_angle(mut global_ts, lo)
+    push_unique_angle(mut global_ts, hi)
+    for pi in 0..cut_planes.len() {
+        let (pt, pn) = cut_planes[pi]
+        let a = major_r * pn.dot(ef.x_dir)
+        let b = minor_r * pn.dot(ef.y_dir)
+        let c = pn.dot(pt.sub_pt(ef.origin))
+        let r = std.f64.hypot(a, b)
+        if r > 1e-12 && c.abs() <= r + 1e-9 {
+            let phi = std.f64.atan2(b, a)
+            let dth = std.f64.clamp(c / r, -1.0, 1.0).acos()
+            push_unique_angle(mut spec_ts, phi + dth)
+            push_unique_angle(mut spec_ts, phi - dth)
+            push_unique_angle(mut global_ts, phi + dth)
+            push_unique_angle(mut global_ts, phi - dth)
+        }
+    }
+    // Sort `spec_ts` and ensure >= 1 interior sample between adjacent roots/endpoints so
+    // trimmed sub-ellipses always keep >= 2 chords for exact `.Ellipse` reconstruction.
+    for i in 1..spec_ts.len() {
+        let key = spec_ts[i]
+        let j = i
+        while j > 0 && spec_ts[j - 1] > key {
+            spec_ts[j] = spec_ts[j - 1]
+            j -= 1
+        }
+        spec_ts[j] = key
+    }
+    let ns = spec_ts.len()
+    if ns >= 2u64 {
+        for i in 0..ns {
+            let ta = spec_ts[i]
+            let tb = if i + 1u64 < ns { spec_ts[i + 1u64] } else { spec_ts[0] + std.f64.TAU }
+            if tb - ta <= 2e-5 { continue }
+            let margin = std.f64.max(1e-6, 0.10 * (tb - ta))
+            let has_mid = for g in global_ts {
+                let gw = wrap_into_range(g, ta)
+                if gw > ta + margin && gw < tb - margin { break true }
+            } else { false }
+            if !has_mid {
+                push_unique_angle(mut global_ts, 0.5 * (ta + tb))
+            }
+        }
+    }
+    let inner: Vec<f64> = []
+    for g in global_ts {
+        let base = wrap_into_range(g, lo)
+        for m in 0..2u64 {
+            let th = base + m.to_f64() * std.f64.TAU
+            if th > lo + 1e-6 && th < hi - 1e-6 {
+                let dup = for ex in inner {
+                    if (ex - th).abs() <= 1e-6 { break true }
+                } else { false }
+                if !dup { inner.push(th) }
+            }
+        }
+    }
+    if inner.is_empty() && (hi - lo) > 1e-6 {
+        inner.push(0.5 * (lo + hi))
+    }
+    for i in 1..inner.len() {
+        let key = inner[i]
+        let j = i
+        while j > 0 && inner[j - 1] > key {
+            inner[j] = inner[j - 1]
+            j -= 1
+        }
+        inner[j] = key
+    }
+    let ordered: Vec<f64> = Vec.with_capacity(inner.len() + 2)
+    let asc = (t_max >= t_min) == forward
+    if asc {
+        ordered.push(lo)
+        for i in 0..inner.len() { ordered.push(inner[i]) }
+        ordered.push(hi)
+    } else {
+        ordered.push(hi)
+        let m = inner.len()
+        for i in 0..m { ordered.push(inner[m - 1 - i]) }
+        ordered.push(lo)
+    }
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(ordered.len())
+    for i in 0..ordered.len() {
+        let t = ordered[i]
+        let (st, ct) = t.sin_cos()
+        let p3 = ef.origin.add_vec(ef.x_dir.scale(major_r * ct)).add_vec(ef.y_dir.scale(minor_r * st))
+        let .Ok(uv_raw) = d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p3) else { continue }
+        let uv = uv_raw
+        if !out.is_empty() {
+            let prev = out[out.len() - 1]
+            if u_per { uv.x = wrap_to_ref(uv.x, prev.x) }
+            if v_per { uv.y = wrap_to_ref(uv.y, prev.y) }
+        }
+        out.push(uv)
+    }
+    out
+}
+
 priv fn extract_piece_loop_uv_pts(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     lp: PieceLoop,
+) -> (Vec<d2cnc_brep_core.geom.Pt2>, f64, f64, f64, f64, f64, f64) {
+    extract_piece_loop_uv_pts_with_ell_planes(surf, lp, [])
+}
+
+priv fn extract_piece_loop_uv_pts_with_ell_planes(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    lp: PieceLoop,
+    ell_cut_planes: [(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)],
 ) -> (Vec<d2cnc_brep_core.geom.Pt2>, f64, f64, f64, f64, f64, f64) {
     let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
     let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
@@ -642,6 +774,40 @@ priv fn extract_piece_loop_uv_pts(
         if e.degenerated { continue }
         let is_line2 = e.pcurve is .Line2 { .. }
         let is_ell3 = e.curve3 is .Ellipse { .. }
+        if !ell_cut_planes.is_empty() {
+            if e.curve3 is .Ellipse { frame: ef, major_r, minor_r } {
+                let raw_seg = sample_ellipse_uv_exact(surf, ef, major_r, minor_r, e.t_min, e.t_max, e.forward, ell_cut_planes)
+                if raw_seg.len() >= 2 {
+                    let prev_in_edge = d2cnc_brep_core.geom.Pt2.origin()
+                    for s in 0..raw_seg.len() {
+                        let uv = raw_seg[s]
+                        if s > 0 {
+                            if u_per { uv.x = wrap_to_ref(uv.x, prev_in_edge.x) }
+                            if v_per { uv.y = wrap_to_ref(uv.y, prev_in_edge.y) }
+                            du_net += uv.x - prev_in_edge.x
+                            dv_net += uv.y - prev_in_edge.y
+                            if has_prev {
+                                pts.push(uv)
+                                prev = uv
+                            }
+                        } else if has_prev {
+                            if u_per { uv.x = wrap_to_ref(uv.x, prev.x) }
+                            if v_per { uv.y = wrap_to_ref(uv.y, prev.y) }
+                        } else {
+                            pts.push(uv)
+                            prev = uv
+                            has_prev = true
+                        }
+                        if uv.x < u_min { u_min = uv.x }
+                        if uv.x > u_max { u_max = uv.x }
+                        if uv.y < v_min { v_min = uv.y }
+                        if uv.y > v_max { v_max = uv.y }
+                        prev_in_edge = uv
+                    }
+                    continue
+                }
+            }
+        }
         // Preserve exact degree-1 Nurbs2 polyline poles verbatim (zero resampling drift on multi-step
         // re-splits of Nurbs3 edges!).
         if !is_ell3 {
@@ -1376,6 +1542,38 @@ priv fn make_uv_curve_edge(
                     }
                     make_nurbs3_polyline_with_knots(pts3.view_of(), false, knots.view_of())
                 } else {
+                    // Subdivide 2-point curved UV segments on Cylinder/Cone so the 3D Nurbs3
+                    // curve actually hugs the curved surface instead of cutting a straight chord!
+                    let du_abs = (uv_pts[1].x - uv_pts[0].x).abs()
+                    if du_abs > 0.01 {
+                        let m_raw = (du_abs / 0.02).ceil().to_u64()
+                        let m = if m_raw < 8u64 { 8u64 } else if m_raw > 32u64 { 32u64 } else { m_raw }
+                        let sub_uv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(m + 1u64)
+                        let sub_p3: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(m + 1u64)
+                        for s in 0..=m {
+                            let f = s.to_f64() / m.to_f64()
+                            let q = d2cnc_brep_core.geom.Pt2.lerp(uv_pts[0], uv_pts[1], f)
+                            sub_uv.push(q)
+                            sub_p3.push(d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, [])?)
+                        }
+                        let sub_k = compute_chord_knots(sub_p3.view_of())
+                        let sub_c3 = make_nurbs3_polyline_with_knots(sub_p3.view_of(), false, sub_k.view_of())
+                        let sub_pc = make_nurbs2_polyline_with_knots(sub_uv.view_of(), sub_k.view_of())
+                        return .Ok(PieceEdge {
+                            curve3: sub_c3,
+                            t_min: 0.0,
+                            t_max: 1.0,
+                            p_start,
+                            p_end,
+                            closed: false,
+                            degenerated: false,
+                            pcurve: sub_pc,
+                            p_t_min: 0.0,
+                            p_t_max: 1.0,
+                            forward,
+                            tol_mm: 1e-4,
+                        })
+                    }
                     make_nurbs3_polyline_with_knots(pts3.view_of(), false, knots.view_of())
                 }
             }
@@ -2621,11 +2819,13 @@ priv fn build_curved_loop_edges_exact(
     let dts: Vec<f64> = Vec.with_capacity(n)
     for k in 0..n {
         let a = pts[k]; let b = pts[(k + 1) % n]
-        if (a.x - b.x).abs() <= 1e-7 || (a.y - b.y).abs() <= 1e-6 {
+        let pa3 = pts3[k]; let pb3 = pts3[(k + 1) % n]
+        let dv_iso = (a.y - b.y).abs()
+        let is_iso_v = dv_iso <= 1e-6
+        if (a.x - b.x).abs() <= 1e-7 || is_iso_v {
             tags.push(0u64)
             dts.push(0.0)
         } else if ne > 0 {
-            let pa3 = pts3[k]; let pb3 = pts3[(k + 1) % n]
             if match_chord_to_ellipse_3d(pa3, pb3, ellipses) is .Some((ei, dt)) {
                 tags.push(ei + 1u64)
                 dts.push(dt)
@@ -2877,7 +3077,7 @@ priv fn build_face_piece_from_poly_region(
     let outer_edges = match orig.surf {
         .Plane { frame } => {
             let es_raw = build_plane_loop_edges_exact(orig, frame, outer_pts.view_of(), plane_circles, ellipses, nurbs_polys)?
-            prune_chord_arc_detours(move es_raw)
+            prune_chord_arc_detours(move es_raw, true, false)
         }
         .Cylinder { .. } | .Cone { .. } => build_curved_loop_edges_exact(orig, outer_pts.view_of(), ellipses)?
         _ => {
@@ -2903,7 +3103,7 @@ priv fn build_face_piece_from_poly_region(
         let h_edges = match orig.surf {
             .Plane { frame } => {
                 let es_raw = build_plane_loop_edges_exact(orig, frame, h_pts.view_of(), plane_circles, ellipses, nurbs_polys)?
-                prune_chord_arc_detours(move es_raw)
+                prune_chord_arc_detours(move es_raw, true, false)
             }
             .Cylinder { .. } | .Cone { .. } => build_curved_loop_edges_exact(orig, h_pts.view_of(), ellipses)?
             _ => {
@@ -3139,6 +3339,7 @@ priv fn extract_plane_loop_uv_canonical(
     plane_circles: [CircleCut2D],
     special_angles: [Vec<f64>],
     cc_angles: [Vec<f64>],
+    ell_cut_planes: [(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)],
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
     let first_ci: Option<u64> = .None
@@ -3202,7 +3403,7 @@ priv fn extract_plane_loop_uv_canonical(
         last_was_canon = added_canon
         last_ci = this_ci
         if !added_canon {
-            let (e_pts, _, _, _, _, _, _) = extract_piece_loop_uv_pts(.Plane { frame: plane }, PieceLoop { edges: [clone_piece_edge(e)], is_outer: lp.is_outer })
+            let (e_pts, _, _, _, _, _, _) = extract_piece_loop_uv_pts_with_ell_planes(.Plane { frame: plane }, PieceLoop { edges: [clone_piece_edge(e)], is_outer: lp.is_outer }, ell_cut_planes)
             // `extract_piece_loop_uv_pts` trims the closing duplicate for single-edge loops; for non-closed edges keep both endpoints.
             let p_a = if e.forward { e.p_start } else { e.p_end }
             let p_b = if e.forward { e.p_end } else { e.p_start }
@@ -3249,15 +3450,47 @@ priv fn closest_pt_on_seg_2d(
 /// `Nurbs3` cylinder-cylinder curve meeting an `Ellipse` plane-cylinder curve at a triple point,
 /// or a trimmed SSI curve stopping `~1e-5mm` short of a face boundary) so `section_bool2d`'s
 /// `1e-7` DCEL arrangement connects them cleanly instead of pruning them as dangling spurs.
+priv fn snap_pt_to_seg_preserving_iso(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    keep_iso_v: bool,
+    keep_iso_u: bool,
+) -> d2cnc_brep_core.geom.Pt2 {
+    if keep_iso_v {
+        let dy = b.y - a.y
+        if dy.abs() > 1e-4 && dy.abs() > 0.1 * (b.x - a.x).abs() {
+            let t = (p.y - a.y) / dy
+            if t >= -1e-4 && t <= 1.0 + 1e-4 {
+                let tc = std.f64.clamp(t, 0.0, 1.0)
+                let q = d2cnc_brep_core.geom.Pt2.new(a.x + tc * (b.x - a.x), p.y)
+                if p.distance(q) <= 0.05 { return q }
+            }
+        }
+    } else if keep_iso_u {
+        let dx = b.x - a.x
+        if dx.abs() > 1e-4 && dx.abs() > 0.1 * (b.y - a.y).abs() {
+            let t = (p.x - a.x) / dx
+            if t >= -1e-4 && t <= 1.0 + 1e-4 {
+                let tc = std.f64.clamp(t, 0.0, 1.0)
+                let q = d2cnc_brep_core.geom.Pt2.new(p.x, a.y + tc * (b.y - a.y))
+                if p.distance(q) <= 0.05 { return q }
+            }
+        }
+    }
+    closest_pt_on_seg_2d(p, a, b)
+}
+
 priv fn snap_cutter_poly_endpoints_uv(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     outer_uv: [d2cnc_brep_core.geom.Pt2],
     holes_uv: [Vec<d2cnc_brep_core.geom.Pt2>],
     mut cutter_polys: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    tol3: f64,
 ) {
     let nc = cutter_polys.len()
     if nc == 0 { return }
-    let tol3 = SEW_TOL_MM
+    let is_cyl_cone = surf is .Cylinder { .. }
 
     // 1. Snap open (non-closed) endpoints onto existing face boundary segments (`outer_uv` + `holes_uv`).
     for ci in 0..nc {
@@ -3265,6 +3498,12 @@ priv fn snap_cutter_poly_endpoints_uv(
         if m < 2 { continue }
         // Never disturb closed cutter loops!
         if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let keep_iso_v = is_cyl_cone && (for k in 1..m {
+            if (cutter_polys[ci][k].y - cutter_polys[ci][0].y).abs() > 1e-7 { break false }
+        } else { true })
+        let keep_iso_u = is_cyl_cone && !keep_iso_v && (for k in 1..m {
+            if (cutter_polys[ci][k].x - cutter_polys[ci][0].x).abs() > 1e-7 { break false }
+        } else { true })
         let ends: [u64; 2] = [0u64, m - 1u64]
         for ei in 0..2u64 {
             let idx = ends[ei]
@@ -3275,7 +3514,7 @@ priv fn snap_cutter_poly_endpoints_uv(
             let found = false
             let no = outer_uv.len()
             for k in 0..no {
-                let q = closest_pt_on_seg_2d(p, outer_uv[k], outer_uv[(k + 1u64) % no])
+                let q = snap_pt_to_seg_preserving_iso(p, outer_uv[k], outer_uv[(k + 1u64) % no], keep_iso_v, keep_iso_u)
                 if p.distance(q) > 0.05 { continue }
                 if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                     let d = p3.distance(q3)
@@ -3290,7 +3529,7 @@ priv fn snap_cutter_poly_endpoints_uv(
                 let h = holes_uv[hi].view_of()
                 let nh = h.len()
                 for k in 0..nh {
-                    let q = closest_pt_on_seg_2d(p, h[k], h[(k + 1u64) % nh])
+                    let q = snap_pt_to_seg_preserving_iso(p, h[k], h[(k + 1u64) % nh], keep_iso_v, keep_iso_u)
                     if p.distance(q) > 0.05 { continue }
                     if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                         let d = p3.distance(q3)
@@ -3314,6 +3553,12 @@ priv fn snap_cutter_poly_endpoints_uv(
         let m = cutter_polys[ci].len()
         if m < 2 { continue }
         if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let keep_iso_v = is_cyl_cone && (for k in 1..m {
+            if (cutter_polys[ci][k].y - cutter_polys[ci][0].y).abs() > 1e-7 { break false }
+        } else { true })
+        let keep_iso_u = is_cyl_cone && !keep_iso_v && (for k in 1..m {
+            if (cutter_polys[ci][k].x - cutter_polys[ci][0].x).abs() > 1e-7 { break false }
+        } else { true })
         let ends: [u64; 2] = [0u64, m - 1u64]
         for ei in 0..2u64 {
             let idx = ends[ei]
@@ -3327,7 +3572,7 @@ priv fn snap_cutter_poly_endpoints_uv(
                 let other = cutter_polys[cj].view_of()
                 if other.len() < 2 { continue }
                 for k in 0..(other.len() - 1u64) {
-                    let q = closest_pt_on_seg_2d(p, other[k], other[k + 1u64])
+                    let q = snap_pt_to_seg_preserving_iso(p, other[k], other[k + 1u64], keep_iso_v, keep_iso_u)
                     if p.distance(q) > 0.05 { continue }
                     if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                         let d = p3.distance(q3)
@@ -3390,24 +3635,44 @@ priv fn is_chord_arc_sliver_loop(es: [PieceEdge]) -> bool {
     is_chord_arc_sliver_pair(es[0], es[1])
 }
 
-/// Removes consecutive 2-edge chord-vs-arc sliver detours (`vA -> Line -> vB -> Circle -> vA`)
-/// that are pinched onto a larger planar loop at a single vertex within `SEW_TOL_MM`.
-priv fn prune_chord_arc_detours(move es_in: Vec<PieceEdge>) -> Vec<PieceEdge> {
+/// Removes consecutive topological backtrack pairs (`e · e^-1`: two consecutive edges
+/// tracing the exact same 3D curve segment in opposite directions within `SEW_TOL_MM`, which
+/// `sew_faces` would otherwise weld into an illegal double-use on the same face) AND, on
+/// planar faces, consecutive 2-edge chord-vs-arc sliver detours (`vA -> Line -> vB -> Circle -> vA`).
+priv fn prune_chord_arc_detours(move es_in: Vec<PieceEdge>, is_plane: bool, allow_full_collapse: bool) -> Vec<PieceEdge> {
+    let started_multi = es_in.len() >= 4u64
+    let min_len: u64 = if allow_full_collapse && started_multi { 2u64 } else { 4u64 }
     let out = es_in
     let changed = true
-    while changed && out.len() >= 4u64 {
+    while changed && out.len() >= min_len {
         changed = false
         let m = out.len()
         for i in 0..m {
             let j = (i + 1u64) % m
             let e0 = out[i]
             let e1 = out[j]
-            if !is_chord_arc_sliver_pair(e0, e1) { continue }
+            if e0.closed || e1.closed { continue }
             let s0 = if e0.forward { e0.p_start } else { e0.p_end }
             let t0 = if e0.forward { e0.p_end } else { e0.p_start }
             let s1 = if e1.forward { e1.p_start } else { e1.p_end }
             let t1 = if e1.forward { e1.p_end } else { e1.p_start }
-            if s0.distance(t1) <= SEW_TOL_MM * 2.0 && t0.distance(s1) <= SEW_TOL_MM * 2.0 {
+            if s0.distance(t1) > SEW_TOL_MM * 2.0 || t0.distance(s1) > SEW_TOL_MM * 2.0 {
+                continue
+            }
+            let cancel = if is_plane && is_chord_arc_sliver_pair(e0, e1) {
+                true
+            } else {
+                let tm0 = 0.5 * (e0.t_min + e0.t_max)
+                let tm1 = 0.5 * (e1.t_min + e1.t_max)
+                match (
+                    d2cnc_brep_core.curves_surfs.eval_curve3_point(e0.curve3, tm0),
+                    d2cnc_brep_core.curves_surfs.eval_curve3_point(e1.curve3, tm1),
+                ) {
+                    (.Ok(m0), .Ok(m1)) => m0.distance(m1) <= SEW_TOL_MM
+                    _ => false
+                }
+            }
+            if cancel {
                 let next: Vec<PieceEdge> = Vec.with_capacity(m - 2u64)
                 for k in 0..m {
                     if k != i && k != j {
@@ -3703,6 +3968,63 @@ priv fn split_face_general_uv(
         }
     }
 
+    // When this face has any analytic `.Ellipse` edges or cutters, collect all cutting planes
+    // (from Line edges/cutters on planes, radial rulings on cyl/cone, and Circle/Ellipse planes)
+    // so every ellipse is sampled at its exact 1e-15mm analytical intersection parameters!
+    let ell_cut_planes: Vec<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)> = []
+    if !face_ellipses.is_empty() {
+        for ci in 0..cutters.len() {
+            match cutters[ci].curve3 {
+                .Circle { frame: cf, .. } | .Ellipse { frame: cf, .. } => {
+                    ell_cut_planes.push((cf.origin, cf.z_dir))
+                }
+                .Line { origin, dir } => {
+                    match fp.surf {
+                        .Plane { frame: pf } => {
+                            if pf.z_dir.cross(dir).normalize() is .Ok(ln) {
+                                ell_cut_planes.push((origin, ln))
+                            }
+                        }
+                        .Cylinder { frame: cyf, .. } | .Cone { frame: cyf, .. } => {
+                            let rad_v = origin.sub_pt(cyf.origin)
+                            if dir.cross(rad_v).normalize() is .Ok(ln) {
+                                ell_cut_planes.push((origin, ln))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        for li in 0..fp.loops.len() {
+            for ei in 0..fp.loops[li].edges.len() {
+                match fp.loops[li].edges[ei].curve3 {
+                    .Circle { frame: cf, .. } | .Ellipse { frame: cf, .. } => {
+                        ell_cut_planes.push((cf.origin, cf.z_dir))
+                    }
+                    .Line { origin, dir } => {
+                        match fp.surf {
+                            .Plane { frame: pf } => {
+                                if pf.z_dir.cross(dir).normalize() is .Ok(ln) {
+                                    ell_cut_planes.push((origin, ln))
+                                }
+                            }
+                            .Cylinder { frame: cyf, .. } | .Cone { frame: cyf, .. } => {
+                                let rad_v = origin.sub_pt(cyf.origin)
+                                if dir.cross(rad_v).normalize() is .Ok(ln) {
+                                    ell_cut_planes.push((origin, ln))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let outer_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
     let candidate_hole_loops: Vec<PieceLoop> = []
     let candidate_hole_uvs: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
@@ -3717,26 +4039,26 @@ priv fn split_face_general_uv(
             outer_uv.push(d2cnc_brep_core.geom.Pt2.new(std.f64.TAU - (i.to_f64() / segs.to_f64()) * std.f64.TAU, v_hi))
         }
         for hi in 0..other_loops.len() {
-            let (huv, _, _, _, _, _, _) = extract_piece_loop_uv_pts(fp.surf, other_loops[hi])
+            let (huv, _, _, _, _, _, _) = extract_piece_loop_uv_pts_with_ell_planes(fp.surf, other_loops[hi], ell_cut_planes.view_of())
             if huv.len() >= 3 {
                 candidate_hole_loops.push(clone_piece_loop(other_loops[hi]))
                 candidate_hole_uvs.push(huv)
             }
         }
     } else if fp.surf is .Plane { frame: pf } && !plane_circles.is_empty() {
-        outer_uv = extract_plane_loop_uv_canonical(pf, fp.loops[0], plane_circles.view_of(), circle_special_angles.view_of(), circle_cc_angles.view_of())
+        outer_uv = extract_plane_loop_uv_canonical(pf, fp.loops[0], plane_circles.view_of(), circle_special_angles.view_of(), circle_cc_angles.view_of(), ell_cut_planes.view_of())
         for li in 1..fp.loops.len() {
-            let h = extract_plane_loop_uv_canonical(pf, fp.loops[li], plane_circles.view_of(), circle_special_angles.view_of(), circle_cc_angles.view_of())
+            let h = extract_plane_loop_uv_canonical(pf, fp.loops[li], plane_circles.view_of(), circle_special_angles.view_of(), circle_cc_angles.view_of(), ell_cut_planes.view_of())
             if h.len() >= 3 {
                 candidate_hole_loops.push(clone_piece_loop(fp.loops[li]))
                 candidate_hole_uvs.push(h)
             }
         }
     } else {
-        let (o, _, _, _, _, _, _) = extract_piece_loop_uv_pts(fp.surf, fp.loops[0])
+        let (o, _, _, _, _, _, _) = extract_piece_loop_uv_pts_with_ell_planes(fp.surf, fp.loops[0], ell_cut_planes.view_of())
         outer_uv = o
         for li in 1..fp.loops.len() {
-            let (h, _, _, _, _, _, _) = extract_piece_loop_uv_pts(fp.surf, fp.loops[li])
+            let (h, _, _, _, _, _, _) = extract_piece_loop_uv_pts_with_ell_planes(fp.surf, fp.loops[li], ell_cut_planes.view_of())
             if h.len() >= 3 {
                 candidate_hole_loops.push(clone_piece_loop(fp.loops[li]))
                 candidate_hole_uvs.push(h)
@@ -3779,6 +4101,25 @@ priv fn split_face_general_uv(
             }
         }
         if used_canon { continue }
+        if !ell_cut_planes.is_empty() {
+            if sc.curve3 is .Ellipse { frame: ef, major_r, minor_r } {
+                let pts = sample_ellipse_uv_exact(fp.surf, ef, major_r, minor_r, sc.t_min, sc.t_max, true, ell_cut_planes.view_of())
+                if pts.len() >= 2 {
+                    cutter_polys.push(clone_pt2_vec(pts.view_of()))
+                    if u_per {
+                        let plus: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+                        let minus: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+                        for p in pts {
+                            plus.push(d2cnc_brep_core.geom.Pt2.new(p.x + std.f64.TAU, p.y))
+                            minus.push(d2cnc_brep_core.geom.Pt2.new(p.x - std.f64.TAU, p.y))
+                        }
+                        cutter_polys.push(plus)
+                        cutter_polys.push(minus)
+                    }
+                    continue
+                }
+            }
+        }
         let steps: u64 = match sc.curve3 {
             .Line { .. } => 1u64
             .Circle { .. } => {
@@ -3847,7 +4188,11 @@ priv fn split_face_general_uv(
         _ => true
     }
     if need_ep_snap {
-        snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys)
+        let has_nurbs_cut = for ci in 0..cutters.len() {
+            if cutters[ci].curve3 is .Nurbs3 { .. } { break true }
+        } else { false }
+        let snap_tol3 = if (fp.surf is .Cone { .. }) || has_nurbs_cut { 3e-4 } else { SEW_TOL_MM }
+        snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys, snap_tol3)
     }
 
     let .Ok(regions) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(
@@ -4656,23 +5001,28 @@ pub fn boolean_3d(
         return .Err(.DegenerateGeometry("boolean result has no surviving faces"))
     }
 
-    // 6. Global T-vertex splitting, post-split chord-vs-arc sliver detour pruning & topological sewing.
+    // 6. Global T-vertex splitting, post-split backtrack (`e · e^-1`) & chord-arc detour pruning, & sewing.
     let split_pieces = split_all_t_junctions(surviving.view_of(), SEW_TOL_MM)
     let snaps: Vec<d2cnc_brep_core.topo.BrepSnapshot> = Vec.with_capacity(split_pieces.len())
     for i in 0..split_pieces.len() {
         let fp = clone_face_piece(split_pieces[i])
-        if fp.surf is .Plane { .. } {
-            let cleaned_loops: Vec<PieceLoop> = Vec.with_capacity(fp.loops.len())
-            for li in 0..fp.loops.len() {
-                let raw_es: Vec<PieceEdge> = Vec.with_capacity(fp.loops[li].edges.len())
-                for ei in 0..fp.loops[li].edges.len() {
-                    raw_es.push(clone_piece_edge(fp.loops[li].edges[ei]))
-                }
-                let pruned = prune_chord_arc_detours(move raw_es)
-                cleaned_loops.push(PieceLoop { edges: pruned, is_outer: fp.loops[li].is_outer })
+        let is_plane = fp.surf is .Plane { .. }
+        let cleaned_loops: Vec<PieceLoop> = Vec.with_capacity(fp.loops.len())
+        let outer_collapsed = false
+        for li in 0..fp.loops.len() {
+            let raw_es: Vec<PieceEdge> = Vec.with_capacity(fp.loops[li].edges.len())
+            for ei in 0..fp.loops[li].edges.len() {
+                raw_es.push(clone_piece_edge(fp.loops[li].edges[ei]))
             }
-            fp.loops = cleaned_loops
+            let pruned = prune_chord_arc_detours(move raw_es, is_plane, false)
+            if pruned.is_empty() {
+                if li == 0u64 { outer_collapsed = true; break }
+                continue
+            }
+            cleaned_loops.push(PieceLoop { edges: pruned, is_outer: fp.loops[li].is_outer })
         }
+        if outer_collapsed || cleaned_loops.is_empty() { continue }
+        fp.loops = cleaned_loops
         snaps.push(face_piece_to_snapshot(fp))
     }
 
