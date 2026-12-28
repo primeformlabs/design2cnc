@@ -2485,8 +2485,9 @@ priv fn build_rear_bore_profile_pts(
         }
         let z1 = clamp_f(b.z_front_mach, z0 + 1.0, max_z_allowed)
         // Preserve diameter step-down from counterbore into inner bore (monotonically non-increasing dia as Z increases!)
+        let allow_entry_taper = (d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 && b.depth_mm >= 1.5
         let eff_d = if pts.is_empty() {
-            if (d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 { d_hi } else { d_lo }
+            if allow_entry_taper { d_hi } else { d_lo }
         } else {
             std.f64.min(pts[pts.len() - 1].dia_mm, d_lo)
         }
@@ -2498,12 +2499,13 @@ priv fn build_rear_bore_profile_pts(
                 pts.push(ProfilePt { dia_mm: full_id_gear_tip_dia, z_mm: z0, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 pts.push(ProfilePt { dia_mm: full_id_gear_tip_dia, z_mm: z_gear_end, chamfer_mm: 0.0, fillet_mm: 0.0 })
             } else {
-                // Avoid blind over-bore draft on capped bores (preserves exact tooth tip ID).
+                // Avoid blind over-bore draft on capped or shallow step bores (preserves exact tooth tip ID & rear face).
                 let entry_d = eff_d
                 pts.push(ProfilePt { dia_mm: entry_d, z_mm: z0, chamfer_mm: 0.0, fillet_mm: 0.0 })
-                // Only emit an angled taper when diameter delta exceeds a minor step (> 2.5mm);
-                // otherwise hold the conservative inner diameter to avoid gouging cylindrical walls.
-                if (d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 {
+                // Only emit an angled taper when diameter delta exceeds a minor step (> 2.5mm)
+                // and the bore step is genuinely deep (>= 1.5mm); otherwise hold the conservative
+                // inner diameter to avoid gouging cylindrical walls or rear faces.
+                if allow_entry_taper {
                     pts.push(ProfilePt { dia_mm: d_lo, z_mm: z1, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 } else {
                     pts.push(ProfilePt { dia_mm: std.f64.min(eff_d, d_lo), z_mm: z1, chamfer_mm: 0.0, fillet_mm: 0.0 })
@@ -4478,6 +4480,16 @@ pub fn synthesize_reverse_cam(
                     if rear_bore_tooth_cap_dia <= 0.0 || c_ig.internal_gear_tip_dia_mm < rear_bore_tooth_cap_dia {
                         rear_bore_tooth_cap_dia = c_ig.internal_gear_tip_dia_mm
                     }
+                }
+            } else if c_ig.is_helical
+                && c_ig.r_min_mm > 2.0
+                && c_ig.z_min_mach <= -part_len + 2.0
+                && 2.0 * c_ig.r_min_mm >= 0.5 * rear_bore_min_dia
+                && 2.0 * c_ig.r_max_mm <= rear_bore_max_dia + 2.0
+            {
+                let h_tip = 2.0 * c_ig.r_min_mm
+                if rear_bore_tooth_cap_dia <= 0.0 || h_tip < rear_bore_tooth_cap_dia {
+                    rear_bore_tooth_cap_dia = h_tip
                 }
             }
         }
