@@ -1789,7 +1789,7 @@ priv fn extract_cavity_contour_segments(
     f: d2cnc_defeature_cam.surface_graph.FeatureCandidate,
     frame: d2cnc_brep_core.geom.Frame3,
     is_cyl: bool,
-) -> (Vec<ContourSeg2>, Vec<Vec<f64>>, Vec<f64>, bool) {
+) -> (Vec<ContourSeg2>, Vec<Vec<f64>>, Vec<f64>, bool, f64) {
     let nf = snap.face_count()
     let ne = snap.edge_count()
     let in_cav: Vec<bool> = Vec.with_capacity(nf)
@@ -1831,14 +1831,14 @@ priv fn extract_cavity_contour_segments(
 
     // 2. Check if any single closed circular rim edge defines the whole cavity.
     if rim_edges.len() == 1 {
-        let .Some(e0) = snap.get_edge(rim_edges[0].to_u64()) else { return ([], [], [], false) }
+        let .Some(e0) = snap.get_edge(rim_edges[0].to_u64()) else { return ([], [], [], false, 0.0) }
         if e0.closed && e0.curve3_id.to_u64() < snap.curves3.len() {
             match snap.curves3[e0.curve3_id.to_u64()] {
                 .Circle { frame: cf, radius } => {
                     if radius >= 1.15 && (is_cyl || cf.z_dir.dot(proj_n).abs() >= 0.85) {
                         let segs: Vec<ContourSeg2> = [.FullCircle { cx: 0.0, cy: 0.0, dia_mm: 2.0 * radius }]
                         let uv = contour_segs_to_uv(segs.view_of())
-                        return (segs, uv, [cf.origin.x, cf.origin.y, cf.origin.z], !is_cyl)
+                        return (segs, uv, [cf.origin.x, cf.origin.y, cf.origin.z], !is_cyl, 0.0)
                     }
                 }
                 _ => {}
@@ -1871,6 +1871,7 @@ priv fn extract_cavity_contour_segments(
         let best_area: f64 = -1.0
         let best_orig_w: Vec<f64> = []
         let best_orig_ok: bool = false
+        let best_cyl_dth: f64 = 0.0
 
         for start_idx in 0..rim_edges.len() {
             if used_e[start_idx] { continue }
@@ -1980,6 +1981,8 @@ priv fn extract_cavity_contour_segments(
                             let ow = orig_p.add_vec(u_ax.scale(cand_cx)).add_vec(v_ax.scale(cand_cy))
                             best_orig_w = [ow.x, ow.y, ow.z]
                             best_orig_ok = true
+                        } else if r_eff > 1.0 {
+                            best_cyl_dth = (cand_cx / r_eff) * (180.0 / std.f64.PI)
                         }
                     }
                 }
@@ -1988,7 +1991,7 @@ priv fn extract_cavity_contour_segments(
         if best_segs is .Some(chosen) {
             if cav_bb_area < 1e-3 || best_area >= 0.25 * cav_bb_area {
                 let uv = contour_segs_to_uv(chosen.view_of())
-                return (chosen, uv, best_orig_w, best_orig_ok)
+                return (chosen, uv, best_orig_w, best_orig_ok, best_cyl_dth)
             }
         }
     }
@@ -2036,6 +2039,7 @@ priv fn extract_cavity_contour_segments(
             let best_fl_segs: Vec<ContourSeg2> = []
             let best_fl_orig_w: Vec<f64> = []
             let best_fl_orig_ok: bool = false
+            let best_fl_cyl_dth: f64 = 0.0
             for li in l0..(l0 + lc) {
                 if li >= snap.loops.len() { break }
                 let lp = snap.loops[li]
@@ -2102,13 +2106,15 @@ priv fn extract_cavity_contour_segments(
                             let ow = orig_p.add_vec(u_ax.scale(fl_cx)).add_vec(v_ax.scale(fl_cy))
                             best_fl_orig_w = [ow.x, ow.y, ow.z]
                             best_fl_orig_ok = true
+                        } else if r_eff > 1.0 {
+                            best_fl_cyl_dth = (fl_cx / r_eff) * (180.0 / std.f64.PI)
                         }
                     }
                 }
             }
             if !best_fl_segs.is_empty() {
                 let uv = contour_segs_to_uv(best_fl_segs.view_of())
-                return (best_fl_segs, uv, best_fl_orig_w, best_fl_orig_ok)
+                return (best_fl_segs, uv, best_fl_orig_w, best_fl_orig_ok, best_fl_cyl_dth)
             }
         }
     }
@@ -2157,7 +2163,12 @@ priv fn extract_cavity_contour_segments(
         } else {
             []
         }
-        return (segs, uv, ow_h, !is_cyl)
+        let cyl_dth_h = if is_cyl && r_eff > 1.0 {
+            (hcx / r_eff) * (180.0 / std.f64.PI)
+        } else {
+            0.0
+        }
+        return (segs, uv, ow_h, !is_cyl, cyl_dth_h)
     }
 
     // Degenerate/micro sliver (< 4 mm^2): return empty segments, raw sample points for JSON.
@@ -2166,7 +2177,7 @@ priv fn extract_cavity_contour_segments(
     for i in 0..cap {
         raw_uv.push([cloud[i].0, cloud[i].1])
     }
-    ([], raw_uv, [], false)
+    ([], raw_uv, [], false, 0.0)
 }
 
 /// Computes disjoint coaxial axial bore segments `(z_start, z_end, r_lo, r_hi)` by merging
@@ -8855,7 +8866,7 @@ pub fn plan_defeature_to_stock(
             continue
         }
         let eff_dv = if dv > avail { avail } else { dv }
-        let (cav_segs, outline, uv_orig_w, uv_orig_ok) = extract_cavity_contour_segments(init_snap, init_adj, f0, frame, is_cyl)
+        let (cav_segs, outline, uv_orig_w, uv_orig_ok, cyl_dth_deg) = extract_cavity_contour_segments(init_snap, init_adj, f0, frame, is_cyl)
         // Skip single-face coaxial outer-OD torus/bevel lips whose hollow U-shaped rim contour
         // has very low bbox fill ratio (< 0.38) — emitting them as solid rectangular pockets
         // obliterates the sloped sidewalls and ledges of the real multi-face bay they wrap.
@@ -9030,6 +9041,46 @@ pub fn plan_defeature_to_stock(
         }
         let is_cyl_floor = is_cyl && !is_true_helical && true_depth >= 1.5
             && (th_span_w > 12.0 || f0.theta_span_deg > 12.0)
+        // Keep cylindrical contour centering locked to its emitted `rotate_c` angle (preventing
+        // centroid-sampling bias from shifting non-helical radial pockets off-center).
+        if is_cyl && !is_true_helical && cyl_dth_deg.abs() > 1e-4 && cyl_dth_deg.abs() < 45.0 {
+            eff_start_ang_deg = std.f64.rem_euclid(eff_start_ang_deg + cyl_dth_deg, 360.0)
+        }
+        // Thin-wall non-wrapped radial pockets are cut in Cartesian tangent space, not arc-wrapped
+        // at `r_hi`. Convert arc length `u = r_hi * du` to inner chord `r_lo * sin(du)` so flat
+        // sidewalls never overshoot narrower cylindrical openings.
+        if is_cyl && !is_true_helical && !is_cyl_floor
+            && true_r_lo > 1.0 && true_r_hi > true_r_lo + 0.05
+            && true_r_lo >= 0.85 * true_r_hi
+            && !cav_segs.is_empty()
+        {
+            let mapped_segs: Vec<ContourSeg2> = []
+            let can_chord = true
+            for cs_c in cav_segs {
+                match cs_c {
+                    .Start { x, y } => {
+                        let du_c = x / true_r_hi
+                        if du_c.abs() >= 1.2 { can_chord = false; break }
+                        mapped_segs.push(.Start { x: true_r_lo * std.f64.sin(du_c), y: y })
+                    }
+                    .Line { x, y } => {
+                        let du_c = x / true_r_hi
+                        if du_c.abs() >= 1.2 { can_chord = false; break }
+                        mapped_segs.push(.Line { x: true_r_lo * std.f64.sin(du_c), y: y })
+                    }
+                    .Arc { x, y, radius_mm, cw } => {
+                        let du_c = x / true_r_hi
+                        if du_c.abs() >= 1.2 { can_chord = false; break }
+                        mapped_segs.push(.Arc { x: true_r_lo * std.f64.sin(du_c), y: y, radius_mm: radius_mm, cw: cw })
+                    }
+                    _ => { can_chord = false; break }
+                }
+            }
+            if can_chord && mapped_segs.len() == cav_segs.len() {
+                cav_segs = mapped_segs
+                outline = contour_segs_to_uv(cav_segs.view_of())
+            }
+        }
         let floor_dia = if is_cyl_floor { 2.0 * true_r_lo } else { 0.0 }
         let (inner_w, taper_r): (f64, f64) = if is_true_helical && hel_root_w > 0.0 {
             (hel_root_w, hel_taper)
@@ -9107,6 +9158,65 @@ pub fn plan_defeature_to_stock(
             }
             if has_outer_cap && !has_inner_floor {
                 op_hint = "raised_radial_boss"
+            }
+        }
+        // Detect non-wrapped radial pockets whose only radial-facing planar faces are oblique
+        // (`20..60 deg` off the radial normal) with no concentric cylindrical floor near `true_r_lo`.
+        // Cutting a flat `B=90 deg` indexed pocket straight down to `true_r_lo` gouges those flanks.
+        if is_cyl && !is_true_helical && !is_boss_c && !is_cyl_floor
+            && op_hint != "raised_radial_boss"
+            && true_r_hi > true_r_lo + 1.0
+            && !cav_segs.is_empty()
+            && !(cav_segs.len() == 1u64 && (cav_segs[0u64] is .FullCircle { .. }))
+        {
+            let has_oblique_flank = false
+            let has_radial_floor = false
+            for fi_of in f0.faces {
+                let .Some(fr_of) = init_snap.get_face(fi_of.to_u64()) else { continue }
+                let sid_of = fr_of.surf_id.to_u64()
+                if sid_of >= init_snap.surfaces.len() { continue }
+                match init_snap.surfaces[sid_of] {
+                    .Cylinder { frame: cf_of, radius: rad_of } => {
+                        if cf_of.z_dir.dot(frame.z_dir).abs() >= 0.98
+                            && (rad_of - true_r_lo).abs() <= 0.5
+                        {
+                            has_radial_floor = true
+                            break
+                        }
+                    }
+                    .Plane { frame: pf_of } => {
+                        let n_len_of = pf_of.z_dir.norm()
+                        if n_len_of <= 1e-6 { continue }
+                        let n_of = pf_of.z_dir.scale(1.0 / n_len_of)
+                        if n_of.dot(frame.z_dir).abs() > 0.15 { continue }
+                        let bpts_of = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fi_of)
+                        if bpts_of.is_empty() { continue }
+                        let cx_of = 0.0
+                        let cy_of = 0.0
+                        for bp_of in bpts_of {
+                            let rel_of = bp_of.sub_pt(frame.origin)
+                            cx_of += rel_of.dot(frame.x_dir)
+                            cy_of += rel_of.dot(frame.y_dir)
+                        }
+                        let inv_of = 1.0 / bpts_of.len().to_f64()
+                        cx_of *= inv_of
+                        cy_of *= inv_of
+                        let rc_of = std.f64.hypot(cx_of, cy_of)
+                        if rc_of < 1.0 { continue }
+                        let r_out_of = frame.x_dir.scale(cx_of / rc_of).add(frame.y_dir.scale(cy_of / rc_of))
+                        let nd_of = n_of.dot(r_out_of).abs()
+                        if nd_of >= 0.94 {
+                            has_radial_floor = true
+                            break
+                        } else if nd_of >= 0.50 {
+                            has_oblique_flank = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_oblique_flank && !has_radial_floor {
+                op_hint = "oblique_radial_flank"
             }
         }
         let is_ax_hole_c = false
