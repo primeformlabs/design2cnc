@@ -162,6 +162,20 @@ priv struct OuterTierOp {
     pub covered_faces: Vec<u32> = []
 }
 
+/// Coaxial concave conical countersink / chamfer emitted as ClearNC `edge_break`.
+@derive(Default, Eq, Show)
+priv struct ConeChamferFeat {
+    pub face_id: u32 = 0u32
+    pub axis_idx: u8 = 0u8
+    pub cut_u: f64 = 0.0
+    pub cut_v: f64 = 0.0
+    pub z_face: f64 = 0.0
+    pub r_inner: f64 = 1.0
+    pub size: f64 = 0.5
+    pub angle_deg: f64 = 90.0
+    pub cname: str = ""
+}
+
 /// Deduplicated flat end mill tool specification.
 @derive(Default, Eq, Show)
 priv struct ToolSpec {
@@ -1574,6 +1588,44 @@ pub fn synthesize_analytical_prismatic(
             for ei in 1..blist.len() {
                 extras.push(blist[ei].clone())
             }
+            let cov_3b: Vec<u32> = []
+            // Mark every vertical Plane / convex Cylinder face lying on this outer tier's contour within [zb, zt]!
+            let band_lps: Vec<Loop2D> = [pa_poly_to_loop2d(blist[0].view_of())]
+            for ei in 0..extras.len() {
+                band_lps.push(pa_poly_to_loop2d(extras[ei].view_of()))
+            }
+            for fi_c in 0..nf {
+                if covered[fi_c] { continue }
+                let .Some(frc) = snap.get_face(fi_c) else { continue }
+                let sidc = frc.surf_id.to_u64()
+                if sidc >= snap.surfaces.len() { continue }
+                let is_vert_surf = match snap.surfaces[sidc] {
+                    .Plane { frame: pf } => pa_abs(pa_world_to_frame_vec(stock_to_op1, pf.z_dir).z) <= 0.03
+                    .Cylinder { frame: cf, .. } => pa_abs(pa_world_to_frame_vec(stock_to_op1, cf.z_dir).z) >= cfg.axis_cos_tol
+                    _ => false
+                }
+                if !is_vert_surf { continue }
+                let fpts_c = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi_c.to_u32())
+                if fpts_c.is_empty() { continue }
+                let fz_mn = 1e30; let fz_mx = -1e30
+                let on_contour = true
+                for pw in fpts_c {
+                    let p = pa_world_to_frame_pt(stock_to_op1, pw)
+                    if p.z < fz_mn { fz_mn = p.z }
+                    if p.z > fz_mx { fz_mx = p.z }
+                    let hit = false
+                    for blp in band_lps {
+                        if pa_loop_boundary_dist(blp, p.x, p.y) <= 0.08 {
+                            hit = true
+                            break
+                        }
+                    }
+                    if !hit { on_contour = false; break }
+                }
+                if on_contour && fz_mn >= zb - 0.12 && fz_mx <= zt + 0.12 {
+                    cov_3b.push(fi_c.to_u32())
+                }
+            }
             outer_tiers.push(OuterTierOp {
                 poly_pts: blist[0].clone(),
                 extra_islands: extras,
@@ -1582,7 +1634,7 @@ pub fn synthesize_analytical_prismatic(
                 tool_dia: td,
                 tool_name: tn,
                 cname: "pa_outer_${bi + 1}",
-                covered_faces: [],
+                covered_faces: cov_3b,
             })
         }
     }
@@ -1867,6 +1919,76 @@ pub fn synthesize_analytical_prismatic(
         for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
     }
 
+    // 4b. Extract coaxial concave `Cone` countersinks / hole chamfers across all 6 cardinal axes.
+    let csinks: Vec<ConeChamferFeat> = []
+    for fi in 0..nf {
+        if covered[fi] { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cone { frame: cf, semi_angle_rad, .. } = snap.surfaces[sid] else { continue }
+        let half_deg = semi_angle_rad.abs() * 180.0 / std.f64.PI
+        if half_deg < 15.0 || half_deg > 75.0 { continue }
+        let ax_op1 = pa_v_norm(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
+        let is_z = pa_abs(ax_op1.z) >= cfg.axis_cos_tol
+        let is_x = pa_abs(ax_op1.x) >= cfg.axis_cos_tol
+        let is_y = pa_abs(ax_op1.y) >= cfg.axis_cos_tol
+        if !is_z && !is_x && !is_y { continue }
+        if !cfg.enable_side_axes && !is_z { continue }
+        let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if fpts.is_empty() { continue }
+        let canon_ax = pa_canonical_axis(ax_op1)
+        let orig_op1 = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+        // Verify concavity: outward normal points TOWARD cone axis.
+        let spw = fpts[0]
+        let nw = pa_eval_face_normal_world(snap.surfaces[sid], fr.forward, spw)
+        let n_op1 = pa_world_to_frame_vec(stock_to_op1, nw)
+        let sp = pa_world_to_frame_pt(stock_to_op1, spw)
+        let rel = pa_p_sub(sp, orig_op1)
+        let proj = pa_v_dot(rel, canon_ax)
+        let rad_v = d2cnc_brep_core.geom.Vec3.new(
+            rel.x - canon_ax.x * proj,
+            rel.y - canon_ax.y * proj,
+            rel.z - canon_ax.z * proj,
+        )
+        if pa_v_dot(n_op1, rad_v) >= 0.0 { continue }
+        let r_min = 1e30; let r_max = -1e30
+        let s_at_rmin = 0.0; let s_at_rmax = 0.0
+        for pw in fpts {
+            let p = pa_world_to_frame_pt(stock_to_op1, pw)
+            let d = pa_pt_line_dist(p, orig_op1, canon_ax)
+            let s = pa_v_dot(pa_p_sub(p, orig_op1), canon_ax)
+            if d < r_min { r_min = d; s_at_rmin = s }
+            if d > r_max { r_max = d; s_at_rmax = s }
+        }
+        let sz = r_max - r_min
+        if r_min < 0.1 || sz < 0.05 || sz > 20.0 { continue }
+        // Approach axis points from `s_at_rmin` toward wider mouth `s_at_rmax`!
+        let mouth_dir = if s_at_rmax >= s_at_rmin { canon_ax } else { pa_v_neg(canon_ax) }
+        let .Some(ax_i) = pa_match_axis(mouth_dir, axes.view_of(), cfg.axis_cos_tol) else { continue }
+        let ca = axes[ax_i.to_u64()]
+        let p_mouth = d2cnc_brep_core.geom.Pt3.new(
+            orig_op1.x + canon_ax.x * s_at_rmax,
+            orig_op1.y + canon_ax.y * s_at_rmax,
+            orig_op1.z + canon_ax.z * s_at_rmax,
+        )
+        let u_c = p_mouth.x * ca.u.x + p_mouth.y * ca.u.y + p_mouth.z * ca.u.z
+        let v_c = p_mouth.x * ca.v.x + p_mouth.y * ca.v.y + p_mouth.z * ca.v.z
+        let z_f = p_mouth.x * ca.w.x + p_mouth.y * ca.w.y + p_mouth.z * ca.w.z
+        csinks.push(ConeChamferFeat {
+            face_id: fi.to_u32(),
+            axis_idx: ax_i,
+            cut_u: u_c,
+            cut_v: v_c,
+            z_face: z_f,
+            r_inner: r_min,
+            size: sz,
+            angle_deg: half_deg * 2.0,
+            cname: "pa_csink_${csinks.len() + 1}",
+        })
+        covered[fi] = true
+    }
+
     // 5. Extract remaining concave planar pockets & stepped shelves across all 6 cardinal axes.
     let pockets: Vec<PlanarPocketOp> = []
     for fi in 0..nf {
@@ -2038,25 +2160,28 @@ pub fn synthesize_analytical_prismatic(
         for p in pockets {
             if p.axis_idx == 1u8 { any_nz = true }
         }
+        for cs in csinks {
+            if cs.axis_idx == 1u8 { any_nz = true }
+        }
         any_nz
     })
 
-    // Exact 4x4 rigid transform mapping caller `stock_frame` ([0..pdx, 0..pdy, 0..pdz]) -> FINAL CNC frame!
+    // Exact 4x4 rigid transform mapping caller `frame` coords directly -> FINAL CNC frame!
+    // Handles both corner-origin `[0..pdx, 0..pdy, 0..pdz]` and XY-centered `[-pdx/2..+pdx/2]` frames.
     let xf: Vec<f64> = if has_op2 {
-        // After Op 2 `flip_front_to_back`: x' = x, y' = -y, z' = -stock_dz - z
-        // p_op1 = (x_s - pdx/2, y_s - pdy/2, z_s - (mz+pdz))
-        // p_op2 = (x_s - pdx/2, pdy/2 - y_s, -mz - z_s)
+        // p_op1 = (x_f - mid_x, y_f - mid_y, z_f - mxz - mz_s)
+        // p_op2 = (x_f - mid_x, mid_y - y_f, (mnz - mz_s) - z_f)
         [
-            1.0,  0.0,  0.0, -part_dx * 0.5,
-            0.0, -1.0,  0.0,  part_dy * 0.5,
-            0.0,  0.0, -1.0, -mz_s,
+            1.0,  0.0,  0.0, -mid_x,
+            0.0, -1.0,  0.0,  mid_y,
+            0.0,  0.0, -1.0,  mnz - mz_s,
             0.0,  0.0,  0.0,  1.0,
         ]
     } else {
         [
-            1.0, 0.0, 0.0, -part_dx * 0.5,
-            0.0, 1.0, 0.0, -part_dy * 0.5,
-            0.0, 0.0, 1.0, -(mz_s + part_dz),
+            1.0, 0.0, 0.0, -mid_x,
+            0.0, 1.0, 0.0, -mid_y,
+            0.0, 0.0, 1.0, -(mxz + mz_s),
             0.0, 0.0, 0.0,  1.0,
         ]
     }
@@ -2081,6 +2206,15 @@ pub fn synthesize_analytical_prismatic(
     let fm_dia = pa_pick_std_dia(stock_dx.min(stock_dy).min(50.0).max(12.0))
     if mz_s > 1e-4 {
         out.push("  tool face_top { type: face_mill, dia: ${pa_fmt_3(fm_dia)}mm, flutes: 5, reach: 40mm, max_step_over: 75% }\n")
+    }
+    if !csinks.is_empty() {
+        let max_cs_dia = 6.0
+        for cs in csinks {
+            let d_need = (cs.r_inner + cs.size) * 2.2
+            if d_need > max_cs_dia { max_cs_dia = d_need }
+        }
+        let cs_dia = max_cs_dia.min(32.0).max(6.0)
+        out.push("  tool chamfer_pa { type: chamfer_mill, dia: ${pa_fmt_3(cs_dia)}mm, angle: 90deg, tip_rad: 0.05mm, reach: 30mm }\n")
     }
     for t in tools {
         let holder_d = (t.dia + 2.0).max(6.0)
@@ -2137,6 +2271,11 @@ pub fn synthesize_analytical_prismatic(
         for ii in 0..p.islands.len() {
             out.push(pa_emit_loop_contour(p.island_cnames[ii], p.islands[ii]))
         }
+    }
+    for cs in csinks {
+        out.push("contour ${cs.cname} {\n")
+        out.push("  circle center: (${pa_fmt_4(cs.cut_u)}mm, ${pa_fmt_4(cs.cut_v)}mm), dia: ${pa_fmt_4(cs.r_inner * 2.0)}mm\n")
+        out.push("}\n\n")
     }
 
     let op_count = 0u64
@@ -2219,6 +2358,25 @@ pub fn synthesize_analytical_prismatic(
         out.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia))
     }
 
+    // Op 1 +Z conical countersinks / chamfers
+    for cs in csinks {
+        if cs.axis_idx != 0u8 { continue }
+        op_count += 1
+        out.push("  step \"Countersink ${cs.cname}\" {\n")
+        out.push("    edge_break {\n")
+        out.push("      tool:    chamfer_pa\n")
+        out.push("      contour: ${cs.cname}\n")
+        out.push("      side:    inside\n")
+        out.push("      z_face:  ${pa_fmt_4(cs.z_face)}mm\n")
+        out.push("      size:    ${pa_fmt_4(cs.size)}mm\n")
+        out.push("      angle:   ${pa_fmt_3(cs.angle_deg)}deg\n")
+        out.push("      speed:   8000 rpm\n")
+        out.push("      feed:    1000 mm/min\n")
+        out.push("      coolant: flood\n")
+        out.push("    }\n")
+        out.push("  }\n\n")
+    }
+
     // Op 1 3+2 cardinal side axes (PX=2, NX=3, PY=4, NY=5)
     for ax_i in 2u8..6u8 {
         let ca = axes[ax_i.to_u64()]
@@ -2228,6 +2386,9 @@ pub fn synthesize_analytical_prismatic(
         }
         for p in pockets {
             if p.axis_idx == ax_i { any_on_ax = true }
+        }
+        for cs in csinks {
+            if cs.axis_idx == ax_i { any_on_ax = true }
         }
         if !any_on_ax { continue }
         out.push("  step \"3+2 Side ${ca.label} Features\" {\n")
@@ -2241,6 +2402,21 @@ pub fn synthesize_analytical_prismatic(
             if p.axis_idx != ax_i { continue }
             op_count += 1
             out.push(pa_emit_pocket_inline("      ", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia))
+        }
+        for cs in csinks {
+            if cs.axis_idx != ax_i { continue }
+            op_count += 1
+            out.push("      edge_break {\n")
+            out.push("        tool:    chamfer_pa\n")
+            out.push("        contour: ${cs.cname}\n")
+            out.push("        side:    inside\n")
+            out.push("        z_face:  ${pa_fmt_4(cs.z_face)}mm\n")
+            out.push("        size:    ${pa_fmt_4(cs.size)}mm\n")
+            out.push("        angle:   ${pa_fmt_3(cs.angle_deg)}deg\n")
+            out.push("        speed:   8000 rpm\n")
+            out.push("        feed:    1000 mm/min\n")
+            out.push("        coolant: flood\n")
+            out.push("      }\n")
         }
         out.push("    }\n")
         out.push("  }\n\n")
@@ -2308,6 +2484,24 @@ pub fn synthesize_analytical_prismatic(
             let zt_o2 = -stock_dz + p.z_top
             let zb_o2 = -stock_dz + p.z_bot
             out.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), zt_o2, zb_o2, p.tool_dia))
+        }
+        for cs in csinks {
+            if cs.axis_idx != 1u8 { continue }
+            op_count += 1
+            let zf_o2 = -stock_dz + cs.z_face
+            out.push("  step \"Op2 Countersink ${cs.cname}\" {\n")
+            out.push("    edge_break {\n")
+            out.push("      tool:    chamfer_pa\n")
+            out.push("      contour: ${cs.cname}\n")
+            out.push("      side:    inside\n")
+            out.push("      z_face:  ${pa_fmt_4(zf_o2)}mm\n")
+            out.push("      size:    ${pa_fmt_4(cs.size)}mm\n")
+            out.push("      angle:   ${pa_fmt_3(cs.angle_deg)}deg\n")
+            out.push("      speed:   8000 rpm\n")
+            out.push("      feed:    1000 mm/min\n")
+            out.push("      coolant: flood\n")
+            out.push("    }\n")
+            out.push("  }\n\n")
         }
         out.push("}\n")
     }
