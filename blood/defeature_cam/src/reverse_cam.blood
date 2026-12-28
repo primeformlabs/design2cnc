@@ -4618,7 +4618,7 @@ priv fn rc_emit_mill_turn(
                         } else {
                             2.0 * h.radial_pos_mm
                         }
-                        let is_exp_ck = !is_center_hole && hole_uses_explicit_angles(h)
+                        let is_exp_ck = !is_center_hole && (hole_uses_explicit_angles(h) || cnt < 3u32)
                         let is_bcd_ck = !is_center_hole && !is_exp_ck && cnt >= 3u32 && raw_bcd_ck >= h.dia_mm + 1.0
                         if is_center_hole || is_bcd_ck || is_exp_ck {
                             let d_tag_ck = fmt_2(h.dia_mm).replace(".", "_")
@@ -4633,8 +4633,13 @@ priv fn rc_emit_mill_turn(
                             }
                             src.push("\n  step \"${st_title_ck}\" {\n")
                             if is_exp_ck {
-                                for k_ck in 0..h.member_angles_deg.len() {
-                                    let a_ck = h.member_angles_deg[k_ck] * DEG_TO_RAD
+                                for k_ck in 0..cnt {
+                                    let deg_ck = if k_ck.to_u64() < h.member_angles_deg.len() {
+                                        h.member_angles_deg[k_ck.to_u64()]
+                                    } else {
+                                        h.start_c_deg + k_ck.to_u64().to_f64() * h.pitch_deg
+                                    }
+                                    let a_ck = deg_ck * DEG_TO_RAD
                                     let hx_ck = clean_zero(0.5 * raw_bcd_ck * a_ck.cos())
                                     let hy_ck = clean_zero(0.5 * raw_bcd_ck * a_ck.sin())
                                     src.push("    work_plane \"Axial_CSK_${hi + 1}_${k_ck + 1}\" (tilt_b: 0deg, rotate_c: 0deg, origin: (${fmt_2(hx_ck)}mm, ${fmt_2(hy_ck)}mm, ${fmt_2(wp_z_ck)}mm)) {\n")
@@ -5773,16 +5778,43 @@ priv fn rc_emit_mill_turn(
                 let is_rear_bcd = !is_center_hole_r && !is_partial_bcd_r && cnt >= 3u32 && (h.pattern_kind == "bolt_circle" || !use_explicit_r)
                 let emit_cnt_r = if is_partial_bcd_r { pbc_angs_r.len().to_u32() } else { cnt }
                 if h.is_countersink {
-                    if !h.tool_name.is_empty() && (is_center_hole_r || is_rear_bcd) {
+                    let is_rear_exp_ck = !is_center_hole_r && !is_rear_bcd && (use_explicit_r || cnt < 3u32)
+                    if !h.tool_name.is_empty() && (is_center_hole_r || is_rear_bcd || is_rear_exp_ck) {
                         let d_tag_ckr = fmt_2(h.dia_mm).replace(".", "_")
                         let cname_ckr = "csk_${d_tag_ckr}"
                         let z_e_ckr = clamp_f(h.z_end_mach, -part_len, -0.5)
                         let st_title_ckr = if is_center_hole_r {
                             "Op 2 Rear-Face Countersink D${fmt_num(h.dia_mm)}mm (${fmt_2(h.csk_size_mm)}mm)"
+                        } else if is_rear_exp_ck {
+                            "Op 2 Rear-Face Countersink ${cnt}x D${fmt_num(h.dia_mm)}mm (${fmt_2(h.csk_size_mm)}mm)"
                         } else {
                             "Op 2 Rear-Face Countersink ${cnt}x D${fmt_num(h.dia_mm)}mm (BCD D${fmt_2(bcd)}mm)"
                         }
                         src.push("\n  step \"${st_title_ckr}\" {\n")
+                        if is_rear_exp_ck {
+                            for k_ckr in 0..cnt {
+                                let deg_ckr = if k_ckr.to_u64() < h.member_angles_deg.len() {
+                                    h.member_angles_deg[k_ckr.to_u64()]
+                                } else {
+                                    h.start_c_deg + k_ckr.to_u64().to_f64() * h.pitch_deg
+                                }
+                                let a_ckr = deg_ckr * DEG_TO_RAD
+                                let hx_ckr = clean_zero(0.5 * bcd * a_ckr.cos())
+                                let hy_ckr = clean_zero(0.5 * bcd * a_ckr.sin())
+                                src.push("    work_plane \"Rear_Face_CSK_${rhi + 1}_${k_ckr + 1}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_2(hx_ckr)}mm, ${fmt_2(hy_ckr)}mm, ${fmt_2(z_e_ckr)}mm)) {\n")
+                                src.push("      edge_break {\n")
+                                src.push("        tool:    ${h.tool_name}\n")
+                                src.push("        contour: ${cname_ckr}\n")
+                                src.push("        side:    inside\n")
+                                src.push("        z_face:  0mm\n")
+                                src.push("        size:    ${fmt_2(h.csk_size_mm)}mm\n")
+                                src.push("        speed:   8000 rpm\n")
+                                src.push("        feed:    400 mm/min\n")
+                                src.push("        coolant: flood\n")
+                                src.push("      }\n")
+                                src.push("    }\n")
+                            }
+                        } else {
                         src.push("    work_plane \"Rear_Face_CSK_${rhi + 1}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_2(z_e_ckr)}mm)) {\n")
                         if is_rear_bcd {
                             let pitch_ckr = 360.0 / cnt.to_u64().to_f64()
@@ -5814,6 +5846,7 @@ priv fn rc_emit_mill_turn(
                             src.push("      }\n")
                         }
                         src.push("    }\n")
+                        }
                         src.push("  }\n")
                     }
                     continue
@@ -11180,7 +11213,16 @@ pub fn synthesize_reverse_cam(
             break
         }
     }
-    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch) && part_len <= 400.0
+    let has_rear_csk = false
+    for h_rc_chk in holes {
+        if h_rc_chk.is_countersink && h_rc_chk.is_axial
+            && h_rc_chk.z_end_mach <= -part_len + 0.5 && h_rc_chk.z_start_mach < -0.5 * part_len
+        {
+            has_rear_csk = true
+            break
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)
