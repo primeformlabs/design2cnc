@@ -1089,6 +1089,22 @@ priv fn is_thin_horiz_bevel(f: UncutFacePacket) -> bool {
     (z1 - z0) <= 0.30
 }
 
+/// True when `f` is a planar or gently curved tilted bevel/chamfer/fillet strip
+/// (`0.35 <= |nz| <= 0.90`, internal normal spread `min_dot >= 0.85`, i.e. `<= ~32deg`).
+/// Snapping a rigid `work_plane` dead-on to `f`'s exact normal aligns `u` along the horizontal
+/// chamfer line and `v` across the narrow chamfer width, eliminating diagonal UV node bloat,
+/// oversized tool selection, and off-axis lip shadowing.
+priv fn is_planar_bevel_strip(f: UncutFacePacket) -> bool {
+    if f.pts_cnc.len() < 3u64 || f.norms_cnc.len() < 3u64 { return false }
+    let mn = mean_unit_normal(f.norms_cnc.view_of())
+    let az = mn.z.abs()
+    if az < 0.35 || az > 0.90 { return false }
+    for nm in f.norms_cnc {
+        if nm[0] * mn.x + nm[1] * mn.y + nm[2] * mn.z < 0.85 { return false }
+    }
+    true
+}
+
 priv fn build_surface_patch_inner(
     face: UncutFacePacket,
     axis: SurfaceAxisSpec,
@@ -2852,6 +2868,7 @@ pub fn plan_residual_surface_finish(
     }
 
     let total_nodes: u64 = 0u64
+    let snapped_bevel_cnt: u32 = 0u32
     for oi in 0..order.len() {
         if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes { break }
         let gi = order[oi]
@@ -2863,15 +2880,6 @@ pub fn plan_residual_surface_finish(
         } else {
             ax.clone()
         }
-        if !axis_idx_ready[ai] {
-            axis_idx_list[ai] = if ax_eff.is_op2 {
-                build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
-            } else {
-                build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
-            }
-            axis_idx_ready[ai] = true
-        }
-        let tri_idx = axis_idx_list[ai]
         let f_merged = UncutFacePacket {
             face_id: grp_fids[gi][0u64],
             is_curved_or_tilted: true,
@@ -2880,14 +2888,69 @@ pub fn plan_residual_surface_finish(
             pts_cnc: grp_pts[gi].clone(),
             norms_cnc: grp_norms[gi].clone(),
         }
-        let bb_g = grp_bb[gi]
-        let min_span_g = min_f(bb_g[1] - bb_g[0], bb_g[3] - bb_g[2])
-        let dia = select_ball_tool_dia_for_span(f_merged.min_concave_r_mm, min_span_g, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
-        match build_surface_patch_for_face(f_merged, ax_eff, tri_idx, "", dia, cfg) {
+        // Snap single-face near-planar tilted bevel/chamfer strips dead-on to their own exact
+        // normal when the assigned cluster axis diverges by >12deg (`dot < 0.978`), collapsing
+        // bloated diagonal UV grids (`48x48` / `84x55`) into crisp edge-aligned strips (`16x4`).
+        let used_snap = false
+        let snap_ax = ax_eff.clone()
+        let snap_dia = 0.0
+        let snap_patch: Option<ResidualSurfacePatch> = .None
+        if grp_members[gi].len() == 1u64 && snapped_bevel_cnt < 64u32 && is_planar_bevel_strip(f_merged.clone()) {
+            let f_mn_s = mean_unit_normal(f_merged.norms_cnc.view_of())
+            if f_mn_s.dot(ax_eff.w) < 0.995 {
+                let s_ax = axis_spec_from_normal("BN_${gi + 1u64}", f_mn_s, ax_eff.is_op2)
+                let su0 = std.f64.INFINITY; let su1 = std.f64.NEG_INFINITY
+                let sv0 = std.f64.INFINITY; let sv1 = std.f64.NEG_INFINITY
+                for sp in f_merged.pts_cnc {
+                    let sq = project_pt_uvw(sp, s_ax.u, s_ax.v, s_ax.w)
+                    if sq[0] < su0 { su0 = sq[0] }; if sq[0] > su1 { su1 = sq[0] }
+                    if sq[1] < sv0 { sv0 = sq[1] }; if sq[1] > sv1 { sv1 = sq[1] }
+                }
+                let s_min_sp = min_f(su1 - su0, sv1 - sv0)
+                if s_min_sp >= cfg.min_patch_span_mm {
+                    let s_idx = if s_ax.is_op2 {
+                        build_uvw_tri_index(tris_op2.view_of(), s_ax.u, s_ax.v, s_ax.w, 4.0)
+                    } else {
+                        build_uvw_tri_index(tris_cnc, s_ax.u, s_ax.v, s_ax.w, 4.0)
+                    }
+                    let s_dia = select_ball_tool_dia_for_span(
+                        f_merged.min_concave_r_mm, s_min_sp, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
+                    )
+                    snapped_bevel_cnt += 1u32
+                    used_snap = true
+                    snap_ax = s_ax.clone()
+                    snap_dia = s_dia
+                    snap_patch = build_surface_patch_for_face(f_merged.clone(), s_ax, s_idx, "", s_dia, cfg)
+                }
+            }
+        }
+        let patch_res: Option<ResidualSurfacePatch> = .None
+        let res_dia = 0.0
+        if used_snap && snap_patch is .Some(sp_ok) {
+            patch_res = .Some(sp_ok)
+            res_dia = snap_dia
+        } else {
+            if !axis_idx_ready[ai] {
+                axis_idx_list[ai] = if ax_eff.is_op2 {
+                    build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                } else {
+                    build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                }
+                axis_idx_ready[ai] = true
+            }
+            let tri_idx = axis_idx_list[ai]
+            let bb_g = grp_bb[gi]
+            let min_span_g = min_f(bb_g[1] - bb_g[0], bb_g[3] - bb_g[2])
+            let dia = select_ball_tool_dia_for_span(f_merged.min_concave_r_mm, min_span_g, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
+            res_dia = dia
+            patch_res = build_surface_patch_for_face(f_merged, ax_eff, tri_idx, "", dia, cfg)
+        }
+        let _ = snap_ax
+        match patch_res {
             .Some(patch) => {
                 // Intern tool only AFTER the patch passes occlusion & vise checks so rejected
                 // candidates never leak dead `bm_sf_*` tool declarations.
-                let exact_name = intern_ball_tool(mut tools, dia, patch.reach_needed_mm)
+                let exact_name = intern_ball_tool(mut tools, res_dia, patch.reach_needed_mm)
                 let p_mut = patch
                 p_mut.tool_name = exact_name
                 p_mut.face_ids = grp_fids[gi].clone()
@@ -2899,6 +2962,15 @@ pub fn plan_residual_surface_finish(
                 // Zero-loss fallback: if a merged multi-face sheet fails occlusion/trim, retry
                 // each member face individually so one obstructed sibling never drops the cluster!
                 if grp_members[gi].len() > 1u64 {
+                    if !axis_idx_ready[ai] {
+                        axis_idx_list[ai] = if ax_eff.is_op2 {
+                            build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                        } else {
+                            build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                        }
+                        axis_idx_ready[ai] = true
+                    }
+                    let tri_idx = axis_idx_list[ai]
                     for m_fi in grp_members[gi] {
                         if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes {
                             skipped_occluded.push(faces[m_fi].face_id)
@@ -2964,7 +3036,55 @@ pub fn plan_residual_surface_finish(
             }
             let of_mn = mean_unit_normal(of_raw.norms_cnc.view_of())
             let rescued = false
-            // First try exact flipped `Op 2` (`flip_front_to_back`) for side/lower faces that were
+            // First try exact-normal `Op 1` / `Op 2` axis for planar tilted bevel/chamfer strips
+            // whose off-axis cluster projection suffered lip shadowing (`010_base F593..F603`).
+            if is_planar_bevel_strip(of_raw) {
+                let use_op2_b = of_mn.z < -0.15
+                let ok_op2_b = !use_op2_b || (op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0)
+                if ok_op2_b {
+                    if use_op2_b && !tris_op2_ready {
+                        for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+                        tris_op2_ready = true
+                    }
+                    let fb_try = if use_op2_b { flip_face_op2(of_raw, op2_z_offset_mm) } else { of_raw.clone() }
+                    let nb_ax = if use_op2_b {
+                        d2cnc_brep_core.geom.Vec3.new(of_mn.x, -of_mn.y, -of_mn.z)
+                    } else {
+                        of_mn
+                    }
+                    let ax_b = axis_spec_from_normal("BEV_${obi + 1u64}", nb_ax, use_op2_b)
+                    let u0b = std.f64.INFINITY; let u1b = std.f64.NEG_INFINITY
+                    let v0b = std.f64.INFINITY; let v1b = std.f64.NEG_INFINITY
+                    for p in fb_try.pts_cnc {
+                        let q = project_pt_uvw(p, ax_b.u, ax_b.v, ax_b.w)
+                        if q[0] < u0b { u0b = q[0] }; if q[0] > u1b { u1b = q[0] }
+                        if q[1] < v0b { v0b = q[1] }; if q[1] > v1b { v1b = q[1] }
+                    }
+                    let min_spb = min_f(u1b - u0b, v1b - v0b)
+                    if min_spb >= cfg.min_patch_span_mm {
+                        let idx_b = if use_op2_b {
+                            build_uvw_tri_index(tris_op2.view_of(), ax_b.u, ax_b.v, ax_b.w, 4.0)
+                        } else {
+                            build_uvw_tri_index(tris_cnc, ax_b.u, ax_b.v, ax_b.w, 4.0)
+                        }
+                        let dia_b = select_ball_tool_dia_for_span(
+                            fb_try.min_concave_r_mm, min_spb, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
+                        )
+                        if build_surface_patch_inner(fb_try, ax_b, idx_b, "", dia_b, cfg, true) is .Some(pb) {
+                            let name_b = intern_ball_tool(mut tools, dia_b, pb.reach_needed_mm)
+                            let pb_mut = pb
+                            pb_mut.tool_name = name_b
+                            pb_mut.face_ids = [of_raw.face_id]
+                            covered += 1u32
+                            total_nodes += pb_mut.nu.to_u64() * pb_mut.nv.to_u64()
+                            patches.push(pb_mut)
+                            rescued = true
+                        }
+                    }
+                }
+            }
+            if rescued { continue }
+            // Next try exact flipped `Op 2` (`flip_front_to_back`) for side/lower faces that were
             // blocked by `op1_vise_top_z_mm` in `Op 1` (e.g. lower vertical fillets `#1650 #5`).
             // Restrict to `of_mn.z <= 0.05` so flipped `wf.z >= -0.05` (`tilt_a <= 93deg`), never
             // flipping upward-facing `Op 1` faces upside down into `Op 2` trunnion travel (`#1699`).
@@ -4333,4 +4453,53 @@ test "residual_surface multi-face L5X cluster falls back cleanly to single-face 
     assert plan.patches[0u64].axis_label == "L5X"
     assert plan.patches[0u64].face_ids.len() == 1u64
     assert plan.patches[0u64].face_ids[0u64] == 211u32
+}
+
+test "residual_surface snaps misaligned planar bevel strip dead-on to eliminate diagonal node bloat" {
+    // 25mm x 0.24mm 45deg chamfer facing exact (a=45, c=90) -> n = (0.7071, 0, 0.7071).
+    let bev = UncutFacePacket {
+        face_id: 632u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [
+            [56.0, -12.5, -1.00],
+            [56.0,  12.5, -1.00],
+            [56.17, 12.5, -1.17],
+            [56.17, -12.5, -1.17],
+        ],
+        norms_cnc: [
+            [0.7071, 0.0, 0.7071],
+            [0.7071, 0.0, 0.7071],
+            [0.7071, 0.0, 0.7071],
+            [0.7071, 0.0, 0.7071],
+        ],
+    }
+    assert is_planar_bevel_strip(bev.clone())
+    // Also add 2 tilted neighbor faces angled at c=70 so the shared cluster axis diverges by 20deg.
+    let n1 = UncutFacePacket {
+        face_id: 701u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0,
+        pts_cnc: [[10.0, 0.0, 0.0], [15.0, 0.0, 0.0], [15.0, 5.0, 2.0], [10.0, 5.0, 2.0]],
+        norms_cnc: [[0.66, -0.24, 0.71], [0.66, -0.24, 0.71], [0.66, -0.24, 0.71], [0.66, -0.24, 0.71]],
+    }
+    let n2 = UncutFacePacket {
+        face_id: 702u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0,
+        pts_cnc: [[30.0, 0.0, 0.0], [35.0, 0.0, 0.0], [35.0, 5.0, 2.0], [30.0, 5.0, 2.0]],
+        norms_cnc: [[0.66, -0.24, 0.71], [0.66, -0.24, 0.71], [0.66, -0.24, 0.71], [0.66, -0.24, 0.71]],
+    }
+    let empty_tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { max_tilted_axes: 1u32, enable_swarf: false, enable_lofted_5x: false }
+    let plan = plan_residual_surface_finish([bev, n1, n2], empty_tris.view_of(), 0.0, cfg)
+    let found = false
+    for p in plan.patches {
+        if p.face_ids.len() == 1u64 && p.face_ids[0u64] == 632u32 {
+            // Exact dead-on alignment keeps rotate_c near 90deg and grid narrow (min(nu, nv) <= 6)!
+            assert (p.rotate_c_deg - 90.0).abs() < 1.0
+            assert (p.tilt_a_deg - 45.0).abs() < 1.0
+            assert min_f(p.nu.to_f64(), p.nv.to_f64()) <= 6.0
+            assert p.tool_dia_mm <= 1.0
+            found = true
+        }
+    }
+    assert found
 }
