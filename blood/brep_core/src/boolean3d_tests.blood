@@ -1251,3 +1251,58 @@ test "boolean3d_classify_with_bbs_parity_and_side_bore_overhang" {
         assert c1 == c2
     }
 }
+
+test "boolean3d_wave4_coaxial_fillet_junction_exact" {
+    // Coaxial outer cylinder (shifted by 6e-5mm) cut by a pocket with an adjacent fillet circle
+    // tangent/intersecting the outer circle: verifies exact circle-circle junction snapping.
+    let base = make_cyl_z(0.0, 0.0, -6.0, 27.0, 5.0)
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -3.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(outer) = d2cnc_brep_core.build.ProfileWire2.rectangle(-35.0, -35.0, 70.0, 70.0) else { assert false; return }
+    let .Ok(isl) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.new(6.0e-5, -3.0e-5), 27.0) else { assert false; return }
+    let .Ok(raw_step) = d2cnc_brep_core.build.make_prism(
+        f_top, outer, [isl], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 3.0),
+    ) else { assert false; return }
+    let step_cut = validate_closed_full(move raw_step)
+    let (s1, _) = run_bool_and_validate(base, step_cut, .Cut)
+    assert s1.is_manifold_closed
+
+    // Second cut: eccentric R=4mm lobe overlapping the outer R=27mm rim.
+    let lobe = make_cyl_z(24.0, 0.0, -3.0, 4.0, 3.0)
+    let (s2, _) = run_bool_and_validate(s1, lobe, .Cut)
+    assert s2.is_manifold_closed
+}
+
+test "boolean3d_wave4_shallow_tilted_plane_cut_manifold" {
+    // A 0.04-deg shallowly tilted plane cutting a vertical box wall must classify inside vs
+    // outside cleanly (not treat both sides as CoplanarSame -> NonManifoldEdge c=3).
+    let box_a = make_box_at(0.0, 0.0, -10.0, 20.0, 20.0, 10.0)
+    let tilt: f64 = 0.0007 // ~0.04 deg
+    let .Ok(n_tilt) = d2cnc_brep_core.geom.Vec3.new(tilt, -1.0, 0.0003).normalize() else { assert false; return }
+    let .Ok(f_tilt) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -5.0),
+        n_tilt,
+    ) else { assert false; return }
+    let .Ok(rect) = d2cnc_brep_core.build.ProfileWire2.rectangle(-25.0, -25.0, 50.0, 50.0) else { assert false; return }
+    let .Ok(raw_cutter) = d2cnc_brep_core.build.make_prism(
+        f_tilt, rect, [], n_tilt.scale(-5.0),
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cutter)
+    let (res, _) = run_bool_and_validate(box_a, cutter, .Cut)
+    assert res.is_manifold_closed
+}
+
+test "boolean3d_wave4_grazing_slot_on_outer_cylinder_closed" {
+    // A straight slot grazing the outer rim of a circular disk exercises post-split chord-vs-arc
+    // detour pruning and needle hairpin elimination on planar cap faces.
+    let disk = make_cyl_z(0.0, 0.0, -6.0, 27.45, 5.0)
+    let slot = make_box_at(24.5, -14.0, -3.0, 6.0, 4.0, 3.5)
+    let (res, _) = run_bool_and_validate(disk, slot, .Cut)
+    assert res.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-4) else { assert false; return }
+    assert mp.volume_mm3 > 10000.0 && mp.volume_mm3 < std.f64.PI * 27.45 * 27.45 * 5.0
+}

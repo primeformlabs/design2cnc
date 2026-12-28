@@ -1644,9 +1644,57 @@ priv fn try_split_periodic_band(
     let v_cuts: Vec<f64> = [v_lo, v_hi]
     let wrap_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     let oval_loops: Vec<(d2cnc_brep_core.ssi.SsiCurve, Vec<d2cnc_brep_core.geom.Pt2>)> = []
+    // Flat open iso-v circular arcs grouped by v coordinate (e.g. a planar wall split into
+    // collinear strip faces cutting a cylinder along a complete 360-deg circle at v = const!).
+    let open_flat_vs: Vec<f64> = []
+    let open_flat_spans: Vec<Vec<(f64, f64)>> = []
     let has_other = for ci in 0..cutters.len() {
         let sc = cutters[ci]
         if !sc.closed {
+            let (uv_pts, du_net, _) = map_ssi_curve_to_uv(fp.surf, dom, sc, 16, mut fuel)?
+            let v_min_c = std.f64.INFINITY
+            let v_max_c = std.f64.NEG_INFINITY
+            for p in uv_pts {
+                if p.y < v_min_c { v_min_c = p.y }
+                if p.y > v_max_c { v_max_c = p.y }
+            }
+            if v_max_c < v_lo - 1e-4 || v_min_c > v_hi + 1e-4 {
+                continue
+            }
+            if (v_max_c - v_min_c) <= 1e-4 && du_net.abs() > 1e-5 {
+                let vc = 0.5 * (v_min_c + v_max_c)
+                if vc <= v_lo + 1e-4 || vc >= v_hi - 1e-4 {
+                    continue
+                }
+                let u_a = uv_pts[0].x
+                let u_b = uv_pts[uv_pts.len() - 1u64].x
+                let u0 = std.f64.min(u_a, u_b)
+                let u1 = std.f64.max(u_a, u_b)
+                let g_idx: Option<u64> = for gi in 0..open_flat_vs.len() {
+                    if (open_flat_vs[gi] - vc).abs() <= 1e-4 { break .Some(gi) }
+                } else {
+                    .None
+                }
+                let gi = match g_idx {
+                    .Some(k) => k
+                    .None => {
+                        let k = open_flat_vs.len()
+                        open_flat_vs.push(vc)
+                        open_flat_spans.push([])
+                        k
+                    }
+                }
+                // Normalize [u0, u1] onto [0, TAU) (splitting at seam 0/TAU if it wraps).
+                let s0 = std.f64.rem_euclid(u0, std.f64.TAU)
+                let span_u = std.f64.min(u1 - u0, std.f64.TAU)
+                if s0 + span_u <= std.f64.TAU {
+                    open_flat_spans[gi].push((s0, s0 + span_u))
+                } else {
+                    open_flat_spans[gi].push((s0, std.f64.TAU))
+                    open_flat_spans[gi].push((0.0, s0 + span_u - std.f64.TAU))
+                }
+                continue
+            }
             break true
         }
         let (uv_pts, du_net, _) = map_ssi_curve_to_uv(fp.surf, dom, sc, 64, mut fuel)?
@@ -1691,6 +1739,38 @@ priv fn try_split_periodic_band(
     }
 
     if has_other { return .Ok(.None) }
+
+    // Promote any group of flat open iso-v arcs that covers the entire [0, TAU) circle
+    // (zero gaps > 2e-3 rad) into an exact full-circle `v_cuts` slice; otherwise bail to general UV!
+    for gi in 0..open_flat_vs.len() {
+        let sp = open_flat_spans[gi].view_of()
+        if sp.is_empty() { return .Ok(.None) }
+        let ivs: Vec<(f64, f64)> = []
+        for iv in sp { ivs.push(iv) }
+        for i in 1..ivs.len() {
+            let key = ivs[i]
+            let j = i
+            while j > 0 && ivs[j - 1].0 > key.0 {
+                ivs[j] = ivs[j - 1]
+                j -= 1
+            }
+            ivs[j] = key
+        }
+        if ivs[0].0 > 2e-3 { return .Ok(.None) }
+        let cur_end = ivs[0].1
+        for i in 1..ivs.len() {
+            if ivs[i].0 > cur_end + 2e-3 { return .Ok(.None) }
+            if ivs[i].1 > cur_end { cur_end = ivs[i].1 }
+        }
+        if cur_end < std.f64.TAU - 2e-3 { return .Ok(.None) }
+        let vc = open_flat_vs[gi]
+        let dup = for vi in 0..v_cuts.len() {
+            if (v_cuts[vi] - vc).abs() <= 1e-4 { break true }
+        } else {
+            false
+        }
+        if !dup { v_cuts.push(vc) }
+    }
 
     // Subcase A: Pure horizontal circle slices (no wavy wraps, no ovals).
     if wrap_loops.is_empty() && oval_loops.is_empty() && existing_holes.is_empty() {
@@ -2732,6 +2812,42 @@ priv fn collapse_short_uv_loop(
         }
         break
     }
+    // Prune sub-sew-tolerance razor-thin needle hairpins (`A1 -> B -> A2` where `|A1 - A2| <= min_dist_3d`,
+    // `|A1 - B| > 2 * min_dist_3d`, and turn angle at B is ~180 deg) that `sew_faces` would otherwise
+    // collapse into illegal duplicate opposite-sense edges (`NonManifoldEdge`)!
+    let changed = true
+    while changed && out.len() >= 5 {
+        changed = false
+        let m = out.len()
+        for i in 0..m {
+            let ip = if i == 0u64 { m - 1u64 } else { i - 1u64 }
+            let inxt = (i + 1u64) % m
+            let a1 = out[ip]
+            let b = out[i]
+            let a2 = out[inxt]
+            if a1.distance(a2) > 0.05 { continue }
+            let .Ok(pa1) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, a1.x, a1.y, []) else { continue }
+            let .Ok(pb) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, b.x, b.y, []) else { continue }
+            let .Ok(pa2) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, a2.x, a2.y, []) else { continue }
+            if pa1.distance(pa2) <= min_dist_3d {
+                let v1 = pa1.sub_pt(pb)
+                let v2 = pa2.sub_pt(pb)
+                let l1 = v1.norm()
+                let l2 = v2.norm()
+                if l1 > min_dist_3d * 2.0 && l2 > min_dist_3d * 2.0 && (v1.dot(v2) / (l1 * l2)) > 0.999 {
+                    let next_out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(m - 2u64)
+                    for k in 0..m {
+                        if k != i && k != inxt {
+                            next_out.push(out[k])
+                        }
+                    }
+                    out = next_out
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
     if out.len() >= 3 { out } else { clone_pt2_vec(pts) }
 }
 
@@ -2759,7 +2875,10 @@ priv fn build_face_piece_from_poly_region(
     }
 
     let outer_edges = match orig.surf {
-        .Plane { frame } => build_plane_loop_edges_exact(orig, frame, outer_pts.view_of(), plane_circles, ellipses, nurbs_polys)?
+        .Plane { frame } => {
+            let es_raw = build_plane_loop_edges_exact(orig, frame, outer_pts.view_of(), plane_circles, ellipses, nurbs_polys)?
+            prune_chord_arc_detours(move es_raw)
+        }
         .Cylinder { .. } | .Cone { .. } => build_curved_loop_edges_exact(orig, outer_pts.view_of(), ellipses)?
         _ => {
             let n_out = outer_pts.len()
@@ -2782,7 +2901,10 @@ priv fn build_face_piece_from_poly_region(
             h_dedup
         }
         let h_edges = match orig.surf {
-            .Plane { frame } => build_plane_loop_edges_exact(orig, frame, h_pts.view_of(), plane_circles, ellipses, nurbs_polys)?
+            .Plane { frame } => {
+                let es_raw = build_plane_loop_edges_exact(orig, frame, h_pts.view_of(), plane_circles, ellipses, nurbs_polys)?
+                prune_chord_arc_detours(move es_raw)
+            }
             .Cylinder { .. } | .Cone { .. } => build_curved_loop_edges_exact(orig, h_pts.view_of(), ellipses)?
             _ => {
                 let nh = h_pts.len()
@@ -2796,6 +2918,7 @@ priv fn build_face_piece_from_poly_region(
             }
         }
         if !h_edges.is_empty() {
+            if is_chord_arc_sliver_loop(h_edges.view_of()) { continue }
             loops.push(PieceLoop { edges: h_edges, is_outer: false })
         }
     }
@@ -2941,7 +3064,7 @@ priv fn sample_canonical_plane_circle_arc(
             }
         }
     }
-    if inner.is_empty() && (hi - lo) > 1e-6 {
+    if inner.is_empty() && (hi - lo).abs() > 1e-5 {
         inner.push(0.5 * (lo + hi))
     }
     // Sort ascending.
@@ -2974,6 +3097,42 @@ priv fn sample_canonical_plane_circle_arc(
     pts
 }
 
+/// Computes the exact intersection point (or closest tangent midpoint) of two canonical
+/// planar circles nearest `ref_pt`, so a shared vertex between two coaxially unified circles
+/// lies cleanly on BOTH circles simultaneously.
+priv fn snap_circle_circle_junction(
+    c1: CircleCut2D,
+    c2: CircleCut2D,
+    ref_pt: d2cnc_brep_core.geom.Pt2,
+    max_shift: f64,
+) -> Option<d2cnc_brep_core.geom.Pt2> {
+    let dx = c2.center.x - c1.center.x
+    let dy = c2.center.y - c1.center.y
+    let d = (dx * dx + dy * dy).sqrt()
+    if d <= 1e-9 { return .None }
+    let ux = dx / d; let uy = dy / d
+    let r1 = c1.radius; let r2 = c2.radius
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+    let h2 = r1 * r1 - a * a
+    let cand = if h2 >= 0.0 {
+        let h = h2.sqrt()
+        let mx = c1.center.x + a * ux
+        let my = c1.center.y + a * uy
+        let p_a = d2cnc_brep_core.geom.Pt2.new(mx - h * uy, my + h * ux)
+        let p_b = d2cnc_brep_core.geom.Pt2.new(mx + h * uy, my - h * ux)
+        if p_a.distance(ref_pt) <= p_b.distance(ref_pt) { p_a } else { p_b }
+    } else {
+        let s1 = if d < (r1 - r2).abs() {
+            if r1 > r2 { 1.0 } else { -1.0 }
+        } else { 1.0 }
+        let p1 = d2cnc_brep_core.geom.Pt2.new(c1.center.x + s1 * r1 * ux, c1.center.y + s1 * r1 * uy)
+        let s2 = if d < (r1 - r2).abs() { s1 } else { -1.0 }
+        let p2 = d2cnc_brep_core.geom.Pt2.new(c2.center.x + s2 * r2 * ux, c2.center.y + s2 * r2 * uy)
+        d2cnc_brep_core.geom.Pt2.new(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
+    }
+    if cand.distance(ref_pt) <= max_shift { .Some(cand) } else { .None }
+}
+
 priv fn extract_plane_loop_uv_canonical(
     plane: d2cnc_brep_core.geom.Frame3,
     lp: PieceLoop,
@@ -2982,11 +3141,18 @@ priv fn extract_plane_loop_uv_canonical(
     cc_angles: [Vec<f64>],
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let first_ci: Option<u64> = .None
+    let last_ci: Option<u64> = .None
+    let first_was_shifted = false
+    let last_was_shifted = false
     let last_was_canon = false
+    let is_first_edge = true
     for ei in 0..lp.edges.len() {
         let e = lp.edges[ei]
         if e.degenerated { continue }
         let added_canon = false
+        let this_shifted = false
+        let this_ci: Option<u64> = .None
         if e.curve3 is .Circle { frame: cf, radius } {
             if circle3_in_plane(plane, cf, radius, COPLANAR_TOL) is .Some((center, _, r, ccw_in_plane)) {
                 if find_plane_circle_idx(plane_circles, center, r) is .Some(ci) {
@@ -3004,11 +3170,20 @@ priv fn extract_plane_loop_uv_canonical(
                     } else {
                         wrap_to_ref(std.f64.atan2(lb.y - pc.center.y, lb.x - pc.center.x), a_start + span)
                     }
+                    this_shifted = center.distance(pc.center) > 1e-8 || (r - pc.radius).abs() > 1e-8
+                    this_ci = .Some(ci)
                     let arc_pts = sample_canonical_plane_circle_arc(center, r, pc.center, pc.radius, a_start, a_end, special_angles[ci].view_of(), cc_angles[ci].view_of())
                     if pts.is_empty() {
                         for k in 0..arc_pts.len() { pts.push(arc_pts[k]) }
                     } else {
-                        if pts[pts.len() - 1].distance(arc_pts[0]) <= 3e-4 {
+                        let snapped = false
+                        if last_ci is .Some(pci) && pci != ci && (last_was_shifted || this_shifted) {
+                            if snap_circle_circle_junction(plane_circles[pci], pc, pts[pts.len() - 1], 3e-4) is .Some(jpt) {
+                                pts[pts.len() - 1] = jpt
+                                snapped = true
+                            }
+                        }
+                        if !snapped && (!last_was_shifted || this_shifted) && pts[pts.len() - 1].distance(arc_pts[0]) <= 3e-4 {
                             pts[pts.len() - 1] = arc_pts[0]
                         }
                         for k in 1..arc_pts.len() { pts.push(arc_pts[k]) }
@@ -3018,7 +3193,14 @@ priv fn extract_plane_loop_uv_canonical(
                 }
             }
         }
+        if is_first_edge {
+            first_was_shifted = this_shifted
+            first_ci = this_ci
+            is_first_edge = false
+        }
+        last_was_shifted = this_shifted
         last_was_canon = added_canon
+        last_ci = this_ci
         if !added_canon {
             let (e_pts, _, _, _, _, _, _) = extract_piece_loop_uv_pts(.Plane { frame: plane }, PieceLoop { edges: [clone_piece_edge(e)], is_outer: lp.is_outer })
             // `extract_piece_loop_uv_pts` trims the closing duplicate for single-edge loops; for non-closed edges keep both endpoints.
@@ -3036,7 +3218,14 @@ priv fn extract_plane_loop_uv_canonical(
         }
     }
     if pts.len() >= 2 && pts[pts.len() - 1].distance(pts[0]) <= 3e-4 {
-        if last_was_canon {
+        let wrap_snapped = false
+        if last_ci is .Some(lci) && first_ci is .Some(fci) && lci != fci && (last_was_shifted || first_was_shifted) {
+            if snap_circle_circle_junction(plane_circles[lci], plane_circles[fci], pts[0], 3e-4) is .Some(jpt) {
+                pts[0] = jpt
+                wrap_snapped = true
+            }
+        }
+        if !wrap_snapped && last_was_canon && (!first_was_shifted || last_was_shifted) {
             pts[0] = pts[pts.len() - 1]
         }
         let _ = pts.pop() ?? d2cnc_brep_core.geom.Pt2.origin()
@@ -3185,6 +3374,60 @@ priv fn snap_cutter_poly_endpoints_uv(
     }
 }
 
+priv fn is_chord_arc_sliver_pair(e0: PieceEdge, e1: PieceEdge) -> bool {
+    let (has_line, circ_r, circ_span): (bool, f64, f64) = match (e0.curve3, e1.curve3) {
+        (.Line { .. }, .Circle { radius, .. }) => (true, radius, (e1.t_max - e1.t_min).abs())
+        (.Circle { radius, .. }, .Line { .. }) => (true, radius, (e0.t_max - e0.t_min).abs())
+        _ => (false, 0.0, 0.0)
+    }
+    if !has_line || circ_span >= 0.25 { return false }
+    let sag = circ_r * (1.0 - (0.5 * circ_span).cos())
+    sag <= 0.003
+}
+
+priv fn is_chord_arc_sliver_loop(es: [PieceEdge]) -> bool {
+    if es.len() != 2u64 { return false }
+    is_chord_arc_sliver_pair(es[0], es[1])
+}
+
+/// Removes consecutive 2-edge chord-vs-arc sliver detours (`vA -> Line -> vB -> Circle -> vA`)
+/// that are pinched onto a larger planar loop at a single vertex within `SEW_TOL_MM`.
+priv fn prune_chord_arc_detours(move es_in: Vec<PieceEdge>) -> Vec<PieceEdge> {
+    let out = es_in
+    let changed = true
+    while changed && out.len() >= 4u64 {
+        changed = false
+        let m = out.len()
+        for i in 0..m {
+            let j = (i + 1u64) % m
+            let e0 = out[i]
+            let e1 = out[j]
+            if !is_chord_arc_sliver_pair(e0, e1) { continue }
+            let s0 = if e0.forward { e0.p_start } else { e0.p_end }
+            let t0 = if e0.forward { e0.p_end } else { e0.p_start }
+            let s1 = if e1.forward { e1.p_start } else { e1.p_end }
+            let t1 = if e1.forward { e1.p_end } else { e1.p_start }
+            if s0.distance(t1) <= SEW_TOL_MM * 2.0 && t0.distance(s1) <= SEW_TOL_MM * 2.0 {
+                let next: Vec<PieceEdge> = Vec.with_capacity(m - 2u64)
+                for k in 0..m {
+                    if k != i && k != j {
+                        next.push(clone_piece_edge(out[k]))
+                    }
+                }
+                out = next
+                changed = true
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn is_chord_arc_sliver_piece(fp: FacePiece) -> bool {
+    if !(fp.surf is .Plane { .. }) || fp.loops.len() != 1u64 { return false }
+    is_chord_arc_sliver_loop(fp.loops[0].edges.view_of())
+}
+
 priv fn split_face_general_uv(
     fp: FacePiece,
     cutters: [d2cnc_brep_core.ssi.SsiCurve],
@@ -3330,7 +3573,10 @@ priv fn split_face_general_uv(
                     } else if d > 1e-7 {
                         // Near-tangent non-intersecting circles: insert the single exact closest-point
                         // angle on the larger circle so its chord never falsely slices through the
-                        // smaller circle while keeping 28-tooth gears O(N) fast!
+                        // smaller circle while keeping multi-tooth gears O(N) fast; when a tiny
+                        // fillet/hole circle sits within 0.01mm inside a much larger outer circle,
+                        // also bracket `b1 ± 0.015` in `guard_angles` (global_angs only, never
+                        // `spec_mod`) so chord sagitta stays strictly below the clearance gap.
                         let max_sag = 0.003 * std.f64.max(r1, r2)
                         if d > r1 + r2 && (d - (r1 + r2)) <= max_sag {
                             let b1 = std.f64.atan2(c2.y - c1.y, c2.x - c1.x)
@@ -3617,19 +3863,24 @@ priv fn split_face_general_uv(
     }
 
     let out: Vec<FacePiece> = Vec.with_capacity(regions.len())
+    let out_reg_idx: Vec<u64> = Vec.with_capacity(regions.len())
     for ri in 0..regions.len() {
-        out.push(build_face_piece_from_poly_region(fp, regions[ri], plane_circles.view_of(), face_ellipses.view_of(), face_nurbs_polys.view_of())?)
+        let piece = build_face_piece_from_poly_region(fp, regions[ri], plane_circles.view_of(), face_ellipses.view_of(), face_nurbs_polys.view_of())?
+        if is_chord_arc_sliver_piece(piece) { continue }
+        out.push(piece)
+        out_reg_idx.push(ri)
     }
     // Re-attach preserved exact analytic inner loops into their containing sub-face.
     for pi in 0..preserved_loops.len() {
         let wpt = preserved_witness[pi]
-        for ri in 0..regions.len() {
+        for oi in 0..out.len() {
+            let ri = out_reg_idx[oi]
             let r_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [clone_pt2_vec(regions[ri].outer.view_of())]
             for hi in 0..regions[ri].holes.len() {
                 r_loops.push(clone_pt2_vec(regions[ri].holes[hi].view_of()))
             }
             if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(wpt, r_loops, 1e-6) == .Inside {
-                out[ri].loops.push(clone_piece_loop(preserved_loops[pi]))
+                out[oi].loops.push(clone_piece_loop(preserved_loops[pi]))
                 break
             }
         }
@@ -3818,8 +4069,8 @@ priv fn find_subface_witness_uv(fp: FacePiece) -> Result<d2cnc_brep_core.geom.Pt
     .Ok(best_p)
 }
 
-/// Returns the outward normal of a genuinely parallel (coplanar/coaxial, `|n_self · n_other| >= 0.99`)
-/// face on `other` containing `p_w`. Never returns a transverse/perpendicular wall normal!
+/// Returns the outward normal of a genuinely parallel (coplanar/coaxial, `|n_self × n_other| <= 1e-4`)
+/// face on `other` containing `p_w`. Never returns a transverse or shallowly-tilted wall normal!
 priv fn other_parallel_normal_at_boundary_point(
     other: d2cnc_brep_core.validate.ValidatedBrep,
     other_bbs: [d2cnc_brep_core.geom.BBox3],
@@ -3828,20 +4079,20 @@ priv fn other_parallel_normal_at_boundary_point(
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<Option<d2cnc_brep_core.geom.Vec3>, d2cnc_brep_core.error.CadError> {
     let snap = other.snap
-    let best_par_d = 1e-3
+    let best_par_d = 2e-4
     let best_par_n: Option<d2cnc_brep_core.geom.Vec3> = .None
     for fi in 0..snap.face_count() {
-        if !bbox_contains_pt(other_bbs[fi], p_w, 1e-3) { continue }
+        if !bbox_contains_pt(other_bbs[fi], p_w, 2e-4) { continue }
         let .Some(face) = snap.get_face(fi) else { continue }
         let surf = snap.surfaces[face.surf_id.to_u64()]
         let dom = (face.u_min, face.u_max, face.v_min, face.v_max)
         let .Ok(uv) = project_point_to_uv(surf, p_w, dom, mut fuel) else { continue }
         let .Ok(ps) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, snap.curves3.view_of()) else { continue }
         let dist = p_w.distance(ps)
-        if dist > 1e-3 { continue }
+        if dist > 2e-4 { continue }
         if d2cnc_brep_core.query.classify_uv_in_face(snap, fi.to_u32(), uv, 1e-4) is .Outside { continue }
         if d2cnc_brep_core.eval.face_normal_at(snap, fi.to_u32(), uv.x, uv.y) is .Ok(n) {
-            if n_self.dot(n).abs() >= 0.99 {
+            if n_self.cross(n).norm() <= 1e-4 {
                 if dist < best_par_d || best_par_n is .None {
                     best_par_d = dist
                     best_par_n = .Some(n)
@@ -4405,11 +4656,24 @@ pub fn boolean_3d(
         return .Err(.DegenerateGeometry("boolean result has no surviving faces"))
     }
 
-    // 6. Global T-vertex splitting & topological sewing.
+    // 6. Global T-vertex splitting, post-split chord-vs-arc sliver detour pruning & topological sewing.
     let split_pieces = split_all_t_junctions(surviving.view_of(), SEW_TOL_MM)
     let snaps: Vec<d2cnc_brep_core.topo.BrepSnapshot> = Vec.with_capacity(split_pieces.len())
     for i in 0..split_pieces.len() {
-        snaps.push(face_piece_to_snapshot(split_pieces[i]))
+        let fp = clone_face_piece(split_pieces[i])
+        if fp.surf is .Plane { .. } {
+            let cleaned_loops: Vec<PieceLoop> = Vec.with_capacity(fp.loops.len())
+            for li in 0..fp.loops.len() {
+                let raw_es: Vec<PieceEdge> = Vec.with_capacity(fp.loops[li].edges.len())
+                for ei in 0..fp.loops[li].edges.len() {
+                    raw_es.push(clone_piece_edge(fp.loops[li].edges[ei]))
+                }
+                let pruned = prune_chord_arc_detours(move raw_es)
+                cleaned_loops.push(PieceLoop { edges: pruned, is_outer: fp.loops[li].is_outer })
+            }
+            fp.loops = cleaned_loops
+        }
+        snaps.push(face_piece_to_snapshot(fp))
     }
 
     let _ = VERT_EPS
