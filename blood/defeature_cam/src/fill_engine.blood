@@ -9057,6 +9057,58 @@ pub fn plan_defeature_to_stock(
         } else {
             (false, [], 0.0, [], f0.approach_dir, 0.0)
         }
+        // Detect non-revolved raised radial bosses/lugs whose UV loop fell back to a FullCircle:
+        // planar top cap sits at the outermost radius (`|n · r_out| >= 0.95`, `r >= true_r_hi - 0.5`)
+        // with no planar bottom floor near `true_r_lo`.
+        if is_cyl && !is_true_helical && !is_boss_c && true_r_hi > true_r_lo + 1.0
+            && cav_segs.len() == 1u64 && (cav_segs[0u64] is .FullCircle { .. }) {
+            let has_outer_cap = false
+            let has_inner_floor = false
+            for fi_rb in f0.faces {
+                let .Some(fr_rb) = init_snap.get_face(fi_rb.to_u64()) else { continue }
+                let sid_rb = fr_rb.surf_id.to_u64()
+                if sid_rb >= init_snap.surfaces.len() { continue }
+                let pf_rb = match init_snap.surfaces[sid_rb] {
+                    .Plane { frame: pff } => pff,
+                    _ => { continue }
+                }
+                let n_rb_len = pf_rb.z_dir.norm()
+                if n_rb_len <= 1e-6 { continue }
+                let n_rb = pf_rb.z_dir.scale(1.0 / n_rb_len)
+                if n_rb.dot(frame.z_dir).abs() > 0.15 { continue }
+                let bpts_rb = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fi_rb)
+                if bpts_rb.is_empty() { continue }
+                let cx_rb = 0.0
+                let cy_rb = 0.0
+                let r_lo_rb = std.f64.INFINITY
+                let r_hi_rb = 0.0
+                for bp_rb in bpts_rb {
+                    let rel_rb = bp_rb.sub_pt(frame.origin)
+                    let px_rb = rel_rb.dot(frame.x_dir)
+                    let py_rb = rel_rb.dot(frame.y_dir)
+                    let rr_rb = std.f64.hypot(px_rb, py_rb)
+                    cx_rb += px_rb
+                    cy_rb += py_rb
+                    if rr_rb < r_lo_rb { r_lo_rb = rr_rb }
+                    if rr_rb > r_hi_rb { r_hi_rb = rr_rb }
+                }
+                let inv_rb = 1.0 / bpts_rb.len().to_f64()
+                cx_rb *= inv_rb
+                cy_rb *= inv_rb
+                let rc_rb = std.f64.hypot(cx_rb, cy_rb)
+                if rc_rb < 1.0 { continue }
+                let r_out_rb = frame.x_dir.scale(cx_rb / rc_rb).add(frame.y_dir.scale(cy_rb / rc_rb))
+                if n_rb.dot(r_out_rb).abs() < 0.95 { continue }
+                if r_lo_rb >= true_r_hi - 0.5 && r_hi_rb <= true_r_hi + 0.5 {
+                    has_outer_cap = true
+                } else if r_hi_rb <= true_r_lo + 0.5 {
+                    has_inner_floor = true
+                }
+            }
+            if has_outer_cap && !has_inner_floor {
+                op_hint = "raised_radial_boss"
+            }
+        }
         let is_ax_hole_c = false
         let eff_rpos_c = f0.radial_pos_mm
         let eff_rep_c = g.repeat_count
