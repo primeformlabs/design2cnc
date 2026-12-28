@@ -1217,6 +1217,27 @@ pub struct ObliquePlanarOp {
     pub area: f64 = 0.0
 }
 
+/// Equivalent rectangle short-side estimate `(s - sqrt(max(s^2 - 4a, 0))) / 2` where
+/// `s = P/2`, `a = |Area|`, returning exact width `W` for elongated `L x W` strips (where
+/// `loop_hydraulic_span` overestimates `~2*W` and picks cutters physically wider than the slot).
+priv fn rs_loop_min_span(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return 0.0 }
+    let a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts).abs()
+    let perim: f64 = 0.0
+    for i in 0..n {
+        perim += pts[i].distance(pts[(i + 1u64) % n])
+    }
+    if perim <= 1e-9 || a <= 1e-9 { return 0.0 }
+    let h = 4.0 * a / perim
+    let s = 0.5 * perim
+    let disc = s * s - 4.0 * a
+    let w_rect = if disc > 0.0 { 0.5 * (s - disc.sqrt()) } else { h }
+    let bb = rs_pt2_bbox(pts)
+    let bb_min = std.f64.min(bb.1 - bb.0, bb.3 - bb.2)
+    std.f64.min(h, std.f64.min(w_rect, bb_min))
+}
+
 priv fn rs_has_tri_above_w_in_rect(
     tris: [Tri3],
     wp_origin: d2cnc_brep_core.geom.Pt3,
@@ -1479,7 +1500,7 @@ pub fn extract_oblique_planar_ops(
             if simp.len() < 3u64 { continue }
             let fa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
             if fa < 0.35 { continue }
-            let h_span = loop_hydraulic_span(simp.view_of())
+            let h_span = rs_loop_min_span(simp.view_of())
             let dia = pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.8))
             let bnd_out = rs_ensure_winding(simp.view_of(), true)
             let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
