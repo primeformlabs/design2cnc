@@ -1025,6 +1025,47 @@ pub fn extract_critical_w_levels(
         }
     }
     let sorted = rs_sort_f64_desc(kept.view_of())
+    // Bottom-fillet crest split (only when slab budget has unused slots): if a tall slab
+    // (`w_hi - w_lo >= 6.0mm`) terminates on upward-facing curved/angled fillets (`0.15 < n.z <= 0.995`,
+    // `z_min <= w_lo + 0.5`, `z_max <= w_lo + 6.0`), insert a level just above the fillet crest so the
+    // lower fillet never smears inward across the full vertical wall above it (`dw_l_bracket` `F1/F4/F10`!).
+    if sorted.len() < cfg.max_slabs_per_axis {
+        let extra: Vec<f64> = []
+        let prev_top = w_top_stock
+        for w_lo in sorted {
+            if kept.len() + extra.len() >= cfg.max_slabs_per_axis { break }
+            if prev_top - w_lo >= 6.0 {
+                let best_crest = w_lo
+                let found_fillet = false
+                for _ in 0..4 {
+                    let prev_crest = best_crest
+                    for t in tris {
+                        if t.area <= 1e-4 || t.normal.z <= 0.05 || t.normal.z > 0.995 { continue }
+                        let zmin = std.f64.min(t.a.z, std.f64.min(t.b.z, t.c.z))
+                        let zmax = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
+                        if zmin <= prev_crest + 0.5 && zmax >= w_lo + 0.5 && zmax <= w_lo + 6.0 && zmax < prev_top - 0.8 {
+                            if zmax > best_crest {
+                                best_crest = zmax
+                                found_fillet = true
+                            }
+                        }
+                    }
+                    if best_crest <= prev_crest + 1e-4 { break }
+                }
+                if found_fillet {
+                    let split_w = best_crest + 0.15
+                    if split_w > w_lo + cfg.min_slab_depth_mm && split_w < prev_top - cfg.min_slab_depth_mm {
+                        extra.push(split_w)
+                    }
+                }
+            }
+            prev_top = w_lo
+        }
+        if !extra.is_empty() {
+            for ew in extra { kept.push(ew) }
+            sorted = rs_sort_f64_desc(kept.view_of())
+        }
+    }
     let out: Vec<f64> = []
     for w in sorted {
         if w >= w_top_stock - cfg.min_slab_depth_mm { continue }
@@ -2125,7 +2166,7 @@ pub fn compute_upper_envelope_shadow_band(
             let h_bb = hole_bbs[hi]
             let h_span = std.f64.max(h_bb.1 - h_bb.0, h_bb.3 - h_bb.2)
             let hs_cells: i64 = if exact_hs && h_span <= 40.0 {
-                512i64
+                640i64
             } else if exact_hs {
                 192i64
             } else {
@@ -2337,7 +2378,7 @@ priv fn keep_largest_regions(
     for i in 0..regs.len() {
         let lp = regs[i].outer.view_of()
         let out_lp = if lp.len() > 48u64 {
-            rs_simplify_concave_outward_ccw(rs_ensure_winding(lp, true).view_of(), 0.06)
+            rs_simplify_concave_outward_ccw(rs_ensure_winding(lp, true).view_of(), 0.015)
         } else {
             rs_clone_pt2_vec(lp)
         }
