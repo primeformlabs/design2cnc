@@ -914,7 +914,6 @@ pub fn extract_critical_w_levels(
     }
     let cand_w: Vec<f64> = []
     let cand_a: Vec<f64> = []
-    let cand_peak: Vec<bool> = []
     let peak_w: Vec<f64> = []
     let peak_el: Vec<f64> = []
     for i in 0..raw_w.len() {
@@ -926,7 +925,6 @@ pub fn extract_critical_w_levels(
                 cand_w.push(wc)
                 // Weight vertical-rim multiplicity alongside flat shelf area (`0` impact on sparse planes).
                 cand_a.push(raw_a[i] + if dense_rim { raw_el[i] * 0.5 } else { 0.0 })
-                cand_peak.push(is_peak)
                 if is_peak {
                     peak_w.push(wc)
                     peak_el.push(raw_el[i])
@@ -941,7 +939,6 @@ pub fn extract_critical_w_levels(
             if wc < w_top_stock - cfg.min_slab_depth_mm {
                 cand_w.push(wc)
                 cand_a.push(edge_l[i] * 0.5)
-                cand_peak.push(is_peak)
                 if is_peak {
                     peak_w.push(wc)
                     peak_el.push(edge_l[i])
@@ -2051,21 +2048,30 @@ pub fn compute_upper_envelope_shadow_band(
             // around an open bore NEVER plugs the bore shut (`#1039` §3 `fcmod_2 PX Hole 2.2`!).
             // Subtract each disjoint shadow region sequentially so `boolean_2d` never sees
             // overlapping clip loops from unmerged sectors (`ro80_h02` `rs_op1_h3` `F28/F36`!).
+            // ALSO preserve `dr.holes` on the subtracted pocket regions as interior solid islands
+            // (fixes embossed-text/counter/O-ring pockets like `gmn50_impeller` `Op2 Hole 6/7`!).
             let sh_union = union_regions_with_holes(hole_shadows[hi].view_of())
-            let cur_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
+            let cur_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                outer: rs_clone_pt2_vec(raw_holes[hi].view_of()),
+                holes: [],
+            }]
             let diff_ok = true
             for ri in 0..sh_union.len() {
-                if cur_loops.is_empty() { break }
+                if cur_regs.is_empty() { break }
                 let sh_clip = region_to_loop_vec(sh_union[ri])
-                match d2cnc_brep_core.section_bool2d.boolean_2d(cur_loops.clone(), sh_clip, .Difference) {
+                let subj_loops = regions_to_loop_vec(cur_regs.view_of())
+                match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops.clone(), sh_clip, .Difference) {
                     .Ok(diffs) => {
-                        let next_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                        let next_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
                         for dr in diffs {
                             if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= cfg.min_hole_area_mm2 {
-                                next_loops.push(rs_ensure_winding(dr.outer.view_of(), true))
+                                next_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                    holes: rs_clone_holes(dr.holes.view_of()),
+                                })
                             }
                         }
-                        cur_loops = next_loops
+                        cur_regs = next_regs
                     }
                     .Err(_) => {
                         // Local conservative fallback for ONLY the single failing shadow region
@@ -2078,15 +2084,18 @@ pub fn compute_upper_envelope_shadow_band(
                         let one_reg: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(sh_union[ri])]
                         let sh_one = rs_conservative_cell_cover_min(one_reg.view_of(), 64i64, 0.015)
                         let one_clip = regions_to_loop_vec(sh_one.view_of())
-                        match d2cnc_brep_core.section_bool2d.boolean_2d(cur_loops.clone(), one_clip, .Difference) {
+                        match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops, one_clip, .Difference) {
                             .Ok(diffs) => {
-                                let next_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                                let next_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
                                 for dr in diffs {
                                     if dr.outer.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= cfg.min_hole_area_mm2 {
-                                        next_loops.push(rs_ensure_winding(dr.outer.view_of(), true))
+                                        next_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                            outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                            holes: rs_clone_holes(dr.holes.view_of()),
+                                        })
                                     }
                                 }
-                                cur_loops = next_loops
+                                cur_regs = next_regs
                             }
                             .Err(_) => {
                                 diff_ok = false
@@ -2097,13 +2106,13 @@ pub fn compute_upper_envelope_shadow_band(
                 }
             }
             if diff_ok {
-                for cl in cur_loops {
-                    let simp = rs_simplify_closed_collinear(cl.view_of(), 0.008, 0.010)
+                for cr in cur_regs {
+                    let simp = rs_simplify_closed_collinear(cr.outer.view_of(), 0.008, 0.010)
                     let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
                     if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
                         free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                             outer: rs_ensure_winding(simp.view_of(), true),
-                            holes: [],
+                            holes: rs_clone_holes(cr.holes.view_of()),
                         })
                         added = true
                     }
@@ -2113,7 +2122,15 @@ pub fn compute_upper_envelope_shadow_band(
         if !added {
             // Conservative raster cover fallback (also handles `hole_shadows[hi].len() > max_overhang_exact_tris`
             // so dense curved fillet/chamfer rings leave large bores open instead of capping them shut!).
-            let hs_cells: i64 = if exact_hs { 192i64 } else { 96i64 }
+            let h_bb = hole_bbs[hi]
+            let h_span = std.f64.max(h_bb.1 - h_bb.0, h_bb.3 - h_bb.2)
+            let hs_cells: i64 = if exact_hs && h_span <= 40.0 {
+                512i64
+            } else if exact_hs {
+                192i64
+            } else {
+                96i64
+            }
             let hs_min_c: f64 = if exact_hs { 0.015 } else { 0.05 }
             let h_subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
             let sh_cov = rs_conservative_cell_cover_min(hole_shadows[hi].view_of(), hs_cells, hs_min_c)
@@ -2126,7 +2143,7 @@ pub fn compute_upper_envelope_shadow_band(
                         if simp.len() >= 3 && da >= cfg.min_hole_area_mm2 {
                             free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                                 outer: rs_ensure_winding(simp.view_of(), true),
-                                holes: [],
+                                holes: rs_clone_holes(dr.holes.view_of()),
                             })
                         }
                     }
@@ -2469,6 +2486,7 @@ pub fn rs_check_5x_travel(
 @derive(Eq, Show)
 pub struct CoalescedHole {
     pub outer: Vec<d2cnc_brep_core.geom.Pt2> = []
+    pub islands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     pub w_top: f64 = 0.0
     pub w_bot: f64 = 0.0
     pub dia: f64 = 0.0
@@ -2528,6 +2546,7 @@ pub fn coalesce_axis_slab_holes(
                     continue
                 }
                 if (out[ci].dia - hd).abs() > 0.05 { continue }
+                if out[ci].islands.len() != sl.free_holes[hi].holes.len() { continue }
                 let max_a = std.f64.max(out[ci].area, ha)
                 if max_a <= 1e-6 || (out[ci].area - ha).abs() > 0.10 * max_a { continue }
                 if (out[ci].bb_x0 - hbb.0).abs() <= 0.20 && (out[ci].bb_x1 - hbb.1).abs() <= 0.20 &&
@@ -2538,8 +2557,16 @@ pub fn coalesce_axis_slab_holes(
                 }
             }
             if !merged {
+                let h_isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                for hii in 0..sl.free_holes[hi].holes.len() {
+                    let islp = sl.free_holes[hi].holes[hii].view_of()
+                    if islp.len() >= 3 {
+                        h_isls.push(rs_ensure_winding(islp, true))
+                    }
+                }
                 out.push(CoalescedHole {
                     outer: rs_clone_pt2_vec(hp),
+                    islands: h_isls,
                     w_top: zt,
                     w_bot: sl.w_bot,
                     dia: hd,
@@ -2724,6 +2751,12 @@ pub fn synthesize_residual_slicer_from_tris(
         let req_rc = (-ch.w_bot) + 4.0
         let hnm = "rs_op1_h${hi + 1}"
         emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
+        let h_isl_names: Vec<str> = []
+        for hii in 0..ch.islands.len() {
+            let inm = "rs_op1_h${hi + 1}_i${hii + 1}"
+            emit_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+            h_isl_names.push(inm)
+        }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
         let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
         let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
@@ -2731,6 +2764,14 @@ pub fn synthesize_residual_slicer_from_tris(
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ht}\n")
         op1_steps.push("      boundary:  ${hnm}\n")
+        if !h_isl_names.is_empty() {
+            op1_steps.push("      islands:   [")
+            for k in 0..h_isl_names.len() {
+                if k > 0u64 { op1_steps.push(", ") }
+                op1_steps.push(h_isl_names[k].clone())
+            }
+            op1_steps.push("]\n")
+        }
         op1_steps.push("      z_top:     ${rs_fmt_3(ch.w_top)}mm\n")
         op1_steps.push("      z_bottom:  ${rs_fmt_3(ch.w_bot)}mm\n")
         op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
@@ -2797,6 +2838,12 @@ pub fn synthesize_residual_slicer_from_tris(
             let req_rc = (bb.5 - ch.w_bot) + 4.0
             let hnm = "rs_${ax.name}_h${hi + 1}"
             emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
+            let h_isl_names: Vec<str> = []
+            for hii in 0..ch.islands.len() {
+                let inm = "rs_${ax.name}_h${hi + 1}_i${hii + 1}"
+                emit_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+                h_isl_names.push(inm)
+            }
             let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
             let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
             let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
@@ -2805,6 +2852,14 @@ pub fn synthesize_residual_slicer_from_tris(
             op1_steps.push("      pocket {\n")
             op1_steps.push("        tool:      ${ht}\n")
             op1_steps.push("        boundary:  ${hnm}\n")
+            if !h_isl_names.is_empty() {
+                op1_steps.push("        islands:   [")
+                for k in 0..h_isl_names.len() {
+                    if k > 0u64 { op1_steps.push(", ") }
+                    op1_steps.push(h_isl_names[k].clone())
+                }
+                op1_steps.push("]\n")
+            }
             op1_steps.push("        z_top:     ${rs_fmt_3(ch.w_top)}mm\n")
             op1_steps.push("        z_bottom:  ${rs_fmt_3(ch.w_bot)}mm\n")
             op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
@@ -2868,6 +2923,12 @@ pub fn synthesize_residual_slicer_from_tris(
         let req_rc = (-ch.w_bot) + 4.0
         let hnm = "rs_op2_h${hi + 1}"
         emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
+        let h_isl_names: Vec<str> = []
+        for hii in 0..ch.islands.len() {
+            let inm = "rs_op2_h${hi + 1}_i${hii + 1}"
+            emit_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+            h_isl_names.push(inm)
+        }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
         let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
         let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
@@ -2875,6 +2936,14 @@ pub fn synthesize_residual_slicer_from_tris(
         op2_steps.push("    pocket {\n")
         op2_steps.push("      tool:      ${ht}\n")
         op2_steps.push("      boundary:  ${hnm}\n")
+        if !h_isl_names.is_empty() {
+            op2_steps.push("      islands:   [")
+            for k in 0..h_isl_names.len() {
+                if k > 0u64 { op2_steps.push(", ") }
+                op2_steps.push(h_isl_names[k].clone())
+            }
+            op2_steps.push("]\n")
+        }
         op2_steps.push("      z_top:     ${rs_fmt_3(ch.w_top)}mm\n")
         op2_steps.push("      z_bottom:  ${rs_fmt_3(ch.w_bot)}mm\n")
         op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
