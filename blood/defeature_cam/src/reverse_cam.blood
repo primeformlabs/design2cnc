@@ -5285,6 +5285,11 @@ pub fn synthesize_reverse_cam(
                             continue
                         }
                     }
+                    // Prune sharp outward radial reversal spikes (vertex protrudes radially past
+                    // both immediate neighbors across a narrow tangential step).
+                    if r_pb > r_tip_chk + 0.02 && pb.0 > pa.0 + 0.05 && pb.0 > pc.0 + 0.05 && (pc.1 - pa.1).abs() < 0.25 {
+                        continue
+                    }
                     ig_clean.push(pb)
                 }
                 let n_ig = ig_clean.len()
@@ -8490,21 +8495,33 @@ pub fn synthesize_reverse_cam(
                     )
                     continue
                 }
-                let ang_expr_rc = if s_ang_rc.abs() < 0.05 {
+                let is_rot_centered_ig = c.is_internal_axial_gear && c.axial_xy_contour.len() >= 4u64
+                // Under `tilt_b: 180deg`, local `+X` points along `-X` in world space (`+180deg` C phase).
+                let eff_s_ang_rc = if is_rot_centered_ig {
+                    std.f64.rem_euclid(s_ang_rc + 180.0, pitch_rc)
+                } else {
+                    s_ang_rc
+                }
+                let ang_expr_rc = if eff_s_ang_rc.abs() < 0.05 || (pitch_rc - eff_s_ang_rc).abs() < 0.05 {
                     "i * (360deg / ${cnt_rc})"
                 } else {
-                    "${fmt_2(s_ang_rc)}deg + i * (360deg / ${cnt_rc})"
+                    "${fmt_2(eff_s_ang_rc)}deg + i * (360deg / ${cnt_rc})"
                 }
                 let sd_rc = clamp_f(std.f64.min(t_dia_rc * 0.40, 2.0), 0.5, c.depth_mm)
                 let r_mid_emit = 0.5 * (c.r_min_mm + c.r_max_mm)
                 let z_org_rc = if c.z_min_mach <= -part_len + 10.0 { -part_len } else { c.z_min_mach - 1.2 }
                 let z_bot_rc = if c.z_min_mach <= -part_len + 10.0 { c.depth_mm } else { c.depth_mm + 1.2 }
+                let ig_org_expr = if is_rot_centered_ig {
+                    "(0mm, 0mm, ${fmt_2(z_org_rc)}mm)"
+                } else {
+                    "(${fmt_2(r_mid_emit)}mm * cos(${ang_expr_rc}), ${fmt_2(r_mid_emit)}mm * sin(${ang_expr_rc}), ${fmt_2(z_org_rc)}mm)"
+                }
                 src.push("\n  step \"Op 2 Internal Rear Spline/Tooth Ring (${cnt_rc}x, D${fmt_num(2.0 * c.r_min_mm)}..D${fmt_num(2.0 * c.r_max_mm)}mm)\" {\n")
                 src.push("    repeat ${cnt_rc} as i {\n")
                 src.push("      work_plane (\n")
                 src.push("        tilt_b:   180deg,\n")
                 src.push("        rotate_c: ${ang_expr_rc},\n")
-                src.push("        origin:   (${fmt_2(r_mid_emit)}mm * cos(${ang_expr_rc}), ${fmt_2(r_mid_emit)}mm * sin(${ang_expr_rc}), ${fmt_2(z_org_rc)}mm)\n")
+                src.push("        origin:   ${ig_org_expr}\n")
                 src.push("      ) {\n")
                 src.push("        pocket {\n")
                 src.push("          tool:      ${c.tool_name}\n")
