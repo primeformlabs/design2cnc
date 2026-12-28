@@ -1141,10 +1141,37 @@ priv fn splice_before_first_setup(s: str, insert: str) -> str {
     }
 }
 
+priv fn find_first_partoff_step_in_setup1(s: str, st: u64, end: u64) -> Option<u64> {
+    let cur = st
+    let step_pos: Option<u64> = .None
+    while cur < end {
+        let nl = cur
+        while nl < end && s.byte(nl) != '\n' { nl += 1u64 }
+        let line = s[cur..nl]
+        if line.starts_with("  step \"") {
+            step_pos = .Some(cur)
+        } else if (line.contains("part_off {") || line.contains("part_transfer {")) && step_pos is .Some(sp) {
+            return .Some(sp)
+        }
+        cur = if nl < end { nl + 1u64 } else { end }
+    }
+    .None
+}
+
 priv fn splice_before_first_setup_close(s: str, insert: str) -> str {
     if insert.is_empty() { return s.clone() }
+    let st_opt = find_first_setup_start(s)
     match find_first_setup_close(s) {
-        .Some(p) => "${s[0u64..p]}${insert}${s[p..s.len()]}",
+        .Some(p) => {
+            let ins_p = match st_opt {
+                .Some(st) => match find_first_partoff_step_in_setup1(s, st, p) {
+                    .Some(po) => po,
+                    .None => p,
+                },
+                .None => p,
+            }
+            "${s[0u64..ins_p]}${insert}${s[ins_p..s.len()]}"
+        },
         .None => splice_before_last_brace(s, insert),
     }
 }
@@ -2130,7 +2157,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     let cpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_pos)
     for pw in mesh.positions {
         let d = pw.sub_pt(frame.origin)
-        cpos.push(d2cnc_brep_core.geom.Pt3.new(d.dot(frame.x_dir) + sx, d.dot(frame.y_dir) + sy, d.dot(frame.z_dir) + sz))
+        cpos.push(d2cnc_brep_core.geom.Pt3.new(d.dot(frame.x_dir) + sx, d.dot(frame.y_dir) * my + sy, d.dot(frame.z_dir) * mz + sz))
     }
 
     let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
