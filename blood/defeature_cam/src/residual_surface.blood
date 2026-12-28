@@ -1971,13 +1971,15 @@ priv fn build_lofted_5x_patch_for_face(
 
     let u_vals: Vec<f64> = Vec.with_capacity(n_pts)
     let v_vals: Vec<f64> = Vec.with_capacity(n_pts)
+    let w_vals: Vec<f64> = Vec.with_capacity(n_pts)
     let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
     let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
     for p in face.pts_cnc {
         let rv = d2cnc_brep_core.geom.Vec3.new(p[0] - ctr.x, p[1] - ctr.y, p[2] - ctr.z)
         let uv = rv.dot(t_dir)
         let vv = rv.dot(a_dir)
-        u_vals.push(uv); v_vals.push(vv)
+        let wv = rv.dot(mn)
+        u_vals.push(uv); v_vals.push(vv); w_vals.push(wv)
         if uv < u_lo { u_lo = uv }; if uv > u_hi { u_hi = uv }
         if vv < v_lo { v_lo = vv }; if vv > v_hi { v_hi = vv }
     }
@@ -1985,105 +1987,22 @@ priv fn build_lofted_5x_patch_for_face(
     let span_v = v_hi - v_lo
     if span_u < 1.5 || span_v < 1.5 { return .None }
 
-    // Keep grid crisp (`6..10` per side -> 36..100 nodes) so ClearNC lofted CSG stays ~0.1-0.3s/patch.
-    let nu = clamp_f((span_u / 2.0).ceil() + 1.0, 6.0, 10.0).to_u64()
-    let nv = clamp_f((span_v / 2.0).ceil() + 1.0, 6.0, 10.0).to_u64()
-    let du = span_u / (nu - 1u64).to_f64()
-    let dv = span_v / (nv - 1u64).to_f64()
-    let max_d = max_f(du, dv) * 1.45
+    // Crisp `6..10` grid keeps ClearNC lofted CSG fast while MLS eliminates IDW border shrinkage.
+    let nu = clamp_f((span_u / 1.8).ceil() + 1.0, 6.0, 10.0).to_u64()
+    let nv = clamp_f((span_v / 1.8).ceil() + 1.0, 6.0, 10.0).to_u64()
+    let du0 = span_u / (nu - 1u64).to_f64()
+    let dv0 = span_v / (nv - 1u64).to_f64()
+    let max_d = max_f(du0, dv0) * 2.25
     let max_d2 = max_d * max_d
-    let sigma2 = max_f(0.25, 0.75 * (du * du + dv * dv))
 
-    // Interpolate smooth contact point + outward normal on every `(i, j)` node via Gaussian IDW.
-    let base_pts: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
-    let raw_ns: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
-    for i in 0..nu {
-        let ug = u_lo + i.to_f64() * du
-        let p_row: Vec<[f64; 3]> = Vec.with_capacity(nv)
-        let n_row: Vec<[f64; 3]> = Vec.with_capacity(nv)
-        for j in 0..nv {
-            let vg = v_lo + j.to_f64() * dv
-            let min_d2 = std.f64.INFINITY
-            let ws = 0.0
-            let px = 0.0; let py = 0.0; let pz = 0.0
-            let nx = 0.0; let ny = 0.0; let nz = 0.0
-            for k in 0..n_pts {
-                let ddu = u_vals[k] - ug
-                let ddv = v_vals[k] - vg
-                let dd2 = ddu * ddu + ddv * ddv
-                if dd2 < min_d2 { min_d2 = dd2 }
-                let wk = (-dd2 / sigma2).exp()
-                let pk = face.pts_cnc[k]
-                let nk = face.norms_cnc[k]
-                px += wk * pk[0]; py += wk * pk[1]; pz += wk * pk[2]
-                nx += wk * nk[0]; ny += wk * nk[1]; nz += wk * nk[2]
-                ws += wk
-            }
-            // Reject sparse/crescent faces whose bounding rectangle contains large uncovered holes.
-            if min_d2 > max_d2 || ws < 1e-12 {
-                return .None
-            }
-            let nl = (nx * nx + ny * ny + nz * nz).sqrt()
-            if nl < 1e-4 { return .None }
-            let n_u = d2cnc_brep_core.geom.Vec3.new(nx / nl, ny / nl, nz / nl)
-            if n_u.dot(mn) < 0.20 { n_u = mn }
-            p_row.push([px / ws, py / ws, pz / ws])
-            n_row.push([n_u.x, n_u.y, n_u.z])
-        }
-        base_pts.push(p_row)
-        raw_ns.push(n_row)
-    }
-
-    // One light 4-neighbor smoothing pass over node normals for seamless RTCP tool-axis tilt.
-    let sm_ns: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
-    for i in 0..nu {
-        let row_n: Vec<[f64; 3]> = Vec.with_capacity(nv)
-        for j in 0..nv {
-            let nsx = raw_ns[i][j][0] * 2.0
-            let nsy = raw_ns[i][j][1] * 2.0
-            let nsz = raw_ns[i][j][2] * 2.0
-            if i > 0u64 { nsx += raw_ns[i - 1u64][j][0]; nsy += raw_ns[i - 1u64][j][1]; nsz += raw_ns[i - 1u64][j][2] }
-            if i + 1u64 < nu { nsx += raw_ns[i + 1u64][j][0]; nsy += raw_ns[i + 1u64][j][1]; nsz += raw_ns[i + 1u64][j][2] }
-            if j > 0u64 { nsx += raw_ns[i][j - 1u64][0]; nsy += raw_ns[i][j - 1u64][1]; nsz += raw_ns[i][j - 1u64][2] }
-            if j + 1u64 < nv { nsx += raw_ns[i][j + 1u64][0]; nsy += raw_ns[i][j + 1u64][1]; nsz += raw_ns[i][j + 1u64][2] }
-            let nl = (nsx * nsx + nsy * nsy + nsz * nsz).sqrt()
-            if nl < 1e-6 { return .None }
-            row_n.push([nsx / nl, nsy / nl, nsz / nl])
-        }
-        sm_ns.push(row_n)
-    }
-
-    // Offset contact grid outward by `safe_pad_mm` along smoothed local normals (clamped >= vise z).
-    let bot_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
-    let min_z_bot = std.f64.INFINITY
-    for i in 0..nu {
-        let br: Vec<[f64; 3]> = Vec.with_capacity(nv)
-        for j in 0..nv {
-            let bp = base_pts[i][j]
-            let nm = sm_ns[i][j]
-            let ox = bp[0] + nm[0] * cfg.safe_pad_mm
-            let oy = bp[1] + nm[1] * cfg.safe_pad_mm
-            let oz = bp[2] + nm[2] * cfg.safe_pad_mm
-            if cfg.op1_vise_top_z_mm > -90000.0 && oz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
-                return .None
-            }
-            if oz < min_z_bot { min_z_bot = oz }
-            br.push([ox, oy, oz])
-        }
-        bot_rows.push(br)
-    }
-
-    // Precompute rough bbox around `bot_rows` + max clear length for fast triangle pre-filtering.
+    // Precompute rough bbox around face samples + max clear length (`8.5mm`) for fast filtering.
     let bb_x0 = std.f64.INFINITY; let bb_x1 = std.f64.NEG_INFINITY
     let bb_y0 = std.f64.INFINITY; let bb_y1 = std.f64.NEG_INFINITY
     let bb_z0 = std.f64.INFINITY; let bb_z1 = std.f64.NEG_INFINITY
-    for i in 0..nu {
-        for j in 0..nv {
-            let pt = bot_rows[i][j]
-            if pt[0] < bb_x0 { bb_x0 = pt[0] }; if pt[0] > bb_x1 { bb_x1 = pt[0] }
-            if pt[1] < bb_y0 { bb_y0 = pt[1] }; if pt[1] > bb_y1 { bb_y1 = pt[1] }
-            if pt[2] < bb_z0 { bb_z0 = pt[2] }; if pt[2] > bb_z1 { bb_z1 = pt[2] }
-        }
+    for pt in face.pts_cnc {
+        if pt[0] < bb_x0 { bb_x0 = pt[0] }; if pt[0] > bb_x1 { bb_x1 = pt[0] }
+        if pt[1] < bb_y0 { bb_y0 = pt[1] }; if pt[1] > bb_y1 { bb_y1 = pt[1] }
+        if pt[2] < bb_z0 { bb_z0 = pt[2] }; if pt[2] > bb_z1 { bb_z1 = pt[2] }
     }
     let clr_pad = 8.5
     let local_tris: Vec<TriCnc> = []
@@ -2107,134 +2026,279 @@ priv fn build_lofted_5x_patch_for_face(
         })
     }
 
-    // Try tallest collision-free tool-axis loft heights first (`8.0 -> 4.0 -> 2.0 -> 1.0 -> 0.40mm`)
-    // so open flanks cut completely through untouched roughing terraces out to air in one watertight
-    // shell, gracefully stepping down for tight concave fillets and overhangs.
-    let clr_tries: [f64; 5] = [8.0, 4.0, 2.0, 1.0, 0.40]
-    for ci_t in 0..5u64 {
-        let clr_h = clr_tries[ci_t]
-        let top_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
-        let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
-        let hits_vise = false
+    // Mode cascade: exact-boundary MLS (`inset = 0.0 -> 0.04 -> 0.12mm`) for `<=0.05mm` edges,
+    // gracefully falling back to smooth IDW (`mode = 3`) when adjacent walls hug the exact seam.
+    let mode_insets: [f64; 4] = [0.0, 0.04, 0.12, 0.0]
+    let mode_mls: [bool; 4] = [true, true, true, false]
+    for mi in 0..4u64 {
+        let use_mls = mode_mls[mi]
+        let inset = mode_insets[mi]
+        let mu0 = u_lo + inset
+        let mu1 = u_hi - inset
+        let mv0 = v_lo + inset
+        let mv1 = v_hi - inset
+        if mu1 - mu0 < 1.2 || mv1 - mv0 < 1.2 { continue }
+        let du = (mu1 - mu0) / (nu - 1u64).to_f64()
+        let dv = (mv1 - mv0) / (nv - 1u64).to_f64()
+        let sigma2 = max_f(0.25, 0.75 * (du * du + dv * dv))
+
+        let base_pts: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+        let raw_ns: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+        let hole_bad = false
         for i in 0..nu {
-            let tr: Vec<[f64; 3]> = Vec.with_capacity(nv)
+            let ug = mu0 + i.to_f64() * du
+            let p_row: Vec<[f64; 3]> = Vec.with_capacity(nv)
+            let n_row: Vec<[f64; 3]> = Vec.with_capacity(nv)
             for j in 0..nv {
-                let bp = bot_rows[i][j]
-                let nm = sm_ns[i][j]
-                let tx = bp[0] + nm[0] * clr_h
-                let ty = bp[1] + nm[1] * clr_h
-                let tz = bp[2] + nm[2] * clr_h
-                if cfg.op1_vise_top_z_mm > -90000.0 && tz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
-                    hits_vise = true
-                    break
+                let vg = mv0 + j.to_f64() * dv
+                let min_d2 = std.f64.INFINITY
+                let ws = 0.0
+                let s_dx = 0.0; let s_dy = 0.0
+                let s_xx = 0.0; let s_xy = 0.0; let s_yy = 0.0
+                let s_w = 0.0; let s_xw = 0.0; let s_yw = 0.0
+                let px = 0.0; let py = 0.0; let pz = 0.0
+                let nx = 0.0; let ny = 0.0; let nz = 0.0
+                let w_min_loc = std.f64.INFINITY; let w_max_loc = std.f64.NEG_INFINITY
+                for k in 0..n_pts {
+                    let ddu = u_vals[k] - ug
+                    let ddv = v_vals[k] - vg
+                    let dd2 = ddu * ddu + ddv * ddv
+                    if dd2 < min_d2 { min_d2 = dd2 }
+                    let wk = (-dd2 / sigma2).exp()
+                    let wvk = w_vals[k]
+                    if wvk < w_min_loc { w_min_loc = wvk }
+                    if wvk > w_max_loc { w_max_loc = wvk }
+                    ws += wk
+                    let pk = face.pts_cnc[k]
+                    px += wk * pk[0]; py += wk * pk[1]; pz += wk * pk[2]
+                    if use_mls {
+                        s_dx += wk * ddu; s_dy += wk * ddv
+                        s_xx += wk * ddu * ddu; s_xy += wk * ddu * ddv; s_yy += wk * ddv * ddv
+                        s_w += wk * wvk; s_xw += wk * ddu * wvk; s_yw += wk * ddv * wvk
+                    }
+                    let nk = face.norms_cnc[k]
+                    nx += wk * nk[0]; ny += wk * nk[1]; nz += wk * nk[2]
                 }
-                z_lo = min_f(z_lo, min_f(bp[2], tz))
-                z_hi = max_f(z_hi, max_f(bp[2], tz))
-                tr.push([tx, ty, tz])
+                if min_d2 > max_d2 || ws < 1e-12 { hole_bad = true; break }
+                let nl = (nx * nx + ny * ny + nz * nz).sqrt()
+                if nl < 1e-4 { hole_bad = true; break }
+                let n_u = d2cnc_brep_core.geom.Vec3.new(nx / nl, ny / nl, nz / nl)
+                if n_u.dot(mn) < 0.20 { n_u = mn }
+                if use_mls {
+                    let c00 = s_xx * s_yy - s_xy * s_xy
+                    let c01 = -(s_dx * s_yy - s_xy * s_dy)
+                    let c02 = s_dx * s_xy - s_xx * s_dy
+                    let det = ws * c00 + s_dx * c01 + s_dy * c02
+                    let wg = s_w / ws
+                    if det.abs() > 1e-5 * ws * (s_xx * s_yy + 1e-6) {
+                        let w_mls = (c00 * s_w + c01 * s_xw + c02 * s_yw) / det
+                        let max_jump = min_f(0.50, max_f(0.15, 0.25 * (w_max_loc - w_min_loc)))
+                        if (w_mls - wg).abs() <= max_jump && w_mls >= w_min_loc - 0.15 && w_mls <= w_max_loc + 0.15 {
+                            wg = w_mls
+                        }
+                    }
+                    let p_ex = ctr.add(t_dir.scale(ug)).add(a_dir.scale(vg)).add(mn.scale(wg))
+                    p_row.push([p_ex.x, p_ex.y, p_ex.z])
+                } else {
+                    p_row.push([px / ws, py / ws, pz / ws])
+                }
+                n_row.push([n_u.x, n_u.y, n_u.z])
             }
-            if hits_vise { break }
-            top_rows.push(tr)
+            if hole_bad { break }
+            base_pts.push(p_row)
+            raw_ns.push(n_row)
         }
-        if hits_vise { continue }
-        // Anti-fold Jacobian guard (`dot(top_n, bot_n) >= 0.15`, 3x ClearNC's `0.05` floor)
-        // + exact 6-plane triangle-vs-cell-prism clearance check across ALL `local_tris`.
-        let valid = true
-        for i in 0..(nu - 1u64) {
-            for j in 0..(nv - 1u64) {
-                let b00 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i][j][0], bot_rows[i][j][1], bot_rows[i][j][2])
-                let b10 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i + 1u64][j][0], bot_rows[i + 1u64][j][1], bot_rows[i + 1u64][j][2])
-                let b01 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i][j + 1u64][0], bot_rows[i][j + 1u64][1], bot_rows[i][j + 1u64][2])
-                let b11 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i + 1u64][j + 1u64][0], bot_rows[i + 1u64][j + 1u64][1], bot_rows[i + 1u64][j + 1u64][2])
-                let t00 = d2cnc_brep_core.geom.Vec3.new(top_rows[i][j][0], top_rows[i][j][1], top_rows[i][j][2])
-                let t10 = d2cnc_brep_core.geom.Vec3.new(top_rows[i + 1u64][j][0], top_rows[i + 1u64][j][1], top_rows[i + 1u64][j][2])
-                let t01 = d2cnc_brep_core.geom.Vec3.new(top_rows[i][j + 1u64][0], top_rows[i][j + 1u64][1], top_rows[i][j + 1u64][2])
-                let t11 = d2cnc_brep_core.geom.Vec3.new(top_rows[i + 1u64][j + 1u64][0], top_rows[i + 1u64][j + 1u64][1], top_rows[i + 1u64][j + 1u64][2])
-                let bn = b10.sub(b00).cross(b01.sub(b00))
-                let tn = t10.sub(t00).cross(t01.sub(t00))
-                let bl = bn.norm(); let tl = tn.norm()
-                if bl < 1e-6 || tl < 1e-6 || bn.dot(tn) / (bl * tl) < 0.15 {
-                    valid = false; break
+        if hole_bad { continue }
+
+        // Two light 4-neighbor smoothing passes over node normals for seamless RTCP tool-axis tilt.
+        let sm_ns: Vec<Vec<[f64; 3]>> = raw_ns
+        let n_bad = false
+        for _sp in 0..2u64 {
+            let next_ns: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+            for i in 0..nu {
+                let row_n: Vec<[f64; 3]> = Vec.with_capacity(nv)
+                for j in 0..nv {
+                    let nsx = sm_ns[i][j][0] * 2.0
+                    let nsy = sm_ns[i][j][1] * 2.0
+                    let nsz = sm_ns[i][j][2] * 2.0
+                    if i > 0u64 { nsx += sm_ns[i - 1u64][j][0]; nsy += sm_ns[i - 1u64][j][1]; nsz += sm_ns[i - 1u64][j][2] }
+                    if i + 1u64 < nu { nsx += sm_ns[i + 1u64][j][0]; nsy += sm_ns[i + 1u64][j][1]; nsz += sm_ns[i + 1u64][j][2] }
+                    if j > 0u64 { nsx += sm_ns[i][j - 1u64][0]; nsy += sm_ns[i][j - 1u64][1]; nsz += sm_ns[i][j - 1u64][2] }
+                    if j + 1u64 < nv { nsx += sm_ns[i][j + 1u64][0]; nsy += sm_ns[i][j + 1u64][1]; nsz += sm_ns[i][j + 1u64][2] }
+                    let nl = (nsx * nsx + nsy * nsy + nsz * nsz).sqrt()
+                    if nl < 1e-6 { n_bad = true; break }
+                    row_n.push([nsx / nl, nsy / nl, nsz / nl])
                 }
-                let bn2 = b11.sub(b10).cross(b01.sub(b10))
-                let tn2 = t11.sub(t10).cross(t01.sub(t10))
-                let bl2 = bn2.norm(); let tl2 = tn2.norm()
-                if bl2 < 1e-6 || tl2 < 1e-6 || bn2.dot(tn2) / (bl2 * tl2) < 0.15 {
-                    valid = false; break
+                if n_bad { break }
+                next_ns.push(row_n)
+            }
+            if n_bad { break }
+            sm_ns = next_ns
+        }
+        if n_bad { continue }
+
+        // Offset contact grid outward by `safe_pad_mm` along smoothed local normals (clamped >= vise z).
+        let bot_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+        let vise_bad = false
+        for i in 0..nu {
+            let br: Vec<[f64; 3]> = Vec.with_capacity(nv)
+            for j in 0..nv {
+                let bp = base_pts[i][j]
+                let nm = sm_ns[i][j]
+                let ox = bp[0] + nm[0] * cfg.safe_pad_mm
+                let oy = bp[1] + nm[1] * cfg.safe_pad_mm
+                let oz = bp[2] + nm[2] * cfg.safe_pad_mm
+                if cfg.op1_vise_top_z_mm > -90000.0 && oz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
+                    vise_bad = true; break
                 }
-                // Build local cell frame `(eu, ev, ew)` aligned to the cell's bottom plane and test
-                // exact 6-plane intersection against `[w_lo = 0.002, w_hi = clr_h + 0.05]`.
-                let m_b = b00.add(b10).add(b01).add(b11).scale(0.25)
-                let eu_v = b10.sub(b00).add(b11.sub(b01)).scale(0.5)
-                let eul = eu_v.norm()
-                if eul < 1e-5 { valid = false; break }
-                let eu = eu_v.scale(1.0 / eul)
-                let ew_v = bn.add(bn2)
-                let ewl = ew_v.norm()
-                if ewl < 1e-6 { valid = false; break }
-                let ew = ew_v.scale(1.0 / ewl)
-                // Ensure `ew` points outward along the smoothed cell normal (from `bot` toward `top`).
-                if ew.dot(t00.sub(b00)) < 0.0 { ew = ew.scale(-1.0) }
-                let ev = ew.cross(eu)
-                let evl = ev.norm()
-                if evl < 1e-5 { valid = false; break }
-                ev = ev.scale(1.0 / evl)
-                let s_half = 0.5 * eul + 0.02
-                let ev_span = max_f(b01.sub(b00).dot(ev).abs(), b11.sub(b10).dot(ev).abs())
-                let v_half = 0.5 * ev_span + 0.02
-                // Compute cell bottom plane max `w` across corners so curved target never self-hits.
-                let w_bot_max = max_f(
-                    max_f(b00.sub(m_b).dot(ew), b10.sub(m_b).dot(ew)),
-                    max_f(b01.sub(m_b).dot(ew), b11.sub(m_b).dot(ew)),
-                )
-                let w_top_max = max_f(
-                    max_f(t00.sub(m_b).dot(ew), t10.sub(m_b).dot(ew)),
-                    max_f(t01.sub(m_b).dot(ew), t11.sub(m_b).dot(ew)),
-                )
-                let w_lo = w_bot_max + 0.004
-                let w_hi = w_top_max + 0.02
-                let w_mid = 0.5 * (w_lo + w_hi)
-                let w_half = 0.5 * (w_hi - w_lo)
-                if w_half <= 0.0 { valid = false; break }
-                for tri in local_tris {
-                    let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
-                    let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
-                    let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
-                    let la: [f64; 3] = [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid]
-                    let lb: [f64; 3] = [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid]
-                    let lc_v: [f64; 3] = [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid]
-                    if tri_hits_swarf_slab(la, lb, lc_v, -s_half, s_half, v_half, w_half) {
-                        valid = false
+                br.push([ox, oy, oz])
+            }
+            if vise_bad { break }
+            bot_rows.push(br)
+        }
+        if vise_bad { continue }
+
+        // Try tallest collision-free loft heights first (`8.0 -> 4.0 -> 2.0 -> 1.0 -> 0.40mm`).
+        let clr_tries: [f64; 5] = [8.0, 4.0, 2.0, 1.0, 0.40]
+        for ci_t in 0..5u64 {
+            let clr_h = clr_tries[ci_t]
+            let top_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+            let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+            let hits_vise = false
+            for i in 0..nu {
+                let tr: Vec<[f64; 3]> = Vec.with_capacity(nv)
+                for j in 0..nv {
+                    let bp = bot_rows[i][j]
+                    let nm = sm_ns[i][j]
+                    let tx = bp[0] + nm[0] * clr_h
+                    let ty = bp[1] + nm[1] * clr_h
+                    let tz = bp[2] + nm[2] * clr_h
+                    if cfg.op1_vise_top_z_mm > -90000.0 && tz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
+                        hits_vise = true
                         break
                     }
+                    z_lo = min_f(z_lo, min_f(bp[2], tz))
+                    z_hi = max_f(z_hi, max_f(bp[2], tz))
+                    tr.push([tx, ty, tz])
+                }
+                if hits_vise { break }
+                top_rows.push(tr)
+            }
+            if hits_vise { continue }
+            let valid = true
+            for i in 0..(nu - 1u64) {
+                for j in 0..(nv - 1u64) {
+                    let b00 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i][j][0], bot_rows[i][j][1], bot_rows[i][j][2])
+                    let b10 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i + 1u64][j][0], bot_rows[i + 1u64][j][1], bot_rows[i + 1u64][j][2])
+                    let b01 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i][j + 1u64][0], bot_rows[i][j + 1u64][1], bot_rows[i][j + 1u64][2])
+                    let b11 = d2cnc_brep_core.geom.Vec3.new(bot_rows[i + 1u64][j + 1u64][0], bot_rows[i + 1u64][j + 1u64][1], bot_rows[i + 1u64][j + 1u64][2])
+                    let t00 = d2cnc_brep_core.geom.Vec3.new(top_rows[i][j][0], top_rows[i][j][1], top_rows[i][j][2])
+                    let t10 = d2cnc_brep_core.geom.Vec3.new(top_rows[i + 1u64][j][0], top_rows[i + 1u64][j][1], top_rows[i + 1u64][j][2])
+                    let t01 = d2cnc_brep_core.geom.Vec3.new(top_rows[i][j + 1u64][0], top_rows[i][j + 1u64][1], top_rows[i][j + 1u64][2])
+                    let t11 = d2cnc_brep_core.geom.Vec3.new(top_rows[i + 1u64][j + 1u64][0], top_rows[i + 1u64][j + 1u64][1], top_rows[i + 1u64][j + 1u64][2])
+                    let bn = b10.sub(b00).cross(b01.sub(b00))
+                    let tn = t10.sub(t00).cross(t01.sub(t00))
+                    let bl = bn.norm(); let tl = tn.norm()
+                    if bl < 1e-6 || tl < 1e-6 || bn.dot(tn) / (bl * tl) < 0.15 {
+                        valid = false; break
+                    }
+                    let bn2 = b11.sub(b10).cross(b01.sub(b10))
+                    let tn2 = t11.sub(t10).cross(t01.sub(t10))
+                    let bl2 = bn2.norm(); let tl2 = tn2.norm()
+                    if bl2 < 1e-6 || tl2 < 1e-6 || bn2.dot(tn2) / (bl2 * tl2) < 0.15 {
+                        valid = false; break
+                    }
+                    // Tight bottom prism (`b00..b11`) PLUS tight top-cap slab (`t00..t11`) avoids
+                    // inflating a giant 8-corner box while still catching diverging convex ridges (`#1523`).
+                    let m_b = b00.add(b10).add(b01).add(b11).scale(0.25)
+                    let eu_v = b10.sub(b00).add(b11.sub(b01)).scale(0.5)
+                    let eul = eu_v.norm()
+                    if eul < 1e-5 { valid = false; break }
+                    let eu = eu_v.scale(1.0 / eul)
+                    let ew_v = bn.add(bn2)
+                    let ewl = ew_v.norm()
+                    if ewl < 1e-6 { valid = false; break }
+                    let ew = ew_v.scale(1.0 / ewl)
+                    if ew.dot(t00.sub(b00)) < 0.0 { ew = ew.scale(-1.0) }
+                    let ev = ew.cross(eu)
+                    let evl = ev.norm()
+                    if evl < 1e-5 { valid = false; break }
+                    ev = ev.scale(1.0 / evl)
+                    let s_half = 0.5 * eul + 0.02
+                    let v_half = 0.5 * max_f(b01.sub(b00).dot(ev).abs(), b11.sub(b10).dot(ev).abs()) + 0.02
+                    let w_bot_max = max_f(
+                        max_f(b00.sub(m_b).dot(ew), b10.sub(m_b).dot(ew)),
+                        max_f(b01.sub(m_b).dot(ew), b11.sub(m_b).dot(ew)),
+                    )
+                    let w_top_max = max_f(
+                        max_f(t00.sub(m_b).dot(ew), t10.sub(m_b).dot(ew)),
+                        max_f(t01.sub(m_b).dot(ew), t11.sub(m_b).dot(ew)),
+                    )
+                    let w_lo = w_bot_max + 0.004
+                    let w_hi = w_top_max + 0.02
+                    let w_mid = 0.5 * (w_lo + w_hi)
+                    let w_half = 0.5 * (w_hi - w_lo)
+                    if w_half <= 0.0 { valid = false; break }
+                    let m_t = t00.add(t10).add(t01).add(t11).scale(0.25)
+                    let tu_v = t10.sub(t00).add(t11.sub(t01)).scale(0.5)
+                    let tul = tu_v.norm()
+                    let ts_half = if tul > 1e-5 { 0.5 * tul + 0.02 } else { s_half }
+                    let tu = if tul > 1e-5 { tu_v.scale(1.0 / tul) } else { eu }
+                    let tv_raw = ew.cross(tu)
+                    let tvl = tv_raw.norm()
+                    let tv = if tvl > 1e-5 { tv_raw.scale(1.0 / tvl) } else { ev }
+                    let tv_half = 0.5 * max_f(t01.sub(t00).dot(tv).abs(), t11.sub(t10).dot(tv).abs()) + 0.02
+                    for tri in local_tris {
+                        let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
+                        let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
+                        let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
+                        let la: [f64; 3] = [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid]
+                        let lb: [f64; 3] = [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid]
+                        let lc_v: [f64; 3] = [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid]
+                        if tri_hits_swarf_slab(la, lb, lc_v, -s_half, s_half, v_half, w_half) {
+                            valid = false
+                            break
+                        }
+                        let tra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_t.x, tri.ay - m_t.y, tri.az - m_t.z)
+                        let trb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_t.x, tri.by - m_t.y, tri.bz - m_t.z)
+                        let trc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_t.x, tri.cy - m_t.y, tri.cz - m_t.z)
+                        let tla: [f64; 3] = [tra.dot(tu), tra.dot(tv), tra.dot(ew)]
+                        let tlb: [f64; 3] = [trb.dot(tu), trb.dot(tv), trb.dot(ew)]
+                        let tlc: [f64; 3] = [trc.dot(tu), trc.dot(tv), trc.dot(ew)]
+                        if tri_hits_swarf_slab(tla, tlb, tlc, -ts_half, ts_half, tv_half, 0.04) {
+                            valid = false
+                            break
+                        }
+                    }
+                    if !valid { break }
                 }
                 if !valid { break }
             }
-            if !valid { break }
-        }
-        if valid {
-            let dia = clamp_f(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), max_f(cfg.min_ball_dia_mm, 1.0), 4.0)
-            return .Some(ResidualSurfacePatch {
-                face_ids: [face.face_id],
-                axis_label: "L5X",
-                tilt_a_deg: 0.0,
-                rotate_c_deg: 0.0,
-                is_op2: false,
-                origin_cnc: [0.0, 0.0, 0.0],
-                tool_name: "",
-                tool_dia_mm: dia,
-                z_top_mm: z_hi,
-                z_bottom_mm: z_lo,
-                scallop_mm: max_f(0.05, 0.25 * min_f(du, dv)),
-                reach_needed_mm: max_f(4.0, max_f(clr_h, -z_lo) + 2.5),
-                min_concave_r_mm: face.min_concave_r_mm,
-                grid_step_mm: max_f(du, dv),
-                nu: nu.to_u32(),
-                nv: nv.to_u32(),
-                rows: bot_rows,
-                top_rows,
-                occluded_cells: 0u32,
-                total_cells: ((nu - 1u64) * (nv - 1u64)).to_u32(),
-            })
+            if valid {
+                let dia = clamp_f(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), max_f(cfg.min_ball_dia_mm, 1.0), 4.0)
+                return .Some(ResidualSurfacePatch {
+                    face_ids: [face.face_id],
+                    axis_label: "L5X",
+                    tilt_a_deg: 0.0,
+                    rotate_c_deg: 0.0,
+                    is_op2: false,
+                    origin_cnc: [0.0, 0.0, 0.0],
+                    tool_name: "",
+                    tool_dia_mm: dia,
+                    z_top_mm: z_hi,
+                    z_bottom_mm: z_lo,
+                    scallop_mm: max_f(0.05, 0.25 * min_f(du, dv)),
+                    reach_needed_mm: max_f(4.0, max_f(clr_h, -z_lo) + 2.5),
+                    min_concave_r_mm: face.min_concave_r_mm,
+                    grid_step_mm: max_f(du, dv),
+                    nu: nu.to_u32(),
+                    nv: nv.to_u32(),
+                    rows: bot_rows,
+                    top_rows,
+                    occluded_cells: 0u32,
+                    total_cells: ((nu - 1u64) * (nv - 1u64)).to_u32(),
+                })
+            }
         }
     }
     .None
@@ -3528,6 +3592,10 @@ test "residual_surface builds continuous 5-axis lofted top_rows patch and reject
         assert lp.rows.len() >= 6u64
         assert lp.top_rows.len() == lp.rows.len()
         assert lp.rows[0u64].len() == lp.top_rows[0u64].len()
+        // Zero MLS edge shrinkage: outer corner reaches `|x| >= 4.95mm` (`10*sin(30deg) = 5.00mm`).
+        let last_r = lp.rows.len() - 1u64
+        let max_ax = max_f(lp.rows[0u64][0u64][0].abs(), lp.rows[last_r][0u64][0].abs())
+        assert max_ax >= 4.95
         let plan = ResidualSurfacePlan { patches: [lp] }
         let dsl = render_residual_surface_steps_dsl(plan, false)
         assert dsl.contains("top_rows:")
