@@ -107,62 +107,11 @@ pub struct ResidualSlicerSummary {
 // Formatting & Small Math Helpers
 // ---------------------------------------------------------------------------
 
-priv fn rs_clean_zero(v: f64) -> f64 {
-    if v.abs() < 1e-6 { 0.0 } else { v }
-}
-
-priv fn rs_clamp(v: f64, lo: f64, hi: f64) -> f64 {
-    if v < lo { lo } else if v > hi { hi } else { v }
-}
-
-priv fn rs_fmt_3(v: f64) -> str {
-    let x = rs_clean_zero(v)
-    if !x.is_finite() { return "0" }
-    let neg = x < 0.0
-    let a = if neg { -x } else { x }
-    let scaled = (a * 1000.0 + 0.5).floor().to_i64()
-    let ip = scaled / 1000i64
-    let fp = scaled % 1000i64
-    let sign = if neg && scaled > 0i64 { "-" } else { "" }
-    if fp == 0i64 {
-        return "${sign}${ip}"
-    }
-    let f1 = fp / 100i64
-    let f2 = (fp / 10i64) % 10i64
-    let f3 = fp % 10i64
-    if f3 != 0i64 {
-        "${sign}${ip}.${f1}${f2}${f3}"
-    } else if f2 != 0i64 {
-        "${sign}${ip}.${f1}${f2}"
-    } else {
-        "${sign}${ip}.${f1}"
-    }
-}
-
-priv fn rs_fmt_2(v: f64) -> str {
-    let x = rs_clean_zero(v)
-    if !x.is_finite() { return "0" }
-    let neg = x < 0.0
-    let a = if neg { -x } else { x }
-    let scaled = (a * 100.0 + 0.5).floor().to_i64()
-    let ip = scaled / 100i64
-    let fp = scaled % 100i64
-    let sign = if neg && scaled > 0i64 { "-" } else { "" }
-    if fp == 0i64 {
-        return "${sign}${ip}"
-    }
-    let f1 = fp / 10i64
-    let f2 = fp % 10i64
-    if f2 != 0i64 {
-        "${sign}${ip}.${f1}${f2}"
-    } else {
-        "${sign}${ip}.${f1}"
-    }
-}
-
-priv fn rs_fmt_int(v: i64) -> str {
-    "${v}"
-}
+priv fn rs_clean_zero(v: f64) -> f64 { d2cnc_defeature_cam.cam_common.clean_zero(v) }
+priv fn rs_clamp(v: f64, lo: f64, hi: f64) -> f64 { d2cnc_defeature_cam.cam_common.clamp_f64(v, lo, hi) }
+priv fn rs_fmt_3(v: f64) -> str { d2cnc_defeature_cam.cam_common.fmt_3(v) }
+priv fn rs_fmt_2(v: f64) -> str { d2cnc_defeature_cam.cam_common.fmt_2(v) }
+priv fn rs_fmt_int(v: i64) -> str { d2cnc_defeature_cam.cam_common.fmt_int(v) }
 
 priv fn rs_sort_f64_desc(vals: [f64]) -> Vec<f64> {
     let out: Vec<f64> = Vec.with_capacity(vals.len())
@@ -213,22 +162,11 @@ priv fn rs_clone_regions(src: [d2cnc_brep_core.section_bool2d.PolyRegion2D]) -> 
 }
 
 priv fn rs_pt2_bbox(loop_pts: [d2cnc_brep_core.geom.Pt2]) -> (f64, f64, f64, f64) {
-    if loop_pts.is_empty() { return (0.0, 0.0, 0.0, 0.0) }
-    let x0 = loop_pts[0].x
-    let x1 = loop_pts[0].x
-    let y0 = loop_pts[0].y
-    let y1 = loop_pts[0].y
-    for p in loop_pts {
-        if p.x < x0 { x0 = p.x }
-        if p.x > x1 { x1 = p.x }
-        if p.y < y0 { y0 = p.y }
-        if p.y > y1 { y1 = p.y }
-    }
-    (x0, x1, y0, y1)
+    d2cnc_defeature_cam.cam_common.bbox_2d(loop_pts)
 }
 
 priv fn rs_bbox_overlaps(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64), pad: f64) -> bool {
-    a.1 + pad >= b.0 && b.1 + pad >= a.0 && a.3 + pad >= b.2 && b.3 + pad >= a.2
+    d2cnc_defeature_cam.cam_common.bbox_2d_overlaps(a, b, pad)
 }
 
 priv fn rs_pt2_in_bbox(p: d2cnc_brep_core.geom.Pt2, bb: (f64, f64, f64, f64), pad: f64) -> bool {
@@ -3019,23 +2957,28 @@ pub fn loop_hydraulic_span(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
 
 /// Picks the largest standard flat end mill diameter fitting strictly inside `max_span`.
 pub fn pick_standard_end_mill_dia(max_span: f64, min_dia: f64) -> f64 {
-    let cands: [f64; 15] = [12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.6, 0.5, 0.4, 0.3]
-    for d in cands {
-        if d <= 0.85 * max_span && d >= min_dia {
-            return d
-        }
+    if 0.85 * max_span < min_dia { return 0.0 }
+    let req = d2cnc_defeature_cam.cam_common.ToolSizingRequest {
+        max_dia_mm: std.f64.min(max_span, 12.0 / 0.85),
+        min_dia_mm: std.f64.max(min_dia, 0.2),
+        span_fill_ratio: 0.85,
+        cut_depth_mm: 1.0,
+        is_ball: false,
     }
-    if 0.85 * max_span >= min_dia {
-        return rs_clamp((0.85 * max_span * 10.0).floor() / 10.0, min_dia, 12.0)
-    }
-    0.0
+    let spec = d2cnc_defeature_cam.cam_common.pick_rigid_tool(req, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc())
+    spec.dia_mm
 }
 
 priv fn rs_calc_rpm_feed(dia: f64) -> (i64, i64) {
-    let rpm = rs_clamp((180.0 * 1000.0) / (std.f64.PI * std.f64.max(dia, 0.5)), 2500.0, 12000.0).round().to_i64()
-    let fz = rs_clamp(dia * 0.008, 0.015, 0.08)
-    let feed = rs_clamp(rpm.to_f64() * 3.0 * fz, 180.0, 1800.0).round().to_i64()
-    (rpm, feed)
+    let req = d2cnc_defeature_cam.cam_common.ToolSizingRequest {
+        max_dia_mm: dia,
+        min_dia_mm: dia,
+        span_fill_ratio: 1.0,
+        cut_depth_mm: 1.0,
+        is_ball: false,
+    }
+    let spec = d2cnc_defeature_cam.cam_common.pick_rigid_tool(req, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc())
+    (spec.rpm, spec.feed_mm_min)
 }
 
 // ---------------------------------------------------------------------------
