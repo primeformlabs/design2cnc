@@ -1870,6 +1870,41 @@ pub fn union_regions_arrangement(
     rs_union_dc(regs, bbs.view_of(), 0u64, false)
 }
 
+priv fn rs_pair_overlaps(
+    li: [d2cnc_brep_core.geom.Pt2],
+    bi: (f64, f64, f64, f64),
+    lj: [d2cnc_brep_core.geom.Pt2],
+    bj: (f64, f64, f64, f64),
+) -> bool {
+    if li.len() < 3u64 || lj.len() < 3u64 { return false }
+    if !rs_bbox_overlaps(bi, bj, -1e-2) { return false }
+    let lj_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(lj)]
+    for k in 0..li.len() {
+        let p = li[k]
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, lj_w.clone(), 0.0) is .Inside {
+            return true
+        }
+        let q = li[(k + 1u64) % li.len()]
+        let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, lj_w.clone(), 0.0) is .Inside {
+            return true
+        }
+    }
+    let li_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(li)]
+    for k in 0..lj.len() {
+        let p = lj[k]
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, li_w.clone(), 0.0) is .Inside {
+            return true
+        }
+        let q = lj[(k + 1u64) % lj.len()]
+        let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
+        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, li_w.clone(), 0.0) is .Inside {
+            return true
+        }
+    }
+    false
+}
+
 /// Checks whether any two outer CCW regions in `regs` strictly overlap (vertex or edge-midpoint
 /// of one lying strictly inside the other). Used to guard `pocket { islands: [...] }` against
 /// even-odd parity inversion on overlapping islands.
@@ -1881,70 +1916,23 @@ priv fn rs_regions_have_overlap(
     let bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(n)
     for i in 0..n { bbs.push(rs_pt2_bbox(regs[i].outer.view_of())) }
     for i in 0..n {
-        let li = regs[i].outer.view_of()
-        if li.len() < 3u64 { continue }
         for j in (i + 1u64)..n {
-            if !rs_bbox_overlaps(bbs[i], bbs[j], -1e-2) { continue }
-            let lj = regs[j].outer.view_of()
-            if lj.len() < 3u64 { continue }
-            let lj_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(lj)]
-            for k in 0..li.len() {
-                let p = li[k]
-                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, lj_w.clone(), 0.0) is .Inside {
-                    return true
-                }
-                let q = li[(k + 1u64) % li.len()]
-                let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
-                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, lj_w.clone(), 0.0) is .Inside {
-                    return true
-                }
-            }
-            let li_w: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(li)]
-            for k in 0..lj.len() {
-                let p = lj[k]
-                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, li_w.clone(), 0.0) is .Inside {
-                    return true
-                }
-                let q = lj[(k + 1u64) % lj.len()]
-                let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
-                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(mid, li_w.clone(), 0.0) is .Inside {
-                    return true
-                }
+            if rs_pair_overlaps(regs[i].outer.view_of(), bbs[i], regs[j].outer.view_of(), bbs[j]) {
+                return true
             }
         }
     }
     false
 }
 
-/// Merges overlapping CCW outer islands into strictly disjoint simple CCW islands (`0`-overlap
-/// theorem, `0`-gouge): first tries exact `union_regions_arrangement`; if any pairwise overlap
-/// still survives (degenerate co-edge), falls back to conservative raster cover on ONLY the
-/// overlapping cluster so non-overlapping islands stay razor-sharp.
-pub fn rs_enforce_disjoint_islands(
-    regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+priv fn rs_raster_merge_cluster(
+    cluster: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     min_area_mm2: f64,
 ) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
-    if regs.len() < 2u64 { return rs_clone_regions(regs) }
-    if !rs_regions_have_overlap(regs) { return rs_clone_regions(regs) }
-    let exact = union_regions_arrangement(regs)
-    let clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
-    for r in exact {
-        if r.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= min_area_mm2 {
-            clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                outer: rs_strip_concave_spikes_ccw(rs_ensure_winding(r.outer.view_of(), true).view_of()),
-                holes: [],
-            })
-        }
-    }
-    if clean.len() < 2u64 || !rs_regions_have_overlap(clean.view_of()) {
-        return clean
-    }
-    // Exact arrangement left overlapping islands -> conservative raster cover on `clean` (keeps
-    // every original island strictly enclosed with zero pairwise overlap and zero even-odd flip!).
     let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
     let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
-    for i in 0..clean.len() {
-        let bb = rs_pt2_bbox(clean[i].outer.view_of())
+    for i in 0..cluster.len() {
+        let bb = rs_pt2_bbox(cluster[i].outer.view_of())
         if bb.0 < x0 { x0 = bb.0 }
         if bb.1 > x1 { x1 = bb.1 }
         if bb.2 < y0 { y0 = bb.2 }
@@ -1957,7 +1945,7 @@ pub fn rs_enforce_disjoint_islands(
         rs_clamp((span / 0.25).ceil(), 320.0, 960.0).to_i64()
     }
     let min_c: f64 = if span <= 80.0 { 0.04 } else { 0.12 }
-    let cov = rs_conservative_cell_cover_min(clean.view_of(), cells, min_c)
+    let cov = rs_conservative_cell_cover_min(cluster, cells, min_c)
     let out: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for r in cov {
         if r.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= min_area_mm2 {
@@ -1966,6 +1954,68 @@ pub fn rs_enforce_disjoint_islands(
                 holes: [],
             })
         }
+    }
+    out
+}
+
+/// Merges overlapping CCW outer islands into strictly disjoint simple CCW islands (`0`-overlap
+/// theorem, `0`-gouge): clusters overlapping components via BFS so disjoint islands stay
+/// untouched and razor-sharp. Each overlapping cluster tries exact `union_regions_arrangement`
+/// first, falling back to tight per-cluster conservative raster cover only if degenerate overlap
+/// survives.
+pub fn rs_enforce_disjoint_islands(
+    regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    min_area_mm2: f64,
+) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
+    let n = regs.len()
+    if n < 2u64 { return rs_clone_regions(regs) }
+    let bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(n)
+    let vis: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        bbs.push(rs_pt2_bbox(regs[i].outer.view_of()))
+        vis.push(false)
+    }
+    let out: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    for start in 0..n {
+        if vis[start] { continue }
+        vis[start] = true
+        let comp_idx: Vec<u64> = [start]
+        let head: u64 = 0u64
+        while head < comp_idx.len() {
+            let cur = comp_idx[head]
+            head += 1u64
+            for j in 0..n {
+                if !vis[j] && rs_pair_overlaps(regs[cur].outer.view_of(), bbs[cur], regs[j].outer.view_of(), bbs[j]) {
+                    vis[j] = true
+                    comp_idx.push(j)
+                }
+            }
+        }
+        if comp_idx.len() == 1u64 {
+            out.push(rs_clone_region(regs[start]))
+            continue
+        }
+        let cluster: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        for idx in comp_idx { cluster.push(rs_clone_region(regs[idx])) }
+        let exact = union_regions_arrangement(cluster.view_of())
+        let clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        for r in exact {
+            if r.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(r.outer.view_of()).abs() >= min_area_mm2 {
+                clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: rs_strip_concave_spikes_ccw(rs_ensure_winding(r.outer.view_of(), true).view_of()),
+                    holes: [],
+                })
+            }
+        }
+        if clean.len() < 2u64 || !rs_regions_have_overlap(clean.view_of()) {
+            for r in clean { out.push(rs_clone_region(r)) }
+        } else {
+            let merged = rs_raster_merge_cluster(clean.view_of(), min_area_mm2)
+            for r in merged { out.push(rs_clone_region(r)) }
+        }
+    }
+    if out.len() >= 2u64 && rs_regions_have_overlap(out.view_of()) {
+        return rs_raster_merge_cluster(out.view_of(), min_area_mm2)
     }
     out
 }
@@ -2941,7 +2991,7 @@ pub fn coalesce_axis_slab_holes(
                 let h_isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
                 for hii in 0..sl.free_holes[hi].holes.len() {
                     let islp = sl.free_holes[hi].holes[hii].view_of()
-                    if islp.len() >= 3 {
+                    if islp.len() >= 3 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(islp).abs() >= 0.01 {
                         h_isls.push(rs_ensure_winding(islp, true))
                     }
                 }
