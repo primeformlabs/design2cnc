@@ -2147,6 +2147,8 @@ pub fn compute_upper_envelope_shadow_band(
     let k_clean: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let k_clean_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     let k_clean_bbs: Vec<(f64, f64, f64, f64)> = []
+    let dropped_slivers: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let dropped_sliver_area: f64 = 0.0
     for r in k_merged {
         let simp0 = rs_simplify_closed_collinear(r.outer.view_of(), 0.012, 0.015)
         let use_lp = if simp0.len() >= 3 && rs_is_simple_loop(simp0.view_of()) {
@@ -2175,6 +2177,39 @@ pub fn compute_upper_envelope_shadow_band(
                 outer: ccw,
                 holes: [],
             })
+        } else if area > 1e-4 && r.outer.len() >= 3 {
+            // Preserve unmerged sliver triangles rather than silently dropping real bosses/fillets
+            // whose individual facets are `< min_island_area_mm2` (`nist_ftc_06`, `dw_nist_stc_10`!).
+            dropped_sliver_area += area
+            dropped_slivers.push(rs_clone_region(r))
+        }
+    }
+    if dropped_sliver_area > 0.25 && !dropped_slivers.is_empty() {
+        let sx0 = std.f64.INFINITY; let sx1 = std.f64.NEG_INFINITY
+        let sy0 = std.f64.INFINITY; let sy1 = std.f64.NEG_INFINITY
+        for di in 0..dropped_slivers.len() {
+            let dbb = rs_pt2_bbox(dropped_slivers[di].outer.view_of())
+            if dbb.0 < sx0 { sx0 = dbb.0 }
+            if dbb.1 > sx1 { sx1 = dbb.1 }
+            if dbb.2 < sy0 { sy0 = dbb.2 }
+            if dbb.3 > sy1 { sy1 = dbb.3 }
+        }
+        let d_span = std.f64.max(sx1 - sx0, sy1 - sy0)
+        let d_cells: i64 = rs_clamp((d_span / 0.25).ceil(), 128.0, 512.0).to_i64()
+        let d_min_c: f64 = if d_span <= 80.0 { 0.04 } else { 0.12 }
+        let d_cov = rs_conservative_cell_cover_min(dropped_slivers.view_of(), d_cells, d_min_c)
+        for dr in d_cov {
+            let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs()
+            if da >= cfg.min_island_area_mm2 {
+                let ccw = rs_strip_concave_spikes_ccw(rs_ensure_winding(dr.outer.view_of(), true).view_of())
+                let bb = rs_pt2_bbox(ccw.view_of())
+                k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
+                k_clean_bbs.push(bb)
+                k_clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: ccw,
+                    holes: [],
+                })
+            }
         }
     }
     // Exact monotonic cumulative invariant (`K_outer(w_k) >= K_outer(w_{k-1})`):
