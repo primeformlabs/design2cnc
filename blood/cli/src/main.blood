@@ -1880,7 +1880,7 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
         let t_dia = d_tag.to_f64() / 100.0
         let max_rigid_cut = if is_pocket { 12.0 * t_dia } else { 15.0 * t_dia }
-        let max_cut_d: f64 = dep
+        let max_cut_d: f64 = 0.0
         let hd = std.f64.max(t_dia + 2.0, 8.0)
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
         let extra = if is_pocket { ", flutes: 3, center_cutting: true" } else { "" }
@@ -1955,7 +1955,7 @@ priv fn synthesize_missed_cyl_bores_dsl(
             let mt2_dc: f64 = 0.0
             if has_mt_sub && !has_op2 && app_dir.z < -0.95 {
                 let d_cut_mt = z_hi - z_lo
-                let eff_mt = d_cut_mt + (if !is_pocket && is_through { cone_h } else { 0.05 })
+                let eff_mt = d_cut_mt + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
                 if d_cut_mt >= 0.35 && eff_mt <= max_rigid_cut {
                     emit_mt2 = true
                     mt2_dc = d_cut_mt
@@ -2409,6 +2409,47 @@ priv struct CompoundCamCliOpts {
     cnc_only: bool
 }
 
+priv fn upgrade_gantry_for_work_planes_dsl(cnc: str, sdx: f64, sdy: f64, sdz: f64) -> str {
+    let needle_m = "dmg_mori_dmu200_gantry"
+    let .Some(mpos) = find_sub_str(cnc, needle_m, 0u64) else { return cnc.clone() }
+    let need_dmu340 = false
+    let scan: u64 = 0u64
+    let n = cnc.len()
+    while scan < n {
+        let .Some(apos) = find_sub_str(cnc, "tilt_a:", scan) else { break }
+        let p_a = apos + 7u64
+        while p_a < n && cnc.byte(p_a) == 32u8 { p_a += 1u64 }
+        let a_deg: f64 = 0.0
+        match read_signed_num_at(cnc, p_a) {
+            .Some((v, _)) => { a_deg = v }
+            .None => { scan = p_a + 1u64; continue }
+        }
+        let c_deg: f64 = 0.0
+        match find_sub_str(cnc, "rotate_c:", p_a) {
+            .Some(cpos) => {
+                if cpos - p_a <= 48u64 {
+                    let p_c = cpos + 9u64
+                    while p_c < n && cnc.byte(p_c) == 32u8 { p_c += 1u64 }
+                    match read_signed_num_at(cnc, p_c) {
+                        .Some((vc, _)) => { c_deg = vc }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        let tier = d2cnc_defeature_cam.residual_slicer.rs_check_5x_machine_tier(sdx, sdy, sdz + 25.0, a_deg, c_deg)
+        if tier >= 2u64 { need_dmu340 = true; break }
+        scan = p_a + 1u64
+    }
+    if !need_dmu340 { return cnc.clone() }
+    let out = ""
+    out.push(cnc[0u64..mpos])
+    out.push("dmg_mori_dmu340_gantry")
+    out.push(cnc[(mpos + needle_m.len())..n])
+    out
+}
+
 priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(opts.step_src, mut fuel) {
@@ -2779,6 +2820,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         }
     }
 
+    cnc_out = upgrade_gantry_for_work_planes_dsl(cnc_out, sdx, sdy, sdz)
     if opts.cnc_only { return (0u8, "${cnc_out}") }
     (0u8, "${std.json.encode(CliCompoundCamJson { ok: true, uncut_input_faces: uncut_input, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, clearnc_source: cnc_out })}\n")
 }
