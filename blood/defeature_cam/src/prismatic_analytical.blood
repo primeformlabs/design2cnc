@@ -2718,7 +2718,29 @@ pub fn synthesize_analytical_prismatic(
                             let rot_rad_s = n_s.x.atan2(-n_s.y)
                             let u_s = d2cnc_brep_core.geom.Vec3.new(rot_rad_s.cos(), rot_rad_s.sin(), 0.0)
                             let v_s = pa_v_norm(pa_v_cross(n_s, u_s))
-                            if pa_extract_loop_2d(snap, stock_to_op1, fr_s.outer_loop.to_u64(), u_s, v_s, n_s) is .Some(s_lp) {
+                            let s_lp_opt: Option<Loop2D> = pa_extract_loop_2d(snap, stock_to_op1, fr_s.outer_loop.to_u64(), u_s, v_s, n_s)
+                            if s_lp_opt is .None {
+                                // Fallback for curved-bounded tilted planar chamfers (e.g., cylinder-plane
+                                // ellipse/nurbs intersection edges): tight (u,v) bbox strictly guarded below
+                                // by `pa_tris_block_prism` along exact outward normal `+n_s`!
+                                let bu0 = 1e30; let bu1 = -1e30; let bv0 = 1e30; let bv1 = -1e30
+                                for p_b in c_pts[comp[0]] {
+                                    let pu = p_b.x * u_s.x + p_b.y * u_s.y + p_b.z * u_s.z
+                                    let pv = p_b.x * v_s.x + p_b.y * v_s.y + p_b.z * v_s.z
+                                    if pu < bu0 { bu0 = pu }; if pu > bu1 { bu1 = pu }
+                                    if pv < bv0 { bv0 = pv }; if pv > bv1 { bv1 = pv }
+                                }
+                                if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 {
+                                    let bs: Vec<Seg2D> = [
+                                        Seg2D { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
+                                        Seg2D { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
+                                        Seg2D { x0: bu1, y0: bv1, x1: bu0, y1: bv1, is_arc: false },
+                                        Seg2D { x0: bu0, y0: bv1, x1: bu0, y1: bv0, is_arc: false },
+                                    ]
+                                    s_lp_opt = .Some(pa_loop_finalize(Loop2D { segs: bs }))
+                                }
+                            }
+                            if s_lp_opt is .Some(s_lp) {
                                 if pa_abs(s_lp.signed_area) >= cfg.min_pocket_area_mm2 {
                                     let w_f = c_pts[comp[0]][0].x * n_s.x + c_pts[comp[0]][0].y * n_s.y + c_pts[comp[0]][0].z * n_s.z
                                     let w_ext_s = -1e30
