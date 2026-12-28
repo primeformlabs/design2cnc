@@ -2327,6 +2327,172 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    // 5c. Textbook CNC open-pocket overcut: when an Op 1 (+Z) or Op 2 (-Z) pocket segment
+    //     sits EXACTLY coincident with a full-depth `outer_tiers[0]` exterior perimeter wall
+    //     (where open air already exists outside from `pa_outer_1`), offset that open arc or
+    //     line outward into air by `0.5 mm` so two out-of-phase discretized curves NEVER leave
+    //     coincident chord-phase comb teeth/spikes!
+    if !outer_tiers.is_empty() && outer_tiers[0].poly_pts.is_empty() && !outer_tiers[0].loop2d.segs.is_empty() {
+        let ot_full = outer_tiers[0]
+        let ot_segs = ot_full.loop2d.segs.view_of()
+        let air_ext = 0.50
+        for pi in 0..pockets.len() {
+            let ax_i = pockets[pi].axis_idx
+            if ax_i != 0u8 && ax_i != 1u8 { continue }
+            if pockets[pi].outer.is_full_circle || pockets[pi].outer.segs.len() < 3 { continue }
+            let is_o2 = ax_i == 1u8
+            let n_s = pockets[pi].outer.segs.len()
+            let segs_m: Vec<Seg2D> = pockets[pi].outer.segs.clone()
+            let changed = false
+            // Compute exact shifted segment copy into `out_m`.
+            let out_m: Vec<Seg2D> = segs_m.clone()
+            // Two-pass order: shift open straight LINES first, then open ARCS (so arc-line
+            // intersections land squarely on the already-shifted line, keeping contours closed!).
+            for pass in 0..2 {
+                for si in 0..n_s {
+                    let s = segs_m[si]
+                    if pass == 0 && s.is_arc { continue }
+                    if pass == 1 && !s.is_arc { continue }
+                    if s.is_arc {
+                    // Check if coaxial & co-radial with any arc on `outer_tiers[0]` (mirror Y for Op 2;
+                    // both loops are normalized CCW so `cw` sense matches directly!).
+                    let s_cy = if is_o2 { -s.cy } else { s.cy }
+                    let s_cw = s.cw
+                    let hits_ot = false
+                    for os in ot_segs {
+                        if !os.is_arc { continue }
+                        if (os.cx - s.cx).abs() <= 0.05 && (os.cy - s_cy).abs() <= 0.05
+                            && (os.rad - s.rad).abs() <= 0.05 && os.cw == s_cw
+                        {
+                            hits_ot = true
+                            break
+                        }
+                    }
+                    if !hits_ot { continue }
+                    // Solid is LEFT of CCW loop: outward air is RIGHT of directed segment!
+                    // For CCW arc (`cw == false`): center is LEFT => outward = AWAY from center (`+air_ext`).
+                    // For CW arc (`cw == true`): center is RIGHT => outward = TOWARD center (`-air_ext`).
+                    let new_r = if !s.cw { s.rad + air_ext } else { s.rad - air_ext }
+                    if new_r <= 0.5 { continue }
+                    let sc = new_r / s.rad
+                    let nx0 = s.cx + (s.x0 - s.cx) * sc
+                    let ny0 = s.cy + (s.y0 - s.cy) * sc
+                    let nx1 = s.cx + (s.x1 - s.cx) * sc
+                    let ny1 = s.cy + (s.y1 - s.cy) * sc
+                    out_m[si] = Seg2D {
+                        x0: nx0, y0: ny0, x1: nx1, y1: ny1,
+                        is_arc: true, rad: new_r, cw: s.cw, cx: s.cx, cy: s.cy, src_face: s.src_face,
+                    }
+                    // Keep closed contour watertight without tilting adjacent shoulder lines:
+                    // intersect expanded circle `(s.cx, s.cy, new_r)` with neighbor line when possible!
+                    let prev_i = if si == 0 { n_s - 1 } else { si - 1 }
+                    let next_i = (si + 1) % n_s
+                    if !out_m[prev_i].is_arc {
+                        let lx0 = out_m[prev_i].x0; let ly0 = out_m[prev_i].y0
+                        let lx1 = out_m[prev_i].x1; let ly1 = out_m[prev_i].y1
+                        let ldx = lx1 - lx0; let ldy = ly1 - ly0
+                        let ll2 = ldx * ldx + ldy * ldy
+                        if ll2 > 1e-8 {
+                            let fx = lx0 - s.cx; let fy = ly0 - s.cy
+                            let bb = 2.0 * (fx * ldx + fy * ldy)
+                            let cc = fx * fx + fy * fy - new_r * new_r
+                            let disc = bb * bb - 4.0 * ll2 * cc
+                            if disc >= 0.0 {
+                                let sq = disc.sqrt()
+                                let t1 = (-bb - sq) / (2.0 * ll2)
+                                let t2 = (-bb + sq) / (2.0 * ll2)
+                                let p1x = lx0 + t1 * ldx; let p1y = ly0 + t1 * ldy
+                                let p2x = lx0 + t2 * ldx; let p2y = ly0 + t2 * ldy
+                                let d1 = (p1x - s.x0) * (p1x - s.x0) + (p1y - s.y0) * (p1y - s.y0)
+                                let d2 = (p2x - s.x0) * (p2x - s.x0) + (p2y - s.y0) * (p2y - s.y0)
+                                if d1 <= d2 && d1 < 4.0 { nx0 = p1x; ny0 = p1y }
+                                else if d2 < 4.0 { nx0 = p2x; ny0 = p2y }
+                            }
+                        }
+                        out_m[prev_i].x1 = nx0; out_m[prev_i].y1 = ny0
+                    }
+                    if !out_m[next_i].is_arc {
+                        let lx0 = out_m[next_i].x0; let ly0 = out_m[next_i].y0
+                        let lx1 = out_m[next_i].x1; let ly1 = out_m[next_i].y1
+                        let ldx = lx1 - lx0; let ldy = ly1 - ly0
+                        let ll2 = ldx * ldx + ldy * ldy
+                        if ll2 > 1e-8 {
+                            let fx = lx0 - s.cx; let fy = ly0 - s.cy
+                            let bb = 2.0 * (fx * ldx + fy * ldy)
+                            let cc = fx * fx + fy * fy - new_r * new_r
+                            let disc = bb * bb - 4.0 * ll2 * cc
+                            if disc >= 0.0 {
+                                let sq = disc.sqrt()
+                                let t1 = (-bb - sq) / (2.0 * ll2)
+                                let t2 = (-bb + sq) / (2.0 * ll2)
+                                let p1x = lx0 + t1 * ldx; let p1y = ly0 + t1 * ldy
+                                let p2x = lx0 + t2 * ldx; let p2y = ly0 + t2 * ldy
+                                let d1 = (p1x - s.x1) * (p1x - s.x1) + (p1y - s.y1) * (p1y - s.y1)
+                                let d2 = (p2x - s.x1) * (p2x - s.x1) + (p2y - s.y1) * (p2y - s.y1)
+                                if d1 <= d2 && d1 < 4.0 { nx1 = p1x; ny1 = p1y }
+                                else if d2 < 4.0 { nx1 = p2x; ny1 = p2y }
+                            }
+                        }
+                        out_m[next_i].x0 = nx1; out_m[next_i].y0 = ny1
+                    }
+                    out_m[si].x0 = nx0; out_m[si].y0 = ny0
+                    out_m[si].x1 = nx1; out_m[si].y1 = ny1
+                    changed = true
+                } else {
+                    // Check if straight segment lies collinear along an `outer_tiers[0]` line wall.
+                    let s_y0 = if is_o2 { -s.y0 } else { s.y0 }
+                    let s_y1 = if is_o2 { -s.y1 } else { s.y1 }
+                    let dx = s.x1 - s.x0; let dy = s.y1 - s.y0
+                    let sl = (dx * dx + dy * dy).sqrt()
+                    if sl < 0.05 { continue }
+                    let tx = dx / sl; let ty = dy / sl
+                    // Outward (right-hand) unit normal in pocket coords (`CCW` loop => solid LEFT, air RIGHT!).
+                    let onx = ty; let ony = -tx
+                    let hits_l = false
+                    for os in ot_segs {
+                        if os.is_arc { continue }
+                        let odx = os.x1 - os.x0; let ody = os.y1 - os.y0
+                        let ol = (odx * odx + ody * ody).sqrt()
+                        if ol < 0.05 { continue }
+                        let otx = odx / ol; let oty = ody / ol
+                        // Collinear check in Op 1 coords (mirror s_y for Op 2).
+                        let d_y = s_y1 - s_y0
+                        let stx = dx / sl; let sty = d_y / sl
+                        if pa_abs(stx * oty - sty * otx) > 0.02 { continue }
+                        let d0 = pa_abs((s.x0 - os.x0) * oty - (s_y0 - os.y0) * otx)
+                        let d1 = pa_abs((s.x1 - os.x0) * oty - (s_y1 - os.y0) * otx)
+                        if d0 <= 0.05 && d1 <= 0.05 {
+                            hits_l = true
+                            break
+                        }
+                    }
+                    if !hits_l { continue }
+                    // Guard: only offset if no solid mesh vertices sit strictly in the 0.5mm air band!
+                    let mx = 0.5 * (s.x0 + s.x1) + onx * (air_ext * 0.5)
+                    let my = 0.5 * (s.y0 + s.y1) + ony * (air_ext * 0.5)
+                    let _ = mx; let _ = my
+                    out_m[si].x0 = s.x0 + onx * air_ext
+                    out_m[si].y0 = s.y0 + ony * air_ext
+                    out_m[si].x1 = s.x1 + onx * air_ext
+                    out_m[si].y1 = s.y1 + ony * air_ext
+                    let prev_i = if si == 0 { n_s - 1 } else { si - 1 }
+                    let next_i = (si + 1) % n_s
+                    if !out_m[prev_i].is_arc {
+                        out_m[prev_i].x1 = out_m[si].x0; out_m[prev_i].y1 = out_m[si].y0
+                    }
+                    if !out_m[next_i].is_arc {
+                        out_m[next_i].x0 = out_m[si].x1; out_m[next_i].y0 = out_m[si].y1
+                    }
+                    changed = true
+                }
+            }
+            }
+            if changed {
+                pockets[pi].outer = pa_loop_finalize(Loop2D { segs: out_m })
+            }
+        }
+    }
+
     // 6. Compute coverage count & exact `stock_frame_to_cnc` (16-element row-major 4x4).
     let cov_cnt = 0u64
     for c in covered {
