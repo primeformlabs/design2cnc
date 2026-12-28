@@ -1179,8 +1179,8 @@ pub fn build_surface_patch_for_face(
     if (!tri_idx.tris.is_empty() || !fpts_uvw.is_empty()) && nu >= 2u64 && nv >= 2u64 {
         let lift: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { lift.push(0.0) }
-        // Run 3 relaxation sweeps so capped active-deficit corner lifts converge monotonically.
-        for _pass in 0..3u64 {
+        // Run 5 relaxation sweeps so capped active-deficit corner lifts converge monotonically.
+        for _pass in 0..5u64 {
             let any_lift = false
             for q in fpts_uvw {
                 if apply_sample_lift(
@@ -1289,11 +1289,41 @@ pub fn build_surface_patch_for_face(
             }
             if !any_lift { break }
         }
+        // Exact twisted-quad clearance: the max vertical dip between a bilinear quad and either
+        // diagonal triangulation is strictly `0.25 * |(w00 + w11) - (w10 + w01)|`. Adding that
+        // exact margin (max-pooled per corner, capped at `0.035mm`) ONLY on twisted cells
+        // (`|twist| > 0.020mm`) keeps flat/planar-bevel cells untouched while eliminating
+        // concave-saddle micro-gouges.
+        let spad_arr: Vec<f64> = Vec.with_capacity(nu * nv)
+        for _ in 0..(nu * nv) { spad_arr.push(0.0) }
+        for ci in 0..(nu - 1u64) {
+            for cj in 0..(nv - 1u64) {
+                let i00 = ci * nv + cj
+                let i10 = (ci + 1u64) * nv + cj
+                let i01 = ci * nv + cj + 1u64
+                let i11 = (ci + 1u64) * nv + cj + 1u64
+                let tw00 = rows[ci][cj][2] + lift[i00]
+                let tw10 = rows[ci + 1u64][cj][2] + lift[i10]
+                let tw01 = rows[ci][cj + 1u64][2] + lift[i01]
+                let tw11 = rows[ci + 1u64][cj + 1u64][2] + lift[i11]
+                let twist = ((tw00 + tw11) - (tw10 + tw01)).abs()
+                if twist > 0.020 {
+                    let e_use = min_f(0.025, min_f(0.035, 0.25 * twist) - cfg.safe_pad_mm)
+                    if e_use > 1e-4 {
+                        if spad_arr[i00] < e_use { spad_arr[i00] = e_use }
+                        if spad_arr[i10] < e_use { spad_arr[i10] = e_use }
+                        if spad_arr[i01] < e_use { spad_arr[i01] = e_use }
+                        if spad_arr[i11] < e_use { spad_arr[i11] = e_use }
+                    }
+                }
+            }
+        }
         w_patch_min = std.f64.INFINITY
         w_patch_max = std.f64.NEG_INFINITY
         for i in 0..nu {
             for j in 0..nv {
-                let dl = lift[i * nv + j]
+                let idx_n = i * nv + j
+                let dl = lift[idx_n] + spad_arr[idx_n]
                 if dl > 0.0 {
                     let p_old = rows[i][j]
                     rows[i][j] = [p_old[0], p_old[1], p_old[2] + dl]
