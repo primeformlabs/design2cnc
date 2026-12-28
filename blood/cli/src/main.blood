@@ -1158,6 +1158,117 @@ priv fn find_first_partoff_step_in_setup1(s: str, st: u64, end: u64) -> Option<u
     .None
 }
 
+priv fn field_val_after_colon(ln: str) -> str {
+    let i: u64 = 0u64
+    let n = ln.len()
+    while i < n && ln.byte(i) != ':' { i += 1u64 }
+    if i >= n { return "" }
+    i += 1u64
+    while i < n && (ln.byte(i) == ' ' || ln.byte(i) == '\t') { i += 1u64 }
+    let e = n
+    while e > i && (ln.byte(e - 1u64) == ' ' || ln.byte(e - 1u64) == '\t' || ln.byte(e - 1u64) == '\r') {
+        e -= 1u64
+    }
+    ln[i..e]
+}
+
+priv fn upgrade_mill_turn_to_sub_spindle(cnc: str) -> str {
+    let stick_out: f64 = 40.0
+    let in_stock = false
+    let po_tool = "cutoff"
+    let po_at_z = "-10mm"
+    let po_speed = "160 m/min"
+    let po_feed = "0.08 mm/rev"
+    let po_coolant = "flood"
+    let in_po = false
+    let found_po = false
+    for raw_ln in cnc.split("\n") {
+        let tr = raw_ln.trim()
+        if tr.starts_with("stock {") { in_stock = true; continue }
+        if in_stock {
+            if tr == "}" { in_stock = false; continue }
+            if tr.starts_with("stick_out:") {
+                let vs = field_val_after_colon(tr)
+                match read_signed_num_at(vs, 0u64) {
+                    .Some((v, _)) => { if v > 0.0 { stick_out = v } },
+                    .None => {},
+                }
+            }
+            continue
+        }
+        if tr.starts_with("part_off {") && !found_po { in_po = true; found_po = true; continue }
+        if in_po {
+            if tr == "}" { in_po = false; continue }
+            if tr.starts_with("tool:") { po_tool = field_val_after_colon(tr).clone() }
+            else if tr.starts_with("at_z:") { po_at_z = field_val_after_colon(tr).clone() }
+            else if tr.starts_with("speed:") { po_speed = field_val_after_colon(tr).clone() }
+            else if tr.starts_with("feed:") { po_feed = field_val_after_colon(tr).clone() }
+            else if tr.starts_with("coolant:") { po_coolant = field_val_after_colon(tr).clone() }
+        }
+    }
+    if !found_po { return cnc.clone() }
+    let sub_jaw_z = std.f64.max(stick_out + 15.0, 50.0)
+    let out: Vec<str> = []
+    let in_wh = false
+    let has_sub_wh = false
+    let skip_po = false
+    for raw_ln in cnc.split("\n") {
+        let tr = raw_ln.trim()
+        if skip_po {
+            if tr == "}" {
+                skip_po = false
+                out.push("    part_transfer {")
+                out.push("      sub_grip_len:  15mm")
+                out.push("      sync_rpm:      600 rpm")
+                out.push("      part_off_tool: ${po_tool}")
+                out.push("      at_z:          ${po_at_z}")
+                out.push("      speed:         ${po_speed}")
+                out.push("      feed:          ${po_feed}")
+                out.push("      coolant:       ${po_coolant}")
+                out.push("    }")
+            }
+            continue
+        }
+        if tr.starts_with("has_sub_spindle:") && tr.contains("false") {
+            out.push("  has_sub_spindle:      true")
+            continue
+        }
+        if tr.starts_with("workholding {") {
+            in_wh = true
+            has_sub_wh = false
+            out.push(raw_ln.clone())
+            continue
+        }
+        if in_wh {
+            if tr.starts_with("sub_spindle:") { has_sub_wh = true }
+            if tr == "}" {
+                if !has_sub_wh {
+                    out.push("    sub_spindle:    true")
+                    out.push("    sub_jaw_face_z: ${fmt_cb_fixed(sub_jaw_z, 2u32)}mm")
+                }
+                in_wh = false
+            }
+            out.push(raw_ln.clone())
+            continue
+        }
+        if tr.contains("step \"Part-Off Finished Part\" {") {
+            out.push("  step \"Automated Sub-Spindle Handoff & Part-Off\" {")
+            continue
+        }
+        if tr.starts_with("part_off {") {
+            skip_po = true
+            continue
+        }
+        out.push(raw_ln.clone())
+    }
+    let res = ""
+    for li in 0..out.len() {
+        if li > 0u64 { res.push("\n") }
+        res.push(out[li])
+    }
+    res
+}
+
 priv fn splice_raw_before_first_setup_close(s: str, insert: str) -> str {
     if insert.is_empty() { return s.clone() }
     match find_first_setup_close(s) {
@@ -2358,10 +2469,11 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         let is_round_bar = cnc_out.contains("round_bar")
         let is_five_axis_vise = cnc_out.contains("five_axis_vise")
         let has_mt_sub = is_round_bar && cnc_out.contains("part_transfer {")
+        let can_mt_sub = has_mt_sub || (is_round_bar && !has_op2 && !opts.no_op2 && cnc_out.contains("part_off {") && cnc_out.contains("has_sub_spindle:"))
         let can_create_op2 = !has_op2 && !opts.no_op2 && is_five_axis_vise
         let (cb_tools, cb_contours, cb_op1, cb_op2, cb_cnt, new_op1_vz, new_op2_vz) = synthesize_missed_cyl_bores_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_five_axis_vise, has_mt_sub,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_five_axis_vise, can_mt_sub,
         )
         if cb_cnt > 0u64 {
             if is_five_axis_vise && new_op1_vz < op1_vz - 1e-4 {
@@ -2384,12 +2496,16 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                     cnc_out = splice_before_last_brace(cnc_out, cb_op2)
                 } else if has_mt_sub {
                     cnc_out = splice_raw_before_first_setup_close(cnc_out, cb_op2)
+                } else if can_mt_sub {
+                    cnc_out = upgrade_mill_turn_to_sub_spindle(cnc_out)
+                    has_mt_sub = true
+                    cnc_out = splice_raw_before_first_setup_close(cnc_out, cb_op2)
                 }
             }
         }
         let (ch_tools, ch_contours, ch_op1, ch_op2, ch_cnt, ch_op1_vz, ch_op2_vz) = synthesize_missed_cone_chamfers_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2, is_five_axis_vise, has_mt_sub,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2, is_five_axis_vise, can_mt_sub,
         )
         if ch_cnt > 0u64 {
             if is_five_axis_vise && ch_op1_vz < op1_vz - 1e-4 {
@@ -2413,6 +2529,10 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                 if has_op2 {
                     cnc_out = splice_before_last_brace(cnc_out, ch_op2)
                 } else if has_mt_sub {
+                    cnc_out = splice_raw_before_first_setup_close(cnc_out, ch_op2)
+                } else if can_mt_sub {
+                    cnc_out = upgrade_mill_turn_to_sub_spindle(cnc_out)
+                    has_mt_sub = true
                     cnc_out = splice_raw_before_first_setup_close(cnc_out, ch_op2)
                 } else if can_create_op2 {
                     let clr_rad = (0.5 * std.f64.hypot(sdx, sdy) + sdz + 25.0).ceil()
