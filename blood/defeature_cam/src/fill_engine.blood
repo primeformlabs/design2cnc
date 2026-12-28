@@ -1076,6 +1076,45 @@ priv fn compute_outer_meridian_profile(
                     }
                 }
             }
+            .Torus { frame: t_frame, major_r, minor_r } => {
+                if !d2cnc_defeature_cam.surface_graph.surface_is_coaxial(s, frame.origin, frame.z_dir, cyl_ang_tol, cyl_lin_tol) {
+                    continue
+                }
+                let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if fpts.is_empty() || minor_r <= 1e-6 { continue }
+                let (_, _, cz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, t_frame.origin)
+                let fz_lo = std.f64.INFINITY
+                let fz_hi = std.f64.NEG_INFINITY
+                let n_out: u64 = 0
+                let n_in: u64 = 0
+                for p in fpts {
+                    let (r, _, z) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+                    if z < fz_lo { fz_lo = z }
+                    if z > fz_hi { fz_hi = z }
+                    if r >= major_r + 1e-3 { n_out += 1 }
+                    else if r <= major_r - 1e-3 { n_in += 1 }
+                }
+                if fz_hi <= fz_lo + 1e-4 || n_out <= n_in { continue }
+                let f0 = std.f64.clamp((fz_lo - z_min) / dz, 0.0, 0.999999)
+                let f1 = std.f64.clamp((fz_hi - z_min) / dz, 0.0, 0.999999)
+                let b0 = (f0 * n_bins.to_f64()).floor().to_u64()
+                let b1 = (f1 * n_bins.to_f64()).floor().to_u64()
+                if b1 >= n_bins { b1 = n_bins - 1u64 }
+                let dz_bin_t = dz / n_bins.to_f64()
+                for bi in b0..=b1 {
+                    let z_mid_b = z_min + (bi.to_f64() + 0.5) * dz_bin_t
+                    let z_eval = std.f64.clamp(z_mid_b, fz_lo, fz_hi)
+                    let dt = z_eval - cz
+                    let sq = minor_r * minor_r - dt * dt
+                    if sq >= 0.0 {
+                        let r_tor = major_r + sq.sqrt()
+                        has_coax_od[bi] = true
+                        if r_tor > prof[bi] {
+                            prof[bi] = r_tor
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

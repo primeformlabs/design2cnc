@@ -2038,6 +2038,92 @@ priv fn match_chamfers_to_profile(mut pts: Vec<ProfilePt>, chamfers: [ChamferClu
     }
 }
 
+/// Iterative Ramer-Douglas-Peucker simplification in `(z, r)` space so true conical tapers
+/// and smooth curves emit crisp segments while narrow steps and vertical shoulders stay intact.
+priv fn rdp_simplify_zr(pts_z: [f64], pts_r: [f64], rdp_tol: f64) -> Vec<ProfilePt> {
+    let m = pts_z.len()
+    let keep: Vec<bool> = Vec.with_capacity(m)
+    for _ in 0..m { keep.push(false) }
+    keep[0] = true
+    keep[m - 1] = true
+    let stk_lo: Vec<u64> = [0u64]
+    let stk_hi: Vec<u64> = [m - 1]
+    while !stk_lo.is_empty() {
+        let lo = stk_lo.pop() ?? 0u64
+        let hi = stk_hi.pop() ?? 0u64
+        if hi <= lo + 1 { continue }
+        let z0 = pts_z[lo]
+        let r0 = pts_r[lo]
+        let dz = pts_z[hi] - z0
+        let dr = pts_r[hi] - r0
+        let seg_len = std.f64.hypot(dz, dr)
+        let best_d: f64 = -1.0
+        let best_i: u64 = lo
+        for k in (lo + 1)..hi {
+            let dist = if seg_len > 1e-9 {
+                ((pts_r[k] - r0) * dz - (pts_z[k] - z0) * dr).abs() / seg_len
+            } else {
+                std.f64.hypot(pts_z[k] - z0, pts_r[k] - r0)
+            }
+            if dist > best_d {
+                best_d = dist
+                best_i = k
+            }
+        }
+        if best_d > rdp_tol {
+            keep[best_i] = true
+            stk_lo.push(lo)
+            stk_hi.push(best_i)
+            stk_lo.push(best_i)
+            stk_hi.push(hi)
+        }
+    }
+    let raw: Vec<ProfilePt> = []
+    for k in 0..m {
+        if keep[k] {
+            raw.push(ProfilePt {
+                dia_mm: 2.0 * pts_r[k],
+                z_mm: pts_z[k],
+                chamfer_mm: 0.0,
+                fillet_mm: 0.0,
+            })
+        }
+    }
+    raw
+}
+
+/// Returns true when segment `(prev_d, prev_z) -> (safe_d, safe_z)` is an isolated 90-degree
+/// shoulder step rather than a single-bin slice inside a continuous steep cone/taper.
+priv fn is_isolated_shoulder(
+    raw: [ProfilePt],
+    k: u64,
+    prev_d: f64,
+    prev_z: f64,
+    safe_d: f64,
+    safe_z: f64,
+) -> bool {
+    let cur_dz = (safe_z - prev_z).abs()
+    if cur_dz <= 1e-6 { return false }
+    let cur_slope = (safe_d - prev_d).abs() / cur_dz
+    let prev_steep = false
+    if k >= 2 {
+        let pz = (raw[k - 1].z_mm - raw[k - 2].z_mm).abs()
+        let pd = (raw[k - 1].dia_mm - raw[k - 2].dia_mm).abs()
+        if pz > 1e-6 && (pd / pz) > 0.35 * cur_slope {
+            prev_steep = true
+        }
+    }
+    let next_steep = false
+    if k + 1 < raw.len() {
+        let nz = (raw[k + 1].z_mm - raw[k].z_mm).abs()
+        let nd = (raw[k + 1].dia_mm - raw[k].dia_mm).abs()
+        if nz > 1e-6 && (nd / nz) > 0.35 * cur_slope {
+            next_steep = true
+        }
+    }
+    !prev_steep && !next_steep
+}
+
 /// Builds a strictly valid, monotonically non-increasing-Z and monotonically non-decreasing-OD
 /// ClearNC `profile part_od (side: od)` preserving REAL tapers/cones and chamfer attributes!
 priv fn build_monotonic_od_profile_pts(
@@ -2084,59 +2170,10 @@ priv fn build_monotonic_od_profile_pts(
         pts_r.push(lr)
     }
 
-    // Iterative Ramer-Douglas-Peucker simplification (tol = 0.08mm in (z, r) space) so true
-    // conical tapers emit crisp direct diagonal lines while narrow machined steps (e.g. 0.5mm wide)
-    // and real vertical shoulders are never collapsed into diagonal ramps!
-    let m = pts_z.len()
-    let keep: Vec<bool> = Vec.with_capacity(m)
-    for _ in 0..m { keep.push(false) }
-    keep[0] = true
-    keep[m - 1] = true
-    let stk_lo: Vec<u64> = [0u64]
-    let stk_hi: Vec<u64> = [m - 1]
-    let rdp_tol = 0.08
-    while !stk_lo.is_empty() {
-        let lo = stk_lo.pop() ?? 0u64
-        let hi = stk_hi.pop() ?? 0u64
-        if hi <= lo + 1 { continue }
-        let z0 = pts_z[lo]
-        let r0 = pts_r[lo]
-        let dz = pts_z[hi] - z0
-        let dr = pts_r[hi] - r0
-        let seg_len = std.f64.hypot(dz, dr)
-        let best_d: f64 = -1.0
-        let best_i: u64 = lo
-        for k in (lo + 1)..hi {
-            let dist = if seg_len > 1e-9 {
-                ((pts_r[k] - r0) * dz - (pts_z[k] - z0) * dr).abs() / seg_len
-            } else {
-                std.f64.hypot(pts_z[k] - z0, pts_r[k] - r0)
-            }
-            if dist > best_d {
-                best_d = dist
-                best_i = k
-            }
-        }
-        if best_d > rdp_tol {
-            keep[best_i] = true
-            stk_lo.push(lo)
-            stk_hi.push(best_i)
-            stk_lo.push(best_i)
-            stk_hi.push(hi)
-        }
-    }
-
-    let raw: Vec<ProfilePt> = []
-    for k in 0..m {
-        if keep[k] {
-            raw.push(ProfilePt {
-                dia_mm: 2.0 * pts_r[k],
-                z_mm: pts_z[k],
-                chamfer_mm: 0.0,
-                fillet_mm: 0.0,
-            })
-        }
-    }
+    // Iterative Ramer-Douglas-Peucker simplification (tol = 0.02mm in (z, r) space) so true
+    // conical tapers emit crisp direct diagonal lines and tight convex nose fillets (e.g. R1mm)
+    // never suffer chord gouging above strict tolerance!
+    let raw = rdp_simplify_zr(pts_z.view_of(), pts_r.view_of(), 0.02)
 
     // Snap near-vertical shoulders (|dz| <= 1.2*dz_bin) to exact 90-degree steps and
     // guarantee strictly non-increasing Z, non-decreasing D!
@@ -2146,7 +2183,7 @@ priv fn build_monotonic_od_profile_pts(
         let prev = simp[simp.len() - 1]
         let safe_d = if cur.dia_mm < prev.dia_mm { prev.dia_mm } else { cur.dia_mm }
         let safe_z = if cur.z_mm > prev.z_mm { prev.z_mm } else { cur.z_mm }
-        if (safe_d - prev.dia_mm).abs() > 0.25 || (safe_z - prev.z_mm).abs() > 0.4 {
+        if (safe_d - prev.dia_mm).abs() > 0.08 || (safe_z - prev.z_mm).abs() > 0.4 {
             let pre_step_z = if (raw[k - 1].dia_mm - prev.dia_mm).abs() <= 0.25 {
                 raw[k - 1].z_mm
             } else {
@@ -2165,6 +2202,13 @@ priv fn build_monotonic_od_profile_pts(
                     simp.push(ProfilePt { dia_mm: safe_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
                 }
             } else {
+                if safe_d > prev.dia_mm + 0.08
+                    && (raw[k - 1].dia_mm - prev.dia_mm).abs() <= 0.05
+                    && (prev.z_mm - raw[k - 1].z_mm).abs() > 0.02
+                    && (raw[k - 1].z_mm - safe_z).abs() > 0.02
+                {
+                    simp.push(ProfilePt { dia_mm: prev.dia_mm, z_mm: raw[k - 1].z_mm, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                }
                 simp.push(ProfilePt { dia_mm: safe_d, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
             }
         }
@@ -2289,21 +2333,22 @@ priv fn build_rear_od_profile_pts(
     if z_span < 1.5 || d_span < 1.5 {
         return []
     }
-    // Simplify near-flat runs while preserving crisp 90-degree shoulders & monotonic non-decreasing (Z, D).
-    let simp: Vec<ProfilePt> = [ProfilePt {
-        dia_mm: 2.0 * pts_r[0],
-        z_mm: pts_z[0],
-        chamfer_mm: 0.0,
-        fillet_mm: 0.0,
-    }]
-    for k in 1..pts_z.len() {
-        let cur_d = 2.0 * pts_r[k]
-        let cur_z = pts_z[k]
+    // Simplify with RDP (tol = 0.025mm in (z, r) space) so conical shrouds & tapers emit smooth
+    // continuous diagonal segments instead of jagged per-bin staircases, while preserving isolated
+    // 90-degree shoulders & monotonic non-decreasing (Z, D).
+    let raw = rdp_simplify_zr(pts_z.view_of(), pts_r.view_of(), 0.025)
+    let simp: Vec<ProfilePt> = [raw[0]]
+    for k in 1..raw.len() {
+        let cur = raw[k]
         let prev = simp[simp.len() - 1]
-        let safe_d = if cur_d < prev.dia_mm { prev.dia_mm } else { cur_d }
-        let safe_z = if cur_z < prev.z_mm { prev.z_mm } else { cur_z }
-        if (safe_d - prev.dia_mm).abs() > 0.25 || k + 1 == pts_z.len() {
-            if safe_d > prev.dia_mm + 1.5 && (safe_z - prev.z_mm).abs() <= 1.5 * dz_bin && (safe_z - prev.z_mm).abs() > 0.05 {
+        let safe_d = if cur.dia_mm < prev.dia_mm { prev.dia_mm } else { cur.dia_mm }
+        let safe_z = if cur.z_mm < prev.z_mm { prev.z_mm } else { cur.z_mm }
+        if (safe_d - prev.dia_mm).abs() > 0.25 || k + 1 == raw.len() {
+            if safe_d > prev.dia_mm + 1.5
+                && (safe_z - prev.z_mm).abs() <= 1.5 * dz_bin
+                && (safe_z - prev.z_mm).abs() > 0.05
+                && is_isolated_shoulder(raw.view_of(), k, prev.dia_mm, prev.z_mm, safe_d, safe_z)
+            {
                 simp.push(ProfilePt { dia_mm: prev.dia_mm, z_mm: safe_z, chamfer_mm: 0.0, fillet_mm: 0.0 })
             }
             if (safe_d - prev.dia_mm).abs() > 0.05 || (safe_z - prev.z_mm).abs() > 0.05 {
