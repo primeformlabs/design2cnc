@@ -1106,12 +1106,17 @@ priv fn build_surface_patch_inner(
     let step_mm = adaptive_patch_grid_step(eff_r, cfg.chord_tol_mm)
     let min_g = cfg.min_grid_dim.to_f64()
     // Allow finer resolution along the long axis of narrow bevels/strips (`min_span <= 2.5mm`)
-    // and larger merged heightfield sheets (`max_span >= 20.0mm`) without bloating tiny square patches.
-    let max_g = if min_f(span_u, span_v) <= 2.5 {
+    // and elongated chamfer/fillet ribbons (`min_span <= 8.0mm, max_span >= 15.0mm, aspect >= 2.5`)
+    // without bloating square patches.
+    let min_sp = min_f(span_u, span_v)
+    let max_sp = max_f(span_u, span_v)
+    let max_g = if min_sp <= 8.0 && max_sp >= 15.0 && max_sp >= 2.5 * min_sp {
+        max_f(cfg.max_grid_dim.to_f64(), 64.0)
+    } else if min_sp <= 2.5 {
         max_f(cfg.max_grid_dim.to_f64(), 44.0)
-    } else if max_f(span_u, span_v) >= 25.0 {
+    } else if max_sp >= 25.0 {
         max_f(cfg.max_grid_dim.to_f64(), 40.0)
-    } else if max_f(span_u, span_v) >= 20.0 {
+    } else if max_sp >= 20.0 {
         max_f(cfg.max_grid_dim.to_f64(), 36.0)
     } else {
         cfg.max_grid_dim.to_f64()
@@ -2785,7 +2790,9 @@ pub fn plan_residual_surface_finish(
             let rescued = false
             // First try exact flipped `Op 2` (`flip_front_to_back`) for side/lower faces that were
             // blocked by `op1_vise_top_z_mm` in `Op 1` (e.g. lower vertical fillets `#1650 #5`).
-            if op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0 && of_mn.z.abs() < 0.85 {
+            // Restrict to `of_mn.z <= 0.05` so flipped `wf.z >= -0.05` (`tilt_a <= 93deg`), never
+            // flipping upward-facing `Op 1` faces upside down into `Op 2` trunnion travel (`#1699`).
+            if op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0 && of_mn.z.abs() < 0.85 && of_mn.z <= 0.05 {
                 if !tris_op2_ready {
                     for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
                     tris_op2_ready = true
@@ -3923,4 +3930,36 @@ test "residual_surface rescues lower side face blocked by Op1 vise via flipped O
     assert plan.total_covered_faces == 1u32
     assert plan.patches.len() == 1u64
     assert plan.patches[0u64].is_op2
+}
+
+test "residual_surface F2 rescue never flips upward-facing Op1 faces past 93deg tilt" {
+    let upward_lower = UncutFacePacket {
+        face_id: 31u32,
+        is_curved_or_tilted: true,
+        is_concave: true,
+        min_concave_r_mm: 1.0,
+        pts_cnc: [
+            [-12.0, -18.0, -9.6],
+            [-9.0, -18.0, -9.6],
+            [-9.0, -16.2, -7.8],
+            [-12.0, -16.2, -7.8],
+        ],
+        norms_cnc: [
+            [0.0, 0.80, 0.60],
+            [0.0, 0.80, 0.60],
+            [0.0, 0.80, 0.60],
+            [0.0, 0.80, 0.60],
+        ],
+    }
+    let tris: Vec<TriCnc> = [
+        TriCnc { ax: -12.0, ay: -18.0, az: -9.6, bx: -9.0, by: -18.0, bz: -9.6, cx: -9.0, cy: -16.2, cz: -7.8, face_id: 31u32 },
+        TriCnc { ax: -12.0, ay: -18.0, az: -9.6, bx: -9.0, by: -16.2, bz: -7.8, cx: -12.0, cy: -16.2, cz: -7.8, face_id: 31u32 },
+    ]
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -9.0, op2_vise_top_z_mm: -10.0, vise_clearance_mm: 0.5, enable_swarf: false, enable_lofted_5x: false }
+    let plan = plan_residual_surface_finish([upward_lower], tris.view_of(), -12.0, cfg)
+    for p in plan.patches {
+        if p.is_op2 {
+            assert p.tilt_a_deg <= 93.0
+        }
+    }
 }
