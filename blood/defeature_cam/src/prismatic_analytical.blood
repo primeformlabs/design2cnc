@@ -1776,9 +1776,14 @@ pub fn synthesize_analytical_prismatic(
             }
             if cum_hull.is_empty() {
                 cum_hull = cur_list
-            } else if !pa_polys_cover_all_pts(cur_list.view_of(), cum_hull.view_of(), 0.10) {
+            } else {
+                // Always union with `cum_hull` (vertex-only point-in-polygon can falsely claim a
+                // concave/U-shaped lower tier covers a solid upper plate when all outer corners
+                // coincide, causing a `+Z` roof crash underneath the upper overhang!).
                 let merged_h = pa_union_outer_polys(cum_hull.clone(), cur_list.clone())
+                let req_area = pa_poly_area_sum(cum_hull.view_of()).max(pa_poly_area_sum(cur_list.view_of()))
                 if !merged_h.is_empty()
+                    && pa_poly_area_sum(merged_h.view_of()) + 0.15 >= req_area
                     && pa_polys_cover_all_pts(merged_h.view_of(), cum_hull.view_of(), 0.10)
                     && pa_polys_cover_all_pts(merged_h.view_of(), cur_list.view_of(), 0.10)
                 {
@@ -1794,8 +1799,6 @@ pub fn synthesize_analytical_prismatic(
                     outer_tiers[ti_h].poly_pts = cum_hull[0].clone()
                     outer_tiers[ti_h].extra_islands = fh_extras
                 }
-            } else {
-                cum_hull = cur_list
             }
         }
     }
@@ -2866,6 +2869,8 @@ pub fn synthesize_analytical_prismatic(
                             let u_s = d2cnc_brep_core.geom.Vec3.new(rot_rad_s.cos(), rot_rad_s.sin(), 0.0)
                             let v_s = pa_v_norm(pa_v_cross(n_s, u_s))
                             let s_lp_opt: Option<Loop2D> = pa_extract_loop_2d(snap, stock_to_op1, fr_s.outer_loop.to_u64(), u_s, v_s, n_s)
+                            let used_bbox_fb = false
+                            let fb_u0 = 0.0; let fb_u1 = 0.0; let fb_v0 = 0.0; let fb_v1 = 0.0
                             if s_lp_opt is .None {
                                 // Fallback for curved-bounded tilted planar chamfers (e.g., cylinder-plane
                                 // ellipse/nurbs intersection edges): tight (u,v) bbox strictly guarded below
@@ -2878,6 +2883,8 @@ pub fn synthesize_analytical_prismatic(
                                     if pv < bv0 { bv0 = pv }; if pv > bv1 { bv1 = pv }
                                 }
                                 if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 {
+                                    used_bbox_fb = true
+                                    fb_u0 = bu0; fb_u1 = bu1; fb_v0 = bv0; fb_v1 = bv1
                                     let bs: Vec<Seg2D> = [
                                         Seg2D { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
                                         Seg2D { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
@@ -2903,6 +2910,33 @@ pub fn synthesize_analytical_prismatic(
                                         }
                                     }
                                     if w_ext_s > w_f + 0.08 && !pa_tris_block_prism(op1_tris.view_of(), s_lp, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
+                                        // Extend curved-bounded bevel bbox by +0.5mm past open-air lips (guarded
+                                        // independently along v and u by `pa_tris_block_prism` so zero adjacent gouge!).
+                                        if used_bbox_fb {
+                                            let pad = 0.5
+                                            let try_v: Vec<Seg2D> = [
+                                                Seg2D { x0: fb_u0, y0: fb_v0 - pad, x1: fb_u1, y1: fb_v0 - pad, is_arc: false },
+                                                Seg2D { x0: fb_u1, y0: fb_v0 - pad, x1: fb_u1, y1: fb_v1 + pad, is_arc: false },
+                                                Seg2D { x0: fb_u1, y0: fb_v1 + pad, x1: fb_u0, y1: fb_v1 + pad, is_arc: false },
+                                                Seg2D { x0: fb_u0, y0: fb_v1 + pad, x1: fb_u0, y1: fb_v0 - pad, is_arc: false },
+                                            ]
+                                            let lp_v = pa_loop_finalize(Loop2D { segs: try_v })
+                                            if !pa_tris_block_prism(op1_tris.view_of(), lp_v, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
+                                                fb_v0 -= pad; fb_v1 += pad
+                                                s_lp = lp_v
+                                            }
+                                            let try_u: Vec<Seg2D> = [
+                                                Seg2D { x0: fb_u0 - pad, y0: fb_v0, x1: fb_u1 + pad, y1: fb_v0, is_arc: false },
+                                                Seg2D { x0: fb_u1 + pad, y0: fb_v0, x1: fb_u1 + pad, y1: fb_v1, is_arc: false },
+                                                Seg2D { x0: fb_u1 + pad, y0: fb_v1, x1: fb_u0 - pad, y1: fb_v1, is_arc: false },
+                                                Seg2D { x0: fb_u0 - pad, y0: fb_v1, x1: fb_u0 - pad, y1: fb_v0, is_arc: false },
+                                            ]
+                                            let lp_u = pa_loop_finalize(Loop2D { segs: try_u })
+                                            if !pa_tris_block_prism(op1_tris.view_of(), lp_u, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
+                                                fb_u0 -= pad; fb_u1 += pad
+                                                s_lp = lp_u
+                                            }
+                                        }
                                         let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
                                         let td_s = pa_pick_std_dia((span_s * 0.80).min(6.0).max(0.5))
                                         let depth_s = (w_ext_s - w_f).max(0.5)
@@ -4082,11 +4116,12 @@ priv fn pa_emit_poly_contour(cname: str, pts: [d2cnc_brep_core.geom.Pt2], brep_c
             if !hit { continue }
             let prev_i = if si == 0u64 { n_s - 1u64 } else { si - 1u64 }
             let next_i = (si + 1u64) % n_s
-            let (nx0, ny0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, 0.025)
-            let (nx1, ny1, ok1) = pa_snap_pt_to_circle(asegs[si].x1, asegs[si].y1, scx, scy, sr, 0.025)
+            let (nx0, ny0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, 0.065)
+            let (nx1, ny1, ok1) = pa_snap_pt_to_circle(asegs[si].x1, asegs[si].y1, scx, scy, sr, 0.065)
             // Only commit the B-Rep cylinder snap when BOTH endpoints project cleanly onto the
-            // exact snapped circle (`|dr| <= 0.025mm`) — prevents chord-endpoint radius mismatch
-            // from shifting the arc center by `d / cos(alpha)`!
+            // exact snapped circle (`|dr| <= 0.065mm`, matching `pa_poly_to_analytical_segs`'s
+            // B-Rep matcher tolerance) — prevents chord-endpoint radius mismatch from shifting
+            // the reconstructed arc center!
             if !ok0 || !ok1 { continue }
             let s0 = asegs[si]
             s0.cx = scx; s0.cy = scy; s0.rad = sr
@@ -4492,7 +4527,7 @@ priv fn pa_emit_pocket_inline(
     exact_z_top: bool,
 ) -> str {
     let sd = ((z_top - z_bot).abs() * 0.5).max(0.5).min(tool_dia * 1.5)
-    let rpm: i64 = if tool_dia <= 3.0 { 16000 } else if tool_dia <= 6.0 { 12000 } else { 6000 }
+    let rpm: i64 = if tool_dia <= 3.0 { 14000 } else if tool_dia <= 6.0 { 12000 } else { 6000 }
     let feed: i64 = if tool_dia <= 3.0 { 800 } else if tool_dia <= 6.0 { 1000 } else { 1200 }
     let s = "${indent}pocket {\n"
     s.push("${indent}  tool:      ${tool_name}\n")
