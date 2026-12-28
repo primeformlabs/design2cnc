@@ -3398,6 +3398,7 @@ priv fn pa_stage_emit_dsl(
     }
     let bot_och_sz = 0.0
     let bot_och_ang = 90.0
+    let bot_och_use_prev = false
     let last_tier_in_op2_pre = has_op2 && outer_tiers.len() >= 2 && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
     if last_tier_in_op2_pre {
         let lt_i = outer_tiers.len() - 1
@@ -3405,6 +3406,18 @@ priv fn pa_stage_emit_dsl(
         let (sz2, ang2) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_z_bot, true, cfg, lpb)
         bot_och_sz = sz2
         bot_och_ang = ang2
+        if bot_och_sz > 0.0 && lt_i >= 1 && !outer_tiers[lt_i - 1].poly_pts.is_empty() {
+            let t_prev = outer_tiers[lt_i - 1]
+            let t_cur = outer_tiers[lt_i]
+            let bp = pa_poly_bbox_area(t_prev.poly_pts.view_of())
+            let bc = pa_poly_bbox_area(t_cur.poly_pts.view_of())
+            if (t_prev.z_bot - t_cur.z_top).abs() <= 0.05
+                && (bp.0 - bc.0).abs() <= 0.15 && (bp.1 - bc.1).abs() <= 0.15
+                && (bp.2 - bc.2).abs() <= 0.15 && (bp.3 - bc.3).abs() <= 0.15
+            {
+                bot_och_use_prev = true
+            }
+        }
     }
 
     // 7. Emit ClearNC v1 DSL!
@@ -3507,6 +3520,10 @@ priv fn pa_stage_emit_dsl(
                     out.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of(), brep_cyls_op1.view_of()))
                 }
             }
+            if bot_och_use_prev && ti + 1 == last_tier_idx {
+                let fp_p = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
+                out.push(pa_emit_poly_contour("${outer_tiers[last_tier_idx].cname}_o2_rim", fp_p.view_of(), brep_cyls_op2.view_of()))
+            }
         } else {
             out.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
         }
@@ -3602,7 +3619,8 @@ priv fn pa_stage_emit_dsl(
         if ti == 0 && top_och_sz > 0.0 {
             // If tier 0 was sliced slightly inside the bevel itself (`zb + eps`), prefer tier 1's
             // exact vertical wall contour directly underneath when their footprints coincide!
-            let eb_cname = tier.cname.clone()
+            let eb_cnames: Vec<str> = [tier.cname.clone()]
+            let use_t1 = false
             if outer_tiers.len() >= 2 {
                 let t1 = outer_tiers[1]
                 let b0 = pa_poly_bbox_area(tier.poly_pts.view_of())
@@ -3610,24 +3628,36 @@ priv fn pa_stage_emit_dsl(
                 if (t1.z_top - tier.z_bot).abs() <= 0.05
                     && (b1.0 - b0.0).abs() <= 0.15 && (b1.1 - b0.1).abs() <= 0.15
                     && (b1.2 - b0.2).abs() <= 0.15 && (b1.3 - b0.3).abs() <= 0.15
+                    && t1.extra_islands.len() == tier.extra_islands.len()
                 {
-                    eb_cname = t1.cname.clone()
+                    eb_cnames = [t1.cname.clone()]
+                    for ei_b in 0..t1.extra_islands.len() {
+                        eb_cnames.push("${t1.cname}_i${ei_b + 1}")
+                    }
+                    use_t1 = true
                 }
             }
-            op_count += 1
-            out.push("  step \"Top perimeter chamfer\" {\n")
-            out.push("    edge_break {\n")
-            out.push("      tool:    chamfer_pa\n")
-            out.push("      contour: ${eb_cname}\n")
-            out.push("      side:    outside\n")
-            out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
-            out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(top_och_sz)}mm\n")
-            out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(top_och_ang)}deg\n")
-            out.push("      speed:   8000 rpm\n")
-            out.push("      feed:    1000 mm/min\n")
-            out.push("      coolant: flood\n")
-            out.push("    }\n")
-            out.push("  }\n\n")
+            if !use_t1 {
+                for ei_b in 0..tier.extra_islands.len() {
+                    eb_cnames.push("${tier.cname}_i${ei_b + 1}")
+                }
+            }
+            for eb_cname in eb_cnames {
+                op_count += 1
+                out.push("  step \"Top perimeter chamfer (${eb_cname})\" {\n")
+                out.push("    edge_break {\n")
+                out.push("      tool:    chamfer_pa\n")
+                out.push("      contour: ${eb_cname}\n")
+                out.push("      side:    outside\n")
+                out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
+                out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(top_och_sz)}mm\n")
+                out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(top_och_ang)}deg\n")
+                out.push("      speed:   8000 rpm\n")
+                out.push("      feed:    1000 mm/min\n")
+                out.push("      coolant: flood\n")
+                out.push("    }\n")
+                out.push("  }\n\n")
+            }
         }
     }
 
@@ -3768,11 +3798,12 @@ priv fn pa_stage_emit_dsl(
             }
             out.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia, mz_s))
             if bot_och_sz > 0.0 {
+                let bot_eb_cn = if bot_och_use_prev { "${tier.cname}_o2_rim" } else { "${tier.cname}_o2" }
                 op_count += 1
                 out.push("  step \"Op2 Bottom perimeter chamfer\" {\n")
                 out.push("    edge_break {\n")
                 out.push("      tool:    chamfer_pa\n")
-                out.push("      contour: ${tier.cname}_o2\n")
+                out.push("      contour: ${bot_eb_cn}\n")
                 out.push("      side:    outside\n")
                 out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
                 out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(bot_och_sz)}mm\n")
