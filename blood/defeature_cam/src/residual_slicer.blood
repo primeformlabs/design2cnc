@@ -686,7 +686,7 @@ priv fn rs_conservative_cell_cover_min(
                     let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
                     // Keep ONLY outer CCW loops (inner CW hole loops are handled separately by `H_free`).
                     if area > 0.05 {
-                        let simp = rs_simplify_concave_outward_ccw(pts.view_of(), std.f64.max(0.08, 0.35 * cell))
+                        let simp = rs_simplify_concave_outward_ccw(pts.view_of(), std.f64.max(0.025, 0.35 * cell))
                         if simp.len() >= 3 {
                             loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
                                 outer: rs_ensure_winding(simp.view_of(), true),
@@ -914,28 +914,76 @@ pub fn extract_critical_w_levels(
     }
     let cand_w: Vec<f64> = []
     let cand_a: Vec<f64> = []
+    let cand_peak: Vec<bool> = []
+    let peak_w: Vec<f64> = []
+    let peak_el: Vec<f64> = []
     for i in 0..raw_w.len() {
         let dense_rim = raw_ec[i] >= 24u64 && raw_el[i] >= 20.0
+        let is_peak = raw_ec[i] >= 250u64 && raw_el[i] >= 200.0
         if raw_a[i] >= cfg.min_shelf_area_mm2 || dense_rim {
             let wc = rs_clamp(raw_w[i], w_min_cut, w_top_stock)
             if wc < w_top_stock - cfg.min_slab_depth_mm {
                 cand_w.push(wc)
                 // Weight vertical-rim multiplicity alongside flat shelf area (`0` impact on sparse planes).
                 cand_a.push(raw_a[i] + if dense_rim { raw_el[i] * 0.5 } else { 0.0 })
+                cand_peak.push(is_peak)
+                if is_peak {
+                    peak_w.push(wc)
+                    peak_el.push(raw_el[i])
+                }
             }
         }
     }
     for i in 0..edge_w.len() {
         if edge_c[i] >= 24u64 && edge_l[i] >= 20.0 {
+            let is_peak = edge_c[i] >= 250u64 && edge_l[i] >= 200.0
             let wc = rs_clamp(edge_w[i], w_min_cut, w_top_stock)
             if wc < w_top_stock - cfg.min_slab_depth_mm {
                 cand_w.push(wc)
                 cand_a.push(edge_l[i] * 0.5)
+                cand_peak.push(is_peak)
+                if is_peak {
+                    peak_w.push(wc)
+                    peak_el.push(edge_l[i])
+                }
             }
         }
     }
     // Always include `w_min_cut` as the deepest boundary slab.
     let kept: Vec<f64> = [w_min_cut]
+    // Dense-rim peak pre-pass (`ec >= 250 && el >= 200mm`, max 4 slots): thin multi-hundred-facet
+    // shoulders (`0.08..0.50mm`, e.g. `gmn50_impeller` `z=-15.905/-16.005mm` `605` facets!) bypass
+    // `spread_gap` and allow `0.08mm` separation so thin stepped rims are never bridged over!
+    let npk = peak_w.len()
+    if npk > 0u64 {
+        let p_order: Vec<u64> = Vec.with_capacity(npk)
+        for i in 0..npk { p_order.push(i) }
+        for i in 1..npk {
+            let key = p_order[i]
+            let j = i
+            while j > 0 && peak_el[p_order[j - 1]] < peak_el[key] {
+                p_order[j] = p_order[j - 1]
+                j -= 1
+            }
+            p_order[j] = key
+        }
+        let added_pk: u64 = 0u64
+        for k in 0..npk {
+            if added_pk >= 4u64 || kept.len() >= cfg.max_slabs_per_axis { break }
+            let wc = peak_w[p_order[k]]
+            let too_close = false
+            for e in kept {
+                if (e - wc).abs() < 0.08 {
+                    too_close = true
+                    break
+                }
+            }
+            if !too_close {
+                kept.push(wc)
+                added_pk += 1u64
+            }
+        }
+    }
     // Sort candidate shelves by descending planar area so capping preserves the biggest functional shelves!
     let nc = cand_w.len()
     let order: Vec<u64> = Vec.with_capacity(nc)
@@ -983,7 +1031,12 @@ pub fn extract_critical_w_levels(
     let out: Vec<f64> = []
     for w in sorted {
         if w >= w_top_stock - cfg.min_slab_depth_mm { continue }
-        if out.is_empty() || (out[out.len() - 1] - w) >= cfg.min_slab_depth_mm {
+        let is_pk = false
+        for pw in peak_w {
+            if (pw - w).abs() < 1e-6 { is_pk = true; break }
+        }
+        let gap_req = if is_pk { 0.08 } else { cfg.min_slab_depth_mm }
+        if out.is_empty() || (out[out.len() - 1] - w) >= gap_req {
             out.push(w)
         }
     }
@@ -1904,8 +1957,15 @@ pub fn compute_upper_envelope_shadow_band(
             }
             oh_span = std.f64.max(oh_x1 - oh_x0, oh_y1 - oh_y0)
         }
-        let oh_cells: i64 = if oh_span <= 80.0 { 320i64 } else { 180i64 }
-        let cover = rs_conservative_cell_cover_min(overhang_outer.view_of(), oh_cells, 0.12)
+        let oh_cells: i64 = if oh_span >= 15.0 && oh_span <= 80.0 {
+            rs_clamp((oh_span / 0.05).ceil(), 320.0, 1024.0).to_i64()
+        } else if oh_span <= 80.0 {
+            320i64
+        } else {
+            180i64
+        }
+        let oh_min_c: f64 = if oh_span >= 15.0 && oh_span <= 80.0 { 0.04 } else { 0.12 }
+        let cover = rs_conservative_cell_cover_min(overhang_outer.view_of(), oh_cells, oh_min_c)
         for i in 0..cover.len() {
             k_all.push(rs_clone_region(cover[i]))
         }
@@ -2222,7 +2282,7 @@ priv fn build_slabs_for_axis(
     let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for w_bot in levels {
         let depth = prev_w - w_bot
-        if depth < cfg.min_slab_depth_mm { continue }
+        if depth < 0.08 { continue }
         let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
             axis_tris,
             w_bot,
@@ -2581,7 +2641,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
         for w_bot in op2_levels {
             let depth = prev_w - w_bot
-            if depth < cfg.min_slab_depth_mm { continue }
+            if depth < 0.08 { continue }
             let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
                 op2_tris.view_of(),
                 w_bot,
@@ -2632,7 +2692,7 @@ pub fn synthesize_residual_slicer_from_tris(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth)
+        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
         op1_steps.push("\n  step \"Residual Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ext_t}\n")
@@ -2666,7 +2726,7 @@ pub fn synthesize_residual_slicer_from_tris(
         emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
         let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
-        let hsd = rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth)
+        let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
         op1_steps.push("\n  step \"Residual Op1 Hole ${hi + 1} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ht}\n")
@@ -2704,7 +2764,7 @@ pub fn synthesize_residual_slicer_from_tris(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth)
+            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
             op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Slab ${si + 1}\" {\n")
             op1_steps.push("    work_plane \"RS_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -2739,7 +2799,7 @@ pub fn synthesize_residual_slicer_from_tris(
             emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
             let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
             let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
-            let hsd = rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth)
+            let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
             op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Hole ${hi + 1} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
             op1_steps.push("    work_plane \"RSH_${ax.name}_${hi + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -2777,7 +2837,7 @@ pub fn synthesize_residual_slicer_from_tris(
         }
         let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
         let d_eff = zt_eff - sl.w_bot
-        let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff)
+        let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff) }
         op2_steps.push("\n  step \"Residual Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op2_steps.push("    pocket {\n")
         op2_steps.push("      tool:      ${ext_t}\n")
@@ -2810,7 +2870,7 @@ pub fn synthesize_residual_slicer_from_tris(
         emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
         let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
-        let hsd = rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth)
+        let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
         op2_steps.push("\n  step \"Residual Op2 Hole ${hi + 1} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
         op2_steps.push("    pocket {\n")
         op2_steps.push("      tool:      ${ht}\n")
@@ -3207,7 +3267,7 @@ pub fn extract_compound_fragment_from_tris(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth)
+        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
         op1_steps.push("\n  step \"Compound Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ext_t}\n")
@@ -3285,7 +3345,7 @@ pub fn extract_compound_fragment_from_tris(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth)
+            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
             op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Slab ${si + 1}\" {\n")
             op1_steps.push("    work_plane \"${prefix}_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -3374,7 +3434,7 @@ pub fn extract_compound_fragment_from_tris(
             }
             let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
             let d_eff = zt_eff - sl.w_bot
-            let sd = rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff)
+            let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff) }
             op2_steps.push("\n  step \"Compound Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
             op2_steps.push("    pocket {\n")
             op2_steps.push("      tool:      ${ext_t}\n")
