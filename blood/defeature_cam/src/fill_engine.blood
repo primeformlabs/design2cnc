@@ -4805,6 +4805,40 @@ priv fn detect_helical_bolt_circle(
 /// (e.g. external spur gear / axial spline teeth) and extracts the exact smooth 2D `(x_rad, y_tan)`
 /// cross-section contour of ONE gullet centered on `f.theta_center_deg`, extended radially outward
 /// past `r_hi + 3.0mm` so a live axial `B=0`/`B=180` end mill cuts silky-smooth involute flanks.
+/// Verifies a horizontal radial ray from a candidate external gear/sprocket gullet at
+/// `theta_center_deg` exits to free air (`r > r_hi + 0.3mm`) over `z ∈ [z0 + 0.2, z1 - 0.2]`
+/// without hitting any non-Z-cap B-Rep face (rejects enclosed pockets inside a solid outer rim).
+priv fn is_gullet_radially_open_to_od(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    z0: f64,
+    z1: f64,
+    r_hi: f64,
+    theta_center_deg: f64,
+) -> bool {
+    let th_ref = theta_center_deg * (std.f64.PI / 180.0)
+    let dth_lim = 4.0 * (std.f64.PI / 180.0)
+    let z_pad = std.f64.min(0.2, 0.1 * (z1 - z0))
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        if s is .Plane { frame: pf } && pf.z_dir.dot(frame.z_dir).abs() >= 0.99 {
+            continue
+        }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        for p in pts {
+            let (rr, th, zz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+            if zz < z0 + z_pad || zz > z1 - z_pad { continue }
+            if rr <= r_hi + 0.3 { continue }
+            let dth = (d2cnc_defeature_cam.surface_graph.unwrap_angle_near(th, th_ref) - th_ref).abs()
+            if dth <= dth_lim {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn extract_axial_prismatic_gullet_xy(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     f: d2cnc_defeature_cam.surface_graph.FeatureCandidate,
@@ -4899,6 +4933,57 @@ priv fn extract_axial_prismatic_gullet_xy(
         if is_inward_outer_wall {
             return (false, [], f.theta_center_deg)
         }
+    }
+
+    // 1c. Reject internal tooth rings / inward-facing cavities whose radial root faces point
+    //     radially inward (`n_out · r_hat < 0`). A true external gear/sprocket gullet opens
+    //     radially outward into free air, so its root faces point predominantly along `+r`.
+    let root_r_lim = r_lo + 0.35 * (r_hi - r_lo)
+    let root_nr_sum = 0.0
+    let root_nr_cnt: u64 = 0u64
+    for fi in f.faces {
+        let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        match s {
+            .Plane { frame: pf } => {
+                if pf.z_dir.dot(frame.z_dir).abs() < 0.20 {
+                    let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+                    let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                    for p in pts {
+                        let (rr, th, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+                        if rr <= root_r_lim {
+                            let r_hat = frame.x_dir.scale(th.cos()).add(frame.y_dir.scale(th.sin()))
+                            root_nr_sum += n_out.dot(r_hat)
+                            root_nr_cnt += 1u64
+                        }
+                    }
+                }
+            }
+            .Cylinder { frame: cf, .. } => {
+                if cf.z_dir.dot(frame.z_dir).abs() >= 0.90 {
+                    let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+                    let sgn = if fr.forward { 1.0 } else { -1.0 }
+                    for p in pts {
+                        let (rr, th, _) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+                        if rr <= root_r_lim {
+                            let r_hat = frame.x_dir.scale(th.cos()).add(frame.y_dir.scale(th.sin()))
+                            let d_cyl = p.sub_pt(cf.origin)
+                            let ax_c = d_cyl.dot(cf.z_dir)
+                            let rad_c = d_cyl.sub(cf.z_dir.scale(ax_c))
+                            let rl = rad_c.dot(rad_c).sqrt()
+                            if rl > 1e-6 {
+                                root_nr_sum += rad_c.scale(sgn / rl).dot(r_hat)
+                                root_nr_cnt += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if root_nr_cnt > 0u64 && (root_nr_sum / root_nr_cnt.to_f64()) < 0.0 {
+        return (false, [], f.theta_center_deg)
     }
 
     // 2. Densely sample every edge lying on/near `z_plane` (falling back to all edges projected to XY).
@@ -10133,18 +10218,34 @@ priv fn fe_phase_d_stock_closure(
             let r_local_od = r_out_c
             let bi_lo = std.f64.clamp((z0 - stock.z_min_mm) / dz_bin, 0.0, (n_bins - 1u64).to_f64()).floor().to_u64()
             let bi_hi = std.f64.clamp((z1 - stock.z_min_mm) / dz_bin, 0.0, (n_bins - 1u64).to_f64()).floor().to_u64()
+            let od_vals: Vec<f64> = []
             for bi in bi_lo..=bi_hi {
                 if prof[bi] > r_local_od {
                     r_local_od = prof[bi]
                 }
+                od_vals.push(if prof[bi] > 0.0 { prof[bi] } else { r_out_c })
             }
+            // Median OD across the tooth's axial span so short chamfered tooth tips (< 50% of
+            // length) never mask an open-to-OD external gear/sprocket, while enclosed internal
+            // pockets below a full-length outer rim remain strictly excluded.
+            for oi in 1..od_vals.len() {
+                let kv = od_vals[oi]
+                let oj = oi
+                while oj > 0u64 && od_vals[oj - 1u64] > kv {
+                    od_vals[oj] = od_vals[oj - 1u64]
+                    oj -= 1u64
+                }
+                od_vals[oj] = kv
+            }
+            let r_med_od = if !od_vals.is_empty() { od_vals[od_vals.len() / 2u64] } else { r_local_od }
             let min_tooth_depth = std.f64.min(3.0, std.f64.max(0.25, 0.04 * r_part))
+            let od_tol_ext = std.f64.max(1.5, 0.15 * r_local_od)
             if (steps[si].geom.open_z_min || steps[si].geom.open_z_max)
                 && steps[si].repeat_count >= 6u32
                 && steps[si].required_operation_hint != "helical_5axis_channel"
                 && (r_out_c - r_in_c) >= min_tooth_depth
                 && (z1 - z0) >= 2.0
-                && r_out_c >= r_local_od - 1.5
+                && r_out_c >= r_local_od - od_tol_ext
             {
                 let clear_front = true
                 let clear_rear = true
@@ -10159,7 +10260,8 @@ priv fn fe_phase_d_stock_closure(
                     }
                 }
                 if clear_front || clear_rear {
-                    // Find matching symmetry group canonical feature `f0`.
+                    // Find matching symmetry group and extract its most-conservative (minimum-area)
+                    // radially-open external gullet contour across all members.
                     let use_rear = !clear_front
                     let z_plane = if use_rear { z0 } else { z1 }
                     for gi in 0..sg.symmetry_groups.len() {
@@ -10169,14 +10271,46 @@ priv fn fe_phase_d_stock_closure(
                         if (fs.z_min_mm - z0).abs() <= 0.5 && (fs.z_max_mm - z1).abs() <= 0.5
                             && (fs.r_max_mm - r_out_c).abs() <= 1.0
                         {
-                            let (ok_ax, xy_c, ref_ang) = extract_axial_prismatic_gullet_xy(
-                                init_snap, fs, frame, r_in_c, r_out_c, z_plane,
-                            )
-                            if ok_ax {
-                                steps[si].geom.is_axial_prismatic_od = true
-                                steps[si].geom.axial_access_from_rear = use_rear
-                                steps[si].geom.axial_xy_contour = xy_c
-                                steps[si].geom.start_angle_deg = ref_ang
+                            let need_ray_chk = r_out_c < r_med_od - 1.5
+                            let ray_ok = if need_ray_chk {
+                                is_gullet_radially_open_to_od(init_snap, frame, z0, z1, r_out_c, fs.theta_center_deg)
+                            } else {
+                                true
+                            }
+                            if ray_ok {
+                                let best_ok = false
+                                let best_area = std.f64.INFINITY
+                                let best_xy: Vec<Vec<f64>> = []
+                                let best_ang = fs.theta_center_deg
+                                let cand_cnt = if gs.member_indices.is_empty() { 1u64 } else { gs.member_indices.len() }
+                                for m_i in 0..cand_cnt {
+                                    let f_idx = if gs.member_indices.is_empty() { gs.canonical_idx.to_u64() } else { gs.member_indices[m_i].to_u64() }
+                                    if f_idx >= sg.features.len() { continue }
+                                    let fm = sg.features[f_idx]
+                                    let (ok_ax, xy_c, ref_ang) = extract_axial_prismatic_gullet_xy(
+                                        init_snap, fm, frame, r_in_c, r_out_c, z_plane,
+                                    )
+                                    if ok_ax && xy_c.len() >= 3u64 {
+                                        let area2 = 0.0
+                                        for ai in 0..xy_c.len() {
+                                            let aj = (ai + 1u64) % xy_c.len()
+                                            area2 += xy_c[ai][0] * xy_c[aj][1] - xy_c[aj][0] * xy_c[ai][1]
+                                        }
+                                        let area = 0.5 * area2.abs()
+                                        if !best_ok || area < best_area - 1e-4 {
+                                            best_ok = true
+                                            best_area = area
+                                            best_xy = xy_c
+                                            best_ang = ref_ang
+                                        }
+                                    }
+                                }
+                                if best_ok {
+                                    steps[si].geom.is_axial_prismatic_od = true
+                                    steps[si].geom.axial_access_from_rear = use_rear
+                                    steps[si].geom.axial_xy_contour = best_xy
+                                    steps[si].geom.start_angle_deg = best_ang
+                                }
                             }
                             break
                         }
