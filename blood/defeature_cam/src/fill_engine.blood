@@ -10198,6 +10198,83 @@ priv fn fe_phase_d_stock_closure(
             }
         }
 
+        // Law-2 generic axial-drill inner-shoulder clearance clamp:
+        // When an off-axis axial hole (`radial_pos > 0.5`) partially clips an outward-facing
+        // concentric inner shoulder/hub cylinder (`r_cyl < radial_pos`, `r_cyl > radial_pos - R + 0.05`,
+        // `fr.forward`) along the drill's angular position, clamp the drill's blind tip end at the
+        // shoulder face so it never gouges the concentric flange wall below/above the hole floor.
+        for hi_sc in 0..steps.len() {
+            if steps[hi_sc].operator_kind != "inner_loop_delete" { continue }
+            let hg_sc = steps[hi_sc].geom
+            if hg_sc.radial_pos_mm <= 0.5 || hg_sc.approach_dir.len() != 3u64 { continue }
+            let dot_sc = hg_sc.approach_dir[0] * frame.z_dir.x
+                + hg_sc.approach_dir[1] * frame.z_dir.y
+                + hg_sc.approach_dir[2] * frame.z_dir.z
+            if dot_sc.abs() < 0.90 { continue }
+            let hz0_sc = hg_sc.z_start_mm
+            let hz1_sc = hg_sc.z_end_mm
+            let r_pos_sc = hg_sc.radial_pos_mm
+            let r_h_sc = 0.5 * hg_sc.dia_mm
+            let new_z0 = hz0_sc
+            let new_z1 = hz1_sc
+            for fi_sc in 0..init_snap.faces.len() {
+                let .Some(fr_sc) = init_snap.get_face(fi_sc) else { continue }
+                let sid_sc = fr_sc.surf_id.to_u64()
+                if sid_sc >= init_snap.surfaces.len() { continue }
+                let s_sc = init_snap.surfaces[sid_sc]
+                // Skip horizontal Z-normal planes (caps/floors).
+                if s_sc is .Plane { frame: pf_sc } && pf_sc.z_dir.dot(frame.z_dir).abs() >= 0.99 { continue }
+                let pts_sc = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(init_snap, fi_sc.to_u32())
+                if pts_sc.is_empty() { continue }
+                let fr0_sc = std.f64.INFINITY
+                let fr1_sc = std.f64.NEG_INFINITY
+                let fz0_sc = std.f64.INFINITY
+                let fz1_sc = std.f64.NEG_INFINITY
+                let ang_hit_sc = false
+                let ang_cnt = if hg_sc.member_angles_deg.is_empty() { 1u64 } else { hg_sc.member_angles_deg.len() }
+                for p_sc in pts_sc {
+                    let (rr_sc, th_sc, zz_sc) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p_sc)
+                    if rr_sc < fr0_sc { fr0_sc = rr_sc }
+                    if rr_sc > fr1_sc { fr1_sc = rr_sc }
+                    if zz_sc < fz0_sc { fz0_sc = zz_sc }
+                    if zz_sc > fz1_sc { fz1_sc = zz_sc }
+                    if !ang_hit_sc {
+                        for ai_sc in 0..ang_cnt {
+                            let ma_sc = if hg_sc.member_angles_deg.is_empty() { hg_sc.start_angle_deg } else { hg_sc.member_angles_deg[ai_sc] }
+                            let mrad = ma_sc * (std.f64.PI / 180.0)
+                            let dth_sc = (d2cnc_defeature_cam.surface_graph.unwrap_angle_near(th_sc, mrad) - mrad).abs()
+                            if dth_sc <= 0.14 {
+                                ang_hit_sc = true
+                                break
+                            }
+                        }
+                    }
+                }
+                // Match strictly concentric inner cylindrical shoulder/wall faces (constant `r`
+                // strictly inside `[r_pos - R + 0.05, r_pos - 0.05]`, e.g. hub/flange walls).
+                if !ang_hit_sc || (fr1_sc - fr0_sc) > 0.15 { continue }
+                let r_cyl = 0.5 * (fr0_sc + fr1_sc)
+                if !(r_cyl < r_pos_sc - 0.05 && r_cyl > r_pos_sc - r_h_sc + 0.05) { continue }
+                if fz1_sc <= new_z0 + 0.05 || fz0_sc >= new_z1 - 0.05 { continue }
+                let out_ok_sc = match s_sc {
+                    .Cylinder { .. } => fr_sc.forward,
+                    _ => false,
+                }
+                if !out_ok_sc { continue }
+                let z_mid_h = 0.5 * (hz0_sc + hz1_sc)
+                if fz1_sc <= z_mid_h && fz1_sc > new_z0 && (new_z1 - fz1_sc) >= 0.5 {
+                    new_z0 = fz1_sc
+                } else if fz0_sc >= z_mid_h && fz0_sc < new_z1 && (fz0_sc - new_z0) >= 0.5 {
+                    new_z1 = fz0_sc
+                }
+            }
+            if (new_z0 - hz0_sc).abs() > 0.01 || (new_z1 - hz1_sc).abs() > 0.01 {
+                steps[hi_sc].geom.z_start_mm = new_z0
+                steps[hi_sc].geom.z_end_mm = new_z1
+                steps[hi_sc].geom.depth_mm = std.f64.max(0.5, new_z1 - new_z0)
+            }
+        }
+
         // Step D2: External OD Grooves & Undercuts from exact 192-bin axial meridian profile r(z).
         // Snapshot the UNMODIFIED raw outer meridian BEFORE Step D2/D3 mutate `prof` so
         // downstream CAM always reconstructs the true non-monotonic OD envelope (flanges + collars + waists).
