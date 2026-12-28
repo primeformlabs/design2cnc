@@ -8397,64 +8397,32 @@ priv fn extract_z_tiers_and_side_silhouettes(
     (tiers, sil_xz, sil_yz)
 }
 
-pub fn plan_defeature_to_stock(
-    brep: d2cnc_brep_core.validate.ValidatedBrep,
-    radial_allowance_mm: f64,
-    axial_allowance_mm: f64,
+/// Phase A: exact inner-loop hole deletion (planes, cylinders, and B-splines).
+priv fn fe_phase_a_inner_holes(
+    init_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    init_faces: u64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    sg: d2cnc_defeature_cam.surface_graph.SurfaceGraph,
+    is_cyl: bool,
+    part_cyl_vol: f64,
+    stock_vol: f64,
+    cur_vol_in: f64,
+    inner_heals_in: u64,
+    bspline_heals_in: u64,
+    rejected_in: u64,
+    mut cur_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    mut orig_to_cur_alive: Vec<bool>,
+    mut face_skip_reason: Vec<str>,
+    mut face_skip_class: Vec<str>,
+    mut seen_hole_sigs: Vec<(f64, f64, f64, f64, f64, u32)>,
+    mut steps: Vec<DefeatureStep>,
     mut fuel: d2cnc_brep_core.error.CancelToken,
-) -> Result<DefeaturePlan, d2cnc_brep_core.error.CadError> {
-    fuel.consume(1, "plan_defeature_to_stock")?
-    let init_snap = brep.snap
-    let init_faces = init_snap.face_count()
-
-    // Compute exact initial solid volume via divergence theorem once!
-    let init_mp = d2cnc_brep_core.measure.compute_mass_properties_snap(init_snap, 1e-4)?
-    let init_vol = init_mp.volume_mm3.abs()
-
-    // Detect optimal raw stock envelope (Cylinder vs Block).
-    let stock = d2cnc_defeature_cam.surface_graph.detect_stock_envelope(
-        brep,
-        radial_allowance_mm,
-        axial_allowance_mm,
-        init_vol,
-    )?
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(stock)
-    let is_cyl = stock.kind == "cylinder"
-
-    // Build fast O(|F| + |E|) crease-bounded surface graph, feature extraction, and symmetry groups.
-    let sg = d2cnc_defeature_cam.surface_graph.build_surface_graph(brep, stock)
-
-    let steps: Vec<DefeatureStep> = []
-    let cur_snap = init_snap.deep_copy()
-    let cur_vol = init_vol
-    let part_cyl_vol = if is_cyl {
-        cyl_volume(stock.part_dia_mm, stock.part_length_mm)
-    } else {
-        (stock.dims_mm[0] - 2.0 * stock.radial_allowance_mm)
-            * (stock.dims_mm[1] - 2.0 * stock.radial_allowance_mm)
-            * (stock.dims_mm[2] - 2.0 * stock.axial_allowance_mm)
-    }
-    let stock_vol = stock.stock_volume_mm3
-    let inner_heals: u64 = 0
-    let bspline_heals: u64 = 0
-    let rejected: u64 = 0
-    let monotonic_ok = true
-
-    // Maintain a face-ID mapping from original S_0 face index -> current live snapshot index
-    // so topological inner-loop fills apply sequentially cleanly!
-    let orig_to_cur_alive: Vec<bool> = Vec.with_capacity(init_faces)
-    let face_skip_reason: Vec<str> = Vec.with_capacity(init_faces)
-    let face_skip_class: Vec<str> = Vec.with_capacity(init_faces)
-    for _ in 0..init_faces {
-        orig_to_cur_alive.push(true)
-        face_skip_reason.push("")
-        face_skip_class.push("")
-    }
-    let seen_hole_sigs: Vec<(f64, f64, f64, f64, f64, u32)> = []
-
-    // -----------------------------------------------------------------------
-    // PHASE A: Exact Inner-Loop Hole Deletion (handles Planes, Cylinders, AND B-Splines!)
-    // -----------------------------------------------------------------------
+) -> Result<(f64, u64, u64, u64), d2cnc_brep_core.error.CadError> {
+    let cur_vol = cur_vol_in
+    let inner_heals = inner_heals_in
+    let bspline_heals = bspline_heals_in
+    let rejected = rejected_in
     for gi in 0..sg.symmetry_groups.len() {
         let g = sg.symmetry_groups[gi]
         if !(g.kind is .InnerLoopHole) { continue }
@@ -8905,10 +8873,26 @@ pub fn plan_defeature_to_stock(
             mark_faces_skip_reason(mut face_skip_reason, mut face_skip_class, g.total_faces.view_of(), "inner_loop_heal_rejected", "hole")
         }
     }
+    .Ok((cur_vol, inner_heals, bspline_heals, rejected))
+}
 
-    // -----------------------------------------------------------------------
-    // PHASE B: Exact Coaxial & Planar Chamfer / Bevel Healing
-    // -----------------------------------------------------------------------
+/// Phase B: exact coaxial and planar chamfer / bevel healing.
+priv fn fe_phase_b_chamfer_heal(
+    init_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    init_faces: u64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    sg: d2cnc_defeature_cam.surface_graph.SurfaceGraph,
+    part_cyl_vol: f64,
+    stock_vol: f64,
+    cur_vol_in: f64,
+    rejected_in: u64,
+    orig_to_cur_alive: [bool],
+    mut cur_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    mut steps: Vec<DefeatureStep>,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(f64, u64), d2cnc_brep_core.error.CadError> {
+    let cur_vol = cur_vol_in
+    let rejected = rejected_in
     for gi in 0..sg.symmetry_groups.len() {
         let g = sg.symmetry_groups[gi]
         if !(g.kind is .EdgeChamferOrFillet) { continue }
@@ -9088,11 +9072,29 @@ pub fn plan_defeature_to_stock(
             }
         }
     }
+    .Ok((cur_vol, rejected))
+}
 
-    // -----------------------------------------------------------------------
-    // PHASE C: Envelope-Bridging Cavity / Helical-Tooth / Radial-Pocket Fills
-    // -----------------------------------------------------------------------
-    let init_adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(init_snap)
+/// Phase C: envelope-bridging cavity, helical-tooth, and radial-pocket fills.
+priv fn fe_phase_c_cavity_fills(
+    init_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    init_faces: u64,
+    init_adj: d2cnc_brep_core.adjacency.TopoAdjacency,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    sg: d2cnc_defeature_cam.surface_graph.SurfaceGraph,
+    is_cyl: bool,
+    part_cyl_vol: f64,
+    stock_vol: f64,
+    radial_allowance_mm: f64,
+    axial_allowance_mm: f64,
+    cur_vol_in: f64,
+    mut face_skip_reason: Vec<str>,
+    mut face_skip_class: Vec<str>,
+    mut steps: Vec<DefeatureStep>,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<f64, d2cnc_brep_core.error.CadError> {
+    let cur_vol = cur_vol_in
     for gi in 0..sg.symmetry_groups.len() {
         let g = sg.symmetry_groups[gi]
         if !(g.kind is .OpenCavityOrChannel) { continue }
@@ -9669,6 +9671,97 @@ pub fn plan_defeature_to_stock(
             steps[steps.len() - 1u64].source_face_ids = clone_vec_u32(g.total_faces.view_of())
         }
     }
+    .Ok(cur_vol)
+}
+
+pub fn plan_defeature_to_stock(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    radial_allowance_mm: f64,
+    axial_allowance_mm: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<DefeaturePlan, d2cnc_brep_core.error.CadError> {
+    fuel.consume(1, "plan_defeature_to_stock")?
+    let init_snap = brep.snap
+    let init_faces = init_snap.face_count()
+
+    // Compute exact initial solid volume via divergence theorem once!
+    let init_mp = d2cnc_brep_core.measure.compute_mass_properties_snap(init_snap, 1e-4)?
+    let init_vol = init_mp.volume_mm3.abs()
+
+    // Detect optimal raw stock envelope (Cylinder vs Block).
+    let stock = d2cnc_defeature_cam.surface_graph.detect_stock_envelope(
+        brep,
+        radial_allowance_mm,
+        axial_allowance_mm,
+        init_vol,
+    )?
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(stock)
+    let is_cyl = stock.kind == "cylinder"
+
+    // Build fast O(|F| + |E|) crease-bounded surface graph, feature extraction, and symmetry groups.
+    let sg = d2cnc_defeature_cam.surface_graph.build_surface_graph(brep, stock)
+
+    let steps: Vec<DefeatureStep> = []
+    let cur_snap = init_snap.deep_copy()
+    let cur_vol = init_vol
+    let part_cyl_vol = if is_cyl {
+        cyl_volume(stock.part_dia_mm, stock.part_length_mm)
+    } else {
+        (stock.dims_mm[0] - 2.0 * stock.radial_allowance_mm)
+            * (stock.dims_mm[1] - 2.0 * stock.radial_allowance_mm)
+            * (stock.dims_mm[2] - 2.0 * stock.axial_allowance_mm)
+    }
+    let stock_vol = stock.stock_volume_mm3
+    let inner_heals: u64 = 0
+    let bspline_heals: u64 = 0
+    let rejected: u64 = 0
+    let monotonic_ok = true
+
+    // Maintain a face-ID mapping from original S_0 face index -> current live snapshot index
+    // so topological inner-loop fills apply sequentially cleanly!
+    let orig_to_cur_alive: Vec<bool> = Vec.with_capacity(init_faces)
+    let face_skip_reason: Vec<str> = Vec.with_capacity(init_faces)
+    let face_skip_class: Vec<str> = Vec.with_capacity(init_faces)
+    for _ in 0..init_faces {
+        orig_to_cur_alive.push(true)
+        face_skip_reason.push("")
+        face_skip_class.push("")
+    }
+    let seen_hole_sigs: Vec<(f64, f64, f64, f64, f64, u32)> = []
+
+    // -----------------------------------------------------------------------
+    // PHASE A: Exact Inner-Loop Hole Deletion (handles Planes, Cylinders, AND B-Splines!)
+    // -----------------------------------------------------------------------
+    let (cur_vol_a, inner_heals_a, bspline_heals_a, rejected_a) = fe_phase_a_inner_holes(
+        init_snap, init_faces, frame, stock, sg, is_cyl, part_cyl_vol, stock_vol,
+        cur_vol, inner_heals, bspline_heals, rejected,
+        mut cur_snap, mut orig_to_cur_alive, mut face_skip_reason, mut face_skip_class,
+        mut seen_hole_sigs, mut steps, mut fuel,
+    )?
+    cur_vol = cur_vol_a
+    inner_heals = inner_heals_a
+    bspline_heals = bspline_heals_a
+    rejected = rejected_a
+
+    // -----------------------------------------------------------------------
+    // PHASE B: Exact Coaxial & Planar Chamfer / Bevel Healing
+    // -----------------------------------------------------------------------
+    let (cur_vol_b, rejected_b) = fe_phase_b_chamfer_heal(
+        init_snap, init_faces, frame, sg, part_cyl_vol, stock_vol,
+        cur_vol, rejected, orig_to_cur_alive.view_of(), mut cur_snap, mut steps, mut fuel,
+    )?
+    cur_vol = cur_vol_b
+    rejected = rejected_b
+
+    // -----------------------------------------------------------------------
+    // PHASE C: Envelope-Bridging Cavity / Helical-Tooth / Radial-Pocket Fills
+    // -----------------------------------------------------------------------
+    let init_adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(init_snap)
+    cur_vol = fe_phase_c_cavity_fills(
+        init_snap, init_faces, init_adj, frame, stock, sg, is_cyl, part_cyl_vol, stock_vol,
+        radial_allowance_mm, axial_allowance_mm, cur_vol,
+        mut face_skip_reason, mut face_skip_class, mut steps, mut fuel,
+    )?
 
     // -----------------------------------------------------------------------
     // PHASE D: Progressive Axisymmetric / Prismatic Closure to 100.0% Raw Stock
