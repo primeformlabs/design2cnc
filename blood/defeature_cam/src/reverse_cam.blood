@@ -6717,7 +6717,29 @@ pub fn synthesize_reverse_cam(
                 }
             }
         }
+        // Collect eligible tilted-B oblique radial flank planes on `mill_turn` stock.
+        let ob_tp_indices: Vec<u64> = []
+        let ob_max_zt = 0.0
+        if is_cyl && !plan.tilted_planes.is_empty() {
+            for tpi in 0..plan.tilted_planes.len() {
+                let tp = plan.tilted_planes[tpi]
+                if tp.origin_mm.len() < 3u64 || tp.normal_mm.len() < 3u64 || tp.outline_segments.len() < 4u64 {
+                    continue
+                }
+                if tp.z_top_mm < 0.5 || tp.z_top_mm > 28.0 { continue }
+                let oz_ob = stock_z_to_mach(tp.origin_mm[2u64], z_min, z_max, flip_z)
+                if oz_ob < jaw_face_z + jaw_margin + 4.0 || oz_ob > -0.5 { continue }
+                ob_tp_indices.push(tpi)
+                if tp.z_top_mm > ob_max_zt { ob_max_zt = tp.z_top_mm }
+            }
+        }
         for t in tools { src.push(render_tool_decl(t)) }
+        if !ob_tp_indices.is_empty() {
+            let ob_fl = std.f64.max(ob_max_zt + 4.0, 12.0)
+            let ob_rc = ob_fl + 4.0
+            let ob_gl = ob_rc + 50.0
+            src.push("  tool em_ob_15 { type: flat_end_mill, dia: 1.50mm, flutes: 3, center_cutting: true, flute_len: ${fmt_2(ob_fl)}mm, reach: ${fmt_2(ob_rc)}mm, shank_dia: 3mm, holder_dia: 8mm, holder_len: 35mm, gauge_len: ${fmt_2(ob_gl)}mm }\n")
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -6846,6 +6868,26 @@ pub fn synthesize_reverse_cam(
         for cd in contour_decls {
             src.push(cd)
             src.push("\n")
+        }
+        for oi_c in 0..ob_tp_indices.len() {
+            let tp_c = plan.tilted_planes[ob_tp_indices[oi_c]]
+            let uv_s = if flip_z { -1.0 } else { 1.0 }
+            src.push("contour ob_c_${oi_c + 1} {\n  polygon points: [\n")
+            let n_ob_pts = tp_c.outline_segments.len()
+            let emit_lim = if n_ob_pts >= 4u64 { n_ob_pts - 1u64 } else { n_ob_pts }
+            for si_o in 0..emit_lim {
+                let comma_o = if si_o + 1u64 < emit_lim { "," } else { "" }
+                match tp_c.outline_segments[si_o] {
+                    .Start { x, y } => {
+                        src.push("    (${fmt_2(clean_zero(uv_s * x))}mm, ${fmt_2(clean_zero(uv_s * y))}mm)${comma_o}\n")
+                    }
+                    .Line { x, y } => {
+                        src.push("    (${fmt_2(clean_zero(uv_s * x))}mm, ${fmt_2(clean_zero(uv_s * y))}mm)${comma_o}\n")
+                    }
+                    _ => {}
+                }
+            }
+            src.push("  ]\n}\n\n")
         }
 
         // Single-channel setup
@@ -8227,6 +8269,44 @@ pub fn synthesize_reverse_cam(
                 cb.source_step, "radial_revolved_boss_and_drill", cb.boss_tool_name.clone(), cnt_rb, cb.volume_mm3,
                 "B90 revolved_boss ${cnt_rb}x D_clear=${fmt_2(cb.boss_clear_dia_mm)} + drill D${fmt_num(hd_rb)}", cb.label.clone(),
             )
+        }
+
+        // Stage 7.5: Indexed Tilted-B Oblique Radial Flanks (exact planar flank normal alignment)
+        if !ob_tp_indices.is_empty() {
+            let (ob_rpm, ob_feed) = calc_mill_rpm_feed(mat, 1.5, 3u32, false)
+            for oi_e in 0..ob_tp_indices.len() {
+                let tp_e = plan.tilted_planes[ob_tp_indices[oi_e]]
+                let ox_o = clean_zero(tp_e.origin_mm[0u64])
+                let oy_o = clean_zero(if flip_z { -tp_e.origin_mm[1u64] } else { tp_e.origin_mm[1u64] })
+                let oz_o = clean_zero(stock_z_to_mach(tp_e.origin_mm[2u64], z_min, z_max, flip_z))
+                let nx_o = tp_e.normal_mm[0u64]
+                let ny_o = if flip_z { -tp_e.normal_mm[1u64] } else { tp_e.normal_mm[1u64] }
+                let nz_o = if flip_z { -tp_e.normal_mm[2u64] } else { tp_e.normal_mm[2u64] }
+                let tb_o = std.f64.acos(std.f64.clamp(nz_o, -1.0, 1.0)) * RAD_TO_DEG
+                let rc_o = std.f64.rem_euclid(std.f64.atan2(ny_o, nx_o) * RAD_TO_DEG, 360.0)
+                let zt_o = clamp_f(tp_e.z_top_mm, 1.0, 28.0)
+                let sd_o = clamp_f(std.f64.min(3.0, zt_o), 0.5, zt_o)
+                src.push("\n  step \"Oblique Tilted-B Flank ${oi_e + 1} (B${fmt_2(tb_o)} C${fmt_2(rc_o)})\" {\n")
+                src.push("    work_plane \"OB_${oi_e + 1}\" (tilt_b: ${fmt_2(tb_o)}deg, rotate_c: ${fmt_2(rc_o)}deg, origin: (${fmt_2(ox_o)}mm, ${fmt_2(oy_o)}mm, ${fmt_2(oz_o)}mm)) {\n")
+                src.push("      pocket {\n")
+                src.push("        tool:      em_ob_15\n")
+                src.push("        boundary:  ob_c_${oi_e + 1}\n")
+                src.push("        z_top:     ${fmt_2(zt_o)}mm\n")
+                src.push("        z_bottom:  0mm\n")
+                src.push("        step_down: ${fmt_2(sd_o)}mm\n")
+                src.push("        step_over: 50%\n")
+                src.push("        speed:     ${fmt_int(ob_rpm)} rpm\n")
+                src.push("        feed:      ${fmt_int(ob_feed)} mm/min\n")
+                src.push("        coolant:   flood\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "oblique_tilted_b_flank", "em_ob_15", 1u32, 0.0,
+                    "B=${fmt_2(tb_o)} C=${fmt_2(rc_o)} oblique flank", "Indexed tilted-B oblique radial flank",
+                )
+            }
         }
 
         // Stage 8: Automated Sub-Spindle Handoff + Op 2 Back-Face, Rear Stepped Bore & Rear-Face Holes

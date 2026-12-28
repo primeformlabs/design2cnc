@@ -2632,6 +2632,131 @@ priv fn extract_rest_corners(
     out
 }
 
+priv fn extract_oblique_radial_flank_planes(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    steps: [DefeatureStep],
+) -> Vec<TiltedPlaneSpec> {
+    let out: Vec<TiltedPlaneSpec> = []
+    let nf = snap.faces.len()
+    let seen: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { seen.push(false) }
+    let r_stock = 0.5 * stock.part_dia_mm
+    for st in steps {
+        if st.required_operation_hint != "oblique_radial_flank" { continue }
+        for fi_u in st.source_face_ids {
+            if out.len() >= 64u64 { return out }
+            let fi = fi_u.to_u64()
+            if fi >= nf || seen[fi] { continue }
+            seen[fi] = true
+            let .Some(fr) = snap.get_face(fi) else { continue }
+            let sid = fr.surf_id.to_u64()
+            if sid >= snap.surfaces.len() { continue }
+            let pf = match snap.surfaces[sid] {
+                .Plane { frame: pff } => pff,
+                _ => { continue }
+            }
+            let nx_r = pf.z_dir.dot(frame.x_dir)
+            let ny_r = pf.z_dir.dot(frame.y_dir)
+            let nz_r = pf.z_dir.dot(frame.z_dir)
+            let nlen = std.f64.sqrt(nx_r * nx_r + ny_r * ny_r + nz_r * nz_r)
+            if nlen <= 1e-9 { continue }
+            let sgn = if fr.forward { 1.0 } else { -1.0 }
+            let nx = sgn * nx_r / nlen
+            let ny = sgn * ny_r / nlen
+            let nz = sgn * nz_r / nlen
+            if fr.loop_count < 1u32 { continue }
+            let lp0 = snap.loops[fr.loop_start.to_u64()]
+            let u0_l = lp0.use_start.to_u64()
+            let uc_l = lp0.use_count.to_u64()
+            let pts_f: Vec<(f64, f64, f64)> = []
+            for k in 0..uc_l {
+                if u0_l + k >= snap.edge_uses.len() { break }
+                let eu = snap.edge_uses[u0_l + k]
+                let .Some(er) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                if er.degenerated { continue }
+                let cid = er.curve3_id.to_u64()
+                if cid >= snap.curves3.len() { continue }
+                let t_s = if eu.forward { er.t_min } else { er.t_max }
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(snap.curves3[cid], t_s) is .Ok(p3) {
+                    pts_f.push(world_to_frame_xyz(frame, p3))
+                }
+            }
+            if pts_f.len() < 3u64 { continue }
+            let ox = 0.0; let oy = 0.0; let oz = 0.0
+            for q in pts_f { ox += q.0; oy += q.1; oz += q.2 }
+            let inv_n = 1.0 / pts_f.len().to_f64()
+            ox *= inv_n; oy *= inv_n; oz *= inv_n
+            let rc = std.f64.hypot(ox, oy)
+            if rc < 1.0 { continue }
+            // Keep only outward-facing oblique flanks reachable from outside the cylinder stock.
+            let nr = (ox * nx + oy * ny) / rc
+            if nr < 0.35 || nr >= 0.96 { continue }
+            let b_rad = std.f64.acos(std.f64.clamp(nz, -1.0, 1.0))
+            let b_deg = b_rad * (180.0 / std.f64.PI)
+            if b_deg < 15.0 || b_deg > 165.0 { continue }
+            let c_rad = std.f64.atan2(ny, nx)
+            let c_deg = std.f64.rem_euclid(c_rad * (180.0 / std.f64.PI), 360.0)
+            // Exact ClearNC `mill_turn` `work_plane` basis `Rz(c) * Ry(b)`.
+            let cb = b_rad.cos(); let sb = b_rad.sin()
+            let cc = c_rad.cos(); let sc = c_rad.sin()
+            let u_ax: (f64, f64, f64) = (cc * cb, sc * cb, -sb)
+            let v_ax: (f64, f64, f64) = (-sc, cc, 0.0)
+            let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
+            let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
+            let pts_uv: Vec<(f64, f64)> = []
+            for q in pts_f {
+                let dx_q = q.0 - ox; let dy_q = q.1 - oy; let dz_q = q.2 - oz
+                let u_q = dx_q * u_ax.0 + dy_q * u_ax.1 + dz_q * u_ax.2
+                let v_q = dx_q * v_ax.0 + dy_q * v_ax.1 + dz_q * v_ax.2
+                if u_q < u_lo { u_lo = u_q }
+                if u_q > u_hi { u_hi = u_q }
+                if v_q < v_lo { v_lo = v_q }
+                if v_q > v_hi { v_hi = v_q }
+                pts_uv.push((u_q, v_q))
+            }
+            if (u_hi - u_lo) < 0.5 || (v_hi - v_lo) < 0.5 { continue }
+            // Analytical ray distance from `orig` along outward normal `n` to stock cylinder `r_stock`.
+            let qa = nx * nx + ny * ny
+            let qb = 2.0 * (ox * nx + oy * ny)
+            let qc = ox * ox + oy * oy - r_stock * r_stock
+            let z_top = if qa > 0.05 && qc < 0.0 {
+                let disc = qb * qb - 4.0 * qa * qc
+                if disc >= 0.0 {
+                    (-qb + disc.sqrt()) / (2.0 * qa) + 1.5
+                } else {
+                    std.f64.max(r_stock - rc, 2.0) + 1.5
+                }
+            } else {
+                std.f64.max(r_stock - rc, 2.0) + 1.5
+            }
+            if z_top < 0.5 || z_top > 28.0 { continue }
+            let segs: Vec<ContourSeg2> = []
+            segs.push(.Start { x: pts_uv[0u64].0, y: pts_uv[0u64].1 })
+            for pi in 1..pts_uv.len() {
+                segs.push(.Line { x: pts_uv[pi].0, y: pts_uv[pi].1 })
+            }
+            segs.push(.Line { x: pts_uv[0u64].0, y: pts_uv[0u64].1 })
+            out.push(TiltedPlaneSpec {
+                tilt_a_deg: b_deg,
+                tilt_a_neg_deg: -b_deg,
+                rotate_c_deg: c_deg,
+                rotate_c_neg_deg: std.f64.rem_euclid(-c_deg, 360.0),
+                origin_mm: [ox, oy, oz],
+                normal_mm: [nx, ny, nz],
+                z_top_mm: z_top,
+                area_mm2: (u_hi - u_lo) * (v_hi - v_lo),
+                outline_segments: segs,
+                hole_loops_uv: [],
+                has_outer_overhang: false,
+                face_ids: [fi.to_u32()],
+            })
+        }
+    }
+    out
+}
+
 priv fn extract_tilted_planes(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     sg: d2cnc_defeature_cam.surface_graph.SurfaceGraph,
@@ -2640,7 +2765,9 @@ priv fn extract_tilted_planes(
     steps: [DefeatureStep],
 ) -> Vec<TiltedPlaneSpec> {
     let out: Vec<TiltedPlaneSpec> = []
-    if stock.kind == "cylinder" { return out }
+    if stock.kind == "cylinder" {
+        return extract_oblique_radial_flank_planes(snap, frame, stock, steps)
+    }
     let nf = snap.faces.len()
     let claimed: Vec<bool> = Vec.with_capacity(nf)
     for fi in 0..nf {
