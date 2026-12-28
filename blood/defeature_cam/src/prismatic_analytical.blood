@@ -2045,6 +2045,41 @@ pub fn synthesize_analytical_prismatic(
         let w_hi = p_hi.x * ca.w.x + p_hi.y * ca.w.y + p_hi.z * ca.w.z
         let z_top_c = if w_hi > w_lo { w_hi } else { w_lo }
         let z_bot_c = if w_hi > w_lo { w_lo } else { w_hi }
+        // Law 2 clear-sky approach check: if the chosen side's entry shaft `[z_top_c, w_ext]`
+        // is blocked by solid material, try the opposite end along the same axis!
+        if !op1_tris.is_empty() {
+            let r_app_tol = (rad * 0.05).max(0.15).min(0.8)
+            let w_ext_c = if pa_abs(ca.w.z) > 0.9 {
+                if ca.w.z > 0.0 { op1_z_top } else { -op1_z_bot }
+            } else if pa_abs(ca.w.x) > 0.9 { stock_half_x } else { stock_half_y }
+            let uc_c = p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z
+            let vc_c = p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z
+            let blk_c = z_top_c + 0.25 < w_ext_c
+                && pa_tris_block_cylinder(op1_tris.view_of(), ca.u, ca.v, ca.w, uc_c, vc_c, rad, z_top_c, w_ext_c, r_app_tol, 0.12)
+            if blk_c {
+                let alt_i = if chosen_i == pos_ax_i { neg_ax_i } else { pos_ax_i }
+                let ca_a = axes[alt_i.to_u64()]
+                let wa_lo = p_lo.x * ca_a.w.x + p_lo.y * ca_a.w.y + p_lo.z * ca_a.w.z
+                let wa_hi = p_hi.x * ca_a.w.x + p_hi.y * ca_a.w.y + p_hi.z * ca_a.w.z
+                let za_top = if wa_hi > wa_lo { wa_hi } else { wa_lo }
+                let za_bot = if wa_hi > wa_lo { wa_lo } else { wa_hi }
+                let w_ext_a = if pa_abs(ca_a.w.z) > 0.9 {
+                    if ca_a.w.z > 0.0 { op1_z_top } else { -op1_z_bot }
+                } else if pa_abs(ca_a.w.x) > 0.9 { stock_half_x } else { stock_half_y }
+                let uc_a = p_lo.x * ca_a.u.x + p_lo.y * ca_a.u.y + p_lo.z * ca_a.u.z
+                let vc_a = p_lo.x * ca_a.v.x + p_lo.y * ca_a.v.y + p_lo.z * ca_a.v.z
+                let blk_a = za_top + 0.25 < w_ext_a
+                    && pa_tris_block_cylinder(op1_tris.view_of(), ca_a.u, ca_a.v, ca_a.w, uc_a, vc_a, rad, za_top, w_ext_a, r_app_tol, 0.12)
+                if !blk_a {
+                    chosen_i = alt_i
+                    ca = ca_a
+                    w_lo = wa_lo
+                    w_hi = wa_hi
+                    z_top_c = za_top
+                    z_bot_c = za_bot
+                }
+            }
+        }
         let has_cap_at_bottom = if chosen_i == pos_ax_i {
             holes[hi].has_bottom_cap
         } else {
@@ -3895,7 +3930,7 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
         let best_end = i
         let best_cx = 0.0; let best_cy = 0.0; let best_r = 0.0; let best_cw = false; let best_sw = 0.0
         if i + 4 <= n && !brep_cyls.is_empty() {
-            let b_tol = 0.06
+            let b_tol = 0.085
             for bc in brep_cyls {
                 if bc.r < 0.5 { continue }
                 let d_s = (((rot[i].x - bc.cx) * (rot[i].x - bc.cx) + (rot[i].y - bc.cy) * (rot[i].y - bc.cy)).sqrt() - bc.r).abs()
@@ -3910,7 +3945,7 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
                     if d1 > b_tol { break }
                     let pmx = 0.5 * (p0.x + p1.x); let pmy = 0.5 * (p0.y + p1.y)
                     let dm = (((pmx - bc.cx) * (pmx - bc.cx) + (pmy - bc.cy) * (pmy - bc.cy)).sqrt() - bc.r).abs()
-                    if dm > b_tol + 0.02 { break }
+                    if dm > b_tol + 0.015 { break }
                     let ax = p0.x - bc.cx; let ay = p0.y - bc.cy
                     let bx = p1.x - bc.cx; let by = p1.y - bc.cy
                     let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
