@@ -1800,6 +1800,33 @@ pub fn synthesize_analytical_prismatic(
                     outer_tiers[ti_h].extra_islands = fh_extras
                 }
             }
+            // Recompute inter-island tool diameter after Step 3c hull propagation so a wider upper
+            // tier with disconnected islands (e.g. narrow 2.5mm slot) never inherits a huge tool!
+            if !outer_tiers[ti_h].extra_islands.is_empty() {
+                let all_isl: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [outer_tiers[ti_h].poly_pts.clone()]
+                for ei_g in 0..outer_tiers[ti_h].extra_islands.len() {
+                    all_isl.push(outer_tiers[ti_h].extra_islands[ei_g].clone())
+                }
+                let min_gap_h = 1e30
+                for ia in 0..all_isl.len() {
+                    for ib in (ia + 1)..all_isl.len() {
+                        for pa_pt in all_isl[ia] {
+                            for pb_pt in all_isl[ib] {
+                                let gx = pa_pt.x - pb_pt.x
+                                let gy = pa_pt.y - pb_pt.y
+                                let gd = (gx * gx + gy * gy).sqrt()
+                                if gd < min_gap_h { min_gap_h = gd }
+                            }
+                        }
+                    }
+                }
+                if min_gap_h > 0.3 && min_gap_h < outer_tiers[ti_h].tool_dia {
+                    let new_td = pa_pick_std_dia(min_gap_h)
+                    let new_tn = pa_register_tool(mut tools, new_td, (op1_z_top - outer_tiers[ti_h].z_bot).abs() + mz_s)
+                    outer_tiers[ti_h].tool_dia = new_td
+                    outer_tiers[ti_h].tool_name = new_tn
+                }
+            }
         }
     }
 
@@ -3936,7 +3963,7 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
                 let d_s = (((rot[i].x - bc.cx) * (rot[i].x - bc.cx) + (rot[i].y - bc.cy) * (rot[i].y - bc.cy)).sqrt() - bc.r).abs()
                 if d_s > b_tol { continue }
                 let max_b = n
-                if max_b - i > 400u64 { max_b = i + 400u64 }
+                if max_b - i > 2000u64 { max_b = i + 2000u64 }
                 let cum_a = 0.0
                 let j_b = i
                 while j_b < max_b {
