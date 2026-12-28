@@ -10248,6 +10248,30 @@ pub fn synthesize_reverse_cam(
             let rep_chk = if st.repeat_count >= 1u32 { st.repeat_count } else { 1u32 }
             // Route large coaxial axial holes (D > 38mm) into `bores` (pilot + bore_rough/finish)
             // instead of emitting physically impossible giant twist drills (e.g. D76mm, flute 304mm!).
+            if is_ax && r_ent <= 1.0 && rep_chk == 2u32 && d_hole > 38.0 && is_cyl {
+                // Symmetric front+rear coaxial bore step (e.g. a 2x D > 38mm stepped counterbore
+                // whose canonical entry sits at the rear end): mirror the front half into `bores`
+                // so Op 1 boring clears it instead of emitting a giant twist drill at the rear.
+                let z_f_b = std.f64.max(zm0, zm1)
+                let z_b_b = std.f64.min(zm0, zm1)
+                let z_f_mir = -(z_b_b + part_len)
+                let z_b_mir = -(z_f_b + part_len)
+                let dp_b = std.f64.max((z_f_b - z_b_b).abs(), 2.0)
+                if z_f_b < -0.5 * part_len && z_f_mir > -0.5 * part_len && z_f_mir > z_b_mir + 0.5 {
+                    bores.push(BoreSeg {
+                        source_step: st.step_index,
+                        dia_mm: (d_hole * 100.0 + 0.5).floor() / 100.0,
+                        outer_dia_mm: (d_hole * 100.0 + 0.5).floor() / 100.0,
+                        z_front_mach: z_f_mir,
+                        z_back_mach: z_b_mir,
+                        depth_mm: dp_b,
+                        volume_mm3: 0.5 * st.delta_volume_mm3,
+                        label: st.label.clone(),
+                        is_rear: false,
+                    })
+                    continue
+                }
+            }
             if is_ax && r_ent <= 1.0 && rep_chk == 1u32 && d_hole > 38.0 {
                 let z_f_b = std.f64.max(zm0, zm1)
                 let z_b_b = std.f64.min(zm0, zm1)
@@ -10864,6 +10888,47 @@ pub fn synthesize_reverse_cam(
             } else {
                 .Some(front_bores[0].clone())
             }
+        }
+    }
+    // Never bore past axial hole entry tops / raised tube stubs sitting inside a coaxial front bore.
+    if front_bores.len() >= 2u64 {
+        let clamped_fb = false
+        for fbi in 1..front_bores.len() {
+            let seg_dia = front_bores[fbi].dia_mm
+            let seg_zf = front_bores[fbi].z_front_mach
+            let seg_zb = front_bores[fbi].z_back_mach
+            let z_stop = seg_zb
+            for h_cb in holes {
+                if h_cb.is_axial
+                    && h_cb.radial_pos_mm < 0.5 * seg_dia - 0.5
+                    && h_cb.z_start_mach > z_stop + 0.05
+                    && h_cb.z_start_mach < seg_zf - 0.5
+                {
+                    z_stop = h_cb.z_start_mach
+                }
+            }
+            if z_stop > seg_zb + 0.01 {
+                front_bores[fbi].z_back_mach = z_stop
+                front_bores[fbi].depth_mm = (seg_zf - z_stop).abs()
+                clamped_fb = true
+            }
+        }
+        if clamped_fb && front_bore_opt is .Some(fb_c) {
+            let deepest_z = front_bores[0].z_back_mach
+            for fbs in front_bores {
+                if fbs.z_back_mach < deepest_z { deepest_z = fbs.z_back_mach }
+            }
+            front_bore_opt = .Some(BoreSeg {
+                source_step: fb_c.source_step,
+                dia_mm: fb_c.dia_mm,
+                outer_dia_mm: fb_c.outer_dia_mm,
+                z_front_mach: fb_c.z_front_mach,
+                z_back_mach: deepest_z,
+                depth_mm: (fb_c.z_front_mach - deepest_z).abs(),
+                volume_mm3: fb_c.volume_mm3,
+                label: fb_c.label.clone(),
+                is_rear: false,
+            })
         }
     }
 
