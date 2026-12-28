@@ -797,11 +797,15 @@ priv fn nearest_ring_index(us: [f64], target: f64) -> u64 {
 }
 
 /// Checks if a periodic surface face has full-revolution `u`-wrapping loops with NO seam edge.
+/// Accepts either constant-`v` rings (`v_span < WRAP_TOL`) or a pair of disjoint scalloped
+/// `360°` rings (e.g. a torus/cylinder fillet trimmed by intersecting bosses where one loop's
+/// `v_span >= WRAP_TOL`), preventing `triangulate_explicit_uv_face` from plugging the hollow ring
+/// into a solid disk via the Newell-plane fallback.
 priv fn classify_periodic_band(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     loops: [LoopChain],
 ) -> (Vec<LoopChain>, Vec<LoopChain>) {
-    let (u_per, _) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
     if !u_per {
         return ([], [])
     }
@@ -812,6 +816,46 @@ priv fn classify_periodic_band(
             wrap_loops.push(clone_loop_chain(lp))
         } else {
             other_loops.push(clone_loop_chain(lp))
+        }
+    }
+    if wrap_loops.len() == 2 {
+        return (wrap_loops, other_loops)
+    }
+    // Fallback: two disjoint full-360° rings where one or both are scalloped (v_span >= WRAP_TOL).
+    let w_all: Vec<LoopChain> = []
+    let rem_all: Vec<LoopChain> = []
+    for lp in loops {
+        if lp.wraps_u && lp.vids.len() >= 3 {
+            w_all.push(clone_loop_chain(lp))
+        } else {
+            rem_all.push(clone_loop_chain(lp))
+        }
+    }
+    if w_all.len() == 2 {
+        let a = w_all[0]
+        let b = w_all[1]
+        let a_sum = 0.0
+        for p in a.uvs { a_sum += p.y }
+        let b_sum = 0.0
+        for p in b.uvs { b_sum += p.y }
+        let va = a_sum / a.uvs.len().to_f64()
+        let vb = b_sum / b.uvs.len().to_f64()
+        let raw_gap = (va - vb).abs()
+        let v_gap = if v_per {
+            let wrap_gap = (std.f64.TAU - raw_gap).abs()
+            if wrap_gap < raw_gap { wrap_gap } else { raw_gap }
+        } else {
+            raw_gap
+        }
+        // Shift b's v-interval near a's mean if v is periodic so overlap check is exact across +-PI.
+        let b_shift = if v_per { wrap_to_ref(vb, va) - vb } else { 0.0 }
+        let b_lo = b.v_min + b_shift
+        let b_hi = b.v_max + b_shift
+        let ov_lo = if a.v_min > b_lo { a.v_min } else { b_lo }
+        let ov_hi = if a.v_max < b_hi { a.v_max } else { b_hi }
+        let overlap = ov_hi - ov_lo
+        if v_gap > 1e-3 && overlap <= 0.05 {
+            return (w_all, rem_all)
         }
     }
     (wrap_loops, other_loops)
@@ -3394,6 +3438,7 @@ priv fn evaluate_tessellation_inner(
         let needs_curved_refine = false
 
         let other_empty = other_loops.is_empty()
+        let band_is_wavy = wrap_loops.len() == 2 && (wrap_loops[0].v_span >= WRAP_TOL || wrap_loops[1].v_span >= WRAP_TOL)
         let (has_band, band_a_vids, band_a_us, band_va, band_b_vids, band_b_us, band_vb, band_holes) = if wrap_loops.len() == 2 {
             let (av, au, va0) = sort_ring_by_u(wrap_loops[0].vids.view_of(), wrap_loops[0].uvs.view_of())
             let (bv, bu, vb0) = sort_ring_by_u(wrap_loops[1].vids.view_of(), wrap_loops[1].uvs.view_of())
@@ -3419,7 +3464,11 @@ priv fn evaluate_tessellation_inner(
 
         if has_band {
             if band_holes.is_empty() {
-                let v_segs = estimate_axial_v_segments(surf, band_va, band_vb, eff_deflection_mm, eff_angle_rad)
+                let v_segs = if band_is_wavy {
+                    1u64
+                } else {
+                    estimate_axial_v_segments(surf, band_va, band_vb, eff_deflection_mm, eff_angle_rad)
+                }
                 if v_segs <= 1 {
                     stitch_two_rings(band_a_vids.view_of(), band_a_us.view_of(), band_b_vids.view_of(), band_b_us.view_of(), mut face_tris)
                 } else {
