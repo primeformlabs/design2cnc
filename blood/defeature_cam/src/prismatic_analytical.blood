@@ -1079,7 +1079,7 @@ pub fn synthesize_analytical_prismatic(
         mut covered, mut tools,
     )
     let csinks = pa_stage_cone_csinks(
-        snap, stock_to_op1, cfg, axes.view_of(), holes.view_of(), mut covered,
+        snap, stock_to_op1, cfg, axes.view_of(), holes.view_of(), part_dx, part_dy, mut covered,
     )
     let pockets = pa_stage_planar_pockets(
         snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(),
@@ -2191,6 +2191,8 @@ priv fn pa_stage_cone_csinks(
     cfg: AnalyticalPrismaticConfig,
     axes: [CardAxis],
     holes: [CylHoleFeat],
+    part_dx: f64,
+    part_dy: f64,
     mut covered: Vec<bool>,
 ) -> Vec<ConeChamferFeat> {
     let nf = snap.faces.len()
@@ -2250,6 +2252,32 @@ priv fn pa_stage_cone_csinks(
         let u_c = p_mouth.x * ca.u.x + p_mouth.y * ca.u.y + p_mouth.z * ca.u.z
         let v_c = p_mouth.x * ca.v.x + p_mouth.y * ca.v.y + p_mouth.z * ca.v.z
         let z_f = p_mouth.x * ca.w.x + p_mouth.y * ca.w.y + p_mouth.z * ca.w.z
+        // Skip open-edge partial cones whose full 360° mouth circle escapes the part footprint
+        // (e.g., semicircular end-arc chamfers that would gouge solid interior walls).
+        if (ax_i == 0u8 || ax_i == 1u8)
+            && (u_c.abs() + r_max > part_dx * 0.5 + 0.5 || v_c.abs() + r_max > part_dy * 0.5 + 0.5)
+        {
+            continue
+        }
+        // Deduplicate coaxial same-face split cone patches (keep largest size).
+        let dup_idx: i64 = -1
+        for ci in 0..csinks.len() {
+            if csinks[ci].axis_idx == ax_i
+                && (csinks[ci].cut_u - u_c).abs() <= 0.1
+                && (csinks[ci].cut_v - v_c).abs() <= 0.1
+                && (csinks[ci].z_face - z_f).abs() <= 0.1
+                && (csinks[ci].r_inner - r_min).abs() <= 0.1
+            {
+                dup_idx = ci.to_i64()
+                break
+            }
+        }
+        if dup_idx >= 0 {
+            let di = dup_idx.to_u64()
+            if sz > csinks[di].size { csinks[di].size = sz }
+            covered[fi] = true
+            continue
+        }
         csinks.push(ConeChamferFeat {
             face_id: fi.to_u32(),
             axis_idx: ax_i,
@@ -4844,6 +4872,40 @@ priv fn pa_has_sharp_interior_tip(lp: d2cnc_defeature_cam.cam_common.Loop2Cam) -
     false
 }
 
+priv fn pa_loop_inside_loop(
+    inner: d2cnc_defeature_cam.cam_common.Loop2Cam,
+    outer: d2cnc_defeature_cam.cam_common.Loop2Cam,
+) -> bool {
+    if outer.is_full_circle {
+        let r2 = outer.circ_rad * outer.circ_rad
+        for s in inner.segs {
+            let dx0 = s.x0 - outer.circ_cx; let dy0 = s.y0 - outer.circ_cy
+            if dx0 * dx0 + dy0 * dy0 > r2 { return false }
+            let dx1 = s.x1 - outer.circ_cx; let dy1 = s.y1 - outer.circ_cy
+            if dx1 * dx1 + dy1 * dy1 > r2 { return false }
+        }
+        return !inner.segs.is_empty()
+    }
+    for s in inner.segs {
+        let pts_chk: Vec<(f64, f64)> = if s.is_arc && s.rad > 1e-6 {
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let da = if s.cw { a0 - a1 } else { a1 - a0 }
+            while da <= 0.0 { da += std.f64.TAU }
+            let am = if s.cw { a0 - 0.5 * da } else { a0 + 0.5 * da }
+            [(s.x0, s.y0), (s.cx + s.rad * am.cos(), s.cy + s.rad * am.sin()), (s.x1, s.y1)]
+        } else {
+            [(s.x0, s.y0), (0.5 * (s.x0 + s.x1), 0.5 * (s.y0 + s.y1))]
+        }
+        for (px, py) in pts_chk {
+            if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, px, py) {
+                return false
+            }
+        }
+    }
+    !inner.segs.is_empty()
+}
+
 priv fn pa_stage_split_thru_pockets(
     op1_z_top: f64,
     op1_z_bot: f64,
@@ -4853,6 +4915,49 @@ priv fn pa_stage_split_thru_pockets(
 ) {
     let orig_n = pockets.len()
     for pi in 0..orig_n {
+        if pockets[pi].axis_idx == 1u8 {
+            // Sequential stock-state web thinning for Op 2 through-pockets sitting cleanly
+            // inside an already-cleared wider Op 1 pocket cavity (strict `cut L/D <= 6.0`).
+            if pockets[pi].outer.is_full_circle || !pockets[pi].islands.is_empty() { continue }
+            let zt_o2 = pockets[pi].z_top
+            let zb_o2 = pockets[pi].z_bot
+            if zt_o2 < -op1_z_bot - 0.05 || zb_o2 > -op1_z_top + 0.05 { continue }
+            if zt_o2 - zb_o2 < 6.0 { continue }
+            let p_op1_lp = pa_flip_loop_y_ccw(pockets[pi].outer)
+            let cleared_floor_op1 = op1_z_top
+            let found_cav = false
+            for qi in 0..orig_n {
+                if pockets[qi].axis_idx != 0u8 || !pockets[qi].islands.is_empty() { continue }
+                if pockets[qi].z_top < op1_z_top - 0.05 { continue }
+                if (pockets[qi].outer.signed_area).abs() <= (pockets[pi].outer.signed_area).abs() + 10.0 { continue }
+                if pa_loop_inside_loop(p_op1_lp, pockets[qi].outer) {
+                    if pockets[qi].z_bot < cleared_floor_op1 {
+                        cleared_floor_op1 = pockets[qi].z_bot
+                        found_cav = true
+                    }
+                }
+            }
+            if !found_cav { continue }
+            let web_h2 = cleared_floor_op1 - op1_z_bot
+            if web_h2 < 0.5 || web_h2 >= (zt_o2 - zb_o2) - 1.0 { continue }
+            let cut_d2 = web_h2 + 0.2
+            let d_min_rig2 = (cut_d2 / 6.0).max(1.0)
+            let old_td2 = pockets[pi].tool_dia
+            let span_min2 = (pockets[pi].outer.max_x - pockets[pi].outer.min_x)
+                .min(pockets[pi].outer.max_y - pockets[pi].outer.min_y)
+            let min_r2 = span_min2 * 0.45
+            for s2 in pockets[pi].outer.segs {
+                if s2.is_arc && s2.rad > 0.1 && s2.rad < min_r2 { min_r2 = s2.rad }
+            }
+            let td_new2 = pa_pick_min_rigid_dia(d_min_rig2, (min_r2 * 2.0).min(old_td2))
+            pockets[pi].z_bot = zt_o2 - cut_d2
+            if td_new2 > 0.0 && td_new2 < old_td2 - 0.05 {
+                let tn_new2 = pa_register_tool(mut tools, td_new2, cut_d2)
+                pockets[pi].tool_dia = td_new2
+                pockets[pi].tool_name = tn_new2
+            }
+            continue
+        }
         if pockets[pi].axis_idx != 0u8 { continue }
         if pockets[pi].outer.is_full_circle || !pockets[pi].islands.is_empty() { continue }
         let zt = pockets[pi].z_top
