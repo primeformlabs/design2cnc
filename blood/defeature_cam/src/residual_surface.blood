@@ -203,59 +203,7 @@ pub struct UvwTriIndex {
     pub cells: Vec<Vec<u64>> = []
 }
 
-// ===========================================================================
-// Formatting Helpers (zero `-0.000`, pure Blood)
-// ===========================================================================
-
-priv fn clean_zero(v: f64) -> f64 {
-    if v.abs() < 1e-6 { 0.0 } else { v }
-}
-
-priv fn fmt_fixed(v: f64, decimals: u32) -> str {
-    let cv = clean_zero(v)
-    let scale = if decimals == 0u32 {
-        1.0
-    } else if decimals == 1u32 {
-        10.0
-    } else if decimals == 2u32 {
-        100.0
-    } else {
-        1000.0
-    }
-    let scaled = (cv * scale).round().to_i64()
-    if decimals == 0u32 {
-        return "${scaled}"
-    }
-    let neg = scaled < 0i64
-    let abs_s = if neg { -scaled } else { scaled }
-    let sc_i = scale.to_i64()
-    let ip = abs_s / sc_i
-    let fp = abs_s % sc_i
-    let sign = if neg && abs_s > 0i64 { "-" } else { "" }
-    if decimals == 1u32 {
-        "${sign}${ip}.${fp}"
-    } else if decimals == 2u32 {
-        let p = if fp < 10i64 { "0" } else { "" }
-        "${sign}${ip}.${p}${fp}"
-    } else {
-        let p = if fp < 10i64 { "00" } else if fp < 100i64 { "0" } else { "" }
-        "${sign}${ip}.${p}${fp}"
-    }
-}
-
-priv fn fmt_2(v: f64) -> str { fmt_fixed(v, 2u32) }
-priv fn fmt_3(v: f64) -> str { fmt_fixed(v, 3u32) }
-
-priv fn fmt_dia_ident(d: f64) -> str {
-    let s = (d * 10.0).round().to_i64()
-    let ip = s / 10i64
-    let fp = s % 10i64
-    if fp == 0i64 { "${ip}" } else { "${ip}_${fp}" }
-}
-
-priv fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
-    if x < lo { lo } else if x > hi { hi } else { x }
-}
+// Formatting & clamping delegated directly to `d2cnc_defeature_cam.cam_common` (`#1968` Phase A1.2b).
 
 priv fn max_f(a: f64, b: f64) -> f64 {
     if a > b { a } else { b }
@@ -301,7 +249,7 @@ pub fn axis_spec_from_normal(
     }
     let nx = n.x / ln
     let ny = n.y / ln
-    let nz = clamp_f(n.z / ln, -1.0, 1.0)
+    let nz = d2cnc_defeature_cam.cam_common.clamp_f64(n.z / ln, -1.0, 1.0)
     let a_deg = nz.acos() * RAD_TO_DEG
     let c_deg = if a_deg < 1e-4 || (180.0 - a_deg) < 1e-4 {
         0.0
@@ -311,8 +259,8 @@ pub fn axis_spec_from_normal(
     let (u, v, w) = trunnion_ac_basis(a_deg, c_deg)
     SurfaceAxisSpec {
         label: label.clone(),
-        tilt_a_deg: clean_zero(a_deg),
-        rotate_c_deg: clean_zero(c_deg),
+        tilt_a_deg: d2cnc_defeature_cam.cam_common.clean_zero(a_deg),
+        rotate_c_deg: d2cnc_defeature_cam.cam_common.clean_zero(c_deg),
         u,
         v,
         w,
@@ -387,20 +335,20 @@ pub fn estimate_min_concave_radius(
 /// `h <= sqrt(8 * R * tol)` clamped to `[0.10, 2.0]` mm.
 pub fn adaptive_patch_grid_step(min_concave_r_mm: f64, chord_tol_mm: f64) -> f64 {
     let r = max_f(min_concave_r_mm, 0.25)
-    let tol = clamp_f(chord_tol_mm, 0.002, 0.10)
-    clamp_f((8.0 * r * tol).sqrt(), 0.10, 2.0)
+    let tol = d2cnc_defeature_cam.cam_common.clamp_f64(chord_tol_mm, 0.002, 0.10)
+    d2cnc_defeature_cam.cam_common.clamp_f64((8.0 * r * tol).sqrt(), 0.10, 2.0)
 }
 
 /// Selects a standard ball-nose tool diameter strictly fitting inside `2 * min_concave_r_mm`.
 pub fn select_ball_tool_dia(min_concave_r_mm: f64, min_dia: f64, max_dia: f64) -> f64 {
-    let cap = clamp_f(2.0 * max_f(min_concave_r_mm, 0.25) * 0.90, min_dia, max_dia)
+    let cap = d2cnc_defeature_cam.cam_common.clamp_f64(2.0 * max_f(min_concave_r_mm, 0.25) * 0.90, min_dia, max_dia)
     let cands: [f64; 10] = [8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
     for d in cands {
         if d <= cap + 1e-6 && d >= min_dia - 1e-6 {
             return d
         }
     }
-    clamp_f(min_dia, 0.5, max_dia)
+    d2cnc_defeature_cam.cam_common.clamp_f64(min_dia, 0.5, max_dia)
 }
 
 /// Selects a standard ball-nose tool diameter fitting both local curvature (`2 * min_concave_r_mm`)
@@ -416,22 +364,33 @@ pub fn select_ball_tool_dia_for_span(
     select_ball_tool_dia(r_eff, min_dia, max_dia)
 }
 
-/// Constructs a ClearNC `CNC-5X03`-safe ball-nose tool sized for `cut_depth_mm`.
+/// Constructs a ClearNC `CNC-5X03`-safe ball-nose tool sized for `cut_depth_mm`,
+/// delegating rigidity/reach/holder geometry to `d2cnc_defeature_cam.cam_common.pick_rigid_tool`.
 pub fn build_ball_tool_for_patch(dia_mm: f64, cut_depth_mm: f64) -> ResidualBallTool {
-    let d = clamp_f(dia_mm, 0.5, 16.0)
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+    let d = d2cnc_defeature_cam.cam_common.clamp_f64(dia_mm, 0.5, 16.0)
     let dep = max_f(cut_depth_mm, 1.0)
-    let fl = max_f(dep + 2.0, d * 3.0)
-    let rch = max_f(dep + 4.0, fl + 4.0)
-    let holder_d = max_f(d + 6.0, 10.0)
+    let spec = d2cnc_defeature_cam.cam_common.pick_rigid_tool(
+        d2cnc_defeature_cam.cam_common.ToolSizingRequest {
+            max_dia_mm: d,
+            min_dia_mm: d,
+            cut_depth_mm: dep,
+            machine_max_rpm: pol.default_machine_max_rpm,
+            max_l_over_d: pol.default_max_l_over_d,
+            span_fill_ratio: 1.0,
+            is_ball: true,
+        },
+        pol,
+    )
     ResidualBallTool {
-        dsl_name: "bm_sf_${fmt_dia_ident(d)}_${fmt_fixed(rch, 0u32)}",
-        dia_mm: d,
-        flute_len_mm: fl,
-        reach_mm: rch,
-        shank_dia_mm: d,
-        holder_dia_mm: holder_d,
-        holder_len_mm: 40.0,
-        gauge_len_mm: max_f(rch + 50.0, 90.0),
+        dsl_name: "bm_sf_${d2cnc_defeature_cam.cam_common.fmt_dia_ident(spec.dia_mm)}_${d2cnc_defeature_cam.cam_common.fmt_fixed(spec.reach_mm, 0u32)}",
+        dia_mm: spec.dia_mm,
+        flute_len_mm: spec.flute_len_mm,
+        reach_mm: spec.reach_mm,
+        shank_dia_mm: spec.shank_dia_mm,
+        holder_dia_mm: spec.holder_dia_mm,
+        holder_len_mm: spec.holder_len_mm,
+        gauge_len_mm: spec.gauge_len_mm,
     }
 }
 
@@ -441,7 +400,7 @@ priv fn intern_ball_tool(
     dia_mm: f64,
     cut_depth_mm: f64,
 ) -> str {
-    let d = clamp_f(dia_mm, 0.5, 16.0)
+    let d = d2cnc_defeature_cam.cam_common.clamp_f64(dia_mm, 0.5, 16.0)
     let need_fl = max_f(cut_depth_mm + 2.0, d * 3.0)
     let need_rch = max_f(cut_depth_mm + 4.0, need_fl + 4.0)
     for ti in 0..tools.len() {
@@ -512,8 +471,8 @@ pub fn build_uvw_tri_index(
     let du = max_f(u_hi - u_lo, 1.0)
     let dv = max_f(v_hi - v_lo, 1.0)
     let cell = max_f(target_cell_mm, 1.0)
-    let nx_f = clamp_f((du / cell).ceil(), 1.0, 64.0)
-    let ny_f = clamp_f((dv / cell).ceil(), 1.0, 64.0)
+    let nx_f = d2cnc_defeature_cam.cam_common.clamp_f64((du / cell).ceil(), 1.0, 64.0)
+    let ny_f = d2cnc_defeature_cam.cam_common.clamp_f64((dv / cell).ceil(), 1.0, 64.0)
     let nx = nx_f.to_u64()
     let ny = ny_f.to_u64()
     let inv_cu = nx_f / du
@@ -529,10 +488,10 @@ pub fn build_uvw_tri_index(
         let tu1 = max_f(p[0], max_f(p[3], p[6]))
         let tv0 = min_f(p[1], min_f(p[4], p[7]))
         let tv1 = max_f(p[1], max_f(p[4], p[7]))
-        let ix0 = clamp_f(((tu0 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
-        let ix1 = clamp_f(((tu1 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
-        let iy0 = clamp_f(((tv0 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
-        let iy1 = clamp_f(((tv1 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        let ix0 = d2cnc_defeature_cam.cam_common.clamp_f64(((tu0 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let ix1 = d2cnc_defeature_cam.cam_common.clamp_f64(((tu1 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let iy0 = d2cnc_defeature_cam.cam_common.clamp_f64(((tv0 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        let iy1 = d2cnc_defeature_cam.cam_common.clamp_f64(((tv1 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
         for ix in ix0..(ix1 + 1u64) {
             for iy in iy0..(iy1 + 1u64) {
                 cells[iy * nx + ix].push(ti)
@@ -597,7 +556,7 @@ pub fn ray_max_w_indexed(gu: f64, gv: f64, idx: UvwTriIndex) -> Option<f64> {
     if gu < idx.u0 - 1e-5 || gv < idx.v0 - 1e-5 || ix_f > nx_f + 1e-5 || iy_f > ny_f + 1e-5 {
         return .None
     }
-    let cid = clamp_f(iy_f, 0.0, ny_f - 1.0).to_u64() * idx.nx + clamp_f(ix_f, 0.0, nx_f - 1.0).to_u64()
+    let cid = d2cnc_defeature_cam.cam_common.clamp_f64(iy_f, 0.0, ny_f - 1.0).to_u64() * idx.nx + d2cnc_defeature_cam.cam_common.clamp_f64(ix_f, 0.0, nx_f - 1.0).to_u64()
     if cid >= idx.cells.len() { return .None }
     let best = std.f64.NEG_INFINITY
     let hit = false
@@ -821,12 +780,12 @@ priv fn apply_sample_lift(
     if tu < u_lo - 1e-6 || tu > u_hi + 1e-6 || tv < v_lo - 1e-6 || tv > v_hi + 1e-6 {
         return false
     }
-    let ci_f = clamp_f(((tu - u_lo) / du).floor(), 0.0, (nu - 2u64).to_f64())
-    let cj_f = clamp_f(((tv - v_lo) / dv).floor(), 0.0, (nv - 2u64).to_f64())
+    let ci_f = d2cnc_defeature_cam.cam_common.clamp_f64(((tu - u_lo) / du).floor(), 0.0, (nu - 2u64).to_f64())
+    let cj_f = d2cnc_defeature_cam.cam_common.clamp_f64(((tv - v_lo) / dv).floor(), 0.0, (nv - 2u64).to_f64())
     let ci = ci_f.to_u64()
     let cj = cj_f.to_u64()
-    let s = clamp_f((tu - (u_lo + ci_f * du)) / du, 0.0, 1.0)
-    let t = clamp_f((tv - (v_lo + cj_f * dv)) / dv, 0.0, 1.0)
+    let s = d2cnc_defeature_cam.cam_common.clamp_f64((tu - (u_lo + ci_f * du)) / du, 0.0, 1.0)
+    let t = d2cnc_defeature_cam.cam_common.clamp_f64((tv - (v_lo + cj_f * dv)) / dv, 0.0, 1.0)
     let i00 = ci * nv + cj
     let i10 = (ci + 1u64) * nv + cj
     let i01 = ci * nv + cj + 1u64
@@ -974,7 +933,7 @@ priv fn lift_edge_crossings(
             while k <= k1 {
                 let t = (k.to_f64() - x0) / dx
                 if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
-                    let tc = clamp_f(t, 0.0, 1.0)
+                    let tc = d2cnc_defeature_cam.cam_common.clamp_f64(t, 0.0, 1.0)
                     let gu = u_lo + k.to_f64() * du
                     let gv = av + tc * (bv - av)
                     let gw = aw + tc * (bw - aw)
@@ -995,7 +954,7 @@ priv fn lift_edge_crossings(
             while k <= k1 {
                 let t = (k.to_f64() - y0) / dy
                 if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
-                    let tc = clamp_f(t, 0.0, 1.0)
+                    let tc = d2cnc_defeature_cam.cam_common.clamp_f64(t, 0.0, 1.0)
                     let gu = au + tc * (bu - au)
                     let gv = v_lo + k.to_f64() * dv
                     let gw = aw + tc * (bw - aw)
@@ -1020,7 +979,7 @@ priv fn lift_edge_crossings(
             while k <= k1 {
                 let t = (k.to_f64() - d0) / dd
                 if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
-                    let tc = clamp_f(t, 0.0, 1.0)
+                    let tc = d2cnc_defeature_cam.cam_common.clamp_f64(t, 0.0, 1.0)
                     let gu = au + tc * (bu - au)
                     let gv = av + tc * (bv - av)
                     let gw = aw + tc * (bw - aw)
@@ -1045,7 +1004,7 @@ priv fn lift_edge_crossings(
             while k <= k1 {
                 let t = (k.to_f64() - s0) / ds
                 if t >= t_lo - 1e-7 && t <= t_hi + 1e-7 {
-                    let tc = clamp_f(t, 0.0, 1.0)
+                    let tc = d2cnc_defeature_cam.cam_common.clamp_f64(t, 0.0, 1.0)
                     let gu = au + tc * (bu - au)
                     let gv = av + tc * (bv - av)
                     let gw = aw + tc * (bw - aw)
@@ -1198,8 +1157,8 @@ priv fn build_surface_patch_inner(
         if su < cfg.min_patch_span_mm || sv < cfg.min_patch_span_mm {
             return .None
         }
-        nu = clamp_f((su / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
-        nv = clamp_f((sv / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+        nu = d2cnc_defeature_cam.cam_common.clamp_f64((su / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+        nv = d2cnc_defeature_cam.cam_common.clamp_f64((sv / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
         du = su / (nu - 1u64).to_f64()
         dv = sv / (nv - 1u64).to_f64()
 
@@ -1526,7 +1485,7 @@ priv fn build_surface_patch_inner(
         return .None
     }
     let reach_need = max_f(z_top - z_bot, 1.0)
-    let scallop = clamp_f(min_f(cfg.chord_tol_mm * 6.0, tool_dia_mm * 0.05), 0.025, 0.15)
+    let scallop = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(cfg.chord_tol_mm * 6.0, tool_dia_mm * 0.05), 0.025, 0.15)
     .Some(ResidualSurfacePatch {
         face_ids: [face.face_id],
         axis_label: axis.label.clone(),
@@ -1821,7 +1780,7 @@ priv fn build_swarf_strip_for_face(
     let span_t = t_hi - t_lo
     let span_a = a_hi - a_lo
     if span_t < 2.0 || span_a < 1.5 { return .None }
-    let dia_0 = clamp_f(min_f(2.0, min_f(span_t * 0.30, span_a * 0.50)), max_f(min_ball_dia_mm, 0.8), 2.5)
+    let dia_0 = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(2.0, min_f(span_t * 0.30, span_a * 0.50)), max_f(min_ball_dia_mm, 0.8), 2.5)
     let dia_tries: [f64; 2] = [dia_0, max_f(min_ball_dia_mm, 0.8)]
     for dt_idx in 0..2u64 {
         let dia = dia_tries[dt_idx]
@@ -1832,7 +1791,7 @@ priv fn build_swarf_strip_for_face(
         let t_s1 = t_hi - end_pad
         if t_s1 - t_s0 < max_f(1.0, 0.5 * dia) { continue }
 
-        let n_st = clamp_f(((t_s1 - t_s0) / 2.0).ceil() + 1.0, 3.0, 10.0).to_u64()
+        let n_st = d2cnc_defeature_cam.cam_common.clamp_f64(((t_s1 - t_s0) / 2.0).ceil() + 1.0, 3.0, 10.0).to_u64()
         let top_rail: Vec<[f64; 3]> = Vec.with_capacity(n_st)
         let bot_rail: Vec<[f64; 3]> = Vec.with_capacity(n_st)
         let bin_w = (t_s1 - t_s0) / max_f((n_st - 1u64).to_f64(), 1.0)
@@ -1944,7 +1903,7 @@ priv fn build_swarf_strip_for_face(
             if h0_len > 1e-4 && h1_len > 1e-4 {
                 let ax0_u = t0.sub(b0).scale(1.0 / h0_len)
                 let ax1_u = t1.sub(b1).scale(1.0 / h1_len)
-                let t_cos = clamp_f(ax0_u.dot(ax1_u), -1.0, 1.0)
+                let t_cos = d2cnc_defeature_cam.cam_common.clamp_f64(ax0_u.dot(ax1_u), -1.0, 1.0)
                 let t_sin = max_f(0.0, 1.0 - t_cos * t_cos).sqrt()
                 let h_max = max_f(h0_len, h1_len)
                 if 0.25 * h_max * t_sin > 0.015 {
@@ -2113,8 +2072,8 @@ priv fn build_lofted_5x_patch_inner(
     // Crisp `6..10` grid for single faces (`6..12` for larger multi-face continuous sheets)
     // keeps ClearNC lofted CSG fast while MLS eliminates IDW border shrinkage.
     let eff_max_g = if max_f(span_u, span_v) >= 12.0 { max_grid_dim_f } else { min_f(max_grid_dim_f, 10.0) }
-    let nu = clamp_f((span_u / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
-    let nv = clamp_f((span_v / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
+    let nu = d2cnc_defeature_cam.cam_common.clamp_f64((span_u / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
+    let nv = d2cnc_defeature_cam.cam_common.clamp_f64((span_v / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
     let du0 = span_u / (nu - 1u64).to_f64()
     let dv0 = span_v / (nv - 1u64).to_f64()
     let max_d = max_f(du0, dv0) * 2.25
@@ -2487,7 +2446,7 @@ priv fn build_lofted_5x_patch_inner(
                 } else {
                     max_f(cfg.min_ball_dia_mm, 1.0)
                 }
-                let dia = clamp_f(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), min_dia_l5x, 4.0)
+                let dia = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(2.0 * face.min_concave_r_mm, min_f(span_u, span_v) * 0.5), min_dia_l5x, 4.0)
                 return .Some(ResidualSurfacePatch {
                     face_ids: [face.face_id],
                     axis_label: "L5X",
@@ -3414,7 +3373,7 @@ pub fn plan_residual_surface_finish(
 pub fn render_residual_ball_tools_dsl(tools: [ResidualBallTool]) -> str {
     let out = ""
     for t in tools {
-        out.push("  tool ${t.dsl_name} { type: ball_end_mill, dia: ${fmt_2(t.dia_mm)}mm, flutes: 2, flute_len: ${fmt_2(t.flute_len_mm)}mm, reach: ${fmt_2(t.reach_mm)}mm, shank_dia: ${fmt_2(t.shank_dia_mm)}mm, holder_dia: ${fmt_2(t.holder_dia_mm)}mm, holder_len: ${fmt_2(t.holder_len_mm)}mm, gauge_len: ${fmt_2(t.gauge_len_mm)}mm, center_cutting: true }\n")
+        out.push("  tool ${t.dsl_name} { type: ball_end_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.dia_mm)}mm, flutes: 2, flute_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.flute_len_mm)}mm, reach: ${d2cnc_defeature_cam.cam_common.fmt_2(t.reach_mm)}mm, shank_dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.shank_dia_mm)}mm, holder_dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.holder_dia_mm)}mm, holder_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.holder_len_mm)}mm, gauge_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.gauge_len_mm)}mm, center_cutting: true }\n")
     }
     out
 }
@@ -3436,12 +3395,12 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
         let fid0 = if p.face_ids.is_empty() { 0u32 } else { p.face_ids[0u64] }
         out.push("\n  step \"Pillar B Residual Surface ${idx} (${p.axis_label}, F${fid0})\" {\n")
         if needs_wp {
-            out.push("    work_plane \"ResSF_${idx}_${p.axis_label}\" (tilt_a: ${fmt_3(p.tilt_a_deg)}deg, rotate_c: ${fmt_3(p.rotate_c_deg)}deg, origin: (${fmt_3(p.origin_cnc[0])}mm, ${fmt_3(p.origin_cnc[1])}mm, ${fmt_3(p.origin_cnc[2])}mm)) {\n")
+            out.push("    work_plane \"ResSF_${idx}_${p.axis_label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(p.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(p.rotate_c_deg)}deg, origin: (${d2cnc_defeature_cam.cam_common.fmt_3(p.origin_cnc[0])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(p.origin_cnc[1])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(p.origin_cnc[2])}mm)) {\n")
         }
         out.push("${if needs_wp { "      " } else { "    " }}surface_finish {\n")
         out.push("${indent}  tool:       ${p.tool_name}\n")
-        out.push("${indent}  z_top:      ${fmt_3(p.z_top_mm)}mm\n")
-        out.push("${indent}  z_bottom:   ${fmt_3(p.z_bottom_mm)}mm\n")
+        out.push("${indent}  z_top:      ${d2cnc_defeature_cam.cam_common.fmt_3(p.z_top_mm)}mm\n")
+        out.push("${indent}  z_bottom:   ${d2cnc_defeature_cam.cam_common.fmt_3(p.z_bottom_mm)}mm\n")
         out.push("${indent}  patch_rows: [\n")
         for ri in 0..p.rows.len() {
             if ri > 0u64 { out.push(",\n") }
@@ -3450,7 +3409,7 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             for ci in 0..row.len() {
                 if ci > 0u64 { out.push(", ") }
                 let pt = row[ci]
-                out.push("(${fmt_3(pt[0])}mm, ${fmt_3(pt[1])}mm, ${fmt_3(pt[2])}mm)")
+                out.push("(${d2cnc_defeature_cam.cam_common.fmt_3(pt[0])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pt[1])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pt[2])}mm)")
             }
             out.push("]")
         }
@@ -3464,13 +3423,13 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
                 for ci in 0..trow.len() {
                     if ci > 0u64 { out.push(", ") }
                     let tp = trow[ci]
-                    out.push("(${fmt_3(tp[0])}mm, ${fmt_3(tp[1])}mm, ${fmt_3(tp[2])}mm)")
+                    out.push("(${d2cnc_defeature_cam.cam_common.fmt_3(tp[0])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(tp[1])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(tp[2])}mm)")
                 }
                 out.push("]")
             }
             out.push("\n${indent}  ]\n")
         }
-        out.push("${indent}  scallop:    ${fmt_3(p.scallop_mm)}mm\n")
+        out.push("${indent}  scallop:    ${d2cnc_defeature_cam.cam_common.fmt_3(p.scallop_mm)}mm\n")
         out.push("${indent}  speed:      10000 rpm\n")
         out.push("${indent}  feed:       1200 mm/min\n")
         out.push("${indent}  coolant:    flood\n")
@@ -3494,17 +3453,17 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             for k in 0..sw.top_rail.len() {
                 if k > 0u64 { out.push(", ") }
                 let pt = sw.top_rail[k]
-                out.push("(${fmt_3(pt[0])}mm, ${fmt_3(pt[1])}mm, ${fmt_3(pt[2])}mm)")
+                out.push("(${d2cnc_defeature_cam.cam_common.fmt_3(pt[0])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pt[1])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pt[2])}mm)")
             }
             out.push("]\n")
             out.push("      bot_rail: [")
             for k in 0..sw.bot_rail.len() {
                 if k > 0u64 { out.push(", ") }
                 let pt = sw.bot_rail[k]
-                out.push("(${fmt_3(pt[0])}mm, ${fmt_3(pt[1])}mm, ${fmt_3(pt[2])}mm)")
+                out.push("(${d2cnc_defeature_cam.cam_common.fmt_3(pt[0])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pt[1])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pt[2])}mm)")
             }
             out.push("]\n")
-            out.push("      lead_deg: ${fmt_2(sw.lead_deg)}deg\n")
+            out.push("      lead_deg: ${d2cnc_defeature_cam.cam_common.fmt_2(sw.lead_deg)}deg\n")
             out.push("      speed:    10000 rpm\n")
             out.push("      feed:     1200 mm/min\n")
             out.push("      coolant:  flood\n")
