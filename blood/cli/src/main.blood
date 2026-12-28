@@ -827,7 +827,7 @@ priv fn build_mesh_audit_request(
     // `#757`: emit `target_tris` (when performing a full audit, zero extra tessellation cost!)
     // so ClearNC `audit-faces` performs two-sided reverse phantom-cut detection!
     let target_tris_out: Vec<Vec<f64>> = []
-    if only_face_ids.is_empty() && n_tri <= 20000u64 {
+    if only_face_ids.is_empty() && n_tri <= 80000u64 {
         for ti in 0..n_tri {
             let t = mesh.triangles[ti]
             let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
@@ -878,16 +878,25 @@ priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64)
     let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
     let xf = build_plan_stock_to_cnc_4x4(plan, ax_allow_mm)
     let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
+    let n_faces = body.brep.snap.face_count()
     let req = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
         .Ok(bb) => {
             let tol = d2cnc_tess_core.mesh.MeshTolerance {
-                linear_deflection_mm: 0.08,
-                angular_deflection_rad: 0.35,
+                linear_deflection_mm: 0.015,
+                angular_deflection_rad: 0.12,
                 relative: false,
             }
             match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
                 .Ok(tp) => {
-                    match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel) {
+                    // Keep fast preview mode only for mega-meshes (>~150k tris, V > 75k or > 2000 faces)
+                    // so audit chord sag matches CAM precision on all normal/complex parts.
+                    let use_preview = tp.planned_positions.len() > 75000u64 || n_faces > 2000u64
+                    let cert_res = if use_preview {
+                        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel)
+                    } else {
+                        d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel)
+                    }
+                    match cert_res {
                         .Ok(cert) => build_mesh_audit_request(body.brep.snap, cert.mesh, frame, pol, only_face_ids, xf.view_of()),
                         .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
                     }
