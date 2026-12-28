@@ -833,6 +833,171 @@ priv fn mark_reflex_if_needed(
     }
 }
 
+/// Fast O(N) exact two-rail monotone strip triangulator for simple hole-free CCW UV ribbons
+/// (e.g., high-vertex-count involute gear flanks, helical threads, and swept bands where
+/// `n > 256` would otherwise fall back to round-robin ear clipping and create bore-crossing
+/// fans). Every emitted triangle is verified `orient2d >= 0` and the total area is verified
+/// against `expected_area`; on any non-monotone or folded shape it returns `.None` cleanly so
+/// the caller falls back to general ear clipping with zero risk.
+priv fn try_triangulate_monotone_strip_axis(
+    ring: [u32],
+    points: [d2cnc_brep_core.geom.Pt2],
+    expected_area: f64,
+    major_is_x: bool,
+) -> Option<Vec<UvTri>> {
+    let n = ring.len()
+    if n < 6 {
+        return .None
+    }
+    let min_maj = if major_is_x { points[ring[0].to_u64()].x } else { points[ring[0].to_u64()].y }
+    let max_maj = min_maj
+    let i_lo: u64 = 0
+    let i_hi: u64 = 0
+    for i in 1..n {
+        let p = points[ring[i].to_u64()]
+        let m = if major_is_x { p.x } else { p.y }
+        if m < min_maj {
+            min_maj = m
+            i_lo = i
+        }
+        if m > max_maj {
+            max_maj = m
+            i_hi = i
+        }
+    }
+    let span = max_maj - min_maj
+    if !span.is_finite() || span <= 1e-12 || i_lo == i_hi {
+        return .None
+    }
+    let mono_eps = 1e-5 * span
+
+    // Split CCW ring at (i_lo, i_hi) into two rails both ordered from min_maj -> max_maj.
+    // Walking CCW forward from i_lo to i_hi keeps the interior on the left of `bot`.
+    let bot: Vec<u32> = []
+    let cur = i_lo
+    while true {
+        bot.push(ring[cur])
+        if cur == i_hi { break }
+        cur = if cur + 1 < n { cur + 1 } else { 0 }
+        if bot.len() > n { return .None }
+    }
+    let top: Vec<u32> = []
+    let cur2 = i_lo
+    while true {
+        top.push(ring[cur2])
+        if cur2 == i_hi { break }
+        cur2 = if cur2 == 0 { n - 1 } else { cur2 - 1 }
+        if top.len() > n { return .None }
+    }
+    if bot.len() < 2 || top.len() < 2 || bot.len() + top.len() != n + 2 {
+        return .None
+    }
+
+    // Verify both rails are monotone non-decreasing along the major axis.
+    for i in 1..bot.len() {
+        let p0 = points[bot[i - 1].to_u64()]
+        let p1 = points[bot[i].to_u64()]
+        let m0 = if major_is_x { p0.x } else { p0.y }
+        let m1 = if major_is_x { p1.x } else { p1.y }
+        if m1 < m0 - mono_eps { return .None }
+    }
+    for i in 1..top.len() {
+        let p0 = points[top[i - 1].to_u64()]
+        let p1 = points[top[i].to_u64()]
+        let m0 = if major_is_x { p0.x } else { p0.y }
+        let m1 = if major_is_x { p1.x } else { p1.y }
+        if m1 < m0 - mono_eps { return .None }
+    }
+
+    // Two-pointer zipper merge always advancing the smaller next major coordinate.
+    let tris: Vec<UvTri> = Vec.with_capacity(n - 2)
+    let area_acc = CompSum.new()
+    let a: u64 = 0
+    let b: u64 = 0
+    let b_last = bot.len() - 1
+    let t_last = top.len() - 1
+    while a < b_last || b < t_last {
+        let can_a = a < b_last
+        let can_b = b < t_last
+        let prefer_a = if !can_b {
+            true
+        } else if !can_a {
+            false
+        } else {
+            let pa_n = points[bot[a + 1].to_u64()]
+            let pb_n = points[top[b + 1].to_u64()]
+            let ma_n = if major_is_x { pa_n.x } else { pa_n.y }
+            let mb_n = if major_is_x { pb_n.x } else { pb_n.y }
+            ma_n <= mb_n
+        }
+        let emitted = false
+        for attempt in 0..2u64 {
+            let take_a = if attempt == 0 { prefer_a } else { !prefer_a }
+            if take_a && !can_a { continue }
+            if !take_a && !can_b { continue }
+            let (i0, i1, i2) = if take_a {
+                (bot[a], bot[a + 1], top[b])
+            } else {
+                (bot[a], top[b + 1], top[b])
+            }
+            if i0 == i1 || i1 == i2 || i2 == i0 {
+                // Skip the shared endpoint duplicate at start/end of the two rails.
+                if take_a { a += 1 } else { b += 1 }
+                emitted = true
+                break
+            }
+            let o = d2cnc_brep_core.robust_pred.orient2d(
+                points[i0.to_u64()],
+                points[i1.to_u64()],
+                points[i2.to_u64()],
+            )
+            if o >= 0.0 {
+                tris.push(UvTri { i0, i1, i2 })
+                area_acc.add(0.5 * o)
+                if take_a { a += 1 } else { b += 1 }
+                emitted = true
+                break
+            }
+        }
+        if !emitted {
+            return .None
+        }
+    }
+    if tris.len() != n - 2 {
+        return .None
+    }
+    let area_tol = std.f64.max(1e-9, 1e-6 * expected_area.abs())
+    if (area_acc.value() - expected_area).abs() > area_tol {
+        return .None
+    }
+    .Some(tris)
+}
+
+priv fn try_triangulate_monotone_strip(
+    ring: [u32],
+    points: [d2cnc_brep_core.geom.Pt2],
+    expected_area: f64,
+) -> Option<Vec<UvTri>> {
+    let n = ring.len()
+    if n < 6 { return .None }
+    let min_x = points[ring[0].to_u64()].x
+    let max_x = min_x
+    let min_y = points[ring[0].to_u64()].y
+    let max_y = min_y
+    for i in 1..n {
+        let p = points[ring[i].to_u64()]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let primary_x = (max_x - min_x) >= (max_y - min_y)
+    if try_triangulate_monotone_strip_axis(ring, points, expected_area, primary_x) is .Some(t1) {
+        return .Some(t1)
+    }
+    try_triangulate_monotone_strip_axis(ring, points, expected_area, !primary_x)
+}
+
 /// Triangulates a simple 2D UV polygon with zero or more interior hole loops using
 /// Eberly mutual-visibility hole-bridging (descending max-X order) and exact `orient2d`
 /// best-conditioned ear clipping.
@@ -939,6 +1104,14 @@ pub fn triangulate_uv_polygon(
         let m_pt = points[m_idx.to_u64()]
         let bridge_pos = find_bridge_vertex_pos(ring.view_of(), points.view_of(), m_pt)?
         ring = splice_hole(ring.view_of(), bridge_pos, hole_rings[hi].view_of(), m_pos)
+    }
+
+    // O(N) exact two-rail monotone strip fast path for hole-free ribbon polygons (handles
+    // 1,000–10,000+ vertex gear/thread/fillet strips instantaneously without corner-fanning).
+    if holes.is_empty() && ring.len() >= 6 {
+        if try_triangulate_monotone_strip(ring.view_of(), points.view_of(), expected_area.value()) is .Some(strip_tris) {
+            return .Ok(UvTriangulation { points, triangles: strip_tris })
+        }
     }
 
     // Ear-clip the bridged ring, preferring best-conditioned strictly convex ears.
