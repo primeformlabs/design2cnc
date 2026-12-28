@@ -48,6 +48,8 @@ pub struct ResidualSlicerConfig {
     pub hole_chord_guard_mm: f64 = 0.018
     pub enable_micro_rest_machining: bool = true
     pub max_rest_ops_per_slab: u64 = 4u64
+    pub enable_oblique_planar_faces: bool = true
+    pub max_oblique_faces_per_setup: u64 = 12u64
 }
 
 /// Triangle in working CNC frame coordinates.
@@ -58,6 +60,7 @@ pub struct Tri3 {
     pub c: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
     pub normal: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 {}
     pub area: f64 = 0.0
+    pub is_planar: bool = true
 }
 
 /// Right-handed ClearNC `work_plane (tilt_a, rotate_c)` basis (`tilt_b = 0°`).
@@ -889,7 +892,7 @@ pub fn transform_tris_to_axis(
             t.normal.dot(axis.v_dir),
             t.normal.dot(axis.w_dir),
         )
-        out.push(Tri3 { a: pa, b: pb, c: pc, normal: n, area: t.area })
+        out.push(Tri3 { a: pa, b: pb, c: pc, normal: n, area: t.area, is_planar: t.is_planar })
     }
     out
 }
@@ -902,7 +905,7 @@ pub fn flip_tris_front_to_back(tris: [Tri3], stock_dz: f64) -> Vec<Tri3> {
         let pb = d2cnc_brep_core.geom.Pt3.new(t.b.x, -t.b.y, -stock_dz - t.b.z)
         let pc = d2cnc_brep_core.geom.Pt3.new(t.c.x, -t.c.y, -stock_dz - t.c.z)
         let n = d2cnc_brep_core.geom.Vec3.new(t.normal.x, -t.normal.y, -t.normal.z)
-        out.push(Tri3 { a: pa, b: pb, c: pc, normal: n, area: t.area })
+        out.push(Tri3 { a: pa, b: pb, c: pc, normal: n, area: t.area, is_planar: t.is_planar })
     }
     out
 }
@@ -1200,6 +1203,327 @@ pub fn extract_critical_w_levels(
         }
     }
     out
+}
+
+/// Exact analytical oblique `3+2` planar-face clearing op (zero 14-slab re-slicing bloat!).
+@derive(Eq, Show)
+pub struct ObliquePlanarOp {
+    pub axis: WorkAxisSpec = WorkAxisSpec {}
+    pub w_top: f64 = 0.0
+    pub w_face: f64 = 0.0
+    pub boundary: Vec<d2cnc_brep_core.geom.Pt2> = []
+    pub islands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    pub dia: f64 = 0.0
+    pub area: f64 = 0.0
+}
+
+/// Discovers truly coplanar non-cardinal oblique planar face clusters in a setup frame
+/// (`Op 1` or flipped `Op 2`), subtracts ALL geometry strictly above each plane
+/// (`w > w_face + 0.008mm`) using exact/CW-hole-preserving Boolean difference, checks vise
+/// jaw clearance, and returns minimal single-pass `3+2` facing pocket ops (`0`-gouge theorem).
+pub fn extract_oblique_planar_ops(
+    tris: [Tri3],
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    vise_z: f64,
+    is_op2: bool,
+    cfg: ResidualSlicerConfig,
+) -> Vec<ObliquePlanarOp> {
+    let max_faces = cfg.max_oblique_faces_per_setup
+    if !cfg.enable_oblique_planar_faces || max_faces == 0u64 { return [] }
+    let dirs: Vec<d2cnc_brep_core.geom.Vec3> = []
+    let offs: Vec<f64> = []
+    let areas: Vec<f64> = []
+    let tri_lists: Vec<Vec<u64>> = []
+
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        // Strictly cluster true analytical planar CAD faces — never tessellated cylinder/cone/fillet facets.
+        if !t.is_planar { continue }
+        if t.area < 0.05 { continue }
+        let .Ok(n) = t.normal.normalize() else { continue }
+        if !n.is_finite() { continue }
+        // Exclude near-cardinal faces (already handled by Op 1 / Op 2 / PX/NX/PY/NY).
+        let amax = std.f64.max(n.x.abs(), std.f64.max(n.y.abs(), n.z.abs()))
+        if amax > 0.985 { continue }
+        // Real 5-axis trunnion travel (`tilt_a <= ~93°`) per setup; flipped Op 2 covers the underside.
+        if n.z < -0.05 { continue }
+        let da = t.a.sub_pt(wp_origin)
+        let d_cur = da.dot(n)
+        // Reject non-flat/warped triangles whose vertices deviate from the plane.
+        let db = t.b.sub_pt(wp_origin).dot(n)
+        let dc = t.c.sub_pt(wp_origin).dot(n)
+        if (db - d_cur).abs() > 0.03 || (dc - d_cur).abs() > 0.03 { continue }
+        let merged = false
+        for ci in 0..dirs.len() {
+            if dirs[ci].dot(n) >= 0.9998 && (offs[ci] - d_cur).abs() <= 0.04 {
+                let w_old = areas[ci]
+                let w_new = w_old + t.area
+                let n_sum = dirs[ci].scale(w_old).add(n.scale(t.area))
+                if n_sum.normalize() is .Ok(sn) {
+                    if sn.is_finite() { dirs[ci] = sn }
+                }
+                offs[ci] = (offs[ci] * w_old + d_cur * t.area) / w_new
+                areas[ci] = w_new
+                tri_lists[ci].push(ti)
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            dirs.push(n)
+            offs.push(d_cur)
+            areas.push(t.area)
+            tri_lists.push([ti])
+        }
+    }
+
+    let m = dirs.len()
+    if m == 0u64 { return [] }
+    let order: Vec<u64> = Vec.with_capacity(m)
+    for i in 0..m { order.push(i) }
+    for i in 1..m {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && areas[order[j - 1u64]] < areas[key] {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+
+    let out: Vec<ObliquePlanarOp> = []
+    let pfx = if is_op2 { "OBL2" } else { "OBL1" }
+    for k in 0..m {
+        if out.len() >= max_faces { break }
+        let ci = order[k]
+        if areas[ci] < 6.0 { break }
+        if tri_lists[ci].len() < 2u64 && areas[ci] < 12.0 { continue }
+        let ax = build_work_axis("${pfx}_${out.len() + 1}", dirs[ci], is_op2, false, true)
+        if ax.tilt_a_deg > 93.0 { continue }
+        let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
+        let w_top = bb.5 + 0.5
+
+        // Project cluster triangles into `ax` frame and compute exact face plane `w_face`.
+        let w_sum: f64 = 0.0
+        let w_cnt: f64 = 0.0
+        let c_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        for idx in tri_lists[ci] {
+            let t = tris[idx]
+            let da = t.a.sub_pt(wp_origin)
+            let db = t.b.sub_pt(wp_origin)
+            let dc = t.c.sub_pt(wp_origin)
+            let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
+            w_sum += wa + wb + wc
+            w_cnt += 3.0
+            let lp: Vec<d2cnc_brep_core.geom.Pt2> = [
+                d2cnc_brep_core.geom.Pt2.new(da.dot(ax.u_dir), da.dot(ax.v_dir)),
+                d2cnc_brep_core.geom.Pt2.new(db.dot(ax.u_dir), db.dot(ax.v_dir)),
+                d2cnc_brep_core.geom.Pt2.new(dc.dot(ax.u_dir), dc.dot(ax.v_dir)),
+            ]
+            let sa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp.view_of())
+            if sa.abs() >= 1e-4 {
+                c_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: if sa < 0.0 { rs_reverse_pt2_vec(lp.view_of()) } else { lp },
+                    holes: [],
+                })
+            }
+        }
+        if c_regs.is_empty() || w_cnt < 1.0 { continue }
+        let w_face = w_sum / w_cnt
+        let depth = w_top - w_face
+        if depth < 0.05 || depth > 120.0 { continue }
+
+        let face_regs = union_regions_with_holes(c_regs.view_of())
+        if face_regs.is_empty() { continue }
+
+        // Check vise-jaw clearance across the oblique face bbox at `w_face`.
+        let fx0 = std.f64.INFINITY; let fx1 = std.f64.NEG_INFINITY
+        let fy0 = std.f64.INFINITY; let fy1 = std.f64.NEG_INFINITY
+        for r in face_regs {
+            let rbb = rs_pt2_bbox(r.outer.view_of())
+            if rbb.0 < fx0 { fx0 = rbb.0 }
+            if rbb.1 > fx1 { fx1 = rbb.1 }
+            if rbb.2 < fy0 { fy0 = rbb.2 }
+            if rbb.3 > fy1 { fy1 = rbb.3 }
+        }
+        let z_lo = wp_origin.z + fy0 * ax.v_dir.z + w_face * ax.w_dir.z
+        let z_hi = wp_origin.z + fy1 * ax.v_dir.z + w_face * ax.w_dir.z
+        if std.f64.min(z_lo, z_hi) < vise_z + 0.25 { continue }
+
+        // Strict `0`-gouge upper shadow: subtract ALL mesh geometry above `w_face + 0.008mm`.
+        let w_clip = w_face + 0.008
+        let f_bb = (fx0, fx1, fy0, fy1)
+        let shadows: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        for t in tris {
+            let da = t.a.sub_pt(wp_origin)
+            let db = t.b.sub_pt(wp_origin)
+            let dc = t.c.sub_pt(wp_origin)
+            let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
+            if std.f64.max(wa, std.f64.max(wb, wc)) <= w_clip { continue }
+            let pa = d2cnc_brep_core.geom.Pt3.new(da.dot(ax.u_dir), da.dot(ax.v_dir), wa)
+            let pb = d2cnc_brep_core.geom.Pt3.new(db.dot(ax.u_dir), db.dot(ax.v_dir), wb)
+            let pc = d2cnc_brep_core.geom.Pt3.new(dc.dot(ax.u_dir), dc.dot(ax.v_dir), wc)
+            let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
+            let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
+            let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
+            let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
+            if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), f_bb, 0.02) { continue }
+            let t_ax = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
+            let proj = clip_tri_above_w_proj2d(t_ax, w_clip)
+            if proj.len() >= 3u64 {
+                shadows.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: proj,
+                    holes: [],
+                })
+            }
+        }
+
+        // Compute `free_regs = face_regs \ shadows` (exact first, CW-hole-preserving raster fallback).
+        let free_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        if shadows.is_empty() {
+            free_regs = rs_clone_regions(face_regs.view_of())
+        } else {
+            let sub_ok = false
+            if shadows.len() <= cfg.max_overhang_exact_tris {
+                let sh_u = union_regions_with_holes(shadows.view_of())
+                let cur = rs_clone_regions(face_regs.view_of())
+                let ok_all = true
+                for ri in 0..sh_u.len() {
+                    if cur.is_empty() { break }
+                    let subj = regions_to_loop_vec(cur.view_of())
+                    let clip = region_to_loop_vec(sh_u[ri])
+                    match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+                        .Ok(diffs) => {
+                            let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                            for dr in diffs {
+                                if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.5 {
+                                    nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                        outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                        holes: rs_clone_holes(dr.holes.view_of()),
+                                    })
+                                }
+                            }
+                            cur = nxt
+                        }
+                        .Err(_) => {
+                            ok_all = false
+                            break
+                        }
+                    }
+                }
+                if ok_all {
+                    free_regs = cur
+                    sub_ok = true
+                }
+            }
+            if !sub_ok {
+                let span = std.f64.max(fx1 - fx0, fy1 - fy0)
+                let cells: i64 = rs_clamp((span / 0.08).ceil(), 128.0, 480.0).to_i64()
+                let sh_cov = rs_conservative_cell_cover_ex(shadows.view_of(), cells, 0.02, true)
+                let subj = regions_to_loop_vec(face_regs.view_of())
+                let clip = regions_to_loop_vec(sh_cov.view_of())
+                match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+                    .Ok(diffs) => {
+                        for dr in diffs {
+                            if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.5 {
+                                free_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                    holes: rs_clone_holes(dr.holes.view_of()),
+                                })
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+
+        for fr in free_regs {
+            let simp = rs_simplify_closed_collinear(fr.outer.view_of(), 0.008, 0.010)
+            if simp.len() < 3u64 { continue }
+            let fa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+            if fa < 0.8 { continue }
+            let h_span = loop_hydraulic_span(simp.view_of())
+            let dia = pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 1.5))
+            if dia <= 0.0 { continue }
+            let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+            for hi in 0..fr.holes.len() {
+                let hp = fr.holes[hi].view_of()
+                if hp.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hp).abs() >= 0.05 {
+                    isls.push(rs_ensure_winding(hp, true))
+                }
+            }
+            out.push(ObliquePlanarOp {
+                axis: ax.clone(),
+                w_top,
+                w_face,
+                boundary: rs_ensure_winding(simp.view_of(), true),
+                islands: isls,
+                dia,
+                area: fa,
+            })
+        }
+    }
+    out
+}
+
+priv fn rs_emit_oblique_planar_ops(
+    mut steps: str,
+    mut contours: str,
+    mut tool_names: Vec<str>,
+    mut tool_dias: Vec<f64>,
+    mut tool_flutes: Vec<f64>,
+    mut tool_reaches: Vec<f64>,
+    ops: [ObliquePlanarOp],
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    setup_tag: str,
+) -> u64 {
+    let emitted: u64 = 0u64
+    for oi in 0..ops.len() {
+        let op = ops[oi]
+        let depth = std.f64.max(op.w_top - op.w_face, 0.2)
+        let req_fl = depth + 4.0
+        let req_rc = depth + 4.0
+        let tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, op.dia, req_fl, req_rc)
+        let (rpm, feed) = rs_calc_rpm_feed(op.dia)
+        let sd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(op.dia * 0.65, depth), 0.5, depth) }
+        let bnm = "rs_obl_${setup_tag}_${oi + 1}"
+        emit_contour_decl(mut contours, bnm.clone(), op.boundary.view_of())
+        let inms: Vec<str> = []
+        for ii in 0..op.islands.len() {
+            let inm = "rs_obl_${setup_tag}_${oi + 1}_i${ii + 1}"
+            emit_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
+            inms.push(inm)
+        }
+        steps.push("\n  step \"Residual Oblique ${setup_tag} Face ${oi + 1} (A${rs_fmt_3(op.axis.tilt_a_deg)} C${rs_fmt_3(op.axis.rotate_c_deg)})\" {\n")
+        steps.push("    work_plane \"OBL_${setup_tag}_${oi + 1}\" (tilt_a: ${rs_fmt_3(op.axis.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(op.axis.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+        steps.push("      pocket {\n")
+        steps.push("        tool:      ${tnm}\n")
+        steps.push("        boundary:  ${bnm}\n")
+        if !inms.is_empty() {
+            steps.push("        islands:   [")
+            for k in 0..inms.len() {
+                if k > 0u64 { steps.push(", ") }
+                steps.push(inms[k].clone())
+            }
+            steps.push("]\n")
+        }
+        steps.push("        z_top:     ${rs_fmt_3(op.w_top)}mm\n")
+        steps.push("        z_bottom:  ${rs_fmt_3(op.w_face)}mm\n")
+        steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
+        steps.push("        step_over: 55%\n")
+        steps.push("        speed:     ${rs_fmt_int(rpm)} rpm\n")
+        steps.push("        feed:      ${rs_fmt_int(feed)} mm/min\n")
+        steps.push("        coolant:   flood\n")
+        steps.push("      }\n")
+        steps.push("    }\n")
+        steps.push("  }\n")
+        emitted += 1u64
+    }
+    emitted
 }
 
 /// Discovers dominant non-cardinal tilted planar normal clusters (`>= 5°` off all 6 cardinal axes)
@@ -2682,7 +3006,8 @@ priv fn extract_cnc_triangles(
     let top_off = cfg.stock_margin_z_mm
 
     let tris: Vec<Tri3> = Vec.with_capacity(mesh.triangles.len())
-    for tri in mesh.triangles {
+    for ti in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[ti]
         let raw_a = fpos[tri.v0.to_u64()]
         let raw_b = fpos[tri.v1.to_u64()]
         let raw_c = fpos[tri.v2.to_u64()]
@@ -2692,7 +3017,23 @@ priv fn extract_cnc_triangles(
         let cr = b.sub_pt(a).cross(c.sub_pt(a))
         let len = cr.norm()
         if len <= 1e-12 { continue }
-        tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len })
+        let is_pl = if ti < mesh.tri_face.len() {
+            let fid = mesh.tri_face[ti].idx.to_u64()
+            match brep.snap.get_face(fid) {
+                .Some(fr) => {
+                    let sid = fr.surf_id.to_u64()
+                    if sid < brep.snap.surfaces.len() {
+                        brep.snap.surfaces[sid] is .Plane { .. }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+        } else {
+            false
+        }
+        tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len, is_planar: is_pl })
     }
     .Ok((tris, stock_dx, stock_dy, stock_dz, part_dz, used_preview))
 }
@@ -3420,8 +3761,16 @@ pub fn synthesize_residual_slicer_from_tris(
     // monotonically down to `-0.50 * stock_dz` (clamped strictly above `Op 2` vise jaws at
     // `-stock_dz + 2.0`), so extending `Op 2` reach NEVER evicts shallow shelves (`upper_a -2.382mm`)!
     let op2_slabs: Vec<SlabPlan> = []
+    let op1_oblique: Vec<ObliquePlanarOp> = []
+    let op2_oblique: Vec<ObliquePlanarOp> = []
+    if use_5x && cfg.enable_oblique_planar_faces {
+        op1_oblique = extract_oblique_planar_ops(op1_tris, wp_origin, stock_dx, stock_dy, stock_dz, op1_vise_z, false, cfg)
+    }
     if cfg.enable_op2_flip {
         let op2_tris = flip_tris_front_to_back(op1_tris, stock_dz)
+        if use_5x && cfg.enable_oblique_planar_faces {
+            op2_oblique = extract_oblique_planar_ops(op2_tris.view_of(), wp_origin, stock_dx, stock_dy, stock_dz, -stock_dz + 2.0, true, cfg)
+        }
         let shallow_min = rs_clamp(-(vise_pad + 2.5), -stock_dz + 2.5, -0.25)
         let deep_min = rs_clamp(-std.f64.max(vise_pad + 2.5, 0.50 * stock_dz), -stock_dz + 2.5, -0.25)
         if is_long_shaft {
@@ -3668,6 +4017,15 @@ pub fn synthesize_residual_slicer_from_tris(
         }
     }
 
+    // --- Emit exact analytical oblique 3+2 planar faces in Op 1 ---
+    if !op1_oblique.is_empty() {
+        mut_summary.tilted_slabs += rs_emit_oblique_planar_ops(
+            mut op1_steps, mut contours,
+            mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            op1_oblique.view_of(), wp_origin, "OP1",
+        )
+    }
+
     // --- Emit Op 2 (-Z flipped) slabs (coalesce identical outer-perimeter depth slices!) ---
     let op2_emit = coalesce_axis_outer_slabs(op2_slabs.view_of(), max_outer_merge_depth)
     mut_summary.op2_slabs = op2_emit.len()
@@ -3757,6 +4115,13 @@ pub fn synthesize_residual_slicer_from_tris(
         op2_steps.push("    }\n")
         op2_steps.push("  }\n")
         mut_summary.total_hole_pockets += 1u64
+    }
+    if !op2_oblique.is_empty() {
+        mut_summary.tilted_slabs += rs_emit_oblique_planar_ops(
+            mut op2_steps, mut contours,
+            mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            op2_oblique.view_of(), wp_origin, "OP2",
+        )
     }
 
     // Assemble complete ClearNC program.
@@ -4048,14 +4413,31 @@ priv fn extract_cnc_triangles_with_matrix(
     let stock_dy = std.f64.max(y1 - y0, 1.0) + 2.0 * cfg.stock_margin_xy_mm
     let stock_dz = std.f64.max(-z0, 1.0)
     let tris: Vec<Tri3> = Vec.with_capacity(mesh.triangles.len())
-    for tri in mesh.triangles {
+    for ti in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[ti]
         let a = cpos[tri.v0.to_u64()]
         let b = cpos[tri.v1.to_u64()]
         let c = cpos[tri.v2.to_u64()]
         let cr = b.sub_pt(a).cross(c.sub_pt(a))
         let len = cr.norm()
         if len <= 1e-12 { continue }
-        tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len })
+        let is_pl = if ti < mesh.tri_face.len() {
+            let fid = mesh.tri_face[ti].idx.to_u64()
+            match brep.snap.get_face(fid) {
+                .Some(fr) => {
+                    let sid = fr.surf_id.to_u64()
+                    if sid < brep.snap.surfaces.len() {
+                        brep.snap.surfaces[sid] is .Plane { .. }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+        } else {
+            false
+        }
+        tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len, is_planar: is_pl })
     }
     .Ok((tris, stock_dx, stock_dy, stock_dz, used_preview))
 }
