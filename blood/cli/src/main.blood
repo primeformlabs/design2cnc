@@ -1158,6 +1158,14 @@ priv fn find_first_partoff_step_in_setup1(s: str, st: u64, end: u64) -> Option<u
     .None
 }
 
+priv fn splice_raw_before_first_setup_close(s: str, insert: str) -> str {
+    if insert.is_empty() { return s.clone() }
+    match find_first_setup_close(s) {
+        .Some(p) => "${s[0u64..p]}${insert}${s[p..s.len()]}",
+        .None => splice_before_last_brace(s, insert),
+    }
+}
+
 priv fn splice_before_first_setup_close(s: str, insert: str) -> str {
     if insert.is_empty() { return s.clone() }
     let st_opt = find_first_setup_start(s)
@@ -1383,6 +1391,7 @@ priv fn synthesize_missed_cyl_bores_dsl(
     op2_vz: f64,
     has_op2: bool,
     is_five_axis_vise: bool,
+    has_mt_sub: bool,
 ) -> (str, str, str, str, u64, f64, f64) {
     let nf = snap.faces.len()
     let n_pos = cpos.len()
@@ -1679,6 +1688,22 @@ priv fn synthesize_missed_cyl_bores_dsl(
                     }
                 }
             }
+            if has_mt_sub && !has_op2 && app_dir.z < -0.95 {
+                let d_cut_mt = z_hi - z_lo
+                if d_cut_mt >= 0.35 {
+                    emitted += 1u64
+                    did_any = true
+                    if is_pocket {
+                        let cnm = "cb_mt2_${emitted}"
+                        contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(d_cut_mt, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, d_cut_mt), 0.5, d_cut_mt), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                    } else {
+                        let d_ref = if is_through { "full_dia" } else { "tip" }
+                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
+                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(d_cut_mt + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                    }
+                }
+            }
             if did_any { tools_dsl.push(tool_line) }
         } else {
             emitted += 1u64
@@ -1734,6 +1759,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
     is_round_bar: bool,
     can_create_op2: bool,
     is_five_axis_vise: bool,
+    has_mt_sub: bool,
 ) -> (str, str, str, str, u64, f64, f64) {
     let nf = snap.faces.len()
     let n_pos = cpos.len()
@@ -1985,6 +2011,12 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 let cnm = "ch_c2_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(-mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
                 op2_dsl.push("\n  step \"Compound Op2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+            } else if has_mt_sub {
+                emitted += 1u64
+                tools_dsl.push(tool_line)
+                let cnm = "ch_mt2_${emitted}"
+                contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                op2_dsl.push("\n  step \"Op 2 Sub-Spindle 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
             } else if is_round_bar {
                 emitted += 1u64
                 tools_dsl.push(tool_line)
@@ -2325,10 +2357,11 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     if opts.cyl_bores {
         let is_round_bar = cnc_out.contains("round_bar")
         let is_five_axis_vise = cnc_out.contains("five_axis_vise")
+        let has_mt_sub = is_round_bar && cnc_out.contains("part_transfer {")
         let can_create_op2 = !has_op2 && !opts.no_op2 && is_five_axis_vise
         let (cb_tools, cb_contours, cb_op1, cb_op2, cb_cnt, new_op1_vz, new_op2_vz) = synthesize_missed_cyl_bores_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_five_axis_vise,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_five_axis_vise, has_mt_sub,
         )
         if cb_cnt > 0u64 {
             if is_five_axis_vise && new_op1_vz < op1_vz - 1e-4 {
@@ -2346,13 +2379,17 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             if !cb_op1.is_empty() {
                 cnc_out = splice_before_first_setup_close(cnc_out, cb_op1)
             }
-            if !cb_op2.is_empty() && has_op2 {
-                cnc_out = splice_before_last_brace(cnc_out, cb_op2)
+            if !cb_op2.is_empty() {
+                if has_op2 {
+                    cnc_out = splice_before_last_brace(cnc_out, cb_op2)
+                } else if has_mt_sub {
+                    cnc_out = splice_raw_before_first_setup_close(cnc_out, cb_op2)
+                }
             }
         }
         let (ch_tools, ch_contours, ch_op1, ch_op2, ch_cnt, ch_op1_vz, ch_op2_vz) = synthesize_missed_cone_chamfers_dsl(
             snap, frame, need_face.view_of(), mesh, cpos.view_of(),
-            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2, is_five_axis_vise,
+            sx, sy, sz, my, mz, sdx, sdy, sdz, op1_vz, op2_vz, has_op2, is_round_bar, can_create_op2, is_five_axis_vise, has_mt_sub,
         )
         if ch_cnt > 0u64 {
             if is_five_axis_vise && ch_op1_vz < op1_vz - 1e-4 {
@@ -2375,6 +2412,8 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             if !ch_op2.is_empty() {
                 if has_op2 {
                     cnc_out = splice_before_last_brace(cnc_out, ch_op2)
+                } else if has_mt_sub {
+                    cnc_out = splice_raw_before_first_setup_close(cnc_out, ch_op2)
                 } else if can_create_op2 {
                     let clr_rad = (0.5 * std.f64.hypot(sdx, sdy) + sdz + 25.0).ceil()
                     let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${ch_op2}}\n"
