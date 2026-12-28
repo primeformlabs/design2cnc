@@ -5749,6 +5749,26 @@ priv fn rc_emit_mill_turn(
                     clamp_f(raw_bcd_r, h.dia_mm + 1.0, std.f64.max(part_dia, h.dia_mm + 1.0))
                 }
                 let z_entry = h.z_entry_rear_mach
+                // If a non-countersink Op 2 hole sits strictly behind an exposed wider `rear_bore`
+                // floor (e.g. a counterbore inside a rear pocket), seat drill entry directly at
+                // `h.z_end_mach` instead of drilling empty air at `-part_len`!
+                if !h.is_countersink && z_entry <= -part_len + 0.5 && h.z_end_mach > z_entry + 0.5 && !rear_bores.is_empty() {
+                    let rb_exp_z = -part_len
+                    for rb_eh in rear_bores {
+                        let rbd_eh = std.f64.max(rb_eh.dia_mm, rb_eh.outer_dia_mm)
+                        let rbz_eh = if rb_eh.is_flat_shelf { rb_eh.shelf_z_mach } else { rb_eh.z_front_mach }
+                        if rbd_eh > bcd + h.dia_mm + 0.5 && rbz_eh >= h.z_end_mach - 0.5 && rbz_eh > rb_exp_z {
+                            rb_exp_z = rbz_eh
+                        }
+                    }
+                    if rb_exp_z > z_entry + 0.5 {
+                        z_entry = std.f64.min(rb_exp_z, h.z_end_mach)
+                        let req_d_eh = (h.z_start_mach - z_entry).abs()
+                        if req_d_eh > safe_depth && req_d_eh <= std.f64.min(45.0, t_max_d_rh) {
+                            safe_depth = req_d_eh
+                        }
+                    }
+                }
                 // When a stepped rear-face bolt circle sits behind a narrower turned rear OD collar
                 // (open air from `-part_len` to `z_entry`), retract the drill plane cleanly to
                 // `-part_len` (extending depth accordingly) so the tool enters outside the part.
