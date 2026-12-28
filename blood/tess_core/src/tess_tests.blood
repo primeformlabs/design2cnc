@@ -1413,3 +1413,37 @@ test "tess_nurbs_ruled_ribbon_no_bore_plug" {
         assert r20 >= r_in - 0.15
     }
 }
+
+/// Verifies `reconcile_face_winding_by_neighbors` flips a single face whose boundary winding
+/// unanimously conflicts with its adjacent manifold faces on a closed box (`open_boundary_edges == 0`).
+test "tess_reconcile_winding_flips_single_inverted_face" {
+    let raw = d2cnc_brep_core.topo.make_unit_box_unchecked(10.0, 20.0, 30.0)
+    let brep = validate_full(move raw)
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.08,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(brep, tol, 40.0)
+    let tris: Vec<d2cnc_tess_core.mesh.MeshTri> = []
+    for t in cert.mesh.triangles { tris.push(t) }
+    // Manually invert face 0's triangles so all 4 side neighbors conflict with it.
+    let fr0 = cert.mesh.face_triangle_ranges[0]
+    let s0 = fr0.start.to_u64()
+    let c0 = fr0.count.to_u64()
+    for ti in s0..(s0 + c0) {
+        let t = tris[ti]
+        tris[ti] = d2cnc_tess_core.mesh.MeshTri { v0: t.v0, v1: t.v2, v2: t.v1 }
+    }
+    let flipped = d2cnc_tess_core.mesh.reconcile_face_winding_by_neighbors(
+        cert.mesh.face_triangle_ranges.view_of(),
+        mut tris,
+    )
+    assert flipped == 1u64
+    // Verify flipped-back mesh matches original triangles exactly.
+    for ti in 0..tris.len() {
+        assert tris[ti].v0 == cert.mesh.triangles[ti].v0
+        assert tris[ti].v1 == cert.mesh.triangles[ti].v1
+        assert tris[ti].v2 == cert.mesh.triangles[ti].v2
+    }
+}

@@ -3510,6 +3510,93 @@ priv fn try_tessellate_polar_sphere_sector(
     .Some((out_tris, uv_map))
 }
 
+/// Reconciles any face whose boundary winding strictly conflicts (`same > 2 * opp`, `same >= 2`)
+/// with its adjacent manifold faces (e.g. a NURBS/Torus face whose per-face normal orientation
+/// vote disagreed with the surrounding shell). Updates `triangles` in place across up to 4 passes
+/// so adjacent flipped pairs converge cleanly. Zero effect on already-consistent meshes.
+pub fn reconcile_face_winding_by_neighbors(
+    face_triangle_ranges: [TriangleRange],
+    mut triangles: Vec<MeshTri>,
+) -> u64 {
+    if face_triangle_ranges.len() < 2 || triangles.is_empty() {
+        return 0
+    }
+    let global_dir: Map<u64, u32> = Map.new()
+    for t in triangles {
+        let k0 = directed_edge_key(t.v0, t.v1)
+        let k1 = directed_edge_key(t.v1, t.v2)
+        let k2 = directed_edge_key(t.v2, t.v0)
+        global_dir.insert(k0, (global_dir.lookup(k0) ?? 0u32) + 1u32)
+        global_dir.insert(k1, (global_dir.lookup(k1) ?? 0u32) + 1u32)
+        global_dir.insert(k2, (global_dir.lookup(k2) ?? 0u32) + 1u32)
+    }
+
+    let total_flipped: u64 = 0
+    for _pass in 0..4u64 {
+        let flipped_this_pass: u64 = 0
+        for fr in face_triangle_ranges {
+            let s = fr.start.to_u64()
+            let c = fr.count.to_u64()
+            if c == 0 { continue }
+            let local_dir: Map<u64, u32> = Map.new()
+            for ti in s..(s + c) {
+                let t = triangles[ti]
+                let k0 = directed_edge_key(t.v0, t.v1)
+                let k1 = directed_edge_key(t.v1, t.v2)
+                let k2 = directed_edge_key(t.v2, t.v0)
+                local_dir.insert(k0, (local_dir.lookup(k0) ?? 0u32) + 1u32)
+                local_dir.insert(k1, (local_dir.lookup(k1) ?? 0u32) + 1u32)
+                local_dir.insert(k2, (local_dir.lookup(k2) ?? 0u32) + 1u32)
+            }
+            let same_cnt: u64 = 0
+            let opp_cnt: u64 = 0
+            for ti in s..(s + c) {
+                let t = triangles[ti]
+                let us: [u32; 3] = [t.v0, t.v1, t.v2]
+                let vs: [u32; 3] = [t.v1, t.v2, t.v0]
+                for ei in 0..3u64 {
+                    let u = us[ei]
+                    let v = vs[ei]
+                    let k = directed_edge_key(u, v)
+                    let rk = directed_edge_key(v, u)
+                    let cl = local_dir.lookup(k) ?? 0u32
+                    let crl = local_dir.lookup(rk) ?? 0u32
+                    if crl > 0u32 { continue } // interior edge of this face
+                    let cg = global_dir.lookup(k) ?? 0u32
+                    let crg = global_dir.lookup(rk) ?? 0u32
+                    if cg > cl {
+                        same_cnt += (cg - cl).to_u64()
+                    }
+                    if crg > crl {
+                        opp_cnt += (crg - crl).to_u64()
+                    }
+                }
+            }
+            if same_cnt >= 2 && same_cnt > opp_cnt * 2 {
+                for ti in s..(s + c) {
+                    let t = triangles[ti]
+                    let us: [u32; 3] = [t.v0, t.v1, t.v2]
+                    let vs: [u32; 3] = [t.v1, t.v2, t.v0]
+                    for ei in 0..3u64 {
+                        let k = directed_edge_key(us[ei], vs[ei])
+                        let rk = directed_edge_key(vs[ei], us[ei])
+                        let prev = global_dir.lookup(k) ?? 0u32
+                        if prev > 0u32 { global_dir.insert(k, prev - 1u32) }
+                        global_dir.insert(rk, (global_dir.lookup(rk) ?? 0u32) + 1u32)
+                    }
+                    triangles[ti] = MeshTri { v0: t.v0, v1: t.v2, v2: t.v1 }
+                }
+                flipped_this_pass += 1
+                total_flipped += 1
+            }
+        }
+        if flipped_this_pass == 0 {
+            break
+        }
+    }
+    total_flipped
+}
+
 /// Phase 2: Consumes an `UncheckedTessPlan` to produce a certified watertight face-indexed mesh.
 /// Guarantees every face emits `count > 0` triangles and audits open boundary edges & inversions.
 pub fn evaluate_tessellation(
@@ -4018,6 +4105,7 @@ priv fn evaluate_tessellation_inner(
         face_triangle_ranges.push(TriangleRange { face_id, start, count })
     }
 
+    let _ = reconcile_face_winding_by_neighbors(face_triangle_ranges.view_of(), mut triangles)
     let open_boundary_edges = count_open_boundary_edges(triangles.view_of())
     let normals = compute_smooth_vertex_normals(positions.view_of(), triangles.view_of())
 
