@@ -1381,6 +1381,96 @@ priv fn fmt_cb_fixed(v: f64, decimals: u32) -> str {
     "${sign}${whole}.${fstr}"
 }
 
+priv fn cb_bore_axis_clear_tris(
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    radius: f64,
+    s_start: f64,
+    s_end: f64,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+    skip_face_ids: [u32],
+) -> bool {
+    let r_blk = std.f64.max(0.20, radius - 0.04)
+    let r_blk_sq = r_blk * r_blk
+    let ref_v = if dir.z.abs() < 0.9 {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let u_ax = match dir.cross(ref_v).normalize() {
+        .Ok(v) => v,
+        .Err(_) => d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+    }
+    let v_ax = dir.cross(u_ax)
+    let n_pos = cpos.len()
+    let n_tri = mesh.triangles.len()
+    for fr in mesh.face_triangle_ranges {
+        let fi = fr.face_id.idx.to_u64()
+        let is_own = false
+        for sf in skip_face_ids {
+            if sf.to_u64() == fi { is_own = true; break }
+        }
+        if is_own { continue }
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        for k in 0..c0 {
+            let ti = s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let i0 = t.v0.to_u64()
+            let i1 = t.v1.to_u64()
+            let i2 = t.v2.to_u64()
+            if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+            let p0 = cpos[i0]
+            let p1 = cpos[i1]
+            let p2 = cpos[i2]
+            let r0 = p0.sub_pt(origin)
+            let r1 = p1.sub_pt(origin)
+            let r2 = p2.sub_pt(origin)
+            let sa = r0.dot(dir); let sb = r1.dot(dir); let sc = r2.dot(dir)
+            if sa <= s_start && sb <= s_start && sc <= s_start { continue }
+            if sa >= s_end && sb >= s_end && sc >= s_end { continue }
+            let ua = r0.dot(u_ax); let ub = r1.dot(u_ax); let uc = r2.dot(u_ax)
+            if ua <= -r_blk && ub <= -r_blk && uc <= -r_blk { continue }
+            if ua >= r_blk && ub >= r_blk && uc >= r_blk { continue }
+            let va = r0.dot(v_ax); let vb = r1.dot(v_ax); let vc = r2.dot(v_ax)
+            if va <= -r_blk && vb <= -r_blk && vc <= -r_blk { continue }
+            if va >= r_blk && vb >= r_blk && vc >= r_blk { continue }
+            // 1. Vertex inside interior bore cylinder.
+            if sa > s_start && sa < s_end && ua * ua + va * va < r_blk_sq { return false }
+            if sb > s_start && sb < s_end && ub * ub + vb * vb < r_blk_sq { return false }
+            if sc > s_start && sc < s_end && uc * uc + vc * vc < r_blk_sq { return false }
+            // 2. Edge midpoint inside interior bore cylinder (catches intruding flat ledges).
+            let sab = 0.5 * (sa + sb); let uab = 0.5 * (ua + ub); let vab = 0.5 * (va + vb)
+            if sab > s_start && sab < s_end && uab * uab + vab * vab < r_blk_sq { return false }
+            let sbc = 0.5 * (sb + sc); let ubc = 0.5 * (ub + uc); let vbc = 0.5 * (vb + vc)
+            if sbc > s_start && sbc < s_end && ubc * ubc + vbc * vbc < r_blk_sq { return false }
+            let sca = 0.5 * (sc + sa); let uca = 0.5 * (uc + ua); let vca = 0.5 * (vc + va)
+            if sca > s_start && sca < s_end && uca * uca + vca * vca < r_blk_sq { return false }
+            // 3. Exact Moller-Trumbore ray hit along bore axis (catches large spanning walls).
+            let e1 = p1.sub_pt(p0)
+            let e2 = p2.sub_pt(p0)
+            let pv = dir.cross(e2)
+            let det = e1.dot(pv)
+            if det.abs() > 1e-9 {
+                let inv_d = 1.0 / det
+                let tv = origin.sub_pt(p0)
+                let bu = tv.dot(pv) * inv_d
+                if bu >= -1e-4 && bu <= 1.0001 {
+                    let qv = tv.cross(e1)
+                    let bv = dir.dot(qv) * inv_d
+                    if bv >= -1e-4 && bu + bv <= 1.0001 {
+                        let s_hit = e2.dot(qv) * inv_d
+                        if s_hit > s_start && s_hit < s_end { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 priv fn cb_bore_axis_clear(
     origin: d2cnc_brep_core.geom.Pt3,
     dir: d2cnc_brep_core.geom.Vec3,
@@ -1389,12 +1479,12 @@ priv fn cb_bore_axis_clear(
     s_end: f64,
     cpos: [d2cnc_brep_core.geom.Pt3],
 ) -> bool {
-    let r_blk = std.f64.max(0.20, radius - 0.18)
+    let r_blk = std.f64.max(0.20, radius - 0.04)
     let r_blk_sq = r_blk * r_blk
     for p in cpos {
         let rel = p.sub_pt(origin)
         let s = rel.dot(dir)
-        if s <= s_start + 0.15 || s >= s_end - 0.15 { continue }
+        if s <= s_start || s >= s_end { continue }
         let perp = rel.sub(dir.scale(s))
         let dsq = perp.x * perp.x + perp.y * perp.y + perp.z * perp.z
         if dsq < r_blk_sq {
@@ -1761,9 +1851,9 @@ priv fn synthesize_missed_cyl_bores_dsl(
         }
         // Also verify bore interior itself is empty (no solid island blocking inside!).
         let interior_clr = if app_dir.dot(br.axis_cnc) > 0.0 {
-            cb_bore_axis_clear(br.origin_cnc, br.axis_cnc, br.radius, br.s_min + 0.15, br.s_max - 0.15, cpos)
+            cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc, br.radius, br.s_min + 0.05, br.s_max - 0.05, mesh, cpos, br.face_ids.view_of())
         } else {
-            cb_bore_axis_clear(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_max + 0.15, -br.s_min - 0.15, cpos)
+            cb_bore_axis_clear_tris(br.origin_cnc, br.axis_cnc.neg(), br.radius, -br.s_max + 0.05, -br.s_min - 0.05, mesh, cpos, br.face_ids.view_of())
         }
         if !interior_clr { continue }
 
