@@ -2996,35 +2996,59 @@ pub fn synthesize_analytical_prismatic(
                                         }
                                     }
                                     if w_ext_s > w_f + 0.08 && !pa_tris_block_prism(op1_tris.view_of(), s_lp, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
-                                        // Extend curved-bounded bevel bbox by +0.5mm past open-air lips (guarded
-                                        // independently along v and u by `pa_tris_block_prism` so zero adjacent gouge!).
-                                        if used_bbox_fb {
-                                            let pad = 0.5
-                                            let try_v: Vec<Seg2D> = [
-                                                Seg2D { x0: fb_u0, y0: fb_v0 - pad, x1: fb_u1, y1: fb_v0 - pad, is_arc: false },
-                                                Seg2D { x0: fb_u1, y0: fb_v0 - pad, x1: fb_u1, y1: fb_v1 + pad, is_arc: false },
-                                                Seg2D { x0: fb_u1, y0: fb_v1 + pad, x1: fb_u0, y1: fb_v1 + pad, is_arc: false },
-                                                Seg2D { x0: fb_u0, y0: fb_v1 + pad, x1: fb_u0, y1: fb_v0 - pad, is_arc: false },
-                                            ]
-                                            let lp_v = pa_loop_finalize(Loop2D { segs: try_v })
-                                            if !pa_tris_block_prism(op1_tris.view_of(), lp_v, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
-                                                fb_v0 -= pad; fb_v1 += pad
-                                                s_lp = lp_v
-                                            }
-                                            let try_u: Vec<Seg2D> = [
-                                                Seg2D { x0: fb_u0 - pad, y0: fb_v0, x1: fb_u1 + pad, y1: fb_v0, is_arc: false },
-                                                Seg2D { x0: fb_u1 + pad, y0: fb_v0, x1: fb_u1 + pad, y1: fb_v1, is_arc: false },
-                                                Seg2D { x0: fb_u1 + pad, y0: fb_v1, x1: fb_u0 - pad, y1: fb_v1, is_arc: false },
-                                                Seg2D { x0: fb_u0 - pad, y0: fb_v1, x1: fb_u0 - pad, y1: fb_v0, is_arc: false },
-                                            ]
-                                            let lp_u = pa_loop_finalize(Loop2D { segs: try_u })
-                                            if !pa_tris_block_prism(op1_tris.view_of(), lp_u, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
-                                                fb_u0 -= pad; fb_u1 += pad
-                                                s_lp = lp_u
-                                            }
-                                        }
                                         let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
                                         let td_s = pa_pick_std_dia((span_s * 0.80).min(6.0).max(0.5))
+                                        // Law 1 open-air lip clearing (`#1910`/`#1911`): for any rectangular
+                                        // tilted bevel (exact B-Rep 4-edge rect OR curved-bounded bbox fallback),
+                                        // extend each of the 4 edges independently into open air by
+                                        // `pad = tool_r + 0.25mm` (strictly guarded by `pa_tris_block_prism` along
+                                        // `+n_s` so zero adjacent solid gouge!). Prevents Law 1 rounded pocket
+                                        // corners from leaving razor-thin whisker fins past open-air bevel edges.
+                                        let bw_r = s_lp.max_x - s_lp.min_x
+                                        let bh_r = s_lp.max_y - s_lp.min_y
+                                        let is_rect_b = used_bbox_fb || (s_lp.segs.len() == 4 && (pa_abs(s_lp.signed_area) - bw_r * bh_r).abs() <= 0.1)
+                                        if is_rect_b {
+                                            let pad = td_s * 0.5 + 0.25
+                                            let bu0 = s_lp.min_x; let bu1 = s_lp.max_x
+                                            let bv0 = s_lp.min_y; let bv1 = s_lp.max_y
+                                            let s_v0 = pa_loop_finalize(Loop2D { segs: [
+                                                Seg2D { x0: bu0, y0: bv0 - pad, x1: bu1, y1: bv0 - pad, is_arc: false },
+                                                Seg2D { x0: bu1, y0: bv0 - pad, x1: bu1, y1: bv0 - 0.01, is_arc: false },
+                                                Seg2D { x0: bu1, y0: bv0 - 0.01, x1: bu0, y1: bv0 - 0.01, is_arc: false },
+                                                Seg2D { x0: bu0, y0: bv0 - 0.01, x1: bu0, y1: bv0 - pad, is_arc: false },
+                                            ]})
+                                            if !pa_tris_block_prism(op1_tris.view_of(), s_v0, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) { bv0 -= pad }
+                                            let s_v1 = pa_loop_finalize(Loop2D { segs: [
+                                                Seg2D { x0: bu0, y0: bv1 + 0.01, x1: bu1, y1: bv1 + 0.01, is_arc: false },
+                                                Seg2D { x0: bu1, y0: bv1 + 0.01, x1: bu1, y1: bv1 + pad, is_arc: false },
+                                                Seg2D { x0: bu1, y0: bv1 + pad, x1: bu0, y1: bv1 + pad, is_arc: false },
+                                                Seg2D { x0: bu0, y0: bv1 + pad, x1: bu0, y1: bv1 + 0.01, is_arc: false },
+                                            ]})
+                                            if !pa_tris_block_prism(op1_tris.view_of(), s_v1, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) { bv1 += pad }
+                                            let s_u0 = pa_loop_finalize(Loop2D { segs: [
+                                                Seg2D { x0: bu0 - pad, y0: bv0, x1: bu0 - 0.01, y1: bv0, is_arc: false },
+                                                Seg2D { x0: bu0 - 0.01, y0: bv0, x1: bu0 - 0.01, y1: bv1, is_arc: false },
+                                                Seg2D { x0: bu0 - 0.01, y0: bv1, x1: bu0 - pad, y1: bv1, is_arc: false },
+                                                Seg2D { x0: bu0 - pad, y0: bv1, x1: bu0 - pad, y1: bv0, is_arc: false },
+                                            ]})
+                                            if !pa_tris_block_prism(op1_tris.view_of(), s_u0, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) { bu0 -= pad }
+                                            let s_u1 = pa_loop_finalize(Loop2D { segs: [
+                                                Seg2D { x0: bu1 + 0.01, y0: bv0, x1: bu1 + pad, y1: bv0, is_arc: false },
+                                                Seg2D { x0: bu1 + pad, y0: bv0, x1: bu1 + pad, y1: bv1, is_arc: false },
+                                                Seg2D { x0: bu1 + pad, y0: bv1, x1: bu1 + 0.01, y1: bv1, is_arc: false },
+                                                Seg2D { x0: bu1 + 0.01, y0: bv1, x1: bu1 + 0.01, y1: bv0, is_arc: false },
+                                            ]})
+                                            if !pa_tris_block_prism(op1_tris.view_of(), s_u1, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) { bu1 += pad }
+                                            let ext_lp = pa_loop_finalize(Loop2D { segs: [
+                                                Seg2D { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
+                                                Seg2D { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
+                                                Seg2D { x0: bu1, y0: bv1, x1: bu0, y1: bv1, is_arc: false },
+                                                Seg2D { x0: bu0, y0: bv1, x1: bu0, y1: bv0, is_arc: false },
+                                            ]})
+                                            if !pa_tris_block_prism(op1_tris.view_of(), ext_lp, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05, 0.05) {
+                                                s_lp = ext_lp
+                                            }
+                                        }
                                         let depth_s = (w_ext_s - w_f).max(0.5)
                                         let tn_s = pa_register_tool(mut tools, td_s, depth_s)
                                         let o_idx_s = obl_pockets.len() + 1
