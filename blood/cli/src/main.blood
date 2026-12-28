@@ -1879,25 +1879,16 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let t_dia_raw = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
         let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
         let t_dia = d_tag.to_f64() / 100.0
-        let req_fl = std.f64.max(dep + 4.0, t_dia * 2.0)
-        let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
-        let rc = r_bucket.to_f64()
-        let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
-        let t_name = if is_pocket { "em_cb_${d_tag}_r${r_bucket}" } else { "dr_cb_${d_tag}_r${r_bucket}" }
-        let gl = rc + 50.0
+        let max_rigid_cut = if is_pocket { 12.0 * t_dia } else { 15.0 * t_dia }
+        let max_cut_d: f64 = dep
         let hd = std.f64.max(t_dia + 2.0, 8.0)
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
         let extra = if is_pocket { ", flutes: 3, center_cutting: true" } else { "" }
-        let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
 
         // Vertical Z bores (+Z or -Z): emit in Op 1 (+Z) and/or Op 2 flipped (-Z / deep through).
         if app_dir.z.abs() > 0.95 {
             let z_hi = std.f64.max(mouth_pt.z, bot_pt.z)
             let z_lo = std.f64.min(mouth_pt.z, bot_pt.z)
-            let did_any = false
-            // Op 1 (+Z): safe if bottom clears vise, or if an interior blind pocket is inset
-            // from the outer perimeter vise jaws (>= 2.0mm XY wall clearance) while retaining
-            // >= 1.5mm solid perimeter vise grip below the lowered vise_top_z.
             let wall_clr_xy = std.f64.min(hx - mouth_pt.x.abs() - br.radius, hy - mouth_pt.y.abs() - br.radius)
             let min_vise_top_lim = -sdz + 1.5
             let interior_blind_op1_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z_lo >= min_vise_top_lim + 0.25
@@ -1909,78 +1900,125 @@ priv fn synthesize_missed_cyl_bores_dsl(
             // 0.5mm past the interface so we never over-plunge past the true bore span.
             let need_op1_opp = is_through && is_pocket && has_op2 && app_dir.z < -0.95 && z_hi > op1_floor + 0.35
             let need_op1 = app_dir.z > 0.95 || need_op1_opp
+            let emit_op1 = false
+            let op1_zt: f64 = 0.0
+            let op1_zb: f64 = 0.0
+            let op1_dc: f64 = 0.0
+            let op1_dref: str = "tip"
             if need_op1 && (z_hi > op1_floor + 0.35 || need_op1_opp) && (z_lo >= op1_z_bot_lim || is_through) {
                 let z_top = if need_op1_opp { 0.05 } else { z_hi + 0.05 }
                 let z_bot = std.f64.max(if need_op1_opp { z_hi - 0.5 } else { z_lo }, op1_z_bot_lim)
                 let d_cut = z_top - z_bot
-                if d_cut >= 0.35 {
+                let d_ref = if is_through && z_bot - cone_h >= op1_vz + 0.25 { "full_dia" } else { "tip" }
+                let eff_d1 = d_cut + (if !is_pocket && d_ref == "full_dia" { cone_h } else { 0.0 })
+                if d_cut >= 0.35 && eff_d1 <= max_rigid_cut {
+                    emit_op1 = true
+                    op1_zt = z_top; op1_zb = z_bot; op1_dc = d_cut; op1_dref = d_ref
+                    if eff_d1 > max_cut_d { max_cut_d = eff_d1 }
                     if interior_blind_op1_ok && z_bot - 0.25 < eff_op1_vz {
                         eff_op1_vz = std.f64.max(min_vise_top_lim, z_bot - 0.25)
-                    }
-                    emitted += 1u64
-                    did_any = true
-                    if is_pocket {
-                        let cnm = "cb_c_${emitted}"
-                        contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                        op1_dsl.push("\n  step \"Compound Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, d_cut), 0.5, d_cut), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
-                    } else {
-                        let d_ref = if is_through && z_bot - cone_h >= op1_vz + 0.25 { "full_dia" } else { "tip" }
-                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                        op1_dsl.push("\n  step \"Compound Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n      depth:     ${fmt_cb_fixed(d_cut, 3u32)}mm\n      depth_ref: ${d_ref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
                     }
                 }
             }
             // Op 2 flipped (flip_front_to_back: x2 = x1, y2 = -y1, z2 = -z1 - sdz).
             let need_op2 = app_dir.z < -0.95 || (is_through && z_lo < op1_floor)
+            let emit_op2 = false
+            let op2_zt: f64 = 0.0
+            let op2_zb: f64 = 0.0
+            let op2_dc: f64 = 0.0
+            let op2_dref: str = "tip"
+            let interior_blind_op2_ok = false
             if has_op2 && need_op2 {
                 let z2_hi = -z_lo - sdz
                 let z2_lo = -z_hi - sdz
                 let need_op2_opp = is_through && is_pocket && app_dir.z > 0.95
-                let interior_blind_op2_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z2_lo >= min_vise_top_lim + 0.25
+                interior_blind_op2_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z2_lo >= min_vise_top_lim + 0.25
                 let op2_floor = if is_pocket { op2_vz + 0.25 } else { op2_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
                 let op2_z_bot_lim = if interior_blind_op2_ok { min_vise_top_lim + 0.25 } else { op2_floor }
                 if (z2_hi > op2_floor + 0.35 || need_op2_opp) && (z2_lo >= op2_z_bot_lim || is_through) {
                     let z2_top = if need_op2_opp { 0.05 } else { z2_hi + 0.05 }
                     let z2_bot = std.f64.max(if need_op2_opp { z2_hi - 0.5 } else { z2_lo }, op2_z_bot_lim)
                     let d2_cut = z2_top - z2_bot
-                    if d2_cut >= 0.35 {
+                    let d_ref2 = if is_through && z2_bot - cone_h >= op2_vz + 0.25 { "full_dia" } else { "tip" }
+                    let eff_d2 = d2_cut + (if !is_pocket && d_ref2 == "full_dia" { cone_h } else { 0.0 })
+                    if d2_cut >= 0.35 && eff_d2 <= max_rigid_cut {
+                        emit_op2 = true
+                        op2_zt = z2_top; op2_zb = z2_bot; op2_dc = d2_cut; op2_dref = d_ref2
+                        if eff_d2 > max_cut_d { max_cut_d = eff_d2 }
                         if interior_blind_op2_ok && z2_bot - 0.25 < eff_op2_vz {
                             eff_op2_vz = std.f64.max(min_vise_top_lim, z2_bot - 0.25)
                         }
-                        emitted += 1u64
-                        did_any = true
-                        let x2 = mouth_pt.x
-                        let y2 = -mouth_pt.y
-                        if is_pocket {
-                            let cnm = "cb_c2_${emitted}"
-                            contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                            op2_dsl.push("\n  step \"Compound Op2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(z2_top, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(z2_bot, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, d2_cut), 0.5, d2_cut), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
-                        } else {
-                            let d_ref = if is_through && z2_bot - cone_h >= op2_vz + 0.25 { "full_dia" } else { "tip" }
-                            let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                            op2_dsl.push("\n  step \"Compound Op2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(z2_top, 3u32)}mm\n      depth:     ${fmt_cb_fixed(d2_cut, 3u32)}mm\n      depth_ref: ${d_ref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
-                        }
                     }
                 }
             }
+            let emit_mt2 = false
+            let mt2_dc: f64 = 0.0
             if has_mt_sub && !has_op2 && app_dir.z < -0.95 {
                 let d_cut_mt = z_hi - z_lo
-                if d_cut_mt >= 0.35 {
+                let eff_mt = d_cut_mt + (if !is_pocket && is_through { cone_h } else { 0.05 })
+                if d_cut_mt >= 0.35 && eff_mt <= max_rigid_cut {
+                    emit_mt2 = true
+                    mt2_dc = d_cut_mt
+                    if eff_mt > max_cut_d { max_cut_d = eff_mt }
+                }
+            }
+            if emit_op1 || emit_op2 || emit_mt2 {
+                // Size flute_len & reach strictly from the actual emitted max cut depth.
+                let req_fl = std.f64.max(max_cut_d + 4.0, t_dia * 2.0)
+                let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
+                let rc = r_bucket.to_f64()
+                let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
+                let t_name = if is_pocket { "em_cb_${d_tag}_r${r_bucket}" } else { "dr_cb_${d_tag}_r${r_bucket}" }
+                let gl = rc + 50.0
+                let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
+                tools_dsl.push(tool_line)
+                if emit_op1 {
                     emitted += 1u64
-                    did_any = true
+                    if is_pocket {
+                        let cnm = "cb_c_${emitted}"
+                        contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                        op1_dsl.push("\n  step \"Compound Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(op1_zt, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(op1_zb, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, op1_dc), 0.5, op1_dc), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
+                    } else {
+                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
+                        op1_dsl.push("\n  step \"Compound Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(op1_zt, 3u32)}mm\n      depth:     ${fmt_cb_fixed(op1_dc, 3u32)}mm\n      depth_ref: ${op1_dref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
+                    }
+                }
+                if emit_op2 {
+                    emitted += 1u64
+                    let x2 = mouth_pt.x
+                    let y2 = -mouth_pt.y
+                    if is_pocket {
+                        let cnm = "cb_c2_${emitted}"
+                        contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
+                        op2_dsl.push("\n  step \"Compound Op2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(op2_zt, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(op2_zb, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, op2_dc), 0.5, op2_dc), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
+                    } else {
+                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
+                        op2_dsl.push("\n  step \"Compound Op2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(op2_zt, 3u32)}mm\n      depth:     ${fmt_cb_fixed(op2_dc, 3u32)}mm\n      depth_ref: ${op2_dref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
+                    }
+                }
+                if emit_mt2 {
+                    emitted += 1u64
                     if is_pocket {
                         let cnm = "cb_mt2_${emitted}"
                         contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(d_cut_mt, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, d_cut_mt), 0.5, d_cut_mt), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(mt2_dc, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, mt2_dc), 0.5, mt2_dc), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
                     } else {
                         let d_ref = if is_through { "full_dia" } else { "tip" }
                         let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(d_cut_mt + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(mt2_dc + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
                     }
                 }
             }
-            if did_any { tools_dsl.push(tool_line) }
         } else {
+            let eff_3d = dep + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
+            if eff_3d > max_rigid_cut { continue }
+            let req_fl = std.f64.max(eff_3d + 4.0, t_dia * 2.0)
+            let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
+            let rc = r_bucket.to_f64()
+            let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
+            let t_name = if is_pocket { "em_cb_${d_tag}_r${r_bucket}" } else { "dr_cb_${d_tag}_r${r_bucket}" }
+            let gl = rc + 50.0
+            let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
             emitted += 1u64
             tools_dsl.push(tool_line)
             let a_deg = std.f64.acos(std.f64.clamp(app_dir.z, -1.0, 1.0)) * (180.0 / std.f64.PI)
