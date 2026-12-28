@@ -5037,8 +5037,8 @@ priv fn extract_internal_bore_notch_xy(
     (true, xy, 2.0 * u_outer, 2.0 * u_inner, slot_w, theta_ref_deg)
 }
 
-/// Extracts the exact world-aligned 2D `(x, y)` contour of an open-front or open-back
-/// closed rectangular axial pocket/window formed strictly by two orthogonal pairs of
+/// Extracts the exact 2D `(x, y)` contour of an open-front or open-back closed rectangular
+/// axial pocket/window at ANY rotation angle, formed strictly by two orthogonal pairs of
 /// opposing inward-facing vertical planes. When `use_rear` is true, outputs the contour
 /// in `tilt_b: 180deg, rotate_c: 180deg` local coordinates `(x, -y)`.
 priv fn extract_closed_rect_axial_pocket_xy(
@@ -5049,15 +5049,10 @@ priv fn extract_closed_rect_axial_pocket_xy(
     use_rear: bool,
 ) -> (bool, Vec<Vec<f64>>, f64, f64, f64) {
     let empty: Vec<Vec<f64>> = []
-    let n_px = 0u64
-    let n_nx = 0u64
-    let n_py = 0u64
-    let n_ny = 0u64
-    let x_lo = std.f64.INFINITY
-    let x_hi = std.f64.NEG_INFINITY
-    let y_lo = std.f64.INFINITY
-    let y_hi = std.f64.NEG_INFINITY
-    let fo = frame.origin
+    let has_basis = false
+    let u_ax = frame.x_dir
+    let v_ax = frame.y_dir
+    let vert_faces: Vec<u32> = []
     for fi in f.faces {
         let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
         let s = snap.surfaces[fr.surf_id.to_u64()]
@@ -5066,80 +5061,118 @@ priv fn extract_closed_rect_axial_pocket_xy(
                 let nz = pf.z_dir.dot(frame.z_dir).abs()
                 if nz >= 0.98 { continue }
                 if nz > 0.05 { return (false, empty, 0.0, 0.0, 0.0) }
-                let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
-                let nx = n_out.dot(frame.x_dir)
-                let ny = n_out.dot(frame.y_dir)
-                let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
-                if pts.is_empty() { continue }
-                if nx >= 0.98 && ny.abs() <= 0.05 {
-                    n_px += 1u64
-                    for p in pts {
-                        let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
-                        let xx = d_p.dot(frame.x_dir)
-                        if xx < x_lo { x_lo = xx }
-                    }
-                } else if nx <= -0.98 && ny.abs() <= 0.05 {
-                    n_nx += 1u64
-                    for p in pts {
-                        let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
-                        let xx = d_p.dot(frame.x_dir)
-                        if xx > x_hi { x_hi = xx }
-                    }
-                } else if ny >= 0.98 && nx.abs() <= 0.05 {
-                    n_py += 1u64
-                    for p in pts {
-                        let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
-                        let yy = d_p.dot(frame.y_dir)
-                        if yy < y_lo { y_lo = yy }
-                    }
-                } else if ny <= -0.98 && nx.abs() <= 0.05 {
-                    n_ny += 1u64
-                    for p in pts {
-                        let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
-                        let yy = d_p.dot(frame.y_dir)
-                        if yy > y_hi { y_hi = yy }
-                    }
-                } else {
-                    return (false, empty, 0.0, 0.0, 0.0)
+                if !has_basis {
+                    let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                    let n_xy = n_out.sub(frame.z_dir.scale(n_out.dot(frame.z_dir)))
+                    let n_len = n_xy.dot(n_xy).sqrt()
+                    if n_len < 0.9 { return (false, empty, 0.0, 0.0, 0.0) }
+                    u_ax = n_xy.scale(1.0 / n_len)
+                    v_ax = frame.z_dir.cross(u_ax)
+                    has_basis = true
                 }
+                vert_faces.push(fi)
             }
             _ => return (false, empty, 0.0, 0.0, 0.0),
         }
     }
-    if n_px != 1u64 || n_nx != 1u64 || n_py != 1u64 || n_ny != 1u64 {
+    if !has_basis || vert_faces.len() != 4u64 {
         return (false, empty, 0.0, 0.0, 0.0)
     }
-    if !x_lo.is_finite() || !x_hi.is_finite() || !y_lo.is_finite() || !y_hi.is_finite() {
+    let n_pu = 0u64
+    let n_nu = 0u64
+    let n_pv = 0u64
+    let n_nv = 0u64
+    let u_lo = std.f64.INFINITY
+    let u_hi = std.f64.NEG_INFINITY
+    let v_lo = std.f64.INFINITY
+    let v_hi = std.f64.NEG_INFINITY
+    let fo = frame.origin
+    for fi in vert_faces {
+        let .Some(fr) = snap.get_face(fi.to_u64()) else { continue }
+        let s = snap.surfaces[fr.surf_id.to_u64()]
+        let .Plane { frame: pf } = s else { continue }
+        let n_out = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+        let nu = n_out.dot(u_ax)
+        let nv = n_out.dot(v_ax)
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi)
+        if pts.is_empty() { continue }
+        if nu >= 0.98 && nv.abs() <= 0.05 {
+            n_pu += 1u64
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let uu = d_p.dot(u_ax)
+                if uu < u_lo { u_lo = uu }
+            }
+        } else if nu <= -0.98 && nv.abs() <= 0.05 {
+            n_nu += 1u64
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let uu = d_p.dot(u_ax)
+                if uu > u_hi { u_hi = uu }
+            }
+        } else if nv >= 0.98 && nu.abs() <= 0.05 {
+            n_pv += 1u64
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let vv = d_p.dot(v_ax)
+                if vv < v_lo { v_lo = vv }
+            }
+        } else if nv <= -0.98 && nu.abs() <= 0.05 {
+            n_nv += 1u64
+            for p in pts {
+                let d_p = d2cnc_brep_core.geom.Vec3.new(p.x - fo.x, p.y - fo.y, p.z - fo.z)
+                let vv = d_p.dot(v_ax)
+                if vv > v_hi { v_hi = vv }
+            }
+        } else {
+            return (false, empty, 0.0, 0.0, 0.0)
+        }
+    }
+    if n_pu != 1u64 || n_nu != 1u64 || n_pv != 1u64 || n_nv != 1u64 {
         return (false, empty, 0.0, 0.0, 0.0)
     }
-    let wx = x_hi - x_lo
-    let wy = y_hi - y_lo
-    if wx < 2.0 || wy < 2.0 { return (false, empty, 0.0, 0.0, 0.0) }
-    // Verify all 4 corners lie within the local OD envelope.
-    let cx_abs = std.f64.max(x_lo.abs(), x_hi.abs())
-    let cy_abs = std.f64.max(y_lo.abs(), y_hi.abs())
-    let r_corner_max = std.f64.hypot(cx_abs, cy_abs)
+    if !u_lo.is_finite() || !u_hi.is_finite() || !v_lo.is_finite() || !v_hi.is_finite() {
+        return (false, empty, 0.0, 0.0, 0.0)
+    }
+    let wu = u_hi - u_lo
+    let wv = v_hi - v_lo
+    if wu < 2.0 || wv < 2.0 { return (false, empty, 0.0, 0.0, 0.0) }
+    // Transform the 4 exact `(u, v)` corners back into world-aligned `(x, y)` coordinates.
+    let ux = u_ax.dot(frame.x_dir)
+    let uy = u_ax.dot(frame.y_dir)
+    let vx = v_ax.dot(frame.x_dir)
+    let vy = v_ax.dot(frame.y_dir)
+    let c0x = u_lo * ux + v_lo * vx
+    let c0y = u_lo * uy + v_lo * vy
+    let c1x = u_hi * ux + v_lo * vx
+    let c1y = u_hi * uy + v_lo * vy
+    let c2x = u_hi * ux + v_hi * vx
+    let c2y = u_hi * uy + v_hi * vy
+    let c3x = u_lo * ux + v_hi * vx
+    let c3y = u_lo * uy + v_hi * vy
+    let r0 = std.f64.hypot(c0x, c0y)
+    let r1 = std.f64.hypot(c1x, c1y)
+    let r2 = std.f64.hypot(c2x, c2y)
+    let r3 = std.f64.hypot(c3x, c3y)
+    let r_corner_max = std.f64.max(std.f64.max(r0, r1), std.f64.max(r2, r3))
     if r_corner_max > r_od_lim + 0.1 { return (false, empty, 0.0, 0.0, 0.0) }
-    let r_corner_min = std.f64.min(
-        std.f64.min(std.f64.hypot(x_lo, y_lo), std.f64.hypot(x_hi, y_lo)),
-        std.f64.min(std.f64.hypot(x_hi, y_hi), std.f64.hypot(x_lo, y_hi)),
-    )
+    let r_corner_min = std.f64.min(std.f64.min(r0, r1), std.f64.min(r2, r3))
     let xy: Vec<Vec<f64>> = if use_rear {
         [
-            [x_lo, -y_hi],
-            [x_hi, -y_hi],
-            [x_hi, -y_lo],
-            [x_lo, -y_lo],
+            [c3x, -c3y],
+            [c2x, -c2y],
+            [c1x, -c1y],
+            [c0x, -c0y],
         ]
     } else {
         [
-            [x_lo, y_lo],
-            [x_hi, y_lo],
-            [x_hi, y_hi],
-            [x_lo, y_hi],
+            [c0x, c0y],
+            [c1x, c1y],
+            [c2x, c2y],
+            [c3x, c3y],
         ]
     }
-    (true, xy, 2.0 * r_corner_max, 2.0 * r_corner_min, std.f64.min(wx, wy))
+    (true, xy, 2.0 * r_corner_max, 2.0 * r_corner_min, std.f64.min(wu, wv))
 }
 
 priv fn extract_axial_prismatic_gullet_xy(
